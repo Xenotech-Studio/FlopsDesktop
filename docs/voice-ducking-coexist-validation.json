@@ -1,0 +1,2312 @@
+{
+  "date": "2026-11-07",
+  "system": "macOS 27.2 (26B123)",
+  "electron": "45.0.0",
+  "verdict": "continuity-failed; no production architecture changes",
+  "audioPlayed": false,
+  "pcmSaved": false,
+  "notes": [
+    "groupId removed",
+    "Initial delayed batch predates renderFrame and cross-phase gaps instrumentation",
+    "Final interleaved batch has 5s settling before each cycle and 3s after browser stop",
+    "gumMs includes browser pipeline setup; firstPcmMs measures renderer request to first PCM",
+    "Helper ready is not measured output attenuation onset",
+    "Initial control first cycle also had gaps; retained as a confound, followed by interleaved confirmation"
+  ],
+  "batches": [
+    {
+      "label": "initial-delayed",
+      "audioPlayed": false,
+      "pcmSaved": false,
+      "cycles": [
+        {
+          "cycle": 0,
+          "browser": {
+            "gumMs": 409,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 437.8000000002794,
+          "helperReadyMs": 1363.2938330000006,
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 4.736412498381684e-05,
+              "peak": 0.0003730106691364199,
+              "nonzero": 39379,
+              "bad": 0,
+              "maxGapMs": 10.600000000093132,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 67,
+              "samples": 8576,
+              "rms": 2.3535685334564687e-05,
+              "peak": 8.044653804972768e-05,
+              "nonzero": 8576,
+              "bad": 0,
+              "maxGapMs": 857.1000000000931,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 501,
+              "samples": 64128,
+              "rms": 2.9448220626889574e-05,
+              "peak": 0.0002239131135866046,
+              "nonzero": 64128,
+              "bad": 0,
+              "maxGapMs": 11,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 52,
+              "samples": 6656,
+              "rms": 2.7918017273740868e-05,
+              "peak": 0.00010621310502756387,
+              "nonzero": 6656,
+              "bad": 0,
+              "maxGapMs": 11.300000000279397,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 202,
+              "samples": 25856,
+              "rms": 0.00010963278926582741,
+              "peak": 0.0024218501057475805,
+              "nonzero": 25856,
+              "bad": 0,
+              "maxGapMs": 10.600000000093132,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 1292.083792
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "stage": "enabling",
+              "parentMs": 4344.910792
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "level": 30,
+              "stage": "ready",
+              "startMs": 1362.9803333333257,
+              "vpMs": 1091.2161249998462,
+              "parentMs": 5599.954875
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "engineRunning": false,
+              "inputVP": false,
+              "outputVP": false,
+              "stage": "stopped",
+              "stopMs": 494.5657083335391,
+              "parentMs": 10116.416417
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 13139.827417
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 1,
+          "browser": {
+            "gumMs": 213.89999999990687,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 240.79999999981374,
+          "helperReadyMs": 1386.2826250000016,
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 4.2822375553300376e-05,
+              "peak": 0.00025809963699430227,
+              "nonzero": 39379,
+              "bad": 0,
+              "maxGapMs": 10.699999999720603,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 73,
+              "samples": 9344,
+              "rms": 2.236910016187034e-05,
+              "peak": 8.519786933902651e-05,
+              "nonzero": 9344,
+              "bad": 0,
+              "maxGapMs": 862,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 500,
+              "samples": 64000,
+              "rms": 2.9291458257186654e-05,
+              "peak": 0.0001739861909300089,
+              "nonzero": 64000,
+              "bad": 0,
+              "maxGapMs": 10.899999999906868,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 54,
+              "samples": 6912,
+              "rms": 2.5015326306725472e-05,
+              "peak": 0.00010574483894743025,
+              "nonzero": 6912,
+              "bad": 0,
+              "maxGapMs": 10.899999999906868,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 200,
+              "samples": 25600,
+              "rms": 2.5919382575338512e-05,
+              "peak": 0.00013871182454749942,
+              "nonzero": 25600,
+              "bad": 0,
+              "maxGapMs": 10.100000000093132,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 13344.98125
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "stage": "enabling",
+              "parentMs": 16205.923209
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "level": 30,
+              "stage": "ready",
+              "startMs": 1385.9029166665096,
+              "vpMs": 1078.8685833335876,
+              "parentMs": 17470.363
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "engineRunning": false,
+              "inputVP": false,
+              "outputVP": false,
+              "stage": "stopped",
+              "stopMs": 500.2362083337175,
+              "parentMs": 22018.513
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 25035.122
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 2,
+          "browser": {
+            "gumMs": 231.39999999990687,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 258.39999999990687,
+          "helperReadyMs": 1393.2591250000005,
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 6.700874049297876e-05,
+              "peak": 0.0014169176574796438,
+              "nonzero": 39198,
+              "bad": 0,
+              "maxGapMs": 10.700000000186265,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 74,
+              "samples": 9472,
+              "rms": 5.167972265641987e-05,
+              "peak": 0.0004898053593933582,
+              "nonzero": 9472,
+              "bad": 0,
+              "maxGapMs": 850.1000000000931,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 500,
+              "samples": 64000,
+              "rms": 0.008667032282266349,
+              "peak": 0.0428873710334301,
+              "nonzero": 64000,
+              "bad": 0,
+              "maxGapMs": 11.799999999813735,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 53,
+              "samples": 6784,
+              "rms": 0.002786241282581044,
+              "peak": 0.009470888413488865,
+              "nonzero": 6784,
+              "bad": 0,
+              "maxGapMs": 11.199999999720603,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 142,
+              "samples": 18176,
+              "rms": 0.0004970046725676387,
+              "peak": 0.007234441582113504,
+              "nonzero": 18176,
+              "bad": 0,
+              "maxGapMs": 534.2000000001863,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 25198.9005
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "stage": "enabling",
+              "parentMs": 28107.179125
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "level": 30,
+              "stage": "ready",
+              "startMs": 1392.816583333115,
+              "vpMs": 1104.85241666629,
+              "parentMs": 29370.607334
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "engineRunning": false,
+              "inputVP": false,
+              "outputVP": false,
+              "stage": "stopped",
+              "stopMs": 510.06158333302665,
+              "parentMs": 33928.694917
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 36976.79775
+            }
+          ],
+          "stderr": ""
+        }
+      ]
+    },
+    {
+      "label": "initial-parallel",
+      "mode": "parallel",
+      "audioPlayed": false,
+      "pcmSaved": false,
+      "cycles": [
+        {
+          "cycle": 0,
+          "browser": {
+            "gumMs": 423.20000000018626,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 424.70000000018626,
+          "helperReadyMs": 1413.230459,
+          "durationMs": 9509.200000000186,
+          "audioDurationMs": 5504,
+          "gaps": [
+            {
+              "fromMs": 565.3000000002794,
+              "toMs": 1412.2000000001863,
+              "gapMs": 846.8999999999069,
+              "phase": "vp-starting",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 3522.100000000093,
+              "toMs": 3997.5,
+              "gapMs": 475.39999999990687,
+              "phase": "vp-active",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 4527.4000000003725,
+              "toMs": 5381.100000000093,
+              "gapMs": 853.6999999997206,
+              "phase": "vp-active",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 5971.100000000093,
+              "toMs": 6453,
+              "gapMs": 481.89999999990687,
+              "phase": "vp-stopping",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 7413.100000000093,
+              "toMs": 7920.4000000003725,
+              "gapMs": 507.3000000002794,
+              "phase": "after-vp",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 7940.200000000186,
+              "toMs": 8843.900000000373,
+              "gapMs": 903.7000000001863,
+              "phase": "after-vp",
+              "renderFrames": 128
+            }
+          ],
+          "phases": {
+            "baseline": {
+              "frames": 0,
+              "samples": 0,
+              "rms": 0,
+              "peak": 0,
+              "nonzero": 0,
+              "bad": 0,
+              "maxGapMs": 0,
+              "channels": []
+            },
+            "vp-starting": {
+              "frames": 23,
+              "samples": 2944,
+              "rms": 6.696105260146778e-05,
+              "peak": 0.00026134218205697834,
+              "nonzero": 2494,
+              "bad": 0,
+              "maxGapMs": 846.8999999999069,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 336,
+              "samples": 43008,
+              "rms": 0.011432452741880324,
+              "peak": 0.08953797072172165,
+              "nonzero": 43008,
+              "bad": 0,
+              "maxGapMs": 853.6999999997206,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 188,
+              "samples": 24064,
+              "rms": 0.05942317861245767,
+              "peak": 0.3495446741580963,
+              "nonzero": 23925,
+              "bad": 0,
+              "maxGapMs": 481.89999999990687,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 141,
+              "samples": 18048,
+              "rms": 0.07436089469726896,
+              "peak": 0.26311153173446655,
+              "nonzero": 18048,
+              "bad": 0,
+              "maxGapMs": 903.7000000001863,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 1336.555833
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "stage": "enabling",
+              "parentMs": 1511.975
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "level": 30,
+              "stage": "ready",
+              "startMs": 1412.840041666641,
+              "vpMs": 1156.7822500001057,
+              "parentMs": 2765.475542
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "engineRunning": false,
+              "inputVP": false,
+              "outputVP": false,
+              "stage": "stopped",
+              "stopMs": 1960.1532500000758,
+              "parentMs": 8757.838125
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 11790.204458
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 1,
+          "browser": {
+            "gumMs": 286.79999999981374,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 680.5999999996275,
+          "helperReadyMs": 2140.2611660000002,
+          "durationMs": 8355.400000000373,
+          "audioDurationMs": 6296,
+          "gaps": [
+            {
+              "fromMs": 680.5999999996275,
+              "toMs": 1117,
+              "gapMs": 436.40000000037253,
+              "phase": "vp-starting",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 1476.7999999998137,
+              "toMs": 2143.5999999996275,
+              "gapMs": 666.7999999998137,
+              "phase": "vp-starting",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 6603.399999999907,
+              "toMs": 7119.899999999907,
+              "gapMs": 516.5,
+              "phase": "after-vp",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 7479.799999999814,
+              "toMs": 7975.299999999814,
+              "gapMs": 495.5,
+              "phase": "after-vp",
+              "renderFrames": 128
+            }
+          ],
+          "phases": {
+            "baseline": {
+              "frames": 0,
+              "samples": 0,
+              "rms": 0,
+              "peak": 0,
+              "nonzero": 0,
+              "bad": 0,
+              "maxGapMs": 0,
+              "channels": []
+            },
+            "vp-starting": {
+              "frames": 53,
+              "samples": 6784,
+              "rms": 1.0340173377580802e-05,
+              "peak": 0.0001619046088308096,
+              "nonzero": 542,
+              "bad": 0,
+              "maxGapMs": 666.7999999998137,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 500,
+              "samples": 64000,
+              "rms": 3.933997754448966e-05,
+              "peak": 0.000410771812312305,
+              "nonzero": 64000,
+              "bad": 0,
+              "maxGapMs": 12.700000000186265,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 45,
+              "samples": 5760,
+              "rms": 4.390172504115814e-05,
+              "peak": 0.0001419719192199409,
+              "nonzero": 5760,
+              "bad": 0,
+              "maxGapMs": 10.399999999906868,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 189,
+              "samples": 24192,
+              "rms": 0.05299973175864012,
+              "peak": 0.5057752132415771,
+              "nonzero": 24192,
+              "bad": 0,
+              "maxGapMs": 516.5,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 11969.40575
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "enabling",
+              "parentMs": 12155.768333
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "level": 30,
+              "stage": "ready",
+              "startMs": 2139.53441666672,
+              "vpMs": 1851.4515000001666,
+              "parentMs": 14142.199208
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "engineRunning": false,
+              "inputVP": false,
+              "outputVP": false,
+              "stage": "stopped",
+              "stopMs": 351.3080416669254,
+              "parentMs": 18538.730333
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 21552.436833
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 2,
+          "browser": {
+            "gumMs": 270.5,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 668.3000000002794,
+          "helperReadyMs": 2128.8385000000017,
+          "durationMs": 8407.600000000093,
+          "audioDurationMs": 6360,
+          "gaps": [
+            {
+              "fromMs": 668.3000000002794,
+              "toMs": 1105,
+              "gapMs": 436.6999999997206,
+              "phase": "vp-starting",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 1465,
+              "toMs": 2122,
+              "gapMs": 657,
+              "phase": "vp-starting",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 6582,
+              "toMs": 7096.300000000279,
+              "gapMs": 514.3000000002794,
+              "phase": "after-vp",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 7456.300000000279,
+              "toMs": 7944.800000000279,
+              "gapMs": 488.5,
+              "phase": "after-vp",
+              "renderFrames": 128
+            }
+          ],
+          "phases": {
+            "baseline": {
+              "frames": 0,
+              "samples": 0,
+              "rms": 0,
+              "peak": 0,
+              "nonzero": 0,
+              "bad": 0,
+              "maxGapMs": 0,
+              "channels": []
+            },
+            "vp-starting": {
+              "frames": 54,
+              "samples": 6912,
+              "rms": 6.85641118483745e-05,
+              "peak": 0.0008820845978334546,
+              "nonzero": 670,
+              "bad": 0,
+              "maxGapMs": 657,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 500,
+              "samples": 64000,
+              "rms": 0.00017566109794328456,
+              "peak": 0.004558895714581013,
+              "nonzero": 64000,
+              "bad": 0,
+              "maxGapMs": 11,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 51,
+              "samples": 6528,
+              "rms": 4.147890278530689e-05,
+              "peak": 0.00016642746049910784,
+              "nonzero": 6528,
+              "bad": 0,
+              "maxGapMs": 10.299999999813735,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 190,
+              "samples": 24320,
+              "rms": 0.038715607021375435,
+              "peak": 0.14476604759693146,
+              "nonzero": 24320,
+              "bad": 0,
+              "maxGapMs": 514.3000000002794,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 21747.193417
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "enabling",
+              "parentMs": 21913.650583
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "level": 30,
+              "stage": "ready",
+              "startMs": 2128.3360833331244,
+              "vpMs": 1812.597083333003,
+              "parentMs": 23896.447958
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "engineRunning": false,
+              "inputVP": false,
+              "outputVP": false,
+              "stage": "stopped",
+              "stopMs": 362.0501250002235,
+              "parentMs": 28296.294625
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 31348.819875
+            }
+          ],
+          "stderr": ""
+        }
+      ]
+    },
+    {
+      "label": "initial-control",
+      "mode": "control",
+      "audioPlayed": false,
+      "pcmSaved": false,
+      "cycles": [
+        {
+          "cycle": 0,
+          "browser": {
+            "gumMs": 395.60000000009313,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 396.70000000018626,
+          "helperReadyMs": null,
+          "durationMs": 10398.69999999972,
+          "audioDurationMs": 8744,
+          "gaps": [
+            {
+              "fromMs": 4712.800000000279,
+              "toMs": 5221.899999999907,
+              "gapMs": 509.09999999962747,
+              "phase": "vp-active",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 5581.899999999907,
+              "toMs": 6233,
+              "gapMs": 651.1000000000931,
+              "phase": "vp-active",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 10003.100000000093,
+              "toMs": 10515.399999999907,
+              "gapMs": 512.2999999998137,
+              "phase": "after-vp",
+              "renderFrames": 128
+            }
+          ],
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 0.006264206644785104,
+              "peak": 0.025556040927767754,
+              "nonzero": 39230,
+              "bad": 0,
+              "maxGapMs": 36.10000000009313,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 175,
+              "samples": 22400,
+              "rms": 0.01189726671367929,
+              "peak": 0.14820045232772827,
+              "nonzero": 22261,
+              "bad": 0,
+              "maxGapMs": 10.5,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 358,
+              "samples": 45824,
+              "rms": 0.0011740622669443748,
+              "peak": 0.02409018948674202,
+              "nonzero": 40405,
+              "bad": 0,
+              "maxGapMs": 651.1000000000931,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 0,
+              "samples": 0,
+              "rms": 0,
+              "peak": 0,
+              "nonzero": 0,
+              "bad": 0,
+              "maxGapMs": 0,
+              "channels": []
+            },
+            "after-vp": {
+              "frames": 250,
+              "samples": 32000,
+              "rms": 3.679414927732419e-05,
+              "peak": 0.00016109146235976368,
+              "nonzero": 28406,
+              "bad": 0,
+              "maxGapMs": 512.2999999998137,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 971.965959
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 12294.846334
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 1,
+          "browser": {
+            "gumMs": 188.6999999997206,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 215.79999999981374,
+          "helperReadyMs": null,
+          "durationMs": 10377.80000000028,
+          "audioDurationMs": 10392,
+          "gaps": [],
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 0.2236287712535147,
+              "peak": 1.0039405822753906,
+              "nonzero": 39379,
+              "bad": 0,
+              "maxGapMs": 10.600000000093132,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 175,
+              "samples": 22400,
+              "rms": 0.14513507902271486,
+              "peak": 0.9796465635299683,
+              "nonzero": 22400,
+              "bad": 0,
+              "maxGapMs": 10.899999999906868,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 500,
+              "samples": 64000,
+              "rms": 0.01096569818948267,
+              "peak": 0.28747907280921936,
+              "nonzero": 64000,
+              "bad": 0,
+              "maxGapMs": 13.300000000279397,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 1,
+              "samples": 128,
+              "rms": 0.0012779072429365277,
+              "peak": 0.0023879525251686573,
+              "nonzero": 128,
+              "bad": 0,
+              "maxGapMs": 0,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 313,
+              "samples": 40064,
+              "rms": 0.0019674422070416657,
+              "peak": 0.026378028094768524,
+              "nonzero": 40064,
+              "bad": 0,
+              "maxGapMs": 10.800000000279397,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 12482.530834
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 23615.823625
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 2,
+          "browser": {
+            "gumMs": 202.10000000009313,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 229.60000000009313,
+          "helperReadyMs": null,
+          "durationMs": 10377.80000000028,
+          "audioDurationMs": 10392,
+          "gaps": [],
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 0.006520091499523825,
+              "peak": 0.05370505526661873,
+              "nonzero": 39198,
+              "bad": 0,
+              "maxGapMs": 10.700000000186265,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 175,
+              "samples": 22400,
+              "rms": 0.008332074607375006,
+              "peak": 0.053340401500463486,
+              "nonzero": 22400,
+              "bad": 0,
+              "maxGapMs": 10.899999999906868,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 501,
+              "samples": 64128,
+              "rms": 0.0068458753413484655,
+              "peak": 0.06612402945756912,
+              "nonzero": 64128,
+              "bad": 0,
+              "maxGapMs": 10.899999999906868,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 1,
+              "samples": 128,
+              "rms": 0.008242120805802229,
+              "peak": 0.019293583929538727,
+              "nonzero": 128,
+              "bad": 0,
+              "maxGapMs": 0,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 312,
+              "samples": 39936,
+              "rms": 0.016320656475680845,
+              "peak": 0.2416791021823883,
+              "nonzero": 39936,
+              "bad": 0,
+              "maxGapMs": 10.5,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 23805.964209
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 34946.720792
+            }
+          ],
+          "stderr": ""
+        }
+      ]
+    },
+    {
+      "label": "interleaved",
+      "mode": "interleaved",
+      "audioPlayed": false,
+      "pcmSaved": false,
+      "cycles": [
+        {
+          "cycle": 0,
+          "mode": "control",
+          "browser": {
+            "gumMs": 372,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 372.89999999990687,
+          "helperReadyMs": null,
+          "durationMs": 10399,
+          "audioDurationMs": 10384,
+          "gaps": [],
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 0.13004007975097318,
+              "peak": 0.9996051788330078,
+              "nonzero": 39230,
+              "bad": 0,
+              "maxGapMs": 39.3000000002794,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 175,
+              "samples": 22400,
+              "rms": 0.08903788394626982,
+              "peak": 0.9970728158950806,
+              "nonzero": 22400,
+              "bad": 0,
+              "maxGapMs": 10.5,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 500,
+              "samples": 64000,
+              "rms": 0.07278390559254176,
+              "peak": 0.965997040271759,
+              "nonzero": 64000,
+              "bad": 0,
+              "maxGapMs": 10.700000000186265,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 0,
+              "samples": 0,
+              "rms": 0,
+              "peak": 0,
+              "nonzero": 0,
+              "bad": 0,
+              "maxGapMs": 0,
+              "channels": []
+            },
+            "after-vp": {
+              "frames": 313,
+              "samples": 40064,
+              "rms": 0.06659723676093472,
+              "peak": 1.0242938995361328,
+              "nonzero": 40064,
+              "bad": 0,
+              "maxGapMs": 10.5,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 6045.134834
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 19866.560375
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 1,
+          "mode": "delayed",
+          "browser": {
+            "gumMs": 189.79999999981374,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 218.79999999981374,
+          "helperReadyMs": 2452.341625000001,
+          "durationMs": 11783.30000000028,
+          "audioDurationMs": 9592,
+          "gaps": [
+            {
+              "fromMs": 3576.100000000093,
+              "toMs": 4097,
+              "gapMs": 520.8999999999069,
+              "phase": "vp-starting",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 4447.199999999721,
+              "toMs": 5152.299999999814,
+              "gapMs": 705.1000000000931,
+              "phase": "vp-active",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 9562.299999999814,
+              "toMs": 10084.5,
+              "gapMs": 522.2000000001863,
+              "phase": "after-vp",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 10444.799999999814,
+              "toMs": 10942,
+              "gapMs": 497.20000000018626,
+              "phase": "after-vp",
+              "renderFrames": 128
+            }
+          ],
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 0.016985337790503572,
+              "peak": 0.1789713203907013,
+              "nonzero": 39198,
+              "bad": 0,
+              "maxGapMs": 11,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 157,
+              "samples": 20096,
+              "rms": 0.026614689159197107,
+              "peak": 0.3564508855342865,
+              "nonzero": 14677,
+              "bad": 0,
+              "maxGapMs": 520.8999999999069,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 500,
+              "samples": 64000,
+              "rms": 0.003070156905286725,
+              "peak": 0.03846489638090134,
+              "nonzero": 64000,
+              "bad": 0,
+              "maxGapMs": 10.600000000093132,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 45,
+              "samples": 5760,
+              "rms": 0.0019143649954039108,
+              "peak": 0.01343248225748539,
+              "nonzero": 5760,
+              "bad": 0,
+              "maxGapMs": 10.199999999720603,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 187,
+              "samples": 23936,
+              "rms": 0.07687521241361724,
+              "peak": 0.5089288353919983,
+              "nonzero": 23936,
+              "bad": 0,
+              "maxGapMs": 522.2000000001863,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 25041.415209
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "stage": "enabling",
+              "parentMs": 27879.877334
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "level": 30,
+              "stage": "ready",
+              "startMs": 2451.889999999821,
+              "vpMs": 2201.3319166667316,
+              "parentMs": 30230.544417
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "engineRunning": false,
+              "inputVP": false,
+              "outputVP": false,
+              "stage": "stopped",
+              "stopMs": 338.51858333355267,
+              "parentMs": 34575.735834
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 40101.714292
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 2,
+          "mode": "control",
+          "browser": {
+            "gumMs": 212,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 238.20000000018626,
+          "helperReadyMs": null,
+          "durationMs": 10378,
+          "audioDurationMs": 10392,
+          "gaps": [],
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 0.004095605588279927,
+              "peak": 0.025024134665727615,
+              "nonzero": 39379,
+              "bad": 0,
+              "maxGapMs": 11,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 176,
+              "samples": 22528,
+              "rms": 0.003388171437718437,
+              "peak": 0.01291488204151392,
+              "nonzero": 22528,
+              "bad": 0,
+              "maxGapMs": 10.600000000093132,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 501,
+              "samples": 64128,
+              "rms": 0.0384267095668346,
+              "peak": 0.8681430220603943,
+              "nonzero": 64128,
+              "bad": 0,
+              "maxGapMs": 10.600000000093132,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 0,
+              "samples": 0,
+              "rms": 0,
+              "peak": 0,
+              "nonzero": 0,
+              "bad": 0,
+              "maxGapMs": 0,
+              "channels": []
+            },
+            "after-vp": {
+              "frames": 312,
+              "samples": 39936,
+              "rms": 0.055278504043032015,
+              "peak": 0.48891013860702515,
+              "nonzero": 39936,
+              "bad": 0,
+              "maxGapMs": 11.299999999813735,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 45248.874209
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 58884.185667
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 3,
+          "mode": "delayed",
+          "browser": {
+            "gumMs": 184.90000000037253,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 213.10000000009313,
+          "helperReadyMs": 2366.5115829999995,
+          "durationMs": 11731.600000000093,
+          "audioDurationMs": 9656,
+          "gaps": [
+            {
+              "fromMs": 3561.2000000001863,
+              "toMs": 4077.2000000001863,
+              "gapMs": 516,
+              "phase": "vp-starting",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 4437.300000000279,
+              "toMs": 5040.800000000279,
+              "gapMs": 603.5,
+              "phase": "vp-starting",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 9500.900000000373,
+              "toMs": 10022.30000000028,
+              "gapMs": 521.3999999999069,
+              "phase": "after-vp",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 10382.100000000093,
+              "toMs": 10874.5,
+              "gapMs": 492.39999999990687,
+              "phase": "after-vp",
+              "renderFrames": 128
+            }
+          ],
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 0.03446348015027626,
+              "peak": 0.9390183687210083,
+              "nonzero": 39198,
+              "bad": 0,
+              "maxGapMs": 10.5,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 163,
+              "samples": 20864,
+              "rms": 0.004071871787756515,
+              "peak": 0.06236778199672699,
+              "nonzero": 15605,
+              "bad": 0,
+              "maxGapMs": 603.5,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 500,
+              "samples": 64000,
+              "rms": 0.00020686895672256085,
+              "peak": 0.003861126722767949,
+              "nonzero": 64000,
+              "bad": 0,
+              "maxGapMs": 12.399999999906868,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 45,
+              "samples": 5760,
+              "rms": 3.299972141833452e-05,
+              "peak": 0.00011697788431774825,
+              "nonzero": 5760,
+              "bad": 0,
+              "maxGapMs": 10.399999999906868,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 189,
+              "samples": 24192,
+              "rms": 0.03247027854420501,
+              "peak": 0.2232522964477539,
+              "nonzero": 24192,
+              "bad": 0,
+              "maxGapMs": 521.3999999999069,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 64061.688417
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "stage": "enabling",
+              "parentMs": 66886.196625
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "level": 30,
+              "stage": "ready",
+              "startMs": 2366.0738749999837,
+              "vpMs": 2053.5370833335946,
+              "parentMs": 69159.223167
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "engineRunning": false,
+              "inputVP": false,
+              "outputVP": false,
+              "stage": "stopped",
+              "stopMs": 333.50379166631683,
+              "parentMs": 73535.692334
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 79060.715917
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 4,
+          "mode": "parallel",
+          "browser": {
+            "gumMs": 245.5,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 639.1000000000931,
+          "helperReadyMs": 2100.4424160000053,
+          "durationMs": 8361.100000000093,
+          "audioDurationMs": 6304,
+          "gaps": [
+            {
+              "fromMs": 639.1000000000931,
+              "toMs": 1072.3999999999069,
+              "gapMs": 433.29999999981374,
+              "phase": "vp-starting",
+              "renderFrames": 256
+            },
+            {
+              "fromMs": 1432.2999999998137,
+              "toMs": 2102.100000000093,
+              "gapMs": 669.8000000002794,
+              "phase": "vp-starting",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 6562.100000000093,
+              "toMs": 7076.600000000093,
+              "gapMs": 514.5,
+              "phase": "after-vp",
+              "renderFrames": 128
+            },
+            {
+              "fromMs": 7436.299999999814,
+              "toMs": 7930.200000000186,
+              "gapMs": 493.90000000037253,
+              "phase": "after-vp",
+              "renderFrames": 128
+            }
+          ],
+          "phases": {
+            "baseline": {
+              "frames": 0,
+              "samples": 0,
+              "rms": 0,
+              "peak": 0,
+              "nonzero": 0,
+              "bad": 0,
+              "maxGapMs": 0,
+              "channels": []
+            },
+            "vp-starting": {
+              "frames": 53,
+              "samples": 6784,
+              "rms": 2.567738223404472e-05,
+              "peak": 0.00026275587151758373,
+              "nonzero": 542,
+              "bad": 0,
+              "maxGapMs": 669.8000000002794,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 500,
+              "samples": 64000,
+              "rms": 0.000369088667756938,
+              "peak": 0.010630657896399498,
+              "nonzero": 64000,
+              "bad": 0,
+              "maxGapMs": 10.200000000186265,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 45,
+              "samples": 5760,
+              "rms": 3.716542046800348e-05,
+              "peak": 0.00014564170851372182,
+              "nonzero": 5760,
+              "bad": 0,
+              "maxGapMs": 10.200000000186265,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 190,
+              "samples": 24320,
+              "rms": 0.07562804159834696,
+              "peak": 0.9995012879371643,
+              "nonzero": 24320,
+              "bad": 0,
+              "maxGapMs": 514.5,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 84246.235625
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "enabling",
+              "parentMs": 84411.57525
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "level": 30,
+              "stage": "ready",
+              "startMs": 2100.077749999855,
+              "vpMs": 1773.5546249996332,
+              "parentMs": 86385.00375
+            },
+            {
+              "device": {
+                "channels": 3,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 1,
+                "runningStatus": 0
+              },
+              "engineRunning": false,
+              "inputVP": false,
+              "outputVP": false,
+              "stage": "stopped",
+              "stopMs": 315.9130416665903,
+              "parentMs": 90744.022292
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 96292.420292
+            }
+          ],
+          "stderr": ""
+        },
+        {
+          "cycle": 5,
+          "mode": "control",
+          "browser": {
+            "gumMs": 206.40000000037253,
+            "settings": {
+              "autoGainControl": true,
+              "channelCount": 1,
+              "deviceId": "default",
+              "echoCancellation": true,
+              "latency": 0.01,
+              "noiseSuppression": true,
+              "sampleRate": 48000,
+              "sampleSize": 16,
+              "voiceIsolation": false
+            }
+          },
+          "firstPcmMs": 232.3000000002794,
+          "helperReadyMs": null,
+          "durationMs": 10378.600000000093,
+          "audioDurationMs": 10392,
+          "gaps": [],
+          "phases": {
+            "baseline": {
+              "frames": 310,
+              "samples": 39680,
+              "rms": 0.019306182195582444,
+              "peak": 0.869678795337677,
+              "nonzero": 39378,
+              "bad": 0,
+              "maxGapMs": 13.099999999627471,
+              "channels": [
+                2
+              ]
+            },
+            "vp-starting": {
+              "frames": 175,
+              "samples": 22400,
+              "rms": 0.01043432698691927,
+              "peak": 0.23923061788082123,
+              "nonzero": 22400,
+              "bad": 0,
+              "maxGapMs": 10.900000000372529,
+              "channels": [
+                2
+              ]
+            },
+            "vp-active": {
+              "frames": 500,
+              "samples": 64000,
+              "rms": 0.007756876880903866,
+              "peak": 0.2127157747745514,
+              "nonzero": 64000,
+              "bad": 0,
+              "maxGapMs": 11.199999999720603,
+              "channels": [
+                2
+              ]
+            },
+            "vp-stopping": {
+              "frames": 2,
+              "samples": 256,
+              "rms": 0.003177520120801166,
+              "peak": 0.0076084742322564125,
+              "nonzero": 256,
+              "bad": 0,
+              "maxGapMs": 0.7000000001862645,
+              "channels": [
+                2
+              ]
+            },
+            "after-vp": {
+              "frames": 312,
+              "samples": 39936,
+              "rms": 0.013915312821144069,
+              "peak": 0.43176138401031494,
+              "nonzero": 39936,
+              "bad": 0,
+              "maxGapMs": 11.100000000093132,
+              "channels": [
+                2
+              ]
+            }
+          },
+          "events": [],
+          "stopped": {
+            "track": "ended",
+            "context": "closed"
+          },
+          "native": [
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "boot",
+              "parentMs": 101467.577417
+            },
+            {
+              "device": {
+                "channels": 1,
+                "device": 119,
+                "deviceStatus": 0,
+                "running": 0,
+                "runningStatus": 0
+              },
+              "stage": "state",
+              "parentMs": 115134.605542
+            }
+          ],
+          "stderr": ""
+        }
+      ]
+    }
+  ]
+}
