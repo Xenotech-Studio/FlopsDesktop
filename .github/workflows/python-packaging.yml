@@ -1,0 +1,25 @@
+name: Python packaging isolation
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  isolation:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: node --test scripts/test-python-build-env.cjs
+      - run: node scripts/build-runtime.js
+      - run: node scripts/build-cli.js
+      - run: node scripts/verify-python-bundles.cjs

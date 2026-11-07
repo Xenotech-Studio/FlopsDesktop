@@ -13,7 +13,7 @@ const bundleDirName = "flops-cli";
 const binaryName = process.platform === "win32" ? "flops-cli.exe" : "flops-cli";
 
 function run(command, args) {
-  const result = spawnSync(command, args, { stdio: "inherit", cwd: rootDir });
+  const result = spawnSync(command, args, { stdio: "inherit", cwd: rootDir, env: buildEnv });
   if (result.error) {
     throw result.error;
   }
@@ -57,8 +57,13 @@ if (fs.existsSync(coreVersionSrc)) {
   addDataArgs.push("--add-data", `${expectedCoreVersionPath}${addDataSep}.`);
 }
 
-const py = process.platform === "win32" ? "python" : "python3";
+const { createBuildEnvironment } = require("./python-build-env.js");
+const { python: py, env: buildEnv } = createBuildEnvironment("cli", [
+  path.join(rootDir, "python_core", "requirements.txt"),
+  path.join(rootDir, "python_cli", "requirements.txt"),
+]);
 run(py, [
+  "-I",
   "-m",
   "PyInstaller",
   "--noconfirm",

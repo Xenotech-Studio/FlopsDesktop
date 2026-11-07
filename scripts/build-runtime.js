@@ -13,7 +13,7 @@ const bundleDirName = "flops-core";
 const binaryName = process.platform === "win32" ? "flops-core.exe" : "flops-core";
 
 function run(command, args) {
-  const result = spawnSync(command, args, { stdio: "inherit", cwd: rootDir });
+  const result = spawnSync(command, args, { stdio: "inherit", cwd: rootDir, env: buildEnv });
   if (result.error) {
     throw result.error;
   }
@@ -50,40 +50,14 @@ for (const absPath of [coreVersionTxt, coreChangelogJson]) {
 // Windows 交互式终端现在走纯 ctypes 的 executor/conpty.py（零外部依赖、无 C 扩展/DLL），
 // PyInstaller 的 AST 扫描当普通源码模块就能收全，不再需要为 pywinpty 做 --collect-all。
 
-// Windows 上 PATH 通常是 `python`,Linux/macOS 通常是 `python3`。两个都试,哪个
-// 能 `--version` 通就用哪个,避免环境差异（比如 Win Store python 没装 alias）。
-function detectPython() {
-  const order = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
-  for (const cmd of order) {
-    const r = spawnSync(cmd, ["--version"], { stdio: "pipe" });
-    if (!r.error && r.status === 0) return cmd;
-  }
-  return null;
-}
-const py = detectPython();
-if (!py) {
-  console.error("Could not find python or python3 on PATH.");
-  process.exit(1);
-}
-
-// build 前自动装 python_core/requirements.txt（pip 自身幂等,装过的不动）。
-// 失败不阻塞:可能缺 C 编译器装 cryptography 之类,让用户自己处理;真缺包会在
-// PyInstaller hidden-import 阶段或运行时再次暴露。
-const requirements = path.join(rootDir, "python_core", "requirements.txt");
-if (fs.existsSync(requirements)) {
-  console.log(`pip install -r ${requirements} ...`);
-  const pipResult = spawnSync(py, ["-m", "pip", "install", "-r", requirements], {
-    stdio: "inherit",
-    cwd: rootDir,
-  });
-  if (pipResult.error) {
-    console.warn(`[warn] pip install 启动失败: ${pipResult.error.message} — 继续构建`);
-  } else if (pipResult.status !== 0) {
-    console.warn(`[warn] pip install 退出码 ${pipResult.status} — 继续构建`);
-  }
-}
+// 在全新隔离环境中安装依赖，避免可选 import/collect hook 吸收全局实验包。
+const { createBuildEnvironment } = require("./python-build-env.js");
+const { python: py, env: buildEnv } = createBuildEnvironment("runtime", [
+  path.join(rootDir, "python_core", "requirements.txt"),
+]);
 
 run(py, [
+  "-I",
   "-m",
   "PyInstaller",
   "--noconfirm",
