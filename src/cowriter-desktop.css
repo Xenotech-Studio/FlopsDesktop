@@ -1342,10 +1342,12 @@ html[data-theme="dark"] .coplanner-detail-card {
   vertical-align: top;
 }
 
-/* 仅描边叠层：overflow 时用 shell（不随滚）；未 overflow 时挂 scroll上（与当时单层结构一致） */
+/* The rail already paints its rounded background. Do not paint a second curved
+   right-hand stroke ABOVE the selected capsule/halo: it becomes a detached arc
+   at the end of the rail (especially with the dark 20px paint gutter). */
 .cowriter-doc-tabs-scroll-shell::after,
 .cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll--overflowing)::after {
-  content: "";
+  content: none;
   position: absolute;
   inset: 0;
   z-index: 5;
@@ -2339,6 +2341,14 @@ html[data-theme="dark"] .cowriter-doc-catalog-inline-btn:hover {
      在部分 GPU 合成路径下会把按钮 hover 圆背景沿胶囊端帽削成窄椭圆（左侧留缝）。
      非溢出态本就无 ::before 渐变，溢出态 1437 处已置 visible，故此处全态安全。 */
   overflow: visible;
+}
+
+/* At rest the rail itself is the backing. An opaque, separately rounded lead
+   plate cuts the adjacent tab's shadow into its own silhouette. Keep the
+   sticky backing/fade only when tabs can actually scroll underneath it. */
+.cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll--overflowing) .cowriter-doc-catalog-in-track--combo,
+html[data-theme="dark"] .cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll--overflowing) .cowriter-doc-catalog-in-track--combo {
+  background: transparent;
 }
 
 /* 中缝细线：视觉上区隔两个按钮，但仍在同一灰底胶囊内 */

@@ -7487,15 +7487,37 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
 }
 .cobrowser-bar .cobrowser-tabs-track .cobrowser-lead-controls {
   display: flex; align-items: center; flex: 0 0 auto; position: sticky; left: 0; z-index: 5;
-  background: var(--bg-secondary, #f3f4f6); border-radius: 8px; gap: 2px;
+  background: transparent; gap: 2px;
 }
 .cobrowser-bar .cobrowser-lead-controls .cowriter-doc-catalog-in-track { position: static !important; }
-.cobrowser-group-toggle { flex: 0 0 auto; }
+/* The whole lead group is the sticky owner. The inner catalog is static, so
+   its old absolute ::before would use the ENTIRE group as containing block,
+   extending across the private toggle and into the first tab's text. */
+.cobrowser-bar .cobrowser-lead-controls .cowriter-doc-catalog-in-track::before { content: none; }
+.cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scroll .cobrowser-lead-controls .cowriter-doc-catalog-in-track--combo {
+  background: transparent;
+}
+.cobrowser-group-toggle {
+  flex: 0 0 auto;
+  width: var(--cowriter-doc-tab-capsule-height);
+  height: var(--cowriter-doc-tab-capsule-height);
+  padding: 0;
+  border-radius: 50%;
+}
+/* One backing for the complete group, only during overflow. Paint behind all
+   controls, never over their icons. No additional rounded plate at rest. */
+.cobrowser-bar .cowriter-doc-tabs-scroll--overflowing .cobrowser-lead-controls::before {
+  content: "";
+  position: absolute;
+  inset: 0 -8px 0 0;
+  background: linear-gradient(to right, var(--cobrowser-tabs-track-bg) 0 calc(100% - 8px), transparent);
+  pointer-events: none;
+  z-index: -1;
+}
 .cobrowser-group-toggle:focus-visible { outline: 2px solid var(--accent-color, #7187ce); outline-offset: -2px; }
 .cobrowser-private-notice { color: var(--text-secondary); font-size: 12px; line-height: 1.5; padding: 4px 10px; flex: 0 0 auto; }
 .cobrowser-private-start { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; background: var(--color-bg, #fff); color: var(--text-secondary); text-align: center; }
 .cobrowser-private-pane .browser-tab-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-html[data-theme="dark"] .cobrowser-bar .cobrowser-lead-controls { background: var(--bg-secondary, #303030); }
 .cobrowser-bar .cowriter-doc-tabs-scroll .cobrowser-tabs-track .cowriter-doc-catalog-in-track {
   position: sticky;
   left: 0;
