@@ -7487,18 +7487,15 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
 }
 .cobrowser-bar .cobrowser-tabs-track .cobrowser-lead-controls {
   display: flex; align-items: center; flex: 0 0 auto; position: sticky; left: 0; z-index: 5;
-  height: var(--cowriter-doc-tab-capsule-height); padding: 0;
-  background: var(--cobrowser-tabs-track-bg); border-radius: 999px; gap: 2px;
+  background: var(--bg-secondary, #f3f4f6); border-radius: 8px; gap: 2px;
 }
 .cobrowser-bar .cobrowser-lead-controls .cowriter-doc-catalog-in-track { position: static !important; }
-/* The wrapper now supplies the sticky opaque backing. The old inner fade is
-   absolutely positioned: with its parent static it expands to wrapper+28px,
-   painting across the group button and next tab. Do not clip focus/hover halos. */
-.cobrowser-bar .cobrowser-lead-controls .cowriter-doc-catalog-in-track::before { content: none; }
 .cobrowser-group-toggle { flex: 0 0 auto; }
+.cobrowser-group-toggle:focus-visible { outline: 2px solid var(--accent-color, #7187ce); outline-offset: -2px; }
 .cobrowser-private-notice { color: var(--text-secondary); font-size: 12px; line-height: 1.5; padding: 4px 10px; flex: 0 0 auto; }
 .cobrowser-private-start { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; background: var(--color-bg, #fff); color: var(--text-secondary); text-align: center; }
 .cobrowser-private-pane .browser-tab-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+html[data-theme="dark"] .cobrowser-bar .cobrowser-lead-controls { background: var(--bg-secondary, #303030); }
 .cobrowser-bar .cowriter-doc-tabs-scroll .cobrowser-tabs-track .cowriter-doc-catalog-in-track {
   position: sticky;
   left: 0;
