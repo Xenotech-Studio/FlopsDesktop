@@ -19,18 +19,42 @@ function load(file) {
   }, URL });
   return module.exports;
 }
-const { default: Pane, PrivateGroupToggle, privateInputUrl } = load('CobrowserPrivatePane.jsx');
+const { default: Pane, PrivateGroupToggle, privateInputUrl, privateTabTitle } = load('CobrowserPrivatePane.jsx');
+test('blank private tabs use a neutral title, real pages keep their title or URL', () => {
+  assert.equal(privateTabTitle({ url: 'about:blank', title: 'about:blank' }), '无痕标签');
+  assert.equal(privateTabTitle({}), '无痕标签');
+  assert.equal(privateTabTitle({ url: 'https://example.invalid', title: 'Example' }), 'Example');
+  assert.equal(privateTabTitle({ url: 'https://example.invalid', title: 'about:blank' }), 'https://example.invalid');
+});
 test('private start renders no ordinary collection or suggestion data', () => {
   const sentinel = 'ORDINARY-BOOKMARK-HISTORY-SENTINEL';
   const state = { tabs: [{ id: 'blank', url: 'about:blank' }], active: 'blank', permissions: { requests: [], labels: {} }, bookmarks: [sentinel], history: [sentinel] };
   const html = renderToStaticMarkup(React.createElement(Pane, { group: { state, command() {}, viewportRef: { current: null } }, paneProps: { bookmarks: [sentinel] } }));
   assert(html.includes('cobrowser-private-start')); assert(!html.includes(sentinel));
+  assert(html.includes('无痕标签')); assert(!html.includes('about:blank'));
+  assert(!html.includes('cowriter-doc-tabs-scroll--overflowing'));
   assert(html.includes('autoComplete="off"')); assert(!html.includes('datalist'));
   assert.equal(privateInputUrl('hello world'), 'https://www.bing.com/search?q=hello%20world');
   assert.equal(privateInputUrl('example.invalid'), 'https://example.invalid');
   assert.equal(privateInputUrl('  '), null);
 });
 const component = fs.readFileSync(path.join(dir, 'CobrowserPrivatePane.jsx'), 'utf8');
+test('private overflow observer measures on mount, resize and removal; disconnects on cleanup', () => {
+  const start = component.indexOf('    const scroll = tabsScrollRef.current, track = tabsTrackRef.current;');
+  const end = component.indexOf('  }, [state.tabs', start);
+  assert(start > 0 && end > start);
+  const scroll = { scrollWidth: 318, clientWidth: 318 }, track = {}, values = [], observed = [];
+  let resize, disconnected = false;
+  const cleanup = vm.runInNewContext(`(() => {${component.slice(start, end)}})()`, {
+    tabsScrollRef: { current: scroll }, tabsTrackRef: { current: track }, setTabsOverflowing: v => values.push(v),
+    ResizeObserver: class { constructor(fn) { resize = fn; } observe(el) { observed.push(el); } disconnect() { disconnected = true; } },
+  });
+  assert.deepEqual(values, [false]); assert.deepEqual(observed, [scroll, track]);
+  scroll.scrollWidth = 1200; resize(); assert.equal(values.at(-1), true);
+  scroll.scrollWidth = 318; resize(); assert.equal(values.at(-1), false);
+  scroll.clientWidth = 200; resize(); assert.equal(values.at(-1), true);
+  cleanup(); assert(disconnected);
+});
 const ordinary = fs.readFileSync(path.join(dir, 'CobrowserPane.jsx'), 'utf8').split('function OrdinaryCobrowserPane(')[1];
 for (const [branch, selector] of [
   ['private', '.cobrowser-group-host > .cowriter-doc-pane'],

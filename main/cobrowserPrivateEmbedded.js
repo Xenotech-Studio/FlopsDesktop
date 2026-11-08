@@ -133,10 +133,16 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     if (g.closed) return;
     const view = new WebContentsView({ webPreferences: { session: g.session, sandbox: true, contextIsolation: true, nodeIntegration: false } });
     const wc = view.webContents;
-    const t = { id: crypto.randomUUID(), view, wc, host: null, title: '新无痕标签', url: '', recordHistory: false };
+    const t = { id: crypto.randomUUID(), view, wc, host: null, title: '无痕标签', url: '', recordHistory: false };
     g.tabs.set(t.id, t); g.active = t.id; g.selected = true;
     t.navigation = createNavigation(wc, { changed: () => { if (!g.closed) changed(g.cid); } });
-    const update = () => { if (g.closed || wc.isDestroyed()) return; t.url = wc.getURL(); t.title = wc.getTitle() || '新无痕标签'; changed(g.cid); };
+    const update = () => {
+      if (g.closed || wc.isDestroyed()) return;
+      t.url = wc.getURL();
+      const title = wc.getTitle();
+      t.title = !t.url || t.url === 'about:blank' ? '无痕标签' : title && title !== 'about:blank' ? title : t.url;
+      changed(g.cid);
+    };
     for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated']) wc.on(event, update);
     wc.on('before-input-event', (event, input) => {
       if (input.type === 'keyDown' && input.key === 'F12') { event.preventDefault(); wc.openDevTools({ mode: 'detach' }); }
