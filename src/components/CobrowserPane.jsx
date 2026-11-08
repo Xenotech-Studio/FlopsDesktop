@@ -1781,8 +1781,11 @@ function OrdinaryCobrowserPane({
         const sibling = trackEl ? trackEl.querySelector("[data-cobrowser-tab]") : null;
         if (scrollEl && trackEl && sibling) {
           const w = Math.round(sibling.getBoundingClientRect().width);
-          const host = scrollEl.parentElement; // .cowriter-doc-tabs：可用宽度的真正上限
-          const room = (host ? host.clientWidth : 0) - trackEl.scrollWidth;
+          const rail = scrollEl.parentElement;
+          const host = rail?.parentElement; // .cowriter-doc-tabs: available width
+          const controls = rail ? Array.from(rail.children).filter(el => el !== scrollEl && el.getBoundingClientRect().width > 0) : [];
+          const occupied = controls.reduce((sum, el) => sum + el.getBoundingClientRect().width, 0);
+          const room = (host ? host.clientWidth : 0) - occupied - controls.length * TAB_TRACK_GAP_PX - trackEl.scrollWidth;
           if (w > 0 && room >= w + TAB_TRACK_GAP_PX) openW = w;
         }
         setPendingOpen((prev) => new Map(prev).set(gid, { rec, at: Date.now() }));
@@ -2912,6 +2915,15 @@ function OrdinaryCobrowserPane({
       {/* 顶栏：模式切换器 + 标签条 + 最大化/收起 */}
       <div className="cowriter-doc-floating-bar cobrowser-bar">
         <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
+          <div className="cobrowser-tab-rail">
+            {/* Controls must never be descendants of the clipped tab viewport. */}
+            <div className="cobrowser-lead-controls">
+              {!hideModeSwitcher ? (
+                <LeftPaneLeadControls mode={layoutMode} onSelectMode={onSelectLayoutMode}
+                  activeModes={activeLayoutModes} catalogMode="menu" switcher={leadSwitcher} />
+              ) : null}
+              {privacySwitcher}
+            </div>
           <div
             className={`cowriter-doc-tabs-scroll${tabsOverflowing ? " cowriter-doc-tabs-scroll--overflowing" : ""}`}
             ref={tabsScrollRef}
@@ -2925,20 +2937,6 @@ function OrdinaryCobrowserPane({
             >
               {/* 放置指示线：落点在两个标签之间的那条缝上。插回原位时不画（见 onTabsDragOver）。 */}
               {dropLeft != null ? <div className="cobrowser-tab-drop-line" style={{ left: dropLeft }} aria-hidden /> : null}
-              {/* 模式切换器留在滚动轨道里（保留其全部既有样式），靠 sticky:left 钉在滚动视口左端
-                  ——标签太多横向滚时它不随之滚走，与 Cowriter 目录列同款做法（灰底自遮挡下方掠过的标签）。 */}
-              <div className="cobrowser-lead-controls">
-              {!hideModeSwitcher ? (
-                <LeftPaneLeadControls
-                  mode={layoutMode}
-                  onSelectMode={onSelectLayoutMode}
-                  activeModes={activeLayoutModes}
-                  catalogMode="menu"
-                  switcher={leadSwitcher}
-                />
-              ) : null}
-              {privacySwitcher}
-              </div>
               {/* **tab 就是 tab**：这个对话的全部标签页排成一行，都是同一种东西、彼此平级。
                   没有「本地浏览器的标签」和「远程浏览器的标签」两个物种之分 —— 系统本身也不区分
                   远程/本地，只区分「恰好落在同一个执行端上，于是能走近路直连」这一条通路差异。
@@ -3044,9 +3042,8 @@ function OrdinaryCobrowserPane({
                   </div>
                 );
               })}
-              {/* 「＋」与左侧模式切换器**同一种钉法**：留在滚动轨道里（排在标签之后），靠 sticky:right
-                  钉在滚动视口右端 —— 它因此始终在灰底胶囊**之内**，而不是胶囊外另起的一颗独立按钮。
-                  横向滚时标签从它下面掠过，由它自带的灰底 + 左缘渐变遮掉（见 app.css 那对左右钉规则）。 */}
+            </div>
+          </div>
               <button
                 type="button"
                 className="browser-tab-new"
@@ -3056,7 +3053,6 @@ function OrdinaryCobrowserPane({
               >
                 <Plus size={15} />
               </button>
-            </div>
           </div>
         </div>
         <div className="cowriter-doc-close-slot cobrowser-actions">

@@ -96,8 +96,7 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
   useLayoutEffect(() => {
     const scroll = tabsScrollRef.current, track = tabsTrackRef.current;
     if (!scroll || !track) return undefined;
-    // Match ordinary tabs: clipping and the sticky '+' fade are ONLY for real
-    // overflow. Always enabling them paints across the last pill's right arc.
+    // Only the tab viewport clips; both end controls live outside it.
     const measure = () => setTabsOverflowing(scroll.scrollWidth > scroll.clientWidth + 1);
     measure();
     const observer = new ResizeObserver(measure);
@@ -106,20 +105,22 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
   }, [state.tabs, state.selected, paneProps.hideModeSwitcher, paneProps.leadSwitcher]);
   return <aside className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser cobrowser-private-pane" aria-label="本对话无痕浏览">
     <div className="cowriter-doc-floating-bar cobrowser-bar"><div className="cowriter-doc-tabs" role="tablist" aria-label="无痕标签页">
-      <div ref={tabsScrollRef} className={`cowriter-doc-tabs-scroll${tabsOverflowing ? ' cowriter-doc-tabs-scroll--overflowing' : ''}`}><div ref={tabsTrackRef} className="cowriter-doc-tabs-track cobrowser-tabs-track">
+      <div className="cobrowser-tab-rail">
         <div className="cobrowser-lead-controls">
           {!paneProps.hideModeSwitcher && <LeftPaneLeadControls mode={paneProps.layoutMode} onSelectMode={paneProps.onSelectLayoutMode}
             activeModes={paneProps.activeLayoutModes} catalogMode="menu" switcher={paneProps.leadSwitcher || 'menu'} />}
           {toggle}
         </div>
+        <div ref={tabsScrollRef} className={`cowriter-doc-tabs-scroll${tabsOverflowing ? ' cowriter-doc-tabs-scroll--overflowing' : ''}`}><div ref={tabsTrackRef} className="cowriter-doc-tabs-track cobrowser-tabs-track">
         {state.tabs.map(t => <div key={t.id} role="tab" aria-selected={state.active === t.id} tabIndex={0}
           className={`browser-tab${state.active === t.id ? ' active is-active' : ''}`} onClick={() => void command('activate', { id: t.id })}
           onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void command('activate', { id: t.id }); } }}>
           <VenetianMask size={14} /><span className="browser-tab-label">{privateTabTitle(t)}</span>
           <button type="button" className="browser-tab-close" aria-label={`关闭 ${privateTabTitle(t)}`} onClick={e => { e.stopPropagation(); void command('close', { id: t.id }); }}><X size={12} /></button>
         </div>)}
-        <button type="button" className="browser-tab-new" title="新建无痕标签" aria-label="新建无痕标签" onClick={() => void command('new')}><Plus size={15} /></button>
       </div></div>
+        <button type="button" className="browser-tab-new" title="新建无痕标签" aria-label="新建无痕标签" onClick={() => void command('new')}><Plus size={15} /></button>
+      </div>
     </div><div className="cowriter-doc-close-slot cobrowser-actions"><button type="button" className="cowriter-doc-pane-close" title="收起浏览器工作区" aria-label="收起浏览器工作区" onClick={paneProps.onClosePane}><X size={16} /></button></div></div>
     <div className="browser-addressbar cobrowser-addressbar">
       <button className="browser-nav-btn" aria-label="后退" disabled={!active?.canGoBack} onClick={() => void command('back')}><ArrowLeft size={16} /></button>

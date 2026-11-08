@@ -56,6 +56,31 @@ test('private overflow observer measures on mount, resize and removal; disconnec
   cleanup(); assert(disconnected);
 });
 const ordinary = fs.readFileSync(path.join(dir, 'CobrowserPane.jsx'), 'utf8').split('function OrdinaryCobrowserPane(')[1];
+for (const filename of ['CobrowserPane.jsx','CobrowserPrivatePane.jsx']) {
+  test(`${filename}: both end controls are outside the clipping viewport in real JSX`, () => {
+    const ast = require('@babel/parser').parse(fs.readFileSync(path.join(dir,filename),'utf8'), {sourceType:'module',plugins:['jsx']});
+    const found = new Set();
+    function walk(node, parents=[]) {
+      if (!node || typeof node !== 'object') return;
+      let next=parents;
+      if (node.type==='JSXElement') {
+        const value=node.openingElement.attributes.find(a=>a.name?.name==='className')?.value;
+        const name=value?.value || (value?.expression?.quasis || []).map(q=>q.value.raw).join(' ');
+        for(const target of ['cobrowser-lead-controls','browser-tab-new']) if(name.split(/\s+/).includes(target)) {
+          assert(parents.includes('cobrowser-tab-rail'));
+          assert(!parents.some(p=>p.includes('cowriter-doc-tabs-scroll')));
+          found.add(target);
+        }
+        next=[...parents,name];
+      }
+      for(const [key,value] of Object.entries(node)) if(key!=='loc') {
+        if(Array.isArray(value)) value.forEach(v=>walk(v,next));
+        else if(value && typeof value==='object') walk(value,next);
+      }
+    }
+    walk(ast); assert.equal(found.size,2);
+  });
+}
 for (const [branch, selector] of [
   ['private', '.cobrowser-group-host > .cowriter-doc-pane'],
   ['ordinary', '.cobrowser-group-host > .cobrowser-ordinary-branch > .cowriter-doc-pane'],

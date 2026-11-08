@@ -16,6 +16,11 @@ test('private tab geometry: only real overflow clips/fades, both themes', { skip
       document.documentElement.dataset.theme=theme;
       document.getElementById('fixture').innerHTML='<div class="cobrowser-group-host" style="width:800px;height:600px"><aside class="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser cobrowser-private-pane"><div class="cowriter-doc-floating-bar cobrowser-bar"><div class="cowriter-doc-tabs"><div class="cowriter-doc-tabs-scroll"><div class="cowriter-doc-tabs-track cobrowser-tabs-track"><div class="cobrowser-lead-controls" style="width:80px"></div>'+Array.from({length:count},()=>'<div class="browser-tab is-active"><span class="browser-tab-label">无痕标签</span><button class="browser-tab-close">×</button></div>').join('')+'<button class="browser-tab-new">＋</button></div></div></div><div class="cowriter-doc-close-slot cobrowser-actions"><button class="cowriter-doc-pane-close">×</button></div></div></aside></div>';
       const scroll=document.querySelector('.cowriter-doc-tabs-scroll');
+      if(${component.includes('className="cobrowser-tab-rail"')}) {
+        const rail=document.createElement('div'); rail.className='cobrowser-tab-rail'; scroll.before(rail);
+        const lead=document.querySelector('.cobrowser-lead-controls'),plus=document.querySelector('.browser-tab-new');
+        rail.append(lead,scroll,plus);
+      }
       scroll.classList.toggle('cowriter-doc-tabs-scroll--overflowing', ${forced} || scroll.scrollWidth > scroll.clientWidth+1);
       const chain=['.cobrowser-group-host','.cobrowser-private-pane','.cobrowser-bar','.cowriter-doc-tabs','.cowriter-doc-tabs-scroll','.cobrowser-tabs-track','.browser-tab','.browser-tab-new'].map(selector=>{
         const el=document.querySelector(selector), r=el.getBoundingClientRect(), c=getComputedStyle(el);

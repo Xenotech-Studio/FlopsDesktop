@@ -7485,7 +7485,7 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
   min-width: 0;
   min-height: 0;
 }
-.cobrowser-bar .cobrowser-tabs-track .cobrowser-lead-controls {
+.cobrowser-bar .cobrowser-lead-controls {
   display: flex; align-items: center; flex: 0 0 auto; position: sticky; left: 0; z-index: 5;
   background: transparent; gap: 2px;
 }
@@ -7573,6 +7573,41 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
 }
 html[data-theme="dark"] .cobrowser-bar .cobrowser-tabs-track .browser-tab-new:hover::after {
   background: color-mix(in srgb, var(--cobrowser-tabs-track-bg), #fff 12%);
+}
+/* Fixed end caps are outside the scroll viewport. The rounded backing belongs
+   to this rail; only the middle tabs may be clipped. No sticky/fade overlays
+   are needed over either controls or the selected tab's close button. */
+.cobrowser-bar .cobrowser-tab-rail {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  border-radius: 999px;
+  background: var(--cobrowser-tabs-track-bg);
+  pointer-events: auto;
+}
+html[data-theme] .cowriter-doc-pane.left-pane-placeholder--cobrowser .cobrowser-bar .cowriter-doc-tabs .cobrowser-tab-rail > .cowriter-doc-tabs-scroll {
+  flex: 0 1 auto;
+  min-width: 0;
+  background: transparent;
+  border-radius: 0;
+}
+.cobrowser-bar .cobrowser-tab-rail > .cobrowser-lead-controls,
+.cobrowser-bar .cobrowser-tab-rail > .browser-tab-new {
+  position: relative;
+  flex: 0 0 auto;
+  z-index: 1;
+}
+.cobrowser-bar .cobrowser-tab-rail > .cobrowser-lead-controls:empty { display: none; }
+.cobrowser-bar .cobrowser-tab-rail > .cobrowser-lead-controls .cowriter-doc-catalog-in-track--combo {
+  background: transparent;
+}
+.cobrowser-bar .cobrowser-tab-rail > .browser-tab-new::before,
+.cobrowser-bar .cobrowser-tab-rail > .cobrowser-lead-controls::before { content: none; }
+.cobrowser-bar .cobrowser-tab-rail > .browser-tab-new:hover {
+  background: color-mix(in srgb, var(--cobrowser-tabs-track-bg) 86%, var(--color-text, #111) 14%);
 }
 .cobrowser-actions {
   display: flex;
