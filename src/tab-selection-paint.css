@@ -1,0 +1,37 @@
+/* Desktop tab selection paint contract (not composer/menu/card shadows).
+ * A 20px blur is NOT bounded by 20px padding. Enlarging a rounded scroll clip
+ * merely relocates its visible arc, and cannot solve the horizontal scroll ends.
+ * Free rails keep a compact external halo (6px blur, ~9px raster support) inside
+ * the floating bar's 14px panel inset. Clipped rails keep soft selection depth
+ * INSIDE the pill: no shadow pixels can reach an ancestor's clip boundary.
+ * Never alter backgrounds, text, borders, geometry, focus rings or hit testing.
+ */
+:root {
+  --tab-halo-free: 0 0 6px rgb(17 17 17 / 12%), 0 0 1px rgb(17 17 17 / 10%);
+  --tab-halo-contained: inset 0 0 6px rgb(17 17 17 / 10%), inset 0 0 0 1px rgb(17 17 17 / 12%);
+}
+:root[data-theme="dark"] {
+  --tab-halo-free: 0 0 6px rgb(0 0 0 / 50%), 0 0 1px rgb(0 0 0 / 55%);
+  --tab-halo-contained: inset 0 0 6px rgb(0 0 0 / 35%), inset 0 0 0 1px rgb(0 0 0 / 55%);
+}
+/* Docs is deliberately a flat underline, not a pill. Includes Cowriter,
+ * Cocoder (files/Git/disk lens), Coplanner, ordinary and private Cobrowser. */
+:root .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pane) .cowriter-doc-tabs-scroll {
+  --tab-selection-shadow: var(--tab-halo-free);
+}
+:root .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pane) .cowriter-doc-tabs-scroll--overflowing {
+  --tab-selection-shadow: var(--tab-halo-contained);
+}
+:root .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pane) .cowriter-doc-tabs-scroll
+  :is(.cowriter-doc-tab-segment--active, .browser-tab.is-active) {
+  box-shadow: var(--tab-selection-shadow);
+}
+/* Project/conversation rails always scroll/clip, even with few tabs. Retain
+ * the existing light rim and dark outline while containing their soft depth. */
+:root .conversation-tabs-wrap .conversation-tab.is-active {
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 12%), inset 0 1px 2px rgb(0 0 0 / 8%);
+}
+:root[data-theme="dark"] .conversation-tabs-wrap .conversation-tab.is-active {
+  /* Already contained before this policy: do not invent a halo here. */
+  box-shadow: inset 0 0 0 1px var(--dt-border);
+}

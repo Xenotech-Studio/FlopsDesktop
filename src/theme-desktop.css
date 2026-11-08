@@ -53,7 +53,7 @@ html[data-theme="dark"] .left-pane-cocoder .cowriter-doc-tabs-scroll:has(.cocode
 }
 
 html[data-theme="dark"] .left-pane-cocoder .cocoder-file-tab.cowriter-doc-tab-segment--active {
-  /* Match the sidebar mode switcher; the scroll gutter below preserves the halo. */
+  /* Match the sidebar mode switcher; tab-selection-paint.css bounds the halo. */
   background: color-mix(in srgb, var(--color-bg) 92%, #fff 8%);
   border-color: color-mix(in srgb, var(--color-border) 72%, transparent);
   box-shadow: 0 0 20px rgba(0, 0, 0, 0.5), 0 0 1px rgba(0, 0, 0, 0.55);
@@ -68,23 +68,8 @@ html[data-theme="dark"] .left-pane-cocoder .cocoder-file-tab:not(.cowriter-doc-t
   color: var(--color-text);
 }
 
-/* Expand only the paint viewport, not the capsule or its layout footprint.
-   Merely enlarging clip-path cannot defeat overflow-y:hidden. The symmetric
-   transparent gutter also contains the existing 2px shortcut badge overhang.
-   Docs' flat underline strip intentionally keeps its original geometry. */
-html[data-theme="dark"] .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pane)
-  .cowriter-doc-tabs .cowriter-doc-tabs-scroll--overflowing {
-  padding-top: 20px;
-  padding-bottom: 20px;
-  margin-top: -20px;
-  margin-bottom: -20px;
-  background-clip: content-box;
-  pointer-events: none;
-}
-html[data-theme="dark"] .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pane)
-  .cowriter-doc-tabs-scroll--overflowing > .cowriter-doc-tabs-track {
-  pointer-events: auto;
-}
+/* Selection shadows are bounded centrally in tab-selection-paint.css.
+   Keep the shared 2px shortcut-badge gutter; no oversized transparent hit area. */
 
 html[data-theme="dark"] body,
 html[data-theme="dark"] .app-page,

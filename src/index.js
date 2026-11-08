@@ -29,6 +29,7 @@ import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
 import "./cowriter-desktop.css";
 import "./theme-desktop.css";
+import "./tab-selection-paint.css";
 import "./composer-software-rendering.css";
 import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "./utils/agentDisplay.js";
