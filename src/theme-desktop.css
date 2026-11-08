@@ -79,11 +79,32 @@ html[data-theme="dark"] .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pan
   margin-top: -20px;
   margin-bottom: -20px;
   background-clip: content-box;
+  /* 999px resolves against the OUTER height (capsule + 40px). Clipping that
+     background to the content box subtracts 20px from vertical radii only,
+     leaving a wide elliptical end cap that cuts the last tab/close button.
+     Explicit outer radii yield a circular content-box cap: r by (r+20)-20. */
+  border-radius: calc(var(--cowriter-doc-tab-capsule-height) / 2) /
+    calc(var(--cowriter-doc-tab-capsule-height) / 2 + 20px);
   pointer-events: none;
 }
 html[data-theme="dark"] .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pane)
   .cowriter-doc-tabs-scroll--overflowing > .cowriter-doc-tabs-track {
   pointer-events: auto;
+}
+
+/* Cocoder's right overflow indicator used to paint a second opaque grey cap
+   ABOVE the file/close button (shared cocoder-desktop.css ::after). Fade the
+   scroll contents instead: the exposed area is the actual panel, not a new
+   coloured block. The existing hidden-tab count stays in the separate overlay.
+   At the scroll end the renderer removes --fade-right, restoring the full cap. */
+html[data-theme] .cowriter-doc-pane.left-pane-cocoder .cocoder-tab-overflow-fades::after {
+  background: none;
+}
+.left-pane-cocoder .cocoder-tabs-shell--fade-right > .cowriter-doc-tabs-scroll {
+  mask-image: linear-gradient(to left, transparent 0 28px, #000 48px);
+}
+.left-pane-cocoder .cocoder-tabs-shell--fade-right--short > .cowriter-doc-tabs-scroll {
+  mask-image: linear-gradient(to left, transparent, #000 12px);
 }
 
 html[data-theme="dark"] body,

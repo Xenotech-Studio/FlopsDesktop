@@ -1400,7 +1400,9 @@ html[data-theme="dark"] .cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll-
 .cowriter-doc-tabs-scroll--overflowing {
   overflow-x: auto;
   overflow-y: hidden;
-  clip-path: inset(0 round 999px);
+  /* Do not add a second, taller pill clip around the shadow gutter. Native
+     overflow remains the horizontal viewport; the background has its own cap. */
+  clip-path: inset(0);
   /* 快捷键角标向下探出 tab 2px，而 overflow-y:hidden（overflow-x:auto 的强制搭配）与
      clip-path 都会把它切掉。同 .conversation-tabs-wrap 的做法：padding 把裁剪边界往下推、
      等量负 margin 把外框还原 —— 行位置与占位一点没变，只是多出 2px 可见余量。
