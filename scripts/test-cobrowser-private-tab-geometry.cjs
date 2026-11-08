@@ -7,7 +7,7 @@ const binary = process.env.FLOPS_HEADLESS_CHROMIUM || path.join(os.homedir(), 'L
 test('private tab geometry: only real overflow clips/fades, both themes', { skip: !fs.existsSync(binary) }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-private-tabs-'));
   try {
-    const styles = ['app.css','cowriter-desktop.css','theme-desktop.css'].map(f => fs.readFileSync(path.join(__dirname, '../src', f), 'utf8')).join('\n');
+    const styles = ['app.css','cowriter-desktop.css','theme-desktop.css','tab-selection-paint.css'].map(f => fs.readFileSync(path.join(__dirname, '../src', f), 'utf8')).join('\n');
     const component = fs.readFileSync(path.join(__dirname, '../src/components/CobrowserPrivatePane.jsx'), 'utf8');
     const forced = component.includes('className="cowriter-doc-tabs-scroll cowriter-doc-tabs-scroll--overflowing"');
     const html = `<style>${styles}</style><div id="fixture"></div><pre id="result"></pre><script>
