@@ -19,7 +19,10 @@
 :root .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pane) .cowriter-doc-tabs-scroll {
   --tab-selection-shadow: var(--tab-halo-free);
 }
-:root .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pane) .cowriter-doc-tabs-scroll--overflowing {
+:root .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pane) .cowriter-doc-tabs-scroll--overflowing,
+/* Coplanner does not publish an overflow class. Its outer panel can still clip
+ * crowded tabs: use contained paint conservatively instead of guessing. */
+:root .cowriter-doc-pane.left-pane-placeholder--coplanner:not(.docs-workspace .cowriter-doc-pane) .cowriter-doc-tabs-scroll {
   --tab-selection-shadow: var(--tab-halo-contained);
 }
 :root .cowriter-doc-pane:not(.docs-workspace .cowriter-doc-pane) .cowriter-doc-tabs-scroll
