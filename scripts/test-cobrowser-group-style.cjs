@@ -7,7 +7,7 @@ const binary = process.env.FLOPS_HEADLESS_CHROMIUM || path.join(os.homedir(), 'L
 test('group switcher shares mode capsule geometry and palette in both themes', { skip: !fs.existsSync(binary) }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-group-css-'));
   try {
-    const styles = ['app.css', 'cowriter-desktop.css', 'theme-desktop.css', 'tab-selection-paint.css'].map(f => fs.readFileSync(path.join(__dirname, '../src', f), 'utf8')).join('\n');
+    const styles = ['app.css', 'cowriter-desktop.css', 'theme-desktop.css'].map(f => fs.readFileSync(path.join(__dirname, '../src', f), 'utf8')).join('\n');
     const component = fs.readFileSync(path.join(__dirname, '../src/components/CobrowserPrivatePane.jsx'), 'utf8');
     const cls = component.match(/className="([^"]*cobrowser-group-toggle[^"]*)"/)[1];
     const button = '<button class="cowriter-doc-catalog-inline-btn"><svg width="14" height="14"></svg></button>';
