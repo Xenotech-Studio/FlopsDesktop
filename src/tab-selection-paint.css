@@ -4,26 +4,15 @@
  * Free rails keep a compact external halo (6px blur, ~9px raster support) inside
  * the floating bar's 14px panel inset. Clipped rails keep soft selection depth
  * INSIDE the pill: no shadow pixels can reach an ancestor's clip boundary.
- * Solid fill is the primary selection signal; shadows only supplement it.
- * Never alter text, borders, geometry, focus rings or hit testing.
+ * Never alter backgrounds, text, borders, geometry, focus rings or hit testing.
  */
 :root {
-  --tab-selection-fill: color-mix(in srgb, var(--color-bg, #fff) 92%, #fff 8%);
   --tab-halo-free: 0 0 6px rgb(17 17 17 / 12%), 0 0 1px rgb(17 17 17 / 10%);
   --tab-halo-contained: inset 0 0 6px rgb(17 17 17 / 10%), inset 0 0 0 1px rgb(17 17 17 / 12%);
 }
 :root[data-theme="dark"] {
   --tab-halo-free: 0 0 6px rgb(0 0 0 / 50%), 0 0 1px rgb(0 0 0 / 55%);
-  /* A dark inner vignette suppresses the raised fill and reads as a hollow
-   * outline. Keep depth subtle; never bring back an outer blur on clipped rails. */
-  --tab-halo-contained: inset 0 0 3px rgb(0 0 0 / 10%), inset 0 0 0 1px rgb(0 0 0 / 12%);
-}
-/* Explicit for every family/theme, including Docs (retain its underline) and
- * project tabs. Do not rely on unrelated component background defaults. */
-:root[data-theme] .cowriter-doc-pane .cowriter-doc-tabs-scroll
-  :is(.cowriter-doc-tab-segment--active, .browser-tab.is-active),
-:root[data-theme] .conversation-tabs-wrap button.conversation-tab.is-active {
-  background-color: var(--tab-selection-fill);
+  --tab-halo-contained: inset 0 0 6px rgb(0 0 0 / 35%), inset 0 0 0 1px rgb(0 0 0 / 55%);
 }
 /* Docs is deliberately a flat underline, not a pill. Includes Cowriter,
  * Cocoder (files/Git/disk lens), Coplanner, ordinary and private Cobrowser. */
