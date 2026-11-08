@@ -11,6 +11,8 @@ function load(file) {
     if (id === './ModeSwitchIcon') return load('ModeSwitchIcon.jsx');
     if (id === './CobrowserNavigationStatus') return load('CobrowserNavigationStatus.jsx');
     if (id === '../lib/useBrowserAddress') return load('../lib/useBrowserAddress.js');
+    if (id === '../lib/useBrowserTabEdgeFade') return load('../lib/useBrowserTabEdgeFade.js');
+    if (id === '../../main/cobrowserTabEdgeFade') return require('../main/cobrowserTabEdgeFade');
     if (id === '../../main/cobrowserNavigationProjection') return require('../main/cobrowserNavigationProjection');
     if (id.endsWith('.css')) return {};
     if (id === './LeftPaneLeadControls') return { __esModule: true, default: () => React.createElement('span', { 'data-mode-switcher': true }) };

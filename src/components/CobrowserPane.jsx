@@ -4,6 +4,7 @@ import { olderNavigation, mergeNavigationTabs } from '../../main/cobrowserNaviga
 import useBrowserAddress from '../lib/useBrowserAddress';
 import CobrowserPrivatePane, { usePrivateGroup, PrivateGroupToggle } from './CobrowserPrivatePane';
 import CobrowserTabIcon from "./CobrowserTabIcon";
+import useBrowserTabEdgeFade from '../lib/useBrowserTabEdgeFade';
 import { projectInsertions } from "../../main/cobrowserTabOrder.js";
 import { selectionRestoreTarget } from "../../main/cobrowserSelectionRestore.js";
 import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
@@ -796,6 +797,7 @@ function OrdinaryCobrowserPane({
   // 根因就在这里——cobrowser 此前从不加这个 class，于是 scroll 恒 visible、标签/＋ 直接戳出容器。
   const tabsScrollRef = useRef(null);
   const [tabsOverflowing, setTabsOverflowing] = useState(false);
+  useBrowserTabEdgeFade(tabsScrollRef, tabsOverflowing);
 
   const syncTabsOverflow = useCallback(() => {
     const el = tabsScrollRef.current;

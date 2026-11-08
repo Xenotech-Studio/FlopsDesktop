@@ -7609,6 +7609,23 @@ html[data-theme] .cowriter-doc-pane.left-pane-placeholder--cobrowser .cobrowser-
 .cobrowser-bar .cobrowser-tab-rail > .browser-tab-new:hover {
   background: color-mix(in srgb, var(--cobrowser-tabs-track-bg) 86%, var(--color-text, #111) 14%);
 }
+/* End controls own only their own hit boxes, never an opaque covering sheet. */
+.cobrowser-bar .cobrowser-tab-rail > .browser-tab-new:not(:hover) { background: transparent; }
+.cobrowser-bar .cobrowser-tab-rail > .browser-tab-new::after { content: none; }
+.cobrowser-tab-rail .browser-tab > * {
+  -webkit-mask-image: var(--cobrowser-tab-content-mask, none);
+  mask-image: var(--cobrowser-tab-content-mask, none);
+}
+/* Retain the full selected surface and border. Only the shadow gutter fades
+   vertically; the horizontal native viewport still cuts the tab shape cleanly. */
+html[data-theme] .cobrowser-bar .cobrowser-tab-rail > .cowriter-doc-tabs-scroll--overflowing {
+  padding-top: 8px;
+  padding-bottom: 10px;
+  margin-top: -8px;
+  margin-bottom: -10px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 8px, #000 calc(100% - 8px), transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 8px, #000 calc(100% - 8px), transparent);
+}
 .cobrowser-actions {
   display: flex;
   align-items: center;

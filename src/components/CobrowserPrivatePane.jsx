@@ -6,6 +6,7 @@ import CobrowserNavigationStatus, { hasNavigationStatus, CobrowserNavigationNoti
 import { useNativeViewportPresence } from '../lib/nativeViewportVisibility';
 import { useIsBrowserOccluded } from '../lib/browserOcclusionRegistry';
 import useBrowserAddress from '../lib/useBrowserAddress';
+import useBrowserTabEdgeFade from '../lib/useBrowserTabEdgeFade';
 
 const EMPTY = { selected: false, tabs: [], active: null, permissions: { requests: [], labels: {} } };
 export function privateTabTitle(tab) {
@@ -93,6 +94,7 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
   const requests = state.permissions.requests;
   const tabsScrollRef = useRef(null), tabsTrackRef = useRef(null);
   const [tabsOverflowing, setTabsOverflowing] = useState(false);
+  useBrowserTabEdgeFade(tabsScrollRef, tabsOverflowing);
   useLayoutEffect(() => {
     const scroll = tabsScrollRef.current, track = tabsTrackRef.current;
     if (!scroll || !track) return undefined;
