@@ -50,7 +50,7 @@ for(const kind of kinds) test(`${kind}: bounded selection paint in light/dark, a
     assert.notEqual(r.after.shadow,'none',`${context}: lost selection indicator`);
     const shadows=r.after.shadow.split(/,(?![^()]*\))/).map(x=>x.trim());
     if(kind==='docs') assert.equal(r.after.shadow,r.before.shadow,'flat underline must remain exact');
-    else if(r.overflow||kind==='project-conversations'||kind==='coplanner') assert(shadows.every(s=>s.includes('inset')),`${context}: external shadow can reach clip`);
+    else if(r.overflow||kind==='project-conversations') assert(shadows.every(s=>s.includes('inset')),`${context}: external shadow can reach clip`);
     else {
       assert(shadows.every(s=>!s.includes('inset')),`${context}: keep external halo`);
       assert(shadows.every(s=>{const lengths=s.match(/-?[\d.]+px/g).map(parseFloat);return lengths[2]<=6;}));
