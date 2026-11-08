@@ -129,14 +129,17 @@ test('legal blank document is successful, never inspected for DOM content', () =
   const f = fixture(); f.nav.load('about:blank'); f.finish('about:blank');
   assert.equal(f.nav.snapshot().status, 'loaded'); assert(!navigationOverlay(f.nav.snapshot())); f.nav.dispose();
 });
-test('10 second slow notice does not cancel and clears on success', () => {
-  const f = fixture(); f.nav.load(A); [...f.timers.values()][0]();
-  assert.equal(f.nav.snapshot().status, 'loading'); assert(f.nav.snapshot().slow); assert.equal(f.stops(), 0);
+test('elapsed time produces no timer, state broadcast, slow field or cancellation', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(); f.nav.load(A); const before = f.changes.length;
+  assert.equal(f.timers.size, 0); t.mock.timers.tick(60000);
+  assert.equal(f.changes.length, before);
+  assert.equal(f.nav.snapshot().status, 'loading'); assert(!('slow' in f.nav.snapshot())); assert.equal(f.stops(), 0);
   f.finish(); assert(!navigationOverlay(f.nav.snapshot())); f.nav.dispose();
 });
-test('old slow timer cannot affect next navigation', () => {
-  const f = fixture(); f.nav.load(A); const tick = [...f.timers.values()][0]; f.nav.load(B); tick();
-  assert(!f.nav.snapshot().slow); f.nav.dispose();
+test('refresh before commit retries requested target without depending on elapsed time', () => {
+  const f = fixture(); f.nav.load(A); f.nav.retry();
+  assert.equal(f.calls.at(-1).url, A); assert.equal(f.stops(), 1); f.nav.dispose();
 });
 test('crash terminal has reason, retry stays on same controller/WC and URL', () => {
   const f = fixture(); f.nav.load(A); f.finish(); f.wc.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 9 });
@@ -260,8 +263,8 @@ for (const status of ['slow', 'unresponsive', 'failed', 'crashed']) {
     const render = component => require('react-dom/server').renderToStaticMarkup(require('react').createElement(component, { navigation: n }));
     assert.equal(!!render(loadComponent()), terminal);
     const notice = render(loadComponent('CobrowserNavigationNotice'));
-    assert.equal(!!notice, !terminal);
-    if (!terminal) { assert(notice.includes('停止加载')); assert(!notice.includes('cobrowser-navigation-card')); }
+    assert.equal(!!notice, status === 'unresponsive');
+    if (status === 'unresponsive') { assert(notice.includes('停止加载')); assert(!notice.includes('cobrowser-navigation-card')); }
     let visible = true;
     const sandbox = { navigationOverlay, getMainWindow: () => null, viewAttached: () => true, clearTimeout };
     vm.createContext(sandbox); vm.runInContext(extract('mountPage'), sandbox);
@@ -276,7 +279,7 @@ for (const status of ['slow', 'unresponsive', 'failed', 'crashed']) {
     if (status === 'slow') {
       wc.emit('did-start-navigation', { isMainFrame: true, url: A });
       t.mock.timers.tick(10000);
-      assert(f.state().tabs[0].navigation.slow);
+      assert(!('slow' in f.state().tabs[0].navigation));
     } else if (status === 'unresponsive') wc.emit('unresponsive');
     else if (status === 'crashed') wc.emit('render-process-gone', {}, { reason: 'crashed' });
     else { wc.emit('did-start-navigation', { isMainFrame: true, url: A }); wc.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', A, true); }
@@ -288,6 +291,9 @@ test('notice is outside native/canvas viewport in both branches', () => {
   for (const file of ['CobrowserPane.jsx', 'CobrowserPrivatePane.jsx']) {
     const source = fs.readFileSync(require.resolve(`../src/components/${file}`), 'utf8');
     assert(source.indexOf('<CobrowserNavigationNotice') < source.indexOf('<div className="cobrowser-viewport-wrap"'));
+    const toolbar = source.slice(source.indexOf('className="browser-addressbar'), source.indexOf('<CobrowserNavigationNotice'));
+    assert(toolbar.includes('aria-label="停止加载"'));
+    assert(toolbar.includes("'stop'"));
   }
 });
 test('real error UI renders host/code/details, no query credentials, no certificate bypass', () => {

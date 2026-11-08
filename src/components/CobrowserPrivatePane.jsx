@@ -108,6 +108,8 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
       <button className="browser-nav-btn" aria-label="后退" disabled={!active?.canGoBack} onClick={() => void command('back')}><ArrowLeft size={16} /></button>
       <button className="browser-nav-btn" aria-label="前进" disabled={!active?.canGoForward} onClick={() => void command('forward')}><ArrowRight size={16} /></button>
       <button className="browser-nav-btn" aria-label="刷新" onClick={() => void command('reload')}><RotateCw size={16} /></button>
+      <button type="button" className="browser-nav-btn" title="停止加载" aria-label="停止加载" disabled={!active?.navigation?.loading}
+        onClick={() => void command('stop', { id: active?.id })}><X size={16} /></button>
       <form className="browser-address-form" onSubmit={e => { e.preventDefault(); const url = privateInputUrl(address); if (url) { addressInput.submit(); void command('navigate', { url }); } }}>
         <input className="browser-address-input" value={address} onFocus={() => addressInput.edit(address)} onBlur={addressInput.blur} onChange={e => addressInput.edit(e.target.value)} placeholder="输入网址或搜索" aria-label="无痕网址或搜索" autoComplete="off" spellCheck={false} />
       </form>

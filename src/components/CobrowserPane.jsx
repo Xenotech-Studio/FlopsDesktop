@@ -3094,7 +3094,7 @@ function OrdinaryCobrowserPane({
         >
           <ArrowRight size={16} />
         </button>
-        {/* ⇧点击 = 强制刷新（忽略缓存），对齐 ⇧⌘R；不另加一颗按钮——工具条本就只放最常用的三颗。
+        {/* ⇧点击 = 强制刷新（忽略缓存），对齐 ⇧⌘R；停止加载是独立常规按钮，不依赖加载时长。
             键盘 ⌘R / ⇧⌘R 由主进程 before-input-event 直接落在网页 view 上，不经这里。 */}
         <button
           type="button"
@@ -3105,6 +3105,8 @@ function OrdinaryCobrowserPane({
         >
           <RotateCw size={16} />
         </button>
+        <button type="button" className="browser-nav-btn" title="停止加载" aria-label="停止加载"
+          disabled={!activeTab?.navigation?.loading && !activeTab?.loading} onClick={() => navAction('stop')}><X size={16} /></button>
         <form
           className="browser-address-form"
           onSubmit={(e) => {

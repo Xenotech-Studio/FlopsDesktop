@@ -23,10 +23,11 @@ export function hasNavigationStatus(n) {
 // Outside the native viewport: a normal-flow toolbar notice never hides the
 // WebContentsView/canvas, intercepts page input, or cancels a first-paint handoff.
 export function CobrowserNavigationNotice({ navigation: n, onStop }) {
-  if (!n || hasNavigationStatus(n) || (!n.slow && !n.unresponsive)) return null;
+  // Older executors may still send slow=true; deliberately ignore it.
+  if (!n || hasNavigationStatus(n) || !n.unresponsive) return null;
   return <div className="cobrowser-navigation-notice" role="status" aria-live="polite">
     <RotateCw size={13} aria-hidden="true" />
-    <span>{n.unresponsive ? '页面暂时无响应，可继续等待恢复' : '仍在加载…'}</span>
+    <span>页面暂时无响应，可继续等待恢复</span>
     {n.loading && <button type="button" onClick={onStop}>停止加载</button>}
   </div>;
 }

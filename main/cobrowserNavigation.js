@@ -23,25 +23,21 @@ function navigationOverlay(state) {
 }
 function navigationFailure(state) { return !!state && ['failed', 'crashed'].includes(state.status); }
 
-function createNavigation(wc, { changed = () => {}, enabled = () => true, now = Date.now,
-  setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+function createNavigation(wc, { changed = () => {}, enabled = () => true, now = Date.now } = {}) {
   let state = { instance: randomUUID(), revision: 0, sequence: 0, status: 'idle', requestedUrl: '', finalUrl: '', lastCommittedUrl: '',
-    method: null, canRetry: false, loading: false, slow: false, unresponsive: false, error: null };
-  let timer, disposed = false, expectedStart = null, committed = false;
+    method: null, canRetry: false, loading: false, unresponsive: false, error: null };
+  let disposed = false, expectedStart = null, committed = false;
   const listeners = [], provisional = [], methods = new Map();
   const snapshot = () => ({ ...state, error: state.error ? { ...state.error } : null });
   const emit = () => { if (!disposed) { state.revision++; changed(snapshot()); } };
-  const cancelTimer = () => { if (timer) clearTimer(timer); timer = null; };
   function begin(url, method = null) {
-    cancelTimer(); committed = false;
+    committed = false;
     state = { ...state, sequence: state.sequence + 1, requestedUrl: String(url || ''), initialRequestedUrl: String(url || ''), finalUrl: '',
-      method, canRetry: method === 'GET', status: 'loading', loading: true, slow: false,
+      method, canRetry: method === 'GET', status: 'loading', loading: true,
       unresponsive: false, error: null, startedAt: now() };
     const token = state.sequence;
-    timer = setTimer(() => {
-      if (!disposed && state.sequence === token && state.status === 'loading') { state.slow = true; emit(); }
-    }, 10000);
-    timer?.unref?.(); emit(); return token;
+    // Elapsed time alone is not a problem: no timer, notice or extra broadcast.
+    emit(); return token;
   }
   function matches(token, url) {
     return !disposed && token === state.sequence && (!url || url === state.requestedUrl || url === state.finalUrl);
@@ -52,8 +48,8 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
     if (numericCode === -3 || code === 'ERR_ABORTED') return;
     if (state.status === 'failed') return; // provisional + final + promise rejection dedupe
     const [category, stage] = classify(code);
-    cancelTimer(); committed = false;
-    state = { ...state, status: 'failed', loading: false, slow: false, unresponsive: false,
+    committed = false;
+    state = { ...state, status: 'failed', loading: false, unresponsive: false,
       error: { code, numericCode: Number.isFinite(numericCode) ? numericCode : null, category, stage, at: now() } };
     emit();
   }
@@ -62,13 +58,13 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
     const code = String(error?.code || '').match(/^ERR_[A-Z0-9_]+$/)?.[0]
       || String(error?.message || '').match(/\bERR_[A-Z0-9_]+\b/)?.[0] || 'ERR_FAILED';
     if (code === 'ERR_ABORTED' && matches(token) && state.status === 'loading' && !committed) {
-      cancelTimer(); state.status = 'cancelled'; state.loading = false; state.slow = false; emit(); return;
+      state.status = 'cancelled'; state.loading = false; emit(); return;
     }
     fail(token, code, error?.errno, null);
   }
   function loaded(token) {
     if (!matches(token) || navigationFailure(state) || state.status === 'cancelled' || !committed) return;
-    cancelTimer(); state = { ...state, status: 'loaded', loading: false, slow: false, unresponsive: false }; emit();
+    state = { ...state, status: 'loaded', loading: false, unresponsive: false }; emit();
   }
   function request(details) {
     if (details.resourceType !== 'mainFrame') return;
@@ -129,22 +125,22 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
     state.loading = false;
     // No successful commit/finish: do not invent a successful navigation.
     if (state.status === 'loading' && !committed) {
-      cancelTimer(); state.status = 'cancelled'; state.slow = false;
+      state.status = 'cancelled';
     }
     emit();
   });
   on('render-process-gone', (_e, details = {}) => {
     if (!enabled()) return;
-    cancelTimer(); expectedStart = null; committed = false;
-    state = { ...state, sequence: state.sequence + 1, status: 'crashed', loading: false, slow: false, unresponsive: false,
+    expectedStart = null; committed = false;
+    state = { ...state, sequence: state.sequence + 1, status: 'crashed', loading: false, unresponsive: false,
       error: { code: 'RENDER_PROCESS_GONE', category: 'crash', stage: 'renderer', at: now(),
         reason: String(details.reason || 'unknown'), exitCode: details.exitCode ?? null } }; emit();
   });
   on('unresponsive', () => { if (enabled() && !navigationFailure(state)) { state.unresponsive = true; emit(); } });
   on('responsive', () => { if (enabled() && state.unresponsive) { state.unresponsive = false; emit(); } });
   function stop() {
-    cancelTimer(); expectedStart = null;
-    state = { ...state, sequence: state.sequence + 1, status: 'cancelled', loading: false, slow: false, unresponsive: false, error: null };
+    expectedStart = null;
+    state = { ...state, sequence: state.sequence + 1, status: 'cancelled', loading: false, unresponsive: false, error: null };
     emit(); wc.stop();
   }
   function load(url, options) {
@@ -155,7 +151,7 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
     return token;
   }
   function retry(hard = false) {
-    if (navigationOverlay(state) || state.slow || state.unresponsive || state.status === 'cancelled') {
+    if (navigationOverlay(state) || (state.status === 'loading' && !committed) || state.unresponsive || state.status === 'cancelled') {
       if (!state.canRetry || !state.requestedUrl) return { ok: false, error: 'unsafe_navigation_retry', navigation: snapshot() };
       const url = state.requestedUrl;
       // Invalidate promises/events before cancelling; no POST/body replay.
@@ -167,7 +163,7 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
     return { ok: true, navigation: snapshot() };
   }
   function dispose() {
-    if (disposed) return; disposed = true; cancelTimer();
+    if (disposed) return; disposed = true;
     for (const [event, fn] of listeners) { try { wc.removeListener?.(event, fn); } catch {} }
     listeners.length = 0; methods.clear(); provisional.length = 0;
   }

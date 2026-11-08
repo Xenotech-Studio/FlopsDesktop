@@ -15,7 +15,7 @@ function navigation() {
 for (const old of ['about:blank', 'https://old.invalid/']) {
   test(`loading before slow overlay keeps request over ${old}`, () => {
     const { nav } = navigation(); nav.load(A);
-    assert.equal(nav.snapshot().slow, false); assert.equal(navigationAddress(nav.snapshot(), old), A);
+    assert.equal(nav.snapshot().slow, undefined); assert.equal(navigationAddress(nav.snapshot(), old), A);
     nav.dispose();
   });
   test(`failure keeps request over ${old}`, () => {
