@@ -17,24 +17,31 @@ const MESSAGES = {
   unknown: ['网页未能加载', '本次导航失败。可查看错误码并重试。'],
 };
 export function hasNavigationStatus(n) {
-  return !!n && (['failed', 'crashed'].includes(n.status) || n.slow || n.unresponsive);
+  // Keep identical to main/navigationOverlay without importing Node-only code.
+  return !!n && ['failed', 'crashed'].includes(n.status);
+}
+// Outside the native viewport: a normal-flow toolbar notice never hides the
+// WebContentsView/canvas, intercepts page input, or cancels a first-paint handoff.
+export function CobrowserNavigationNotice({ navigation: n, onStop }) {
+  if (!n || hasNavigationStatus(n) || (!n.slow && !n.unresponsive)) return null;
+  return <div className="cobrowser-navigation-notice" role="status" aria-live="polite">
+    <RotateCw size={13} aria-hidden="true" />
+    <span>{n.unresponsive ? '页面暂时无响应，可继续等待恢复' : '仍在加载…'}</span>
+    {n.loading && <button type="button" onClick={onStop}>停止加载</button>}
+  </div>;
 }
 export default function CobrowserNavigationStatus({ navigation: n, device = '本机', onRetry, onStop, onBack, canGoBack }) {
   if (!hasNavigationStatus(n)) return null;
-  const failed = ['failed', 'crashed'].includes(n.status);
-  const [title, text] = failed ? MESSAGES[n.error?.category] || MESSAGES.unknown
-    : n.unresponsive ? ['页面暂时无响应', '可以继续等待页面恢复，或重新加载。未自动关闭页面。']
-      : ['仍在连接或加载', '已经等待超过 10 秒；页面仍在加载，不会自动取消。'];
+  const [title, text] = MESSAGES[n.error?.category] || MESSAGES.unknown;
   let site = '当前页面';
   try { const u = new URL(n.requestedUrl); site = u.origin === 'null' ? u.protocol : u.host; } catch {}
   return <section className="cobrowser-navigation-status" role="status" aria-live="polite">
     <div className="cobrowser-navigation-card">
-      {failed ? <AlertTriangle size={30} aria-hidden="true" /> : <RotateCw size={30} aria-hidden="true" />}
+      <AlertTriangle size={30} aria-hidden="true" />
       <h2>{title}</h2><p className="cobrowser-navigation-site">{site}</p><p>{text}</p>
       {n.error?.code && <code>{n.error.code}</code>}
       <div className="cobrowser-jsdialog-actions">
         <button className="cobrowser-jsdialog-btn" onClick={onRetry} disabled={!n.canRetry}>重试</button>
-        {!failed && <button className="cobrowser-jsdialog-btn" onClick={onStop}>停止加载</button>}
         {canGoBack && <button className="cobrowser-jsdialog-btn" onClick={onBack}>返回</button>}
       </div>
       {!n.canRetry && <p>此请求可能包含表单提交，或无法确认可安全重放。请返回后重新操作；不会自动重发。</p>}

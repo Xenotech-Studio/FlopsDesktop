@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, Globe, VenetianMask, Wrench } from 'lucide-react';
 import ModeSwitchIcon from './ModeSwitchIcon';
 import LeftPaneLeadControls from './LeftPaneLeadControls';
-import CobrowserNavigationStatus, { hasNavigationStatus } from './CobrowserNavigationStatus';
+import CobrowserNavigationStatus, { hasNavigationStatus, CobrowserNavigationNotice } from './CobrowserNavigationStatus';
 import { useNativeViewportPresence } from '../lib/nativeViewportVisibility';
 import { useIsBrowserOccluded } from '../lib/browserOcclusionRegistry';
 import useBrowserAddress from '../lib/useBrowserAddress';
@@ -113,6 +113,7 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
       </form>
       <button className="browser-nav-btn" title="开发者工具" aria-label="开发者工具" onClick={() => void command('devtools')}><Wrench size={16} /></button>
     </div>
+    <CobrowserNavigationNotice navigation={active?.navigation} onStop={() => void command('stop', { id: active?.id })} />
     <div className="cobrowser-private-notice" role="note">{state.enhanced
       ? '增强模式已开启，进程级调试接口仍可访问这些页面；当前不保证 agent 不可见。'
       : '无痕浏览 · 仅本对话本机可见，不记录历史；关闭最后一个无痕标签后丢弃数据。'}

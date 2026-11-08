@@ -1,5 +1,5 @@
 import ExternalReferenceCard from "./ExternalReferenceCard";
-import CobrowserNavigationStatus, { hasNavigationStatus } from './CobrowserNavigationStatus';
+import CobrowserNavigationStatus, { hasNavigationStatus, CobrowserNavigationNotice } from './CobrowserNavigationStatus';
 import { olderNavigation, mergeNavigationTabs } from '../../main/cobrowserNavigationProjection';
 import useBrowserAddress from '../lib/useBrowserAddress';
 import CobrowserPrivatePane, { usePrivateGroup, PrivateGroupToggle } from './CobrowserPrivatePane';
@@ -3209,6 +3209,7 @@ function OrdinaryCobrowserPane({
       </div>
 
       {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
+      {(!isCross || !crossOffline) && <CobrowserNavigationNotice navigation={activeTab?.navigation} onStop={() => navAction('stop')} />}
       <div className="cobrowser-viewport-wrap">
         {(!isCross || !crossOffline) && <CobrowserNavigationStatus navigation={activeTab?.navigation}
           device={isCross ? crossDeviceName : '本机'} onRetry={() => navAction('reload')}

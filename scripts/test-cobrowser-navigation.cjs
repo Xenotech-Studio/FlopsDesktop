@@ -234,13 +234,62 @@ test('no new persistent navigation diagnostics or security bypass; private has n
   assert(!privateSource.includes("send('browser:")); assert(!privateSource.includes('g.error = \'页面未能加载'));
 });
 
-function loadComponent() {
+function loadComponent(name = 'default') {
   const code = require('@babel/core').transformFileSync(require.resolve('../src/components/CobrowserNavigationStatus.jsx'), {
     configFile: false, babelrc: false, presets: [['@babel/preset-env', { targets: { node: 'current' } }], '@babel/preset-react'] }).code;
   const module = { exports: {} };
   vm.runInNewContext(code, { module, exports: module.exports, URL, require: id => id.endsWith('.css') ? {} : require(id) });
-  return module.exports.default;
+  return module.exports[name];
 }
+for (const status of ['slow', 'unresponsive', 'failed', 'crashed']) {
+  test(`${status}: viewport capture remains available for notices`, async () => {
+    const terminal = ['failed', 'crashed'].includes(status);
+    let captures = 0;
+    const win = { id: 'normal', navigation: { snapshot: () => ({ status: terminal ? status : 'loading', [status]: true, sequence: 1 }) },
+      view: { webContents: { capturePage: async () => { captures++; return { isEmpty: () => false, toJPEG: () => Buffer.from('frame') }; } } } };
+    const sandbox = { windows: new Map([['normal', win]]), navigationOverlay, waitMs: () => new Promise(() => {}) };
+    vm.createContext(sandbox); vm.runInContext(extract('captureViewportStill'), sandbox);
+    assert.equal(!!await sandbox.captureViewportStill(win), !terminal);
+    assert.equal(captures, terminal ? 0 : 1);
+  });
+  test(`${status}: only terminal failure replaces UI and hides ordinary native view`, () => {
+    const terminal = ['failed', 'crashed'].includes(status);
+    const n = { status: terminal ? status : 'loading', loading: !terminal, [status]: true, requestedUrl: A, canRetry: true };
+    assert.equal(navigationOverlay(n), terminal);
+    assert.equal(loadComponent('hasNavigationStatus')(n), terminal);
+    const render = component => require('react-dom/server').renderToStaticMarkup(require('react').createElement(component, { navigation: n }));
+    assert.equal(!!render(loadComponent()), terminal);
+    const notice = render(loadComponent('CobrowserNavigationNotice'));
+    assert.equal(!!notice, !terminal);
+    if (!terminal) { assert(notice.includes('停止加载')); assert(!notice.includes('cobrowser-navigation-card')); }
+    let visible = true;
+    const sandbox = { navigationOverlay, getMainWindow: () => null, viewAttached: () => true, clearTimeout };
+    vm.createContext(sandbox); vm.runInContext(extract('mountPage'), sandbox);
+    const win = { navigation: { snapshot: () => n }, view: { webContents: { isDestroyed: () => false }, setVisible: v => { visible = v; } } };
+    assert.equal(sandbox.mountPage(win, {}, 'test'), !terminal); assert.equal(visible, !terminal);
+  });
+  test(`${status}: private native view remains visible for notices`, async t => {
+    if (status === 'slow') t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = privateFixture(); await f.call('bind'); await f.call('new');
+    await f.call('navigate', { url: A }); await f.layout(1);
+    const wc = f.pages[0].webContents;
+    if (status === 'slow') {
+      wc.emit('did-start-navigation', { isMainFrame: true, url: A });
+      t.mock.timers.tick(10000);
+      assert(f.state().tabs[0].navigation.slow);
+    } else if (status === 'unresponsive') wc.emit('unresponsive');
+    else if (status === 'crashed') wc.emit('render-process-gone', {}, { reason: 'crashed' });
+    else { wc.emit('did-start-navigation', { isMainFrame: true, url: A }); wc.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', A, true); }
+    assert.equal(f.pages[0].visible, !['failed','crashed'].includes(status));
+    await f.call('close', { id: f.state().active });
+  });
+}
+test('notice is outside native/canvas viewport in both branches', () => {
+  for (const file of ['CobrowserPane.jsx', 'CobrowserPrivatePane.jsx']) {
+    const source = fs.readFileSync(require.resolve(`../src/components/${file}`), 'utf8');
+    assert(source.indexOf('<CobrowserNavigationNotice') < source.indexOf('<div className="cobrowser-viewport-wrap"'));
+  }
+});
 test('real error UI renders host/code/details, no query credentials, no certificate bypass', () => {
   const f = fixture(); f.nav.load('https://user:secret@example.invalid/?private-query'); f.fail('ERR_CERT_AUTHORITY_INVALID');
   const html = require('react-dom/server').renderToStaticMarkup(require('react').createElement(loadComponent(), { navigation: f.nav.snapshot(), device: '执行端' }));

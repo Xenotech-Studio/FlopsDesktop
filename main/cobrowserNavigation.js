@@ -17,7 +17,9 @@ function classify(code) {
   return ['unknown', 'unknown'];
 }
 function navigationOverlay(state) {
-  return !!state && (['failed', 'crashed'].includes(state.status) || state.slow || state.unresponsive);
+  // Slow network / temporary renderer stalls are notices, not page replacement.
+  // This predicate also gates native visibility, capture and remote input.
+  return navigationFailure(state);
 }
 function navigationFailure(state) { return !!state && ['failed', 'crashed'].includes(state.status); }
 
@@ -153,7 +155,7 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
     return token;
   }
   function retry(hard = false) {
-    if (navigationOverlay(state) || state.status === 'cancelled') {
+    if (navigationOverlay(state) || state.slow || state.unresponsive || state.status === 'cancelled') {
       if (!state.canRetry || !state.requestedUrl) return { ok: false, error: 'unsafe_navigation_retry', navigation: snapshot() };
       const url = state.requestedUrl;
       // Invalidate promises/events before cancelling; no POST/body replay.

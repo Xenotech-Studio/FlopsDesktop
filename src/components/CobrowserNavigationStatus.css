@@ -19,3 +19,18 @@
 .cobrowser-navigation-card button:disabled { opacity: .45; cursor: not-allowed; }
 .cobrowser-navigation-card button:focus-visible, .cobrowser-navigation-card summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
 .cobrowser-navigation-site { font-weight: 600; }
+.cobrowser-navigation-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 4px 12px;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--color-text-muted, inherit);
+  background: var(--color-bg, #fafafa);
+}
+.cobrowser-navigation-notice svg { flex-shrink: 0; }
+.cobrowser-navigation-notice button { color: inherit; background: none; border: 0; text-decoration: underline; cursor: pointer; font: inherit; }
+.cobrowser-navigation-notice button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
