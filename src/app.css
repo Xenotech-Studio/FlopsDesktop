@@ -7495,6 +7495,16 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
    absolutely positioned: with its parent static it expands to wrapper+28px,
    painting across the group button and next tab. Do not clip focus/hover halos. */
 .cobrowser-bar .cobrowser-lead-controls .cowriter-doc-catalog-in-track::before { content: none; }
+/* No overflow: let the active tab's halo paint onto the adjacent capsule,
+   rather than cutting it at the opaque sticky wrapper's rounded edge. Only
+   the shadow crosses the 4px gap (shadows are not hit-test targets). Keep the
+   high sticky layer while scrolling so tabs cannot cover the controls. */
+.cobrowser-bar .cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll--overflowing) .cobrowser-lead-controls {
+  z-index: 1;
+}
+.cobrowser-bar .cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll--overflowing) .browser-tab.is-active {
+  z-index: 2;
+}
 .cobrowser-group-toggle { flex: 0 0 auto; }
 .cobrowser-private-notice { color: var(--text-secondary); font-size: 12px; line-height: 1.5; padding: 4px 10px; flex: 0 0 auto; }
 .cobrowser-private-start { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; background: var(--color-bg, #fff); color: var(--text-secondary); text-align: center; }
