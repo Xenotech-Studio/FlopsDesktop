@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.40",
+    "date": "2026-11-09",
+    "changes": [
+      "修复 SRP 服务端证明校验在 srptools 2.0 下失效"
+    ]
+  },
+  {
     "version": "0.2.39",
     "date": "2026-11-08",
     "changes": [
