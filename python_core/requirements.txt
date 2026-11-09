@@ -2,7 +2,8 @@
 # 安装: pip install -r python_core/requirements.txt（在 FlopsDesktop 目录下）
 websocket-client>=1.6.0
 # SRP-6a + envelope（client/srp_client.py；与 backend/user_system/{srp_helper,envelope}.py 字节互通）
-srptools>=1.0.1
+# 2.0 改了 str/bytes 语义与 SRPContext 签名，升级前须先跑跨版本登录互通验证。
+srptools>=1.0.1,<2
 argon2-cffi>=23.1.0
 cryptography>=43.0.0
 # 可选：local_read_file 命中图片扩展名时,用 Pillow 读尺寸 + 超阈值缩放后再上传 COS,

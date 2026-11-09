@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import secrets
 from typing import Any, Dict, Optional
 
@@ -579,8 +580,14 @@ def srp_login(
     M2_hex = data.get("M2")
     if not M2_hex:
         raise RuntimeErrorResponse(502, "SRP proof response missing M2")
-    m2_bytes = M2_hex.encode("ascii") if isinstance(M2_hex, str) else M2_hex
-    if not cli.verify_proof(m2_bytes):
+    # srptools 1.x 与 2.0 的 verify_proof 对 bytes/str 语义不同；
+    # 2.0 打进包后，传入 hex bytes 会导致所有登录 M2 校验失败。
+    # 统一为 hex 字符串后自行做常量时间比较，兼容两版。
+    expected_m2 = cli.key_proof_hash
+    if isinstance(expected_m2, bytes):
+        expected_m2 = expected_m2.decode("ascii")
+    received_m2 = M2_hex.decode("ascii") if isinstance(M2_hex, bytes) else M2_hex
+    if not hmac.compare_digest(received_m2.strip().lower(), expected_m2.lower()):
         raise RuntimeErrorResponse(502, "Server proof (M2) verification failed")
 
     # K_user 生命周期（Phase 1）：与 Web SDK / Mobile 行为一致。
