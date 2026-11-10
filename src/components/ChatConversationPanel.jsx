@@ -2051,14 +2051,14 @@ function ChatConversationPanel({
   const [cocoderAutoSelectInTree, setCocoderAutoSelectInTree] = useState(true);
   /** 目录树展开集合（nodeKey 字符串列表，格式 deviceId\0absPath）：跟 openFiles/activeFile 同级随会话持久化。 */
   const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
+  const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
   // 在线执行端列表轮询下沉 cocoder-ui-core（state + 6s poll + 手动重试都在 hook 内）。
   // 宿主据 devices 派生 cocoderOfflineDeviceIds / cocoderDeviceLabels（见下）。
   const {
     devices: cocoderDevices,
     devicesLoaded: cocoderDevicesLoaded,
     refresh: refreshCocoderDevices,
-  } = useCocoderDeviceList({ session, active: chatLayoutMode === "cocoder" || !!cobrowserShowDocPick });
-  const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
+  } = useCocoderDeviceList({ session, active: chatLayoutMode === "cocoder" || cocoderAddOpen || !!cobrowserShowDocPick });
   // Git Graph 不再是独立浮层 state：它现在是一条普通 tab（key = git:{deviceId}:{absPath}），
   // 与文件 tab 同住 cocoderOpenFileKeys、一起落库进 open_files（hydrate 按 git: 前缀识别）。
   // 「当前该显示哪个 git 视图」由 activeFileKey 是否 git key 派生（见 cocoderActiveGitTab）。
@@ -2289,7 +2289,7 @@ function ChatConversationPanel({
     return set;
   }, [cocoderDevicesLoaded, cocoderDevices, cocoderRoots, cocoderOpenFiles, cocoderTerminals]);
   const addCocoderRoot = useCallback(
-    (deviceId, path, workspaceRoot) => {
+    (deviceId, path, workspaceRoot, { activate = true } = {}) => {
       const id = rootIdFor(deviceId, path);
       if (!deviceId || !path || !id.includes(":")) return;
       const wr = String(workspaceRoot || "").trim();
@@ -2301,6 +2301,7 @@ function ChatConversationPanel({
       });
       setCocoderActiveProjectId(id);
       setCocoderAddOpen(false);
+      if (activate) setChatLayoutMode("cocoder");
     },
     [persistCocoderLayout],
   );
@@ -5394,12 +5395,10 @@ function ChatConversationPanel({
   );
 
   /**
-   * Composer 加号 → Cocoder：唯一入口。进入 cocoder 模式并**立即弹出「添加根目录」弹窗**——
-   * 不再塞空占位哨兵、不落库空 cocoder。用户在弹窗里选执行端+目录后才产生真实根（addCocoderRoot 落库）；
-   * 若取消且当前没有任何真根，则退出 cocoder（见弹窗 onClose）。已有根时再点 = 追加一个根。
+   * Composer 加号 → Cocoder：只打开「添加根目录」弹窗，保留当前模式。
+   * 确认添加真实根后由 addCocoderRoot 落库并切到 cocoder；取消不改变模式。已有根时再点 = 追加一个根。
    */
   const handleOpenCocoderFromComposer = useCallback(() => {
-    setChatLayoutMode("cocoder");
     setCocoderAddOpen(true);
   }, []);
 
@@ -8853,7 +8852,7 @@ function ChatConversationPanel({
           ariaLabel="选择要添加为工作区根的目录"
           onAdd={(dev, absPath) => {
             const t = cobrowserShowDocPick.target;
-            addCocoderRoot(dev, absPath);
+            addCocoderRoot(dev, absPath, undefined, { activate: false });
             // **不在这里切模式**：能不能打开要等根落地后预检了才知道（见 cocoderOpenAfterRoot 的 effect），
             // 打不开就原地不动、把原因回给页面。目标要落在新根内（同一台执行端）；路径拼法与 realpath
             // 两种写法都认（macOS 上 /tmp 与 /private/tmp 这类），都不在 → outside-roots（根照样加了，那是
@@ -8884,7 +8883,7 @@ function ChatConversationPanel({
           onClose={() => settleCobrowserShowDocPick({ success: false, reason: "declined" })}
         />
       ) : null}
-      {isActive && chatLayoutMode === "cocoder" && cocoderAddOpen ? (
+      {isActive && cocoderAddOpen ? (
         <CocoderAddRootModal
           session={session}
           devices={cocoderDevices}
@@ -8892,8 +8891,6 @@ function ChatConversationPanel({
           onAdd={addCocoderRoot}
           onClose={() => {
             setCocoderAddOpen(false);
-            // 取消且当前没有真实根 → 退出 cocoder（不留空 cocoder）。
-            if (cocoderRoots.length === 0) closeCocoderMode();
           }}
         />
       ) : null}
