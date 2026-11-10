@@ -11,6 +11,8 @@ const strip = source.slice(stripStart, source.indexOf('\n          </div>', stri
 const navStart = source.indexOf('  const remoteMicSwitch = useCallback(');
 const nav = source.slice(navStart, source.indexOf('\n  useEffect(', navStart));
 const keysStart = source.indexOf('  const numberedConversations = useMemo(');
+const numberedEnd = source.indexOf('\n  );', keysStart) + '\n  );'.length;
+const badgesStart = source.indexOf('  /** 按住对话层修饰键', navStart);
 const keysEnd = source.indexOf('\n\n\n  /* 「对话信息」', keysStart);
 if (stripStart < 0 || navStart < 0 || keysStart < 0 || keysEnd < 0) throw Error('Production fixture boundaries changed');
 const imp = file => JSON.stringify(path.join(root, file));
@@ -38,13 +40,16 @@ function App(){
  const hidden=false,selectedProject=null,docsOpen=false,handleRefreshConversation=noop;
  const openOrSelectConversation=useCallback(id=>setId(id),[]), selectConversation=setId;
  useShortcutHost(api);
+ ${source.slice(keysStart,numberedEnd)}
  ${nav}
  useShortcut('chat.tab.previous',()=>remoteMicSwitch(-1),!hidden);
  useShortcut('chat.tab.next',()=>remoteMicSwitch(1),!hidden);
- ${source.slice(keysStart,keysEnd)}
+ ${source.slice(badgesStart,keysEnd)}
  window.setCase=(id,collapsed=true)=>flushSync(()=>{setId(String(id));setList(list=>list.map(c=>({...c,collapsed:collapsed&&c.id==='2'})));});
+ window.remoteNavigate=remoteMicSwitch;
+ window.setCollapsed=ids=>flushSync(()=>setList(list=>list.map(c=>({...c,collapsed:ids.includes(c.id)}))));
  window.active=conversationId;
- return <main style={{padding:24}}><h3>Conversation navigation</h3><div className="conversation-tabs-wrap" style={{width:640,height:34}}><div className="conversation-tabs">${strip}</div></div><p>Hold Command / Alt · arrows include collapsed tabs · numbers 1–9</p><button data-cowriter-doc-tab="doc-a">Workspace A</button><button data-cowriter-doc-tab="doc-b">Workspace B</button></main>;
+ return <main style={{padding:24}}><h3>Conversation navigation</h3><div className="conversation-tabs-wrap" style={{width:640,height:34}}><div className="conversation-tabs">${strip}</div></div><p>Hold Command / Alt · arrows skip collapsed tabs · numbers 1–9</p><button data-cowriter-doc-tab="doc-a">Workspace A</button><button data-cowriter-doc-tab="doc-b">Workspace B</button></main>;
 }
 createRoot(document.getElementById('root')).render(<App/>);
 const layer=mountWorkspaceTabBadges(()=>({mode:'cowriter',cowriter:{ids:['doc-a','doc-b'],activeId:'doc-a'}}));
@@ -75,9 +80,18 @@ app.whenReady().then(async()=>{
   const slash=await js('getComputedStyle(document.querySelector(".conversation-tab-cmd-arrow"),"::before").content');assert.equal(slash,'""');
   fs.writeFileSync(${JSON.stringify(art)}+'/'+theme+'-dual.png',(await win.webContents.capturePage()).toPNG());
   await key('ArrowLeft');assert.equal(await js('window.active'),'3');
-  assert.equal((await hints()).find(b=>b.id==='2').direction,'left');
+  assert.equal((await hints()).find(b=>b.id==='1').direction,'left');
   fs.writeFileSync(${JSON.stringify(art)}+'/'+theme+'-collapsed.png',(await win.webContents.capturePage()).toPNG());
-  await key('ArrowLeft');assert.equal(await js('window.active'),'2');
+  await key('ArrowLeft');assert.equal(await js('window.active'),'1');
+  for(const [arrow,expected] of [['ArrowLeft','1'],['ArrowRight','3']]){await js('window.setCase(2)');await key(arrow);assert.equal(await js('window.active'),expected);}
+  await js('window.setCase(1);window.setCollapsed(["2","3","5"])');
+  for(const expected of ['4','6','7','8','9','10','11','11']){await key('ArrowRight');assert.equal(await js('window.active'),expected);await key('ArrowRight',{repeat:true});assert.equal(await js('window.active'),expected);}
+  await js('window.setCase(2)');await js('window.remoteNavigate(1)');await wait();assert.equal(await js('window.active'),'3');
+  for(let active=0;active<12;active++)for(const [arrow,direction] of [['ArrowLeft','left'],['ArrowRight','right']]){
+   await js('window.setCase('+active+')');await key(mac?'Meta':'Alt');const target=(await hints()).find(b=>b.direction===direction)?.id||String(active);
+   await key(arrow);assert.equal(await js('window.active'),target);
+  }
+  await js('window.setCollapsed(Array.from({length:11},(_,i)=>String(i+1)))');await key('ArrowLeft');assert.equal(await js('window.active'),'11');assert.equal((await hints()).filter(b=>b.direction).length,0);
   await js('window.setCase(0)');await key('ArrowLeft');assert.equal(await js('window.active'),'0');assert.equal((await hints()).filter(b=>b.direction==='left').length,0);
   await js('window.setCase(11);document.querySelector(".conversation-tabs-wrap").scrollLeft=9999');await key('ArrowRight');assert.equal(await js('window.active'),'11');assert.equal((await hints()).filter(b=>b.direction==='right').length,0);
   const geometry=await js('(()=>{const t=document.querySelectorAll(".conversation-tab")[10],b=t.querySelector(".conversation-tab-cmd-badge").getBoundingClientRect(),r=t.getBoundingClientRect(),w=document.querySelector(".conversation-tabs-wrap").getBoundingClientRect();return {offset:b.right-r.right,bottom:b.bottom,clip:w.bottom}})()');assert.ok(Math.abs(geometry.offset-2)<1);assert.ok(geometry.bottom<=geometry.clip+1);
