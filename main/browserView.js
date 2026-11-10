@@ -4457,10 +4457,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const top = event.senderFrame === wc.mainFrame;
     const sources = [];
     if (!presentingConvForWindow(win.id) && !win._frameStream) sources.push(DEFER_PLAYBACK_JS);
-    if (win._dialogUsers || win._frameStream || convs.get(win.ownerConversationId)?._agentCmdInFlight) sources.push(DIALOG_OVERRIDE_JS(win._dialogNonce));
+    const dialog = win._dialogUsers || win._frameStream || convs.get(win.ownerConversationId)?._agentCmdInFlight
+      ? DIALOG_OVERRIDE_JS(win._dialogNonce) : "";
     // Discovery is public; method execution retains its own origin/scope checks.
     const webApi = top && !!originOfUrl(event.senderFrame.url);
-    event.returnValue = { isolated: newDocumentScripts(win).join(";\n"), source: sources.join(";\n"), webApi: webApi ? WEB_API_JS(win._dialogNonce) : "" };
+    event.returnValue = { isolated: newDocumentScripts(win).join(";\n"), source: sources.join(";\n"), dialog, webApi: webApi ? WEB_API_JS(win._dialogNonce) : "" };
   });
   try {
     wc.setUserAgent(buildChromeUserAgent());

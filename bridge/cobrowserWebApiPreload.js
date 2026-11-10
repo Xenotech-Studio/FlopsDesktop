@@ -2,6 +2,16 @@
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
 // Decide in the main process using the actual sender frame, before site scripts.
 const policy = process.argv.includes('--flops-cobrowser') ? ipcRenderer.sendSync('browser:popupScripts') : null;
+// Active takeover must finish in the main world before page scripts can cache
+// confirm. executeJavaScript is asynchronous and used to silently miss this race.
+// Only trusted main-process source is compiled here (never webpage input).
+// Failure is explicit; do not fall back to an asynchronous/native takeover.
+if (policy?.dialog) {
+  const installed = contextBridge.executeInMainWorld({ func: new Function(`${policy.dialog};
+    return !!window.__flopsDialogInstalled && ['alert','confirm','prompt'].every(
+      name => window[name] === window.__flopsDialogInstalled[name]);`) });
+  if (installed !== true) throw new Error('Flops dialog takeover installation failed');
+}
 if (policy?.isolated) void webFrame.executeJavaScriptInIsolatedWorld(1001, [{ code: policy.isolated }]).catch(() => {});
 if (policy?.source) void webFrame.executeJavaScript(policy.source).catch(() => {});
 if (process.isMainFrame) {

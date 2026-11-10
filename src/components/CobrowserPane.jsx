@@ -1,4 +1,5 @@
 import ExternalReferenceCard from "./ExternalReferenceCard";
+import { dialogForCard } from '../../main/cobrowserDialogPresentation';
 import CobrowserNavigationStatus, { hasNavigationStatus, CobrowserNavigationNotice } from './CobrowserNavigationStatus';
 import { olderNavigation, mergeNavigationTabs } from '../../main/cobrowserNavigationProjection';
 import useBrowserAddress from '../lib/useBrowserAddress';
@@ -515,13 +516,10 @@ function OrdinaryCobrowserPane({
   const remoteDefaultPage = isCross && isDefaultPageTab(activeTab);
   const legacyDefaultPage = isDefaultPageTab(activeTab) && activeTab?.special !== "newtab";
 
-  /** 页面弹出的 JS 对话框（alert/confirm）。
-   *
-   *  **为什么必须画在这里**：主进程用 CDP 的 Page 域接管了对话框（不接管的话原生模态会阻塞
-   *  渲染器，agent 之后每条命令都超时）。接管的副作用是**原生弹窗不再出现，人也看不见了** ——
-   *  所以面板必须把它渲染出来，否则就成了「为了让 agent 能处理，把人的能力一起砍掉」。
-   *  人点这里的按钮和 agent 调 local_browser_handle_dialog 走的是同一条 dialog.handle 命令。 */
-  const pendingDialog = activeTab?.pendingDialog || null;
+  // Only override requests belong to this card. CDP native-dialog observation
+  // does not suppress the native sheet; mirroring it here caused two dialogs.
+  // This same ownership gate controls occlusion, input blocking and Escape.
+  const pendingDialog = dialogForCard(activeTab?.pendingDialog);
 
   const dialogKey = pendingDialog ? String(pendingDialog.requestId || pendingDialog.at || "1") : "";
 
@@ -3210,6 +3208,8 @@ function OrdinaryCobrowserPane({
 
       {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
       {(!isCross || !crossOffline) && <CobrowserNavigationNotice navigation={activeTab?.navigation} onStop={() => navAction('stop')} />}
+      {isCross && !crossOffline && activeTab?.pendingDialog?.via === 'cdp' &&
+        <div className="cobrowser-navigation-notice" role="status">执行设备上有原生网页对话框，请在执行设备上处理；这里不会重复弹出确认卡。</div>}
       <div className="cobrowser-viewport-wrap">
         {(!isCross || !crossOffline) && <CobrowserNavigationStatus navigation={activeTab?.navigation}
           device={isCross ? crossDeviceName : '本机'} onRetry={() => navAction('reload')}
