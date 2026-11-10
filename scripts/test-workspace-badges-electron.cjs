@@ -20,6 +20,8 @@ const visibilityStart = panelSource.indexOf('    const CLS = "workspace-tab-cmd-
 const visibilityEnd = panelSource.indexOf('    return () => {', visibilityStart);
 const workspaceVisibility = panelSource.slice(visibilityStart, visibilityEnd);
 fs.writeFileSync(path.join(out, 'entry.js'), `
+import {mountBrowserNavigationKeys} from ${JSON.stringify(path.join(root,'src/shortcuts/browserNavigationKeys.js'))};
+mountBrowserNavigationKeys(window.flopsCore.browser);
 import React from 'react';
 import {createRoot} from 'react-dom/client';
 import {flushSync} from 'react-dom';
@@ -205,10 +207,13 @@ await run('window.dispatchEvent(new Event("blur"))');await tick();
 assert.equal(await run('document.querySelectorAll(".workspace-tab-cmd-badge-layer").length'),0);
 `;
 
+fs.writeFileSync(path.join(out, 'preload.cjs'), require('./cobrowser-navigation-fixture.cjs').preload);
 fs.writeFileSync(path.join(out, 'electron.cjs'), `
 const {app,BrowserWindow}=require('electron'),fs=require('fs'),assert=require('assert/strict');const navModifiers=process.platform==='darwin'?['meta','shift']:['alt','shift'];app.disableHardwareAcceleration();app.setPath('userData',${JSON.stringify(out)});
-app.whenReady().then(async()=>{const win=new BrowserWindow({show:true,width:800,height:400,webPreferences:{backgroundThrottling:false}});await win.loadFile(${JSON.stringify(path.join(out, 'index.html'))});const run=async s=>{try{return await win.webContents.executeJavaScript(s)}catch(e){console.error('Renderer command failed:',s);throw e}};const tick=()=>run('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+app.whenReady().then(async()=>{const win=new BrowserWindow({show:false,width:800,height:400,webPreferences:{preload:${JSON.stringify(path.join(out,'preload.cjs'))},backgroundThrottling:false}});await win.loadFile(${JSON.stringify(path.join(out, 'index.html'))});const run=async s=>{try{return await win.webContents.executeJavaScript(s)}catch(e){console.error('Renderer command failed:',s);throw e}};const tick=()=>run('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
 try{for(const theme of ['light','dark']){await run('document.documentElement.dataset.theme='+JSON.stringify(theme));for(let round=0;round<3;round++)for(const mode of ['coplanner','cowriter','cocoder','cobrowser']){await run('window.renderMode('+JSON.stringify(mode)+')');await tick();const before=await run('(()=>{const b=document.querySelector(".workspace-tab-cmd-badge-layer span"),t=document.querySelector("[data-'+(mode==='cowriter'?'cowriter-doc':mode==='cocoder'?'cocoder':mode==='cobrowser'?'cobrowser':'coplanner')+'-tab]");return {text:b.textContent,b:b.getBoundingClientRect().toJSON(),t:t.getBoundingClientRect().toJSON(),flat:window.flat(),jump:window.jump(Number(b.textContent))}})()');assert.equal(before.jump.tab.id,before.flat[Number(before.text)-1].id);assert.equal(before.text,String(['coplanner','cowriter','cocoder','cobrowser'].indexOf(mode)*2+1));assert.equal(before.b.bottom,before.t.bottom+3);await run('document.querySelector(".cowriter-doc-tabs-scroll").scrollLeft=100');await tick();const after=await run('document.querySelector(".workspace-tab-cmd-badge-layer span").getBoundingClientRect().right');assert(after<before.b.right);if(round===2){fs.writeFileSync(${JSON.stringify(art)}+'/'+mode+'-'+theme+'.png',(await win.webContents.capturePage()).toPNG())}}}await run('(()=>{for(let n=1;n<=8;n++){const jump=window.jump(n);if(jump.tab.key!==window.flat()[n-1].key)throw Error("digit mismatch")}window.state.cobrowser.ids.push("ninth","tenth");window.renderMode("cobrowser");document.querySelector(".cowriter-doc-tabs").style.width="650px";document.querySelector(".cowriter-doc-tabs-scroll").style.width="650px";})()');await tick();assert((await run('Array.from(document.querySelectorAll(".workspace-tab-cmd-badge-layer > span"),e=>Number(e.dataset.number||0))')).every(n=>n<=9));${extendedChecks}
+
+
 ${adjacencyChecks}
 ${modeChecks}
 ${boundaryChecks}
@@ -224,6 +229,7 @@ for(const released of ['Shift',process.platform==='darwin'?'Meta':'Alt']){
  assert.equal(await run('document.body.classList.contains("workspace-tab-cmd-badge-on")'),false);
  assert.equal(await run('document.querySelectorAll(".workspace-tab-cmd-badge-layer").length'),0);
 }
+await require(${JSON.stringify(path.join(root,'scripts/cobrowser-navigation-fixture.cjs'))}).verify({win,workspace:true,setup:'window.state.activeModes=["coplanner","cowriter","cocoder","cobrowser"];for(const m of window.state.activeModes)window.state[m]={ids:Array.from({length:3},(_,i)=>m+i),activeId:m+1};window.renderMode("cowriter")',snapshot:'JSON.stringify(window.state)',hints:'document.querySelectorAll(".workspace-tab-cmd-badge-layer").length>0'});
 await run('window.badges.setVisible(false)');assert.equal(await run('document.querySelectorAll(".workspace-tab-cmd-badge-layer").length'),0);console.log('PASS: four modes, two themes, repeated switching, scrolling, protrusion and cleanup');app.exit(0)}catch(e){console.error(e);app.exit(1)}});
 `);
 require('webpack')({

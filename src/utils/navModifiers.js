@@ -19,8 +19,8 @@
  * 下面两个函数各自的 `!` 条件就是干这个的，改任何一边都要回头看另一边。
  * 单测里有一张全组合矩阵钉死「任何一次按键最多命中一层」。
  *
- * 主进程 main/browserView.js 另有一份镜像实现（网页内按键转发用），那边是 CommonJS、不过
- * webpack，事件形状也不同（input.meta/.control/.alt/.shift）。改判据时两处一起改。
+ * bridge/cobrowserWebApiPreload.js 的网页捕获监听有镜像判据（沙箱 preload 无法 import ESM）。
+ * 改判据时两处一起改；tests/workspace-mode-navigation.test.mjs 校验全矩阵。
  *
  * 本文件零依赖、纯函数，可直接 node --test。
  */

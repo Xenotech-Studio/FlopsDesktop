@@ -4619,25 +4619,6 @@ function ChatConversationPanel({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [stepWorkspaceFlatTab, jumpWorkspaceFlatTab]);
 
-  /** 焦点在内嵌浏览器的网页里时，按键被网页 webContents 吃掉，渲染层的 window 监听根本收不到。
-   *  主进程在 before-input-event 里截下同一组合键转发过来（见 main/browserView.js），
-   *  接进同一条 stepWorkspaceFlatTab —— 两条入口共用一套语义，不会出现「浏览器里走法不一样」。 */
-  useEffect(() => {
-    const br = typeof window !== "undefined" ? window.flopsCore?.browser : null;
-    if (!br || typeof br.onWorkspaceNav !== "function") return undefined;
-    const off = br.onWorkspaceNav((data) => {
-      if (!isActiveRef.current) return;
-      const dir = Number(data?.dir);
-      if (dir !== 1 && dir !== -1) return;
-      stepWorkspaceFlatTab(dir, data?.axis === "mode" ? "mode" : "tab");
-    });
-    return () => {
-      try {
-        if (typeof off === "function") off();
-      } catch (_e) {}
-    };
-  }, [stepWorkspaceFlatTab]);
-
   /** 路径是否落在当前已打开的某个工作区根内（同执行端）——「这个引用现在能不能真的打开」的唯一判定。
    *  两个消费方：openCocoderRef 的前置校验（越界拒开 + toast），以及经 CocoderWorkspaceContext 下发给
    *  工具卡，让卡片在点击时于「跳 Cocoder」和「降级动作」之间选（ReadFileCard 跳不了就弹预览窗）。

@@ -28,7 +28,7 @@ import {dispatcher,useShortcut,useShortcutScope,useKeymap,useShortcutHost} from 
 import {mountWorkspaceTabBadges} from ${imp('src/utils/workspaceTabBadges.js')};
 import ${imp('src/app.css')};
 import ${imp('src/theme-desktop.css')};
-const api={getKeymap:async()=>({overrides:{}})};
+const api={browser:window.flopsCore.browser,getKeymap:async()=>({overrides:{}})};
 const noop=()=>{};
 const panelStreamingById={},panelRunningTasksById={},panelUnreadById={},audibleConversations=new Set();
 const tabDragId='',tabDropTarget=null;
@@ -57,7 +57,7 @@ for(const type of ['keydown','keyup'])window.addEventListener(type,e=>layer.setV
 window.addEventListener('blur',()=>layer.setVisible(false));
 `);
 fs.writeFileSync(path.join(out, 'index.html'), '<meta charset="utf-8"><div id="root"></div><script src="bundle.js"></script>');
-fs.writeFileSync(path.join(out, 'preload.cjs'), `require('electron').contextBridge.exposeInMainWorld('flopsCore',{platform:process.platform});`);
+fs.writeFileSync(path.join(out, 'preload.cjs'), require('./cobrowser-navigation-fixture.cjs').preload);
 fs.writeFileSync(path.join(out, 'electron.cjs'), `
 const {app,BrowserWindow}=require('electron');
 const fs=require('fs'),assert=require('assert/strict');
@@ -112,6 +112,7 @@ app.whenReady().then(async()=>{
  for(let n=1;n<=9;n++){await press(String(n));assert.equal(await js('window.active'),String(n-1));}
  await press('Left');assert.equal(await js('window.active'),'7');
  await press('Right');assert.equal(await js('window.active'),'8');
+ await require(${JSON.stringify(path.join(root,'scripts/cobrowser-navigation-fixture.cjs'))}).verify({win,workspace:false,setup:'window.setCase(4,false)',snapshot:'window.active',hints:'document.querySelectorAll(".conversation-tab-cmd-badge").length>0'});
  console.log('PASS conversation badges: themes, adjacent dispatch, collapsed, boundaries, numbering, scroll, modifiers, blur');app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1);});
 `);

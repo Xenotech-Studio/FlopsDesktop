@@ -1,7 +1,9 @@
 // Narrow webpage capability. The main process independently validates senderFrame and JSON.
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
 // Decide in the main process using the actual sender frame, before site scripts.
-const policy = process.argv.includes('--flops-cobrowser') ? ipcRenderer.sendSync('browser:popupScripts') : null;
+const isCobrowser = process.argv.includes('--flops-cobrowser');
+// Subframes only need the keyboard bridge; retain existing top-frame capabilities.
+const policy = isCobrowser && process.isMainFrame ? ipcRenderer.sendSync('browser:popupScripts') : null;
 // Active takeover must finish in the main world before page scripts can cache
 // confirm. executeJavaScript is asynchronous and used to silently miss this race.
 // Only trusted main-process source is compiled here (never webpage input).
@@ -14,6 +16,43 @@ if (policy?.dialog) {
 }
 if (policy?.isolated) void webFrame.executeJavaScriptInIsolatedWorld(1001, [{ code: policy.isolated }]).catch(() => {});
 if (policy?.source) void webFrame.executeJavaScript(policy.source).catch(() => {});
+// BEGIN PAGE NAVIGATION
+if (isCobrowser) {
+  // Mirror of src/utils/navModifiers.js. Keep modifier/digit rules in sync.
+  const mac = process.platform === 'darwin';
+  let held = false;
+  const clear = () => {
+    if (held) ipcRenderer.send('browser:navigation-key', { type: 'keyup', key: 'Meta' });
+    held = false;
+  };
+  const editable = e => document.designMode === 'on' || e.composedPath().some(node =>
+    node?.isContentEditable || /^(INPUT|TEXTAREA|SELECT|IFRAME|WEBVIEW)$/.test(node?.tagName || ''));
+  for (const type of ['keydown', 'keyup']) window.addEventListener(type, e => {
+    if (!e.isTrusted) return; // Sites cannot synthesize host navigation.
+    if (editable(e)) { clear(); return; }
+    const mod = mac ? e.metaKey && !e.altKey && !e.ctrlKey : e.altKey && !e.metaKey && !e.ctrlKey;
+    const digit = /^(?:Digit|Numpad)[1-9]$/.test(e.code) || /^[1-9]$/.test(e.key);
+    const navigation = mod && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key) ||
+      (e.shiftKey && ['ArrowUp', 'ArrowDown'].includes(e.key)));
+    const modifier = ['Meta', 'Alt', 'Control', 'Shift'].includes(e.key);
+    if (!navigation && !modifier) return;
+    if (navigation) {
+      // Noneditable page shortcuts with these chords intentionally lose to app
+      // navigation (including custom editors that do not expose editable DOM).
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+    if (mod || held || navigation) ipcRenderer.send('browser:navigation-key', {
+      type, key: e.key, code: e.code, repeat: e.repeat,
+      metaKey: e.metaKey, altKey: e.altKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey,
+    });
+    held = !!mod;
+  }, true);
+  window.addEventListener('blur', clear);
+  window.addEventListener('pagehide', clear);
+  window.addEventListener('focusin', e => { if (editable(e)) clear(); }, true);
+}
+// END PAGE NAVIGATION
 if (process.isMainFrame) {
   if (location.protocol === 'file:' && location.pathname.endsWith('/cobrowser-home.html')) {
     contextBridge.exposeInMainWorld('__flopsHomeBookmarks', {
