@@ -385,7 +385,7 @@ export default function ChatTab({
 
   /** 手机录音页左侧手柄左右推 → 切换已打开对话（SSE event=navigate, axis=x）。
    *  与上面 Cmd+←→ 同一套语义：跳过折叠项、两端不循环。刻意不跟键盘处理器
-   *  合并 —— 那边还要排掉工作区导航的修饰键（⌘⌃ / Ctrl+Alt）并管 preventDefault，
+   *  合并 —— 那边还要排掉工作区导航的修饰键（⌘⇧ / Alt+Shift）并管 preventDefault，
    *  掺进来只会互相牵制。
    *  ChatTab 是单例，无需 isActive 门控；conversationList / conversationId 变化时重新注册
    *  （store 侧只是给 ref 赋值，代价可忽略）。 */

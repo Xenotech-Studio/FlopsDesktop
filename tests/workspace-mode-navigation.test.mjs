@@ -20,7 +20,7 @@ for (const platform of ['darwin', 'win32', 'linux']) {
     vm.runInContext(chord + source.slice(start, end), context);
     for (const [key, dir, axis] of [['ArrowUp', -1, 'mode'], ['ArrowDown', 1, 'mode'], ['ArrowLeft', -1, 'tab'], ['ArrowRight', 1, 'tab']]) {
       let prevented = false;
-      handler({ preventDefault: () => { prevented = true; } }, { type: 'keyDown', key, control: true, meta: platform === 'darwin', alt: platform !== 'darwin' });
+      handler({ preventDefault: () => { prevented = true; } }, { type: 'keyDown', key, shift: true, control: false, meta: platform === 'darwin', alt: platform !== 'darwin' });
       assert.equal(prevented, true);
       assert.deepEqual(messages.at(-1), { channel: 'browser:workspace-nav', dir, axis });
     }
@@ -66,5 +66,21 @@ test('browser persisted selection restores memory or first tab', async () => {
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(selected, [['tab.new', expected]]);
     assert.equal(context.selectionRestoreRef.current, null);
+  }
+});
+
+test('browser mirror matches renderer for every modifier combination and arrow', async () => {
+  const { isWorkspaceNavModifier } = await import('../src/utils/navModifiers.js');
+  for (const platform of ['darwin', 'win32', 'linux']) {
+    const context = vm.createContext({ process: { platform } });
+    vm.runInContext(chord, context);
+    for (let bits = 0; bits < 16; bits++) {
+      const input = { meta: !!(bits & 1), control: !!(bits & 2), alt: !!(bits & 4), shift: !!(bits & 8) };
+      const expected = isWorkspaceNavModifier({ metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift }, { isMac: platform === 'darwin' });
+      for (const key of ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']) {
+        assert.equal(context.isWorkspaceNavChord({ ...input, type: 'keyDown', key }), expected);
+        assert.equal(context.isWorkspaceNavChord({ ...input, type: 'keyUp', key }), false);
+      }
+    }
   }
 });

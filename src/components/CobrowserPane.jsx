@@ -1413,7 +1413,7 @@ function OrdinaryCobrowserPane({
     }
   }, [tabs, serverWindows, activeId, sendCmd]);
 
-  /** 按 globalId 选中某个标签（宿主的 ⌘⌃←→ 走到 cobrowser 的某一格时下发）。
+  /** 按 globalId 选中某个标签（宿主的 ⌘⇧←→ 走到 cobrowser 的某一格时下发）。
    *  刻意复用 onTabClick 而不是直接发 tab.activate：本机 / 远端 / 影子三种标签的落点逻辑
    *  （切前台 vs 恢复 session vs 切查看目标）全在那里，绕过去就得把它重写一遍。
    *  经 allTabsRef 现读列表，不进依赖数组 —— 否则每次轮询换新数组都要重建回调。 */
@@ -1429,7 +1429,7 @@ function OrdinaryCobrowserPane({
 
   /** 标签条快照上报给宿主。宿主只在按键那一刻读它，故这里给的是 ref 友好的纯数据 + 一个入口函数。
    *  activeKey 的判据与标签条高亮 (`selected`) 完全一致：必须是本机那一格且 localId 命中 activeId，
-   *  两处口径不同就会出现「高亮在 A、⌘⌃→ 却从 B 开始走」。 */
+   *  两处口径不同就会出现「高亮在 A、⌘⇧→ 却从 B 开始走」。 */
   const onNavStateChangeRef = useRef(onNavStateChange);
   onNavStateChangeRef.current = onNavStateChange;
   useEffect(() => {
@@ -2949,8 +2949,8 @@ function OrdinaryCobrowserPane({
                       驱动的那台执行端能给出这个事实），点一下按原 URL 加载回来，与浏览器丢弃
                       休眠标签后重新加载同理。 */}
               {allTabs.map((t, tabIndex) => {
-                // ⌘⌃ 按住时的快捷键角标（⌘⌃+N 直达）。cobrowser 排在工作区扁平列表最后，
-                // 基数由宿主给，这里只按本地顺序续号 —— 与 ⌘⌃←→ 走的步数天然一致。
+                // ⌘⇧ 按住时的快捷键角标（⌘⇧+N 直达）。cobrowser 排在工作区扁平列表最后，
+                // 基数由宿主给，这里只按本地顺序续号 —— 与 ⌘⇧←→ 走的步数天然一致。
                 // **选中不要求 live**：回落目标可能是影子标签（记录在、实体还没建出来），
                 // 关标签时 UI 会立刻把选中态乐观切过去，而它的实体要等执行端恢复完才回来。
                 // 要求 live 的话，那段时间里这一格照样不高亮 —— 正是要消除的"无选中"空缺。

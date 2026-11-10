@@ -208,7 +208,7 @@ test("单格列表：两个方向都夹死", () => {
   assert.deepEqual(planFlatTabStep(s, -1), { handled: true, tab: null });
 });
 
-// ── 角标序号 / ⌘⌃+N 直达 ─────────────────────────────────────────────────────
+// ── 角标序号 / ⌘⇧+N 直达 ─────────────────────────────────────────────────────
 
 test("角标基数 = 该 mode 第一格在扁平列表里的下标", () => {
   const s = fullState();
@@ -236,31 +236,31 @@ test("角标数字 = base + i + 1，封顶 9", () => {
   assert.equal(flatTabBadgeNumber(-1, 0), null, "mode 不在列表里");
 });
 
-test("角标数字与 ⌘⌃+N 的落点是同一格（同源不漂移）", () => {
+test("角标数字与 ⌘⇧+N 的落点是同一格（同源不漂移）", () => {
   const s = fullState();
-  // cocoder 第 2 个文件：基数 3 → 角标 5 → 按 ⌘⌃+5 应落到它
+  // cocoder 第 2 个文件：基数 3 → 角标 5 → 按 ⌘⇧+5 应落到它
   const badge = flatTabBadgeNumber(flatTabBaseIndex(s, "cocoder"), 1);
   assert.equal(badge, 5);
   assert.equal(planFlatTabJump(s, badge).tab.key, "cocoder:f2");
 });
 
-test("⌘⌃+N 跨模式落点", () => {
+test("⌘⇧+N 跨模式落点", () => {
   const s = fullState({ mode: "coplanner" });
   assert.equal(planFlatTabJump(s, 3).tab.key, "cowriter:d1");
   assert.equal(planFlatTabJump(s, 6).tab.key, "cobrowser:w1");
 });
 
-test("⌘⌃+N 落在当前格上 → 不重复派发", () => {
+test("⌘⇧+N 落在当前格上 → 不重复派发", () => {
   const s = fullState({ mode: "coplanner", coplanner: { ids: ["p1", "p2"], activeId: "p1" } });
   assert.deepEqual(planFlatTabJump(s, 1), { handled: true, tab: null });
 });
 
-test("⌘⌃+N 越界 → 吞键但不动", () => {
+test("⌘⇧+N 越界 → 吞键但不动", () => {
   const s = fullState(); // 共 6 格
   assert.deepEqual(planFlatTabJump(s, 7), { handled: true, tab: null });
 });
 
-test("⌘⌃+N 超出 1..9 或列表空 → 不归我们管", () => {
+test("⌘⇧+N 超出 1..9 或列表空 → 不归我们管", () => {
   assert.deepEqual(planFlatTabJump(fullState(), 0), { handled: false, tab: null });
   assert.deepEqual(planFlatTabJump(fullState(), 10), { handled: false, tab: null });
   assert.deepEqual(planFlatTabJump({ activeModes: [], mode: "default" }, 1), { handled: false, tab: null });

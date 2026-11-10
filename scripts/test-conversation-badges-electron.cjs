@@ -53,7 +53,7 @@ function App(){
 }
 createRoot(document.getElementById('root')).render(<App/>);
 const layer=mountWorkspaceTabBadges(()=>({mode:'cowriter',cowriter:{ids:['doc-a','doc-b'],activeId:'doc-a'}}));
-for(const type of ['keydown','keyup'])window.addEventListener(type,e=>layer.setVisible(isWorkspaceNavModifier(e)&&!e.shiftKey));
+for(const type of ['keydown','keyup'])window.addEventListener(type,e=>layer.setVisible(isWorkspaceNavModifier(e)));
 window.addEventListener('blur',()=>layer.setVisible(false));
 `);
 fs.writeFileSync(path.join(out, 'index.html'), '<meta charset="utf-8"><div id="root"></div><script src="bundle.js"></script>');
@@ -97,14 +97,21 @@ app.whenReady().then(async()=>{
   const geometry=await js('(()=>{const t=document.querySelectorAll(".conversation-tab")[10],b=t.querySelector(".conversation-tab-cmd-badge").getBoundingClientRect(),r=t.getBoundingClientRect(),w=document.querySelector(".conversation-tabs-wrap").getBoundingClientRect();return {offset:b.right-r.right,bottom:b.bottom,clip:w.bottom}})()');assert.ok(Math.abs(geometry.offset-2)<1);assert.ok(geometry.bottom<=geometry.clip+1);
   fs.writeFileSync(${JSON.stringify(art)}+'/'+theme+'-scrolled.png',(await win.webContents.capturePage()).toPNG());
   await key('9');assert.equal(await js('window.active'),'9');
-  await key('Control',{ctrlKey:true});assert.equal((await hints()).length,0);
+  await key('Shift',{shiftKey:true});assert.equal((await hints()).length,0);
   assert.ok(await js('document.querySelectorAll(".workspace-tab-cmd-badge-layer .workspace-tab-cmd-badge").length>0'));
-  await key('ArrowLeft',{ctrlKey:true});assert.equal(await js('window.active'),'9');
+  await key('ArrowLeft',{shiftKey:true});assert.equal(await js('window.active'),'9');
   await key(mac?'Meta':'Alt');assert.ok((await hints()).length);assert.equal(await js('document.querySelectorAll(".workspace-tab-cmd-badge-layer").length'),0);
   await key('Shift',{shiftKey:true});assert.equal((await hints()).length,0);
   await key(mac?'Meta':'Alt', {metaKey:false,altKey:false},'keyup');assert.equal((await hints()).length,0);
   await key(mac?'Meta':'Alt');await js('window.dispatchEvent(new Event("blur"))');await wait();assert.equal((await hints()).length,0);
  }
+ // Chromium input verifies the unchanged conversation bindings, beyond DOM events.
+ const modifiers=mac?['meta']:['alt'];
+ const press=async key=>{win.webContents.sendInputEvent({type:'keyDown',keyCode:key,modifiers});win.webContents.sendInputEvent({type:'keyUp',keyCode:key,modifiers});await wait();};
+ await js('window.setCase(0,false)');
+ for(let n=1;n<=9;n++){await press(String(n));assert.equal(await js('window.active'),String(n-1));}
+ await press('Left');assert.equal(await js('window.active'),'7');
+ await press('Right');assert.equal(await js('window.active'),'8');
  console.log('PASS conversation badges: themes, adjacent dispatch, collapsed, boundaries, numbering, scroll, modifiers, blur');app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1);});
 `);

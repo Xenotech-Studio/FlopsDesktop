@@ -1036,19 +1036,19 @@ function presentedWindow() {
  *
  *  mac 上两种组合都认：⌥⌘I 是 Chrome/Safari 的惯例，⌘⇧I 是右键菜单里那条「检查元素」标注的
  *  （也是 Electron 默认菜单的写法）。用户按哪个都该开，没必要让他记我们选了哪一种。 */
-/** 工作区导航的修饰键：mac 是 ⌘+⌃，其它平台是 Ctrl+Alt。
+/** 工作区导航的修饰键：mac 是 ⌘+⇧，其它平台是 Alt+Shift。
  *
  *  **必须与渲染层 src/utils/navModifiers.js 的 isWorkspaceNavModifier 保持一致**，
  *  否则同一组合键「在网页里认、在 UI 里不认」（或反过来）。这里没法直接复用那个函数：
  *  主进程是 CommonJS 且不过 webpack，而那是 ESM；何况事件形状也不同（Electron 的
- *  before-input-event 给的是 input.meta/.control/.alt，不是 KeyboardEvent 的 metaKey 那套）。
+ *  before-input-event 给的是 input.meta/.control/.alt/.shift，不是 KeyboardEvent 的 metaKey 那套）。
  *  改判据时两处一起改。 */
 function isWorkspaceNavChord(input) {
   if (!input || input.type !== "keyDown") return false;
   const hit =
     process.platform === "darwin"
-      ? input.meta && input.control && !input.alt
-      : input.alt && input.control && !input.meta;
+      ? input.meta && input.shift && !input.control && !input.alt
+      : input.alt && input.shift && !input.control && !input.meta;
   if (!hit) return false;
   return ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(input.key);
 }
@@ -4656,7 +4656,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     reloadPage(win, chord.hard);
   });
 
-  // ⌘⌃← / ⌘⌃→ → 工作区扁平 tab 导航（把四个 coxx 模式当一个整体列表走）。
+  // ⌘⇧← / ⌘⇧→ → 工作区扁平 tab 导航（把四个 coxx 模式当一个整体列表走）。
   //
   // 同 F12 一路的道理：网页里的按键默认全被页面自己吃掉，渲染层挂在 window 上的那份监听
   // 在焦点落进网页时**根本不触发**。不补这一条，用户一点浏览器画面，这个快捷键就哑了 ——

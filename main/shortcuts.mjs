@@ -30,6 +30,24 @@ export const actions = [
       { allowInInput: true },
     ),
   ),
+  // These fixed bindings are handled by the workspace capture listener and
+  // browserView mirror. Declare them here for settings and conflict detection.
+  ...[
+    ["tab.previous", "上一个工作区标签", "ArrowLeft"],
+    ["tab.next", "下一个工作区标签", "ArrowRight"],
+    ["mode.previous", "上一个工作区模式", "ArrowUp"],
+    ["mode.next", "下一个工作区模式", "ArrowDown"],
+    ...Array.from({ length: 9 }, (_, i) => [
+      `tab.jump.${i + 1}`,
+      `直达第 ${i + 1} 个工作区标签`,
+      String(i + 1),
+    ]),
+  ].map(([id, title, key]) =>
+    action(`workspace.nav.${id}`, title, `Nav+Shift+${key}`, "chat", "工作区导航", {
+      fixedBinding: true,
+      allowInInput: true,
+    }),
+  ),
   ...Array.from({ length: 3 }, (_, i) =>
     action(
       `workspace.tab.select.${i + 1}`,
@@ -167,6 +185,8 @@ export function validateOverrides(value) {
       binding.length > 100
     )
       throw new Error(`无效动作或键位：${id}`);
+    if (actions.find((a) => a.id === id)?.fixedBinding)
+      throw new Error(`工作区导航键位固定：${id}`);
     if (binding) {
       if (binding.trim().split(/\s+/).length > 2)
         throw new Error("最多支持两段快捷键");

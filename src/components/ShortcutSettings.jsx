@@ -175,14 +175,14 @@ export default function ShortcutSettings() {
                 <button
                   className="app-update-check-btn"
                   type="button"
-                  disabled={!ready || busy}
+                  disabled={!ready || busy || a.fixedBinding}
                   onClick={() => {
                     setRecording(a.id);
                     setDraft("");
                     setMessage("");
                   }}
                 >
-                  修改
+                  {a.fixedBinding ? "固定键位" : "修改"}
                 </button>
                 <button
                   className="app-update-check-btn"

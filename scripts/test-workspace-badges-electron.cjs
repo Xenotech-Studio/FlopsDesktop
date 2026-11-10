@@ -90,6 +90,7 @@ for (const theme of ['light','dark']) {
   for (const mode of ['coplanner','cowriter','cocoder','cobrowser']) {
     await run('Object.values(window.state).forEach(v=>{if(v&&v.ids){v.ids=v.ids.slice(0,2);v.activeId=v.ids[0]}});window.state['+JSON.stringify(mode)+'].ids=Array.from({length:12},(_,i)=>"tab-"+i);window.state['+JSON.stringify(mode)+'].activeId="tab-8";window.renderMode('+JSON.stringify(mode)+');document.querySelector(".cowriter-doc-tabs").style.width="700px";document.querySelector(".cowriter-doc-tabs-scroll").style.width="700px";document.querySelector(".cowriter-doc-tabs-scroll").scrollLeft=310');
     await tick();
+    win.webContents.sendInputEvent({type:'keyDown',keyCode:'Shift',modifiers:navModifiers});await tick();
     const result = await run('Array.from(document.querySelectorAll(".workspace-tab-cmd-badge-layer > span"),b=>({number:b.dataset.number,direction:b.dataset.direction,rect:b.getBoundingClientRect().toJSON(),svg:!!b.querySelector("svg")}))');
     assert(result.every(b=>!b.number||Number(b.number)<=9), '超过 9 的格子不该有数字角标');
     assert.equal(result.filter(b=>b.direction==='left').length,1);
@@ -118,7 +119,7 @@ for (const theme of ['light', 'dark']) {
     for (const [index, mode] of ['coplanner','cowriter','cocoder','cobrowser'].entries()) {
       await run('document.documentElement.dataset.theme='+JSON.stringify(theme)+';window.switcherVariant='+JSON.stringify(variant === 'collapsed' ? 'auto' : variant)+';document.querySelector(".cowriter-flowdoc-tree-panel-header-slot").style.width='+JSON.stringify(variant === 'auto' ? '360px' : '200px')+';window.state.activeModes=["coplanner","cowriter","cocoder","cobrowser"];window.renderMode('+JSON.stringify(mode)+')');
       if (variant === 'menu' && !(await run('!!document.querySelector(".cowriter-doc-mode-menu")'))) await run('document.querySelector(".cowriter-doc-catalog-inline-btn").click()');
-      win.webContents.sendInputEvent({type:'keyDown',keyCode:'Control',modifiers:navModifiers});await tick();
+      win.webContents.sendInputEvent({type:'keyDown',keyCode:'Shift',modifiers:navModifiers});await tick();
       await run('Promise.all(document.getAnimations().map(a=>a.finished.catch(()=>{})))');await tick();
       const hints=await run('Array.from(document.querySelectorAll(".workspace-tab-cmd-badge-layer > [data-workspace-mode]"),b=>[b.dataset.workspaceMode,b.dataset.direction])');
       const expected=[];const modes=['coplanner','cowriter','cocoder','cobrowser'];
@@ -142,7 +143,7 @@ for (const theme of ['light','dark']) for (const variant of ['auto','collapsed',
   for (const [index,mode] of modes.entries()) for (const edge of ['first','last']) {
     await run('document.documentElement.dataset.theme='+JSON.stringify(theme)+';window.switcherVariant='+JSON.stringify(variant==='collapsed'?'auto':variant)+';document.querySelector(".cowriter-flowdoc-tree-panel-header-slot").style.width='+JSON.stringify(variant==='auto'?'360px':'200px')+';window.state.activeModes='+JSON.stringify(modes)+';for(const m of window.state.activeModes)window.state[m]={ids:[m+"-a",m+"-b",m+"-c"],activeId:m+"-b"};window.state['+JSON.stringify(mode)+'].activeId='+JSON.stringify(mode+(edge==='first'?'-a':'-c'))+';window.renderMode('+JSON.stringify(mode)+');document.querySelector(".cowriter-doc-tabs-scroll").style.width="700px";document.querySelectorAll(".cowriter-doc-tab-segment").forEach(t=>t.style.width="140px")');
     if(variant==='menu' && !(await run('!!document.querySelector(".cowriter-doc-mode-menu")'))) await run('document.querySelector(".cowriter-doc-catalog-inline-btn").click()');
-    win.webContents.sendInputEvent({type:'keyDown',keyCode:'Control',modifiers:navModifiers});await tick();
+    win.webContents.sendInputEvent({type:'keyDown',keyCode:'Shift',modifiers:navModifiers});await tick();
     await run('Promise.all(document.getAnimations().map(a=>a.finished.catch(()=>{})))');await tick();
     const delta=edge==='first'?-1:1,target=modes[index+delta];
     const hints=await run('Array.from(document.querySelectorAll(".workspace-tab-cmd-badge-layer > [data-workspace-mode]"),b=>({mode:b.dataset.workspaceMode,direction:b.dataset.direction,tabDirection:b.dataset.tabDirection,arrows:b.querySelectorAll("svg").length,divider:getComputedStyle(b.lastElementChild,"::before").content}))');
@@ -177,7 +178,7 @@ for (const theme of ['light', 'dark']) {
     if (variant === 'menu') {
       await run('document.querySelector(".cowriter-doc-catalog-inline-btn").click()'); await tick();
     }
-    win.webContents.sendInputEvent({type:'keyDown',keyCode:'Control',modifiers:navModifiers}); await tick();
+    win.webContents.sendInputEvent({type:'keyDown',keyCode:'Shift',modifiers:navModifiers}); await tick();
     const hints=await run('Array.from(document.querySelectorAll(".workspace-tab-cmd-badge-layer > [data-workspace-mode]"),b=>{const t=document.querySelector("button[data-workspace-mode="+b.dataset.workspaceMode+"]");const r=b.getBoundingClientRect(),tr=t.getBoundingClientRect();return {mode:b.dataset.workspaceMode,direction:b.dataset.direction,number:b.dataset.number,right:r.right,bottom:r.bottom,targetRight:tr.right,targetBottom:tr.bottom,divider:getComputedStyle(b.firstElementChild,"::before").content,hit:document.elementFromPoint(tr.right-5,tr.bottom-5)?.closest("button")===t}})');
     assert.deepEqual(hints.map(({mode,direction})=>({mode,direction})),[{mode:'coplanner',direction:'up'},{mode:'cocoder',direction:'down'}]);
     for(const hint of hints){assert.equal(hint.number,'');assert.equal(hint.right,hint.targetRight+3);assert.equal(hint.bottom,hint.targetBottom+3);assert.equal(hint.divider,'none');assert(hint.hit,'badge must not intercept pointer hit testing');}
@@ -189,12 +190,12 @@ for (const theme of ['light', 'dark']) {
     await run('document.querySelector("button[data-workspace-mode=cocoder]").click()'); await tick();
     assert.equal(await run('window.state.mode'),'cocoder');
     if(variant==='menu') assert.equal(await run('document.querySelectorAll(".workspace-tab-cmd-badge-layer > [data-workspace-mode]").length'),0);
-    win.webContents.sendInputEvent({type:'keyUp',keyCode:'Control',modifiers:[]}); await tick();
+    win.webContents.sendInputEvent({type:'keyUp',keyCode:'Shift',modifiers:[]}); await tick();
     assert.equal(await run('document.querySelectorAll(".workspace-tab-cmd-badge-layer").length'),0);
   }
 }
 await run('window.switcherVariant="none";window.renderMode("coplanner")');
-win.webContents.sendInputEvent({type:'keyDown',keyCode:'Control',modifiers:navModifiers});await tick();
+win.webContents.sendInputEvent({type:'keyDown',keyCode:'Shift',modifiers:navModifiers});await tick();
 assert.deepEqual(await run('Array.from(document.querySelectorAll(".workspace-tab-cmd-badge-layer > [data-workspace-mode]"),b=>[b.dataset.workspaceMode,b.dataset.direction])'),[['cowriter','down']]);
 await run('window.renderMode("cobrowser")');await tick();
 assert.deepEqual(await run('Array.from(document.querySelectorAll(".workspace-tab-cmd-badge-layer > [data-workspace-mode]"),b=>[b.dataset.workspaceMode,b.dataset.direction])'),[['cocoder','up']]);
@@ -205,12 +206,24 @@ assert.equal(await run('document.querySelectorAll(".workspace-tab-cmd-badge-laye
 `;
 
 fs.writeFileSync(path.join(out, 'electron.cjs'), `
-const {app,BrowserWindow}=require('electron'),fs=require('fs'),assert=require('assert/strict');const navModifiers=process.platform==='darwin'?['meta','control']:['control','alt'];app.disableHardwareAcceleration();app.setPath('userData',${JSON.stringify(out)});
+const {app,BrowserWindow}=require('electron'),fs=require('fs'),assert=require('assert/strict');const navModifiers=process.platform==='darwin'?['meta','shift']:['alt','shift'];app.disableHardwareAcceleration();app.setPath('userData',${JSON.stringify(out)});
 app.whenReady().then(async()=>{const win=new BrowserWindow({show:true,width:800,height:400,webPreferences:{backgroundThrottling:false}});await win.loadFile(${JSON.stringify(path.join(out, 'index.html'))});const run=async s=>{try{return await win.webContents.executeJavaScript(s)}catch(e){console.error('Renderer command failed:',s);throw e}};const tick=()=>run('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
 try{for(const theme of ['light','dark']){await run('document.documentElement.dataset.theme='+JSON.stringify(theme));for(let round=0;round<3;round++)for(const mode of ['coplanner','cowriter','cocoder','cobrowser']){await run('window.renderMode('+JSON.stringify(mode)+')');await tick();const before=await run('(()=>{const b=document.querySelector(".workspace-tab-cmd-badge-layer span"),t=document.querySelector("[data-'+(mode==='cowriter'?'cowriter-doc':mode==='cocoder'?'cocoder':mode==='cobrowser'?'cobrowser':'coplanner')+'-tab]");return {text:b.textContent,b:b.getBoundingClientRect().toJSON(),t:t.getBoundingClientRect().toJSON(),flat:window.flat(),jump:window.jump(Number(b.textContent))}})()');assert.equal(before.jump.tab.id,before.flat[Number(before.text)-1].id);assert.equal(before.text,String(['coplanner','cowriter','cocoder','cobrowser'].indexOf(mode)*2+1));assert.equal(before.b.bottom,before.t.bottom+3);await run('document.querySelector(".cowriter-doc-tabs-scroll").scrollLeft=100');await tick();const after=await run('document.querySelector(".workspace-tab-cmd-badge-layer span").getBoundingClientRect().right');assert(after<before.b.right);if(round===2){fs.writeFileSync(${JSON.stringify(art)}+'/'+mode+'-'+theme+'.png',(await win.webContents.capturePage()).toPNG())}}}await run('(()=>{for(let n=1;n<=8;n++){const jump=window.jump(n);if(jump.tab.key!==window.flat()[n-1].key)throw Error("digit mismatch")}window.state.cobrowser.ids.push("ninth","tenth");window.renderMode("cobrowser");document.querySelector(".cowriter-doc-tabs").style.width="650px";document.querySelector(".cowriter-doc-tabs-scroll").style.width="650px";})()');await tick();assert((await run('Array.from(document.querySelectorAll(".workspace-tab-cmd-badge-layer > span"),e=>Number(e.dataset.number||0))')).every(n=>n<=9));${extendedChecks}
 ${adjacencyChecks}
 ${modeChecks}
 ${boundaryChecks}
+await run('window.state.activeModes=["coplanner"];window.state.coplanner={ids:Array.from({length:9},(_,i)=>"digit-"+(i+1)),activeId:"digit-1"};window.renderMode("coplanner")');
+for(let n=1;n<=9;n++){
+ win.webContents.sendInputEvent({type:'keyDown',keyCode:String(n),modifiers:navModifiers});await tick();
+ assert.equal(await run('window.state.coplanner.activeId'),'digit-'+n);
+}
+for(const released of ['Shift',process.platform==='darwin'?'Meta':'Alt']){
+ win.webContents.sendInputEvent({type:'keyDown',keyCode:'Shift',modifiers:navModifiers});await tick();
+ assert.equal(await run('document.body.classList.contains("workspace-tab-cmd-badge-on")'),true);
+ win.webContents.sendInputEvent({type:'keyUp',keyCode:released,modifiers:released==='Shift'?navModifiers.filter(m=>m!=='shift'):['shift']});await tick();
+ assert.equal(await run('document.body.classList.contains("workspace-tab-cmd-badge-on")'),false);
+ assert.equal(await run('document.querySelectorAll(".workspace-tab-cmd-badge-layer").length'),0);
+}
 await run('window.badges.setVisible(false)');assert.equal(await run('document.querySelectorAll(".workspace-tab-cmd-badge-layer").length'),0);console.log('PASS: four modes, two themes, repeated switching, scrolling, protrusion and cleanup');app.exit(0)}catch(e){console.error(e);app.exit(1)}});
 `);
 require('webpack')({
