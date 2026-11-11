@@ -1226,8 +1226,11 @@ class RuntimeService:
         session = self.store.load()
         if not session:
             raise RuntimeErrorResponse(401, "Not logged in")
-        if not session.device_id:
-            config = self.config_store.load()
+        config = self.config_store.load()
+        if session.device_id != config["device_id"]:
+            # config.json 是权威源，session.json 只是登录时的派生副本：不等就以 config 为准。
+            # 判据不能只看「空」——非空但过期的副本（config 被重建/手改后）否则永不纠正，
+            # 会让 executor 注册表与 presence 把同一台机器记成两台。
             session.device_id = config["device_id"]
             self.store.save(session)
         return session
@@ -1538,8 +1541,9 @@ class RuntimeService:
         session = self.store.load()
         if not session:
             return {"ok": False, "session": None}
-        if not session.device_id:
-            cfg = self.config_store.load()
+        cfg = self.config_store.load()
+        if session.device_id != cfg["device_id"]:
+            # 同 _load_session_or_raise：以 config.json 的权威值单向覆盖 session 副本。
             session.device_id = cfg["device_id"]
             self.store.save(session)
         return {"ok": True, "session": session.to_dict()}
