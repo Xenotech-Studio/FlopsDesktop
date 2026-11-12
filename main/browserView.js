@@ -44,6 +44,7 @@ const { HistoryStore } = require('./cobrowserHistory');
 const { bindHistory } = require('./cobrowserHistoryNavigation');
 const { createNavigation, navigationOverlay, navigationFailure } = require('./cobrowserNavigation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
+const { installPageNavigationRelay } = require('./pageNavigationRelay');
 const historyContext = new AsyncLocalStorage();
 let browserHistory = null; // Resolve userData after main.js has set the application name.
 let historyLifecycleInstalled = false;
@@ -1036,23 +1037,6 @@ function presentedWindow() {
  *
  *  mac 上两种组合都认：⌥⌘I 是 Chrome/Safari 的惯例，⌘⇧I 是右键菜单里那条「检查元素」标注的
  *  （也是 Electron 默认菜单的写法）。用户按哪个都该开，没必要让他记我们选了哪一种。 */
-/** 工作区导航的修饰键：mac 是 ⌘+⌃，其它平台是 Ctrl+Alt。
- *
- *  **必须与渲染层 src/utils/navModifiers.js 的 isWorkspaceNavModifier 保持一致**，
- *  否则同一组合键「在网页里认、在 UI 里不认」（或反过来）。这里没法直接复用那个函数：
- *  主进程是 CommonJS 且不过 webpack，而那是 ESM；何况事件形状也不同（Electron 的
- *  before-input-event 给的是 input.meta/.control/.alt，不是 KeyboardEvent 的 metaKey 那套）。
- *  改判据时两处一起改。 */
-function isWorkspaceNavChord(input) {
-  if (!input || input.type !== "keyDown") return false;
-  const hit =
-    process.platform === "darwin"
-      ? input.meta && input.control && !input.alt
-      : input.alt && input.control && !input.meta;
-  if (!hit) return false;
-  return ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(input.key);
-}
-
 function isDevToolsChord(input) {
   if (!input || input.type !== "keyDown" || input.isAutoRepeat) return false;
   if (input.key === "F12") return true;
@@ -4191,6 +4175,7 @@ function browserPagePreferences() {
     preload: path.join(__dirname, "..", "bridge", "cobrowserWebApiPreload.js"),
     contextIsolation: true,
     nodeIntegration: false,
+    nodeIntegrationInSubFrames: true, // sandboxed preload also protects editable iframe focus
     sandbox: true,
     disableHtmlFullscreenWindowResize: true,
     backgroundThrottling: true,
@@ -4457,10 +4442,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const top = event.senderFrame === wc.mainFrame;
     const sources = [];
     if (!presentingConvForWindow(win.id) && !win._frameStream) sources.push(DEFER_PLAYBACK_JS);
-    if (win._dialogUsers || win._frameStream || convs.get(win.ownerConversationId)?._agentCmdInFlight) sources.push(DIALOG_OVERRIDE_JS(win._dialogNonce));
+    const dialog = win._dialogUsers || win._frameStream || convs.get(win.ownerConversationId)?._agentCmdInFlight
+      ? DIALOG_OVERRIDE_JS(win._dialogNonce) : "";
     // Discovery is public; method execution retains its own origin/scope checks.
     const webApi = top && !!originOfUrl(event.senderFrame.url);
-    event.returnValue = { isolated: newDocumentScripts(win).join(";\n"), source: sources.join(";\n"), webApi: webApi ? WEB_API_JS(win._dialogNonce) : "" };
+    event.returnValue = { isolated: newDocumentScripts(win).join(";\n"), source: sources.join(";\n"), dialog, webApi: webApi ? WEB_API_JS(win._dialogNonce) : "" };
   });
   try {
     wc.setUserAgent(buildChromeUserAgent());
@@ -4631,6 +4617,27 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("dom-ready", () => releasePresentedPlayback(win));
   wc.on("did-frame-finish-load", () => releasePresentedPlayback(win));
 
+  // Chromium reports Ctrl+wheel intent; the renderer owns the menu's zoom ladder.
+  // Manual mode prevents Chromium from applying a second, per-origin zoom step.
+  wc.setZoomMode("manual");
+  const zoomShortcut = (direction) => {
+    if (!["in", "out", "reset"].includes(direction)) return;
+    const groupKey = presentingConvKeyForWindow(win.id);
+    if (!groupKey) return;
+    getMainWindow()?.webContents?.send("browser:zoom-shortcut", { groupKey, windowId: win.id, direction });
+  };
+  wc.on("zoom-changed", (_event, direction) => zoomShortcut(direction));
+  wc.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown" || !(input.control || input.meta) || input.key !== "0") return;
+    event.preventDefault();
+    zoomShortcut("reset");
+  });
+  // Chromium's wheel zoom gesture uses Ctrl. The isolated preload adds Command-only
+  // wheel support, scoped to this guest (including its subframes).
+  wc.on("ipc-message", (_event, channel, direction) => {
+    if (channel === "browser:zoom-shortcut") zoomShortcut(direction);
+  });
+
   // F12 / ⌥⌘I / Ctrl+Shift+I → 开这一页的 devtools。
   //
   // **必须走 before-input-event**：网页里的按键默认全被页面自己吃掉，主进程收不到；而这条钩子
@@ -4655,27 +4662,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     reloadPage(win, chord.hard);
   });
 
-  // ⌘⌃← / ⌘⌃→ → 工作区扁平 tab 导航（把四个 coxx 模式当一个整体列表走）。
-  //
-  // 同 F12 一路的道理：网页里的按键默认全被页面自己吃掉，渲染层挂在 window 上的那份监听
-  // 在焦点落进网页时**根本不触发**。不补这一条，用户一点浏览器画面，这个快捷键就哑了 ——
-  // 而 cobrowser 恰恰是整体列表里的一员，「走进去就出不来」是最难受的一种坏法。
-  //
-  // 这里只负责「截下来 + 转发」，往哪走由渲染层那份唯一的 stepWorkspaceFlatTab 决定，
-  // 主进程不复制一份列表逻辑（它也看不到 cowriter/coplanner/cocoder 的打开项）。
-  wc.on("before-input-event", (event, input) => {
-    if (!isWorkspaceNavChord(input)) return;
-    event.preventDefault();
-    try {
-      const mw = getMainWindow();
-      if (mw && mw.webContents && !mw.webContents.isDestroyed()) {
-        mw.webContents.send("browser:workspace-nav", {
-          dir: input.key === "ArrowLeft" || input.key === "ArrowUp" ? -1 : 1,
-          axis: input.key === "ArrowUp" || input.key === "ArrowDown" ? "mode" : "tab",
-        });
-      }
-    } catch (_e) {}
-  });
+  // DOM capture in the isolated preload decides editability synchronously. A
+  // before-input-event handler cannot inspect the focused DOM without an async
+  // round trip (and preventing first would already break native text editing).
+  installPageNavigationRelay(wc, () => getMainWindow()?.webContents);
 
   // 外壳那一侧的同款快捷键（焦点还在 React UI 上时兜底）。挂一次即可，WeakSet 去重。
   ensureShellDevToolsShortcut();

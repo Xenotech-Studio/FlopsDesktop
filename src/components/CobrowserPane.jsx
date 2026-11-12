@@ -1,4 +1,6 @@
+import { ZOOM_LADDER, ZOOM_DEFAULT, nextZoom } from "../lib/cobrowserZoom.mjs";
 import ExternalReferenceCard from "./ExternalReferenceCard";
+import { dialogForCard } from '../../main/cobrowserDialogPresentation';
 import CobrowserNavigationStatus, { hasNavigationStatus, CobrowserNavigationNotice } from './CobrowserNavigationStatus';
 import { olderNavigation, mergeNavigationTabs } from '../../main/cobrowserNavigationProjection';
 import useBrowserAddress from '../lib/useBrowserAddress';
@@ -79,23 +81,6 @@ function pickFallbackTab(closed, list, closingGids) {
   for (let k = i - 1; k >= 0; k--) if (usable(list[k])) return list[k];
   for (let k = i + 1; k < list.length; k++) if (usable(list[k])) return list[k];
   return null;
-}
-/** 显示比例档位（page zoom）。<1 = 缩小 → 网页按更宽视口重排、窄面板里看到更多内容。
- *  与主进程 settings.normalizeCobrowserZoom 的 [0.25,1.5] clamp 相容。 */
-const ZOOM_LADDER = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25];
-const ZOOM_DEFAULT = 1.0;
-/** 找到 ladder 里最接近 z 的下标（用于 −/+ 步进定位起点）。 */
-function nearestZoomIndex(z) {
-  let best = 0;
-  let bestD = Infinity;
-  for (let i = 0; i < ZOOM_LADDER.length; i += 1) {
-    const d = Math.abs(ZOOM_LADDER[i] - z);
-    if (d < bestD) {
-      bestD = d;
-      best = i;
-    }
-  }
-  return best;
 }
 /** 标签拖拽的自定义 MIME：只认本组件发起的拖拽，页面级的文件拖入不受影响。 */
 const TAB_DRAG_MIME = "application/x-flops-cobrowser-tab";
@@ -515,13 +500,10 @@ function OrdinaryCobrowserPane({
   const remoteDefaultPage = isCross && isDefaultPageTab(activeTab);
   const legacyDefaultPage = isDefaultPageTab(activeTab) && activeTab?.special !== "newtab";
 
-  /** 页面弹出的 JS 对话框（alert/confirm）。
-   *
-   *  **为什么必须画在这里**：主进程用 CDP 的 Page 域接管了对话框（不接管的话原生模态会阻塞
-   *  渲染器，agent 之后每条命令都超时）。接管的副作用是**原生弹窗不再出现，人也看不见了** ——
-   *  所以面板必须把它渲染出来，否则就成了「为了让 agent 能处理，把人的能力一起砍掉」。
-   *  人点这里的按钮和 agent 调 local_browser_handle_dialog 走的是同一条 dialog.handle 命令。 */
-  const pendingDialog = activeTab?.pendingDialog || null;
+  // Only override requests belong to this card. CDP native-dialog observation
+  // does not suppress the native sheet; mirroring it here caused two dialogs.
+  // This same ownership gate controls occlusion, input blocking and Escape.
+  const pendingDialog = dialogForCard(activeTab?.pendingDialog);
 
   const dialogKey = pendingDialog ? String(pendingDialog.requestId || pendingDialog.at || "1") : "";
 
@@ -955,6 +937,7 @@ function OrdinaryCobrowserPane({
 
   // ── 地址栏「⋮」菜单：显示比例（page zoom，跨对话共享）+ 「设置…」入口。 ─────────
   const [zoom, setZoomState] = useState(ZOOM_DEFAULT);
+  const zoomRef = useRef(zoom);
   const [moreMenu, setMoreMenu] = useState(null); // { placement: { top, right } } | null
   const moreMenuRef = useRef(null);
   const moreBtnRef = useRef(null);
@@ -1090,7 +1073,10 @@ function OrdinaryCobrowserPane({
       try {
         const res = await api?.getCobrowserZoom?.();
         const z = Number(res && res.zoom);
-        if (alive && Number.isFinite(z) && z > 0) setZoomState(z);
+        if (alive && Number.isFinite(z) && z > 0) {
+          zoomRef.current = z;
+          setZoomState(z);
+        }
       } catch (_e) {}
     })();
     return () => {
@@ -1144,6 +1130,7 @@ function OrdinaryCobrowserPane({
     (next) => {
       const z = Math.min(1.5, Math.max(0.25, Math.round(Number(next) * 100) / 100));
       if (!Number.isFinite(z) || z <= 0) return;
+      zoomRef.current = z;
       setZoomState(z);
       void (async () => {
         try {
@@ -1158,12 +1145,29 @@ function OrdinaryCobrowserPane({
   );
   const stepZoom = useCallback(
     (dir) => {
-      const idx = nearestZoomIndex(zoom);
-      const nextIdx = Math.min(ZOOM_LADDER.length - 1, Math.max(0, idx + dir));
-      applyZoom(ZOOM_LADDER[nextIdx]);
+      applyZoom(nextZoom(zoomRef.current, dir));
     },
-    [zoom, applyZoom],
+    [applyZoom],
   );
+  // Only the pane presenting the guest consumes its shortcut; zoom broadcasts stay global.
+  useEffect(() => browser?.onZoomShortcut?.((d) => {
+    if (!paneActive || isCross || d?.groupKey !== myGroupKey || d?.windowId !== activeId) return;
+    if (d.direction === "reset") applyZoom(ZOOM_DEFAULT);
+    else stepZoom(d.direction);
+  }), [browser, paneActive, isCross, myGroupKey, activeId, applyZoom, stepZoom]);
+
+  useEffect(() => {
+    if (!paneActive) return undefined;
+    const onKey = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key !== "0") return;
+      e.preventDefault();
+      e.stopPropagation();
+      applyZoom(ZOOM_DEFAULT);
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [paneActive, applyZoom]);
+
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
 
@@ -1415,7 +1419,7 @@ function OrdinaryCobrowserPane({
     }
   }, [tabs, serverWindows, activeId, sendCmd]);
 
-  /** 按 globalId 选中某个标签（宿主的 ⌘⌃←→ 走到 cobrowser 的某一格时下发）。
+  /** 按 globalId 选中某个标签（宿主的 ⌘⇧←→ 走到 cobrowser 的某一格时下发）。
    *  刻意复用 onTabClick 而不是直接发 tab.activate：本机 / 远端 / 影子三种标签的落点逻辑
    *  （切前台 vs 恢复 session vs 切查看目标）全在那里，绕过去就得把它重写一遍。
    *  经 allTabsRef 现读列表，不进依赖数组 —— 否则每次轮询换新数组都要重建回调。 */
@@ -1431,7 +1435,7 @@ function OrdinaryCobrowserPane({
 
   /** 标签条快照上报给宿主。宿主只在按键那一刻读它，故这里给的是 ref 友好的纯数据 + 一个入口函数。
    *  activeKey 的判据与标签条高亮 (`selected`) 完全一致：必须是本机那一格且 localId 命中 activeId，
-   *  两处口径不同就会出现「高亮在 A、⌘⌃→ 却从 B 开始走」。 */
+   *  两处口径不同就会出现「高亮在 A、⌘⇧→ 却从 B 开始走」。 */
   const onNavStateChangeRef = useRef(onNavStateChange);
   onNavStateChangeRef.current = onNavStateChange;
   useEffect(() => {
@@ -2036,7 +2040,10 @@ function OrdinaryCobrowserPane({
     if (!browser || typeof browser.onZoom !== "function") return undefined;
     return browser.onZoom((d) => {
       const z = Number(d && d.zoom);
-      if (Number.isFinite(z) && z > 0) setZoomState(z);
+      if (Number.isFinite(z) && z > 0) {
+        zoomRef.current = z;
+        setZoomState(z);
+      }
     });
   }, [browser]);
 
@@ -2425,12 +2432,23 @@ function OrdinaryCobrowserPane({
   );
   const onCanvasWheel = useCallback(
     (e) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        if (e.deltaY) stepZoom(e.deltaY < 0 ? 1 : -1);
+        return;
+      }
       if (remoteDefaultPage || pendingFocus || !activeId) return;
       const { x, y } = canvasToPage(e);
       relay("input.scroll", { windowId: activeId, x, y, dx: e.deltaX, dy: e.deltaY });
     },
-    [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId],
+    [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId, stepZoom],
   );
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!isCross || !canvas) return undefined;
+    canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onCanvasWheel);
+  }, [isCross, onCanvasWheel]);
   const onCanvasKeyDown = useCallback(
     (e) => {
       e.preventDefault();
@@ -2951,8 +2969,8 @@ function OrdinaryCobrowserPane({
                       驱动的那台执行端能给出这个事实），点一下按原 URL 加载回来，与浏览器丢弃
                       休眠标签后重新加载同理。 */}
               {allTabs.map((t, tabIndex) => {
-                // ⌘⌃ 按住时的快捷键角标（⌘⌃+N 直达）。cobrowser 排在工作区扁平列表最后，
-                // 基数由宿主给，这里只按本地顺序续号 —— 与 ⌘⌃←→ 走的步数天然一致。
+                // ⌘⇧ 按住时的快捷键角标（⌘⇧+N 直达）。cobrowser 排在工作区扁平列表最后，
+                // 基数由宿主给，这里只按本地顺序续号 —— 与 ⌘⇧←→ 走的步数天然一致。
                 // **选中不要求 live**：回落目标可能是影子标签（记录在、实体还没建出来），
                 // 关标签时 UI 会立刻把选中态乐观切过去，而它的实体要等执行端恢复完才回来。
                 // 要求 live 的话，那段时间里这一格照样不高亮 —— 正是要消除的"无选中"空缺。
@@ -3210,6 +3228,8 @@ function OrdinaryCobrowserPane({
 
       {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
       {(!isCross || !crossOffline) && <CobrowserNavigationNotice navigation={activeTab?.navigation} onStop={() => navAction('stop')} />}
+      {isCross && !crossOffline && activeTab?.pendingDialog?.via === 'cdp' &&
+        <div className="cobrowser-navigation-notice" role="status">执行设备上有原生网页对话框，请在执行设备上处理；这里不会重复弹出确认卡。</div>}
       <div className="cobrowser-viewport-wrap">
         {(!isCross || !crossOffline) && <CobrowserNavigationStatus navigation={activeTab?.navigation}
           device={isCross ? crossDeviceName : '本机'} onRetry={() => navAction('reload')}
@@ -3342,7 +3362,6 @@ function OrdinaryCobrowserPane({
               tabIndex={remoteDefaultPage || hasNavigationStatus(activeTab?.navigation) ? -1 : 0}
               onMouseDown={onCanvasClick}
               onContextMenu={(e) => e.preventDefault()}
-              onWheel={onCanvasWheel}
               onKeyDown={onCanvasKeyDown}
             />
             {/* 没有活窗口：如实说明，而不是干瞪一块空画布。

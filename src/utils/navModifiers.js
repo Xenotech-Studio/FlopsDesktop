@@ -8,19 +8,19 @@
  * ── 最终形态 ──────────────────────────────────────────────────────────────────
  *                    mac                 Windows / Linux
  *   对话层        ⌘ + N / ⌘ + ←→        Alt + N / Alt + ←→
- *   工作区层      ⌘⌃ + N / ⌘⌃ + ←→      Ctrl+Alt + N / Ctrl+Alt + ←→
+ *   工作区层      ⌘⇧ + N / ←→ / ↑↓     Alt+Shift + N / ←→ / ↑↓
  *
  * Windows 用 Alt 而不是 Ctrl 做对话层，是为了让键位的**物理位置**与 mac 的 Command 对齐
  * （Alt 就在空格左边那颗），肌肉记忆两平台一致。
  *
  * ── 为什么互斥成立 ────────────────────────────────────────────────────────────
- * 工作区层总是比对话层**多按一颗**：mac 多 ⌃、Windows 多 Ctrl。所以对话层必须**显式排掉**
+ * 工作区层总是比对话层**多按一颗**：两平台都多 Shift。所以对话层必须**显式排掉**
  * 那颗多出来的键，否则工作区的组合会连带命中对话层（工作区含 ⌘/Alt，正是对话层要的那颗）。
  * 下面两个函数各自的 `!` 条件就是干这个的，改任何一边都要回头看另一边。
  * 单测里有一张全组合矩阵钉死「任何一次按键最多命中一层」。
  *
- * 主进程 main/browserView.js 另有一份镜像实现（网页内按键转发用），那边是 CommonJS、不过
- * webpack，事件形状也不同（input.meta/.control/.alt）。改判据时两处一起改。
+ * bridge/cobrowserWebApiPreload.js 的网页捕获监听有镜像判据（沙箱 preload 无法 import ESM）。
+ * 改判据时两处一起改；tests/workspace-mode-navigation.test.mjs 校验全矩阵。
  *
  * 本文件零依赖、纯函数，可直接 node --test。
  */
@@ -43,38 +43,35 @@ function resolveIsMac(opts) {
 /**
  * **对话层**（切换已打开对话：⌘/Alt + 数字、⌘/Alt + ←→）。
  *
- * mac 排 ⌃、Windows 排 Ctrl —— 那是工作区层多出来的那颗，不排就会两层同时命中。
- * Windows 上这一条还顺带挡住 AltGr：AltGr 会同时报 ctrl+alt，带 ctrl 就不算对话层，
+ * 两平台都排 Shift —— 那是工作区层多出来的那颗，不排就会两层同时命中。
+ * Windows 上保留 Control 排除条件来挡住 AltGr：AltGr 会同时报 ctrl+alt，带 ctrl 就不算对话层，
  * 于是打字时的 AltGr+数字 不会误跳对话。
- * 两边都排 shift 之外的多余修饰键，避免误吃更长的组合。
+ * 两边都排 Control 和另一平台的主修饰键，避免误吃更长的组合。
  *
- * @param {KeyboardEvent|{metaKey:boolean,ctrlKey:boolean,altKey:boolean}} e
+ * @param {KeyboardEvent|{metaKey:boolean,ctrlKey:boolean,altKey:boolean,shiftKey:boolean}} e
  * @param {{isMac?: boolean}} [opts] 显式指定平台（单测用；缺省按运行环境判断）
  */
 export function isConversationNavModifier(e, opts) {
   if (!e) return false;
   return resolveIsMac(opts)
-    ? !!(e.metaKey && !e.ctrlKey && !e.altKey)
-    : !!(e.altKey && !e.ctrlKey && !e.metaKey);
+    ? !!(e.metaKey && !e.shiftKey && !e.ctrlKey && !e.altKey)
+    : !!(e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey);
 }
 
 /**
- * **工作区层**（coxx 扁平 tab 列表：⌘⌃ / Ctrl+Alt + 数字、+ ←→）。
+ * **工作区层**（coxx 扁平 tab 列表：⌘⇧ / Alt+Shift + 数字、+ ←→）。
  *
- * 为什么不是 ⌘⇧：那一版和系统快捷键撞得太狠（截图选区、输入法切换等一大片都在 ⌘⇧ 上）。
- * 裸 ⌘ 也不行，那是对话层。
+ * 两平台都必须按住 Shift，并排除 Control（包括 Windows AltGr）。
+ * 系统截图与输入语言切换存在冲突，详见 docs/workspace-mode-navigation.md。
  *
- * ⚠️ Windows 某些键盘布局上 AltGr 同时报 ctrl+alt，那种布局下打字可能误触工作区层。
- * 真遇到再收窄（比如加 e.code 白名单或查 getModifierState('AltGraph')）。
- *
- * @param {KeyboardEvent|{metaKey:boolean,ctrlKey:boolean,altKey:boolean}} e
+ * @param {KeyboardEvent|{metaKey:boolean,ctrlKey:boolean,altKey:boolean,shiftKey:boolean}} e
  * @param {{isMac?: boolean}} [opts] 显式指定平台（单测用；缺省按运行环境判断）
  */
 export function isWorkspaceNavModifier(e, opts) {
   if (!e) return false;
   return resolveIsMac(opts)
-    ? !!(e.metaKey && e.ctrlKey && !e.altKey)
-    : !!(e.altKey && e.ctrlKey && !e.metaKey);
+    ? !!(e.metaKey && e.shiftKey && !e.ctrlKey && !e.altKey)
+    : !!(e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey);
 }
 
 /** 主键盘数字排 + 数字小键盘。`code` 不随修饰键、键盘布局、NumLock 变化，是唯一可靠的口径。 */

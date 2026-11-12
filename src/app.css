@@ -2774,7 +2774,7 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
    z-index 高于关闭渐变(0)与 ×(2)，hover 时不被盖掉。 */
 /* 工作区（coxx）tab 的快捷键角标与对话 tab 的共用同一套观感：一个声明块两个选择器，
    免得两处各写一份、日后改配色漏改。差别只在显隐时机——对话那颗跟 ⌘（React state 控），
-   工作区这颗跟 ⌘⌃（body class 控，见下面一条与 ChatConversationPanel 的监听）。 */
+   工作区这颗跟 ⌘⇧（body class 控，见下面一条与 ChatConversationPanel 的监听）。 */
 .conversation-tab-cmd-badge,
 .workspace-tab-cmd-badge {
   position: absolute;
@@ -7039,7 +7039,7 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   cursor: pointer;
   user-select: none;
   font-size: 12px;
-  /* ⌘⌃ 快捷键角标的定位基准（.workspace-tab-cmd-badge 是绝对定位） */
+  /* ⌘⇧ 快捷键角标的定位基准（.workspace-tab-cmd-badge 是绝对定位） */
   position: relative;
 }
 .browser-tab.is-active {

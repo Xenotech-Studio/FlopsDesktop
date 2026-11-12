@@ -2051,14 +2051,14 @@ function ChatConversationPanel({
   const [cocoderAutoSelectInTree, setCocoderAutoSelectInTree] = useState(true);
   /** 目录树展开集合（nodeKey 字符串列表，格式 deviceId\0absPath）：跟 openFiles/activeFile 同级随会话持久化。 */
   const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
+  const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
   // 在线执行端列表轮询下沉 cocoder-ui-core（state + 6s poll + 手动重试都在 hook 内）。
   // 宿主据 devices 派生 cocoderOfflineDeviceIds / cocoderDeviceLabels（见下）。
   const {
     devices: cocoderDevices,
     devicesLoaded: cocoderDevicesLoaded,
     refresh: refreshCocoderDevices,
-  } = useCocoderDeviceList({ session, active: chatLayoutMode === "cocoder" || !!cobrowserShowDocPick });
-  const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
+  } = useCocoderDeviceList({ session, active: chatLayoutMode === "cocoder" || cocoderAddOpen || !!cobrowserShowDocPick });
   // Git Graph 不再是独立浮层 state：它现在是一条普通 tab（key = git:{deviceId}:{absPath}），
   // 与文件 tab 同住 cocoderOpenFileKeys、一起落库进 open_files（hydrate 按 git: 前缀识别）。
   // 「当前该显示哪个 git 视图」由 activeFileKey 是否 git key 派生（见 cocoderActiveGitTab）。
@@ -2289,7 +2289,7 @@ function ChatConversationPanel({
     return set;
   }, [cocoderDevicesLoaded, cocoderDevices, cocoderRoots, cocoderOpenFiles, cocoderTerminals]);
   const addCocoderRoot = useCallback(
-    (deviceId, path, workspaceRoot) => {
+    (deviceId, path, workspaceRoot, { activate = true } = {}) => {
       const id = rootIdFor(deviceId, path);
       if (!deviceId || !path || !id.includes(":")) return;
       const wr = String(workspaceRoot || "").trim();
@@ -2301,6 +2301,7 @@ function ChatConversationPanel({
       });
       setCocoderActiveProjectId(id);
       setCocoderAddOpen(false);
+      if (activate) setChatLayoutMode("cocoder");
     },
     [persistCocoderLayout],
   );
@@ -2322,7 +2323,7 @@ function ChatConversationPanel({
   coplannerOpenProjectIdsRef.current = coplannerOpenProjectIds;
   cocoderOpenProjectIdsRef.current = cocoderOpenProjectIds;
   cobrowserOpenRef.current = cobrowserOpen;
-  /** ⌘⌃←→ 工作区导航要读的另外两份快照：当前可见 mode、coplanner 的 active。
+  /** ⌘⇧←→ 工作区导航要读的另外两份快照：当前可见 mode、coplanner 的 active。
    *  监听器挂在 window 上、只在按键那一刻读，走 ref 才不会拿到过期闭包。 */
   const chatLayoutModeRef = useRef(chatLayoutMode);
   const coplannerActiveProjectIdRef = useRef(coplannerActiveProjectId);
@@ -2414,7 +2415,7 @@ function ChatConversationPanel({
     if (cobrowserOpen) modes.push("cobrowser");
     return modes;
   }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length, cocoderOpenProjectIds.length, cobrowserOpen]);
-  /** ⌘⌃←→ 的扁平列表只收「当前有打开项」的 mode，与切换器胶囊显示的那几格严格一致：
+  /** ⌘⇧←→ 的扁平列表只收「当前有打开项」的 mode，与切换器胶囊显示的那几格严格一致：
    *  眼睛看不到的模式就不该按得进去。当集合用，顺序以 WORKSPACE_FLAT_MODES 为准。 */
   const activeLeftPaneModesRef = useRef(activeLeftPaneModes);
   activeLeftPaneModesRef.current = activeLeftPaneModes;
@@ -2935,7 +2936,7 @@ function ChatConversationPanel({
       // 本端还有没落地的布局写入 → 这一帧很可能是我们自己更早那次写入的回声（SSE 与 HTTP 是
       // 两条通道，回声可能比自己 POST 的响应先到，那一刻 seqRef 还没来得及前进）。打开项列表
       // 照常合并，但**不让它改 active_***：用户刚动过手，最后一次本地意图优先。
-      // 不这么做就是「切了下一个 tab 又被拉回上一个」——⌘⌃←→ 连按时必现。
+      // 不这么做就是「切了下一个 tab 又被拉回上一个」——⌘⇧←→ 连按时必现。
       const keepLocalActive = !hydrate && cowriterLayoutInFlightRef.current > 0;
       /** 列表已空时必须清 active（否则指向不存在的项），其余情况尊重 keepLocalActive。 */
       const setActiveUnlessLocalNewer = (setter, next) => {
@@ -3033,7 +3034,7 @@ function ChatConversationPanel({
 
       if (effectiveMode === "cowriter" && cwIds.length) {
         // 这次远程精修「打算把 active 停在哪」。resolve 是一次网络往返，期间用户完全可能自己
-        // 又切了 tab（⌘⌃←→ 连按最容易撞上）。回来时若 active 已经不是我们出发时定的那个，
+        // 又切了 tab（⌘⇧←→ 连按最容易撞上）。回来时若 active 已经不是我们出发时定的那个，
         // 说明有更新的本地意图接管了，这份结果就过期了 —— 只补列表，不再把人拉回去。
         const intendedActive = keepLocalActive ? cowriterActiveDocIdRef.current : cwActive;
         const run = async () => {
@@ -3339,7 +3340,7 @@ function ChatConversationPanel({
         const d0 = String(docId || "").trim();
         if (!d0) return;
         const cid = String(panelId || "").trim();
-        // 出发时的 active。解析锚点是一次网络往返，期间用户完全可能已经自己切走（⌘⌃←→ 连按、
+        // 出发时的 active。解析锚点是一次网络往返，期间用户完全可能已经自己切走（⌘⇧←→ 连按、
         // 或者又点了别的 tab）。回来若 active 已经变了，说明有更新的意图接管了 —— 整个放弃，
         // 否则这次迟到的打开会把视图从用户刚选的那一格拉回来。
         const activeAtStart = cowriterActiveDocIdRef.current;
@@ -4461,7 +4462,7 @@ function ChatConversationPanel({
     [exitLeftPaneLayout, panelId],
   );
 
-  // ── ⌘⌃← / ⌘⌃→：把四个 coxx 模式当作一个整体列表来走 ──────────────────────────
+  // ── ⌘⇧← / ⌘⇧→：把四个 coxx 模式当作一个整体列表来走 ──────────────────────────
   /** Cobrowser 的标签条状态（由 CobrowserPane 上报）+ 下发选中的入口。
    *
    *  为什么用 ref 不用 state：这份数据**只在按键那一刻被读一次**，进 state 会让浏览器每导航
@@ -4485,7 +4486,7 @@ function ChatConversationPanel({
    *
    *  cocoder 那一格喂的是**顶部 tab 条**的 key 列表（cocoderOpenFileKeys，当前含文件与 Git Graph
    *  两种），不是底部终端面板。刻意按「顶部条列表」而非按类型取：日后顶部条支持别的 tab 类型，
-   *  只要它进了这个列表就自动被 ⌘⌃←→ 遍历到，本文件与 workspaceFlatTabs 都不用改。 */
+   *  只要它进了这个列表就自动被 ⌘⇧←→ 遍历到，本文件与 workspaceFlatTabs 都不用改。 */
   const readWorkspaceFlatState = useCallback(
     () => ({
       activeModes: activeLeftPaneModesRef.current,
@@ -4540,8 +4541,8 @@ function ChatConversationPanel({
     [readWorkspaceFlatState, focusWorkspaceFlatTab],
   );
 
-  /** ⌘⌃+N 直达第 N 格。与 stepWorkspaceFlatTab 共用同一份扁平列表和同一个派发函数，
-   *  所以「角标写着 4」「⌘⌃→ 走 4 步」「⌘⌃+4」三者落点必然是同一格。 */
+  /** ⌘⇧+N 直达第 N 格。与 stepWorkspaceFlatTab 共用同一份扁平列表和同一个派发函数，
+   *  所以「角标写着 4」「⌘⇧→ 走 4 步」「⌘⇧+4」三者落点必然是同一格。 */
   const jumpWorkspaceFlatTab = useCallback(
     (n) => {
       const { handled, tab } = planFlatTabJump(readWorkspaceFlatState(), n);
@@ -4582,7 +4583,7 @@ function ChatConversationPanel({
   /**
    * 工作区导航全局监听：左右走扁平标签，上下走模式，数字直达标签。
    *
-   * **capture 阶段**：CodeMirror（Cocoder 代码编辑器）把 ⌘⌃←→ 绑成了「选到行首/行尾」并
+   * **capture 阶段**：CodeMirror（Cocoder 代码编辑器）把 ⌘⇧←→ 绑成了「选到行首/行尾」并
    * preventDefault，Slate 文档区则会走 contenteditable 的原生选区扩展 —— 两者都挂在编辑器
    * DOM 上走冒泡。只有在 window 的捕获阶段才抢得到。这是刻意的取舍：工作区导航键必须处处
    * 一致，一个「看焦点脸色时灵时不灵」的快捷键比没有更难用。
@@ -4604,12 +4605,12 @@ function ChatConversationPanel({
         e.stopPropagation();
         return;
       }
-      // ⌘⌃+1..9 直达第 N 格（N = tab 上的角标）。用 e.code（KeyboardEvent.code 不随修饰键变）
+      // ⌘⇧+1..9 直达第 N 格（N = tab 上的角标）。用 e.code（KeyboardEvent.code 不随修饰键变）
       // 取物理数字键而不是 e.key：带修饰键时 e.key 可能是符号或死键，各平台/布局还不一样。
       const n = parseNavDigit(e);
       if (n == null) return;
       // **识别出数字就吞**，哪怕这一格不存在 / 没有工作区可导航。理由同对话层：
-      // Windows 上 Ctrl+Alt+小键盘数字 一样会落进 legacy 的「Alt 码输入」，漏下去插字符。
+      // 防止漏给编辑器或页面，把导航数字当成文本输入。
       e.preventDefault();
       e.stopPropagation();
       jumpWorkspaceFlatTab(n);
@@ -4617,25 +4618,6 @@ function ChatConversationPanel({
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [stepWorkspaceFlatTab, jumpWorkspaceFlatTab]);
-
-  /** 焦点在内嵌浏览器的网页里时，按键被网页 webContents 吃掉，渲染层的 window 监听根本收不到。
-   *  主进程在 before-input-event 里截下同一组合键转发过来（见 main/browserView.js），
-   *  接进同一条 stepWorkspaceFlatTab —— 两条入口共用一套语义，不会出现「浏览器里走法不一样」。 */
-  useEffect(() => {
-    const br = typeof window !== "undefined" ? window.flopsCore?.browser : null;
-    if (!br || typeof br.onWorkspaceNav !== "function") return undefined;
-    const off = br.onWorkspaceNav((data) => {
-      if (!isActiveRef.current) return;
-      const dir = Number(data?.dir);
-      if (dir !== 1 && dir !== -1) return;
-      stepWorkspaceFlatTab(dir, data?.axis === "mode" ? "mode" : "tab");
-    });
-    return () => {
-      try {
-        if (typeof off === "function") off();
-      } catch (_e) {}
-    };
-  }, [stepWorkspaceFlatTab]);
 
   /** 路径是否落在当前已打开的某个工作区根内（同执行端）——「这个引用现在能不能真的打开」的唯一判定。
    *  两个消费方：openCocoderRef 的前置校验（越界拒开 + toast），以及经 CocoderWorkspaceContext 下发给
@@ -5394,12 +5376,10 @@ function ChatConversationPanel({
   );
 
   /**
-   * Composer 加号 → Cocoder：唯一入口。进入 cocoder 模式并**立即弹出「添加根目录」弹窗**——
-   * 不再塞空占位哨兵、不落库空 cocoder。用户在弹窗里选执行端+目录后才产生真实根（addCocoderRoot 落库）；
-   * 若取消且当前没有任何真根，则退出 cocoder（见弹窗 onClose）。已有根时再点 = 追加一个根。
+   * Composer 加号 → Cocoder：只打开「添加根目录」弹窗，保留当前模式。
+   * 确认添加真实根后由 addCocoderRoot 落库并切到 cocoder；取消不改变模式。已有根时再点 = 追加一个根。
    */
   const handleOpenCocoderFromComposer = useCallback(() => {
-    setChatLayoutMode("cocoder");
     setCocoderAddOpen(true);
   }, []);
 
@@ -8853,7 +8833,7 @@ function ChatConversationPanel({
           ariaLabel="选择要添加为工作区根的目录"
           onAdd={(dev, absPath) => {
             const t = cobrowserShowDocPick.target;
-            addCocoderRoot(dev, absPath);
+            addCocoderRoot(dev, absPath, undefined, { activate: false });
             // **不在这里切模式**：能不能打开要等根落地后预检了才知道（见 cocoderOpenAfterRoot 的 effect），
             // 打不开就原地不动、把原因回给页面。目标要落在新根内（同一台执行端）；路径拼法与 realpath
             // 两种写法都认（macOS 上 /tmp 与 /private/tmp 这类），都不在 → outside-roots（根照样加了，那是
@@ -8884,7 +8864,7 @@ function ChatConversationPanel({
           onClose={() => settleCobrowserShowDocPick({ success: false, reason: "declined" })}
         />
       ) : null}
-      {isActive && chatLayoutMode === "cocoder" && cocoderAddOpen ? (
+      {isActive && cocoderAddOpen ? (
         <CocoderAddRootModal
           session={session}
           devices={cocoderDevices}
@@ -8892,8 +8872,6 @@ function ChatConversationPanel({
           onAdd={addCocoderRoot}
           onClose={() => {
             setCocoderAddOpen(false);
-            // 取消且当前没有真实根 → 退出 cocoder（不留空 cocoder）。
-            if (cocoderRoots.length === 0) closeCocoderMode();
           }}
         />
       ) : null}

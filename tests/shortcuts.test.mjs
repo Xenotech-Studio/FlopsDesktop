@@ -288,3 +288,16 @@ for (const mac of [false, true]) {
     assert.equal(eventBinding({ ...event("Mod+=", mac), key: "+", code: "NumpadAdd" }, mac), "Mod+=");
   });
 }
+
+test('workspace navigation declares fixed Shift bindings without changing conversation defaults', () => {
+  const workspace = actions.filter(a => a.id.startsWith('workspace.nav.'));
+  assert.equal(workspace.length, 13);
+  for (const a of workspace) {
+    assert.equal(a.fixedBinding, true);
+    assert.match(canonical(a.defaultBinding, true), /^Meta\+Shift\+/);
+    assert.match(canonical(a.defaultBinding, false), /^Alt\+Shift\+/);
+    assert.throws(() => validateOverrides({ [a.id]: 'Mod+J' }), /固定/);
+  }
+  assert.equal(actions.find(a => a.id === 'chat.tab.previous').defaultBinding, 'Nav+ArrowLeft');
+  assert.equal(actions.find(a => a.id === 'chat.tab.select.1').defaultBinding, 'Nav+1');
+});

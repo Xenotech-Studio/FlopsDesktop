@@ -1,6 +1,6 @@
 # 协作工作区上下箭头导航
 
-- macOS：Command + Ctrl + ↑ / ↓；Windows、Linux：Ctrl + Alt + ↑ / ↓。沿用左右箭头和数字导航的修饰键判据、捕获监听和落点分发。
+- macOS：Command + Shift + ↑ / ↓；Windows、Linux：Alt + Shift + ↑ / ↓。沿用左右箭头和数字导航的修饰键判据、捕获监听和落点分发。
 - 顺序取自 `WORKSPACE_FLAT_MODES`：coplanner、cowriter、cocoder、cobrowser。上下切换模式；左右继续沿原有扁平标签列表导航，数字继续直达 1–9。
 - 仅导航已打开模式，跳过不在 `activeLeftPaneModes` 的模式；当前可见模式始终作为锚点。首尾夹住并消费按键，不循环。已打开但没有标签的模式可进入，只切模式，不选择具体标签。default 没有模式锚点时放行上下箭头。
 - 目标模式优先选择有效的 `activeId`，无记录或记录已关闭时选择第一项。浏览器跨模式选中等待重新挂载的 pane 上报新列表，再使用新回调选中；排队目标失效时选择新列表第一项。
@@ -59,3 +59,55 @@ Electron 集成夹具使用生产模式组件、生产 CSS 和键盘监听，同
 Electron 覆盖四模式 × 首尾 × 三形态 × 明暗主题的 48 张边界截图，并发送原生左右按键核对目标模式和目标 tab；另验单格、空占位、跳过关闭模式、全局两端不循环、数字大于 9、普通左右箭头共存。菜单遮挡下不投影被覆盖的标签；命中检测取圆角内部，避免把正常胶囊的裁切角当成遮挡。单测穷举 16 种打开组合及空/单/多项模式。截图均为真实组件与生产监听组成的 Electron 集成夹具，并非完整应用人工验收。
 
 本地验证：导航相关 95 项单测通过；角标 Electron 夹具通过；生产 webpack 构建通过（3 项包体积提示）。旧版角标模块运行新增后台面板断言可复现多余 Cowriter ↓，新版通过。
+
+## 工作区修饰键迁移（2026-11-10）
+
+工作区统一为 macOS `⌘⇧`、Windows / Linux `Alt+Shift` + 数字 1–9 / ←→ / ↑↓；对话层仍为 `⌘` / `Alt` + 数字 / ←→。Shift 决定层级，两层都排除 Control 和另一平台主修饰键，所以旧 Control 组合、AltGr 以及多余修饰键不会导航。角标显隐直接使用同一判据，释放 Shift 或主修饰键、窗口失焦均清理。
+
+注册表原先没有 coxx 导航声明，只有顶部 F1–F3 与项目 Escape+数字。新增 `workspace.nav.*` 共 13 项 `Nav+Shift+…` 默认声明（Nav 在 mac 为 Meta，其它平台为 Alt），用于设置页显示和冲突提示。它们仍由工作区捕获监听处理，因此设置页标记固定键位，导入也拒绝覆盖；不改变顶部与项目快捷键。
+
+冲突清查：
+
+1. **macOS**：[Apple 截图文档](https://support.apple.com/en-euro/guide/mac-help/mh26782/mac) 确认 `⌘⇧3/4/5` 与截图完全重合。本实现只使用 renderer 捕获与 Electron `before-input-event`，没有为工作区注册 `globalShortcut` 或系统键盘钩子。推断应用不能保证收到这些系统快捷键；应用 `preventDefault` 是否影响本机截图、物理键盘下 3/4/5 的最终优先级**未确认**。Chromium 注入通过不代表系统冲突消失。
+2. **Windows**：[Microsoft 输入语言文档](https://support.microsoft.com/en-us/office/languages/switch-between-languages-using-the-language-bar) 确认 `Alt+Shift` 用于切换键盘布局。有多个输入语言且启用该绑定时存在冲突。先按住修饰键再按箭头/数字是否先切输入语言、具体触发时机**未确认**，本机没有 Windows 系统输入环境；应用层消费事件不能证明可阻止系统切换。
+3. **应用内**：默认注册表未发现其它 `Alt+Shift` 动作；已有 mac `⌘⇧R` 强制刷新、`⌘⇧I` 检查元素，与本次数字/箭头不重合。工作区捕获会优先于编辑器的 `⌘⇧` 选区扩展。全局新建对话默认 Shift+Space，备用 Control+Shift+G；用户自定义绑定是否冲突未确认。
+
+验证：相关单测 92 项通过（含两平台全部 16 种修饰键、三平台浏览器镜像四方向/keyUp）。全量基线 332 通过 / 14 失败 / 2 跳过，迁移后 325 / 14 / 2；失败名称集合完全相同，均为子模块测试依赖 vitest 不可用。通过数变化来自将旧修饰键逐条测试合并为平台参数化测试，并新增镜像和注册表断言。
+
+mac Electron 夹具使用生产捕获/显隐监听与生产组件/CSS，验证工作区四方向及 1–9、释放 Shift 或主修饰键、blur 清理；对话夹具追加 Chromium 输入验证未改的 ⌘数字 1–9 与 ⌘左右键。生产 webpack 构建通过（3 项包体积提示）。这些是 Electron 组件集成测试，不是完整应用物理键盘与系统快捷键验收。内嵌网页现有转发仅覆盖四方向，网页焦点下数字与角标同步不在本次迁移范围。
+
+额外运行设置页 Electron 夹具，在 mac 上停于既有 Windows 假设：合成 Ctrl+R 保存为 `Ctrl+r`，断言却期待 `Mod+r`。从 HEAD 取出的原版夹具同样失败；该夹具 CI 目标为 Linux / Windows，本次未改写其平台行为。
+
+## 网页焦点下的完整导航（2026-11-10）
+
+基线 `d9fba3e` 的真实 Electron WebContentsView 输入探针得到：对话层 0/11 转发，工作区层 4/13 转发（仅左右上下）。没有复现“工作区四方向也全部不通”，不能据此断言用户环境里的方向故障原因。旧镜像的修饰键与 `navModifiers.js` 一致；缺的是覆盖范围与事件语义。
+
+旧链路是 `before-input-event` → `browser:workspace-nav {dir,axis}` → preload `onWorkspaceNav` → 活跃 ChatConversationPanel 的 `stepWorkspaceFlatTab`。它没有对话、数字、修饰键按下/松开，绕过宿主键盘处理器和角标监听，也不检查网页可编辑焦点。
+
+新链路是网页隔离 preload 的可信 DOM 捕获 → 该 webContents 的 IPC relay → 宿主 preload `onNavigationKey` → 全局唯一 `useShortcutHost` 桥接 → `window` KeyboardEvent → 原 dispatcher / 工作区 capture handler / 两层角标监听。保留 key、code、repeat 和四个修饰键，数字直达、滚动、折叠跳过、去重全部由原处理器负责。没有另写切换逻辑。主进程不重新采样焦点：异步 IPC 到达时焦点可能已经移动，不能丢掉刚产生的真实输入。
+
+可编辑判断移到 DOM 捕获阶段，因为 `before-input-event` 无法同步读取焦点 DOM，先吞再异步判断会破坏原生编辑。input、textarea、select、contenteditable、designMode 直接留给网页；composedPath 覆盖开放 Shadow DOM，子 frame 运行同一沙箱 preload。子 frame 不获得顶层页面能力，Node 页面集成仍关闭、sandbox/contextIsolation 保持开启。页面伪造的键盘事件不转发，未向页面主世界暴露导航 IPC。镜像判据迁到 `bridge/cobrowserWebApiPreload.js`，三平台全修饰键矩阵对照单一判据源测试。
+
+取舍：非可编辑 DOM 上网页自己注册的相同组合会被应用导航吞掉；自定义编辑器若没有暴露可编辑元素，也遵循这一取舍。可编辑元素中的组合原样留给网页。修饰键松开、切到编辑框、页面失焦/销毁/导航时清理角标；后台页面没有持有角标时不会清理宿主角标。
+
+验收矩阵（每次切走后重新点击网页空白处）：
+
+| 层级 | macOS | Windows / Linux |
+| --- | --- | --- |
+| 对话 | ⌘←→、⌘1..9 | Alt←→、Alt1..9 |
+| 工作区 | ⌘⇧←→↑↓、⌘⇧1..9 | Alt+Shift+←→↑↓、Alt+Shift+1..9 |
+
+手动验收：
+
+1. 打开至少 10 个对话（含折叠项），四种工作区准备至少 10 个 tab，浏览器打开普通网页。点击网页正文后逐一测试上表；对比宿主 UI 焦点时的目标、边界、折叠跳过和滚动位置。
+2. 按住主修饰键观察对话数字/箭头角标，追加 Shift 后只显示工作区角标；松开 Shift 回到对话角标，松开主修饰键全部消失。再试切换窗口、点击输入框和网页刷新，确认无残留。
+3. 分别聚焦 input、textarea、contenteditable 和 iframe 内输入框，再按完整矩阵：宿主不切换，文本光标/选区及网页自定义快捷键保持原行为。
+4. 确认普通点击、输入、滚动，以及原有 Escape、F1–F3、F12、刷新行为没有改变。非可编辑页面自定义同组合被吞是预期取舍。
+
+自动验证：两个原有 Electron 角标夹具追加生产 preload + 真实 WebContentsView + 生产 relay，逐键比较宿主与页面导航结果（11 + 13 组合），覆盖按下/松开、5 类编辑焦点、iframe 正文、页面伪造输入、失焦、正常输入和点击，并验证导航不会泄漏给页面快捷键。工作区原有图形测试先在隐藏窗口运行，避免桌面焦点竞争触发 blur 清掉角标；网页场景显示窗口并确认子 view 获焦。两个夹具继续由现有 Linux/Windows shortcuts CI 执行。
+
+本地验证：相关 Node 测试 140/140；浏览器导航回归 74/74；生产 webpack 构建通过（3 条既有体积警告）。独立 worktree 基线全量 325 通过 / 14 失败 / 2 跳过，修改后 326 / 14 / 2；失败名称集合完全一致，14 项均为子模块缺少 vitest。完整应用真机手动验收仍由用户执行，不能以组件夹具代替。
+
+额外快捷键 Electron 设置夹具在 macOS 上基线和修改后均失败于同一既有断言 `Ctrl+r !== Mod+r`；本次未改键位录制逻辑。
+
+生产 browserView 注入范围夹具也在基线和修改后同样停在离屏截图像素断言（白色像素 vs 预期黑色，`test-cobrowser-injection-scope.js:66`）；该检查后续步骤未执行，不计作通过。

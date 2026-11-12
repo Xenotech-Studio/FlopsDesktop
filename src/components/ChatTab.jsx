@@ -372,40 +372,41 @@ export default function ChatTab({
   const sidebarPrevFocusRef = useRef(null);
   const sidebarRestorePendingRef = useRef(false);
 
+  /** Cmd+数字、Cmd+←→ 与手机手柄共用的顺序基准：折叠的 tab 收起了不占序号——数的是「tab 行里正常显示的第几个」，
+   *  与眼睛看到的顺序一致。数字、相邻跳转与角标共用这一份未折叠列表。 */
+  const numberedConversations = useMemo(
+    () => conversationList.filter((c) => !c.collapsed),
+    [conversationList],
+  );
+
   /** 对话层 ← → 切换已打开对话（mac ⌘、Windows Alt；见 utils/navModifiers.js） */
   useShortcut('chat.tab.previous', () => remoteMicSwitch(-1), !hidden);
   useShortcut('chat.tab.next', () => remoteMicSwitch(1), !hidden);
 
   /** 手机录音页左侧手柄左右推 → 切换已打开对话（SSE event=navigate, axis=x）。
-   *  与上面 Cmd+←→ 同一套语义：按 conversationList 顺序走一格、两端不循环。刻意不跟键盘处理器
-   *  合并 —— 那边还要排掉工作区导航的修饰键（⌘⌃ / Ctrl+Alt）并管 preventDefault，
+   *  与上面 Cmd+←→ 同一套语义：跳过折叠项、两端不循环。刻意不跟键盘处理器
+   *  合并 —— 那边还要排掉工作区导航的修饰键（⌘⇧ / Alt+Shift）并管 preventDefault，
    *  掺进来只会互相牵制。
    *  ChatTab 是单例，无需 isActive 门控；conversationList / conversationId 变化时重新注册
    *  （store 侧只是给 ref 赋值，代价可忽略）。 */
   const { setActiveSwitcher, clearActiveSwitcher } = useRemoteMicRegistry();
   const remoteMicSwitch = useCallback(
     (delta) => {
-      const next = adjacentConversation(conversationList, conversationId, delta);
+      const next = adjacentConversation(numberedConversations, conversationId, delta, conversationList);
       if (next) openOrSelectConversation(next.id, next);
     },
-    [conversationList, conversationId, openOrSelectConversation],
+    [numberedConversations, conversationList, conversationId, openOrSelectConversation],
   );
   useEffect(() => {
     setActiveSwitcher(remoteMicSwitch);
     return () => clearActiveSwitcher(remoteMicSwitch);
   }, [remoteMicSwitch, setActiveSwitcher, clearActiveSwitcher]);
 
-  /** Cmd+数字的顺序基准：折叠的 tab 收起了不占序号——数的是「tab 行里正常显示的第几个」，
-   *  与眼睛看到的顺序一致（Cmd+←→ 仍按完整顺序逐个走）。跳转与角标共用这一份，杜绝两套算法漂移。 */
-  const numberedConversations = useMemo(
-    () => conversationList.filter((c) => !c.collapsed),
-    [conversationList],
-  );
   /** 按住对话层修饰键（mac ⌘ / Windows Alt）期间在 tab 上显示数字与相邻箭头角标（松开即消失）。
    *  数字跳转由 dispatcher 统一处理；改过键的动作不再显示默认数字角标。 */
   const [cmdBadgeVisible, setCmdBadgeVisible] = useState(false);
   const { getBinding } = useKeymap();
-  const tabBadges = cmdBadgeVisible ? conversationTabBadges(conversationList, conversationId, getBinding) : null;
+  const tabBadges = cmdBadgeVisible ? conversationTabBadges(numberedConversations, conversationId, getBinding, conversationList) : null;
   useShortcutScope('chat', !hidden);
   const canCollapse = !hidden && !selectedProject && !docsOpen && !!conversationId;
   useShortcut('chat.tab.collapse', () => toggleConversationTabCollapsed?.(conversationId, true), canCollapse);

@@ -4,32 +4,26 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { selectionRestoreTarget } from '../main/cobrowserSelectionRestore.js';
 
-const source = readFileSync(new URL('../main/browserView.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-const chord = source.slice(source.indexOf('function isWorkspaceNavChord('), source.indexOf('function isDevToolsChord('));
-const start = source.indexOf('  wc.on("before-input-event", (event, input) => {\n    if (!isWorkspaceNavChord(input)) return;');
-const end = source.indexOf('\n  });', start) + 6;
-for (const platform of ['darwin', 'win32', 'linux']) {
-  test(`embedded browser forwards mode and tab arrows on ${platform}`, () => {
-    const messages = [];
-    let handler;
-    const context = vm.createContext({
-      process: { platform },
-      wc: { on: (_event, callback) => { handler = callback; } },
-      getMainWindow: () => ({ webContents: { isDestroyed: () => false, send: (channel, data) => messages.push({ channel, ...data }) } }),
-    });
-    vm.runInContext(chord + source.slice(start, end), context);
-    for (const [key, dir, axis] of [['ArrowUp', -1, 'mode'], ['ArrowDown', 1, 'mode'], ['ArrowLeft', -1, 'tab'], ['ArrowRight', 1, 'tab']]) {
-      let prevented = false;
-      handler({ preventDefault: () => { prevented = true; } }, { type: 'keyDown', key, control: true, meta: platform === 'darwin', alt: platform !== 'darwin' });
-      assert.equal(prevented, true);
-      assert.deepEqual(messages.at(-1), { channel: 'browser:workspace-nav', dir, axis });
-    }
-    const count = messages.length;
-    for (const input of [{ type: 'keyUp', key: 'ArrowDown', control: true, meta: true, alt: true }, { type: 'keyDown', key: 'ArrowUp', control: true }])
-      handler({ preventDefault: () => assert.fail('unrelated input intercepted') }, input);
-    assert.equal(messages.length, count);
-  });
-}
+const preload = readFileSync(new URL('../bridge/cobrowserWebApiPreload.js', import.meta.url), 'utf8');
+const capture = preload.slice(preload.indexOf('// BEGIN PAGE NAVIGATION'), preload.indexOf('// END PAGE NAVIGATION'));
+import { isConversationNavModifier, isWorkspaceNavModifier } from '../src/utils/navModifiers.js';
+for (const platform of ['darwin', 'win32', 'linux']) test(`page capture modifier matrix on ${platform}`, () => {
+  const handlers = {}, messages = [];
+  const context = vm.createContext({ isCobrowser: true, process: { platform },
+    ipcRenderer: { send: (_channel, data) => messages.push(data) }, document: {},
+    window: { addEventListener: (type, fn) => { handlers[type] = fn; } } });
+  vm.runInContext(capture, context);
+  for (let bits = 0; bits < 16; bits++) for (const key of ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',...Array.from({length:9},(_,i)=>String(i+1))]) {
+    let prevented = false;
+    const e = { key, code: /^[1-9]$/.test(key) ? 'Digit'+key : key, isTrusted: true,
+      metaKey: !!(bits&1), ctrlKey: !!(bits&2), altKey: !!(bits&4), shiftKey: !!(bits&8),
+      composedPath: () => [], preventDefault: () => { prevented = true; }, stopImmediatePropagation() {} };
+    const opts = { isMac: platform === 'darwin' };
+    const expected = isWorkspaceNavModifier(e,opts) || (isConversationNavModifier(e,opts) && !['ArrowUp','ArrowDown'].includes(key));
+    const before = messages.length; handlers.keydown(e);
+    assert.equal(prevented, expected); assert.equal(messages.length-before, Number(expected));
+  }
+});
 
 const panel = readFileSync(new URL('../src/components/ChatConversationPanel.jsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 test('browser remount applies queued selection once using fresh tab identities', () => {
@@ -67,4 +61,39 @@ test('browser persisted selection restores memory or first tab', async () => {
     assert.deepEqual(selected, [['tab.new', expected]]);
     assert.equal(context.selectionRestoreRef.current, null);
   }
+});
+
+test('page capture preserves editing and unrelated keys, and clears held hints', () => {
+  const handlers = {}, messages = [];
+  vm.runInNewContext(capture, { isCobrowser: true, process: { platform: 'darwin' },
+    ipcRenderer: { send: (_channel, data) => messages.push(data) }, document: {},
+    window: { addEventListener: (type, fn) => { handlers[type] = fn; } } });
+  const event = { key: 'Meta', code: 'MetaLeft', isTrusted: true, metaKey: true,
+    composedPath: () => [], preventDefault() { assert.fail('page key intercepted'); }, stopImmediatePropagation() {} };
+  handlers.keydown(event);
+  assert.equal(messages.length, 1);
+  handlers.focusin({ composedPath: () => [{ tagName: 'INPUT' }] });
+  assert.equal(messages.at(-1).type, 'keyup');
+  const before = messages.length;
+  for (const node of [{tagName:'INPUT'}, {tagName:'TEXTAREA'}, {isContentEditable:true}, {tagName:'SELECT'}])
+    for (const key of ['ArrowLeft','ArrowRight','1','9'])
+      handlers.keydown({...event,key,composedPath:()=>[node]});
+  for (const key of ['Escape','F1','F2','F3','F12','a']) handlers.keydown({...event,key});
+  handlers.keydown({...event,key:'1',isTrusted:false});
+  assert.equal(messages.length, before);
+});
+
+test('page relay preserves raw event data and clears only its own held hints', async () => {
+  const { installPageNavigationRelay } = await import('../main/pageNavigationRelay.js');
+  const { EventEmitter } = await import('node:events');
+  const wc = new EventEmitter(); wc.ipc = new EventEmitter();
+  const messages = [];
+  installPageNavigationRelay(wc, () => ({ isDestroyed: () => false, send: (channel, data) => messages.push({channel,data}) }));
+  wc.emit('did-start-loading'); assert.equal(messages.length, 0);
+  const data = {type:'keydown',key:'!',code:'Digit1',repeat:true,metaKey:true,altKey:false,ctrlKey:false,shiftKey:true};
+  wc.ipc.emit('browser:navigation-key',{sender:{}},data); assert.equal(messages.length,0);
+  wc.ipc.emit('browser:navigation-key',{sender:wc},data);
+  assert.deepEqual(messages[0],{channel:'browser:navigation-key',data});
+  wc.emit('blur'); assert.deepEqual(messages[1].data,{type:'keyup',key:'Meta'});
+  wc.emit('destroyed'); assert.equal(messages.length,2);
 });

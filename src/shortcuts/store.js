@@ -1,3 +1,4 @@
+import { mountBrowserNavigationKeys } from "./browserNavigationKeys.js";
 import { useEffect, useSyncExternalStore } from "react";
 import { actions, createDispatcher, validateOverrides } from "./core.mjs";
 import {
@@ -69,6 +70,7 @@ export function useShortcutHost(coreApi) {
           emit();
         }
       });
+    const unmountBrowserKeys = mountBrowserNavigationKeys(coreApi?.browser);
     const onKey = (e) => {
         if (ready && !isEscClaimActive() && !hasVisibleAriaModal())
           dispatcher.dispatch(e);
@@ -77,6 +79,7 @@ export function useShortcutHost(coreApi) {
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("blur", clear);
     return () => {
+      unmountBrowserKeys();
       alive = false;
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("blur", clear);
