@@ -8,7 +8,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # Windows setup, native-input probes and screenshot upload exceed ten minutes.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
