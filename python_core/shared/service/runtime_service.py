@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..device_attribution import bind_origin_device_id, current_origin_device_id, origin_environment, origin_headers
+
 import base64
 import difflib
 import io
@@ -3408,7 +3410,7 @@ class RuntimeService:
                 proc_bg, reader_bg, _ = run_via_user_shell(
                     command,
                     str(cwd_path_bg),
-                    env=dict(os.environ),
+                    env=origin_environment(dict(os.environ)),
                     stream_sender=_bg_log_sink,
                     stop_event=None,
                     retain_output=False,
@@ -3516,7 +3518,7 @@ class RuntimeService:
             proc, reader_thread, result_holder = run_via_user_shell(
                 command,
                 str(cwd_path),
-                env=dict(os.environ),
+                env=origin_environment(dict(os.environ)),
                 stream_sender=stream_for_shell,
                 stop_event=stop_reader,
                 use_wsl=use_wsl,
@@ -4401,6 +4403,7 @@ class RuntimeService:
         }
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
+        headers = origin_headers(headers)
         upload_timeout = float(int(payload.get("timeout_seconds") or 7200))
         upload_timeout = max(60.0, min(upload_timeout, float(_TOOL_TIMEOUT_CAP_SEC)))
 
@@ -5196,7 +5199,7 @@ class RuntimeService:
             proc, reader_thread, _ = run_via_user_shell(
                 shell_cmd,
                 str(cwd_path),
-                env=env,
+                env=origin_environment(env),
                 stream_sender=_bg_sink,
                 stop_event=stop_reader,
                 retain_output=False,
@@ -5441,7 +5444,7 @@ class RuntimeService:
                 cwd_path=cwd_path,
                 cwd_input=cwd_input,
                 prompt=prompt,
-                env=dict(os.environ),
+                env=origin_environment(dict(os.environ)),
                 resume_session_id=resume_session_id,
                 task_context=task_context,
                 task_id=task_id,
@@ -5535,7 +5538,7 @@ class RuntimeService:
             proc, reader_thread, result_holder = run_via_user_shell(
                 shell_cmd,
                 str(cwd_path),
-                env=dict(os.environ),
+                env=origin_environment(dict(os.environ)),
                 stream_sender=stream_for_shell,
                 stop_event=stop_reader,
                 # Cursor stream-json 为 UTF-8；中文 Windows 上 preferred_pipe_decode_encoding 常为 GBK，会乱码
@@ -5706,7 +5709,7 @@ class RuntimeService:
                 cwd_path=cwd_path,
                 cwd_input=cwd_input,
                 prompt=prompt,
-                env=dict(os.environ),
+                env=origin_environment(dict(os.environ)),
                 resume_session_id=resume_session_id,
                 task_context=task_context,
                 task_id=task_id,
@@ -5820,7 +5823,7 @@ class RuntimeService:
             proc, reader_thread, result_holder = run_via_user_shell(
                 shell_cmd,
                 str(cwd_path),
-                env=dict(os.environ),
+                env=origin_environment(dict(os.environ)),
                 stream_sender=stream_for_shell,
                 stop_event=stop_reader,
                 # Codex NDJSON 为 UTF-8；中文 Windows 上 preferred_pipe_decode_encoding 常为 GBK，会乱码
@@ -6006,7 +6009,7 @@ class RuntimeService:
                 cwd_path=cwd_path,
                 cwd_input=cwd_input,
                 prompt=prompt,
-                env=_claude_agent_env(),
+                env=origin_environment(_claude_agent_env()),
                 resume_session_id=resume_session_id,
                 task_context=task_context,
                 task_id=task_id,
@@ -6123,7 +6126,7 @@ class RuntimeService:
             proc, reader_thread, result_holder = run_via_user_shell(
                 shell_cmd,
                 str(cwd_path),
-                env=_claude_env,
+                env=origin_environment(_claude_env),
                 stream_sender=stream_for_shell,
                 stop_event=stop_reader,
                 pipe_encoding="utf-8",
@@ -7683,6 +7686,7 @@ class RuntimeService:
         arguments: Dict[str, Any],
         send_meta: Optional[Any] = None,
         conversation_id: str = "",
+        origin_device_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         session = self.store.load()
         if not session:
@@ -7694,19 +7698,23 @@ class RuntimeService:
             with self._active_process_lock:
                 self._cancelled_tool_task_ids.discard(tid)
         device = self._device_info()
+        origin = current_origin_device_id() if origin_device_id is None else origin_device_id
+        origin = origin.strip() if isinstance(origin, str) else ""
         task = {
             "task_id": task_id,
+            "origin_device_id": origin,
             "user_id": session.user_id,
             "device_id": device["device_id"],
             "conversation_id": str(conversation_id or "").strip(),
         }
-        return self._run_local_tool_task(
-            tool_name,
-            arguments,
-            task=task,
-            stream_sender=send_chunk,
-            meta_sender=send_meta,
-        )
+        with bind_origin_device_id(origin):
+            return self._run_local_tool_task(
+                tool_name,
+                arguments,
+                task=task,
+                stream_sender=send_chunk,
+                meta_sender=send_meta,
+            )
 
     def _get_executor_capabilities_list(self) -> List[str]:
         """与 get_executor_config() / runtime_info 一致，用于 WS 建连与连接内 update_capabilities。

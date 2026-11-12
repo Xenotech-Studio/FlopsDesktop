@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from .config import RuntimeErrorResponse
+from .device_attribution import origin_headers
 
 
 # Core→Server 一律直连，绕开本机代理。根因实锤：开发机常开本地代理（如 Clash，http_proxy/https_proxy=
@@ -144,6 +145,7 @@ def request_json(
         headers["Authorization"] = f"Bearer {token}"
     if extra_headers:
         headers.update(extra_headers)
+    headers = origin_headers(headers)
     if _http_timing_enabled():
         # 诊断路径：拆 connect/send/ttfb/body 打 stderr。仅当触发文件 /tmp/flops-http-timing 存在时。
         return _request_json_timed(method=method, url=url, data=data, headers=headers, timeout=timeout)
@@ -211,7 +213,7 @@ def request_multipart(
         headers["Authorization"] = f"Bearer {token}"
     if extra_headers:
         headers.update(extra_headers)
-    request = urllib.request.Request(url=url, data=bytes(body), headers=headers, method="POST")
+    request = urllib.request.Request(url=url, data=bytes(body), headers=origin_headers(headers), method="POST")
     try:
         with _DIRECT_OPENER.open(request, timeout=timeout) as response:  # 无代理直连，见 _DIRECT_OPENER 注释
             raw = response.read().decode("utf-8")

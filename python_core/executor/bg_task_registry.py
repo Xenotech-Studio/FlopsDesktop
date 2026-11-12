@@ -16,6 +16,8 @@
 """
 from __future__ import annotations
 
+from python_core.shared.device_attribution import current_origin_device_id, origin_environment
+
 import atexit
 import os
 import signal
@@ -473,6 +475,7 @@ class BgTaskRegistry:
             "conversation_id": snap.get("conversation_id", ""),
             "user_id": snap.get("user_id", ""),
             "device_id": snap.get("device_id", ""),
+            "origin_device_id": snap.get("origin_device_id", ""),
             "started_at": snap.get("started_at", ""),
             **self._subagent_fields(snap),
         }
@@ -524,6 +527,7 @@ class BgTaskRegistry:
             "conversation_id": snap.get("conversation_id", ""),
             "user_id": snap.get("user_id", ""),
             "device_id": snap.get("device_id", ""),
+            "origin_device_id": snap.get("origin_device_id", ""),
             "ended_at": snap.get("ended_at", ""),
             **self._subagent_fields(snap),
             **wires,
@@ -601,7 +605,7 @@ class BgTaskRegistry:
             proc = subprocess.Popen(
                 shell_argv,
                 cwd=cwd or None,
-                env=env if env is not None else None,
+                env=origin_environment(env if env is not None else dict(os.environ)),
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
@@ -639,6 +643,7 @@ class BgTaskRegistry:
             "conversation_id": conversation_id,
             "user_id": user_id,
             "device_id": device_id,
+            "origin_device_id": current_origin_device_id() or "",
             "kind": "command",
             # K_user-包裹的密钥 blob（仅加密对话有），下划线前缀：不进 task_finished 快照，
             # 只在 _build_finished_payload 里喂给 wire_provider 算 wire。
@@ -728,6 +733,7 @@ class BgTaskRegistry:
             "conversation_id": conversation_id,
             "user_id": user_id,
             "device_id": device_id,
+            "origin_device_id": current_origin_device_id() or "",
             "kind": (kind or "command").strip() or "command",
             "_k_conv_blob": (k_conv_blob or "").strip(),
             "_k_agent_blob": (k_agent_blob or "").strip(),

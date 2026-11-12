@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..shared.device_attribution import bind_origin_device_id
+
 import json
 import socket
 import sys
@@ -254,6 +256,7 @@ class ExecutorRemote:
                     tname: str,
                     args: Dict[str, Any],
                     conversation_id: str = "",
+                    origin_device_id: str = "",
                 ) -> None:
                     def _send_chunk(chunk: str) -> None:
                         try:
@@ -284,7 +287,8 @@ class ExecutorRemote:
                             stale = bool(query_key and git_latest.get(query_key) != tid)
                         if stale:
                             args = {**args, "_git_superseded": True}
-                        result = on_run_tool(_send_chunk, tid, tname, args, _send_meta, conversation_id)
+                        with bind_origin_device_id(origin_device_id):
+                            result = on_run_tool(_send_chunk, tid, tname, args, _send_meta, conversation_id)
                         with git_latest_lock:
                             if query_key and git_latest.get(query_key) == tid:
                                 git_latest.pop(query_key, None)
@@ -443,7 +447,8 @@ class ExecutorRemote:
                             if previous and on_cancel_tool:
                                 on_cancel_tool(previous)
                     target_pool = git_pool if tool_name == "local_git_query" else pool
-                    target_pool.submit(_run_one_tool, task_id, tool_name, arguments, conv_id)
+                    target_pool.submit(_run_one_tool, task_id, tool_name, arguments, conv_id,
+                                       data.get("origin_device_id", ""))
             except Exception as e:
                 print(f"[executor] Disconnected: {e}", file=sys.stderr)
                 disconnect_reason = str(e)

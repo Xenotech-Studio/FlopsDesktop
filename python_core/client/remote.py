@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..shared.device_attribution import origin_headers
+
 import json
 import socket
 import urllib.error
@@ -543,7 +545,7 @@ class ClientRemote:
         }
         if device_id:
             headers["X-Flops-Device-Id"] = device_id
-        request = urllib.request.Request(url=url, data=snapshot_bytes, headers=headers, method="POST")
+        request = urllib.request.Request(url=url, data=snapshot_bytes, headers=origin_headers(headers), method="POST")
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 raw = response.read().decode("utf-8")
@@ -761,12 +763,12 @@ class ClientRemote:
         req = urllib.request.Request(
             url=url,
             data=payload,
-            headers={
+            headers=origin_headers({
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
                 "Authorization": f"Bearer {access_token}",
                 "X-Flops-Device-Id": device_id,
-            },
+            }),
             method="POST",
         )
         try:
