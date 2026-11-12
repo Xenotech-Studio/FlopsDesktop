@@ -4618,8 +4618,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-frame-finish-load", () => releasePresentedPlayback(win));
 
   // Chromium reports Ctrl+wheel intent; the renderer owns the menu's zoom ladder.
-  // Manual mode prevents Chromium from applying a second, per-origin zoom step.
-  wc.setZoomMode("manual");
+  // Electron >=44 supports manual mode; older runtimes still report wheel intent
+  // via zoom-changed. Never make tab creation depend on this optional API.
+  if (typeof wc.setZoomMode === "function") wc.setZoomMode("manual");
   const zoomShortcut = (direction) => {
     if (!["in", "out", "reset"].includes(direction)) return;
     const groupKey = presentingConvKeyForWindow(win.id);
@@ -4628,9 +4629,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   };
   wc.on("zoom-changed", (_event, direction) => zoomShortcut(direction));
   wc.on("before-input-event", (event, input) => {
-    if (input.type !== "keyDown" || !(input.control || input.meta) || input.key !== "0") return;
+    if (input.type !== "keyDown" || !(input.control || input.meta) || input.alt) return;
+    const direction = input.key === "0" ? "reset"
+      : ["+", "="].includes(input.key) ? "in" : input.key === "-" ? "out" : null;
+    if (!direction) return;
     event.preventDefault();
-    zoomShortcut("reset");
+    zoomShortcut(direction);
   });
   // Chromium's wheel zoom gesture uses Ctrl. The isolated preload adds Command-only
   // wheel support, scoped to this guest (including its subframes).

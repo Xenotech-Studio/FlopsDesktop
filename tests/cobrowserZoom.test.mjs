@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import vm from 'node:vm';
 import { ZOOM_LADDER, nextZoom } from '../src/lib/cobrowserZoom.mjs';
 test('native directions and wheel/menu steps share every ladder transition', () => {
   for (let i = 0; i < ZOOM_LADDER.length; i++) {
@@ -21,3 +24,43 @@ test('successive wheel steps advance through intermediate levels', () => {
   for (const direction of ['out', 'out', 'out']) zoom = nextZoom(zoom, direction);
   assert.equal(zoom, 0.75);
 });
+
+// Execute the production registration block with a WebContents-shaped emitter.
+// Electron 40 has no setZoomMode; initialization and all shortcuts must still work.
+const source = readFileSync(new URL('../main/browserView.js', import.meta.url), 'utf8');
+const shortcutBlock = source.slice(source.indexOf('  // Chromium reports Ctrl+wheel intent;'),
+  source.indexOf('  // F12 /'));
+for (const manualMode of [false, true]) {
+  test(`guest zoom registration and shortcuts with setZoomMode=${manualMode}`, () => {
+    const wc = new EventEmitter(), sent = [], modes = [];
+    if (manualMode) wc.setZoomMode = mode => modes.push(mode);
+    const win = { id: 'tab' };
+    vm.runInNewContext(shortcutBlock, { wc, win,
+      presentingConvKeyForWindow: () => 'conv',
+      getMainWindow: () => ({ webContents: { send: (channel, payload) => sent.push({ channel, ...payload }) } }),
+    });
+    assert.deepEqual(modes, manualMode ? ['manual'] : []);
+    for (const modifier of ['control', 'meta']) {
+      for (const [key, direction] of [['+', 'in'], ['=', 'in'], ['-', 'out'], ['0', 'reset']]) {
+        let prevented = false;
+        wc.emit('before-input-event', { preventDefault: () => { prevented = true; } },
+          { type: 'keyDown', key, [modifier]: true });
+        assert.equal(prevented, true);
+        assert.deepEqual(sent.at(-1), { channel: 'browser:zoom-shortcut', groupKey: 'conv', windowId: 'tab', direction });
+      }
+    }
+    const count = sent.length;
+    for (const input of [{ type: 'keyUp', key: '+', control: true },
+      { type: 'keyDown', key: '+' }, { type: 'keyDown', key: 'a', control: true },
+      { type: 'keyDown', key: '-', control: true, alt: true }]) {
+      wc.emit('before-input-event', { preventDefault: () => assert.fail('unrelated key intercepted') }, input);
+    }
+    assert.equal(sent.length, count);
+    wc.emit('zoom-changed', {}, 'out');
+    assert.equal(sent.at(-1).direction, 'out');
+    wc.emit('ipc-message', {}, 'browser:zoom-shortcut', 'in');
+    assert.equal(sent.at(-1).direction, 'in');
+    wc.emit('ipc-message', {}, 'browser:zoom-shortcut', 'invalid');
+    assert.equal(sent.length, count + 2);
+  });
+}
