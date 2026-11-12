@@ -2,9 +2,10 @@
 const { app, BrowserWindow, nativeImage, systemPreferences } = require('electron');
 const { execFileSync } = require('node:child_process');
 const assert = require('node:assert/strict');
+const os = require('node:os');
 const fs = require('node:fs'), path = require('node:path'), Module = require('node:module');
 const profile = app.commandLine.getSwitchValue('user-data-dir');
-if (!profile.startsWith('/tmp/flops-probe-')) throw Error('isolated --user-data-dir required');
+if (!profile.startsWith(path.join(os.tmpdir(), 'flops-probe-'))) throw Error('isolated --user-data-dir required');
 app.setPath('userData', profile); app.setPath('sessionData', profile);
 const file = path.resolve(__dirname, '../main/browserView.js');
 const mod = new Module(file, module); mod.filename = file; mod.paths = Module._nodeModulePaths(path.dirname(file));
@@ -50,6 +51,10 @@ app.whenReady().then(async()=>{
   await w._bootstrap; await wait(150);
   await w.view.webContents.executeJavaScript('document.body.style.background="lime";window.probeState=123');
   const wc=w.view.webContents;
+  console.log('Electron', process.versions.electron, 'invalidate', typeof wc.invalidate);
+  let repaints = 0;
+  const invalidate = wc.invalidate.bind(wc);
+  wc.invalidate = () => { repaints++; return invalidate(); };
   await failReturn(w,1); await failReturn(w,3);
   assert.equal(w.view.webContents,wc); assert.equal(await wc.executeJavaScript('window.probeState'),123);
   if (process.platform === 'darwin' && systemPreferences.getMediaAccessStatus('screen') === 'granted') {
@@ -67,6 +72,16 @@ app.whenReady().then(async()=>{
   shell.contentView.removeChildView(w.view); w._castHosted=false; p.castHosted.delete(w.id);
   await cmd('tab.activate',{id:a.id});check(w);
   shell.contentView.removeChildView(w.view);shell.emit('show');check(w);
+  await until(() => repaints > 0);
+  for (const event of ['show', 'restore']) {
+    const before = repaints;
+    shell.emit(event);
+    await until(() => repaints > before);
+  }
+  const beforeResize = repaints;
+  await cmd('view.setBounds',{x:20,y:60,width:780,height:480});
+  await until(() => repaints > beforeResize);
+  await cmd('view.setBounds',{x:20,y:60,width:800,height:500});check(w);
   console.log('PASS tab and window-show heal lost cast flags');
   // A pending retry must use a NEW destination after selection/visibility changes.
   assert.ok(p.moveToCastHost(w));
@@ -80,7 +95,9 @@ app.whenReady().then(async()=>{
   await cmd('view.setVisible',{visible:true,owner:'pane'});check(w);
   for(let i=0;i<20;i++){
     const b=await cmd('tab.new',{url:'about:blank'}), next=p.windows.get(b.id);check(next);
+    const before = repaints;
     await cmd('tab.activate',{id:a.id});check(w);
+    await until(() => repaints > before);
     await cmd('view.setVisible',{visible:false,owner:'pane'});
     conv._agentCmdInFlight=1;p.applyBounds();assert.equal(w._castHosted,true);
     await cmd('view.setVisible',{visible:true,owner:'pane'});check(w);
@@ -99,7 +116,7 @@ app.whenReady().then(async()=>{
   assert.ok(green/(pixels.length/4)>0.9,'recovered page is green, not black');
   await require('../main/cobrowserViewLog').flush();
   const events=fs.readFileSync(path.join(profile,'cobrowser-views.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
-  for(const name of ['attach','detach','bounds','throttle','cast-return','ATTACH_FAILED','attach-retry','attach-recovery','VISIBLE_BUT_UNATTACHED']) assert.ok(events.some(e=>e.event===name),name);
+  for(const name of ['attach','detach','bounds','throttle','repaint','cast-return','ATTACH_FAILED','attach-retry','attach-recovery','VISIBLE_BUT_UNATTACHED']) assert.ok(events.some(e=>e.event===name),name);
   console.log('PASS persistent diagnostic coverage', [...new Set(events.map(e=>e.event))]);
   browser.destroyAll(); await require('../main/cobrowserViewLog').flush();shell.destroy();app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});

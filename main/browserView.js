@@ -515,9 +515,33 @@ function pageBounds(win, bounds, reason) {
     logView("bounds-failed", { wid: win.id, bounds, reason, error: String(error?.message || error) });
     throw error;
   }
-  if (Object.keys(bounds).some(k => before[k] !== bounds[k])) {
+  const changed = Object.keys(bounds).some(k => before[k] !== bounds[k]);
+  if (changed) {
     logView("bounds", { wid: win.id, before, bounds, reason });
   }
+  return changed;
+}
+
+// Equal bounds are a native no-op, not a repaint request. Run after layout and
+// visibility updates, and recheck current intent when rapid tab switches race us.
+function schedulePageRepaint(win) {
+  if (win._repaintTimer) return;
+  win._repaintTimer = setTimeout(() => {
+    win._repaintTimer = null;
+    try {
+      if (windows.get(win.id) !== win || win.view.webContents.isDestroyed() ||
+          embeddedPrivateBrowser?.blocksOrdinary() || navigationOverlay(win.navigation?.snapshot())) return;
+      const conv = presentingConvForWindow(win.id);
+      if (!conv || !hasArea(conv.bounds) || !viewAttached(getMainWindow(), win.view) || !win.view.getVisible()) return;
+      const wc = win.view.webContents;
+      if (typeof wc.invalidate === "function") {
+        wc.invalidate();
+        logView("repaint", { wid: win.id });
+      }
+    } catch (error) {
+      logView("repaint-failed", { wid: win.id, error: String(error?.message || error) });
+    }
+  }, 0);
 }
 
 function detachPage(host, win, reason) {
@@ -3512,7 +3536,10 @@ function observePresentationWindow() {
   presentationWindows.add(host);
   for (const event of ["show", "restore"]) host.on(event, () => {
     logView("main-window-visible", { host: host.id, reason: event });
-    if (getMainWindow() === host && !host.isDestroyed()) applyBounds();
+    if (getMainWindow() === host && !host.isDestroyed()) {
+      for (const win of windows.values()) win._shown = false;
+      applyBounds();
+    }
   });
 }
 
@@ -3641,7 +3668,7 @@ function applyBounds() {
       // Returning from the cast host/recovering a lost attachment can put the
       // page above the prepass cover. Restore cover order before showing it.
       pageFirstPaint.prepare(win, real, onscreen);
-      pageBounds(win, real, "layout");
+      const boundsChanged = pageBounds(win, real, "layout");
       // 模拟中的视口尺寸必须与这块 view 一模一样，否则页面按更大的版面排、view 只露出左上角。
       if (onscreen && win._deviceEmulation) syncDeviceMetrics(win);
       // 浏览器视图自身的圆角。cobrowser 分栏现在传 0（铺满 + 顶部直角），底部两角由
@@ -3654,18 +3681,7 @@ function applyBounds() {
       }
       if (win.view.getVisible() !== onscreen) logView("visibility", { wid, visible: onscreen });
       if (typeof win.view.setVisible === "function") win.view.setVisible(onscreen);
-      // 由隐藏切到显示时补一帧 setBounds，规避 WebContentsView 重显偶发黑帧（内容未合成）。
-      if (onscreen && win._shown !== true) {
-        setTimeout(() => {
-          try {
-            const c = presentingConvForWindow(wid);
-            if (c && hasArea(c.bounds) && viewAttached(getMainWindow(), win.view)) {
-              const next = devtoolsLayout(roundRect(c.bounds), win);
-              pageBounds(win, roundRect(deviceFrameRect(next.page, win)), "show-refresh");
-            }
-          } catch (_e) {}
-        }, 0);
-      }
+      if (onscreen && (win._shown !== true || boundsChanged)) schedulePageRepaint(win);
       win._shown = onscreen;
       // 遮罩跟着上屏的那个视口走。窗口下屏 / 视口被弹窗或浮层藏起来时 onscreen 为 false，
       // 遮罩也就跟着隐藏 —— 否则它会浮在 DOM 定格图和弹窗上面，露出两个突兀的小方块。
@@ -5234,6 +5250,7 @@ function destroyWindow(wid, { forget = false } = {}) {
   } catch (_e) {}
   try {
     clearTimeout(win._mountRetryTimer);
+    clearTimeout(win._repaintTimer);
     for (const host of BrowserWindow.getAllWindows()) detachPage(host, win, "destroy");
     castHosted.delete(wid);
     win._castHosted = false;
