@@ -7,6 +7,7 @@ import CobrowserProxyFailures from './CobrowserProxyFailures';
 import CobrowserDataPanel from './CobrowserDataPanel';
 import CobrowserPermissionsPanel from './CobrowserPermissionsPanel';
 import CobrowserHistoryPanel from './CobrowserHistoryPanel';
+import { ZOOM_LADDER, ZOOM_DEFAULT, nextZoom, normalizeZoom } from '../lib/cobrowserZoom.mjs';
 
 /**
  * 内建浏览器「chrome view」的渲染根。
@@ -27,23 +28,6 @@ import CobrowserHistoryPanel from './CobrowserHistoryPanel';
  * （主进程 chromeBoundsFor 的 settings 分支），于是「暗底只覆盖浏览器视口」天然成立，网页 view
  * 在其后保持实时合成、不冻结（透明处 42% 变暗、卡片处不透）。
  */
-
-const ZOOM_LADDER = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25];
-const ZOOM_DEFAULT = 1.0;
-
-/** 与 CobrowserPane / 主进程的 ZOOM_LADDER 保持一致：−/+ 步进定位起点。 */
-function nearestZoomIndex(z) {
-  let best = 0;
-  let bestD = Infinity;
-  for (let i = 0; i < ZOOM_LADDER.length; i += 1) {
-    const d = Math.abs(ZOOM_LADDER[i] - z);
-    if (d < bestD) {
-      bestD = d;
-      best = i;
-    }
-  }
-  return best;
-}
 
 const CSS = `
 :root {
@@ -276,7 +260,8 @@ export default function CobrowserChromeRoot() {
 
   const applyZoom = useCallback(
     async (next) => {
-      const z = Math.min(1.5, Math.max(0.25, Math.round(Number(next) * 100) / 100));
+      if (!Number.isFinite(Number(next))) return;
+      const z = normalizeZoom(next);
       setZoom(z); // 乐观更新读数
       try {
         const res = await core?.browser?.setZoom?.(z, groupKey);
@@ -289,9 +274,7 @@ export default function CobrowserChromeRoot() {
 
   const stepZoom = useCallback(
     (dir) => {
-      const idx = nearestZoomIndex(zoom);
-      const nextIdx = Math.min(ZOOM_LADDER.length - 1, Math.max(0, idx + dir));
-      applyZoom(ZOOM_LADDER[nextIdx]);
+      applyZoom(nextZoom(zoom, dir));
     },
     [zoom, applyZoom],
   );

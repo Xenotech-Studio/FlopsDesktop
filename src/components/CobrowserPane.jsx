@@ -1,4 +1,4 @@
-import { ZOOM_LADDER, ZOOM_DEFAULT, nextZoom } from "../lib/cobrowserZoom.mjs";
+import { ZOOM_LADDER, ZOOM_DEFAULT, nextZoom, normalizeZoom } from "../lib/cobrowserZoom.mjs";
 import ExternalReferenceCard from "./ExternalReferenceCard";
 import { dialogForCard } from '../../main/cobrowserDialogPresentation';
 import CobrowserNavigationStatus, { hasNavigationStatus, CobrowserNavigationNotice } from './CobrowserNavigationStatus';
@@ -1128,8 +1128,8 @@ function OrdinaryCobrowserPane({
    *  立刻替换背景，用户不必关掉菜单即可看到缩放效果。 */
   const applyZoom = useCallback(
     (next) => {
-      const z = Math.min(1.5, Math.max(0.25, Math.round(Number(next) * 100) / 100));
-      if (!Number.isFinite(z) || z <= 0) return;
+      if (!Number.isFinite(Number(next))) return;
+      const z = normalizeZoom(next);
       zoomRef.current = z;
       setZoomState(z);
       void (async () => {

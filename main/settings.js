@@ -2,6 +2,12 @@ const { app } = require("electron");
 const fs = require("fs");
 const path = require("path");
 const { DEFAULT_PRIMARY, resolvePrimaryFromSettings } = require("./quickOpenGlobalShortcut");
+const {
+  ZOOM_MIN: COBROWSER_ZOOM_MIN,
+  ZOOM_MAX: COBROWSER_ZOOM_MAX,
+  ZOOM_DEFAULT: COBROWSER_ZOOM_DEFAULT,
+  normalizeZoom: normalizeCobrowserZoom,
+} = require("./cobrowserZoom");
 
 const SETTINGS_FILENAME = "settings.json";
 const OPEN_CONVERSATIONS_FILENAME = "open-conversations.json";
@@ -19,10 +25,7 @@ function normalizeAppearanceMode(value) {
 
 // 内建浏览器（Cobrowser）网页显示比例（webContents.setZoomFactor）。全局一份：cobrowser 窗口
 // 跨对话共享同一持久化分区，每对话/每窗口存会互相冲突。缺省 1.0（100%）。
-// clamp 到 [0.25, 1.5]：0.25 是 Chromium 的 page-zoom 下限；上限给到 1.5 够放大无障碍需求。
-const COBROWSER_ZOOM_MIN = 0.25;
-const COBROWSER_ZOOM_MAX = 1.5;
-const COBROWSER_ZOOM_DEFAULT = 1.0;
+// 档位、上下限与归一化统一由 cobrowserZoom 提供，和两个渲染端菜单共用。
 
 /** 设备模拟的外壳皮肤（none | squarescreen | iphone）。真源表在 browserView 的 DEVICE_SKINS，
  *  这里只管落盘时别写进脏值。 */
@@ -49,14 +52,6 @@ const COBROWSER_PROXY_DEFAULT = { server: {}, mode: "direct", rules: [], fallbac
 /** 地址栏功能区里那颗代理按钮显不显示。**默认关**：没配过代理的人不该平白多一颗按钮；
  *  开关本身在「浏览器设置 → 代理」页顶部，配代理的人一眼就能看到。 */
 const COBROWSER_PROXY_BUTTON_DEFAULT = false;
-
-function normalizeCobrowserZoom(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return COBROWSER_ZOOM_DEFAULT;
-  const clamped = Math.min(COBROWSER_ZOOM_MAX, Math.max(COBROWSER_ZOOM_MIN, n));
-  // 归一到两位小数，避免浮点脏值（0.7500000001）写盘。
-  return Math.round(clamped * 100) / 100;
-}
 
 // ── 内建浏览器：视为安全上下文的 http origin 白名单 ────────────────────────────
 // 交给 Chromium 的 --unsafely-treat-insecure-origin-as-secure（进程级启动开关）。
