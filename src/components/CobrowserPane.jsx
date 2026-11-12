@@ -1159,14 +1159,18 @@ function OrdinaryCobrowserPane({
   useEffect(() => {
     if (!paneActive) return undefined;
     const onKey = (e) => {
-      if (!(e.ctrlKey || e.metaKey) || e.key !== "0") return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const direction = e.key === "0" ? "reset"
+        : ["+", "="].includes(e.key) ? "in" : e.key === "-" ? "out" : null;
+      if (!direction) return;
       e.preventDefault();
       e.stopPropagation();
-      applyZoom(ZOOM_DEFAULT);
+      if (direction === "reset") applyZoom(ZOOM_DEFAULT);
+      else stepZoom(direction);
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [paneActive, applyZoom]);
+  }, [paneActive, applyZoom, stepZoom]);
 
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
