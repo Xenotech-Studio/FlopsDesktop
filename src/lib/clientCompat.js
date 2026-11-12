@@ -8,6 +8,7 @@
  * 安装时先尝试拉一次缓存到本模块；拉不到/Electron 缺失时退到 0.0.0（不强制）。
  */
 
+import { setOriginDeviceIdProvider } from '../flowdoc-editor-core/deviceAttribution.js';
 import { setPreviewApiAuthHeadersFn } from '../flowdoc-editor-core/previewApi.js';
 import { setFlowdocPreferenceStore } from '../flowdoc-editor-core/preferenceStore.js';
 import { lsGet, lsSet, lsRemove } from './localSettings.js';
@@ -97,6 +98,7 @@ export async function installClientCompat() {
   if (_installed || typeof window === 'undefined') return;
   if (typeof window.fetch !== 'function') return;
   _installed = true;
+  setOriginDeviceIdProvider(readOriginDeviceId);
   // 把 flowdoc-editor-core 的本地偏好（paper 视图模式、flowbase 上次视图）收进统一门面
   // window.localSettings（落盘 JSON）；无门面时退回 localStorage。字符串语义。
   try {

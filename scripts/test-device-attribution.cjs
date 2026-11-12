@@ -19,6 +19,7 @@ function load(file, bindings, globals = {}) {
 test('installed fetch uses one config IPC identity across session refresh, preserves Request and isolates third parties', async () => {
   const helpers = await import('../src/lib/deviceAttribution.mjs');
   let reads = 0;
+  let sharedIdentity;
   const calls = [];
   const window = {
     location: { href: 'http://localhost:4000/' },
@@ -26,6 +27,7 @@ test('installed fetch uses one config IPC identity across session refresh, prese
     fetch: async (input, init) => { calls.push({ input, init }); return { status: 200 }; },
   };
   const api = load('src/lib/clientCompat.js', {
+    '../flowdoc-editor-core/deviceAttribution.js': { setOriginDeviceIdProvider(fn) { sharedIdentity = fn; } },
     '../flowdoc-editor-core/previewApi.js': { setPreviewApiAuthHeadersFn() {} },
     '../flowdoc-editor-core/preferenceStore.js': { setFlowdocPreferenceStore() {} },
     './localSettings.js': {}, './deviceAttribution.mjs': helpers,
@@ -36,6 +38,7 @@ test('installed fetch uses one config IPC identity across session refresh, prese
   api.setDesktopApiContext({ base: 'https://flops.test', headers: {} });
   await window.fetch('https://flops.test/api/flowtask/tasks', { method: 'POST', body: '{"device_id":"target-B"}' });
   await window.fetch('https://third-party.test/api/doc');
+  assert.equal(await sharedIdentity(), 'source-A');
   assert.equal(reads, 1);
   assert.equal(calls[0].init.headers.get('Authorization'), 'test-only');
   assert.equal(calls[0].init.headers.get('X-Flops-Device-Id'), 'source-A');
