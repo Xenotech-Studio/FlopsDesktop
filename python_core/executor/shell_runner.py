@@ -231,6 +231,40 @@ def run_via_user_shell(
     return proc, reader_thread, result_holder
 
 
+def _windows_powershell_script(command: str) -> Tuple[List[str], str]:
+    """Shared script launcher for regular commands and duplex CLI catalogs."""
+    fd, path = tempfile.mkstemp(suffix=".ps1", prefix="flops-exec-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="\n") as f:
+            f.write(command + ("" if command.endswith("\n") else "\n"))
+        pwsh = shutil.which("pwsh")
+        if pwsh:
+            return [pwsh, "-Login", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path], path
+        ps = shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        return [ps, "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path], path
+    except Exception:
+        os.unlink(path)
+        raise
+
+
+def popen_windows_cli_pipes(argv: List[str], cwd: str, env: Dict[str, str]) -> Tuple[subprocess.Popen, str]:
+    """Native .cmd/.bat wrappers with inherited duplex stdin, no PS pipeline.
+
+    The caller owns the process and must remove the returned temporary script.
+    The catalog's fixed CLI flags and config file paths use the same PowerShell
+    invocation as agent start; JSON protocol data travels over stdin unchanged.
+    """
+    command = "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in argv)
+    shell_argv, path = _windows_powershell_script(command + "\nexit $LASTEXITCODE\n")
+    try:
+        return subprocess.Popen(shell_argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                **windows_subprocess_kwargs()), path
+    except Exception:
+        os.unlink(path)
+        raise
+
+
 def _start_windows_powershell(
     command: str,
     cwd: str,
@@ -242,20 +276,8 @@ def _start_windows_powershell(
     background: bool = False,
     retain_output: bool = True,
 ) -> Tuple[subprocess.Popen, threading.Thread]:
-    fd, path = tempfile.mkstemp(suffix=".ps1", prefix="flops-exec-")
+    argv, path = _windows_powershell_script(command)
     try:
-        os.close(fd)
-        with open(path, "w", encoding="utf-8-sig", newline="\n") as f:
-            f.write(command)
-            if not command.endswith("\n"):
-                f.write("\n")
-        pwsh = shutil.which("pwsh")
-        if pwsh:
-            argv = [pwsh, "-Login", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path]
-        else:
-            ps = shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-            argv = [ps, "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path]
-
         # background=True（后台任务）：在 CREATE_NO_WINDOW 之上叠加 CREATE_NEW_PROCESS_GROUP。这是 Unix
         # 后台 setsid() 的 Windows 等价——让子进程自成进程组，Ctrl+C / 控制台关闭事件不再串到 core，
         # core 不随承载窗口关闭被带走（保住 0.1.9 修复的语义），同时**不加载 -NoProfile / 不用 DETACHED_PROCESS**：
@@ -498,4 +520,3 @@ def _start_unix_pty_shell(
         except OSError:
             pass
         raise
-

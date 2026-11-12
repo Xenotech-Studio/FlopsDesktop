@@ -445,17 +445,21 @@ class BgTaskRegistry:
         out: Dict[str, Any] = {"kind": "subagent"}
         for k in (
             "subagent_kind",
+            "subagent_track",
+            "requested_model",
             "session_id",
             "agent_cwd",
             "prompt_preview",
             "model",
             "result_text",
+            "terminal_error",
+            "model_discovery",
             "pending_question",
             "interrupted_for_question",
             "agent_ok",
         ):
             v = snap.get(k)
-            if v not in (None, "", False):
+            if v is not None and v != "":
                 out[k] = v
         return out
 
@@ -1085,6 +1089,7 @@ class BgTaskRegistry:
             "exit_code": snap.get("exit_code"),
             "runtime_seconds": snap.get("runtime_seconds"),
             "waited_seconds": int(waited_seconds),
+            **self._subagent_fields(snap),
             "log_path": log_path,
             "log_size_bytes": tail.get("size") or 0,
             "log_tail": tail.get("text") or "",

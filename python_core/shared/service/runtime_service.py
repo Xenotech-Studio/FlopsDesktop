@@ -887,6 +887,7 @@ def _build_cursor_agent_shell_command(
             ")",
             "$arguments += $promptText",
             "& $exe @arguments",
+            "exit $LASTEXITCODE",
         ]
         return "\n".join(lines)
     argv: List[str] = [
@@ -958,6 +959,7 @@ def _build_claude_agent_shell_command(
             ")",
             "$arguments += $promptText",
             "& $exe @arguments",
+            "exit $LASTEXITCODE",
         ]
         return "\n".join(lines)
     argv: List[str] = [
@@ -1039,6 +1041,7 @@ def _build_codex_agent_shell_command(
             ")",
             "$arguments += $promptText",
             "& $exe @arguments",
+            "exit $LASTEXITCODE",
         ]
         return "\n".join(lines)
     # -C/--cd 是顶层 codex 旗标（`codex -C <dir> exec ...`），exec resume 子命令下不接受它
@@ -1244,6 +1247,7 @@ class RuntimeService:
         但平台检测（terminal / agent / conda / wsl）集中在一处，杜绝岔开。"""
         caps: List[str] = [
             "executor.command.exec",
+            "executor.subagent.models.v1",
             "executor.git.query.v1",
             "executor.command.env_profile",
             "executor.files.list",
@@ -5060,6 +5064,64 @@ class RuntimeService:
     # session_id 稍后经 update_task_fields + 重发 task_started 补齐（服务端 SADD 幂等）。
     _SUBAGENT_SESSION_ID_WAIT_SEC = 20.0
 
+    def list_subagent_models(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Only catalog queries, in the same login shell/cwd/account as start."""
+        from ...executor import cli_models
+        kind = str(payload.get("agent_type") or "")
+        cwd_path = self._resolve_subagent_cwd(str(payload.get("cwd") or ""))
+        base: Dict[str, Any] = {"agent_type": kind, "device_id": self._device_info().get("device_id"),
+            "cwd": str(cwd_path), "models": [], "status": "error"}
+        if kind not in ("claude", "cursor", "codex"):
+            return {**base, "discovery_error": "unsupported_agent_type"}
+        if not cwd_path.is_dir():
+            return {**base, "discovery_error": "cwd_not_found"}
+        executable = (codex_cli.resolve_codex_cli()[0] if kind == "codex" else
+                      cursor_cli.resolve_cursor_agent_cli()[0] if kind == "cursor" else claude_cli.resolve_claude_cli())
+        if not executable:
+            return {**base, "discovery_error": "cli_not_installed"}
+        argv = cli_models.helper_argv(kind, str(cwd_path), executable)
+        if payload.get("refresh"):
+            argv.append("--refresh")
+        command = ("& " + " ".join(_powershell_single_quoted_literal(x) for x in argv)
+                   if sys.platform == "win32" else "exec " + shlex.join(argv))
+        output: List[str] = []
+        output_size = 0
+        stop = threading.Event()
+
+        def sink(value: str) -> None:
+            nonlocal output_size
+            if output_size + len(value) <= 131072:
+                output.append(value)
+            output_size += len(value)
+
+        proc = None
+        reader = None
+        try:
+            proc, reader, _holder = run_via_user_shell(
+                command, str(cwd_path), env=_claude_agent_env() if kind == "claude" else dict(os.environ),
+                stream_sender=sink, stop_event=stop, retain_output=False, pipe_encoding="utf-8",
+            )
+            reader.start()
+            deadline = time.monotonic() + 10.0
+            while proc.poll() is None and time.monotonic() < deadline and output_size <= 131072:
+                time.sleep(0.03)
+            if proc.poll() is None:
+                return {**base, "discovery_error": "output_limit" if output_size > 131072 else "timeout"}
+            reader.join(timeout=0.3)
+            for line in reversed("".join(output).splitlines()):
+                if cli_models.SENTINEL in line:
+                    result = json.loads(line.split(cli_models.SENTINEL, 1)[1])
+                    return {**result, "device_id": base["device_id"], "cwd": str(cwd_path)}
+            return {**base, "discovery_error": "catalog_helper_failed"}
+        except Exception:
+            return {**base, "discovery_error": "catalog_helper_failed"}
+        finally:
+            stop.set()
+            if proc is not None and proc.poll() is None:
+                proc.terminate()  # Only this query's own shell; the helper bounds its child too.
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=0.3)
+
     def _run_agent_background(
         self,
         *,
@@ -5136,11 +5198,15 @@ class RuntimeService:
             if registry.update_task_fields(tid, {"session_id": sid}, reemit_started=True):
                 state["session_attached"] = True
 
+        from ...executor.agent_errors import error_from_event, successful_terminal_event, terminal_error
+        _error_tail: List[str] = [""]
+
         def _bg_sink(text: str) -> None:
             try:
                 log_fp.write(text.encode("utf-8", "replace"))
             except Exception:
                 pass
+            _error_tail[0] = (_error_tail[0] + text)[-65536:]
             state["last_chunk_time"] = time.time()
             line_buf[0] += text
             while "\n" in line_buf[0]:
@@ -5154,6 +5220,11 @@ class RuntimeService:
                     continue
                 if not isinstance(obj, dict):
                     continue
+                _terminal = error_from_event(obj)
+                if _terminal:
+                    state["terminal_error"] = _terminal
+                elif successful_terminal_event(obj):
+                    state.pop("terminal_error", None)
                 if not state["session_id"]:
                     sid = obj.get("session_id")
                     if not sid and obj.get("type") == "thread.started":
@@ -5283,6 +5354,11 @@ class RuntimeService:
                 "agent_ok": bool(exit_code == 0 or ask_uq_interrupted),
                 "stopped_reason": state.get("stopped_reason") or "",
             }
+            if not ask_uq_interrupted:
+                _terminal = state.get("terminal_error") or terminal_error(_error_tail[0], _error_tail[0], exit_code)
+                if _terminal:
+                    out["terminal_error"] = _terminal
+                    out["agent_ok"] = False
             if sid:
                 out["session_id"] = sid
             if state.get("model"):
@@ -5337,6 +5413,8 @@ class RuntimeService:
                 kind="subagent",
                 extra={
                     "subagent_kind": agent_kind,
+                    "subagent_track": payload.get("_subagent_track"),
+                    "requested_model": payload.get("model"),
                     "agent_cwd": str(cwd_path),
                     "prompt_preview": prompt_preview,
                     "session_id": str(state.get("session_id") or resume_session_id or ""),
@@ -5620,6 +5698,11 @@ class RuntimeService:
             "cwd": str(cwd_path),
             "executor_via_user_shell": True,
         }
+        from ...executor.agent_errors import terminal_error
+        _terminal = terminal_error(raw_stdout, stderr_str, exit_code)
+        if _terminal:
+            result["terminal_error"] = _terminal
+            result["agent_ok"] = False
         agent_blocks = cursor_cli.cursor_stream_json_to_agent_blocks(raw_stdout)
         if agent_blocks:
             result["agent_blocks"] = agent_blocks
@@ -5906,6 +5989,11 @@ class RuntimeService:
             "cwd": str(cwd_path),
             "executor_via_user_shell": True,
         }
+        from ...executor.agent_errors import terminal_error
+        _terminal = terminal_error(raw_stdout, stderr_str, exit_code)
+        if _terminal:
+            result["terminal_error"] = _terminal
+            result["agent_ok"] = False
         agent_blocks = codex_cli.codex_stream_json_to_agent_blocks(raw_stdout)
         if agent_blocks:
             result["agent_blocks"] = agent_blocks
@@ -6220,6 +6308,11 @@ class RuntimeService:
             "cwd": str(cwd_path),
             "executor_via_user_shell": True,
         }
+        from ...executor.agent_errors import terminal_error
+        _terminal = terminal_error(raw_stdout, stderr_str, exit_code)
+        if _terminal:
+            result["terminal_error"] = _terminal
+            result["agent_ok"] = False
         agent_blocks = claude_cli.claude_stream_json_to_agent_blocks(raw_stdout)
         if agent_blocks:
             # 子 agent 在用 AskUserQuestion 提问 → 结构化暴露，供主 agent 用 ask_user_question 桥接给用户
@@ -7634,6 +7727,8 @@ class RuntimeService:
             )
         if tool_name == "local_url_to_workspace_file":
             return self.local_url_to_workspace_file(arguments, meta_sender=meta_sender)
+        if tool_name == "local_subagent_list_models":
+            return self.list_subagent_models(arguments)
         if tool_name == "local_flowdrive_download":
             return self.flowdrive_download(arguments)
         if tool_name in (

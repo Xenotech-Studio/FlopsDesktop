@@ -14,6 +14,12 @@ if __name__ == "__main__":
     _root = Path(__file__).resolve().parent.parent
     if str(_root) not in sys.path:
         sys.path.insert(0, str(_root))
+    # This entry also exists in frozen builds: never start a second service just
+    # to query a CLI catalog, and never require an external Python installation.
+    if sys.argv[1:2] == ["--subagent-model-catalog"]:
+        from python_core.executor.cli_models import main as catalog_main
+        catalog_main(sys.argv[2:])
+        raise SystemExit(0)
     from python_core.shared.service.server import parse_args, run_server
     host_arg, port_arg = parse_args()
     print("CORE_RUNTIME_ENTRY", file=sys.stderr, flush=True)
