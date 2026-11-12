@@ -4617,6 +4617,27 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("dom-ready", () => releasePresentedPlayback(win));
   wc.on("did-frame-finish-load", () => releasePresentedPlayback(win));
 
+  // Chromium reports Ctrl+wheel intent; the renderer owns the menu's zoom ladder.
+  // Manual mode prevents Chromium from applying a second, per-origin zoom step.
+  wc.setZoomMode("manual");
+  const zoomShortcut = (direction) => {
+    if (!["in", "out", "reset"].includes(direction)) return;
+    const groupKey = presentingConvKeyForWindow(win.id);
+    if (!groupKey) return;
+    getMainWindow()?.webContents?.send("browser:zoom-shortcut", { groupKey, windowId: win.id, direction });
+  };
+  wc.on("zoom-changed", (_event, direction) => zoomShortcut(direction));
+  wc.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown" || !(input.control || input.meta) || input.key !== "0") return;
+    event.preventDefault();
+    zoomShortcut("reset");
+  });
+  // Chromium's wheel zoom gesture uses Ctrl. The isolated preload adds Command-only
+  // wheel support, scoped to this guest (including its subframes).
+  wc.on("ipc-message", (_event, channel, direction) => {
+    if (channel === "browser:zoom-shortcut") zoomShortcut(direction);
+  });
+
   // F12 / ⌥⌘I / Ctrl+Shift+I → 开这一页的 devtools。
   //
   // **必须走 before-input-event**：网页里的按键默认全被页面自己吃掉，主进程收不到；而这条钩子

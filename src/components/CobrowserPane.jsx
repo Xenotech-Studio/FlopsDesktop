@@ -1,3 +1,4 @@
+import { ZOOM_LADDER, ZOOM_DEFAULT, nextZoom } from "../lib/cobrowserZoom.mjs";
 import ExternalReferenceCard from "./ExternalReferenceCard";
 import { dialogForCard } from '../../main/cobrowserDialogPresentation';
 import CobrowserNavigationStatus, { hasNavigationStatus, CobrowserNavigationNotice } from './CobrowserNavigationStatus';
@@ -80,23 +81,6 @@ function pickFallbackTab(closed, list, closingGids) {
   for (let k = i - 1; k >= 0; k--) if (usable(list[k])) return list[k];
   for (let k = i + 1; k < list.length; k++) if (usable(list[k])) return list[k];
   return null;
-}
-/** 显示比例档位（page zoom）。<1 = 缩小 → 网页按更宽视口重排、窄面板里看到更多内容。
- *  与主进程 settings.normalizeCobrowserZoom 的 [0.25,1.5] clamp 相容。 */
-const ZOOM_LADDER = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25];
-const ZOOM_DEFAULT = 1.0;
-/** 找到 ladder 里最接近 z 的下标（用于 −/+ 步进定位起点）。 */
-function nearestZoomIndex(z) {
-  let best = 0;
-  let bestD = Infinity;
-  for (let i = 0; i < ZOOM_LADDER.length; i += 1) {
-    const d = Math.abs(ZOOM_LADDER[i] - z);
-    if (d < bestD) {
-      bestD = d;
-      best = i;
-    }
-  }
-  return best;
 }
 /** 标签拖拽的自定义 MIME：只认本组件发起的拖拽，页面级的文件拖入不受影响。 */
 const TAB_DRAG_MIME = "application/x-flops-cobrowser-tab";
@@ -953,6 +937,7 @@ function OrdinaryCobrowserPane({
 
   // ── 地址栏「⋮」菜单：显示比例（page zoom，跨对话共享）+ 「设置…」入口。 ─────────
   const [zoom, setZoomState] = useState(ZOOM_DEFAULT);
+  const zoomRef = useRef(zoom);
   const [moreMenu, setMoreMenu] = useState(null); // { placement: { top, right } } | null
   const moreMenuRef = useRef(null);
   const moreBtnRef = useRef(null);
@@ -1088,7 +1073,10 @@ function OrdinaryCobrowserPane({
       try {
         const res = await api?.getCobrowserZoom?.();
         const z = Number(res && res.zoom);
-        if (alive && Number.isFinite(z) && z > 0) setZoomState(z);
+        if (alive && Number.isFinite(z) && z > 0) {
+          zoomRef.current = z;
+          setZoomState(z);
+        }
       } catch (_e) {}
     })();
     return () => {
@@ -1142,6 +1130,7 @@ function OrdinaryCobrowserPane({
     (next) => {
       const z = Math.min(1.5, Math.max(0.25, Math.round(Number(next) * 100) / 100));
       if (!Number.isFinite(z) || z <= 0) return;
+      zoomRef.current = z;
       setZoomState(z);
       void (async () => {
         try {
@@ -1156,12 +1145,29 @@ function OrdinaryCobrowserPane({
   );
   const stepZoom = useCallback(
     (dir) => {
-      const idx = nearestZoomIndex(zoom);
-      const nextIdx = Math.min(ZOOM_LADDER.length - 1, Math.max(0, idx + dir));
-      applyZoom(ZOOM_LADDER[nextIdx]);
+      applyZoom(nextZoom(zoomRef.current, dir));
     },
-    [zoom, applyZoom],
+    [applyZoom],
   );
+  // Only the pane presenting the guest consumes its shortcut; zoom broadcasts stay global.
+  useEffect(() => browser?.onZoomShortcut?.((d) => {
+    if (!paneActive || isCross || d?.groupKey !== myGroupKey || d?.windowId !== activeId) return;
+    if (d.direction === "reset") applyZoom(ZOOM_DEFAULT);
+    else stepZoom(d.direction);
+  }), [browser, paneActive, isCross, myGroupKey, activeId, applyZoom, stepZoom]);
+
+  useEffect(() => {
+    if (!paneActive) return undefined;
+    const onKey = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key !== "0") return;
+      e.preventDefault();
+      e.stopPropagation();
+      applyZoom(ZOOM_DEFAULT);
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [paneActive, applyZoom]);
+
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
 
@@ -2034,7 +2040,10 @@ function OrdinaryCobrowserPane({
     if (!browser || typeof browser.onZoom !== "function") return undefined;
     return browser.onZoom((d) => {
       const z = Number(d && d.zoom);
-      if (Number.isFinite(z) && z > 0) setZoomState(z);
+      if (Number.isFinite(z) && z > 0) {
+        zoomRef.current = z;
+        setZoomState(z);
+      }
     });
   }, [browser]);
 
@@ -2423,12 +2432,23 @@ function OrdinaryCobrowserPane({
   );
   const onCanvasWheel = useCallback(
     (e) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        if (e.deltaY) stepZoom(e.deltaY < 0 ? 1 : -1);
+        return;
+      }
       if (remoteDefaultPage || pendingFocus || !activeId) return;
       const { x, y } = canvasToPage(e);
       relay("input.scroll", { windowId: activeId, x, y, dx: e.deltaX, dy: e.deltaY });
     },
-    [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId],
+    [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId, stepZoom],
   );
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!isCross || !canvas) return undefined;
+    canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onCanvasWheel);
+  }, [isCross, onCanvasWheel]);
   const onCanvasKeyDown = useCallback(
     (e) => {
       e.preventDefault();
@@ -3342,7 +3362,6 @@ function OrdinaryCobrowserPane({
               tabIndex={remoteDefaultPage || hasNavigationStatus(activeTab?.navigation) ? -1 : 0}
               onMouseDown={onCanvasClick}
               onContextMenu={(e) => e.preventDefault()}
-              onWheel={onCanvasWheel}
               onKeyDown={onCanvasKeyDown}
             />
             {/* 没有活窗口：如实说明，而不是干瞪一块空画布。

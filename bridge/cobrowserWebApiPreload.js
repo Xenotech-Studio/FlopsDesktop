@@ -2,6 +2,13 @@
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
 // Decide in the main process using the actual sender frame, before site scripts.
 const isCobrowser = process.argv.includes('--flops-cobrowser');
+if (isCobrowser) {
+  window.addEventListener('wheel', (event) => {
+    if (!event.isTrusted || !event.metaKey || event.ctrlKey) return;
+    event.preventDefault();
+    if (event.deltaY) ipcRenderer.send('browser:zoom-shortcut', event.deltaY < 0 ? 'in' : 'out');
+  }, { capture: true, passive: false });
+}
 // Subframes only need the keyboard bridge; retain existing top-frame capabilities.
 const policy = isCobrowser && process.isMainFrame ? ipcRenderer.sendSync('browser:popupScripts') : null;
 // Active takeover must finish in the main world before page scripts can cache
