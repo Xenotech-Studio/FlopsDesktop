@@ -1,5 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
+const { installDialogs, registerDialogPreload, FLAG: DIALOG_FLAG } = require('./cobrowserDialogs');
 const { createPermissionManager } = require('./cobrowserPermissions');
 const { webUrl } = require('./cobrowserPrivate');
 const { createNavigation, navigationOverlay } = require('./cobrowserNavigation');
@@ -8,7 +9,7 @@ const { navigationAddress } = require('./cobrowserNavigationProjection');
 // Local presentation only. NEVER register these views in browserView windows/convs,
 // metadata, history, icons, relay, capture or CDP helpers. This is an application
 // boundary, NOT an OS sandbox against arbitrary same-user commands / global CDP.
-function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy, presentationChanged }) {
+function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy, presentationChanged, dialogRuntimeVersion = process.versions.electron }) {
   const { WebContentsView, session, ipcMain, dialog } = electron;
   const groups = new Map(), surfaces = new Map(), queues = new Map(), observed = new WeakSet();
   let revision = 0;
@@ -23,7 +24,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     return { conversationId: cid, revision, selected: !!g?.selected, enhanced: enhanced(), error: g?.error || '',
       active: g?.active || null, tabs: g ? [...g.tabs.values()].map(t => ({ id: t.id, title: t.title,
         url: navigationAddress(t.navigation?.snapshot(), t.url),
-        navigation: t.navigation?.snapshot() || null,
+        navigation: t.navigation?.snapshot() || null, pendingDialog: t.dialogs?.pending || null,
         canGoBack: t.wc.navigationHistory.canGoBack(), canGoForward: t.wc.navigationHistory.canGoForward() })) : [],
       permissions: g?.permissions.list() || { requests: [], labels: {} } };
   }
@@ -47,7 +48,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     if (!g?.selected || !b || !surface.pageVisible || g.permissions.list().requests.length || g.confirming) return;
     const t = g.tabs.get(g.active);
     if (!t || t.wc.isDestroyed() || epoch !== revision) return;
-    if (navigationOverlay(t.navigation?.snapshot())) return;
+    if (t.dialogs?.pending || navigationOverlay(t.navigation?.snapshot())) return;
     // Blank private tabs use the shell's data-free start surface, never the
     // ordinary home document / its bookmark preload or cached native pixels.
     if (!t.url || t.url === 'about:blank') return;
@@ -64,6 +65,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     if (!g || g.closed) return;
     g.closed = true; groups.delete(cid); changed(cid);
     for (const t of [...g.tabs.values()]) {
+      t.dialogs.cancel('session-closed');
       try { if (validHost(t.host)) t.host.contentView.removeChildView(t.view); } catch {}
       if (!t.wc.isDestroyed()) t.wc.close({ waitForBeforeUnload: false });
     }
@@ -103,6 +105,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     if (!s || s.owner !== owner || !validHost(s.host)) throw Error('unavailable');
     const partition = `flops-private-${crypto.randomUUID()}`;
     const ses = session.fromPartition(partition, { cache: false });
+    registerDialogPreload(ses);
     const g = { cid, host: s.host, session: ses, tabs: new Map(), selected: false, active: null, closed: false };
     ses.webRequest.onBeforeRequest((details, callback) => {
       for (const t of g.tabs.values()) if (t.wc.id === details.webContentsId) t.navigation.request(details);
@@ -131,9 +134,15 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
   }
   function add(g, url = 'about:blank') {
     if (g.closed) return;
-    const view = new WebContentsView({ webPreferences: { session: g.session, sandbox: true, contextIsolation: true, nodeIntegration: false } });
+    const view = new WebContentsView({ webPreferences: { session: g.session, sandbox: true, contextIsolation: true, nodeIntegration: false, nodeIntegrationInSubFrames: false, additionalArguments: [DIALOG_FLAG] } });
     const wc = view.webContents;
     const t = { id: crypto.randomUUID(), view, wc, host: null, title: '无痕标签', url: '', recordHistory: false };
+    t.dialogs = installDialogs(wc, { runtimeVersion: dialogRuntimeVersion, changed: pending => {
+      if (pending) { try { getHost()?.webContents.focus(); } catch {} }
+      // The destroyed handler below removes the tab before publishing. Touching
+      // its native view from inside WebContents destruction can re-enter teardown.
+      if (!g.closed && !wc.isDestroyed()) changed(g.cid);
+    } });
     g.tabs.set(t.id, t); g.active = t.id; g.selected = true;
     t.navigation = createNavigation(wc, { changed: () => { if (!g.closed) changed(g.cid); } });
     const update = () => {
@@ -214,6 +223,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
           case 'select': g.selected = payload.selected === true; changed(cid); break;
           case 'activate': if (!t) return unavailable; g.active = t.id; changed(cid); break;
           case 'permission': g.permissions.answer(payload); break;
+          case 'dialog': return t?.dialogs.answer(payload) || unavailable;
           case 'close': {
             if (!t) return unavailable;
             g.confirming = true; changed(cid);
@@ -221,7 +231,10 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
             try { ({ response } = await dialog.showMessageBox(host, { type: 'question', buttons: ['取消','关闭'], defaultId: 0, cancelId: 0,
               message: '关闭无痕标签？', detail: g.tabs.size === 1 ? '将丢弃本对话无痕会话的数据，普通浏览不受影响。' : '最后一个无痕标签关闭时将丢弃本会话数据。' })); }
             finally { g.confirming = false; changed(cid); }
-            if (response === 1 && !g.closed && surfaces.get(cid)?.owner === owner) t.wc.close({ waitForBeforeUnload: false });
+            if (response === 1 && !g.closed && surfaces.get(cid)?.owner === owner) {
+              t.dialogs.cancel('tab-closed');
+              t.wc.close({ waitForBeforeUnload: false });
+            }
             break;
           }
           case 'navigate': { const url = webUrl(payload.url); if (!t || !url) return unavailable; t.navigation.load(url); break; }

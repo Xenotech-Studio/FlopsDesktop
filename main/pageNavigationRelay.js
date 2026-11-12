@@ -5,10 +5,7 @@ function installPageNavigationRelay(wc, host) {
     const target = host();
     if (target && !target.isDestroyed()) target.send('browser:navigation-key', data);
   };
-  wc.ipc.on('browser:navigation-key', (event, data) => {
-    // The isolated preload accepts only trusted DOM input. Do not re-sample
-    // focus here: IPC is asynchronous and navigation may already have moved it.
-    if (event.sender !== wc) return;
+  const relay = data => {
     if (!data || !['keydown', 'keyup'].includes(data.type)) return;
     const key = String(data.key || '');
     const code = String(data.code || '');
@@ -20,6 +17,9 @@ function installPageNavigationRelay(wc, host) {
     held = !!(data.metaKey || data.altKey);
     send({ type: data.type, key, code, repeat: !!data.repeat,
       metaKey: !!data.metaKey, altKey: !!data.altKey, ctrlKey: !!data.ctrlKey, shiftKey: !!data.shiftKey });
+  };
+  wc.ipc.on('browser:navigation-key', (event, data) => {
+    if (event.sender === wc) relay(data);
   });
   // Keyup may land in a different view/window after navigation. Clear hints on
   // lifecycle loss too, without dispatching host blur (which clears other state).
@@ -28,5 +28,74 @@ function installPageNavigationRelay(wc, host) {
       if (held) send({ type: 'keyup', key: 'Meta' });
       held = false;
     });
+  return relay;
 }
-module.exports = { installPageNavigationRelay };
+
+// Subframes have no Electron preload: that preserves Blink's native prompt even
+// in initial empty documents. Keyboard capture lives in a named isolated world;
+// the website has no access to the CDP binding. No dialog uses this transport.
+const NAVIGATION_WORLD = 'flops-frame-navigation';
+const NAVIGATION_BINDING = '__flopsFrameNavigation';
+function frameNavigationScript(mac) {
+  return `(${captureFrameNavigation.toString()})(${JSON.stringify(mac)})`;
+}
+function captureFrameNavigation(mac) {
+  if (window === window.top || window.__flopsFrameNavigationInstalled) return;
+  window.__flopsFrameNavigationInstalled = true;
+  const send = (kind, data) => window.__flopsFrameNavigation(JSON.stringify({ kind, data }));
+  window.addEventListener('wheel', event => {
+    if (!event.isTrusted || !event.metaKey || event.ctrlKey) return;
+    event.preventDefault();
+    if (event.deltaY) send('zoom', event.deltaY < 0 ? 'in' : 'out');
+  }, { capture: true, passive: false });
+  // Mirror of src/utils/navModifiers.js. Keep modifier/digit rules in sync.
+  let held = false;
+  const clear = () => {
+    if (held) send('navigation', { type: 'keyup', key: 'Meta' });
+    held = false;
+  };
+  const editable = e => document.designMode === 'on' || e.composedPath().some(node =>
+    node?.isContentEditable || /^(INPUT|TEXTAREA|SELECT|IFRAME|WEBVIEW)$/.test(node?.tagName || ''));
+  for (const type of ['keydown', 'keyup']) window.addEventListener(type, e => {
+    if (!e.isTrusted) return; // Sites cannot synthesize host navigation.
+    if (editable(e)) { clear(); return; }
+    const mod = mac ? e.metaKey && !e.altKey && !e.ctrlKey : e.altKey && !e.metaKey && !e.ctrlKey;
+    const digit = /^(?:Digit|Numpad)[1-9]$/.test(e.code) || /^[1-9]$/.test(e.key);
+    const navigation = mod && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key) ||
+      (e.shiftKey && ['ArrowUp', 'ArrowDown'].includes(e.key)));
+    const modifier = ['Meta', 'Alt', 'Control', 'Shift'].includes(e.key);
+    if (!navigation && !modifier) return;
+    if (navigation) {
+      // Noneditable page shortcuts with these chords intentionally lose to app
+      // navigation (including custom editors that do not expose editable DOM).
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+    if (mod || held || navigation) send('navigation', {
+      type, key: e.key, code: e.code, repeat: e.repeat,
+      metaKey: e.metaKey, altKey: e.altKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey,
+    });
+    held = !!mod;
+  }, true);
+  window.addEventListener('blur', clear);
+  window.addEventListener('pagehide', clear);
+  window.addEventListener('focusin', e => { if (editable(e)) clear(); }, true);
+}
+async function installFrameNavigation(send, mac) {
+  const checked = async (method, params) => {
+    const result = await send(method, params);
+    if (!result || result.__timeout || result.__error) throw Error(`frame navigation ${method} unavailable`);
+    return result;
+  };
+  await checked('Runtime.enable', {});
+  await checked('Runtime.addBinding', { name: NAVIGATION_BINDING, executionContextName: NAVIGATION_WORLD });
+  const script = await checked('Page.addScriptToEvaluateOnNewDocument', {
+    source: frameNavigationScript(mac), worldName: NAVIGATION_WORLD, runImmediately: true,
+  });
+  // Out-of-process frames have their own CDP session. Only normal-tab iframe
+  // targets are attached, without pausing them; private pages never call this.
+  await checked('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
+    filter: [{ type: 'iframe', exclude: false }, { exclude: true }] });
+  return script;
+}
+module.exports = { installPageNavigationRelay, installFrameNavigation, frameNavigationScript, NAVIGATION_WORLD, NAVIGATION_BINDING };

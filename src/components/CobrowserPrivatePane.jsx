@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, Globe, VenetianMask, Wrench } from 'lucide-react';
 import ModeSwitchIcon from './ModeSwitchIcon';
+import CobrowserDialog from './CobrowserDialog';
 import LeftPaneLeadControls from './LeftPaneLeadControls';
 import CobrowserNavigationStatus, { hasNavigationStatus, CobrowserNavigationNotice } from './CobrowserNavigationStatus';
 import { useNativeViewportPresence } from '../lib/nativeViewportVisibility';
@@ -150,6 +151,9 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
       <CobrowserNavigationStatus navigation={active?.navigation} device="本机 · 无痕"
         onRetry={() => void command('reload', { id: active?.id })} onStop={() => void command('stop', { id: active?.id })}
         onBack={() => void command('back', { id: active?.id })} canGoBack={active?.canGoBack} />
+      {active?.pendingDialog && <CobrowserDialog key={active.pendingDialog.requestId} dialog={active.pendingDialog}
+        active={paneProps.paneActive !== false} blocked={requests.length > 0}
+        onAnswer={(accept, promptText, requestId) => command('dialog', { id: active.id, accept, promptText, requestId })} />}
       {requests.map(r => <div className="cobrowser-jsdialog" key={r.id} role="dialog" aria-label="无痕网站权限">
         <div className="cobrowser-jsdialog-card"><div className="cobrowser-jsdialog-title">请求使用{r.types.map(t => state.permissions.labels[t]).join('、')}</div>
           <p>{r.origin}</p><p className="cobrowser-jsdialog-hint">顶层站点：{r.topSite}；授权仅保留在本次无痕会话。</p>

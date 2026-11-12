@@ -44,15 +44,18 @@ app.whenReady().then(async () => {
   await cmd('view.setBounds',{x:0,y:0,width:900,height:650}); await cmd('view.setVisible',{visible:true});
   const nav = await cmd('navigate',{new_tab:true,url:base+'/normal'});
   const page = webContents.getAllWebContents().find(w=>w.getURL()===base+'/normal');
+  const installed = (await page.executeJavaScript(inspect)).functions;
+  assert.deepEqual(installed.slice(0,2), native.slice(0,2));
+  assert.deepEqual(installed.slice(3), native.slice(3));
   const clean = async label => {
     const result = await page.executeJavaScript(inspect);
-    assert.deepEqual(result,{globals:apiGlobals,refs:0,shield:false,functions:native},label);
+    assert.deepEqual(result,{globals:apiGlobals,refs:0,shield:false,functions:installed},label);
     assert.deepEqual(await page.executeJavaScript('Object.keys(window.flops).sort()'), ['insertReference', 'showDocument', 'version']);
     console.log('PASS',label);
   };
-  await clean('ordinary manual page: minimal API only, zero DOM markers, native functions');
+  await clean('ordinary manual page: minimal API only, zero DOM markers, native alert/confirm and synchronous prompt');
   const atStart = await page.executeJavaScript('startState');
-  assert.deepEqual(atStart.globals,apiGlobals); assert.deepEqual(atStart.functions,native);
+  assert.deepEqual(atStart.globals,apiGlobals); assert.deepEqual(atStart.functions,installed);
   // A probe window may be occluded by the real desktop; allow its compositor to paint.
   page.setBackgroundThrottling(false);
   const capture = await Promise.race([
@@ -81,7 +84,7 @@ app.whenReady().then(async () => {
   assert.equal((await cmd('click',{ref:dialog,on_dialog:'accept'},agent)).ok,true);
   assert.equal(await page.executeJavaScript("document.querySelector('#result').textContent"),'accepted');
   await wait(1000);
-  await clean('agent read/query/click/type/dialog restores manual main world');
+  await clean('agent read/query/click/type/dialog preserves minimal main world');
   await cmd('view.setVisible',{visible:false});
   await cmd('frame.start',{viewer_id:'scope-probe'});
   const frame=await cmd('frame.next',{viewer_id:'scope-probe',timeout_ms:2000});
@@ -95,7 +98,7 @@ app.whenReady().then(async () => {
   const buttonPixel=castImage.crop({x:Math.round(point.x*scale),y:Math.round(point.y*scale),width:1,height:1}).toBitmap();
   assert.ok([...buttonPixel.subarray(0,3)].every(value=>value>=250), 'button painted at its DOM bounds');
   console.log('PASS real page pixel sample via isolated cast host');
-  assert.equal(await page.executeJavaScript('!!window.__flopsDialogInstalled'),true);
+  assert.deepEqual((await page.executeJavaScript(inspect)).functions, installed);
   await page.executeJavaScript("setTimeout(()=>document.querySelector('#result').textContent=confirm('remote?')?'remote accepted':'remote dismissed',0); void 0");
   await until(async()=>!!(await cmd('get_state')).pendingDialog);
   await cmd('dialog.handle',{accept:true});
@@ -103,7 +106,7 @@ app.whenReady().then(async () => {
   await cmd('frame.stop',{viewer_id:'scope-probe'});
   await until(()=>page.executeJavaScript("!window.__flopsDialogInstalled"));
   await cmd('view.setVisible',{visible:true});
-  await clean('remote dialog and cast stop restore native functions');
+  await clean('remote dialog and cast stop preserve lifetime dialog adapter');
   // Discovery requires no site opt-in and must not create an execution grant.
   let menu;
   const build = Menu.buildFromTemplate;
@@ -135,7 +138,7 @@ app.whenReady().then(async () => {
     assert.ok(livePage,JSON.stringify(live));
     const result=await livePage.executeJavaScript(inspect);
     assert.deepEqual(result.globals,apiGlobals); assert.equal(result.refs,0); assert.equal(result.shield,false);
-    assert.deepEqual(result.functions,native);
+    assert.deepEqual(result.functions,installed);
     const image = await Promise.race([livePage.capturePage().catch(()=>null),wait(2000).then(()=>null)]);
     if (image) fs.writeFileSync(path.join(profile,'chatgpt.png'),image.toPNG());
     console.log('CHATGPT',JSON.stringify({url:livePage.getURL(),title:livePage.getTitle(),...result}));

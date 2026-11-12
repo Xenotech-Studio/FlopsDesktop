@@ -18,6 +18,7 @@ import { supportsRelayVp9, createRelayVideoDecoder } from "../lib/cobrowserVideo
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices, cocoderStatFile, isPathWithinRoot, pathDirname } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
+import CobrowserDialog from "./CobrowserDialog";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim, useIsBrowserOccluded, isBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
 import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
@@ -193,19 +194,6 @@ function readCornerConfig(anchorEl) {
  *  pendingShowDocument → 已授权站点会**再执行一遍**，立刻又被切回 Cocoder（实测反复弹回就是这么来的）。
  *  记住"我已经答过它"，重挂后同一个 requestId 一律不再处理；主进程那边靠 180s 超时自行放行。 */
 const showDocSettledIds = new Set();
-
-function dialogOriginHint(url) {
-  const s = String(url || "").trim();
-  if (!s) return "网页对话框";
-  try {
-    const u = new URL(s);
-    if (u.hostname) return `来自 ${u.hostname} 的网页对话框`;
-    if (u.protocol === "file:") return "本地文件的网页对话框";
-    return "网页对话框"; // about:blank / data: 等无来源可标，退回通用文案
-  } catch (_e) {
-    return "网页对话框";
-  }
-}
 
 export default function CobrowserPane(props) {
   const group = usePrivateGroup(props.conversationId, props.paneActive !== false, props.reflowSignal);
@@ -500,15 +488,15 @@ function OrdinaryCobrowserPane({
   const remoteDefaultPage = isCross && isDefaultPageTab(activeTab);
   const legacyDefaultPage = isDefaultPageTab(activeTab) && activeTab?.special !== "newtab";
 
-  // Only override requests belong to this card. CDP native-dialog observation
-  // does not suppress the native sheet; mirroring it here caused two dialogs.
+  // Electron callbacks and legacy overrides own this card. Raw CDP
+  // observations do not prove native presentation was suppressed.
   // This same ownership gate controls occlusion, input blocking and Escape.
   const pendingDialog = dialogForCard(activeTab?.pendingDialog);
 
   const dialogKey = pendingDialog ? String(pendingDialog.requestId || pendingDialog.at || "1") : "";
 
   /** 原生视图**让位**的两个来源，统一成一条路：
-   *    ① 挂起弹窗 —— 页面冻在同步 XHR 上等应答，我们的弹窗要浮上来；
+   *    ① 挂起弹窗 —— 页面等待主进程应答，我们的弹窗要浮上来；
    *    ② 浮层遮挡认领 —— 下拉/右键菜单要浮上来（见 lib/browserOcclusionRegistry.js）。
    *  合并成一个 stillReason 是刻意的：两套各自抓图、各自控显隐的话，菜单在弹窗期间打开就会
    *  互相覆盖对方的图、并对 setVisible 打架。弹窗优先——它那张图是页面冻住那一刻抓的，更准。 */
@@ -2474,16 +2462,6 @@ function OrdinaryCobrowserPane({
     [sendCmd],
   );
 
-  /** 一个弹窗只应答一次。
-   *
-   *  Esc 把"手快点了两下"从边角情况变成了常态：按住 Esc 会持续触发 keydown（自动重复），
-   *  每一下都发一条 dialog.handle。第二条起主进程那边挂起表里已经没有这个请求了，返回
-   *  「no pending dialog」，于是弹窗刚关掉、屏幕上紧接着蹦出一条"应答弹窗失败"。 */
-  const answeringRef = useRef(false);
-  useEffect(() => {
-    answeringRef.current = false; // 换了一个新弹窗（requestId 变了）就重新允许应答
-  }, [dialogKey]);
-
   /** 把某个标签页引用进对话。
    *
    *  **身份是 window_id，不是 URL。** 用户要引用的是「我这个标签页此刻这个 session 的状态」——
@@ -2581,19 +2559,11 @@ function OrdinaryCobrowserPane({
     });
   }, [browser, conversationId, insertSelectionRef]);
 
-  const answerDialog = useCallback(
-    async (accept) => {
-      if (answeringRef.current) return;
-      answeringRef.current = true;
-      const res = await sendCmd("dialog.handle", { accept });
-      // 只有**失败**才解锁重试。成功不解锁：解锁了就等于把上面那条重复应答的路又开回来。
-      if (!res || res.ok === false) answeringRef.current = false;
-      // 应答后页面 JS 才恢复，随即会有新的 broadcast/轮询把 pendingDialog 清掉；
-      // 这里再补一次读取，缩短确认条停留在屏幕上的时间。
-      await refreshState();
-    },
-    [sendCmd, refreshState],
-  );
+  const answerDialog = useCallback(async (accept, promptText, requestId) => {
+    const result = await sendCmd("dialog.handle", { accept, promptText, requestId });
+    void refreshState();
+    return result;
+  }, [sendCmd, refreshState]);
 
   // ── 网页 → 外壳：window.flops.showDocument（请求在 Cocoder 打开本地路径）────────────────
   /** 挂起请求由主进程随 tabs 下发（pendingShowDocument：本机广播 / 远端轮询同一份）。这里是查看端的
@@ -2847,49 +2817,6 @@ function OrdinaryCobrowserPane({
     if (r.matchedRoot) return `${what} · 位于已打开的工作区「${r.matchedRoot.path}」内${r.degraded ? "（未做符号链接核对）" : ""}`;
     return `${what} · 不在已打开的工作区内——点「打开」后可以选择要添加为工作区根的目录`;
   }, [showDocCard]);
-
-  /** Esc 关闭弹窗，并接入桌面端的 Esc 认领注册表（src/lib/escClaimRegistry.js）。
-   *
-   *  那套机制不是优先级分发，是「认领 / 让路」：认领存在时，ChatTab 的全局「Esc 开侧边栏」
-   *  整体让路。不认领的后果不是 Esc 失灵，而是关掉弹窗的同时**顺手把侧边栏也弹出来**。
-   *
-   *  语义按浏览器惯例，也是安全的一侧：
-   *    confirm / prompt → Esc = 取消（被 confirm 拦住的动作根本没发生，重试无副作用）
-   *    alert            → 只有「确定」一个选择，Esc 就等于按它
-   *
-   *  监听挂 document 冒泡阶段，与本文件里标签右键菜单那段一致；菜单叠在上层时先让它关
-   *  （同 FeishuSyncModal 的 `if (compressPrompt) return` 写法）。 */
-  useEscClaim(!!paneActive && !!pendingDialog);
-  /** 弹窗出现时把 DOM 焦点落到卡片上。
-   *  主进程那一句 webContents.focus() 解决的是"焦点在哪个 webContents"，这里解决的是
-   *  "在文档内落到哪个元素"：Tab 能走到两个按钮上，读屏也能正确播报 alertdialog。 */
-  const dialogCardRef = useRef(null);
-  useEffect(() => {
-    if (!paneActive || !dialogKey) return;
-    const t = setTimeout(() => {
-      try {
-        dialogCardRef.current?.focus({ preventScroll: true });
-      } catch (_e) {}
-    }, 0);
-    return () => clearTimeout(t);
-  }, [paneActive, dialogKey]);
-  const answerDialogRef = useRef(answerDialog);
-  answerDialogRef.current = answerDialog;
-  const dialogIsAlert = pendingDialog?.type === "alert";
-  useEffect(() => {
-    if (!paneActive || !dialogKey) return undefined;
-    const onKey = (ev) => {
-      if (ev.key !== "Escape" || ev.repeat) return;
-      if (tabMenu) return; // 标签右键菜单在上层，先让它关
-      // 设置弹窗现在活在独立的 chrome view（另一个 webContents）里，自己吃 Esc，不再需要在这层挡。
-      ev.preventDefault();
-      void answerDialogRef.current(dialogIsAlert);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-    // answerDialog 走 ref 镜像：它依赖 sendCmd/refreshState，那两个的身份每轮轮询都会变，
-    // 直接进依赖数组会让监听反复增删（本文件别处已因这类 churn 出过抽搐问题）。
-  }, [paneActive, dialogKey, dialogIsAlert, tabMenu]);
 
   /** extra：随 action 一起带给 navigate 的附加参数（目前只有 reload 的 ignore_cache＝强制刷新）。 */
   const navAction = useCallback(
@@ -3253,33 +3180,8 @@ function OrdinaryCobrowserPane({
             关闭浮层后恢复网页显示
           </div>
         ) : null}
-        {pendingDialog ? (
-          <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true">
-            <div className="cobrowser-jsdialog-card" ref={dialogCardRef} tabIndex={-1}>
-              <div className="cobrowser-jsdialog-title">
-                {pendingDialog.type === "alert" ? "页面提示" : "页面请求确认"}
-              </div>
-              <p className="cobrowser-jsdialog-msg">{pendingDialog.message || "（无内容）"}</p>
-              <div className="cobrowser-jsdialog-actions">
-                {pendingDialog.type === "alert" ? null : (
-                  <button type="button" className="cobrowser-jsdialog-btn" onClick={() => void answerDialog(false)}>
-                    取消
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary"
-                  onClick={() => void answerDialog(true)}
-                >
-                  确定
-                </button>
-              </div>
-              <p className="cobrowser-jsdialog-hint">
-                {dialogOriginHint(pendingDialog.url)}
-              </p>
-            </div>
-          </div>
-        ) : null}
+        {pendingDialog && <CobrowserDialog key={dialogKey} dialog={pendingDialog} onAnswer={answerDialog}
+          active={!!paneActive} blocked={!!tabMenu} />}
         {/* 网页 showDocument 请求的确认卡（未永久授权的站点）。与 JS 弹窗同一张皮：
             来源 / 路径 / 核对结果 / 执行端下拉（页面没说在哪台就默认与标签页同一台，可改）/ 授权档位。 */}
         <ExternalReferenceCard browser={browser} conversationId={conversationId} windowId={activeTab?.id}

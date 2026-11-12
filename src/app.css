@@ -8048,6 +8048,17 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
   max-height: 40vh;
   overflow: auto;
 }
+.cobrowser-jsdialog-input {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0 0 16px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color, #777);
+  border-radius: 6px;
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  font: inherit;
+}
 .cobrowser-jsdialog-actions {
   display: flex;
   justify-content: flex-end;

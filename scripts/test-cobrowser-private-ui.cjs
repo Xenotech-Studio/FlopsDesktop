@@ -8,6 +8,7 @@ function load(file) {
     presets: [['@babel/preset-env', { targets: { node: 'current' } }], '@babel/preset-react'] }).code;
   const module = { exports: {} };
   vm.runInNewContext(code, { module, exports: module.exports, require: id => {
+    if (id === './CobrowserDialog') return load('CobrowserDialog.jsx');
     if (id === './ModeSwitchIcon') return load('ModeSwitchIcon.jsx');
     if (id === './CobrowserNavigationStatus') return load('CobrowserNavigationStatus.jsx');
     if (id === '../lib/useBrowserAddress') return load('../lib/useBrowserAddress.js');
@@ -100,11 +101,11 @@ for (const [branch, selector] of [
   });
   assert(matched, `missing sizing for ${branch} branch`);
 });
-test('hidden ordinary dialogs neither steal focus nor consume private Escape keys', () => {
-  assert(ordinary.includes('if (!paneActive || !dialogKey) return;'));
-  assert(ordinary.includes('if (!paneActive || !dialogKey) return undefined;'));
-  assert(ordinary.includes('if (!paneActive || !showDocCardVisible) return undefined;'));
-  assert(ordinary.includes('[paneActive, dialogKey]'));
+test('ordinary dialogs delegate focus and Escape with pane visibility to the shared card', () => {
+  assert(ordinary.includes('active={!!paneActive} blocked={!!tabMenu}'));
+  const dialog = fs.readFileSync(path.join(dir, 'CobrowserDialog.jsx'), 'utf8');
+  assert(dialog.includes('if (!active || blocked) return undefined;'));
+  assert(dialog.includes('if (active) (input.current || card.current)?.focus'));
 });
 test('no private tabs means no switcher; icon has no visible label but is accessible', () => {
   assert.equal(renderToStaticMarkup(React.createElement(PrivateGroupToggle, { available: false })), '');

@@ -4,7 +4,7 @@ const { createEmbeddedPrivateBrowser } = require('../main/cobrowserPrivateEmbedd
 function fixture({ enhanced = false, applyProxy = async () => {} } = {}) {
   const handlers = new Map(), pages = [], sessions = [], messages = []; let id = 0;
   class WC extends EventEmitter {
-    constructor() { super(); this.id = ++id; this.mainFrame = {}; this.navigationHistory = { canGoBack: () => false, canGoForward: () => false }; }
+    constructor() { super(); this.id = ++id; this.mainFrame = {}; this.ipc = new EventEmitter(); this.on('-run-dialog', function builtin() { /* disableDialogs showMessageBox */ }); this.navigationHistory = { canGoBack: () => false, canGoForward: () => false }; }
     isDestroyed() { return !!this.dead; } getURL() { return this.url || ''; } getTitle() { return 'PRIVATE-SENTINEL-TITLE'; }
     async loadURL(url) { this.emit('did-start-navigation', { isMainFrame: true, url }); this.url = url;
       this.emit('did-navigate', {}, url); this.emit('did-finish-load'); this.emit('did-stop-loading'); }
@@ -22,13 +22,13 @@ function fixture({ enhanced = false, applyProxy = async () => {} } = {}) {
   host.contentView = { children: [], addChildView(v) { this.children.push(v); }, removeChildView(v) { this.children = this.children.filter(x => x !== v); } };
   const electron = { WebContentsView: View, ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
     dialog: { showMessageBox: async () => ({ response: 1 }) }, session: { fromPartition(partition, options) {
-      const s = { partition, options, cleared: [] }; sessions.push(s);
+      const s = { partition, options, cleared: [], registerPreloadScript() {} }; sessions.push(s);
       s.webRequest = { onBeforeRequest: fn => { s.beforeRequest = fn; } };
       for (const key of ['clearStorageData','clearCache','clearAuthCache','closeAllConnections']) s[key] = async () => { s.cleared.push(key); };
       for (const key of ['setPermissionCheckHandler','setPermissionRequestHandler','setDevicePermissionHandler','setDisplayMediaRequestHandler']) s[key] = fn => { s[key + 'Fn'] = fn; };
       s.on = (key, fn) => { s[key] = fn; }; return s;
     } } };
-  const controller = createEmbeddedPrivateBrowser({ electron, getHost: () => host, enhanced: () => enhanced, applyProxy, presentationChanged() {} });
+  const controller = createEmbeddedPrivateBrowser({ electron, getHost: () => host, enhanced: () => enhanced, applyProxy, presentationChanged() {}, dialogRuntimeVersion: '45.0.0' });
   const invoke = (payload, sender = host.webContents, frame = sender.mainFrame) => handlers.get('cobrowserPrivate:embedded')({ sender, senderFrame: frame }, payload);
   const call = (action, extra = {}) => invoke({ conversationId: 'a', owner: 'owner-a', action, ...extra });
   const state = (cid = 'a') => messages.filter(m => m.value.conversationId === cid).at(-1)?.value;
