@@ -1,7 +1,7 @@
-/** 显示比例档位（page zoom）。<1 = 缩小 → 网页按更宽视口重排、窄面板里看到更多内容。
- *  与主进程 settings.normalizeCobrowserZoom 的 [0.25,1.5] clamp 相容。 */
-export const ZOOM_LADDER = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25];
-export const ZOOM_DEFAULT = 1.0;
+import zoomPolicy from '../../main/cobrowserZoom.js';
+
+// 同一策略同时供主进程持久化、外壳与独立菜单使用。
+export const { ZOOM_LADDER, ZOOM_MIN, ZOOM_MAX, ZOOM_DEFAULT, normalizeZoom } = zoomPolicy;
 /** 找到 ladder 里最接近 z 的下标（用于 −/+ 步进定位起点）。 */
 export function nearestZoomIndex(z) {
   let best = 0;

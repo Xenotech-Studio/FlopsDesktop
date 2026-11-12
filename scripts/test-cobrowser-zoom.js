@@ -8,6 +8,7 @@ const profile = app.commandLine.getSwitchValue('user-data-dir');
 assert.ok(profile.startsWith(path.join(os.tmpdir(), 'flops-probe-')), 'isolated profile required');
 app.setPath('userData', profile); app.setPath('sessionData', profile);
 const browser = require('../main/browserView');
+const settings = require('../main/settings');
 const ctx = { origin: 'user', conversationId: 'zoom-probe' };
 const cmd = (name, args = {}) => browser.execCommand(name, args, ctx);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -35,14 +36,15 @@ app.whenReady().then(async () => {
   ipcMain.on('localSettings:hydrate', event => { event.returnValue = {}; });
   browser.registerIpcHandlers(ipcMain);
   await shell.loadURL('about:blank');
-  const { ZOOM_LADDER, nearestZoomIndex, nextZoom } = await import('../src/lib/cobrowserZoom.mjs');
+  const { ZOOM_LADDER, ZOOM_MAX, ZOOM_DEFAULT, nearestZoomIndex, nextZoom } = await import('../src/lib/cobrowserZoom.mjs');
   // Same ladder and absolute-value IPC as CobrowserPane's shortcut consumer.
   await shell.webContents.executeJavaScript(`
     const ZOOM_LADDER = ${JSON.stringify(ZOOM_LADDER)};
+    const ZOOM_DEFAULT = ${ZOOM_DEFAULT};
     ${nearestZoomIndex.toString()}; ${nextZoom.toString()};
-    window.zoomProbe = 1;
+    window.zoomProbe = ZOOM_DEFAULT;
     window.flopsCore.browser.onZoomShortcut(d => {
-      window.zoomProbe = d.direction === 'reset' ? 1 : nextZoom(window.zoomProbe, d.direction);
+      window.zoomProbe = d.direction === 'reset' ? ZOOM_DEFAULT : nextZoom(window.zoomProbe, d.direction);
       window.flopsCore.browser.setZoom(window.zoomProbe, 'zoom-probe');
     });
     true;
@@ -72,18 +74,44 @@ app.whenReady().then(async () => {
   wc.emit('zoom-changed', {}, 'out'); await checkZoom(0.9);
   shell.show(); shell.focus(); wc.focus();
   const modifiers = [process.platform === 'darwin' ? 'meta' : 'control'];
-  for (const [keyCode, expected] of [['=', 1], ['-', 0.9], ['0', 1]]) {
+  for (const [keyCode, expected] of [['=', 1], ['=', 1.1], ['=', 1.25], ['=', ZOOM_MAX],
+    ['=', ZOOM_MAX], ['-', 1.25], ['0', ZOOM_DEFAULT]]) {
     wc.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
     wc.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
     await checkZoom(expected);
   }
-  wc.emit('zoom-changed', {}, 'out'); await checkZoom(0.9);
+  for (const expected of [1.1, 1.25, ZOOM_MAX, ZOOM_MAX]) {
+    wc.emit('zoom-changed', {}, 'in'); await checkZoom(expected);
+  }
+  wc.emit('zoom-changed', {}, 'out'); await checkZoom(1.25);
+  wc.emit('zoom-changed', {}, 'in'); await checkZoom(ZOOM_MAX);
+  // Absolute menu/IPC requests share the ceiling, including persisted values.
+  assert.equal((await cmd('view.setZoom', { zoom: 2 })).zoom, ZOOM_MAX);
+  await checkZoom(ZOOM_MAX);
+  assert.equal(settings.readWindowCloseSetting().cobrowserZoom, ZOOM_MAX);
   // A different origin must retain the selected global zoom after navigation.
   const next = await cmd('navigate', { window_id: tab.id, url: url.replace('127.0.0.1', 'localhost') });
   assert.equal(next.ok, true, JSON.stringify(next));
-  await checkZoom(0.9);
-  console.log('PASS new tab -> navigate; Ctrl/Cmd +/-/0 -> shell preload -> IPC -> setZoomFactor; native keys; wheel intent; cross-origin zoom');
-  browser.destroyAll(); await new Promise(resolve => server.close(resolve)); app.exit(0);
+  await checkZoom(ZOOM_MAX);
+  // Recreate browser state from settings, then create and navigate a fresh tab.
+  await cmd('view.setZoom', { zoom: ZOOM_DEFAULT });
+  settings.writeWindowCloseSetting({ cobrowserZoom: ZOOM_MAX });
+  assert.equal((await cmd('view.getZoom')).zoom, ZOOM_DEFAULT, 'cached value differs before restoration');
+  browser.destroyAll();
+  browser.configure({ getMainWindow: () => shell, app, appRoot: path.resolve(__dirname, '..') });
+  assert.equal((await cmd('view.getZoom')).zoom, ZOOM_MAX);
+  const restored = await cmd('tab.new', { url: 'about:blank' });
+  const restoredNav = await cmd('navigate', { window_id: restored.id, url });
+  assert.equal(restoredNav.ok, true, JSON.stringify(restoredNav));
+  const restoredWc = webContents.getAllWebContents().find(page => page.getURL() === url);
+  assert.ok(restoredWc);
+  await until(() => Math.abs(restoredWc.getZoomFactor() - ZOOM_MAX) < 1e-6);
+  await cmd('view.setZoom', { zoom: ZOOM_DEFAULT });
+  assert.ok(Math.abs(restoredWc.getZoomFactor() - 1) < 1e-6);
+  browser.destroyAll();
+  await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  console.log('PASS new-tab navigation; Ctrl/Cmd +/-/0 and native keys; 150% wheel/menu ceiling; cross-origin zoom; persisted restoration and reset');
+  app.exit(0);
 }).catch(error => {
   console.error(error); browser.destroyAll(); if (server) server.close(); app.exit(1);
 });
