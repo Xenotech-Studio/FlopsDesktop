@@ -11,11 +11,27 @@
 import { setPreviewApiAuthHeadersFn } from '../flowdoc-editor-core/previewApi.js';
 import { setFlowdocPreferenceStore } from '../flowdoc-editor-core/preferenceStore.js';
 import { lsGet, lsSet, lsRemove } from './localSettings.js';
+import { isFlopsApiRequest, withDeviceAttribution } from './deviceAttribution.mjs';
 
 const PLATFORM = 'desktop';
 let _appVersion = '0.0.0';
 let _installed = false;
 let _alreadyDispatched = false;
+let _originDeviceId = '';
+let _deviceRead = null;
+
+// Existing IPC reads config.json through core; never mint or persist a second ID.
+export async function readOriginDeviceId() {
+  if (_originDeviceId) return _originDeviceId;
+  if (!_deviceRead) {
+    _deviceRead = Promise.resolve().then(() => window.flopsCore?.runtimeInfo?.())
+      .then(info => {
+        _originDeviceId = String(info?.device?.device_id || '').trim();
+        return _originDeviceId;
+      }).catch(() => '').finally(() => { _deviceRead = null; });
+  }
+  return _deviceRead;
+}
 
 /**
  * Desktop 专用：editor-core 的 previewApi 用相对 `/api/preview…`，在 dev(:4000 代理)能通，
@@ -53,9 +69,9 @@ async function _bootstrapVersion() {
   }
 }
 
-function appendVersionHeaders(init) {
+function appendVersionHeaders(input, init) {
   const next = { ...(init || {}) };
-  const headers = new Headers(next.headers || {});
+  const headers = new Headers(next.headers ?? input?.headers ?? {});
   if (!headers.has('X-Client-Platform')) headers.set('X-Client-Platform', PLATFORM);
   if (!headers.has('X-Client-Version')) headers.set('X-Client-Version', _appVersion);
   next.headers = headers;
@@ -104,7 +120,13 @@ export async function installClientCompat() {
         init = { ...(init || {}), headers: { ...headers, ...((init || {}).headers || {}) } };
       }
     }
-    const res = await native(input, appendVersionHeaders(init));
+    const attributed = withDeviceAttribution(input, init, {
+      base: _desktopApiCtx?.base,
+      deviceId: isFlopsApiRequest(input, _desktopApiCtx?.base, window.location.href)
+        ? await readOriginDeviceId() : '',
+      pageUrl: window.location.href,
+    });
+    const res = await native(input, appendVersionHeaders(input, attributed));
     if (res && res.status === 426 && !_alreadyDispatched) {
       _alreadyDispatched = true;
       const detail = await _read426Detail(res);

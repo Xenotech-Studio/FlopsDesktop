@@ -34,7 +34,7 @@ import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
-import { installClientCompat, setDesktopApiContext } from "./lib/clientCompat.js";
+import { installClientCompat, setDesktopApiContext, readOriginDeviceId } from "./lib/clientCompat.js";
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import { buildAuthHeaders } from "./flowtaskCoreInit.js";
 import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js";
@@ -1543,8 +1543,10 @@ function App() {
     }
     coreApi
       .session()
-      .then((res) => {
+      .then(async (res) => {
         if (res && res.session) {
+          const deviceId = await readOriginDeviceId();
+          if (deviceId) res.session = { ...res.session, device_id: deviceId };
           setSession(res.session);
           setUserId(res.session.user_id || "");
           syncAuthStorageFromSession(res.session);
@@ -1825,6 +1827,8 @@ function App() {
         server_base_url: DEFAULT_SERVER_URL,
         device_name: "FlopsDesktopGUI",
       });
+      const deviceId = await readOriginDeviceId();
+      if (deviceId && result.session) result.session = { ...result.session, device_id: deviceId };
       setSession(result.session);
       syncAuthStorageFromSession(result.session);
       // K_user (Phase 1)：python_core 在 srp_login 里 materialize 完后塞在

@@ -534,12 +534,15 @@ class ClientRemote:
         access_token: str,
         doc_id: str,
         snapshot_bytes: bytes,
+        device_id: str = "",
     ) -> Dict[str, Any]:
         url = base_url.rstrip("/") + f"/api/flowdoc/doc/{doc_id}/snapshot"
         headers = {
             "Content-Type": "application/octet-stream",
             "Authorization": f"Bearer {access_token}",
         }
+        if device_id:
+            headers["X-Flops-Device-Id"] = device_id
         request = urllib.request.Request(url=url, data=snapshot_bytes, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
@@ -1322,7 +1325,7 @@ class ClientRemote:
         )
 
     def skill_registry_install_to_executor(
-        self, *, base_url: str, access_token: str, payload: Dict[str, Any]
+        self, *, base_url: str, access_token: str, payload: Dict[str, Any], device_id: str = ""
     ) -> Any:
         return request_json(
             method="POST",
@@ -1330,10 +1333,11 @@ class ClientRemote:
             path="/api/skill-registry/install-to-executor",
             token=access_token,
             payload=payload,
+            extra_headers={"X-Flops-Device-Id": device_id} if device_id else {},
         )
 
     def skill_registry_uninstall_from_executor(
-        self, *, base_url: str, access_token: str, payload: Dict[str, Any]
+        self, *, base_url: str, access_token: str, payload: Dict[str, Any], device_id: str = ""
     ) -> Any:
         return request_json(
             method="POST",
@@ -1341,4 +1345,5 @@ class ClientRemote:
             path="/api/skill-registry/uninstall-from-executor",
             token=access_token,
             payload=payload,
+            extra_headers={"X-Flops-Device-Id": device_id} if device_id else {},
         )

@@ -7140,6 +7140,7 @@ class RuntimeService:
             access_token=session.access_token,
             doc_id=doc_id,
             snapshot_bytes=snapshot_bytes,
+            device_id=session.device_id,
         )
 
     def get_flowdoc_tree_item_meta(self, doc_id: str, conversation_id: str = "") -> Dict[str, Any]:
@@ -7821,6 +7822,7 @@ class RuntimeService:
             base_url=session.server_base_url,
             access_token=session.access_token,
             payload=body,
+            device_id=session.device_id,
         )
 
     def proxy_skill_registry_uninstall(self, payload: Dict[str, Any]) -> Any:
@@ -7830,6 +7832,7 @@ class RuntimeService:
             base_url=session.server_base_url,
             access_token=session.access_token,
             payload=body,
+            device_id=session.device_id,
         )
 
     def migrate_executor_workspace_skills_legacy(self, payload: Dict[str, Any]) -> Dict[str, Any]:

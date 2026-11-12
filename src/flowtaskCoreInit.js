@@ -208,6 +208,9 @@ const openProjectSocket = (projectId, extraParams = {}) => {
     for (const [k, v] of Object.entries(extraParams || {})) {
         if (v !== undefined && v !== null && v !== '') params.set(k, String(v));
     }
+    // Origin is physical desktop identity; extraParams.device_id remains the collaboration/target field.
+    params.delete('origin_device_id');
+    if (dev) params.set('origin_device_id', dev);
     const qs = params.toString();
     const wsUrl = `${wsBase}/api/flowtask/ws/project/${encodeURIComponent(projectId)}${qs ? `?${qs}` : ''}`;
     return new WebSocket(wsUrl);
