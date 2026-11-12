@@ -34,12 +34,22 @@ const {app,BrowserWindow}=require('electron');const fs=require('node:fs'),assert
 app.disableHardwareAcceleration();app.setPath('userData',${JSON.stringify(out)});
 app.whenReady().then(async()=>{const win=new BrowserWindow({show:false,width:1200,height:700,webPreferences:{backgroundThrottling:false}});try{
 await win.loadFile(${JSON.stringify(path.join(out,'index.html'))});const run=s=>win.webContents.executeJavaScript(s);const tick=()=>run('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+const activeTab=()=>run('document.querySelector("[data-cocoder-tab]:has([aria-selected=true])").getAttribute("data-cocoder-tab")');
+// Current workspace navigation is Alt+Shift (Cmd+Shift on macOS), with Ctrl excluded.
+// The former Ctrl+Alt chord must not navigate; it also represents AltGr input.
+const digit=(number,legacy=false)=>run('window.dispatchEvent(new KeyboardEvent("keydown",'+JSON.stringify({code:'Digit'+number,key:String(number),cancelable:true,ctrlKey:legacy,shiftKey:!legacy,altKey:process.platform!=='darwin',metaKey:process.platform==='darwin'})+'))');
 const cases=[['git:device:/repo-a'],['git:device:/repo-a','git:device:/repo-b'],['device:/repo-a/README.md','git:device:/repo-a','lens:device:/repo-a','git:device:/repo-b','lensp:device:/repo-b']];
 for(const theme of ['light','dark'])for(let i=0;i<cases.length;i++){
 await run('document.documentElement.dataset.theme='+JSON.stringify(theme)+';window.renderTabs('+JSON.stringify(cases[i])+')');await tick();
 const result=await run('({ids:Array.from(document.querySelectorAll("[data-cocoder-tab]"),e=>e.getAttribute("data-cocoder-tab")),numbers:Array.from(document.querySelectorAll(".workspace-tab-cmd-badge"),e=>Number(e.textContent)),flat:window.flat()})');
 assert.deepEqual(result.ids,cases[i]);assert.equal(result.flat.filter(t=>t.mode==='cocoder').length,cases[i].length);assert.deepEqual(result.numbers,cases[i].map((_,j)=>j+3));
-for(let j=0;j<cases[i].length;j++){await run('window.dispatchEvent(new KeyboardEvent("keydown",{code:"Digit'+(j+3)+'",key:"'+(j+3)+'",ctrlKey:true,altKey:'+ (process.platform!=='darwin')+',metaKey:'+ (process.platform==='darwin')+'}))');assert.equal(await run('document.querySelector("[data-cocoder-tab]:has([aria-selected=true])").getAttribute("data-cocoder-tab")'),cases[i][j])}
+for(let j=0;j<cases[i].length;j++){
+const previous=await activeTab();
+assert.equal(await digit(j+3,true),true,'legacy chord is not consumed');
+assert.equal(await activeTab(),previous,'legacy chord leaves the active tab unchanged');
+assert.equal(await digit(j+3),false,'current workspace chord is consumed');
+assert.equal(await activeTab(),cases[i][j]);
+}
 await tick();fs.writeFileSync(${JSON.stringify(artifacts)}+'/'+i+'-'+theme+'.png',(await win.webContents.capturePage()).toPNG());
 }
 console.log('PASS: real CocoderPane: single Git, two Git repositories, mixed file/Git/lens/pending lens; unique contiguous badges and numeric targets; light/dark');app.exit(0);
