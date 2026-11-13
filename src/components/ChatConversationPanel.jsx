@@ -9200,7 +9200,7 @@ function ChatConversationPanel({
                     <span className="composer-model-usage-row__spacer" aria-hidden />
                   )}
                   <div className="chat-composer-trailing-widgets">
-                    {panelId && conversationDeviceIds.length > 0 ? (
+                    {panelId ? (
                       <ComposerExecutorPill
                         deviceIds={conversationDeviceIds}
                         coreApi={coreApi}

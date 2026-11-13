@@ -1,3 +1,4 @@
+import { reduceBackgroundTasks } from './flops-chat-ui/backgroundTasks.js';
 import { dispatcher, useShortcut, useShortcutHost } from './shortcuts/store.js';
 import { conversationCollapseMutation } from './shortcuts/core.mjs';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -1198,21 +1199,9 @@ function App() {
             Object.fromEntries(Object.entries(ev.unread).filter(([, v]) => v === true)),
           );
         }
-        // 后台任务运行集种子：ev.tasks = { cid: [taskId,...] }。转成 { cid: { taskId: true } }，
-        // 后续 task_status 事件按 id 精确增删。缺省 / 非对象则清空（快照即权威）。
-        if (ev.tasks && typeof ev.tasks === "object") {
-          const seeded = {};
-          for (const [cid, tids] of Object.entries(ev.tasks)) {
-            if (Array.isArray(tids) && tids.length > 0) {
-              seeded[cid] = Object.fromEntries(
-                tids.filter((t) => t != null).map((t) => [String(t), true]),
-              );
-            }
-          }
-          setPanelRunningTasksById(seeded);
-        } else {
-          setPanelRunningTasksById({});
-        }
+        setPanelRunningTasksById(prev => reduceBackgroundTasks(prev, ev));
+      } else if (ev.type === "cloud_background") {
+        setPanelRunningTasksById(prev => reduceBackgroundTasks(prev, ev));
       } else if (ev.type === "task_status" && ev.conversation_id != null) {
         // 后台任务级实时状态：running 加入会话运行集，exited/killed 移除。驱动 tab ⏳；
         // 同时派发 DOM 事件让本对话的 ComposerExecutorPill 立即刷新（推送驱动，替代快轮询）。
@@ -1220,27 +1209,7 @@ function App() {
         const tid = String(ev.task_id || "").trim();
         const status = String(ev.status || "").toLowerCase();
         if (id && tid) {
-          setPanelRunningTasksById((prev) => {
-            const cur = { ...(prev[id] || {}) };
-            if (status === "running") {
-              // task_status 在任务刚启动时即推送；重连会重发 running，故保留已有 startedAt，
-              // 让 hover 卡里的已运行时长连续且不因网络重连归零。服务端快照只给 task id，
-              // 此处收到实时详情后自然用详情替换 true 的降级值。
-              const previousTask = cur[tid];
-              cur[tid] = {
-                ...(previousTask && typeof previousTask === "object" ? previousTask : {}),
-                description: String(ev.description || previousTask?.description || "").trim(),
-                deviceId: String(ev.device_id || previousTask?.deviceId || "").trim(),
-                status: "running",
-                startedAt: previousTask?.startedAt || new Date().toISOString(),
-              };
-            }
-            else delete cur[tid];
-            const next = { ...prev };
-            if (Object.keys(cur).length > 0) next[id] = cur;
-            else delete next[id];
-            return next;
-          });
+          setPanelRunningTasksById(prev => reduceBackgroundTasks(prev, ev));
         }
         try {
           window.dispatchEvent(
