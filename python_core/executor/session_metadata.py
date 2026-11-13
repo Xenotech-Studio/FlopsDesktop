@@ -51,10 +51,16 @@ def read_session_metadata(agent_type: str, session_id: str, home: Optional[Path]
                     with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2) as db:
                         columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
                         # threads.title may be the whole first_user_message, not an explicit name.
-                        fields = [field for field in ("name",) if field in columns]
+                        fields = [field for field in ("name", "title") if field in columns]
                         if not fields:
                             continue
-                        row = db.execute(f"SELECT {','.join(fields)} FROM threads WHERE id=? LIMIT 1", (session_id,)).fetchone()
+                        # Compare inside SQLite; never load the first message as a display name.
+                        projection = [
+                            "CASE WHEN trim(title)=trim(first_user_message) THEN NULL ELSE title END"
+                            if field == "title" and "first_user_message" in columns else field
+                            for field in fields
+                        ]
+                        row = db.execute(f"SELECT {','.join(projection)} FROM threads WHERE id=? LIMIT 1", (session_id,)).fetchone()
                         if row:
                             for field, value in zip(fields, row):
                                 answer = found(value, f"codex.threads.{field}")

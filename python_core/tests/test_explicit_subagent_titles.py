@@ -159,3 +159,17 @@ def test_sync_missing_session_identity_does_not_claim_title_success(kind):
     result=run(None,{'prompt':'body','title':'Required name'})
     assert result['ok'] is False and result['title_update']['status']=='failed'
     assert result['delivery']['status']=='unknown'
+
+
+def test_legacy_native_sqlite_title_survives_without_explicit_title(tmp_path):
+    import sqlite3
+    p = tmp_path / '.codex/state_5.sqlite'
+    p.parent.mkdir()
+    with sqlite3.connect(p) as db:
+        db.execute('create table threads (id text, title text, first_user_message text)')
+        db.execute('insert into threads values (?, ?, ?)', ('s', 'Native renamed title', 'Task body'))
+    result = titles.read_session_metadata('codex', 's', tmp_path)
+    assert result['title'] == 'Native renamed title'
+    assert result['title_source'] == 'codex.threads.title'
+    titles.save_explicit_title('codex', 's', 'Explicit title', home=tmp_path)
+    assert titles.read_session_metadata('codex', 's', tmp_path)['title'] == 'Explicit title'
