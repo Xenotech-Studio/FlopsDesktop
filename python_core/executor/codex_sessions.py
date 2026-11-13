@@ -68,6 +68,9 @@ class Owner:
         if sid:
             params["threadId"] = sid
         try:
+            if sid:
+                saved = manager.ledger.get("session:" + sid)
+                manager.ledger.put("session:" + sid, {**saved, "writer_pid": self.rpc.pid})
             answer, _ = self.rpc.call(method, params)
             self.sid = answer["thread"]["id"]
             self.model = answer.get("model") or model
@@ -311,9 +314,14 @@ class CodexSessions:
         try:
             with self.submission:
                 previous = self.ledger.get(key)
+                if previous and previous["fingerprint"] != fp:
+                    raise ProtocolError("message_id_conflict", "message_id was already used with different input or options")
+                # Only versioned preparation receipts prove no turn RPC was attempted.
+                # Legacy preparing records require explicit investigation, not migration.
+                if (previous.get("phase") == "preparation" and
+                        previous.get("status") in ("preparing", "not_delivered")):
+                    previous = {}
                 if previous:
-                    if previous["fingerprint"] != fp:
-                        raise ProtocolError("message_id_conflict", "message_id was already used with different input or options")
                     if previous.get("completed_result"):
                         return {**previous["completed_result"], "deduplicated": True}
                     if previous.get("status") == "rejected":
@@ -350,10 +358,10 @@ class CodexSessions:
                                       and s.get("status") in ("sent", "unknown", "accepted") and not s.get("completed_result")]
                         if unresolved:
                             raise ProtocolError("codex_session_outcome_unknown", "Prior session work has no confirmed outcome; refusing automatic takeover")
-                    # Protect even thread creation from replay after an uncertain
-                    # connection failure. No native mutation is retried blindly.
-                    self.ledger.put(key, {"fingerprint": fp, "status": "preparing", "message_id": mid,
-                        "session_id": sid, "delivery": {"status": "unknown"}})
+                    # Preparation cannot submit input. Persist a versioned phase;
+                    # the separate sent receipt below is the no-replay boundary.
+                    self.ledger.put(key, {"fingerprint": fp, "status": "preparing", "phase": "preparation", "message_id": mid,
+                        "session_id": sid, "delivery": {"status": "not_delivered", "phase": "preparation"}})
                     if not owner:
                         owner = Owner(self, cwd, sid, str(payload.get("model") or ""))
                         self.owners[owner.sid] = owner
@@ -442,16 +450,28 @@ class CodexSessions:
             with owner.lock:
                 return {**owner.result(sub, turn), **({"deduplicated": True} if previous else {})}
         except ProtocolError as exc:
+            # sent describes the RPC, not necessarily user input: initialize and
+            # thread/resume cannot submit the prompt. Preserve the transport cause.
+            if not attempted:
+                exc = ProtocolError(exc.code, str(exc), sent=False, rpc_id=exc.rpc_id)
             result = failure(exc, mid)
-            # Before turn submission, definite setup failure can be cached.
+            # Preserve proof of preparation so a later caller can retry safely.
             if "key" in locals():
                 saved = self.ledger.get(key)
-                if saved.get("status") == "preparing" and not exc.sent:
-                    self.ledger.put(key, {**saved, "status": "rejected", "error_result": result})
+                if saved.get("status") == "preparing" and saved.get("phase") == "preparation":
+                    result["delivery"]["phase"] = "preparation"
+                    self.ledger.put(key, {**saved, "status": "not_delivered",
+                        "delivery": result["delivery"], "error_result": result})
             return result
         except Exception as exc:
             # Storage/UI bookkeeping after a native mutation cannot undo delivery.
             result = failure(ProtocolError("codex_controller_error", str(exc), sent=attempted), mid)
+            if not attempted:
+                saved = self.ledger.get(key)
+                if saved.get("status") == "preparing" and saved.get("phase") == "preparation":
+                    result["delivery"]["phase"] = "preparation"
+                    self.ledger.put(key, {**saved, "status": "not_delivered",
+                        "delivery": result["delivery"], "error_result": result})
             if sub:
                 result.update(session_id=sub["session_id"], turn_id=sub.get("turn_id"),
                     delivery=dict(sub["delivery"]) if attempted else {"status": "not_delivered"})

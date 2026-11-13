@@ -487,3 +487,92 @@ def test_monitor_total_zero_and_independent_idle(setup, monkeypatch, total, elap
     monkeypatch.setattr(manager.stopped, 'wait', lambda _: next(ticks))
     manager._monitor()
     assert any(method == 'turn/interrupt' for method, _ in owner.rpc.calls) is interrupted
+
+
+@pytest.mark.parametrize('error', [
+    ProtocolError('codex_connection_closed', 'resume EOF', sent=True, rpc_id=2),
+    ProtocolError('codex_frame_too_large', 'resume frame limit', sent=True, rpc_id=2),
+    ValueError('invalid resume response'),
+])
+def test_preparation_failure_is_retryable_without_replaying_input(setup, error):
+    manager, registry, run = setup
+    class BrokenResume(FakeRPC):
+        def call(self, method, params):
+            self.calls.append((method, params))
+            raise error
+    manager.factory = BrokenResume
+    failed = run('prepare', 'existing')
+    assert failed['delivery']['status'] == 'not_delivered'
+    receipt = manager.ledger.all('message:')[0]
+    assert receipt['status'] == 'not_delivered'
+    assert receipt['phase'] == 'preparation'
+    assert all(not method.startswith('turn/') for method, _ in FakeRPC.instances[-1].calls)
+    assert run('prepare', 'existing', prompt='changed')['error_code'] == 'message_id_conflict'
+    manager.factory = FakeRPC
+    result = run('prepare', 'existing')
+    assert result['delivery']['status'] == 'accepted'
+    repeat = run('prepare', 'existing')
+    assert repeat['deduplicated']
+    assert sum(m == 'turn/start' for m, _ in FakeRPC.instances[-1].calls) == 1
+
+
+def test_legacy_preparing_is_not_automatically_retried(setup):
+    manager, registry, run = setup
+    from python_core.executor.codex_sessions import fingerprint
+    key = 'message:' + fingerprint(['test-user', 'test-parent', 'existing', 'legacy'])
+    fp = fingerprint({'prompt': 'test', 'cwd': str(manager.root.parent), 'model': '',
+        'track': 'notify', 'timeout_seconds': None, 'stream_idle_timeout_seconds': None})
+    manager.ledger.put(key, {'fingerprint': fp, 'status': 'preparing', 'session_id': 'existing'})
+    assert run('legacy', 'existing')['deduplicated']
+    assert not FakeRPC.instances
+
+
+def test_failed_resume_retains_live_writer_guard(setup, monkeypatch):
+    manager, registry, run = setup
+    class LiveAfterEOF(FakeRPC):
+        def call(self, method, params):
+            raise ProtocolError('codex_connection_closed', 'EOF', sent=True, rpc_id=2)
+        def close_idle(self):
+            pass
+    manager.factory = LiveAfterEOF
+    assert run('prepare', 'existing')['delivery']['status'] == 'not_delivered'
+    from python_core.executor import bg_task_registry
+    monkeypatch.setattr(bg_task_registry, '_pid_alive', lambda pid: True)
+    assert run('prepare', 'existing')['error_code'] == 'codex_owner_unreachable'
+    assert len(FakeRPC.instances) == 1
+
+
+def test_initialize_failure_is_preparation_not_input(setup):
+    manager, registry, run = setup
+    def broken_factory(*args):
+        raise ProtocolError('codex_connection_closed', 'initialize EOF', sent=True, rpc_id=1)
+    manager.factory = broken_factory
+    result = run('init', 'existing')
+    assert result['delivery'] == {'status': 'not_delivered', 'rpc_request_id': 1, 'phase': 'preparation'}
+    manager.factory = FakeRPC
+    assert run('init', 'existing')['delivery']['status'] == 'accepted'
+
+
+def test_versioned_preparing_can_recover_after_controller_restart(setup):
+    manager, registry, run = setup
+    def broken_factory(*args):
+        raise ProtocolError('codex_connection_closed', 'initialize EOF', sent=True, rpc_id=1)
+    manager.factory = broken_factory
+    run('crash', 'existing')
+    receipt = manager.ledger.all('message:')[0]
+    receipt['status'] = 'preparing'  # crash before catch persisted the result
+    key = next(manager.ledger.db.execute('SELECT key FROM records WHERE key LIKE "message:%"'))[0]
+    manager.ledger.put(key, receipt)
+    manager.close_idle()
+    restored = CodexSessions('fake', registry, manager.root, factory=FakeRPC, probe=lambda _: {})
+    try:
+        result = restored.run({'prompt':'test', 'message_id':'crash', 'resume_session_id':'existing',
+            'background':True, '_subagent_track':'notify'},
+            {'user_id':'test-user','device_id':'test-device','conversation_id':'test-parent'},
+            task_id='task-crash', cwd=str(manager.root.parent))
+        assert result['delivery']['status'] == 'accepted'
+        FakeRPC.instances[-1].finish()
+    finally:
+        restored.close_idle()
+    # Fixture owns the original manager; its ledger has already been closed.
+    manager.close_idle = lambda: None

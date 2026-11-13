@@ -79,6 +79,9 @@ def probe_protocol(executable: str) -> dict[str, Any]:
 
 
 class AppServer:
+    # Resume includes history; bound a full JSON line without the old 4 MiB ceiling.
+    MAX_FRAME_BYTES = 64 * 1024 * 1024
+
     def __init__(self, executable: str, cwd: str, on_event: Callable[[str, dict[str, Any]], None],
                  *, env: dict[str, str] | None = None, timeout: float = 20):
         self.on_event, self.timeout = on_event, timeout
@@ -134,16 +137,21 @@ class AppServer:
         return reply.get("result") or {}, rid
 
     def _read(self):
+        code = "codex_connection_closed"
+        reason = "Codex connection closed before acknowledgement"
         try:
             while True:
-                raw = self.proc.stdout.readline(4 * 1024 * 1024 + 1)
+                raw = self.proc.stdout.readline(self.MAX_FRAME_BYTES + 1)
                 if not raw:
                     break
-                if len(raw) > 4 * 1024 * 1024:
-                    raise ValueError("Codex protocol frame exceeds limit")
+                if len(raw) > self.MAX_FRAME_BYTES:
+                    raise ProtocolError("codex_frame_too_large",
+                        f"Codex protocol frame exceeds {self.MAX_FRAME_BYTES} bytes")
                 try:
                     obj = json.loads(raw)
-                except ValueError:
+                except ValueError as exc:
+                    if raw.lstrip().startswith(b"{"):
+                        raise ProtocolError("codex_invalid_frame", "Codex returned malformed JSON") from exc
                     continue  # shell profile output on Windows is not protocol
                 if not isinstance(obj, dict):
                     continue
@@ -160,13 +168,17 @@ class AppServer:
                             "message": "Interactive requests are unavailable in this headless client"}})
                 elif "method" in obj:
                     self.on_event(obj["method"], obj.get("params") or {})
+        except ProtocolError as exc:
+            code, reason = exc.code, str(exc)
+        except Exception as exc:
+            # Do not expose frame contents or callback arguments in diagnostics.
+            code, reason = "codex_reader_error", f"Codex protocol reader failed ({type(exc).__name__})"
         finally:
             with self.lock:
                 self.closed = True
                 for rid, future in self.pending.items():
                     if not future.done():
-                        future.set_exception(ProtocolError("codex_delivery_unknown",
-                            "Codex connection closed before acknowledgement", sent=True, rpc_id=rid))
+                        future.set_exception(ProtocolError(code, reason, sent=True, rpc_id=rid))
             self.on_event("connection/closed", {})
 
     def _stderr(self):
