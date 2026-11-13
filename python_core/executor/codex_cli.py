@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -455,7 +456,7 @@ def extract_codex_stream_json_text(raw_stdout: str) -> str:
 
 def codex_sessions_root() -> Path:
     """~/.codex/sessions 根目录。"""
-    return Path.home() / ".codex" / "sessions"
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
 
 
 def _codex_rollout_file_for_thread_id(thread_id: str) -> Optional[Path]:

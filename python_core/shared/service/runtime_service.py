@@ -1161,6 +1161,8 @@ class RuntimeService:
             "last_attempt_at": None,
             "last_error": None,
         }
+        self._codex_sessions = None
+        self._codex_sessions_lock = threading.Lock()
         self._executor_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._executor_thread: Optional[threading.Thread] = None
@@ -1196,6 +1198,8 @@ class RuntimeService:
                 proc.terminate()
             except Exception:
                 pass
+        if self._codex_sessions is not None:
+            self._codex_sessions.cancel(tid)
         self.cancel_search(tid)
 
     def cancel_search(self, task_id: str) -> None:
@@ -1283,6 +1287,7 @@ class RuntimeService:
             caps.append("executor.claude.agent")
         if codex_cli.codex_cli_available():
             caps.append("executor.codex.agent")
+            caps.append("executor.codex.steer.v1")
         if _detect_conda_available():
             caps.append("executor.command.conda")
         if _detect_wsl_available():
@@ -5739,6 +5744,61 @@ class RuntimeService:
         sessions = sessions[-limit:][::-1]
         return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
 
+    def _codex_controller(self, executable, *, recover_only=False):
+        from ...executor.codex_sessions import CodexSessions
+        import hashlib
+        account_home = str(Path(os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")).expanduser().resolve())
+        namespace = hashlib.sha256(account_home.encode()).hexdigest()[:16]
+        state_root = Path(os.environ.get("FLOPS_CODEX_STATE_DIR") or
+                          str(Path.home() / ".flops" / "codex-control" / namespace))
+        with self._codex_sessions_lock:
+            if self._codex_sessions is None:
+                if recover_only and not (state_root / "receipts.sqlite").exists():
+                    return None
+                session = self.store.load()
+                self._codex_sessions = CodexSessions(executable, get_bg_task_registry(), state_root,
+                    recovery_user_id=session.user_id if session else "")
+            self._codex_sessions.executable = executable
+            return self._codex_sessions
+
+    def _run_codex_control(self, payload, task_context=None, stream_sender=None, task_id=None, meta_sender=None):
+        from ...executor.codex_sessions import failure
+        from ...executor.codex_app_server import ProtocolError
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            return failure(ProtocolError("invalid_prompt", "prompt is required"))
+        executable, _ = codex_cli.resolve_codex_cli()
+        if not executable:
+            return failure(ProtocolError("codex_not_installed", "Codex is not installed on this executor"))
+        try:
+            manager = self._codex_controller(executable)
+            sid = str(payload.get("resume_session_id") or "")
+            cwd_input = str(payload.get("cwd") or "")
+            if sid and not cwd_input:
+                owner = manager.owners.get(sid)
+                if owner:
+                    cwd_input = owner.cwd
+                else:
+                    path = codex_cli._codex_rollout_file_for_thread_id(sid)
+                    if path:
+                        cwd_input = str((codex_cli.codex_session_file_summary(path) or {}).get("cwd") or "")
+            cwd_path = self._resolve_subagent_cwd(cwd_input)
+            if not cwd_path.is_dir():
+                return failure(ProtocolError("cwd_not_found", "Codex working directory does not exist"))
+            request = {**payload, "prompt": prompt}
+            with self._active_process_lock:
+                if sid in self._running_agent_sessions.get("codex", set()):
+                    request["_legacy_exec_busy"] = True
+            context = dict(task_context or {})
+            context["conversation_id"] = payload.get("_conversation_id") or context.get("conversation_id", "")
+            session = self.store.load()
+            context.setdefault("user_id", session.user_id if session else "")
+            context.setdefault("device_id", self._device_info().get("device_id", ""))
+            return manager.run(request, context, task_id=task_id or uuid.uuid4().hex, cwd=str(cwd_path),
+                               stream=stream_sender, meta=meta_sender)
+        except ProtocolError as exc:
+            return failure(exc, str(payload.get("message_id") or task_id or ""))
+
     def run_codex_agent(
         self,
         payload: Dict[str, Any],
@@ -5754,6 +5814,18 @@ class RuntimeService:
         当 meta_sender 可用时周期性 send_meta({"agent_blocks": <快照>})，前端按主 agent 同款结构化渲染；
         定稿落 result["agent_blocks"]。
         """
+        if payload.get("_codex_control_v1"):
+            return self._run_codex_control(payload, task_context, stream_sender, task_id, meta_sender)
+        # An older/direct caller must not open an exec writer beside an owner
+        # created through the negotiated subagent protocol (including idle owners).
+        sid = str(payload.get("resume_session_id") or "")
+        manager = self._codex_sessions
+        if sid and manager and sid in manager.owners:
+            from ...executor.codex_sessions import failure
+            from ...executor.codex_app_server import ProtocolError
+            return failure(ProtocolError("codex_native_protocol_required",
+                "This session has a native controller; continue through subagent_continue on an upgraded server"),
+                str(payload.get("message_id") or task_id or ""))
         exe, sub = codex_cli.resolve_codex_cli()
         if not exe:
             raise RuntimeErrorResponse(
@@ -6374,7 +6446,11 @@ class RuntimeService:
 
     def _running_agent_session_ids(self, agent_type: str) -> Set[str]:
         with self._active_process_lock:
-            return set(self._running_agent_sessions.get(agent_type) or set())
+            result = set(self._running_agent_sessions.get(agent_type) or set())
+        manager = self._codex_sessions
+        if agent_type == "codex" and manager:
+            result.update(sid for sid, owner in list(manager.owners.items()) if owner.active)
+        return result
 
     @staticmethod
     def _parse_ts_to_epoch(raw: Any) -> float:
@@ -8130,6 +8206,12 @@ class RuntimeService:
 
                 try:
                     get_bg_task_registry().set_wire_provider(_bg_wire_provider)
+                    # Restore terminal receipts whose outbox commit was interrupted.
+                    # This starts no Codex process and never resumes unfinished work.
+                    try:
+                        self._codex_controller(codex_cli.resolve_codex_cli()[0] or "codex", recover_only=True)
+                    except Exception as exc:
+                        print(f"[executor] Codex receipt recovery deferred: {exc}", file=sys.stderr)
                 except Exception:
                     pass
                 try:

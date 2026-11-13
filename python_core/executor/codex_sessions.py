@@ -1,0 +1,504 @@
+"""One Codex writer per session, native steering, per-call turn subscriptions.
+
+Lock order: submission -> state -> ledger. The RPC reader never takes submission;
+waiting for inference never holds either lock. Receipts survive controller exit.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+from .codex_app_server import AppServer, ProtocolError, Rejected, probe_protocol
+from .codex_ledger import Ledger
+from . import codex_cli
+
+
+def fingerprint(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def failure(exc: ProtocolError, message_id: str = "") -> dict[str, Any]:
+    return {"ok": False, "success": False, "agent_type": "codex", "error_code": exc.code,
+            "error": str(exc), "message_id": message_id,
+            "delivery": {"status": "unknown" if exc.sent else "not_delivered", "rpc_request_id": exc.rpc_id}}
+
+
+def legacy_event(method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+    """Adapt app-server item vocabulary to the existing exec transcript renderer."""
+    if method not in ("item/started", "item/completed"):
+        return None
+    item = dict(params.get("item") or {})
+    typ = item.get("type")
+    names = {"agentMessage": "agent_message", "commandExecution": "command_execution",
+             "fileChange": "file_changes", "mcpToolCall": "mcp_tool_calls", "webSearch": "web_search"}
+    if typ == "reasoning":
+        item["text"] = "\n".join(item.get("summary") or item.get("content") or [])
+    elif typ in names:
+        item["type"] = names[typ]
+        if typ == "commandExecution":
+            item["aggregated_output"] = item.get("aggregatedOutput") or ""
+        if typ == "mcpToolCall":
+            item["tool"] = item.get("tool") or item.get("name")
+    else:
+        return None
+    return {"type": method.replace("/", "."), "item": item}
+
+
+class Owner:
+    def __init__(self, manager: "CodexSessions", cwd: str, sid: str, model: str):
+        self.manager, self.sid, self.cwd, self.model = manager, sid, cwd, model
+        self.lock = threading.RLock()
+        self.active = ""
+        self.turns: dict[str, dict[str, Any]] = {}
+        self.subscribers: dict[str, dict[str, Any]] = {}
+        self.items: dict[str, dict[str, str]] = {}
+        self.closed = False
+        self.rpc = None
+        self.last_activity = time.monotonic()
+        self.rpc = manager.factory(manager.executable, cwd, self.event)
+        method = "thread/resume" if sid else "thread/start"
+        params: dict[str, Any] = {"cwd": cwd, "approvalPolicy": "never", "sandbox": manager.sandbox}
+        if model:
+            params["model"] = model
+        if sid:
+            params["threadId"] = sid
+        try:
+            answer, _ = self.rpc.call(method, params)
+            self.sid = answer["thread"]["id"]
+            self.model = answer.get("model") or model
+            saved = manager.ledger.get("session:" + self.sid)
+            manager.ledger.put("session:" + self.sid, {**saved, "writer_pid": self.rpc.pid})
+            for turn in answer["thread"].get("turns", []):
+                # Never resume work implicitly. A foreign active writer must not
+                # become a second generation process in this controller.
+                if turn.get("status") == "inProgress":
+                    raise ProtocolError("codex_session_busy_unowned", "Resumed thread reports an unowned active turn; no input was sent")
+        except Exception:
+            self.rpc.close_idle()
+            raise
+
+    def turn(self, tid: str) -> dict[str, Any]:
+        with self.lock:
+            if tid not in self.turns:
+                saved = self.manager.ledger.get("session:" + self.sid)
+                sequence = int(saved.get("sequence", 0)) + 1
+                self.manager.ledger.put("session:" + self.sid, {**saved, "sequence": sequence})
+                self.turns[tid] = {"id": tid, "sequence": sequence, "status": "inProgress",
+                    "blocks": codex_cli.codex_agent_blocks_init(), "event": threading.Event(),
+                    "started": time.monotonic(), "last_output": time.monotonic(), "message_ids": []}
+            return self.turns[tid]
+
+    def event(self, method: str, params: dict[str, Any]):
+        with self.lock:
+            self.last_activity = time.monotonic()
+            if method == "connection/closed":
+                self.closed = True
+                # An EOF is not a successful completion. Retain accepted/unknown
+                # receipt evidence; never restart the task automatically.
+                for turn in self.turns.values():
+                    if not turn["event"].is_set():
+                        turn.update(status="failed", error={"message": "Codex controller connection closed", "codexErrorInfo": "other"})
+                        turn["event"].set()
+                        self.finish(turn)
+                self.active = ""
+                return
+            tid = str(params.get("turnId") or (params.get("turn") or {}).get("id") or "")
+            if not tid:
+                return
+            turn = self.turn(tid)
+            turn["last_output"] = time.monotonic()
+            if method == "turn/started":
+                if not turn["event"].is_set():
+                    self.active = tid
+            if method in ("item/started", "item/completed"):
+                item = params.get("item") or {}
+                if item.get("type") == "userMessage" and item.get("clientId"):
+                    mid = str(item["clientId"])
+                    self.items[mid] = {"turn_id": tid, "native_item_id": str(item.get("id") or "")}
+                    for sub in list(self.subscribers.values()):
+                        if sub["client_user_message_id"] != mid:
+                            continue
+                        sub["delivery"]["native_item_id"] = item["id"]
+                        if sub["status"] in ("sent", "unknown"):
+                            # A persisted native user item is positive delivery
+                            # evidence even when the RPC acknowledgement was lost.
+                            self.manager.accept(self, sub, tid, {**sub["delivery"],
+                                "confirmed_by": "native_user_message"})
+                        else:
+                            self.manager.ledger.put(sub["key"], sub)
+            converted = legacy_event(method, params)
+            if converted:
+                codex_cli.codex_feed_agent_blocks(converted, turn["blocks"])
+                for sub in list(self.subscribers.values()):
+                    if sub.get("turn_id") == tid:
+                        self.progress(sub, converted, turn)
+            if method == "turn/completed":
+                turn.update(status=params["turn"]["status"], error=params["turn"].get("error"))
+                if self.active == tid:
+                    self.active = ""
+                turn["event"].set()
+                self.finish(turn)
+
+    def progress(self, sub, converted, turn):
+        callbacks = self.manager.callbacks.get(sub["task_id"], {})
+        text = codex_cli.codex_stream_line_to_chunk(converted, {})
+        try:
+            if text and callbacks.get("stream"):
+                callbacks["stream"](text)
+            if callbacks.get("meta"):
+                callbacks["meta"]({"agent_blocks": turn["blocks"]["blocks"], "model": self.model,
+                                   "session_id": self.sid, "turn_id": turn["id"]})
+        except Exception:
+            pass  # UI disconnect is not cancellation or delivery failure
+
+    def finish(self, turn):
+        for sub in list(self.subscribers.values()):
+            if sub.get("turn_id") != turn["id"] or sub["status"] != "accepted":
+                continue
+            self.complete_subscription(sub, turn)
+
+    def complete_subscription(self, sub, turn):
+        if sub.get("completion_persisted"):
+            return
+        result = self.result(sub, turn)
+        sub["completed_result"] = result
+        self.manager.ledger.put(sub["key"], sub)
+        if sub["background"]:
+            sub["completion_persisted"] = self.manager.registry.complete_managed(sub["task_id"], {
+                **result, "agent_ok": result["ok"], "result_text": result.get("stdout", "")[-4000:],
+                "message_ids": list(turn["message_ids"]),
+            }, result["exit_code"])
+            self.manager.ledger.put(sub["key"], sub)
+
+    def result(self, sub, turn):
+        done = turn["event"].is_set()
+        status = turn["status"] if done else "running"
+        result = {"ok": not done or status == "completed", "agent_type": "codex", "codex_control": True,
+            "task_id": sub["task_id"], "session_id": self.sid, "turn_id": turn["id"],
+            "turn_sequence": turn["sequence"], "message_id": sub["message_id"], "message_ids": list(turn["message_ids"]),
+            "delivery": dict(sub["delivery"]), "execution_status": status,
+            "background": sub["background"], "cwd": self.cwd, "model": self.model,
+            "pid": self.rpc.pid, "executor_via_user_shell": True,
+            "note": "消息已送达。" if not done else "本轮执行已结束。"}
+        if sub.get("warning"):
+            result["warning"] = sub["warning"]
+        if done:
+            result.update(exit_code=0 if status == "completed" else 1,
+                agent_blocks=turn["blocks"]["blocks"],
+                stdout="\n".join(b.get("content", "") for b in turn["blocks"]["blocks"] if b["type"] == "text"))
+            if turn.get("error"):
+                result["terminal_error"] = {"code": str(turn["error"].get("codexErrorInfo") or "codex_turn_failed"),
+                    "message": str(turn["error"].get("message") or "Codex turn failed"), "source": "codex_app_server"}
+                result["error"] = result["terminal_error"]["message"]
+        return result
+
+
+class CodexSessions:
+    def __init__(self, executable: str, registry, root: Path, *, factory=AppServer,
+                 probe=probe_protocol, sandbox="danger-full-access", idle_seconds=300, recovery_user_id=None):
+        self.executable, self.registry = executable, registry
+        self.factory, self.probe, self.sandbox = factory, probe, sandbox
+        self.ledger = Ledger(root)
+        self.root = root
+        self.submission = threading.RLock()
+        self.owners: dict[str, Owner] = {}
+        self.callbacks: dict[str, dict[str, Any]] = {}
+        self.stopped = threading.Event()
+        self.idle_seconds = idle_seconds
+        self.monitor = threading.Thread(target=self._monitor, daemon=True, name="codex-session-monitor")
+        self.recoveries = {}
+        for sub in self.ledger.all("message:"):
+            if recovery_user_id is not None and sub.get("context", {}).get("user_id") != recovery_user_id:
+                continue
+            result = sub.get("completed_result")
+            if not result or not sub.get("background") or sub.get("completion_persisted"):
+                continue
+            context = sub["context"]
+            self.registry.register_managed(task_id=sub["task_id"], pid=0, cancel=lambda: None,
+                cwd=result["cwd"], conversation_id=context.get("conversation_id", ""),
+                user_id=context.get("user_id", ""), device_id=context.get("device_id", ""),
+                k_conv_blob=sub["payload"].get("_k_conv_blob") or "",
+                k_agent_blob=sub["payload"].get("_k_agent_blob") or "",
+                extra={**result, "subagent_kind": "codex", "subagent_track": sub["track"]})
+            sub["completion_persisted"] = self.registry.complete_managed(sub["task_id"],
+                {**result, "agent_ok": result["ok"], "result_text": result.get("stdout", "")[-4000:]}, result["exit_code"])
+            self.ledger.put(sub["key"], sub)
+            if not sub["completion_persisted"]:
+                self.recoveries[sub["key"]] = sub
+        self.monitor.start()
+
+    def accept(self, owner, sub, tid, evidence):
+        """Called with owner.lock held, for either RPC or native item evidence."""
+        turn = owner.turn(tid)
+        first = sub["status"] != "accepted"
+        sub.update(status="accepted", turn_id=tid,
+            delivery={**sub["delivery"], **evidence, "status": "accepted"})
+        if sub.get("completed_result"):
+            sub["completed_result"]["delivery"] = dict(sub["delivery"])
+        self.ledger.put(sub["key"], sub)
+        if not first:
+            return turn
+        if not turn["event"].is_set():
+            owner.active = tid
+        if sub["message_id"] not in turn["message_ids"]:
+            turn["message_ids"].append(sub["message_id"])
+        if sub["background"]:
+            context, payload = sub["context"], sub["payload"]
+            self.registry.register_managed(task_id=sub["task_id"], pid=owner.rpc.pid,
+                conversation_id=str(context.get("conversation_id") or ""),
+                user_id=str(context.get("user_id") or ""), device_id=str(context.get("device_id") or ""),
+                cwd=owner.cwd, description="codex 子 agent：" + sub["prompt_preview"][:60],
+                cancel=lambda: owner.rpc.call("turn/interrupt", {"threadId": owner.sid, "turnId": tid}),
+                k_conv_blob=str(payload.get("_k_conv_blob") or ""),
+                k_agent_blob=str(payload.get("_k_agent_blob") or ""),
+                extra={"subagent_kind": "codex", "subagent_track": sub["track"],
+                    "requested_model": sub["requested_model"], "agent_cwd": owner.cwd,
+                    "prompt_preview": sub["prompt_preview"], **owner.result(sub, turn)})
+        if turn["event"].is_set():
+            owner.complete_subscription(sub, turn)
+        return turn
+
+    def cancel(self, task_id):
+        for owner in list(self.owners.values()):
+            with owner.lock:
+                sub = owner.subscribers.get(task_id)
+                tid = sub.get("turn_id") if sub else None
+                if not tid or owner.turn(tid)["event"].is_set():
+                    continue
+            owner.rpc.call("turn/interrupt", {"threadId": owner.sid, "turnId": tid})
+            return True
+        return False
+
+    def run(self, payload: dict[str, Any], context: dict[str, Any], *, task_id: str,
+            cwd: str, stream=None, meta=None) -> dict[str, Any]:
+        payload = dict(payload)
+        if str(payload.get("model") or "").strip().lower() in ("auto", "default"):
+            payload.pop("model", None)
+        mid = str(payload.get("message_id") or task_id)
+        if len(mid) > 256:
+            return failure(ProtocolError("invalid_message_id", "message_id must not exceed 256 characters"), mid[:256])
+        for name in ("timeout_seconds", "stream_idle_timeout_seconds"):
+            value = payload.get(name)
+            if value is not None:
+                try:
+                    if not math.isfinite(float(value)) or float(value) <= 0:
+                        raise ValueError()
+                except (ValueError, TypeError):
+                    return failure(ProtocolError("invalid_timeout", name + " must be a positive finite number"), mid)
+        sid = str(payload.get("resume_session_id") or "")
+        # The caller identity is part of idempotency scope; one conversation
+        # cannot acquire another conversation's response by guessing an ID.
+        key = "message:" + fingerprint([context.get("user_id"), context.get("conversation_id"), sid, mid])
+        fp = fingerprint({"prompt": payload.get("prompt"), "cwd": cwd, "model": payload.get("model") or "",
+                          "track": payload.get("_subagent_track") or ("none" if payload.get("background") else "sync"),
+                          "timeout_seconds": payload.get("timeout_seconds"),
+                          "stream_idle_timeout_seconds": payload.get("stream_idle_timeout_seconds")})
+        attempted = False
+        sub = None
+        try:
+            with self.submission:
+                previous = self.ledger.get(key)
+                if previous:
+                    if previous["fingerprint"] != fp:
+                        raise ProtocolError("message_id_conflict", "message_id was already used with different input or options")
+                    if previous.get("completed_result"):
+                        return {**previous["completed_result"], "deduplicated": True}
+                    if previous.get("status") == "rejected":
+                        return {**previous["error_result"], "deduplicated": True}
+                    owner = self.owners.get(previous.get("session_id", ""))
+                    if previous.get("status") != "accepted" or owner is None:
+                        return {**failure(ProtocolError("codex_delivery_unknown",
+                            "Prior submission has no confirmed completion; do not resend it", sent=True), mid),
+                            "session_id": previous.get("session_id"), "turn_id": previous.get("turn_id"),
+                            "delivery": previous.get("delivery", {"status": "unknown"}), "deduplicated": True}
+                    sub = owner.subscribers[previous["task_id"]]
+                    turn = owner.turn(sub["turn_id"])
+                else:
+                    if sid:
+                        legacy = [r for r in self.registry.list_tasks(include_running_only=True)
+                                  if r.get("session_id") == sid and not r.get("codex_control")]
+                        if legacy or payload.get("_legacy_exec_busy"):
+                            raise ProtocolError("legacy_exec_session_not_steerable",
+                                "This session still has an exec writer; it cannot be attached for steering. Wait for that task to finish naturally.")
+                    self.probe(self.executable)
+                    owner = self.owners.get(sid)
+                    if owner and owner.closed:
+                        # EOF with unfinished/uncertain work must never restart it.
+                        if any(t["status"] == "failed" for t in owner.turns.values()):
+                            raise ProtocolError("codex_controller_offline", "Session controller exited; inspect its result before continuing")
+                        raise ProtocolError("codex_controller_offline", "Session controller is closed")
+                    if not owner and sid:
+                        from .bg_task_registry import _pid_alive
+                        saved = self.ledger.get("session:" + sid)
+                        writer_pid = int(saved.get("writer_pid") or 0)
+                        if writer_pid and _pid_alive(writer_pid):
+                            raise ProtocolError("codex_owner_unreachable", "Previous writer may still be alive; refusing a second writer")
+                        unresolved = [s for s in self.ledger.all("message:") if s.get("session_id") == sid
+                                      and s.get("status") in ("sent", "unknown", "accepted") and not s.get("completed_result")]
+                        if unresolved:
+                            raise ProtocolError("codex_session_outcome_unknown", "Prior session work has no confirmed outcome; refusing automatic takeover")
+                    # Protect even thread creation from replay after an uncertain
+                    # connection failure. No native mutation is retried blindly.
+                    self.ledger.put(key, {"fingerprint": fp, "status": "preparing", "message_id": mid,
+                        "session_id": sid, "delivery": {"status": "unknown"}})
+                    if not owner:
+                        owner = Owner(self, cwd, sid, str(payload.get("model") or ""))
+                        self.owners[owner.sid] = owner
+                    with owner.lock:
+                        active = owner.active
+                        if active and (owner.cwd != cwd or (payload.get("model") and payload["model"] != owner.model)):
+                            raise ProtocolError("codex_steer_overrides_unsupported", "Cannot change cwd/model while steering an active turn")
+                    sub = {"key": key, "fingerprint": fp, "message_id": mid, "task_id": task_id,
+                        "session_id": owner.sid, "status": "sent", "background": bool(payload.get("background")),
+                        "context": context, "track": payload.get("_subagent_track") or ("none" if payload.get("background") else "sync"),
+                        "prompt_preview": str(payload["prompt"])[:120], "requested_model": payload.get("model"),
+                        "client_user_message_id": "flops-" + key.removeprefix("message:"),
+                        "delivery": {"status": "unknown", "client_user_message_id": "flops-" + key.removeprefix("message:")}, "payload": {k: payload.get(k) for k in
+                            ("_k_conv_blob", "_k_agent_blob", "timeout_seconds", "stream_idle_timeout_seconds")}}
+                    # Persist BEFORE RPC. If the process dies after write and
+                    # before acknowledgement, replay must stay unknown.
+                    self.ledger.put(key, sub)
+                    with owner.lock:
+                        owner.subscribers[task_id] = sub
+                        self.callbacks[task_id] = {"stream": stream, "meta": meta}
+                    method = "turn/steer" if active else "turn/start"
+                    params: dict[str, Any] = {"threadId": owner.sid, "clientUserMessageId": sub["client_user_message_id"],
+                        "input": [{"type": "text", "text": str(payload["prompt"])}]}
+                    if active:
+                        params["expectedTurnId"] = active
+                    else:
+                        params["cwd"] = cwd
+                        if payload.get("model"):
+                            params["model"] = payload["model"]
+                    sub["delivery"]["method"] = method
+                    reconciled = False
+                    try:
+                        try:
+                            attempted = True
+                            answer, rpc_id = owner.rpc.call(method, params)
+                        except Rejected as exc:
+                            # Only this exact native rejection proves non-delivery.
+                            # A mismatch/review/transport error must not replay input.
+                            if method != "turn/steer" or exc.error.get("code") != -32600 or str(exc) != "no active turn to steer":
+                                raise
+                            method = "turn/start"
+                            params.pop("expectedTurnId")
+                            params["cwd"] = cwd
+                            if payload.get("model"):
+                                params["model"] = payload["model"]
+                            sub["delivery"].update(method=method, rejected_steer_rpc_id=exc.rpc_id)
+                            answer, rpc_id = owner.rpc.call(method, params)
+                        tid = answer.get("turnId") if method == "turn/steer" else (answer.get("turn") or {}).get("id")
+                        if not tid:
+                            raise ProtocolError("codex_delivery_unknown", "Codex response omitted the accepted turn ID", sent=True, rpc_id=rpc_id)
+                    except ProtocolError as exc:
+                        with owner.lock:
+                            seen = owner.items.get(sub["client_user_message_id"]) if exc.sent else None
+                            if sub["status"] == "accepted":
+                                turn = owner.turn(sub["turn_id"])
+                            elif seen:
+                                turn = self.accept(owner, sub, seen["turn_id"], {**seen,
+                                    "confirmed_by": "native_user_message"})
+                            else:
+                                sub["status"] = "unknown" if exc.sent else "rejected"
+                                sub["error_result"] = failure(exc, mid)
+                                sub["delivery"].update(sub["error_result"]["delivery"])
+                                self.ledger.put(key, sub)
+                                return {**sub["error_result"], "session_id": owner.sid,
+                                    "turn_id": active or None, "delivery": sub["delivery"]}
+                            reconciled = True
+                    if not reconciled:
+                        with owner.lock:
+                            if method == "turn/start":
+                                owner.cwd = cwd
+                                owner.model = payload.get("model") or owner.model
+                            turn = self.accept(owner, sub, tid, {"method": method, "rpc_request_id": rpc_id,
+                                "accepted_at": time.time(), "confirmed_by": "rpc_response",
+                                "native_item_id": (owner.items.get(sub["client_user_message_id"]) or {}).get("native_item_id")})
+                    try:
+                        codex_cli.persist_codex_session(Path(cwd), cwd, owner.sid, str(payload["prompt"]))
+                    except OSError:
+                        # Delivery has already occurred. A local index failure
+                        # must never be reported as not_delivered or resent.
+                        sub["warning"] = "Native session accepted; local session index could not be written"
+            if not sub["background"]:
+                # Do not hold submission lock while inference runs. A second
+                # tool thread can immediately steer this synchronous invocation.
+                turn["event"].wait()
+            with owner.lock:
+                return {**owner.result(sub, turn), **({"deduplicated": True} if previous else {})}
+        except ProtocolError as exc:
+            result = failure(exc, mid)
+            # Before turn submission, definite setup failure can be cached.
+            if "key" in locals():
+                saved = self.ledger.get(key)
+                if saved.get("status") == "preparing" and not exc.sent:
+                    self.ledger.put(key, {**saved, "status": "rejected", "error_result": result})
+            return result
+        except Exception as exc:
+            # Storage/UI bookkeeping after a native mutation cannot undo delivery.
+            result = failure(ProtocolError("codex_controller_error", str(exc), sent=attempted), mid)
+            if sub:
+                result.update(session_id=sub["session_id"], turn_id=sub.get("turn_id"),
+                    delivery=dict(sub["delivery"]) if attempted else {"status": "not_delivered"})
+            return result
+
+    def _monitor(self):
+        while not self.stopped.wait(1):
+            with self.submission:
+                for key, sub in list(self.recoveries.items()):
+                    result = sub["completed_result"]
+                    sub["completion_persisted"] = self.registry.complete_managed(sub["task_id"],
+                        {**result, "agent_ok": result["ok"], "result_text": result.get("stdout", "")[-4000:]}, result["exit_code"])
+                    if sub["completion_persisted"]:
+                        self.ledger.put(key, sub)
+                        self.recoveries.pop(key)
+                for sid, owner in list(self.owners.items()):
+                    with owner.lock:
+                        for sub in list(owner.subscribers.values()):
+                            if sub.get("background") and sub.get("completed_result") and not sub.get("completion_persisted"):
+                                owner.complete_subscription(sub, owner.turn(sub["turn_id"]))
+                    pending_completion = any(s.get("background") and s.get("completed_result") and
+                                             not s.get("completion_persisted") for s in owner.subscribers.values())
+                    uncertain = any(s["status"] in ("sent", "unknown") for s in owner.subscribers.values())
+                    if (not owner.active and not owner.closed and not pending_completion and not uncertain
+                            and time.monotonic() - owner.last_activity > self.idle_seconds):
+                        owner.rpc.close_idle()
+                        if owner.rpc.proc.poll() is not None:
+                            saved = self.ledger.get("session:" + sid)
+                            self.ledger.put("session:" + sid, {**saved, "writer_pid": 0})
+                            self.owners.pop(sid, None)
+                    if owner.active:
+                        turn = owner.turn(owner.active)
+                        subs = [s for s in owner.subscribers.values() if s.get("turn_id") == turn["id"]]
+                        if not subs or turn.get("timeout_requested"):
+                            continue
+                        # Preserve existing caller-specified total/idle limits.
+                        settings = subs[0]["payload"]
+                        total = float(settings.get("timeout_seconds") or 86400)
+                        idle = float(settings.get("stream_idle_timeout_seconds") or 86400)
+                        if time.monotonic() - turn["started"] > total or time.monotonic() - turn["last_output"] > idle:
+                            turn["timeout_requested"] = True
+                            try:
+                                owner.rpc.call("turn/interrupt", {"threadId": sid, "turnId": turn["id"]})
+                            except ProtocolError:
+                                pass
+
+    def close_idle(self):
+        with self.submission:
+            if any(o.active for o in self.owners.values()):
+                raise RuntimeError("Cannot close a controller with active turns")
+            for owner in self.owners.values():
+                owner.rpc.close_idle()
+            if any(o.rpc.proc.poll() is None for o in self.owners.values()):
+                raise RuntimeError("Controller has not exited; retain ownership")
+            for sid in self.owners:
+                saved = self.ledger.get("session:" + sid)
+                self.ledger.put("session:" + sid, {**saved, "writer_pid": 0})
+            self.stopped.set()
+            self.ledger.close()

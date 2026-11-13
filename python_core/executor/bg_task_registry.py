@@ -330,7 +330,7 @@ class BgTaskRegistry:
             if rec is None:
                 return False
             sender = self._async_event_sender
-        if sender is None:
+        if sender is None and not rec.get("codex_control"):
             return False
         payload = self._build_finished_payload(task_id)
         if payload is None:
@@ -340,9 +340,17 @@ class BgTaskRegistry:
         # replay 重发直到 ack 删除。根治「fire-and-forget 单发一抖就永久丢」。
         try:
             from .result_outbox import get_outbox
-            get_outbox().put(f"{task_id}|finished", payload)
+            if not rec.get("_outbox_persisted"):
+                get_outbox().put(f"{task_id}|finished", payload)
+                if rec.get("codex_control"):
+                    with self._lock:
+                        rec["_outbox_persisted"] = True
         except Exception as _ob_e:
             print(f"[bg_task_registry] outbox.put finished failed for {task_id}: {_ob_e}", file=sys.stderr)
+            if rec.get("codex_control"):
+                return False
+        if sender is None:
+            return False
         try:
             sender(payload)
         except Exception as e:
@@ -457,6 +465,8 @@ class BgTaskRegistry:
             "pending_question",
             "interrupted_for_question",
             "agent_ok",
+            "codex_control", "turn_id", "turn_sequence", "message_id", "message_ids",
+            "delivery", "execution_status",
         ):
             v = snap.get(k)
             if v is not None and v != "":
@@ -701,6 +711,8 @@ class BgTaskRegistry:
         kind: str = "command",
         extra: Optional[Dict[str, Any]] = None,
         finalize_hook: Optional[Callable[[], Dict[str, Any]]] = None,
+        managed_cancel: Optional[Callable[[], Any]] = None,
+        managed_pid: int = 0,
     ) -> Dict[str, Any]:
         """Adopt 一个已经由调用方（runtime_service 走 run_via_user_shell）起好的进程/PTY job。
 
@@ -722,7 +734,7 @@ class BgTaskRegistry:
         finished_event = threading.Event()
         record = {
             "task_id": tid,
-            "pid": int(getattr(proc, "pid", 0) or 0),
+            "pid": int(managed_pid or getattr(proc, "pid", 0) or 0),
             "description": (description or "").strip(),
             "command": command,
             "cwd": cwd,
@@ -747,6 +759,7 @@ class BgTaskRegistry:
             "_finished_event": finished_event,
             "_finished_emitted": False,
             "_finalize_hook": finalize_hook,
+            "_managed_cancel": managed_cancel,
         }
         if isinstance(extra, dict):
             for k, v in extra.items():
@@ -757,13 +770,14 @@ class BgTaskRegistry:
         with self._lock:
             self._tasks[tid] = record
 
-        watcher = threading.Thread(
-            target=self._watch_proc,
-            args=(tid,),
-            name=f"bg-task-watch-{tid[:8]}",
-            daemon=True,
-        )
-        watcher.start()
+        if managed_cancel is None:
+            watcher = threading.Thread(
+                target=self._watch_proc,
+                args=(tid,),
+                name=f"bg-task-watch-{tid[:8]}",
+                daemon=True,
+            )
+            watcher.start()
 
         # 启动即广播（同 spawn()）：服务端加入会话运行集并推 task_status(running)。
         self._emit_started(tid)
@@ -777,6 +791,25 @@ class BgTaskRegistry:
             "cwd": cwd,
             "started_at": started_at,
         }
+
+    def register_managed(self, *, task_id: str, pid: int, cancel: Callable[[], Any], **kwargs: Any) -> Dict[str, Any]:
+        """A native Codex turn has logical completion independent of process exit."""
+        return self.register(task_id=task_id, proc=None, log_path="", kind="subagent",
+                             managed_cancel=cancel, managed_pid=pid, **kwargs)
+
+    def complete_managed(self, task_id: str, fields: Dict[str, Any], exit_code: int) -> bool:
+        """Finalize a logical turn; return whether its completion is durable."""
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is None or rec.get("_managed_cancel") is None:
+                return False
+            finalized = rec.get("_finalized")
+        if not finalized:
+            self.update_task_fields(task_id, fields)
+            self._finalize_running_task(task_id, exit_code)
+        elif not rec.get("_outbox_persisted"):
+            self._emit_finished(task_id)
+        return bool(rec.get("_outbox_persisted"))
 
     def update_task_fields(
         self,
@@ -933,7 +966,7 @@ class BgTaskRegistry:
         candidates: List[tuple] = []  # (tid, proc, pid, kind, heartbeat, started_ts)
         with self._lock:
             for tid, r in self._tasks.items():
-                if r.get("status") != "running" or r.get("_finalized"):
+                if r.get("status") != "running" or r.get("_finalized") or r.get("_managed_cancel"):
                     continue
                 candidates.append((
                     tid, r.get("_proc"), int(r.get("pid") or 0),
@@ -1112,6 +1145,12 @@ class BgTaskRegistry:
                 "exit_code": rec.get("exit_code"),
                 "task_id": task_id,
             }
+        if rec.get("_managed_cancel") is not None:
+            try:
+                rec["_managed_cancel"]()  # explicit stop only; never used to steer
+                return {"ok": True, "task_id": task_id, "status": "interrupt_requested"}
+            except Exception as exc:
+                return {"ok": False, "task_id": task_id, "error": str(exc)}
         proc: Optional[subprocess.Popen] = rec.get("_proc")
         if proc is None:
             return {"ok": False, "error": f"task {task_id} has no live process handle"}
