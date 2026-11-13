@@ -105,3 +105,21 @@ def test_meta_decrypts_title_only_with_existing_key():
             remote.get_conversation.assert_not_called()
         finally:
             crypto.clear_cached_kconv()
+
+
+def test_metadata_proxy_preserves_http_failure_without_full_read():
+    from python_core.shared.service.runtime_service import RuntimeService
+    from python_core.shared.config import RuntimeErrorResponse
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    remote = Mock()
+    service = SimpleNamespace(client_remote=remote, _load_session_or_raise=lambda: SimpleNamespace(server_base_url='invalid', access_token='test', device_id='test-device'))
+    for status in (404, 403, 503):
+        remote.executor_subagent_view.side_effect = RuntimeErrorResponse(status, 'remote failure')
+        result = RuntimeService.get_executor_subagent_view(service, dict(conversation_id='test-parent', session_id='test-session', agent_type='codex', metadata_only=True))
+        assert result['http_status'] == status
+        assert result['title_status'] == ('metadata_endpoint_not_found' if status == 404 else 'metadata_request_failed')
+        assert result['title_source'] == 'server.executor_subagent_metadata'
+        assert result['error'] == 'remote failure'
+        assert remote.executor_subagent_view.call_args.kwargs['metadata_only'] is True
+    assert remote.executor_subagent_view.call_count == 3

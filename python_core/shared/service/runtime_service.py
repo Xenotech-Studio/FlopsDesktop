@@ -2116,6 +2116,14 @@ class RuntimeService:
                 metadata_only=payload.get("metadata_only") is True,
             )
         except RuntimeErrorResponse as exc:
+            if payload.get("metadata_only") is True:
+                return {
+                    "ok": False, "title": None,
+                    "title_status": "metadata_endpoint_not_found" if exc.status_code == 404 else "metadata_request_failed",
+                    "title_source": "server.executor_subagent_metadata",
+                    "http_status": exc.status_code,
+                    "error": str(exc.detail or exc) or "read_failed",
+                }
             return {"ok": False, "error": str(getattr(exc, "detail", "") or exc) or "read_failed"}
         except Exception as exc:
             return {"ok": False, "error": str(exc) or "read_failed"}

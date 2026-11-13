@@ -1280,12 +1280,9 @@ function ChatConversationPanel({
   const prevWelcomeFocusTickRef = useRef(welcomeFocusTick);
   const lastHandledWelcomeSkipTokenRef = useRef(0);
   const skipWelcomeEntranceForTabRemountRef = useRef(false);
-  const subagentMetadataCapability = useMemo(() => {
-    let pending;
-    return () => pending ??= coreApi.runtimeInfo().then(info =>
-      info?.executor_capabilities?.includes('executor.subagent.metadata.v1') === true,
-    ).catch(() => false);
-  }, [coreApi]);
+  const subagentMetadataCapability = useCallback(() => coreApi.runtimeInfo().then(info =>
+    info?.executor_capabilities?.includes('executor.subagent.metadata.v1') === true,
+  ), [coreApi]);
   const conversationRefsApi = useMemo(() => ({
     loadSubagentMetadata: async query => {
       if (!await subagentMetadataCapability()) return { title_status: 'client_upgrade_required' };
