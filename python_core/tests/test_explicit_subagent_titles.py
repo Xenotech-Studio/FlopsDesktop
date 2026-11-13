@@ -150,3 +150,12 @@ def test_runtime_adapter_does_not_reapply_failed_native_rename():
     result=run(None,{'_codex_control_v1':True,'prompt':'body','resume_session_id':'s','update_title':'Rejected'})
     assert result['title_update']['status']=='failed'
     assert titles.read_explicit_title('codex','s')['title']=='Original'
+
+
+@pytest.mark.parametrize('kind',['claude','cursor'])
+def test_sync_missing_session_identity_does_not_claim_title_success(kind):
+    @titles.titled_run(kind)
+    def run(self,payload):return {'ok':True,'stdout':'inference completed without session id'}
+    result=run(None,{'prompt':'body','title':'Required name'})
+    assert result['ok'] is False and result['title_update']['status']=='failed'
+    assert result['delivery']['status']=='unknown'

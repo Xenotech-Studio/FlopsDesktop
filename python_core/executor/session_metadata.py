@@ -179,6 +179,10 @@ def titled_run(kind):
                     result.update(read_explicit_title(kind, sid))
             elif sid:
                 result.update(read_explicit_title(kind, sid))
+            if ("title" in payload or "update_title" in payload) and not sid and not payload.get("background") and result.get("ok") is not False:
+                result.update(ok=False, error_code="title_session_unconfirmed",
+                              error="CLI returned no session identity; title was not persisted",
+                              title_update={"status": "failed"}, delivery={"status": "unknown"})
             if ("title" in payload or "update_title" in payload) and "title_update" not in result:
                 result["title_update"] = {"status": "pending" if result.get("background") and result.get("ok") is not False else "not_applied"}
             return result
