@@ -458,6 +458,7 @@ class BgTaskRegistry:
             "session_id",
             "agent_cwd",
             "prompt_preview",
+            "title", "title_source", "title_status", "title_update", "title_native_source",
             "model",
             "result_text",
             "terminal_error",

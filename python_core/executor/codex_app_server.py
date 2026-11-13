@@ -63,7 +63,8 @@ def _probe(executable: str, mtime_ns: int) -> dict[str, Any]:
             if ("clientUserMessageId" not in steer.get("properties", {}) or
                     "clientUserMessageId" not in schema("TurnStartParams").get("properties", {})):
                 raise ProtocolError("codex_protocol_unsupported", "Installed Codex lacks clientUserMessageId delivery correlation")
-            return {"transport": "app-server", "steering": True, "client_message_ids": True}
+            return {"transport": "app-server", "steering": True, "client_message_ids": True,
+                    "thread_name": {"name", "threadId"}.issubset(schema("ThreadSetNameParams").get("required", []))}
         except subprocess.TimeoutExpired as exc:
             # This is our schema-only child, with no thread or task loaded.
             proc.terminate()

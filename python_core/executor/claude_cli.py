@@ -485,7 +485,9 @@ def claude_list_native_sessions(
             continue
         if updated_before and s["_mtime"] > updated_before:
             continue
-        if kw and kw not in (s.get("_raw") or "").lower():
+        from .session_metadata import read_explicit_title
+        s.update(read_explicit_title("claude", s["session_id"]))
+        if kw and kw not in (str(s.get("title") or "") + " " + (s.get("_raw") or "")).lower():
             continue
         s["running"] = s["session_id"] in running_ids
         s.pop("_raw", None)
@@ -842,3 +844,25 @@ def extract_claude_stream_json_text(raw_stdout: str) -> str:
     if joined.strip():
         return joined
     return last_result or ""
+
+
+from functools import lru_cache
+
+
+@lru_cache(maxsize=8)
+def _name_flag_supported(executable: str, mtime: int) -> bool:
+    del mtime
+    try:
+        result = subprocess.run([executable, "--help"], capture_output=True, text=True,
+                                timeout=5, **windows_subprocess_kwargs())
+        return result.returncode == 0 and "--name" in result.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def supports_session_name(executable: str) -> bool:
+    """Older CLIs use durable product names, without an unsupported native flag."""
+    try:
+        return _name_flag_supported(executable, Path(executable).stat().st_mtime_ns)
+    except OSError:
+        return False

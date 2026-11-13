@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from ..device_attribution import bind_origin_device_id, current_origin_device_id, origin_environment, origin_headers
 
+from ...executor.session_metadata import titled_run, titled_read, apply_payload_title, read_explicit_title
+
 import base64
 import difflib
 import io
@@ -915,6 +917,7 @@ def _build_claude_agent_shell_command(
     model: str,
     resume_session_id: Optional[str],
     prompt: str,
+    title: Optional[str] = None,
 ) -> str:
     """
     与 _build_cursor_agent_shell_command 同构：交给 run_via_user_shell（Windows: pwsh / Unix: 登录 shell PTY）。
@@ -934,6 +937,8 @@ def _build_claude_agent_shell_command(
             _powershell_single_quoted_literal("--permission-mode"),
             _powershell_single_quoted_literal("bypassPermissions"),
         ]
+        if title is not None:
+            elems.extend([_powershell_single_quoted_literal("--name"), _powershell_single_quoted_literal(title)])
         if pass_model:
             elems.extend(
                 [
@@ -975,6 +980,8 @@ def _build_claude_agent_shell_command(
         argv.extend(["--model", model])
     if resume_session_id:
         argv.extend(["--resume", resume_session_id])
+    if title is not None:
+        argv.extend(["--name", title])
     argv.append(prompt)
     return shlex.join(argv)
 
@@ -1279,6 +1286,7 @@ class RuntimeService:
         # 老执行端只有读实现，沿用旧能力位会让后端把写工具也暴露给它们，模型调了才撞
         # "unknown tool" 的空。新位一出，后端按能力过滤，老端自然看不到这个工具。
         caps.append("executor.terminal.input")
+        caps.append("executor.subagent.title.v1")
         # agent 自建/关闭终端（local_terminal_open / local_terminal_close）再单列一位：
         # 同上，只有带 open_session 的执行端才该被后端暴露这两个工具。
         caps.append("executor.terminal.open")
@@ -5218,7 +5226,9 @@ class RuntimeService:
             """
             if not sid or state.get("session_attached"):
                 return
-            if registry.update_task_fields(tid, {"session_id": sid}, reemit_started=True):
+            if "title_fields" not in state:
+                state["title_fields"] = apply_payload_title(agent_kind, payload, sid)
+            if registry.update_task_fields(tid, {"session_id": sid, **state["title_fields"]}, reemit_started=True):
                 state["session_attached"] = True
 
         from ...executor.agent_errors import error_from_event, successful_terminal_event, terminal_error
@@ -5407,6 +5417,7 @@ class RuntimeService:
             if result_text:
                 # 结论摘要给服务端渲染「子 agent 完成」卡用；正文全量仍在会话里可查，这里只带尾部。
                 out["result_text"] = result_text[-4000:]
+            out.update(state.get("title_fields") or {})
             return out
 
         session_bg = self.store.load()
@@ -5492,8 +5503,10 @@ class RuntimeService:
                 f"还没拿到 session_id（CLI 启动偏慢）。稍后会随 task_started/task_finished 补上，"
                 f"届时用 task_id 关联即可。"
             )
+        result.update(state.get("title_fields") or {})
         return result
 
+    @titled_run("cursor")
     def run_cursor_agent(
         self,
         payload: Dict[str, Any],
@@ -5733,6 +5746,7 @@ class RuntimeService:
             result["session_id"] = session_id
         return result
 
+    @titled_read("cursor")
     def list_cursor_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """列出本执行端上、指定工作目录下已持久化的 Cursor 会话（供「按描述找会话」用）。"""
         if not cursor_cli.cursor_cli_available():
@@ -5758,7 +5772,18 @@ class RuntimeService:
                             continue
             except OSError:
                 pass
-        # 按时间倒序（新在前），取 limit 条
+        # Resolve authoritative names before keyword filtering and limiting.
+        kind = "cursor" if path.name == "cursor_sessions.jsonl" else "codex"
+        unique = {}
+        for entry in sessions:
+            sid = entry.get("session_id")
+            if sid:
+                entry.update(read_explicit_title(kind, sid))
+                unique[sid] = entry
+        keyword = str(payload.get("keyword") or "").strip().lower()
+        sessions = [entry for entry in unique.values() if not keyword or
+                    keyword in str(entry.get("title") or "").lower() or
+                    keyword in str(entry.get("prompt") or "").lower()]
         sessions = sessions[-limit:][::-1]
         return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
 
@@ -5817,6 +5842,7 @@ class RuntimeService:
         except ProtocolError as exc:
             return failure(exc, str(payload.get("message_id") or task_id or ""))
 
+    @titled_run("codex")
     def run_codex_agent(
         self,
         payload: Dict[str, Any],
@@ -6102,6 +6128,7 @@ class RuntimeService:
             pass
         return result
 
+    @titled_read("codex")
     def list_codex_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """列出本执行端上、指定工作目录下已持久化的 Codex 会话（供「按描述找会话」用）。"""
         if not codex_cli.codex_cli_available():
@@ -6127,10 +6154,22 @@ class RuntimeService:
                             continue
             except OSError:
                 pass
-        # 按时间倒序（新在前），取 limit 条
+        # Resolve authoritative names before keyword filtering and limiting.
+        kind = "cursor" if path.name == "cursor_sessions.jsonl" else "codex"
+        unique = {}
+        for entry in sessions:
+            sid = entry.get("session_id")
+            if sid:
+                entry.update(read_explicit_title(kind, sid))
+                unique[sid] = entry
+        keyword = str(payload.get("keyword") or "").strip().lower()
+        sessions = [entry for entry in unique.values() if not keyword or
+                    keyword in str(entry.get("title") or "").lower() or
+                    keyword in str(entry.get("prompt") or "").lower()]
         sessions = sessions[-limit:][::-1]
         return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
 
+    @titled_run("claude")
     def run_claude_agent(
         self,
         payload: Dict[str, Any],
@@ -6176,6 +6215,8 @@ class RuntimeService:
             model=model,
             resume_session_id=resume_session_id,
             prompt=prompt,
+            title=(payload.get("update_title", payload.get("title"))
+                   if ("title" in payload or "update_title" in payload) and claude_cli.supports_session_name(exe) else None),
         )
         # 异步档（服务端 track=notify/none → background=true）：交给 bg_task_registry 托管，立即返回
         if bool(payload.get("background")):
@@ -6489,6 +6530,7 @@ class RuntimeService:
                 continue
         return 0.0
 
+    @titled_read("claude")
     def list_claude_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """实时列出本执行端 claude 原生会话（~/.claude/projects 权威源），支持 keyword/时间/running 过滤。
 
@@ -6521,6 +6563,7 @@ class RuntimeService:
             sessions = [s for s in sessions if s.get("running")][:limit]
         return {"ok": True, "cwd": cwd_input or ".", "agent_type": "claude", "sessions": sessions}
 
+    @titled_read("claude")
     def get_claude_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """读取某 claude 会话 transcript，按 mode 取子集（outline/range/grep/full）避免长会话全量过线。"""
         if payload.get("mode") == "metadata":
@@ -6564,6 +6607,7 @@ class RuntimeService:
         data.update({"ok": True, "agent_type": "claude", "running": running, **selection})
         return data
 
+    @titled_read("cursor")
     def get_cursor_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """读取某 cursor 会话转写（~/.cursor/projects/<slug>/agent-transcripts/<sid>/<sid>.jsonl），按 mode
         取子集。与 get_claude_agent_session 同形：block schema 对齐 → runtime/服务端/前端全部复用。"""
@@ -6611,6 +6655,7 @@ class RuntimeService:
         data.update({"ok": True, "agent_type": "cursor", "running": running, **selection})
         return data
 
+    @titled_read("codex")
     def get_codex_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """读取某 codex 会话 rollout（~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<uuid>.jsonl），按 mode
         取子集。与 get_cursor_agent_session/get_claude_agent_session 同形：block schema 对齐 →

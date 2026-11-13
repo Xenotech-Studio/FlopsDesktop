@@ -16,6 +16,7 @@ from typing import Any
 from .codex_app_server import AppServer, ProtocolError, Rejected, probe_protocol
 from .codex_ledger import Ledger
 from . import codex_cli
+from .session_metadata import validate_title_payload, save_explicit_title, read_explicit_title
 
 
 def fingerprint(value: Any) -> str:
@@ -188,6 +189,9 @@ class Owner:
             "background": sub["background"], "cwd": self.cwd, "model": self.model,
             "pid": self.rpc.pid, "executor_via_user_shell": True,
             "note": "消息已送达。" if not done else "本轮执行已结束。"}
+        result.update(read_explicit_title("codex", self.sid))
+        if sub.get("title_fields", {}).get("title_update"):
+            result["title_update"] = sub["title_fields"]["title_update"]
         if sub.get("warning"):
             result["warning"] = sub["warning"]
         if done:
@@ -279,6 +283,9 @@ class CodexSessions:
 
     def run(self, payload: dict[str, Any], context: dict[str, Any], *, task_id: str,
             cwd: str, stream=None, meta=None) -> dict[str, Any]:
+        error = validate_title_payload(payload)
+        if error:
+            return failure(ProtocolError("invalid_arguments", error))
         payload = dict(payload)
         if str(payload.get("model") or "").strip().lower() in ("auto", "default"):
             payload.pop("model", None)
@@ -308,7 +315,8 @@ class CodexSessions:
         fp = fingerprint({"prompt": payload.get("prompt"), "cwd": cwd, "model": payload.get("model") or "",
                           "track": payload.get("_subagent_track") or ("none" if payload.get("background") else "sync"),
                           "timeout_seconds": payload.get("timeout_seconds"),
-                          "stream_idle_timeout_seconds": payload.get("stream_idle_timeout_seconds")})
+                          "stream_idle_timeout_seconds": payload.get("stream_idle_timeout_seconds"),
+                          **{k: payload[k] for k in ("title", "update_title") if k in payload}})
         attempted = False
         sub = None
         try:
@@ -341,7 +349,7 @@ class CodexSessions:
                         if legacy or payload.get("_legacy_exec_busy"):
                             raise ProtocolError("legacy_exec_session_not_steerable",
                                 "This session still has an exec writer; it cannot be attached for steering. Wait for that task to finish naturally.")
-                    self.probe(self.executable)
+                    protocol = self.probe(self.executable)
                     owner = self.owners.get(sid)
                     if owner and owner.closed:
                         # EOF with unfinished/uncertain work must never restart it.
@@ -369,8 +377,25 @@ class CodexSessions:
                         active = owner.active
                         if active and (owner.cwd != cwd or (payload.get("model") and payload["model"] != owner.model)):
                             raise ProtocolError("codex_steer_overrides_unsupported", "Cannot change cwd/model while steering an active turn")
+                    title_fields = read_explicit_title("codex", owner.sid)
+                    requested_title = payload.get("update_title" if sid else "title")
+                    if requested_title is not None:
+                        try:
+                            native_source = ""
+                            if protocol.get("thread_name"):
+                                owner.rpc.call("thread/name/set", {"threadId": owner.sid, "name": requested_title.strip()})
+                                native_source = "codex.thread/name/set"
+                            title_fields = save_explicit_title("codex", owner.sid, requested_title, native_source)
+                            title_fields["title_update"] = {"status": "applied", "native_source": native_source}
+                        except Exception as exc:
+                            result = {**failure(ProtocolError("title_update_failed", str(exc)), mid),
+                                      "session_id": owner.sid, "title_update": {"status": "failed", "native_status": "applied" if native_source else "unconfirmed"}}
+                            # This is a definitive per-message failure. Do not silently
+                            # retry a rename on duplicate IDs or create another thread.
+                            self.ledger.put(key, {"fingerprint": fp, "status": "rejected", "error_result": result})
+                            return result
                     sub = {"key": key, "fingerprint": fp, "message_id": mid, "task_id": task_id,
-                        "session_id": owner.sid, "status": "sent", "background": bool(payload.get("background")),
+                        "session_id": owner.sid, "title_fields": title_fields, "status": "sent", "background": bool(payload.get("background")),
                         "context": context, "track": payload.get("_subagent_track") or ("none" if payload.get("background") else "sync"),
                         "prompt_preview": str(payload["prompt"])[:120], "requested_model": payload.get("model"),
                         "client_user_message_id": "flops-" + key.removeprefix("message:"),
@@ -423,11 +448,11 @@ class CodexSessions:
                                     "confirmed_by": "native_user_message"})
                             else:
                                 sub["status"] = "unknown" if exc.sent else "rejected"
-                                sub["error_result"] = failure(exc, mid)
+                                sub["error_result"] = {**failure(exc, mid), **title_fields}
                                 sub["delivery"].update(sub["error_result"]["delivery"])
                                 self.ledger.put(key, sub)
                                 return {**sub["error_result"], "session_id": owner.sid,
-                                    "turn_id": active or None, "delivery": sub["delivery"]}
+                                    "turn_id": active or None, "delivery": sub["delivery"], **title_fields}
                             reconciled = True
                     if not reconciled:
                         with owner.lock:
