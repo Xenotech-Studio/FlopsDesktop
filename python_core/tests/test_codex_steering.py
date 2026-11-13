@@ -420,3 +420,70 @@ def test_sync_lost_ack_still_waits_after_native_delivery_is_proven(setup):
         result = future.result(timeout=2)
         assert result['delivery']['status'] == 'accepted'
         assert result['execution_status'] == 'completed'
+
+
+@pytest.mark.parametrize('options,total,idle', [
+    ({}, 0, 86400),
+    ({'timeout_seconds': None, 'stream_idle_timeout_seconds': None}, 0, 86400),
+    ({'timeout_seconds': '', 'stream_idle_timeout_seconds': ' '}, 0, 86400),
+    ({'timeout_seconds': 0, 'stream_idle_timeout_seconds': 0}, 0, 86400),
+    ({'timeout_seconds': 120, 'stream_idle_timeout_seconds': 3600}, 120, 3600),
+    ({'timeout_seconds': 90000, 'stream_idle_timeout_seconds': 90000}, 86400, 86400),
+])
+def test_optional_timeouts_deliver_start_busy_steer_and_idle_continue(setup, options, total, idle):
+    manager, registry, run = setup
+    first = run('optional-start', **options)
+    assert first['delivery']['status'] == 'accepted'
+    busy = run('optional-busy', first['session_id'], **options)
+    assert busy['delivery']['method'] == 'turn/steer'
+    rpc = FakeRPC.instances[0]
+    rpc.finish()
+    continued = run('optional-idle', first['session_id'], **options)
+    assert continued['delivery']['method'] == 'turn/start'
+    rpc.finish()
+    for result in (first, busy, continued):
+        assert result['delivery']['status'] == 'accepted'
+        assert result['delivery']['native_item_id']
+        assert registry.rows[result['task_id']]['execution_status'] == 'completed'
+    for sub in manager.ledger.all('message:'):
+        assert sub['payload']['timeout_seconds'] == total
+        assert sub['payload']['stream_idle_timeout_seconds'] == idle
+
+
+@pytest.mark.parametrize('field', ['timeout_seconds', 'stream_idle_timeout_seconds'])
+@pytest.mark.parametrize('value', [-1, float('nan'), float('inf'), 'not-a-number', []])
+@pytest.mark.parametrize('phase', ['start', 'busy', 'idle'])
+def test_invalid_timeouts_never_submit(setup, field, value, phase):
+    _, _, run = setup
+    sid = ''
+    if phase != 'start':
+        sid = run('seed')['session_id']
+        if phase == 'idle':
+            FakeRPC.instances[0].finish()
+    before = sum(len(rpc.calls) for rpc in FakeRPC.instances)
+    result = run('invalid', sid, **{field: value})
+    assert result['error_code'] == 'invalid_timeout'
+    assert field in result['error']
+    assert result['delivery']['status'] == 'not_delivered'
+    assert sum(len(rpc.calls) for rpc in FakeRPC.instances) == before
+
+
+@pytest.mark.parametrize('total,elapsed,last_output,interrupted', [
+    (0, 90000, 0, False), (None, 90000, 0, False),
+    (120, 121, 0, True), (0, 100, 61, True),
+])
+def test_monitor_total_zero_and_independent_idle(setup, monkeypatch, total, elapsed, last_output, interrupted):
+    import time
+    manager, _, run = setup
+    # Stop only this test manager's monitor; run exactly one deterministic tick.
+    manager.stopped.set()
+    manager.monitor.join(timeout=3)
+    result = run('monitor', timeout_seconds=total, stream_idle_timeout_seconds=60)
+    owner = manager.owners[result['session_id']]
+    turn = owner.turn(result['turn_id'])
+    now = time.monotonic()
+    turn['started'], turn['last_output'] = now - elapsed, now - last_output
+    ticks = iter([False, True])
+    monkeypatch.setattr(manager.stopped, 'wait', lambda _: next(ticks))
+    manager._monitor()
+    assert any(method == 'turn/interrupt' for method, _ in owner.rpc.calls) is interrupted

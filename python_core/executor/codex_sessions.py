@@ -282,14 +282,22 @@ class CodexSessions:
         mid = str(payload.get("message_id") or task_id)
         if len(mid) > 256:
             return failure(ProtocolError("invalid_message_id", "message_id must not exceed 256 characters"), mid[:256])
-        for name in ("timeout_seconds", "stream_idle_timeout_seconds"):
+        timeout_settings = {}
+        # Match the exec runner: absent/empty total means unlimited; absent
+        # idle uses the executor's one-day fallback (chat injects 3600).
+        for name, default in (("timeout_seconds", 0), ("stream_idle_timeout_seconds", 86400)):
             value = payload.get(name)
-            if value is not None:
-                try:
-                    if not math.isfinite(float(value)) or float(value) <= 0:
-                        raise ValueError()
-                except (ValueError, TypeError):
-                    return failure(ProtocolError("invalid_timeout", name + " must be a positive finite number"), mid)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                value = default
+            try:
+                value = float(value)
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError()
+            except (ValueError, TypeError, OverflowError):
+                return failure(ProtocolError("invalid_timeout", name + " must be a non-negative finite number"), mid)
+            # Idle zero retains the existing executor fallback, independently
+            # of total zero, which disables only the total deadline.
+            timeout_settings[name] = min(value, 86400) if value else default
         sid = str(payload.get("resume_session_id") or "")
         # The caller identity is part of idempotency scope; one conversation
         # cannot acquire another conversation's response by guessing an ID.
@@ -359,7 +367,8 @@ class CodexSessions:
                         "prompt_preview": str(payload["prompt"])[:120], "requested_model": payload.get("model"),
                         "client_user_message_id": "flops-" + key.removeprefix("message:"),
                         "delivery": {"status": "unknown", "client_user_message_id": "flops-" + key.removeprefix("message:")}, "payload": {k: payload.get(k) for k in
-                            ("_k_conv_blob", "_k_agent_blob", "timeout_seconds", "stream_idle_timeout_seconds")}}
+                            ("_k_conv_blob", "_k_agent_blob")}}
+                    sub["payload"].update(timeout_settings)
                     # Persist BEFORE RPC. If the process dies after write and
                     # before acknowledgement, replay must stay unknown.
                     self.ledger.put(key, sub)
@@ -480,9 +489,9 @@ class CodexSessions:
                             continue
                         # Preserve existing caller-specified total/idle limits.
                         settings = subs[0]["payload"]
-                        total = float(settings.get("timeout_seconds") or 86400)
+                        total = float(settings.get("timeout_seconds") or 0)
                         idle = float(settings.get("stream_idle_timeout_seconds") or 86400)
-                        if time.monotonic() - turn["started"] > total or time.monotonic() - turn["last_output"] > idle:
+                        if (total > 0 and time.monotonic() - turn["started"] > total) or time.monotonic() - turn["last_output"] > idle:
                             turn["timeout_requested"] = True
                             try:
                                 owner.rpc.call("turn/interrupt", {"threadId": sid, "turnId": turn["id"]})
