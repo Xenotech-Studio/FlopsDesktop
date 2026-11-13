@@ -1280,7 +1280,17 @@ function ChatConversationPanel({
   const prevWelcomeFocusTickRef = useRef(welcomeFocusTick);
   const lastHandledWelcomeSkipTokenRef = useRef(0);
   const skipWelcomeEntranceForTabRemountRef = useRef(false);
+  const subagentMetadataCapability = useMemo(() => {
+    let pending;
+    return () => pending ??= coreApi.runtimeInfo().then(info =>
+      info?.executor_capabilities?.includes('executor.subagent.metadata.v1') === true,
+    ).catch(() => false);
+  }, [coreApi]);
   const conversationRefsApi = useMemo(() => ({
+    loadSubagentMetadata: async query => {
+      if (!await subagentMetadataCapability()) return { title_status: 'client_upgrade_required' };
+      return coreApi.getExecutorSubagentView({ ...query, metadata_only: true });
+    },
     load: async id => {
       // A pointer reference needs only metadata; loading the whole history can take minutes.
       const result = await coreApi.getConversationMeta(id);
@@ -1290,7 +1300,7 @@ function ChatConversationPanel({
     currentEncrypted: async () => Boolean(panelId && (await coreApi.getConversationMeta(panelId)).conversation?.encrypted),
     resolve: ref => coreApi.resolveConversationRef({ conversation_id: panelId, ref }),
     open: id => onOpenConversation?.(id),
-  }), [coreApi, panelId, onOpenConversation]);
+  }), [coreApi, panelId, onOpenConversation, subagentMetadataCapability]);
   const { beginRef: beginComposerRef, insertRef: insertRefIntoComposer } = useComposerReferences({
     composerRef, recordsRef: refDataByKeyRef, scope: panelId, formatTitle: truncateMentionTitle,
   });

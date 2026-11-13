@@ -1252,6 +1252,7 @@ class RuntimeService:
         caps: List[str] = [
             "executor.command.exec",
             "executor.subagent.models.v1",
+            "executor.subagent.metadata.v1",
             "executor.git.query.v1",
             "executor.command.env_profile",
             "executor.files.list",
@@ -1918,9 +1919,17 @@ class RuntimeService:
                 # Same unlock contract as get_conversation: prime resolves the local
                 # blob or parent-held child key; metadata alone is not proof of a key.
                 from ...client.srp_client import get_cached_kconv
-                conversation["locked_reason"] = (
-                    None if get_cached_kconv(conversation_id) is not None else "missing_key"
-                )
+                key = get_cached_kconv(conversation_id)
+                conversation["locked_reason"] = None if key is not None else "missing_key"
+                if key is not None and conversation.get("title_ciphertext"):
+                    try:
+                        import base64
+                        from ...client.srp_client import _aes_gcm_decrypt
+                        title = json.loads(_aes_gcm_decrypt(base64.b64decode(conversation["title_ciphertext"]), key).decode("utf-8"))
+                        if isinstance(title, str):
+                            conversation["title"] = title
+                    except Exception:
+                        conversation["locked_reason"] = "title_decryption_failed"
         return {"ok": True, "conversation": conversation}
 
     def get_subagent_view(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -2104,6 +2113,7 @@ class RuntimeService:
                 agent_type=agent_type,
                 target_device_id=target_device_id or None,
                 cwd=cwd or None,
+                metadata_only=payload.get("metadata_only") is True,
             )
         except RuntimeErrorResponse as exc:
             return {"ok": False, "error": str(getattr(exc, "detail", "") or exc) or "read_failed"}
@@ -6505,6 +6515,9 @@ class RuntimeService:
 
     def get_claude_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """读取某 claude 会话 transcript，按 mode 取子集（outline/range/grep/full）避免长会话全量过线。"""
+        if payload.get("mode") == "metadata":
+            from ...executor.session_metadata import read_session_metadata
+            return read_session_metadata("claude", str(payload.get("session_id") or "").strip())
         if not claude_cli.claude_cli_available():
             raise RuntimeErrorResponse(503, "Claude Code CLI is not available on this executor (`claude` not on PATH)")
         session_id = str(payload.get("session_id") or "").strip()
@@ -6546,6 +6559,9 @@ class RuntimeService:
     def get_cursor_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """读取某 cursor 会话转写（~/.cursor/projects/<slug>/agent-transcripts/<sid>/<sid>.jsonl），按 mode
         取子集。与 get_claude_agent_session 同形：block schema 对齐 → runtime/服务端/前端全部复用。"""
+        if payload.get("mode") == "metadata":
+            from ...executor.session_metadata import read_session_metadata
+            return read_session_metadata("cursor", str(payload.get("session_id") or "").strip())
         session_id = str(payload.get("session_id") or "").strip()
         if not session_id:
             raise RuntimeErrorResponse(400, "session_id is required for subagent_get_session")
@@ -6591,6 +6607,9 @@ class RuntimeService:
         """读取某 codex 会话 rollout（~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<uuid>.jsonl），按 mode
         取子集。与 get_cursor_agent_session/get_claude_agent_session 同形：block schema 对齐 →
         runtime/服务端/前端全部复用。payload 的 session_id 即 thread_id（文件名尾段 uuid）。"""
+        if payload.get("mode") == "metadata":
+            from ...executor.session_metadata import read_session_metadata
+            return read_session_metadata("codex", str(payload.get("session_id") or "").strip())
         session_id = str(payload.get("session_id") or "").strip()
         if not session_id:
             raise RuntimeErrorResponse(400, "session_id is required for subagent_get_session")

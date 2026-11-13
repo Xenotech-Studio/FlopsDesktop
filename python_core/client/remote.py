@@ -511,6 +511,7 @@ class ClientRemote:
         agent_type: str,
         target_device_id: Optional[str] = None,
         cwd: Optional[str] = None,
+        metadata_only: bool = False,
     ) -> Dict[str, Any]:
         """查看 claude / cursor 型 CLI 子对话内容：这些 session 活在执行端设备上，server 经
         websocket 把 get_session 派发到执行端。走远端 server 的 executor_subagent_view 端点，
@@ -523,7 +524,7 @@ class ClientRemote:
         return request_json(
             method="POST",
             base_url=base_url,
-            path=f"/api/conversations/{conversation_id}/executor_subagent_view",
+            path=f"/api/conversations/{conversation_id}/" + ("executor_subagent_metadata" if metadata_only else "executor_subagent_view"),
             token=access_token,
             payload=body,
             extra_headers={"X-Flops-Device-Id": device_id},
