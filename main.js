@@ -12,6 +12,13 @@ const {
   powerMonitor,
   systemPreferences,
 } = require("electron");
+// Set the native default before any session/renderer is created. In Electron 45,
+// session/WebContents UA overrides alone do not reach OOPIF JS and fetch.
+// Preserve the existing policy (only remove Electron's product token), including
+// real runtime/platform information and native Client Hints. This is app-wide;
+// explicit device-emulation overrides still take precedence.
+app.userAgentFallback = app.userAgentFallback.replace(/\sElectron\/[^\s]+/g, "");
+
 const { spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");

@@ -927,9 +927,9 @@ function getMainWindow() {
   }
 }
 
-/** 保留运行时原生 UA（版本/平台/架构），只移除 Electron 产品标识。
- * Electron 45 的 setUserAgent 同时填充原生 UA metadata；不要再用无 metadata 的 CDP
- * 覆盖普通桌面页面，否则会清空 renderer 的 Client Hints。 */
+/** 恢复设备模拟前的普通 UA；应用启动时已在 main.js 统一原生 fallback。
+ * 普通页面不再单独覆盖 WC UA：Electron 45 的覆盖无法传到 OOPIF 的 JS/fetch。
+ * 保留运行时版本/平台与原生 metadata，不为普通浏览构造 CDP metadata。 */
 function buildChromeUserAgent() {
   return session.fromPartition(BROWSER_PARTITION).getUserAgent().replace(/\sElectron\/[^\s]+/g, "");
 }
@@ -4474,9 +4474,6 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const webApi = top && !!originOfUrl(event.senderFrame.url);
     event.returnValue = { isolated: newDocumentScripts(win).join(";\n"), source: sources.join(";\n"), webApi: webApi ? WEB_API_JS(win._dialogNonce) : "" };
   });
-  try {
-    wc.setUserAgent(buildChromeUserAgent());
-  } catch (_e) {}
   try {
     wc.debugger.on("detach", () => {
       win.debuggerAttached = false;
