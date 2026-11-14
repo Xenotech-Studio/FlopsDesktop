@@ -51,7 +51,27 @@ ipcRenderer.on("app:main-navigate", (_e, data) => {
   });
 });
 
+// A single consumer, installed before signaling readiness. Cache replies so an
+// accidentally repeated IPC cannot toggle the microphone a second time.
+let quickOpenConsumer = null;
+const quickOpenResults = new Map();
+ipcRenderer.on("app:quick-open-command", async (_event, command) => {
+  if (!quickOpenConsumer || typeof command?.id !== "string") return;
+  if (!quickOpenResults.has(command.id)) {
+    const consumer = quickOpenConsumer;
+    quickOpenResults.set(command.id, Promise.resolve().then(() => consumer(command)).catch(() => "failed"));
+    if (quickOpenResults.size > 128) quickOpenResults.delete(quickOpenResults.keys().next().value);
+  }
+  const result = await quickOpenResults.get(command.id);
+  ipcRenderer.send("app:quick-open-result", { id: command.id, result });
+});
+
 contextBridge.exposeInMainWorld("flopsCore", {
+  onQuickOpenCommand: (consumer) => {
+    quickOpenConsumer = consumer;
+    ipcRenderer.send("app:quick-open-ready");
+    return () => { if (quickOpenConsumer === consumer) quickOpenConsumer = null; };
+  },
   runtimeBaseUrl: RUNTIME_BASE_URL,
   platform: process.platform,
   systemVolume: {

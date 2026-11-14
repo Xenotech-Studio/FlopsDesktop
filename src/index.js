@@ -23,6 +23,7 @@ import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
 import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
+import QuickOpenVoiceHost from "./lib/QuickOpenVoiceHost.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { runInboxStreamLoop } from "./lib/streamInbox.js";
 import { fetchRuntimeCoreOrV1 } from "./lib/runtimeCoreOrV1Fetch.js";
@@ -1855,9 +1856,12 @@ function App() {
             ...prev,
           ];
         });
+        return newId;
       }
+      return null;
     } catch (e) {
       setError(e.message || String(e));
+      return null;
     } finally {
       setLoading(false);
     }
@@ -1884,26 +1888,24 @@ function App() {
     }
   }
 
+  async function handleQuickOpenNewChat() {
+    setActiveTab("chat");
+    let target = "";
+    if (conversationListRef.current.length > 0) {
+      setSelectedProject(null);
+      setDocsOpen(false);
+      setHistoryDropdownOpen(false);
+      target = await handleStartConversation({});
+    } else {
+      resetToWelcomeChatLayout();
+    }
+    setWelcomeComposerFocusTick((n) => n + 1);
+    return target;
+  }
+
   useEffect(() => {
     if (!coreApi || typeof coreApi.onQuickOpenNewChat !== "function") return undefined;
-    return coreApi.onQuickOpenNewChat(() => {
-      setActiveTab("chat");
-      /* 已有打开的对话时不能走 resetToWelcomeChatLayout：那会清空 tab 行（快捷键是「再开一条」，
-         不是「重置工作区」）。改为在现有 tab 旁头插一条新对话并选中——新面板 mount 即 active，
-         自身的激活边 effect 会聚焦 composer（welcomeComposerFocusTick 只服务欢迎槽位）。
-         一条都没打开时才回欢迎页：此时 reset 不会丢任何东西，且欢迎槽位靠 tick 聚焦。
-         注：conversationList 从 ref 读——本 effect 只依赖 coreApi，闭包里的 state 是 stale 的。 */
-      if (conversationListRef.current.length > 0) {
-        // 项目 / Docs 工作区是覆盖层，会把聊天面板 display:none 掉，先让位再选新对话
-        setSelectedProject(null);
-        setDocsOpen(false);
-        setHistoryDropdownOpen(false);
-        handleStartConversation({});
-      } else {
-        resetToWelcomeChatLayout();
-      }
-      setWelcomeComposerFocusTick((n) => n + 1);
-    });
+    return coreApi.onQuickOpenNewChat(handleQuickOpenNewChat);
   }, [coreApi]);
 
   useEffect(() => {
@@ -2603,6 +2605,9 @@ function App() {
   return (
     <RemoteMicProvider session={session}>
     <LocalDictationProvider session={session}>
+    <QuickOpenVoiceHost coreApi={coreApi}
+      chatActive={Boolean(session) && activeTab === "chat" && !selectedProject && !docsOpen}
+      target={conversationId || ""} onOpen={handleQuickOpenNewChat} />
     <BeaconReporter session={session} />
     <div className="app-page">
       <div className="app-shell">

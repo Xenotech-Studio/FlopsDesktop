@@ -1,6 +1,7 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useRemoteMic } from "../lib/remoteMicStore.jsx";
+import { registerQuickOpenMic } from "../lib/quickOpenMic.js";
 import { useLocalDictation } from "../lib/localDictationStore.jsx";
 import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
 import { useComposerStackedForSlate } from "../utils/useComposerStackedForSlate.js";
@@ -218,7 +219,7 @@ function DesktopChatComposerPill({
     dictationError,
     locked: dictationLocked,
     dictationSpeaking,
-    startLocalDictation,
+    toggleLocalDictation,
     stopLocalDictation,
     lockDictation,
     unlockDictation,
@@ -268,12 +269,19 @@ function DesktopChatComposerPill({
       handleRemoteMicClick();
       return;
     }
-    if (dictationLocked) {
-      unlockDictation();
-      return;
-    }
-    void startLocalDictation();
-  }, [handleRemoteMicClick, startLocalDictation, dictationLocked, unlockDictation]);
+    toggleLocalDictation();
+  }, [handleRemoteMicClick, toggleLocalDictation]);
+
+  const quickOpenMicRef = useRef(null);
+  quickOpenMicRef.current = () => ({
+    target: conversationId || "",
+    // Includes hidden chat tabs, inert overlays and workspace panels. Focus can
+    // remain in a browser view or anywhere else inside the conversation window.
+    available: Boolean(formRef.current?.checkVisibility() && !formRef.current.closest('[inert]')),
+    ready: !disabled && dictationState !== "finalizing",
+    invoke: onMicClick,
+  });
+  useLayoutEffect(() => registerQuickOpenMic(composerRef, () => quickOpenMicRef.current()), [composerRef]);
 
   // -------------------- 手机麦克风菜单（列表拉取，本地菜单态） --------------------
   // 长按菜单里的「手机麦克风」分组：拉可用手机列表；选中即委托全局 store 发起邀请（单例）。

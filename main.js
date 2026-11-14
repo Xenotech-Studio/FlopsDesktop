@@ -172,6 +172,9 @@ const MAIN_WINDOW_DEFAULT_HEIGHT = 650;
 const MAIN_DEVTOOLS_DOCKED_EXTRA_WIDTH = 700;
 
 let mainWindow;
+const quickOpenDispatch = require("./main/quickOpenDispatch").createQuickOpenDispatch({
+  ipcMain, getMainWindow: () => mainWindow, openLegacy: quickOpenNewChatFromGlobalShortcut,
+});
 let tray = null;
 let trayMenu = null;
 let isQuitting = false;
@@ -825,6 +828,7 @@ function openMainWindowWithNavigate(navPayload) {
 
 function sendQuickOpenNewChatToRenderer() {
   const win = mainWindow;
+  if (process.platform === "darwin") return quickOpenDispatch.request(win, "open");
   if (!win || win.isDestroyed()) return;
   const wc = win.webContents;
   if (wc.isDestroyed()) return;
@@ -848,8 +852,7 @@ function isMainWindowVisibleForGlobalQuickOpen() {
  */
 function quickOpenNewChatFromGlobalShortcut() {
   if (isMainWindowVisibleForGlobalQuickOpen()) {
-    runQuickOpenNewChatMainWindowFlow();
-    return;
+    return runQuickOpenNewChatMainWindowFlow();
   }
   if (floatBall.isDeskPetBallActive()) {
     if (!floatBall.isDeskPetQuickChatPanelOpen()) {
@@ -858,7 +861,7 @@ function quickOpenNewChatFromGlobalShortcut() {
     }
   }
   floatBall.hideDeskPetQuickChatIfOpen();
-  runQuickOpenNewChatMainWindowFlow();
+  return runQuickOpenNewChatMainWindowFlow();
 }
 
 function runQuickOpenNewChatMainWindowFlow() {
@@ -878,12 +881,12 @@ function runQuickOpenNewChatMainWindowFlow() {
     focusMainWindowWebContents();
   }
   if (!(createdNew && process.platform === "win32")) {
-    sendQuickOpenNewChatToRenderer();
+    return sendQuickOpenNewChatToRenderer();
   }
 }
 
 function registerGlobalQuickOpenShortcut() {
-  quickOpenGlobal.registerQuickOpenGlobalShortcuts(globalShortcut, settings, quickOpenNewChatFromGlobalShortcut);
+  quickOpenGlobal.registerQuickOpenGlobalShortcuts(globalShortcut, settings, process.platform === "darwin" ? quickOpenDispatch.trigger : quickOpenNewChatFromGlobalShortcut);
 }
 
 function reregisterGlobalQuickOpenShortcut() {

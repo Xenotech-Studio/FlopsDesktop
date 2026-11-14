@@ -309,6 +309,15 @@ export function LocalDictationProvider({ session, children }) {
     }
   }, [setLockedState, clearRelockTimer, setDictation]);
 
+  const getDictationStatus = useCallback(() => ({
+    phase: dictationStateRef.current, locked: lockedRef.current,
+  }), []);
+  const toggleLocalDictation = useCallback(() => {
+    if (dictationStateRef.current === "finalizing") return;
+    if (lockedRef.current) unlockDictation();
+    else void startLocalDictation();
+  }, [unlockDictation, startLocalDictation]);
+
   // 发送时调用（仅锁定态）：提交已把当前灰字读走，这里丢弃当前 ASR 段并清锚点，
   // 让后续语音开新段重识别，避免同段把已发文字续识别造成重复。mic/会话不断。
   const flushDictationForSend = useCallback(() => {
@@ -337,6 +346,8 @@ export function LocalDictationProvider({ session, children }) {
       dictationError,
       locked,
       dictationSpeaking,
+      getDictationStatus,
+      toggleLocalDictation,
       startLocalDictation,
       stopLocalDictation,
       cancelLocalDictation,
@@ -349,6 +360,8 @@ export function LocalDictationProvider({ session, children }) {
       dictationError,
       locked,
       dictationSpeaking,
+      getDictationStatus,
+      toggleLocalDictation,
       startLocalDictation,
       stopLocalDictation,
       cancelLocalDictation,
