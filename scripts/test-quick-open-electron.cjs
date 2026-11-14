@@ -38,8 +38,14 @@ if (!process.versions.electron) {
     throw Error('Timeout: ' + label + ' ' + await js('JSON.stringify({phase:window.test?.phase,error:window.test?.error,target:window.test?.target})'));
   }
   async function keys(mode = 'press') {
+    // Establish the real OS focus precondition for visible-window cases; another
+    // app can become frontmost between assertions. Hidden-window cases stay hidden.
+    if (win && !win.isDestroyed() && win.isVisible()) {
+      app.focus({ steal: true }); win.focus(); await wait(40);
+      assert.equal(win.isFocused(), true, 'visible test window must be foreground');
+    }
     await new Promise((resolve, reject) => {
-      const child = spawn(path.join(out, 'keys'), [mode]);
+      const child = spawn(path.join(out, 'keys'), [mode, String(win && !win.isDestroyed() && win.isVisible() ? process.pid : 0)]);
       child.on('exit', code => code === 0 ? resolve() : reject(Error('OS key injection failed ' + code)));
     });
     await wait(80);
@@ -79,6 +85,11 @@ if (!process.versions.electron) {
       else callback(permission !== 'deny');
     });
     await makeWindow();
+    report.layout = await js(`({ formDisplay: getComputedStyle(document.querySelector('form')).display,
+      formVisible: document.querySelector('form').checkVisibility(),
+      micVisible: document.querySelector('.composer-mic-wrap').checkVisibility() })`);
+    assert.deepEqual(report.layout, { formDisplay: 'contents', formVisible: false, micVisible: true });
+    passed('production display:contents form retains a visible microphone target');
     assert.equal(globalShortcut.register('Alt+Shift+Space', () => { callbacks++; report.lastTrigger = { callbacks, focused: win?.isFocused(), visible: win?.isVisible() }; void router.trigger(); transitionOnPress?.(); }), true, 'test shortcut must be free');
     await js('document.getElementById("outside").focus()');
     await keys('repeat'); await phase('recording'); assert.equal(callbacks, 1);

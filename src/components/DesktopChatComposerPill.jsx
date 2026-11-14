@@ -277,7 +277,9 @@ function DesktopChatComposerPill({
     target: conversationId || "",
     // Includes hidden chat tabs, inert overlays and workspace panels. Focus can
     // remain in a browser view or anywhere else inside the conversation window.
-    available: Boolean(formRef.current?.checkVisibility() && !formRef.current.closest('[inert]')),
+    // The form is display:contents in production, so it has no visibility box.
+    // Inspect the mic wrapper, which has a box even when focus is elsewhere.
+    available: Boolean(micWrapRef.current?.checkVisibility() && !micWrapRef.current.closest('[inert]')),
     ready: !disabled && dictationState !== "finalizing",
     invoke: onMicClick,
   });

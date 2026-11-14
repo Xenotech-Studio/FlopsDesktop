@@ -1,3 +1,4 @@
+import '../../src/app.css';
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { RemoteMicProvider, useRemoteMicRegistry } from '../../src/lib/remoteMicStore.jsx';

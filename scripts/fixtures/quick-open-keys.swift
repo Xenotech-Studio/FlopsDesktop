@@ -12,6 +12,12 @@ func key(_ code: CGKeyCode, _ down: Bool, _ repeatKey: Bool = false) {
     event.post(tap: .cghidEventTap)
 }
 if !AXIsProcessTrusted() { print("Accessibility permission unavailable"); exit(2) }
+// Activate only the explicitly supplied isolated test PID, immediately before
+// injection. Launching a helper/tool can otherwise change the macOS front app.
+if CommandLine.arguments.count > 2, let pid = Int32(CommandLine.arguments[2]), pid > 0 {
+    NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps])
+    Thread.sleep(forTimeInterval: 0.15)
+}
 key(58, true); key(56, true); Thread.sleep(forTimeInterval: 0.02)
 key(49, true); Thread.sleep(forTimeInterval: 0.04)
 if mode == "repeat" || mode == "held" {
