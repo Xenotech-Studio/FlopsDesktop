@@ -33,6 +33,7 @@ export function mountWorkspaceTabBadges(readState) {
   layer.setAttribute('aria-hidden', 'true');
   let frame = null;
   let previousLayout = "";
+  let numbersOnly = false;
   const update = () => {
     const state = readState();
     const nodes = [];
@@ -43,7 +44,8 @@ export function mountWorkspaceTabBadges(readState) {
       ...workspaceModeShortcutBadges(state)
         .map(tab => ({ ...tab, attribute: 'data-workspace-mode', targetId: tab.mode })),
     ];
-    hints.forEach((tab) => {
+    hints.forEach((hint) => {
+      const tab = numbersOnly ? { ...hint, direction: null, tabDirection: null } : hint;
       if (tab.number == null && !tab.direction) return;
       const attribute = tab.attribute;
       for (const target of document.querySelectorAll(`${attribute === 'data-workspace-mode' ? 'button' : ''}[${attribute}]`)) {
@@ -108,7 +110,8 @@ export function mountWorkspaceTabBadges(readState) {
     previousLayout = "";
   };
   return {
-    setVisible(visible) {
+    setVisible(visible, onlyNumbers = false) {
+      numbersOnly = onlyNumbers;
       if (!visible) return stop();
       if (frame !== null) return;
       document.body.append(layer);

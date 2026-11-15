@@ -301,3 +301,16 @@ test('workspace navigation declares fixed Shift bindings without changing conver
   assert.equal(actions.find(a => a.id === 'chat.tab.previous').defaultBinding, 'Nav+ArrowLeft');
   assert.equal(actions.find(a => a.id === 'chat.tab.select.1').defaultBinding, 'Nav+1');
 });
+
+
+test('Mac numeric aliases are centralized and cannot double dispatch old overrides', async () => {
+  const { actionBindings } = await import('../main/shortcuts.mjs');
+  for (const a of actions.filter(a => a.id.startsWith('workspace.nav.'))) {
+    const digit = a.id.match(/jump\.([1-9])$/)?.[1];
+    assert.deepEqual(actionBindings(a, a.defaultBinding, true), digit ? [a.defaultBinding, 'Alt+'+digit] : [a.defaultBinding]);
+    assert.deepEqual(actionBindings(a, a.defaultBinding, false), [a.defaultBinding]);
+  }
+  const d = createDispatcher({getBinding: () => 'Alt+1', mac:true});
+  d.pushScope('chat'); d.register('chat.refresh', () => assert.fail('alias double consumed'));
+  assert.equal(d.dispatch({...event('Alt+1',true),code:'Digit1',key:'¡'}),false);
+});

@@ -111,3 +111,13 @@ mac Electron 夹具使用生产捕获/显隐监听与生产组件/CSS，验证�
 额外快捷键 Electron 设置夹具在 macOS 上基线和修改后均失败于同一既有断言 `Ctrl+r !== Mod+r`；本次未改键位录制逻辑。
 
 生产 browserView 注入范围夹具也在基线和修改后同样停在离屏截图像素断言（白色像素 vs 预期黑色，`test-cobrowser-injection-scope.js:66`）；该检查后续步骤未执行，不计作通过。
+
+## Mac Option 数字备用键（2026-11-15）
+
+Mac 新增 Option+1..9，复用 `jumpWorkspaceFlatTab` / `planFlatTabJump`，与 ⌘⇧+1..9 的顺序、缺项、空工作区和边界完全一致。数字按物理 `Digit` / `Numpad` code 识别，避免 Option 产生特殊字符。Windows / Linux 仍为 Alt+Shift，原 ⌘⇧ 四方向和数字、⌘ 对话导航均保留。
+
+Option 修饰键判据单独声明，只与 1..9 组合用于工作区导航；不能将整个 Option 提升为工作区层。按住 Option 只显示数字角标，不显示方向；原 ⌘⇧ 角标继续显示数字及方向。松开、失焦清理。Option↑↓ 继续滚动对话，OptionSpace 继续语音，Option 左右及其他编辑组合不由工作区导航拦截。
+
+这是上文网页可编辑放行规则的明确例外：Option+1..9（同既有 Option↑↓）在 input、textarea、contenteditable、网页及 iframe 内由应用优先消费，不插入特殊字符。顶层 preload 与 iframe 隔离世界可信桥镜像同一判据，每个事件只转发一次；合成网页事件和 IME 组合不转发。按住 Option 的修饰键事件只同步角标，不吞页面事件。默认注册表以 Mac 专用备用键声明这九个组合，设置页展示并纳入冲突提示；旧导入键图也不能让 dispatcher 与工作区重复消费。
+
+验证覆盖三平台修饰键冲突矩阵、原数字规划器、真实生产 CSS/模式组件角标、Electron 原生数字输入（输入框及网页/iframe）、原对话滚动及导航。探针与生产 renderer 构建产物均写入 /tmp，隔离 user-data-dir，不注册全局键、不触发录音、不重启现役应用。

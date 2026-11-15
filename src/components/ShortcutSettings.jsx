@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   actions,
+  actionBindings,
   canonical,
   eventBinding,
   formatBinding,
@@ -47,15 +48,15 @@ export default function ShortcutSettings() {
           (a) =>
             a.id !== excludedId &&
             getBinding(a.id) &&
-            [false, true].some((mac) => {
-              const aKey = canonical(getBinding(a.id), mac),
+            [false, true].some((mac) => actionBindings(a, getBinding(a.id), mac).some((candidate) => {
+              const aKey = canonical(candidate, mac),
                 bKey = canonical(binding, mac);
               return (
                 aKey === bKey ||
                 aKey.startsWith(bKey + " ") ||
                 bKey.startsWith(aKey + " ")
               );
-            }),
+            })),
         );
   const save = async (next) => {
     setBusy(true);
@@ -171,7 +172,7 @@ export default function ShortcutSettings() {
                 }}
               >
                 <span style={{ flex: 1 }}>{a.title}</span>
-                <kbd>{formatBinding(getBinding(a.id))}</kbd>
+                <kbd>{actionBindings(a, getBinding(a.id)).map(formatBinding).join(" / ")}</kbd>
                 <button
                   className="app-update-check-btn"
                   type="button"

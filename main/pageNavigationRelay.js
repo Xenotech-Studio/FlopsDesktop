@@ -74,12 +74,18 @@ function captureFrameNavigation(mac) {
     const chatScroll = mac && e.altKey && !e.metaKey && !e.ctrlKey &&
       ['ArrowUp', 'ArrowDown'].includes(e.key);
     const scrollRelease = held && type === 'keyup' && ['Alt', 'ArrowUp', 'ArrowDown'].includes(e.key);
-    if (editable(e) && !chatScroll && !scrollRelease) { clear(); return; }
     const mod = mac ? e.metaKey && !e.altKey && !e.ctrlKey : e.altKey && !e.metaKey && !e.ctrlKey;
     const digit = /^(?:Digit|Numpad)[1-9]$/.test(e.code) || /^[1-9]$/.test(e.key);
-    const navigation = mod && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key) ||
-      (e.shiftKey && ['ArrowUp', 'ArrowDown'].includes(e.key)));
+    const digitModifier = mac && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey;
+    const digitAlias = digitModifier && digit;
     const modifier = ['Meta', 'Alt', 'Control', 'Shift'].includes(e.key);
+    const aliasHint = mac && modifier && (digitModifier || held);
+    if (editable(e) && !chatScroll && !scrollRelease && !digitAlias && !aliasHint) {
+      if (!digitModifier) clear();
+      return;
+    }
+    const navigation = digitAlias || mod && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key) ||
+      (e.shiftKey && ['ArrowUp', 'ArrowDown'].includes(e.key)));
     if (!navigation && !chatScroll && !modifier && !scrollRelease) return;
     if (navigation || chatScroll) {
       // Noneditable page shortcuts with these chords intentionally lose to app
@@ -87,11 +93,11 @@ function captureFrameNavigation(mac) {
       e.preventDefault();
       e.stopImmediatePropagation();
     }
-    if (mod || held || navigation || chatScroll) send('navigation', {
+    if (mod || digitModifier || held || navigation || chatScroll) send('navigation', {
       type, key: e.key, code: e.code, repeat: e.repeat,
       metaKey: e.metaKey, altKey: e.altKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey,
     });
-    held = !!(mod || chatScroll);
+    held = !!(mod || digitModifier || chatScroll);
   }, true);
   window.addEventListener('blur', clear);
   window.addEventListener('pagehide', clear);

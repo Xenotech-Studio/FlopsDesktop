@@ -184,7 +184,7 @@ import {
 } from "../utils/workspaceFlatTabs.js";
 import { mountWorkspaceTabBadges } from "../utils/workspaceTabBadges.js";
 import { isMac } from "../../main/shortcuts.mjs";
-import { isWorkspaceNavModifier, parseNavDigit } from "../utils/navModifiers.js";
+import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseNavDigit } from "../utils/navModifiers.js";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
@@ -4604,9 +4604,10 @@ function ChatConversationPanel({
     const CLS = "workspace-tab-cmd-badge-on";
     const badges = mountWorkspaceTabBadges(readWorkspaceFlatState);
     const sync = (e) => {
-      const visible = isWorkspaceNavModifier(e);
+      const numbersOnly = isWorkspaceDigitAliasModifier(e);
+      const visible = isWorkspaceNavModifier(e) || numbersOnly;
       root.classList.toggle(CLS, visible);
-      badges.setVisible(visible);
+      badges.setVisible(visible, numbersOnly);
     };
     const clear = () => { root.classList.remove(CLS); badges.setVisible(false); };
     window.addEventListener("keydown", sync);
@@ -4638,8 +4639,10 @@ function ChatConversationPanel({
   useEffect(() => {
     const onKey = (e) => {
       if (!isActiveRef.current) return;
-      if (!isWorkspaceNavModifier(e)) return;
-      if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (!isWorkspaceNavModifier(e) &&
+          !(isWorkspaceDigitAliasModifier(e) && parseNavDigit(e) != null)) return;
+      if (isWorkspaceNavModifier(e) && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
         // 到头了动不了也照样吞掉（planFlatTabStep 在两端返回 handled:true / tab:null）：
         // 漏下去会变成编辑器的「选到行首」，同一个键在最后一格上突然换个行为最费解。
         const axis = e.key === "ArrowUp" || e.key === "ArrowDown" ? "mode" : "tab";
@@ -4648,7 +4651,7 @@ function ChatConversationPanel({
         e.stopPropagation();
         return;
       }
-      // ⌘⇧+1..9 直达第 N 格（N = tab 上的角标）。用 e.code（KeyboardEvent.code 不随修饰键变）
+      // ⌘⇧+1..9（Mac 也支持 Option+1..9）直达第 N 格（N = tab 上的角标）。用 e.code（KeyboardEvent.code 不随修饰键变）
       // 取物理数字键而不是 e.key：带修饰键时 e.key 可能是符号或死键，各平台/布局还不一样。
       const n = parseNavDigit(e);
       if (n == null) return;

@@ -6,7 +6,7 @@ import { selectionRestoreTarget } from '../main/cobrowserSelectionRestore.js';
 
 const preload = readFileSync(new URL('../bridge/cobrowserWebApiPreload.js', import.meta.url), 'utf8');
 const capture = preload.slice(preload.indexOf('// BEGIN PAGE NAVIGATION'), preload.indexOf('// END PAGE NAVIGATION'));
-import { isConversationNavModifier, isWorkspaceNavModifier } from '../src/utils/navModifiers.js';
+import { isConversationNavModifier, isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseNavDigit } from '../src/utils/navModifiers.js';
 for (const platform of ['darwin', 'win32', 'linux']) test(`page capture modifier matrix on ${platform}`, () => {
   const handlers = {}, messages = [];
   const context = vm.createContext({ isCobrowser: true, process: { platform },
@@ -20,7 +20,7 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`page capture modifier
       composedPath: () => [], preventDefault: () => { prevented = true; }, stopImmediatePropagation() {} };
     const opts = { isMac: platform === 'darwin' };
     const chatScroll = platform === 'darwin' && e.altKey && !e.metaKey && !e.ctrlKey && ['ArrowUp','ArrowDown'].includes(key);
-    const expected = chatScroll || isWorkspaceNavModifier(e,opts) || (isConversationNavModifier(e,opts) && !['ArrowUp','ArrowDown'].includes(key));
+    const expected = (isWorkspaceDigitAliasModifier(e,opts) && parseNavDigit(e) != null) || chatScroll || isWorkspaceNavModifier(e,opts) || (isConversationNavModifier(e,opts) && !['ArrowUp','ArrowDown'].includes(key));
     const before = messages.length; handlers.keydown(e);
     assert.equal(prevented, expected); assert.equal(messages.length-before, Number(expected));
   }
@@ -115,4 +115,51 @@ test('composer native focus capability belongs only to the shell and installs on
   host.ipc.emit('browser:focus-chat-composer', { sender: host });
   host.ipc.emit('browser:focus-chat-composer', { sender: host });
   assert.equal(calls, 1);
+});
+
+
+test('top page and iframe mirrors consume only Option digits in editors and clear hints', async () => {
+  const { frameNavigationScript, NAVIGATION_BINDING } = await import('../main/pageNavigationRelay.js');
+  for (const frame of [false,true]) for (const node of [{tagName:'INPUT'},{tagName:'TEXTAREA'},{isContentEditable:true}]) {
+    const handlers={}, messages=[];
+    const window={addEventListener:(type,fn)=>{handlers[type]=fn;}};
+    window.top = frame ? {} : window;
+    window[NAVIGATION_BINDING] = raw => messages.push(JSON.parse(raw).data);
+    vm.runInNewContext(frame ? frameNavigationScript(true) : capture, {window,document:{},process:{platform:'darwin'},isCobrowser:true,
+      ipcRenderer:{send:(_c,data)=>messages.push(data)}});
+    const event={isTrusted:true,altKey:true,metaKey:false,ctrlKey:false,shiftKey:false,composedPath:()=>[node],
+      preventDefault(){this.prevented=true;},stopImmediatePropagation(){this.stopped=true;}};
+    handlers.keydown({...event,key:'Alt',code:'AltLeft'});
+    assert.equal(messages.at(-1).key,'Alt');
+    for(let n=1;n<=9;n++) for(const code of ['Digit','Numpad']) {
+      const e={...event,key:'¡',code:code+n};const before=messages.length;
+      handlers.keydown(e);assert.equal(e.prevented,true);assert.equal(e.stopped,true);assert.equal(messages.length-before,1);
+    }
+    for(const key of ['ArrowLeft','ArrowRight',' ','0','a']) {
+      const e={...event,key,code:key==='0'?'Digit0':key};handlers.keydown(e);assert.equal(e.prevented,undefined);
+    }
+    handlers.keydown({...event,key:'Alt'});handlers.keyup({...event,key:'Alt',altKey:false});
+    assert.equal(messages.at(-1).altKey,false);
+    const before=messages.length;handlers.keydown({...event,key:'1',code:'Digit1',isTrusted:false});assert.equal(messages.length,before);
+    const e={...event,key:'1',code:'Digit1',isComposing:true};handlers.keydown(e);assert.equal(e.prevented,undefined);
+  }
+});
+
+
+test('workspace capture treats Option numpad arrows as digits and leaves other Option keys alone', () => {
+  const guard=panel.indexOf('if (!isWorkspaceNavModifier(e) &&');
+  const source=panel.slice(panel.lastIndexOf('    const onKey = (e) => {',guard),panel.indexOf('    window.addEventListener("keydown", onKey, true);',guard));
+  const jumps=[],steps=[];
+  const ctx={isActiveRef:{current:true},isWorkspaceNavModifier:e=>isWorkspaceNavModifier(e,{isMac:true}),
+    isWorkspaceDigitAliasModifier:e=>isWorkspaceDigitAliasModifier(e,{isMac:true}),parseNavDigit,
+    stepWorkspaceFlatTab:(...args)=>steps.push(args),jumpWorkspaceFlatTab:n=>jumps.push(n)};
+  vm.runInNewContext(source+';globalThis.onKey=onKey',ctx);
+  for(const [code,key] of [['Numpad2','ArrowDown'],['Numpad8','ArrowUp'],['Digit1','¡']]) {
+    const e={code,key,altKey:true,preventDefault(){this.prevented=true},stopPropagation(){}};
+    ctx.onKey(e);assert.equal(e.prevented,true);
+  }
+  assert.deepEqual(jumps,[2,8,1]);assert.deepEqual(steps,[]);
+  for(const [code,key] of [['ArrowDown','ArrowDown'],['Space',' '],['Digit0','º']]) {
+    ctx.onKey({code,key,altKey:true,preventDefault(){assert.fail('unrelated Option chord consumed')},stopPropagation(){}});
+  }
 });

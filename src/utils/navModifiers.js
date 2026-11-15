@@ -10,6 +10,8 @@
  *   对话层        ⌘ + N / ⌘ + ←→        Alt + N / Alt + ←→
  *   工作区层      ⌘⇧ + N / ←→ / ↑↓     Alt+Shift + N / ←→ / ↑↓
  *
+ * Mac 另有 Option+1..9 数字备用键；独立判据只用于数字和纯数字角标，不能用于方向键。
+ *
  * Windows 用 Alt 而不是 Ctrl 做对话层，是为了让键位的**物理位置**与 mac 的 Command 对齐
  * （Alt 就在空格左边那颗），肌肉记忆两平台一致。
  *
@@ -72,6 +74,11 @@ export function isWorkspaceNavModifier(e, opts) {
   return resolveIsMac(opts)
     ? !!(e.metaKey && e.shiftKey && !e.ctrlKey && !e.altKey)
     : !!(e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey);
+}
+
+/** Mac-only numeric alias. Never use this predicate for workspace arrows. */
+export function isWorkspaceDigitAliasModifier(e, opts) {
+  return !!(e && resolveIsMac(opts) && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey);
 }
 
 /** 主键盘数字排 + 数字小键盘。`code` 不随修饰键、键盘布局、NumLock 变化，是唯一可靠的口径。 */

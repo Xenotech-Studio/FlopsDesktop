@@ -7,7 +7,7 @@ app.whenReady().then(async()=>{
  const until=async s=>{for(let i=0;i<150;i++){if(await js(s))return;await wait(20);}console.log('STATE',await js('({top:area().scrollTop,h:area().scrollHeight,c:area().clientHeight,focus:document.activeElement.outerHTML.slice(0,200)})'));throw Error('timeout '+s+' DOM '+await js('document.body.innerText.slice(0,500)'));};
  const key=async(k,mod=['alt'],type='keyDown',repeat=false)=>{win.webContents.sendInputEvent({type,keyCode:k,modifiers:repeat?[...mod,"isautorepeat"]:mod});await wait(20);};
  try{
- await win.loadFile(path.join(__dirname,'index.html'));win.showInactive();win.focus();
+ await win.loadFile(path.join(__dirname,'index.html'));win.show();app.focus({steal:true});win.focus();
  await until('!!document.querySelector(\'[data-panel="one"] [data-slate-editor][contenteditable="true"]\') && document.querySelector(\'[data-panel="one"] .chat-area-scroll\').scrollHeight>1500');
  await js(`window.area=()=>document.querySelector('[data-panel="one"] .chat-area-scroll');window.editor=()=>document.querySelector('[data-panel="one"] [data-slate-editor]');window.outside=()=>document.querySelector('#outside');window.bottom=()=>area().scrollHeight-area().clientHeight-area().scrollTop<=8;window.prep=()=>{area().scrollTo({top:500,behavior:'instant'});outside().focus();};void 0;`);
  console.log('DOM',await js('({height:area().clientHeight,scrollHeight:area().scrollHeight,display:getComputedStyle(area().parentElement).display})'));assert.ok(await js('area().clientHeight>100'));
@@ -41,13 +41,19 @@ app.whenReady().then(async()=>{
    assert.equal(relays-before,2,'one relay per event');assert.ok(await js('area().scrollTop>550'));assert.equal(await view.webContents.executeJavaScript('window.consumed'),0,'page must not also consume');
  }
  await js('area().scrollTo({top:area().scrollHeight,behavior:"instant"})');await wait(100);await js('outside().focus()');
- view.webContents.focus();await view.webContents.executeJavaScript('document.getElementById("input").focus()');
+ app.focus({steal:true});win.focus();view.webContents.focus();
+ for(let i=0;i<50&&!view.webContents.isFocused();i++){await wait(20);app.focus({steal:true});win.focus();view.webContents.focus();}
+ assert.equal(view.webContents.isFocused(),true,'probe page must own native focus before testing its return');
+ await view.webContents.executeJavaScript('document.getElementById("input").focus()');
  view.webContents.sendInputEvent({type:'keyDown',keyCode:'Down',modifiers:['alt']});view.webContents.sendInputEvent({type:'keyUp',keyCode:'Down',modifiers:['alt']});await wait(200);
  console.log('PAGE BOTTOM FOCUS',await js('editor().contains(document.activeElement)'),win.webContents.isFocused(),view.webContents.isFocused());
  assert.equal(await js('editor().contains(document.activeElement)'),true,'page bottom focuses actual composer');
  assert.equal(win.webContents.isFocused(),true,'native focus returns from embedded page');
  // The main DOM may still name the composer when a native page owns focus.
- view.webContents.focus();await view.webContents.executeJavaScript('document.getElementById("input").focus()');
+ app.focus({steal:true});win.focus();view.webContents.focus();
+ for(let i=0;i<50&&!view.webContents.isFocused();i++){await wait(20);app.focus({steal:true});win.focus();view.webContents.focus();}
+ assert.equal(view.webContents.isFocused(),true,'probe page must own native focus before testing its return');
+ await view.webContents.executeJavaScript('document.getElementById("input").focus()');
  view.webContents.sendInputEvent({type:'keyDown',keyCode:'Down',modifiers:['alt']});view.webContents.sendInputEvent({type:'keyUp',keyCode:'Down',modifiers:['alt']});await wait(150);assert.equal(win.webContents.isFocused(),true,'stale DOM focus still reclaims native view');
  view.webContents.debugger.attach('1.3');
  await view.webContents.debugger.sendCommand('Page.enable');

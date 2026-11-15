@@ -45,6 +45,7 @@ export const actions = [
   ].map(([id, title, key]) =>
     action(`workspace.nav.${id}`, title, `Nav+Shift+${key}`, "chat", "工作区导航", {
       fixedBinding: true,
+      macAlternateBindings: /^[1-9]$/.test(key) ? [`Alt+${key}`] : [],
       allowInInput: true,
     }),
   ),
@@ -197,12 +198,17 @@ export function validateOverrides(value) {
   }
   return out;
 }
+export function actionBindings(a, binding = a.defaultBinding, mac = isMac()) {
+  return [binding, ...(mac ? a.macAlternateBindings || [] : [])].filter(Boolean);
+}
+
 export function formatBinding(binding) {
   return (
     binding
       .replace(/EscapeHold/g, "Esc（按住）")
       .replace(/Nav/g, isMac() ? "Command" : "Alt")
       .replace(/Mod/g, isMac() ? "Command" : "Ctrl")
+      .replace(/Alt/g, isMac() ? "Option" : "Alt")
       .replace(/Shift/g, "⇧")
       .replace(/\+/g, " ") || "未设置"
   );
@@ -249,6 +255,13 @@ export function createDispatcher({
         return false;
       const raw = eventBinding(e, mac);
       if (!raw) return false;
+      // Fixed workspace aliases belong to the capture handler, even if an old
+      // imported keymap assigns the same chord to another action.
+      if (mac && actions.some(a => a.fixedBinding &&
+          a.macAlternateBindings?.some(b => canonical(b, mac) === canonical(raw, mac)))) {
+        pending = null;
+        return false;
+      }
       const held = escapeAt !== null && now() - escapeAt <= 5000;
       const stroke = canonical((held ? "EscapeHold+" : "") + raw, mac),
         input = !!e.target?.closest?.(

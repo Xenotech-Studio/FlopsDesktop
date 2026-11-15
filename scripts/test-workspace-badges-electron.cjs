@@ -5,14 +5,14 @@ const fs = require('fs'),
     spawnSync
   } = require('child_process');
 const root = path.resolve(__dirname, '..'),
-  out = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-badges-')),
-  art = path.join(root, 'artifacts/workspace-badges');
+  out = fs.mkdtempSync(path.join('/tmp', 'flops-badges-')),
+  art = path.join(out, 'artifacts');
 fs.mkdirSync(art, {
   recursive: true
 });
 // Exercise the production capture handler, including modifier and numeric dispatch.
 const panelSource = fs.readFileSync(path.join(root, 'src/components/ChatConversationPanel.jsx'), 'utf8');
-const modifierGuard = panelSource.indexOf('if (!isWorkspaceNavModifier(e)) return;');
+const modifierGuard = panelSource.indexOf('if (!isWorkspaceNavModifier(e) &&');
 const handlerStart = panelSource.lastIndexOf('    const onKey = (e) => {', modifierGuard);
 const handlerEnd = panelSource.indexOf('    window.addEventListener("keydown", onKey, true);', modifierGuard);
 const workspaceKeyHandler = panelSource.slice(handlerStart, handlerEnd);
@@ -29,7 +29,7 @@ import SidebarModeSwitcher from ${JSON.stringify(path.join(root, 'src/components
 import LeftPaneModeMenu from ${JSON.stringify(path.join(root, 'src/components/LeftPaneModeMenu.jsx'))};
 import {mountWorkspaceTabBadges} from ${JSON.stringify(path.join(root, 'src/utils/workspaceTabBadges.js'))};
 import {workspaceFlatTabs,planFlatTabStep,planFlatTabJump,planWorkspaceModeStep} from ${JSON.stringify(path.join(root, 'src/utils/workspaceFlatTabs.js'))};
-import {isWorkspaceNavModifier,parseNavDigit} from ${JSON.stringify(path.join(root, 'src/utils/navModifiers.js'))};
+import {isWorkspaceNavModifier,isWorkspaceDigitAliasModifier,parseNavDigit} from ${JSON.stringify(path.join(root, 'src/utils/navModifiers.js'))};
 import ${JSON.stringify(path.join(root, 'src/app.css'))};
 import ${JSON.stringify(path.join(root, 'src/cowriter-desktop.css'))};
 import ${JSON.stringify(path.join(root, 'src/theme-desktop.css'))};
@@ -230,6 +230,7 @@ for(const released of ['Shift',process.platform==='darwin'?'Meta':'Alt']){
  assert.equal(await run('document.querySelectorAll(".workspace-tab-cmd-badge-layer").length'),0);
 }
 await require(${JSON.stringify(path.join(root,'scripts/cobrowser-navigation-fixture.cjs'))}).verify({win,workspace:true,setup:'window.state.activeModes=["coplanner","cowriter","cocoder","cobrowser"];for(const m of window.state.activeModes)window.state[m]={ids:Array.from({length:3},(_,i)=>m+i),activeId:m+1};window.renderMode("cowriter")',snapshot:'JSON.stringify(window.state)',hints:'document.querySelectorAll(".workspace-tab-cmd-badge-layer").length>0'});
+await require(${JSON.stringify(path.join(root,'scripts/test-workspace-option-digits-fixture.cjs'))}).verify({win});
 await run('window.badges.setVisible(false)');assert.equal(await run('document.querySelectorAll(".workspace-tab-cmd-badge-layer").length'),0);console.log('PASS: four modes, two themes, repeated switching, scrolling, protrusion and cleanup');app.exit(0)}catch(e){console.error(e);app.exit(1)}});
 `);
 require('webpack')({

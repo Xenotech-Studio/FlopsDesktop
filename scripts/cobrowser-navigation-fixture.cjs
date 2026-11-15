@@ -57,7 +57,9 @@ exports.verify = async ({ win, setup, snapshot, hints, workspace }) => {
   }
   await focus('document.querySelector("input").focus()');
   await wc.executeJavaScript('document.querySelector("input").value=""');
-  wc.sendInputEvent({type:'char',keyCode:'x'}); await wait();
+  await press(wc, 'x', []);
+  wc.sendInputEvent({type:'char',keyCode:'x',modifiers:[]});
+  await press(wc, 'x', [], 'keyUp');
   assert.equal((await wc.executeJavaScript('document.querySelector("input").value')).toLowerCase(), 'x');
   await focus(ordinary);
   wc.sendInputEvent({type:'mouseDown',x:30,y:18,button:'left',clickCount:1});
