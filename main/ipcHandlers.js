@@ -360,9 +360,13 @@ function registerIpcHandlers(opts) {
     return next;
   });
 
-  ipcMain.handle("app:openExternal", async (_event, url) => {
+  ipcMain.handle("app:openExternal", async (event, url) => {
     const s = typeof url === "string" ? url.trim() : "";
-    if (!s) return { ok: false, error: "url required" };
+    const { isHttpUrl, isAppOwnUrl } = require('./externalUrlGuard');
+    if (event.senderFrame !== event.sender.mainFrame || !BrowserWindow.fromWebContents(event.sender)
+      || !isAppOwnUrl(event.sender.getURL()) || !isHttpUrl(s)) {
+      return { ok: false, error: "Only trusted application HTTP(S) links are supported" };
+    }
     await shell.openExternal(s);
     return { ok: true };
   });

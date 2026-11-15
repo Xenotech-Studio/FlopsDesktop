@@ -3,13 +3,14 @@ const crypto = require('node:crypto');
 const { installDialogs, registerDialogPreload, FLAG: DIALOG_FLAG } = require('./cobrowserDialogs');
 const { createPermissionManager } = require('./cobrowserPermissions');
 const { webUrl } = require('./cobrowserPrivate');
+const { installExternalAppNavigation, handleExternalAppPermission, classifyExternalUrl } = require('./cobrowserExternalApps');
 const { createNavigation, navigationOverlay } = require('./cobrowserNavigation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
 
 // Local presentation only. NEVER register these views in browserView windows/convs,
 // metadata, history, icons, relay, capture or CDP helpers. This is an application
 // boundary, NOT an OS sandbox against arbitrary same-user commands / global CDP.
-function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy, presentationChanged, dialogRuntimeVersion = process.versions.electron }) {
+function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy, presentationChanged, externalAppRequests, dialogRuntimeVersion = process.versions.electron }) {
   const { WebContentsView, session, ipcMain, dialog } = electron;
   const groups = new Map(), surfaces = new Map(), queues = new Map(), observed = new WeakSet();
   let revision = 0;
@@ -116,6 +117,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
       notify: () => changed(cid) });
     ses.setPermissionCheckHandler((...args) => { try { return g.permissions.check(...args); } catch { return false; } });
     ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+      if (handleExternalAppPermission(wc, permission, callback, details)) return;
       let replied = false;
       const reply = v => { if (!replied) { replied = true; callback(v === true); } };
       try { g.permissions.request(wc, permission, reply, details); } catch { reply(false); }
@@ -132,10 +134,11 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
       throw Error('unavailable');
     }
   }
-  function add(g, url = 'about:blank') {
+  function add(g, url = 'about:blank', popupOptions, navigationOptions) {
     if (g.closed) return;
-    const view = new WebContentsView({ webPreferences: { session: g.session, sandbox: true, contextIsolation: true, nodeIntegration: false, nodeIntegrationInSubFrames: false, additionalArguments: [DIALOG_FLAG] } });
+    const view = new WebContentsView({ ...(popupOptions?.webContents ? { webContents: popupOptions.webContents } : {}), webPreferences: { session: g.session, sandbox: true, contextIsolation: true, nodeIntegration: false, nodeIntegrationInSubFrames: false, additionalArguments: [DIALOG_FLAG] } });
     const wc = view.webContents;
+    const externalApps = installExternalAppNavigation(wc, { getHost, requests: externalAppRequests });
     const t = { id: crypto.randomUUID(), view, wc, host: null, title: '无痕标签', url: '', recordHistory: false };
     t.dialogs = installDialogs(wc, { runtimeVersion: dialogRuntimeVersion, changed: pending => {
       if (pending) { try { getHost()?.webContents.focus(); } catch {} }
@@ -156,9 +159,38 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     wc.on('before-input-event', (event, input) => {
       if (input.type === 'keyDown' && input.key === 'F12') { event.preventDefault(); wc.openDevTools({ mode: 'detach' }); }
     });
-    wc.on('will-navigate', (event, url) => { if (!webUrl(url)) event.preventDefault(); });
-    wc.on('will-redirect', (event, url) => { if (!webUrl(url)) event.preventDefault(); });
-    wc.setWindowOpenHandler(({ url }) => { const target = webUrl(url); if (target) add(g, target); return { action: 'deny' }; });
+    wc.on('will-navigate', (event, url) => { if ((event.url || url) !== 'about:blank' && !webUrl(event.url || url) && classifyExternalUrl(event.url || url).kind !== 'external') event.preventDefault(); });
+    wc.on('will-redirect', (event, url) => { if ((event.url || url) !== 'about:blank' && !webUrl(event.url || url) && classifyExternalUrl(event.url || url).kind !== 'external') event.preventDefault(); });
+    wc.setWindowOpenHandler(details => {
+      if (g.closed || externalApps.windowOpen(details)) return { action: 'deny' };
+      const target = details.url === 'about:blank' || !details.url ? 'about:blank' : webUrl(details.url);
+      if (!target) return { action: 'deny' };
+      return { action: 'allow', outlivesOpener: true,
+        overrideBrowserWindowOptions: { webPreferences: { session: g.session, sandbox: true, contextIsolation: true,
+          nodeIntegration: false, nodeIntegrationInSubFrames: false, additionalArguments: [DIALOG_FLAG] } },
+        createWindow: options => {
+          // Adopt Chromium's guest so window.open('') followed by location assignment
+          // keeps its WindowProxy, opener, session and native navigation lifecycle.
+          try {
+            const tab = add(g, target, options, {
+              ...(details.referrer ? { httpReferrer: details.referrer } : {}),
+              ...(details.postBody ? { postData: details.postBody.data,
+                extraHeaders: `content-type: ${details.postBody.contentType}${details.postBody.boundary ? `; boundary=${details.postBody.boundary}` : ''}` } : {}),
+            });
+            return tab.wc;
+          } catch {
+            // Electron expects the supplied guest back until it attaches its own
+            // lifecycle handlers; close only this guest after that stack unwinds.
+            const guest = options?.webContents;
+            if (guest && !guest.isDestroyed()) {
+              setImmediate(() => { if (!guest.isDestroyed()) guest.close(); });
+              return guest;
+            }
+            return undefined;
+          }
+        },
+      };
+    });
     wc.on('destroyed', () => {
       g.tabs.delete(t.id);
       try { if (validHost(t.host)) t.host.contentView.removeChildView(view); } catch {}
@@ -167,7 +199,8 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
       if (!g.tabs.size) void dispose(g.cid); else changed(g.cid);
     });
     changed(g.cid);
-    t.navigation.load(url);
+    if (!popupOptions?.webContents) t.navigation.load(url, navigationOptions);
+    return t;
   }
   function enqueue(cid, task) {
     const next = (queues.get(cid) || Promise.resolve()).catch(() => {}).then(task);

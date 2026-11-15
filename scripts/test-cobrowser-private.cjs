@@ -23,7 +23,8 @@ test('last close retires memory partition; subsequent group gets a fresh identit
 });
 test('popup remains in its conversation partition', async () => {
   const f = fixture(); await f.call('bind'); await f.call('new');
-  assert.equal(f.pages[0].webContents.popup({ url: 'https://example.invalid' }).action, 'deny');
+  const popup = f.pages[0].webContents.popup({ url: 'https://example.invalid' });
+  assert.equal(popup.action, 'allow'); popup.createWindow({});
   assert.equal(f.pages[1].options.webPreferences.session, f.sessions[0]);
 });
 test('enhanced mode warns without disabling private browsing', async () => {

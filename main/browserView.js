@@ -42,6 +42,7 @@ const {
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { HistoryStore } = require('./cobrowserHistory');
 const { bindHistory } = require('./cobrowserHistoryNavigation');
+const { installExternalAppNavigation, handleExternalAppPermission } = require('./cobrowserExternalApps');
 const { createNavigation, navigationOverlay, navigationFailure } = require('./cobrowserNavigation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installPageNavigationRelay, installFrameNavigation, NAVIGATION_BINDING } = require('./pageNavigationRelay');
@@ -98,6 +99,7 @@ function ensureBrowserPermissions() {
     try { return browserPermissions.check(wc, permission, origin, details); } catch { return false; }
   });
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    if (handleExternalAppPermission(wc, permission, callback, details)) return;
     let answered = false;
     const reply = granted => { if (!answered) { answered = true; callback(granted === true); } };
     try { browserPermissions.request(wc, permission, reply, details); } catch { reply(false); }
@@ -4307,6 +4309,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   proxyRefresh.track(win, { url: String(url || ''), post: !!navigationOptions?.postData });
 
   const wc = view.webContents;
+  const externalApps = installExternalAppNavigation(wc, { getHost: getMainWindow,
+    allowInternal: target => isDefaultPageWindow(win) && target === homePageUrl() });
   win.dialogs = installDialogs(wc, {
     changed: pending => {
       win.pendingDialog = pending;
@@ -4499,6 +4503,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   try {
     wc.setWindowOpenHandler((details) => {
       try {
+        if (externalApps.windowOpen(details)) return { action: "deny" };
         const { url: openUrl } = details;
         if (!getMainWindow() || wc.isDestroyed()) return { action: "deny" };
         if (isDefaultPageWindow(win) && openUrl && openUrl !== "about:blank") {
@@ -4561,8 +4566,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
 
   // Default-page replicas never acquire a device-owned URL. Navigation opens a regular local tab.
   wc.on("will-navigate", (event, nextUrl) => {
-    if (!isDefaultPageWindow(win) || normalizeUrl(nextUrl) === homePageUrl()) return;
+    if (event.defaultPrevented || !isDefaultPageWindow(win) || normalizeUrl(nextUrl) === homePageUrl()) return;
     event.preventDefault();
+    if (externalApps.windowOpen({ url: nextUrl })) return;
     openFromNewtab(win, nextUrl);
   });
 

@@ -84,4 +84,4 @@ function routeToSystemBrowser() {
   };
 }
 
-module.exports = { installExternalUrlGuard, routeToRenderer, routeToSystemBrowser, isHttpUrl };
+module.exports = { installExternalUrlGuard, routeToRenderer, routeToSystemBrowser, isHttpUrl, isAppOwnUrl };

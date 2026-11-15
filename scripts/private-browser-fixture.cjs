@@ -1,7 +1,7 @@
 'use strict';
 const { EventEmitter } = require('node:events');
 const { createEmbeddedPrivateBrowser } = require('../main/cobrowserPrivateEmbedded');
-function fixture({ enhanced = false, applyProxy = async () => {} } = {}) {
+function fixture({ enhanced = false, applyProxy = async () => {}, externalAppRequests } = {}) {
   const handlers = new Map(), pages = [], sessions = [], messages = []; let id = 0;
   class WC extends EventEmitter {
     constructor() { super(); this.id = ++id; this.mainFrame = {}; this.ipc = new EventEmitter(); this.on('-run-dialog', function builtin() { /* disableDialogs showMessageBox */ }); this.navigationHistory = { canGoBack: () => false, canGoForward: () => false }; }
@@ -15,7 +15,7 @@ function fixture({ enhanced = false, applyProxy = async () => {} } = {}) {
     send(channel, value) { messages.push({ channel, value }); }
   }
   class View {
-    constructor(options) { this.options = options; this.webContents = new WC(); this.visible = false; pages.push(this); }
+    constructor(options) { this.options = options; this.webContents = options.webContents || new WC(); this.visible = false; pages.push(this); }
     setVisible(v) { this.visible = v; } setBounds(b) { this.bounds = b; }
   }
   const host = new EventEmitter(); host.webContents = new WC(); host.isDestroyed = () => !!host.dead;
@@ -28,7 +28,7 @@ function fixture({ enhanced = false, applyProxy = async () => {} } = {}) {
       for (const key of ['setPermissionCheckHandler','setPermissionRequestHandler','setDevicePermissionHandler','setDisplayMediaRequestHandler']) s[key] = fn => { s[key + 'Fn'] = fn; };
       s.on = (key, fn) => { s[key] = fn; }; return s;
     } } };
-  const controller = createEmbeddedPrivateBrowser({ electron, getHost: () => host, enhanced: () => enhanced, applyProxy, presentationChanged() {}, dialogRuntimeVersion: '45.0.0' });
+  const controller = createEmbeddedPrivateBrowser({ electron, getHost: () => host, enhanced: () => enhanced, applyProxy, externalAppRequests, presentationChanged() {}, dialogRuntimeVersion: '45.0.0' });
   const invoke = (payload, sender = host.webContents, frame = sender.mainFrame) => handlers.get('cobrowserPrivate:embedded')({ sender, senderFrame: frame }, payload);
   const call = (action, extra = {}) => invoke({ conversationId: 'a', owner: 'owner-a', action, ...extra });
   const state = (cid = 'a') => messages.filter(m => m.value.conversationId === cid).at(-1)?.value;

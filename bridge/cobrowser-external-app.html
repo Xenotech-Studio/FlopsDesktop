@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flops · 在本机打开 App</title><link rel="stylesheet" href="cobrowser-external-app.css"></head>
+<body><main role="alertdialog" aria-modal="true" aria-labelledby="title" aria-describedby="explanation">
+<h1 id="title">在本机打开 App</h1><p id="explanation">网页请求调用此 Mac 上已注册的应用。仅本次确认有效。</p>
+<dl><dt>发起网页来源</dt><dd id="source"></dd><dt>当前页面</dt><dd id="page"></dd><dt>协议</dt><dd id="protocol"></dd><dt>目标链接</dt><dd id="target" dir="ltr"></dd></dl>
+<p id="status" role="status" aria-live="polite"></p>
+<footer><button id="cancel" type="button">取消</button><button id="accept" type="button" class="primary">在本机打开</button></footer>
+</main></body></html>
