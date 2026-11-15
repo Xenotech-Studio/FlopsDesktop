@@ -42,7 +42,7 @@ test('navigation / redirect / popup / native permission converge; native callbac
   let denied; handleExternalAppPermission(page(),'openExternal', v => { denied = v; }, { externalURL: 'weixin://x' }); assert.equal(denied, false);
 });
 
-function promptFixture({ fail = false, kind = 'external' } = {}) {
+function promptFixture({ fail = false, kind = 'external', details = {} } = {}) {
   let win; const opened = [];
   class Window extends EventEmitter {
     constructor(options) { super(); win = this; this.options = options; this.webContents = page(); this.webContents.mainFrame = {};
@@ -51,7 +51,7 @@ function promptFixture({ fail = false, kind = 'external' } = {}) {
     isDestroyed() { return !!this.dead; } destroy() { this.dead = true; this.emit('closed'); }
     async loadFile(file) { this.file = file; } show() { this.shown = true; }
   }
-  const prompt = showExternalAppPrompt(host, { kind, target: kind === 'external' ? 'weixin://dl/chat' : 'file:///tmp/x', source: 'https://example.com', protocol: 'weixin:' }, {
+  const prompt = showExternalAppPrompt(host, { kind, target: kind === 'external' ? 'weixin://dl/chat' : 'file:///tmp/x', source: 'https://example.com', protocol: 'weixin:', ...details }, {
     BrowserWindow: Window, nativeTheme: { shouldUseDarkColors: false }, shell: { openExternal: async url => { opened.push(url); if (fail) throw Error('private secret'); } },
   });
   const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
@@ -137,4 +137,54 @@ test('long/escaped web URLs and the exact internal home keep their existing brow
   const control=installExternalAppNavigation(wc,{getHost:()=>host,allowInternal:url=>url===home,requests:{request(){assert.fail('internal home must not prompt');},invalidate(){},navigated(){}}});
   assert.equal(control.windowOpen({url:home}),false);
   wc.emit('will-navigate',{url:home,preventDefault(){assert.fail('internal home must not be cancelled');}});
+});
+
+// Official AppLink format, not a transcription of the screenshot: its target
+// link is below the visible scroll area and cannot be recovered from the image.
+const LARK_LINK = 'lark://applink.feishu.cn/client/web_url/open?mode=window&url=https%3A%2F%2Fexample.feishu.cn%2Fdocs%2Ftest';
+for (const target of [LARK_LINK, 'lark://applink.feishu.cn/client/calendar/open?', 'lark://applink.larksuite.com/client/chat/open?openId=test', 'lark://applink/client/calendar/open']) test(`reviewed Lark AppLink: ${target}`, () => {
+  const result=classify(target); assert.equal(result.kind,'external'); assert.equal(result.target,target);
+});
+for (const target of ['lark:', 'lark://', 'lark:/applink.feishu.cn/client/calendar/open', 'lark:run', 'lark://evil.invalid/client/calendar/open', 'lark://applink.feishu.cn.evil.invalid/client/calendar/open', 'lark://user@applink.feishu.cn/client/calendar/open', 'lark://applink.feishu.cn:123/client/calendar/open', 'lark://applink.feishu.cn/internal/execute', 'lark://applink.feishu.cn/client/', 'lark://applink.feishu.cn/client/calendar/open#spoof', LARK_LINK+'%00', LARK_LINK+'%zz', 'feishu://applink.feishu.cn/client/calendar/open', 'x-feishu://applink.feishu.cn/client/calendar/open', 'larksuite://applink.larksuite.com/client/calendar/open']) test(`unreviewed/malformed Lark link stays blocked: ${target}`, () => assert.equal(classify(target).kind,'blocked'));
+
+for (const privateMode of [false,true]) for (const entry of ['will-navigate','will-redirect','popup']) for (const outcome of ['cancel','confirm','failure']) test(`Lark ${privateMode?'private':'ordinary'} ${entry} -> consent -> ${outcome}`, async () => {
+  let presentation;
+  const requests=createRequestGate({present:(_host,details)=>{
+    presentation=promptFixture({details,fail:outcome==='failure'});return presentation.prompt;
+  }});
+  let wc, popup, permission, f;
+  if(privateMode){
+    f=privateFixture({externalAppRequests:requests});await f.call('bind');await f.call('new');
+    wc=f.pages[0].webContents;popup=d=>wc.popup(d);permission=(cb,d)=>f.sessions[0].setPermissionRequestHandlerFn(wc,'openExternal',cb,d);
+  }else{
+    wc=page();const controller=installExternalAppNavigation(wc,{getHost:()=>host,requests});
+    popup=d=>({action:controller.windowOpen(d)?'deny':'allow'});permission=(cb,d)=>handleExternalAppPermission(wc,'openExternal',cb,d);
+  }
+  const source='https://applink.feishu.cn/client/web_url/open';
+  if(entry==='popup')assert.equal(popup({url:LARK_LINK,referrer:{url:source}}).action,'deny');
+  else{
+    const event={url:LARK_LINK,isMainFrame:true,initiator:{url:source},preventDefault(){this.cancelled=true;}};
+    wc.emit(entry,event,LARK_LINK);assert(!event.cancelled);
+    permission(granted=>assert.equal(granted,false),{externalURL:LARK_LINK,requestingUrl:source});
+  }
+  assert(presentation); const details=presentation.win.handlers.get('external-app:details')(presentation.event);
+  assert.equal(details.kind,'external');assert.equal(details.source,'https://applink.feishu.cn');assert.equal(details.target,LARK_LINK);
+  assert.deepEqual(presentation.opened,[]); // Navigation alone never launches.
+  const result=await presentation.answer(outcome!=='cancel');
+  assert.equal(result.status,{cancel:'cancelled',confirm:'handed-off',failure:'failed'}[outcome]);
+  assert.deepEqual(presentation.opened,outcome==='cancel'?[]:[LARK_LINK]);
+  await presentation.answer(true);assert.equal(presentation.opened.length,outcome==='cancel'?0:1);
+  presentation.prompt.dismiss();await tick();
+  if(f){assert(!JSON.stringify(f.messages).includes(LARK_LINK));await f.call('close');}
+});
+
+test('a rejected old document cannot poison retry after the required main-process restart', async () => {
+  let now=100, oldCount=0, newCount=0;
+  const old=createRequestGate({now:()=>now,present:()=>{oldCount++;return {done:Promise.resolve(),dismiss(){}};}});
+  const wc=page();assert(old.request(wc,host,{kind:'blocked',target:LARK_LINK}));await tick();
+  assert(!old.request(wc,host,classify(LARK_LINK)));now+=31000;
+  assert(!old.request(wc,host,classify(LARK_LINK))); // Reload alone, not elapsed time, resets seen.
+  now=100; // A fresh process has neither the old document set nor its cooldown.
+  const restarted=createRequestGate({now:()=>now,present:()=>{newCount++;return {done:Promise.resolve(),dismiss(){}};}});
+  assert(restarted.request(wc,host,classify(LARK_LINK)));assert.equal(oldCount,1);assert.equal(newCount,1);
 });

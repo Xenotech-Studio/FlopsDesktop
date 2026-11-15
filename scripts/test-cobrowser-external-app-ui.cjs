@@ -3,6 +3,7 @@
 // PLAYWRIGHT_MODULE=/absolute/path/to/playwright CHROMIUM_EXECUTABLE=/path/to/headless-shell node scripts/test-cobrowser-external-app-ui.cjs
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const { classifyExternalUrl } = require('../main/cobrowserExternalApps');
 async function main() {
   const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
   const out = fs.mkdtempSync('/tmp/flops-external-app-ui-');
@@ -11,10 +12,12 @@ async function main() {
     for (const dark of [false, true]) for (const width of [480, 280]) {
       const page = await browser.newPage({ viewport: { width, height: 460 } });
       const preload = fs.readFileSync(path.join(__dirname, '../bridge/cobrowserExternalAppPreload.js'), 'utf8');
-      await page.addInitScript({ content: `window.calls=[];window.testResult={status:'handed-off',message:'已交给本机系统处理；无法确认 App 是否实际打开。'};window.require=()=>({ipcRenderer:{invoke:async(channel,value)=>{if(channel==='external-app:details')return ${JSON.stringify({ kind:'external',dark,source:'https://source.example.com',page:'https://page.example.com',protocol:'zoommtg:',target:'zoommtg://zoom.us/join?confno=123456789&topic='+ 'LongMeetingName'.repeat(8) })};window.calls.push(value);return window.testResult;}}});\n${preload}` });
+      await page.addInitScript({ content: `window.calls=[];window.testResult={status:'handed-off',message:'已交给本机系统处理；无法确认 App 是否实际打开。'};window.require=()=>({ipcRenderer:{invoke:async(channel,value)=>{if(channel==='external-app:details')return ${JSON.stringify({ ...classifyExternalUrl('lark://applink.feishu.cn/client/web_url/open?mode=window&url='+encodeURIComponent('https://example.feishu.cn/docs/'+ 'LongDocumentName'.repeat(8))),dark,source:'https://applink.feishu.cn',page:'https://applink.feishu.cn' })};window.calls.push(value);return window.testResult;}}});\n${preload}` });
       await page.goto(pathToFileURL(path.join(__dirname, '../bridge/cobrowser-external-app.html')).href);
       await page.waitForFunction(() => document.getElementById('source').textContent.length > 0);
       assert.equal(await page.locator(':focus').getAttribute('id'), 'cancel');
+      assert.equal(await page.locator('#protocol').innerText(), 'lark:');
+      assert.equal(await page.locator('#accept').isVisible(), true);
       await page.locator('#accept').evaluate(el => el.click()); assert.deepEqual(await page.evaluate(() => window.calls), []);
       assert.equal(await page.evaluate(() => document.querySelector('main').scrollWidth > document.querySelector('main').clientWidth), false);
       assert(await page.evaluate(() => { const r=document.querySelector('footer').getBoundingClientRect(); return r.top>0 && r.bottom < innerHeight-16; }));

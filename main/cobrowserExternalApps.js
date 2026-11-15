@@ -2,7 +2,7 @@
 
 // Explicitly reviewed app handlers only. Unknown/system/executable protocols never
 // reach the OS, even after confirmation. No URL, decision or grant is persisted.
-const APP_PROTOCOLS = new Set(['weixin:', 'zoommtg:', 'zoomus:', 'mailto:', 'tel:', 'sms:', 'facetime:', 'facetime-audio:']);
+const APP_PROTOCOLS = new Set(['weixin:', 'zoommtg:', 'zoomus:', 'mailto:', 'tel:', 'sms:', 'facetime:', 'facetime-audio:', 'lark:']);
 function classifyExternalUrl(value) {
   if (typeof value !== 'string' || !value) return { kind: 'blocked', reason: '链接格式无效' };
   let url;
@@ -15,6 +15,13 @@ function classifyExternalUrl(value) {
         /%(?![0-9a-f]{2})/i.test(value) || /[\u0000-\u001f\u007f]/u.test(decodeURIComponent(value))) throw Error();
   } catch { return { kind: 'blocked', reason: '链接格式无效' }; }
   if (!APP_PROTOCOLS.has(url.protocol)) return { kind: 'blocked', protocol: url.protocol, reason: '不支持或已阻止此协议，未调用本机 App' };
+  // Official AppLink landing pages generate lark://applink.<brand>/client/...
+  // Support that reviewed route family, not every internal Lark command/alias.
+  if (url.protocol === 'lark:' && (
+    !/^lark:\/\//i.test(value) ||
+    !['applink.feishu.cn', 'applink.larksuite.com', 'applink'].includes(url.hostname.toLowerCase()) ||
+    url.port || url.hash || !/^\/client\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)+\/?$/i.test(url.pathname)
+  )) return { kind: 'blocked', reason: '不支持或无效的 Lark AppLink' };
   const appAuthority = ['weixin:', 'zoommtg:', 'zoomus:'].includes(url.protocol);
   const bareAppLaunch = appAuthority && value.toLowerCase() === url.protocol + '//';
   // Bare app launchers and mailto: (compose without a recipient) are valid URIs.
