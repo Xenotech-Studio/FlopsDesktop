@@ -19,7 +19,8 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`page capture modifier
       metaKey: !!(bits&1), ctrlKey: !!(bits&2), altKey: !!(bits&4), shiftKey: !!(bits&8),
       composedPath: () => [], preventDefault: () => { prevented = true; }, stopImmediatePropagation() {} };
     const opts = { isMac: platform === 'darwin' };
-    const expected = isWorkspaceNavModifier(e,opts) || (isConversationNavModifier(e,opts) && !['ArrowUp','ArrowDown'].includes(key));
+    const chatScroll = platform === 'darwin' && e.altKey && !e.metaKey && !e.ctrlKey && ['ArrowUp','ArrowDown'].includes(key);
+    const expected = chatScroll || isWorkspaceNavModifier(e,opts) || (isConversationNavModifier(e,opts) && !['ArrowUp','ArrowDown'].includes(key));
     const before = messages.length; handlers.keydown(e);
     assert.equal(prevented, expected); assert.equal(messages.length-before, Number(expected));
   }
@@ -96,4 +97,22 @@ test('page relay preserves raw event data and clears only its own held hints', a
   assert.deepEqual(messages[0],{channel:'browser:navigation-key',data});
   wc.emit('blur'); assert.deepEqual(messages[1].data,{type:'keyup',key:'Meta'});
   wc.emit('destroyed'); assert.equal(messages.length,2);
+});
+
+test('composer native focus capability belongs only to the shell and installs once', async () => {
+  const { installPageNavigationRelay } = await import('../main/pageNavigationRelay.js');
+  const { EventEmitter } = await import('node:events');
+  let focused = false, calls = 0;
+  const host = { ipc: new EventEmitter(), isDestroyed: () => false, isFocused: () => focused,
+    focus: () => { focused = true; calls++; }, send() {} };
+  for (let i = 0; i < 2; i++) {
+    const page = new EventEmitter(); page.ipc = new EventEmitter();
+    installPageNavigationRelay(page, () => host);
+    host.ipc.emit('browser:focus-chat-composer', { sender: page });
+  }
+  assert.equal(calls, 0);
+  assert.equal(host.ipc.listenerCount('browser:focus-chat-composer'), 1);
+  host.ipc.emit('browser:focus-chat-composer', { sender: host });
+  host.ipc.emit('browser:focus-chat-composer', { sender: host });
+  assert.equal(calls, 1);
 });

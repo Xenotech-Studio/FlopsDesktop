@@ -183,6 +183,7 @@ import {
   planFlatTabJump,
 } from "../utils/workspaceFlatTabs.js";
 import { mountWorkspaceTabBadges } from "../utils/workspaceTabBadges.js";
+import { isMac } from "../../main/shortcuts.mjs";
 import { isWorkspaceNavModifier, parseNavDigit } from "../utils/navModifiers.js";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
@@ -1429,6 +1430,41 @@ function ChatConversationPanel({
    * （否则跟随动画自己把 scrollTop 拉回底部，再被判回「在底部」，用户依然逃不掉）。
    */
   const autoFollowRef = useRef(true);
+  const scrollFocusPendingRef = useRef(false);
+  const scrollComposingRef = useRef(false);
+  const scrollToBottomPendingRef = useRef(false);
+  const focusComposerAtBottom = useCallback(() => {
+    const el = chatAreaRef.current;
+    if (!isActiveRef.current || !el || !scrollFocusPendingRef.current) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight > 8) return;
+    scrollFocusPendingRef.current = false;
+    scrollToBottomPendingRef.current = false;
+    if (!scrollComposingRef.current) {
+      coreApi?.browser?.focusChatComposer?.();
+      composerRef.current?.focusUnlessFocused?.(
+        () => isActiveRef.current && !scrollComposingRef.current,
+      );
+    }
+  }, [coreApi]);
+  useEffect(() => {
+    scrollFocusPendingRef.current = false;
+    scrollToBottomPendingRef.current = false;
+    if (!isActive) return;
+    const start = () => {
+      scrollComposingRef.current = true;
+      scrollToBottomPendingRef.current = false;
+      scrollFocusPendingRef.current = false;
+    };
+    const end = () => { scrollComposingRef.current = false; };
+    window.addEventListener("compositionstart", start, true);
+    window.addEventListener("compositionend", end, true);
+    return () => {
+      scrollFocusPendingRef.current = false;
+      scrollComposingRef.current = false;
+      window.removeEventListener("compositionstart", start, true);
+      window.removeEventListener("compositionend", end, true);
+    };
+  }, [isActive, panelId]);
   /** 与 Web conversation.active_chat_v2_run_id 一致，供上滚 prepend 后是否 truncate 本地消息 */
   const serverActiveChatV2RunIdRef = useRef(null);
 
@@ -8154,6 +8190,8 @@ function ChatConversationPanel({
 
     /** 用户明确要往上看：停跟随 + 掐断在飞的跟随动画 */
     const stopFollow = () => {
+      scrollFocusPendingRef.current = false;
+      scrollToBottomPendingRef.current = false;
       lastUserUpAt = Date.now();
       if (!autoFollowRef.current) return;
       autoFollowRef.current = false;
@@ -8163,6 +8201,10 @@ function ChatConversationPanel({
 
     const onWheel = (e) => {
       if (e.deltaY < 0) stopFollow();
+      else if (e.deltaY > 0 && !scrollComposingRef.current) {
+        scrollFocusPendingRef.current = true;
+        focusComposerAtBottom();
+      }
     };
     const onTouchStart = (e) => {
       touchY = e.touches?.[0]?.clientY ?? 0;
@@ -8170,10 +8212,11 @@ function ChatConversationPanel({
     const onTouchMove = (e) => {
       const y = e.touches?.[0]?.clientY ?? 0;
       if (y > touchY + 2) stopFollow(); // 手指下滑 = 内容上滚
+      if (y < touchY - 2 && !scrollComposingRef.current) scrollFocusPendingRef.current = true;
       touchY = y;
     };
     const onKeyDown = (e) => {
-      // ArrowUp 改由下方 Cmd/裸箭头滚动 handler 接管（它自己置 autoFollowRef=false），此处不再监听，避免双重触发。
+      // ArrowUp 改由下方平台箭头滚动 handler 接管（它自己置 autoFollowRef=false），此处不再监听，避免双重触发。
       if (e.key === "PageUp" || e.key === "Home") stopFollow();
     };
     const onScroll = () => {
@@ -8185,6 +8228,11 @@ function ChatConversationPanel({
       lastH = h;
       const dist = h - top - el.clientHeight;
       if (dist <= AT_BOTTOM_EPS) {
+        // Scrollbar dragging has no DOM pointer event. A downward return while
+        // follow is off is user scrolling; automatic initial/message snaps are not.
+        if (!autoFollowRef.current && h === prevH && top > prevTop && !scrollComposingRef.current)
+          scrollFocusPendingRef.current = true;
+        focusComposerAtBottom();
         if (Date.now() - lastUserUpAt > REARM_GRACE_MS) autoFollowRef.current = true;
         return;
       }
@@ -8193,12 +8241,22 @@ function ChatConversationPanel({
       }
     };
 
+    const onScrollEnd = () => {
+      focusComposerAtBottom();
+      if (scrollToBottomPendingRef.current && isActiveRef.current && !scrollComposingRef.current) {
+        // A cancelled first step or changing message heights may end a smooth
+        // scroll short. Retarget the measured bottom, never assume a duration.
+        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      } else scrollFocusPendingRef.current = false;
+    };
+    el.addEventListener("scrollend", onScrollEnd);
     el.addEventListener("wheel", onWheel, { passive: true });
     el.addEventListener("touchstart", onTouchStart, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: true });
     el.addEventListener("keydown", onKeyDown);
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => {
+      el.removeEventListener("scrollend", onScrollEnd);
       el.removeEventListener("wheel", onWheel);
       el.removeEventListener("touchstart", onTouchStart);
       el.removeEventListener("touchmove", onTouchMove);
@@ -8206,11 +8264,11 @@ function ChatConversationPanel({
       el.removeEventListener("scroll", onScroll);
     };
     // showWelcomeChrome 翻 false 那次才有 .chat-area-scroll 这个 DOM，须重跑挂上监听
-  }, [panelId, showWelcomeChrome]);
+  }, [panelId, showWelcomeChrome, focusComposerAtBottom]);
 
   /**
-   * ↑↓ 滚动消息区（焦点不在输入框时；对齐 Web 60672c5 的裸箭头设计）。
-   * 裸 ↑/↓=跳 100px、Shift+↑/↓=快跳 400px、双击 ↓=到底；Cmd/Ctrl+箭头作别名走同一路径。
+   * Mac Option+↑/↓ 滚动消息区（包括输入框焦点），Shift 加速；裸箭头保留编辑。
+   * Windows 保持原有非编辑区箭头映射。跳 100px / Shift 快跳 400px，350ms 双击 ↓ 到底。
    *
    * 约束：macOS 在 Cmd 按住时会吞掉箭头的 keyup，但浏览器 key-repeat 正常触发。
    * 因此 repeat 事件是"键仍被按住"的唯一证据，用它驱动并维持连贯滚动：
@@ -8250,6 +8308,7 @@ function ChatConversationPanel({
     };
 
     const frame = (t) => {
+      if (scrollComposingRef.current || !isActiveRef.current) { stop(); return; }
       if (!activeKey) { raf = 0; return; }
       if (Date.now() > stopDeadline) { stop(); return; }
       const el = chatAreaRef.current;
@@ -8264,14 +8323,19 @@ function ChatConversationPanel({
     };
 
     const onKeyDown = (e) => {
+      if (!isActiveRef.current) return;
       if (e.key === 'Shift') { shiftHeld = true; return; }
       if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      if (e.isComposing || e.keyCode === 229 || scrollComposingRef.current) { stop(); return; }
       if (isWorkspaceNavModifier(e)) return;
-      // 输入框焦点守卫：焦点在输入框/文本域/可编辑区 → 放行原生（光标/选区），不劫持。
-      // 裸箭头由此接管消息区滚动；Cmd/Ctrl+箭头作为别名走同一路径（顺带 preventDefault 掉 macOS 原生跳顶/底）。
-      const t = e.target;
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      if (isMac()) {
+        if (!e.altKey || e.metaKey || e.ctrlKey) return;
+      } else {
+        const t = e.target;
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      }
       e.preventDefault();
+      e.stopImmediatePropagation();
       shiftHeld = e.shiftKey;
 
       const el = chatAreaRef.current;
@@ -8279,7 +8343,15 @@ function ChatConversationPanel({
       const now = Date.now();
       // 键盘上滚同样是「我要往上看」：停掉流式跟随。这里显式置位而不指望 scroll 事件那条兜底规则——
       // 它走的是程序 scrollBy，流式期间 scrollHeight 每拍都在变，那条规则会被「高度变了就跳过」滤掉。
-      if (e.key === 'ArrowUp') autoFollowRef.current = false;
+      if (e.key === 'ArrowUp') {
+        autoFollowRef.current = false;
+        scrollFocusPendingRef.current = false;
+        lastDownTapTime = 0;
+        scrollToBottomPendingRef.current = false;
+      } else {
+        scrollFocusPendingRef.current = true;
+        focusComposerAtBottom();
+      }
 
       // ── 按住中的 repeat：键仍被按下的唯一证据 → 驱动/维持连滚 ──
       if (e.repeat) {
@@ -8303,8 +8375,11 @@ function ChatConversationPanel({
       if (e.key === 'ArrowDown' && lastDownTapTime && now - lastDownTapTime < DBL_TAP_MS) {
         lastDownTapTime = 0;
         stop();
+        scrollToBottomPendingRef.current = true;
+        scrollFocusPendingRef.current = true;
         autoFollowRef.current = true; // 主动到底 = 重新跟随流式
         el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+        focusComposerAtBottom();
         return;
       }
 
@@ -8318,12 +8393,18 @@ function ChatConversationPanel({
 
     const onKeyUp = (e) => {
       if (e.key === 'Shift') { shiftHeld = false; return; }
-      if (e.key === 'Meta' || e.key === 'Control') { stop(); return; }
+      if (e.key === 'Meta' || e.key === 'Control') {
+        stop(); lastDownTapTime = 0;
+        scrollFocusPendingRef.current = false;
+        scrollToBottomPendingRef.current = false;
+        return;
+      }
+      if (isMac() && e.key === 'Alt') { stop(); lastDownTapTime = 0; return; }
       // 非 macOS+Cmd 场景下箭头 keyup 会正常触发 → 立即停
       if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { stop(); return; }
-      if (!e.metaKey && !e.ctrlKey) stop();
+      if (isMac() ? !e.altKey : (!e.metaKey && !e.ctrlKey)) stop();
     };
-    const onBlur = () => { stop(); };
+    const onBlur = () => { stop(); lastDownTapTime = 0; scrollFocusPendingRef.current = false; scrollToBottomPendingRef.current = false; };
 
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('keyup', onKeyUp, true);
@@ -8334,7 +8415,7 @@ function ChatConversationPanel({
       window.removeEventListener('blur', onBlur);
       stop();
     };
-  }, [isActive]);
+  }, [isActive, panelId, focusComposerAtBottom]);
 
   /* ===================== /B1 welcome chrome ===================== */
 

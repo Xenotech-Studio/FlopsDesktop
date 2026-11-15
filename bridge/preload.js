@@ -198,6 +198,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
     },
     /** Raw navigation keys from the isolated webpage preload; one host listener
      * redispatches them through the ordinary keyboard handlers and badge listeners. */
+    focusChatComposer: () => ipcRenderer.send("browser:focus-chat-composer"),
     onNavigationKey: (cb) => {
       const listener = (_e, data) => cb(data);
       ipcRenderer.on("browser:navigation-key", listener);

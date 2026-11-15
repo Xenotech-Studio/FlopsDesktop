@@ -1,5 +1,17 @@
+const focusHosts = new WeakSet();
+function installComposerFocus(host) {
+  const target = host();
+  if (!target?.ipc || focusHosts.has(target)) return;
+  focusHosts.add(target);
+  // Only the app shell can reclaim its own native view; pages have no capability.
+  target.ipc.on('browser:focus-chat-composer', event => {
+    if (event.sender === target && !target.isDestroyed() && !target.isFocused()) target.focus();
+  });
+}
+
 // Bound to each managed page, never to arbitrary renderer IPC. No page-world API.
 function installPageNavigationRelay(wc, host) {
+  installComposerFocus(host);
   let held = false;
   const send = data => {
     const target = host();
@@ -58,27 +70,32 @@ function captureFrameNavigation(mac) {
     node?.isContentEditable || /^(INPUT|TEXTAREA|SELECT|IFRAME|WEBVIEW)$/.test(node?.tagName || ''));
   for (const type of ['keydown', 'keyup']) window.addEventListener(type, e => {
     if (!e.isTrusted) return; // Sites cannot synthesize host navigation.
-    if (editable(e)) { clear(); return; }
+    if (e.isComposing || e.keyCode === 229) { clear(); return; }
+    const chatScroll = mac && e.altKey && !e.metaKey && !e.ctrlKey &&
+      ['ArrowUp', 'ArrowDown'].includes(e.key);
+    const scrollRelease = held && type === 'keyup' && ['Alt', 'ArrowUp', 'ArrowDown'].includes(e.key);
+    if (editable(e) && !chatScroll && !scrollRelease) { clear(); return; }
     const mod = mac ? e.metaKey && !e.altKey && !e.ctrlKey : e.altKey && !e.metaKey && !e.ctrlKey;
     const digit = /^(?:Digit|Numpad)[1-9]$/.test(e.code) || /^[1-9]$/.test(e.key);
     const navigation = mod && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key) ||
       (e.shiftKey && ['ArrowUp', 'ArrowDown'].includes(e.key)));
     const modifier = ['Meta', 'Alt', 'Control', 'Shift'].includes(e.key);
-    if (!navigation && !modifier) return;
-    if (navigation) {
+    if (!navigation && !chatScroll && !modifier && !scrollRelease) return;
+    if (navigation || chatScroll) {
       // Noneditable page shortcuts with these chords intentionally lose to app
       // navigation (including custom editors that do not expose editable DOM).
       e.preventDefault();
       e.stopImmediatePropagation();
     }
-    if (mod || held || navigation) send('navigation', {
+    if (mod || held || navigation || chatScroll) send('navigation', {
       type, key: e.key, code: e.code, repeat: e.repeat,
       metaKey: e.metaKey, altKey: e.altKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey,
     });
-    held = !!mod;
+    held = !!(mod || chatScroll);
   }, true);
   window.addEventListener('blur', clear);
   window.addEventListener('pagehide', clear);
+  window.addEventListener('compositionstart', clear, true);
   window.addEventListener('focusin', e => { if (editable(e)) clear(); }, true);
 }
 async function installFrameNavigation(send, mac) {

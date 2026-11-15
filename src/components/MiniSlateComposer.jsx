@@ -589,6 +589,23 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       focus: () => {
         safeFocus(editor);
       },
+      focusUnlessFocused: (isCurrent = () => true) => {
+        const focus = (attempts = 8) => {
+          if (!isCurrent() || ReactEditor.isComposing(editor) || ReactEditor.isReadOnly(editor)) return;
+          try {
+            const node = ReactEditor.toDOMNode(editor, editor);
+            if (node.contains(document.activeElement)) return;
+            if (editor.operations.length) {
+              if (attempts > 0) requestAnimationFrame(() => focus(attempts - 1));
+              return;
+            }
+            ReactEditor.focus(editor);
+            // A different native view can leave Slate's focused flag stale.
+            if (!node.contains(document.activeElement)) node.focus({ preventScroll: true });
+          } catch { /* Composer was unmounted. */ }
+        };
+        focus();
+      },
       isEmpty: () => isEditorEmpty(editor),
       getText: () => extractTextFromValue(editor.children),
       getSkillSlug: () => extractSkillSlug(editor),
