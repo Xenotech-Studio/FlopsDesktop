@@ -10,6 +10,7 @@ import signal
 import sys
 import threading
 import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -47,6 +48,8 @@ def build_handler(
     request_shutdown: Optional[Callable[[], None]] = None,
     identity: Optional[Dict[str, Any]] = None,
 ):
+    shutdown_token = uuid.uuid4().hex
+
     class RuntimeHandler(BaseHTTPRequestHandler):
         def do_OPTIONS(self) -> None:  # noqa: N802
             self.send_response(204)
@@ -61,7 +64,7 @@ def build_handler(
                     # 除 ok 外还自报身份（pid / launcher / port / exe）。停止方靠这个
                     # 认出"端口上这个 core 是谁起的"，协作式 shutdown 失败时才有 pid 可强杀。
                     # 旧客户端只读 ok，多出来的字段无害。
-                    _json_response(self, 200, {"ok": True, **(identity or {})})
+                    _json_response(self, 200, {"ok": True, **(identity or {}), "shutdown_token": shutdown_token})
                     return
                 if path == "/core/network/preferences":
                     _json_response(self, 200, service.network_preferences.status())
@@ -604,6 +607,18 @@ def build_handler(
                     return
                 if path == "/core/executor/skills/uninstall":
                     _json_response(self, 200, service.uninstall_skill_from_flops_workspace(payload))
+                    return
+                if path == "/core/runtime/shutdown-verified":
+                    if (self.headers.get("Origin") or not isinstance(payload, dict)
+                            or type(payload.get("pid")) is not int or payload["pid"] != os.getpid()
+                            or payload.get("shutdown_token") != shutdown_token):
+                        _json_response(self, 409, {"error": "Core identity changed; shutdown refused"})
+                        return
+                    if request_shutdown is None:
+                        _json_response(self, 503, {"error": "Shutdown unavailable"})
+                        return
+                    _json_response(self, 200, {"ok": True})
+                    request_shutdown()
                     return
                 if path == "/core/runtime/shutdown":
                     _json_response(self, 200, {"ok": True, "message": "Runtime shutdown requested"})

@@ -504,6 +504,19 @@ async function stopCoreServiceFromUi() {
   return { ok: true, mode: "force_killed", stage: "force", targets: described, killed };
 }
 
+async function stopCoreForNetworkRestart() {
+  return require('./networkRestart').stopVerifiedCore({
+    blockAutoStart: () => { coreStoppedByUser = true; },
+    getIdentity: fetchRuntimeHealth,
+    listeners: () => coreProcess.findListenerPidsOnPort(getRuntimePort()),
+    waitForPidExit: coreProcess.waitForPidExit,
+    requestShutdown: identity => requestRuntime('/core/runtime/shutdown-verified', {
+      method: 'POST', timeoutMs: 5000,
+      body: JSON.stringify({ pid: identity.pid, shutdown_token: identity.shutdown_token }),
+    }),
+  });
+}
+
 async function restartCoreServiceFromUi() {
   const stopped = await stopCoreServiceFromUi();
   const started = await startCoreServiceFromUi();
@@ -632,6 +645,7 @@ module.exports = {
   ensureServiceProcess,
   startCoreServiceFromUi,
   stopCoreServiceFromUi,
+  stopCoreForNetworkRestart,
   restartCoreServiceFromUi,
   pushBrowserBridgeToCore,
   requestRuntimeWithAutoStart,

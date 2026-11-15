@@ -29,6 +29,13 @@ function registerIpcHandlers(opts) {
     reregisterGlobalQuickOpenShortcut,
   } = opts;
 
+  ipcMain.handle('core:network:restart', event => {
+    const win = getMainWindow();
+    if (!win || event.sender !== win.webContents || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('只能从主程序设置页重启');
+    }
+    return opts.restartForNetwork();
+  });
   ipcMain.handle('core:network:get', () => businessNetwork.initialize());
   ipcMain.handle('core:network:set', (_event, value) => businessNetwork.save(value));
   ipcMain.handle('core:network:continue', async () => {

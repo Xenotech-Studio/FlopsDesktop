@@ -69,6 +69,7 @@ ipcRenderer.on("app:quick-open-command", async (_event, command) => {
 contextBridge.exposeInMainWorld("flopsCore", {
   networkGet: () => ipcRenderer.invoke('core:network:get'),
   networkSet: (value) => ipcRenderer.invoke('core:network:set', value),
+  networkRestart: () => ipcRenderer.invoke('core:network:restart'),
   networkContinue: () => ipcRenderer.invoke('core:network:continue'),
   onQuickOpenCommand: (consumer) => {
     quickOpenConsumer = consumer;

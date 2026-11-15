@@ -267,14 +267,19 @@ async function runQuitAndInstallUpdate() {
  * 万一实测发现重启后没起来，退路有二：改用 app.exit(0)（更快释放，但没有清理），
  * 或 app.relaunch({ args: process.argv.slice(1).concat(["--relaunch"]) }) 配合新实例侧短延时重试拿锁。
  */
-async function relaunchApp() {
+async function relaunchApp({ coreAlreadyStopped = false } = {}) {
   isForceQuitRequested = true;
-  try {
-    await runtime.stopCoreServiceFromUi();
-  } catch (_e) {}
+  if (!coreAlreadyStopped) {
+    try { await runtime.stopCoreServiceFromUi(); } catch (_e) {}
+  }
   app.relaunch();
   app.quit();
 }
+
+const restartForNetwork = require('./main/networkRestart').createNetworkRestart({
+  stopCore: () => runtime.stopCoreForNetworkRestart(),
+  relaunch: () => relaunchApp({ coreAlreadyStopped: true }),
+});
 
 function resizeMainWindowForDockedDevTools(expanded) {
   const win = mainWindow;
@@ -1299,6 +1304,7 @@ app.whenReady().then(async () => {
       autoUpdater,
       runQuitAndInstallUpdate,
       relaunchApp,
+      restartForNetwork,
       updateBaseUrl: _updateBase,
       shell,
       reregisterGlobalQuickOpenShortcut,
@@ -1336,6 +1342,7 @@ app.whenReady().then(async () => {
     autoUpdater,
     runQuitAndInstallUpdate,
     relaunchApp,
+    restartForNetwork,
     updateBaseUrl: _updateBase,
     shell,
     reregisterGlobalQuickOpenShortcut,

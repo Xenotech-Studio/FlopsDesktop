@@ -1133,7 +1133,6 @@ export default function SettingsTab({
 
           {activeSection === "general" ? (
             <div className="settings-sections">
-              <NetworkSettings />
               <section className="settings-card">
               <h2 className="settings-card-title">外观</h2>
               <p className="settings-card-desc">选择浅色、深色，或与系统外观一致。</p>
@@ -1430,6 +1429,7 @@ export default function SettingsTab({
               <DictationDuckingSettings />
               <ComposerPerfDiagSettings />
               </section>
+              <NetworkSettings />
             </div>
           ) : null}
 

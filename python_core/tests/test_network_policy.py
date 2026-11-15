@@ -263,7 +263,16 @@ server.run_server('127.0.0.1', int(sys.argv[2]))
 
     def stop(proc):
         try:
-            request = urllib.request.Request(base + '/core/runtime/shutdown', data=b'{}', method='POST')
+            with opener.open(base + '/health', timeout=2) as response:
+                identity = json.load(response)
+            assert identity['pid'] == proc.pid
+            wrong = urllib.request.Request(base + '/core/runtime/shutdown-verified',
+                data=json.dumps({'pid': proc.pid, 'shutdown_token': 'wrong-instance'}).encode(), method='POST')
+            with pytest.raises(urllib.error.HTTPError) as rejected:
+                opener.open(wrong, timeout=2)
+            assert rejected.value.code == 409 and proc.poll() is None
+            request = urllib.request.Request(base + '/core/runtime/shutdown-verified',
+                data=json.dumps({'pid': proc.pid, 'shutdown_token': identity['shutdown_token']}).encode(), method='POST')
             with opener.open(request, timeout=2):
                 pass
             proc.wait(timeout=10)
