@@ -63,6 +63,9 @@ def build_handler(
                     # 旧客户端只读 ok，多出来的字段无害。
                     _json_response(self, 200, {"ok": True, **(identity or {})})
                     return
+                if path == "/core/network/preferences":
+                    _json_response(self, 200, service.network_preferences.status())
+                    return
                 if path == "/core/auth/session":
                     _json_response(self, 200, service.session())
                     return
@@ -299,6 +302,12 @@ def build_handler(
                 return
 
             try:
+                if path == "/core/network/preferences":
+                    if self.headers.get("Origin") or not isinstance(payload, dict) or type(payload.get("force_direct")) is not bool:
+                        _json_response(self, 400, {"error": "Expected local request with boolean force_direct"})
+                        return
+                    _json_response(self, 200, service.network_preferences.save(payload["force_direct"]))
+                    return
                 if path.startswith("/core/chat/conversations/") and path.endswith("/refs/resolve"):
                     cid = path[: -len("/refs/resolve")].rsplit("/", 1)[-1]
                     merged = dict(payload) if isinstance(payload, dict) else {}

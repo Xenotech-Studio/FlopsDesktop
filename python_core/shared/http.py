@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 
 from .config import RuntimeErrorResponse
 from .device_attribution import origin_headers
+from .network_policy import require_ready
 
 
 # Core→Server 一律直连，绕开本机代理。根因实锤：开发机常开本地代理（如 Clash，http_proxy/https_proxy=
@@ -128,6 +129,7 @@ def request_json(
     timeout: int = 90,
 ) -> Any:
     """Send a JSON request to the remote server; returns parsed JSON or raises RuntimeErrorResponse."""
+    require_ready()
     url = base_url.rstrip("/") + path
     if query:
         url += "?" + urllib.parse.urlencode(query)
@@ -187,6 +189,7 @@ def request_multipart(
     """POST multipart/form-data 上传单个文件 + 可选额外字段；返回解析后的 JSON。
     自己拼 body 避免引入 requests 依赖，PyInstaller 打包更轻。
     """
+    require_ready()
     url = base_url.rstrip("/") + path
     if content_type is None:
         content_type = mimetypes.guess_type(file_name)[0] or "application/octet-stream"

@@ -9,6 +9,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
+from ..shared.network_policy import open_business
 from typing import Any, Dict, Generator, List, Optional
 
 from ..shared.config import RuntimeErrorResponse
@@ -548,7 +549,7 @@ class ClientRemote:
             headers["X-Flops-Device-Id"] = device_id
         request = urllib.request.Request(url=url, data=snapshot_bytes, headers=origin_headers(headers), method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with open_business(request, timeout=30) as response:
                 raw = response.read().decode("utf-8")
                 if not raw:
                     return {"ok": True}
@@ -773,7 +774,7 @@ class ClientRemote:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            with open_business(req, timeout=timeout) as response:
                 for raw in response:
                     line = raw.decode("utf-8", errors="ignore").strip()
                     if not line.startswith("data:"):
@@ -842,7 +843,7 @@ class ClientRemote:
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            with open_business(req, timeout=timeout) as response:
                 for raw in response:
                     line = raw.decode("utf-8", errors="ignore").strip()
                     if line.startswith(":"):

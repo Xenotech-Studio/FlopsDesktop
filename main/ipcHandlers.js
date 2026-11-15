@@ -1,3 +1,4 @@
+const businessNetwork = require('./businessNetwork');
 const fs = require("fs");
 const http = require("http");
 const https = require("https");
@@ -28,6 +29,18 @@ function registerIpcHandlers(opts) {
     reregisterGlobalQuickOpenShortcut,
   } = opts;
 
+  ipcMain.handle('core:network:get', () => businessNetwork.initialize());
+  ipcMain.handle('core:network:set', (_event, value) => businessNetwork.save(value));
+  ipcMain.handle('core:network:continue', async () => {
+    const state = await businessNetwork.initialize();
+    if (state.gui_effective === null) return state;
+    const win = getMainWindow();
+    if (win && win.webContents.getURL().includes('network-unavailable.html')) {
+      if (app.isPackaged) await win.loadFile(path.join(__dirname, '../dist/index.html'));
+      else await win.loadURL('http://localhost:4000');
+    }
+    return state;
+  });
   const requestRuntimeWithAutoStart = runtime.requestRuntimeWithAutoStart.bind(runtime);
   const requestRuntimeStatusOnly = runtime.requestRuntimeStatusOnly.bind(runtime);
   const startCoreServiceFromUi = runtime.startCoreServiceFromUi.bind(runtime);
@@ -957,6 +970,7 @@ function registerIpcHandlers(opts) {
     return { ok: false, error: lastErr || "bundled-manifest.json not found" };
   });
   ipcMain.handle("app:checkForUpdates", () => {
+    businessNetwork.requireReady();
     autoUpdater.checkForUpdates().catch((err) => {
       const mainWindow = getMainWindow();
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -986,7 +1000,7 @@ function registerIpcHandlers(opts) {
     return new Promise((resolve) => {
       const mod = url.startsWith("https") ? https : http;
       mod
-        .get(url, (res) => {
+        .get(url, businessNetwork.requestOptions(), (res) => {
           let body = "";
           res.on("data", (chunk) => (body += chunk));
           res.on("end", () => {
@@ -1020,7 +1034,7 @@ function registerIpcHandlers(opts) {
         }
         const reqMod = url.startsWith("https") ? https : http;
         reqMod
-          .get(url, (res) => {
+          .get(url, businessNetwork.requestOptions(), (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
               doRequest(res.headers.location, redirectCount + 1);
               return;

@@ -1,3 +1,4 @@
+const { localCoreFetch } = require('./localCoreFetch');
 const RUNTIME_BASE_URL = process.env.FLOPS_RUNTIME_URL || "http://127.0.0.1:18300";
 
 /** 新版 Core 使用 /core/*；仍在运行的旧版仅注册 /v1/*。404 时回退，便于登录、关 Core 等。 */
@@ -33,7 +34,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_REQUEST_T
   // 让取消信号持续覆盖响应体读取，而不只覆盖收到 headers 前的 fetch。
   const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
   try {
-    return await fetch(url, { ...options, signal });
+    return await localCoreFetch(url, { ...options, signal });
   } catch (error) {
     if (error && error.name === "AbortError" && !(externalSignal && externalSignal.aborted)) {
       throw new Error(`Runtime request timed out after ${timeoutMs}ms: ${url}`);
@@ -65,7 +66,7 @@ async function requestRuntime(path, options = {}) {
   };
 
   let { response, payload } = await doFetch(path);
-  const fallback = legacyV1PathForCorePath(path);
+  const fallback = path.startsWith('/core/network/') ? null : legacyV1PathForCorePath(path);
   if (!response.ok && response.status === 404 && fallback) {
     ({ response, payload } = await doFetch(fallback));
   }

@@ -15,6 +15,7 @@
  * 复用了 ipcHandlers.js `app:downloadVersion` 的流式下载 + 重定向处理范式。
  */
 
+const { requestOptions } = require('./businessNetwork');
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
@@ -183,7 +184,9 @@ function createDownloadManager({ app, dialog, shell, getMainWindow, BrowserWindo
         fail("URL 无效");
         return;
       }
-      const req = mod.get(url, (res) => {
+      let options;
+      try { options = requestOptions(); } catch (error) { fail(error.message); return; }
+      const req = mod.get(url, options, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
           const next = new URL(res.headers.location, url).toString();

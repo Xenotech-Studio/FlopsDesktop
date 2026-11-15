@@ -515,6 +515,9 @@ async function restartCoreServiceFromUi() {
 }
 
 async function requestRuntimeWithAutoStart(pathname, init) {
+  if (!pathname.startsWith('/core/runtime/') && !pathname.startsWith('/core/network/')) {
+    require('./businessNetwork').requireReady();
+  }
   init?.signal?.throwIfAborted();
   try {
     return await requestRuntime(pathname, init);

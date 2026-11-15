@@ -51,7 +51,7 @@ except ImportError:
     _HAS_PROMPT_TOOLKIT = False
     Keys = None  # type: ignore[assignment,misc]
 
-RUNTIME_BASE_URL = "http://127.0.0.1:18300"
+RUNTIME_BASE_URL = os.environ.get("FLOPS_RUNTIME_URL", "http://127.0.0.1:18300").rstrip("/")
 DEFAULT_SERVER_URL = "https://flops.xenotech.studio/"
 ROOT_DIR = Path(__file__).resolve().parents[1]
 RUNTIME_SCRIPT = ROOT_DIR / "python_core" / "runtime.py"
@@ -138,7 +138,7 @@ def _fetch_latest_cli_meta(timeout: float = 5.0) -> Optional[Dict[str, Any]]:
     url = f"{server}/api/cli/meta/{variant}"
     try:
         req = urllib.request.Request(url=url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _business_open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
             raw = resp.read().decode("utf-8", errors="replace")
@@ -187,7 +187,7 @@ def _print_cli_version_hint_if_outdated() -> None:
             },
             method="GET",
         )
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with _business_open(req, timeout=2.5) as resp:
             data = json.loads(resp.read().decode("utf-8") or "{}")
     except Exception:
         return
@@ -255,6 +255,45 @@ def _locate_runtime_binary() -> Optional[Path]:
 #: 于是设了代理的机器上 _runtime_healthy() 恒为 False：CLI 认定"本机没有 core"，
 #: 再拉起一个 —— 多实例打架的成因之一。只对本机连接生效，打远端服务器仍走代理。
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_NETWORK_POLICY = None
+
+
+def _load_network_policy() -> dict:
+    global _NETWORK_POLICY
+    if urlparse(RUNTIME_BASE_URL).hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise RuntimeError("Network preferences require a loopback Core endpoint")
+    if _NETWORK_POLICY is None:
+        value = _request("/core/network/preferences", timeout=3)
+        if value.get("version") != 1 or type(value.get("core_effective")) is not bool or value.get("error"):
+            raise RuntimeError("Core network preferences unavailable or unsupported; start/update Core first")
+        _NETWORK_POLICY = value
+    return _NETWORK_POLICY
+
+
+def _business_open(request, *, timeout=90):
+    policy = _load_network_policy()
+    if policy["core_effective"]:
+        return _LOCAL_OPENER.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def run_network(action: str) -> int:
+    # Explicit settings commands do not auto-start a stopped Core.
+    try:
+        if action == "status":
+            _load_network_policy()
+            value = _request("/core/network/preferences", timeout=3)
+        else:
+            _load_network_policy()
+            value = _request("/core/network/preferences", method="POST",
+                             payload={"force_direct": action == "on"}, timeout=3)
+        print(json.dumps({**value, "cli_effective": (_NETWORK_POLICY or {}).get("core_effective")}, ensure_ascii=False))
+        print("保存不改变现存连接；重启 Core、桌面程序和交互 CLI 后完全生效。")
+        return 0
+    except Exception as exc:
+        print(f"网络设置不可用：{exc}。请显式启动或升级 Core。", file=sys.stderr)
+        return 1
+
 
 
 def _request(
@@ -263,6 +302,8 @@ def _request(
     payload: Optional[Dict[str, Any]] = None,
     timeout: int = 120,
 ) -> Dict[str, Any]:
+    if not path.startswith(("/core/network/", "/core/runtime/", "/core/executor/offline")):
+        _load_network_policy()
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
@@ -827,6 +868,13 @@ def run_upgrade(channel: str = "stable", version: str = "") -> int:
     - channel="beta":装最新 beta(已上传未发布)。
     - version="X.Y.Z":装该确切版本(published 或 beta 均可),优先级高于 channel。
     """
+    try:
+        policy = _load_network_policy()
+    except Exception as exc:
+        print(f"[upgrade] 网络设置不可用：{exc}。请显式启动或升级 Core。", file=sys.stderr)
+        return 1
+    if policy["core_effective"]:
+        print("[upgrade] 外部 shell 安装脚本沿用 shell 自身网络设置，不受业务直连开关控制。", file=sys.stderr)
     server = (os.environ.get("FLOPS_SERVER_URL") or "").strip().rstrip("/") or DEFAULT_SERVER_URL.rstrip("/")
     version = (version or "").strip()
     label = f"version {version}" if version else ("beta" if channel == "beta" else "stable")
@@ -2033,7 +2081,8 @@ def _iter_core_chat_stream_events(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    _load_network_policy()
+    with _LOCAL_OPENER.open(req, timeout=timeout) as resp:
         for raw in resp:
             line = raw.decode("utf-8", errors="ignore").strip()
             if not line.startswith("data:"):
@@ -3029,6 +3078,8 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
     login.add_argument("--server", default=DEFAULT_SERVER_URL)
     login.add_argument("--device-name", default="FlopsDesktopCLI")
 
+    network = sub.add_parser("network", help="Core-owned network preferences (does not auto-start Core)")
+    network.add_argument("action", choices=["status", "on", "off"], default="status", nargs="?")
     sub.add_parser("logout", help="Clear local session")
     sub.add_parser(
         "restart",
@@ -3159,6 +3210,8 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
 
 
 def dispatch(args: argparse.Namespace) -> int:
+    if args.command == "network":
+        return run_network(args.action)
     if args.command == "login":
         return run_login(args)
     if args.command == "logout":
@@ -3404,6 +3457,8 @@ def _configure_stdio_utf8() -> None:
 
 def main() -> int:
     _configure_stdio_utf8()
+    if sys.argv[1:2] == ["network"]:
+        return dispatch(build_parser().parse_args())
     _print_cli_version_hint_if_outdated()
     # Pillar 3 (0.1.0):server 上有更高 stable 版本时 banner 提示,交互模式 prompt 一键升级。
     # 网络/解析任何错误都 silent fall through;不阻断启动。

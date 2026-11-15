@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 import urllib.error
 import urllib.parse
 import urllib.request
+from .network_policy import open_business
 
 from .config import DEFAULT_FLOWDRIVE_API_BASE, RuntimeErrorResponse
 from .http import request_json
@@ -159,7 +160,7 @@ def flowdrive_upload_file(
     req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with open_business(req, timeout=timeout_sec) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8") if exc.fp else ""
@@ -222,7 +223,7 @@ def flowdrive_stream_url_to_path(
 
     req = urllib.request.Request(str(url), method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with open_business(req, timeout=timeout_sec) as resp:
             with dest.open("wb") as f:
                 while True:
                     buf = resp.read(chunk)

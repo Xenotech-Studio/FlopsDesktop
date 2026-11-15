@@ -30,7 +30,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlparse, urljoin
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+from ..network_policy import open_business
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Set, Tuple
 
 import sys; print("CORE_LOADED_RUNTIME_SERVICE", file=sys.stderr, flush=True)
@@ -1154,6 +1155,8 @@ def _claude_agent_env() -> Dict[str, str]:
 
 class RuntimeService:
     def __init__(self, store: SessionStore, config_store: AppConfigStore):
+        from ..network_policy import NetworkPreferences
+        self.network_preferences = NetworkPreferences(store._file.parent / "network-settings.json")
         self.store = store
         self.config_store = config_store
         self.client_remote = ClientRemote()
@@ -2846,6 +2849,7 @@ class RuntimeService:
         out = {
             "ok": True,
             "runtime_up": True,
+            "network": self.network_preferences.status(),
             "device": device,
             "has_session": session is not None,
             "executor": state,
@@ -4799,7 +4803,7 @@ class RuntimeService:
 
         req = Request(url, headers={"User-Agent": "FlopsExecutor/1.0"})
         try:
-            with urlopen(req, timeout=timeout_sec) as resp:
+            with open_business(req, timeout=timeout_sec) as resp:
                 data = resp.read()
         except HTTPError as exc:
             return {"ok": False, "error": f"Download failed HTTP {exc.code}: {exc.reason}"}

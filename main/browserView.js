@@ -23,6 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const { businessFetch, requestOptions } = require('./businessNetwork');
 const { pathToFileURL } = require("url");
 const {
   app,
@@ -3931,7 +3932,7 @@ async function postSync(payload) {
   if (!syncEnabled()) return null;
   const base = String(serverSync.baseUrl).replace(/\/+$/, "");
   try {
-    const res = await fetch(`${base}/api/cobrowser/windows/sync`, {
+    const res = await businessFetch(`${base}/api/cobrowser/windows/sync`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
       body: JSON.stringify({ executor_id: selfExecutorId, ...payload }),
@@ -3962,7 +3963,7 @@ async function fetchConvRecords(convId, { force = false } = {}) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 3000);
   try {
-    const res = await fetch(`${base}/api/cobrowser/windows?conversation_id=${encodeURIComponent(convId)}`, {
+    const res = await businessFetch(`${base}/api/cobrowser/windows?conversation_id=${encodeURIComponent(convId)}`, {
       headers: { Authorization: `Bearer ${serverSync.token}` },
       signal: ac.signal,
     });
@@ -4007,7 +4008,7 @@ async function fetchExecutorWindowIds() {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 5000);
   try {
-    const res = await fetch(
+    const res = await businessFetch(
       `${base}/api/cobrowser/executor_windows?executor_id=${encodeURIComponent(selfExecutorId)}`,
       { headers: { Authorization: `Bearer ${serverSync.token}` }, signal: ac.signal }
     );
@@ -4961,7 +4962,7 @@ function publishLocalNewtab(win) {
           setTimeout(run, 50).unref();
           return;
         }
-        const res = await fetch(`${base}/api/cobrowser/windows/open`, {
+        const res = await businessFetch(`${base}/api/cobrowser/windows/open`, {
           method: 'POST', headers, signal: AbortSignal.timeout(5000),
           body: JSON.stringify({ conversation_id: win.ownerConversationId, url: HOME_URL, window_id: win.id,
             insert_after: win._insertion?.anchor }),
@@ -4974,7 +4975,7 @@ function publishLocalNewtab(win) {
         // Old servers allocate another identity. Clean it up instead of showing
         // duplicate tabs or pretending that the local identity was persisted.
         if (isNewtabId(rec?.window_id)) {
-          const closed = await fetch(`${base}/api/cobrowser/windows/close`, {
+          const closed = await businessFetch(`${base}/api/cobrowser/windows/close`, {
             method: 'POST', headers, signal: AbortSignal.timeout(5000),
             body: JSON.stringify({ conversation_id: win.ownerConversationId, window_id: rec.window_id }),
           });
@@ -4986,7 +4987,7 @@ function publishLocalNewtab(win) {
         return;
       }
       if (job.cancelled) {
-        const closed = await fetch(`${base}/api/cobrowser/windows/close`, {
+        const closed = await businessFetch(`${base}/api/cobrowser/windows/close`, {
           method: 'POST', headers, signal: AbortSignal.timeout(5000),
           body: JSON.stringify({ conversation_id: win.ownerConversationId, window_id: win.id }),
         });
@@ -5018,7 +5019,7 @@ async function createDefaultSession(ownerConvId, localFirst = false, insertAfter
     return win;
   }
   if (!syncEnabled()) throw new Error("创建默认页需要连接服务端");
-  const res = await fetch(`${serverSync.baseUrl.replace(/\/+$/, "")}/api/cobrowser/windows/open`, {
+  const res = await businessFetch(`${serverSync.baseUrl.replace(/\/+$/, "")}/api/cobrowser/windows/open`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
     body: JSON.stringify({ conversation_id: ownerConvId, url: HOME_URL, insert_after: insertAfter }),
@@ -5908,6 +5909,7 @@ function postToCore(pathname, payload) {
     const u = new URL(pathname, base);
     const req = http.request(
       {
+        ...requestOptions(),
         hostname: u.hostname,
         port: u.port,
         path: u.pathname,
@@ -7841,7 +7843,7 @@ async function runCommand(command, a, gkey, ctx) {
           return { ok: true, ...convWindowsPayload(conv) };
         }
         if (!syncEnabled()) return { ok: false, error: "无法连接默认页的服务端记录" };
-        const res = await fetch(`${serverSync.baseUrl.replace(/\/+$/, "")}/api/cobrowser/windows/close`, {
+        const res = await businessFetch(`${serverSync.baseUrl.replace(/\/+$/, "")}/api/cobrowser/windows/close`, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
           body: JSON.stringify({ conversation_id: gkey, window_id: closeId }),

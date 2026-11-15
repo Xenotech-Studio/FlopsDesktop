@@ -22,6 +22,7 @@ app.userAgentFallback = app.userAgentFallback.replace(/\sElectron\/[^\s]+/g, "")
 const { spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const businessNetwork = require('./main/businessNetwork');
 const autoUpdater = require("electron-updater").autoUpdater;
 
 const { registerSystemVolume } = require("./main/systemVolume");
@@ -482,7 +483,7 @@ function setupMainMenu() {
         {
           label: "检查更新",
           click: () => {
-            if (autoUpdater) autoUpdater.checkForUpdates().catch(() => {});
+            if (autoUpdater && businessNetwork.status().gui_effective !== null) autoUpdater.checkForUpdates().catch(() => {});
           },
         },
         ...(process.platform === "darwin"
@@ -1106,7 +1107,9 @@ function createWindow(options = {}) {
   // http(s) 回传渲染层由当前对话在内建浏览器里开，其它 scheme 一律拒绝（见 main/externalUrlGuard.js）。
   installExternalUrlGuard(mainWindow, routeToRenderer(mainWindow));
 
-  if (app.isPackaged) {
+  if (businessNetwork.status().gui_effective === null) {
+    mainWindow.loadFile(path.join(__dirname, 'bridge/network-unavailable.html'));
+  } else if (app.isPackaged) {
     mainWindow.loadFile(path.join(__dirname, "dist", "index.html"));
   } else {
     mainWindow.loadURL("http://localhost:4000");
@@ -1237,6 +1240,7 @@ function setupSystemResumeBroadcast() {
 }
 
 app.whenReady().then(async () => {
+  businessNetwork.installStartupGate();
   nativeScroll = registerNativeScroll({ app, ipcMain, getMainWindow });
   reportOtherPathInstancesBestEffort();
   // 内建浏览器反向通道：须在 spawn python_core 之前起好（await 确保 env 已写入），
@@ -1272,7 +1276,8 @@ app.whenReady().then(async () => {
   });
 
   if (IS_TRAY_STARTUP_MODE) {
-    await runtime.ensureServiceProcess();
+    await runtime.ensureServiceProcess().catch(error => console.error("Core startup:", error.message));
+    await businessNetwork.initialize();
     await refreshRuntimeIndicator();
     runtime.startRuntimeStatusMonitor(refreshRuntimeIndicator);
     registerIpcHandlers({
@@ -1303,12 +1308,13 @@ app.whenReady().then(async () => {
     conversationAudioRegistry.registerIpcHandlers(ipcMain, { getMainWindow });
     setupMainMenu();
     registerGlobalQuickOpenShortcut();
-    floatBall.showIfEnabled();
+    if (businessNetwork.status().gui_effective !== null) floatBall.showIfEnabled();
     return;
   }
 
   launchAgent.refreshServiceLaunchAgentPathIfEnabledBestEffort();
-  await runtime.ensureServiceProcess();
+  await runtime.ensureServiceProcess().catch(error => console.error("Core startup:", error.message));
+  await businessNetwork.initialize();
   await refreshRuntimeIndicator();
   runtime.startRuntimeStatusMonitor(refreshRuntimeIndicator);
   registerIpcHandlers({
@@ -1340,7 +1346,7 @@ app.whenReady().then(async () => {
   setupMainMenu();
   setupSystemResumeBroadcast();
   createWindow();
-  floatBall.showIfEnabled();
+  if (businessNetwork.status().gui_effective !== null) floatBall.showIfEnabled();
   setupAutoUpdater();
   registerGlobalQuickOpenShortcut();
 });
