@@ -15,8 +15,12 @@ function classifyExternalUrl(value) {
         /%(?![0-9a-f]{2})/i.test(value) || /[\u0000-\u001f\u007f]/u.test(decodeURIComponent(value))) throw Error();
   } catch { return { kind: 'blocked', reason: '链接格式无效' }; }
   if (!APP_PROTOCOLS.has(url.protocol)) return { kind: 'blocked', protocol: url.protocol, reason: '不支持或已阻止此协议，未调用本机 App' };
-  if (url.username || url.password || !value.slice(url.protocol.length).replace(/^\/\//, '') ||
-      (['weixin:', 'zoommtg:', 'zoomus:'].includes(url.protocol) && (!value.toLowerCase().startsWith(url.protocol + '//') || !url.hostname))) return { kind: 'blocked', reason: '链接格式无效' };
+  const appAuthority = ['weixin:', 'zoommtg:', 'zoomus:'].includes(url.protocol);
+  const bareAppLaunch = appAuthority && value.toLowerCase() === url.protocol + '//';
+  // Bare app launchers and mailto: (compose without a recipient) are valid URIs.
+  if (url.username || url.password ||
+      (!bareAppLaunch && url.protocol !== 'mailto:' && !value.slice(url.protocol.length)) ||
+      (appAuthority && (!value.toLowerCase().startsWith(url.protocol + '//') || (!url.hostname && !bareAppLaunch)))) return { kind: 'blocked', reason: '链接格式无效' };
   return { kind: 'external', protocol: url.protocol, target: url.href };
 }
 function sourceOrigin(value) {
