@@ -4304,34 +4304,39 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     /** 退化路径：setDevToolsWebContents 不可用时开的独立 devtools 窗口（我们控制不了它的位置）。 */
     _devtoolsDetached: false,
   };
+  const wc = view.webContents;
+  const externalApps = installExternalAppNavigation(wc, { getHost: getMainWindow,
+    allowInternal: target => isDefaultPageWindow(win) && target === homePageUrl() });
+  try {
+    win.dialogs = installDialogs(wc, {
+      changed: pending => {
+        win.pendingDialog = pending;
+        win._dialogStill = null;
+        if (pending) {
+          // Publish immediately: capture must never gate an answer to a blocked page.
+          try { getMainWindow()?.webContents.focus(); } catch {}
+          void captureViewportStill(win).then(still => {
+            if (win.pendingDialog?.requestId !== pending.requestId) return;
+            win._dialogStill = still;
+            broadcastWindowConvs(win.id);
+          });
+        }
+        broadcastWindowConvs(win.id);
+      },
+      answered: record => {
+        if (record.reason === 'agent-policy') win.lastOverriddenDialog = record;
+        else if (record.reason !== 'answer') win.lastAutoDismissedDialog = record;
+      },
+    });
+  } catch (error) {
+    // A rejected runtime must not leave a reusable window without navigation.
+    try { wc.close({ waitForBeforeUnload: false }); } catch {}
+    throw error;
+  }
   windows.set(id, win);
   pageFirstPaint.track(win);
   htmlFullscreen.track(win);
   proxyRefresh.track(win, { url: String(url || ''), post: !!navigationOptions?.postData });
-
-  const wc = view.webContents;
-  const externalApps = installExternalAppNavigation(wc, { getHost: getMainWindow,
-    allowInternal: target => isDefaultPageWindow(win) && target === homePageUrl() });
-  win.dialogs = installDialogs(wc, {
-    changed: pending => {
-      win.pendingDialog = pending;
-      win._dialogStill = null;
-      if (pending) {
-        // Publish immediately: capture must never gate an answer to a blocked page.
-        try { getMainWindow()?.webContents.focus(); } catch {}
-        void captureViewportStill(win).then(still => {
-          if (win.pendingDialog?.requestId !== pending.requestId) return;
-          win._dialogStill = still;
-          broadcastWindowConvs(win.id);
-        });
-      }
-      broadcastWindowConvs(win.id);
-    },
-    answered: record => {
-      if (record.reason === 'agent-policy') win.lastOverriddenDialog = record;
-      else if (record.reason !== 'answer') win.lastAutoDismissedDialog = record;
-    },
-  });
   win.navigation = createNavigation(wc, {
     enabled: () => win._bootstrapDone && !isDefaultPageWindow(win),
     changed: state => {
@@ -4647,9 +4652,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-frame-finish-load", () => releasePresentedPlayback(win));
 
   // Chromium reports Ctrl+wheel intent; the renderer owns the menu's zoom ladder.
-  // Electron >=44 supports manual mode; older runtimes still report wheel intent
-  // via zoom-changed. Never make tab creation depend on this optional API.
-  if (typeof wc.setZoomMode === "function") wc.setZoomMode("manual");
+  // Electron >=44 supports isolated mode: apply page zoom normally, scoped to this
+  // webContents. Older runtimes still report wheel intent via zoom-changed.
+  // Never make tab creation depend on this optional API.
+  if (typeof wc.setZoomMode === "function") wc.setZoomMode("isolated");
   const zoomShortcut = (direction) => {
     if (!["in", "out", "reset"].includes(direction)) return;
     const groupKey = presentingConvKeyForWindow(win.id);
