@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bug, GitBranch, Info, Lock, RefreshCw } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
+import RequestCaptureMenuItem from "./RequestCaptureMenuItem.jsx";
 import "./ConversationHeaderMenu.css";
 
 const ITEM_ICON_PX = 14;
 
 /**
- * 对话 header 的 ⋯ 菜单：当前对话的本地操作（区别于 page 级 nav）。
+ * 对话 header 的 ⋯ 菜单：当前对话的操作（区别于 page 级 nav）。
  *
  * Items（按需可见）：
  *  - 对话信息（always）→ 调 onOpenInfo
@@ -131,6 +132,7 @@ export default function ConversationHeaderMenu({
             <Bug size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
             <span>复制诊断资料发给开发者</span>
           </button>
+          <RequestCaptureMenuItem key={conversation.id} conversation={conversation} />
           {canShowUpgrade ? (
             <button
               type="button"

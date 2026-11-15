@@ -41,6 +41,16 @@ export async function readOriginDeviceId() {
  * 由 index.js 在 session 变化时通过 setDesktopApiContext 注入最新 base/token。
  */
 let _desktopApiCtx = null;
+/** Authenticated desktop gateway requests, using the current renderer session. */
+export function fetchDesktopApi(path, init = {}) {
+  const { base, headers } = _desktopApiCtx || {};
+  if (!base || !headers?.Authorization) throw new Error("请先登录后重试");
+  return window.fetch(`${base.replace(/\/$/, '')}${path}`, {
+    ...init,
+    headers: { ...headers, ...init.headers },
+  });
+}
+
 export function setDesktopApiContext(ctx) {
   _desktopApiCtx = ctx && typeof ctx === 'object' ? ctx : null;
   // editor-core 的 hasPreviewApiSupport() 以 _authHeadersFn 是否注入判断"转码后端可用"，

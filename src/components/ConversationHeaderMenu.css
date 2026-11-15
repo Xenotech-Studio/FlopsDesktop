@@ -40,3 +40,13 @@
   right: 0;
   min-width: 200px;
 }
+
+.conv-header-menu-capture-status {
+  max-width: 290px;
+  padding: 2px 12px 8px 34px;
+  color: #737373;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

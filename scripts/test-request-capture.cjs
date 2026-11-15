@@ -1,0 +1,121 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const babel = require('@babel/core');
+const React = require('react');
+const { act } = React;
+const { createRoot } = require('react-dom/client');
+const { JSDOM } = require('jsdom');
+const base = path.resolve(__dirname, '..');
+
+test('conversation ⋯ menu: authenticated contract, authoritative states, errors and cross-conversation races', async () => {
+  const dom = new JSDOM('<main id="root"></main>', { url: 'http://localhost/' });
+  global.window = dom.window;
+  global.document = dom.window.document;
+  global.IS_REACT_ACT_ENVIRONMENT = true;
+  const cache = new Map();
+  function load(file) {
+    if (file.endsWith('.css')) return {};
+    if (cache.has(file)) return cache.get(file).exports;
+    const module = { exports: {} }; cache.set(file, module);
+    const code = babel.transformSync(fs.readFileSync(file, 'utf8'), { filename: file, babelrc: false, configFile: false,
+      presets: [['@babel/preset-env', { targets: { node: 'current' } }], ['@babel/preset-react', { runtime: 'automatic' }]] }).code;
+    vm.runInNewContext(code, { module, exports: module.exports, window, document, console, AbortSignal,
+      setTimeout, clearTimeout, setInterval, clearInterval,
+      require: name => {
+        // Unrelated preview/editor integration; actual desktop auth wrapper is loaded below.
+        if (/flowdoc-editor-core|localSettings|deviceAttribution/.test(name)) return {};
+        return name.startsWith('.') ? load(path.resolve(path.dirname(file), name)) : require(name);
+      },
+    }, { filename: file });
+    return module.exports;
+  }
+  const Header = load(path.join(base, 'src/components/ConversationHeaderMenu.jsx')).default;
+  const { setDesktopApiContext } = load(path.join(base, 'src/lib/clientCompat.js'));
+  const { captureStatusText } = load(path.join(base, 'src/lib/requestCapture.js'));
+  setDesktopApiContext({ base: 'https://capture.test/', headers: { Authorization: 'Bearer test', 'X-Flops-Device-Id': 'test-device' } });
+  const calls = [];
+  let reply = async () => ({ enabled: false });
+  window.fetch = async (url, init) => {
+    calls.push({ url, init });
+    const result = await reply(url, init);
+    return { ok: !result.httpError, status: result.httpError || 200, json: async () => result };
+  };
+  const root = createRoot(document.getElementById('root'));
+  const render = (id, encrypted = true) => act(() => root.render(React.createElement(Header, { conversation: { id, encrypted } })));
+  const trigger = () => document.querySelector('[aria-label="当前对话选项"]');
+  const item = () => [...document.querySelectorAll('[role="menuitem"]')].find(n => /原文记录|正在查询/.test(n.textContent));
+  const click = element => act(() => element.click());
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  try {
+    await render('a/b');
+    assert.equal(calls.length, 0, 'closed menu does not fetch');
+    await click(trigger());
+    assert.equal(item().textContent, '开启请求原文记录');
+    assert.equal(calls[0].url, 'https://capture.test/api/conversations/a%2Fb/request-capture');
+    assert.equal(calls[0].init.headers.Authorization, 'Bearer test');
+    assert.equal(calls[0].init.headers['X-Flops-Device-Id'], 'test-device');
+    assert.match(document.body.textContent, /原文加密保存.*1 小时 \/ 200 次 \/ 128 MiB/);
+    assert.match(document.body.textContent, /不支持 LiteLLM/);
+
+    let finish;
+    reply = () => new Promise(resolve => { finish = resolve; });
+    await click(item());
+    assert.equal(item().disabled, true);
+    await click(item());
+    assert.equal(calls.filter(c => c.init.method === 'POST').length, 1);
+    assert.match(calls.at(-1).url, /\/start$/);
+    assert.deepEqual(JSON.parse(calls.at(-1).init.body), { seconds: 3600, max_requests: 200, max_bytes: 134217728 });
+    await click(trigger());
+    await click(trigger());
+    assert.equal(item().disabled, true, 'reopened menu waits for mutation');
+    reply = async () => ({ enabled: true, expires_at: 2000000000, recorded: 1, stored_bytes: 1024, max_requests: 200, max_bytes: 134217728 });
+    await act(async () => finish({ enabled: true }));
+    await settle();
+    assert.equal(item().textContent, '停止请求原文记录');
+    assert.match(document.body.textContent, /到期时间/);
+    reply = async () => ({ enabled: false, last_reason: 'disabled' });
+    await click(item());
+    assert.match(calls.at(-1).url, /\/stop$/);
+    assert.equal(calls.at(-1).init.body, undefined);
+    assert.match(document.body.textContent, /已停止/);
+
+    for (const [httpError, text] of [[401, '登录已失效'], [403, '没有操作权限'], [404, '无权访问'], [409, '无法开启记录'], [503, '存储暂不可用']]) {
+      reply = async () => ({ httpError, detail: 'backend detail' });
+      await click(item());
+      assert.match(document.body.textContent, /状态未知/);
+      assert.ok(document.body.textContent.includes(text));
+      assert.match(document.body.textContent, /backend detail/);
+      assert.equal(item().textContent, '重试读取请求原文记录状态');
+    }
+    reply = async () => ({ unexpected: true });
+    await click(item());
+    assert.match(document.body.textContent, /响应无效/);
+    reply = async () => { throw new Error('network lost'); };
+    await click(item());
+    assert.match(document.body.textContent, /状态未知/);
+    assert.match(document.body.textContent, /network lost/);
+
+    reply = () => new Promise(resolve => { finish = resolve; });
+    await click(item());
+    reply = async () => ({ enabled: false });
+    await render('other');
+    assert.equal(item().textContent, '开启请求原文记录');
+    await act(async () => finish({ enabled: true }));
+    assert.equal(item().textContent, '开启请求原文记录', 'late previous conversation response ignored');
+    assert.match(calls.at(-1).url, /\/other\/request-capture$/);
+    await render('plain', false);
+    assert.equal(item().disabled, true);
+    assert.match(document.body.textContent, /仅加密对话/);
+    assert.match(captureStatusText({ enabled: false, expires_at: 1 }), /已到期/);
+    assert.match(captureStatusText({ enabled: false, recorded: 200, max_requests: 200 }), /次数额度/);
+    assert.match(captureStatusText({ enabled: false, last_reason: 'capacity' }), /容量额度/);
+    assert.equal(window.localStorage.length, 0);
+  } finally {
+    await act(() => root.unmount());
+    dom.window.close();
+    delete global.window; delete global.document; delete global.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
