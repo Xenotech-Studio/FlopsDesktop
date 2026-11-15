@@ -57,7 +57,7 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     assert.equal(calls[0].url, 'https://capture.test/api/conversations/a%2Fb/request-capture');
     assert.equal(calls[0].init.headers.Authorization, 'Bearer test');
     assert.equal(calls[0].init.headers['X-Flops-Device-Id'], 'test-device');
-    assert.match(document.body.textContent, /原文加密保存.*1 小时 \/ 200 次 \/ 128 MiB/);
+    assert.match(document.body.textContent, /原文加密保存.*24 小时 \/ 200 次 \/ 128 MiB/);
     assert.match(document.body.textContent, /不支持 LiteLLM/);
 
     let finish;
@@ -67,7 +67,7 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     await click(item());
     assert.equal(calls.filter(c => c.init.method === 'POST').length, 1);
     assert.match(calls.at(-1).url, /\/start$/);
-    assert.deepEqual(JSON.parse(calls.at(-1).init.body), { seconds: 3600, max_requests: 200, max_bytes: 134217728 });
+    assert.deepEqual(JSON.parse(calls.at(-1).init.body), { seconds: 86400, max_requests: 200, max_bytes: 134217728 });
     await click(trigger());
     await click(trigger());
     assert.equal(item().disabled, true, 'reopened menu waits for mutation');

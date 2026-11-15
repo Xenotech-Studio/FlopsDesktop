@@ -1,6 +1,6 @@
 import { fetchDesktopApi } from "./clientCompat.js";
 
-export const CAPTURE_LIMITS = { seconds: 3600, max_requests: 200, max_bytes: 134217728 };
+export const CAPTURE_LIMITS = { seconds: 86400, max_requests: 200, max_bytes: 134217728 };
 // Survives menu unmount/reopen and conversation switching; never persists capture state.
 const mutations = new Map();
 

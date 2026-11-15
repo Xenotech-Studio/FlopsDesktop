@@ -24,7 +24,7 @@ export default function RequestCaptureMenuItem({ conversation }) {
       if (!mounted.current) return;
       setStatus(next);
       if (action !== undefined) setNotice(action && next.enabled
-        ? "已开启加密原文记录：最多 1 小时 / 200 次 / 128 MiB。"
+        ? "已开启加密原文记录：最多 24 小时 / 200 次 / 128 MiB。"
         : action ? "后端未开启记录，请查看状态。" : next.enabled ? "后端仍显示开启，请刷新核实。" : "已停止记录。");
     } catch (e) {
       if (!mounted.current) return;
@@ -63,7 +63,7 @@ export default function RequestCaptureMenuItem({ conversation }) {
         {status?.expires_at ? <div>到期时间：{new Date(status.expires_at * 1000).toLocaleString()}</div> : null}
         {status?.max_requests ? <div>已记录 {status.recorded} / {status.max_requests} 次 · {(status.stored_bytes / 1048576).toFixed(1)} / {(status.max_bytes / 1048576).toFixed(0)} MiB</div> : null}
         {!conversation.encrypted ? <div>仅加密对话可开启。</div> : null}
-        <div>原文加密保存；默认 1 小时 / 200 次 / 128 MiB。</div>
+        <div>原文加密保存；默认 24 小时 / 200 次 / 128 MiB。</div>
         <div>仅支持已注册的 Responses 通道（Codex / SIWC）；不支持 LiteLLM。</div>
         {notice ? <div>{notice}</div> : null}
         {error ? <div>{error}</div> : null}
