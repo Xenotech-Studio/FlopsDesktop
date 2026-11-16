@@ -153,43 +153,41 @@ def test_failed_exchange_not_replayed_and_codex_receipt_reconciles(flow):
     assert records['codex']['complete_count'] == 1
 
 
-def test_catalog_failure_still_connected(flow):
+def test_catalog_failure_still_connected_and_cli_uses_same_capability(flow, capsys):
+    from python_cli.oauth import main
     manager, _, _, _, _, _, callback, faults, _ = flow
     faults['catalog'] = True
-    result = manager.start('siwc', open_browser=True)
+    def request(path, method, payload, timeout):
+        assert path == '/core/oauth/start' and method == 'POST'
+        return manager.start(payload['provider'], open_browser=payload['open_browser'])
+    result = main(['start', '--provider', 'siwc'], request=request)
     callback('siwc')
     wait_for(lambda: manager.status(result['attempt_id'])['state'] == 'ready')
     assert not manager.status(result['attempt_id'])['directory_ready']
+    assert 'authorization_url' in capsys.readouterr().out
 
 
-def test_native_http_calls_real_core_routes_without_electron(flow, capsys):
+def test_http_cli_calls_real_core_routes_without_electron(flow, monkeypatch, capsys):
     from python_core.shared.service.server import build_handler
     from python_core.shared.service.runtime_service import RuntimeService
+    from python_cli.oauth import main
     manager, _, _, _, _, _, callback, _, _ = flow
     service = object.__new__(RuntimeService)
     service._oauth = manager
     server = ThreadingHTTPServer(('127.0.0.1', 0), build_handler(service))
     thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
     thread.start()
-    def request(action, payload):
-        conn = http.client.HTTPConnection('127.0.0.1', server.server_port)
-        conn.request('POST', '/core/oauth/' + action, body=json.dumps(payload),
-                     headers={'Content-Type': 'application/json'})
-        response = conn.getresponse()
-        assert response.status == 200
-        result = json.loads(response.read())
-        conn.close()
-        return result
+    monkeypatch.setenv('FLOPS_RUNTIME_URL', f'http://127.0.0.1:{server.server_port}')
     try:
         for origin in ('https://evil.invalid', 'null'):
             conn = http.client.HTTPConnection('127.0.0.1', server.server_port)
             conn.request('POST', '/core/oauth/start', body='{"provider":"codex","open_browser":true}',
                          headers={'Origin': origin, 'Content-Type': 'application/json'})
             response = conn.getresponse(); assert response.status == 403; response.read(); conn.close()
-        result = request('start', {'provider': 'codex'})
+        result = main(['start', '--provider', 'codex'])
         callback('codex')
         wait_for(lambda: manager.status(result['attempt_id'])['state'] == 'ready')
-        status = request('status', {'attempt_id': result['attempt_id']})
+        status = main(['status', '--attempt-id', result['attempt_id']])
         assert status['state'] == 'ready'
         output = capsys.readouterr()
         assert 'test-code' not in output.out + output.err
