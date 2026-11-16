@@ -396,15 +396,19 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
 
 /* Electron：Chat/Executer/设置 上移叠在顶栏拖拽区上（tab 可点；用户接受遮挡拖拽条） */
 html.electron-frameless-win .app-content > .tabs,
-html.electron-macos-inset-titlebar .app-content > .tabs {
+html.electron-frameless-win .app-content > .main-mode-bar,
+html.electron-macos-inset-titlebar .app-content > .tabs,
+html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   position: relative;
   z-index: 2;
   -webkit-app-region: no-drag;
 }
-html.electron-frameless-win .app-content > .tabs {
+html.electron-frameless-win .app-content > .tabs,
+html.electron-frameless-win .app-content > .main-mode-bar {
   margin-top: -20px;
 }
-html.electron-macos-inset-titlebar .app-content > .tabs {
+html.electron-macos-inset-titlebar .app-content > .tabs,
+html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   margin-top: -25px;
 }
 
