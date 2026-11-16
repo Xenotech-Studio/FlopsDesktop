@@ -266,6 +266,8 @@ function App() {
   /** 启动恢复中：session 就绪到读完持久化已打开对话之间为 true，期间不渲染欢迎槽位，
    *  避免「先闪一下欢迎页(起头入场动画)再切到已恢复聊天」。恢复完置 false。 */
   const [bootRestoring, setBootRestoring] = useState(true);
+  const [chatRestoreError, setChatRestoreError] = useState("");
+  const [chatRestoreAttempt, setChatRestoreAttempt] = useState(0);
   /** 各已挂载 Panel 是否正在流式回答（tab 右侧 loading，关闭 tab 时随列表修剪） */
   const [panelStreamingById, setPanelStreamingById] = useState({});
   const [panelUnreadById, setPanelUnreadById] = useState({});
@@ -1120,6 +1122,8 @@ function App() {
     if (!session) return;
     let cancelled = false;
     let restoringSelection = true;
+    setBootRestoring(true);
+    setChatRestoreError("");
     pinSelectionIdsRef.current = [];
     const cacheKey = `cache.conversationPins.${session.user_id}`;
     const cached = lsGetJSON(cacheKey, []);
@@ -1128,10 +1132,13 @@ function App() {
     setConversationListState([]);
     setConversationId("");
     const sync = createPinSync({
+      cachedIds: [...pinMetadataRef.current.keys()],
+      cachedCollapsedIds: [...pinMetadataRef.current.values()].filter(c => c.collapsed).map(c => c.id),
       request: async operations => {
         const base = String(session.server_base_url).replace(/\/$/, "");
         const res = await fetch(`${base}/api/user/conversation-pins`, {
           method: operations ? "POST" : "GET",
+          signal: AbortSignal.timeout(12000),
           headers: { Authorization: `Bearer ${session.access_token}`, "Content-Type": "application/json" },
           ...(operations ? { body: JSON.stringify({ operations }) } : {}),
         });
@@ -1155,7 +1162,14 @@ function App() {
         setConversationId(current => reconcilePinTabSelection(current, previousIds, ids, savedId, restoring));
         setWelcomeAdoptedCid(current => ids.includes(current) ? current : "");
       },
-      onError: error => setError(error?.message || String(error)),
+      onError: error => {
+        if (cancelled) return;
+        const message = error?.name === "TimeoutError"
+          ? "加载已打开的对话超时（12 秒），请稍后重试。"
+          : error?.message || String(error);
+        if (restoringSelection) setChatRestoreError(message);
+        else setError(message);
+      },
     });
     pinSyncRef.current = sync;
     (async () => {
@@ -1170,16 +1184,13 @@ function App() {
       if (cancelled) return;
       legacy.forEach(c => { if (!pinMetadataRef.current.has(c.id)) pinMetadataRef.current.set(c.id, c); });
       const localCollapsedIds = [...pinMetadataRef.current.values()].filter(c => c.collapsed).map(c => c.id);
-      await sync.start(legacy.map(c => c.id).filter(Boolean), localCollapsedIds);
+      const starting = sync.start(legacy.map(c => c.id).filter(Boolean), localCollapsedIds);
+      await starting;
       restoringSelection = false;
       if (!cancelled) setBootRestoring(false);
     })();
     return () => { cancelled = true; sync.dispose(); if (pinSyncRef.current === sync) pinSyncRef.current = null; };
-  }, [session?.user_id, session?.access_token, session?.server_base_url, coreApi]);
-
-  useEffect(() => {
-    if (session && pinSyncRef.current) lsSetJSON(`cache.conversationPins.${session.user_id}`, conversationList);
-  }, [session, conversationList]);
+  }, [session?.user_id, session?.access_token, session?.server_base_url, coreApi, chatRestoreAttempt]);
 
   /**
    * 持久化当前活跃对话 id（供下次启动恢复选中态）。仅在非空时写入——不在 conversationId 为 ""
@@ -2952,6 +2963,8 @@ function App() {
               welcomeAdoptedCid={welcomeAdoptedCid}
               welcomeSlotInstance={welcomeSlotInstance}
               bootRestoring={bootRestoring}
+              restoreError={chatRestoreError}
+              onRetryRestore={() => setChatRestoreAttempt(attempt => attempt + 1)}
               onWelcomeConversationCreated={handleWelcomeConversationCreated}
               selectedProject={selectedProject}
               setSelectedProject={setSelectedProject}

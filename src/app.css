@@ -8584,6 +8584,71 @@ html[data-theme="dark"] .cobrowser-settings-restart {
   animation: none;
 }
 
+.chat-restore-state {
+  align-items: center;
+  justify-content: center;
+}
+.chat-restore-state__content {
+  max-width: 560px;
+  padding: 32px;
+  text-align: center;
+  color: var(--dt-text, #262626);
+}
+.chat-restore-state__content h2 { font-size: 20px; }
+.chat-restore-state__content p { overflow-wrap: anywhere; }
+.chat-restore-state__content button {
+  padding: 8px 18px;
+  border: 1px solid var(--color-border-strong, #888);
+  border-radius: 8px;
+  color: inherit;
+  background: var(--dt-raised, #fff);
+  cursor: pointer;
+}
+
+
+.chat-startup {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 22px;
+  margin-bottom: 30px;
+  animation: chat-startup-enter 420ms ease-out both;
+}
+.chat-startup__bubble {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 72px;
+  height: 58px;
+  border: 1.5px solid currentColor;
+  border-radius: 22px 22px 22px 7px;
+}
+.chat-startup__bubble span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: chat-startup-dot 1500ms ease-in-out infinite;
+}
+.chat-startup__bubble span:nth-child(2) { animation-delay: 160ms; }
+.chat-startup__bubble span:nth-child(3) { animation-delay: 320ms; }
+.chat-startup__brand { font-size: 24px; font-weight: 600; letter-spacing: -0.7px; }
+.chat-restore-state__content h2 { font-size: 16px; font-weight: 500; }
+.chat-restore-state__content p { font-size: 13px; opacity: 0.65; line-height: 1.7; }
+@keyframes chat-startup-enter {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes chat-startup-dot {
+  0%, 60%, 100% { opacity: 0.3; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-5px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-startup, .chat-startup__bubble span { animation: none; }
+}
+
 /* Layout only: keep the mode capsule positioned safely below narrow-window controls. */
 .main-mode-bar {
   display: flex;

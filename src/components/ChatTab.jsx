@@ -98,6 +98,8 @@ export default function ChatTab({
   welcomeAdoptedCid = "",
   welcomeSlotInstance = 0,
   bootRestoring = false,
+  restoreError = "",
+  onRetryRestore,
   onWelcomeConversationCreated,
   /**
    * 项目选中态由 App(index.js) 持有：全局顶栏（Chat/Docs/设置 行）在选中项目时要替换成
@@ -840,7 +842,7 @@ export default function ChatTab({
   /* B1：欢迎槽位渲染条件：要么欢迎面板已适配 cid（panelId 是 cid），要么 conversationList 为空（panelId 仍为 ""）。
      bootRestoring 期间（启动恢复已打开对话中）先不渲染欢迎槽位，避免闪现欢迎页 + 起头入场动画。 */
   const showWelcomeSlot =
-    !bootRestoring && (Boolean(welcomeAdoptedCid) || conversationList.length === 0);
+    !restoreError && !bootRestoring && (Boolean(welcomeAdoptedCid) || conversationList.length === 0);
   /* 欢迎槽位接管 welcomeAdoptedCid 这条 tab，map 时跳过它 */
   const visibleConvList = welcomeAdoptedCid
     ? conversationList.filter((c) => c.id !== welcomeAdoptedCid)
@@ -874,6 +876,24 @@ export default function ChatTab({
   useEffect(() => {
     globalVoiceAudio.setFocusedConversation(conversationId || "");
   }, [conversationId]);
+
+  if (restoreError || bootRestoring) {
+    return (
+      <div className="chat-tab-layout chat-restore-state" style={hidden ? { display: "none" } : undefined}>
+        <div className="chat-restore-state__content" role={restoreError ? "alert" : "status"} aria-live="polite" aria-busy={!restoreError}>
+          {!restoreError && (
+            <div className="chat-startup" aria-hidden="true">
+              <div className="chat-startup__bubble"><span /><span /><span /></div>
+              <span className="chat-startup__brand">Flops</span>
+            </div>
+          )}
+          <h2>{restoreError ? "无法加载对话" : "正在恢复对话"}</h2>
+          <p>{restoreError || "你的对话，即将就绪"}</p>
+          {restoreError && <button type="button" onClick={onRetryRestore}>重新加载</button>}
+        </div>
+      </div>
+    );
+  }
 
   // 始终用同一棵布局（chat-tab-layout）；conversationList 为空时仅渲染欢迎槽位（无 conversation bar）
   return (

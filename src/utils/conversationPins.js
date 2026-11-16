@@ -52,8 +52,8 @@ export function projectPinState(state, operations) {
   return { conversation_ids: ids, collapsed_ids: ids.filter(id => collapsed.has(id)), collapse_initialized: initialized };
 }
 
-export function createPinSync({ request, onChange, onError }) {
-  let state = { conversation_ids: [], seq: -1 };
+export function createPinSync({ request, onChange, onError, cachedIds = [], cachedCollapsedIds = [] }) {
+  let state = { conversation_ids: [...cachedIds], collapsed_ids: [...cachedCollapsedIds], seq: -1 };
   let pending = [];
   let ready = false;
   let sending = false;
@@ -63,11 +63,12 @@ export function createPinSync({ request, onChange, onError }) {
     const projected = projectPinState(state, pending.flat());
     onChange(projected.conversation_ids, state.seq, projected.collapsed_ids, projected.collapse_initialized);
   };
+  const validFrame = frame => frame && Number.isSafeInteger(frame.seq) && frame.seq >= 0 &&
+    Array.isArray(frame.conversation_ids) && frame.conversation_ids.every(id => typeof id === 'string' && id) &&
+    (!('collapsed_ids' in frame) || (Array.isArray(frame.collapsed_ids) &&
+      frame.collapsed_ids.every(id => typeof id === 'string' && id)));
   const receive = frame => {
-    if (disposed || !frame || !Number.isSafeInteger(frame.seq) || frame.seq <= state.seq ||
-        !Array.isArray(frame.conversation_ids) || !frame.conversation_ids.every(id => typeof id === 'string' && id)) return;
-    if ('collapsed_ids' in frame && (!Array.isArray(frame.collapsed_ids) ||
-        !frame.collapsed_ids.every(id => typeof id === 'string' && id))) return;
+    if (disposed || !validFrame(frame) || frame.seq <= state.seq) return;
     state = { ...frame, conversation_ids: [...new Set(frame.conversation_ids)] };
     emit();
   };
@@ -96,19 +97,23 @@ export function createPinSync({ request, onChange, onError }) {
   return {
     receive,
     async start(legacyIds = [], legacyCollapsedIds = []) {
+      if (cachedIds.length) emit(); // Render account cache while the authoritative snapshot is in flight.
       try {
         let frame = await request();
         if (disposed) return;
+        if (!validFrame(frame)) throw new Error('已打开对话接口返回了无效数据，请重试。');
         if (!frame.initialized && legacyIds.length) {
           frame = await request([{ op: 'initialize', conversation_ids: legacyIds }]);
         }
         if (disposed) return;
+        if (!validFrame(frame)) throw new Error('已打开对话接口返回了无效数据，请重试。');
         // Only a device with saved collapsed tabs claims migration. Empty mobile state
         // must not consume the desktop's one-time migration opportunity.
         if (!Array.isArray(frame.collapsed_ids) && legacyCollapsedIds.length) {
           frame = await request([{ op: 'initialize_collapsed', collapsed_ids: legacyCollapsedIds }]);
         }
         if (disposed) return;
+        if (!validFrame(frame)) throw new Error('已打开对话接口返回了无效数据，请重试。');
         receive(frame);
       } catch (error) { if (!disposed) onError(error); }
       if (!disposed) { ready = true; void drain(); }

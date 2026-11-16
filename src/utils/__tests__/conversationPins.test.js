@@ -236,3 +236,32 @@ test('old-schema bootstrap keeps migration seeds distinguishable until server co
   sync.receive({ ...frame(['a'], 3), collapsed_ids: [] });
   assert.deepEqual(views[views.length - 1], { collapsed: [], initialized: true });
 });
+
+
+test('cached tabs render during blocked bootstrap and survive failure without writes', async () => {
+  const initial = deferred(), views = [], errors = [], calls = [];
+  const sync = createPinSync({ cachedIds: ['cached'], cachedCollapsedIds: ['cached'],
+    request: ops => { calls.push(ops); return initial.promise; },
+    onChange: (ids, seq, collapsed) => views.push({ ids, seq, collapsed }),
+    onError: error => errors.push(error),
+  });
+  const starting = sync.start();
+  assert.deepEqual(views.at(-1), { ids: ['cached'], seq: -1, collapsed: ['cached'] });
+  initial.reject(new Error('timeout'));
+  await starting;
+  assert.equal(errors.length, 1);
+  assert.deepEqual(calls, [undefined]);
+  assert.deepEqual(views.at(-1).ids, ['cached']);
+  sync.receive({ ...frame([], 1), collapsed_ids: [] });
+  assert.deepEqual(views.at(-1).ids, [], 'server clearing remains authoritative');
+});
+
+test('invalid bootstrap responses report failure instead of succeeding with an empty list', async () => {
+  for (const response of [{}, { seq: 0 }, { seq: -1, conversation_ids: [] }, { seq: 0, conversation_ids: 'bad' }]) {
+    const c = client(() => Promise.resolve(response));
+    await c.sync.start();
+    assert.equal(c.errors.length, 1);
+    assert.match(c.errors[0].message, /无效数据/);
+    assert.equal(c.views.length, 0);
+  }
+});
