@@ -38,8 +38,6 @@ export default function CobrowserDialog({ dialog, onAnswer, active = true, block
     document.addEventListener('keydown', key);
     return () => document.removeEventListener('keydown', key);
   }, [active, blocked, alert]);
-  let origin = '网页对话框';
-  try { const url = new URL(dialog.url); if (url.host) origin = `来自 ${url.origin} 的网页对话框`; else if (url.protocol === 'file:') origin = '本地文件的网页对话框'; } catch {}
   return <div className="cobrowser-jsdialog" data-dialog-request-id={dialog.requestId} role="alertdialog" aria-modal="true" aria-labelledby={label} aria-describedby={description}>
     <form className="cobrowser-jsdialog-card" ref={card} tabIndex={-1} onSubmit={event => { event.preventDefault(); void answer(true); }}>
       <div className="cobrowser-jsdialog-title" id={label}>{alert ? '页面提示' : prompt ? '页面请求输入' : '页面请求确认'}</div>
@@ -50,7 +48,6 @@ export default function CobrowserDialog({ dialog, onAnswer, active = true, block
         <button type="submit" className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary" disabled={busy}>确定</button>
       </div>
       {error && <p role="status">{error}</p>}
-      <p className="cobrowser-jsdialog-hint">{origin}</p>
     </form>
   </div>;
 }

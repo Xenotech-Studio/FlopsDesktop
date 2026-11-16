@@ -1,0 +1,135 @@
+.cobrowser-jsdialog {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(17, 24, 39, 0.34);
+  backdrop-filter: blur(2px);
+}
+.cobrowser-jsdialog-card {
+  animation: cobrowser-jsdialog-in 0.14s ease-out;
+}
+/* External reference admission should feel immediate; keep other dialogs unchanged. */
+.cobrowser-jsdialog-card.cobrowser-external-reference-card {
+  animation-duration: 0.06s;
+}
+@keyframes cobrowser-jsdialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+}
+/* tabIndex={-1} 是为了让弹窗出现时能把焦点落进来（Tab 可达两个按钮、读屏正确播报）。
+   但它自身不该显示焦点环 —— 那是给键盘导航到的元素看的，容器只是个落脚点。 */
+.cobrowser-jsdialog-card:focus {
+  outline: none;
+}
+.cobrowser-jsdialog-card {
+  max-width: 420px;
+  width: 100%;
+  padding: 16px 18px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  background: var(--color-bg, #fff);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+}
+.cobrowser-jsdialog-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-strong, #171717);
+}
+.cobrowser-jsdialog-msg {
+  margin: 8px 0 14px;
+  /* 这是用户要据以做决定的那句话，13px 在模态里偏小。 */
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--color-text, #404040);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 40vh;
+  overflow: auto;
+}
+.cobrowser-jsdialog-input {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0 0 16px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color, #777);
+  border-radius: 6px;
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  font: inherit;
+}
+.cobrowser-jsdialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.cobrowser-jsdialog-btn {
+  padding: 5px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  background: var(--color-bg, #fff);
+  color: var(--color-text, #404040);
+  font-size: 12px;
+  cursor: pointer;
+}
+.cobrowser-jsdialog-btn:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+.cobrowser-jsdialog-btn--primary {
+  border-color: #4f8cff;
+  background: #4f8cff;
+  color: #fff;
+}
+.cobrowser-jsdialog-btn--primary:hover {
+  background: #3f7bee;
+}
+/* Native JavaScript cards reuse the shared controls without changing other cards. */
+.cobrowser-jsdialog[data-dialog-request-id] .cobrowser-jsdialog-card {
+  border-radius: var(--cobrowser-corner, var(--cowriter-doc-pane-radius, 27px));
+  min-width: 0;
+  padding: calc(var(--space-content, 16px) * 1.5)
+    clamp(calc(var(--space-content, 16px) * 1.25), 6%, calc(var(--space-content, 16px) * 1.5));
+}
+.cobrowser-jsdialog[data-dialog-request-id] .cobrowser-jsdialog-msg {
+  margin: calc(var(--space-content, 16px) * 0.75) 0 var(--space-content, 16px);
+}
+.cobrowser-jsdialog[data-dialog-request-id] .cobrowser-jsdialog-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: calc(var(--space-content, 16px) * 1.5);
+}
+.cobrowser-jsdialog[data-dialog-request-id] .cobrowser-jsdialog-input {
+  margin-bottom: 0;
+  color: var(--color-text);
+  background: var(--color-bg);
+  border-color: var(--color-border-strong);
+}
+.cobrowser-jsdialog[data-dialog-request-id] .cobrowser-jsdialog-btn {
+  border-radius: 999px;
+  min-width: 64px;
+  padding: 7px 16px;
+}
+.cobrowser-jsdialog[data-dialog-request-id] .cobrowser-jsdialog-btn--primary {
+  border-color: #000;
+  background: #000;
+  color: #fff;
+}
+.cobrowser-jsdialog[data-dialog-request-id] .cobrowser-jsdialog-btn--primary:hover {
+  border-color: #262626;
+  background: #262626;
+}
+html[data-theme="dark"] .cobrowser-jsdialog[data-dialog-request-id] .cobrowser-jsdialog-btn--primary {
+  border-color: #fff;
+  background: #fff;
+  color: #000;
+}
+html[data-theme="dark"] .cobrowser-jsdialog[data-dialog-request-id] .cobrowser-jsdialog-btn--primary:hover {
+  border-color: #e5e5e5;
+  background: #e5e5e5;
+}

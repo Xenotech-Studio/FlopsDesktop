@@ -43,7 +43,7 @@ const {
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { HistoryStore } = require('./cobrowserHistory');
 const { bindHistory } = require('./cobrowserHistoryNavigation');
-const { installExternalAppNavigation, handleExternalAppPermission } = require('./cobrowserExternalApps');
+const { installExternalAppNavigation, handleExternalAppPermission, classifyExternalUrl } = require('./cobrowserExternalApps');
 const { createNavigation, navigationOverlay, navigationFailure } = require('./cobrowserNavigation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installPageNavigationRelay, installFrameNavigation, NAVIGATION_BINDING } = require('./pageNavigationRelay');
@@ -3718,6 +3718,7 @@ function applyBounds() {
   applyChromeBounds(chromeRect);
   htmlFullscreen.raise(); // Native-fullscreen shell: page covers every auxiliary view.
   embeddedPrivateBrowser?.reconcile();
+  require('./cobrowserExternalAppSurface').syncExternalAppSurface(getMainWindow());
 }
 
 // ── 广播 ─────────────────────────────────────────────────────────────────────
@@ -4213,7 +4214,7 @@ function popupNavigationOptions({ referrer, postBody }) {
   };
 }
 
-function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true }) {
+function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
   if (!mainWin) throw new Error("main window not available");
@@ -4311,6 +4312,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
 
   const wc = view.webContents;
   const externalApps = installExternalAppNavigation(wc, { getHost: getMainWindow,
+    getNavigation: () => win.navigation,
+    getPresentation: () => { const conv = presentingConvForWindow(win.id);
+      return conv && !win._castHosted ? { bounds: roundRect(conv.bounds), view } : null; },
     allowInternal: target => isDefaultPageWindow(win) && target === homePageUrl() });
   win.dialogs = installDialogs(wc, {
     changed: pending => {
@@ -4333,10 +4337,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     },
   });
   win.navigation = createNavigation(wc, {
+    externalProtocol: url => classifyExternalUrl(url).kind !== 'web',
     enabled: () => win._bootstrapDone && !isDefaultPageWindow(win),
     changed: state => {
       win.documentLoading = state.loading;
-      if (navigationOverlay(state) || state.status === 'cancelled') {
+      if (navigationOverlay(state) || state.status === 'cancelled' || state.externalHandoff) {
         pageFirstPaint.cancel(win);
         newtabHandoff.cancel(win);
         win._dialogStill = null;
@@ -4350,6 +4355,16 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       queueMicrotask(() => { if (!wc.isDestroyed()) { applyBounds(); broadcastWindowConvs(id); } });
     },
   });
+  if (externalPopupOwner) win.navigation.ownPopup({ close: () => {
+    const opener = windows.get(externalPopupOwner.openerId);
+    if (!opener || opener.view.webContents !== externalPopupOwner.opener ||
+        !opener.navigation.sameIdentity(externalPopupOwner.document)) return;
+    for (const conv of convs.values()) {
+      if (conv.activeWindowId === id && conv.windowIds.includes(opener.id)) conv.activeWindowId = opener.id;
+      if (conv.agentWindowId === id) conv.agentWindowId = opener.id;
+    }
+    destroyWindow(id, { forget: true });
+  } });
   cobrowserProxy.trackPage(wc, id);
   const refreshIconBytes = (pageUrl, urls) => {
     invalidatePageIcons(pageUrl, urls);
@@ -4514,6 +4529,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
         }
         const ownerKey = groupKeyOf(win.ownerConversationId);
         const origin = agentJustActed(convs.get(ownerKey)) ? "agent" : "user";
+        const openerDocument = win.navigation.identity();
+        const inheritExternalInput = externalApps.popupInput();
         return {
           action: "allow",
           outlivesOpener: true,
@@ -4528,6 +4545,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 url: openUrl || "about:blank",
                 passive: true,
                 popupOptions: options,
+                externalPopupOwner: { openerId: win.id, opener: wc, document: openerDocument },
                 navigationOptions: popupNavigationOptions(details),
                 recordHistory: win.recordHistory !== false,
               });
@@ -4538,6 +4556,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
               const active = origin === "agent" || details.disposition !== "background-tab";
               attachWindowToConv(win.ownerConversationId, child.id, { active, origin, insertAfter: globalWindowId(win.id) });
               broadcastConvState(ownerKey);
+              inheritExternalInput(child.view.webContents);
               return child.view.webContents;
             } catch (error) {
               console.warn("[browser] popup creation failed", error?.message || "unknown error");
@@ -4615,7 +4634,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // 保守：多补一次是幂等空转，漏补一次就是 window.flops 不存在 / 弹原生 alert。
   wc.on("did-start-navigation", (details) => {
     const d = details && typeof details === "object" ? details : {};
-    if (d.isMainFrame === false || d.isSameDocument) return;
+    if (d.isMainFrame === false || d.isSameDocument || classifyExternalUrl(d.url).kind !== 'web') return;
     refreshIconBytes(win._faviconPageUrl || win.url, [...(win.faviconUrls || []), ...(win.iconCandidates || [])]);
     // Retain a known icon on reload, not on another document (even same origin).
     try {
@@ -4638,11 +4657,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-navigate-in-page", onNav);
   wc.on("did-navigate-in-page", () => wc.send("browser:requestIcons"));
   wc.on("did-start-loading", () => {
-    if (wc.isLoadingMainFrame()) win.documentLoading = true;
+    win.documentLoading = win._bootstrapDone ? !!win.navigation.snapshot().loading : wc.isLoadingMainFrame();
     onNav();
   });
-  wc.on("did-stop-loading", () => { win.documentLoading = false; onNav(); });
-  wc.on("did-finish-load", () => { win.documentLoading = false; onNav(); });
+  wc.on("did-stop-loading", () => { win.documentLoading = !!win.navigation.snapshot().loading; onNav(); });
+  wc.on("did-finish-load", () => { win.documentLoading = !!win.navigation.snapshot().loading; onNav(); });
   wc.on("dom-ready", () => releasePresentedPlayback(win));
   wc.on("did-frame-finish-load", () => releasePresentedPlayback(win));
 

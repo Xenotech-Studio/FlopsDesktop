@@ -1,11 +1,11 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Flops · 在本机打开 App</title><link rel="stylesheet" href="cobrowser-external-app.css"></head>
-<body><main role="alertdialog" aria-modal="true" aria-labelledby="title" aria-describedby="explanation">
-<h1 id="title">在本机打开 App</h1><p id="explanation">网页请求调用此 Mac 上已注册的应用。仅本次确认有效。</p>
-<dl><dt>发起网页来源</dt><dd id="source"></dd><dt>当前页面</dt><dd id="page"></dd><dt>协议</dt><dd id="protocol"></dd><dt>目标链接</dt><dd id="target" dir="ltr"></dd></dl>
+<link rel="stylesheet" href="cobrowser-dialog-shared.css"><title>Flops · 在本机打开 App</title><link rel="stylesheet" href="cobrowser-external-app.css"></head>
+<body><img id="viewport-still" alt=""><div class="cobrowser-jsdialog" data-dialog-request-id="external-app"><main class="cobrowser-jsdialog-card" role="alertdialog" aria-modal="true" aria-labelledby="title" aria-describedby="explanation">
+<div class="cobrowser-jsdialog-title" id="title">在本机打开 App</div><p class="cobrowser-jsdialog-msg" id="explanation">网页请求调用此 Mac 上已注册的应用。仅本次确认有效。</p>
+<dl><dt>发起网页来源</dt><dd id="source"></dd><dt id="page-label">当前页面</dt><dd id="page"></dd><dt>协议</dt><dd id="protocol"></dd><dt>目标链接</dt><dd id="target" dir="ltr"></dd></dl>
 <p id="status" role="status" aria-live="polite"></p>
-<footer><button id="cancel" type="button">取消</button><button id="accept" type="button" class="primary">在本机打开</button></footer>
-</main></body></html>
+<footer class="cobrowser-jsdialog-actions"><button id="cancel" class="cobrowser-jsdialog-btn" type="button">取消</button><button id="accept" type="button" class="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary">在本机打开</button></footer>
+</main></div></body></html>

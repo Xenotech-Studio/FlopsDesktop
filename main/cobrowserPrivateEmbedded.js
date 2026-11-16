@@ -40,6 +40,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
   }
   function blocksOrdinary() { const s = presenting(); return !!s && !!groups.get(s.cid)?.selected; }
   function reconcile() {
+    try {
     // Synchronous hide -> bounds -> show transaction, no asynchronous native show.
     // Every delayed callback re-enters here and reads the latest revision/owner.
     const epoch = revision, surface = presenting();
@@ -59,6 +60,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     }
     t.view.setBounds(b);
     if (epoch === revision && g.selected) t.view.setVisible(true);
+    } finally { require('./cobrowserExternalAppSurface').syncExternalAppSurface(getHost()); }
   }
   function changed(cid) { revision++; presentationChanged(); reconcile(); if (cid) publish(cid); }
   async function dispose(cid) {
@@ -134,11 +136,14 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
       throw Error('unavailable');
     }
   }
-  function add(g, url = 'about:blank', popupOptions, navigationOptions) {
+  function add(g, url = 'about:blank', popupOptions, navigationOptions, externalPopupOwner) {
     if (g.closed) return;
     const view = new WebContentsView({ ...(popupOptions?.webContents ? { webContents: popupOptions.webContents } : {}), webPreferences: { session: g.session, sandbox: true, contextIsolation: true, nodeIntegration: false, nodeIntegrationInSubFrames: false, additionalArguments: [DIALOG_FLAG] } });
     const wc = view.webContents;
-    const externalApps = installExternalAppNavigation(wc, { getHost, requests: externalAppRequests });
+    const externalApps = installExternalAppNavigation(wc, { getHost, getNavigation: () => t.navigation, requests: externalAppRequests,
+      getPresentation: () => { const surface = presenting();
+        return g.selected && surface?.cid === g.cid && g.active === t.id && surface.bounds
+          ? { bounds: surface.bounds, view } : null; } });
     const t = { id: crypto.randomUUID(), view, wc, host: null, title: '无痕标签', url: '', recordHistory: false };
     t.dialogs = installDialogs(wc, { runtimeVersion: dialogRuntimeVersion, changed: pending => {
       if (pending) { try { getHost()?.webContents.focus(); } catch {} }
@@ -147,7 +152,13 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
       if (!g.closed && !wc.isDestroyed()) changed(g.cid);
     } });
     g.tabs.set(t.id, t); g.active = t.id; g.selected = true;
-    t.navigation = createNavigation(wc, { changed: () => { if (!g.closed) changed(g.cid); } });
+    t.navigation = createNavigation(wc, { externalProtocol: url => classifyExternalUrl(url).kind !== 'web', changed: () => { if (!g.closed) changed(g.cid); } });
+    if (externalPopupOwner) t.navigation.ownPopup({ close: () => {
+      const opener = g.tabs.get(externalPopupOwner.opener.id);
+      if (opener !== externalPopupOwner.opener || !opener.navigation.sameIdentity(externalPopupOwner.document)) return;
+      if (g.active === t.id) g.active = opener.id;
+      wc.close({ waitForBeforeUnload: false });
+    } });
     const update = () => {
       if (g.closed || wc.isDestroyed()) return;
       t.url = wc.getURL();
@@ -165,6 +176,8 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
       if (g.closed || externalApps.windowOpen(details)) return { action: 'deny' };
       const target = details.url === 'about:blank' || !details.url ? 'about:blank' : webUrl(details.url);
       if (!target) return { action: 'deny' };
+      const openerDocument = t.navigation.identity();
+      const inheritExternalInput = externalApps.popupInput();
       return { action: 'allow', outlivesOpener: true,
         overrideBrowserWindowOptions: { webPreferences: { session: g.session, sandbox: true, contextIsolation: true,
           nodeIntegration: false, nodeIntegrationInSubFrames: false, additionalArguments: [DIALOG_FLAG] } },
@@ -176,7 +189,8 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
               ...(details.referrer ? { httpReferrer: details.referrer } : {}),
               ...(details.postBody ? { postData: details.postBody.data,
                 extraHeaders: `content-type: ${details.postBody.contentType}${details.postBody.boundary ? `; boundary=${details.postBody.boundary}` : ''}` } : {}),
-            });
+            }, { opener: t, document: openerDocument });
+            inheritExternalInput(tab.wc);
             return tab.wc;
           } catch {
             // Electron expects the supplied guest back until it attaches its own

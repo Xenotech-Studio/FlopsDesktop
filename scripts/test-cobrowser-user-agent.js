@@ -1,6 +1,6 @@
 // Run directly with Electron and --user-data-dir=/tmp/flops-probe-<uuid>.
 // Local HTTP fixture only: never reads credentials or starts/connects to core.
-const { app, BrowserWindow, session } = require('electron');
+const { app, BrowserWindow, session, ipcMain } = require('electron');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -11,6 +11,7 @@ assert.ok(profile.startsWith('/tmp/flops-probe-'), 'isolated userData required')
 app.setPath('userData', profile);
 app.setPath('sessionData', profile);
 const root = path.resolve(__dirname, '..');
+require('./cobrowser-ua-test-bootstrap.cjs')(root);
 const file = path.join(root, 'main/browserView.js');
 const probe = new Module(file, module);
 probe.filename = file;
@@ -28,6 +29,8 @@ let server, shell;
 app.on('window-all-closed', () => {});
 setTimeout(() => app.exit(2), 30000).unref();
 app.whenReady().then(async () => {
+  app.dock?.hide();
+  ipcMain.handle('app:getVersion', () => app.getVersion());
   const expected = session.fromPartition('persist:flopsbrowser').getUserAgent().replace(/\sElectron\/[^\s]+/g, '');
   server = http.createServer((req, res) => {
     requests.push({url: req.url, headers: req.headers});
@@ -35,6 +38,17 @@ app.whenReady().then(async () => {
     res.end('<title>UA regression</title><script>fetch("/subresource")</script>');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  for (const ses of [session.defaultSession, session.fromPartition('persist:flopsbrowser')]) {
+    await ses.setProxy({ mode: 'direct' });
+    ses.webRequest.onBeforeRequest((details, callback) => {
+      let allowed = details.url === 'about:blank';
+      try {
+        const url = new URL(details.url);
+        allowed = url.hostname === '127.0.0.1' && url.port === String(server.address().port);
+      } catch {}
+      callback({ cancel: !allowed });
+    });
+  }
   shell = new BrowserWindow({show: false});
   browser.configure({getMainWindow: () => shell, appRoot: root, app});
   const result = await browser.execCommand('navigate', {
