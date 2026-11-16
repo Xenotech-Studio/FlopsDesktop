@@ -1,0 +1,5 @@
+.llm-call-boundary { display: flex; align-items: center; gap: 8px; margin: 10px 0 4px; color: var(--text-secondary, #888); font-size: 11px; }
+.llm-call-boundary-line { flex: 1; border-top: 1px solid currentColor; opacity: .18; }
+.llm-call-boundary button { border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; padding: 3px 0 3px 5px; }
+.llm-call-boundary button:hover { text-decoration: underline; }
+.llm-call-boundary button:focus-visible { outline: 1px solid currentColor; outline-offset: 2px; }

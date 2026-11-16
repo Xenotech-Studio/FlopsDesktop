@@ -1,3 +1,4 @@
+import { ToolCallDetailsContext } from "../flops-chat-ui/ToolBlock/toolCallDetailsContext.js";
 import { injectionText, withoutPersistedInjections } from "../utils/injectionIdentity.mjs";
 import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
 import React, { Fragment, memo, useCallback, useMemo } from "react";
@@ -29,6 +30,7 @@ const MemoToolBlockRenderer = memo(ToolBlockRenderer);
 function arePropsEqual(prev, next) {
   return (
     prev.chatBottomRef === next.chatBottomRef &&
+    prev.showAgentLoopDebug === next.showAgentLoopDebug &&
     prev.chatMessagesScrollRef === next.chatMessagesScrollRef &&
     prev.virtualMessageListRef === next.virtualMessageListRef &&
     prev.conversationDeleted === next.conversationDeleted &&
@@ -79,6 +81,7 @@ function arePropsEqual(prev, next) {
 }
 
 function ChatConversationMessagesInner({
+  showAgentLoopDebug = false,
   chatBottomRef,
   chatMessagesScrollRef,
   virtualMessageListRef,
@@ -189,6 +192,7 @@ function ChatConversationMessagesInner({
       cowriterFromDoc = undefined,
       deferredMarkdownOverride,
       onBlockContextMenu,
+      onBlockDetails,
     ) => {
       if (block.type === "text") {
         const deferredMd =
@@ -270,12 +274,13 @@ function ChatConversationMessagesInner({
       if (block.type === "tool") {
         if (isToolPackageNav(block.tool_name)) {
           return (
-            <div key={`${keyPrefix}-tool-nav-${blockIdx}`} className="tool-package-nav-line">
+            <div key={`${keyPrefix}-tool-nav-${blockIdx}`} className="tool-package-nav-line" onContextMenu={onBlockContextMenu}>
               <ToolPackageNavLineContent name={block.tool_name} args={block.arguments} />
             </div>
           );
         }
         return (
+          <ToolCallDetailsContext.Provider value={onBlockDetails}>
           <MemoToolBlockRenderer
             key={`${keyPrefix}-tool-${blockIdx}`}
             block={block}
@@ -294,6 +299,7 @@ function ChatConversationMessagesInner({
             onOpenSubagentView={onOpenSubagentView}
               onOpenConversation={onOpenConversation}
           />
+          </ToolCallDetailsContext.Provider>
         );
       }
       return null;
@@ -376,6 +382,7 @@ function ChatConversationMessagesInner({
          再 paint 一帧 cowriter 布局——也就是"先对话居中、过一会儿才变成 cowriter 双栏"那个老 bug。 */}
       {!conversationDeleted && !bootLoading && messages.length > 0 ? (
         <VirtualMessageList
+          showAgentLoopDebug={showAgentLoopDebug}
           ref={virtualMessageListRef}
           chatMessagesScrollRef={chatMessagesScrollRef}
           messages={messages}

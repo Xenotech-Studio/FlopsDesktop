@@ -46,6 +46,7 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
   const root = createRoot(document.getElementById('root'));
   const render = (id, encrypted = true) => act(() => root.render(React.createElement(Header, { conversation: { id, encrypted } })));
   const trigger = () => document.querySelector('[aria-label="当前对话选项"]');
+  const more = () => document.querySelector('.conv-header-menu-more');
   const item = () => [...document.querySelectorAll('[role="menuitem"]')].find(n => /原文记录|正在查询/.test(n.textContent));
   const click = element => act(() => element.click());
   const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
@@ -53,12 +54,15 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     await render('a/b');
     assert.equal(calls.length, 0, 'closed menu does not fetch');
     await click(trigger());
+    assert.equal(item(), undefined, 'capture stays out of main menu');
+    assert.equal(calls.length, 0);
+    await click(more());
     assert.equal(item().textContent, '开启请求原文记录');
     assert.equal(calls[0].url, 'https://capture.test/api/conversations/a%2Fb/request-capture');
     assert.equal(calls[0].init.headers.Authorization, 'Bearer test');
     assert.equal(calls[0].init.headers['X-Flops-Device-Id'], 'test-device');
-    assert.match(document.body.textContent, /请求原文以明文存入独立诊断库.*24 小时 \/ 200 次 \/ 128 MiB/);
-    assert.match(document.body.textContent, /不支持 LiteLLM/);
+    assert.doesNotMatch(document.body.textContent, /原文加密保存|MiB|LiteLLM|到期时间/);
+    assert.equal(document.querySelector('.conv-header-menu-capture-feedback'), null);
 
     let finish;
     reply = () => new Promise(resolve => { finish = resolve; });
@@ -70,33 +74,34 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     assert.deepEqual(JSON.parse(calls.at(-1).init.body), { seconds: 86400, max_requests: 200, max_bytes: 134217728 });
     await click(trigger());
     await click(trigger());
+    await click(more());
     assert.equal(item().disabled, true, 'reopened menu waits for mutation');
     reply = async () => ({ enabled: true, expires_at: 2000000000, recorded: 1, stored_bytes: 1024, max_requests: 200, max_bytes: 134217728 });
     await act(async () => finish({ enabled: true }));
     await settle();
     assert.equal(item().textContent, '停止请求原文记录');
-    assert.match(document.body.textContent, /到期时间/);
+    assert.doesNotMatch(document.body.textContent, /到期时间|MiB/);
     reply = async () => ({ enabled: false, last_reason: 'disabled' });
     await click(item());
     assert.match(calls.at(-1).url, /\/stop$/);
     assert.equal(calls.at(-1).init.body, undefined);
-    assert.match(document.body.textContent, /已停止/);
+    assert.equal(item().textContent, '开启请求原文记录');
 
     for (const [httpError, text] of [[401, '登录已失效'], [403, '没有操作权限'], [404, '无权访问'], [409, '无法开启记录'], [503, '存储暂不可用']]) {
       reply = async () => ({ httpError, detail: 'backend detail' });
       await click(item());
       assert.match(document.body.textContent, /状态未知/);
-      assert.ok(document.body.textContent.includes(text));
-      assert.match(document.body.textContent, /backend detail/);
+      assert.ok(document.querySelector('[role="status"]').title.includes(text));
+      assert.match(document.querySelector('[role="status"]').title, /backend detail/);
       assert.equal(item().textContent, '重试读取请求原文记录状态');
     }
     reply = async () => ({ unexpected: true });
     await click(item());
-    assert.match(document.body.textContent, /响应无效/);
+    assert.match(document.querySelector('[role="status"]').title, /响应无效/);
     reply = async () => { throw new Error('network lost'); };
     await click(item());
     assert.match(document.body.textContent, /状态未知/);
-    assert.match(document.body.textContent, /network lost/);
+    assert.match(document.querySelector('[role="status"]').title, /network lost/);
 
     reply = () => new Promise(resolve => { finish = resolve; });
     await click(item());
@@ -125,6 +130,19 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     assert.match(captureStatusText({ enabled: false, recorded: 200, max_requests: 200 }), /次数额度/);
     assert.match(captureStatusText({ enabled: false, last_reason: 'capacity' }), /容量额度/);
     assert.equal(window.localStorage.length, 0);
+    await act(() => document.querySelector('[aria-label="更多对话选项"]').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    assert.equal(more().getAttribute('aria-expanded'), 'false');
+    assert.equal(document.activeElement, more());
+    assert.ok(document.querySelector('.conv-header-menu-dropdown'), 'Escape leaves main menu open');
+    await act(() => more().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+    assert.equal(more().getAttribute('aria-expanded'), 'true');
+    await click(trigger());
+    await click(trigger());
+    await act(() => more().dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })));
+    assert.equal(more().getAttribute('aria-expanded'), 'true', 'hover opens submenu');
+    await act(() => more().dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
+    assert.equal(more().getAttribute('aria-expanded'), 'false', 'pointer leaving closes submenu');
   } finally {
     await act(() => root.unmount());
     dom.window.close();

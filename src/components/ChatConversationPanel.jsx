@@ -1,3 +1,4 @@
+import { mergeDocumentBlocks } from "../utils/mergeCallDocumentBlocks.js";
 import { injectionBlocks, reconcileInjections } from "../utils/injectionIdentity.mjs";
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../utils/inputPresentation.mjs';
 import { cancelAndRefreshInput, isPendingInput } from '../utils/queueCancellation.mjs';
@@ -13,7 +14,6 @@ import { flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import {
-  mergeDocumentBlocks,
   UsageHoverTooltip,
   resolveContextCompressDividerPlacement,
   RegenerateConfirmModal,
@@ -637,6 +637,7 @@ function queueItemClipboardText(item) {
  */
 function ChatConversationPanel({
   panelId,
+  showAgentLoopDebug = false,
   panelRunningTasksById,
   onOpenConversation,
   isActive,
@@ -9031,6 +9032,7 @@ function ChatConversationPanel({
             {messageWindowMeta?.hasOlder ? <ChatSkeleton variant="older" /> : null}
             <ModelVisionContext.Provider value={visionSupported}>
             <ChatConversationMessages
+              showAgentLoopDebug={showAgentLoopDebug}
               chatBottomRef={chatBottomRef}
               chatMessagesScrollRef={chatAreaRef}
               virtualMessageListRef={virtualMessageListRef}

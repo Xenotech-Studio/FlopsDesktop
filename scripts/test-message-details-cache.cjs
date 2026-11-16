@@ -1,0 +1,110 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const babel = require('@babel/core');
+const React = require('react');
+const { act } = React;
+const { createRoot } = require('react-dom/client');
+const { JSDOM } = require('jsdom');
+const base = path.resolve(__dirname, '..');
+function loader() {
+  const cache = new Map();
+  function load(file) {
+    if (file.endsWith('.css')) return {};
+    if (cache.has(file)) return cache.get(file).exports;
+    const module = { exports: {} }; cache.set(file, module);
+    const code = babel.transformSync(fs.readFileSync(file, 'utf8'), { filename: file, babelrc: false, configFile: false,
+      presets: [['@babel/preset-env', { targets: { node: 'current' } }], ['@babel/preset-react', { runtime: 'automatic' }]] }).code;
+    vm.runInNewContext(code, { module, exports: module.exports, window, document, console, setTimeout, clearTimeout,
+      require: name => name.startsWith('.') ? load(path.resolve(path.dirname(file), name)) : require(name) }, { filename: file });
+    return module.exports;
+  }
+  return rel => load(path.join(base, rel));
+}
+const call = patch => ({ prompt_tokens: 1000, completion_tokens: 9000, total_tokens: 10000,
+  cached_tokens: 100, cache_hit_rate: 0, cache_creation_input_tokens: null, model: 'owner:siwc/model',
+  thinking_time_ms: 123, text_generation_ms: 456, cost: 1.25, ...patch });
+const assistant = (id, llm, more = {}) => ({ _msg_id: id, role: 'assistant', content: id,
+  reasoning_content: 'reasoning ' + id, reasoning_seconds: 1.5, metadata: llm === undefined ? {} : { llm }, ...more });
+const value = (scope, label) => [...scope.querySelectorAll('dt')].find(n => n.textContent === label)?.nextElementSibling?.textContent;
+
+test('real modal portal and transform: precise cache ratios, unknown tokens, per-call association and refreshed snapshots', async () => {
+  const dom = new JSDOM('<main id="root"></main>', { url: 'http://localhost/' });
+  const previous = { window: global.window, document: global.document, act: global.IS_REACT_ACT_ENVIRONMENT };
+  global.window = dom.window; global.document = dom.window.document; global.IS_REACT_ACT_ENVIRONMENT = true;
+  const load = loader(), Modal = load('src/components/MessageDetailsModal.jsx').default;
+  const { rawMessagesToLocal, serverMessageToLocal } = load('src/utils/messageTransform.js');
+  const root = createRoot(document.getElementById('root'));
+  const show = message => act(() => root.render(React.createElement(Modal, { open: true, onClose() {}, message })));
+  try {
+    for (const [patch, expected] of [
+      [{ prompt_tokens: 210105, cached_tokens: 84608 }, '40.3%'],
+      [{}, '10.0%'], [{ cached_tokens: 0 }, '0.0%'], [{ cached_tokens: null }, '未知'],
+      [{ cached_tokens: undefined }, '未知'], [{ prompt_tokens: 0 }, '未知'],
+      [{ prompt_tokens: null }, '未知'], [{ prompt_tokens: undefined }, '未知'],
+      [{ prompt_tokens: 1000000, cached_tokens: 1 }, '<0.1%'],
+      ...[-1, 1.5, NaN, Infinity, '100'].flatMap(v => [[{ cached_tokens: v }, '未知'], [{ prompt_tokens: v }, '未知']]),
+    ]) {
+      const llm = call(patch);
+      const message = rawMessagesToLocal([assistant('body', llm)])[0];
+      assert.equal(message.llmCalls[0], llm, 'metadata retains exact values and all cost/parameter fields');
+      await show(message);
+      const card = document.querySelector('.message-details-call');
+      assert.equal(value(card, 'cache 命中率'), expected);
+      assert.equal(value(card, '缓存写入 tokens'), '未知');
+      if (patch.cached_tokens == null && Object.hasOwn(patch, 'cached_tokens')) assert.equal(value(card, '缓存命中 tokens'), '未知');
+      assert.equal(value(card, '输出 tokens'), '9,000');
+      assert.equal(value(card, '合计 tokens'), '10,000');
+      assert.equal(value(card, '思考耗时'), '123 ms');
+      assert.equal(value(card, '正文耗时'), '456 ms');
+      assert.match(document.body.textContent, /reasoning body/);
+    }
+    const first = call({ cached_tokens: 0, cache_creation_input_tokens: 0 });
+    const last = call({ cached_tokens: null, step: 3 });
+    const raw = [assistant('first', first), assistant('missing', undefined), assistant('last', last)];
+    let message = rawMessagesToLocal(raw)[0];
+    assert.equal(message.llmCalls.length, 3);
+    assert.equal(message.llmCalls[0], first); assert.equal(message.llmCalls[2], last);
+    assert.equal(message.llmCalls[2].cached_tokens, null);
+    assert.equal(serverMessageToLocal(raw[2]).llmCalls[0].cached_tokens, null);
+    for (const block of message.blocks) assert.equal(block.llm_index, ['first', 'missing', 'last'].findIndex(id => block.content.includes(id)));
+    await show({ ...message, _llmIndex: 1 });
+    assert.equal(value(document.querySelector('.message-details-call'), 'cache 命中率'), '未知');
+    await show({ ...message, _llmIndex: 0 });
+    assert.equal(value(document.querySelector('.message-details-call'), 'cache 命中率'), '0.0%');
+    assert.equal(value(document.querySelector('.message-details-call'), '缓存写入 tokens'), '0');
+    await act(() => document.querySelector('.message-details-view-toggle').click());
+    assert.equal(value(document.querySelector('.message-details-call--agg'), '缓存命中 tokens'), '未知');
+    assert.equal(value(document.querySelector('.message-details-call--agg'), 'cache 命中率'), '未知');
+    const cards = [...document.querySelectorAll('.message-details-call:not(.message-details-call--agg)')];
+    assert.deepEqual(cards.map(c => value(c, 'cache 命中率')), ['0.0%', '未知', '未知']);
+    // Canonical GET snapshots after completion/cancellation are transformed afresh, never summed with old usage.
+    for (const finish_reason of ['stop', 'cancelled']) {
+      message = rawMessagesToLocal([assistant('first', call({ cached_tokens: 100, finish_reason })),
+        assistant('second', call({ cached_tokens: 200, finish_reason }))])[0];
+      await show(message);
+      assert.equal(value(document.querySelector('.message-details-call--agg'), '缓存命中 tokens'), '300');
+      assert.equal(value(document.querySelector('.message-details-call--agg'), 'cache 命中率'), '15.0%');
+      assert.deepEqual([...document.querySelectorAll('.message-details-call:not(.message-details-call--agg)')].map(c => value(c, 'cache 命中率')), ['10.0%', '20.0%']);
+      await show(rawMessagesToLocal([assistant('first', call({ cached_tokens: null })), assistant('second', call())])[0]);
+      assert.equal(value(document.querySelector('.message-details-call--agg'), '缓存命中 tokens'), '未知');
+    }
+    const withTools = rawMessagesToLocal([
+      assistant('no-stats', undefined, { tool_calls: [{ id: 't', function: { name: 'tool', arguments: '{}' } }] }),
+      { role: 'tool', tool_call_id: 't', content: '{"ok":true}' },
+      { role: 'user', arrival: 'injection', content: 'steer', metadata: { client_msg_id: 'injected' } },
+      assistant('known', call()),
+    ])[0];
+    assert.equal(withTools.llmCalls.length, 2);
+    assert.equal(withTools.blocks.find(b => b.type === 'tool').llm_index, 0);
+    assert.equal(withTools.blocks.find(b => b.type === 'text' && b.content === 'known').llm_index, 1);
+    assert.equal(withTools.blocks.filter(b => b.type === 'user_injection').length, 1);
+    assert.equal(withTools.blocks.find(b => b.type === 'tool').result.ok, true);
+    assert.equal(rawMessagesToLocal([assistant('legacy', undefined)])[0].llmCalls, undefined);
+  } finally {
+    await act(() => root.unmount()); dom.window.close();
+    global.window = previous.window; global.document = previous.document; global.IS_REACT_ACT_ENVIRONMENT = previous.act;
+  }
+});

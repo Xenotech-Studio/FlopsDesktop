@@ -41,12 +41,27 @@
   min-width: 200px;
 }
 
-.conv-header-menu-capture-status {
-  max-width: 290px;
-  padding: 2px 12px 8px 34px;
-  color: #737373;
-  font-size: 11px;
+.conv-header-menu-capture-feedback {
+  max-width: 260px;
+  padding: 4px 12px 8px;
+  color: inherit;
+  font-size: 12px;
   line-height: 1.5;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.conv-header-menu-more-arrow { margin-left: auto; }
+.conv-header-menu-more-arrow.is-left { transform: rotate(180deg); }
+.webpage-header-subtab-dropdown.conv-header-menu-submenu {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  min-width: min(210px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+}
+.conv-header-menu-submenu .webpage-header-subtab-dropdown__item {
+  white-space: normal;
 }

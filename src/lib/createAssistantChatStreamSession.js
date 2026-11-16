@@ -1,5 +1,6 @@
+import { upsertProviderDisplay } from "../utils/providerActivity.mjs";
 import { upsertInjection } from "../utils/injectionIdentity.mjs";
-import { mergeDocumentBlocks } from "../flops-chat-ui";
+import { mergeDocumentBlocks } from "../utils/mergeCallDocumentBlocks.js";
 import { saveDocumentToFlowdoc } from "./flowdocApi.js";
 import {
   mergeToolResultChunk,
@@ -141,6 +142,14 @@ export function createAssistantChatStreamSession({
    *  先回放进 localAssistantBlocks，server 随后发 v2_step_rollback 让 client 丢弃该 partial 再重跑本 step。
    *  Desktop 早先只记日志没回滚 → 投机卡留在 stream 行里，与「按 run 截断后保留的挂起轮气泡 A」重复展示（问题卡出现两份）。 */
   let stepStartBlocksIdx = 0;
+  // A local segment is deliberately not a persisted request identity: the legacy
+  // SSE protocol has no step on deltas. Never match this key to history by ordinal.
+  const streamScope = `${Date.now()}:${Math.random()}`;
+  let segment = 0;
+  let wireCall = null;
+  let wireMeta = null;
+  const ownership = () => ({ ...(wireMeta ? { llm_meta: wireMeta } : {}), llm_call: wireCall || { id: `stream:${streamScope}:${segment}`, confirmed: false, streaming: true } });
+  const belongsToCurrentCall = block => block.llm_call?.id === ownership().llm_call.id;
 
   const syncBlocks = () => {
     finalText = localAssistantBlocks
@@ -164,10 +173,10 @@ export function createAssistantChatStreamSession({
   const appendTextChunk = (chunk) => {
     if (!chunk) return;
     const last = localAssistantBlocks[localAssistantBlocks.length - 1];
-    if (last && last.type === "text") {
+    if (last && last.type === "text" && belongsToCurrentCall(last)) {
       last.content += chunk;
     } else {
-      localAssistantBlocks = [...localAssistantBlocks, { type: "text", content: chunk }];
+      localAssistantBlocks = [...localAssistantBlocks, { type: "text", content: chunk, ...ownership() }];
     }
     syncBlocks();
   };
@@ -175,13 +184,13 @@ export function createAssistantChatStreamSession({
   const appendThinkingChunk = (chunk) => {
     if (!chunk) return;
     const last = localAssistantBlocks[localAssistantBlocks.length - 1];
-    if (last && last.type === "thinking" && !last.closed) {
+    if (last && last.type === "thinking" && !last.closed && belongsToCurrentCall(last)) {
       last.content += chunk;
       syncBlocks();
     } else {
       localAssistantBlocks = [
         ...localAssistantBlocks,
-        { type: "thinking", content: chunk, closed: false, startedAt: Date.now() },
+        { type: "thinking", content: chunk, closed: false, startedAt: Date.now(), ...ownership() },
       ];
       syncBlocks();
     }
@@ -208,7 +217,7 @@ export function createAssistantChatStreamSession({
     const normalizedName = String(toolName || "unknown_tool");
     let updated = false;
     localAssistantBlocks = localAssistantBlocks.map((item) => {
-      if (!updated && item.type === "tool" && item.tool_name === normalizedName && item.status !== "completed") {
+      if (!updated && belongsToCurrentCall(item) && item.type === "tool" && item.tool_name === normalizedName && item.status !== "completed") {
         updated = true;
         const mergedPatch = { ...patch };
         if (patch.status === "completed" && patch.result !== undefined) {
@@ -223,6 +232,7 @@ export function createAssistantChatStreamSession({
         ...localAssistantBlocks,
         {
           type: "tool",
+          ...ownership(),
           tool_name: normalizedName,
           status: patch.status || "running",
           arguments: patch.arguments ?? "",
@@ -235,7 +245,7 @@ export function createAssistantChatStreamSession({
 
   const findLastToolBlockByIndex = (index) => {
     for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
-      if (localAssistantBlocks[i].type === "tool" && localAssistantBlocks[i].index === index) return i;
+      if (belongsToCurrentCall(localAssistantBlocks[i]) && localAssistantBlocks[i].type === "tool" && localAssistantBlocks[i].index === index) return i;
     }
     return -1;
   };
@@ -250,6 +260,7 @@ export function createAssistantChatStreamSession({
         ...localAssistantBlocks,
         {
           type: "tool",
+          ...ownership(),
           index: idx,
           tool_name: name || "",
           status: "pending",
@@ -263,6 +274,38 @@ export function createAssistantChatStreamSession({
   };
 
   function onEvent(eventPayload) {
+    if (disposed) return;
+    const identity = eventPayload?.llm_call;
+    if (identity && typeof identity.request_id === 'string' && identity.request_id
+        && typeof identity.run_id === 'string' && identity.run_id
+        && Number.isInteger(identity.step) && identity.step > 0
+        && Number.isInteger(identity.attempt) && identity.attempt > 0) {
+      runId = identity.run_id;
+      const id = JSON.stringify([identity.run_id, identity.request_id]);
+      if (wireCall?.id !== id) {
+        closeOpenThinking();
+        stepStartBlocksIdx = localAssistantBlocks.length;
+        wireMeta = null;
+        wireCall = { id, step: identity.step, attempt: identity.attempt, confirmed: true, streaming: true };
+      }
+    }
+    if (eventPayload.type === 'llm_call_start') return;
+    if (eventPayload.type === 'llm_call_end') {
+      closeOpenThinking();
+      const meta = eventPayload.metadata?.llm;
+      if (wireCall && meta?.request_id === identity?.request_id && meta?.run_id === identity?.run_id) {
+        wireMeta = meta;
+        localAssistantBlocks = localAssistantBlocks.map(block => belongsToCurrentCall(block) ? { ...block, llm_meta: meta } : block);
+        syncBlocks();
+      }
+      return;
+    }
+    if (eventPayload?.type === 'provider_activity') {
+      localAssistantBlocks = upsertProviderDisplay(localAssistantBlocks, eventPayload, `${eventPayload.run_id || runId || ''}:${ownership().llm_call.id}`)
+        .map(block => block.source === 'provider_projection' && !block.llm_call ? { ...block, ...ownership() } : block);
+      syncBlocks();
+      return;
+    }
     // run_id 就近捕获：v2_run 等事件携带本轮 run_id；记下供上层 park「续到等用户态」的挂起 run。
     if (eventPayload && typeof eventPayload === "object") {
       const rid = eventPayload.run_id != null ? String(eventPayload.run_id) : "";
@@ -344,8 +387,11 @@ export function createAssistantChatStreamSession({
       closeOpenThinking();
       // 本 step 收尾：下一 step 从当前 blocks 末尾起算，供 v2_step_rollback 精确回滚正在重跑的那一 step。
       stepStartBlocksIdx = localAssistantBlocks.length;
+      segment += 1;
     }
     if (eventPayload.type === "v2_step_rollback") {
+      segment += 1;
+      wireCall = null; wireMeta = null;
       // server reload / 挂起恢复重跑当前 step 前发此事件——回滚本 step 已显示的 partial blocks
       //（投机 tool_call 卡 / 进行中的文本），避免重跑重生成的内容与旧 partial 重复（恢复时还会与已落库的
       // 挂起轮气泡 A 重复，正是「问题卡渲染两份」的根因）。回滚到本 step 起点即可，已 step_complete 的历史段不动。
@@ -355,7 +401,23 @@ export function createAssistantChatStreamSession({
       }
       restorePrefillIfBlank();
     }
+    if (eventPayload.type === "llm_attempt_reset") {
+      // Steer discards only this attempt's reasoning. Accepted injections and all
+      // non-thinking blocks survive; this is not the whole-step retry rollback.
+      if (eventPayload.reason === "steer" && eventPayload.scope === "reasoning"
+          && Number.isInteger(stepStartBlocksIdx) && stepStartBlocksIdx >= 0
+          && stepStartBlocksIdx <= localAssistantBlocks.length) {
+        localAssistantBlocks = localAssistantBlocks.filter(
+          (block, index) => index < stepStartBlocksIdx || block.type !== "thinking",
+        );
+        syncBlocks();
+        setStreamStatus("thinking");
+      }
+      return;
+    }
     if (eventPayload.type === "llm_retrying") {
+      segment += 1;
+      wireCall = null; wireMeta = null;
       // Issue #6 companion：server 端 LLM 流中途断开（如 litellm MidStreamFallbackError），
       // 退避后**整步重发**（丢弃重发语义）。复位口径与 v2_step_rollback 相同：回滚到本 step
       // 起点（半截正文/思考/投机工具卡一并丢弃），已 step_complete 的历史段与已完成工具卡不动；
@@ -405,6 +467,8 @@ export function createAssistantChatStreamSession({
       const assistantBlocks = mergeDocumentBlocks(localAssistantBlocks);
       const assistantText = finalText;
       localAssistantBlocks = [];
+      wireCall = null; wireMeta = null;
+      segment += 1;
       stepStartBlocksIdx = 0;
       syncBlocks();
       if (typeof onSendQueueTrigger === "function") {
@@ -498,6 +562,7 @@ export function createAssistantChatStreamSession({
         let targetIdx = -1;
         for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
           if (
+            belongsToCurrentCall(localAssistantBlocks[i]) &&
             localAssistantBlocks[i].type === "tool" &&
             localAssistantBlocks[i].tool_name === toolName &&
             localAssistantBlocks[i].status === "running"
@@ -562,6 +627,7 @@ export function createAssistantChatStreamSession({
         const merged = mergeToolBlockResultForSafetyEvent(null, eventPayload);
         localAssistantBlocks.push({
           type: "tool",
+          ...ownership(),
           tool_name: toolName,
           status: "awaiting_confirmation",
           arguments: reviewArgumentsForSafetyEvent(null, eventPayload),

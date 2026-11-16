@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bug, GitBranch, Info, Lock, RefreshCw } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
-import RequestCaptureMenuItem from "./RequestCaptureMenuItem.jsx";
+import ConversationMoreMenu from "./ConversationMoreMenu.jsx";
 import "./ConversationHeaderMenu.css";
 
 const ITEM_ICON_PX = 14;
@@ -27,6 +27,8 @@ const ITEM_ICON_PX = 14;
 export default function ConversationHeaderMenu({
   conversation,
   hasKUser,
+  showAgentLoopDebug = false,
+  onToggleAgentLoopDebug,
   onOpenInfo,
   onOpenDiag,
   onUpgrade,
@@ -132,7 +134,7 @@ export default function ConversationHeaderMenu({
             <Bug size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
             <span>复制诊断资料发给开发者</span>
           </button>
-          <RequestCaptureMenuItem key={conversation.id} conversation={conversation} />
+          <ConversationMoreMenu conversation={conversation} showAgentLoopDebug={showAgentLoopDebug} onToggleAgentLoopDebug={onToggleAgentLoopDebug} />
           {canShowUpgrade ? (
             <button
               type="button"

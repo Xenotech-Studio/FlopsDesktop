@@ -7,7 +7,6 @@ export default function RequestCaptureMenuItem({ conversation }) {
   const [status, setStatus] = useState(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const mounted = useRef(false);
   const pending = useRef(false);
   const cid = conversation.id;
@@ -23,13 +22,10 @@ export default function RequestCaptureMenuItem({ conversation }) {
         : await changeRequestCapture(cid, action);
       if (!mounted.current) return;
       setStatus(next);
-      if (action !== undefined) setNotice(action && next.enabled
-        ? "已开启请求原文记录；原文以明文存入独立诊断库。"
-        : action ? "后端未开启记录，请查看状态。" : next.enabled ? "后端仍显示开启，请刷新核实。" : "已停止记录。");
+      if (action !== undefined && next.enabled !== action) setError("状态未变更，请重试。");
     } catch (e) {
       if (!mounted.current) return;
       setStatus(null);
-      setNotice("");
       setError(`${action === undefined ? "读取失败" : "操作结果未确认"}：${e.message || "网络异常"}`);
     } finally {
       pending.current = false;
@@ -59,15 +55,11 @@ export default function RequestCaptureMenuItem({ conversation }) {
         <FileText size={14} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
         <span>{busy ? "正在查询或更新记录…" : status === null ? "重试读取请求原文记录状态" : status.enabled ? "停止请求原文记录" : "开启请求原文记录"}</span>
       </button>
-      <div className="conv-header-menu-capture-status" role="status" aria-live="polite">
-        <div>{captureStatusText(status)}</div>
-        {status?.expires_at ? <div>到期时间：{new Date(status.expires_at * 1000).toLocaleString()}</div> : null}
-        {status?.max_requests ? <div>已记录 {status.recorded} / {status.max_requests} 次 · {(status.stored_bytes / 1048576).toFixed(1)} / {(status.max_bytes / 1048576).toFixed(0)} MiB</div> : null}
-        <div>请求原文以明文存入独立诊断库；默认 24 小时 / 200 次 / 128 MiB。</div>
-        <div>仅支持已注册的 Responses 通道（Codex / SIWC）；不支持 LiteLLM。</div>
-        {notice ? <div>{notice}</div> : null}
-        {error ? <div>{error}</div> : null}
-      </div>
+      {error || (!busy && status && /到期|额度/.test(captureStatusText(status))) ? (
+        <div className="conv-header-menu-capture-feedback" role="status" aria-live="polite" title={error || undefined}>
+          {error ? `${status ? "" : "状态未知 · "}${error.split("：")[0]}` : captureStatusText(status).replace("请求原文记录：", "")}
+        </div>
+      ) : null}
     </>
   );
 }

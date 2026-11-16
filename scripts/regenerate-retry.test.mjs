@@ -55,6 +55,7 @@ function environment(task, failReload = false) {
     rawMessagesToLocal: x => x, decryptIncomingMessagesIfNeeded: x => x,
     applyMessageWindowFromApiPayload: () => { scope.messageWindowMeta = { userCountBefore: 282 }; },
     hydrateFromServerConversation: async () => reload(),
+    contextUsage: { acceptEvent: noop, history: noop, finish: noop },
     createAssistantChatStreamSession: () => ({ onEvent: noop, cancelPendingSync: noop }),
   };
   for (const key of ['setConversation','setLoading','setStreaming',
@@ -303,12 +304,12 @@ test('confirmation preserves the edited multimodal content and reference snapsho
 // Preserve message identities through the real converter, including Desktop's
 // CommonJS package boundary (the renderer source itself is an ES module).
 const transformPath = resolve(root, 'src/utils/messageTransform.js');
-const transformSource = readFileSync(transformPath, 'utf8').replace(
-  /(['"])\.\.\/flops-chat-ui\/utils\/mergeDocumentBlocks\.js\1/,
-  JSON.stringify(new URL('../src/flops-chat-ui/utils/mergeDocumentBlocks.js', import.meta.url).href),
-);
-const linkedTransformSource = transformSource.replace(/(['"])\.\/injectionIdentity\.mjs\1/, JSON.stringify(new URL('../src/utils/injectionIdentity.mjs', import.meta.url).href));
-const { rawMessagesToLocal } = await import(`data:text/javascript,${encodeURIComponent(linkedTransformSource)}`);
+function rendererModuleUrl(file) {
+  const source = readFileSync(file, 'utf8').replace(/from\s+(['"])(\.[^'"]+)\1/g,
+    (_match, _quote, relative) => `from ${JSON.stringify(rendererModuleUrl(resolve(dirname(file), relative)))}`);
+  return `data:text/javascript,${encodeURIComponent(source)}`;
+}
+const { rawMessagesToLocal } = await import(rendererModuleUrl(transformPath));
 const listSource = readFileSync(resolve(root, 'src/components/VirtualMessageList.jsx'), 'utf8');
 let replyClick;
 function findReplyClick(node) {

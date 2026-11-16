@@ -1,3 +1,4 @@
+import { selectedCallDetails, callBlocks } from "../utils/llmCallGroups.js";
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useEscClaim } from '../lib/escClaimRegistry.js';
@@ -22,51 +23,55 @@ function extractDisplayText(content) {
   return '';
 }
 
-const fmtInt = (n) => {
-  const v = Number(n);
-  return Number.isFinite(v) ? v.toLocaleString('en-US') : '—';
-};
+const isTokenCount = (n) => typeof n === 'number' && Number.isFinite(n) && Number.isInteger(n) && n >= 0;
+const fmtInt = (n) => isTokenCount(n) ? n.toLocaleString('en-US') : '未知';
 
-/** cache_hit_rate 存的是 0~1 小数；没有该字段时用 cached/prompt 兜底算。 */
+/** Per-call exact input/cache counts are authoritative; legacy rounded rates are not. */
 function cacheHitPct(call) {
-  let rate = null;
-  if (typeof call.cache_hit_rate === 'number') rate = call.cache_hit_rate;
-  else if (Number(call.prompt_tokens) > 0)
-    rate = Number(call.cached_tokens || 0) / Number(call.prompt_tokens);
-  if (rate == null || !Number.isFinite(rate)) return '—';
-  return `${(rate * 100).toFixed(1)}%`;
+  if (!isTokenCount(call.cached_tokens) || !isTokenCount(call.prompt_tokens) || call.prompt_tokens <= 0) return '未知';
+  const percent = (call.cached_tokens / call.prompt_tokens) * 100;
+  if (!Number.isFinite(percent)) return '未知';
+  return percent > 0 && percent < 0.1 ? '<0.1%' : `${percent.toFixed(1)}%`;
 }
 
 function aggregate(calls) {
   const sum = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0 };
   for (const c of calls) {
-    sum.prompt_tokens += Number(c.prompt_tokens || 0);
-    sum.completion_tokens += Number(c.completion_tokens || 0);
-    sum.total_tokens += Number(c.total_tokens || 0);
-    sum.cached_tokens += Number(c.cached_tokens || 0);
+    for (const key of Object.keys(sum)) {
+      sum[key] = isTokenCount(sum[key]) && isTokenCount(c[key]) ? sum[key] + c[key] : null;
+    }
   }
   return sum;
 }
 
-function CallCard({ call, index, total, reasoningSeconds }) {
+export function formatReportedCost(usage) {
+  const ticks = usage?.cost_in_usd_ticks;
+  const cost = Number.isSafeInteger(ticks) && ticks >= 0 ? ticks / 1e10 : typeof usage?.cost_usd === 'number' && Number.isFinite(usage.cost_usd) && usage.cost_usd >= 0 ? usage.cost_usd : null;
+  if (cost === null || !['final', 'partial'].includes(usage?.cost_status)) return '费用未知';
+  return `${usage.cost_status === 'final' ? '实际费用' : '已知部分费用'} $${cost.toFixed(6)}${usage.cost_status === 'partial' ? '（最终费用未确认）' : ''}`;
+}
+
+export function CallCard({ call, index, total, reasoningSeconds }) {
   const hasRequestParams = call.api_base || call.temperature != null || call.max_tokens != null || call.thinking || call.tools_count != null || call.extra_headers != null;
   return (
     <div className="message-details-call">
       <div className="message-details-call-head">
         <span className="message-details-call-title">
-          {total > 1 ? `第 ${call.step ?? index + 1} 次调用` : 'LLM 调用'}
+          {call.usage_scope || (total > 1 ? `第 ${call.step ?? index + 1} 次调用` : 'LLM 调用')}
         </span>
         {call.model ? <span className="message-details-model">{call.model}</span> : null}
       </div>
       <dl className="message-details-kv">
+        {call.usage_scope && <>
+          <div><dt>费用</dt><dd>{formatReportedCost(call)}</dd></div>
+          {[['x_search_calls','搜索调用'],['x_posts_fetched','帖子'],['x_users_fetched','用户资料']].map(([key,label]) => <div key={key}><dt>{label}</dt><dd>{fmtInt(call[key])}</dd></div>)}
+        </>}
         <div><dt>输入 tokens</dt><dd>{fmtInt(call.prompt_tokens)}</dd></div>
         <div><dt>输出 tokens</dt><dd>{fmtInt(call.completion_tokens)}</dd></div>
         <div><dt>合计 tokens</dt><dd>{fmtInt(call.total_tokens)}</dd></div>
         <div><dt>缓存命中 tokens</dt><dd>{fmtInt(call.cached_tokens)}</dd></div>
         <div><dt>cache 命中率</dt><dd>{cacheHitPct(call)}</dd></div>
-        {Number(call.cache_creation_input_tokens) > 0 ? (
-          <div><dt>缓存写入 tokens</dt><dd>{fmtInt(call.cache_creation_input_tokens)}</dd></div>
-        ) : null}
+        <div><dt>缓存写入 tokens</dt><dd>{fmtInt(call.cache_creation_input_tokens)}</dd></div>
         {call.finish_reason ? (
           <div><dt>结束原因</dt><dd className="message-details-mono">{call.finish_reason}</dd></div>
         ) : null}
@@ -142,6 +147,8 @@ function CallCard({ call, index, total, reasoningSeconds }) {
 export default function MessageDetailsModal({ open, onClose, message }) {
   const [viewMode, setViewMode] = useState('single'); // 'single' | 'all'
 
+  useEffect(() => { setViewMode('single'); }, [open, message]);
+
   useEscClaim(open);
   useEffect(() => {
     if (!open) return undefined;
@@ -155,16 +162,14 @@ export default function MessageDetailsModal({ open, onClose, message }) {
   if (!open || !message) return null;
 
   const role = message.role === 'assistant' ? '助手' : message.role === 'user' ? '用户' : message.role;
-  const text = extractDisplayText(message.content);
-  const allCalls = Array.isArray(message.llmCalls) ? message.llmCalls : [];
-  const llmIndex = message._llmIndex != null ? message._llmIndex : null;
-  const hasLlmData = allCalls.length > 0;
-
-  // 单次调用视图：只显示该次调用的数据；整轮视图：显示全部调用
-  const calls = viewMode === 'single' && llmIndex != null && allCalls[llmIndex]
-    ? [allCalls[llmIndex]]
-    : allCalls;
-  const agg = viewMode === 'all' && calls.length > 1 ? aggregate(calls) : null;
+  const hasSelection = message._llmCallId != null || message._llmIndex != null;
+  const single = viewMode === 'single' && hasSelection;
+  const details = selectedCallDetails(single ? message : { ...message, _llmCallId: null, _llmIndex: null });
+  const text = callBlocks(message).length ? details.text : single ? '' : extractDisplayText(message.content);
+  const reasoning = callBlocks(message).length ? details.reasoning : single ? '' : message.reasoning_content;
+  const reasoningSeconds = callBlocks(message).length ? details.seconds : single ? null : message.reasoning_seconds;
+  const calls = callBlocks(message).length ? details.calls : single ? [] : (message.llmCalls || []);
+  const agg = !single && calls.length > 1 ? aggregate(calls) : null;
   const meta = message.metadata && typeof message.metadata === 'object' ? message.metadata : null;
 
   const modal = (
@@ -177,7 +182,7 @@ export default function MessageDetailsModal({ open, onClose, message }) {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="message-details-modal-header">
-          {hasLlmData && (
+          {hasSelection && (
             <button
               type="button"
               className="message-details-view-toggle"
@@ -201,6 +206,9 @@ export default function MessageDetailsModal({ open, onClose, message }) {
         </div>
 
         <div className="message-details-modal-body">
+          {single && (details.missing || !details.identity?.confirmed) ? (
+            <p className="message-details-empty">{details.missing ? '所选调用不在当前快照中。' : details.identity?.streaming ? '流式片段 · 调用身份待确认' : '历史片段 · 调用归属未确认'}</p>
+          ) : null}
           <section className="message-details-section">
             <h3 className="message-details-section-title">消息文本</h3>
             <pre className="message-details-text">{text || '（无文本内容）'}</pre>
@@ -209,12 +217,12 @@ export default function MessageDetailsModal({ open, onClose, message }) {
           <section className="message-details-section">
             <h3 className="message-details-section-title">
               思考内容
-              {message.reasoning_seconds != null && (
-                <span className="message-details-think-time">（{message.reasoning_seconds.toFixed(1)}s）</span>
+              {reasoningSeconds != null && (
+                <span className="message-details-think-time">（{reasoningSeconds.toFixed(1)}s）</span>
               )}
             </h3>
-            {message.reasoning_content ? (
-              <pre className="message-details-text">{message.reasoning_content}</pre>
+            {reasoning ? (
+              <pre className="message-details-text">{reasoning}</pre>
             ) : (
               <p className="message-details-empty">无</p>
             )}
@@ -239,11 +247,13 @@ export default function MessageDetailsModal({ open, onClose, message }) {
                     <dd>{fmtInt(agg.total_tokens)}</dd>
                     <dt>缓存命中 tokens</dt>
                     <dd>{fmtInt(agg.cached_tokens)}</dd>
+                    <dt>cache 命中率</dt>
+                    <dd>{cacheHitPct(agg)}</dd>
                   </dl>
                 </div>
               ) : null}
               {calls.map((call, i) => (
-                <CallCard key={i} call={call} index={i} total={calls.length} reasoningSeconds={message.reasoning_seconds} />
+                <CallCard key={i} call={call} index={i} total={calls.length} reasoningSeconds={calls.length === 1 ? reasoningSeconds : null} />
               ))}
             </section>
           ) : (

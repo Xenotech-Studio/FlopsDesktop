@@ -1,3 +1,4 @@
+import { useAgentLoopDebug } from "../hooks/useAgentLoopDebug.js";
 import { dispatcher, useShortcut, useShortcutScope, useKeymap } from '../shortcuts/store.js';
 import { formatBinding } from '../shortcuts/core.mjs';
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
@@ -310,6 +311,7 @@ export default function ChatTab({
   const [renameTarget, setRenameTarget] = useState(null);
   /** per-会话刷新计数：递增后拼进面板 key，强制重挂载（从服务端重新 boot，卡死自救） */
   const [refreshNonce, setRefreshNonce] = useState({});
+  const { enabledByConversation: agentLoopDebug, toggle: toggleAgentLoopDebug } = useAgentLoopDebug();
   const handleRefreshConversation = useCallback(() => {
     const id = conversationId;
     if (!id) return;
@@ -1225,6 +1227,8 @@ export default function ChatTab({
           {activeConversation ? (
             <ConversationHeaderMenu
               conversation={activeConversation}
+              showAgentLoopDebug={!!agentLoopDebug[activeConversation.id]}
+              onToggleAgentLoopDebug={() => toggleAgentLoopDebug(activeConversation.id)}
               hasKUser={hasKUser}
               onOpenInfo={() => setConversationInfoModalId(activeConversation.id)}
               onOpenDiag={() => setDiagModalOpen(true)}
@@ -1253,6 +1257,7 @@ export default function ChatTab({
             <ChatConversationPanel
               key={`welcome-panel:${refreshNonce[welcomeAdoptedCid] || 0}`}
               panelId={welcomeAdoptedCid || ""}
+              showAgentLoopDebug={!!agentLoopDebug[welcomeAdoptedCid]}
               panelRunningTasksById={panelRunningTasksById}
               onOpenConversation={openOrSelectConversation}
               isActive={welcomeSlotIsActive}
@@ -1325,6 +1330,7 @@ export default function ChatTab({
               <ChatConversationPanel
                 key={`panel:${refreshNonce[c.id] || 0}`}
                 panelId={c.id}
+                showAgentLoopDebug={!!agentLoopDebug[c.id]}
                 panelRunningTasksById={panelRunningTasksById}
               onOpenConversation={openOrSelectConversation}
                 isActive={isActive}

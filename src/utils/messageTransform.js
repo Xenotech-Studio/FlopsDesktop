@@ -1,5 +1,6 @@
+import { historyCallIdentity } from "./llmCallGroups.js";
 import { injectionBlock, upsertInjection } from "./injectionIdentity.mjs";
-import { mergeDocumentBlocks } from "../flops-chat-ui/utils/mergeDocumentBlocks.js";
+import { mergeDocumentBlocks } from "./mergeCallDocumentBlocks.js";
 
 /** 从服务端存的 "Message metadata (not user speech): sent_at=...; ..." 系统消息里解析出 metadata，供下一条 user 使用 */
 export function parseMessageMetadataFromSystemContent(content) {
@@ -79,6 +80,8 @@ function userInjectionToBlock(msg) {
   return injectionBlock(msg);
 }
 
+import { displayActivities } from "./providerActivity.mjs";
+
 export function serverMessageToLocal(msg, inheritedMetadata) {
   if (!msg || typeof msg.role !== "string") return null;
   const role = msg.role;
@@ -103,7 +106,7 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
     return {
       role: "assistant",
       content: text,
-      blocks: [{ type: "text", content: text }],
+      blocks: [{ type: "text", content: text }, ...displayActivities(msg)],
       _msg_id: msg._msg_id ?? null,
       run_id: msg.run_id ?? null,
       ...(llm ? { llmCalls: [llm] } : null),
@@ -133,7 +136,9 @@ export function coalesceAssistantTurn(messages) {
   let fullContent = "";
   let groupRunId = null;
   let groupAudio = null; // 服务端 TTS 落库的音频（metadata.audio），挂在本 run 某条 assistant 上
-  const llmCalls = []; // 本气泡内每条 assistant 消息（= 一次 LLM 调用）的 metadata.llm，供消息详情弹窗
+  const llmCalls = []; // 同一 run/step 的重复片段共享一份调用元数据。
+  const callSlots = new Map();
+  const hasLlmMetadata = messages.some(msg => msg.role === "assistant" && msg.metadata?.llm && typeof msg.metadata.llm === "object");
   let reasoningRaw = ""; // 聚合本气泡内所有 reasoning_content，供消息详情弹窗
   let reasoningSeconds = null; // 聚合本气泡内所有 reasoning_seconds，供消息详情弹窗
   let i = 0;
@@ -144,9 +149,18 @@ export function coalesceAssistantTurn(messages) {
       // 决定 truncate（只砍 active run 的未完成输出，保留其它 run 的已落库内容，如挂起轮 A）。
       if (msg.run_id != null) groupRunId = msg.run_id;
       if (msg.metadata && msg.metadata.audio) groupAudio = msg.metadata.audio;
-      if (msg.metadata && msg.metadata.llm && typeof msg.metadata.llm === "object") {
-        llmCalls.push(msg.metadata.llm);
+      const identity = historyCallIdentity(msg);
+      let callIndex = callSlots.get(identity.id);
+      if (callIndex == null) {
+        callIndex = llmCalls.length;
+        callSlots.set(identity.id, callIndex);
+        llmCalls.push(msg.metadata?.llm && typeof msg.metadata.llm === "object" ? msg.metadata.llm : {});
+      } else if (msg.metadata?.llm && typeof msg.metadata.llm === "object") {
+        // Later fragments may carry the final usage snapshot; never sum snapshots.
+        llmCalls[callIndex] = msg.metadata.llm;
       }
+      const ownership = { llm_index: callIndex, llm_call: identity };
+      blocks.push(...displayActivities(msg).map(block => ({ ...block, ...ownership })));
       // 推理 / 思考字段（多别名兼容，与 server reasoning_wire 对齐）：先于正文渲染为可折叠思考块
       const rawReasoning =
         (typeof msg.reasoning_content === "string" && msg.reasoning_content) ||
@@ -161,14 +175,14 @@ export function coalesceAssistantTurn(messages) {
             : Number(msg.reasoning_seconds);
         const seconds = Number.isFinite(rsRaw) && rsRaw > 0 ? rsRaw : null;
         if (seconds != null) reasoningSeconds = seconds;
-        const block = { type: "thinking", content: rawReasoning, closed: true, llm_index: llmCalls.length - 1 };
+        const block = { type: "thinking", content: rawReasoning, closed: true, ...ownership };
         if (seconds != null) block.seconds = seconds;
         blocks.push(block);
       }
       const raw = (msg.content != null ? String(msg.content) : "").trim();
       const text = raw || "";
       if (text) {
-        blocks.push({ type: "text", content: text, llm_index: llmCalls.length - 1 });
+        blocks.push({ type: "text", content: text, ...ownership });
         fullContent += (fullContent ? "\n\n" : "") + text;
       }
       const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
@@ -191,7 +205,7 @@ export function coalesceAssistantTurn(messages) {
             status: "completed",
             arguments: args,
             result,
-            llm_index: llmCalls.length - 1,
+            ...ownership,
           });
         }
         i += 1 + toolCalls.length;
@@ -216,11 +230,12 @@ export function coalesceAssistantTurn(messages) {
     role: "assistant",
     content: fullContent || "(empty)",
     blocks: mergedBlocks,
+    callSourceBlocks: blocks,
     _msg_id: [...messages].reverse().find(m => m.role === 'assistant' && m._msg_id)?._msg_id ?? null,
     run_id: groupRunId,
     reasoning_content: reasoningRaw || null,
     reasoning_seconds: reasoningSeconds,
-    ...(llmCalls.length ? { llmCalls } : null),
+    ...(hasLlmMetadata ? { llmCalls } : null),
     ...(groupAudio ? { metadata: { audio: groupAudio } } : null),
   };
 }

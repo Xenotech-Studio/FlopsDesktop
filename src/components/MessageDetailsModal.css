@@ -16,7 +16,8 @@
   max-height: min(80vh, 680px);
   display: flex;
   flex-direction: column;
-  background: white;
+  background: var(--color-bg, white);
+  color: var(--color-text, #37352f);
   border-radius: 8px;
   box-shadow: rgba(15, 15, 15, 0.05) 0px 0px 0px 1px, rgba(15, 15, 15, 0.1) 0px 3px 6px, rgba(15, 15, 15, 0.2) 0px 9px 24px;
   overflow: hidden;
@@ -28,7 +29,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 16px 20px;
-  border-bottom: 1px solid rgba(55, 53, 47, 0.09);
+  border-bottom: 1px solid var(--color-border, #e5e5e5);
   flex-shrink: 0;
 }
 
@@ -36,7 +37,7 @@
   margin: 0;
   font-size: 14px;
   font-weight: 600;
-  color: #37352f;
+  color: var(--color-text, #37352f);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -45,8 +46,8 @@
 .message-details-role-badge {
   font-size: 11px;
   font-weight: 500;
-  color: rgba(55, 53, 47, 0.6);
-  border: 1px solid rgba(55, 53, 47, 0.15);
+  color: var(--color-text-muted, #737373);
+  border: 1px solid var(--color-border, #e5e5e5);
   border-radius: 999px;
   padding: 1px 8px;
 }
@@ -56,21 +57,21 @@
   background: transparent;
   font-size: 20px;
   line-height: 1;
-  color: rgba(55, 53, 47, 0.5);
+  color: var(--color-text-muted, #737373);
   cursor: pointer;
   padding: 4px 8px;
   border-radius: 4px;
 }
 
 .message-details-modal-close:hover {
-  background: rgba(55, 53, 47, 0.08);
-  color: #37352f;
+  background: var(--color-bg-muted, #f5f5f5);
+  color: var(--color-text, #37352f);
 }
 
 .message-details-view-toggle {
-  border: 1px solid rgba(55, 53, 47, 0.15);
-  background: rgba(55, 53, 47, 0.06);
-  color: #37352f;
+  border: 1px solid var(--color-border, #e5e5e5);
+  background: var(--color-bg-muted, #f5f5f5);
+  color: var(--color-text, #37352f);
   font-size: 11px;
   font-weight: 500;
   padding: 4px 10px;
@@ -80,8 +81,8 @@
 }
 
 .message-details-view-toggle:hover {
-  border-color: rgba(55, 53, 47, 0.3);
-  background: rgba(55, 53, 47, 0.1);
+  border-color: var(--color-text-muted, #737373);
+  background: var(--color-border, #e5e5e5);
 }
 
 .message-details-modal-body {
@@ -98,29 +99,29 @@
   margin: 0 0 8px;
   font-size: 12px;
   font-weight: 600;
-  color: rgba(55, 53, 47, 0.6);
+  color: var(--color-text-muted, #737373);
 }
 
 .message-details-text {
   margin: 0;
   padding: 10px 12px;
-  border: 1px solid rgba(55, 53, 47, 0.1);
+  border: 1px solid var(--color-border, #e5e5e5);
   border-radius: 4px;
-  background: rgba(55, 53, 47, 0.04);
+  background: var(--color-bg-muted, #f5f5f5);
   font-family: ui-monospace, 'SF Mono', 'Cascadia Code', monospace;
   font-size: 12px;
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
-  color: #37352f;
+  color: var(--color-text, #37352f);
   max-height: 200px;
   overflow-y: auto;
 }
 
 .message-details-call {
-  border: 1px solid rgba(55, 53, 47, 0.1);
+  border: 1px solid var(--color-border, #e5e5e5);
   border-radius: 4px;
-  background: rgba(55, 53, 47, 0.04);
+  background: var(--color-bg-muted, #f5f5f5);
   padding: 10px 12px;
   margin-bottom: 10px;
 }
@@ -130,7 +131,7 @@
 }
 
 .message-details-call--agg {
-  background: rgba(55, 53, 47, 0.08);
+  background: var(--color-bg-muted, #f5f5f5);
 }
 
 .message-details-call-head {
@@ -144,13 +145,13 @@
 .message-details-call-title {
   font-size: 12px;
   font-weight: 600;
-  color: #37352f;
+  color: var(--color-text, #37352f);
 }
 
 .message-details-model {
   font-family: ui-monospace, 'SF Mono', 'Cascadia Code', monospace;
   font-size: 11px;
-  color: rgba(55, 53, 47, 0.5);
+  color: var(--color-text-muted, #737373);
   word-break: break-all;
   text-align: right;
 }
@@ -165,7 +166,7 @@
 
 .message-details-kv dt {
   margin: 0;
-  color: rgba(55, 53, 47, 0.55);
+  color: var(--color-text-muted, #737373);
   font-weight: 500;
   white-space: nowrap;
   width: 80px;
@@ -175,7 +176,7 @@
 
 .message-details-kv dd {
   margin: 0;
-  color: #37352f;
+  color: var(--color-text, #37352f);
   text-align: right;
   font-variant-numeric: tabular-nums;
   word-break: break-all;
@@ -194,7 +195,7 @@
 .message-details-kv--nested {
   margin-top: 6px;
   padding-top: 6px;
-  border-top: 1px dashed rgba(55, 53, 47, 0.12);
+  border-top: 1px dashed var(--color-border, #e5e5e5);
 }
 
 .message-details-mono {
@@ -205,5 +206,9 @@
 .message-details-empty {
   margin: 0;
   font-size: 12px;
-  color: rgba(55, 53, 47, 0.5);
+  color: var(--color-text-muted, #737373);
 }
+
+/* Also used inside the portal-based subagent viewer, outside the details modal. */
+.message-details-section { color: var(--color-text, #37352f); min-width: 0; overflow-wrap: anywhere; }
+.message-details-call { color: var(--color-text, #37352f); min-width: 0; }

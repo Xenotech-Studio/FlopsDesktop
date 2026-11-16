@@ -1,3 +1,4 @@
+import LlmCallBoundary from "./LlmCallBoundary.jsx";
 import { injectionBlocks, reconcileInjections } from "../utils/injectionIdentity.mjs";
 import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
 import { Fragment, useMemo, useState, useEffect, useCallback, forwardRef, useImperativeHandle } from 'react';
@@ -79,6 +80,7 @@ export function getVirtualRowIndexForContextPlacement(virtualRows, placement) {
  */
 const VirtualMessageList = forwardRef(function VirtualMessageList(
   {
+  showAgentLoopDebug = false,
   chatMessagesScrollRef,
   messages,
   /** 当前窗口首条消息的服务端绝对索引（messageWindowMeta.viewStart）。
@@ -128,6 +130,25 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
 ) {
   // 文本消息右键「显示消息详情」菜单（组件顶层单实例，避免在 map/条件里调 hook）
   const { openMenuAt, menuPortal } = useMessageDetailsMenu(onShowMessageDetails, { ...conversation, id: conversationId });
+  const renderCallBlock = (message, blocks, block, blockIdx, ...args) => {
+    const sources = block.callSourceBlocks || [block];
+    const previous = blocks.slice(0, blockIdx).flatMap(b => b.callSourceBlocks || [b]);
+    const seen = new Set(previous.map(b => b.llm_call?.id));
+    const boundaries = sources.filter(b => {
+      const id = b.llm_call?.id;
+      if (!id || seen.has(id)) return false;
+      seen.add(id); return true;
+    });
+    const select = source => ({ ...message, _llmCallId: source.llm_call.id });
+    const renderArgs = [...args];
+    renderArgs[10] = block.llm_call && onShowMessageDetails ? () => onShowMessageDetails(select(block)) : undefined;
+    return <Fragment key={`${args[0]}-call-${blockIdx}`}>
+      {showAgentLoopDebug && boundaries.map(source => <LlmCallBoundary key={source.llm_call.id} identity={source.llm_call}
+        onDetails={onShowMessageDetails ? () => onShowMessageDetails(select(source)) : undefined}
+        onContextMenu={e => openMenuAt(e, select(source))} />)}
+      {renderBlock(block, blockIdx, ...renderArgs)}
+    </Fragment>;
+  };
   // 全局语音的实时播放态：正在流式朗读哪个 conv 的哪个 run。用于给对应 assistant 消息的
   // 回放按钮点亮为「播放中」（见 globalVoiceAudio.onPlaybackChange）。
   const [voicePlayback, setVoicePlayback] = useState({ playing: false, conversationId: '', runId: null });
@@ -584,7 +605,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                           rawMessages={conversation?.messages}
                         />
                       ) : null}
-                      {renderBlock(
+                      {renderCallBlock(msg, msg.blocks,
                         block,
                         blockIdx,
                         `msg-${idx}`,
@@ -597,7 +618,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                         onActivateCowriterFromDoc,
                         pinContinueStream && block.type === 'text' ? false : undefined,
                         onShowMessageDetails && block.llm_index != null
-                          ? (e) => openMenuAt(e, { ...msg, _llmIndex: block.llm_index })
+                          ? (e) => openMenuAt(e, { ...msg, _llmCallId: block.llm_call?.id, _llmIndex: block.llm_index })
                           : undefined,
                       )}
                     </Fragment>
@@ -733,7 +754,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               {streamBlocksForRender.length > 0 ? (
                 <div className="tool-cards-wrap">
                   {streamBlocksForRender.map((block, blockIdx) =>
-                    renderBlock(
+                    renderCallBlock({ role: 'assistant', blocks: currentAssistantBlocks }, streamBlocksForRender,
                       block,
                       blockIdx,
                       'stream-cont',
@@ -744,6 +765,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       null,
                       null,
                       onActivateCowriterFromDoc,
+                      undefined,
+                      block.llm_call ? e => openMenuAt(e, { role: 'assistant', blocks: currentAssistantBlocks, _llmCallId: block.llm_call.id }) : undefined,
                     ),
                   )}
                 </div>
@@ -858,7 +881,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               {streamBlocksForRender.length > 0 ? (
                 <div className="tool-cards-wrap">
                   {streamBlocksForRender.map((block, blockIdx) =>
-                    renderBlock(
+                    renderCallBlock({ role: 'assistant', blocks: currentAssistantBlocks }, streamBlocksForRender,
                       block,
                       blockIdx,
                       'stream',
@@ -869,6 +892,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       null,
                       null,
                       onActivateCowriterFromDoc,
+                      undefined,
+                      block.llm_call ? e => openMenuAt(e, { role: 'assistant', blocks: currentAssistantBlocks, _llmCallId: block.llm_call.id }) : undefined,
                     ),
                   )}
                 </div>
