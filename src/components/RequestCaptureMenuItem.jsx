@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { FileLock2 } from "lucide-react";
+import { FileText } from "lucide-react";
 import { captureStatusText, changeRequestCapture, readRequestCapture } from "../lib/requestCapture.js";
 
 /** Mounted only in the conversation's ⋯ menu, keyed by conversation ID. */
@@ -24,7 +24,7 @@ export default function RequestCaptureMenuItem({ conversation }) {
       if (!mounted.current) return;
       setStatus(next);
       if (action !== undefined) setNotice(action && next.enabled
-        ? "已开启加密原文记录：最多 24 小时 / 200 次 / 128 MiB。"
+        ? "已开启请求原文记录；原文以明文存入独立诊断库。"
         : action ? "后端未开启记录，请查看状态。" : next.enabled ? "后端仍显示开启，请刷新核实。" : "已停止记录。");
     } catch (e) {
       if (!mounted.current) return;
@@ -53,17 +53,17 @@ export default function RequestCaptureMenuItem({ conversation }) {
   return (
     <>
       <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item"
-        disabled={busy || (status !== null && !status.enabled && !conversation.encrypted)}
+        disabled={busy}
+        title="请求原文以明文存入独立诊断库"
         onClick={() => void run(status === null ? undefined : !status.enabled)}>
-        <FileLock2 size={14} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
+        <FileText size={14} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
         <span>{busy ? "正在查询或更新记录…" : status === null ? "重试读取请求原文记录状态" : status.enabled ? "停止请求原文记录" : "开启请求原文记录"}</span>
       </button>
       <div className="conv-header-menu-capture-status" role="status" aria-live="polite">
         <div>{captureStatusText(status)}</div>
         {status?.expires_at ? <div>到期时间：{new Date(status.expires_at * 1000).toLocaleString()}</div> : null}
         {status?.max_requests ? <div>已记录 {status.recorded} / {status.max_requests} 次 · {(status.stored_bytes / 1048576).toFixed(1)} / {(status.max_bytes / 1048576).toFixed(0)} MiB</div> : null}
-        {!conversation.encrypted ? <div>仅加密对话可开启。</div> : null}
-        <div>原文加密保存；默认 24 小时 / 200 次 / 128 MiB。</div>
+        <div>请求原文以明文存入独立诊断库；默认 24 小时 / 200 次 / 128 MiB。</div>
         <div>仅支持已注册的 Responses 通道（Codex / SIWC）；不支持 LiteLLM。</div>
         {notice ? <div>{notice}</div> : null}
         {error ? <div>{error}</div> : null}

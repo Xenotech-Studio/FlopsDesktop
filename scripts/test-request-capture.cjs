@@ -57,7 +57,7 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     assert.equal(calls[0].url, 'https://capture.test/api/conversations/a%2Fb/request-capture');
     assert.equal(calls[0].init.headers.Authorization, 'Bearer test');
     assert.equal(calls[0].init.headers['X-Flops-Device-Id'], 'test-device');
-    assert.match(document.body.textContent, /原文加密保存.*24 小时 \/ 200 次 \/ 128 MiB/);
+    assert.match(document.body.textContent, /请求原文以明文存入独立诊断库.*24 小时 \/ 200 次 \/ 128 MiB/);
     assert.match(document.body.textContent, /不支持 LiteLLM/);
 
     let finish;
@@ -107,8 +107,20 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     assert.equal(item().textContent, '开启请求原文记录', 'late previous conversation response ignored');
     assert.match(calls.at(-1).url, /\/other\/request-capture$/);
     await render('plain', false);
-    assert.equal(item().disabled, true);
-    assert.match(document.body.textContent, /仅加密对话/);
+    assert.equal(item().disabled, false, 'plain conversations can explicitly enable capture without keys');
+    assert.doesNotMatch(document.body.textContent, /仅加密对话|原文加密保存|已开启加密原文/);
+    assert.equal(item().title, '请求原文以明文存入独立诊断库');
+    const beforeStart = calls.length;
+    assert.equal(calls.at(-1).init.method, 'GET', 'switching conversation only reads status');
+    reply = async () => ({ enabled: true });
+    await click(item());
+    assert.equal(calls.length, beforeStart + 1);
+    assert.match(calls.at(-1).url, /\/plain\/request-capture\/start$/);
+    assert.deepEqual(JSON.parse(calls.at(-1).init.body), { seconds: 86400, max_requests: 200, max_bytes: 134217728 });
+    assert.equal(item().textContent, '停止请求原文记录');
+    reply = async () => ({ enabled: false });
+    await click(item());
+    assert.match(calls.at(-1).url, /\/plain\/request-capture\/stop$/);
     assert.match(captureStatusText({ enabled: false, expires_at: 1 }), /已到期/);
     assert.match(captureStatusText({ enabled: false, recorded: 200, max_requests: 200 }), /次数额度/);
     assert.match(captureStatusText({ enabled: false, last_reason: 'capacity' }), /容量额度/);
