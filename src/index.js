@@ -1,3 +1,4 @@
+import { createConversationRunState } from "./lib/conversationRunState.js";
 import SubscriptionUsageRing from "./components/SubscriptionUsageRing.jsx";
 import { reduceBackgroundTasks } from './flops-chat-ui/backgroundTasks.js';
 import { dispatcher, useShortcut, useShortcutHost } from './shortcuts/store.js';
@@ -268,8 +269,13 @@ function App() {
   const [bootRestoring, setBootRestoring] = useState(true);
   const [chatRestoreError, setChatRestoreError] = useState("");
   const [chatRestoreAttempt, setChatRestoreAttempt] = useState(0);
-  /** 各已挂载 Panel 是否正在流式回答（tab 右侧 loading，关闭 tab 时随列表修剪） */
+  /** 按 run 身份合并流与权威快照；tab 和项目对话卡共用同一投影 */
   const [panelStreamingById, setPanelStreamingById] = useState({});
+  const runStateRef = useRef(null);
+  if (!runStateRef.current) runStateRef.current = createConversationRunState({
+    read: id => coreApi.getConversationMeta(id),
+    publish: setPanelStreamingById,
+  });
   const [panelUnreadById, setPanelUnreadById] = useState({});
   /** 各会话「运行中的后台任务」集合：{ [cid]: { [taskId]: taskMeta } }。数据源为 inbox 的 task_status
    *  推送（启动 SADD / 结束 SREM），inbox_snapshot.tasks 种子（带具体 task_id）。tab ⏳ 用它判「agent
@@ -491,31 +497,7 @@ function App() {
     conversationIdRef.current = conversationId;
   }, [conversationList, conversationId]);
 
-  useEffect(() => {
-    const ids = new Set(conversationList.map((c) => c.id));
-    setPanelStreamingById((prev) => {
-      let changed = false;
-      const next = {};
-      for (const [k, v] of Object.entries(prev)) {
-        if (ids.has(k)) next[k] = v;
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [conversationList]);
-
-  const onPanelStreamingChange = useCallback((id, streaming) => {
-    if (!id) return;
-    setPanelStreamingById((prev) => {
-      if (streaming) {
-        if (prev[id] === true) return prev;
-        return { ...prev, [id]: true };
-      }
-      if (!(id in prev)) return prev;
-      const { [id]: _removed, ...rest } = prev;
-      return rest;
-    });
-  }, []);
+  const onPanelStreamingChange = useCallback((...args) => runStateRef.current.panel(...args), []);
 
   const clearPanelUnread = useCallback((id) => {
     if (!id) return;
@@ -1218,9 +1200,7 @@ function App() {
     const onInbox = (ev) => {
       if (!ev || typeof ev !== "object") return;
       if (ev.type === "inbox_snapshot" && ev.running && typeof ev.running === "object") {
-        setPanelStreamingById(
-          Object.fromEntries(Object.entries(ev.running).filter(([, v]) => v === true)),
-        );
+        void runStateRef.current.inbox(ev);
         if (ev.unread && typeof ev.unread === "object") {
           setPanelUnreadById(
             Object.fromEntries(Object.entries(ev.unread).filter(([, v]) => v === true)),
@@ -1297,16 +1277,7 @@ function App() {
               detail: { conversationId: id, running: !!ev.running, runId: evRunId },
             }),
           );
-          // 同步顶部 tab 的 streaming 状态：与 Web 侧栏 inbox running 同源
-          setPanelStreamingById((prev) => {
-            if (ev.running) {
-              if (prev[id] === true) return prev;
-              return { ...prev, [id]: true };
-            }
-            if (!(id in prev)) return prev;
-            const { [id]: _removed, ...rest } = prev;
-            return rest;
-          });
+          void runStateRef.current.inbox(ev);
         } catch {
           /* ignore */
         }
@@ -1907,7 +1878,7 @@ function App() {
     setLoading(false);
     setHistoryDropdownOpen(false);
     setTabContextMenu(null);
-    setPanelStreamingById({});
+    runStateRef.current.reset();
     setError("");
     if (coreApi && typeof coreApi.setOpenConversations === "function") {
       coreApi.setOpenConversations([]).catch(() => {});
@@ -1965,6 +1936,7 @@ function App() {
       }
       await coreApi.logout();
       setSession(null);
+      runStateRef.current.reset();
       setSelectedProject(null);
       // 登出清掉本机 K_user，避免下次登录前小锁误亮 / 加密对话被旧 key 错解
       try { window.localStorage?.removeItem("flowuser_kUser"); } catch {}

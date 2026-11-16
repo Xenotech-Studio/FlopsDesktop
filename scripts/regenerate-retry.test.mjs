@@ -47,6 +47,7 @@ function environment(task, failReload = false) {
     conversationRefsApi: { prepare: async () => ({}) },
     flopsRefsUnavailable: () => false, withTimeout: p => p,
     markChatSend: noop, markRegenerateConfirm: noop, markEotStage: noop,
+    onStreamingChange: noop,
     alert: text => errors.push(text), onError: text => { if (text) errors.push(text); },
     setMessages: value => { scope.messages = typeof value === 'function' ? value(scope.messages) : value; },
     setMessageWindowMeta: value => { scope.messageWindowMeta = value; },

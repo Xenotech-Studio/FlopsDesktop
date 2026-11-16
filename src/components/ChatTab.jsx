@@ -1415,6 +1415,7 @@ export default function ChatTab({
                 onActiveConversationChange={setWorkspaceDockActiveConvId}
                 onConversationMetaUpdate={updateConversationMeta}
                 onPanelStreamingChange={onPanelStreamingChange}
+                panelStreamingById={panelStreamingById}
                 panelProps={dockPanelProps}
               />
             ) : null}
@@ -1449,6 +1450,7 @@ export default function ChatTab({
                 onActiveConversationChange={setWorkspaceDockActiveConvId}
                 onConversationMetaUpdate={updateConversationMeta}
                 onPanelStreamingChange={onPanelStreamingChange}
+                panelStreamingById={panelStreamingById}
                 panelProps={dockPanelProps}
               />
             ) : null}

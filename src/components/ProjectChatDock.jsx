@@ -146,6 +146,7 @@ export default function ProjectChatDock({
   /** 全局会话元信息回写（标题等），与主聊天列表共用 */
   onConversationMetaUpdate,
   onPanelStreamingChange,
+  panelStreamingById = {},
 }) {
   const pid = String(projectId || "").trim();
   /** 无项目归属的宿主（Docs 页）：没有「项目内」这个范围可言，恒走全部、不渲染范围分段 */
@@ -165,9 +166,6 @@ export default function ProjectChatDock({
   const [activeId, setActiveId] = useState(() => restoredRef.current.activeId);
   /** cid → { title, updated_at }：tab 文案，来源为上次快照 + 选择器列表 + 面板回写 */
   const [metaById, setMetaById] = useState(() => restoredRef.current.meta);
-  /** cid → bool：本卡内的流式态（tab 转圈），与全局 panelStreamingById 并行维护 */
-  const [streamingById, setStreamingById] = useState({});
-
   const [pickerOpen, setPickerOpen] = useState(false);
   /**
    * 选择器的搜索范围："project"=只看归属本项目的对话（默认，项目卡的本分）；
@@ -331,11 +329,6 @@ export default function ProjectChatDock({
     setActiveId((cur) =>
       cur !== id ? cur : next.length > 0 ? next[Math.min(idx, next.length - 1)] : null,
     );
-    setStreamingById((m) => {
-      if (!(id in m)) return m;
-      const { [id]: _drop, ...rest } = m;
-      return rest;
-    });
   }, []);
 
   /** 新建一条对话并绑定到本项目（加密口径与主聊天「新建对话」一致）。 */
@@ -411,22 +404,6 @@ export default function ProjectChatDock({
       onConversationMetaUpdate?.(cid, patch);
     },
     [onConversationMetaUpdate],
-  );
-
-  const handleStreamingChange = useCallback(
-    (cid, streaming) => {
-      const id = String(cid || "").trim();
-      if (id) {
-        setStreamingById((prev) => {
-          if (Boolean(prev[id]) === Boolean(streaming)) return prev;
-          if (streaming) return { ...prev, [id]: true };
-          const { [id]: _drop, ...rest } = prev;
-          return rest;
-        });
-      }
-      onPanelStreamingChange?.(cid, streaming);
-    },
-    [onPanelStreamingChange],
   );
 
   /** composer 上的 agent 名：口径与 ChatTab 的 panelAgentLabel 一致（profile 显示名 > 绑定 id > default）。 */
@@ -524,7 +501,7 @@ export default function ProjectChatDock({
                     cid={cid}
                     label={metaById[cid]?.title}
                     isActive={cid === activeId}
-                    streaming={Boolean(streamingById[cid])}
+                    streaming={Boolean(panelStreamingById[cid])}
                     onSelect={setActiveId}
                     onClose={closeConversationTab}
                   />
@@ -563,7 +540,7 @@ export default function ProjectChatDock({
                   coreApi={coreApi}
                   onError={onError}
                   onConversationMetaUpdate={handleMetaUpdate}
-                  onStreamingChange={handleStreamingChange}
+                  onStreamingChange={onPanelStreamingChange}
                   onRequestCloseTab={closeConversationTab}
                   agentComposerDisplayLabel={agentLabelOf(cid)}
                   boundAgentId={metaById[cid]?.bound_agent_id}

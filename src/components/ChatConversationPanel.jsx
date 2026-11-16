@@ -4880,10 +4880,12 @@ function ChatConversationPanel({
         // hydrate 是后台 canonical 对齐，不是用户「打开会话」动作。markRead 透传：调用方（done 回调 /
         // 后台对齐走 hydrateInBackground）传 false → 不清服务端 chat_v2_unread、不广播 unread=False，
         // 避免把别端 run 结束刚点亮的未读绿点瞬间灭掉。流式途中的 hydrate 缺省（true）无害——彼时未读未置。
+        const activityTicket = onStreamingChange?.(cid, false, { type: 'read' });
         const res = await coreApi.getConversation(cid, {
           messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
           ...(options.markRead === false ? { markRead: false } : {}),
         });
+        onStreamingChange?.(cid, false, { type: 'snapshot', ticket: activityTicket, conversation: res?.conversation });
         markEotStage("getConv-done");
         const _perfFetch = _perfNow();
         if (res && res.notFound === true) return false;
@@ -5579,13 +5581,6 @@ function ChatConversationPanel({
     [],
   );
 
-  useEffect(() => {
-    if (!onStreamingChange || !loading) return;
-    onStreamingChange(panelId, true);
-    // 「停止」由 inbox SSE 推送 (与 Web 同源)，不由本地 panel 决定。
-    // 卸载 / loading→false 时不清除：防止关 tab 后服务器仍在跑时转圈消失。
-  }, [panelId, loading, onStreamingChange]);
-
   useLayoutEffect(() => {
     if (!isActive) return;
     // 上滚加载更早消息的 prepend：不滚底，位置交给 olderScrollRestoreRef 的锚点恢复
@@ -5712,11 +5707,13 @@ function ChatConversationPanel({
             // boot/挂载加载只取内容，不当作「打开会话」清未读（markRead:false）：跨设备 follow 下别端 run
             // 结束时本面板可能正后台挂载着，boot 重拉若清未读会广播 unread=False 灭掉绿点。真正「打开会话」
             // 清未读由 index.js selectConversation（用户点 tab）走默认 markRead=true 的轻量 GET 触发。
+            const activityTicket = onStreamingChange?.(panelId, false, { type: 'read' });
             const res = await coreApi.getConversation(panelId, {
               messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
               markRead: false,
             });
             if (cancelled) return;
+            onStreamingChange?.(panelId, false, { type: 'snapshot', ticket: activityTicket, conversation: res?.conversation });
             if (res && res.notFound === true) {
               if (attempt + 1 < maxAttempts) {
                 await new Promise((r) => setTimeout(r, delayMs));
@@ -5964,6 +5961,7 @@ function ChatConversationPanel({
       setCurrentAssistantBlocks([]);
       setStreamStatus("thinking");
       const session = createAssistantChatStreamSession({
+        onStreamingChange,
         panelId,
         coreApi,
         onConversationMetaUpdate: (...a) => resumeStreamCbRef.current.onConversationMetaUpdate?.(...a),
@@ -6236,11 +6234,13 @@ function ChatConversationPanel({
       const cid = String(panelId || "").trim();
       if (!cid || !coreApi) return;
       try {
+        const activityTicket = onStreamingChange?.(cid, false, { type: 'read' });
         const res =
           typeof coreApi.getConversationMeta === "function"
             ? await coreApi.getConversationMeta(cid)
             : await coreApi.getConversation(cid, { messagesLimit: 1, markRead: false });
         if (!res || res.notFound === true) return;
+        onStreamingChange?.(cid, false, { type: 'snapshot', ticket: activityTicket, conversation: res.conversation });
         const arid = res?.conversation?.active_chat_v2_run_id;
         const runId = typeof arid === "string" && arid.trim() ? arid.trim() : "";
         // 镜像随真值走：没有活跃 run 时也要归零，否则 prev_run_id 之类的读者拿到陈旧值。
@@ -6690,6 +6690,7 @@ function ChatConversationPanel({
       /* B1：panelId="" 时让 server 自己生成 cid；首发可附带 bound_agent_id（与原 index.js 顶层 handleSendMessage 行为一致） */
       const sendingFromWelcome = !String(panelId || "").trim();
       session = createAssistantChatStreamSession({
+        onStreamingChange,
         panelId,
         coreApi,
         onConversationMetaUpdate,
@@ -6962,6 +6963,7 @@ function ChatConversationPanel({
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
       session = createAssistantChatStreamSession({
+        onStreamingChange,
         panelId,
         coreApi,
         onConversationMetaUpdate,
@@ -7096,6 +7098,7 @@ function ChatConversationPanel({
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
       session = createAssistantChatStreamSession({
+        onStreamingChange,
         panelId,
         coreApi,
         onConversationMetaUpdate,

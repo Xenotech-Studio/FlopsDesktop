@@ -127,6 +127,7 @@ export function runInboxStreamLoop(runtimeBaseUrl, onEvent) {
         await streamInboxOnce(
           runtimeBaseUrl,
           (event) => {
+            if (stopped || ac.signal.aborted || attemptAbort !== ac) return;
             lastFrameAt = Date.now();
             // keepalive 只用于保活/探活，不是业务事件，不往上投递。
             if (event && event.type === "keepalive") {

@@ -79,10 +79,16 @@ export function createAssistantChatStreamSession({
   /** P2 兜底续发：done 事件携带 send_queue_pending（本 run 收尾窗口里入队、未被服务端自动续发的条目数）。
    *  非挂起的干净收尾时回调上层，让它置位守卫、由 loading 落定后的 effect 认领队首起新 run。 */
   onDone,
+  onStreamingChange,
   /** TTS 试点：每个助手正文 content delta 同步回调（供 voiceAutoPlay 边收边朗读）。只在 send/regen
    *  等「新回复」链路传入；恢复/订阅回放不传 → 不朗读历史。喂的正是渲染进气泡的那段文本。 */
   onTextDelta,
 }) {
+  const activityToken = {};
+  let activityId = panelId;
+  let activityRun = '';
+  const activity = (type, rid = activityRun) => onStreamingChange?.(activityId, type !== 'done' && type !== 'release', { type, token: activityToken, runId: rid });
+  activity('begin');
   let finalText = "";
   let streamDone = false;
   let suspendedAwaitingUser = false;
@@ -114,6 +120,7 @@ export function createAssistantChatStreamSession({
   /** 收尾/取消/卸载时调用：丢弃尚未派发的合帧更新，且此后 syncBlocks 不再调度新的一帧
    *  （调用方紧接着会自己把 React state 清空/换成最终态，迟到的 flush 绝不能再覆盖回去）。 */
   const cancelPendingSync = () => {
+    if (!disposed) activity('release');
     if (flushHandle != null) {
       cancelRaf(flushHandle);
       flushHandle = null;
@@ -312,7 +319,15 @@ export function createAssistantChatStreamSession({
     // run_id 就近捕获：v2_run 等事件携带本轮 run_id；记下供上层 park「续到等用户态」的挂起 run。
     if (eventPayload && typeof eventPayload === "object") {
       const rid = eventPayload.run_id != null ? String(eventPayload.run_id) : "";
+      if (!activityId && eventPayload.conversation_id) {
+        activityId = String(eventPayload.conversation_id);
+        activity('begin');
+      }
       if (rid) runId = rid;
+      if (runId && activityRun !== runId) {
+        activityRun = runId;
+        activity('run');
+      }
     }
     /* Phase 4 reload-pending：必须在所有早期 return（v2_run / error / etc）之前处理。
        reload reconnect 后 buffer replay 第一条往往是 v2_run，会被下面 early return 吞掉，
@@ -790,6 +805,7 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.done === true) {
       streamDone = true;
+      activity('done');
       // [eot timer] 末两个实质 token 间隔（LLM 流尾停顿）：done 早于 loading→false 触发的 reportEotUiReady，
       // 故在此就位，待合并打印。需两个时间戳都有（至少两个实质 token）才有间隔可言。
       if (lastContentTokenMs != null && prevContentTokenMs != null) {
