@@ -2,6 +2,8 @@ import NetworkSettings from "./NetworkSettings.jsx";
 import OAuthProviderModal from "./OAuthProviderModal.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import ModelCapabilityIcons from "./ModelCapabilityIcons.jsx";
+import ModelTooltip from "./ModelTooltip.jsx";
+import { modelContextWindow } from "../utils/modelContextWindow.mjs";
 import ShortcutSettings from './ShortcutSettings.jsx';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -826,6 +828,7 @@ export default function SettingsTab({
                     const providerKeyStatus = modelConfigForSettings.provider_key_status || {};
                     const officialInfo = modelConfigForSettings.official_subscription || {};
                     const renderRow = (label, modelId) => {
+                      const contextWindow = modelContextWindow(modelConfigForSettings, modelId);
                       const checked = allowlistSelectedIds.includes(modelId);
                       const vendorAllowed = (allowlistProviderKeys || []).includes(
                         getAllowlistProviderKeyFromModelId(modelId),
@@ -846,22 +849,28 @@ export default function SettingsTab({
                               onChange={() => onAllowlistModelToggle(modelId, checked)}
                             />
                           </span>
-                          <span className="allowlist-model-info">
-                            <span className="allowlist-checkbox-label">{label}</span>
-                            <ModelCapabilityIcons
-                              capabilities={modelConfigForSettings.model_capabilities?.[marketIdOf(modelId)]}
-                              supportedThinkingStrengths={modelConfigForSettings.model_thinking_strengths?.[marketIdOf(modelId)]}
-                              size={14}
-                            />
-                          </span>
-                          <span className="allowlist-price-wrap">
-                            {isFree ? (
-                              <span className="allowlist-price-badge is-free">免费</span>
-                            ) : priceObj ? (
-                              <span className="allowlist-price-badge">
-                                入 ${priceObj.input} · 出 ${priceObj.output} /M
-                              </span>
-                            ) : null}
+                          <span className="allowlist-checkbox-label">{label}</span>
+                          <span className="allowlist-model-details">
+                            <span className="allowlist-price-wrap">
+                              {isFree ? (
+                                <span className="allowlist-price-badge is-free">免费</span>
+                              ) : priceObj ? (
+                                <span className="allowlist-price-badge">
+                                  入 ${priceObj.input} · 出 ${priceObj.output} /M
+                                </span>
+                              ) : null}
+                            </span>
+                            <span className="allowlist-model-capabilities">
+                              <ModelTooltip text={contextWindow.tooltip}>
+                                <span className={`allowlist-context-window${contextWindow.fallback ? " is-fallback" : ""}`}
+                                  aria-label={`上下文窗口 ${contextWindow.text}`}>{contextWindow.text}</span>
+                              </ModelTooltip>
+                              <ModelCapabilityIcons
+                                capabilities={modelConfigForSettings.model_capabilities?.[marketIdOf(modelId)]}
+                                supportedThinkingStrengths={modelConfigForSettings.model_thinking_strengths?.[marketIdOf(modelId)]}
+                                size={14}
+                              />
+                            </span>
                           </span>
                         </label>
                       );

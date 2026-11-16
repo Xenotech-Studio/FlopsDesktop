@@ -1559,7 +1559,8 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 }
 
 .allowlist-checkbox-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
   cursor: pointer;
@@ -1597,13 +1598,34 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   cursor: pointer;
 }
 
-.allowlist-model-info {
+.allowlist-model-details {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   flex-wrap: wrap;
-  flex: 1;
-  min-width: 0;
   gap: 4px 8px;
+  max-width: 100%;
+}
+
+.allowlist-model-capabilities {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.allowlist-checkbox-list {
+  container-type: inline-size;
+}
+
+@container (max-width: 520px) {
+  .allowlist-checkbox-row {
+    grid-template-columns: 16px minmax(0, 1fr);
+  }
+  .allowlist-model-details {
+    grid-column: 2;
+    justify-self: end;
+  }
 }
 
 .allowlist-checkbox-label {
@@ -1611,11 +1633,16 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   overflow-wrap: anywhere;
   font-weight: 500;
   color: #404040;
-  line-height: 1;
+  line-height: inherit;
 }
 
 .allowlist-price-wrap {
   flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.allowlist-price-wrap:empty {
+  display: none;
 }
 
 .allowlist-price-badge {
@@ -8584,6 +8611,12 @@ html[data-theme="dark"] .cobrowser-settings-restart {
   animation: none;
 }
 
+/* Model catalogue: plain context length before capability icons. */
+.settings-main-heading-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+.allowlist-context-window { color: inherit; font-size: 12px; white-space: nowrap; }
+.allowlist-context-window.is-fallback { color: var(--color-text-muted, #737373); }
+
+
 .chat-restore-state {
   align-items: center;
   justify-content: center;
@@ -8688,5 +8721,3 @@ html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
   html.electron-macos-inset-titlebar .app-content > .main-mode-bar,
   html.electron-frameless-win .app-content > .main-mode-bar { margin-top: 2px; }
 }
-
-.settings-main-heading-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }

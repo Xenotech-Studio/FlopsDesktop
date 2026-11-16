@@ -2443,7 +2443,9 @@ function App() {
   }
 
   function refreshModelSwitcherFromAllowlistResponse(res) {
-    setModelContextConfig({ session, config: res });
+    if (res?.model_context_window_info || res?.model_context_windows || res?.model_context_window_default_info) {
+      setModelContextConfig({ session, config: res });
+    }
     if (res?.model_thinking_strengths && typeof res.model_thinking_strengths === "object") {
       setModelThinkingStrengths(res.model_thinking_strengths);
     }

@@ -1,5 +1,5 @@
-import React, { useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React from 'react';
+import ModelTooltip from './ModelTooltip.jsx';
 import { FileText, Image, ScanText, Brain } from 'lucide-react';
 import './ModelCapabilityIcons.css';
 
@@ -92,29 +92,12 @@ export function ModelCapabilityIcon({
   if (onContextMenu) tipParts.push('（右键可单独测试此项）');
   const tipText = tipParts.join('\n');
 
-  const wrapRef = useRef(null);
-  const [tipPos, setTipPos] = useState(null);
-
-  const showTip = () => {
-    if (!wrapRef.current) return;
-    const r = wrapRef.current.getBoundingClientRect();
-    // 视口坐标：tooltip 锚点 = icon 顶端中点上方 6px；最终 translate(-50%, -100%) 把 tip
-    // 自己的右下角拉到锚点上方。
-    setTipPos({ x: r.left + r.width / 2, y: r.top - 6 });
-  };
-  const hideTip = () => setTipPos(null);
-
   return (
-    <>
+    <ModelTooltip text={tipText}>
       <span
-        ref={wrapRef}
         className={`desktop-capability-wrap desktop-capability-wrap--${state}`}
         aria-label={`${label}：${stateLabel}`}
         onContextMenu={onContextMenu}
-        onMouseEnter={showTip}
-        onMouseLeave={hideTip}
-        onFocus={showTip}
-        onBlur={hideTip}
         style={{ '--desktop-capability-size': `${size}px` }}
       >
         <Icon
@@ -124,19 +107,7 @@ export function ModelCapabilityIcon({
           aria-hidden
         />
       </span>
-      {tipPos && typeof document !== 'undefined'
-        ? createPortal(
-            <div
-              className="desktop-capability-tooltip"
-              style={{ left: `${tipPos.x}px`, top: `${tipPos.y}px` }}
-              role="tooltip"
-            >
-              {tipText}
-            </div>,
-            document.body,
-          )
-        : null}
-    </>
+    </ModelTooltip>
   );
 }
 
