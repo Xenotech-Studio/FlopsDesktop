@@ -104,7 +104,7 @@ def _title_path(home=None):
 
 def _namespace(kind, home=None):
     base = home or Path.home()
-    env = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "cursor": "CURSOR_CONFIG_DIR"}.get(kind)
+    env = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "cursor": "CURSOR_CONFIG_DIR", "agy": "AGY_CONFIG_DIR"}.get(kind)
     return str(Path((os.environ.get(env) if env and home is None else None) or base / ("." + kind)).expanduser().resolve())
 
 

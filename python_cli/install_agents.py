@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -200,7 +201,7 @@ def _cursor_proxy_configured() -> Optional[bool]:
 # 注册表
 # ---------------------------------------------------------------------------
 
-AGENT_ORDER: List[str] = ["claude", "codex", "cursor"]
+AGENT_ORDER: List[str] = ["claude", "codex", "cursor", "agy"]
 
 AGENTS: Dict[str, Dict[str, Any]] = {
     "claude": {
@@ -233,6 +234,16 @@ AGENTS: Dict[str, Dict[str, Any]] = {
         "proxy_configured": _cursor_proxy_configured,
         "login_hint": "运行 `cursor-agent login` 完成浏览器登录，或设置 `CURSOR_API_KEY` / `--api-key`",
     },
+    "agy": {
+        "label": "Antigravity CLI", "bin": "agy",
+        "install_unix": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        "install_windows_url": "https://antigravity.google/cli/install.ps1",
+        "detect_login": lambda: False,
+        # agy has no documented persistent proxy configuration.  --setup-proxy
+        # must therefore fail rather than creating a product-local fiction.
+        "setup_proxy": None, "proxy_configured": lambda: None,
+        "login_hint": "运行 `agy` 并按官方交互提示完成登录；无头模式只使用已缓存的凭据",
+    },
 }
 
 
@@ -249,6 +260,28 @@ def _run_install_unix(agent_key: str, cmd: str, proxy: Optional[str]) -> int:
         env.update(_proxy_env_vars(proxy))
         _eprint(f"[install:{agent_key}] 安装过程使用代理 {proxy}")
     _eprint(f"[install:{agent_key}] ⬇️  下载并执行安装脚本 ...")
+    if agent_key == "agy":
+        # The official script calls `agy install` after placing the binary. That
+        # command edits shell profiles even when --dir is used, which violates
+        # flops install's no-global-shell contract. Execute the verified official
+        # downloader with only that handoff removed; fail closed if its layout
+        # changes instead of guessing a download URL or mutating profiles.
+        with tempfile.TemporaryDirectory(prefix="flops-agy-installer-") as tmp:
+            script = Path(tmp) / "install.sh"
+            try:
+                import urllib.request
+                with urllib.request.urlopen("https://antigravity.google/cli/install.sh", timeout=30) as response:
+                    source = response.read().decode("utf-8")
+            except Exception as exc:
+                _eprint(f"[install:agy] 下载官方安装脚本失败：{exc}")
+                return 1
+            marker = '"$BINARY_PATH" install'
+            if marker not in source:
+                _eprint("[install:agy] 官方脚本结构已变化，拒绝跳过其 shell-profile 修改；未安装。")
+                return 1
+            source = source.replace(marker, ': # Flops: do not mutate shell profiles', 2)
+            script.write_text(source, encoding="utf-8")
+            return subprocess.call(["bash", str(script)], env=env, stdin=subprocess.DEVNULL)
     # curl ... | bash/sh 需要 pipefail，避免 curl 失败被接收端的成功退出码掩盖。
     # 必须显式使用 bash：shell=True 默认的 /bin/sh 在 Ubuntu 上是 dash，不支持 pipefail。
     # 禁止安装脚本读取用户终端输入，避免确认后启动需要 TTY 的 TUI。

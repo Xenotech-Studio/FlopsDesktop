@@ -54,6 +54,7 @@ from ..exec_stream_sanitize import ExecStreamSanitizeState, strip_leading_pager_
 from ...executor import cursor_cli
 from ...executor import claude_cli
 from ...executor import codex_cli
+from ...executor import agy_cli
 from ...executor import run_summary
 from ...executor import tree_grep
 from ...executor.document_parse import parse_document
@@ -987,6 +988,41 @@ def _build_claude_agent_shell_command(
     return shlex.join(argv)
 
 
+def _build_agy_agent_shell_command(*, exe: str, model: str, resume_session_id: Optional[str], prompt: str) -> str:
+    """Build only documented agy headless flags; cwd is the process cwd.
+
+    We deliberately leave the default request-review permission mode intact.
+    Headless permission denials are terminal *result* events and are classified
+    by the caller rather than being hidden behind a zero process exit status.
+    """
+    argv: List[str] = [exe, "-p", "--output-format", "stream-json"]
+    if model and model.lower() not in ("auto", "default"):
+        argv.extend(["--model", model])
+    if resume_session_id:
+        argv.extend(["--conversation", resume_session_id])
+    argv.append(prompt)
+    if sys.platform == "win32":
+        return "& " + " ".join(_powershell_single_quoted_literal(x) for x in argv)
+    return shlex.join(argv)
+
+
+def _agy_agent_env(payload: Dict[str, Any]) -> Dict[str, str]:
+    """Per-turn environment from server config.py, never executor ambient env.
+
+    Empty/absent config is an explicit direct-connect policy for this child.
+    NO_PROXY is also cleared: server-local loopback semantics must not silently
+    become a target-device proxy policy.  The URL never appears in results.
+    """
+    env = dict(os.environ)
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+        env.pop(key, None)
+    proxy = payload.get("_flops_agy_proxy_url")
+    if isinstance(proxy, str) and proxy.strip():
+        url = proxy.strip()
+        env.update({"HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url})
+    return env
+
+
 def _build_codex_agent_shell_command(
     *,
     exe: str,
@@ -1302,6 +1338,8 @@ class RuntimeService:
         if codex_cli.codex_cli_available():
             caps.append("executor.codex.agent")
             caps.append("executor.codex.steer.v1")
+        if agy_cli.agy_cli_available():
+            caps.append("executor.agy.agent")
         if _detect_conda_available():
             caps.append("executor.command.conda")
         if _detect_wsl_available():
@@ -2128,7 +2166,7 @@ class RuntimeService:
             return {"ok": False, "error": "conversation_id is required"}
         if not session_id:
             return {"ok": False, "error": "session_id is required"}
-        if agent_type not in ("claude", "cursor", "codex"):
+        if agent_type not in ("claude", "cursor", "codex", "agy"):
             return {"ok": False, "error": "unsupported agent_type"}
         raw_device = payload.get("device_id")
         target_device_id = str(raw_device).strip() if raw_device is not None else ""
@@ -5147,11 +5185,11 @@ class RuntimeService:
         cwd_path = self._resolve_subagent_cwd(str(payload.get("cwd") or ""))
         base: Dict[str, Any] = {"agent_type": kind, "device_id": self._device_info().get("device_id"),
             "cwd": str(cwd_path), "models": [], "status": "error"}
-        if kind not in ("claude", "cursor", "codex"):
+        if kind not in ("claude", "cursor", "codex", "agy"):
             return {**base, "discovery_error": "unsupported_agent_type"}
         if not cwd_path.is_dir():
             return {**base, "discovery_error": "cwd_not_found"}
-        executable = (codex_cli.resolve_codex_cli()[0] if kind == "codex" else
+        executable = (agy_cli.resolve_agy_cli() if kind == "agy" else codex_cli.resolve_codex_cli()[0] if kind == "codex" else
                       cursor_cli.resolve_cursor_agent_cli()[0] if kind == "cursor" else claude_cli.resolve_claude_cli())
         if not executable:
             return {**base, "discovery_error": "cli_not_installed"}
@@ -5887,6 +5925,85 @@ class RuntimeService:
         except ProtocolError as exc:
             return failure(exc, str(payload.get("message_id") or task_id or ""))
 
+    @titled_run("agy")
+    def run_agy_agent(self, payload: Dict[str, Any], task_context: Optional[Dict[str, Any]] = None,
+                      stream_sender: Optional[Any] = None, task_id: Optional[str] = None,
+                      meta_sender: Optional[Any] = None) -> Dict[str, Any]:
+        """Run official Antigravity CLI headless mode with scoped config.py proxy env."""
+        exe = agy_cli.resolve_agy_cli()
+        if not exe:
+            raise RuntimeErrorResponse(503, "Antigravity CLI is not available on this executor (`agy` not on PATH)")
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            raise RuntimeErrorResponse(400, "prompt is required for local_agy_agent")
+        cwd_input = str(payload.get("cwd") or "").strip(); cwd_path = self._resolve_subagent_cwd(cwd_input)
+        if not cwd_path.is_dir():
+            raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
+        sid = str(payload.get("resume_session_id") or "").strip() or None
+        if sid: self._mark_agent_session_running("agy", sid)
+        cmd = _build_agy_agent_shell_command(exe=exe, model=str(payload.get("model") or "").strip(), resume_session_id=sid, prompt=prompt)
+        env = _agy_agent_env(payload)
+        # The shared background runner persists session IDs and blocks, and does
+        # not expose its child environment in task metadata/log labels.
+        if payload.get("background"):
+            return self._run_agent_background(agent_kind="agy", cli_mod=agy_cli, payload=payload, shell_cmd=cmd,
+                cwd_path=cwd_path, cwd_input=cwd_input, prompt=prompt, env=env, resume_session_id=sid,
+                task_context=task_context, task_id=task_id)
+        raw: List[str] = []; blocks = agy_cli.agy_agent_blocks_init(); linebuf = [""]
+        stop = threading.Event(); start = time.time(); shared: Dict[str, Any] = {"last_chunk_time": start, "session_id": sid}
+        def sink(chunk: str) -> None:
+            raw.append(chunk); linebuf[0] += chunk
+            while "\n" in linebuf[0]:
+                line, linebuf[0] = linebuf[0].split("\n", 1)
+                try:
+                    event = json.loads(line)
+                except ValueError: continue
+                init = event.get("init") if event.get("event") == "init" else event.get("result")
+                if isinstance(init, dict) and isinstance(init.get("conversation_id"), str):
+                    shared["session_id"] = init["conversation_id"]
+                    self._mark_agent_session_running("agy", init["conversation_id"])
+                if agy_cli.agy_feed_agent_blocks(event, blocks) and meta_sender:
+                    try: meta_sender({"agent_blocks": list(blocks["blocks"])})
+                    except Exception: pass
+                text = agy_cli.agy_stream_line_to_chunk(event, shared)
+                if text and stream_sender:
+                    try: stream_sender(text)
+                    except Exception: pass
+                shared["last_chunk_time"] = time.time()
+        proc = reader = None; holder: Dict[str, str] = {}
+        try:
+            proc, reader, holder = run_via_user_shell(cmd, str(cwd_path), env=origin_environment(env), stream_sender=sink, stop_event=stop, pipe_encoding="utf-8")
+            reader.start()
+            idle = _executor_timeout_seconds(payload.get("stream_idle_timeout_seconds")); total = _cursor_agent_total_cap_seconds(payload.get("timeout_seconds"))
+            while proc.poll() is None:
+                if task_id and task_id in self._cancelled_tool_task_ids:
+                    stop.set(); proc.terminate(); raise RuntimeErrorResponse(499, "Antigravity agent task cancelled by user")
+                now = time.time()
+                if now - shared["last_chunk_time"] >= idle or (total > 0 and now - start >= total): stop.set(); proc.terminate(); break
+                time.sleep(.2)
+            if reader.is_alive(): reader.join(timeout=15)
+            raw_text = holder.get("stdout", "") or "".join(raw); stderr = (holder.get("stderr", "") or "")[-24000:]
+            code = int(proc.returncode if proc.returncode is not None else -1)
+        finally:
+            self._unmark_agent_session_running("agy", sid); self._unmark_agent_session_running("agy", shared.get("session_id"))
+        result_event = None
+        for line in raw_text.splitlines():
+            try:
+                item = json.loads(line)
+                if item.get("event") == "result": result_event = item.get("result")
+            except ValueError: pass
+        status = str((result_event or {}).get("status") or "").upper() if isinstance(result_event, dict) else ""
+        ok = code == 0 and status in ("SUCCESS", "")
+        result: Dict[str, Any] = {"ok": ok, "agent_ok": ok, "exit_code": code, "cwd": str(cwd_path), "stderr": stderr, "executor_via_user_shell": True,
+            "agent_blocks": agy_cli.agy_finalize_agent_blocks(blocks), "stdout": agy_cli.extract_agy_stream_json_text(raw_text)[-24000:]}
+        if isinstance(result_event, dict):
+            if result_event.get("conversation_id"): result["session_id"] = result_event["conversation_id"]
+            if result_event.get("response") and not result["stdout"]: result["stdout"] = str(result_event["response"])[-24000:]
+            if not ok: result.update(error_code="agy_headless_rejected", terminal_error={"code": status.lower() or "agy_result_missing", "message": str(result_event.get("error") or "Antigravity headless run did not report SUCCESS"), "source": "agy.result"})
+        if result.get("session_id"):
+            agy_cli.persist_agy_session(cwd_path, cwd_input or ".", str(result["session_id"]), prompt)
+        return result
+
     @titled_run("codex")
     def run_codex_agent(
         self,
@@ -6555,6 +6672,36 @@ class RuntimeService:
         if agent_type == "codex" and manager:
             result.update(sid for sid, owner in list(manager.owners.items()) if owner.active)
         return result
+
+    @titled_read("agy")
+    def list_agy_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """List Flops-started agy conversations; upstream exposes no transcript index."""
+        cwd_input = str(payload.get("cwd") or "").strip()
+        root = self._resolve_subagent_cwd(cwd_input)
+        path = root / ".flops" / "agy_sessions.jsonl"
+        rows: Dict[str, Dict[str, Any]] = {}
+        if path.exists():
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-1000:]:
+                try:
+                    row = json.loads(line); sid = str(row.get("session_id") or "")
+                    if sid: rows[sid] = row
+                except ValueError: pass
+        running = self._running_agent_session_ids("agy")
+        keyword = str(payload.get("keyword") or "").lower()
+        out = [{**row, "running": sid in running} for sid, row in rows.items()
+               if not keyword or keyword in str(row.get("prompt_preview") or "").lower()]
+        out.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+        return {"ok": True, "agent_type": "agy", "cwd": cwd_input or ".", "sessions": out[:max(1, min(int(payload.get("limit") or 20), 100))],
+                "note": "agy has no documented local transcript reader; this lists Flops-started session IDs only."}
+
+    @titled_read("agy")
+    def get_agy_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if payload.get("mode") == "metadata":
+            from ...executor.session_metadata import read_session_metadata
+            return read_session_metadata("agy", str(payload.get("session_id") or "").strip())
+        return {"ok": False, "agent_type": "agy", "error_code": "upstream_transcript_unavailable",
+                "error": "Antigravity CLI does not document a local transcript reader; use the returned session_id with subagent_continue.",
+                "agent_blocks": []}
 
     @staticmethod
     def _parse_ts_to_epoch(raw: Any) -> float:
@@ -7928,6 +8075,7 @@ class RuntimeService:
             "local_claude_agent",
             "local_cursor_agent",
             "local_codex_agent",
+            "local_agy_agent",
         ) and isinstance(arguments, dict) and bool(
             arguments.get("background")
         ):
@@ -7958,6 +8106,13 @@ class RuntimeService:
             return self.list_codex_agent_sessions(arguments)
         if tool_name == "local_codex_agent_get_session":
             return self.get_codex_agent_session(arguments)
+        if tool_name == "local_agy_agent_list_sessions":
+            return self.list_agy_agent_sessions(arguments)
+        if tool_name == "local_agy_agent_get_session":
+            return self.get_agy_agent_session(arguments)
+        if tool_name == "local_agy_agent":
+            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            return self.run_agy_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid, meta_sender=meta_sender)
         if tool_name == "_flops_install_skill_extract":
             return self.install_skill_from_flops_artifact(arguments)
         if tool_name == "_flops_uninstall_skill":
