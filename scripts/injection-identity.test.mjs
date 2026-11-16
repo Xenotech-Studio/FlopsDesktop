@@ -1,10 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {dirname, resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {injectionText, injectionBlocks, reconcileInjections, upsertInjection, withoutPersistedInjections} from '../src/utils/injectionIdentity.mjs';
-const source = (await import('node:fs')).readFileSync(new URL('../src/utils/messageTransform.js', import.meta.url), 'utf8')
-  .replace(/(['"])\.\/injectionIdentity\.mjs\1/, JSON.stringify(new URL('../src/utils/injectionIdentity.mjs', import.meta.url).href))
-  .replace(/(['"])\.\.\/flops-chat-ui\/utils\/mergeDocumentBlocks\.js\1/, JSON.stringify(new URL('../src/flops-chat-ui/utils/mergeDocumentBlocks.js', import.meta.url).href));
-const {rawMessagesToLocal} = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+// Load renderer ES modules across Desktop's CommonJS package boundary.
+function rendererModuleUrl(file) {
+  const source = readFileSync(file, 'utf8').replace(/from\s+(['"])(\.[^'"]+)\1/g,
+    (_match, _quote, relative) => `from ${JSON.stringify(rendererModuleUrl(resolve(dirname(file), relative)))}`);
+  return `data:text/javascript,${encodeURIComponent(source)}`;
+}
+const {rawMessagesToLocal} = await import(rendererModuleUrl(fileURLToPath(new URL('../src/utils/messageTransform.js', import.meta.url))));
 const event={type:'user_injection',_msg_id:'persisted-a',metadata:{client_msg_id:'input-a'},content:'canonical text'};
 test('identity reconciles text changes without merging distinct equal-text inputs',()=>{
  const pins=[{id:'input-a',text:'different optimistic text'},{id:'input-b',text:'canonical text'}];
