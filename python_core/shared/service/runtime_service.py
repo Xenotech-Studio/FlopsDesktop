@@ -7713,25 +7713,38 @@ class RuntimeService:
             # 按 selector / 文本查任意元素并当场分配 ref —— 把「寻址」从 read 的可交互判定里解耦。
             return call_browser(
                 "query",
-                {"selector": a.get("selector"), "text": a.get("text"), "limit": a.get("limit"), "window_id": a.get("window_id")},
+                {
+                    "selector": a.get("selector"), "text": a.get("text"), "limit": a.get("limit"),
+                    "visible_only": a.get("visible_only", False), "within": a.get("within"),
+                    "window_id": a.get("window_id"),
+                },
                 conversation_id=cid,
             )
         if tool_name == "local_browser_hover":
             # 只把鼠标移上去、不按下：用于触发「hover 才显形」的行内按钮 / 下拉菜单 / tooltip。
             return call_browser("hover", {"ref": a.get("ref"), "window_id": a.get("window_id")}, conversation_id=cid)
         if tool_name == "local_browser_type":
-            return call_browser(
-                "type",
-                {
-                    "ref": a.get("ref"),
-                    "text": a.get("text"),
-                    "submit": bool(a.get("submit")),
-                    "clear": a.get("clear", True),
-                    "on_dialog": a.get("on_dialog"),
-                    "window_id": a.get("window_id"),
-                },
-                conversation_id=cid,
-            )
+            action = a.get("action", "type")
+            text = a.get("text")
+            if action not in ("type", "clear"):
+                return {"ok": False, "error": "invalid_input_action"}
+            if "clear" in a and not isinstance(a["clear"], bool):
+                return {"ok": False, "error": "invalid_clear"}
+            if action == "type" and (not isinstance(text, str) or not text):
+                return {"ok": False, "error": 'nonempty_text_required; use action="clear" only for intentional clearing'}
+            if action == "clear" and (("text" in a and text != "") or a.get("clear") is False or a.get("submit")):
+                return {"ok": False, "error": "invalid_explicit_clear"}
+            args = {
+                "ref": a.get("ref"),
+                "action": action,
+                "submit": bool(a.get("submit")),
+                "clear": a.get("clear", True),
+                "on_dialog": a.get("on_dialog"),
+                "window_id": a.get("window_id"),
+            }
+            if "text" in a:
+                args["text"] = text
+            return call_browser("type", args, conversation_id=cid)
         if tool_name == "local_browser_scroll":
             return call_browser(
                 "scroll",
