@@ -1,3 +1,4 @@
+import { useDeletedTreeTabs } from "./useDeletedTreeTabs.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useEscClaim } from '../lib/escClaimRegistry.js';
@@ -1646,6 +1647,7 @@ export default function CowriterDocPane({
   paneActive = true,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
+  useDeletedTreeTabs(ids, onCloseDoc);
   // 文档 session 挂载池：挂载过就一直挂着（再切回即时、不重拉 snapshot、Yjs 连接不断）。
   // 原先是懒挂载（只有活动 + 被切到过的才挂），于是后台 tab 要等切过去才拉数据；现在改为
   // 进对话即把本对话所有打开的文档都挂上（各自拉 snapshot + 开 Yjs websocket），切过去时已就绪。

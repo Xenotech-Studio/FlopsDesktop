@@ -1,3 +1,8 @@
+import TreeDeleteDialog from "./TreeDeleteDialog.jsx";
+import { useTreeSelection, selectionRoots } from "./useTreeSelection.js";
+import TreeSelectionActions from "./TreeSelectionActions.jsx";
+import "./treeSelection.css";
+import { useTreeReveal, revealTreeRow } from "./useTreeReveal.js";
 import { useOverlayEvents } from '@flops/overlay-events';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -70,7 +75,9 @@ function ancestorFolderIdsToReveal(flat, rootId, activeDocId) {
 }
 
 function treeNodeHasChildren(tree, nodeId) {
-  return tree.some((n) => n.parentId == nodeId);
+  const node = tree.find((n) => idEq(n.id, nodeId));
+  return (Array.isArray(node?.children) && node.children.length > 0) ||
+    tree.some((n) => idEq(n.parentId, nodeId));
 }
 
 /** id → 子树内是否存在 Cowriter 标签栏已打开的文档（用于路径 ·） */
@@ -149,6 +156,13 @@ function FlowDocTreeDocGlyph({ nodeType, hasKids, branchOpen }) {
  * 中文/日文等输入法用 Enter 确认候选词时，那次 Enter 不能被当成「提交重命名」。
  */
 function FlowDocTreeRenameInput({ value, onChange, onCommit, onCancel }) {
+  const inputRef = useRef(null);
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    input?.focus({ preventScroll: true });
+    const row = input?.closest("[data-fdt-id]");
+    if (row) revealTreeRow(row);
+  }, []);
   // 合成进行中为 true；合成结束时间戳用于吞掉「确认合成的那次 Enter」
   const composingRef = useRef(false);
   const compositionEndedAtRef = useRef(0);
@@ -157,7 +171,7 @@ function FlowDocTreeRenameInput({ value, onChange, onCommit, onCancel }) {
     <input
       className="cowriter-flowdoc-tree-edit-input"
       value={value}
-      autoFocus
+      ref={inputRef}
       spellCheck={false}
       onChange={(e) => onChange(e.target.value)}
       onFocus={(e) => e.target.select()}
@@ -211,6 +225,7 @@ function FlowDocTreeRows({
   onOpenDocument,
   onPickDocument,
   rowApi,
+  selection,
   revealHighlightId,
   visibleIds,
 }) {
@@ -235,7 +250,8 @@ function FlowDocTreeRows({
         const active = isOpenableDoc && idEq(node.id, activeDocId);
         const isOpenTab = isOpenableDoc && openDocIdSet.has(String(node.id));
         const dotEligible = shouldShowOpenDotMarker(tree, node, expanded, subtreeContainsOpenDoc);
-        const showOpenDotMarker = dotEligible && !isOpenTab;
+        const showOpenCheck = isOpenTab || active;
+        const showOpenDotMarker = dotEligible && !showOpenCheck;
         const isEditingRow = editable && rowApi.editingId != null && idEq(rowApi.editingId, node.id);
         const dragging = editable && rowApi.draggedId != null && idEq(rowApi.draggedId, node.id);
         const dropPos =
@@ -256,10 +272,19 @@ function FlowDocTreeRows({
                   : ""
               }`}
               data-fdt-id={String(node.id)}
+              data-selected={selection.selected.has(String(node.id)) ? "true" : "false"}
+              onMouseDown={(e) => { if (e.shiftKey || e.metaKey || e.ctrlKey) e.preventDefault(); }}
+              onClick={(e) => {
+                if (e.target.closest("input, .cowriter-flowdoc-tree-chevron, .cowriter-flowdoc-tree-row-more")) return;
+                if (!selection.selectRow(e, node.id) || !isOpenableDoc) return;
+                if (onPickDocument) onPickDocument(String(node.id), { label });
+                else onOpenDocument?.(node.id, e, { preview: true });
+              }}
               style={{ "--fdt-indent": `${depth * 14}px`, paddingLeft: "var(--fdt-indent)" }}
               draggable={editable && !isEditingRow}
               onDragStart={editable && !isEditingRow ? (e) => rowApi.onRowDragStart(e, node.id) : undefined}
               onDragOver={editable ? (e) => rowApi.onRowDragOver(e, node.id) : undefined}
+              onDragLeave={editable ? rowApi.onRowDragLeave : undefined}
               onDragEnd={editable ? rowApi.onRowDragEnd : undefined}
               onDrop={editable ? (e) => rowApi.onRowDrop(e, node.id) : undefined}
               onContextMenu={editable ? (e) => rowApi.onRowContextMenu(e, node.id) : undefined}
@@ -293,17 +318,8 @@ function FlowDocTreeRows({
                     type="button"
                     className="cowriter-flowdoc-tree-label-btn"
                     title={label}
-                    onClick={(e) => {
-                      if (onPickDocument) {
-                        e.preventDefault();
-                        onPickDocument(String(node.id), { label });
-                        return;
-                      }
-                      // 单击：预览方式打开（VS Code 语义）；不支持预览的调用方忽略 opts 即为原行为
-                      if (onOpenDocument) onOpenDocument(node.id, e, { preview: true });
-                    }}
                     onDoubleClick={(e) => {
-                      if (onPickDocument) return;
+                      if (onPickDocument || e.metaKey || e.ctrlKey || e.shiftKey) return;
                       // 双击：常驻方式打开（此前的单击已按预览打开，这里再开一次转常驻）
                       if (onOpenDocument) onOpenDocument(node.id, e, { preview: false });
                     }}
@@ -317,8 +333,8 @@ function FlowDocTreeRows({
                   <span className="cowriter-flowdoc-tree-open-marker" aria-hidden>
                     ·
                   </span>
-                ) : active ? (
-                  <span className="cowriter-flowdoc-tree-active-check" aria-label="当前选中的标签" title="当前标签">
+                ) : showOpenCheck ? (
+                  <span className="cowriter-flowdoc-tree-active-check" aria-label="已打开" title="已打开">
                     <Check className="cowriter-flowdoc-tree-active-check-icon" size={11} strokeWidth={2} aria-hidden />
                   </span>
                 ) : null}
@@ -353,6 +369,7 @@ function FlowDocTreeRows({
                 openDocIdSet={openDocIdSet}
                 subtreeContainsOpenDoc={subtreeContainsOpenDoc}
                 onOpenDocument={onOpenDocument}
+                selection={selection}
                 onPickDocument={onPickDocument}
                 rowApi={rowApi}
                 revealHighlightId={revealHighlightId}
@@ -407,7 +424,7 @@ export default function CowriterFlowDocTreeSidebar({
   headerSlot = null,
   /** 对话级偏好：active 文档变化时是否自动展开路径+滚动定位（false 时树保持原位不跟随切 tab）。 */
   autoRevealActive = true,
-  /** tab 右键「在文件树中定位」请求（{docId,nonce}|null）：展开路径+滚动+短暂高亮，处理后回调 onRevealed。 */
+  /** tab 右键「在文件树中定位」请求（{docId,nonce}|null）：展开路径+滚动+短暂高亮，接收后回调 onRevealed，异步目标由组件保留待定位请求。 */
   revealTarget = null,
   onRevealed = null,
   /**
@@ -457,9 +474,8 @@ export default function CowriterFlowDocTreeSidebar({
       setRootId(nextRootId);
       setFlat(nextFlat);
       setExpanded((prev) => {
-        const next = new Set([...prev].map((x) => String(x)));
-        if (root?.id != null) next.add(String(root.id));
-        return next;
+        if (root?.id == null || prev.has(String(root.id))) return prev;
+        return new Set(prev).add(String(root.id));
       });
       writeCachedTree(cacheKey, {
         ...(readCachedTree(cacheKey) || {}),
@@ -540,65 +556,17 @@ export default function CowriterFlowDocTreeSidebar({
     return () => window.removeEventListener("flowdocDocTreeChanged", onTreeChanged);
   }, [open, load]);
 
-  /** 切换当前文档或树刷新时：展开通向该文档的路径（之后用户可手动折叠任意节点，含当前分支）。
-   *  受对话级偏好 autoRevealActive 门控：关闭后树不跟随切 tab 移动（右键菜单可手动定位）。 */
-  useEffect(() => {
-    if (!autoRevealActive) return;
-    if (!flat.length || rootId == null || activeDocId == null || activeDocId === "") return;
-    const ancestorIds = ancestorFolderIdsToReveal(flat, rootId, activeDocId);
-    setExpanded((prev) => {
-      const next = new Set([...prev].map((x) => String(x)));
-      next.add(String(rootId));
-      for (const id of ancestorIds) next.add(String(id));
-      return next;
-    });
-  }, [flat, rootId, activeDocId, autoRevealActive]);
+  const { revealFlashId, cancelReveal } = useTreeReveal({
+    open, activeDocId, autoRevealActive, revealTarget, onRevealed,
+    scope: treeManager, flat, rootId, expanded, setExpanded, treeListRef,
+    ancestorFolderIdsToReveal, visibilityKey: query,
+  });
 
-  useLayoutEffect(() => {
-    if (!autoRevealActive) return;
-    if (!open || loading || !treeListRef.current || activeDocId == null || activeDocId === "") return;
-    const row = treeListRef.current.querySelector(".cowriter-flowdoc-tree-row--active");
-    row?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-  }, [open, loading, flat, rootId, activeDocId, expanded, autoRevealActive]);
-
-  /** 「在文件树中定位」请求：展开目标路径 + 标记高亮行（滚动在下方 layout effect，等展开渲染后执行）。
-   *  树尚未加载时不消费请求（revealTarget 保留），flat 就绪后本 effect 重跑再定位。 */
-  const revealNonce = revealTarget?.nonce;
-  const [revealFlashId, setRevealFlashId] = useState(null);
-  useEffect(() => {
-    if (revealNonce == null) return;
-    const target = String(revealTarget?.docId || "").trim();
-    if (!target) {
-      onRevealed?.();
-      return;
-    }
-    if (!flat.length || rootId == null) return;
-    if (!flat.some((n) => idEq(n.id, target))) {
-      // 树里没有该节点（如本地草稿 tab）：直接消费请求，不定位
-      onRevealed?.();
-      return;
-    }
-    const ancestorIds = ancestorFolderIdsToReveal(flat, rootId, target);
-    setExpanded((prev) => {
-      const next = new Set([...prev].map((x) => String(x)));
-      next.add(String(rootId));
-      for (const id of ancestorIds) next.add(String(id));
-      return next;
-    });
-    setRevealFlashId(target);
-    onRevealed?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅按 nonce/树就绪触发；onRevealed 由宿主保证稳定
-  }, [revealNonce, flat, rootId]);
-
-  useLayoutEffect(() => {
-    if (revealFlashId == null || !treeListRef.current) return undefined;
-    const row = treeListRef.current.querySelector(`[data-fdt-id="${CSS.escape(String(revealFlashId))}"]`);
-    row?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-    const t = window.setTimeout(() => setRevealFlashId(null), 1600);
-    return () => window.clearTimeout(t);
-  }, [revealFlashId, flat, expanded]);
+  const selection = useTreeSelection({ flat, treeListRef, scope: treeManager, cancelReveal });
+  const [deleteRequest, setDeleteRequest] = useState(null);
 
   const toggle = useCallback((id) => {
+    cancelReveal();
     const sid = String(id);
     setExpanded((prev) => {
       const next = new Set([...prev].map((x) => String(x)));
@@ -606,7 +574,7 @@ export default function CowriterFlowDocTreeSidebar({
       else next.add(sid);
       return next;
     });
-  }, []);
+  }, [cancelReveal]);
 
   // ================= 拖拽移动 / 右键菜单 / 内联重命名 =================
   // 选取模式（onPickDocument）为只读文档选择器，不启用增删改；仅抽屉目录可编辑。
@@ -655,14 +623,83 @@ export default function CowriterFlowDocTreeSidebar({
     [flat],
   );
 
+  const hoverExpandRef = useRef(null);
+  const cancelHoverExpand = useCallback(() => {
+    if (hoverExpandRef.current) clearTimeout(hoverExpandRef.current.timer);
+    hoverExpandRef.current = null;
+  }, []);
+  const canDropOn = useCallback((nodeId) => {
+    const source = draggedIdRef.current;
+    return source != null && flat.some((n) => idEq(n.id, source)) &&
+      flat.some((n) => idEq(n.id, nodeId)) &&
+      !idEq(source, nodeId) && !isDescendantOf(source, nodeId);
+  }, [flat, isDescendantOf]);
+  // Timer callbacks must recheck the latest tree, expansion and drag intent.
+  const hoverStateRef = useRef(null);
+  hoverStateRef.current = { flat, expanded, canDropOn, open, editable, treeManager };
+  const queueHoverExpand = useCallback((nodeId) => {
+    const sid = String(nodeId);
+    if (hoverExpandRef.current?.id === sid) return;
+    cancelHoverExpand();
+    const current = hoverStateRef.current;
+    if (!current.canDropOn(sid) || current.expanded.has(sid) || !treeNodeHasChildren(current.flat, sid)) return;
+    const request = { id: sid, manager: current.treeManager, timer: null };
+    hoverExpandRef.current = request;
+    request.timer = setTimeout(() => {
+      const latest = hoverStateRef.current;
+      if (hoverExpandRef.current !== request || !latest.open || !latest.editable ||
+          latest.treeManager !== request.manager || !latest.canDropOn(sid) ||
+          latest.expanded.has(sid) || !treeNodeHasChildren(latest.flat, sid)) return;
+      cancelReveal();
+      // Add, never toggle: repeated dragover events cannot collapse an open row.
+      setExpanded((prev) => new Set([...prev, sid]));
+    }, 700);
+  }, [cancelHoverExpand, cancelReveal]);
+
   const clearDrag = useCallback(() => {
+    cancelHoverExpand();
     draggedIdRef.current = null;
     setDraggedId(null);
     setDropTarget(null);
-  }, []);
+  }, [cancelHoverExpand]);
+
+  useEffect(() => {
+    const cancelKey = (event) => { if (event.key === "Escape") clearDrag(); };
+    document.addEventListener("keydown", cancelKey, true);
+    document.addEventListener("dragend", clearDrag);
+    document.addEventListener("drop", clearDrag);
+    return () => {
+      cancelHoverExpand();
+      document.removeEventListener("keydown", cancelKey, true);
+      document.removeEventListener("dragend", clearDrag);
+      document.removeEventListener("drop", clearDrag);
+    };
+  }, [clearDrag, cancelHoverExpand]);
+  useEffect(() => { clearDrag(); }, [open, editable, treeManager, clearDrag]);
+  useEffect(() => {
+    if (hoverExpandRef.current && !canDropOn(hoverExpandRef.current.id)) cancelHoverExpand();
+  }, [canDropOn, cancelHoverExpand]);
+
+  const handleRowDragLeave = useCallback((event) => {
+    const row = event.currentTarget;
+    if (event.relatedTarget instanceof Node && row.contains(event.relatedTarget)) return;
+    // Chromium can omit relatedTarget when crossing descendants during a drag.
+    if (!event.relatedTarget && row.contains(document.elementFromPoint(event.clientX, event.clientY))) return;
+    const sid = row.dataset.fdtId;
+    if (hoverExpandRef.current?.id === sid) cancelHoverExpand();
+    setDropTarget((prev) => prev && idEq(prev.id, sid) ? null : prev);
+  }, [cancelHoverExpand]);
 
   const handleRowDragStart = useCallback((e, nodeId) => {
-    const sid = String(nodeId);
+    clearDrag();
+    const selectedIds = selection.contextIds(nodeId);
+    const roots = selectionRoots(flat, selectedIds);
+    if (roots.length !== 1) {
+      e.preventDefault();
+      flash("暂不支持批量移动多个独立节点");
+      return;
+    }
+    const sid = roots[0];
     draggedIdRef.current = sid;
     setDraggedId(sid);
     try {
@@ -671,7 +708,7 @@ export default function CowriterFlowDocTreeSidebar({
     } catch {
       /* ignore */
     }
-  }, []);
+  }, [selection, flat, flash, clearDrag]);
 
   const handleRowDragEnd = useCallback(() => {
     clearDrag();
@@ -683,7 +720,8 @@ export default function CowriterFlowDocTreeSidebar({
       if (dragged == null) return;
       const sid = String(nodeId);
       // 拖到自身或自身子树上：禁止
-      if (idEq(sid, dragged) || isDescendantOf(dragged, sid)) {
+      if (!canDropOn(sid)) {
+        cancelHoverExpand();
         e.preventDefault();
         e.dataTransfer.dropEffect = "none";
         setDropTarget(null);
@@ -691,6 +729,7 @@ export default function CowriterFlowDocTreeSidebar({
       }
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
+      queueHoverExpand(sid);
       const target = flat.find((n) => idEq(n.id, sid));
       // FlowDoc 的文档节点可以挂子文档，任何节点都可以拖入其内
       const canInside = !!target;
@@ -704,7 +743,7 @@ export default function CowriterFlowDocTreeSidebar({
         prev && idEq(prev.id, sid) && prev.position === position ? prev : { id: sid, position },
       );
     },
-    [flat, isDescendantOf],
+    [flat, canDropOn, cancelHoverExpand, queueHoverExpand],
   );
 
   const handleRowDrop = useCallback(
@@ -770,16 +809,17 @@ export default function CowriterFlowDocTreeSidebar({
   const openRowContextMenu = useCallback((e, nodeId) => {
     e.preventDefault();
     e.stopPropagation();
+    const ids = selection.contextIds(nodeId);
     // 右键：currentTarget 即行本身；「…」按钮：沿 DOM 上溯到所属行 → 两者锚点一致
     const rowEl = e.currentTarget?.closest?.(".cowriter-flowdoc-tree-row") || e.currentTarget || null;
     const r = rowEl?.getBoundingClientRect?.();
     setCtxMenu(
       r
-        ? { anchor: rowEl, x: r.right, y: r.bottom, flipY: r.top, align: "right", nodeId: String(nodeId) }
+        ? { anchor: rowEl, x: r.right, y: r.bottom, flipY: r.top, align: "right", nodeId: String(nodeId), ids }
         : // 取不到行几何时退回指针处（理论上不会走到）
-          { anchor: e.currentTarget, x: e.clientX || 0, y: e.clientY || 0, flipY: e.clientY || 0, align: "left", nodeId: String(nodeId) },
+          { anchor: e.currentTarget, x: e.clientX || 0, y: e.clientY || 0, flipY: e.clientY || 0, align: "left", nodeId: String(nodeId), ids },
     );
-  }, []);
+  }, [selection]);
 
   const openRootContextMenu = useCallback((e) => {
     // 命中某行的右键由行处理器（stopPropagation）拦下，这里只处理空白区域 → 顶层新建
@@ -878,23 +918,9 @@ export default function CowriterFlowDocTreeSidebar({
     [rootId, treeManager, notifyTreeChanged, flash],
   );
 
-  const handleDelete = useCallback(
-    async (nodeId) => {
-      const node = flat.find((n) => idEq(n.id, nodeId));
-      if (!node) return;
-      const hasKids = treeNodeHasChildren(flat, node.id);
-      const msg = `确定删除「${itemLabel(node)}」${hasKids ? "及其全部子项" : ""}？此操作不可撤销。`;
-      // eslint-disable-next-line no-alert
-      if (!window.confirm(msg)) return;
-      try {
-        await treeManager.deleteItem(nodeId);
-        notifyTreeChanged();
-      } catch (err) {
-        flash(err?.message || "删除失败");
-      }
-    },
-    [flat, treeManager, notifyTreeChanged, flash],
-  );
+  const handleDelete = useCallback((nodeId) => {
+    setDeleteRequest({ ids: [String(nodeId)], single: true });
+  }, []);
 
   const rowApi = useMemo(
     () => ({
@@ -903,6 +929,7 @@ export default function CowriterFlowDocTreeSidebar({
       dropTarget,
       onRowDragStart: handleRowDragStart,
       onRowDragOver: handleRowDragOver,
+      onRowDragLeave: handleRowDragLeave,
       onRowDragEnd: handleRowDragEnd,
       onRowDrop: handleRowDrop,
       onRowContextMenu: openRowContextMenu,
@@ -920,6 +947,7 @@ export default function CowriterFlowDocTreeSidebar({
       dropTarget,
       handleRowDragStart,
       handleRowDragOver,
+      handleRowDragLeave,
       handleRowDragEnd,
       handleRowDrop,
       openRowContextMenu,
@@ -993,6 +1021,9 @@ export default function CowriterFlowDocTreeSidebar({
         </div>
         <div
           className="cowriter-flowdoc-tree-panel-body"
+          onPointerDownCapture={cancelReveal}
+          onWheelCapture={cancelReveal}
+          onKeyDownCapture={cancelReveal}
           onContextMenu={editable ? openRootContextMenu : undefined}
         >
           {isDialog ? (
@@ -1042,6 +1073,7 @@ export default function CowriterFlowDocTreeSidebar({
                   openDocIdSet={openDocIdSet}
                   subtreeContainsOpenDoc={subtreeContainsOpenDoc}
                   onOpenDocument={onOpenDocument}
+                  selection={selection}
                   onPickDocument={onPickDocument}
                   rowApi={rowApi}
                   revealHighlightId={revealFlashId}
@@ -1059,6 +1091,8 @@ export default function CowriterFlowDocTreeSidebar({
         </div>
         {flashMsg ? <div className="cowriter-flowdoc-tree-flash">{flashMsg}</div> : null}
       </div>
+      {deleteRequest ? <TreeDeleteDialog request={deleteRequest} flat={flat} treeManager={treeManager}
+        onClose={() => setDeleteRequest(null)} onChanged={notifyTreeChanged} /> : null}
       {editable && ctxMenu
         ? createPortal(
             <div
@@ -1073,6 +1107,12 @@ export default function CowriterFlowDocTreeSidebar({
               onMouseDown={(e) => e.stopPropagation()}
               onContextMenu={(e) => e.preventDefault()}
             >
+              {ctxMenu.ids?.length > 1 ? (
+                <TreeSelectionActions ids={ctxMenu.ids} flat={flat} treeManager={treeManager}
+                  onRequestDelete={ids => setDeleteRequest({ ids })}
+                  onClearSelection={selection.clearSelection}
+                  onClose={() => setCtxMenu(null)} onChanged={notifyTreeChanged} />
+              ) : <>
               <button
                 type="button"
                 className="cowriter-flowdoc-tree-context-menu-item"
@@ -1145,6 +1185,12 @@ export default function CowriterFlowDocTreeSidebar({
                   </button>
                 </>
               ) : null}
+              {selection.selected.size > 0 ? <button type="button"
+                className="cowriter-flowdoc-tree-context-menu-item"
+                onClick={() => { selection.clearSelection(); setCtxMenu(null); }}>
+                <span>取消选择</span>
+              </button> : null}
+              </>}
             </div>,
             document.body,
           )

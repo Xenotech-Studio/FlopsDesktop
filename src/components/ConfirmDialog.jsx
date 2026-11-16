@@ -23,12 +23,15 @@ export default function ConfirmDialog({
   confirmText = '确定',
   cancelText = '取消',
   onConfirm,
-  onCancel
+  onCancel,
+  children,
+  busy = false,
+  className = ''
 }) {
   useEscClaim(isOpen)
   useEffect(() => {
     const handleEscape = (event) => {
-      if (event.key === 'Escape' && isOpen) {
+      if (event.key === 'Escape' && isOpen && !busy) {
         onCancel?.()
       }
     }
@@ -43,36 +46,39 @@ export default function ConfirmDialog({
       document.removeEventListener('keydown', handleEscape)
       document.body.style.overflow = ''
     }
-  }, [isOpen, onCancel])
+  }, [isOpen, onCancel, busy])
 
   if (!isOpen) return null
 
   const handleConfirm = () => {
-    onConfirm?.()
+    if (!busy) onConfirm?.()
   }
 
   const handleCancel = () => {
-    onCancel?.()
+    if (!busy) onCancel?.()
   }
 
   return createPortal(
-    <div className="confirm-dialog-overlay" {...backdropDismiss(() => onCancel?.())}>
-      <div className="confirm-dialog-modal">
+    <div className={`confirm-dialog-overlay ${className}`} {...backdropDismiss(() => { if (!busy) onCancel?.() })}>
+      <div className="confirm-dialog-modal" role="dialog" aria-modal="true" aria-label={title} aria-busy={busy}>
         <div className="confirm-dialog-header">
           <h3 className="confirm-dialog-title">{title}</h3>
         </div>
         <div className="confirm-dialog-content">
-          <p className="confirm-dialog-message">{message}</p>
+          {message ? <p className="confirm-dialog-message">{message}</p> : null}
+          {children}
         </div>
         <div className="confirm-dialog-footer">
           <button
             className="confirm-dialog-button confirm-dialog-button-cancel"
+            disabled={busy}
             onClick={handleCancel}
           >
             {cancelText}
           </button>
           <button
             className="confirm-dialog-button confirm-dialog-button-confirm"
+            disabled={busy}
             onClick={handleConfirm}
           >
             {confirmText}
