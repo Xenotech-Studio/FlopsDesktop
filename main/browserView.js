@@ -40,6 +40,7 @@ const {
   desktopCapturer,
   safeStorage,
 } = require("electron");
+const { safeType } = require('./cobrowserTyping');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { HistoryStore } = require('./cobrowserHistory');
 const { bindHistory } = require('./cobrowserHistoryNavigation');
@@ -7379,49 +7380,16 @@ async function hoverRef(win, ref) {
   return { ok: true, ref, x: rect.x, y: rect.y, via: "js" };
 }
 
-async function typeInto(win, ref, text, clear, submit) {
-  if (ref != null && ref !== "") {
-    const sel = refSelectorLiteral(ref);
-    const focused = await jsInWin(win, `(() => {
-      const el = ${sel};
-      if (!el) return false;
-      el.focus();
-      ${clear ? "try { el.select && el.select(); } catch(e){}" : ""}
-      return true;
-    })()`);
-    if (!focused) throw new Error(`element not found for ref=${ref}（先调用 read 获取最新 ref）`);
-  }
-  const str = String(text == null ? "" : text);
-  let via = "js";
-  if (ensureDebugger(win)) {
-    try {
-      if (clear) {
-        await cdpBounded(win, "Input.dispatchKeyEvent", { type: "keyDown", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
-        await cdpBounded(win, "Input.dispatchKeyEvent", { type: "keyUp", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
-      }
-      if (str) await cdpBounded(win, "Input.insertText", { text: str });
-      via = "cdp";
-    } catch (_e) {
-      via = "js";
-    }
-  }
-  if (via === "js") {
-    await jsInWin(win, `(() => {
-      const el = document.activeElement;
-      if (!el) return false;
-      const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(proto, 'value');
-      const val = ${JSON.stringify(str)};
-      if (setter && setter.set && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
-        setter.set.call(el, ${clear ? "val" : "(el.value || '') + val"});
-      } else if (el.isContentEditable) {
-        el.textContent = ${clear ? "val" : "(el.textContent || '') + val"};
-      }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-  }
+async function typeInto(win, ref, text, clear, submit, action = "type") {
+  const result = await safeType({
+    text, clear, submit, action,
+    selector: ref != null && ref !== "" ? refSelectorLiteral(ref) : 'document.activeElement',
+    js: script => jsInWinBounded(win, script, 5000),
+    ready: () => ensureDebuggerReady(win),
+    insert: value => cdpBounded(win, "Input.insertText", { text: value }),
+  });
+  if (!result.ok) return result;
+  const via = result.via;
   if (submit) {
     if (via === "cdp" && win.debuggerAttached) {
       try {
@@ -7446,7 +7414,7 @@ async function typeInto(win, ref, text, clear, submit) {
       })()`);
     }
   }
-  return { ok: true, ref: ref ?? null, via };
+  return { ...result, ref: ref ?? null };
 }
 
 async function scrollWin(win, direction, amount) {
@@ -8296,7 +8264,7 @@ async function runCommand(command, a, gkey, ctx) {
         await highlightRef(win, refN);
       }
       const typed = await withDialogPolicy(win, a.on_dialog, () =>
-        typeInto(win, refN, a.text, a.clear !== false, !!a.submit),
+        typeInto(win, refN, a.text, a.clear, !!a.submit, a.action),
       );
       // submit=true 会触发表单提交，同样可能弹 confirm（「确认提交？」）。
       await settleDialog(win);
