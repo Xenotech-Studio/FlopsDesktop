@@ -59,9 +59,10 @@ export function createAssistantChatStreamSession({
   setReloadPending,
   allowConversationTitle = false,
   onUsageEvent,
-  /** SSE context_projection_l1：chat_stream 在真明文上算的上下文环真投影（E2E 会话唯一可信来源；
-   *  GET 只读路径无 K_conv 返回 {plaintext_available:false}）。上层缓存并覆盖。 */
-  onContextProjectionEvent,
+  onContextUsageEvent,
+  onContextUsageHistory,
+  onContextUsageEnd,
+  contextUsageRunId = null,
   /** SSE history_revision：持久化消息被服务端修订，需与 GET 会话对齐（流式中勿清块） */
   onHistoryRevision,
   /** 续起完成信号：apply_resume 注入挂起工具结果后发的 tool_result 带 resumed+tool_call_id。上层据此把
@@ -118,6 +119,7 @@ export function createAssistantChatStreamSession({
       flushHandle = null;
     }
     hasPendingSync = false;
+    if (!disposed) onContextUsageEnd?.({ conversation_id: usageConversationId || panelId, run_id: runId });
     disposed = true;
   };
   /** [eot timer] 尾 token 间隔：每个实质 token（content / reasoning delta）覆写「当前 token 时刻」，
@@ -130,7 +132,8 @@ export function createAssistantChatStreamSession({
   };
   /** 本流当前 run_id（从 server 事件里就近捕获）。供上层在「续到等用户态」时 park 这个 run，
    *  避免 inbox/boot 把同一挂起 run 反复重订阅（boot→subscribe→再挂起→inbox 死循环）。 */
-  let runId = null;
+  let runId = contextUsageRunId;
+  let usageConversationId = panelId;
   let localAssistantBlocks = [];
   // 只在当前助手流还没有任何实质块时接受服务端 prefill 文本。旧服务器不发
   // prefill_progress 时，这个状态不参与渲染，既有静态 Thinking… 回退保持不变。
@@ -769,10 +772,12 @@ export function createAssistantChatStreamSession({
     if (eventPayload.type === "usage") {
       onUsageEvent?.(eventPayload);
     }
-    if (eventPayload.type === "context_projection_l1" && eventPayload.context_projection_l1) {
-      onContextProjectionEvent?.(eventPayload);
+    if (eventPayload.type === "context_usage") {
+      usageConversationId = eventPayload.conversation_id || usageConversationId;
+      onContextUsageEvent?.(eventPayload);
     }
     if (eventPayload.type === "history_revision") {
+      onContextUsageHistory?.(eventPayload);
       onHistoryRevision?.(eventPayload);
     }
     if (eventPayload.type === "cowriter_layout") {

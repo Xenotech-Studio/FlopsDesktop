@@ -39,6 +39,8 @@ import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import { marketIdOf, modelSupportsVision } from "../utils/models.js";
 import ChatSkeleton from "./ChatSkeleton.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
+import { useContextUsage } from "../hooks/useContextUsage.js";
+import { contextUsageMeter } from "../utils/contextUsage.mjs";
 import ComposerExecutorPill from "./ComposerExecutorPill.jsx";
 import AgentPicker from "./AgentPicker.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
@@ -56,8 +58,6 @@ import {
 } from "../utils/messageTransform.js";
 import {
   formatUsageHoverDetail,
-  formatContextComposerHoverDetail,
-  getComposerContextRingPercent,
   getConversationContextCompressMessagePercent,
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
@@ -671,6 +671,8 @@ function ChatConversationPanel({
   handleSelectModel,
   showTokenUsageInChat = true,
   usageCurrencyDisplay = "both",
+  /** 完整模型 ID 对应的窗口元数据；切模型时仅重算 ring 分母。 */
+  modelContextConfig,
   /** 每个 model_id 对应的可下发思考强度档（来自 /api/models/config 的 model_thinking_strengths） */
   modelThinkingStrengths = {},
   /** 每个 market_id 对应的实测能力画像（来自 /api/models/config 的 model_capabilities）；
@@ -906,44 +908,7 @@ function ChatConversationPanel({
   }, [session?.device_id, conversationDefaultDeviceId, recentMentionedDeviceId]);
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
-  const [contextProjectionL1, setContextProjectionL1] = useState(null);
-  /**
-   * 上下文环真投影缓存（E2E 会话）：server/core 只读 GET 在密文/占位符上算不出真正文规模，
-   * 返回 {plaintext_available:false}；唯独 chat_stream（有 K_conv，在真明文上算）经 SSE 下发真值。
-   * 缓存它，hydrate 拿到「不可用」投影时回填，避免环退回「按条数」兜底。切会话(panelId)清空。
-   */
-  const lastGoodContextProjectionRef = useRef(null);
-  const projectionIsUsable = useCallback((p) => {
-    if (!p || typeof p !== "object") return false;
-    // source='snapshot' 来自对话 meta 里的持久化快照（纯数字、无明文），即使 plaintext_available=false 也视为可用。
-    if (p.source !== "snapshot" && p.plaintext_available === false) return false;
-    return (
-      Number.isFinite(Number(p.total_projection_tokens)) ||
-      Number.isFinite(Number(p.verbatim_tail_l1_chars))
-    );
-  }, []);
-  /** GET/hydrate 拿到的投影：可用则记下并采用，不可用则保留缓存的真投影（不清空环）。 */
-  const applyServerContextProjection = useCallback(
-    (p) => {
-      if (projectionIsUsable(p)) {
-        lastGoodContextProjectionRef.current = p;
-        setContextProjectionL1(p);
-      } else if (lastGoodContextProjectionRef.current) {
-        setContextProjectionL1(lastGoodContextProjectionRef.current);
-      } else {
-        setContextProjectionL1(null);
-      }
-    },
-    [projectionIsUsable],
-  );
-  /** SSE context_projection_l1：chat_stream 真投影 → 缓存并覆盖。 */
-  const mergeContextProjectionFromStreamEvent = useCallback((ev) => {
-    if (!ev || typeof ev !== "object") return;
-    const p = ev.context_projection_l1;
-    if (!p || typeof p !== "object") return;
-    lastGoodContextProjectionRef.current = p;
-    setContextProjectionL1(p);
-  }, []);
+  const contextUsage = useContextUsage(session, panelId);
   const [composerSnapshot, setComposerSnapshot] = useState({
     text: "",
     skillSlug: null,
@@ -4933,6 +4898,7 @@ function ChatConversationPanel({
         }
         const conv = res?.conversation;
         if (!conv) return false;
+        contextUsage.acceptGet(cid, conv);
         captureConversationBoundProject(conv);
         const raw = conv.messages && Array.isArray(conv.messages) ? conv.messages : [];
         // 防御：continue / 后台 run 正在 save_merged_conversation（message_order = delete+rpush 非原子）的
@@ -4978,7 +4944,6 @@ function ChatConversationPanel({
             : null,
         );
         setContextSummaries(Array.isArray(conv.context_summaries) ? conv.context_summaries : []);
-        applyServerContextProjection(conv.context_projection_l1);
         let local = rawMessagesToLocal(raw);
         if (
           options.truncateForActiveV2 &&
@@ -5036,7 +5001,7 @@ function ChatConversationPanel({
         return false;
       }
     },
-    [panelId, coreApi, onConversationMetaUpdate, applyCowriterLayoutFromServerPayload],
+    [panelId, coreApi, onConversationMetaUpdate, applyCowriterLayoutFromServerPayload, contextUsage.acceptGet],
   );
 
   /**
@@ -5269,39 +5234,19 @@ function ChatConversationPanel({
       messages: rawServerMessages,
       context_summaries: contextSummaries,
       active_context_summary_id: activeContextSummaryId,
-      context_projection_l1: contextProjectionL1,
     }),
-    [rawServerMessages, contextSummaries, activeContextSummaryId, contextProjectionL1],
+    [rawServerMessages, contextSummaries, activeContextSummaryId],
   );
 
   const composerContextMeter = useMemo(() => {
     if (!showTokenUsageInChat || !panelId || bootLoading || conversationDeleted) {
       return null;
     }
-    const ringPct = getComposerContextRingPercent(conversationForContextCompress);
-    if (ringPct == null) return null;
-    const msgPct = getConversationContextCompressMessagePercent(conversationForContextCompress);
-    const scrollable = msgPct != null;
-    let hoverDetail = formatContextComposerHoverDetail(conversationForContextCompress, {
-      includeScrollHint: scrollable,
-    }).trim();
-    if (!hoverDetail) {
-      hoverDetail = `约 ${Math.round(ringPct)}%`;
-    }
-    const ariaLabel =
-      hoverDetail.replace(/\n/g, " ").trim() + (scrollable ? " 点击跳转摘要分界。" : "");
-    return { ringPercent: ringPct, hoverDetail, scrollable, ariaLabel };
-  }, [
-    showTokenUsageInChat,
-    panelId,
-    bootLoading,
-    conversationDeleted,
-    conversationForContextCompress,
-    conversationForContextCompress?.active_context_summary_id,
-    conversationForContextCompress?.context_summaries,
-    conversationForContextCompress?.messages,
-    conversationForContextCompress?.context_projection_l1,
-  ]);
+    const meter = contextUsageMeter(contextUsage.entry, selectedModel, modelContextConfig);
+    const scrollable = getConversationContextCompressMessagePercent(conversationForContextCompress) != null;
+    return { ...meter, scrollable };
+  }, [showTokenUsageInChat, panelId, bootLoading, conversationDeleted,
+    contextUsage.entry, selectedModel, modelContextConfig, conversationForContextCompress]);
 
   const contextCompressPlacement = useMemo(
     () =>
@@ -5733,8 +5678,6 @@ function ChatConversationPanel({
     setUsageRuns([]);
     setActiveContextSummaryId(null);
     setContextSummaries([]);
-    setContextProjectionL1(null);
-    lastGoodContextProjectionRef.current = null;
     setMessageWindowMeta(null);
     serverActiveChatV2RunIdRef.current = null;
   }, [panelId]);
@@ -5804,7 +5747,7 @@ function ChatConversationPanel({
                 : null,
             );
             setContextSummaries(Array.isArray(conv?.context_summaries) ? conv.context_summaries : []);
-            applyServerContextProjection(conv?.context_projection_l1);
+            contextUsage.acceptGet(panelId, conv);
             let localMessages = rawMessagesToLocal(rawMessages);
             // inbox 实时重载:run 是全新一轮,内容靠订阅回放追加,持久化里没有它的部分,
             // 且此刻 task_event 可能未落库 → 不截断,否则会按 last user 误删已完成的 run1。
@@ -5900,7 +5843,7 @@ function ChatConversationPanel({
     return () => {
       cancelled = true;
     };
-  }, [panelId, coreApi, isActive, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce]);
+  }, [panelId, coreApi, isActive, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce, contextUsage.acceptGet]);
 
   /**
    * inbox 实时:别端发消息 / 后台任务在本会话起了 run（index.js 的常驻 inbox 流派发 flopsInboxConversationRun）。
@@ -5985,7 +5928,7 @@ function ChatConversationPanel({
     onError,
     onConversationMetaUpdate,
     mergeUsage: mergeUsageFromStreamEvent,
-    mergeContextProjection: mergeContextProjectionFromStreamEvent,
+
     hydrate: hydrateFromServerConversation,
     hydrateBg: hydrateInBackground,
     applyLayout: applyCowriterLayoutFromServerPayload,
@@ -6050,7 +5993,10 @@ function ChatConversationPanel({
         setReloadPending,
         allowConversationTitle: false,
         onUsageEvent: (ev) => resumeStreamCbRef.current.mergeUsage(ev),
-        onContextProjectionEvent: (ev) => resumeStreamCbRef.current.mergeContextProjection(ev),
+        onContextUsageEvent: contextUsage.acceptEvent,
+        onContextUsageHistory: contextUsage.history,
+        onContextUsageEnd: contextUsage.finish,
+        contextUsageRunId: v2ResumeRunId,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           // inbox 续起：对端 user 是本端唯一来源，不能 truncate（见 isInboxResume / inboxResumeRunIdRef 注释）。
@@ -6160,7 +6106,7 @@ function ChatConversationPanel({
     };
     // 仅 run/会话/传输 标识变化才重启订阅；onError/onConversationMetaUpdate/mergeUsage/hydrate/applyLayout
     // 经 resumeStreamCbRef 取最新值，故意不入依赖（见上方 ref 注释）——否则流中 hydrate 换引用会反复重订阅。
-  }, [v2ResumeRunId, panelId, bootLoading, conversationDeleted, coreApi]);
+  }, [v2ResumeRunId, panelId, bootLoading, conversationDeleted, coreApi, contextUsage.acceptEvent]);
 
   function patchToolBlocksByReviewId(reviewId, patch) {
     if (!reviewId) return;
@@ -6773,7 +6719,9 @@ function ChatConversationPanel({
         setReloadPending,
         allowConversationTitle: true,
         onUsageEvent: mergeUsageFromStreamEvent,
-        onContextProjectionEvent: mergeContextProjectionFromStreamEvent,
+        onContextUsageEvent: contextUsage.acceptEvent,
+        onContextUsageHistory: contextUsage.history,
+        onContextUsageEnd: contextUsage.finish,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
@@ -7043,7 +6991,9 @@ function ChatConversationPanel({
         setReloadPending,
         allowConversationTitle: false,
         onUsageEvent: mergeUsageFromStreamEvent,
-        onContextProjectionEvent: mergeContextProjectionFromStreamEvent,
+        onContextUsageEvent: contextUsage.acceptEvent,
+        onContextUsageHistory: contextUsage.history,
+        onContextUsageEnd: contextUsage.finish,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
@@ -7175,7 +7125,9 @@ function ChatConversationPanel({
         setReloadPending,
         allowConversationTitle: false,
         onUsageEvent: mergeUsageFromStreamEvent,
-        onContextProjectionEvent: mergeContextProjectionFromStreamEvent,
+        onContextUsageEvent: contextUsage.acceptEvent,
+        onContextUsageHistory: contextUsage.history,
+        onContextUsageEnd: contextUsage.finish,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });

@@ -77,6 +77,7 @@ export default function ChatTab({
   usageCurrencyDisplay,
   modelThinkingStrengths,
   modelCapabilities,
+  modelContextConfig,
   hideShortThinking,
   ttsAutoplay = false,
   onToggleTtsAutoplay,
@@ -803,6 +804,7 @@ export default function ChatTab({
       usageCurrencyDisplay,
       modelThinkingStrengths,
       modelCapabilities,
+      modelContextConfig,
       hideShortThinking,
       ttsAutoplay,
       composerFocusTickle,
@@ -825,6 +827,7 @@ export default function ChatTab({
       usageCurrencyDisplay,
       modelThinkingStrengths,
       modelCapabilities,
+      modelContextConfig,
       hideShortThinking,
       ttsAutoplay,
       composerFocusTickle,
@@ -1285,6 +1288,7 @@ export default function ChatTab({
               usageCurrencyDisplay={usageCurrencyDisplay}
               modelThinkingStrengths={modelThinkingStrengths}
               modelCapabilities={modelCapabilities}
+              modelContextConfig={modelContextConfig}
               hideShortThinking={hideShortThinking}
               ttsAutoplay={ttsAutoplay}
               isWelcomeChrome
@@ -1360,6 +1364,7 @@ export default function ChatTab({
                 usageCurrencyDisplay={usageCurrencyDisplay}
                 modelThinkingStrengths={modelThinkingStrengths}
                 modelCapabilities={modelCapabilities}
+                modelContextConfig={modelContextConfig}
                 hideShortThinking={hideShortThinking}
                 ttsAutoplay={ttsAutoplay}
                 /* 仅激活面板需随侧边栏宽度重算 wide-tree；非激活面板恒 0 → 侧边栏开合不连锁重算 */

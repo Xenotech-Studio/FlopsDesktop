@@ -931,7 +931,7 @@ function App() {
         const prov = providerKeysFromConfigResponse(res);
         setAllowlistProviderKeys(prov);
         setModelConfigForSettings({
-          ...res, // Preserve subscription connection metadata.
+          ...res, // Preserve context-window provenance and SIWC connection metadata.
           all_models: allModels,
           allowlist_ids: ids,
           allowlist_provider_keys: prov,
@@ -2948,6 +2948,7 @@ function App() {
               usageCurrencyDisplay={usageCurrencyDisplay}
               modelThinkingStrengths={modelThinkingStrengths}
               modelCapabilities={modelCapabilities}
+              modelContextConfig={modelContextConfig?.session === session ? modelContextConfig.config : null}
               hideShortThinking={hideShortThinking}
               ttsAutoplay={ttsAutoplay}
               onToggleTtsAutoplay={handleToggleTtsAutoplay}
