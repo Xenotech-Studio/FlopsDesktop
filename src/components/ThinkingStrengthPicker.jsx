@@ -27,7 +27,7 @@ const STRENGTH_DESCRIPTIONS = {
   low: "少量思考",
   medium: "中等思考",
   high: "深度思考",
-  xhigh: "更深度思考",
+  xhigh: "更深入思考",
   max: "最高强度思考",
   disabled: "不思考",
   enabled: "开启思考",
