@@ -47,6 +47,7 @@ import { hasConversationAgentMessages } from "../utils/conversationAgentSwitch.j
 import { classifyActiveRun, isRunAlreadyActiveError } from "../utils/activeRunFollow.js";
 import ModelPicker from "./ModelPicker.jsx";
 import ThinkingStrengthPicker from "./ThinkingStrengthPicker.jsx";
+import { useThinkingStrength } from "../hooks/useThinkingStrength.js";
 import {
   rawMessagesToLocal,
   truncateMessagesAfterLastUser,
@@ -1113,10 +1114,6 @@ function ChatConversationPanel({
   const messageWindowMetaRef = useRef(messageWindowMeta);
   messageWindowMetaRef.current = messageWindowMeta;
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
-  /** 当前选中的思考强度（与 web Chat.jsx 一致）：null 视作默认（server 自动决策）。
-   *  切模型后由下面的 effect 自动复位到该模型「最贴近 auto」的默认档。 */
-  const [thinkingStrength, setThinkingStrength] = useState(null);
-
   /** 当前模型支持的思考强度档（来自 /models/config 的 model_thinking_strengths[selectedModel]） */
   const currentModelThinkingOptions = useMemo(() => {
     const m = modelThinkingStrengths || {};
@@ -1132,19 +1129,13 @@ function ChatConversationPanel({
     return modelSupportsVision(caps, selectedModel);
   }, [modelCapabilities, selectedModel]);
 
-  /** 切模型时复位 thinkingStrength：优先 adaptive > medium > high > low > enabled；都没有则置空（server 默认）。
-   *  与 web Chat.jsx 行为一致。 */
-  useEffect(() => {
-    const opts = currentModelThinkingOptions;
-    if (!Array.isArray(opts) || opts.length === 0) {
-      if (thinkingStrength !== null) setThinkingStrength(null);
-      return;
-    }
-    const priority = ["adaptive", "medium", "high", "low", "enabled"];
-    const nextDefault = priority.find((s) => opts.includes(s)) || null;
-    if (thinkingStrength !== nextDefault) setThinkingStrength(nextDefault);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在模型/可选档变化时复位，刻意不响应 thinkingStrength 自身
-  }, [selectedModel, currentModelThinkingOptions]);
+  const [thinkingStrength, setThinkingStrength, adoptThinkingStrength] = useThinkingStrength({
+    session,
+    conversationId: panelId,
+    model: selectedModel,
+    // Keep missing entries distinct from a known empty list (no supported strengths).
+    options: modelThinkingStrengths?.[marketIdOf(selectedModel)],
+  });
 
   const currentStreamAbortRef = useRef(null);
   /** 当前在跑的流式 session（createAssistantChatStreamSession 的返回值）：与 currentStreamAbortRef 同生命周期。
@@ -6800,6 +6791,7 @@ function ChatConversationPanel({
         if (sendingFromWelcome && eventPayload && typeof eventPayload === "object") {
           const cidFromEvent = String(eventPayload.conversation_id || "").trim();
           if (cidFromEvent && !assignedCidRef.current) {
+            adoptThinkingStrength(cidFromEvent);
             assignedCidRef.current = cidFromEvent;
             setDirectInputs(current => current.map(item => item.id === clientMessageId
               ? { ...item, conversation_id: cidFromEvent } : item));

@@ -688,6 +688,11 @@ contextBridge.exposeInMainWorld("cobrowserSplitter", {
   const isKey = (k) => typeof k === "string" && k.length > 0;
 
   contextBridge.exposeInMainWorld("localSettings", {
+    /** Send pending preferences before an immediate renderer reload. */
+    flush: () => {
+      if (flushTimer != null) clearTimeout(flushTimer);
+      flush();
+    },
     /** 同步读；不存在返回 fallback（默认 undefined）。 */
     get: (key, fallback = undefined) => {
       if (!isKey(key)) return fallback;
