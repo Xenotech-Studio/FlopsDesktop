@@ -7713,7 +7713,11 @@ class RuntimeService:
             # 按 selector / 文本查任意元素并当场分配 ref —— 把「寻址」从 read 的可交互判定里解耦。
             return call_browser(
                 "query",
-                {"selector": a.get("selector"), "text": a.get("text"), "limit": a.get("limit"), "window_id": a.get("window_id")},
+                {
+                    "selector": a.get("selector"), "text": a.get("text"), "limit": a.get("limit"),
+                    "visible_only": a.get("visible_only", False), "within": a.get("within"),
+                    "window_id": a.get("window_id"),
+                },
                 conversation_id=cid,
             )
         if tool_name == "local_browser_hover":

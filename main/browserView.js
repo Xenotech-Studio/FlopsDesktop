@@ -7045,13 +7045,15 @@ const SNAPSHOT_JS = (maxChars, maxEls) => `(() => {
  *
  *  刻意**不做成 evaluate(js)**：那是信任边界上大得多的一跳。这是固定形状的查询，能力上界清晰。
  *
- *  不按可见性过滤，而是**如实回报 visible**：「按钮存在但 opacity:0」正是 agent 需要知道的事实
+ *  默认不按可见性过滤，而是**如实回报 visible**：「按钮存在但 opacity:0」正是 agent 需要知道的事实
  *  （说明要先 hover），过滤掉反而把线索抹了。
  */
-const QUERY_JS = ({ selector, text, limit }) => `(() => {
+const QUERY_JS = ({ selector, text, limit, visible_only, within }) => `(() => {
   const LIMIT = ${Number(limit) || 50};
   const SEL = ${JSON.stringify(String(selector || ""))};
   const TXT = ${JSON.stringify(String(text || ""))};
+  const root = ${within == null ? 'document' : refSelectorLiteral(within)};
+  if (!root) return { error: 'within 对应的元素不存在或已脱离页面，请重新 query 获取 ref' };
   globalThis.__flopsRefs = new Map();
   const rectOf = (el) => { try { return el.getBoundingClientRect(); } catch (e) { return null; } };
   const isVisible = (el) => {
@@ -7069,11 +7071,16 @@ const QUERY_JS = ({ selector, text, limit }) => `(() => {
   };
   let nodes = [];
   if (SEL) {
-    try { nodes = Array.from(document.querySelectorAll(SEL)); }
+    try { nodes = Array.from(root.querySelectorAll(SEL)); }
     catch (e) { return { error: 'invalid selector: ' + ((e && e.message) || String(e)) }; }
   } else if (TXT) {
+    nodes = Array.from(root.querySelectorAll(${within == null ? "'body *'" : "'*'"}));
+  } else {
+    return { error: 'query 需要 selector 或 text 之一' };
+  }
+  if (TXT) {
     const needle = TXT.toLowerCase();
-    nodes = Array.from(document.querySelectorAll('body *')).filter((el) => {
+    nodes = nodes.filter((el) => {
       let t = '';
       try { t = (el.textContent || '').toLowerCase(); } catch (e) { return false; }
       if (t.indexOf(needle) < 0) return false;
@@ -7086,9 +7093,8 @@ const QUERY_JS = ({ selector, text, limit }) => `(() => {
       }
       return true;
     });
-  } else {
-    return { error: 'query 需要 selector 或 text 之一' };
   }
+  if (${visible_only === true}) nodes = nodes.filter(isVisible);
   const total = nodes.length;
   const take = nodes.slice(0, LIMIT);
   // 两阶段：先只读测量，再统一写 ref。setAttribute 会让样式/布局失效，与
@@ -7182,12 +7188,14 @@ async function rectForRef(win, ref) {
     if (!el) return null;
     el.scrollIntoView({ block: 'center', inline: 'center' });
     const r = el.getBoundingClientRect();
+    const st = window.getComputedStyle(el);
+    const visible = r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity) !== 0;
     // 回显用：click 成功后把「实际点中的是这个元素」交给 agent 事后核对（clicked_label/href）。
     let label = '';
     try { label = (el.getAttribute('aria-label') || el.value || el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120); } catch (e) {}
     let href = '';
     try { href = el.tagName === 'A' ? (el.href || el.getAttribute('href') || '') : ''; } catch (e) {}
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, tag: el.tagName.toLowerCase(), label: label, href: href };
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, visible, tag: el.tagName.toLowerCase(), label: label, href: href };
   })()`;
   // 有上限：渲染器没响应时不该无声地拖到 bridge 超时（见 waitForPaintFrame 注释）。
   return jsInWinBounded(win, js, 5000);
@@ -7285,6 +7293,9 @@ async function clickRef(win, ref) {
   const sel = refSelectorLiteral(ref);
   const rect = await rectForRef(win, ref);
   if (!rect) throw new Error(`element not found for ref=${ref}（先调用 read 获取最新 ref）`);
+  if (!(rect.w > 0 && rect.h > 0) || !rect.visible) {
+    return { ok: false, error: '目标元素无有效尺寸/不可见，可能点到的是隐藏副本，请重新 query 或加 visible_only' };
+  }
   // 回显：把「实际点中的元素」带回给 agent 事后核对（配合 ref 代数校验，双保险防错点）。
   const echo = {};
   if (rect.tag) echo.clicked_tag = rect.tag;
@@ -8160,10 +8171,11 @@ async function runCommand(command, a, gkey, ctx) {
       if (navigationFailure(win.navigation?.snapshot())) return { ok: false, error: 'navigation_failed', navigation: win.navigation.snapshot() };
       if (isAgent) win.lastAgentAt = nowMs();
       // 采样即令旧 ref 过期（同 read：QUERY_JS 也重建 isolated-world 元素映射）。
+      const within = assertRefFresh(win, a.within); // 必须先按旧代数校验，再重建映射。
       const gen = bumpSnapshotGen(win);
       const res = await jsInWinBounded(
         win,
-        QUERY_JS({ selector: a.selector, text: a.text, limit: Math.min(Number(a.limit) || 50, 200) }),
+        QUERY_JS({ selector: a.selector, text: a.text, limit: Math.min(Number(a.limit) || 50, 200), visible_only: a.visible_only, within }),
         12000,
       );
       if (!res) {
