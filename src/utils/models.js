@@ -38,6 +38,8 @@ export function getAllowlistProviderKeyFromModelId(modelId) {
   if (!modelId || typeof modelId !== "string") return "other";
   const owner = ownerOf(modelId);
   const market = marketIdOf(modelId);
+  if (market.startsWith("siwc/")) return "siwc";
+  if (market.startsWith("codex/")) return "codex";
   if (market.startsWith("flops/")) return "flops";
   if (owner === OFFICIAL_OWNER) return "official";
   if (market.startsWith("openrouter/")) return "openrouter";
@@ -60,7 +62,7 @@ export function providerKeyLabel(catalog, providerKey) {
   const k = String(providerKey || "").trim();
   if (!k) return "";
   const e = (catalog || []).find((x) => x && x.key === k);
-  return (e && typeof e.label === "string" && e.label) || k;
+  return (e && typeof e.label === "string" && e.label) || (k === "siwc" ? "ChatGPT订阅" : k === "codex" ? "Codex订阅" : k);
 }
 
 export function groupModelsByProvider(allModels) {

@@ -51,6 +51,9 @@
   overflow-wrap: anywhere;
   width: max-content;
   max-width: min(420px, calc(100vw - 16px));
+  box-sizing: border-box;
+  max-height: calc(100vh - 16px);
+  overflow: hidden;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
   pointer-events: none;
   z-index: 100000;

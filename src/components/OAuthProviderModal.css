@@ -1,0 +1,18 @@
+.oauth-provider-backdrop { position: fixed; inset: 0; z-index: 9990; background: #0006; display: flex; align-items: center; justify-content: center; padding: 16px; }
+.oauth-provider-modal { position: relative; width: 420px; max-width: 100%; max-height: 85vh; overflow: auto; border: 1px solid var(--color-border); border-radius: 12px; padding: 40px 24px 24px; background: var(--color-bg); color: var(--color-text-body); }
+.oauth-provider-modal h3 { display: flex; justify-content: space-between; gap: 12px; margin: 0 0 16px; }
+.oauth-provider-close { position: absolute; top: 8px; left: 10px; border: 0; background: transparent; color: inherit; font-size: 22px; cursor: pointer; }
+.oauth-provider-note { font-size: 12px; color: var(--color-text-muted); line-height: 1.6; }
+.oauth-provider-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.oauth-provider-actions button, .oauth-provider-link { padding: 6px 0; border: 0; background: transparent; color: var(--color-text-muted); cursor: pointer; font-size: 13px; }
+.oauth-provider-link { display: block; }
+.oauth-provider-modal input { width: 100%; margin-block: 8px; }
+.oauth-provider-modal [role="alert"], .oauth-provider-modal [role="status"] { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.oauth-provider-modal .primary-btn { border: 1px solid var(--color-border-strong); border-radius: 8px; padding: 9px 18px; background: var(--color-text-body); color: var(--color-bg); cursor: pointer; }
+.oauth-provider-modal button:focus-visible, .oauth-provider-modal input:focus-visible { outline: 2px solid var(--color-text-muted); outline-offset: 2px; }
+/* Scope the existing app confirmation to this OAuth flow, including dark theme. */
+body:has(.oauth-provider-backdrop) .confirm-dialog-modal { background: var(--color-bg); color: var(--color-text-body); border: 1px solid var(--color-border); }
+body:has(.oauth-provider-backdrop) .confirm-dialog-title,
+body:has(.oauth-provider-backdrop) .confirm-dialog-message { color: var(--color-text-body); }
+body:has(.oauth-provider-backdrop) .confirm-dialog-button-cancel { background: var(--color-bg-muted); color: var(--color-text-body); }
+body:has(.oauth-provider-backdrop) .confirm-dialog-button-confirm { background: var(--color-text-body); color: var(--color-bg); }

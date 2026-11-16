@@ -1,3 +1,4 @@
+import SubscriptionUsageRing from "./components/SubscriptionUsageRing.jsx";
 import { reduceBackgroundTasks } from './flops-chat-ui/backgroundTasks.js';
 import { dispatcher, useShortcut, useShortcutHost } from './shortcuts/store.js';
 import { conversationCollapseMutation } from './shortcuts/core.mjs';
@@ -20,6 +21,7 @@ import CobrowserDeviceBar from "./components/CobrowserDeviceBar.jsx";
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
+import { refreshModelCatalogue } from "./utils/refreshModelCatalogue.mjs";
 import ChatTab from "./components/ChatTab.jsx";
 import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
@@ -112,11 +114,16 @@ function normalizeAllowlistProviderKeys(arr, catalog) {
 
 function providerKeysFromConfigResponse(res) {
   const cat = res?.allowlist_provider_catalog;
-  const raw = Array.isArray(res?.allowlist_provider_keys)
-    ? res.allowlist_provider_keys
-    : Array.isArray(res?.allowlist_provider_labels)
-      ? res.allowlist_provider_labels
-      : null;
+  // Explicit server keys (including an empty enabled set) are authoritative.
+  // Catalogue ordering must not drop a newly introduced provider such as SIWC.
+  if (Array.isArray(res?.allowlist_provider_keys)) {
+    const keys = [...new Set(res.allowlist_provider_keys.filter((k) => typeof k === "string" && k.trim()).map((k) => k.trim()))];
+    const order = Array.isArray(cat) ? cat.map((e) => e?.key).filter(Boolean) : [];
+    return [...order.filter((k) => keys.includes(k)), ...keys.filter((k) => !order.includes(k))];
+  }
+  const raw = Array.isArray(res?.allowlist_provider_labels)
+    ? res.allowlist_provider_labels
+    : null;
   if (raw == null) {
     return normalizeAllowlistProviderKeys([], cat);
   }
@@ -290,6 +297,11 @@ function App() {
   const [tabContextMenu, setTabContextMenu] = useState(null);
   /** 设置页：模型 allowlist 全量数据（all_models, allowlist_ids, model_price_reference） */
   const [modelConfigForSettings, setModelConfigForSettings] = useState(null);
+  const [modelCatalogueRefreshing, setModelCatalogueRefreshing] = useState(false);
+  const [modelCatalogueRefreshError, setModelCatalogueRefreshError] = useState("");
+  const modelCatalogueRefreshLock = useRef(false);
+  const modelCatalogueSessionRef = useRef(session);
+  modelCatalogueSessionRef.current = session;
   /** 设置页：当前勾选的模型 ID 列表（本地编辑态） */
   const [allowlistSelectedIds, setAllowlistSelectedIds] = useState([]);
   const [allowlistProviderKeys, setAllowlistProviderKeys] = useState(() => []);
@@ -310,6 +322,7 @@ function App() {
   const [ttsAutoplay, setTtsAutoplay] = useState(() => readCachedTtsAutoplay());
   /** /models/config.model_thinking_strengths：每个 model_id → 支持的思考强度档列表 */
   const [modelThinkingStrengths, setModelThinkingStrengths] = useState({});
+  const [modelContextConfig, setModelContextConfig] = useState(null);
   /** /models/config.model_capabilities：每个 market_id → 实测能力画像（含 image_understanding / text_reading），
    *  聊天区据此判定当前模型是否能看图（决定图片附件渲染缩略图还是「图片已隐藏」占位卡片）。 */
   const [modelCapabilities, setModelCapabilities] = useState({});
@@ -795,6 +808,7 @@ function App() {
     coreApi
       .getModelConfig()
       .then((res) => {
+        setModelContextConfig({ session, config: res });
         const rawMap = res?.available_models;
         const normalizedMap =
           rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)
@@ -915,6 +929,7 @@ function App() {
         const prov = providerKeysFromConfigResponse(res);
         setAllowlistProviderKeys(prov);
         setModelConfigForSettings({
+          ...res, // Preserve subscription connection metadata.
           all_models: allModels,
           allowlist_ids: ids,
           allowlist_provider_keys: prov,
@@ -2342,7 +2357,7 @@ function App() {
     if (next.length === 0) return;
     const cat = modelConfigForSettings?.allowlist_provider_catalog;
     const orderKeys = Array.isArray(cat) ? cat.map((e) => e && e.key).filter(Boolean) : [];
-    const ordered = orderKeys.length ? orderKeys.filter((k) => next.includes(k)) : [...next];
+    const ordered = [...orderKeys.filter((k) => next.includes(k)), ...next.filter((k) => !orderKeys.includes(k))];
     setAllowlistProviderKeys(ordered);
     setAllowlistSaveError("");
     if (!coreApi?.setProviderAllowlist) {
@@ -2379,7 +2394,51 @@ function App() {
     }
   }
 
+  async function handleOAuthModelsChanged(configResponse) {
+    const current = session;
+    const res = await coreApi.getModelConfig();
+    if (modelCatalogueSessionRef.current !== current) return;
+    if (!res?.all_models || res.ok === false) throw new Error("模型配置刷新失败");
+    setModelConfigForSettings(res);
+    if (Array.isArray(res.allowlist_ids)) setAllowlistSelectedIds(res.allowlist_ids);
+    if (Array.isArray(res.allowlist_provider_keys)) setAllowlistProviderKeys(providerKeysFromConfigResponse(res));
+    // Connection changes update catalogue/usage caches without selecting a new default model.
+    refreshModelSwitcherFromAllowlistResponse({ ...res, selected_model: undefined });
+  }
+
+  function handleRefreshModelCatalogue() {
+    if (!session || !coreApi?.getModelConfig) return;
+    const currentSession = session;
+    return refreshModelCatalogue({
+      lock: modelCatalogueRefreshLock,
+      connected: modelConfigForSettings?.siwc?.connected === true,
+      baseUrl: session.server_base_url,
+      getAuthHeaders: buildAuthHeaders,
+      fetchImpl: fetch,
+      getConfig: () => coreApi.getModelConfig(),
+      isCurrent: () => modelCatalogueSessionRef.current === currentSession,
+      setBusy: setModelCatalogueRefreshing,
+      setError: setModelCatalogueRefreshError,
+      publish: (res) => {
+        setModelConfigForSettings(res);
+        // Reflect the server's normal allowlist adoption, never auto-toggle models locally.
+        if (Array.isArray(res.allowlist_ids)) setAllowlistSelectedIds(res.allowlist_ids);
+        if (Array.isArray(res.allowlist_provider_keys) || Array.isArray(res.allowlist_provider_labels)) {
+          setAllowlistProviderKeys(providerKeysFromConfigResponse(res));
+        }
+        refreshModelSwitcherFromAllowlistResponse(res);
+      },
+    });
+  }
+
   function refreshModelSwitcherFromAllowlistResponse(res) {
+    setModelContextConfig({ session, config: res });
+    if (res?.model_thinking_strengths && typeof res.model_thinking_strengths === "object") {
+      setModelThinkingStrengths(res.model_thinking_strengths);
+    }
+    if (res?.model_capabilities && typeof res.model_capabilities === "object") {
+      setModelCapabilities(res.model_capabilities);
+    }
     if (res?.available_models && typeof res.available_models === "object") {
       const rawMap = res.available_models;
       const normalizedMap = Object.fromEntries(
@@ -2797,21 +2856,24 @@ function App() {
                 </button>
               </div>
             ) : (
-              <div className="tabs">
-                <button
-                  type="button"
-                  onClick={() => selectMainTab("chat")}
-                  className={`tab-button${activeTab === "chat" ? " is-active" : ""}`}
-                >
-                  Chat
-                </button>
-                <button
-                  type="button"
-                  onClick={() => selectMainTab("settings")}
-                  className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
-                >
-                  设置
-                </button>
+              <div className="main-mode-bar">
+                <div className="tabs">
+                  <button
+                    type="button"
+                    onClick={() => selectMainTab("chat")}
+                    className={`tab-button${activeTab === "chat" ? " is-active" : ""}`}
+                  >
+                    Chat
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectMainTab("settings")}
+                    className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
+                  >
+                    设置
+                  </button>
+                  <SubscriptionUsageRing session={session} getAuthHeaders={buildAuthHeaders} refreshKey={modelContextConfig} />
+                </div>
               </div>
             )
           ) : null}
@@ -2916,6 +2978,10 @@ function App() {
               onShowModelPriceChange={handleShowModelPriceChange}
               allowlistSaveError={allowlistSaveError}
               modelConfigForSettings={modelConfigForSettings}
+              modelCatalogueRefreshing={modelCatalogueRefreshing}
+              modelCatalogueRefreshError={modelCatalogueRefreshError}
+              onRefreshModelCatalogue={handleRefreshModelCatalogue}
+              onOAuthModelsChanged={handleOAuthModelsChanged}
               defaultModel={selectedModel}
               defaultModelOptions={Object.keys(availableModels).length > 0 ? effectiveModelOptions : []}
               defaultModelLoading={defaultModelLoading}

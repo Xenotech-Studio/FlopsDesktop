@@ -501,6 +501,13 @@ def build_handler(
                 if path == "/core/browser/wait_event":
                     _json_response(self, 200, service.report_browser_wait_event(payload))
                     return
+                if path in {"/core/oauth/start", "/core/oauth/status", "/core/oauth/cancel", "/core/oauth/complete", "/core/oauth/manage"}:
+                    # GUI uses IPC and CLI uses native HTTP: neither sends Origin. Reject web-page callers.
+                    if self.headers.get("Origin") is not None:
+                        _json_response(self, 403, {"ok": False, "error": "native_oauth_client_required"})
+                        return
+                    _json_response(self, 200, service.oauth_action(path.rsplit("/", 1)[1], payload))
+                    return
                 if path == "/core/auth/login":
                     _json_response(self, 200, service.login(payload))
                     return
