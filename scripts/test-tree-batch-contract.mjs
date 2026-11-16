@@ -7,10 +7,11 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 const desktop=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 for(const host of [desktop,path.resolve(desktop,'../FlopsWeb')]) {
-  const requests=[];let failure=false,deleted=false,routeMissing=false;
+  const requests=[];let failure=false,deleted=false,routeMissing=false,storageStatus=0;
   const context=vm.createContext({console,URL,fetch:async(url,options={})=>{
     requests.push({url,...options});
     if(options.method==='POST') {
+      if(storageStatus)return {ok:false,status:storageStatus,json:async()=>({success:false,error:'Outcome unknown',error_code:'batch_delete_outcome_unknown',operation_id:'isolated-operation'})};
       if(routeMissing)return {ok:false,status:404,json:async()=>({detail:'Not Found'})};
       if(failure)return {ok:false,json:async()=>({success:false,error:'No permission for item 7'})};
       deleted=true;return {ok:true,json:async()=>({success:true,deleted_ids:['a','child'],deleted_root_ids:['a']})};
@@ -40,5 +41,12 @@ for(const host of [desktop,path.resolve(desktop,'../FlopsWeb')]) {
   assert.equal(requests.length,6,'all actual deleted IDs invalidate item cache');
   await assert.rejects(()=>manager.deleteItems([]),/请选择/);assert.equal(requests.length,6);
   routeMissing=true;await assert.rejects(()=>manager.deleteItems(['a']),/批量删除服务暂不可用/);
+  routeMissing=false;
+  for (const status of [502,503]) {
+    storageStatus=status;const count=requests.length;
+    await assert.rejects(()=>manager.deleteItems(['a']),/Outcome unknown.*刷新文档树核实后再操作/);
+    assert.equal(requests.length,count+1,'uncertain outcome sends no automatic retry');
+    await manager.getItem('a');assert.equal(requests.length,count+1,'uncertain result never pretends deletion succeeded');
+  }
   console.log(path.basename(host)+': manager/client POST, auth, scope, dedup, error, cache invalidation PASS');
 }

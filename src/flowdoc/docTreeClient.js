@@ -185,7 +185,11 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
     const data = await res.json();
     if (!res.ok || data.success !== true) {
       const detail = data.error || data.message || data.detail;
-      throw new Error(typeof detail === 'string' ? detail : detail?.message || '批量删除失败');
+      const message = typeof detail === 'string' ? detail : detail?.message || '批量删除失败';
+      // A proxy timeout or storage recovery response does not imply rollback.
+      throw new Error(res.status === 502 || res.status === 503
+        ? `${message}；删除结果可能未完全确认，请刷新文档树核实后再操作`
+        : message);
     }
     if (!Array.isArray(data.deleted_ids) || !Array.isArray(data.deleted_root_ids)) {
       throw new Error('批量删除响应缺少实际删除范围，请刷新文档树核实');
