@@ -1962,6 +1962,21 @@ class RuntimeService:
         cid = str(payload.get("conversation_id") or "").strip()
         if not cid:
             return {"success": False, "error": "conversation_id is required"}
+        if payload.get("agent_type") == "grok":
+            session = self._load_session_or_raise()
+            parent_id = str(payload.get("parent_conversation_id") or "").strip()
+            if not parent_id:
+                raise RuntimeErrorResponse(400, "parent_conversation_id is required")
+            from ...client.srp_client import get_cached_kconv
+            # Read parent metadata to prime existing authorized keys on a cold cache;
+            # never load the specialist child through the ordinary chat endpoint.
+            if get_cached_kconv(parent_id) is None:
+                self.get_conversation_meta(parent_id)
+            return self.client_remote.cloud_subagent_view(
+                session=session, parent_id=parent_id, target=cid,
+                limit_rounds=payload.get("limit_rounds", 1),
+                before_round_index=payload.get("before_round_index"),
+                k_conv_bytes=get_cached_kconv(parent_id))
         # 轮次分页（对齐 claude：默认只看最近一轮 + 「加载更早」向前翻）。一轮 = 一条 role=user(非 meta)
         # 消息 + 其后到下一条 user 之前的所有消息。limit_rounds=N 取最近 N 轮；before_round_index=K
         # 取 K 之前的 N 轮（客户端把当前最旧轮下标回传实现向前翻）。为正确切分轮次取全量消息
@@ -2574,6 +2589,7 @@ class RuntimeService:
             device_id=session.device_id,
             provider=provider,
             api_key=api_key,
+            purpose=payload.get("purpose"),
         )
         return {"ok": True, **result}
 
@@ -2591,7 +2607,11 @@ class RuntimeService:
             device_id=session.device_id,
             provider=provider,
             api_key=api_key,
+            mode=payload.get("mode"),
         )
+
+    def set_specialist_config(self, payload):
+        return self.client_remote.set_specialist_config(session=self._load_session_or_raise(), payload=payload)
 
     def get_user_usage_summary(self, days: int) -> Dict[str, Any]:
         session = self._load_session_or_raise()

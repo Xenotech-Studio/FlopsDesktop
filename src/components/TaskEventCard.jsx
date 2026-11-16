@@ -1,5 +1,5 @@
 import { useState, useCallback } from 'react';
-import { ChevronDown, ExternalLink, Maximize2 } from 'lucide-react';
+import { ChevronDown, ExternalLink, Maximize2, Cloud } from 'lucide-react';
 import { formatMessageTime, parseWechatSender } from '../flops-chat-ui';
 
 /** runtime_seconds → 紧凑文案（<60s 显示秒，否则分秒） */
@@ -62,6 +62,7 @@ export function formatTaskBytes(n) {
 /** subagent_kind → 人读标签。与服务端 subagent_start 的 agent_type 取值一一对应。 */
 const SUBAGENT_KIND_LABEL = {
   flops: 'Flops 对话',
+  grok: 'Grok · X研究',
   claude: 'Claude Code',
   cursor: 'Cursor',
   codex: 'Codex CLI',
@@ -142,7 +143,8 @@ export default function TaskEventCard({
   const dlReceived = formatTaskBytes(ev.download_received_bytes);
 
   // 子 agent 完成事件字段（三种执行体同构：flops=云端对话，claude/cursor=执行端 CLI）
-  const saKind = String(ev.subagent_kind || '').trim().toLowerCase();
+  const saKind = String(ev.subagent_kind || ev.agent_type || '').trim().toLowerCase();
+  const isCloudAgent = isSubagentDone && ['grok','flops'].includes(saKind);
   const saLabel = SUBAGENT_KIND_LABEL[saKind] || '子 agent';
   const saSession = String(ev.session_id || ev.child_conversation_id || '').trim();
   // 结论摘要：flops 走 summary（末条 assistant），CLI 走 result_text（stream-json 文本块拼接）
@@ -174,7 +176,7 @@ export default function TaskEventCard({
           ? ev.description.trim()
           : '';
   const runtime = formatTaskRuntime(ev.runtime_seconds);
-  const tail = typeof ev.log_tail === 'string' ? ev.log_tail.trim() : '';
+  const tail = !isCloudAgent && typeof ev.log_tail === 'string' ? ev.log_tail.trim() : '';
   // 右侧摘要：下载看字节数（exit_code / runtime 对它没有意义），子 agent 看会话短号 + 耗时。
   const summary = isDownload
     ? phase === 'started'
@@ -235,8 +237,7 @@ export default function TaskEventCard({
           agentType: saKind,
           sessionId: saSession,
           title: saLabel,
-          deviceId: ev.device_id,
-          cwd: ev.agent_cwd || ev.cwd,
+          ...(!isCloudAgent ? {deviceId:ev.device_id,cwd:ev.agent_cwd||ev.cwd} : {}),
         });
       }}
     >
@@ -292,6 +293,7 @@ export default function TaskEventCard({
     <button
       type="button"
       className={variant === 'trigger' ? 'task-event-head task-event-head--trigger' : 'task-event-head'}
+      style={isCloudAgent ? {flexWrap:"wrap"} : undefined}
       onClick={() => setOpen((v) => !v)}
       aria-expanded={open}
       title={desc || title}
@@ -304,6 +306,7 @@ export default function TaskEventCard({
         <span className="task-event-dot" aria-hidden="true" />
       )}
       <span className="task-event-title">{title}</span>
+      {isCloudAgent && <span className="tool-card-cloud-agent" style={{display:"inline-flex",alignItems:"center",gap:4,whiteSpace:"nowrap"}}><Cloud size={12} aria-hidden="true" />云端 Agent</span>}
       <span className="task-event-desc">{desc}</span>
       <span className="task-event-status">{summary}</span>
       {hasHeadButtons ? null : headCaret}
@@ -357,9 +360,9 @@ export default function TaskEventCard({
       <TaskEventField label="session_id" value={saSession} mono />
       <TaskEventField label="task_id" value={ev.task_id} mono />
       <TaskEventField label="模型" value={ev.model} mono />
-      <TaskEventField label="cwd" value={ev.agent_cwd || ev.cwd} mono />
+      {!isCloudAgent && <><TaskEventField label="cwd" value={ev.agent_cwd || ev.cwd} mono />
       <TaskEventField label="log" value={logVal} mono />
-      <TaskEventField label="device_id" value={ev.device_id} mono />
+      <TaskEventField label="device_id" value={ev.device_id} mono /></>}
       <TaskEventField label="完成时间" value={ev.observed_at || ev.ended_at} />
     </>
   ) : (

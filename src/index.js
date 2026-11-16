@@ -818,7 +818,7 @@ function App() {
                 Object.entries(rawMap)
                   .filter(([label, modelId]) => typeof label === "string" && typeof modelId === "string")
                   .map(([label, modelId]) => [label.trim(), modelId.trim()])
-                  .filter(([label, modelId]) => label && modelId),
+                  .filter(([label, modelId]) => label && modelId && !modelId.split(":").pop().startsWith("xai/")),
               )
             : {};
         const firstModel = Object.values(normalizedMap)[0] || fallbackModelName;
@@ -2407,7 +2407,7 @@ function App() {
 
   async function handleOAuthModelsChanged(configResponse) {
     const current = session;
-    const res = await coreApi.getModelConfig();
+    const res = configResponse?.specialist_configs ? configResponse : await coreApi.getModelConfig();
     if (modelCatalogueSessionRef.current !== current) return;
     if (!res?.all_models || res.ok === false) throw new Error("模型配置刷新失败");
     setModelConfigForSettings(res);
@@ -2458,7 +2458,7 @@ function App() {
         Object.entries(rawMap)
           .filter(([label, id]) => typeof label === "string" && typeof id === "string")
           .map(([label, id]) => [label.trim(), id.trim()])
-          .filter(([label, id]) => label && id),
+          .filter(([label, id]) => label && id && !id.split(":").pop().startsWith("xai/")),
       );
       setAvailableModels(normalizedMap);
     }
@@ -2633,7 +2633,7 @@ function App() {
           Object.entries(res.available_models)
             .filter(([label, modelId]) => typeof label === "string" && typeof modelId === "string")
             .map(([label, modelId]) => [label.trim(), modelId.trim()])
-            .filter(([label, modelId]) => label && modelId),
+            .filter(([label, modelId]) => label && modelId && !modelId.split(":").pop().startsWith("xai/")),
         );
         setAvailableModels(normalizedMap);
       }

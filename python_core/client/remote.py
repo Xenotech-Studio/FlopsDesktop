@@ -662,28 +662,46 @@ class ClientRemote:
         )
 
     def set_provider_key(
-        self, *, base_url: str, access_token: str, device_id: str, provider: str, api_key: str
+        self, *, base_url: str, access_token: str, device_id: str, provider: str, api_key: str, purpose: Optional[str] = None
     ) -> Dict[str, Any]:
         return request_json(
             method="POST",
             base_url=base_url,
             path="/api/models/provider_key",
             token=access_token,
-            payload={"provider": provider, "api_key": api_key},
+            payload={"provider": provider, "api_key": api_key, **({"purpose": purpose} if purpose else {})},
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
     def test_provider_key(
-        self, *, base_url: str, access_token: str, device_id: str, provider: str, api_key: str
+        self, *, base_url: str, access_token: str, device_id: str, provider: str, api_key: str, mode: Optional[str] = None
     ) -> Dict[str, Any]:
         return request_json(
             method="POST",
             base_url=base_url,
             path="/api/models/provider_key/test",
             token=access_token,
-            payload={"provider": provider, "api_key": api_key},
+            payload={"provider": provider, "api_key": api_key, **({"mode": mode} if mode else {})},
             extra_headers={"X-Flops-Device-Id": device_id},
         )
+
+    def set_specialist_config(self, *, session, payload):
+        return request_json(method="POST", base_url=session.server_base_url,
+            path="/api/models/specialist_config", token=session.access_token,
+            payload={k: payload[k] for k in ("purpose", "enabled", "model", "limits") if k in payload},
+            extra_headers={"X-Flops-Device-Id": session.device_id})
+
+    def cloud_subagent_view(self, *, session, parent_id, target, limit_rounds=1, before_round_index=None, k_conv_bytes=None):
+        body = {"target": target, "limit_rounds": limit_rounds}
+        if before_round_index is not None:
+            body["before_round_index"] = before_round_index
+        if k_conv_bytes:
+            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+            body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, fetch_transport_pubkey(session.server_base_url, session.device_id))
+        return request_json(method="POST", base_url=session.server_base_url,
+            path=f"/api/conversations/{urllib.parse.quote(parent_id, safe='')}/subagent_view",
+            token=session.access_token, payload=body,
+            extra_headers={"X-Flops-Device-Id": session.device_id})
 
     def iter_chat_events(
         self,

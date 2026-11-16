@@ -48,7 +48,7 @@ export default function ThinkingBlock({ block, hideShortThinking = false, onCont
 
   // 老数据没有 reasoning_seconds、也没有 startedAt/endedAt（早期持久化没存时长）：
   // 这时只剩"思考过程文本"而无任何时长信息，干脆整块不渲染（避免出现孤零零的"Thought"行）。
-  if (closed && seconds == null) {
+  if (closed && seconds == null && !block?.display_label) {
     return null;
   }
   // 隐藏短思考：用户偏好开启时，闭合且耗时 < 阈值的整块不显示。流式（!closed）始终保留，
@@ -65,13 +65,13 @@ export default function ThinkingBlock({ block, hideShortThinking = false, onCont
     return s < 10 ? s.toFixed(1) : Math.round(s).toString();
   };
   const sText = formatSeconds(seconds);
-  const label = closed
+  const label = block?.display_label || (closed
     ? sText != null
       ? `Thought for ${sText} s`
       : "Thought"
     : sText != null && seconds > 0
       ? `Thinking for ${sText} s`
-      : "Thinking";
+      : "Thinking");
 
   return (
     <div

@@ -760,6 +760,9 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     }),
   );
+  ipcMain.handle("core:model:setSpecialistConfig", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/models/specialist_config", { method: "POST", body: JSON.stringify(payload || {}) }),
+  );
   ipcMain.handle("core:model:testProviderKey", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/models/provider_key/test", {
       method: "POST",

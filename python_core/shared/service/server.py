@@ -585,6 +585,9 @@ def build_handler(
                 if path == "/core/models/provider_allowlist":
                     _json_response(self, 200, service.set_provider_allowlist(payload))
                     return
+                if path == "/core/models/specialist_config":
+                    _json_response(self, 200, service.set_specialist_config(payload))
+                    return
                 if path == "/core/models/provider_key":
                     _json_response(self, 200, service.set_provider_key(payload))
                     return

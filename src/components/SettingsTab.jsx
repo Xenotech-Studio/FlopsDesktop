@@ -1,4 +1,5 @@
 import NetworkSettings from "./NetworkSettings.jsx";
+import XResearchSettings from "./XResearchSettings.jsx";
 import OAuthProviderModal from "./OAuthProviderModal.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import ModelCapabilityIcons from "./ModelCapabilityIcons.jsx";
@@ -814,7 +815,7 @@ export default function SettingsTab({
                   <p className="settings-section-desc">以下为各模型是否在目录中勾选（可先于启用供应商预勾选）。</p>
                   {(function renderAllowlist() {
                     const allModels = modelConfigForSettings.all_models || {};
-                    const groups = groupModelsByProvider(allModels);
+                    const groups = groupModelsByProvider(Object.fromEntries(Object.entries(allModels).filter(([, id]) => !String(id).split(":").pop().startsWith("xai/"))));
                     const catalog = modelConfigForSettings.allowlist_provider_catalog || [];
                     // Catalogue orders known groups, but must not hide models from omitted groups.
                     const orderKeys = [...new Set([
@@ -823,7 +824,7 @@ export default function SettingsTab({
                       ...["siwc", "codex"].filter(pk => modelConfigForSettings[pk]?.connected),
                     ])];
                     // BYOK 供应商：允许用户自行配置 key（排除官方/资源节点/其他）
-                    const byokProviderKeys = byokProviderKeysFrom(orderKeys);
+                    const byokProviderKeys = byokProviderKeysFrom(orderKeys).filter(pk => pk !== "xai");
                     const priceRefMap = modelConfigForSettings.model_price_reference || {};
                     const providerKeyStatus = modelConfigForSettings.provider_key_status || {};
                     const officialInfo = modelConfigForSettings.official_subscription || {};
@@ -970,12 +971,16 @@ export default function SettingsTab({
                     };
                     return (
                       <>
-                        {visibleKeys.map((pk) => renderProviderSection(pk))}
+                        {visibleKeys.filter(pk => pk !== "xai").map((pk) => renderProviderSection(pk))}
+                        {(modelConfigForSettings.specialist_configs?.x_research || catalog.some(e => e.key === 'xai')) && <div className="allowlist-provider-section" data-purpose="x_research">
+                          <div className="allowlist-provider-header"><span className="allowlist-provider-name">Grok / xAI · X研究</span><span>{modelConfigForSettings.specialist_configs?.x_research?.enabled ? '已启用' : modelConfigForSettings.specialist_configs?.x_research?.configured ? '已停用' : '未配置密钥'}</span><button type="button" className="allowlist-provider-config-btn" onClick={()=>{setAddProviderType('xai');setAddProviderStep('specialist');}}>配置</button></div>
+                          <p className="settings-section-desc">仅用于X信息检索专项subagent，不作为主对话模型</p>
+                        </div>}
                         <div className="allowlist-add-provider">
                           <button
                             type="button"
                             className="allowlist-add-provider-btn"
-                            disabled={addableProviders.length === 0 && ["siwc", "codex"].every(pk => modelConfigForSettings[pk]?.connected)}
+                            disabled={!catalog.some(e => e.key === "xai") && addableProviders.length === 0 && ["siwc", "codex"].every(pk => modelConfigForSettings[pk]?.connected)}
                             onClick={() => openAddProviderModal()}
                           >
                             <Plus size={15} aria-hidden /> 添加订阅
@@ -999,7 +1004,7 @@ export default function SettingsTab({
                         const q = addProviderSearch.trim().toLowerCase();
                         const addable = modalByok.filter(
                           (p) =>
-                            !configured.includes(p) &&
+                            (p === "xai" || !configured.includes(p)) &&
                             (!q ||
                               p.toLowerCase().includes(q) ||
                               providerKeyLabel(cat, p).toLowerCase().includes(q)),
@@ -1034,7 +1039,7 @@ export default function SettingsTab({
                                       key={pk}
                                       type="button"
                                       className="allowlist-modal-picker-item"
-                                      onClick={() => pickAddProvider(pk)}
+                                      onClick={() => pk === "xai" ? (setAddProviderType(pk), setAddProviderStep("specialist")) : pickAddProvider(pk)}
                                     >
                                       {providerKeyLabel(cat, pk)}
                                     </button>
@@ -1056,8 +1061,9 @@ export default function SettingsTab({
                         );
                       })()
                     : null}
+                  {addProviderStep === "specialist" && <XResearchSettings key={`${session?.user_id || ""}:${session?.server_base_url || ""}`} config={modelConfigForSettings.specialist_configs?.x_research} coreApi={coreApi} onChanged={onOAuthModelsChanged} onClose={closeAddProviderModal} />}
                   {/* 第二步 / 管理：填 token + 测试 + 创建/保存（manage 额外有删除 + 已配置状态） */}
-                  {(addProviderStep === "new" || addProviderStep === "manage") && byokProviderKeysFrom([addProviderType]).length > 0
+                  {(addProviderStep === "new" || addProviderStep === "manage") && addProviderType !== "xai" && byokProviderKeysFrom([addProviderType]).length > 0
                     ? (() => {
                         const cat = modelConfigForSettings.allowlist_provider_catalog || [];
                         const isManage = addProviderStep === "manage";
