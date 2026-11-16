@@ -34,9 +34,9 @@ const serverBase = () =>
 
 const url = (path) => `${serverBase()}/api/flowtask${path}`;
 
-const buildAuthHeaders = () => {
-    const tok = String(_session?.access_token || '').trim();
-    const dev = String(_session?.device_id || '').trim();
+const buildAuthHeaders = (session = _session) => {
+    const tok = String(session?.access_token || '').trim();
+    const dev = String(session?.device_id || '').trim();
     const headers = { 'X-Client-Instance-Id': getClientInstanceId() };
     if (tok) headers.Authorization = `Bearer ${tok}`;
     if (dev) headers['X-Flops-Device-Id'] = dev;

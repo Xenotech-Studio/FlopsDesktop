@@ -591,6 +591,20 @@ class ClientRemote:
             timeout=20,
         )
 
+    def oauth_request(self, *, session, provider, action, payload=None):
+        allowed = {
+            "siwc": {"authorize-url", "exchange", "cancel", "status", "refresh-models", "disconnect"},
+            "codex": {"browser/start", "browser/complete", "browser/cancel", "status", "refresh-models", "disconnect"},
+        }
+        if action not in allowed.get(provider, set()):
+            raise RuntimeErrorResponse(400, "unsupported_oauth_action")
+        headers = {"X-Flops-Device-Id": session.device_id}
+        if provider == "codex":
+            headers["X-Flops-Codex-Action"] = "1"
+        return request_json(method="GET" if action == "status" else "POST",
+                            base_url=session.server_base_url, path=f"/api/user/{provider}/{action}",
+                            token=session.access_token, extra_headers=headers, payload=payload, timeout=5 if action.endswith("cancel") else 30)
+
     def get_model_config(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
         return request_json(
             method="GET",

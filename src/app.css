@@ -8672,3 +8672,45 @@ html[data-theme="dark"] .cobrowser-settings-restart {
   background: rgba(199, 137, 24, 0.12);
   animation: none;
 }
+
+/* Layout only: keep the mode capsule positioned safely below narrow-window controls. */
+.main-mode-bar {
+  display: flex;
+  align-items: center;
+  align-self: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  margin-block: 2px;
+}
+.main-mode-bar > .tabs { margin-block: 0; }
+.subscription-usage-ring {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  color: var(--color-text-muted);
+  border-radius: 50%;
+  -webkit-app-region: no-drag;
+}
+.subscription-usage-ring:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.subscription-usage-ring > svg { position: absolute; width: 26px; height: 26px; top: 3px; left: 3px; opacity: .8; }
+.subscription-usage-track { stroke: currentColor; opacity: .2; }
+.subscription-usage-remaining { stroke: currentColor; }
+.subscription-usage-ring img { position: absolute; width: 14px; height: 14px; top: 9px; left: 9px; opacity: .55; }
+.subscription-usage-ring.is-unknown > svg { opacity: .55; }
+.subscription-usage-ring:hover > svg, .subscription-usage-ring:focus-visible > svg { opacity: 1; }
+.subscription-usage-ring:hover img, .subscription-usage-ring:focus-visible img { opacity: .65; }
+.subscription-usage-unknown { position: absolute; bottom: 2px; right: 2px; font-size: 9px; line-height: 11px; }
+html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
+@media (max-width: 360px) {
+  .tabs > .tab-button { width: auto; min-width: 72px; padding-inline: 12px; }
+}
+/* At narrow widths, keep the switch below native window controls instead of overlapping them. */
+@media (max-width: 480px) {
+  html.electron-macos-inset-titlebar .app-content > .main-mode-bar,
+  html.electron-frameless-win .app-content > .main-mode-bar { margin-top: 2px; }
+}
+
+.settings-main-heading-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }

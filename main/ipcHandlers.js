@@ -76,6 +76,10 @@ function registerIpcHandlers(opts) {
     }),
   );
 
+  ipcMain.handle("core:oauth", async (_event, action, payload) => {
+    if (!["start", "status", "cancel", "complete", "manage"].includes(action)) throw new Error("Unsupported OAuth action");
+    return requestRuntimeWithAutoStart(`/core/oauth/${action}`, { method: "POST", body: JSON.stringify(payload || {}), timeoutMs: 40000 });
+  });
   ipcMain.handle("core:auth:session", async () => requestRuntimeWithAutoStart("/core/auth/session"));
   ipcMain.handle("core:auth:validate", async () => requestRuntimeWithAutoStart("/core/auth/validate"));
 

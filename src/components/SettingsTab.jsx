@@ -1,4 +1,5 @@
 import NetworkSettings from "./NetworkSettings.jsx";
+import OAuthProviderModal from "./OAuthProviderModal.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import ModelCapabilityIcons from "./ModelCapabilityIcons.jsx";
 import ShortcutSettings from './ShortcutSettings.jsx';
@@ -49,12 +50,12 @@ import { CLEARABLE_NAMESPACES } from "../lib/localSettings.js";
 
 /**
  * 可 BYOK 配置 key 的供应商：以服务端 `allowlist_provider_catalog` 为准（与 Web 同口径），
- * 剔除 official=官方套餐 / flops=资源节点 / other=未归组。
+ * 剔除 official=官方套餐 / flops=资源节点 / siwc=OAuth订阅 / other=未归组。
  * 不能写死列表——新接入的供应商（如 kimicode / zhipu-coding）只在 catalog 里出现，
  * 写死会让已配 key 的供应商在设置页整块消失、且无法从「添加订阅」里选到。
  */
 function byokProviderKeysFrom(providerKeys) {
-  return (providerKeys || []).filter((k) => k && k !== "official" && k !== "flops" && k !== "other");
+  return (providerKeys || []).filter((k) => k && k !== "official" && k !== "flops" && k !== "siwc" && k !== "codex" && k !== "other");
 }
 
 /** 与 FlopsWeb `Settings.jsx` 对齐：显示名/称呼名长度上限 */
@@ -93,6 +94,10 @@ export default function SettingsTab({
   onShowModelPriceChange,
   allowlistSaveError,
   modelConfigForSettings,
+  modelCatalogueRefreshing,
+  modelCatalogueRefreshError,
+  onRefreshModelCatalogue,
+  onOAuthModelsChanged,
   defaultModel,
   defaultModelOptions = [],
   defaultModelLoading,
@@ -241,6 +246,7 @@ export default function SettingsTab({
 
   // 选中某供应商 → 进第二步「填 token，新建」
   const pickAddProvider = useCallback((pk) => {
+    if (!byokProviderKeysFrom([pk]).length) return;
     setAddProviderType(pk);
     setAddProviderToken("");
     setAddProviderTestResult(null);
@@ -249,6 +255,7 @@ export default function SettingsTab({
 
   // 点已配置卡片的「配置」→ 打开管理弹窗（更换 Key / 测试 / 删除）
   const openManageProvider = useCallback((pk) => {
+    if (!byokProviderKeysFrom([pk]).length) return;
     setAddProviderType(pk);
     setAddProviderToken("");
     setAddProviderTestResult(null);
@@ -682,8 +689,12 @@ export default function SettingsTab({
     memoryDayMax,
   ]);
 
+  const [oauthProvider, setOAuthProvider] = useState("");
+
   return (
     <div className="settings-page">
+      {oauthProvider ? <OAuthProviderModal key={JSON.stringify([oauthProvider, session?.user_id, session?.server_base_url])}
+        provider={oauthProvider} coreApi={coreApi} onClose={() => setOAuthProvider("")} onChanged={onOAuthModelsChanged} /> : null}
       <nav className="settings-sidebar" aria-label="设置分区">
         <h3 className="settings-sidebar-title">设置</h3>
         <div className="settings-sidebar-main">
@@ -726,12 +737,25 @@ export default function SettingsTab({
       </nav>
       <div className={`settings-main${activeSection === "agents" ? " settings-main--agents" : ""}`}>
         {activeSectionLabel ? (
-          <h2 className="settings-main-section-heading">{activeSectionLabel}</h2>
+          <div className="settings-main-heading-row">
+            <h2 className="settings-main-section-heading">{activeSectionLabel}</h2>
+            {activeSection === "models" ? (
+              <button type="button" className="app-update-check-btn"
+                disabled={modelCatalogueRefreshing || modelConfigForSettings == null}
+                onClick={onRefreshModelCatalogue}
+                title={modelConfigForSettings?.siwc?.connected
+                  ? "更新已连接的 ChatGPT 模型目录并重新加载配置"
+                  : "重新加载模型配置（不联网更新静态供应商目录）"}>
+                {modelCatalogueRefreshing ? "刷新中…" : "刷新"}
+              </button>
+            ) : null}
+          </div>
         ) : null}
         <div className="settings-sections">
           {activeSection === "shortcuts" ? <ShortcutSettings /> : null}
           {activeSection === "models" ? (
             <>
+            {modelCatalogueRefreshError ? <p className="error-message settings-error" role="alert">{modelCatalogueRefreshError}</p> : null}
             <section className="settings-section settings-section--models-allowlist">
               <h4 className="settings-section-title">默认模型</h4>
               <p className="settings-section-desc" id="default-model-description">
@@ -790,10 +814,12 @@ export default function SettingsTab({
                     const allModels = modelConfigForSettings.all_models || {};
                     const groups = groupModelsByProvider(allModels);
                     const catalog = modelConfigForSettings.allowlist_provider_catalog || [];
-                    const orderKeys =
-                      catalog.length > 0
-                        ? catalog.map((e) => e && e.key).filter(Boolean)
-                        : [...new Set(Object.keys(groups))].sort();
+                    // Catalogue orders known groups, but must not hide models from omitted groups.
+                    const orderKeys = [...new Set([
+                      ...catalog.map((e) => e && e.key).filter(Boolean),
+                      ...Object.keys(groups).sort(),
+                      ...["siwc", "codex"].filter(pk => modelConfigForSettings[pk]?.connected),
+                    ])];
                     // BYOK 供应商：允许用户自行配置 key（排除官方/资源节点/其他）
                     const byokProviderKeys = byokProviderKeysFrom(orderKeys);
                     const priceRefMap = modelConfigForSettings.model_price_reference || {};
@@ -845,7 +871,9 @@ export default function SettingsTab({
                     const shownByok = byokProviderKeys.filter((p) => configuredProviders.includes(p));
                     // 默认只展示 订阅 + 在线资源节点 + 用户已添加（已配 key）的 BYOK 供应商
                     const visibleKeys = orderKeys.filter(
-                      (pk) => pk === "official" || pk === "flops" || shownByok.includes(pk),
+                      (pk) => ["siwc", "codex"].includes(pk)
+                        ? modelConfigForSettings[pk]?.connected === true
+                        : pk === "official" || pk === "flops" || pk === "other" || shownByok.includes(pk),
                     );
                     const addableProviders = byokProviderKeys.filter((p) => !shownByok.includes(p));
                     const renderProviderSection = (providerKey) => {
@@ -899,6 +927,7 @@ export default function SettingsTab({
                                 {startedModels}/{totalModels} 已启动
                               </span>
                             </button>
+                            {["siwc", "codex"].includes(providerKey) ? <button type="button" className="allowlist-provider-config-btn" onClick={() => setOAuthProvider(providerKey)}>详情</button> : null}
                             {byokProviderKeys.includes(providerKey) ? (
                               <button
                                 type="button"
@@ -919,6 +948,11 @@ export default function SettingsTab({
                                     : "联系管理员开通订阅后即可使用。"}
                                 </p>
                               ) : null}
+                              {providerKey === "siwc" ? (
+                                <p className="settings-section-desc allowlist-provider-byok-note">
+                                  已连接 ChatGPT App Connect，无需 API Key。
+                                </p>
+                              ) : null}
                               {entries.map(([label, modelId]) => renderRow(label, modelId))}
                             </div>
                           ) : null}
@@ -932,7 +966,7 @@ export default function SettingsTab({
                           <button
                             type="button"
                             className="allowlist-add-provider-btn"
-                            disabled={addableProviders.length === 0}
+                            disabled={addableProviders.length === 0 && ["siwc", "codex"].every(pk => modelConfigForSettings[pk]?.connected)}
                             onClick={() => openAddProviderModal()}
                           >
                             <Plus size={15} aria-hidden /> 添加订阅
@@ -947,7 +981,10 @@ export default function SettingsTab({
                         const cat = modelConfigForSettings.allowlist_provider_catalog || [];
                         const configured = Object.keys(modelConfigForSettings.provider_key_status || {});
                         const modalByok = byokProviderKeysFrom(
-                          (Array.isArray(cat) ? cat : []).map((e) => e && e.key).filter(Boolean),
+                          [...new Set([
+                            ...(Array.isArray(cat) ? cat : []).map((e) => e && e.key).filter(Boolean),
+                            ...Object.keys(groupModelsByProvider(modelConfigForSettings.all_models || {})),
+                          ])],
                         );
                         // 搜索匹配 key 与展示名两者（与 Web 同口径）
                         const q = addProviderSearch.trim().toLowerCase();
@@ -973,6 +1010,11 @@ export default function SettingsTab({
                                 onChange={(e) => setAddProviderSearch(e.target.value)}
                               />
                               <div className="allowlist-modal-picker">
+                                {["siwc", "codex"].filter(pk => !modelConfigForSettings[pk]?.connected && (!q || `${pk} ChatGPT App Connect Codex`.toLowerCase().includes(q))).map(pk => (
+                                  <button key={pk} type="button" className="allowlist-modal-picker-item" onClick={() => { closeAddProviderModal(); setOAuthProvider(pk); }}>
+                                    {pk === "siwc" ? "ChatGPT App Connect（官方 SIWC）" : "Codex 订阅"}
+                                  </button>
+                                ))}
                                 {addable.length === 0 ? (
                                   <span className="allowlist-add-provider-empty">
                                     {addProviderSearch ? "无匹配供应商" : "已添加全部可配置供应商"}
@@ -1006,7 +1048,7 @@ export default function SettingsTab({
                       })()
                     : null}
                   {/* 第二步 / 管理：填 token + 测试 + 创建/保存（manage 额外有删除 + 已配置状态） */}
-                  {addProviderStep === "new" || addProviderStep === "manage"
+                  {(addProviderStep === "new" || addProviderStep === "manage") && byokProviderKeysFrom([addProviderType]).length > 0
                     ? (() => {
                         const cat = modelConfigForSettings.allowlist_provider_catalog || [];
                         const isManage = addProviderStep === "manage";

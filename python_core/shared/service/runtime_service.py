@@ -1160,6 +1160,8 @@ class RuntimeService:
         self.store = store
         self.config_store = config_store
         self.client_remote = ClientRemote()
+        from .oauth_loopback import OAuthLoopback
+        self._oauth = OAuthLoopback(self._load_session_or_raise, self.client_remote.oauth_request)
         self.executor_remote = ExecutorRemote()
         self._git_queries = GitQueryService(getattr(store, "_file", Path.home() / ".flops-desktop" / "session.json").parent)
         self._executor_state: Dict[str, Any] = {
@@ -1384,6 +1386,7 @@ class RuntimeService:
             device_id=device_id,
             k_user_base64=str(k_user_b64 or ""),
         )
+        self._oauth.cancel_active()
         self.store.save(session)
         # 执行端上线由 WebSocket 长连接负责，start_executor_presence_loop 会建连并 auth
 
@@ -1406,6 +1409,7 @@ class RuntimeService:
         }
 
     def logout(self) -> Dict[str, Any]:
+        self._oauth.cancel_active()
         self.store.clear()
         # 顺手清掉 K_conv 内存缓存 + transport.pub 缓存（重新登录 transport.pub 仍有效，
         # 但为了对齐 Web logout 的"全清"语义，清掉无害）
@@ -1528,6 +1532,7 @@ class RuntimeService:
         )
         # 如果作废的就是当前 session，本地也清掉
         if target == session.access_token:
+            self._oauth.cancel_active()
             self.store.clear()
         return {"ok": True, **(result if isinstance(result, dict) else {})}
 
@@ -1538,6 +1543,7 @@ class RuntimeService:
             current_access_token=session.access_token, device_id=session.device_id,
         )
         # 本地 session 也作废（自己的 token 也被 server 干掉了）
+        self._oauth.cancel_active()
         self.store.clear()
         return {"ok": True, **(result if isinstance(result, dict) else {})}
 
@@ -2481,6 +2487,21 @@ class RuntimeService:
             flowtask_project_id=pid or None,
         )
         return result if isinstance(result, dict) else {"ok": True}
+
+    def oauth_action(self, action, payload):
+        if action == "start":
+            return self._oauth.start(str(payload.get("provider", "")),
+                                    open_browser=payload.get("open_browser") is True,
+                                    manual=payload.get("manual") is True)
+        if action == "status":
+            return self._oauth.status(str(payload.get("attempt_id", "")))
+        if action == "cancel":
+            return self._oauth.cancel(str(payload.get("attempt_id", "")))
+        if action == "complete":
+            return self._oauth.complete(str(payload.get("attempt_id", "")), str(payload.get("callback_url", "")))
+        if action == "manage":
+            return self._oauth.manage(str(payload.get("provider", "")), str(payload.get("operation", "")))
+        raise RuntimeErrorResponse(400, "unsupported_oauth_action")
 
     def get_model_config(self) -> Dict[str, Any]:
         session = self._load_session_or_raise()
@@ -8341,6 +8362,7 @@ class RuntimeService:
         self._git_queries.warmup()
 
     def stop_executor_presence_loop(self) -> None:
+        self._oauth.cancel_active()
         self._stop_event.set()
         self._git_queries.close()
         self._wsl_keepalive_stop.set()  # 停 WSL 保活线程
