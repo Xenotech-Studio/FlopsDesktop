@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.1.57",
+    "date": "2026-11-17",
+    "changes": [
+      "随包升级 Core 至 0.2.46，支持 Antigravity CLI 子 agent、Grok/X Research 与订阅授权桥接",
+      "新增 flops network status/on/off，业务连接可按 Core 网络策略选择直连或代理",
+      "新增 flops install agy，安装 Antigravity CLI 时不修改 shell profile"
+    ]
+  },
+  {
     "version": "0.1.56",
     "date": "2026-11-13",
     "changes": [

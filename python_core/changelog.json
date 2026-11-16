@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.2.46",
+    "date": "2026-11-17",
+    "changes": [
+      "支持 Antigravity CLI 子 agent 的模型发现、会话续接与查看，代理仅注入单次子进程",
+      "支持 Grok/X Research 配置与云端子 agent 对话代理",
+      "新增订阅授权桥接与本地回调生命周期管理"
+    ]
+  },
+  {
     "version": "0.2.45",
     "date": "2026-11-16",
     "changes": [
