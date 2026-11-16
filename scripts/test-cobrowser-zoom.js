@@ -23,7 +23,7 @@ app.whenReady().then(async () => {
   console.log('Electron', process.versions.electron);
   server = http.createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html' });
-    res.end('<title>Zoom probe</title><body tabindex="0">local page</body>');
+    res.end('<!doctype html><title>Zoom probe</title><style>html,body{margin:0;overflow:hidden}</style><body tabindex="0">local page</body>');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${server.address().port}/`;
@@ -58,9 +58,27 @@ app.whenReady().then(async () => {
   await cmd('view.setBounds', { x: 0, y: 0, width: 700, height: 400 });
   await cmd('view.setVisible', { visible: true, owner: 'pane' });
   await cmd('view.setZoom', { zoom: 1 });
+  const readLayoutViewport = () => wc.executeJavaScript('({ width: window.innerWidth, height: window.innerHeight })');
+  const unzoomedViewport = await readLayoutViewport();
+  assert.ok(unzoomedViewport.width > 0 && unzoomedViewport.height > 0, '100% layout viewport has area');
   async function checkZoom(expected) {
     await until(() => Math.abs(wc.getZoomFactor() - expected) < 1e-6);
     assert.equal((await cmd('view.getZoom')).zoom, expected);
+    // At fixed view bounds, real page zoom changes the CSS layout viewport inversely.
+    // Manual mode changes getZoomFactor() without changing this viewport, so it must fail.
+    // Poll renderer layout as well: a changed main-process factor can precede reflow.
+    const expectedWidth = unzoomedViewport.width / expected;
+    const expectedHeight = unzoomedViewport.height / expected;
+    let viewport;
+    try {
+      await until(async () => {
+        viewport = await readLayoutViewport();
+        return Math.abs(viewport.width - expectedWidth) <= 2
+          && Math.abs(viewport.height - expectedHeight) <= 2;
+      });
+    } catch (error) {
+      assert.fail(`layout did not scale at ${expected * 100}%: expected ${expectedWidth}x${expectedHeight} CSS px (±2), got ${JSON.stringify(viewport)}; ${error.message}`);
+    }
   }
   for (const modifier of ['control', 'meta']) {
     for (const [key, expected] of [['+', 1.1], ['-', 1], ['-', 0.9], ['0', 1]]) {
@@ -110,7 +128,7 @@ app.whenReady().then(async () => {
   assert.ok(Math.abs(restoredWc.getZoomFactor() - 1) < 1e-6);
   browser.destroyAll();
   await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-  console.log('PASS new-tab navigation; Ctrl/Cmd +/-/0 and native keys; 150% wheel/menu ceiling; cross-origin zoom; persisted restoration and reset');
+  console.log('PASS new-tab navigation; Ctrl/Cmd +/-/0 and native keys; actual layout zoom; 150% wheel/menu ceiling; cross-origin zoom; persisted restoration and reset');
   app.exit(0);
 }).catch(error => {
   console.error(error); browser.destroyAll(); if (server) server.close(); app.exit(1);

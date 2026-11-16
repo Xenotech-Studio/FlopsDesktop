@@ -57,16 +57,16 @@ test('renderer and settings/persistence share the same bounds and normalizer', (
 const source = readFileSync(new URL('../main/browserView.js', import.meta.url), 'utf8');
 const shortcutBlock = source.slice(source.indexOf('  // Chromium reports Ctrl+wheel intent;'),
   source.indexOf('  // F12 /'));
-for (const manualMode of [false, true]) {
-  test(`guest zoom registration and shortcuts with setZoomMode=${manualMode}`, () => {
+for (const hasZoomMode of [false, true]) {
+  test(`guest zoom registration and shortcuts with setZoomMode=${hasZoomMode}`, () => {
     const wc = new EventEmitter(), sent = [], modes = [];
-    if (manualMode) wc.setZoomMode = mode => modes.push(mode);
+    if (hasZoomMode) wc.setZoomMode = mode => modes.push(mode);
     const win = { id: 'tab' };
     vm.runInNewContext(shortcutBlock, { wc, win,
       presentingConvKeyForWindow: () => 'conv',
       getMainWindow: () => ({ webContents: { send: (channel, payload) => sent.push({ channel, ...payload }) } }),
     });
-    assert.deepEqual(modes, manualMode ? ['manual'] : []);
+    assert.deepEqual(modes, hasZoomMode ? ['isolated'] : []);
     for (const modifier of ['control', 'meta']) {
       for (const [key, direction] of [['+', 'in'], ['=', 'in'], ['-', 'out'], ['0', 'reset']]) {
         let prevented = false;
