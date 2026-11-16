@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { FileText } from "lucide-react";
+import { CircleHelp, FileText, Loader2 } from "lucide-react";
 import { captureStatusText, changeRequestCapture, readRequestCapture } from "../lib/requestCapture.js";
 
 /** Mounted only in the conversation's ⋯ menu, keyed by conversation ID. */
@@ -48,12 +48,19 @@ export default function RequestCaptureMenuItem({ conversation }) {
 
   return (
     <>
-      <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item"
-        disabled={busy}
+      <button type="button" role="menuitemcheckbox" className="webpage-header-subtab-dropdown__item"
+        data-request-capture aria-checked={status === null ? "mixed" : status.enabled}
+        aria-busy={busy} aria-label={busy ? "请求原文记录，正在查询或更新" : status === null ? "请求原文记录，状态未知，点击重试" : "请求原文记录"}
+        aria-disabled={busy}
         title="请求原文以明文存入独立诊断库"
-        onClick={() => void run(status === null ? undefined : !status.enabled)}>
+        onClick={() => { if (!busy) void run(status === null ? undefined : !status.enabled); }}>
         <FileText size={14} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
-        <span>{busy ? "正在查询或更新记录…" : status === null ? "重试读取请求原文记录状态" : status.enabled ? "停止请求原文记录" : "开启请求原文记录"}</span>
+        <span>请求原文记录</span>
+        <span className="conv-header-menu-capture-control" aria-hidden="true">
+          {busy ? <Loader2 size={16} className="conv-header-menu-capture-loading" />
+            : status === null ? <CircleHelp size={16} />
+            : <span className={`startup-toggle${status.enabled ? " is-on" : ""}`}><span className="startup-toggle-thumb" /></span>}
+        </span>
       </button>
       {error || (!busy && status && /到期|额度/.test(captureStatusText(status))) ? (
         <div className="conv-header-menu-capture-feedback" role="status" aria-live="polite" title={error || undefined}>

@@ -47,17 +47,17 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
   const render = (id, encrypted = true) => act(() => root.render(React.createElement(Header, { conversation: { id, encrypted } })));
   const trigger = () => document.querySelector('[aria-label="当前对话选项"]');
   const more = () => document.querySelector('.conv-header-menu-more');
-  const item = () => [...document.querySelectorAll('[role="menuitem"]')].find(n => /原文记录|正在查询/.test(n.textContent));
+  const item = () => document.querySelector('[data-request-capture]');
   const click = element => act(() => element.click());
   const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
   try {
     await render('a/b');
     assert.equal(calls.length, 0, 'closed menu does not fetch');
     await click(trigger());
-    assert.equal(item(), undefined, 'capture stays out of main menu');
+    assert.equal(item(), null, 'capture stays out of main menu');
     assert.equal(calls.length, 0);
     await click(more());
-    assert.equal(item().textContent, '开启请求原文记录');
+    assert.equal(item().getAttribute('aria-checked'), 'false');
     assert.equal(calls[0].url, 'https://capture.test/api/conversations/a%2Fb/request-capture');
     assert.equal(calls[0].init.headers.Authorization, 'Bearer test');
     assert.equal(calls[0].init.headers['X-Flops-Device-Id'], 'test-device');
@@ -67,7 +67,10 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     let finish;
     reply = () => new Promise(resolve => { finish = resolve; });
     await click(item());
-    assert.equal(item().disabled, true);
+    assert.equal((item().getAttribute('aria-disabled') === 'true'), true);
+    assert.equal(item().textContent.trim(), '请求原文记录');
+    assert.ok(item().querySelector('.conv-header-menu-capture-loading'));
+    assert.equal(item().querySelector('.startup-toggle'), null);
     await click(item());
     assert.equal(calls.filter(c => c.init.method === 'POST').length, 1);
     assert.match(calls.at(-1).url, /\/start$/);
@@ -75,17 +78,17 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     await click(trigger());
     await click(trigger());
     await click(more());
-    assert.equal(item().disabled, true, 'reopened menu waits for mutation');
+    assert.equal((item().getAttribute('aria-disabled') === 'true'), true, 'reopened menu waits for mutation');
     reply = async () => ({ enabled: true, expires_at: 2000000000, recorded: 1, stored_bytes: 1024, max_requests: 200, max_bytes: 134217728 });
     await act(async () => finish({ enabled: true }));
     await settle();
-    assert.equal(item().textContent, '停止请求原文记录');
+    assert.equal(item().getAttribute('aria-checked'), 'true');
     assert.doesNotMatch(document.body.textContent, /到期时间|MiB/);
     reply = async () => ({ enabled: false, last_reason: 'disabled' });
     await click(item());
     assert.match(calls.at(-1).url, /\/stop$/);
     assert.equal(calls.at(-1).init.body, undefined);
-    assert.equal(item().textContent, '开启请求原文记录');
+    assert.equal(item().getAttribute('aria-checked'), 'false');
 
     for (const [httpError, text] of [[401, '登录已失效'], [403, '没有操作权限'], [404, '无权访问'], [409, '无法开启记录'], [503, '存储暂不可用']]) {
       reply = async () => ({ httpError, detail: 'backend detail' });
@@ -93,7 +96,7 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
       assert.match(document.body.textContent, /状态未知/);
       assert.ok(document.querySelector('[role="status"]').title.includes(text));
       assert.match(document.querySelector('[role="status"]').title, /backend detail/);
-      assert.equal(item().textContent, '重试读取请求原文记录状态');
+      assert.equal(item().getAttribute('aria-checked'), 'mixed');
     }
     reply = async () => ({ unexpected: true });
     await click(item());
@@ -107,12 +110,12 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     await click(item());
     reply = async () => ({ enabled: false });
     await render('other');
-    assert.equal(item().textContent, '开启请求原文记录');
+    assert.equal(item().getAttribute('aria-checked'), 'false');
     await act(async () => finish({ enabled: true }));
-    assert.equal(item().textContent, '开启请求原文记录', 'late previous conversation response ignored');
+    assert.equal(item().getAttribute('aria-checked'), 'false', 'late previous conversation response ignored');
     assert.match(calls.at(-1).url, /\/other\/request-capture$/);
     await render('plain', false);
-    assert.equal(item().disabled, false, 'plain conversations can explicitly enable capture without keys');
+    assert.equal((item().getAttribute('aria-disabled') === 'true'), false, 'plain conversations can explicitly enable capture without keys');
     assert.doesNotMatch(document.body.textContent, /仅加密对话|原文加密保存|已开启加密原文/);
     assert.equal(item().title, '请求原文以明文存入独立诊断库');
     const beforeStart = calls.length;
@@ -122,7 +125,7 @@ test('conversation ⋯ menu: authenticated contract, authoritative states, error
     assert.equal(calls.length, beforeStart + 1);
     assert.match(calls.at(-1).url, /\/plain\/request-capture\/start$/);
     assert.deepEqual(JSON.parse(calls.at(-1).init.body), { seconds: 86400, max_requests: 200, max_bytes: 134217728 });
-    assert.equal(item().textContent, '停止请求原文记录');
+    assert.equal(item().getAttribute('aria-checked'), 'true');
     reply = async () => ({ enabled: false });
     await click(item());
     assert.match(calls.at(-1).url, /\/plain\/request-capture\/stop$/);

@@ -65,3 +65,34 @@
 .conv-header-menu-submenu .webpage-header-subtab-dropdown__item {
   white-space: normal;
 }
+
+.conv-header-menu-capture-control {
+  margin-left: auto;
+  width: 44px;
+  height: 24px;
+  flex: 0 0 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.conv-header-menu-capture-control .startup-toggle { box-sizing: border-box; }
+.conv-header-menu-capture-loading { animation: conversation-tab-spin 0.7s linear infinite; }
+
+[data-request-capture][aria-disabled="true"] { cursor: progress; }
+
+/* Only this menu toggle: active fill must remain distinct without hover. */
+.conv-header-menu-capture-control .startup-toggle.is-on {
+  background: #171717;
+  border-color: #171717;
+}
+.conv-header-menu-capture-control .startup-toggle.is-on .startup-toggle-thumb {
+  background: #ffffff;
+}
+html[data-theme="dark"] .conv-header-menu-capture-control .startup-toggle.is-on {
+  background: var(--dt-text, #ededed);
+  border-color: var(--dt-text, #ededed);
+}
+html[data-theme="dark"] .conv-header-menu-capture-control .startup-toggle.is-on .startup-toggle-thumb {
+  background: var(--dt-muted, #262626);
+}
