@@ -64,10 +64,35 @@ def extract_agy_session_id(raw: str) -> Optional[str]:
     for line in raw.splitlines():
         try:
             obj = json.loads(line)
+            if not isinstance(obj, dict):
+                continue
             item = obj.get("init") if obj.get("event") == "init" else obj.get("result")
-            if isinstance(item, dict) and isinstance(item.get("conversation_id"), str): return item["conversation_id"]
+            # AGY 1.5.9 emits conversation_id at the top level of init and in
+            # result.  Older output also nests it in init/result.
+            session_id = obj.get("conversation_id") or (item.get("conversation_id") if isinstance(item, dict) else None)
+            if isinstance(session_id, str) and session_id.strip():
+                return session_id.strip()
         except (ValueError, TypeError): pass
     return None
+
+
+def agy_result_event(raw: str) -> Optional[Dict[str, Any]]:
+    """Return the final documented result payload, ignoring malformed stream lines."""
+    result: Optional[Dict[str, Any]] = None
+    for line in raw.splitlines():
+        try:
+            obj = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        item = obj.get("result") if isinstance(obj, dict) and obj.get("event") == "result" else None
+        if isinstance(item, dict):
+            result = item
+    return result
+
+
+def agy_result_succeeded(result: Optional[Dict[str, Any]]) -> bool:
+    """AGY can exit zero for a denied/failed headless request; require SUCCESS."""
+    return isinstance(result, dict) and str(result.get("status") or "").upper() == "SUCCESS"
 
 def agy_stream_line_to_chunk(obj: Dict[str, Any], _shared: Dict[str, Any]) -> Optional[str]:
     step = obj.get("step_update") if obj.get("event") == "step_update" else None

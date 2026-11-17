@@ -192,6 +192,7 @@ def run_via_user_shell(
     use_wsl: bool = False,
     retain_output: bool = True,
     background: bool = False,
+    log_command: Optional[str] = None,
 ) -> Tuple[Union[subprocess.Popen, _PtyJob], threading.Thread, Dict[str, str]]:
     """启动命令；返回 (proc_or_pty_job, reader_thread, result_holder)。
 
@@ -210,7 +211,10 @@ def run_via_user_shell(
     """
     result_holder: Dict[str, str] = {}
     child_env = merge_noninteractive_exec_env(dict(env) if env is not None else os.environ)
-    log_exec_run_start(command, cwd, "win32" if sys.platform == "win32" else "unix")
+    # Some callers pass user prompts as CLI arguments.  They may provide a
+    # redacted representation for the opt-in stream-debug log without changing
+    # the command that reaches the user's login shell.
+    log_exec_run_start(log_command if log_command is not None else command, cwd, "win32" if sys.platform == "win32" else "unix")
 
     if sys.platform == "win32":
         if use_wsl:

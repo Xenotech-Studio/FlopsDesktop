@@ -988,22 +988,41 @@ def _build_claude_agent_shell_command(
     return shlex.join(argv)
 
 
-def _build_agy_agent_shell_command(*, exe: str, model: str, resume_session_id: Optional[str], prompt: str) -> str:
+def _build_agy_agent_argv(*, exe: str, model: str, resume_session_id: Optional[str], prompt: str) -> List[str]:
     """Build only documented agy headless flags; cwd is the process cwd.
 
     We deliberately leave the default request-review permission mode intact.
     Headless permission denials are terminal *result* events and are classified
     by the caller rather than being hidden behind a zero process exit status.
     """
-    argv: List[str] = [exe, "-p", "--output-format", "stream-json"]
+    # AGY's -p consumes the following token as its prompt.  Keep the prompt in
+    # its own argv item attached to the flag, after every other option.  This
+    # is deliberately a vector, not manually-concatenated shell text, so
+    # whitespace, quotes, leading dashes and newlines survive unchanged.
+    argv: List[str] = [exe, "--output-format", "stream-json"]
     if model and model.lower() not in ("auto", "default"):
         argv.extend(["--model", model])
     if resume_session_id:
         argv.extend(["--conversation", resume_session_id])
-    argv.append(prompt)
+    argv.append(f"-p={prompt}")
+    return argv
+
+
+def _build_agy_agent_shell_command(*, exe: str, model: str, resume_session_id: Optional[str], prompt: str) -> str:
+    """Serialize AGY argv only at the login-shell boundary."""
+    argv = _build_agy_agent_argv(
+        exe=exe, model=model, resume_session_id=resume_session_id, prompt=prompt,
+    )
     if sys.platform == "win32":
         return "& " + " ".join(_powershell_single_quoted_literal(x) for x in argv)
     return shlex.join(argv)
+
+
+def _agy_redacted_shell_command(*, exe: str, model: str, resume_session_id: Optional[str]) -> str:
+    """Safe debug-log representation; never include the user prompt."""
+    return _build_agy_agent_shell_command(
+        exe=exe, model=model, resume_session_id=resume_session_id, prompt="[redacted]",
+    )
 
 
 def _agy_agent_env(payload: Dict[str, Any]) -> Dict[str, str]:
@@ -5248,6 +5267,7 @@ class RuntimeService:
         prompt: str,
         env: Dict[str, str],
         resume_session_id: Optional[str],
+        log_command: Optional[str] = None,
         task_context: Optional[Dict[str, Any]] = None,
         task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -5336,6 +5356,19 @@ class RuntimeService:
                     continue
                 if not isinstance(obj, dict):
                     continue
+                if agent_kind == "agy":
+                    agy_sid = agy_cli.extract_agy_session_id(line)
+                    if agy_sid and not state["session_id"]:
+                        state["session_id"] = agy_sid
+                        self._mark_agent_session_running(agent_kind, agy_sid)
+                        try:
+                            persist_session(cwd_path, cwd_input or ".", agy_sid, prompt)
+                        except Exception:
+                            pass
+                        _attach_session_id(agy_sid)
+                        session_ready.set()
+                    if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+                        state["agy_result"] = obj["result"]
                 _terminal = error_from_event(obj)
                 if _terminal:
                     state["terminal_error"] = _terminal
@@ -5392,6 +5425,7 @@ class RuntimeService:
                 retain_output=False,
                 pipe_encoding="utf-8",
                 background=True,
+                log_command=log_command,
             )
             reader_thread.start()
         except Exception as e:
@@ -5466,8 +5500,9 @@ class RuntimeService:
             rec = registry.get_task(tid) or {}
             exit_code = rec.get("exit_code")
             ask_uq_interrupted = bool(state.get("ask_uq_interrupted"))
+            agy_success = agent_kind != "agy" or agy_cli.agy_result_succeeded(state.get("agy_result"))
             out: Dict[str, Any] = {
-                "agent_ok": bool(exit_code == 0 or ask_uq_interrupted),
+                "agent_ok": bool((exit_code == 0 and agy_success) or ask_uq_interrupted),
                 "stopped_reason": state.get("stopped_reason") or "",
             }
             if not ask_uq_interrupted:
@@ -5475,6 +5510,13 @@ class RuntimeService:
                 if _terminal:
                     out["terminal_error"] = _terminal
                     out["agent_ok"] = False
+                elif agent_kind == "agy" and not agy_success:
+                    agy_result = state.get("agy_result") or {}
+                    out["terminal_error"] = {
+                        "code": str(agy_result.get("status") or "agy_result_missing").lower(),
+                        "message": str(agy_result.get("error") or "Antigravity headless run did not report SUCCESS"),
+                        "source": "agy.result",
+                    }
             if sid:
                 out["session_id"] = sid
             if state.get("model"):
@@ -5933,9 +5975,11 @@ class RuntimeService:
         exe = agy_cli.resolve_agy_cli()
         if not exe:
             raise RuntimeErrorResponse(503, "Antigravity CLI is not available on this executor (`agy` not on PATH)")
-        prompt = str(payload.get("prompt") or "").strip()
-        if not prompt:
+        prompt_value = payload.get("prompt")
+        if not isinstance(prompt_value, str) or not prompt_value.strip():
             raise RuntimeErrorResponse(400, "prompt is required for local_agy_agent")
+        # Validation may trim, but the launched prompt must retain every byte.
+        prompt = prompt_value
         cwd_input = str(payload.get("cwd") or "").strip(); cwd_path = self._resolve_subagent_cwd(cwd_input)
         if not cwd_path.is_dir():
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
@@ -5948,6 +5992,9 @@ class RuntimeService:
         if payload.get("background"):
             return self._run_agent_background(agent_kind="agy", cli_mod=agy_cli, payload=payload, shell_cmd=cmd,
                 cwd_path=cwd_path, cwd_input=cwd_input, prompt=prompt, env=env, resume_session_id=sid,
+                log_command=_agy_redacted_shell_command(
+                    exe=exe, model=str(payload.get("model") or "").strip(), resume_session_id=sid,
+                ),
                 task_context=task_context, task_id=task_id)
         raw: List[str] = []; blocks = agy_cli.agy_agent_blocks_init(); linebuf = [""]
         stop = threading.Event(); start = time.time(); shared: Dict[str, Any] = {"last_chunk_time": start, "session_id": sid}
@@ -5958,10 +6005,10 @@ class RuntimeService:
                 try:
                     event = json.loads(line)
                 except ValueError: continue
-                init = event.get("init") if event.get("event") == "init" else event.get("result")
-                if isinstance(init, dict) and isinstance(init.get("conversation_id"), str):
-                    shared["session_id"] = init["conversation_id"]
-                    self._mark_agent_session_running("agy", init["conversation_id"])
+                event_session_id = agy_cli.extract_agy_session_id(line)
+                if event_session_id:
+                    shared["session_id"] = event_session_id
+                    self._mark_agent_session_running("agy", event_session_id)
                 if agy_cli.agy_feed_agent_blocks(event, blocks) and meta_sender:
                     try: meta_sender({"agent_blocks": list(blocks["blocks"])})
                     except Exception: pass
@@ -5972,7 +6019,13 @@ class RuntimeService:
                 shared["last_chunk_time"] = time.time()
         proc = reader = None; holder: Dict[str, str] = {}
         try:
-            proc, reader, holder = run_via_user_shell(cmd, str(cwd_path), env=origin_environment(env), stream_sender=sink, stop_event=stop, pipe_encoding="utf-8")
+            proc, reader, holder = run_via_user_shell(
+                cmd, str(cwd_path), env=origin_environment(env), stream_sender=sink,
+                stop_event=stop, pipe_encoding="utf-8",
+                log_command=_agy_redacted_shell_command(
+                    exe=exe, model=str(payload.get("model") or "").strip(), resume_session_id=sid,
+                ),
+            )
             reader.start()
             idle = _executor_timeout_seconds(payload.get("stream_idle_timeout_seconds")); total = _cursor_agent_total_cap_seconds(payload.get("timeout_seconds"))
             while proc.poll() is None:
@@ -5986,20 +6039,17 @@ class RuntimeService:
             code = int(proc.returncode if proc.returncode is not None else -1)
         finally:
             self._unmark_agent_session_running("agy", sid); self._unmark_agent_session_running("agy", shared.get("session_id"))
-        result_event = None
-        for line in raw_text.splitlines():
-            try:
-                item = json.loads(line)
-                if item.get("event") == "result": result_event = item.get("result")
-            except ValueError: pass
+        result_event = agy_cli.agy_result_event(raw_text)
         status = str((result_event or {}).get("status") or "").upper() if isinstance(result_event, dict) else ""
-        ok = code == 0 and status in ("SUCCESS", "")
+        ok = code == 0 and agy_cli.agy_result_succeeded(result_event)
         result: Dict[str, Any] = {"ok": ok, "agent_ok": ok, "exit_code": code, "cwd": str(cwd_path), "stderr": stderr, "executor_via_user_shell": True,
             "agent_blocks": agy_cli.agy_finalize_agent_blocks(blocks), "stdout": agy_cli.extract_agy_stream_json_text(raw_text)[-24000:]}
         if isinstance(result_event, dict):
             if result_event.get("conversation_id"): result["session_id"] = result_event["conversation_id"]
             if result_event.get("response") and not result["stdout"]: result["stdout"] = str(result_event["response"])[-24000:]
             if not ok: result.update(error_code="agy_headless_rejected", terminal_error={"code": status.lower() or "agy_result_missing", "message": str(result_event.get("error") or "Antigravity headless run did not report SUCCESS"), "source": "agy.result"})
+        elif not ok:
+            result.update(error_code="agy_headless_rejected", terminal_error={"code": "agy_result_missing", "message": "Antigravity headless run did not report SUCCESS", "source": "agy.result"})
         if result.get("session_id"):
             agy_cli.persist_agy_session(cwd_path, cwd_input or ".", str(result["session_id"]), prompt)
         return result
