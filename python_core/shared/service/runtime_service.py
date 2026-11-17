@@ -2292,6 +2292,43 @@ class RuntimeService:
         )
         return {"ok": True, **(result if isinstance(result, dict) else {})}
 
+    def compact_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """手动立即触发当前对话上下文压缩：POST /api/conversations/{id}/compact。
+        加密密钥由 Core 现场解包后用 transport.pub 包装，不向 renderer 暴露 K_conv/K_agent。
+        """
+        session = self._load_session_or_raise()
+        cid = str(payload.get("conversation_id") or "").strip()
+        if not cid:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        k_conv = self._resolve_kconv_for_conv(session, cid)
+        k_agent = self._resolve_kagent_for_conv(session, cid)
+        try:
+            result = self.client_remote.compact_conversation(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=cid,
+                k_conv_bytes=k_conv,
+                k_agent_bytes=k_agent,
+            )
+            return dict(result) if isinstance(result, dict) else {"ok": False, "compacted": False, "status": "failed", "message": "响应格式异常"}
+        except RuntimeErrorResponse as exc:
+            # 结构化冲突/预算拒绝（409/422/502）直接以业务对象返回，避免 IPC auto-start 误判为 Core 掉线重发第二次压缩。
+            if isinstance(exc.detail_obj, dict) and "compacted" in exc.detail_obj:
+                out = {k: v for k, v in exc.detail_obj.items() if k != "error"}
+                out["http_status"] = exc.status_code
+                return out
+            if exc.status_code == 404 and exc.detail in ("Not Found", "404 Not Found"):
+                return {
+                    "ok": False,
+                    "compacted": False,
+                    "status": "failed",
+                    "http_status": 404,
+                    "code": "unsupported_endpoint",
+                    "message": "当前服务端尚未更新支持手动压缩接口，或对话不存在。",
+                }
+            raise
+
     # ---- P2 待发队列（agent 在跑时用户发消息排队 / 立刻穿插）。渲染端只传明文，
     #      加密对话的 k_conv_wire 由 core 现场算（同 chat_v2 自动附 wire 的范式）。----
     def _resolve_flops_ref_keys(self, session: Session, current_id: str, refs: Any) -> Dict[str, bytes]:

@@ -105,13 +105,15 @@ def _request_json_timed(
     raw = raw_bytes.decode("utf-8")
     if status >= 400:
         detail = raw
+        detail_obj = None
         try:
             parsed_body = json.loads(raw)
             if isinstance(parsed_body, dict):
+                detail_obj = parsed_body
                 detail = str(parsed_body.get("detail", raw))
         except json.JSONDecodeError:
             pass
-        raise RuntimeErrorResponse(status, detail or "remote request failed")
+        raise RuntimeErrorResponse(status, detail or "remote request failed", detail_obj=detail_obj)
     if not raw:
         return {}
     return json.loads(raw)
@@ -162,13 +164,15 @@ def request_json(
             return json.loads(raw)
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8") if exc.fp else ""
+        detail_obj = None
         try:
             parsed = json.loads(detail)
             if isinstance(parsed, dict):
+                detail_obj = parsed
                 detail = str(parsed.get("detail", detail))
         except json.JSONDecodeError:
             pass
-        raise RuntimeErrorResponse(exc.code, detail or "remote request failed") from exc
+        raise RuntimeErrorResponse(exc.code, detail or "remote request failed", detail_obj=detail_obj) from exc
     except urllib.error.URLError as exc:
         raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
 

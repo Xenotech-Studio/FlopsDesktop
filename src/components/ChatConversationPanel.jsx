@@ -39,6 +39,7 @@ import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import { marketIdOf, modelSupportsVision } from "../utils/models.js";
 import ChatSkeleton from "./ChatSkeleton.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
+import ContextRingHoverCard from "./ContextRingHoverCard.jsx";
 import { useContextUsage } from "../hooks/useContextUsage.js";
 import { contextUsageMeter } from "../utils/contextUsage.mjs";
 import ComposerExecutorPill from "./ComposerExecutorPill.jsx";
@@ -908,6 +909,10 @@ function ChatConversationPanel({
   }, [session?.device_id, conversationDefaultDeviceId, recentMentionedDeviceId]);
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
+  const [manualCompactByConv, setManualCompactByConv] = useState({});
+  const manualCompactInflightRef = useRef(new Set());
+  const activePanelIdForCompactRef = useRef(panelId);
+  activePanelIdForCompactRef.current = panelId;
   const contextUsage = useContextUsage(session, panelId);
   const [composerSnapshot, setComposerSnapshot] = useState({
     text: "",
@@ -5296,6 +5301,132 @@ function ChatConversationPanel({
     [panelId, bootLoading, loading, streamingText, currentAssistantBlocks, streamStatus],
   );
 
+  const manualCompactControl = useMemo(() => {
+    const cid = String(panelId || "").trim();
+    if (!cid) {
+      return { canCompact: false, disabledReason: "尚未创建对话，暂无可压缩内容" };
+    }
+    if (bootLoading || conversationDeleted) {
+      return { canCompact: false, disabledReason: "对话加载中，请稍候" };
+    }
+    const runBusy = Boolean(
+      loading ||
+        streamingText ||
+        streamStatus ||
+        (Array.isArray(currentAssistantBlocks) && currentAssistantBlocks.length > 0) ||
+        v2ResumeRunId,
+    );
+    if (runBusy) {
+      return { canCompact: false, disabledReason: "对话正在运行中，请等待本轮回复结束后再压缩" };
+    }
+    const rawCount =
+      messageWindowMeta != null && Number.isFinite(messageWindowMeta.total)
+        ? messageWindowMeta.total
+        : Array.isArray(rawServerMessages)
+          ? rawServerMessages.length
+          : messages.length;
+    if (rawCount < 2) {
+      return { canCompact: false, disabledReason: "对话消息过少，暂无可压缩内容" };
+    }
+    return { canCompact: true, disabledReason: "" };
+  }, [
+    panelId,
+    bootLoading,
+    conversationDeleted,
+    loading,
+    streamingText,
+    streamStatus,
+    currentAssistantBlocks,
+    v2ResumeRunId,
+    messageWindowMeta,
+    rawServerMessages,
+    messages.length,
+  ]);
+
+  const handleManualCompact = useCallback(async () => {
+    const cid = String(panelId || "").trim();
+    if (!cid || !manualCompactControl.canCompact) return;
+    if (manualCompactInflightRef.current.has(cid)) return;
+    manualCompactInflightRef.current.add(cid);
+    setManualCompactByConv((prev) => ({
+      ...prev,
+      [cid]: { state: "running", message: "正在压缩当前对话上下文…" },
+    }));
+    try {
+      let res = null;
+      if (coreApi && typeof coreApi.compactConversation === "function") {
+        res = await coreApi.compactConversation({ conversation_id: cid });
+      } else if (coreApi?.runtimeBaseUrl) {
+        const httpRes = await fetchRuntimeCoreOrV1(
+          coreApi.runtimeBaseUrl,
+          `/core/chat/conversations/${encodeURIComponent(cid)}/compact`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          },
+        );
+        res = await httpRes.json().catch(() => null);
+        if (!httpRes.ok && (!res || typeof res !== "object")) {
+          throw new Error(`请求失败（HTTP ${httpRes.status}）`);
+        }
+      } else {
+        throw new Error("桌面核心服务未就绪");
+      }
+
+      if (res && res.compacted === true) {
+        const nextAid =
+          typeof res.active_context_summary_id === "string" && res.active_context_summary_id.trim()
+            ? res.active_context_summary_id.trim()
+            : null;
+        if (activePanelIdForCompactRef.current === cid) {
+          setActiveContextSummaryId(nextAid);
+          if (Array.isArray(res.context_summaries)) {
+            setContextSummaries(res.context_summaries);
+          }
+          if (res.context_usage) {
+            contextUsage.acceptGet(cid, {
+              id: cid,
+              active_context_summary_id: nextAid,
+              context_usage: res.context_usage,
+            });
+          }
+        }
+        const genNote = Number.isInteger(res.generation) ? `（第 ${res.generation} 代）` : "";
+        setManualCompactByConv((prev) => ({
+          ...prev,
+          [cid]: { state: "compacted", message: `已完成上下文压缩${genNote}` },
+        }));
+      } else if (res && res.status === "noop") {
+        setManualCompactByConv((prev) => ({
+          ...prev,
+          [cid]: {
+            state: "noop",
+            message: String(res.message || res.detail || "当前对话暂无可压缩的历史内容"),
+          },
+        }));
+      } else {
+        setManualCompactByConv((prev) => ({
+          ...prev,
+          [cid]: {
+            state: "error",
+            message: String(res?.message || res?.detail || "上下文压缩失败，已保留原状态"),
+          },
+        }));
+      }
+    } catch (err) {
+      setManualCompactByConv((prev) => ({
+        ...prev,
+        [cid]: {
+          state: "error",
+          message: String(err?.message || err || "上下文压缩失败"),
+        },
+      }));
+    } finally {
+      manualCompactInflightRef.current.delete(cid);
+    }
+  }, [panelId, manualCompactControl.canCompact, coreApi, contextUsage]);
+
   const handlePickFlowDocRef = useCallback(
     (payload) => {
       const id = String(payload?.docId || "").trim();
@@ -9242,26 +9373,28 @@ function ChatConversationPanel({
                         runningTasks={panelRunningTasksById?.[panelId]}
                       />
                     ) : null}
-                    {composerContextMeter ? (
-                      <UsageHoverTooltip
-                        content={composerContextMeter.hoverDetail}
-                        placement="above"
-                        align="end"
-                        onTriggerClick={
-                          composerContextMeter.scrollable ? scrollToContextCompressAnchor : undefined
+                    {composerContextMeter || (showTokenUsageInChat && !panelId && !bootLoading && !conversationDeleted) ? (
+                      <ContextRingHoverCard
+                        ringPercent={composerContextMeter ? composerContextMeter.ringPercent : null}
+                        hoverDetail={
+                          composerContextMeter
+                            ? composerContextMeter.hoverDetail
+                            : "尚未创建对话 · 发送首条消息后统计上下文用量"
                         }
-                        triggerTitle={
-                          composerContextMeter.scrollable ? "点击滚动到摘要位置" : undefined
+                        ariaLabel={
+                          composerContextMeter
+                            ? composerContextMeter.ariaLabel
+                            : "尚未创建对话，暂无上下文用量"
                         }
-                        className="chat-composer-context-ring-tooltip"
-                      >
-                        <span className="chat-composer-context-ring-pack">
-                          <span className="chat-composer-context-ring-sr-only">
-                            {composerContextMeter.ariaLabel}
-                          </span>
-                          <ComposerContextRing percent={composerContextMeter.ringPercent} />
-                        </span>
-                      </UsageHoverTooltip>
+                        scrollable={Boolean(composerContextMeter?.scrollable)}
+                        onScrollToSummary={
+                          composerContextMeter?.scrollable ? scrollToContextCompressAnchor : undefined
+                        }
+                        canCompact={manualCompactControl.canCompact}
+                        disabledReason={manualCompactControl.disabledReason}
+                        compactStatus={panelId ? manualCompactByConv[panelId] || null : null}
+                        onCompactNow={handleManualCompact}
+                      />
                     ) : null}
                     {showTokenUsageInChat && usageStats && panelId && !bootLoading ? (
                       <UsageHoverTooltip

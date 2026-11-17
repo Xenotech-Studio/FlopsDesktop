@@ -354,6 +354,36 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def compact_conversation(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        k_conv_bytes: Optional[bytes] = None,
+        k_agent_bytes: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        """手动立即触发当前对话的上下文压缩。加密对话/Agent 用 transport.pub 包装临时 wire。"""
+        body: Dict[str, Any] = {}
+        if k_conv_bytes is not None or k_agent_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kagent_for_wire, wrap_kconv_for_wire
+            pem = fetch_transport_pubkey(base_url, device_id)
+            if k_conv_bytes is not None:
+                body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if k_agent_bytes is not None:
+                body["k_agent_wire"] = wrap_kagent_for_wire(k_agent_bytes, pem)
+        encoded_cid = urllib.parse.quote(conversation_id, safe="")
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{encoded_cid}/compact",
+            token=access_token,
+            payload=body,
+            extra_headers={"X-Flops-Device-Id": device_id},
+            timeout=120,
+        )
+
     def enqueue_send_queue(
         self,
         *,

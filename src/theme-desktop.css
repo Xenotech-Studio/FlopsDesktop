@@ -1773,6 +1773,47 @@ html[data-theme="dark"] .usage-hover-tooltip-panel {
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--dt-border);
 }
 
+html[data-theme="dark"] .context-ring-hover-detail {
+  color: var(--color-text-body, #c6c6c6);
+}
+
+html[data-theme="dark"] .context-ring-hover-footer {
+  border-top-color: var(--dt-border, #3e3e3e);
+}
+
+html[data-theme="dark"] .context-ring-compact-status {
+  color: var(--dt-text-dim, #969696);
+}
+
+html[data-theme="dark"] .context-ring-compact-status--running {
+  color: var(--dt-text, #ededed);
+}
+
+html[data-theme="dark"] .context-ring-compact-status--success {
+  color: #34d399;
+}
+
+html[data-theme="dark"] .context-ring-compact-status--error {
+  color: var(--error, #ff6b6b);
+}
+
+html[data-theme="dark"] button.context-ring-compact-btn {
+  background: var(--dt-strong, #3a3a3a);
+  border-color: #525252;
+  color: var(--dt-text, #ededed);
+}
+
+html[data-theme="dark"] button.context-ring-compact-btn:hover:not(.context-ring-compact-btn--disabled) {
+  background: #484848;
+  border-color: #686868;
+}
+
+html[data-theme="dark"] button.context-ring-compact-btn.context-ring-compact-btn--disabled {
+  background: var(--dt-muted, #262626);
+  border-color: var(--dt-border, #3e3e3e);
+  color: #787878;
+}
+
 html[data-theme="dark"] button.markdown-compress-hint {
   color: var(--dt-text-dim);
   text-decoration-color: rgba(150, 150, 150, 0.45);
