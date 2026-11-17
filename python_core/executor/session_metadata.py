@@ -16,14 +16,39 @@ def _tail(path: Path, limit: int = 1048576) -> list[bytes]:
         return stream.read(limit).splitlines()
 
 
+def _read_agy_metadata_model(session_id: str, base: Path, home: Optional[Path]) -> Dict[str, str]:
+    env_dir = os.environ.get("AGY_CONFIG_DIR") if home is None else None
+    root = Path(env_dir).expanduser() if env_dir else (base / ".gemini" / "antigravity-cli")
+    path = root / "brain" / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not path.exists():
+        return {}
+    for line in reversed(_tail(path)):
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(record, dict) or record.get("type") != "PLANNER_RESPONSE":
+            continue
+        model = record.get("model")
+        if isinstance(model, str) and model.strip() and model.strip().lower() not in ("auto", "default"):
+            return {"model": model.strip(), "model_source": "agy.transcript.model"}
+    return {}
+
+
 def read_session_metadata(agent_type: str, session_id: str, home: Optional[Path] = None) -> Dict[str, Any]:
     result: Dict[str, Any] = {"ok": True, "session_id": session_id, "title": None, "title_status": "not_found"}
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", session_id):
         return {**result, "ok": False, "title_status": "invalid_session_id"}
     base = home or Path.home()
+    agy_model: Dict[str, str] = {}
+    if agent_type == "agy":
+        try:
+            agy_model = _read_agy_metadata_model(session_id, base, home)
+        except OSError:
+            agy_model = {}
     explicit = read_explicit_title(agent_type, session_id, home)
     if explicit:
-        return {**result, **explicit}
+        return {**result, **explicit, **agy_model}
 
     def found(title: Any, source: str) -> Dict[str, Any]:
         if isinstance(title, str) and title.strip():
@@ -89,6 +114,8 @@ def read_session_metadata(agent_type: str, session_id: str, home: Optional[Path]
                     if isinstance(record, dict) and record.get("type") == "ai-title":
                         return found(record.get("aiTitle"), "claude.ai-title")
                 result["title_status"] = "not_in_bounded_metadata"
+        elif agent_type == "agy":
+            result.update(agy_model)
         else:
             result.update(ok=False, title_status="unsupported_agent_type")
     except (OSError, ValueError, sqlite3.Error):

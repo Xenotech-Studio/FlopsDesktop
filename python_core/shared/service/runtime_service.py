@@ -5336,6 +5336,11 @@ class RuntimeService:
 
         from ...executor.agent_errors import error_from_event, successful_terminal_event, terminal_error
         _error_tail: List[str] = [""]
+        agy_transcript_offset = (
+            agy_cli.agy_transcript_size(resume_session_id)
+            if agent_kind == "agy" and resume_session_id
+            else 0
+        )
 
         def _bg_sink(text: str) -> None:
             try:
@@ -5357,12 +5362,15 @@ class RuntimeService:
                 if not isinstance(obj, dict):
                     continue
                 if agent_kind == "agy":
+                    _agy_m = agy_cli.extract_agy_stream_model(obj)
+                    if _agy_m and not state["model"]:
+                        state["model"] = _agy_m
                     agy_sid = agy_cli.extract_agy_session_id(line)
                     if agy_sid and not state["session_id"]:
                         state["session_id"] = agy_sid
                         self._mark_agent_session_running(agent_kind, agy_sid)
                         try:
-                            persist_session(cwd_path, cwd_input or ".", agy_sid, prompt)
+                            persist_session(cwd_path, cwd_input or ".", agy_sid, prompt, model=state.get("model"))
                         except Exception:
                             pass
                         _attach_session_id(agy_sid)
@@ -5500,9 +5508,10 @@ class RuntimeService:
             rec = registry.get_task(tid) or {}
             exit_code = rec.get("exit_code")
             ask_uq_interrupted = bool(state.get("ask_uq_interrupted"))
-            agy_success = agent_kind != "agy" or agy_cli.agy_result_succeeded(state.get("agy_result"))
+            agy_outcome = agy_cli.agy_result_outcome(state.get("agy_result")) if agent_kind == "agy" else "completed"
+            agy_success = agent_kind != "agy" or agy_outcome != "failed"
             out: Dict[str, Any] = {
-                "agent_ok": bool((exit_code == 0 and agy_success) or ask_uq_interrupted),
+                "agent_ok": bool((exit_code == 0 and agy_outcome == "completed") or ask_uq_interrupted),
                 "stopped_reason": state.get("stopped_reason") or "",
             }
             if not ask_uq_interrupted:
@@ -5517,8 +5526,31 @@ class RuntimeService:
                         "message": str(agy_result.get("error") or "Antigravity headless run did not report SUCCESS"),
                         "source": "agy.result",
                     }
+            if agent_kind == "agy" and agy_outcome == "partial":
+                denied_actions = agy_cli.agy_result_denied_actions(state.get("agy_result"))
+                out.update(
+                    partial=True,
+                    denied_actions=denied_actions,
+                    terminal_error={
+                        "code": "permission_denied_partial",
+                        "message": "Antigravity completed with denied action(s)",
+                        "source": "agy.result",
+                        "denied_actions": denied_actions,
+                    },
+                )
             if sid:
                 out["session_id"] = sid
+            if agent_kind == "agy":
+                try:
+                    _tm = agy_cli.agy_read_session_model(
+                        sid or str(resume_session_id or ""), min_offset=agy_transcript_offset
+                    )
+                    if _tm:
+                        state["model"] = _tm
+                        if sid:
+                            persist_session(cwd_path, cwd_input or ".", sid, prompt, model=_tm)
+                except Exception:
+                    pass
             if state.get("model"):
                 out["model"] = state["model"]
             if agent_kind == "claude":
@@ -5538,7 +5570,7 @@ class RuntimeService:
                 for b in blocks
                 if isinstance(b, dict) and b.get("type") == "text"
             ]
-            result_text = "\n".join(t for t in texts if t).strip()
+            result_text = (agy_cli.agy_result_response(state.get("agy_result")) if agent_kind == "agy" else "") or "\n".join(t for t in texts if t).strip()
             if result_text:
                 # 结论摘要给服务端渲染「子 agent 完成」卡用；正文全量仍在会话里可查，这里只带尾部。
                 out["result_text"] = result_text[-4000:]
@@ -5604,6 +5636,15 @@ class RuntimeService:
                 _attach_session_id(str(state["session_id"]))
 
         session_id_out = str(state.get("session_id") or resume_session_id or "")
+        if agent_kind == "agy" and not state.get("model") and session_id_out:
+            try:
+                _tm_init = agy_cli.agy_read_session_model(session_id_out, min_offset=agy_transcript_offset)
+                if _tm_init:
+                    state["model"] = _tm_init
+            except Exception:
+                pass
+        if state.get("model"):
+            registry.update_task_fields(tid, {"model": state["model"]})
         result: Dict[str, Any] = {
             "ok": True,
             "background": True,
@@ -5615,6 +5656,8 @@ class RuntimeService:
             "started_at": spawn_info["started_at"],
             "executor_via_user_shell": True,
         }
+        if state.get("model"):
+            result["model"] = state["model"]
         if session_id_out:
             result["session_id"] = session_id_out
             result["note"] = (
@@ -5996,8 +6039,40 @@ class RuntimeService:
                     exe=exe, model=str(payload.get("model") or "").strip(), resume_session_id=sid,
                 ),
                 task_context=task_context, task_id=task_id)
+        transcript_offset = agy_cli.agy_transcript_size(sid) if sid else 0
         raw: List[str] = []; blocks = agy_cli.agy_agent_blocks_init(); linebuf = [""]
         stop = threading.Event(); start = time.time(); shared: Dict[str, Any] = {"last_chunk_time": start, "session_id": sid}
+        meta_at = [start]; model_at = [0.0]; model_value: List[Optional[str]] = [None]; transcript_model_seen = [False]
+        meta_lock = threading.Lock()
+
+        def _agy_send_snapshot(force: bool = False, model_only: bool = False) -> None:
+            if not meta_sender:
+                return
+            with meta_lock:
+                now = time.time()
+                model_changed = False
+                active_sid = shared.get("session_id")
+                if active_sid and (force or now - model_at[0] >= (1.0 if transcript_model_seen[0] else 0.25)):
+                    model_at[0] = now
+                    try:
+                        used_model = agy_cli.agy_read_session_model(str(active_sid), min_offset=transcript_offset)
+                        if used_model:
+                            transcript_model_seen[0] = True
+                            model_changed = used_model != model_value[0]
+                            model_value[0] = used_model
+                    except Exception:
+                        pass
+                if not force and not model_changed and (model_only or now - meta_at[0] < 0.25):
+                    return
+                meta_at[0] = now
+                snapshot: Dict[str, Any] = {"agent_blocks": list(blocks["blocks"])}
+                if model_value[0]:
+                    snapshot["model"] = model_value[0]
+                try:
+                    meta_sender(snapshot)
+                except Exception:
+                    pass
+
         def sink(chunk: str) -> None:
             raw.append(chunk); linebuf[0] += chunk
             while "\n" in linebuf[0]:
@@ -6005,13 +6080,21 @@ class RuntimeService:
                 try:
                     event = json.loads(line)
                 except ValueError: continue
+                if not isinstance(event, dict):
+                    continue
+                first_sid = not shared.get("session_id")
                 event_session_id = agy_cli.extract_agy_session_id(line)
                 if event_session_id:
                     shared["session_id"] = event_session_id
                     self._mark_agent_session_running("agy", event_session_id)
-                if agy_cli.agy_feed_agent_blocks(event, blocks) and meta_sender:
-                    try: meta_sender({"agent_blocks": list(blocks["blocks"])})
-                    except Exception: pass
+                stream_model = agy_cli.extract_agy_stream_model(event)
+                model_seeded = False
+                if stream_model and not model_value[0]:
+                    model_value[0] = stream_model
+                    model_seeded = True
+                fed = agy_cli.agy_feed_agent_blocks(event, blocks)
+                if fed or model_seeded or (first_sid and event_session_id):
+                    _agy_send_snapshot(force=True)
                 text = agy_cli.agy_stream_line_to_chunk(event, shared)
                 if text and stream_sender:
                     try: stream_sender(text)
@@ -6033,25 +6116,53 @@ class RuntimeService:
                     stop.set(); proc.terminate(); raise RuntimeErrorResponse(499, "Antigravity agent task cancelled by user")
                 now = time.time()
                 if now - shared["last_chunk_time"] >= idle or (total > 0 and now - start >= total): stop.set(); proc.terminate(); break
+                _agy_send_snapshot(model_only=True)
                 time.sleep(.2)
             if reader.is_alive(): reader.join(timeout=15)
+            _agy_send_snapshot(force=True)
             raw_text = holder.get("stdout", "") or "".join(raw); stderr = (holder.get("stderr", "") or "")[-24000:]
             code = int(proc.returncode if proc.returncode is not None else -1)
         finally:
             self._unmark_agent_session_running("agy", sid); self._unmark_agent_session_running("agy", shared.get("session_id"))
         result_event = agy_cli.agy_result_event(raw_text)
         status = str((result_event or {}).get("status") or "").upper() if isinstance(result_event, dict) else ""
-        ok = code == 0 and agy_cli.agy_result_succeeded(result_event)
+        outcome = agy_cli.agy_result_outcome(result_event)
+        ok = code == 0 and outcome == "completed"
         result: Dict[str, Any] = {"ok": ok, "agent_ok": ok, "exit_code": code, "cwd": str(cwd_path), "stderr": stderr, "executor_via_user_shell": True,
             "agent_blocks": agy_cli.agy_finalize_agent_blocks(blocks), "stdout": agy_cli.extract_agy_stream_json_text(raw_text)[-24000:]}
         if isinstance(result_event, dict):
             if result_event.get("conversation_id"): result["session_id"] = result_event["conversation_id"]
             if result_event.get("response") and not result["stdout"]: result["stdout"] = str(result_event["response"])[-24000:]
-            if not ok: result.update(error_code="agy_headless_rejected", terminal_error={"code": status.lower() or "agy_result_missing", "message": str(result_event.get("error") or "Antigravity headless run did not report SUCCESS"), "source": "agy.result"})
+            response = agy_cli.agy_result_response(result_event)
+            if response:
+                result["result_text"] = response[-4000:]
+            if outcome == "partial":
+                denied_actions = agy_cli.agy_result_denied_actions(result_event)
+                result.update(
+                    partial=True,
+                    denied_actions=denied_actions,
+                    error_code="agy_permission_partially_denied",
+                    terminal_error={"code": "permission_denied_partial", "message": "Antigravity completed with denied action(s)",
+                                      "source": "agy.result", "denied_actions": denied_actions},
+                )
+            elif not ok:
+                result.update(error_code="agy_headless_rejected", terminal_error={"code": status.lower() or "agy_result_missing", "message": str(result_event.get("error") or "Antigravity headless run did not report SUCCESS"), "source": "agy.result"})
         elif not ok:
             result.update(error_code="agy_headless_rejected", terminal_error={"code": "agy_result_missing", "message": "Antigravity headless run did not report SUCCESS", "source": "agy.result"})
+        if not result.get("session_id"):
+            fallback_sid = str(shared.get("session_id") or "").strip() or agy_cli.extract_agy_session_id(raw_text)
+            if fallback_sid:
+                result["session_id"] = fallback_sid
+        lookup_sid = str(result.get("session_id") or sid or "").strip()
+        used_model = (
+            (agy_cli.agy_read_session_model(lookup_sid, min_offset=transcript_offset) if lookup_sid else None)
+            or agy_cli.extract_agy_model(raw_text)
+            or model_value[0]
+        )
+        if used_model:
+            result["model"] = used_model
         if result.get("session_id"):
-            agy_cli.persist_agy_session(cwd_path, cwd_input or ".", str(result["session_id"]), prompt)
+            agy_cli.persist_agy_session(cwd_path, cwd_input or ".", str(result["session_id"]), prompt, model=result.get("model"))
         return result
 
     @titled_run("codex")

@@ -7,6 +7,8 @@ configuration or credentials.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import subprocess
 import time
@@ -16,6 +18,17 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..shared.subprocess_stream import windows_subprocess_kwargs
 
 _CACHE: Optional[Tuple[bool, float]] = None
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,200}")
+_TRANSCRIPT_TAIL_BYTES = 1048576
+
+
+def _normalize_agy_model(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    m = value.strip()
+    if not m or m.lower() in ("auto", "default"):
+        return None
+    return m
 
 def resolve_agy_cli() -> Optional[str]:
     return shutil.which("agy")
@@ -94,6 +107,32 @@ def agy_result_succeeded(result: Optional[Dict[str, Any]]) -> bool:
     """AGY can exit zero for a denied/failed headless request; require SUCCESS."""
     return isinstance(result, dict) and str(result.get("status") or "").upper() == "SUCCESS"
 
+
+def agy_result_denied_actions(result: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep the structured permission evidence without treating arbitrary fields as denials."""
+    if not isinstance(result, dict) or not isinstance(result.get("denied_actions"), list):
+        return []
+    return [dict(item) for item in result["denied_actions"] if isinstance(item, dict)]
+
+
+def agy_result_outcome(result: Optional[Dict[str, Any]]) -> str:
+    """Return completed/partial/failed from AGY's terminal envelope.
+
+    AGY may report ``SUCCESS`` after completing the answer while declining one or
+    more tools. That is useful partial work, never a silent full success.
+    """
+    if not agy_result_succeeded(result):
+        return "failed"
+    return "partial" if agy_result_denied_actions(result) else "completed"
+
+
+def agy_result_response(result: Optional[Dict[str, Any]]) -> str:
+    """Return only AGY's final textual answer, never its NDJSON/tool envelope."""
+    if not isinstance(result, dict):
+        return ""
+    response = result.get("response")
+    return response.strip() if isinstance(response, str) else ""
+
 def agy_stream_line_to_chunk(obj: Dict[str, Any], _shared: Dict[str, Any]) -> Optional[str]:
     step = obj.get("step_update") if obj.get("event") == "step_update" else None
     return step.get("text_delta") if isinstance(step, dict) and isinstance(step.get("text_delta"), str) else None
@@ -109,6 +148,115 @@ def extract_agy_stream_json_text(raw: str) -> str:
     blocks = agy_stream_json_to_agent_blocks(raw)
     return "".join(str(b.get("content") or "") for b in blocks if b.get("type") == "text")
 
-def persist_agy_session(cwd_path: Path, cwd_input: str, session_id: str, prompt: str) -> None:
-    path = cwd_path / ".flops" / "agy_sessions.jsonl"; path.parent.mkdir(parents=True, exist_ok=True)
-    path.open("a", encoding="utf-8").write(json.dumps({"session_id": session_id, "prompt_preview": prompt[:200], "cwd": cwd_input or ".", "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n")
+def extract_agy_stream_model(obj: Dict[str, Any]) -> Optional[str]:
+    """Extract only confirmed model metadata from AGY stream-json init/result events."""
+    if not isinstance(obj, dict):
+        return None
+    ev = obj.get("event")
+    if ev not in ("init", "result"):
+        return None
+    item = obj.get(ev)
+    direct = _normalize_agy_model(item.get("model")) if isinstance(item, dict) else None
+    return direct or _normalize_agy_model(obj.get("model"))
+
+
+def extract_agy_model(raw: str) -> Optional[str]:
+    latest: Optional[str] = None
+    for line in str(raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except (ValueError, TypeError):
+            continue
+        m = extract_agy_stream_model(obj)
+        if m:
+            latest = m
+    return latest
+
+
+def agy_transcript_path(session_id: str, home: Optional[Path] = None) -> Optional[Path]:
+    sid = str(session_id or "").strip()
+    if not _SESSION_ID_RE.fullmatch(sid):
+        return None
+    base = home or Path.home()
+    env_dir = os.environ.get("AGY_CONFIG_DIR") if home is None else None
+    root = Path(env_dir).expanduser() if env_dir else (base / ".gemini" / "antigravity-cli")
+    return root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+
+
+def agy_transcript_size(session_id: Optional[str], home: Optional[Path] = None) -> int:
+    path = agy_transcript_path(str(session_id or ""), home=home) if session_id else None
+    if path is None:
+        return 0
+    try:
+        return int(path.stat().st_size)
+    except OSError:
+        return 0
+
+
+def extract_agy_transcript_model(raw: str) -> Optional[str]:
+    """Extract only PLANNER_RESPONSE.model from AGY transcript JSONL; never read content/tokens."""
+    latest: Optional[str] = None
+    for line in str(raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
+            continue
+        m = _normalize_agy_model(obj.get("model"))
+        if m:
+            latest = m
+    return latest
+
+
+def agy_read_session_model(
+    session_id: str,
+    *,
+    home: Optional[Path] = None,
+    min_offset: int = 0,
+) -> Optional[str]:
+    """Read the authoritative executed model slug for an AGY conversation."""
+    path = agy_transcript_path(session_id, home=home)
+    if path is None:
+        return None
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, 2)
+            start = max(0, int(min_offset or 0))
+            if start > 0 and size <= start:
+                return None
+            seek_pos = max(start, size - _TRANSCRIPT_TAIL_BYTES)
+            stream.seek(seek_pos)
+            if seek_pos > start:
+                stream.readline()
+            raw = stream.read(_TRANSCRIPT_TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    return extract_agy_transcript_model(raw)
+
+
+def persist_agy_session(
+    cwd_path: Path,
+    cwd_input: str,
+    session_id: str,
+    prompt: str,
+    model: Optional[str] = None,
+) -> None:
+    path = cwd_path / ".flops" / "agy_sessions.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record: Dict[str, Any] = {
+        "session_id": session_id,
+        "prompt_preview": prompt[:200],
+        "cwd": cwd_input or ".",
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    norm_model = _normalize_agy_model(model)
+    if norm_model:
+        record["model"] = norm_model
+    path.open("a", encoding="utf-8").write(json.dumps(record) + "\n")

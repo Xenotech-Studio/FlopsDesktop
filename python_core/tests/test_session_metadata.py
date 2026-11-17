@@ -57,6 +57,29 @@ def test_reject_path_injection_and_corrupt_metadata(tmp_path):
     assert read('codex', 'id', tmp_path)['title'] is None
 
 
+def test_agy_metadata_reads_explicit_title_and_transcript_model_only(tmp_path, monkeypatch):
+    monkeypatch.setenv('FLOPS_SUBAGENT_TITLE_DIR', str(tmp_path / 'titles'))
+    sid = '50faaee9-257e-4648-af42-7bb29e0f328c'
+    empty = read('agy', sid, tmp_path)
+    assert empty['ok'] is True and empty['title'] is None and 'model' not in empty
+    tpath = tmp_path / '.gemini/antigravity-cli/brain' / sid / '.system_generated/logs/transcript.jsonl'
+    tpath.parent.mkdir(parents=True)
+    tpath.write_text(
+        json.dumps({'type': 'USER_INPUT', 'content': 'DO_NOT_READ_PROMPT'}) + '\n' +
+        json.dumps({'type': 'PLANNER_RESPONSE', 'model': 'gemini-4-carbon-medium', 'thinking': 'PRIVATE', 'output_tokens': 999}) + '\n',
+        encoding='utf-8',
+    )
+    meta = read('agy', sid, tmp_path)
+    assert meta['ok'] is True
+    assert meta['model'] == 'gemini-4-carbon-medium'
+    assert meta['model_source'] == 'agy.transcript.model'
+    assert 'DO_NOT_READ_PROMPT' not in json.dumps(meta) and 'PRIVATE' not in json.dumps(meta)
+    module.save_explicit_title('agy', sid, 'AGY 会话标题', home=tmp_path)
+    with_title = read('agy', sid, tmp_path)
+    assert with_title['title'] == 'AGY 会话标题'
+    assert with_title['model'] == 'gemini-4-carbon-medium'
+
+
 def test_runtime_metadata_short_circuits_transcript_read(monkeypatch):
     from python_core.executor import session_metadata
     from python_core.shared.service.runtime_service import RuntimeService
