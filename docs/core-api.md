@@ -62,6 +62,7 @@
 | POST | /core/chat/send | 发送消息。body: `{ message, conversation_id? }`。 |
 | POST | /core/chat/cancel | 取消当前轮回复。body: `{ conversation_id? }` 等。 |
 | POST | /core/chat/conversations/:id/compact | 手动立即触发指定对话的上下文压缩。代理到服务器 `POST /api/conversations/:id/compact`（加密对话由 Core 自动附加 `k_conv_wire` / `k_agent_wire`）。 |
+| GET | /core/chat/conversations/:id/compact | 查询当前或最近一次手动压缩状态；只返回状态与时间，不返回对话正文。 |
 | POST | /core/chat/safety/decision | 提交安全确认（工具执行确认）。body 由前端约定。 |
 | POST (SSE) | /core/chat/stream | 流式接收回复（Server-Sent Events）。body 可为发消息、`regenerate`、或 `subscribe_only`+`run_id`+`replay_from`（与 Web `chat_v2` 一致）；Core 代理到远端 `POST .../api/conversations/{id}/chat_v2`。 |
 

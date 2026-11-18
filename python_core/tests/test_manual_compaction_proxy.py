@@ -63,3 +63,26 @@ def test_compact_conversation_maps_structured_conflict_without_raising():
     assert res["code"] == "run_active"
     assert res["http_status"] == 409
     assert "error" not in res
+
+
+def test_get_compaction_status_is_content_free_and_needs_no_conversation_key():
+    svc = _make_service()
+    svc.client_remote.get_compaction_status.return_value = {
+        "ok": True,
+        "compacted": False,
+        "status": "running",
+        "code": "compaction_in_progress",
+        "message": "正在压缩当前对话上下文…",
+    }
+
+    result = svc.get_compaction_status("conv-1")
+
+    assert result["status"] == "running"
+    svc.client_remote.get_compaction_status.assert_called_once_with(
+        base_url="https://flops.test",
+        access_token="test-token",
+        device_id="test-device",
+        conversation_id="conv-1",
+    )
+    svc._resolve_kconv_for_conv.assert_not_called()
+    svc._resolve_kagent_for_conv.assert_not_called()

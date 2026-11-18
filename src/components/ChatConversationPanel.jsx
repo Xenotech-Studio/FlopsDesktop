@@ -12,6 +12,7 @@ import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueue
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
+import { manualCompactionStatusForUi } from "../utils/manualCompactionStatus.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import {
   UsageHoverTooltip,
@@ -910,10 +911,14 @@ function ChatConversationPanel({
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
   const [manualCompactByConv, setManualCompactByConv] = useState({});
+  const [manualCompactMonitorNonce, setManualCompactMonitorNonce] = useState(0);
   const manualCompactInflightRef = useRef(new Set());
   const activePanelIdForCompactRef = useRef(panelId);
   activePanelIdForCompactRef.current = panelId;
+  const activeSummaryIdForCompactRef = useRef(activeContextSummaryId);
+  activeSummaryIdForCompactRef.current = activeContextSummaryId;
   const contextUsage = useContextUsage(session, panelId);
+  const acceptContextUsageGet = contextUsage.acceptGet;
   const [composerSnapshot, setComposerSnapshot] = useState({
     text: "",
     skillSlug: null,
@@ -5301,6 +5306,91 @@ function ChatConversationPanel({
     [panelId, bootLoading, loading, streamingText, currentAssistantBlocks, streamStatus],
   );
 
+  useEffect(() => {
+    const cid = String(panelId || "").trim();
+    if (!cid || !isActive || bootLoading || conversationDeleted || !coreApi) {
+      return undefined;
+    }
+    let disposed = false;
+    let timer = null;
+
+    const applyStatus = (payload) => {
+      const next = manualCompactionStatusForUi(payload);
+      setManualCompactByConv((prev) => {
+        if (disposed) return prev;
+        if (next) return { ...prev, [cid]: next };
+        if (!Object.prototype.hasOwnProperty.call(prev, cid)) return prev;
+        const copy = { ...prev };
+        delete copy[cid];
+        return copy;
+      });
+      return next;
+    };
+
+    const readStatus = async () => {
+      try {
+        let payload = null;
+        if (typeof coreApi.getCompactionStatus === "function") {
+          payload = await coreApi.getCompactionStatus({ conversation_id: cid });
+        } else if (coreApi.runtimeBaseUrl) {
+          const response = await fetchRuntimeCoreOrV1(
+            coreApi.runtimeBaseUrl,
+            `/core/chat/conversations/${encodeURIComponent(cid)}/compact`,
+          );
+          payload = await response.json().catch(() => null);
+          if (!response.ok) {
+            throw new Error(String(payload?.message || payload?.error || `请求失败（HTTP ${response.status}）`));
+          }
+        } else {
+          throw new Error("桌面核心服务未就绪");
+        }
+        if (disposed) return;
+        const next = applyStatus(payload);
+        if (next?.state === "running") {
+          timer = window.setTimeout(readStatus, 1500);
+        } else if (
+          next?.state === "compacted" &&
+          typeof payload?.current_active_context_summary_id === "string" &&
+          payload.current_active_context_summary_id !== activeSummaryIdForCompactRef.current &&
+          typeof coreApi.getConversationMeta === "function"
+        ) {
+          const metaResult = await coreApi.getConversationMeta(cid);
+          if (disposed) return;
+          const conv = metaResult?.conversation;
+          if (conv && typeof conv === "object") {
+            setActiveContextSummaryId(
+              typeof conv.active_context_summary_id === "string" && conv.active_context_summary_id.trim()
+                ? conv.active_context_summary_id.trim()
+                : null,
+            );
+            setContextSummaries(Array.isArray(conv.context_summaries) ? conv.context_summaries : []);
+            acceptContextUsageGet(cid, conv);
+          }
+        }
+      } catch (err) {
+        if (disposed) return;
+        applyStatus({
+          status: "unknown",
+          message: String(err?.message || "暂时无法确认压缩状态，请稍后刷新。"),
+        });
+      }
+    };
+
+    void readStatus();
+    return () => {
+      disposed = true;
+      if (timer != null) window.clearTimeout(timer);
+    };
+  }, [
+    panelId,
+    isActive,
+    bootLoading,
+    conversationDeleted,
+    coreApi,
+    manualCompactMonitorNonce,
+    acceptContextUsageGet,
+  ]);
+
   const manualCompactControl = useMemo(() => {
     const cid = String(panelId || "").trim();
     if (!cid) {
@@ -5405,6 +5495,12 @@ function ChatConversationPanel({
             message: String(res.message || res.detail || "当前对话暂无可压缩的历史内容"),
           },
         }));
+      } else if (res && res.code === "compaction_in_progress") {
+        setManualCompactByConv((prev) => ({
+          ...prev,
+          [cid]: manualCompactionStatusForUi(res),
+        }));
+        setManualCompactMonitorNonce((value) => value + 1);
       } else {
         setManualCompactByConv((prev) => ({
           ...prev,

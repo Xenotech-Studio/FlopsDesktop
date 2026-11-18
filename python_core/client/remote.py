@@ -384,6 +384,24 @@ class ClientRemote:
             timeout=120,
         )
 
+    def get_compaction_status(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+    ) -> Dict[str, Any]:
+        """Read the content-free current/latest manual-compaction state."""
+        encoded_cid = urllib.parse.quote(conversation_id, safe="")
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/conversations/{encoded_cid}/compact",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def enqueue_send_queue(
         self,
         *,
