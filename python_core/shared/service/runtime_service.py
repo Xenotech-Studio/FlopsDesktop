@@ -1042,6 +1042,16 @@ def _agy_agent_env(payload: Dict[str, Any]) -> Dict[str, str]:
     return env
 
 
+def _agy_acp_steer_enabled() -> bool:
+    """Explicit rollout gate for ACP steering.
+
+    ACP lacks a published per-message completion receipt and requires an
+    interactive permission bridge.  Keep the proven headless executor as the
+    default until an operator deliberately enables a validated rollout.
+    """
+    return str(os.environ.get("FLOPS_ENABLE_AGY_ACP_STEER", "")).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _build_codex_agent_shell_command(
     *,
     exe: str,
@@ -1363,7 +1373,8 @@ class RuntimeService:
             caps.append("executor.codex.steer.v1")
         if agy_cli.agy_cli_available():
             caps.append("executor.agy.agent")
-            caps.append("executor.agy.steer_at_safe_boundary.v1")
+            if _agy_acp_steer_enabled():
+                caps.append("executor.agy.steer_at_safe_boundary.v1")
         if _detect_conda_available():
             caps.append("executor.command.conda")
         if _detect_wsl_available():
