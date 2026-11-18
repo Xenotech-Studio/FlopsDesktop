@@ -80,3 +80,5 @@ def test_latest_prompt_with_final_message_completes_normally(tmp_path):
     assert fields["execution_status"] == "completed"
     assert fields["response"] == "final answer"
     assert fields["agent_ok"] is True
+    assert fields["result_text"] == "final answer"
+    assert manager.registry.completed[0][2] == 0

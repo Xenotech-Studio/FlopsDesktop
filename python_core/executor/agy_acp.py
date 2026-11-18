@@ -25,7 +25,13 @@ class Acp:
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      start_new_session=True, close_fds=True)
         self.reader = threading.Thread(target=self._read, daemon=True, name="agy-acp-reader")
+        # ACP emits diagnostics on stderr.  Leaving that pipe unread can fill
+        # its OS buffer during a long streamed turn and make stdout appear to
+        # stall.  Drain it without retaining or publishing its potentially
+        # sensitive text.
+        self.stderr_reader = threading.Thread(target=self._drain_stderr, daemon=True, name="agy-acp-stderr-drain")
         self.reader.start()
+        self.stderr_reader.start()
         self.call("initialize", {"protocolVersion": 1, "clientInfo": {"name": "Flops", "version": "1"},
                                  "clientCapabilities": {}}, timeout=20)
 
@@ -86,6 +92,16 @@ class Acp:
                 for rid, future in self.pending.items():
                     if not future.done(): future.set_exception(ProtocolError(code, message, sent=True, rpc_id=rid))
             self.on_event("connection/closed", {})
+
+    def _drain_stderr(self) -> None:
+        try:
+            assert self.proc.stderr is not None
+            while self.proc.stderr.read(8192):
+                pass
+        except Exception:
+            # stderr is diagnostic-only; its closure must not alter protocol
+            # delivery or leak a diagnostic payload into task events.
+            pass
 
     def close_idle(self) -> None:
         # Closing stdin is only permitted by the owner when no submissions are pending.

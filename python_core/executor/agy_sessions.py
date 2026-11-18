@@ -99,9 +99,18 @@ class AgySessions:
             if not response:
                 result["terminal_error"] = {"code":"agy_delivery_unknown", "source":"agy_acp",
                     "message":"ACP did not provide a message-specific execution receipt; the prompt is not retried."}
-            sub["completed_result"] = result; sub["status"] = "unknown"; self.ledger.put(sub["key"], sub)
+            # A latest, non-interleaved turn has enough evidence for a normal
+            # completion.  Do not turn a real final response into an unknown
+            # failed managed task merely because ACP lacks a *steer* receipt.
+            sub["completed_result"] = result
+            sub["status"] = "completed" if response else "unknown"
+            self.ledger.put(sub["key"], sub)
             if sub["background"]:
-                sub["completion_persisted"] = self.registry.complete_managed(sub["task_id"], {**result, "result_text": ""}, 1)
+                sub["completion_persisted"] = self.registry.complete_managed(
+                    sub["task_id"],
+                    {**result, "result_text": response[-4000:]},
+                    0 if response else 1,
+                )
                 self.ledger.put(sub["key"], sub)
 
     def run(self, payload: dict[str, Any], context: dict[str, Any], *, task_id: str, cwd: str, stream=None, meta=None) -> dict[str, Any]:
