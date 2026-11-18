@@ -16,16 +16,19 @@ from .codex_app_server import ProtocolError, Rejected
 
 
 def acp_argv(executable: str) -> list[str]:
-    """Documented, per-process AGY ACP launch policy (no persistent settings)."""
-    return [executable, "--dangerously-skip-permissions", "--settings", '{"queuedMessages":"send-immediately"}',
-            "acp", "--process-per-session", "--stdio"]
+    """AGY ACP launch policy without a transient queue-settings override.
+
+    The session manager persistently prepares ``queuedMessages`` only before a
+    new AGY session. A continued session must not get an argv-level override,
+    even when it requires a fresh local ACP process.
+    """
+    return [executable, "--dangerously-skip-permissions", "acp", "--process-per-session", "--stdio"]
 
 
 class Acp:
     def __init__(self, executable: str, cwd: str, on_event: Callable[[str, dict[str, Any]], None], *, env: dict[str, str]):
         self.on_event, self.lock, self.pending = on_event, threading.RLock(), {}
         self.counter, self.closed = 0, False
-        # This is process-local and is the tested equivalent of TUI Option+M.
         self.proc = subprocess.Popen(acp_argv(executable), cwd=cwd, env=env,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      start_new_session=True, close_fds=True)

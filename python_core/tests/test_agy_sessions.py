@@ -1,6 +1,8 @@
 from concurrent.futures import Future
 from pathlib import Path
 
+import pytest
+
 from python_core.executor.agy_sessions import AgySessions
 
 
@@ -27,8 +29,19 @@ class FakeAcp:
         return FakeAcp.sequence, future
 
 
+class ImmediateFakeAcp(FakeAcp):
+    def send(self, method, params):
+        rid, future = super().send(method, params)
+        future.set_result({"result": {"stopReason": "end_turn"}})
+        return rid, future
+
+
 def _manager(tmp_path):
-    return AgySessions("agy", Registry(), Path(tmp_path), env={}, factory=FakeAcp)
+    updates = []
+    manager = AgySessions("agy", Registry(), Path(tmp_path), env={}, factory=FakeAcp,
+                          settings_updater=lambda: updates.append("new-session"))
+    manager.settings_updates = updates
+    return manager
 
 
 def test_background_receipt_is_local_acceptance_then_unknown(tmp_path):
@@ -83,3 +96,33 @@ def test_latest_prompt_with_final_message_completes_normally(tmp_path):
     assert fields["agent_ok"] is True
     assert fields["result_text"] == "final answer"
     assert manager.registry.completed[0][2] == 0
+
+
+def test_settings_update_runs_for_start_but_never_continue(tmp_path):
+    manager = _manager(tmp_path)
+    first = manager.run({"prompt":"start", "background":True}, {}, task_id="first", cwd=str(tmp_path))
+    assert manager.settings_updates == ["new-session"]
+    manager.run({"prompt":"continue", "resume_session_id":first["session_id"], "background":True}, {}, task_id="next", cwd=str(tmp_path))
+    assert manager.settings_updates == ["new-session"]
+
+
+def test_settings_failure_prevents_new_acp_writer(tmp_path):
+    manager = AgySessions("agy", Registry(), Path(tmp_path), env={}, factory=FakeAcp,
+                          settings_updater=lambda: (_ for _ in ()).throw(ValueError("invalid settings")))
+    result = manager.run({"prompt":"start"}, {}, task_id="first", cwd=str(tmp_path))
+    assert result["error_code"] == "agy_settings_update_failed"
+    assert result["delivery"]["status"] == "not_delivered"
+    assert not manager.owners
+
+
+@pytest.mark.parametrize("payload", [
+    {"_subagent_track": "sync"},
+    {"background": True, "_subagent_track": "notify"},
+    {"background": True, "_subagent_track": "none"},
+])
+def test_new_session_setting_is_independent_of_track(tmp_path, payload):
+    updates = []
+    manager = AgySessions("agy", Registry(), Path(tmp_path), env={}, factory=ImmediateFakeAcp,
+                          settings_updater=lambda: updates.append("new-session"))
+    manager.run({"prompt": "start", **payload}, {}, task_id="first", cwd=str(tmp_path))
+    assert updates == ["new-session"]

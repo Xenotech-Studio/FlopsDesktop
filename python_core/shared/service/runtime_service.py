@@ -1035,14 +1035,27 @@ def _agy_agent_env(payload: Dict[str, Any]) -> Dict[str, str]:
         raise RuntimeErrorResponse(400, str(exc)) from exc
 
 
-def _agy_acp_steer_enabled() -> bool:
-    """Explicit rollout gate for ACP steering.
+def _prepare_agy_new_session_queue_setting(resume_session_id: Optional[str]) -> bool:
+    """Persist the queue choice only before a new AGY session is launched."""
+    if resume_session_id:
+        return False
+    from ...executor.agy_settings import ensure_new_session_send_immediately
+    return ensure_new_session_send_immediately()
 
-    ACP lacks a published per-message completion receipt and requires an
-    interactive permission bridge.  Keep the proven headless executor as the
-    default until an operator deliberately enables a validated rollout.
+
+def _agy_acp_steer_enabled() -> bool:
+    """Whether AGY's single-writer ACP append controller is available.
+
+    ACP is the default for new AGY sessions.  ``accepted`` remains only a
+    local transport acknowledgement; Antigravity itself decides whether an
+    in-flight prompt queues or is handled at a safe boundary.  Operators can
+    still set the environment variable to an explicit false value for a
+    conservative headless fallback while rolling out an executor update.
     """
-    return str(os.environ.get("FLOPS_ENABLE_AGY_ACP_STEER", "")).strip().lower() in {"1", "true", "yes", "on"}
+    configured = os.environ.get("FLOPS_ENABLE_AGY_ACP_STEER")
+    if configured is None or not str(configured).strip():
+        return True
+    return str(configured).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _build_codex_agent_shell_command(
@@ -6227,6 +6240,15 @@ class RuntimeService:
         if not cwd_path.is_dir():
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
         sid = str(payload.get("resume_session_id") or "").strip() or None
+        if not sid:
+            # This is the only headless path that creates a new AGY session.
+            # Continue/resume intentionally leaves a user's later setting
+            # untouched, even though it starts a fresh CLI process.
+            from ...executor.agy_settings import AgySettingsError
+            try:
+                _prepare_agy_new_session_queue_setting(sid)
+            except AgySettingsError as exc:
+                raise RuntimeErrorResponse(400, str(exc)) from exc
         if sid: self._mark_agent_session_running("agy", sid)
         cmd = _build_agy_agent_shell_command(exe=exe, model=str(payload.get("model") or "").strip(), resume_session_id=sid, prompt=prompt)
         env = _agy_agent_env(payload)

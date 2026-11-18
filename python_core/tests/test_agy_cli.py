@@ -12,6 +12,12 @@ from python_core.shared.service import runtime_service
 from python_core.shared.service.runtime_service import RuntimeService, _build_agy_agent_argv
 
 
+@pytest.fixture(autouse=True)
+def _never_write_real_agy_settings(monkeypatch):
+    """Every CLI adapter test is fake-only; never touch the developer's AGY file."""
+    monkeypatch.setattr(runtime_service, "_prepare_agy_new_session_queue_setting", lambda _sid: False)
+
+
 @pytest.mark.parametrize("prompt", [
     "plain text",
     "  leading and trailing  ",
@@ -225,6 +231,8 @@ def test_agy_background_start_and_continue_report_true_model_without_stale_leak(
     monkeypatch.setattr(runtime_service, "get_bg_task_registry", lambda: reg)
     monkeypatch.setattr(runtime_service, "default_task_log_dir", lambda: log_dir)
     service = RuntimeService(SessionStore(tmp_path / "session.json"), AppConfigStore(tmp_path / "config.json"))
+    settings_calls = []
+    monkeypatch.setattr(runtime_service, "_prepare_agy_new_session_queue_setting", lambda value: settings_calls.append(value) or False)
     monkeypatch.setattr(service, "_resolve_subagent_cwd", lambda _cwd: tmp_path)
     monkeypatch.setattr(agy_cli, "resolve_agy_cli", lambda: "agy")
     sid = "50faaee9-257e-4648-af42-7bb29e0f328c"
@@ -285,6 +293,7 @@ def test_agy_background_start_and_continue_report_true_model_without_stale_leak(
     assert failed_cont["ok"] is False
     assert "model" not in failed_cont
     assert failed_cont["actual_model_status"] == "unavailable"
+    assert settings_calls == [None]
 
 
 def _run_bg_agy_chunks(monkeypatch, tmp_path, chunks, *, exit_code=0, task_id="bg-agy-test-task", prompt="DO_NOT_USE_PROMPT_AS_ANSWER"):

@@ -1,10 +1,12 @@
 """Durable, single-writer Antigravity ACP session controller.
 
-ACP can steer at a planner safe boundary with queuedMessages=send-immediately,
-but it does not expose a message-specific application/completion receipt.  The
-controller therefore records local acceptance separately and finalizes each
-managed task as ``unknown`` when its RPC lifecycle closes.  It never retries
-such a submission or starts a second writer for a legacy headless session.
+ACP accepts ordinary same-session prompt appends, but it does not expose a
+message-specific application/completion receipt. Flops writes AGY's queue
+preference only before creating a new session; a continue never overwrites a
+user's current setting. The controller records local acceptance separately and
+finalizes each managed task as ``unknown`` when its RPC lifecycle closes. It
+never retries such a submission or starts a second writer for a legacy
+headless session.
 """
 from __future__ import annotations
 
@@ -65,8 +67,12 @@ class _Owner:
                         except Exception: pass
 
 class AgySessions:
-    def __init__(self, executable: str, registry, root: Path, *, env: dict[str, str], factory=Acp):
+    def __init__(self, executable: str, registry, root: Path, *, env: dict[str, str], factory=Acp, settings_updater=None):
         self.executable, self.registry, self.env, self.factory = executable, registry, env, factory
+        if settings_updater is None:
+            from .agy_settings import ensure_new_session_send_immediately
+            settings_updater = ensure_new_session_send_immediately
+        self.settings_updater = settings_updater
         self.ledger, self.lock, self.owners, self.callbacks = Ledger(root), threading.RLock(), {}, {}
 
     def _result(self, sub: dict[str, Any], owner: _Owner, *, terminal: bool = False, response: str = "") -> dict[str, Any]:
@@ -83,7 +89,7 @@ class AgySessions:
                 "delivery": delivery, "execution_status": "completed" if completed else ("unknown" if terminal else "running"),
                 "agent_permission_policy": "full_access", "agent_permission_source": "agy.--dangerously-skip-permissions",
                 "stdout": response, "response": response,
-                "note": "已写入 ACP；上游未提供逐消息生效回执。" if not terminal else ("已收到同一最新 prompt 的最终 agent message。" if completed else "ACP 回合已结束，但无法按消息证明最终执行结果。")}
+                "note": "追加消息已写入 ACP；上游未提供逐消息生效回执。" if not terminal else ("已收到同一最新 prompt 的最终 agent message。" if completed else "ACP 回合已结束，但无法按消息证明最终执行结果。")}
 
     def _complete_unknown(self, owner: _Owner, sub: dict[str, Any]) -> None:
         with owner.lock:
@@ -116,6 +122,7 @@ class AgySessions:
 
     def run(self, payload: dict[str, Any], context: dict[str, Any], *, task_id: str, cwd: str, stream=None, meta=None) -> dict[str, Any]:
         prompt, mid, sid = str(payload.get("prompt") or ""), str(payload.get("message_id") or task_id), str(payload.get("resume_session_id") or "")
+        new_session = not sid
         if not prompt.strip(): return failure(ProtocolError("invalid_prompt", "prompt is required"), mid)
         key = "message:" + _fp([context.get("user_id"), context.get("conversation_id"), sid, mid])
         fingerprint = _fp({"prompt":prompt,"cwd":cwd,"model":payload.get("model") or "","track":payload.get("_subagent_track")})
@@ -139,6 +146,13 @@ class AgySessions:
                     saved = self.ledger.get("session:" + sid)
                     if saved.get("writer_pid"): raise ProtocolError("agy_owner_unreachable", "Prior ACP writer may still own this session")
                 if not owner:
+                    # Only start creates a new session and receives the
+                    # persistent settings update. Continue preserves a user's
+                    # later change, even if it needs a new ACP process.
+                    if not sid:
+                        try: self.settings_updater()
+                        except Exception as exc:
+                            raise ProtocolError("agy_settings_update_failed", str(exc)) from exc
                     owner = _Owner(self, cwd, sid, str(payload.get("model") or "")); self.owners[owner.sid] = owner
                 track = payload.get("_subagent_track") or ("none" if payload.get("background") else "sync")
                 owner.sequence += 1
@@ -154,7 +168,9 @@ class AgySessions:
                         k_agent_blob=str(payload.get("_k_agent_blob") or ""), description="Antigravity ACP", extra={"subagent_kind":"agy","subagent_track":track})
                 rid, future = owner.rpc.send("session/prompt", {"sessionId":owner.sid,"prompt":[{"type":"text","text":prompt}]})
                 sub.update(status="accepted", delivery={"status":"accepted","rpc_request_id":rid,"method":"session/prompt",
-                    "transport":"written","upstream_confirmation":"unknown","safe_boundary_requested":True,"accepted_at":time.time()})
+                    "transport":"written","upstream_confirmation":"unknown","append_requested":True,
+                    "queue_handling":"set_for_new_session" if new_session else "unchanged_for_continue",
+                    "accepted_at":time.time()})
                 self.ledger.put(key, sub)
                 def settled() -> None:
                     try: future.result()
