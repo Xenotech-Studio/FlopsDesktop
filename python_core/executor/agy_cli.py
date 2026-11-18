@@ -20,6 +20,24 @@ from ..shared.subprocess_stream import windows_subprocess_kwargs
 _CACHE: Optional[Tuple[bool, float]] = None
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,200}")
 _TRANSCRIPT_TAIL_BYTES = 1048576
+AGY_MAX_RESULT_TEXT_CHARS = 4000
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
+_C0_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_NON_ANSWER_STEP_TYPES = frozenset({"thinking", "thought", "reasoning", "tool", "tool_result", "user_input", "prompt"})
+
+
+def parse_agy_ndjson_line(line: str) -> Optional[Dict[str, Any]]:
+    """Parse one AGY stream-json line, tolerating PTY CR/ANSI prefixes without matching prose."""
+    if not isinstance(line, str) or "{" not in line:
+        return None
+    cleaned = _C0_CONTROL_RE.sub("", _ANSI_ESCAPE_RE.sub("", line)).strip()
+    if not (cleaned.startswith("{") and cleaned.endswith("}")):
+        return None
+    try:
+        obj = json.loads(cleaned)
+    except (ValueError, TypeError):
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 def _normalize_agy_model(value: Any) -> Optional[str]:
@@ -56,17 +74,20 @@ def agy_feed_agent_blocks(obj: Dict[str, Any], state: Dict[str, Any]) -> bool:
         return False
     step = obj.get("step_update") or {}
     if not isinstance(step, dict): return False
+    step_type = str(step.get("step_type") or "").strip().lower()
+    if step_type == "tool":
+        info = step.get("tool_info") or {}
+        name = str(step.get("tool_name") or (info.get("name") if isinstance(info, dict) else "tool"))
+        state.setdefault("blocks", []).append({"type": "tool", "name": name, "status": str(step.get("state") or "")})
+        return True
+    if step_type in _NON_ANSWER_STEP_TYPES:
+        return False
     text = step.get("text_delta")
     if isinstance(text, str) and text:
         state["text"] = str(state.get("text") or "") + text
         blocks = state.setdefault("blocks", [])
         if blocks and blocks[-1].get("type") == "text": blocks[-1]["content"] += text
         else: blocks.append({"type": "text", "content": text})
-        return True
-    if step.get("step_type") == "tool":
-        info = step.get("tool_info") or {}
-        name = str(step.get("tool_name") or (info.get("name") if isinstance(info, dict) else "tool"))
-        state.setdefault("blocks", []).append({"type": "tool", "name": name, "status": str(step.get("state") or "")})
         return True
     return False
 
@@ -75,17 +96,15 @@ def agy_finalize_agent_blocks(state: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def extract_agy_session_id(raw: str) -> Optional[str]:
     for line in raw.splitlines():
-        try:
-            obj = json.loads(line)
-            if not isinstance(obj, dict):
-                continue
-            item = obj.get("init") if obj.get("event") == "init" else obj.get("result")
-            # AGY 1.5.9 emits conversation_id at the top level of init and in
-            # result.  Older output also nests it in init/result.
-            session_id = obj.get("conversation_id") or (item.get("conversation_id") if isinstance(item, dict) else None)
-            if isinstance(session_id, str) and session_id.strip():
-                return session_id.strip()
-        except (ValueError, TypeError): pass
+        obj = parse_agy_ndjson_line(line)
+        if not isinstance(obj, dict) or obj.get("event") not in ("init", "result"):
+            continue
+        item = obj.get("init") if obj.get("event") == "init" else obj.get("result")
+        # AGY 1.5.9 emits conversation_id at the top level of init and in
+        # result.  Older output also nests it in init/result.
+        session_id = obj.get("conversation_id") or (item.get("conversation_id") if isinstance(item, dict) else None)
+        if isinstance(session_id, str) and session_id.strip():
+            return session_id.strip()
     return None
 
 
@@ -93,10 +112,7 @@ def agy_result_event(raw: str) -> Optional[Dict[str, Any]]:
     """Return the final documented result payload, ignoring malformed stream lines."""
     result: Optional[Dict[str, Any]] = None
     for line in raw.splitlines():
-        try:
-            obj = json.loads(line)
-        except (ValueError, TypeError):
-            continue
+        obj = parse_agy_ndjson_line(line)
         item = obj.get("result") if isinstance(obj, dict) and obj.get("event") == "result" else None
         if isinstance(item, dict):
             result = item
@@ -133,15 +149,45 @@ def agy_result_response(result: Optional[Dict[str, Any]]) -> str:
     response = result.get("response")
     return response.strip() if isinstance(response, str) else ""
 
+
+def agy_format_bounded_response(response: Any, max_chars: int = AGY_MAX_RESULT_TEXT_CHARS) -> Dict[str, Any]:
+    """Bound AGY's final textual answer with an explicit truncation marker when oversized."""
+    cleaned = response.strip() if isinstance(response, str) else ""
+    total = len(cleaned)
+    if not cleaned:
+        return {"text": "", "truncated": False, "total_chars": 0, "omitted_chars": 0}
+    if total <= max_chars:
+        return {"text": cleaned, "truncated": False, "total_chars": total, "omitted_chars": 0}
+    omitted = total - max_chars
+    head_len = 0
+    tail_len = 0
+    budget = 0
+    marker = ""
+    for _ in range(2):
+        marker = f"\n\n[…已截断：原始最终答复共 {total} 字符，省略中间 {omitted} 字符…]\n\n"
+        budget = max(0, max_chars - len(marker))
+        head_len = budget // 2
+        tail_len = budget - head_len
+        omitted = total - (head_len + tail_len)
+    marker = f"\n\n[…已截断：原始最终答复共 {total} 字符，省略中间 {omitted} 字符…]\n\n"
+    bounded = (cleaned[:head_len] + marker + cleaned[total - tail_len:]) if budget > 0 else marker[:max_chars]
+    return {"text": bounded, "truncated": True, "total_chars": total, "omitted_chars": omitted}
+
+
 def agy_stream_line_to_chunk(obj: Dict[str, Any], _shared: Dict[str, Any]) -> Optional[str]:
     step = obj.get("step_update") if obj.get("event") == "step_update" else None
-    return step.get("text_delta") if isinstance(step, dict) and isinstance(step.get("text_delta"), str) else None
+    if not isinstance(step, dict):
+        return None
+    if str(step.get("step_type") or "").strip().lower() in _NON_ANSWER_STEP_TYPES:
+        return None
+    return step.get("text_delta") if isinstance(step.get("text_delta"), str) else None
 
 def agy_stream_json_to_agent_blocks(raw: str) -> List[Dict[str, Any]]:
     state = agy_agent_blocks_init()
     for line in raw.splitlines():
-        try: agy_feed_agent_blocks(json.loads(line), state)
-        except ValueError: pass
+        obj = parse_agy_ndjson_line(line)
+        if obj is not None:
+            agy_feed_agent_blocks(obj, state)
     return agy_finalize_agent_blocks(state)
 
 def extract_agy_stream_json_text(raw: str) -> str:
@@ -163,12 +209,8 @@ def extract_agy_stream_model(obj: Dict[str, Any]) -> Optional[str]:
 def extract_agy_model(raw: str) -> Optional[str]:
     latest: Optional[str] = None
     for line in str(raw or "").splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            obj = json.loads(s)
-        except (ValueError, TypeError):
+        obj = parse_agy_ndjson_line(line)
+        if obj is None:
             continue
         m = extract_agy_stream_model(obj)
         if m:

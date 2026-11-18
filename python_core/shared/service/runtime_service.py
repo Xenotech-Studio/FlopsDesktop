@@ -5348,6 +5348,7 @@ class RuntimeService:
             "session_id": None,
             "session_attached": False,
             "model": None,
+            "model_source": None,
             "last_chunk_time": start_time,
             "ask_uq_seen": False,
             "ask_uq_tid": None,
@@ -5379,6 +5380,85 @@ class RuntimeService:
             else 0
         )
 
+        def _consume_bg_line(line: str) -> None:
+            if agent_kind == "agy":
+                obj = agy_cli.parse_agy_ndjson_line(line)
+            else:
+                stripped = line.strip()
+                if not stripped:
+                    return
+                try:
+                    obj = json.loads(stripped)
+                except (json.JSONDecodeError, TypeError):
+                    return
+            if not isinstance(obj, dict):
+                return
+            if agent_kind == "agy":
+                _agy_m = agy_cli.extract_agy_stream_model(obj)
+                if _agy_m and not state["model"]:
+                    state["model"] = _agy_m
+                    state["model_source"] = f"agy.stream_json.{obj.get('event')}.model"
+                    registry.update_task_fields(tid, {
+                        "model": _agy_m, "actual_model": _agy_m,
+                        "actual_model_source": state["model_source"], "actual_model_status": "confirmed",
+                    }, reemit_started=True)
+                agy_sid = agy_cli.extract_agy_session_id(line)
+                if agy_sid and not state["session_id"]:
+                    state["session_id"] = agy_sid
+                    self._mark_agent_session_running(agent_kind, agy_sid)
+                    try:
+                        persist_session(cwd_path, cwd_input or ".", agy_sid, prompt, model=state.get("model"))
+                    except Exception:
+                        pass
+                    _attach_session_id(agy_sid)
+                    session_ready.set()
+                if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+                    state["agy_result"] = obj["result"]
+            _terminal = error_from_event(obj)
+            if _terminal:
+                state["terminal_error"] = _terminal
+            elif successful_terminal_event(obj):
+                state.pop("terminal_error", None)
+            if not state["session_id"]:
+                sid = obj.get("session_id")
+                if not sid and obj.get("type") == "thread.started":
+                    # codex 没有 session_id 字段，会话标识是 thread.started 事件的 thread_id。
+                    sid = obj.get("thread_id")
+                if isinstance(sid, str) and sid:
+                    state["session_id"] = sid
+                    self._mark_agent_session_running(agent_kind, sid)
+                    # 后台档在**开跑时**就落会话索引（不等收尾）：subagent_find_sessions 立刻可见。
+                    try:
+                        persist_session(cwd_path, cwd_input or ".", sid, prompt)
+                    except Exception:
+                        pass
+                    _attach_session_id(sid)
+                    session_ready.set()
+            if not state["model"]:
+                _m = obj.get("model") if obj.get("type") == "system" else None
+                if not _m:
+                    _msg = obj.get("message")
+                    _m = _msg.get("model") if isinstance(_msg, dict) else None
+                if isinstance(_m, str) and _m:
+                    state["model"] = _m
+            try:
+                feed_blocks(obj, blocks_state)
+            except Exception:
+                pass
+            # AskUserQuestion（claude 专有）：headless 下会被当场取消，与前台同策——落定即打断，
+            # 不让它继续「看起来被取消了…」地说下去；待答问题随 task_finished 结构化上报。
+            if agent_kind == "claude":
+                if not state["ask_uq_seen"]:
+                    _uq = claude_cli.claude_obj_askuq_tool_id(obj)
+                    if _uq:
+                        state["ask_uq_seen"] = True
+                        state["ask_uq_tid"] = _uq
+                        state["ask_uq_seen_at"] = time.time()
+                elif not state["ask_uq_resolved"]:
+                    _blk = (blocks_state.get("tool_index") or {}).get(state.get("ask_uq_tid"))
+                    if _blk is not None and _blk.get("status") == "completed":
+                        state["ask_uq_resolved"] = True
+
         def _bg_sink(text: str) -> None:
             try:
                 log_fp.write(text.encode("utf-8", "replace"))
@@ -5389,75 +5469,7 @@ class RuntimeService:
             line_buf[0] += text
             while "\n" in line_buf[0]:
                 line, line_buf[0] = line_buf[0].split("\n", 1)
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    obj = json.loads(stripped)
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                if agent_kind == "agy":
-                    _agy_m = agy_cli.extract_agy_stream_model(obj)
-                    if _agy_m and not state["model"]:
-                        state["model"] = _agy_m
-                    agy_sid = agy_cli.extract_agy_session_id(line)
-                    if agy_sid and not state["session_id"]:
-                        state["session_id"] = agy_sid
-                        self._mark_agent_session_running(agent_kind, agy_sid)
-                        try:
-                            persist_session(cwd_path, cwd_input or ".", agy_sid, prompt, model=state.get("model"))
-                        except Exception:
-                            pass
-                        _attach_session_id(agy_sid)
-                        session_ready.set()
-                    if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
-                        state["agy_result"] = obj["result"]
-                _terminal = error_from_event(obj)
-                if _terminal:
-                    state["terminal_error"] = _terminal
-                elif successful_terminal_event(obj):
-                    state.pop("terminal_error", None)
-                if not state["session_id"]:
-                    sid = obj.get("session_id")
-                    if not sid and obj.get("type") == "thread.started":
-                        # codex 没有 session_id 字段，会话标识是 thread.started 事件的 thread_id。
-                        sid = obj.get("thread_id")
-                    if isinstance(sid, str) and sid:
-                        state["session_id"] = sid
-                        self._mark_agent_session_running(agent_kind, sid)
-                        # 后台档在**开跑时**就落会话索引（不等收尾）：subagent_find_sessions 立刻可见。
-                        try:
-                            persist_session(cwd_path, cwd_input or ".", sid, prompt)
-                        except Exception:
-                            pass
-                        _attach_session_id(sid)
-                        session_ready.set()
-                if not state["model"]:
-                    _m = obj.get("model") if obj.get("type") == "system" else None
-                    if not _m:
-                        _msg = obj.get("message")
-                        _m = _msg.get("model") if isinstance(_msg, dict) else None
-                    if isinstance(_m, str) and _m:
-                        state["model"] = _m
-                try:
-                    feed_blocks(obj, blocks_state)
-                except Exception:
-                    pass
-                # AskUserQuestion（claude 专有）：headless 下会被当场取消，与前台同策——落定即打断，
-                # 不让它继续「看起来被取消了…」地说下去；待答问题随 task_finished 结构化上报。
-                if agent_kind == "claude":
-                    if not state["ask_uq_seen"]:
-                        _uq = claude_cli.claude_obj_askuq_tool_id(obj)
-                        if _uq:
-                            state["ask_uq_seen"] = True
-                            state["ask_uq_tid"] = _uq
-                            state["ask_uq_seen_at"] = time.time()
-                    elif not state["ask_uq_resolved"]:
-                        _blk = (blocks_state.get("tool_index") or {}).get(state.get("ask_uq_tid"))
-                        if _blk is not None and _blk.get("status") == "completed":
-                            state["ask_uq_resolved"] = True
+                _consume_bg_line(line)
 
         stop_reader = threading.Event()
         try:
@@ -5517,27 +5529,42 @@ class RuntimeService:
 
         def _bg_finalize() -> Dict[str, Any]:
             """进程退出后、task_finished 发出前定稿：session_id / 结论摘要 / 待答问题 / 模型。"""
+            if line_buf[0].strip():
+                _rem = line_buf[0]
+                line_buf[0] = ""
+                _consume_bg_line(_rem)
             try:
                 blocks = finalize_blocks(blocks_state)
             except Exception:
                 blocks = list(blocks_state.get("blocks") or [])
             sid = str(state.get("session_id") or "")
-            if not sid:
+            if not sid or (agent_kind == "agy" and state.get("agy_result") is None):
                 # 兜底：整份 stream-json 都在日志里，从落盘内容回捞一次
                 try:
                     with open(log_path, "rb") as f:
                         f.seek(0, os.SEEK_END)
                         size = f.tell()
-                        f.seek(max(0, size - 262144))
+                        cap = 1048576 if agent_kind == "agy" else 262144
+                        f.seek(max(0, size - cap))
                         raw = f.read().decode("utf-8", errors="replace")
-                    sid = extract_session_id(raw) or ""
+                    if not sid:
+                        sid = extract_session_id(raw) or ""
+                        if sid:
+                            try:
+                                persist_session(cwd_path, cwd_input or ".", sid, prompt)
+                            except Exception:
+                                pass
+                    if agent_kind == "agy" and state.get("agy_result") is None:
+                        _recovered_res = agy_cli.agy_result_event(raw)
+                        if isinstance(_recovered_res, dict):
+                            state["agy_result"] = _recovered_res
                 except Exception:
-                    sid = ""
-                if sid:
-                    try:
-                        persist_session(cwd_path, cwd_input or ".", sid, prompt)
-                    except Exception:
-                        pass
+                    if not sid:
+                        sid = ""
+            if agent_kind == "agy" and isinstance(state.get("agy_result"), dict):
+                _res_sid = state["agy_result"].get("conversation_id")
+                if isinstance(_res_sid, str) and _res_sid.strip() and not sid:
+                    sid = _res_sid.strip()
             _attach_session_id(sid)
             self._unmark_agent_session_running(agent_kind, sid or None)
             self._unmark_agent_session_running(agent_kind, resume_session_id)
@@ -5545,7 +5572,8 @@ class RuntimeService:
             rec = registry.get_task(tid) or {}
             exit_code = rec.get("exit_code")
             ask_uq_interrupted = bool(state.get("ask_uq_interrupted"))
-            agy_outcome = agy_cli.agy_result_outcome(state.get("agy_result")) if agent_kind == "agy" else "completed"
+            agy_res = state.get("agy_result") if (agent_kind == "agy" and isinstance(state.get("agy_result"), dict)) else None
+            agy_outcome = agy_cli.agy_result_outcome(agy_res) if agent_kind == "agy" else "completed"
             agy_success = agent_kind != "agy" or agy_outcome != "failed"
             out: Dict[str, Any] = {
                 "agent_ok": bool((exit_code == 0 and agy_outcome == "completed") or ask_uq_interrupted),
@@ -5553,24 +5581,46 @@ class RuntimeService:
             }
             if not ask_uq_interrupted:
                 _terminal = state.get("terminal_error") or terminal_error(_error_tail[0], _error_tail[0], exit_code)
-                if _terminal:
+                if agent_kind == "agy":
+                    if not agy_success:
+                        denied_actions = agy_cli.agy_result_denied_actions(agy_res)
+                        if agy_res is not None:
+                            agy_err: Dict[str, Any] = {
+                                "code": str(agy_res.get("status") or "agy_result_missing").lower(),
+                                "message": str(
+                                    agy_res.get("error")
+                                    or (_terminal.get("message") if isinstance(_terminal, dict) else "")
+                                    or "Antigravity headless run did not report SUCCESS"
+                                ),
+                                "source": "agy.result",
+                            }
+                            if denied_actions:
+                                agy_err["denied_actions"] = denied_actions
+                                out["denied_actions"] = denied_actions
+                            out["terminal_error"] = agy_err
+                        elif _terminal:
+                            out["terminal_error"] = _terminal
+                        else:
+                            out["terminal_error"] = {
+                                "code": "agy_result_missing",
+                                "message": "Antigravity headless run did not report SUCCESS",
+                                "source": "agy.result",
+                            }
+                        out["agent_ok"] = False
+                    elif _terminal and exit_code not in (0, None):
+                        out["terminal_error"] = _terminal
+                        out["agent_ok"] = False
+                elif _terminal:
                     out["terminal_error"] = _terminal
                     out["agent_ok"] = False
-                elif agent_kind == "agy" and not agy_success:
-                    agy_result = state.get("agy_result") or {}
-                    out["terminal_error"] = {
-                        "code": str(agy_result.get("status") or "agy_result_missing").lower(),
-                        "message": str(agy_result.get("error") or "Antigravity headless run did not report SUCCESS"),
-                        "source": "agy.result",
-                    }
             if agent_kind == "agy" and agy_outcome == "partial":
-                denied_actions = agy_cli.agy_result_denied_actions(state.get("agy_result"))
+                denied_actions = agy_cli.agy_result_denied_actions(agy_res)
                 out.update(
                     partial=True,
                     denied_actions=denied_actions,
                     terminal_error={
                         "code": "permission_denied_partial",
-                        "message": "Antigravity completed with denied action(s)",
+                        "message": str((agy_res or {}).get("error") or "Antigravity completed with denied action(s)"),
                         "source": "agy.result",
                         "denied_actions": denied_actions,
                     },
@@ -5584,12 +5634,17 @@ class RuntimeService:
                     )
                     if _tm:
                         state["model"] = _tm
+                        state["model_source"] = "agy.transcript.PLANNER_RESPONSE.model"
                         if sid:
                             persist_session(cwd_path, cwd_input or ".", sid, prompt, model=_tm)
                 except Exception:
                     pass
             if state.get("model"):
                 out["model"] = state["model"]
+                if agent_kind == "agy":
+                    out.update(actual_model=state["model"], actual_model_source=state.get("model_source") or "agy.transcript.PLANNER_RESPONSE.model", actual_model_status="confirmed")
+            elif agent_kind == "agy":
+                out["actual_model_status"] = "unavailable"
             if agent_kind == "claude":
                 try:
                     pq = claude_cli.claude_extract_pending_question(blocks)
@@ -5602,15 +5657,27 @@ class RuntimeService:
                         blocks = claude_cli.claude_truncate_blocks_at_askuq(blocks)
                     except Exception:
                         pass
-            texts = [
-                str(b.get("content") or "")
-                for b in blocks
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
-            result_text = (agy_cli.agy_result_response(state.get("agy_result")) if agent_kind == "agy" else "") or "\n".join(t for t in texts if t).strip()
-            if result_text:
-                # 结论摘要给服务端渲染「子 agent 完成」卡用；正文全量仍在会话里可查，这里只带尾部。
-                out["result_text"] = result_text[-4000:]
+            if agent_kind == "agy":
+                # AGY 只以结构化 result.response 作为最终答复，绝不回落到 reasoning/工具事件/流式中间文本或原始日志。
+                bounded = agy_cli.agy_format_bounded_response(agy_cli.agy_result_response(agy_res))
+                if bounded["text"]:
+                    out["result_text"] = bounded["text"]
+                    if bounded["truncated"]:
+                        out["result_text_truncated"] = True
+                        out["result_text_total_chars"] = bounded["total_chars"]
+                    out["result_state"] = "truncated" if bounded["truncated"] else "ok"
+                else:
+                    out["result_state"] = "empty_response" if agy_res is not None else "missing_result"
+            else:
+                texts = [
+                    str(b.get("content") or "")
+                    for b in blocks
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ]
+                result_text = "\n".join(t for t in texts if t).strip()
+                if result_text:
+                    # 结论摘要给服务端渲染「子 agent 完成」卡用；正文全量仍在会话里可查，这里只带尾部。
+                    out["result_text"] = result_text[-4000:]
             out.update(state.get("title_fields") or {})
             return out
 
@@ -5678,10 +5745,17 @@ class RuntimeService:
                 _tm_init = agy_cli.agy_read_session_model(session_id_out, min_offset=agy_transcript_offset)
                 if _tm_init:
                     state["model"] = _tm_init
+                    state["model_source"] = "agy.transcript.PLANNER_RESPONSE.model"
             except Exception:
                 pass
         if state.get("model"):
-            registry.update_task_fields(tid, {"model": state["model"]})
+            registry.update_task_fields(tid, {
+                "model": state["model"], "actual_model": state["model"],
+                "actual_model_source": state.get("model_source") or "agy.transcript.PLANNER_RESPONSE.model",
+                "actual_model_status": "confirmed",
+            }, reemit_started=True)
+        elif agent_kind == "agy":
+            registry.update_task_fields(tid, {"actual_model_status": "pending"})
         result: Dict[str, Any] = {
             "ok": True,
             "background": True,
@@ -5695,6 +5769,10 @@ class RuntimeService:
         }
         if state.get("model"):
             result["model"] = state["model"]
+            if agent_kind == "agy":
+                result.update(actual_model=state["model"], actual_model_source=state.get("model_source") or "agy.transcript.PLANNER_RESPONSE.model", actual_model_status="confirmed")
+        elif agent_kind == "agy":
+            result["actual_model_status"] = "pending"
         if session_id_out:
             result["session_id"] = session_id_out
             result["note"] = (
@@ -6110,33 +6188,34 @@ class RuntimeService:
                 except Exception:
                     pass
 
+        def _consume_sync_agy_line(line: str) -> None:
+            event = agy_cli.parse_agy_ndjson_line(line)
+            if not isinstance(event, dict):
+                return
+            first_sid = not shared.get("session_id")
+            event_session_id = agy_cli.extract_agy_session_id(line)
+            if event_session_id:
+                shared["session_id"] = event_session_id
+                self._mark_agent_session_running("agy", event_session_id)
+            stream_model = agy_cli.extract_agy_stream_model(event)
+            model_seeded = False
+            if stream_model and not model_value[0]:
+                model_value[0] = stream_model
+                model_seeded = True
+            fed = agy_cli.agy_feed_agent_blocks(event, blocks)
+            if fed or model_seeded or (first_sid and event_session_id):
+                _agy_send_snapshot(force=True)
+            text = agy_cli.agy_stream_line_to_chunk(event, shared)
+            if text and stream_sender:
+                try: stream_sender(text)
+                except Exception: pass
+            shared["last_chunk_time"] = time.time()
+
         def sink(chunk: str) -> None:
             raw.append(chunk); linebuf[0] += chunk
             while "\n" in linebuf[0]:
                 line, linebuf[0] = linebuf[0].split("\n", 1)
-                try:
-                    event = json.loads(line)
-                except ValueError: continue
-                if not isinstance(event, dict):
-                    continue
-                first_sid = not shared.get("session_id")
-                event_session_id = agy_cli.extract_agy_session_id(line)
-                if event_session_id:
-                    shared["session_id"] = event_session_id
-                    self._mark_agent_session_running("agy", event_session_id)
-                stream_model = agy_cli.extract_agy_stream_model(event)
-                model_seeded = False
-                if stream_model and not model_value[0]:
-                    model_value[0] = stream_model
-                    model_seeded = True
-                fed = agy_cli.agy_feed_agent_blocks(event, blocks)
-                if fed or model_seeded or (first_sid and event_session_id):
-                    _agy_send_snapshot(force=True)
-                text = agy_cli.agy_stream_line_to_chunk(event, shared)
-                if text and stream_sender:
-                    try: stream_sender(text)
-                    except Exception: pass
-                shared["last_chunk_time"] = time.time()
+                _consume_sync_agy_line(line)
         proc = reader = None; holder: Dict[str, str] = {}
         try:
             proc, reader, holder = run_via_user_shell(
@@ -6156,6 +6235,9 @@ class RuntimeService:
                 _agy_send_snapshot(model_only=True)
                 time.sleep(.2)
             if reader.is_alive(): reader.join(timeout=15)
+            if linebuf[0].strip():
+                _rem = linebuf[0]; linebuf[0] = ""
+                _consume_sync_agy_line(_rem)
             _agy_send_snapshot(force=True)
             raw_text = holder.get("stdout", "") or "".join(raw); stderr = (holder.get("stderr", "") or "")[-24000:]
             code = int(proc.returncode if proc.returncode is not None else -1)
@@ -6170,34 +6252,57 @@ class RuntimeService:
         if isinstance(result_event, dict):
             if result_event.get("conversation_id"): result["session_id"] = result_event["conversation_id"]
             if result_event.get("response") and not result["stdout"]: result["stdout"] = str(result_event["response"])[-24000:]
-            response = agy_cli.agy_result_response(result_event)
-            if response:
-                result["result_text"] = response[-4000:]
+            bounded = agy_cli.agy_format_bounded_response(agy_cli.agy_result_response(result_event))
+            if bounded["text"]:
+                result["result_text"] = bounded["text"]
+                if bounded["truncated"]:
+                    result["result_text_truncated"] = True
+                    result["result_text_total_chars"] = bounded["total_chars"]
+                result["result_state"] = "truncated" if bounded["truncated"] else "ok"
+            else:
+                result["result_state"] = "empty_response"
+            denied_actions = agy_cli.agy_result_denied_actions(result_event)
             if outcome == "partial":
-                denied_actions = agy_cli.agy_result_denied_actions(result_event)
                 result.update(
                     partial=True,
                     denied_actions=denied_actions,
                     error_code="agy_permission_partially_denied",
-                    terminal_error={"code": "permission_denied_partial", "message": "Antigravity completed with denied action(s)",
+                    terminal_error={"code": "permission_denied_partial", "message": str(result_event.get("error") or "Antigravity completed with denied action(s)"),
                                       "source": "agy.result", "denied_actions": denied_actions},
                 )
             elif not ok:
-                result.update(error_code="agy_headless_rejected", terminal_error={"code": status.lower() or "agy_result_missing", "message": str(result_event.get("error") or "Antigravity headless run did not report SUCCESS"), "source": "agy.result"})
-        elif not ok:
-            result.update(error_code="agy_headless_rejected", terminal_error={"code": "agy_result_missing", "message": "Antigravity headless run did not report SUCCESS", "source": "agy.result"})
+                err_obj: Dict[str, Any] = {
+                    "code": status.lower() or "agy_result_missing",
+                    "message": str(result_event.get("error") or "Antigravity headless run did not report SUCCESS"),
+                    "source": "agy.result",
+                }
+                if denied_actions:
+                    err_obj["denied_actions"] = denied_actions
+                    result["denied_actions"] = denied_actions
+                result.update(error_code="agy_headless_rejected", terminal_error=err_obj)
+        else:
+            result["result_state"] = "missing_result"
+            if not ok:
+                result.update(error_code="agy_headless_rejected", terminal_error={"code": "agy_result_missing", "message": "Antigravity headless run did not report SUCCESS", "source": "agy.result"})
         if not result.get("session_id"):
             fallback_sid = str(shared.get("session_id") or "").strip() or agy_cli.extract_agy_session_id(raw_text)
             if fallback_sid:
                 result["session_id"] = fallback_sid
         lookup_sid = str(result.get("session_id") or sid or "").strip()
-        used_model = (
-            (agy_cli.agy_read_session_model(lookup_sid, min_offset=transcript_offset) if lookup_sid else None)
-            or agy_cli.extract_agy_model(raw_text)
-            or model_value[0]
-        )
+        transcript_model = agy_cli.agy_read_session_model(lookup_sid, min_offset=transcript_offset) if lookup_sid else None
+        stream_model = agy_cli.extract_agy_model(raw_text) or model_value[0]
+        used_model = transcript_model or stream_model
         if used_model:
             result["model"] = used_model
+            result.update(
+                actual_model=used_model,
+                actual_model_source=("agy.transcript.PLANNER_RESPONSE.model" if transcript_model else "agy.stream_json.init_or_result.model"),
+                actual_model_status="confirmed",
+            )
+        else:
+            # The documented headless result can omit model entirely.  Do not
+            # substitute the caller's requested/default model for actual usage.
+            result["actual_model_status"] = "unavailable"
         if result.get("session_id"):
             agy_cli.persist_agy_session(cwd_path, cwd_input or ".", str(result["session_id"]), prompt, model=result.get("model"))
         return result

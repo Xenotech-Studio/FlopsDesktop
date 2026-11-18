@@ -200,6 +200,9 @@ def test_agy_sync_streams_live_model_from_transcript_when_model_omitted(monkeypa
     )
     assert result["ok"] is True
     assert result["model"] == "gemini-4-carbon-medium"
+    assert result["actual_model"] == "gemini-4-carbon-medium"
+    assert result["actual_model_source"] == "agy.transcript.PLANNER_RESPONSE.model"
+    assert result["actual_model_status"] == "confirmed"
     assert any(running and snap.get("model") == "gemini-4-carbon-medium" for snap, running in snapshots)
 
 
@@ -255,6 +258,9 @@ def test_agy_background_start_and_continue_report_true_model_without_stale_leak(
         time.sleep(0.02)
     fin = next(e for e in events if e.get("type") == "task_finished" and e.get("task_id") == "2a030e900d054674bd4dc53fc01f95ff")
     assert fin["model"] == "gemini-4-carbon-medium"
+    assert fin["actual_model"] == "gemini-4-carbon-medium"
+    assert fin["actual_model_source"] == "agy.transcript.PLANNER_RESPONSE.model"
+    assert fin["actual_model_status"] == "confirmed"
     assert fin["agent_ok"] is True
 
     # Turn 2: failed resume WITHOUT new PLANNER_RESPONSE must NOT leak Turn 1's model onto the failed turn.
@@ -273,3 +279,177 @@ def test_agy_background_start_and_continue_report_true_model_without_stale_leak(
     failed_cont = service.run_agy_agent({"cwd": str(tmp_path), "prompt": "cont", "resume_session_id": sid})
     assert failed_cont["ok"] is False
     assert "model" not in failed_cont
+    assert failed_cont["actual_model_status"] == "unavailable"
+
+
+def _run_bg_agy_chunks(monkeypatch, tmp_path, chunks, *, exit_code=0, task_id="bg-agy-test-task", prompt="DO_NOT_USE_PROMPT_AS_ANSWER"):
+    import time
+    from python_core.executor import bg_task_registry
+    monkeypatch.setenv("AGY_CONFIG_DIR", str(tmp_path / "agy-cfg"))
+    monkeypatch.setenv("FLOPS_SUBAGENT_TITLE_DIR", str(tmp_path / "titles"))
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    reg = bg_task_registry.BgTaskRegistry()
+    events = []
+    reg.set_async_event_sender(events.append)
+    monkeypatch.setattr(runtime_service, "get_bg_task_registry", lambda: reg)
+    monkeypatch.setattr(runtime_service, "default_task_log_dir", lambda: log_dir)
+    service = RuntimeService(SessionStore(tmp_path / "session.json"), AppConfigStore(tmp_path / "config.json"))
+    monkeypatch.setattr(service, "_resolve_subagent_cwd", lambda _cwd: tmp_path)
+    monkeypatch.setattr(agy_cli, "resolve_agy_cli", lambda: "agy")
+
+    def shell(_cmd, _cwd, **kwargs):
+        class Proc:
+            pid = 54321
+            returncode = None
+            def poll(self): return self.returncode
+            def terminate(self): self.returncode = -15
+        proc = Proc()
+        class Reader:
+            def start(self):
+                for part in chunks:
+                    kwargs["stream_sender"](part)
+                proc.returncode = exit_code
+            def is_alive(self): return False
+            def join(self, timeout=None): return None
+        return proc, Reader(), {"stdout": "", "stderr": ""}
+
+    monkeypatch.setattr(runtime_service, "run_via_user_shell", shell)
+    launch = service.run_agy_agent({
+        "cwd": str(tmp_path), "prompt": prompt, "title": "AGY后台任务",
+        "background": True, "_subagent_track": "notify", "_conversation_id": "parent-conv",
+    }, task_id=task_id)
+    assert launch["ok"] is True
+    deadline = time.time() + 3.0
+    while not any(e.get("type") == "task_finished" and e.get("task_id") == task_id for e in events) and time.time() < deadline:
+        time.sleep(0.02)
+    return next(e for e in events if e.get("type") == "task_finished" and e.get("task_id") == task_id)
+
+
+def test_agy_bg_arbitrary_chunks_pty_escapes_and_unterminated_result_line(monkeypatch, tmp_path):
+    sid = "86114624-945e-48aa-b23d-214e00f6cf49"
+    full_stream = (
+        '\x1b[?2004h{"event":"init","conversation_id":"' + sid + '","init":{"cwd":"/repo"}}\r\n'
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "thinking", "text_delta": "PRIVATE_REASONING"}}) + "\r\n"
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "read_file", "state": "DONE"}}) + "\r\n"
+        + json.dumps({"event": "result", "result": {"conversation_id": sid, "status": "SUCCESS", "response": "结构化最终答复内容"}})
+        # Intentionally omit trailing newline on the final result line.
+    )
+    chunks = [full_stream[i:i + 13] for i in range(0, len(full_stream), 13)]
+    fin = _run_bg_agy_chunks(monkeypatch, tmp_path, chunks, task_id="chunked-agy")
+    assert fin["agent_ok"] is True
+    assert fin["session_id"] == sid
+    assert fin["result_text"] == "结构化最终答复内容"
+    assert fin["result_state"] == "ok"
+    assert fin["actual_model_status"] == "unavailable"
+    assert fin["log_tail"] == "" and fin["log_tail_truncated"] is False
+    assert "PRIVATE_REASONING" not in json.dumps(fin, ensure_ascii=False)
+    assert "read_file" not in json.dumps(fin, ensure_ascii=False)
+
+
+def test_agy_bg_long_response_has_bounded_truncation_marker(monkeypatch, tmp_path):
+    sid = "86114624-945e-48aa-b23d-214e00f6cf49"
+    long_answer = "HEAD_CONCLUSION:" + ("正文段落-" * 1100) + ":TAIL_VERIFICATION"
+    assert len(long_answer) > 5000
+    raw = (
+        json.dumps({"event": "init", "conversation_id": sid, "init": {}}) + "\n"
+        + json.dumps({"event": "result", "result": {"conversation_id": sid, "status": "SUCCESS", "response": long_answer}}) + "\n"
+    )
+    fin = _run_bg_agy_chunks(monkeypatch, tmp_path, [raw], task_id="long-agy")
+    assert fin["agent_ok"] is True
+    assert len(fin["result_text"]) <= agy_cli.AGY_MAX_RESULT_TEXT_CHARS
+    assert fin["result_text_truncated"] is True
+    assert fin["result_text_total_chars"] == len(long_answer)
+    assert fin["result_state"] == "truncated"
+    assert fin["result_text"].startswith("HEAD_CONCLUSION:")
+    assert fin["result_text"].endswith(":TAIL_VERIFICATION")
+    assert f"原始最终答复共 {len(long_answer)} 字符" in fin["result_text"]
+
+
+def test_agy_bg_empty_response_and_denied_partial_and_failed_never_leak_ndjson(monkeypatch, tmp_path):
+    sid = "86114624-945e-48aa-b23d-214e00f6cf49"
+    denied = [{"action": "read_file", "target": "/tmp/probe", "reason": "headless request-review rejected"}]
+    # Case 1: SUCCESS + denied_actions + empty response (exact headless request-review empty SUCCESS scenario).
+    partial_empty_raw = "\n".join([
+        json.dumps({"event": "init", "conversation_id": sid, "init": {"prompt": "USER_SECRET_PROMPT"}}),
+        json.dumps({"event": "step_update", "step_update": {"text_delta": "INTERMEDIATE_CHATTER"}}),
+        json.dumps({"event": "step_update", "step_update": {"step_type": "thinking", "text_delta": "INTERNAL_THOUGHT"}}),
+        json.dumps({"event": "result", "result": {"conversation_id": sid, "status": "SUCCESS", "response": "", "denied_actions": denied}}),
+    ]) + "\n"
+    fin_partial = _run_bg_agy_chunks(
+        monkeypatch, tmp_path / "c1", [partial_empty_raw], task_id="partial-empty", prompt="USER_SECRET_PROMPT",
+    )
+    assert fin_partial["partial"] is True
+    assert fin_partial["agent_ok"] is False
+    assert fin_partial["denied_actions"] == denied
+    assert fin_partial["terminal_error"]["code"] == "permission_denied_partial"
+    assert fin_partial["terminal_error"]["denied_actions"] == denied
+    assert fin_partial["result_state"] == "empty_response"
+    assert "result_text" not in fin_partial
+    assert fin_partial["log_tail"] == ""
+    for forbidden in ("INTERMEDIATE_CHATTER", "INTERNAL_THOUGHT", '"event"'):
+        assert forbidden not in str(fin_partial.get("result_text") or "")
+
+    # Case 2: Failed PERMISSION_DENIED with denied_actions preserves both error and denied_actions.
+    fail_raw = "\n".join([
+        json.dumps({"event": "init", "conversation_id": sid, "init": {}}),
+        json.dumps({"event": "result", "result": {
+            "conversation_id": sid, "status": "PERMISSION_DENIED",
+            "error": "sandbox blocked external path", "denied_actions": denied,
+        }}),
+    ]) + "\n"
+    fin_fail = _run_bg_agy_chunks(monkeypatch, tmp_path / "c2", [fail_raw], task_id="failed-denied")
+    assert fin_fail.get("partial") is not True
+    assert fin_fail["agent_ok"] is False
+    assert fin_fail["denied_actions"] == denied
+    assert fin_fail["terminal_error"]["code"] == "permission_denied"
+    assert fin_fail["terminal_error"]["denied_actions"] == denied
+    assert "result_text" not in fin_fail and fin_fail["log_tail"] == ""
+
+
+def test_claude_background_regression_preserves_stream_blocks_and_log_tail(monkeypatch, tmp_path):
+    import time
+    from python_core.executor import bg_task_registry, claude_cli
+    log_dir = tmp_path / "claude-logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    reg = bg_task_registry.BgTaskRegistry()
+    events = []
+    reg.set_async_event_sender(events.append)
+    monkeypatch.setattr(runtime_service, "get_bg_task_registry", lambda: reg)
+    monkeypatch.setattr(runtime_service, "default_task_log_dir", lambda: log_dir)
+    service = RuntimeService(SessionStore(tmp_path / "s.json"), AppConfigStore(tmp_path / "c.json"))
+    monkeypatch.setattr(service, "_resolve_subagent_cwd", lambda _cwd: tmp_path)
+    monkeypatch.setattr(claude_cli, "resolve_claude_cli", lambda: "claude")
+    raw = "\n".join([
+        json.dumps({"type": "system", "subtype": "init", "session_id": "claude-sid-1", "model": "claude-sonnet-4-5"}),
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Claude 最终回复"}]}}),
+        json.dumps({"type": "result", "is_error": False, "session_id": "claude-sid-1"}),
+    ]) + "\n"
+
+    def shell(_cmd, _cwd, **kwargs):
+        class Proc:
+            pid = 65432
+            returncode = None
+            def poll(self): return self.returncode
+            def terminate(self): self.returncode = -15
+        proc = Proc()
+        class Reader:
+            def start(self):
+                kwargs["stream_sender"](raw)
+                proc.returncode = 0
+            def is_alive(self): return False
+            def join(self, timeout=None): return None
+        return proc, Reader(), {"stdout": "", "stderr": ""}
+
+    monkeypatch.setattr(runtime_service, "run_via_user_shell", shell)
+    service.run_claude_agent({
+        "cwd": str(tmp_path), "prompt": "hi", "background": True,
+        "_subagent_track": "notify", "_conversation_id": "parent-conv",
+    }, task_id="claude-bg-1")
+    deadline = time.time() + 3.0
+    while not any(e.get("type") == "task_finished" and e.get("task_id") == "claude-bg-1" for e in events) and time.time() < deadline:
+        time.sleep(0.02)
+    fin = next(e for e in events if e.get("type") == "task_finished" and e.get("task_id") == "claude-bg-1")
+    assert fin["agent_ok"] is True
+    assert fin["result_text"] == "Claude 最终回复"
+    assert fin["log_tail"] != ""
