@@ -63,3 +63,20 @@ def test_legacy_writer_is_explicitly_not_delivered(tmp_path):
     result = manager.run({"prompt":"steer", "resume_session_id":"legacy", "_legacy_exec_busy":True}, {}, task_id="t", cwd=str(tmp_path))
     assert result["error_code"] == "legacy_exec_session_not_steerable"
     assert result["delivery"]["status"] == "not_delivered"
+
+
+def test_latest_prompt_with_final_message_completes_normally(tmp_path):
+    manager = _manager(tmp_path)
+    result = manager.run({"prompt":"answer", "background":True}, {}, task_id="t", cwd=str(tmp_path))
+    owner = manager.owners["s1"]
+    owner.event("session/update", {"update":{"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"final answer"}}})
+    owner.rpc.pending[max(owner.rpc.pending)].set_result({"result":{"stopReason":"end_turn"}})
+    import time
+    for _ in range(30):
+        if manager.registry.completed: break
+        time.sleep(.01)
+    fields = manager.registry.completed[0][1]
+    assert result["delivery"]["status"] == "accepted"
+    assert fields["execution_status"] == "completed"
+    assert fields["response"] == "final answer"
+    assert fields["agent_ok"] is True

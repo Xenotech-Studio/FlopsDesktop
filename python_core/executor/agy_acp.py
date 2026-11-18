@@ -71,7 +71,11 @@ class Acp:
                         if future and not future.done(): future.set_result(obj)
                 elif "method" in obj and "id" in obj:
                     # Never approve an interactive permission request headlessly.
-                    with self.lock: self._write({"jsonrpc":"2.0", "id":obj["id"], "error":{"code":-32601,"message":"Flops ACP has no interactive approval UI"}})
+                    # ACP's own outcome vocabulary lets AGY render this as an
+                    # explicit denial instead of mistaking a client-method error
+                    # for a transport failure. A future approval bridge must
+                    # replace this with a user-selected option, never auto-allow.
+                    with self.lock: self._write({"jsonrpc":"2.0", "id":obj["id"], "result":{"outcome":{"outcome":"cancelled"}}})
                 elif "method" in obj:
                     self.on_event(str(obj["method"]), dict(obj.get("params") or {}))
         except Exception as exc:

@@ -28,6 +28,8 @@ class _Owner:
         self.manager, self.cwd, self.sid, self.model = manager, cwd, sid, model
         self.lock, self.subs, self.closed, self.last_activity = threading.RLock(), {}, False, time.monotonic()
         self.messages: list[str] = []
+        self.active_tools: set[str] = set()
+        self.sequence = 0
         self.rpc = manager.factory(manager.executable, cwd, self.event, env=manager.env)
         params: dict[str, Any] = {"cwd": cwd, "mcpServers": []}
         if model: params["model"] = model
@@ -45,7 +47,16 @@ class _Owner:
             if method == "connection/closed": self.closed = True
             # ACP updates are useful progress only; they have no prompt correlation.
             if method == "session/update":
-                text = str((params.get("update") or {}).get("content") or "")
+                update = params.get("update") or {}
+                kind = str(update.get("sessionUpdate") or "")
+                tool_id = str(update.get("toolCallId") or "")
+                if tool_id and kind in ("tool_call", "tool_call_update"):
+                    if str(update.get("status") or "") in ("completed", "failed", "cancelled"):
+                        self.active_tools.discard(tool_id)
+                    else:
+                        self.active_tools.add(tool_id)
+                content = update.get("content") or {}
+                text = str(content.get("text") or "") if isinstance(content, dict) else ""
                 if text: self.messages.append(text)
                 for sub in self.subs.values():
                     callback = self.manager.callbacks.get(sub["task_id"], {}).get("stream")
@@ -58,9 +69,10 @@ class AgySessions:
         self.executable, self.registry, self.env, self.factory = executable, registry, env, factory
         self.ledger, self.lock, self.owners, self.callbacks = Ledger(root), threading.RLock(), {}, {}
 
-    def _result(self, sub: dict[str, Any], owner: _Owner, *, terminal: bool = False) -> dict[str, Any]:
+    def _result(self, sub: dict[str, Any], owner: _Owner, *, terminal: bool = False, response: str = "") -> dict[str, Any]:
         delivery = dict(sub["delivery"])
-        return {"ok": not terminal, "success": not terminal, "agent_ok": False if terminal else None,
+        completed = terminal and bool(response)
+        return {"ok": completed or not terminal, "success": completed or not terminal, "agent_ok": True if completed else (False if terminal else None),
                 "agent_type": "agy", "agy_control": True, "task_id": sub["task_id"], "session_id": owner.sid,
                 "message_id": sub["message_id"], "background": sub["background"], "cwd": owner.cwd,
                 # currentModelId is authoritative session configuration, not a
@@ -68,15 +80,25 @@ class AgySessions:
                 "model": owner.model or None, "configured_model": owner.model or None,
                 "configured_model_source": "agy.acp.session_new.models.currentModelId" if owner.model else None,
                 "actual_model": None, "actual_model_source": None, "actual_model_status": "pending", "pid": owner.rpc.pid,
-                "delivery": delivery, "execution_status": "unknown" if terminal else "running",
-                "note": "已写入 ACP；上游未提供逐消息生效回执。" if not terminal else "ACP 回合已结束，但无法按消息证明最终执行结果。"}
+                "delivery": delivery, "execution_status": "completed" if completed else ("unknown" if terminal else "running"),
+                "stdout": response, "response": response,
+                "note": "已写入 ACP；上游未提供逐消息生效回执。" if not terminal else ("已收到同一最新 prompt 的最终 agent message。" if completed else "ACP 回合已结束，但无法按消息证明最终执行结果。")}
 
     def _complete_unknown(self, owner: _Owner, sub: dict[str, Any]) -> None:
         with owner.lock:
             if sub.get("completed_result"): return
-            result = self._result(sub, owner, terminal=True)
-            result["terminal_error"] = {"code":"agy_delivery_unknown", "source":"agy_acp",
-                "message":"ACP did not provide a message-specific execution receipt; the prompt is not retried."}
+            # A normal single/latest prompt can be completed only when its own
+            # RPC lifecycle has ended, there are no active tools, and a final
+            # agent-message arrived after it was submitted.  Any interleaving
+            # (including a safe-boundary steer) stays unknown instead of being
+            # attributed to the wrong original turn.
+            response = ""
+            if (sub.get("sequence") == owner.sequence and not owner.active_tools):
+                response = "".join(owner.messages[int(sub.get("message_start") or 0):]).strip()
+            result = self._result(sub, owner, terminal=True, response=response)
+            if not response:
+                result["terminal_error"] = {"code":"agy_delivery_unknown", "source":"agy_acp",
+                    "message":"ACP did not provide a message-specific execution receipt; the prompt is not retried."}
             sub["completed_result"] = result; sub["status"] = "unknown"; self.ledger.put(sub["key"], sub)
             if sub["background"]:
                 sub["completion_persisted"] = self.registry.complete_managed(sub["task_id"], {**result, "result_text": ""}, 1)
@@ -109,8 +131,10 @@ class AgySessions:
                 if not owner:
                     owner = _Owner(self, cwd, sid, str(payload.get("model") or "")); self.owners[owner.sid] = owner
                 track = payload.get("_subagent_track") or ("none" if payload.get("background") else "sync")
+                owner.sequence += 1
                 sub = {"key":key,"fingerprint":fingerprint,"task_id":task_id,"message_id":mid,"session_id":owner.sid,
                        "background":bool(payload.get("background")),"track":track,"status":"preparing","context":context,
+                       "sequence":owner.sequence,"message_start":len(owner.messages),
                        "delivery":{"status":"not_delivered","phase":"preparation"}}
                 self.ledger.put(key, sub); owner.subs[task_id] = sub; self.callbacks[task_id]={"stream":stream,"meta":meta}
                 if sub["background"]:
