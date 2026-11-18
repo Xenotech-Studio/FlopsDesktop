@@ -41,7 +41,7 @@ import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
 import { installClientCompat, setDesktopApiContext, readOriginDeviceId } from "./lib/clientCompat.js";
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
-import { buildAuthHeaders } from "./flowtaskCoreInit.js";
+import { buildAuthHeaders, setFlowtaskTimeZone } from "./flowtaskCoreInit.js";
 import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js";
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
@@ -75,6 +75,17 @@ const WIN_CAPTION_GLYPH = {
 
 function normalizeAppearanceMode(value) {
   return value === "light" || value === "dark" || value === "system" ? value : "system";
+}
+
+const DEFAULT_TIME_ZONE = "Asia/Shanghai";
+function normalizeTimeZone(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return null;
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: raw }).resolvedOptions().timeZone || raw;
+  } catch {
+    return null;
+  }
 }
 
 /** 项目工作区 sub-tab 定义（顺序即全局顶栏里的呈现顺序）。键须与 ProjectWorkspaceBody.activeTab 对齐。 */
@@ -328,6 +339,9 @@ function App() {
   /** TTS 语音自动播放开关：LLM 回复流式文本自动转语音朗读（见 utils/voiceAutoPlay.js）。
    *  后端 layout-preferences.tts_autoplay 为准（跨端同步），localStorage 仅启动缓存。默认关闭。 */
   const [ttsAutoplay, setTtsAutoplay] = useState(() => readCachedTtsAutoplay());
+  /** IANA timezone belongs to the authenticated user, never this Electron process. */
+  const [timeZone, setTimeZone] = useState(DEFAULT_TIME_ZONE);
+  setFlowtaskTimeZone(timeZone);
   /** /models/config.model_thinking_strengths：每个 model_id → 支持的思考强度档列表 */
   const [modelThinkingStrengths, setModelThinkingStrengths] = useState({});
   const [modelContextConfig, setModelContextConfig] = useState(null);
@@ -890,6 +904,65 @@ function App() {
       }).catch(() => {});
     }
   }, [session, coreApi]);
+
+  // FlowTask, daily-memory, and the web shell share this server-side identity
+  // preference.  Missing old records intentionally retain Shanghai semantics.
+  useEffect(() => {
+    const base = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+    const token = String(session?.access_token || "").trim();
+    if (!base || !token) {
+      setTimeZone(DEFAULT_TIME_ZONE);
+      setFlowtaskTimeZone(DEFAULT_TIME_ZONE);
+      return undefined;
+    }
+    let cancelled = false;
+    fetch(`${base}/api/user/timezone`, { headers: { Authorization: `Bearer ${token}` } })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        const next = normalizeTimeZone(data?.time_zone ?? data?.timeZone) || DEFAULT_TIME_ZONE;
+        setTimeZone(next);
+        setFlowtaskTimeZone(next);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTimeZone(DEFAULT_TIME_ZONE);
+          setFlowtaskTimeZone(DEFAULT_TIME_ZONE);
+        }
+      });
+    return () => { cancelled = true; };
+  }, [session?.server_base_url, session?.access_token]);
+
+  const handleTimeZoneChange = useCallback(async (value) => {
+    const next = normalizeTimeZone(value);
+    if (!next) throw new Error("请输入有效的 IANA 时区，例如 Asia/Shanghai。");
+    const base = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+    const token = String(session?.access_token || "").trim();
+    if (!base || !token) throw new Error("登录状态不可用，无法保存时区。");
+    const previous = timeZone;
+    setTimeZone(next);
+    setFlowtaskTimeZone(next);
+    try {
+      const response = await fetch(`${base}/api/user/timezone`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ time_zone: next }),
+      });
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(detail || `HTTP ${response.status}`);
+      }
+      const data = await response.json();
+      const saved = normalizeTimeZone(data?.time_zone ?? data?.timeZone) || next;
+      setTimeZone(saved);
+      setFlowtaskTimeZone(saved);
+      return saved;
+    } catch (error) {
+      setTimeZone(previous);
+      setFlowtaskTimeZone(previous);
+      throw error;
+    }
+  }, [session?.server_base_url, session?.access_token, timeZone]);
 
   useEffect(() => {
     if (activeTab !== "settings" || activeSettingsSection !== "usage" || !session) return;
@@ -3033,6 +3106,8 @@ function App() {
               onHideShortThinkingChange={handleHideShortThinkingChange}
               usageCurrencyDisplay={usageCurrencyDisplay}
               onUsageCurrencyDisplayChange={handleUsageCurrencyDisplayChange}
+              timeZone={timeZone}
+              onTimeZoneChange={handleTimeZoneChange}
               usageSummary={usageSummary}
               usageSummaryLoading={usageSummaryLoading}
               usageSummaryError={usageSummaryError}

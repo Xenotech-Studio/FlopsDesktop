@@ -890,6 +890,57 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   color: var(--color-text-muted, #737373);
 }
 
+.settings-timezone-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-timezone-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-primary, #262626);
+}
+
+.settings-timezone-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 440px;
+}
+
+.settings-timezone-input {
+  flex: 1;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 8px;
+  background: var(--bg-muted, #f9fafb);
+  color: var(--color-text-primary, #262626);
+  font: 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.settings-timezone-save {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 8px;
+  background: var(--bg-muted, #f3f4f6);
+  color: var(--color-text-primary, #262626);
+  cursor: pointer;
+}
+
+.settings-timezone-save:hover:not(:disabled) {
+  background: var(--color-border, #e5e7eb);
+}
+
+.settings-timezone-input:disabled,
+.settings-timezone-save:disabled {
+  opacity: .6;
+  cursor: not-allowed;
+}
+
 .settings-main-section-heading {
   margin: 0 0 26px;
   padding: 0;

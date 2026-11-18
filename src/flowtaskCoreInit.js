@@ -22,6 +22,28 @@ import { lsGet, lsSet, lsRemove } from './lib/localSettings.js';
 
 /** 由渲染层（TaskPlanningTab effect）在 session 变化时回填 */
 let _session = null;
+const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
+let _timeZone = DEFAULT_TIME_ZONE;
+
+function normalizeTimeZone(value) {
+    const raw = String(value || '').trim();
+    if (!raw) return DEFAULT_TIME_ZONE;
+    try {
+        return new Intl.DateTimeFormat('en-US', { timeZone: raw }).resolvedOptions().timeZone || raw;
+    } catch {
+        return DEFAULT_TIME_ZONE;
+    }
+}
+
+/** Identity-scoped setting supplied by the authenticated desktop shell. */
+export function setFlowtaskTimeZone(value) {
+    _timeZone = normalizeTimeZone(value);
+}
+
+export function getFlowtaskTimeZone() {
+    return _timeZone;
+}
+
 export function setFlowtaskSession(session) {
     _session = session || null;
 }
@@ -37,7 +59,10 @@ const url = (path) => `${serverBase()}/api/flowtask${path}`;
 const buildAuthHeaders = (session = _session) => {
     const tok = String(session?.access_token || '').trim();
     const dev = String(session?.device_id || '').trim();
-    const headers = { 'X-Client-Instance-Id': getClientInstanceId() };
+    const headers = {
+        'X-Client-Instance-Id': getClientInstanceId(),
+        'X-Flops-Time-Zone': _timeZone,
+    };
     if (tok) headers.Authorization = `Bearer ${tok}`;
     if (dev) headers['X-Flops-Device-Id'] = dev;
     return headers;
@@ -412,6 +437,7 @@ configureFlowTaskCore({
     getAuthHeaders: buildAuthHeaders,
     getAuthParams,
     getUserId: () => (_session?.user_id ? String(_session.user_id) : null),
+    getTimeZone: () => _timeZone,
     getMutationHeaders,
     peekUserInfo,
     requestUserInfo,

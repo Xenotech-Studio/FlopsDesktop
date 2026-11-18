@@ -63,6 +63,25 @@ function byokProviderKeysFrom(providerKeys) {
 
 /** 与 FlopsWeb `Settings.jsx` 对齐：显示名/称呼名长度上限 */
 const AGENT_NAME_MAX = 64;
+
+function recentCivilDays(timeZone, count = 7) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: timeZone || "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const byType = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const base = new Date(Date.UTC(Number(byType.year), Number(byType.month) - 1, Number(byType.day)));
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const current = new Date(base.getTime());
+    current.setUTCDate(current.getUTCDate() - i);
+    out.push(`${current.getUTCFullYear()}-${String(current.getUTCMonth() + 1).padStart(2, "0")}-${String(current.getUTCDate()).padStart(2, "0")}`);
+  }
+  return out;
+}
+
 /** 与 FlowUserSystemSDK / AccountSecurityModal 共用判定：本机持有 K_user。 */
 function hasLocalKUser() {
   try {
@@ -163,6 +182,8 @@ export default function SettingsTab({
   onHideShortThinkingChange,
   usageCurrencyDisplay,
   onUsageCurrencyDisplayChange,
+  timeZone = "Asia/Shanghai",
+  onTimeZoneChange,
   usageSummary,
   usageSummaryLoading,
   usageSummaryError,
@@ -226,6 +247,25 @@ export default function SettingsTab({
   }, []);
 
   const [defaultModelMenuOpen, setDefaultModelMenuOpen] = useState(false);
+  const [timeZoneDraft, setTimeZoneDraft] = useState(timeZone);
+  const [timeZoneSaving, setTimeZoneSaving] = useState(false);
+  const [timeZoneError, setTimeZoneError] = useState("");
+  useEffect(() => { setTimeZoneDraft(timeZone); }, [timeZone]);
+
+  const saveTimeZone = useCallback(async (event) => {
+    event?.preventDefault?.();
+    if (typeof onTimeZoneChange !== "function") return;
+    setTimeZoneSaving(true);
+    setTimeZoneError("");
+    try {
+      const saved = await onTimeZoneChange(timeZoneDraft);
+      if (saved) setTimeZoneDraft(saved);
+    } catch (error) {
+      setTimeZoneError(error?.message || String(error));
+    } finally {
+      setTimeZoneSaving(false);
+    }
+  }, [onTimeZoneChange, timeZoneDraft]);
 
   // BYOK「添加订阅 / 配置」弹窗：step=''(关) | 'pick'(选供应商) | 'new'(新建填 key) | 'manage'(管理已配置)
   const [addProviderStep, setAddProviderStep] = useState("");
@@ -420,18 +460,8 @@ export default function SettingsTab({
   );
 
   const memoryDayCandidates = useMemo(() => {
-    const out = [];
-    for (let i = 0; i < 7; i++) {
-      const d = new Date();
-      d.setHours(0, 0, 0, 0);
-      d.setDate(d.getDate() - i);
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, "0");
-      const day = String(d.getDate()).padStart(2, "0");
-      out.push(`${y}-${m}-${day}`);
-    }
-    return out;
-  }, []);
+    return recentCivilDays(timeZone);
+  }, [timeZone]);
 
   const agentMemory = useAgentMemory(coreApi, activeSection === "agents" ? selectedAgentId : "", memoryDayCandidates[0]);
   const { soul, long: longMemory, recent, day, profile } = agentMemory.resources;
@@ -1190,6 +1220,41 @@ export default function SettingsTab({
 
           {activeSection === "general" ? (
             <div className="settings-sections">
+              <section className="settings-card">
+              <h2 className="settings-card-title">时区</h2>
+              <p className="settings-card-desc">
+                按账户保存 IANA 时区，用于任务日期分界、定时日程和按日记忆；绝对时刻仍以 UTC 保存。
+                旧数据和未设置账户默认按 Asia/Shanghai 解释。
+              </p>
+              <form className="settings-timezone-form" onSubmit={saveTimeZone}>
+                <label className="settings-timezone-label" htmlFor="desktop-settings-time-zone">IANA 时区</label>
+                <div className="settings-timezone-controls">
+                  <input
+                    id="desktop-settings-time-zone"
+                    className="settings-timezone-input"
+                    list="desktop-settings-time-zone-options"
+                    value={timeZoneDraft}
+                    onChange={(event) => setTimeZoneDraft(event.target.value)}
+                    placeholder="Asia/Shanghai"
+                    spellCheck="false"
+                    autoComplete="off"
+                    disabled={timeZoneSaving}
+                  />
+                  <button type="submit" className="settings-timezone-save" disabled={timeZoneSaving || typeof onTimeZoneChange !== "function"}>
+                    {timeZoneSaving ? "保存中…" : "保存"}
+                  </button>
+                </div>
+                <datalist id="desktop-settings-time-zone-options">
+                  <option value="Asia/Shanghai" />
+                  <option value="Asia/Tokyo" />
+                  <option value="UTC" />
+                  <option value="Europe/London" />
+                  <option value="America/New_York" />
+                  <option value="America/Los_Angeles" />
+                </datalist>
+              </form>
+              {timeZoneError ? <p className="settings-error" role="alert">{timeZoneError}</p> : null}
+              </section>
               <section className="settings-card">
               <h2 className="settings-card-title">外观</h2>
               <p className="settings-card-desc">选择浅色、深色，或与系统外观一致。</p>
