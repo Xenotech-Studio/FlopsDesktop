@@ -628,6 +628,13 @@ function registerIpcHandlers(opts) {
       { method: "POST", body: JSON.stringify({}) },
     );
   });
+  ipcMain.handle("core:chat:getCompactionStatus", async (_event, payload) => {
+    const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();
+    if (!cid) throw new Error("conversation_id is required");
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/compact`,
+    );
+  });
   // P2 待发队列：渲染端传明文 message，加密对话的 k_conv_wire 由 Core 现场算（明文不出本机）
   ipcMain.handle("core:chat:resolveConversationRef", async (_event, payload) => {
     const cid = String(payload?.conversation_id || "").trim();

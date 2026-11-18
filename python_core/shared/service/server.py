@@ -83,6 +83,13 @@ def build_handler(
                     return
                 if path.startswith("/core/chat/conversations/") and path != "/core/chat/conversations":
                     tail = path[len("/core/chat/conversations/") :]
+                    if tail.endswith("/compact"):
+                        conv_id = urllib.parse.unquote(tail[: -len("/compact")].strip("/"))
+                        if not conv_id:
+                            _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
+                            return
+                        _json_response(self, 200, service.get_compaction_status(conv_id))
+                        return
                     if tail.endswith("/send_queue"):
                         conv_id = tail[: -len("/send_queue")].strip("/")
                         if not conv_id:

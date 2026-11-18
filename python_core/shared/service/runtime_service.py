@@ -2339,6 +2339,34 @@ class RuntimeService:
                 }
             raise
 
+    def get_compaction_status(self, conversation_id: str) -> Dict[str, Any]:
+        """Read manual-compaction state; no conversation keys or bodies are needed."""
+        session = self._load_session_or_raise()
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        try:
+            result = self.client_remote.get_compaction_status(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=cid,
+            )
+            return dict(result) if isinstance(result, dict) else {
+                "ok": False,
+                "status": "unknown",
+                "message": "暂时无法确认压缩状态，请稍后刷新。",
+            }
+        except RuntimeErrorResponse as exc:
+            if exc.status_code == 404 and exc.detail in ("Not Found", "404 Not Found"):
+                return {
+                    "ok": False,
+                    "status": "unknown",
+                    "code": "unsupported_endpoint",
+                    "message": "当前服务端尚未更新压缩状态查询接口，或对话不存在。",
+                }
+            raise
+
     # ---- P2 待发队列（agent 在跑时用户发消息排队 / 立刻穿插）。渲染端只传明文，
     #      加密对话的 k_conv_wire 由 core 现场算（同 chat_v2 自动附 wire 的范式）。----
     def _resolve_flops_ref_keys(self, session: Session, current_id: str, refs: Any) -> Dict[str, bytes]:

@@ -303,6 +303,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   setConversationTitle: (payload) => ipcRenderer.invoke("core:chat:setConversationTitle", payload),
   /** 手动立即触发当前对话上下文压缩（加密对话的 k_conv_wire / k_agent_wire 由 Core 现场包装） */
   compactConversation: (payload) => ipcRenderer.invoke("core:chat:compactConversation", payload),
+  /** 查询当前或最近一次手动压缩状态；不返回消息正文。 */
+  getCompactionStatus: (payload) => ipcRenderer.invoke("core:chat:getCompactionStatus", payload),
   /** P2 待发队列：agent 在跑时用户发消息排队 / 立刻穿插（经 Core 代理远端 Flops，加密 wire 由 Core 现场算） */
   resolveConversationRef: (payload) => ipcRenderer.invoke("core:chat:resolveConversationRef", payload),
   enqueueSendQueue: (payload) => ipcRenderer.invoke("core:chat:enqueueSendQueue", payload),
