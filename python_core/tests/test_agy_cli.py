@@ -41,12 +41,15 @@ def test_agy_session_id_and_terminal_status_are_result_aware():
     assert not agy_cli.agy_result_succeeded(None)
 
 
-def test_agy_env_uses_only_the_per_turn_server_value(monkeypatch):
+def test_agy_env_uses_only_device_local_proxy_file(monkeypatch, tmp_path):
+    from python_core.executor import agy_proxy
     monkeypatch.setenv("HTTPS_PROXY", "http://executor-proxy.invalid")
     monkeypatch.setenv("NO_PROXY", "localhost")
+    monkeypatch.setattr(agy_proxy, "settings_path", lambda _home=None: tmp_path / "flops-agy-use-settings.json")
+    (tmp_path / "flops-agy-use-settings.json").write_text('{"proxy":"http://device-proxy.invalid:7890"}')
     env = runtime_service._agy_agent_env({"_flops_agy_proxy_url": "http://server-config.invalid"})
-    assert env["HTTPS_PROXY"] == "http://server-config.invalid"
-    assert env["HTTP_PROXY"] == "http://server-config.invalid"
+    assert env["HTTPS_PROXY"] == "http://device-proxy.invalid:7890"
+    assert env["HTTP_PROXY"] == "http://device-proxy.invalid:7890"
     assert "NO_PROXY" not in env and "ALL_PROXY" not in env
 
 

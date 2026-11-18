@@ -1,0 +1,55 @@
+"""Device-local, Flops-owned proxy policy for Antigravity child processes."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from urllib.parse import urlparse
+
+FILENAME = "flops-agy-use-settings.json"
+_PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")
+
+
+class AgyProxyConfigError(ValueError):
+    pass
+
+
+def settings_path(home: Path | None = None) -> Path:
+    return (home or Path.home()) / ".gemini" / "antigravity-cli" / FILENAME
+
+
+def load_proxy(home: Path | None = None) -> str:
+    """Return a validated proxy or direct-connect marker (empty string).
+
+    This intentionally never creates, edits, or reads Antigravity's
+    ``settings.json``. Socks is rejected until it has an AGY-supported,
+    integration-tested transport contract.
+    """
+    path = settings_path(home)
+    if not path.exists():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AgyProxyConfigError("AGY local proxy settings are unreadable or invalid JSON") from exc
+    if not isinstance(data, dict) or set(data) - {"proxy"}:
+        raise AgyProxyConfigError("AGY local proxy settings must contain only the optional proxy field")
+    value = data.get("proxy", "")
+    if value in (None, ""):
+        return ""
+    if not isinstance(value, str):
+        raise AgyProxyConfigError("AGY local proxy must be a string")
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise AgyProxyConfigError("AGY local proxy must be an http:// or https:// proxy origin")
+    return value
+
+
+def child_env(base: dict[str, str], home: Path | None = None) -> dict[str, str]:
+    """Construct a clean one-process environment without exposing its value."""
+    env = dict(base)
+    for key in _PROXY_KEYS:
+        env.pop(key, None)
+    proxy = load_proxy(home)
+    if proxy:
+        env.update({"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy})
+    return env

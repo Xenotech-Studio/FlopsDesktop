@@ -1026,20 +1026,14 @@ def _agy_redacted_shell_command(*, exe: str, model: str, resume_session_id: Opti
 
 
 def _agy_agent_env(payload: Dict[str, Any]) -> Dict[str, str]:
-    """Per-turn environment from server config.py, never executor ambient env.
-
-    Empty/absent config is an explicit direct-connect policy for this child.
-    NO_PROXY is also cleared: server-local loopback semantics must not silently
-    become a target-device proxy policy.  The URL never appears in results.
-    """
-    env = dict(os.environ)
-    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
-        env.pop(key, None)
-    proxy = payload.get("_flops_agy_proxy_url")
-    if isinstance(proxy, str) and proxy.strip():
-        url = proxy.strip()
-        env.update({"HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url})
-    return env
+    """Per-turn environment from the target device's Flops-owned proxy file."""
+    from ...executor.agy_proxy import AgyProxyConfigError, child_env
+    _ = payload  # server-supplied proxy fields are deliberately ignored.
+    try:
+        return child_env(dict(os.environ))
+    except AgyProxyConfigError as exc:
+        # Never include a configuration value in an error/result/log.
+        raise RuntimeErrorResponse(400, str(exc)) from exc
 
 
 def _agy_acp_steer_enabled() -> bool:
