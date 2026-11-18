@@ -21,8 +21,11 @@ import {
 import { lsGet, lsSet, lsRemove } from './lib/localSettings.js';
 import { getUserTimeZone, setUserTimeZone } from './utils/timeZoneState.js';
 import { configureFlowdocTimeZoneGetter } from './flowdoc-editor-core/timePolicy.js';
+import { configureChatTime } from './flops-chat-ui/utils/formatMessageTime.js';
+import { parseInstant as parseChatInstant } from './flowtask-core/utils/timezone.js';
 
 configureFlowdocTimeZoneGetter(getUserTimeZone);
+configureChatTime({ getUserTimeZone: getUserTimeZone, parseUserInstant: parseChatInstant });
 
 /** 由渲染层（TaskPlanningTab effect）在 session 变化时回填 */
 let _session = null;
