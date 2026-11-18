@@ -2320,7 +2320,13 @@ class RuntimeService:
                 k_conv_bytes=k_conv,
                 k_agent_bytes=k_agent,
             )
-            return dict(result) if isinstance(result, dict) else {"ok": False, "compacted": False, "status": "failed", "message": "响应格式异常"}
+            return dict(result) if isinstance(result, dict) else {
+                "ok": False,
+                "compacted": False,
+                "status": "unknown",
+                "code": "unrecognized_response",
+                "message": "服务端响应格式无法识别，正在查询压缩终态。",
+            }
         except RuntimeErrorResponse as exc:
             # 结构化冲突/预算拒绝（409/422/502）直接以业务对象返回，避免 IPC auto-start 误判为 Core 掉线重发第二次压缩。
             if isinstance(exc.detail_obj, dict) and "compacted" in exc.detail_obj:
