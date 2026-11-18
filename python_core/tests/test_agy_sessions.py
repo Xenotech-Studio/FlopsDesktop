@@ -1,0 +1,65 @@
+from concurrent.futures import Future
+from pathlib import Path
+
+from python_core.executor.agy_sessions import AgySessions
+
+
+class Registry:
+    def __init__(self): self.registered = []; self.completed = []
+    def register_managed(self, **kwargs): self.registered.append(kwargs); return kwargs
+    def complete_managed(self, task_id, fields, exit_code): self.completed.append((task_id, fields, exit_code)); return True
+
+
+class FakeAcp:
+    sequence = 0
+    def __init__(self, executable, cwd, on_event, *, env):
+        self.pid, self.on_event = 4321, on_event
+        self.pending = {}
+    def call(self, method, params, *, timeout=20):
+        if method == "initialize": return {}, 1
+        if method == "session/new": return {"sessionId":"s1", "models":{"currentModelId":"verified-model"}}, 2
+        if method == "session/resume": return {"sessionId":params["sessionId"]}, 2
+        raise AssertionError(method)
+    def send(self, method, params):
+        FakeAcp.sequence += 1; future = Future(); self.pending[FakeAcp.sequence] = future
+        assert method == "session/prompt"
+        return FakeAcp.sequence, future
+
+
+def _manager(tmp_path):
+    return AgySessions("agy", Registry(), Path(tmp_path), env={}, factory=FakeAcp)
+
+
+def test_background_receipt_is_local_acceptance_then_unknown(tmp_path):
+    manager = _manager(tmp_path)
+    result = manager.run({"prompt":"first", "background":True, "_subagent_track":"notify"}, {}, task_id="t1", cwd=str(tmp_path))
+    assert result["delivery"]["status"] == "accepted"
+    assert result["delivery"]["upstream_confirmation"] == "unknown"
+    owner = manager.owners["s1"]
+    # The initial session/new future is already answered; prompt is the last pending future.
+    prompt_future = owner.rpc.pending[max(owner.rpc.pending)]
+    prompt_future.set_result({"result":{"stopReason":"end_turn"}})
+    # completion callback is asynchronous; directly assert its durable eventual state.
+    import time
+    for _ in range(30):
+        if manager.registry.completed: break
+        time.sleep(.01)
+    assert manager.registry.completed[0][1]["execution_status"] == "unknown"
+    assert manager.registry.completed[0][1]["agent_ok"] is False
+
+
+def test_message_id_is_not_replayed_and_conflicts_are_rejected(tmp_path):
+    manager = _manager(tmp_path)
+    first = manager.run({"prompt":"one", "message_id":"m", "background":True}, {}, task_id="t1", cwd=str(tmp_path))
+    duplicate = manager.run({"prompt":"one", "message_id":"m", "background":True}, {}, task_id="t2", cwd=str(tmp_path))
+    conflict = manager.run({"prompt":"two", "message_id":"m", "background":True}, {}, task_id="t3", cwd=str(tmp_path))
+    assert first["delivery"]["status"] == "accepted"
+    assert duplicate["deduplicated"] is True and duplicate["delivery"]["status"] == "accepted"
+    assert conflict["error_code"] == "message_id_conflict"
+
+
+def test_legacy_writer_is_explicitly_not_delivered(tmp_path):
+    manager = _manager(tmp_path)
+    result = manager.run({"prompt":"steer", "resume_session_id":"legacy", "_legacy_exec_busy":True}, {}, task_id="t", cwd=str(tmp_path))
+    assert result["error_code"] == "legacy_exec_session_not_steerable"
+    assert result["delivery"]["status"] == "not_delivered"

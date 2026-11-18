@@ -1230,6 +1230,8 @@ class RuntimeService:
         }
         self._codex_sessions = None
         self._codex_sessions_lock = threading.Lock()
+        self._agy_sessions = None
+        self._agy_sessions_lock = threading.Lock()
         self._executor_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._executor_thread: Optional[threading.Thread] = None
@@ -1267,6 +1269,8 @@ class RuntimeService:
                 pass
         if self._codex_sessions is not None:
             self._codex_sessions.cancel(tid)
+        # ACP has no documented cancel/interrupt method.  In particular, do not
+        # terminate its process: it may own other safely-queued messages.
         self.cancel_search(tid)
 
     def cancel_search(self, task_id: str) -> None:
@@ -1359,6 +1363,7 @@ class RuntimeService:
             caps.append("executor.codex.steer.v1")
         if agy_cli.agy_cli_available():
             caps.append("executor.agy.agent")
+            caps.append("executor.agy.steer_at_safe_boundary.v1")
         if _detect_conda_available():
             caps.append("executor.command.conda")
         if _detect_wsl_available():
@@ -6125,11 +6130,55 @@ class RuntimeService:
         except ProtocolError as exc:
             return failure(exc, str(payload.get("message_id") or task_id or ""))
 
+    def _agy_controller(self, executable, payload):
+        from ...executor.agy_sessions import AgySessions
+        import hashlib
+        # Scope receipts to this installation. The proxy is passed only to the
+        # child process for this request; it is never persisted here.
+        namespace = hashlib.sha256(str(Path.home()).encode()).hexdigest()[:16]
+        state_root = Path(os.environ.get("FLOPS_AGY_ACP_STATE_DIR") or
+                          str(Path.home() / ".flops" / "agy-acp-control" / namespace))
+        with self._agy_sessions_lock:
+            if self._agy_sessions is None:
+                self._agy_sessions = AgySessions(executable, get_bg_task_registry(), state_root, env=_agy_agent_env(payload))
+            self._agy_sessions.executable = executable
+            # Per-call server policy is applied to the launched ACP process;
+            # an existing owner intentionally keeps its original scoped env.
+            return self._agy_sessions
+
+    def _run_agy_control(self, payload, task_context=None, stream_sender=None, task_id=None, meta_sender=None):
+        from ...executor.agy_sessions import failure
+        from ...executor.codex_app_server import ProtocolError
+        exe = agy_cli.resolve_agy_cli()
+        if not exe:
+            return failure(ProtocolError("agy_not_installed", "Antigravity CLI is not installed"))
+        prompt = str(payload.get("prompt") or "")
+        if not prompt.strip(): return failure(ProtocolError("invalid_prompt", "prompt is required"))
+        try:
+            sid = str(payload.get("resume_session_id") or "")
+            cwd_input = str(payload.get("cwd") or "")
+            if sid and not cwd_input and self._agy_sessions and sid in self._agy_sessions.owners:
+                cwd_input = self._agy_sessions.owners[sid].cwd
+            cwd = self._resolve_subagent_cwd(cwd_input)
+            if not cwd.is_dir(): return failure(ProtocolError("cwd_not_found", "Antigravity working directory does not exist"))
+            context = dict(task_context or {}); context["conversation_id"] = payload.get("_conversation_id") or context.get("conversation_id", "")
+            session = self.store.load(); context.setdefault("user_id", session.user_id if session else "")
+            context.setdefault("device_id", self._device_info().get("device_id", ""))
+            if sid:
+                with self._active_process_lock:
+                    if sid in self._running_agent_sessions.get("agy", set()): payload = {**payload, "_legacy_exec_busy": True}
+            return self._agy_controller(exe, payload).run(payload, context, task_id=task_id or uuid.uuid4().hex,
+                                                          cwd=str(cwd), stream=stream_sender, meta=meta_sender)
+        except ProtocolError as exc:
+            return failure(exc, str(payload.get("message_id") or task_id or ""))
+
     @titled_run("agy")
     def run_agy_agent(self, payload: Dict[str, Any], task_context: Optional[Dict[str, Any]] = None,
                       stream_sender: Optional[Any] = None, task_id: Optional[str] = None,
                       meta_sender: Optional[Any] = None) -> Dict[str, Any]:
         """Run official Antigravity CLI headless mode with scoped config.py proxy env."""
+        if payload.get("_agy_acp_control_v1"):
+            return self._run_agy_control(payload, task_context, stream_sender, task_id, meta_sender)
         exe = agy_cli.resolve_agy_cli()
         if not exe:
             raise RuntimeErrorResponse(503, "Antigravity CLI is not available on this executor (`agy` not on PATH)")
