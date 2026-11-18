@@ -13,7 +13,7 @@ class Registry:
 
 class FakeAcp:
     sequence = 0
-    def __init__(self, executable, cwd, on_event, *, env, on_request=None):
+    def __init__(self, executable, cwd, on_event, *, env):
         self.pid, self.on_event = 4321, on_event
         self.pending = {}
     def call(self, method, params, *, timeout=20):
@@ -83,27 +83,3 @@ def test_latest_prompt_with_final_message_completes_normally(tmp_path):
     assert fields["agent_ok"] is True
     assert fields["result_text"] == "final answer"
     assert manager.registry.completed[0][2] == 0
-
-
-def test_permission_is_single_use_and_scope_bound(tmp_path):
-    manager = _manager(tmp_path)
-    started = manager.run({"prompt":"tool", "background":True}, {"user_id":"u", "conversation_id":"c"}, task_id="t", cwd=str(tmp_path))
-    owner = manager.owners["s1"]
-    import threading, time
-    reply = []
-    params = {"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}],
-              "toolCall":{"title":"write isolated file"}}
-    thread = threading.Thread(target=lambda: reply.append(owner.request("session/request_permission", params)))
-    thread.start()
-    for _ in range(50):
-        with manager.permission_lock:
-            ids = list(manager.permissions)
-        if ids: break
-        time.sleep(.01)
-    assert ids
-    pid = ids[0]
-    assert manager.decide_permission(permission_id=pid, decision="approve", session_id="s1", user_id="other", conversation_id="c")["ok"] is False
-    assert manager.decide_permission(permission_id=pid, decision="approve", session_id="s1", user_id="u", conversation_id="c")["ok"] is True
-    thread.join(1)
-    assert reply == [{"outcome":{"outcome":"selected", "optionId":"allow"}}]
-    assert manager.decide_permission(permission_id=pid, decision="approve", session_id="s1", user_id="u", conversation_id="c")["ok"] is False

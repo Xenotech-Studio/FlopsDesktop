@@ -989,17 +989,16 @@ def _build_claude_agent_shell_command(
 
 
 def _build_agy_agent_argv(*, exe: str, model: str, resume_session_id: Optional[str], prompt: str) -> List[str]:
-    """Build only documented agy headless flags; cwd is the process cwd.
+    """Build Flops' documented full-access AGY headless invocation.
 
-    We deliberately leave the default request-review permission mode intact.
-    Headless permission denials are terminal *result* events and are classified
-    by the caller rather than being hidden behind a zero process exit status.
+    This is process-scoped: it does not write AGY settings and matches the
+    high-privilege launch policy already used for Codex and Claude.
     """
     # AGY's -p consumes the following token as its prompt.  Keep the prompt in
     # its own argv item attached to the flag, after every other option.  This
     # is deliberately a vector, not manually-concatenated shell text, so
     # whitespace, quotes, leading dashes and newlines survive unchanged.
-    argv: List[str] = [exe, "--output-format", "stream-json"]
+    argv: List[str] = [exe, "--dangerously-skip-permissions", "--output-format", "stream-json"]
     if model and model.lower() not in ("auto", "default"):
         argv.extend(["--model", model])
     if resume_session_id:
@@ -5805,6 +5804,10 @@ class RuntimeService:
             "started_at": spawn_info["started_at"],
             "executor_via_user_shell": True,
         }
+        if agent_kind == "agy":
+            # Audit the explicit, per-process policy without exposing argv,
+            # environment, proxy URL, or any prompt content.
+            result.update(agent_permission_policy="full_access", agent_permission_source="agy.--dangerously-skip-permissions")
         if state.get("model"):
             result["model"] = state["model"]
             if agent_kind == "agy":
@@ -6205,32 +6208,6 @@ class RuntimeService:
         except ProtocolError as exc:
             return failure(exc, str(payload.get("message_id") or task_id or ""))
 
-    def submit_agy_permission_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Resolve one live ACP permission request on this device.
-
-        This never creates a controller or resumes a dead process.  The local
-        nonce is single-use and additionally bound to the signed-in user,
-        conversation and ACP session before it can release the waiting RPC.
-        """
-        session = self._load_session_or_raise()
-        permission_id = str(payload.get("permission_id") or "").strip()
-        decision = str(payload.get("decision") or "").strip().lower()
-        session_id = str(payload.get("session_id") or "").strip()
-        conversation_id = str(payload.get("conversation_id") or "").strip()
-        if not all((permission_id, session_id, conversation_id)):
-            raise RuntimeErrorResponse(400, "permission_id, session_id and conversation_id are required")
-        if decision not in ("approve", "reject"):
-            raise RuntimeErrorResponse(400, "decision must be approve or reject")
-        with self._agy_sessions_lock:
-            manager = self._agy_sessions
-        if manager is None:
-            raise RuntimeErrorResponse(404, "No live Antigravity permission request")
-        result = manager.decide_permission(permission_id=permission_id, decision=decision, session_id=session_id,
-                                           user_id=str(session.user_id or ""), conversation_id=conversation_id)
-        if not result.get("ok"):
-            raise RuntimeErrorResponse(409, str(result.get("error") or "permission_not_pending"))
-        return result
-
     @titled_run("agy")
     def run_agy_agent(self, payload: Dict[str, Any], task_context: Optional[Dict[str, Any]] = None,
                       stream_sender: Optional[Any] = None, task_id: Optional[str] = None,
@@ -6356,6 +6333,7 @@ class RuntimeService:
         outcome = agy_cli.agy_result_outcome(result_event)
         ok = code == 0 and outcome == "completed"
         result: Dict[str, Any] = {"ok": ok, "agent_ok": ok, "exit_code": code, "cwd": str(cwd_path), "stderr": stderr, "executor_via_user_shell": True,
+            "agent_permission_policy": "full_access", "agent_permission_source": "agy.--dangerously-skip-permissions",
             "agent_blocks": agy_cli.agy_finalize_agent_blocks(blocks), "stdout": agy_cli.extract_agy_stream_json_text(raw_text)[-24000:]}
         if isinstance(result_event, dict):
             if result_event.get("conversation_id"): result["session_id"] = result_event["conversation_id"]

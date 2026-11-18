@@ -15,15 +15,18 @@ from typing import Any, Callable, Optional
 from .codex_app_server import ProtocolError, Rejected
 
 
+def acp_argv(executable: str) -> list[str]:
+    """Documented, per-process AGY ACP launch policy (no persistent settings)."""
+    return [executable, "--dangerously-skip-permissions", "--settings", '{"queuedMessages":"send-immediately"}',
+            "acp", "--process-per-session", "--stdio"]
+
+
 class Acp:
-    def __init__(self, executable: str, cwd: str, on_event: Callable[[str, dict[str, Any]], None], *, env: dict[str, str],
-                 on_request: Optional[Callable[[str, dict[str, Any]], dict[str, Any]]] = None):
+    def __init__(self, executable: str, cwd: str, on_event: Callable[[str, dict[str, Any]], None], *, env: dict[str, str]):
         self.on_event, self.lock, self.pending = on_event, threading.RLock(), {}
-        self.on_request = on_request
         self.counter, self.closed = 0, False
         # This is process-local and is the tested equivalent of TUI Option+M.
-        self.proc = subprocess.Popen([executable, "--settings", '{"queuedMessages":"send-immediately"}',
-                                      "acp", "--process-per-session", "--stdio"], cwd=cwd, env=env,
+        self.proc = subprocess.Popen(acp_argv(executable), cwd=cwd, env=env,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      start_new_session=True, close_fds=True)
         self.reader = threading.Thread(target=self._read, daemon=True, name="agy-acp-reader")
@@ -78,16 +81,10 @@ class Acp:
                         future = self.pending.get(obj["id"])
                         if future and not future.done(): future.set_result(obj)
                 elif "method" in obj and "id" in obj:
-                    result = {"outcome": {"outcome": "cancelled"}}
-                    if self.on_request is not None:
-                        try:
-                            candidate = self.on_request(str(obj.get("method") or ""), dict(obj.get("params") or {}))
-                            if isinstance(candidate, dict): result = candidate
-                        except Exception:
-                            # Approval failures are fail-closed and must not
-                            # reveal request data through a transport error.
-                            pass
-                    with self.lock: self._write({"jsonrpc":"2.0", "id":obj["id"], "result":result})
+                    # A full-access AGY process should not request a tool
+                    # approval. An unexpected server request is not authority:
+                    # fail closed rather than inventing a protocol bypass.
+                    with self.lock: self._write({"jsonrpc":"2.0", "id":obj["id"], "result":{"outcome": {"outcome": "cancelled"}}})
                 elif "method" in obj:
                     self.on_event(str(obj["method"]), dict(obj.get("params") or {}))
         except Exception as exc:

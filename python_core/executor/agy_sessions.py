@@ -8,7 +8,7 @@ such a submission or starts a second writer for a legacy headless session.
 """
 from __future__ import annotations
 
-import hashlib, json, threading, time, uuid
+import hashlib, json, threading, time
 from pathlib import Path
 from typing import Any
 
@@ -30,8 +30,7 @@ class _Owner:
         self.messages: list[str] = []
         self.active_tools: set[str] = set()
         self.sequence = 0
-        self.rpc = manager.factory(manager.executable, cwd, self.event, env=manager.env,
-                                   on_request=self.request)
+        self.rpc = manager.factory(manager.executable, cwd, self.event, env=manager.env)
         params: dict[str, Any] = {"cwd": cwd, "mcpServers": []}
         if model: params["model"] = model
         if sid: params["sessionId"] = sid
@@ -65,66 +64,10 @@ class _Owner:
                         try: callback(text)
                         except Exception: pass
 
-    def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        if method != "session/request_permission":
-            return {"outcome": {"outcome": "cancelled"}}
-        return self.manager.wait_for_permission(self, params)
-
 class AgySessions:
     def __init__(self, executable: str, registry, root: Path, *, env: dict[str, str], factory=Acp):
         self.executable, self.registry, self.env, self.factory = executable, registry, env, factory
         self.ledger, self.lock, self.owners, self.callbacks = Ledger(root), threading.RLock(), {}, {}
-        self.permission_lock, self.permissions = threading.RLock(), {}
-
-    @staticmethod
-    def _permission_options(params: dict[str, Any]) -> tuple[str, str]:
-        options = params.get("options") if isinstance(params.get("options"), list) else []
-        allow = next((str(x.get("optionId") or "") for x in options if isinstance(x, dict) and str(x.get("kind") or "") == "allow_once"), "")
-        deny = next((str(x.get("optionId") or "") for x in options if isinstance(x, dict) and str(x.get("kind") or "") in {"reject_once", "deny_once"}), "")
-        return allow, deny
-
-    def wait_for_permission(self, owner: _Owner, params: dict[str, Any]) -> dict[str, Any]:
-        allow, deny = self._permission_options(params)
-        if not allow or not deny:
-            return {"outcome": {"outcome": "cancelled"}}
-        with owner.lock:
-            if owner.closed or not owner.subs:
-                return {"outcome": {"outcome": "cancelled"}}
-            sub = max(owner.subs.values(), key=lambda x: int(x.get("sequence") or 0))
-        request_id = uuid.uuid4().hex
-        event = threading.Event()
-        tool = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
-        title = str(tool.get("title") or tool.get("name") or "Antigravity 工具操作")[:300]
-        record = {"event": event, "decision": "", "allow": allow, "deny": deny,
-                  "session_id": owner.sid, "task_id": sub["task_id"],
-                  "user_id": str(sub["context"].get("user_id") or ""),
-                  "conversation_id": str(sub["context"].get("conversation_id") or ""),
-                  "created_at": time.time()}
-        with self.permission_lock: self.permissions[request_id] = record
-        pending = {"kind": "agy_permission", "permission_id": request_id, "session_id": owner.sid,
-                   "task_id": sub["task_id"], "action": title,
-                   "scope": "仅本次此工具操作；不会保存权限", "options": ["allow_once", "deny_once"]}
-        self.registry.update_task_fields(sub["task_id"], {"pending_question": pending}, reemit_started=True)
-        # The ACP reader waits only for this one request.  A timeout, disconnect,
-        # or missing UI is deny-by-default; decisions are never cached/replayed.
-        event.wait(300)
-        with self.permission_lock: current = self.permissions.pop(request_id, None)
-        if current is None or current.get("decision") != "approve":
-            return {"outcome": {"outcome": "selected", "optionId": deny}}
-        return {"outcome": {"outcome": "selected", "optionId": allow}}
-
-    def decide_permission(self, *, permission_id: str, decision: str, session_id: str,
-                          user_id: str, conversation_id: str) -> dict[str, Any]:
-        if decision not in {"approve", "reject"}: return {"ok": False, "error": "invalid_decision"}
-        with self.permission_lock:
-            record = self.permissions.get(permission_id)
-            if not record: return {"ok": False, "error": "permission_not_pending"}
-            if (record["session_id"] != session_id or record["user_id"] != user_id or
-                    record["conversation_id"] != conversation_id):
-                return {"ok": False, "error": "permission_scope_mismatch"}
-            record["decision"] = decision
-            record["event"].set()
-        return {"ok": True, "status": "approved" if decision == "approve" else "rejected"}
 
     def _result(self, sub: dict[str, Any], owner: _Owner, *, terminal: bool = False, response: str = "") -> dict[str, Any]:
         delivery = dict(sub["delivery"])
@@ -138,6 +81,7 @@ class AgySessions:
                 "configured_model_source": "agy.acp.session_new.models.currentModelId" if owner.model else None,
                 "actual_model": None, "actual_model_source": None, "actual_model_status": "pending", "pid": owner.rpc.pid,
                 "delivery": delivery, "execution_status": "completed" if completed else ("unknown" if terminal else "running"),
+                "agent_permission_policy": "full_access", "agent_permission_source": "agy.--dangerously-skip-permissions",
                 "stdout": response, "response": response,
                 "note": "已写入 ACP；上游未提供逐消息生效回执。" if not terminal else ("已收到同一最新 prompt 的最终 agent message。" if completed else "ACP 回合已结束，但无法按消息证明最终执行结果。")}
 

@@ -566,9 +566,6 @@ def build_handler(
                 if path == "/core/chat/safety/decision":
                     _json_response(self, 200, service.submit_sensitive_review_decision(payload))
                     return
-                if path == "/core/chat/agy/permission/decision":
-                    _json_response(self, 200, service.submit_agy_permission_decision(payload))
-                    return
                 if path == "/core/chat/ask/answer":
                     print("CORE_SERVER_DISPATCH_ASK_ANSWER", file=sys.stderr, flush=True)
                     _json_response(self, 200, service.submit_ask_answer(payload))

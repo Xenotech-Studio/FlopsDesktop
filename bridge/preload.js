@@ -319,8 +319,6 @@ contextBridge.exposeInMainWorld("flopsCore", {
   sendMessage: (payload) => ipcRenderer.invoke("core:chat:send", payload),
   cancelMessage: (payload) => ipcRenderer.invoke("core:chat:cancel", payload),
   submitSafetyDecision: (payload) => ipcRenderer.invoke("core:chat:safetyDecision", payload),
-  /** ACP Antigravity 单次工具授权；Core 校验本机 pending nonce/session/对话。 */
-  submitAgyPermissionDecision: (payload) => ipcRenderer.invoke("core:chat:agyPermissionDecision", payload),
   /** ask_user_question 答案回传（加密对话续起所需 k_conv_wire 由 core 现场附） */
   submitAskAnswer: (payload) => ipcRenderer.invoke("core:chat:askAnswer", payload),
   /** 「复制诊断资料」取某对话 K_conv 原始字节（base64）——桌面端 K_conv 只在 Core 缓存，

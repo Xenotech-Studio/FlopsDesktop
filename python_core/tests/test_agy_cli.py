@@ -24,7 +24,7 @@ def test_agy_print_prompt_is_one_attached_argv(prompt):
         exe="agy", model="model-x", resume_session_id="conversation-x", prompt=prompt,
     )
     assert argv == [
-        "agy", "--output-format", "stream-json", "--model", "model-x",
+        "agy", "--dangerously-skip-permissions", "--output-format", "stream-json", "--model", "model-x",
         "--conversation", "conversation-x", f"-p={prompt}",
     ]
     assert "-p" not in argv
@@ -104,6 +104,8 @@ def test_agy_sync_streams_final_text_and_returns_result_session(monkeypatch, tmp
     ])
     assert result["ok"] is True and result["session_id"] == "session-result"
     assert result["stdout"] == "final text" and streamed == ["final text"]
+    assert result["agent_permission_policy"] == "full_access"
+    assert result["agent_permission_source"] == "agy.--dangerously-skip-permissions"
     assert shlex.split(seen["command"])[-1] == "-p=  中文\n--keep this exact  "
     assert "中文" not in seen["log_command"] and "[redacted]" in seen["log_command"]
 
