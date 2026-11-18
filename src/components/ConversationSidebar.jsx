@@ -24,6 +24,7 @@ import { ChevronRight, FileText, Folder, MessageSquare, Pencil, Search, Trash2, 
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
 import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
 import DeleteConversationModal from './DeleteConversationModal.jsx';
+import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
 import './conversation-sidebar.css';
 
 const serverBaseOf = (session) =>
@@ -33,17 +34,9 @@ const serverBaseOf = (session) =>
 const normAssignId = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
 const formatTime = (ts) => {
-    if (!ts) return '';
-    try {
-        return new Date(ts).toLocaleString('zh-CN', {
-            month: 'short',
-            day: 'numeric',
-            hour: '2-digit',
-            minute: '2-digit',
-        });
-    } catch {
-        return '';
-    }
+    return formatUserDateTime(ts, {
+        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    });
 };
 
 /** 把 title 中匹配 query 的片段包成 <mark> 高亮（大小写不敏感、可命中多处） */
@@ -347,7 +340,7 @@ function ConversationSidebar({
     const sortedHistory = useMemo(() => {
         const list = [...historyList];
         list.sort(
-            (a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime(),
+            (a, b) => userInstantEpoch(b.updated_at) - userInstantEpoch(a.updated_at),
         );
         return list;
     }, [historyList]);

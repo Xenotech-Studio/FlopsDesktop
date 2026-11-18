@@ -1,3 +1,5 @@
+import { userInstantParts } from './userTime.js';
+
 const SOURCES = {
   platform_query: '平台查询（供应商目录）',
   provider: '供应商目录', node: '节点上报', admin: '管理员设置',
@@ -13,11 +15,12 @@ export function formatContextTokens(tokens) {
 /** queried_at is Unix seconds supplied in this model's metadata, never client load time. */
 export function formatContextQueryTime(queriedAt, now = new Date()) {
   if (typeof queriedAt !== 'number' || !Number.isFinite(queriedAt) || queriedAt <= 0) return '时间未记录';
-  const date = new Date(queriedAt * 1000);
-  if (!Number.isFinite(date.getTime())) return '时间未记录';
+  const date = userInstantParts(queriedAt);
+  const current = userInstantParts(now);
+  if (!date || !current) return '时间未记录';
   const pad = value => String(value).padStart(2, '0');
-  const year = date.getFullYear() === now.getFullYear() ? '' : `${pad(date.getFullYear() % 100)}-`;
-  return `${year}${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const year = date.year === current.year ? '' : `${pad(date.year % 100)}-`;
+  return `${year}${pad(date.month)}-${pad(date.day)} ${pad(date.hour)}:${pad(date.minute)}`;
 }
 
 export function modelContextWindow(config, modelId, now = new Date()) {

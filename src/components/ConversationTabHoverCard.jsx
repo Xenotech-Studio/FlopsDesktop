@@ -1,21 +1,19 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
+import { formatUserDateTime, parseUserInstantEpoch } from "../utils/userTime.js";
 
 function formatLastActive(iso) {
-  if (!iso) return "暂无活动记录";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "暂无活动记录";
-  return date.toLocaleString("zh-CN", {
+  return formatUserDateTime(iso, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
-  });
+  }) || "暂无活动记录";
 }
 
 function formatTaskElapsed(startedAt, now) {
-  const start = Date.parse(String(startedAt || ""));
+  const start = parseUserInstantEpoch(startedAt);
   if (Number.isNaN(start)) return "运行中";
   const seconds = Math.max(0, Math.floor((now - start) / 1000));
   if (seconds < 60) return `已运行 ${seconds} 秒`;

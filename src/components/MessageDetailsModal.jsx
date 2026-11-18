@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useEscClaim } from '../lib/escClaimRegistry.js';
 import { backdropDismiss } from '../utils/backdropDismiss.js';
+import { formatUserDateTime } from '../utils/userTime.js';
 import './MessageDetailsModal.css';
 
 /** 消息文本：assistant 用 content 字符串；user content 可能是多模态数组（取 text 部分 + 标注图片数）。 */
@@ -269,7 +270,7 @@ export default function MessageDetailsModal({ open, onClose, message }) {
                 {meta.timestamp ? (
                   <>
                     <dt>发送时间</dt>
-                    <dd>{new Date(meta.timestamp).toLocaleString('zh-CN')}</dd>
+                    <dd>{formatUserDateTime(meta.timestamp) || String(meta.timestamp)}</dd>
                   </>
                 ) : null}
                 {meta.device_id ? (

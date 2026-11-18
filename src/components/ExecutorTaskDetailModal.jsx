@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
 import { Loader2, CheckCircle2, AlertCircle, Monitor } from "lucide-react";
+import { formatUserDateTime } from "../utils/userTime.js";
 import "./ExecutorTaskDetailModal.css";
 
 const POLL_INTERVAL_MS = 3000;
@@ -25,17 +26,6 @@ function computeRuntimeSeconds(task) {
     return Math.max(0, Date.now() / 1000 - started);
   }
   return NaN;
-}
-
-function formatTs(iso) {
-  if (!iso) return "";
-  try {
-    const t = new Date(iso).getTime();
-    if (!Number.isFinite(t)) return "";
-    return new Date(iso).toLocaleString("zh-CN");
-  } catch {
-    return "";
-  }
 }
 
 function formatBytes(n) {
@@ -235,11 +225,11 @@ export default function ExecutorTaskDetailModal({
               <code className="exec-task-detail-mono">{String(task?.cwd || "") || "—"}</code>
             </dd>
             <dt>启动</dt>
-            <dd>{formatTs(task?.started_at) || "—"}</dd>
+            <dd>{formatUserDateTime(task?.started_at) || "—"}</dd>
             {task?.ended_at ? (
               <>
                 <dt>结束</dt>
-                <dd>{formatTs(task.ended_at)}</dd>
+                <dd>{formatUserDateTime(task.ended_at)}</dd>
               </>
             ) : null}
             <dt>任务 ID</dt>

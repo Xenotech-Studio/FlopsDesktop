@@ -25,6 +25,7 @@ import {
 } from '../lib/flowdocFeishuApi.js';
 import { lsGet, lsSet } from '../lib/localSettings.js';
 import { backdropDismiss } from '../utils/backdropDismiss.js';
+import { formatUserDateTime } from '../utils/userTime.js';
 import './FeishuSyncModal.css';
 
 const _COMPRESS_PREF_KEY = 'flowdoc.feishu.compressPref'; // '' 每次问 | 'always' | 'never'
@@ -33,12 +34,7 @@ const _COMPRESS_PREF_KEY = 'flowdoc.feishu.compressPref'; // '' 每次问 | 'alw
 const FEISHU_REDIRECT_URI = 'https://doc.xenotech.studio/api/feishu/oauth/callback';
 
 function fmtTime(ts) {
-  if (!ts) return '—';
-  try {
-    return new Date(ts * 1000).toLocaleString();
-  } catch {
-    return String(ts);
-  }
+  return formatUserDateTime(ts) || (ts ? String(ts) : '—');
 }
 const STATUS_LABEL = { ok: '已同步', syncing: '同步中', error: '失败', never: '未同步' };
 

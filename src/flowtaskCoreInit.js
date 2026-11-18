@@ -19,29 +19,20 @@ import {
     getClientInstanceId,
 } from './flowtask-core';
 import { lsGet, lsSet, lsRemove } from './lib/localSettings.js';
+import { getUserTimeZone, setUserTimeZone } from './utils/timeZoneState.js';
+import { configureFlowdocTimeZoneGetter } from './flowdoc-editor-core/timePolicy.js';
+
+configureFlowdocTimeZoneGetter(getUserTimeZone);
 
 /** 由渲染层（TaskPlanningTab effect）在 session 变化时回填 */
 let _session = null;
-const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
-let _timeZone = DEFAULT_TIME_ZONE;
-
-function normalizeTimeZone(value) {
-    const raw = String(value || '').trim();
-    if (!raw) return DEFAULT_TIME_ZONE;
-    try {
-        return new Intl.DateTimeFormat('en-US', { timeZone: raw }).resolvedOptions().timeZone || raw;
-    } catch {
-        return DEFAULT_TIME_ZONE;
-    }
-}
-
 /** Identity-scoped setting supplied by the authenticated desktop shell. */
 export function setFlowtaskTimeZone(value) {
-    _timeZone = normalizeTimeZone(value);
+    setUserTimeZone(value);
 }
 
 export function getFlowtaskTimeZone() {
-    return _timeZone;
+    return getUserTimeZone();
 }
 
 export function setFlowtaskSession(session) {
@@ -61,7 +52,7 @@ const buildAuthHeaders = (session = _session) => {
     const dev = String(session?.device_id || '').trim();
     const headers = {
         'X-Client-Instance-Id': getClientInstanceId(),
-        'X-Flops-Time-Zone': _timeZone,
+        'X-Flops-Time-Zone': getUserTimeZone(),
     };
     if (tok) headers.Authorization = `Bearer ${tok}`;
     if (dev) headers['X-Flops-Device-Id'] = dev;
@@ -437,7 +428,7 @@ configureFlowTaskCore({
     getAuthHeaders: buildAuthHeaders,
     getAuthParams,
     getUserId: () => (_session?.user_id ? String(_session.user_id) : null),
-    getTimeZone: () => _timeZone,
+    getTimeZone: getUserTimeZone,
     getMutationHeaders,
     peekUserInfo,
     requestUserInfo,

@@ -6,6 +6,7 @@ import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "../utils
 import { buildAuthHeaders, fetchUserProjects } from "../flowtaskCoreInit.js";
 import { decryptConvListTitles } from "../lib/convTitleDecrypt.js";
 import { lsGet, lsGetJSON, lsSet, lsSetJSON, LS_KEYS } from "../lib/localSettings.js";
+import { formatUserDateTime, userInstantEpoch } from "../utils/userTime.js";
 import "./project-chat-dock.css";
 
 const DEFAULT_WIDTH_PX = 440;
@@ -52,10 +53,7 @@ function readPersistedOpenConvs(storageKey) {
 }
 
 function formatConvTime(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleString("zh-CN", {
+  return formatUserDateTime(iso, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -420,7 +418,7 @@ export default function ProjectChatDock({
 
   const filteredConvs = useMemo(() => {
     const list = [...(convs || [])].sort(
-      (a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime(),
+      (a, b) => userInstantEpoch(b.updated_at) - userInstantEpoch(a.updated_at),
     );
     const q = search.trim().toLowerCase();
     if (!q) return list;

@@ -340,7 +340,15 @@ function App() {
    *  后端 layout-preferences.tts_autoplay 为准（跨端同步），localStorage 仅启动缓存。默认关闭。 */
   const [ttsAutoplay, setTtsAutoplay] = useState(() => readCachedTtsAutoplay());
   /** IANA timezone belongs to the authenticated user, never this Electron process. */
-  const [timeZone, setTimeZone] = useState(DEFAULT_TIME_ZONE);
+  const timeZoneIdentity = session
+    ? `${String(session.server_base_url || "")}\0${String(session.user_id || "")}`
+    : "";
+  const [timeZoneRecord, setTimeZoneRecord] = useState({ identity: "", value: DEFAULT_TIME_ZONE });
+  const timeZoneIdentityRef = useRef(timeZoneIdentity);
+  timeZoneIdentityRef.current = timeZoneIdentity;
+  const timeZone = timeZoneRecord.identity === timeZoneIdentity
+    ? timeZoneRecord.value
+    : DEFAULT_TIME_ZONE;
   setFlowtaskTimeZone(timeZone);
   /** /models/config.model_thinking_strengths：每个 model_id → 支持的思考强度档列表 */
   const [modelThinkingStrengths, setModelThinkingStrengths] = useState({});
@@ -911,27 +919,32 @@ function App() {
     const base = String(session?.server_base_url || "").trim().replace(/\/$/, "");
     const token = String(session?.access_token || "").trim();
     if (!base || !token) {
-      setTimeZone(DEFAULT_TIME_ZONE);
+      setTimeZoneRecord({ identity: "", value: DEFAULT_TIME_ZONE });
       setFlowtaskTimeZone(DEFAULT_TIME_ZONE);
       return undefined;
     }
     let cancelled = false;
+    setTimeZoneRecord((previous) => (
+      previous.identity === timeZoneIdentity
+        ? previous
+        : { identity: timeZoneIdentity, value: DEFAULT_TIME_ZONE }
+    ));
     fetch(`${base}/api/user/timezone`, { headers: { Authorization: `Bearer ${token}` } })
       .then((response) => (response.ok ? response.json() : null))
       .then((data) => {
-        if (cancelled) return;
+        if (cancelled || timeZoneIdentityRef.current !== timeZoneIdentity) return;
         const next = normalizeTimeZone(data?.time_zone ?? data?.timeZone) || DEFAULT_TIME_ZONE;
-        setTimeZone(next);
+        setTimeZoneRecord({ identity: timeZoneIdentity, value: next });
         setFlowtaskTimeZone(next);
       })
       .catch(() => {
-        if (!cancelled) {
-          setTimeZone(DEFAULT_TIME_ZONE);
+        if (!cancelled && timeZoneIdentityRef.current === timeZoneIdentity) {
+          setTimeZoneRecord({ identity: timeZoneIdentity, value: DEFAULT_TIME_ZONE });
           setFlowtaskTimeZone(DEFAULT_TIME_ZONE);
         }
       });
     return () => { cancelled = true; };
-  }, [session?.server_base_url, session?.access_token]);
+  }, [session?.server_base_url, session?.access_token, timeZoneIdentity]);
 
   const handleTimeZoneChange = useCallback(async (value) => {
     const next = normalizeTimeZone(value);
@@ -940,7 +953,8 @@ function App() {
     const token = String(session?.access_token || "").trim();
     if (!base || !token) throw new Error("登录状态不可用，无法保存时区。");
     const previous = timeZone;
-    setTimeZone(next);
+    const requestIdentity = timeZoneIdentity;
+    setTimeZoneRecord({ identity: requestIdentity, value: next });
     setFlowtaskTimeZone(next);
     try {
       const response = await fetch(`${base}/api/user/timezone`, {
@@ -954,15 +968,19 @@ function App() {
       }
       const data = await response.json();
       const saved = normalizeTimeZone(data?.time_zone ?? data?.timeZone) || next;
-      setTimeZone(saved);
-      setFlowtaskTimeZone(saved);
+      if (timeZoneIdentityRef.current === requestIdentity) {
+        setTimeZoneRecord({ identity: requestIdentity, value: saved });
+        setFlowtaskTimeZone(saved);
+      }
       return saved;
     } catch (error) {
-      setTimeZone(previous);
-      setFlowtaskTimeZone(previous);
+      if (timeZoneIdentityRef.current === requestIdentity) {
+        setTimeZoneRecord({ identity: requestIdentity, value: previous });
+        setFlowtaskTimeZone(previous);
+      }
       throw error;
     }
-  }, [session?.server_base_url, session?.access_token, timeZone]);
+  }, [session?.server_base_url, session?.access_token, timeZone, timeZoneIdentity]);
 
   useEffect(() => {
     if (activeTab !== "settings" || activeSettingsSection !== "usage" || !session) return;

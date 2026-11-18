@@ -21,6 +21,7 @@ import { buildAuthHeaders } from '../flowtaskCoreInit.js';
 import { decryptConvListTitles } from '../lib/convTitleDecrypt.js';
 import ProjectFolderModal from './ProjectFolderModal.jsx';
 import { ProjectGraphPanel } from './ProjectGraphPanel.jsx';
+import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
 import './projects-tab.css';
 
 const serverBaseOf = (session) =>
@@ -51,7 +52,10 @@ function ProjectInfoPanel({ project }) {
                 {lastEdit != null && String(lastEdit).trim() ? (
                     <>
                         <dt>最近编辑</dt>
-                        <dd>{String(lastEdit)}</dd>
+                        <dd>{formatUserDateTime(lastEdit, {
+                            year: 'numeric', month: 'short', day: 'numeric',
+                            hour: '2-digit', minute: '2-digit',
+                        }) || String(lastEdit)}</dd>
                     </>
                 ) : null}
                 {members.length > 0 ? (
@@ -92,14 +96,9 @@ function renderConversationListItem(c, onOpen) {
                 <MessageSquare size={16} strokeWidth={2} aria-hidden className="projects-tab-conv-icon" />
                 <span className="projects-tab-conv-title">{c.title || '新对话'}</span>
                 <span className="projects-tab-conv-time">
-                    {c.updated_at
-                        ? new Date(c.updated_at).toLocaleString('zh-CN', {
-                              month: 'short',
-                              day: 'numeric',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                          })
-                        : ''}
+                    {formatUserDateTime(c.updated_at, {
+                        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+                    })}
                 </span>
             </button>
         </li>
@@ -171,8 +170,8 @@ function ProjectChatPanel({ project, projectId, session, onOpenConversation }) {
     const sortedConversations = useMemo(() => {
         const list = [...conversations];
         list.sort((a, b) => {
-            const ta = new Date(a.updated_at || 0).getTime();
-            const tb = new Date(b.updated_at || 0).getTime();
+            const ta = userInstantEpoch(a.updated_at);
+            const tb = userInstantEpoch(b.updated_at);
             return tb - ta;
         });
         return list;
