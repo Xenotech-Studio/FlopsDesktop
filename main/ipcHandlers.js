@@ -722,6 +722,12 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     }),
   );
+  ipcMain.handle("core:chat:agyPermissionDecision", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/chat/agy/permission/decision", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
   ipcMain.handle("core:chat:askAnswer", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/chat/ask/answer", {
       method: "POST",

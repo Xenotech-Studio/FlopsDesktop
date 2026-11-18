@@ -10,14 +10,16 @@ from concurrent.futures import Future
 import json
 import subprocess
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from .codex_app_server import ProtocolError, Rejected
 
 
 class Acp:
-    def __init__(self, executable: str, cwd: str, on_event: Callable[[str, dict[str, Any]], None], *, env: dict[str, str]):
+    def __init__(self, executable: str, cwd: str, on_event: Callable[[str, dict[str, Any]], None], *, env: dict[str, str],
+                 on_request: Optional[Callable[[str, dict[str, Any]], dict[str, Any]]] = None):
         self.on_event, self.lock, self.pending = on_event, threading.RLock(), {}
+        self.on_request = on_request
         self.counter, self.closed = 0, False
         # This is process-local and is the tested equivalent of TUI Option+M.
         self.proc = subprocess.Popen([executable, "--settings", '{"queuedMessages":"send-immediately"}',
@@ -76,12 +78,16 @@ class Acp:
                         future = self.pending.get(obj["id"])
                         if future and not future.done(): future.set_result(obj)
                 elif "method" in obj and "id" in obj:
-                    # Never approve an interactive permission request headlessly.
-                    # ACP's own outcome vocabulary lets AGY render this as an
-                    # explicit denial instead of mistaking a client-method error
-                    # for a transport failure. A future approval bridge must
-                    # replace this with a user-selected option, never auto-allow.
-                    with self.lock: self._write({"jsonrpc":"2.0", "id":obj["id"], "result":{"outcome":{"outcome":"cancelled"}}})
+                    result = {"outcome": {"outcome": "cancelled"}}
+                    if self.on_request is not None:
+                        try:
+                            candidate = self.on_request(str(obj.get("method") or ""), dict(obj.get("params") or {}))
+                            if isinstance(candidate, dict): result = candidate
+                        except Exception:
+                            # Approval failures are fail-closed and must not
+                            # reveal request data through a transport error.
+                            pass
+                    with self.lock: self._write({"jsonrpc":"2.0", "id":obj["id"], "result":result})
                 elif "method" in obj:
                     self.on_event(str(obj["method"]), dict(obj.get("params") or {}))
         except Exception as exc:

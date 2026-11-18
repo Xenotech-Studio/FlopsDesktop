@@ -6205,6 +6205,32 @@ class RuntimeService:
         except ProtocolError as exc:
             return failure(exc, str(payload.get("message_id") or task_id or ""))
 
+    def submit_agy_permission_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve one live ACP permission request on this device.
+
+        This never creates a controller or resumes a dead process.  The local
+        nonce is single-use and additionally bound to the signed-in user,
+        conversation and ACP session before it can release the waiting RPC.
+        """
+        session = self._load_session_or_raise()
+        permission_id = str(payload.get("permission_id") or "").strip()
+        decision = str(payload.get("decision") or "").strip().lower()
+        session_id = str(payload.get("session_id") or "").strip()
+        conversation_id = str(payload.get("conversation_id") or "").strip()
+        if not all((permission_id, session_id, conversation_id)):
+            raise RuntimeErrorResponse(400, "permission_id, session_id and conversation_id are required")
+        if decision not in ("approve", "reject"):
+            raise RuntimeErrorResponse(400, "decision must be approve or reject")
+        with self._agy_sessions_lock:
+            manager = self._agy_sessions
+        if manager is None:
+            raise RuntimeErrorResponse(404, "No live Antigravity permission request")
+        result = manager.decide_permission(permission_id=permission_id, decision=decision, session_id=session_id,
+                                           user_id=str(session.user_id or ""), conversation_id=conversation_id)
+        if not result.get("ok"):
+            raise RuntimeErrorResponse(409, str(result.get("error") or "permission_not_pending"))
+        return result
+
     @titled_run("agy")
     def run_agy_agent(self, payload: Dict[str, Any], task_context: Optional[Dict[str, Any]] = None,
                       stream_sender: Optional[Any] = None, task_id: Optional[str] = None,
