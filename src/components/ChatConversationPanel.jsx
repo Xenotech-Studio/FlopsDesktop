@@ -15,6 +15,7 @@ import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
 import {
   MANUAL_COMPACTION_UNKNOWN_MESSAGE,
   manualCompactionStatusForUi,
+  normalizeManualCompactionStatusPayload,
   resolveManualCompactionPost,
 } from "../utils/manualCompactionStatus.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
@@ -5319,6 +5320,7 @@ function ChatConversationPanel({
     let timer = null;
 
     const applyStatus = (payload) => {
+      payload = normalizeManualCompactionStatusPayload(payload, cid);
       const next = manualCompactionStatusForUi(payload);
       setManualCompactByConv((prev) => {
         if (disposed) return prev;
@@ -5348,6 +5350,7 @@ function ChatConversationPanel({
         } else {
           throw new Error("桌面核心服务未就绪");
         }
+        payload = normalizeManualCompactionStatusPayload(payload, cid);
         if (disposed) return;
         const next = applyStatus(payload);
         if (next?.state === "running") {
@@ -5476,7 +5479,8 @@ function ChatConversationPanel({
         },
         readStatus: async () => {
           if (coreApi && typeof coreApi.getCompactionStatus === "function") {
-            return coreApi.getCompactionStatus({ conversation_id: cid });
+            const payload = await coreApi.getCompactionStatus({ conversation_id: cid });
+            return normalizeManualCompactionStatusPayload(payload, cid);
           }
           if (coreApi?.runtimeBaseUrl) {
             const response = await fetchRuntimeCoreOrV1(
@@ -5487,7 +5491,7 @@ function ChatConversationPanel({
             if (!response.ok) {
               throw new Error(`压缩状态查询失败（HTTP ${response.status}）`);
             }
-            return payload;
+            return normalizeManualCompactionStatusPayload(payload, cid);
           }
           throw new Error("桌面核心服务未就绪");
         },

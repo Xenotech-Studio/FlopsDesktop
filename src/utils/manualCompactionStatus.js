@@ -12,6 +12,23 @@ function isRecognizedPayload(payload) {
   );
 }
 
+/**
+ * Older long-lived Desktop Core processes route the status GET through the
+ * generic conversation reader and wrap the server payload as `conversation`.
+ * Accept that observed compatibility shape, but never unwrap a different
+ * conversation when the caller knows which id it requested.
+ */
+export function normalizeManualCompactionStatusPayload(payload, expectedConversationId = "") {
+  if (!payload || typeof payload !== "object" || isRecognizedPayload(payload)) return payload;
+  const nested = payload.conversation;
+  if (!nested || typeof nested !== "object" || !isRecognizedPayload(nested)) return payload;
+
+  const expected = String(expectedConversationId || "").trim();
+  const actual = String(nested.conversation_id || "").trim();
+  if (expected && actual !== expected) return payload;
+  return nested;
+}
+
 function unknownResult(message = MANUAL_COMPACTION_UNKNOWN_MESSAGE) {
   return {
     ok: false,

@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   MANUAL_COMPACTION_UNKNOWN_MESSAGE,
   manualCompactionStatusForUi,
+  normalizeManualCompactionStatusPayload,
   resolveManualCompactionPost,
 } from "./manualCompactionStatus.js";
 
@@ -32,6 +33,29 @@ test("keeps duplicate conflict busy and unknown explicit", () => {
     state: "error",
     message: MANUAL_COMPACTION_UNKNOWN_MESSAGE,
   });
+});
+
+test("unwraps the observed legacy Core status envelope only for the requested conversation", () => {
+  const legacy = {
+    ok: true,
+    conversation: {
+      ok: true,
+      compacted: true,
+      status: "compacted",
+      code: "ok",
+      conversation_id: "conv-1",
+      current_generation: 2,
+    },
+    child_keys_cached: 0,
+  };
+
+  assert.equal(normalizeManualCompactionStatusPayload(legacy, "conv-1"), legacy.conversation);
+  assert.equal(normalizeManualCompactionStatusPayload(legacy, "conv-2"), legacy);
+  assert.deepEqual(manualCompactionStatusForUi(normalizeManualCompactionStatusPayload(legacy, "conv-1")), {
+    state: "compacted",
+    message: "已完成上下文压缩（第 2 代）",
+  });
+  assert.equal(manualCompactionStatusForUi(normalizeManualCompactionStatusPayload(legacy, "conv-2")).state, "error");
 });
 
 test("reconciles 5xx, network errors, cancellation, and malformed POST results through GET", async () => {
