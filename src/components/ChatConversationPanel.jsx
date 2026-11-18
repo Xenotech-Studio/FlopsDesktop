@@ -12,7 +12,11 @@ import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueue
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
-import { manualCompactionStatusForUi } from "../utils/manualCompactionStatus.js";
+import {
+  MANUAL_COMPACTION_UNKNOWN_MESSAGE,
+  manualCompactionStatusForUi,
+  resolveManualCompactionPost,
+} from "../utils/manualCompactionStatus.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import {
   UsageHoverTooltip,
@@ -5443,34 +5447,60 @@ function ChatConversationPanel({
       [cid]: { state: "running", message: "正在压缩当前对话上下文…" },
     }));
     try {
-      let res = null;
-      if (coreApi && typeof coreApi.compactConversation === "function") {
-        res = await coreApi.compactConversation({ conversation_id: cid });
-      } else if (coreApi?.runtimeBaseUrl) {
-        const httpRes = await fetchRuntimeCoreOrV1(
-          coreApi.runtimeBaseUrl,
-          `/core/chat/conversations/${encodeURIComponent(cid)}/compact`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({}),
-          },
-        );
-        res = await httpRes.json().catch(() => null);
-        if (!httpRes.ok && (!res || typeof res !== "object")) {
-          throw new Error(`请求失败（HTTP ${httpRes.status}）`);
-        }
-      } else {
-        throw new Error("桌面核心服务未就绪");
-      }
+      const resolved = await resolveManualCompactionPost({
+        submit: async () => {
+          if (coreApi && typeof coreApi.compactConversation === "function") {
+            const payload = await coreApi.compactConversation({ conversation_id: cid });
+            const status = Number(payload?.http_status);
+            return {
+              httpStatus: Number.isFinite(status) ? status : 200,
+              payload,
+            };
+          }
+          if (coreApi?.runtimeBaseUrl) {
+            const response = await fetchRuntimeCoreOrV1(
+              coreApi.runtimeBaseUrl,
+              `/core/chat/conversations/${encodeURIComponent(cid)}/compact`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({}),
+              },
+            );
+            return {
+              httpStatus: response.status,
+              payload: await response.json().catch(() => null),
+            };
+          }
+          throw new Error("桌面核心服务未就绪");
+        },
+        readStatus: async () => {
+          if (coreApi && typeof coreApi.getCompactionStatus === "function") {
+            return coreApi.getCompactionStatus({ conversation_id: cid });
+          }
+          if (coreApi?.runtimeBaseUrl) {
+            const response = await fetchRuntimeCoreOrV1(
+              coreApi.runtimeBaseUrl,
+              `/core/chat/conversations/${encodeURIComponent(cid)}/compact`,
+            );
+            const payload = await response.json().catch(() => null);
+            if (!response.ok) {
+              throw new Error(`压缩状态查询失败（HTTP ${response.status}）`);
+            }
+            return payload;
+          }
+          throw new Error("桌面核心服务未就绪");
+        },
+      });
+      const res = resolved.payload;
 
       if (res && res.compacted === true) {
-        const nextAid =
-          typeof res.active_context_summary_id === "string" && res.active_context_summary_id.trim()
-            ? res.active_context_summary_id.trim()
-            : null;
+        const activeSummaryRaw = res.active_context_summary_id ?? res.current_active_context_summary_id;
+        const nextAid = typeof activeSummaryRaw === "string" && activeSummaryRaw.trim()
+          ? activeSummaryRaw.trim()
+          : null;
         if (activePanelIdForCompactRef.current === cid) {
-          setActiveContextSummaryId(nextAid);
+          if (nextAid) setActiveContextSummaryId(nextAid);
           if (Array.isArray(res.context_summaries)) {
             setContextSummaries(res.context_summaries);
           }
@@ -5482,46 +5512,57 @@ function ChatConversationPanel({
             });
           }
         }
-        const genNote = Number.isInteger(res.generation) ? `（第 ${res.generation} 代）` : "";
+        const generation = Number.isInteger(res.generation) ? res.generation : res.current_generation;
+        const genNote = Number.isInteger(generation) ? `（第 ${generation} 代）` : "";
         setManualCompactByConv((prev) => ({
           ...prev,
           [cid]: { state: "compacted", message: `已完成上下文压缩${genNote}` },
         }));
-      } else if (res && res.status === "noop") {
-        setManualCompactByConv((prev) => ({
-          ...prev,
-          [cid]: {
-            state: "noop",
-            message: String(res.message || res.detail || "当前对话暂无可压缩的历史内容"),
-          },
-        }));
-      } else if (res && res.code === "compaction_in_progress") {
-        setManualCompactByConv((prev) => ({
-          ...prev,
-          [cid]: manualCompactionStatusForUi(res),
-        }));
-        setManualCompactMonitorNonce((value) => value + 1);
+        if (
+          (resolved.source !== "post" || res.display_data_complete === false) &&
+          typeof coreApi?.getConversationMeta === "function"
+        ) {
+          try {
+            const metaResult = await coreApi.getConversationMeta(cid);
+            const conv = metaResult?.conversation;
+            if (activePanelIdForCompactRef.current === cid && conv && typeof conv === "object") {
+              setActiveContextSummaryId(
+                typeof conv.active_context_summary_id === "string" && conv.active_context_summary_id.trim()
+                  ? conv.active_context_summary_id.trim()
+                  : nextAid,
+              );
+              setContextSummaries(Array.isArray(conv.context_summaries) ? conv.context_summaries : []);
+              acceptContextUsageGet(cid, conv);
+            }
+          } catch {
+            // Core success remains authoritative; a later refresh can refill display-only data.
+          }
+        }
       } else {
+        const next = manualCompactionStatusForUi(res) || {
+          state: "error",
+          message: MANUAL_COMPACTION_UNKNOWN_MESSAGE,
+        };
         setManualCompactByConv((prev) => ({
           ...prev,
-          [cid]: {
-            state: "error",
-            message: String(res?.message || res?.detail || "上下文压缩失败，已保留原状态"),
-          },
+          [cid]: next,
         }));
+        if (next.state === "running") {
+          setManualCompactMonitorNonce((value) => value + 1);
+        }
       }
-    } catch (err) {
+    } catch {
       setManualCompactByConv((prev) => ({
         ...prev,
         [cid]: {
           state: "error",
-          message: String(err?.message || err || "上下文压缩失败"),
+          message: MANUAL_COMPACTION_UNKNOWN_MESSAGE,
         },
       }));
     } finally {
       manualCompactInflightRef.current.delete(cid);
     }
-  }, [panelId, manualCompactControl.canCompact, coreApi, contextUsage]);
+  }, [panelId, manualCompactControl.canCompact, coreApi, contextUsage, acceptContextUsageGet]);
 
   const handlePickFlowDocRef = useCallback(
     (payload) => {
