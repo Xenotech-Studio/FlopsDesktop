@@ -193,6 +193,7 @@ import {
 import { mountWorkspaceTabBadges } from "../utils/workspaceTabBadges.js";
 import { isMac } from "../../main/shortcuts.mjs";
 import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseNavDigit } from "../utils/navModifiers.js";
+import { composerInterjectionKeyAction } from "../utils/composerInterjectionShortcut.mjs";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
@@ -7708,7 +7709,7 @@ function ChatConversationPanel({
       /* ignore：复制失败静默 */
     }
   }, []);
-  /** streaming 期间 Cmd/Ctrl+Enter：把 composer 内容 enqueue 入队后立刻 inject 穿插进当前 run，
+  /** streaming 期间 Windows Alt+Enter / macOS Command+Enter：把 composer 内容 enqueue 入队后立刻 inject 穿插进当前 run，
    *  而非普通 Enter 的「入队等续发」。乐观直接钉在流式末尾（不走待发队列 UI）。 */
   const enqueueAndInject = useCallback(async () => {
     const id = String(panelId || "").trim();
@@ -7765,19 +7766,15 @@ function ChatConversationPanel({
       onError?.(e?.message || String(e));
     }
   }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds]);
-  /** composer 键盘处理：区分 streaming 期间的 Enter（入队等续发）与 Cmd/Ctrl+Enter（立刻穿插）。
-   *  仅拦截 streaming 期间的 Cmd/Ctrl+Enter；其余按键交回 composer 默认处理（普通 Enter 行为不变）。 */
+  /** composer 键盘处理：区分 streaming 期间的 Enter（入队等续发）与平台穿插键。
+   *  仅拦截 Windows Alt+Enter / macOS Command+Enter（Linux 保持原 Mod+Enter）；其余按键交回 composer。 */
   const handleComposerKeyDown = useCallback(
     (e) => {
-      if (
-        e.key === "Enter" &&
-        (e.metaKey || e.ctrlKey) &&
-        !e.shiftKey &&
-        loading &&
-        String(panelId || "").trim()
-      ) {
+      if (loading && String(panelId || "").trim()) {
+        const action = composerInterjectionKeyAction(e);
+        if (!action) return;
         e.preventDefault(); // composer 见 defaultPrevented 即跳过普通 Enter → onSend 入队路径
-        void enqueueAndInject();
+        if (action === "trigger") void enqueueAndInject();
       }
     },
     [loading, panelId, enqueueAndInject],

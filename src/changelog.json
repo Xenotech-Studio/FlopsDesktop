@@ -192,7 +192,7 @@
     "version": "0.1.3",
     "date": "2026-07-01",
     "changes": [
-      "预发送与插队发送：agent 工作时可入队待发或 Cmd+Enter 立刻穿插进当前对话"
+      "预发送与插队发送：agent 工作时可入队待发，或用 Windows Alt+Enter / macOS Command+Enter 立刻穿插进当前对话"
     ]
   },
   {

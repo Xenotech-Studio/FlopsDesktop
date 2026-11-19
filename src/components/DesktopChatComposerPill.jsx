@@ -154,7 +154,7 @@ function DesktopChatComposerPill({
   }, []);
 
   // 斜杠菜单打开时拦截导航键；未打开（或非导航键）时透传给宿主的 onComposerKeyDown。
-  // Cmd/Ctrl+Enter 不在选中分支内 → 让 send_queue 穿插路径继续走宿主 handler，两者不冲突。
+  // 平台穿插键不在选中分支内 → 让 send_queue 穿插路径继续走宿主 handler，两者不冲突。
   const handleComposerKeyDownWithSlash = useCallback(
     (e) => {
       if (slashMenuOpen) {
@@ -181,8 +181,8 @@ function DesktopChatComposerPill({
           setSlashMenuOpen(false);
           return;
         }
-        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
-          // Tab / Enter（无 shift、无 Cmd/Ctrl）= 选中当前高亮项；preventDefault 同时阻止 composer 默认的 Enter→send
+        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey)) {
+          // Tab / Enter（无修饰键）= 选中当前高亮项；preventDefault 同时阻止 composer 默认的 Enter→send
           e.preventDefault();
           const skill = slashMenuFilteredRef.current[slashMenuActiveIdx];
           if (skill) handleSlashSelect(skill);

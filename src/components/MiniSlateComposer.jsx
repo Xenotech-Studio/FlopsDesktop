@@ -728,19 +728,20 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
 
   const handleKeyDown = useCallback(
     (e) => {
-      if (typeof onKeyDownProp === "function") {
+      const duringImeComposition = isEventDuringImeComposition(e, imeComposingRef);
+      if (!duringImeComposition && typeof onKeyDownProp === "function") {
         onKeyDownProp(e);
         if (e.defaultPrevented) return;
       }
 
       if (e.key === "Enter" && !e.shiftKey) {
-        if (isEventDuringImeComposition(e, imeComposingRef)) return;
+        if (duringImeComposition) return;
         e.preventDefault();
         if (typeof onSend === "function") onSend();
         return;
       }
       if (e.key === "Enter" && e.shiftKey) {
-        if (isEventDuringImeComposition(e, imeComposingRef)) return;
+        if (duringImeComposition) return;
         e.preventDefault();
         Transforms.splitNodes(editor, { always: true });
         Transforms.setNodes(editor, { type: "paragraph" });
