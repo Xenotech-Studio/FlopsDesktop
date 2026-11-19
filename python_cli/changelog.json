@@ -1,9 +1,10 @@
 [
   {
     "version": "0.1.58",
-    "date": "2026-11-19",
+    "date": "2026-11-20",
     "changes": [
-      "随包升级 Core 至 0.2.47，修复 Linux 上文档解析失败",
+      "随包升级 Core 至 0.2.47，支持 Claude Code 与 Antigravity 子 agent 运行中追加消息，并提供可靠投递状态",
+      "随包修复 Linux/Python 3.10 文档解析，并支持对话手动压缩转发",
       "修复 flops stop 无法停止旧版 Core"
     ]
   },

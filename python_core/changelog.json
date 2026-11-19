@@ -1,9 +1,12 @@
 [
   {
     "version": "0.2.47",
-    "date": "2026-11-19",
+    "date": "2026-11-20",
     "changes": [
-      "修复 Linux 上 PDF/DOCX 文档解析总是失败"
+      "Claude Code 子 agent 支持运行中追加消息与空闲续接，使用单一持久 writer、幂等投递和持久化回执避免重复执行",
+      "Antigravity 子 agent 支持受控的运行中追加消息，并保留执行模型、权限拒绝和最终结果状态",
+      "修复 Linux/Python 3.10 上 PDF、DOCX 文档解析失败",
+      "支持对话手动压缩请求及状态查询的 Core 转发"
     ]
   },
   {
