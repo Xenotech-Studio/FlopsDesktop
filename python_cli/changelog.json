@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.58",
+    "date": "2026-11-19",
+    "changes": [
+      "随包升级 Core 至 0.2.47，修复 Linux 上文档解析失败",
+      "修复 flops stop 无法停止旧版 Core"
+    ]
+  },
+  {
     "version": "0.1.57",
     "date": "2026-11-17",
     "changes": [

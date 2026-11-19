@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.47",
+    "date": "2026-11-19",
+    "changes": [
+      "修复 Linux 上 PDF/DOCX 文档解析总是失败"
+    ]
+  },
+  {
     "version": "0.2.46",
     "date": "2026-11-17",
     "changes": [
