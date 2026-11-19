@@ -19,6 +19,11 @@ KEY = b'q' * 32
 
 @pytest.fixture
 def queue_api(monkeypatch, tmp_path):
+    # Cross-repo test: needs the Flops server on the path and its isolation conftest.
+    pytest.importorskip('backend.tests.test_flops_refs_queue', reason=(
+        'cross-repo test; run from the Flops root: '
+        'PYTHONPATH=backend:FlopsDesktop python -m pytest '
+        'FlopsDesktop/python_core/tests/test_external_reference_encrypted_roundtrip.py'))
     # Never load the deployment transport key, even when config points to one.
     import config
     from cryptography.hazmat.primitives import serialization

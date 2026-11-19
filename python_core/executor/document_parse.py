@@ -115,8 +115,12 @@ def _parse(path):
             elif child.tag == qn("w:tbl"):
                 table = Table(child, document)
                 append(None, "table", "\n".join("\t".join(cell.text for cell in row.cells) for row in table.rows))
+    # hashlib.file_digest needs Python 3.11; the Linux core ships on 3.10.
+    digest = hashlib.sha256()
     with path.open("rb") as source:
-        metadata["sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    metadata["sha256"] = digest.hexdigest()
     if not blocks:
         metadata["limitations"].append("No extractable text found; scanned pages may require OCR.")
     return {"ok": True, "metadata": metadata, "blocks": blocks, "text": "\n\n".join(parts)}

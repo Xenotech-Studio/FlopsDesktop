@@ -302,7 +302,9 @@ def _request(
     payload: Optional[Dict[str, Any]] = None,
     timeout: int = 120,
 ) -> Dict[str, Any]:
-    if not path.startswith(("/core/network/", "/core/runtime/", "/core/executor/offline")):
+    # Local Core management (health/identity, shutdown) must work against an older
+    # Core that predates network preferences, or `flops stop` could never stop it.
+    if path != "/health" and not path.startswith(("/core/network/", "/core/runtime/", "/core/executor/offline")):
         _load_network_policy()
     data = None
     if payload is not None:

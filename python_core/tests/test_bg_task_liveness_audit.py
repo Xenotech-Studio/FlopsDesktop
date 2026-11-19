@@ -21,6 +21,8 @@ import sys
 import threading
 import time
 import uuid
+
+import pytest
 from pathlib import Path
 
 _HERE = Path(__file__).resolve()
@@ -60,6 +62,13 @@ def _cleanup_all():
                 reg._tasks.clear()
         except Exception:
             pass
+
+
+@pytest.fixture(autouse=True)
+def _clean_registries():
+    # Under pytest the __main__ loop below never runs, so clean up here too.
+    yield
+    _cleanup_all()
 
 
 def _inject_running(reg, *, proc, pid=None, started_ago=1.0):

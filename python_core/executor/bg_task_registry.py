@@ -220,6 +220,22 @@ def _read_log_tail(log_path: str, max_bytes: int = _DEFAULT_LOG_TAIL_BYTES) -> D
     return {"text": text, "size": size, "truncated": truncated}
 
 
+
+def _signal_task_group(pid: int, sig: int) -> None:
+    """Signal a task's process group, but never our own.
+
+    Tasks we spawn get their own session. A process registered from elsewhere
+    may still share our group; killpg on it would take this process down too
+    (and, in tests, the whole pytest run). Fall back to the single pid then.
+    """
+    if pid == os.getpid():
+        return  # A registry never signals the process it lives in.
+    pgid = os.getpgid(pid)
+    if pgid == os.getpgrp():
+        os.kill(pid, sig)
+    else:
+        os.killpg(pgid, sig)
+
 class BgTaskRegistry:
     """进程内后台任务表。线程安全；不持久化。"""
 
@@ -1182,8 +1198,7 @@ class BgTaskRegistry:
                     proc.terminate()
             else:
                 try:
-                    pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGTERM)
+                    _signal_task_group(proc.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
 
@@ -1195,8 +1210,7 @@ class BgTaskRegistry:
 
             if proc.poll() is None and not _IS_WINDOWS:
                 try:
-                    pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGKILL)
+                    _signal_task_group(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 time.sleep(0.2)

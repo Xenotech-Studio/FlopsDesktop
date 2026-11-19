@@ -154,6 +154,8 @@ def test_real_nested_agent_handler_passes_source_to_spawn_environment(tmp_path, 
     service._active_processes = {}
     service._cancelled_tool_task_ids = set()
     service._unmark_agent_session_running = lambda *_: None
+    service._codex_sessions = None
+    service._codex_sessions_lock = threading.Lock()
     monkeypatch.setattr(module.codex_cli, 'resolve_codex_cli', lambda: ('isolated-cli', []))
     spawned = []
     def launch(_command, _cwd, *, env, **_):

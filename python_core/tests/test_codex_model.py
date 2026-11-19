@@ -85,7 +85,7 @@ def test_executor_subagent_view_passes_codex_model():
 def test_running_model_meta_retries_before_any_reply(tmp_path, resume):
     from python_core.shared.service import runtime_service
 
-    service = RuntimeService(None, None)
+    service = RuntimeService(SimpleNamespace(_file=tmp_path / 'session.json'), None)
     snapshots = []
     proc = SimpleNamespace(returncode=None)
     polls = [0]

@@ -289,12 +289,12 @@ def test_terminal_outbox_written_while_offline_and_storage_failure_retry(tmp_pat
         outbox.close()
 
 
-def test_unnegotiated_exec_cannot_attach_native_owner(setup, monkeypatch):
+def test_unnegotiated_exec_cannot_attach_native_owner(setup, monkeypatch, tmp_path):
     from python_core.shared.service.runtime_service import RuntimeService
     from python_core.executor import codex_cli
     manager, _, run = setup
     result = run('first')
-    service = RuntimeService(None, None)
+    service = RuntimeService(SimpleNamespace(_file=tmp_path / 'session.json'), None)
     service._codex_sessions = manager
     monkeypatch.setattr(codex_cli, 'resolve_codex_cli', lambda: pytest.fail('must not launch exec'))
     refused = service.run_codex_agent({'resume_session_id': result['session_id'], 'prompt': 'old caller'})
@@ -389,7 +389,7 @@ def test_runtime_recovers_terminal_notifications_before_next_tool(tmp_path, monk
     recovered = Registry()
     monkeypatch.setenv('FLOPS_CODEX_STATE_DIR', str(tmp_path/'state'))
     monkeypatch.setattr(runtime_service, 'get_bg_task_registry', lambda: recovered)
-    service = runtime_service.RuntimeService(SimpleNamespace(load=lambda:SimpleNamespace(user_id='test-user')), None)
+    service = runtime_service.RuntimeService(SimpleNamespace(_file=tmp_path/'session.json', load=lambda:SimpleNamespace(user_id='test-user')), None)
     count = len(FakeRPC.instances)
     restored = service._codex_controller('unused', recover_only=True)
     try:
