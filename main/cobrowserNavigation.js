@@ -113,9 +113,10 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
     fail(token, code, number, url);
   });
   on('certificate-error', (event, url, error, _certificate, callback, main) => {
-    // Electron 45 supplies isMainFrame. Explicit deny, never install a trust
-    // exception, retain a certificate, or turn subresource TLS failures into pages.
-    event.preventDefault(); callback(false);
+    // Electron 45 still uses the request URL to emit on app after WebContents.
+    // Resolving the callback during this listener can free that URL too early.
+    event.preventDefault();
+    setImmediate(() => callback(false));
     if (enabled() && main === true) fail(state.sequence, String(error).match(/ERR_[A-Z0-9_]+/)?.[0] || 'ERR_CERT_INVALID', null, url);
   });
   on('did-navigate', (_e, url) => {
