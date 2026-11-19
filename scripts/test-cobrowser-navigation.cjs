@@ -309,13 +309,19 @@ test('viewer distinguishes offline executor, site failure, capture unavailable',
   assert(ui.includes('网站状态可达，但画面暂时不可用'));
   assert(ui.includes('「{crossDeviceName}」当前离线'));
 });
-test('explicit certificate policy always denies; subresource certificate does not replace page', () => {
+test('certificate policy defers explicit denial until after event dispatch; only main-frame errors replace the page', async () => {
   const f = fixture(); f.nav.load(A); let prevented = 0; const decisions = [];
   f.wc.emit('certificate-error', { preventDefault: () => prevented++ }, A, 'net::ERR_CERT_DATE_INVALID', {}, v => decisions.push(v), false);
   assert.equal(f.nav.snapshot().status, 'loading');
   f.wc.emit('certificate-error', { preventDefault: () => prevented++ }, A, 'net::ERR_CERT_DATE_INVALID', {}, v => decisions.push(v), true);
-  assert.equal(f.nav.snapshot().error.code, 'ERR_CERT_DATE_INVALID'); assert.deepEqual(decisions, [false,false]);
-  assert.equal(prevented, 2); f.nav.dispose();
+  assert.equal(f.nav.snapshot().error.code, 'ERR_CERT_DATE_INVALID');
+  assert.equal(prevented, 2);
+  assert.deepEqual(decisions, []);
+  f.nav.dispose();
+  await Promise.resolve();
+  assert.deepEqual(decisions, []);
+  await new Promise(setImmediate);
+  assert.deepEqual(decisions, [false, false]);
 });
 test('late IPC/relay snapshots cannot replace newer navigation; recreated WC accepts new instance', () => {
   const { mergeNavigationTabs } = require('../main/cobrowserNavigationProjection');
