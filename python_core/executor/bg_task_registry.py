@@ -346,7 +346,8 @@ class BgTaskRegistry:
             if rec is None:
                 return False
             sender = self._async_event_sender
-        if sender is None and not rec.get("codex_control"):
+        turn_receipt = bool(rec.get("codex_control") or rec.get("claude_control"))
+        if sender is None and not turn_receipt:
             return False
         payload = self._build_finished_payload(task_id)
         if payload is None:
@@ -358,12 +359,12 @@ class BgTaskRegistry:
             from .result_outbox import get_outbox
             if not rec.get("_outbox_persisted"):
                 get_outbox().put(f"{task_id}|finished", payload)
-                if rec.get("codex_control"):
+                if turn_receipt:
                     with self._lock:
                         rec["_outbox_persisted"] = True
         except Exception as _ob_e:
             print(f"[bg_task_registry] outbox.put finished failed for {task_id}: {_ob_e}", file=sys.stderr)
-            if rec.get("codex_control"):
+            if turn_receipt:
                 return False
         if sender is None:
             return False
@@ -406,19 +407,23 @@ class BgTaskRegistry:
         with self._lock:
             rec = self._tasks.get(task_id)
             sender = self._async_event_sender
-        if rec is None or sender is None:
+        if rec is None:
             return False
         payload = self._build_started_payload(task_id)
-        if payload is None:
+        if payload is None or (sender is None and not payload.get("claude_control")):
             return False
         # 可靠投递：同 _emit_finished，task_started 也落 outbox（复合键 {task_id}|started），
         # 重连由 outbox replay 兜底、收 task_event_ack 才删——修「任务在断连窗口内又起又完 → task_started
         # 从未送达 → 服务端从没 SADD 进运行集」（17e8ffd2 现象）。
         try:
-            from .result_outbox import get_outbox
-            get_outbox().put(f"{task_id}|started", payload)
+            from .result_outbox import get_outbox, task_event_key
+            if payload.get("claude_control") and (payload.get("delivery") or {}).get("status") == "accepted":
+                payload["event_id"] = "accepted"
+            get_outbox().put(task_event_key(task_id, "started", payload.get("event_id", "")), payload)
         except Exception as _ob_e:
             print(f"[bg_task_registry] outbox.put started failed for {task_id}: {_ob_e}", file=sys.stderr)
+        if sender is None:
+            return False
         try:
             sender(payload)
         except Exception as e:
@@ -490,7 +495,7 @@ class BgTaskRegistry:
             "pending_question",
             "interrupted_for_question",
             "agent_ok",
-            "codex_control", "turn_id", "turn_sequence", "message_id", "message_ids",
+            "codex_control", "claude_control", "turn_id", "turn_sequence", "message_id", "message_ids",
             "delivery", "execution_status",
         ):
             v = snap.get(k)

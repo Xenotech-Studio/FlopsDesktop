@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 const SPECS = {
   soul: { file: "SOUL.md", max: 32000 },
   long: { file: "MEMORY.md", max: 32000 },
-  recent: { file: "MEMORY_RECENT.md", max: 12000 },
+  recent: { file: "MEMORY_RECENT.md", max: 32000 },
   day: { max: 8000 },
   profile: {},
 };

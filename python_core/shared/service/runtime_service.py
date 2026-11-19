@@ -1248,6 +1248,8 @@ class RuntimeService:
         self._codex_sessions_lock = threading.Lock()
         self._agy_sessions = None
         self._agy_sessions_lock = threading.Lock()
+        self._claude_sessions = None
+        self._claude_sessions_lock = threading.RLock()
         self._executor_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._executor_thread: Optional[threading.Thread] = None
@@ -1285,6 +1287,10 @@ class RuntimeService:
                 pass
         if self._codex_sessions is not None:
             self._codex_sessions.cancel(tid)
+        if self._claude_sessions is not None:
+            # Interrupts only the turn carrying this task; the writer keeps
+            # running for other queued messages.
+            self._claude_sessions.cancel(tid)
         # ACP has no documented cancel/interrupt method.  In particular, do not
         # terminate its process: it may own other safely-queued messages.
         self.cancel_search(tid)
@@ -1374,6 +1380,9 @@ class RuntimeService:
             caps.append("executor.cursor.agent")
         if claude_cli.claude_cli_available():
             caps.append("executor.claude.agent")
+            _claude_exe = claude_cli.resolve_claude_cli()
+            if _claude_exe and claude_cli.supports_stream_steering(_claude_exe):
+                caps.append("executor.claude.steer.v1")
         if codex_cli.codex_cli_available():
             caps.append("executor.codex.agent")
             caps.append("executor.codex.steer.v1")
@@ -6185,6 +6194,70 @@ class RuntimeService:
         except ProtocolError as exc:
             return failure(exc, str(payload.get("message_id") or task_id or ""))
 
+    def _claude_controller(self, executable, *, recover_only=False):
+        from ...executor.claude_sessions import ClaudeSessions
+        import hashlib
+        config_home = str(Path(os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")).expanduser().resolve())
+        namespace = hashlib.sha256(config_home.encode()).hexdigest()[:16]
+        state_root = Path(os.environ.get("FLOPS_CLAUDE_STATE_DIR") or
+                          str(Path.home() / ".flops" / "claude-control" / namespace))
+        with self._claude_sessions_lock:
+            if self._claude_sessions is None:
+                if recover_only and not (state_root / "receipts.sqlite").exists():
+                    return None
+                session = self.store.load()
+
+                def _env() -> Dict[str, str]:
+                    env = origin_environment(_claude_agent_env())
+                    env.pop("CLAUDECODE", None)
+                    return env
+
+                def _legacy_running(sid: str) -> bool:
+                    with self._active_process_lock:
+                        return sid in self._running_agent_sessions.get("claude", set())
+
+                self._claude_sessions = ClaudeSessions(
+                    executable, get_bg_task_registry(), state_root, env_factory=_env,
+                    legacy_running=_legacy_running, recovery_user_id=session.user_id if session else "")
+            self._claude_sessions.executable = executable
+            return self._claude_sessions
+
+    def _run_claude_control(self, payload, task_context=None, stream_sender=None, task_id=None, meta_sender=None):
+        from ...executor.claude_sessions import failure
+        from ...executor.codex_app_server import ProtocolError
+        mid = str(payload.get("message_id") or task_id or "")
+        exe = claude_cli.resolve_claude_cli()
+        if not exe:
+            return failure(ProtocolError("claude_not_installed", "Claude Code CLI is not installed on this executor"), mid)
+        if not claude_cli.supports_stream_steering(exe):
+            return failure(ProtocolError("claude_protocol_unsupported",
+                                         "Installed Claude Code lacks stream-json input with message replay; update it"), mid)
+        try:
+            manager = self._claude_controller(exe)
+            sid = str(payload.get("resume_session_id") or "").strip()
+            cwd_input = str(payload.get("cwd") or "").strip()
+            owner = manager.owners.get(sid) if sid else None
+            if owner is not None and not owner.exited.is_set():
+                cwd_path = Path(owner.cwd)  # the live writer's cwd is authoritative
+            else:
+                cwd_path = self._resolve_subagent_cwd(cwd_input)
+                if sid:
+                    # claude --resume locates sessions by project directory.
+                    real_cwd = claude_cli.claude_find_session_cwd(sid)
+                    if real_cwd and Path(real_cwd).is_dir():
+                        cwd_path = Path(real_cwd)
+            if not cwd_path.is_dir():
+                return failure(ProtocolError("cwd_not_found", "Claude working directory does not exist"), mid)
+            context = dict(task_context or {})
+            context["conversation_id"] = payload.get("_conversation_id") or context.get("conversation_id", "")
+            session = self.store.load()
+            context.setdefault("user_id", session.user_id if session else "")
+            context.setdefault("device_id", self._device_info().get("device_id", ""))
+            return manager.run(payload, context, task_id=task_id or uuid.uuid4().hex, cwd=str(cwd_path),
+                               stream=stream_sender, meta=meta_sender)
+        except ProtocolError as exc:
+            return failure(exc, mid)
+
     def _agy_controller(self, executable, payload):
         from ...executor.agy_sessions import AgySessions
         import hashlib
@@ -6762,6 +6835,8 @@ class RuntimeService:
         当 meta_sender 可用时，会周期性 send_meta({"agent_blocks": <快照>})，让前端把子 agent 的
         工具调用按主 agent 同款的结构化 block 实时渲染；定稿时 result["agent_blocks"] 落最终数组。
         """
+        if payload.get("_claude_control_v1"):
+            return self._run_claude_control(payload, task_context, stream_sender, task_id, meta_sender)
         exe = claude_cli.resolve_claude_cli()
         if not exe:
             raise RuntimeErrorResponse(
@@ -6780,7 +6855,6 @@ class RuntimeService:
 
         resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
         if resume_session_id:
-            self._mark_agent_session_running("claude", resume_session_id)
             # claude --resume 按 cwd 定位会话：自动改到该 session 真正所在的 cwd，
             # 避免调用方漏传/传错 cwd 导致 "No conversation found"（续接必须在原 cwd 下跑）。
             real_cwd = claude_cli.claude_find_session_cwd(resume_session_id)
@@ -6797,6 +6871,22 @@ class RuntimeService:
             title=(payload.get("update_title", payload.get("title"))
                    if ("title" in payload or "update_title" in payload) and claude_cli.supports_session_name(exe) else None),
         )
+        if resume_session_id:
+            # Single writer per session file: a one-shot process must not start
+            # beside a live stream controller or another one-shot process.
+            with self._claude_sessions_lock:
+                manager = self._claude_controller(exe, recover_only=True)
+                if manager is None:
+                    claimed = self._claim_agent_session_running("claude", resume_session_id)
+                else:
+                    with manager.submission:
+                        claimed = (not manager.is_live(resume_session_id)
+                                   and self._claim_agent_session_running("claude", resume_session_id))
+            if not claimed:
+                return {"ok": False, "success": False, "agent_type": "claude", "session_id": resume_session_id,
+                        "error_code": "subagent_session_busy", "delivery": {"status": "not_delivered"},
+                        "error": "该 Claude 会话已有一个进程在本执行端写入，消息未送达；为避免两个进程同写一个会话，"
+                                 "请等它结束后再续接。"}
         # 异步档（服务端 track=notify/none → background=true）：交给 bg_task_registry 托管，立即返回
         if bool(payload.get("background")):
             return self._run_agent_background(
@@ -6873,8 +6963,10 @@ class RuntimeService:
                     if not stream_shared.get("session_id"):
                         sid = obj.get("session_id")
                         if isinstance(sid, str) and sid:
-                            stream_shared["session_id"] = sid
-                            self._mark_agent_session_running("claude", sid)
+                            with self._active_process_lock:
+                                stream_shared["session_id"] = sid
+                                if not stream_shared.get("tracking_closed"):
+                                    self._running_agent_sessions.setdefault("claude", set()).add(sid)
                     # system/init 第一行就带 model：立即经 meta 旁路推给前端，徽章开跑即点亮（不等收尾）
                     if not stream_shared.get("model_sent") and meta_sender:
                         _m = obj.get("model") if obj.get("type") == "system" else None
@@ -6919,28 +7011,53 @@ class RuntimeService:
         if use_stream and stream_sender:
             stream_for_shell = _claude_chunk_sender
 
-        _claude_env = _claude_agent_env()
+        def stop_claude() -> None:
+            stop_reader.set()
+            if proc is None or proc.poll() is not None:
+                return
+            try:
+                if sys.platform == "win32":
+                    # The PowerShell launcher waits for Claude. Terminating just
+                    # the launcher would detach the still-writing child.
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=5, **windows_subprocess_kwargs())
+                else:
+                    proc.terminate()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        def release_session_claims() -> None:
+            # Serialize release with the reader's discovery of a session ID.
+            with self._active_process_lock:
+                stream_shared["tracking_closed"] = True
+                running = self._running_agent_sessions.get("claude")
+                if running is not None:
+                    for sid in (resume_session_id, stream_shared.get("session_id")):
+                        if sid:
+                            running.discard(sid)
+
+        def release_after_exit() -> None:
+            while proc.poll() is None:
+                time.sleep(0.1)
+            release_session_claims()
+
         try:
+            _claude_env = _claude_agent_env()
             proc, reader_thread, result_holder = run_via_user_shell(
-                shell_cmd,
+                shell_cmd if sys.platform == "win32" else "exec " + shell_cmd,
                 str(cwd_path),
                 env=origin_environment(_claude_env),
                 stream_sender=stream_for_shell,
                 stop_event=stop_reader,
                 pipe_encoding="utf-8",
             )
-            with self._active_process_lock:
-                if task_id:
-                    self._active_processes[task_id] = proc
+            # Generic cancellation sets the flag. This loop owns process-tree
+            # termination so the launcher cannot be stopped independently.
             reader_thread.start()
 
             while True:
                 if task_id and task_id in self._cancelled_tool_task_ids:
-                    stop_reader.set()
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
+                    stop_claude()
                     raise RuntimeErrorResponse(499, "Claude agent task cancelled by user")
 
                 now = time.time()
@@ -6949,26 +7066,14 @@ class RuntimeService:
                     stream_shared.get("ask_uq_seen")
                     and (now - stream_shared.get("ask_uq_seen_at", now)) > 3.0
                 ):
-                    stop_reader.set()
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
+                    stop_claude()
                     stream_shared["ask_uq_interrupted"] = True
                     break
                 if (now - stream_shared["last_chunk_time"]) >= stream_idle_timeout_seconds:
-                    stop_reader.set()
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
+                    stop_claude()
                     break
                 if max_total_seconds > 0 and (now - start_time) >= max_total_seconds:
-                    stop_reader.set()
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
+                    stop_claude()
                     break
 
                 if proc.poll() is not None:
@@ -6986,11 +7091,12 @@ class RuntimeService:
         except FileNotFoundError:
             raise RuntimeErrorResponse(503, "`claude` executable not found on PATH") from None
         finally:
-            self._unmark_agent_session_running("claude", resume_session_id)
-            self._unmark_agent_session_running("claude", stream_shared.get("session_id"))
+            if proc is None or proc.poll() is not None:
+                release_session_claims()
+            else:
+                threading.Thread(target=release_after_exit, daemon=True,
+                                 name="legacy-claude-exit").start()
             with self._active_process_lock:
-                if task_id and task_id in self._active_processes:
-                    del self._active_processes[task_id]
                 if task_id:
                     self._cancelled_tool_task_ids.discard(task_id)
 
@@ -7068,6 +7174,15 @@ class RuntimeService:
                     )
         return result
 
+    def _claim_agent_session_running(self, agent_type: str, session_id: str) -> bool:
+        """Atomically mark a session running; False if a writer already holds it."""
+        with self._active_process_lock:
+            running = self._running_agent_sessions.setdefault(agent_type, set())
+            if str(session_id) in running:
+                return False
+            running.add(str(session_id))
+            return True
+
     def _mark_agent_session_running(self, agent_type: str, session_id: Optional[str]) -> None:
         if not session_id:
             return
@@ -7088,6 +7203,9 @@ class RuntimeService:
         manager = self._codex_sessions
         if agent_type == "codex" and manager:
             result.update(sid for sid, owner in list(manager.owners.items()) if owner.active)
+        claude_manager = self._claude_sessions
+        if agent_type == "claude" and claude_manager:
+            result.update(claude_manager.running_session_ids())
         return result
 
     @titled_read("agy")
@@ -8914,6 +9032,12 @@ class RuntimeService:
                         self._codex_controller(codex_cli.resolve_codex_cli()[0] or "codex", recover_only=True)
                     except Exception as exc:
                         print(f"[executor] Codex receipt recovery deferred: {exc}", file=sys.stderr)
+                    # Same for Claude stream writers: settles receipts left by a
+                    # previous run (transcript-checked), starts no process.
+                    try:
+                        self._claude_controller(claude_cli.resolve_claude_cli() or "claude", recover_only=True)
+                    except Exception as exc:
+                        print(f"[executor] Claude receipt recovery deferred: {exc}", file=sys.stderr)
                 except Exception:
                     pass
                 try:

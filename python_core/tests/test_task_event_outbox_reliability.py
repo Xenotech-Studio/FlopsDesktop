@@ -92,3 +92,42 @@ if __name__ == "__main__":
     test_lifecycle_replays_until_acked()
     test_mark_sent_keeps_pending_only_ack_deletes()
     print("all outbox reliability tests passed")
+
+
+def test_queued_ack_cannot_delete_accepted_event_even_after_completion():
+    from python_core.executor.result_outbox import acknowledge_task_event, task_event_key
+
+    ob = _new_outbox()
+    task = "claude-append"
+    queued = {"task_id": task, "event": "started"}
+    accepted = {**queued, "event_id": "accepted"}
+    finished = {"task_id": task, "event": "finished"}
+    for payload in (queued, accepted, finished):
+        ob.put(task_event_key(task, payload["event"], payload.get("event_id", "")), payload)
+    acknowledge_task_event(ob, finished)
+    acknowledge_task_event(ob, queued)
+    acknowledge_task_event(ob, queued)
+    assert list(ob.iter_pending()) == [(task_event_key(task, "started", "accepted"), accepted)]
+    acknowledge_task_event(ob, accepted)
+    assert not list(ob.iter_pending())
+
+
+def test_real_registry_persists_versioned_started_without_sender(monkeypatch, tmp_path):
+    from python_core.executor import result_outbox
+    from python_core.executor.bg_task_registry import BgTaskRegistry
+
+    ob = result_outbox.ResultOutbox(db_path=tmp_path / "outbox.sqlite")
+    monkeypatch.setattr(result_outbox, "get_outbox", lambda: ob)
+    registry = BgTaskRegistry()
+    try:
+        initial = {"claude_control": True, "delivery": {"status": "queued"}}
+        registry.register_managed(task_id="append", pid=0, cancel=lambda: None, extra=initial)
+        registry.update_task_fields("append", {"delivery": {"status": "accepted"}}, reemit_started=True)
+        queued, accepted = sorted(ob.iter_pending())
+        assert queued[0] == "append|started"
+        assert accepted[0] == "append|started|accepted"
+        assert accepted[1]["event_id"] == "accepted"
+        result_outbox.acknowledge_task_event(ob, {"task_id": "append", "event": "started"})
+        assert list(ob.iter_pending()) == [accepted]
+    finally:
+        registry.shutdown()

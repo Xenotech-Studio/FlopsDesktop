@@ -378,13 +378,11 @@ class ExecutorRemote:
                         # 后台任务生命周期事件（task_started / task_finished）的可靠投递 ack：server 确认
                         # 收到并处理后回执 → 从 outbox 删掉 {task_id}|{event} 条目，停止重放。
                         # outbox key 用复合键（task_id 主键已被同一次调用的工具 result 占用，不能撞）。
-                        atid = str(data.get("task_id") or "").strip()
-                        aevt = str(data.get("event") or "").strip()
-                        if atid and aevt in ("started", "finished"):
-                            try:
-                                get_outbox().ack(f"{atid}|{aevt}")
-                            except Exception:
-                                pass
+                        try:
+                            from .result_outbox import acknowledge_task_event
+                            acknowledge_task_event(get_outbox(), data)
+                        except Exception:
+                            pass
                         continue
                     if data.get("type") == "set_device_name":
                         new_name = str(data.get("device_name") or "").strip()

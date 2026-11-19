@@ -193,3 +193,17 @@ def get_outbox() -> ResultOutbox:
         if _singleton is None:
             _singleton = ResultOutbox()
     return _singleton
+
+
+def task_event_key(task_id: str, event: str, event_id: str = "") -> str:
+    return f"{task_id}|{event}|accepted" if event == "started" and event_id == "accepted" else f"{task_id}|{event}"
+
+
+def acknowledge_task_event(outbox: ResultOutbox, data: Dict[str, Any]) -> None:
+    task_id = str(data.get("task_id") or "").strip()
+    event = data.get("event")
+    event_id = data.get("event_id") or ""
+    if task_id and event in ("started", "finished") and (
+        not event_id or (event == "started" and event_id == "accepted")
+    ):
+        outbox.ack(task_event_key(task_id, event, event_id))

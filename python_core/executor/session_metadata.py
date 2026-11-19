@@ -202,8 +202,9 @@ def titled_run(kind):
                 return {"ok": False, "error_code": "invalid_arguments", "error": error,
                         "delivery": {"status": "not_delivered"}}
             result = fn(self, payload, *args, **kwargs)
-            if kind == "codex" and payload.get("_codex_control_v1"):
-                return result  # native owner manages rename and message idempotency
+            if (kind == "codex" and payload.get("_codex_control_v1")) or (
+                    kind == "claude" and payload.get("_claude_control_v1")):
+                return result  # the session controller manages rename and message idempotency
             sid = result.get("session_id")
             if sid and not payload.get("background"):
                 if result.get("error_code") != "session_not_found":

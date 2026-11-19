@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -323,6 +324,15 @@ def claude_feed_agent_blocks(obj: Dict[str, Any], state: Dict[str, Any]) -> bool
                 if isinstance(tid, str) and tid:
                     state["tool_index"][tid] = blk
                 changed = True
+    elif t == "attachment":
+        # Transcript only: a message the user appended while Claude was working
+        # is stored as a queued_command attachment, not as a user line.
+        att = obj.get("attachment")
+        if isinstance(att, dict) and att.get("type") == "queued_command":
+            prompt = att.get("prompt")
+            if isinstance(prompt, str) and prompt.strip():
+                state["blocks"].append({"type": "user_message", "content": "[追加消息] " + prompt})
+                changed = True
     elif t == "user":
         msg = obj.get("message")
         if not isinstance(msg, dict):
@@ -370,8 +380,9 @@ def claude_stream_json_to_agent_blocks(raw_stdout: str) -> List[Dict[str, Any]]:
 # transcript 行与 live stream-json 同构（type:user/assistant + message），复用上面的 parser。
 
 def claude_projects_root() -> Path:
-    """~/.claude/projects 根目录。"""
-    return Path.home() / ".claude" / "projects"
+    """Claude 配置目录下的 projects。"""
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(config_dir).expanduser() if config_dir else Path.home() / ".claude") / "projects"
 
 
 def claude_encode_cwd(abs_cwd: str) -> str:
@@ -601,6 +612,8 @@ def _claude_block_summary_line(idx: int, blk: Dict[str, Any]) -> str:
         return line
     if t == "thinking":
         return f"#{idx} thinking: {_trunc_cli(str(blk.get('content') or ''), 80)}"
+    if t == "user_message":
+        return f"#{idx} user: {_trunc_cli(str(blk.get('content') or ''), 80)}"
     return f"#{idx} text: {_trunc_cli(str(blk.get('content') or ''), 80)}"
 
 
@@ -864,5 +877,62 @@ def supports_session_name(executable: str) -> bool:
     """Older CLIs use durable product names, without an unsupported native flag."""
     try:
         return _name_flag_supported(executable, Path(executable).stat().st_mtime_ns)
+    except OSError:
+        return False
+
+
+def claude_transcript_message_status(session_id: str, message_uuid: str) -> Optional[str]:
+    """Durable witness that Claude read a stream-json user message.
+
+    A message that started a turn is stored as a user line carrying our uuid; a
+    message injected mid-turn is a ``queued_command`` attachment whose
+    ``source_uuid`` is our uuid. Returns ``"turn_start"``, ``"injected"`` or
+    None. A bare ``queue-operation`` line is not evidence: it carries no uuid
+    and does not prove the model saw the message.
+    """
+    sid = str(session_id or "").strip()
+    mid = str(message_uuid or "").strip()
+    if not sid or not mid:
+        return None
+    for f in _claude_iter_session_files(None):
+        if f.stem != sid:
+            continue
+        try:
+            with f.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if mid not in line:
+                        continue
+                    try:
+                        o = json.loads(line)
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if o.get("type") == "user" and o.get("uuid") == mid:
+                        return "turn_start"
+                    att = o.get("attachment")
+                    if (o.get("type") == "attachment" and isinstance(att, dict)
+                            and att.get("type") == "queued_command" and att.get("source_uuid") == mid):
+                        return "injected"
+        except OSError:
+            return None
+    return None
+
+
+@lru_cache(maxsize=8)
+def _stream_steering_supported(executable: str, mtime: int) -> bool:
+    del mtime
+    try:
+        result = subprocess.run([executable, "--help"], capture_output=True, text=True,
+                                timeout=5, **windows_subprocess_kwargs())
+    except (OSError, subprocess.SubprocessError):
+        return False
+    text = result.stdout or ""
+    return result.returncode == 0 and all(flag in text for flag in (
+        "--input-format", "--replay-user-messages", "--session-id"))
+
+
+def supports_stream_steering(executable: str) -> bool:
+    """CLI can take stream-json input and echo each consumed user message."""
+    try:
+        return _stream_steering_supported(executable, Path(executable).stat().st_mtime_ns)
     except OSError:
         return False
