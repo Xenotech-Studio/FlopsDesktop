@@ -146,6 +146,7 @@ def test_new_session_writes_stream_json_and_waits_for_echo(env):
     first = run('first', title='Steering contract')
     stream = FakeStream.instances[0]
     assert first['delivery']['status'] == 'queued'  # written to stdin is not delivered
+    assert first['delivery']['submission_mode'] == 'idle'
     assert first['execution_status'] == 'running' and first['ok']
     assert '--replay-user-messages' in stream.argv and '--input-format' in stream.argv
     assert stream.argv[stream.argv.index('--session-id') + 1] == first['session_id']
@@ -173,6 +174,7 @@ def test_busy_append_is_injected_into_running_turn_by_same_process(env):
     second = run('second', first['session_id'], prompt='also say BANANA')
     assert len(FakeStream.instances) == 1
     assert second['delivery']['status'] == 'queued'
+    assert second['delivery']['submission_mode'] == 'busy'
     assert second['turn_sequence'] == first['turn_sequence']
     assert not registry.finished('task-second')
     stream.tool_result()
@@ -182,6 +184,7 @@ def test_busy_append_is_injected_into_running_turn_by_same_process(env):
     stream.result()
     a, b = registry.finished('task-first')[0], registry.finished('task-second')[0]
     assert a['turn_id'] == b['turn_id'] and b['execution_status'] == 'completed'
+    assert b['delivery']['submission_mode'] == 'busy'
     assert b['message_ids'] == ['first', 'second']
     assert {'type': 'user_message', 'content': '[追加消息] also say BANANA'} in b['agent_blocks']
     assert not stream.controls()  # appending never interrupts the running turn
@@ -613,3 +616,14 @@ def test_legacy_sync_cancel_keeps_claim_until_process_exits(tmp_path, monkeypatc
     while not service._claim_agent_session_running("claude", "test-legacy-session"):
         assert time.monotonic() < deadline
         time.sleep(.02)
+
+
+def test_cold_resume_reports_idle_before_confirmation(env):
+    _, registry, run, *_ = env
+    result = run('cold', '11111111-1111-4111-8111-111111111111')
+    stream = FakeStream.instances[0]
+    assert '--resume' in stream.argv
+    assert result['delivery']['status'] == 'queued'
+    assert result['delivery']['submission_mode'] == 'idle'
+    stream.echo()
+    assert registry.rows['task-cold']['delivery']['mode'] == 'turn_start'

@@ -737,6 +737,12 @@ class ClaudeSessions:
                     if owner.exited.is_set() or owner.stdin_closed:
                         raise ProtocolError("claude_writer_closed", "Claude process stopped accepting input; nothing was written")
                     sub["provisional_sequence"] = owner.predicted_sequence()
+                    # Record what the writer observed at submission. A prior
+                    # unconfirmed input leaves the turn state uncertain.
+                    if owner.turn is not None:
+                        sub["delivery"]["submission_mode"] = "busy"
+                    elif not owner.pending:
+                        sub["delivery"]["submission_mode"] = "idle"
                     # Persist before writing: a crash after the write must
                     # surface as unknown, never as a safe-to-retry message.
                     self.ledger.put(key, sub)
