@@ -363,9 +363,15 @@ class ClientRemote:
         conversation_id: str,
         k_conv_bytes: Optional[bytes] = None,
         k_agent_bytes: Optional[bytes] = None,
+        mode: str = "",
+        client_request_id: str = "",
     ) -> Dict[str, Any]:
         """手动立即触发当前对话的上下文压缩。加密对话/Agent 用 transport.pub 包装临时 wire。"""
         body: Dict[str, Any] = {}
+        if mode:
+            body["mode"] = mode
+        if client_request_id:
+            body["client_request_id"] = client_request_id
         if k_conv_bytes is not None or k_agent_bytes is not None:
             from .srp_client import fetch_transport_pubkey, wrap_kagent_for_wire, wrap_kconv_for_wire
             pem = fetch_transport_pubkey(base_url, device_id)
@@ -391,6 +397,7 @@ class ClientRemote:
         access_token: str,
         device_id: str,
         conversation_id: str,
+        request_id: str = "",
     ) -> Dict[str, Any]:
         """Read the content-free current/latest manual-compaction state."""
         encoded_cid = urllib.parse.quote(conversation_id, safe="")
@@ -399,7 +406,9 @@ class ClientRemote:
             base_url=base_url,
             path=f"/api/conversations/{encoded_cid}/compact",
             token=access_token,
+            query={"request_id": request_id} if request_id else None,
             extra_headers={"X-Flops-Device-Id": device_id},
+            response_headers=("X-Flops-Compaction-Modes", "X-Flops-Compaction-Request-Status"),
         )
 
     def enqueue_send_queue(

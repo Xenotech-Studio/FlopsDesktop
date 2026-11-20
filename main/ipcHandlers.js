@@ -623,16 +623,24 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("core:chat:compactConversation", async (_event, payload) => {
     const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();
     if (!cid) throw new Error("conversation_id is required");
+    const body = {};
+    const mode = String(payload?.mode || "").trim();
+    const clientRequestId = String(payload?.client_request_id || "").trim();
+    if (mode) body.mode = mode;
+    if (clientRequestId) body.client_request_id = clientRequestId;
     return requestRuntimeWithAutoStart(
       `/core/chat/conversations/${encodeURIComponent(cid)}/compact`,
-      { method: "POST", body: JSON.stringify({}) },
+      { method: "POST", body: JSON.stringify(body) },
     );
   });
   ipcMain.handle("core:chat:getCompactionStatus", async (_event, payload) => {
     const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();
     if (!cid) throw new Error("conversation_id is required");
+    const requestId = String(payload?.request_id || "").trim();
+    const query = requestId ? `?request_id=${encodeURIComponent(requestId)}` : "";
     return requestRuntimeWithAutoStart(
-      `/core/chat/conversations/${encodeURIComponent(cid)}/compact`,
+      `/core/chat/conversations/${encodeURIComponent(cid)}/compact${query}`,
+      { responseHeaders: ["X-Flops-Compaction-Modes", "X-Flops-Compaction-Request-Status"] },
     );
   });
   // P2 待发队列：渲染端传明文 message，加密对话的 k_conv_wire 由 Core 现场算（明文不出本机）

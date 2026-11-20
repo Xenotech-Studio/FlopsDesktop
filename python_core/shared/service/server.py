@@ -21,11 +21,18 @@ from .runtime_service import RuntimeService
 
 
 def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Dict[str, Any]) -> None:
+    payload = dict(payload)
+    response_headers = payload.pop("_response_headers", {})
     data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
     handler.send_response(status)
     _set_cors_headers(handler)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(data)))
+    if isinstance(response_headers, dict):
+        for name in ("X-Flops-Compaction-Modes", "X-Flops-Compaction-Request-Status"):
+            value = str(response_headers.get(name) or "").strip()
+            if value:
+                handler.send_header(name, value)
     handler.end_headers()
     handler.wfile.write(data)
 
@@ -88,7 +95,9 @@ def build_handler(
                         if not conv_id:
                             _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
                             return
-                        _json_response(self, 200, service.get_compaction_status(conv_id))
+                        qs = urllib.parse.parse_qs(parsed_url.query or "")
+                        request_id = str((qs.get("request_id") or [""])[0]).strip()
+                        _json_response(self, 200, service.get_compaction_status(conv_id, request_id=request_id))
                         return
                     if tail.endswith("/send_queue"):
                         conv_id = tail[: -len("/send_queue")].strip("/")

@@ -2333,6 +2333,8 @@ class RuntimeService:
             raise RuntimeErrorResponse(400, "conversation_id is required")
         k_conv = self._resolve_kconv_for_conv(session, cid)
         k_agent = self._resolve_kagent_for_conv(session, cid)
+        mode = str(payload.get("mode") or "").strip()
+        client_request_id = str(payload.get("client_request_id") or "").strip()
         try:
             result = self.client_remote.compact_conversation(
                 base_url=session.server_base_url,
@@ -2341,6 +2343,8 @@ class RuntimeService:
                 conversation_id=cid,
                 k_conv_bytes=k_conv,
                 k_agent_bytes=k_agent,
+                mode=mode,
+                client_request_id=client_request_id,
             )
             return dict(result) if isinstance(result, dict) else {
                 "ok": False,
@@ -2366,7 +2370,7 @@ class RuntimeService:
                 }
             raise
 
-    def get_compaction_status(self, conversation_id: str) -> Dict[str, Any]:
+    def get_compaction_status(self, conversation_id: str, request_id: str = "") -> Dict[str, Any]:
         """Read manual-compaction state; no conversation keys or bodies are needed."""
         session = self._load_session_or_raise()
         cid = str(conversation_id or "").strip()
@@ -2378,6 +2382,7 @@ class RuntimeService:
                 access_token=session.access_token,
                 device_id=session.device_id,
                 conversation_id=cid,
+                request_id=str(request_id or "").strip(),
             )
             return dict(result) if isinstance(result, dict) else {
                 "ok": False,

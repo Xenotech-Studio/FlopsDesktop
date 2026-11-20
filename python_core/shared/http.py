@@ -129,6 +129,7 @@ def request_json(
     query: Optional[Dict[str, str]] = None,
     extra_headers: Optional[Dict[str, str]] = None,
     timeout: int = 90,
+    response_headers: Optional[tuple[str, ...]] = None,
 ) -> Any:
     """Send a JSON request to the remote server; returns parsed JSON or raises RuntimeErrorResponse."""
     require_ready()
@@ -159,9 +160,12 @@ def request_json(
     try:
         with _DIRECT_OPENER.open(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8")
-            if not raw:
-                return {}
-            return json.loads(raw)
+            result = {} if not raw else json.loads(raw)
+            if response_headers and isinstance(result, dict):
+                result["_response_headers"] = {
+                    name: response.headers.get(name, "") for name in response_headers
+                }
+            return result
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8") if exc.fp else ""
         detail_obj = None

@@ -46,7 +46,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_REQUEST_T
 }
 
 async function requestRuntime(path, options = {}) {
-  const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...fetchOptions } = options;
+  const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, responseHeaders = [], ...fetchOptions } = options;
   const url = (p) => `${RUNTIME_BASE_URL}${p}`;
   const doFetch = async (p) => {
     const response = await fetchWithTimeout(
@@ -78,6 +78,11 @@ async function requestRuntime(path, options = {}) {
     throw new Error(payload.error);
   }
 
+  if (Array.isArray(responseHeaders) && responseHeaders.length > 0 && payload && typeof payload === "object") {
+    payload._response_headers = Object.fromEntries(
+      responseHeaders.map((name) => [name, response.headers.get(name) || ""]),
+    );
+  }
   return payload;
 }
 
