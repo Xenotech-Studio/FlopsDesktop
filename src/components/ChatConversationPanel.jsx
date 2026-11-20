@@ -18,6 +18,11 @@ import {
   normalizeManualCompactionStatusPayload,
   resolveManualCompactionPost,
 } from "../utils/manualCompactionStatus.js";
+import {
+  createManualCompactionRequestId,
+  EXTREME_COMPACTION_MODE,
+  readManualCompactionCapability,
+} from "../utils/manualCompactionCapability.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import {
   UsageHoverTooltip,
@@ -48,6 +53,7 @@ import ComposerContextRing from "./ComposerContextRing.jsx";
 import ContextRingHoverCard from "./ContextRingHoverCard.jsx";
 import { useContextUsage } from "../hooks/useContextUsage.js";
 import { contextUsageMeter } from "../utils/contextUsage.mjs";
+import { loadRawMessagesThroughIndex } from "../utils/contextCompressNavigation.mjs";
 import ComposerExecutorPill from "./ComposerExecutorPill.jsx";
 import AgentPicker from "./AgentPicker.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
@@ -65,7 +71,8 @@ import {
 } from "../utils/messageTransform.js";
 import {
   formatUsageHoverDetail,
-  getConversationContextCompressMessagePercent,
+  formatConversationContextCompressionSummary,
+  getConversationContextCompressionStats,
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { subscribeAppForeground, getForegroundEpoch } from "../lib/appForeground.js";
@@ -917,7 +924,9 @@ function ChatConversationPanel({
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
   const [manualCompactByConv, setManualCompactByConv] = useState({});
+  const [manualCompactCapabilitiesByConv, setManualCompactCapabilitiesByConv] = useState({});
   const [manualCompactMonitorNonce, setManualCompactMonitorNonce] = useState(0);
+  const [locatingContextCompress, setLocatingContextCompress] = useState(false);
   const manualCompactInflightRef = useRef(new Set());
   const activePanelIdForCompactRef = useRef(panelId);
   activePanelIdForCompactRef.current = panelId;
@@ -5261,10 +5270,29 @@ function ChatConversationPanel({
       return null;
     }
     const meter = contextUsageMeter(contextUsage.entry, selectedModel, modelContextConfig);
-    const scrollable = getConversationContextCompressMessagePercent(conversationForContextCompress) != null;
-    return { ...meter, scrollable };
+    const rawTotal =
+      messageWindowMeta != null && Number.isFinite(messageWindowMeta.total)
+        ? messageWindowMeta.total
+        : Array.isArray(rawServerMessages)
+          ? rawServerMessages.length
+          : null;
+    const compression = getConversationContextCompressionStats(conversationForContextCompress, rawTotal);
+    const boundaryLoaded = Boolean(
+      compression?.active &&
+      messageWindowMeta != null &&
+      Number.isFinite(messageWindowMeta.viewStart) &&
+      compression.covered >= messageWindowMeta.viewStart &&
+      compression.covered < messageWindowMeta.viewStart + rawServerMessages.length
+    );
+    const scrollable = Boolean(
+      compression?.active &&
+      (boundaryLoaded || typeof coreApi?.getConversationMessagesBefore === "function")
+    );
+    const compressionSummary = formatConversationContextCompressionSummary(compression);
+    return { ...meter, scrollable, compression, compressionSummary };
   }, [showTokenUsageInChat, panelId, bootLoading, conversationDeleted,
-    contextUsage.entry, selectedModel, modelContextConfig, conversationForContextCompress]);
+    contextUsage.entry, selectedModel, modelContextConfig, conversationForContextCompress,
+    messageWindowMeta, rawServerMessages, coreApi]);
 
   const contextCompressPlacement = useMemo(
     () =>
@@ -5284,18 +5312,71 @@ function ChatConversationPanel({
     [messages.length, rawServerMessages, contextSummaries, activeContextSummaryId, messageWindowMeta],
   );
 
-  const scrollToContextCompressAnchor = useCallback(() => {
+  const scrollToContextCompressAnchor = useCallback(async () => {
+    const covered = composerContextMeter?.compression?.covered;
+    if (!Number.isInteger(covered) || covered <= 0 || locatingContextCompress) return;
     // 主动跳到摘要分界 = 离开底部去看别处：停掉流式跟随，否则下一个 token 就把人拉回底部
     autoFollowRef.current = false;
-    const doFine = () => {
-      scrollChatToContextCompressCentered(chatAreaRef);
-    };
-    if (virtualMessageListRef.current?.scrollToContextCompressAnchor) {
-      virtualMessageListRef.current.scrollToContextCompressAnchor(contextCompressPlacement, doFine);
-      return;
+    let placement = contextCompressPlacement;
+    const viewStart = Number(messageWindowMeta?.viewStart);
+    if (Number.isFinite(viewStart) && covered < viewStart) {
+      if (!panelId || typeof coreApi?.getConversationMessagesBefore !== "function" || loadingOlderRef.current) return;
+      loadingOlderRef.current = true;
+      setLoadingOlderMessages(true);
+      setLocatingContextCompress(true);
+      try {
+        const loaded = await loadRawMessagesThroughIndex({
+          targetIndex: covered,
+          initialMessages: rawServerMessages,
+          initialWindow: messageWindowMeta,
+          pageSize: CHAT_MESSAGES_LOAD_OLDER,
+          fetchPage: ({ before_index, limit }) => coreApi.getConversationMessagesBefore({
+            conversationId: panelId,
+            before_index,
+            limit,
+          }),
+          shouldContinue: () => activePanelIdForCompactRef.current === panelId,
+        });
+        if (!loaded) return;
+        const combined = loaded.messages;
+        const windowMeta = loaded.window;
+        let local = rawMessagesToLocal(combined);
+        if (serverActiveChatV2RunIdRef.current) {
+          local = truncateMessagesAfterLastUser(local, serverActiveChatV2RunIdRef.current);
+        }
+        suppressAutoScrollOnceRef.current = true;
+        flushSync(() => {
+          setRawServerMessages(combined);
+          setMessages(local);
+          setMessageWindowMeta(windowMeta);
+        });
+        placement = resolveContextCompressDividerPlacement({
+          messageCount: local.length,
+          rawMessages: combined,
+          contextSummaries,
+          activeContextSummaryId,
+          rawViewOffset: windowMeta.viewStart,
+          rawTotal: windowMeta.total,
+        });
+      } finally {
+        loadingOlderRef.current = false;
+        setLoadingOlderMessages(false);
+        setLocatingContextCompress(false);
+      }
     }
-    doFine();
-  }, [contextCompressPlacement]);
+    const doFine = () => scrollChatToContextCompressCentered(chatAreaRef);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (activePanelIdForCompactRef.current !== panelId) return;
+        if (virtualMessageListRef.current?.scrollToContextCompressAnchor) {
+          virtualMessageListRef.current.scrollToContextCompressAnchor(placement, doFine);
+        } else {
+          doFine();
+        }
+      });
+    });
+  }, [composerContextMeter, locatingContextCompress, contextCompressPlacement, messageWindowMeta,
+    panelId, coreApi, rawServerMessages, contextSummaries, activeContextSummaryId]);
 
   const streamBlocksForUi = useMemo(() => mergeDocumentBlocks(currentAssistantBlocks), [currentAssistantBlocks]);
 
@@ -5321,6 +5402,10 @@ function ChatConversationPanel({
     let timer = null;
 
     const applyStatus = (payload) => {
+      const capability = readManualCompactionCapability(payload);
+      setManualCompactCapabilitiesByConv((prev) => (
+        prev[cid]?.extreme === capability.extreme ? prev : { ...prev, [cid]: capability }
+      ));
       payload = normalizeManualCompactionStatusPayload(payload, cid);
       const next = manualCompactionStatusForUi(payload);
       setManualCompactByConv((prev) => {
@@ -5441,9 +5526,12 @@ function ChatConversationPanel({
     messages.length,
   ]);
 
-  const handleManualCompact = useCallback(async () => {
+  const handleManualCompact = useCallback(async (mode = "standard") => {
     const cid = String(panelId || "").trim();
     if (!cid || !manualCompactControl.canCompact) return;
+    const extreme = mode === EXTREME_COMPACTION_MODE;
+    if (extreme && !manualCompactCapabilitiesByConv[cid]?.extreme) return;
+    const clientRequestId = extreme ? createManualCompactionRequestId() : "";
     if (manualCompactInflightRef.current.has(cid)) return;
     manualCompactInflightRef.current.add(cid);
     setManualCompactByConv((prev) => ({
@@ -5454,7 +5542,10 @@ function ChatConversationPanel({
       const resolved = await resolveManualCompactionPost({
         submit: async () => {
           if (coreApi && typeof coreApi.compactConversation === "function") {
-            const payload = await coreApi.compactConversation({ conversation_id: cid });
+            const payload = await coreApi.compactConversation({
+              conversation_id: cid,
+              ...(extreme ? { mode: EXTREME_COMPACTION_MODE, client_request_id: clientRequestId } : {}),
+            });
             const status = Number(payload?.http_status);
             return {
               httpStatus: Number.isFinite(status) ? status : 200,
@@ -5468,7 +5559,9 @@ function ChatConversationPanel({
               {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({}),
+                body: JSON.stringify(extreme
+                  ? { mode: EXTREME_COMPACTION_MODE, client_request_id: clientRequestId }
+                  : {}),
               },
             );
             return {
@@ -5480,13 +5573,18 @@ function ChatConversationPanel({
         },
         readStatus: async () => {
           if (coreApi && typeof coreApi.getCompactionStatus === "function") {
-            const payload = await coreApi.getCompactionStatus({ conversation_id: cid });
+            const payload = await coreApi.getCompactionStatus({
+              conversation_id: cid,
+              ...(clientRequestId ? { request_id: clientRequestId } : {}),
+            });
             return normalizeManualCompactionStatusPayload(payload, cid);
           }
           if (coreApi?.runtimeBaseUrl) {
             const response = await fetchRuntimeCoreOrV1(
               coreApi.runtimeBaseUrl,
-              `/core/chat/conversations/${encodeURIComponent(cid)}/compact`,
+              `/core/chat/conversations/${encodeURIComponent(cid)}/compact${
+                clientRequestId ? `?request_id=${encodeURIComponent(clientRequestId)}` : ""
+              }`,
             );
             const payload = await response.json().catch(() => null);
             if (!response.ok) {
@@ -5567,7 +5665,8 @@ function ChatConversationPanel({
     } finally {
       manualCompactInflightRef.current.delete(cid);
     }
-  }, [panelId, manualCompactControl.canCompact, coreApi, contextUsage, acceptContextUsageGet]);
+  }, [panelId, manualCompactControl.canCompact, manualCompactCapabilitiesByConv,
+    coreApi, contextUsage, acceptContextUsageGet]);
 
   const handlePickFlowDocRef = useCallback(
     (payload) => {
@@ -9524,7 +9623,9 @@ function ChatConversationPanel({
                             ? composerContextMeter.ariaLabel
                             : "尚未创建对话，暂无上下文用量"
                         }
+                        compressionSummary={composerContextMeter?.compressionSummary || "压缩范围未知"}
                         scrollable={Boolean(composerContextMeter?.scrollable)}
+                        summaryJumpPending={locatingContextCompress}
                         onScrollToSummary={
                           composerContextMeter?.scrollable ? scrollToContextCompressAnchor : undefined
                         }
@@ -9532,6 +9633,13 @@ function ChatConversationPanel({
                         disabledReason={manualCompactControl.disabledReason}
                         compactStatus={panelId ? manualCompactByConv[panelId] || null : null}
                         onCompactNow={handleManualCompact}
+                        canExtremeCompact={Boolean(
+                          manualCompactControl.canCompact && panelId && manualCompactCapabilitiesByConv[panelId]?.extreme
+                        )}
+                        extremeDisabledReason={manualCompactControl.canCompact
+                          ? "当前服务端尚未支持极致压缩"
+                          : manualCompactControl.disabledReason}
+                        onExtremeCompact={() => handleManualCompact(EXTREME_COMPACTION_MODE)}
                       />
                     ) : null}
                     {showTokenUsageInChat && usageStats && panelId && !bootLoading ? (

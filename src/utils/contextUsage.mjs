@@ -64,7 +64,17 @@ export function createContextUsageStore() {
   return { read, accept, event, history, finish };
 }
 
-const tokens = n => count(n) ? n.toLocaleString('en-US') : '未知';
+const tokens = n => {
+  if (!count(n)) return '未知';
+  if (n < 1000) return String(n);
+  let unit = n >= 1000000 ? 1000000 : 1000;
+  let value = Number((n / unit).toFixed(1));
+  if (unit === 1000 && value >= 1000) {
+    unit = 1000000;
+    value = Number((n / unit).toFixed(1));
+  }
+  return `${value} ${unit === 1000000 ? 'M' : 'K'}`;
+};
 const percentText = p => `${Number(p.toFixed(1))}%`;
 
 /** Derive a display only: raw usage/provenance and run history remain untouched when picking models. */
@@ -81,22 +91,26 @@ export function contextUsageMeter(entry, selectedModel, config) {
     windowInfo = { tokens: fallback.tokens, is_fallback: fallback.fallback };
   }
   const basisValid = raw?.basis === 'input_usage_plus_estimate' || raw?.basis === 'wire_estimate';
-  const valid = !!raw?.history_boundary && !entry?.invalidReason && basisValid && !invalidBasis.has(raw?.basis)
-    && raw?.reason !== 'history_changed' && raw?.reason !== 'final_wire_unavailable' && count(raw?.current_tokens);
-  const current = valid ? raw.current_tokens : null;
+  const boundaryValid = !!raw?.history_boundary && !entry?.invalidReason && basisValid && !invalidBasis.has(raw?.basis)
+    && raw?.reason !== 'history_changed' && raw?.reason !== 'final_wire_unavailable' && !switched;
+  let current = null;
+  if (boundaryValid && raw?.basis === 'input_usage_plus_estimate'
+      && count(raw?.last_input?.tokens) && count(raw?.estimated_added_tokens)) {
+    current = raw.last_input.tokens + raw.estimated_added_tokens;
+  } else if (boundaryValid && raw?.basis === 'wire_estimate' && count(raw?.current_tokens)) {
+    // No reusable measured input (including projection changes after compaction): the server's
+    // current_tokens is the full-wire estimate. last_input, when present, is diagnostic only.
+    current = raw.current_tokens;
+  }
+  const valid = current !== null;
   const percent = current === null ? null : current / windowInfo.tokens * 100;
-  const lines = [percent === null ? `当前未知 / ${tokens(windowInfo.tokens)} tok`
-    : `当前约 ${tokens(current)}/${tokens(windowInfo.tokens)} tok · ${percentText(percent)}`];
-  if (count(raw?.last_input?.tokens)) {
-    lines.push(`上次输入（实测）：${tokens(raw.last_input.tokens)} tok · ${raw.last_input.model_id || '模型未记录'}`);
-  } else lines.push('上次输入（实测）：未知');
-  lines.push(`后续新增（估算）：${valid ? tokens(raw.estimated_added_tokens) : '未知'} tok`);
-  lines.push(`模型窗口：${tokens(windowInfo.tokens)} tok${windowInfo.is_fallback ? '（估计）' : ''}`);
-  if (valid && switched) lines.push('切换模型后的预估，尚无该模型实测');
-  if (valid && raw.basis === 'wire_estimate') lines.push('完整请求投影估算（未叠加上次输入）');
-  if (!valid) lines.push(entry?.invalidReason === 'history_changed' || raw?.reason === 'history_changed'
-    ? '历史已变化，等待新的上下文用量' : entry?.invalidReason === 'stream_ended'
-      ? '流已结束，等待已保存的上下文用量' : '上下文用量未知');
+  const contextText = current === null ? '未知' : `${tokens(current)} tokens`;
+  const windowText = `${tokens(windowInfo.tokens)} tokens${windowInfo.is_fallback ? '（估计）' : ''}`;
+  const lines = [
+    `上下文：${contextText}`,
+    `模型窗口：${windowText}`,
+    `占用率：${percent === null ? '未知' : percentText(percent)}`,
+  ];
   return { ringPercent: percent, hoverDetail: lines.join('\n'), ariaLabel: lines.join('。'), currentTokens: current,
     windowTokens: windowInfo.tokens, switched: valid && switched };
 }

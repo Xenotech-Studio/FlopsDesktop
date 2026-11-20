@@ -118,6 +118,47 @@ export function getConversationContextCompressMessagePercent(conversation) {
   return Math.min(100, Math.max(0, pct));
 }
 
+/**
+ * Counts use the server's raw-message coordinate system. covers_exclusive_end is
+ * exactly the number of raw messages covered by the active summary; total must
+ * come from the full pagination window, never the currently loaded slice.
+ */
+export function getConversationContextCompressionStats(conversation, rawTotal) {
+  if (!conversation || typeof conversation !== "object") return null;
+  const totalNumber = Number(rawTotal);
+  const total = Number.isFinite(totalNumber) && totalNumber >= 0 ? Math.floor(totalNumber) : null;
+  if (total == null) return null;
+
+  const aidRaw = conversation.active_context_summary_id;
+  const aid = typeof aidRaw === "string" ? aidRaw.trim() : "";
+  if (!aid) return { total, covered: 0, active: false, activeSummary: null };
+
+  const sums = conversation.context_summaries;
+  const activeSummary = Array.isArray(sums)
+    ? sums.find((summary) => summary && typeof summary === "object" && summary.id === aid)
+    : null;
+  if (!activeSummary) return null;
+  const end = Number(activeSummary.covers_exclusive_end);
+  if (!Number.isFinite(end)) return null;
+  const covered = Math.floor(end);
+  if (covered <= 0 || covered > total) return null;
+  return { total, covered, active: true, activeSummary };
+}
+
+export function formatConversationContextCompressionSummary(compression) {
+  if (!compression || !Number.isSafeInteger(compression.total) || compression.total < 0
+      || !Number.isSafeInteger(compression.covered) || compression.covered < 0
+      || compression.covered > compression.total) {
+    return "压缩范围未知";
+  }
+  if ((!compression.active && compression.covered !== 0)
+      || (compression.active && compression.covered === 0)) {
+    return "压缩范围未知";
+  }
+  const active = compression.total - compression.covered;
+  return `已压缩 ${compression.covered.toLocaleString("zh-CN")} 条，活跃 ${active.toLocaleString("zh-CN")} 条`;
+}
+
 function approxChineseChars(n) {
   const x = Math.max(0, Math.round(Number(n)));
   if (!Number.isFinite(x)) return "";

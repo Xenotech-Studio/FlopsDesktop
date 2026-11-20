@@ -57,6 +57,7 @@ test('production Chat meter DOM + hook + all send/retry/continue/reconnect strea
   const load = loader();
   const { useContextUsage } = load('src/hooks/useContextUsage.js');
   const { contextUsageMeter } = load('src/utils/contextUsage.mjs');
+  const { formatConversationContextCompressionSummary } = load('src/utils/formatUsage.js');
   const Ring = load('src/components/ComposerContextRing.jsx').default;
   const { createAssistantChatStreamSession } = load('src/lib/createAssistantChatStreamSession.js');
   const expressions = panelExpressions();
@@ -69,7 +70,9 @@ test('production Chat meter DOM + hook + all send/retry/continue/reconnect strea
     meter = vm.runInNewContext(expressions.meter, { useMemo: React.useMemo, showTokenUsageInChat: true,
       panelId: props.cid, bootLoading: false, conversationDeleted: false, contextUsage: api,
       selectedModel: props.model, modelContextConfig: props.config, contextUsageMeter,
-      getConversationContextCompressMessagePercent: () => null, conversationForContextCompress: {} });
+      formatConversationContextCompressionSummary,
+      getConversationContextCompressionStats: () => ({ total: 0, covered: 0, active: false }),
+      conversationForContextCompress: {}, messageWindowMeta: null, rawServerMessages: [], coreApi: {} });
     return React.createElement('span', { 'aria-label': meter.ariaLabel }, React.createElement(Ring, { percent: meter.ringPercent }));
   }
   const render = () => act(() => root.render(React.createElement(Harness)));
@@ -87,9 +90,8 @@ test('production Chat meter DOM + hook + all send/retry/continue/reconnect strea
       'owner:siwc/small': { tokens: 272000, is_fallback: false }, 'owner:siwc/big': { tokens: 1000000, is_fallback: true },
     } };
     props.model = 'owner:siwc/small'; await render();
-    assert.match(meter.hoverDetail, /73.5%/); assert.match(meter.hoverDetail, /尚无该模型实测/);
-    assert.match(meter.hoverDetail, /上次输入（实测）：150,000 tok · owner:siwc\/large/);
-    props.model = 'owner:siwc/big'; await render(); assert.equal(meter.ringPercent, 20); assert.match(meter.hoverDetail, /（估计）/);
+    unknown(); assert.match(meter.hoverDetail, /模型窗口：272 K tokens/);
+    props.model = 'owner:siwc/big'; await render(); unknown(); assert.match(meter.hoverDetail, /（估计）/);
     props.model = 'owner:siwc/large'; await render(); assert.equal(meter.ringPercent, 40); assert.doesNotMatch(meter.hoverDetail, /尚无该模型实测/);
     props.config = { model_context_window_info: { [props.model]: { tokens: 1000000, is_fallback: false } } };
     await render(); assert.equal(meter.ringPercent, 20);
@@ -121,9 +123,11 @@ test('production Chat meter DOM + hook + all send/retry/continue/reconnect strea
     props.model = 'owner:siwc/small'; await render(); unknown();
     await get(raw({ as_of: stamp++, current_tokens: null, basis: 'unknown', history_boundary: { history_revision: 2 } })); unknown();
     props.model = 'owner:siwc/large'; await render(); unknown();
-    await get(raw({ as_of: stamp++, current_tokens: 0, history_boundary: { history_revision: 2 } }));
+    await get(raw({ as_of: stamp++, current_tokens: 0, last_input: { tokens: 0, model_id: props.model },
+      estimated_added_tokens: 0, history_boundary: { history_revision: 2 } }));
     assert.equal(meter.ringPercent, 0); assert.ok(document.querySelector('.composer-context-ring-progress')); assert.equal(document.querySelector('svg text'), null);
-    await get(raw({ as_of: stamp++, current_tokens: 615000, history_boundary: { history_revision: 2 } }));
+    await get(raw({ as_of: stamp++, basis: 'wire_estimate', current_tokens: 615000,
+      history_boundary: { history_revision: 2 } }));
     assert.match(meter.hoverDetail, /123%/);
     const [dash, circle] = document.querySelector('.composer-context-ring-progress').getAttribute('stroke-dasharray').split(' ').map(Number);
     assert.equal(dash, circle);

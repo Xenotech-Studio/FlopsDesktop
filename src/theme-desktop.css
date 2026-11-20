@@ -1781,6 +1781,18 @@ html[data-theme="dark"] .context-ring-hover-footer {
   border-top-color: var(--dt-border, #3e3e3e);
 }
 
+html[data-theme="dark"] .context-ring-compression-summary {
+  color: var(--dt-text, #ededed);
+}
+
+html[data-theme="dark"] button.context-ring-summary-btn {
+  color: var(--dt-text-dim, #969696);
+}
+
+html[data-theme="dark"] button.context-ring-summary-btn:hover:not(.context-ring-summary-btn--disabled) {
+  color: var(--dt-text, #ededed);
+}
+
 html[data-theme="dark"] .context-ring-compact-status {
   color: var(--dt-text-dim, #969696);
 }
@@ -1811,6 +1823,30 @@ html[data-theme="dark"] button.context-ring-compact-btn:hover:not(.context-ring-
 html[data-theme="dark"] button.context-ring-compact-btn.context-ring-compact-btn--disabled {
   background: var(--dt-muted, #262626);
   border-color: var(--dt-border, #3e3e3e);
+  color: #787878;
+}
+
+html[data-theme="dark"] button.context-ring-compact-menu-trigger {
+  background: var(--dt-strong, #3a3a3a);
+  border-color: #525252;
+  border-left-color: #686868;
+  color: var(--dt-text, #ededed);
+}
+
+html[data-theme="dark"] .context-ring-compact-menu {
+  border-color: var(--dt-border, #3e3e3e);
+  background: var(--dt-panel, #202020);
+}
+
+html[data-theme="dark"] button.context-ring-extreme-btn {
+  color: var(--dt-text, #ededed);
+}
+
+html[data-theme="dark"] button.context-ring-extreme-btn:hover:not(.context-ring-extreme-btn--disabled) {
+  background: var(--dt-muted, #262626);
+}
+
+html[data-theme="dark"] button.context-ring-extreme-btn--disabled {
   color: #787878;
 }
 

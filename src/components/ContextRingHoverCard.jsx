@@ -37,18 +37,25 @@ export default function ContextRingHoverCard({
   ringPercent,
   hoverDetail,
   ariaLabel,
+  compressionSummary = "压缩范围未知",
   scrollable = false,
+  summaryJumpPending = false,
   onScrollToSummary,
   canCompact = false,
   disabledReason = "",
   compactStatus = null,
   onCompactNow,
+  canExtremeCompact = false,
+  extremeDisabledReason = "当前服务端尚未支持极致压缩",
+  onExtremeCompact,
 }) {
   const [open, setOpen] = useState(false);
   const [placedBelow, setPlacedBelow] = useState(false);
   const [panelStyle, setPanelStyle] = useState(null);
+  const [extremeMenuOpen, setExtremeMenuOpen] = useState(false);
   const triggerRef = useRef(null);
   const panelRef = useRef(null);
+  const summaryBtnRef = useRef(null);
   const compactBtnRef = useRef(null);
   const hideTimerRef = useRef(null);
   const blurTimerRef = useRef(null);
@@ -57,7 +64,9 @@ export default function ContextRingHoverCard({
 
   const isCompacting = compactStatus?.state === "running";
   const isButtonDisabled = !canCompact || isCompacting || typeof onCompactNow !== "function";
+  const isExtremeDisabled = !canExtremeCompact || isCompacting || typeof onExtremeCompact !== "function";
   const clickableTrigger = Boolean(scrollable && typeof onScrollToSummary === "function");
+  const isSummaryButtonDisabled = !clickableTrigger || summaryJumpPending;
 
   const cancelHide = () => {
     if (hideTimerRef.current != null) {
@@ -197,16 +206,16 @@ export default function ContextRingHoverCard({
       setOpen(false);
       return;
     }
-    if (e.key === "Tab" && !e.shiftKey && open && compactBtnRef.current) {
+    if (e.key === "Tab" && !e.shiftKey && open && (summaryBtnRef.current || compactBtnRef.current)) {
       e.preventDefault();
-      compactBtnRef.current.focus();
+      (summaryBtnRef.current || compactBtnRef.current)?.focus();
       return;
     }
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       if (!open) {
         setOpen(true);
-        window.requestAnimationFrame(() => compactBtnRef.current?.focus());
+        window.requestAnimationFrame(() => (summaryBtnRef.current || compactBtnRef.current)?.focus());
         return;
       }
       if (clickableTrigger) {
@@ -215,6 +224,20 @@ export default function ContextRingHoverCard({
         compactBtnRef.current?.focus();
       }
     }
+  };
+
+  const handleSummaryButtonKeyDown = (e) => {
+    if (e.key !== "Tab") return;
+    e.preventDefault();
+    if (e.shiftKey) triggerRef.current?.focus();
+    else compactBtnRef.current?.focus();
+  };
+
+  const handleSummaryButtonClick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (isSummaryButtonDisabled) return;
+    onScrollToSummary();
   };
 
   const handlePanelKeyDown = (e) => {
@@ -232,7 +255,7 @@ export default function ContextRingHoverCard({
     if (e.key === "Tab") {
       e.preventDefault();
       if (e.shiftKey) {
-        triggerRef.current?.focus();
+        (summaryBtnRef.current || triggerRef.current)?.focus();
       } else {
         const nextEl = findNextTabbableAfter(triggerRef.current);
         pointerInsideRef.current = false;
@@ -261,14 +284,20 @@ export default function ContextRingHoverCard({
     onCompactNow();
   };
 
+  const handleExtremeClick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (isExtremeDisabled) return;
+    setExtremeMenuOpen(false);
+    onExtremeCompact();
+  };
+
   let statusText = "";
   let statusTone = "muted";
+  const showSummaryAtStatusPosition = compactStatus?.state === "compacted";
   if (isCompacting) {
     statusText = compactStatus?.message || "正在压缩当前对话上下文…";
     statusTone = "running";
-  } else if (compactStatus?.state === "compacted") {
-    statusText = compactStatus.message || "已完成上下文压缩";
-    statusTone = "success";
   } else if (compactStatus?.state === "error") {
     statusText = compactStatus.message || "上下文压缩失败";
     statusTone = "error";
@@ -322,7 +351,25 @@ export default function ContextRingHoverCard({
             >
               <div className="context-ring-hover-detail">{hoverDetail}</div>
               <div className="context-ring-hover-footer">
-                {statusText ? (
+                <div className={showSummaryAtStatusPosition ? "context-ring-compression-success-block" : undefined}>
+                  <div className="context-ring-compression-summary">{compressionSummary}</div>
+                  {showSummaryAtStatusPosition ? (
+                    <button
+                      ref={summaryBtnRef}
+                      type="button"
+                      className={`context-ring-summary-btn context-ring-summary-btn--status-position${
+                        isSummaryButtonDisabled ? " context-ring-summary-btn--disabled" : ""
+                      }`}
+                      aria-disabled={isSummaryButtonDisabled}
+                      onClick={handleSummaryButtonClick}
+                      onKeyDown={handleSummaryButtonKeyDown}
+                    >
+                      <span>跳转到压缩位置</span>
+                      <span className="context-ring-summary-arrow" aria-hidden="true">→</span>
+                    </button>
+                  ) : null}
+                </div>
+                {!showSummaryAtStatusPosition && statusText ? (
                   <div
                     className={`context-ring-compact-status context-ring-compact-status--${statusTone}`}
                     role="status"
@@ -332,21 +379,65 @@ export default function ContextRingHoverCard({
                   </div>
                 ) : null}
                 <div className="context-ring-compact-action-row">
-                  <button
-                    ref={compactBtnRef}
-                    type="button"
-                    className={`context-ring-compact-btn${
-                      isButtonDisabled ? " context-ring-compact-btn--disabled" : ""
-                    }${isCompacting ? " context-ring-compact-btn--busy" : ""}`}
-                    aria-disabled={isButtonDisabled}
-                    onClick={handleCompactButtonClick}
-                    onKeyDown={handleCompactButtonKeyDown}
-                  >
-                    {isCompacting ? (
-                      <span className="context-ring-compact-spinner" aria-hidden="true" />
+                  {!showSummaryAtStatusPosition ? (
+                    <button
+                      ref={summaryBtnRef}
+                      type="button"
+                      className={`context-ring-summary-btn${
+                        isSummaryButtonDisabled ? " context-ring-summary-btn--disabled" : ""
+                      }`}
+                      aria-disabled={isSummaryButtonDisabled}
+                      onClick={handleSummaryButtonClick}
+                      onKeyDown={handleSummaryButtonKeyDown}
+                    >
+                      跳转到压缩位置
+                    </button>
+                  ) : null}
+                  <div className="context-ring-compact-split">
+                    <button
+                      ref={compactBtnRef}
+                      type="button"
+                      className={`context-ring-compact-btn${
+                        isButtonDisabled ? " context-ring-compact-btn--disabled" : ""
+                      }${isCompacting ? " context-ring-compact-btn--busy" : ""}`}
+                      aria-disabled={isButtonDisabled}
+                      onClick={handleCompactButtonClick}
+                      onKeyDown={handleCompactButtonKeyDown}
+                    >
+                      {isCompacting ? (
+                        <span className="context-ring-compact-spinner" aria-hidden="true" />
+                      ) : null}
+                      <span>立刻压缩</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="context-ring-compact-menu-trigger"
+                      aria-label="更多压缩方式"
+                      aria-haspopup="menu"
+                      aria-expanded={extremeMenuOpen}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setExtremeMenuOpen((value) => !value);
+                      }}
+                    >
+                      <span aria-hidden="true">▾</span>
+                    </button>
+                    {extremeMenuOpen ? (
+                      <div className="context-ring-compact-menu" role="menu">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={`context-ring-extreme-btn${isExtremeDisabled ? " context-ring-extreme-btn--disabled" : ""}`}
+                          aria-disabled={isExtremeDisabled}
+                          title={isExtremeDisabled ? extremeDisabledReason : undefined}
+                          onClick={handleExtremeClick}
+                        >
+                          极致压缩
+                        </button>
+                      </div>
                     ) : null}
-                    <span>立刻压缩</span>
-                  </button>
+                  </div>
                 </div>
               </div>
             </div>,
