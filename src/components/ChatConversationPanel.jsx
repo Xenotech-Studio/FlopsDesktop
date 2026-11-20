@@ -1267,6 +1267,10 @@ function ChatConversationPanel({
     info?.executor_capabilities?.includes('executor.subagent.metadata.v1') === true,
   ), [coreApi]);
   const conversationRefsApi = useMemo(() => ({
+    loadClaudeTaskReceipt: async (deviceId, taskId) => {
+      const detail = await coreApi.localExecutorBgTaskDetail({ deviceId, taskId, tailBytes: -1 });
+      return detail?.receipt;
+    },
     loadSubagentMetadata: async query => {
       if (!await subagentMetadataCapability()) return { title_status: 'client_upgrade_required' };
       return coreApi.getExecutorSubagentView({ ...query, metadata_only: true });

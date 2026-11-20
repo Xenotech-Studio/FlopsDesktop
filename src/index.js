@@ -1290,6 +1290,7 @@ function App() {
     if (!session || !coreApi || !coreApi.runtimeBaseUrl) return undefined;
     const onInbox = (ev) => {
       if (!ev || typeof ev !== "object") return;
+      if (ev.type === "inbox_snapshot") window.dispatchEvent(new Event("flopsInboxReconnected"));
       if (ev.type === "inbox_snapshot" && ev.running && typeof ev.running === "object") {
         void runStateRef.current.inbox(ev);
         if (ev.unread && typeof ev.unread === "object") {
