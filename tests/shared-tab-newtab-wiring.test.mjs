@@ -34,3 +34,10 @@ test('a v2 local entity is only rendered by the shared rail, with its live title
   assert.match(pane, /const localTab = tabs\.find\(\(tab\) => tab\?\.sharedTabId === shared\.shared_tab_id\)/);
   assert.match(pane, /const sharedLabel = localTab\?\.title \|\| shared\.title \|\| shared\.canonical_url \|\| UNTITLED_LABEL/);
 });
+
+test('a durable local instance lost on restart is restored, while a remote-only identity remains a choice', () => {
+  assert.match(pane, /selection\.kind === "restore"/);
+  assert.match(pane, /void openSharedTabHere\(shared\)/);
+  assert.match(pane, /\/api\/cobrowser\/shared_tabs\/instances\/open/);
+  assert.match(pane, /else setSharedChoice\(shared\)/);
+});

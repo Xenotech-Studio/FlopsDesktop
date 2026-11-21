@@ -1890,8 +1890,14 @@ function OrdinaryCobrowserPane({
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
         body: JSON.stringify(body),
       });
+      const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error("rejected");
       setSharedChoice(null);
+      // Creation is a human selection as well as an instance request.  Apply
+      // the server's CAS result immediately; the inbox event carries it to the
+      // other device.  Opening an already-owned instance deliberately leaves
+      // the conversation-wide selection alone.
+      if (!shared && data?.selection) setSharedSelection((old) => acceptSharedTabSelection(old, data.selection));
       await fetchSharedTabs();
     } catch { setCmdError("本机打开共享标签失败。 "); }
   }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostSharedTabs, conversationId, fetchSharedTabs]);
@@ -1986,8 +1992,14 @@ function OrdinaryCobrowserPane({
       setSharedChoice(null);
       // Follower presentation must not move the Agent's target/pointer.
       void sendCmd("tab.activate", { id: selection.windowId, preserveAgent: true });
+    } else if (selection.kind === "restore") {
+      // This device already owns a durable instance. Re-materialize that exact
+      // instance after process loss; /instances/open is idempotent per device
+      // and never creates an entity on a device that did not own one.
+      setSharedChoice(null);
+      void openSharedTabHere(shared);
     } else setSharedChoice(shared);
-  }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision, localDeviceId, tabs, sendCmd]);
+  }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision, localDeviceId, tabs, sendCmd, openSharedTabHere]);
 
   /** 默认页只创建对话 meta，不绑定设备、也不由服务端推向某台执行端。
    * 当前查看端按需在本机恢复；无本机能力仍可保留标签，不能借用远端来冒充本机默认页。 */

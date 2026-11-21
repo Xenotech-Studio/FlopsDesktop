@@ -17,6 +17,7 @@ test('v2 gate requires online browser and exact protocol capability', () => {
 test('new/local selection never substitutes a remote entity', () => {
   const shared = { shared_tab_id: 's', instances: [{ device_id: 'mac' }, { device_id: 'win' }] };
   assert.deepEqual(sharedTabSelection(shared, 'mac', [{ id: 'w', sharedTabId: 's' }]), { kind: 'activate', windowId: 'w' });
+  assert.deepEqual(sharedTabSelection(shared, 'mac', []), { kind: 'restore' });
   assert.deepEqual(sharedTabSelection(shared, 'linux', []), { kind: 'choose' });
   assert.equal(needsSharedDeleteConfirmation(shared), true);
   assert.equal(needsSharedDeleteConfirmation({ instances: [{ device_id: 'mac' }] }), false);
