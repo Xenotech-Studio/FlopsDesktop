@@ -14,6 +14,21 @@ export function needsSharedDeleteConfirmation(shared) {
   return (shared?.instances || []).length > 1;
 }
 
+/** Return only v2 identities in the current conversation rail.  These are
+ * deliberately not legacy window records: closing them must go through the
+ * shared-tab tombstone endpoint, never the legacy window close path. */
+export function sharedCloseTargets(sharedTabs, sharedTabId, scope) {
+  const rows = (Array.isArray(sharedTabs) ? sharedTabs : []).filter((row) => row?.shared_tab_id);
+  const index = rows.findIndex((row) => row.shared_tab_id === sharedTabId);
+  if (index < 0) return [];
+  if (scope === "one") return [rows[index]];
+  if (scope === "others") return rows.filter((_, i) => i !== index);
+  if (scope === "right") return rows.slice(index + 1);
+  if (scope === "left") return rows.slice(0, index);
+  if (scope === "all") return rows;
+  return [];
+}
+
 export function consumeSharedNavigationBudget({ hasSharedTab, budget, automatic = false }) {
   if (!hasSharedTab || !budget || automatic) return { publish: false, budget: !!budget };
   return { publish: true, budget: false };

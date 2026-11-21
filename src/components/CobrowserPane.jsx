@@ -25,7 +25,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { acceptSharedTabSelection, containedFrameRect, hasSharedTabV2Capability, sharedTabSelection, tabIsSelected } from "./sharedTabLogic.mjs";
+import { acceptSharedTabSelection, containedFrameRect, hasSharedTabV2Capability, sharedCloseTargets, sharedTabSelection, tabIsSelected } from "./sharedTabLogic.mjs";
 
 let relayTimingSequence = 0;
 
@@ -282,9 +282,9 @@ function OrdinaryCobrowserPane({
   const [sharedTabs, setSharedTabs] = useState([]);
   const [sharedSelection, setSharedSelection] = useState({ shared_tab_id: "", revision: 0 });
   const [sharedChoice, setSharedChoice] = useState(null);
-  const [sharedMenu, setSharedMenu] = useState(null);
   const [sharedPreview, setSharedPreview] = useState("");
   const [sharedDeleteConfirm, setSharedDeleteConfirm] = useState(null);
+  const [sharedBatchDeleteConfirm, setSharedBatchDeleteConfirm] = useState(null);
   const sharedMigrationAttemptedRef = useRef(new Set());
   const sharedSelectionIntentRef = useRef(0);
   // A list refresh commonly changes object identities.  Remembering the exact
@@ -296,7 +296,7 @@ function OrdinaryCobrowserPane({
     // before exposing the next conversation's rail.
     sharedSelectionIntentRef.current += 1;
     appliedSharedSelectionRef.current = "";
-    setSharedTabs([]); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedMenu(null); setSharedPreview("");
+    setSharedTabs([]); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedPreview("");
   }, [conversationId]);
   const fetchSharedTabs = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
@@ -1027,7 +1027,7 @@ function OrdinaryCobrowserPane({
   );
 
   // ── 标签右键菜单 ────────────────────────────────────────────────────────────
-  const [tabMenu, setTabMenu] = useState(null); // { tab, placement: { top, left } }
+  const [tabMenu, setTabMenu] = useState(null); // { tab | shared, placement: { top, left } }
   const tabMenuRef = useRef(null);
   useEscClaim(!!paneActive && !!tabMenu);
   // 右键菜单从标签条往下弹，正压在网页视口上；不认领就会被原生视图整个吃掉。
@@ -1038,7 +1038,8 @@ function OrdinaryCobrowserPane({
   useLayoutEffect(() => {
     if (!tabMenu) return undefined;
     const sync = () => {
-      const el = document.querySelector(`[data-cobrowser-tab="${CSS.escape(tabMenu.tab.globalId)}"]`);
+      const tabId = tabMenu.shared?.shared_tab_id || tabMenu.tab?.globalId;
+      const el = tabId ? document.querySelector(`[data-cobrowser-tab="${CSS.escape(tabId)}"]`) : null;
       if (!el) return;
       const r = el.getBoundingClientRect();
       setTabMenu((prev) => (prev ? { ...prev, placement: { top: r.bottom + 2, left: r.left } } : null));
@@ -1050,7 +1051,7 @@ function OrdinaryCobrowserPane({
       window.removeEventListener("resize", sync);
       window.removeEventListener("scroll", sync, true);
     };
-  }, [tabMenu?.tab?.globalId]);
+  }, [tabMenu?.tab?.globalId, tabMenu?.shared?.shared_tab_id]);
 
   useEffect(() => {
     if (!tabMenu) return undefined;
@@ -1463,7 +1464,7 @@ function OrdinaryCobrowserPane({
 
   /** 右键命中的标签在**当前显示顺序**里的位置。「关闭左侧/右侧」只有相对这个顺序才有意义，
    *  所以必须现算，不能记在菜单 state 里 —— 菜单开着的时候顺序仍可能被轮询刷新改变。 */
-  const tabMenuIndex = tabMenu ? allTabs.findIndex((x) => x.globalId === tabMenu.tab.globalId) : -1;
+  const tabMenuIndex = tabMenu?.tab ? allTabs.findIndex((x) => x.globalId === tabMenu.tab.globalId) : -1;
 
   /** 切设备后要落地激活的那个窗口。切设备是异步的（viewTargetOverride → routing → targetDeviceId），
    *  命令又必须按新的 isCross 分流，所以先挂起、等 targetDeviceId 真的变过去再发。 */
@@ -1895,6 +1896,24 @@ function OrdinaryCobrowserPane({
       await fetchSharedTabs();
     } catch { setCmdError("删除共享标签失败。 "); }
   }, [session?.server_base_url, session?.access_token, fetchSharedTabs]);
+
+  const deleteSharedTabs = useCallback(async (rows) => {
+    // Keep each delete on the existing tombstone path.  In particular, do not
+    // route v2 identities into closeTabs(), which operates on legacy windows.
+    for (const shared of rows || []) await deleteSharedTab(shared);
+  }, [deleteSharedTab]);
+
+  const requestSharedTabClose = useCallback((rows) => {
+    const targets = (rows || []).filter(Boolean);
+    if (!targets.length) return;
+    // Match the existing x-button rule: only warn when deleting would close
+    // an entity on another device.  The same applies to any batch target.
+    if (targets.some((shared) => (shared.instances || []).length > 1)) {
+      setSharedBatchDeleteConfirm(targets);
+      return;
+    }
+    void deleteSharedTabs(targets);
+  }, [deleteSharedTabs]);
 
   const closeSharedLocalInstance = useCallback(async (shared) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
@@ -3145,7 +3164,7 @@ function OrdinaryCobrowserPane({
                 return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
                   onClick={() => selectSharedTab(shared)}
-                  onContextMenu={(e) => { e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); setSharedMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
+                  onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setTabMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
                   title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
                   <Globe size={14} aria-hidden />
                   <span className="browser-tab-label">{shared.title || UNTITLED_LABEL}</span>
@@ -3631,27 +3650,22 @@ function OrdinaryCobrowserPane({
 
       {/* 标签右键菜单：portal 到 body，对齐 tab 底部左沿（非跟随鼠标 —— 与 cocoder 文件 tab 一致）。
           portal 是必须的：标签条所在的浮动栏有自己的层叠上下文与 overflow，就地渲染会被裁掉。 */}
-      {paneActive && sharedMenu
-        ? createPortal(
-            <div className="webpage-header-subtab-dropdown cobrowser-tab-ctx-dropdown"
-              style={{ position: "fixed", top: sharedMenu.placement.top, left: sharedMenu.placement.left }} role="menu">
-              <div className="cobrowser-tab-ctx-dropdown__device-list">实体设备：{(sharedMenu.shared.instances || []).length
-                ? (sharedMenu.shared.instances || []).map((row) => deviceNameOf(row.device_id)).join("、") : "暂无"}</div>
-              {(sharedMenu.shared.instances || []).some((row) => row?.device_id === localDeviceId) ? <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
-                const shared = sharedMenu.shared; setSharedMenu(null); void closeSharedLocalInstance(shared);
-              }}><X size={12} className="cobrowser-tab-ctx-dropdown__icon" />仅关闭本机网页实体</button> : null}
-              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
-                const shared = sharedMenu.shared; setSharedMenu(null); (shared.instances || []).length > 1 ? setSharedDeleteConfirm(shared) : void deleteSharedTab(shared);
-              }}><XCircle size={12} className="cobrowser-tab-ctx-dropdown__icon" />删除共享标签</button>
-            </div>, document.body,
-          )
-        : null}
       {paneActive && sharedDeleteConfirm
         ? createPortal(
             <div className="cobrowser-shared-confirm" role="dialog" aria-modal="true" aria-label="确认删除共享标签">
               <div className="cobrowser-shared-confirm__card">
                 <p>此共享标签在 {sharedDeleteConfirm.instances?.length || 0} 台设备有网页实体。删除会关闭全部实体，离线设备回连也不会复活。</p>
                 <div><button type="button" onClick={() => setSharedDeleteConfirm(null)}>取消</button><button type="button" onClick={() => { const tab = sharedDeleteConfirm; setSharedDeleteConfirm(null); void deleteSharedTab(tab); }}>删除共享标签</button></div>
+              </div>
+            </div>, document.body,
+          )
+        : null}
+      {paneActive && sharedBatchDeleteConfirm
+        ? createPortal(
+            <div className="cobrowser-shared-confirm" role="dialog" aria-modal="true" aria-label="确认删除共享标签">
+              <div className="cobrowser-shared-confirm__card">
+                <p>将删除 {sharedBatchDeleteConfirm.length} 个共享标签，其中包含多设备网页实体。删除会关闭全部实体，离线设备回连也不会复活。</p>
+                <div><button type="button" onClick={() => setSharedBatchDeleteConfirm(null)}>取消</button><button type="button" onClick={() => { const tabs = sharedBatchDeleteConfirm; setSharedBatchDeleteConfirm(null); void deleteSharedTabs(tabs); }}>删除共享标签</button></div>
               </div>
             </div>, document.body,
           )
@@ -3665,6 +3679,40 @@ function OrdinaryCobrowserPane({
               role="menu"
               onClick={(e) => e.stopPropagation()}
             >
+              {tabMenu.shared ? <>
+                <div className="cobrowser-tab-ctx-dropdown__device-list">实体设备：{(tabMenu.shared.instances || []).length
+                  ? (tabMenu.shared.instances || []).map((row) => deviceNameOf(row.device_id)).join("、") : "暂无"}</div>
+                {(tabMenu.shared.instances || []).some((row) => row?.device_id === localDeviceId) ? <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
+                  const shared = tabMenu.shared; setTabMenu(null); void closeSharedLocalInstance(shared);
+                }}><X size={12} className="cobrowser-tab-ctx-dropdown__icon" />仅关闭本机网页实体</button> : null}
+                <div className="cobrowser-tab-ctx-dropdown__sep" role="separator" />
+                {[
+                  ["one", "关闭", X],
+                  ["others", "关闭其他标签页", XCircle],
+                  ["right", "关闭右侧标签页", ChevronRight],
+                  ["left", "关闭左侧标签页", ChevronLeft],
+                  ["all", "全部关闭", XCircle],
+                ].map(([scope, label, Icon]) => {
+                  const targets = sharedCloseTargets(sharedTabs, tabMenu.shared.shared_tab_id, scope);
+                  return <button key={scope} type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" disabled={!targets.length} onClick={() => {
+                    setTabMenu(null); requestSharedTabClose(targets);
+                  }}><Icon size={12} className="cobrowser-tab-ctx-dropdown__icon" /> {label}</button>;
+                })}
+                <div className="cobrowser-tab-ctx-dropdown__sep" role="separator" />
+                {onInsertRef && (() => {
+                  const localTab = tabs.find((tab) => tab?.sharedTabId === tabMenu.shared.shared_tab_id);
+                  return localTab ? <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
+                    setTabMenu(null); insertTabRef(localTab);
+                  }}><AtSign size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 引用此标签页</button> : null;
+                })()}
+                <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" disabled={!tabMenu.shared.canonical_url} onClick={() => {
+                  const url = tabMenu.shared.canonical_url || ""; setTabMenu(null); if (url) void navigator.clipboard?.writeText(url).catch(() => {});
+                }}><Copy size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 复制链接</button>
+                <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => { setTabMenu(null); void openNewTab(); }}><Plus size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 新建标签页</button>
+                <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
+                  const shared = tabMenu.shared; setTabMenu(null); requestSharedTabClose([shared]);
+                }}><XCircle size={12} className="cobrowser-tab-ctx-dropdown__icon" />删除共享标签</button>
+              </> : <>
               <button
                 type="button"
                 role="menuitem"
@@ -3766,6 +3814,7 @@ function OrdinaryCobrowserPane({
               >
                 <Plus size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 新建标签页
               </button>
+              </>}
             </div>,
             document.body,
           )
