@@ -25,7 +25,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { acceptSharedTabSelection, containedFrameRect, hasSharedTabV2Capability, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected } from "./sharedTabLogic.mjs";
+import { acceptSharedTabSelection, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
 
 let relayTimingSequence = 0;
 
@@ -290,6 +290,12 @@ function OrdinaryCobrowserPane({
   const [sharedBatchDeleteConfirm, setSharedBatchDeleteConfirm] = useState(null);
   const [sharedDeleteJob, setSharedDeleteJob] = useState(null);
   const sharedDeleteJobRef = useRef(null);
+  // A shared identity is created by a human "new tab" action, never by a
+  // render/refresh retry.  The empty-workspace effect and a quick + click can
+  // otherwise overlap before metadata has painted.  Keep that operation
+  // single-flight per conversation; opening an existing local instance has a
+  // separate key and remains independently retryable.
+  const sharedOpenRequestsRef = useRef(createSharedOpenGate());
   const sharedMigrationAttemptedRef = useRef(new Set());
   const sharedSelectionIntentRef = useRef(0);
   // A list refresh commonly changes object identities.  Remembering the exact
@@ -1847,6 +1853,13 @@ function OrdinaryCobrowserPane({
       // 等待没有任何意义 —— 立刻重拉，标签条收敛快一拍。
       const remaining = (await fetchServerWindows())?.filter((w) =>
         !isDefaultPageTab(w) || !consumedNewtabIds.has(w.window_id));
+      // v2 identities deliberately do not appear in the legacy /windows
+      // collection.  Therefore a last local WebContentsView is *not* a last
+      // visible tab: a remote shared page and a device-neutral newtab both
+      // keep this workspace open.  Use the already-rendered v2 snapshot
+      // conservatively; a stale positive may leave the pane open until the
+      // inbox/list catches up, while a false negative could incorrectly exit.
+      const hasVisibleSharedTabs = workspaceHasVisibleTabs({ legacyTabs: [], sharedTabs });
       // 再主动读一次执行端的视图态（tabs / activeId）。正常情况下这是多余的：实体销毁时主进程
       // 会广播 conv 状态，渲染层订阅那条广播。但这一层**不能只靠广播**——广播漏一次（本文件
       // 就因此出过「页面切走了、标签却不消失、还没有任何标签显示选中」），UI 就会一直停在旧
@@ -1872,12 +1885,12 @@ function OrdinaryCobrowserPane({
       });
       // Only confirmed user closes exit the mode. Live-state loss, GC and remote polling do not.
       // Include other executors/ghosts and concurrent opens when deciding whether this was the last tab.
-      if (closed.every(Boolean) && remaining?.length === 0 && !openingPageRef.current &&
+      if (closed.every(Boolean) && remaining?.length === 0 && !hasVisibleSharedTabs && !openingPageRef.current &&
           !allTabsRef.current.some((t) => !closing.has(t.globalId) && !closedTombstonesRef.current.has(t.globalId))) {
         onClosePane?.();
       }
     },
-    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane, consumedNewtabIds, browser, localDeviceId, conversationId],
+    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane, consumedNewtabIds, browser, localDeviceId, conversationId, sharedTabs],
   );
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
@@ -1889,6 +1902,10 @@ function OrdinaryCobrowserPane({
       setCmdError("本机浏览器执行端不可用，无法在本机打开。");
       return;
     }
+    const requestKey = shared
+      ? `instance:${shared.shared_tab_id}:${shared.generation}`
+      : `new:${conversationId}`;
+    if (!sharedOpenRequestsRef.current.begin(requestKey)) return;
     try {
       const endpoint = shared ? "/api/cobrowser/shared_tabs/instances/open" : "/api/cobrowser/shared_tabs/open";
       const body = shared
@@ -1908,6 +1925,7 @@ function OrdinaryCobrowserPane({
       if (!shared && data?.selection) setSharedSelection((old) => acceptSharedTabSelection(old, data.selection));
       await fetchSharedTabs();
     } catch { setCmdError("本机打开共享标签失败。 "); }
+    finally { sharedOpenRequestsRef.current.end(requestKey); }
   }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostSharedTabs, conversationId, fetchSharedTabs]);
 
   const deleteSharedTabs = useCallback(async (rows) => {
@@ -2384,8 +2402,10 @@ function OrdinaryCobrowserPane({
     };
   }, [browser, conversationId]);
 
-  // Entering an empty browser is an explicit request for a new page. Wait for both sources;
-  // never mistake the initial empty arrays, an offline executor, or a failed meta fetch for emptiness.
+  // An empty workspace is a presentation state, not an identity-creation
+  // request.  Only an explicit +/new-window action may call /shared_tabs/open.
+  // In particular, reconnect/list refresh/default-page rendering must never
+  // manufacture an Untitled identity merely because both lists are empty.
   useEffect(() => {
     if (!paneActive || !serverFetchedAt || stateReadyFor !== `${conversationId}:${targetDeviceId}` ||
         initialPageHandledRef.current || !localNewtabsReady || sharedTabsFetchedFor !== conversationId) return;
@@ -2393,15 +2413,11 @@ function OrdinaryCobrowserPane({
       initialPageHandledRef.current = true;
       return;
     }
-    if (!localCanHostSharedTabs || !canHostBrowser(localDeviceId)) return;
-    // Mark the one automatic empty-workspace initialization *before* its async
-    // request. v2 identities are intentionally outside allTabs, so waiting for
-    // that request to paint used to re-enter this effect and create another
-    // Untitled shared identity on every render.
+    // Mark this bootstrap as observed.  Do not call openNewTab here: it would
+    // make reconnect and an actual user + race to create independent IDs.
     initialPageHandledRef.current = true;
-    void openNewTab();
   }, [paneActive, serverFetchedAt, stateReadyFor, conversationId, targetDeviceId, allTabs,
-      sharedTabs, sharedTabsFetchedFor, localCanHostBrowser, localCanHostSharedTabs, localDeviceId, canHostBrowser, openNewTab, localNewtabsReady]);
+      sharedTabs, sharedTabsFetchedFor, localNewtabsReady]);
 
   // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
   //

@@ -80,6 +80,40 @@ export function mayEnterSharedPath({ privateMode, localV2 }) {
   return !privateMode && !!localV2;
 }
 
+/** Serialize only duplicate lifecycle requests for the same identity.  This is
+ * intentionally not a debounce: distinct explicit + actions are still
+ * distinct once the first request has settled, while render/reconnect and a
+ * fast repeat click cannot create parallel Untitled identities. */
+export function createSharedOpenGate() {
+  const inFlight = new Set();
+  return {
+    begin(key) {
+      const normalized = String(key || "");
+      if (!normalized || inFlight.has(normalized)) return false;
+      inFlight.add(normalized);
+      return true;
+    },
+    end(key) { inFlight.delete(String(key || "")); },
+    async run(key, task) {
+      const normalized = String(key || "");
+      if (!this.begin(normalized)) return { started: false };
+      try {
+        return { started: true, value: await task() };
+      } finally {
+        this.end(normalized);
+      }
+    },
+  };
+}
+
+/** A pane is closable only when every representation in the visible rail is
+ * gone.  Local WebContentsView count is deliberately not an input: remote
+ * identities and device-neutral newtabs are still valid visible tabs. */
+export function workspaceHasVisibleTabs({ legacyTabs, sharedTabs }) {
+  return (Array.isArray(legacyTabs) && legacyTabs.length > 0)
+    || (Array.isArray(sharedTabs) && sharedTabs.length > 0);
+}
+
 export function tabIsSelected({ sharedSelectionId, sharedTabId, localId, activeId, currentDevice }) {
   return sharedTabId ? sharedSelectionId === sharedTabId : !sharedSelectionId && !!currentDevice && localId === activeId;
 }

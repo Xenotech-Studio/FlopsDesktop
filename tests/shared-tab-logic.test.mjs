@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  acceptSharedTabSelection, adoptLegacySharedInstance, canvasPointToPage, consumeSharedNavigationBudget,
+  acceptSharedTabSelection, adoptLegacySharedInstance, canvasPointToPage, consumeSharedNavigationBudget, createSharedOpenGate,
   containedFrameRect, hasSharedTabV2Capability, mayEnterSharedPath,
   needsSharedDeleteConfirmation, sharedTabSelection,
   sharedCloseTargets, sharedDeleteBatches,
-  tabIsSelected,
+  tabIsSelected, workspaceHasVisibleTabs,
 } from '../src/components/sharedTabLogic.mjs';
 
 const v2 = { online: true, capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'] };
@@ -21,6 +21,28 @@ test('new/local selection never substitutes a remote entity', () => {
   assert.deepEqual(sharedTabSelection(shared, 'linux', []), { kind: 'choose' });
   assert.equal(needsSharedDeleteConfirmation(shared), true);
   assert.equal(needsSharedDeleteConfirmation({ instances: [{ device_id: 'mac' }] }), false);
+});
+test('device-neutral newtab renders locally without creating a website instance', () => {
+  assert.deepEqual(sharedTabSelection({ shared_tab_id: 'n', canonical_url: 'flops://newtab', instances: [] }, 'mac', []), { kind: 'default' });
+  assert.deepEqual(sharedTabSelection({ shared_tab_id: 'n', canonical_url: 'flops://newtab', instances: [] }, 'win', []), { kind: 'default' });
+});
+test('same lifecycle request is single-flight while distinct explicit new actions remain possible', async () => {
+  const gate = createSharedOpenGate();
+  let calls = 0;
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const first = gate.run('new:conversation', async () => { calls += 1; await pending; return 'first'; });
+  const duplicate = await gate.run('new:conversation', async () => { calls += 1; return 'duplicate'; });
+  assert.deepEqual(duplicate, { started: false });
+  release();
+  assert.deepEqual(await first, { started: true, value: 'first' });
+  assert.deepEqual(await gate.run('new:conversation', async () => { calls += 1; return 'second'; }), { started: true, value: 'second' });
+  assert.equal(calls, 2);
+});
+test('a remote shared page or device-neutral newtab keeps the workspace open after the last local entity closes', () => {
+  assert.equal(workspaceHasVisibleTabs({ legacyTabs: [], sharedTabs: [{ shared_tab_id: 'remote' }] }), true);
+  assert.equal(workspaceHasVisibleTabs({ legacyTabs: [], sharedTabs: [{ shared_tab_id: 'newtab', canonical_url: 'flops://newtab' }] }), true);
+  assert.equal(workspaceHasVisibleTabs({ legacyTabs: [], sharedTabs: [] }), false);
 });
 test('explicit navigation publishes once; redirects cannot consume/publish', () => {
   assert.deepEqual(consumeSharedNavigationBudget({ hasSharedTab: true, budget: true }), { publish: true, budget: false });
