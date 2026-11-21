@@ -32,9 +32,6 @@ function loadComponents(domWindow) {
     if (file.endsWith('/MarkdownContent.jsx')) {
       return { __esModule: true, default: ({ text }) => React.createElement('div', { className: 'md-stub' }, text) };
     }
-    if (file.endsWith('/ThinkingBlock.jsx')) {
-      return { __esModule: true, default: ({ block }) => React.createElement('div', { className: 'thinking-stub' }, block?.content || '') };
-    }
     if (file.endsWith('/escClaimRegistry.js')) return { useEscClaim: () => {} };
     if (cache.has(file)) return cache.get(file).exports;
     const mod = { exports: {} };
@@ -73,15 +70,16 @@ function loadComponents(domWindow) {
   return {
     SubagentViewModal: load(path.join(base, 'src/components/SubagentViewModal.jsx')).default,
     TaskEventCard: load(path.join(base, 'src/components/TaskEventCard.jsx')).default,
+    ThinkingBlock: load(path.join(base, 'src/components/ThinkingBlock.jsx')).default,
   };
 }
 
-test('Desktop SubagentViewModal and TaskEventCard expand AGY thinking, tool calls, text, and honest empty states', async () => {
+test('Desktop SubagentViewModal and TaskEventCard reuse shared ThinkingBlock for AGY live ACP and historical transcript without regressions', async () => {
   const dom = new JSDOM('<main id="root"></main>', { url: 'http://localhost/' });
   global.window = dom.window;
   global.document = dom.window.document;
   global.IS_REACT_ACT_ENVIRONMENT = true;
-  const { SubagentViewModal, TaskEventCard } = loadComponents(dom.window);
+  const { SubagentViewModal, TaskEventCard, ThinkingBlock } = loadComponents(dom.window);
   const root = createRoot(document.getElementById('root'));
   const calls = [];
   let reply = {
@@ -91,9 +89,9 @@ test('Desktop SubagentViewModal and TaskEventCard expand AGY thinking, tool call
     model: 'gemini-4-neon-high',
     content_source: 'agy.acp.live',
     agent_blocks: [
-      { type: 'thinking', content: '正在检查 ACP 投影链路' },
+      { type: 'thinking', content: '已完成的第一轮思考' },
       { type: 'tool', tool_name: 'read_file', status: 'completed', arguments: '{"Path":"/repo/a.py"}', result: { stdout: 'file ok', success: true } },
-      { type: 'text', content: '检查完成，工作内容可展开。' },
+      { type: 'thinking', content: '正在进行的 ACP 流式思考' },
     ],
   };
   const coreApi = {
@@ -122,12 +120,36 @@ test('Desktop SubagentViewModal and TaskEventCard expand AGY thinking, tool call
     assert.equal(calls[0].session_id, 'agy-session-1');
     assert.match(document.body.textContent, /Antigravity CLI 子对话/);
     assert.match(document.body.textContent, /运行中/);
-    assert.match(document.body.textContent, /正在检查 ACP 投影链路/);
-    assert.match(document.body.textContent, /Read_file/);
-    assert.match(document.body.textContent, /检查完成，工作内容可展开/);
-    assert.equal(document.querySelector('[aria-label="打开原对话"]'), null);
+    assert.equal(document.querySelector('.agent-subblock-thinking'), null, 'must reuse ThinkingBlock instead of raw agent-subblock-thinking');
 
-    // Clicking the collapsed inner tool card expands real args & result.
+    // Live ACP: earlier thinking before tool is collapsed by default; trailing thinking is live & streaming.
+    const liveThinkingBlocks = [...document.querySelectorAll('.thinking-block')];
+    assert.equal(liveThinkingBlocks.length, 2);
+    assert.ok(liveThinkingBlocks[0].classList.contains('closed'));
+    assert.ok(liveThinkingBlocks[0].classList.contains('done'));
+    assert.equal(liveThinkingBlocks[0].querySelector('.thinking-block-toggle').getAttribute('aria-expanded'), 'false');
+    assert.equal(liveThinkingBlocks[0].querySelector('.thinking-block-body'), null);
+    assert.doesNotMatch(document.body.textContent, /已完成的第一轮思考/);
+
+    assert.ok(liveThinkingBlocks[1].classList.contains('open'));
+    assert.ok(liveThinkingBlocks[1].classList.contains('live'));
+    assert.equal(liveThinkingBlocks[1].querySelector('.thinking-block-toggle').getAttribute('aria-expanded'), 'true');
+    const streamingBody = liveThinkingBlocks[1].querySelector('.thinking-block-body.streaming');
+    assert.ok(streamingBody, 'trailing live thinking should render streaming body');
+    assert.equal(streamingBody.textContent, '正在进行的 ACP 流式思考');
+
+    // Clicking the collapsed earlier thinking block expands it and clicking again collapses it.
+    await act(async () => {
+      liveThinkingBlocks[0].querySelector('.thinking-block-toggle').click();
+    });
+    assert.equal(liveThinkingBlocks[0].querySelector('.thinking-block-toggle').getAttribute('aria-expanded'), 'true');
+    assert.equal(liveThinkingBlocks[0].querySelector('.thinking-block-body').textContent, '已完成的第一轮思考');
+    await act(async () => {
+      liveThinkingBlocks[0].querySelector('.thinking-block-toggle').click();
+    });
+    assert.equal(liveThinkingBlocks[0].querySelector('.thinking-block-body'), null);
+
+    // Clicking the collapsed inner tool card expands real args & result (tool behavior preserved).
     const toolBtn = document.querySelector('.tool-card-collapsed');
     assert.ok(toolBtn, 'AGY tool block should render a clickable collapsed tool card');
     await act(async () => {
@@ -135,6 +157,57 @@ test('Desktop SubagentViewModal and TaskEventCard expand AGY thinking, tool call
     });
     assert.match(document.body.textContent, /\/repo\/a\.py/);
     assert.match(document.body.textContent, /file ok/);
+    assert.equal(document.querySelector('[aria-label="打开原对话"]'), null);
+
+    // Refreshing into completed historical transcript auto-collapses previously live thinking and keeps default collapsed.
+    reply = {
+      ok: true,
+      running: false,
+      prompt_preview: '核查 AGY ACP 事件',
+      model: 'gemini-4-neon-high',
+      content_source: 'agy.transcript',
+      agent_blocks: [
+        { type: 'thinking', content: '已完成的第一轮思考' },
+        { type: 'tool', tool_name: 'read_file', status: 'completed', arguments: '{"Path":"/repo/a.py"}', result: { stdout: 'file ok', success: true } },
+        { type: 'thinking', content: '第二轮思考定稿' },
+        { type: 'text', content: '检查完成，工作内容可展开。' },
+      ],
+    };
+    const refreshBtn = document.querySelector('[aria-label="刷新"]');
+    await act(async () => {
+      refreshBtn.click();
+    });
+    const doneThinkingBlocks = [...document.querySelectorAll('.thinking-block')];
+    assert.equal(doneThinkingBlocks.length, 2);
+    for (const node of doneThinkingBlocks) {
+      assert.ok(node.classList.contains('closed'));
+      assert.ok(node.classList.contains('done'));
+      assert.equal(node.querySelector('.thinking-block-toggle').getAttribute('aria-expanded'), 'false');
+      assert.equal(node.querySelector('.thinking-block-body'), null);
+    }
+    assert.match(document.body.textContent, /检查完成，工作内容可展开/);
+
+    // Expand the second historical thinking block manually.
+    await act(async () => {
+      doneThinkingBlocks[1].querySelector('.thinking-block-toggle').click();
+    });
+    assert.equal(doneThinkingBlocks[1].querySelector('.thinking-block-body').textContent, '第二轮思考定稿');
+
+    // Transcript without thinking never fabricates a ThinkingBlock.
+    reply = {
+      ok: true,
+      running: false,
+      prompt_preview: '无思考会话',
+      content_source: 'agy.transcript',
+      agent_blocks: [
+        { type: 'text', content: '直接给出结论' },
+      ],
+    };
+    await act(async () => {
+      refreshBtn.click();
+    });
+    assert.equal(document.querySelectorAll('.thinking-block').length, 0);
+    assert.match(document.body.textContent, /直接给出结论/);
 
     // Disconnected empty history shows honest message, never fabricates output.
     reply = {
@@ -144,11 +217,53 @@ test('Desktop SubagentViewModal and TaskEventCard expand AGY thinking, tool call
       agent_blocks: [],
       empty_reason: 'acp_disconnected_empty',
     };
-    const refreshBtn = document.querySelector('[aria-label="刷新"]');
     await act(async () => {
       refreshBtn.click();
     });
+    assert.equal(document.querySelectorAll('.thinking-block').length, 0);
     assert.match(document.body.textContent, /ACP 连接已断开，未收到可展示的工作内容/);
+
+    // Codex & Claude subagent views also render shared ThinkingBlock without regression.
+    for (const otherAgent of ['codex', 'claude']) {
+      reply = {
+        ok: true,
+        running: false,
+        prompt_preview: `${otherAgent} preview`,
+        agent_blocks: [
+          { type: 'thinking', content: `${otherAgent} internal thought` },
+          { type: 'text', content: `${otherAgent} final text` },
+        ],
+      };
+      await act(async () => {
+        root.render(React.createElement(SubagentViewModal, {
+          isOpen: true,
+          onClose() {},
+          targetSessionId: `${otherAgent}-session-1`,
+          parentConversationId: 'parent-1',
+          agentType: otherAgent,
+          deviceId: 'mac-dev',
+          cwd: '/repo',
+          coreApi,
+        }));
+      });
+      const blockEl = document.querySelector('.thinking-block');
+      assert.ok(blockEl, `${otherAgent} modal should render shared ThinkingBlock`);
+      assert.ok(blockEl.classList.contains('closed'));
+      assert.match(document.body.textContent, new RegExp(`${otherAgent} final text`));
+    }
+
+    // Normal chat ThinkingBlock keeps short-thinking hide and timed label semantics intact.
+    await act(async () => {
+      root.render(React.createElement('div', null,
+        React.createElement(ThinkingBlock, { block: { type: 'thinking', content: 'short', closed: true, seconds: 1.2 }, hideShortThinking: true }),
+        React.createElement(ThinkingBlock, { block: { type: 'thinking', content: 'normal thought', closed: true, seconds: 4.6 }, hideShortThinking: true }),
+        React.createElement(ThinkingBlock, { block: { type: 'thinking', content: 'summary body', closed: true, display_label: '研究过程摘要' }, hideShortThinking: true }),
+      ));
+    });
+    const normalBlocks = [...document.querySelectorAll('.thinking-block')];
+    assert.equal(normalBlocks.length, 2);
+    assert.equal(normalBlocks[0].querySelector('.thinking-block-label').textContent, 'Thought for 4.6 s');
+    assert.equal(normalBlocks[1].querySelector('.thinking-block-label').textContent, '研究过程摘要');
 
     // TaskEventCard exposes 查看对话 for AGY subagent_done.
     const opened = [];
