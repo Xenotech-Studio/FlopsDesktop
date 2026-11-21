@@ -3758,6 +3758,11 @@ function windowSummary(win, conv) {
     metaSyncedAt: win._syncedAt || 0,
     insertion: win._insertion || null,
     metaSyncError: win._metaSyncError || "",
+    // A v2 shared tab is not this device-local object id. Returning both lets
+    // UI/relay retain existing window APIs while selecting by shared identity.
+    sharedTabId: win.sharedTabId || "",
+    sharedGeneration: Number(win.sharedGeneration || 0),
+    instanceId: win.instanceId || "",
     iconCandidates: win.iconCandidates || [],
     faviconUrls: win.faviconUrls || [],
     audible: !!win.audible,
@@ -3872,7 +3877,10 @@ function syncEnabled() {
  *  服务端记录按对话索引（cobrowser:conv:{uid}:{cid}），UI 与 agent 也只按 conversation_id 查，
  *  一条没有对话的记录进去就是永远查不到的孤儿数据。所以这里不跟着分区一起改。 */
 function syncableWindow(win) {
-  return !!win && win.special !== "newtab" && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
+  // Shared-tab v2 is stored through its own contract. Never mirror its local
+  // instance into v1 /windows/sync, or a stale legacy client could recreate a
+  // device-bound substitute for the shared identity.
+  return !!win && !win.sharedTabId && win.special !== "newtab" && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
 }
 
 /** 主进程 session → tab-object 记录。上报的是 **object**（身份 + 归属 + url/title 状态），
@@ -4215,7 +4223,8 @@ function popupNavigationOptions({ referrer, postBody }) {
   };
 }
 
-function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner }) {
+function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner,
+  sharedTabId = "", sharedGeneration = 0, instanceId = "" }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
   if (!mainWin) throw new Error("main window not available");
@@ -4243,6 +4252,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     executorId: isNewtabId(id) ? "" : selfExecutorId,
     special: isNewtabId(id) ? "newtab" : "",
     ownerConversationId: ownerConvId,
+    // v2 shared identity is distinct from this local WebContentsView object.
+    // Only metadata is retained here; browser storage remains device-local.
+    sharedTabId: String(sharedTabId || ""),
+    sharedGeneration: Number(sharedGeneration || 0),
+    instanceId: String(instanceId || ""),
     sharedWith: new Set(),
     url: publicPageUrl(normalizeUrl(url)),
     /** 建窗时**请求**的那个地址（url 字段只反映导航后的 wc.getURL()）。
@@ -5126,7 +5140,8 @@ async function restoreSession(id, info, conversationId) {
   return ensureSession(id, picked);
 }
 
-function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title = '', faviconUrls } = {}) {
+function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title = '', faviconUrls,
+  sharedTabId = '', sharedGeneration = 0, instanceId = '' } = {}) {
   pruneDeadWindows();
   const objId = normalizeObjectId(rawObjectId);
   if (objId && consumedNewtabs(selfExecutorId).has(globalWindowId(objId))) {
@@ -5138,7 +5153,8 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title =
     const info = { ownerConvId: cached.ownerConvId || ownerConvId, url: usableRestoreUrl(url) || isNewtabId(objId) ? url : cached.url || url, title: title || cached.title || '', faviconUrls: faviconUrls || (cached.url === url ? cached.faviconUrls : []) };
     rememberRestoreInfo(objId, info);
     if (alive) { repairBlankSession(alive, info); return alive; }
-    const win = createWindow({ ownerConvId: info.ownerConvId, url: info.url, passive, id: objId });
+    const win = createWindow({ ownerConvId: info.ownerConvId, url: info.url, passive, id: objId,
+      sharedTabId, sharedGeneration, instanceId });
     win.title = info.title; win.faviconUrls = info.faviconUrls || []; win._restoreEligible = true;
     win._faviconPageUrl = info.url;
     return win;
@@ -7803,6 +7819,42 @@ async function runCommand(command, a, gkey, ctx) {
     case "control.get":
       return { ok: true, controlHolder: conv.controlHolder, followAgent: !!conv.followAgent };
 
+    // Shared-tab v2 lifecycle. The server only sends sharedtab.open to the
+    // device explicitly chosen by the user; merely rendering a shared tab on a
+    // second device must never arrive here.
+    case "sharedtab.open": {
+      const tabId = String(a.sharedTabId || "").trim();
+      const instanceId = normalizeObjectId(a.instanceId);
+      const generation = Number(a.generation || 0);
+      if (!tabId || !instanceId || !generation) return { ok: false, error: "sharedtab.open requires identity" };
+      const existing = [...windows.values()].find((w) => w.sharedTabId === tabId);
+      if (existing) {
+        if (Number(existing.sharedGeneration || 0) !== generation) return { ok: false, error: "stale shared-tab generation" };
+        attachWindowToConv(gkey, existing.id, { active: true, origin: ctx.origin });
+        broadcastConvState(gkey);
+        return { ok: true, id: existing.id, ...convWindowsPayload(conv) };
+      }
+      const win = ensureSession(instanceId, {
+        ownerConvId: String(a.ownerConversationId || gkey), url: String(a.url || HOME_URL),
+        sharedTabId: tabId, sharedGeneration: generation, instanceId: String(a.instanceId || ""),
+      });
+      attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
+      broadcastConvState(gkey);
+      return { ok: true, id: win.id, ...convWindowsPayload(conv) };
+    }
+    case "sharedtab.reap": {
+      const tabId = String(a.sharedTabId || "").trim();
+      const generation = Number(a.generation || 0);
+      let count = 0;
+      for (const [wid, win] of [...windows]) {
+        if (win.sharedTabId === tabId && Number(win.sharedGeneration || 0) <= generation) {
+          destroyWindow(wid, { forget: false });
+          count += 1;
+        }
+      }
+      return { ok: true, reaped: count };
+    }
+
     // 窗口（= 标签）
     case "tab.list":
       return { ok: true, ...convWindowsPayload(conv) };
@@ -8753,6 +8805,8 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     command === "window.share" ||
     command === "window.unshare" ||
     command === "window.reap" ||
+    command === "sharedtab.open" ||
+    command === "sharedtab.reap" ||
     command === "env.identify";
 
   if (origin !== "agent" || isControlOrMeta) {

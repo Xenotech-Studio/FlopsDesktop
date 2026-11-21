@@ -8202,6 +8202,21 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
   outline: none;
   cursor: default;
 }
+.cobrowser-shared-choice {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  padding: 28px;
+  text-align: center;
+  background: var(--color-bg, #fff);
+}
+.cobrowser-shared-choice p { margin: 0; }
+.cobrowser-shared-choice__preview { width: min(420px, 86%); max-height: 38%; object-fit: contain; filter: blur(14px); opacity: .72; border-radius: 10px; }
+.cobrowser-shared-choice__actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.cobrowser-shared-choice__actions button { max-width: 260px; }
 .cobrowser-remote-badge {
   position: absolute;
   top: 8px;

@@ -30,6 +30,21 @@ let relayTimingSequence = 0;
 
 const HOME_URL = "flops://newtab";
 
+// One geometry calculation serves both remote-frame drawing and input mapping.
+// Keeping these separate caused stretched previews and clicks offset from what
+// the user saw whenever the local pane aspect ratio differed from the remote
+// viewport.
+function containedFrameRect(boxW, boxH, frameW, frameH) {
+  const bw = Math.max(1, Number(boxW) || 1);
+  const bh = Math.max(1, Number(boxH) || 1);
+  const fw = Math.max(1, Number(frameW) || bw);
+  const fh = Math.max(1, Number(frameH) || bh);
+  const scale = Math.min(bw / fw, bh / fh);
+  const width = fw * scale;
+  const height = fh * scale;
+  return { x: (bw - width) / 2, y: (bh - height) / 2, width, height, scale };
+}
+
 /** 关闭墓碑的有效期（见 closedTombstonesRef）。取 120s：实体最迟由执行端 60s 一轮的对账收掉
  *  （browserView.js reconcileEntities），留一倍余量。这不是"关闭多久后生效"，只是一个防呆上限——
  *  正常情况下墓碑早在实体消失、或该记录重新出现在服务端列表时就作废了。 */
@@ -274,6 +289,33 @@ function OrdinaryCobrowserPane({
   const [serverWindows, setServerWindows] = useState([]);
   useEffect(() => setServerWindows([]), [conversationId]);
 
+  // v2 shared tabs are intentionally fetched separately from legacy windows.
+  // A shared tab can exist with zero local WebContentsViews, so it must not be
+  // inferred from `tabs` or from a remote device's current selection.
+  const [sharedTabs, setSharedTabs] = useState([]);
+  const [sharedChoice, setSharedChoice] = useState(null);
+  const [sharedPreview, setSharedPreview] = useState("");
+  useEffect(() => { setSharedTabs([]); setSharedChoice(null); setSharedPreview(""); }, [conversationId]);
+  const fetchSharedTabs = useCallback(async () => {
+    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+    const tok = String(session?.access_token || "").trim();
+    const cid = String(conversationId || "").trim();
+    if (!base || !tok || !cid) return [];
+    try {
+      const res = await fetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(cid)}`, { headers: { Authorization: `Bearer ${tok}` } });
+      const data = res.ok ? await res.json() : null;
+      const rows = Array.isArray(data?.shared_tabs) ? data.shared_tabs : [];
+      setSharedTabs(rows);
+      return rows;
+    } catch { return []; }
+  }, [session?.server_base_url, session?.access_token, conversationId]);
+  useEffect(() => {
+    void fetchSharedTabs();
+    if (!paneActive) return undefined;
+    const timer = setInterval(() => void fetchSharedTabs(), 15000);
+    return () => clearInterval(timer);
+  }, [paneActive, fetchSharedTabs]);
+
   /** 最近一次**成功**拉取的发起时刻。allTabs 用它判定「本地有、服务端没有」的窗口是新开的
    *  还是已经被别处删掉的：拉取必须晚于本地出现和服务端发布 ACK，缺席才构成删除证据。 */
   const [serverFetchedAt, setServerFetchedAt] = useState(0);
@@ -351,7 +393,7 @@ function OrdinaryCobrowserPane({
   const canvasRef = useRef(null);
   const relayBusyRef = useRef(false);
   const relayStatsRef = useRef(createRelayStats());
-  const lastFrameRef = useRef({ cssW: 0, cssH: 0, imgW: 0, imgH: 0 });
+  const lastFrameRef = useRef({ cssW: 0, cssH: 0, imgW: 0, imgH: 0, content: null });
 
   // 跨机中继 RPC：POST /api/cobrowser/exec，经 server 转发到**指定** executor 的浏览器（非 LLM 路径）。
   const relayTo = useCallback(
@@ -388,6 +430,21 @@ function OrdinaryCobrowserPane({
     (command, cmdArgs = {}, timing = null) => (crossDeviceId ? relayTo(crossDeviceId, command, cmdArgs, timing) : Promise.resolve(null)),
     [relayTo, crossDeviceId],
   );
+
+  // A preview is a single already-supported relay frame, held only in React
+  // memory. It is deliberately blurred and discarded on deselection; neither
+  // Redis nor the shared-tab API sees image bytes.
+  useEffect(() => {
+    const row = sharedChoice?.instances?.find((item) => item?.device_id && item.device_id !== localDeviceId);
+    if (!row) { setSharedPreview(""); return undefined; }
+    let alive = true;
+    setSharedPreview("");
+    void relayTo(row.device_id, "frame.grab", { quality: 35 }).then((raw) => {
+      const value = cmdPayload(raw);
+      if (alive && value?.base64) setSharedPreview(`data:${value.mime || "image/jpeg"};base64,${value.base64}`);
+    });
+    return () => { alive = false; };
+  }, [sharedChoice, localDeviceId, relayTo]);
 
   /** **唯一命令出口**：一律走「前端 → 服务器 → 执行端 → 浏览器资源」完整通路，本机远端一视同仁。
    *
@@ -1712,6 +1769,60 @@ function OrdinaryCobrowserPane({
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
 
+  const openSharedTabHere = useCallback(async (shared = null) => {
+    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+    const tok = String(session?.access_token || "").trim();
+    if (!base || !tok || !localDeviceId || !localCanHostBrowser) {
+      setCmdError("本机浏览器执行端不可用，无法在本机打开。");
+      return;
+    }
+    try {
+      const endpoint = shared ? "/api/cobrowser/shared_tabs/instances/open" : "/api/cobrowser/shared_tabs/open";
+      const body = shared
+        ? { shared_tab_id: shared.shared_tab_id, generation: shared.generation, device_id: localDeviceId }
+        : { conversation_id: conversationId, device_id: localDeviceId, url: HOME_URL };
+      const res = await fetch(`${base}${endpoint}`, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error("rejected");
+      setSharedChoice(null);
+      await fetchSharedTabs();
+    } catch { setCmdError("本机打开共享标签失败。 "); }
+  }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostBrowser, conversationId, fetchSharedTabs]);
+
+  const deleteSharedTab = useCallback(async (shared) => {
+    const instances = Array.isArray(shared?.instances) ? shared.instances : [];
+    if (instances.length > 1 && !window.confirm("这会删除共享标签，并关闭所有设备上的网页实体。继续吗？")) return;
+    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+    const tok = String(session?.access_token || "").trim();
+    try {
+      const res = await fetch(`${base}/api/cobrowser/shared_tabs/delete`, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ shared_tab_id: shared.shared_tab_id, generation: shared.generation }),
+      });
+      if (!res.ok) throw new Error("rejected");
+      setSharedChoice(null);
+      await fetchSharedTabs();
+    } catch { setCmdError("删除共享标签失败。 "); }
+  }, [session?.server_base_url, session?.access_token, fetchSharedTabs]);
+
+  const closeSharedLocalInstance = useCallback(async (shared) => {
+    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+    const tok = String(session?.access_token || "").trim();
+    try {
+      const res = await fetch(`${base}/api/cobrowser/shared_tabs/instances/close`, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ shared_tab_id: shared.shared_tab_id, generation: shared.generation, device_id: localDeviceId }),
+      });
+      if (!res.ok) throw new Error("rejected");
+      // Reap only the local instance. This action never calls open/activate.
+      await sendCmdTo(localDeviceId, "sharedtab.reap", { sharedTabId: shared.shared_tab_id, generation: shared.generation });
+      setSharedChoice(shared);
+      await fetchSharedTabs();
+    } catch { setCmdError("仅关闭本机网页失败。 "); }
+  }, [session?.server_base_url, session?.access_token, localDeviceId, sendCmdTo, fetchSharedTabs]);
+
   /** 默认页只创建对话 meta，不绑定设备、也不由服务端推向某台执行端。
    * 当前查看端按需在本机恢复；无本机能力仍可保留标签，不能借用远端来冒充本机默认页。 */
   const openNewTab = useCallback(async () => {
@@ -2280,12 +2391,19 @@ function OrdinaryCobrowserPane({
           if (stopped || seq < drawnSeq || epoch !== pixelEpoch) return;
           try {
             const ctx = canvas.getContext("2d");
-            if (canvas.width !== img.width) canvas.width = img.width;
-            if (canvas.height !== img.height) canvas.height = img.height;
-            ctx.drawImage(img, 0, 0);
+            const rect = canvas.getBoundingClientRect();
+            const boxW = Math.max(1, Math.round(rect.width));
+            const boxH = Math.max(1, Math.round(rect.height));
+            if (canvas.width !== boxW) canvas.width = boxW;
+            if (canvas.height !== boxH) canvas.height = boxH;
+            const content = containedFrameRect(boxW, boxH, img.width, img.height);
+            ctx.fillStyle = "#000";
+            ctx.fillRect(0, 0, boxW, boxH);
+            ctx.drawImage(img, content.x, content.y, content.width, content.height);
             stats.frames += 1;
             stats.decodeMs = performance.now() - decodeStarted;
-            lastFrameRef.current = { cssW: r.cssW || img.width, cssH: r.cssH || img.height, imgW: img.width, imgH: img.height };
+            lastFrameRef.current = { cssW: r.cssW || img.width, cssH: r.cssH || img.height,
+              imgW: img.width, imgH: img.height, content };
           } catch (_e) {}
         };
         img.src = `data:image/jpeg;base64,${r.base64}`;
@@ -2405,19 +2523,23 @@ function OrdinaryCobrowserPane({
   // 跨机：把 canvas 上的鼠标/滚轮/键盘映射成远端窗口 CSS 像素坐标，经 relay 转 CDP input。
   const canvasToPage = useCallback((e) => {
     const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
+    if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
     const f = lastFrameRef.current;
-    const w = rect.width || 1;
-    const h = rect.height || 1;
-    const cssW = f.cssW || f.imgW || w;
-    const cssH = f.cssH || f.imgH || h;
-    return { x: Math.round(((e.clientX - rect.left) / w) * cssW), y: Math.round(((e.clientY - rect.top) / h) * cssH) };
+    const cssW = f.cssW || f.imgW || rect.width || 1;
+    const cssH = f.cssH || f.imgH || rect.height || 1;
+    const content = f.content || containedFrameRect(rect.width, rect.height, f.imgW || cssW, f.imgH || cssH);
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    if (x < content.x || y < content.y || x > content.x + content.width || y > content.y + content.height) return null;
+    return { x: Math.round(((x - content.x) / content.width) * cssW), y: Math.round(((y - content.y) / content.height) * cssH) };
   }, []);
   const onCanvasClick = useCallback(
     (e) => {
       if (remoteDefaultPage || pendingFocus || !activeId) return;
-      const { x, y } = canvasToPage(e);
+      const point = canvasToPage(e);
+      if (!point) return;
+      const { x, y } = point;
       relay("input.click", { windowId: activeId, x, y, clickCount: e.detail || 1, button: e.button === 2 ? "right" : e.button === 1 ? "middle" : "left" });
     },
     [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId],
@@ -2430,7 +2552,9 @@ function OrdinaryCobrowserPane({
         return;
       }
       if (remoteDefaultPage || pendingFocus || !activeId) return;
-      const { x, y } = canvasToPage(e);
+      const point = canvasToPage(e);
+      if (!point) return;
+      const { x, y } = point;
       relay("input.scroll", { windowId: activeId, x, y, dx: e.deltaX, dy: e.deltaY });
     },
     [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId, stepZoom],
@@ -2458,8 +2582,21 @@ function OrdinaryCobrowserPane({
   const go = useCallback(
     (url) => {
       sendCmd("navigate", { url, wait: false });
+      // Address-bar submit is an unambiguous explicit user navigation. Browser
+      // redirects that follow it are observed only as local instance state and
+      // do not issue another publication.
+      if (activeTab?.sharedTabId) {
+        const shared = sharedTabs.find((row) => row.shared_tab_id === activeTab.sharedTabId);
+        const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+        const tok = String(session?.access_token || "").trim();
+        if (shared && base && tok) void fetch(`${base}/api/cobrowser/shared_tabs/navigate`, {
+          method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ shared_tab_id: shared.shared_tab_id, generation: shared.generation,
+            base_revision: shared.canonical_revision, url, source: "explicit" }),
+        }).then(() => fetchSharedTabs()).catch(() => {});
+      }
     },
-    [sendCmd],
+    [sendCmd, activeTab, sharedTabs, session?.server_base_url, session?.access_token, fetchSharedTabs],
   );
 
   /** 把某个标签页引用进对话。
@@ -2888,6 +3025,22 @@ function OrdinaryCobrowserPane({
             >
               {/* 放置指示线：落点在两个标签之间的那条缝上。插回原位时不画（见 onTabsDragOver）。 */}
               {dropLeft != null ? <div className="cobrowser-tab-drop-line" style={{ left: dropLeft }} aria-hidden /> : null}
+              {/* v2 shared identities are one chip regardless of how many device
+                  instances exist. They intentionally do not enter the v1
+                  window-id list below during the migration. */}
+              {sharedTabs.map((shared) => {
+                const local = (shared.instances || []).find((row) => row?.device_id === localDeviceId);
+                return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${sharedChoice?.shared_tab_id === shared.shared_tab_id ? " is-active" : ""}`}
+                  data-cobrowser-tab={shared.shared_tab_id}
+                  onClick={() => setSharedChoice(shared)}
+                  onContextMenu={(e) => { e.preventDefault(); setSharedChoice(shared); }}
+                  title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
+                  <Globe size={14} aria-hidden />
+                  <span className="browser-tab-label">{shared.title || UNTITLED_LABEL}</span>
+                  <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); void deleteSharedTab(shared); }}
+                    title="删除共享标签" aria-label="删除共享标签"><X size={12} /></button>
+                </div>;
+              })}
               {/* **tab 就是 tab**：这个对话的全部标签页排成一行，都是同一种东西、彼此平级。
                   没有「本地浏览器的标签」和「远程浏览器的标签」两个物种之分 —— 系统本身也不区分
                   远程/本地，只区分「恰好落在同一个执行端上，于是能走近路直连」这一条通路差异。
@@ -2998,7 +3151,7 @@ function OrdinaryCobrowserPane({
               <button
                 type="button"
                 className="browser-tab-new"
-                onClick={() => void openNewTab()}
+                onClick={() => void openSharedTabHere()}
                 title="新建标签页"
                 aria-label="新建标签页"
               >
@@ -3249,7 +3402,26 @@ function OrdinaryCobrowserPane({
             </div>
           </div>
         ) : null}
-        {isCross ? (
+        {sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId) ? (
+          <div className="cobrowser-shared-choice" role="region" aria-label="共享标签设备选择">
+            {sharedPreview ? <img className="cobrowser-shared-choice__preview" src={sharedPreview} alt="远端网页模糊预览" /> : null}
+            <Globe size={24} strokeWidth={1.5} aria-hidden />
+            <p>此共享标签尚未在本机打开</p>
+            <p className="cobrowser-remote-empty-hint">{(sharedChoice.instances || []).length
+              ? `网页实体位于：${(sharedChoice.instances || []).map((row) => deviceNameOf(row.device_id)).join("、")}。登录态、滚动位置和表单数据始终保留在各自设备。`
+              : "目前没有任何设备网页实体。"}</p>
+            <div className="cobrowser-shared-choice__actions">
+              <button type="button" onClick={() => void openSharedTabHere(sharedChoice)} disabled={!localCanHostBrowser}>在本机打开</button>
+              {(sharedChoice.instances || []).map((row) => <button key={row.instance_id} type="button" onClick={() => {
+                // Explicit user choice is the only path that switches remote
+                // viewing; it never changes Agent executor routing.
+                setViewTargetOverride(row.device_id);
+                setSharedChoice(null);
+              }}>远程查看/控制「{deviceNameOf(row.device_id)}」</button>)}
+              <button type="button" onClick={() => void deleteSharedTab(sharedChoice)}>删除共享标签</button>
+            </div>
+          </div>
+        ) : isCross ? (
           <>
             {!remoteDefaultPage && <CobrowserRelayStats
               key={`${conversationId}:${crossDeviceId}:${paneActive}:${crossOffline}`}
