@@ -25,25 +25,12 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
+import { containedFrameRect, hasSharedTabV2Capability, sharedTabSelection } from "./sharedTabLogic.mjs";
 
 let relayTimingSequence = 0;
 
 const HOME_URL = "flops://newtab";
 
-// One geometry calculation serves both remote-frame drawing and input mapping.
-// Keeping these separate caused stretched previews and clicks offset from what
-// the user saw whenever the local pane aspect ratio differed from the remote
-// viewport.
-function containedFrameRect(boxW, boxH, frameW, frameH) {
-  const bw = Math.max(1, Number(boxW) || 1);
-  const bh = Math.max(1, Number(boxH) || 1);
-  const fw = Math.max(1, Number(frameW) || bw);
-  const fh = Math.max(1, Number(frameH) || bh);
-  const scale = Math.min(bw / fw, bh / fh);
-  const width = fw * scale;
-  const height = fh * scale;
-  return { x: (bw - width) / 2, y: (bh - height) / 2, width, height, scale };
-}
 
 /** 关闭墓碑的有效期（见 closedTombstonesRef）。取 120s：实体最迟由执行端 60s 一轮的对账收掉
  *  （browserView.js reconcileEntities），留一倍余量。这不是"关闭多久后生效"，只是一个防呆上限——
@@ -663,8 +650,7 @@ function OrdinaryCobrowserPane({
   const canHostSharedTabs = useCallback(
     (eid) => {
       const d = (devices || []).find((x) => x.deviceId === eid);
-      return !!(d && d.online && Array.isArray(d.capabilities) &&
-        d.capabilities.includes("executor.browser") && d.capabilities.includes("executor.browser.shared_tabs.v2"));
+      return hasSharedTabV2Capability(d);
     },
     [devices],
   );
@@ -1858,11 +1844,10 @@ function OrdinaryCobrowserPane({
   }, [session?.server_base_url, session?.access_token, localDeviceId, sendCmdTo, fetchSharedTabs]);
 
   const selectSharedTab = useCallback((shared) => {
-    const local = (shared?.instances || []).some((row) => row?.device_id === localDeviceId);
-    const localTab = local && (tabs || []).find((tab) => tab?.sharedTabId === shared?.shared_tab_id);
-    if (localTab) {
+    const selection = sharedTabSelection(shared, localDeviceId, tabs);
+    if (selection.kind === "activate") {
       setSharedChoice(null);
-      void sendCmd("tab.activate", { id: localTab.id || localTab.windowId });
+      void sendCmd("tab.activate", { id: selection.windowId });
       return;
     }
     setSharedChoice(shared);

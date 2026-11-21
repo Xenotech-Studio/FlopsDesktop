@@ -666,6 +666,9 @@ def test_runtime_service_capabilities_and_legacy_exec_mark_unsupported(tmp_path,
     caps = service._base_executor_capabilities()
     assert "executor.codex.quota.v1" in caps
     assert "executor.codex.steer.v1" in caps
+    assert "executor.browser.shared_tabs.v2" not in caps
+    monkeypatch.setattr(runtime_service, "bridge_health_ok", lambda: True)
+    assert "executor.browser.shared_tabs.v2" in service._get_executor_capabilities_list()
 
     # Verify legacy sync exec path explicitly marks subscription_quota unsupported
     monkeypatch.setattr(codex_cli, "resolve_codex_cli", lambda: ("/usr/local/bin/codex", ["exec"]))

@@ -1,0 +1,46 @@
+/** Pure shared-tab decisions; kept browser-free so contract tests need no Electron. */
+export function hasSharedTabV2Capability(device) {
+  const caps = Array.isArray(device?.capabilities) ? device.capabilities : [];
+  return !!device?.online && caps.includes("executor.browser") && caps.includes("executor.browser.shared_tabs.v2");
+}
+
+export function sharedTabSelection(shared, localDeviceId, tabs) {
+  const local = (shared?.instances || []).some((row) => row?.device_id === localDeviceId);
+  const tab = local && (tabs || []).find((item) => item?.sharedTabId === shared?.shared_tab_id);
+  return tab ? { kind: "activate", windowId: tab.id || tab.windowId } : { kind: "choose" };
+}
+
+export function needsSharedDeleteConfirmation(shared) {
+  return (shared?.instances || []).length > 1;
+}
+
+export function consumeSharedNavigationBudget({ hasSharedTab, budget, automatic = false }) {
+  if (!hasSharedTab || !budget || automatic) return { publish: false, budget: !!budget };
+  return { publish: true, budget: false };
+}
+
+export function adoptLegacySharedInstance(windows, legacyWindowId, identity) {
+  const existing = (windows || []).find((win) => win?.id === legacyWindowId);
+  if (!existing || !identity?.sharedTabId || !identity?.instanceId || !identity?.generation) return { adopted: false, windows };
+  return { adopted: true, windows: windows.map((win) => win === existing ? {
+    ...win, sharedTabId: identity.sharedTabId, sharedGeneration: identity.generation, instanceId: identity.instanceId,
+  } : win) };
+}
+
+export function containedFrameRect(boxW, boxH, frameW, frameH) {
+  const bw = Math.max(1, Number(boxW) || 1), bh = Math.max(1, Number(boxH) || 1);
+  const fw = Math.max(1, Number(frameW) || bw), fh = Math.max(1, Number(frameH) || bh);
+  const scale = Math.min(bw / fw, bh / fh), width = fw * scale, height = fh * scale;
+  return { x: (bw - width) / 2, y: (bh - height) / 2, width, height, scale };
+}
+
+export function canvasPointToPage(point, rect, frame) {
+  const content = frame.content || containedFrameRect(rect.width, rect.height, frame.imgW || frame.cssW, frame.imgH || frame.cssH);
+  const x = point.x - rect.left, y = point.y - rect.top;
+  if (x < content.x || y < content.y || x > content.x + content.width || y > content.y + content.height) return null;
+  return { x: Math.round(((x - content.x) / content.width) * frame.cssW), y: Math.round(((y - content.y) / content.height) * frame.cssH) };
+}
+
+export function mayEnterSharedPath({ privateMode, localV2 }) {
+  return !privateMode && !!localV2;
+}
