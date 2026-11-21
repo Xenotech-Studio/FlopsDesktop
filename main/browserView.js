@@ -3871,6 +3871,30 @@ function syncEnabled() {
   return !!(serverSync.baseUrl && serverSync.token && selfExecutorId);
 }
 
+async function publishSharedCanonicalFromGesture(win, url) {
+  // A single fresh physical gesture authorizes at most one top-level publish.
+  // Redirect chains (including OAuth callbacks) receive no second budget and
+  // remain local to this device.  This is deliberately conservative: Electron
+  // does not expose a reliable "login redirect" flag.
+  if (!win?.sharedTabId || !win?._sharedGestureBudget || !syncEnabled()) return;
+  win._sharedGestureBudget = false;
+  const cleanUrl = publicPageUrl(url || '');
+  if (!cleanUrl || !/^https?:/i.test(cleanUrl)) return;
+  try {
+    const base = serverSync.baseUrl.replace(/\/+$/, '');
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` };
+    const listed = await businessFetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, { headers, signal: AbortSignal.timeout(4000) });
+    const list = listed.ok ? await listed.json() : null;
+    const tab = Array.isArray(list?.shared_tabs) ? list.shared_tabs.find((x) => x?.shared_tab_id === win.sharedTabId) : null;
+    if (!tab || Number(tab.generation || 0) !== Number(win.sharedGeneration || 0)) return;
+    await businessFetch(`${base}/api/cobrowser/shared_tabs/navigate`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ shared_tab_id: win.sharedTabId, generation: tab.generation,
+        base_revision: tab.canonical_revision, url: cleanUrl, source: 'explicit', device_id: selfExecutorId }), signal: AbortSignal.timeout(4000),
+    });
+  } catch (_e) { /* navigation is local even if publication races/fails */ }
+}
+
 /** 全局组（__global__，无对话上下文的调用归到这里）不属于任何对话，不进服务端对话索引。
  *
  *  注意判据是**归属**（有没有 owner 对话），与分区无关 —— 分区改成全机共享后这条依然成立：
@@ -4606,7 +4630,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
 
   // Default-page replicas never acquire a device-owned URL. Navigation opens a regular local tab.
   wc.on("will-navigate", (event, nextUrl) => {
-    if (event.defaultPrevented || !isDefaultPageWindow(win) || normalizeUrl(nextUrl) === homePageUrl()) return;
+    if (!isDefaultPageWindow(win)) {
+      if (!event.defaultPrevented) void publishSharedCanonicalFromGesture(win, nextUrl);
+      return;
+    }
+    if (event.defaultPrevented || normalizeUrl(nextUrl) === homePageUrl()) return;
     event.preventDefault();
     if (externalApps.windowOpen({ url: nextUrl })) return;
     openFromNewtab(win, nextUrl);
@@ -4637,7 +4665,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   win._historySource ||= historyContext.getStore()?.origin || 'user';
   // Future private sessions set this false BEFORE navigation/binding.
   win.recordHistory = recordHistory && !!wc.session.getStoragePath();
-  const humanInput = () => { if (!agentJustActed(convs.get(groupKeyOf(win.ownerConversationId)))) win._historySource = 'user'; };
+  const humanInput = (event, input) => {
+    if (!agentJustActed(convs.get(groupKeyOf(win.ownerConversationId)))) win._historySource = 'user';
+    // One-shot only: link-click/Enter can publish its immediate destination,
+    // but the automatic redirect sequence which follows cannot overwrite it.
+    const type = String(input?.type || event?.type || '');
+    const key = String(input?.key || '');
+    if (type === 'mouseDown' || (type === 'keyDown' && key === 'Enter')) win._sharedGestureBudget = true;
+  };
   wc.on('before-input-event', humanInput);
   wc.on('before-mouse-event', humanInput);
   bindHistory(wc, { store: browserHistory, tab: win.id, source: () => win._historySource,
@@ -7854,6 +7889,47 @@ async function runCommand(command, a, gkey, ctx) {
       }
       return { ok: true, reaped: count };
     }
+    case "sharedtab.adopt": {
+      const tabId = String(a.sharedTabId || "").trim();
+      const instanceId = normalizeObjectId(a.instanceId);
+      const generation = Number(a.generation || 0);
+      const legacy = getWindow(normalizeObjectId(a.legacyWindowId));
+      if (!tabId || !instanceId || !generation || !legacy) return { ok: false, error: "sharedtab.adopt requires a live legacy window" };
+      legacy.sharedTabId = tabId;
+      legacy.sharedGeneration = generation;
+      legacy.instanceId = String(a.instanceId || "");
+      attachWindowToConv(gkey, legacy.id, { active: true, origin: ctx.origin });
+      broadcastConvState(gkey);
+      return { ok: true, id: legacy.id, ...convWindowsPayload(conv) };
+    }
+    // Agent-facing v2 lifecycle.  The selected executor is this process;
+    // server metadata remains authoritative and the server still performs the
+    // capability/tombstone/CAS checks.  This command never selects another
+    // device, so it cannot silently change agent routing.
+    case "sharedtab.manage": {
+      if (!syncEnabled() || !selfExecutorId) return { ok: false, error: "shared tabs require server sync" };
+      const op = String(a.op || "").trim();
+      const base = serverSync.baseUrl.replace(/\/+$/, "");
+      const headers = { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` };
+      const post = async (path, body) => {
+        const res = await businessFetch(`${base}${path}`, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+        const data = await res.json().catch(() => ({}));
+        return res.ok ? { ok: true, ...data } : { ok: false, error: data?.detail || "shared tab request rejected" };
+      };
+      if (op === "list") {
+        const res = await businessFetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(gkey)}`, { headers, signal: AbortSignal.timeout(8000) });
+        const data = await res.json().catch(() => ({}));
+        return res.ok ? { ok: true, ...data } : { ok: false, error: data?.detail || "shared tab list failed" };
+      }
+      if (op === "new") return post("/api/cobrowser/shared_tabs/open", { conversation_id: gkey, device_id: selfExecutorId, url: String(a.url || HOME_URL) });
+      const tabId = String(a.sharedTabId || "").trim();
+      const generation = Number(a.generation || 0);
+      if (!tabId || !generation) return { ok: false, error: "shared tab identity and generation are required" };
+      if (op === "open_local") return post("/api/cobrowser/shared_tabs/instances/open", { shared_tab_id: tabId, generation, device_id: selfExecutorId });
+      if (op === "close_local") return post("/api/cobrowser/shared_tabs/instances/close", { shared_tab_id: tabId, generation, device_id: selfExecutorId });
+      if (op === "delete") return post("/api/cobrowser/shared_tabs/delete", { shared_tab_id: tabId, generation, device_id: selfExecutorId });
+      return { ok: false, error: `unknown shared tab op: ${op}` };
+    }
 
     // 窗口（= 标签）
     case "tab.list":
@@ -8114,6 +8190,10 @@ async function runCommand(command, a, gkey, ctx) {
       // 交给 createWindow；back/forward/reload/stop）等它跑完再做 —— 对着 about:blank 做这些没有
       // 意义，而且同样会打断注册。等完再 waitForIdle 才等的是目标页，而不是 about:blank 的空档。
       if (a.url && !action && !a.new_tab) {
+        // An agent's direct navigate is an explicit command, unlike page-driven
+        // redirects. Reuse the one-shot publisher; it still cannot publish any
+        // redirect that follows this requested URL.
+        if (isAgent && win.sharedTabId) win._sharedGestureBudget = true;
         await requestNavigation(win, a.url);
       } else if (!win._bootstrapDone && win._bootstrap) {
         await win._bootstrap;
@@ -8807,6 +8887,8 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     command === "window.reap" ||
     command === "sharedtab.open" ||
     command === "sharedtab.reap" ||
+    command === "sharedtab.adopt" ||
+    command === "sharedtab.manage" ||
     command === "env.identify";
 
   if (origin !== "agent" || isControlOrMeta) {

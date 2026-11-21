@@ -1405,6 +1405,9 @@ class RuntimeService:
         # 探活带 8s 结果缓存 + 0.5s 超时，能力是随心跳反复上报的，不会因此变慢。
         if bridge_health_ok():
             caps.append("executor.browser")
+            # Separate from executor.browser: older Desktop builds can use the
+            # classic bridge but must never be chosen for shared-tab v2.
+            caps.append("executor.browser.shared_tabs.v2")
             # 「等待画面变化」（local_browser_wait_change / _cancel）单列一位，**不复用
             # executor.browser**：老桌面端一样上报 executor.browser，但 browserView 的
             # runCommand 里没有 wait.change / wait.cancel 分支，core 也没有
@@ -8405,6 +8408,13 @@ class RuntimeService:
             if not cmd:
                 return {"ok": False, "error": f"unknown tabs op: {op}"}
             return call_browser(cmd, {"id": a.get("id"), "url": a.get("url")}, conversation_id=cid)
+        if tool_name == "local_browser_shared_tabs":
+            op = str(a.get("op") or "list").strip()
+            return call_browser(
+                "sharedtab.manage",
+                {"op": op, "url": a.get("url"), "sharedTabId": a.get("shared_tab_id"), "generation": a.get("generation")},
+                conversation_id=cid,
+            )
         # 窗口资源注册表（双向查 + 多对话共享）
         if tool_name == "local_browser_windows":
             return call_browser("windows.forConversation", {}, conversation_id=cid)
@@ -8494,6 +8504,7 @@ class RuntimeService:
             # explicitly selected device; they are never Agent routing hints.
             "sharedtab.open",
             "sharedtab.reap",
+            "sharedtab.adopt",
             "navigate",
             # 注：本机 ⋮ 菜单已迁到独立的 chrome view（本地视图管线、直连 IPC，不走中继），
             # 故此处不再有 menu.toggle。chrome view 是本机独有 UI，跨机保持外壳下拉降级。

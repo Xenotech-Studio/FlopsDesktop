@@ -296,6 +296,8 @@ function OrdinaryCobrowserPane({
   const [sharedChoice, setSharedChoice] = useState(null);
   const [sharedMenu, setSharedMenu] = useState(null);
   const [sharedPreview, setSharedPreview] = useState("");
+  const [sharedDeleteConfirm, setSharedDeleteConfirm] = useState(null);
+  const sharedMigrationAttemptedRef = useRef(new Set());
   useEffect(() => { setSharedTabs([]); setSharedChoice(null); setSharedMenu(null); setSharedPreview(""); }, [conversationId]);
   const fetchSharedTabs = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
@@ -658,6 +660,39 @@ function OrdinaryCobrowserPane({
   );
 
   const localCanHostBrowser = useMemo(() => canHostBrowser(localDeviceId), [canHostBrowser, localDeviceId]);
+  const canHostSharedTabs = useCallback(
+    (eid) => {
+      const d = (devices || []).find((x) => x.deviceId === eid);
+      return !!(d && d.online && Array.isArray(d.capabilities) &&
+        d.capabilities.includes("executor.browser") && d.capabilities.includes("executor.browser.shared_tabs.v2"));
+    },
+    [devices],
+  );
+  const localCanHostSharedTabs = useMemo(() => canHostSharedTabs(localDeviceId), [canHostSharedTabs, localDeviceId]);
+
+  // Migration is device-scoped and one-to-one, never URL-based.  It runs only
+  // after this executor advertises the real v2 capability; old/unknown devices
+  // retain their untouched v1 records and therefore cannot be broken by this UI.
+  useEffect(() => {
+    if (!localCanHostSharedTabs || !localDeviceId) return;
+    const candidates = (serverWindows || []).filter((row) =>
+      row?.executor_id === localDeviceId && row?.special !== "newtab" && !row?.shared_with?.length && row?.window_id,
+    );
+    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+    const tok = String(session?.access_token || "").trim();
+    if (!base || !tok) return;
+    for (const row of candidates) {
+      const key = String(row.window_id);
+      if (sharedMigrationAttemptedRef.current.has(key)) continue;
+      sharedMigrationAttemptedRef.current.add(key);
+      void fetch(`${base}/api/cobrowser/shared_tabs/migrate_legacy`, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ conversation_id: conversationId, device_id: localDeviceId, window_id: key }),
+      }).then((res) => {
+        if (res.ok) { void fetchServerWindows(); void fetchSharedTabs(); }
+      }).catch(() => {});
+    }
+  }, [serverWindows, localCanHostSharedTabs, localDeviceId, session?.server_base_url, session?.access_token, conversationId, fetchServerWindows, fetchSharedTabs]);
 
   /** 刚被用户点叉、但服务端记录可能还没删干净的窗口（globalId）。
    *
@@ -1773,7 +1808,7 @@ function OrdinaryCobrowserPane({
   const openSharedTabHere = useCallback(async (shared = null) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
-    if (!base || !tok || !localDeviceId || !localCanHostBrowser) {
+    if (!base || !tok || !localDeviceId || !localCanHostSharedTabs) {
       setCmdError("本机浏览器执行端不可用，无法在本机打开。");
       return;
     }
@@ -1790,17 +1825,15 @@ function OrdinaryCobrowserPane({
       setSharedChoice(null);
       await fetchSharedTabs();
     } catch { setCmdError("本机打开共享标签失败。 "); }
-  }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostBrowser, conversationId, fetchSharedTabs]);
+  }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostSharedTabs, conversationId, fetchSharedTabs]);
 
   const deleteSharedTab = useCallback(async (shared) => {
-    const instances = Array.isArray(shared?.instances) ? shared.instances : [];
-    if (instances.length > 1 && !window.confirm("这会删除共享标签，并关闭所有设备上的网页实体。继续吗？")) return;
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     try {
       const res = await fetch(`${base}/api/cobrowser/shared_tabs/delete`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-        body: JSON.stringify({ shared_tab_id: shared.shared_tab_id, generation: shared.generation }),
+        body: JSON.stringify({ shared_tab_id: shared.shared_tab_id, generation: shared.generation, device_id: localDeviceId }),
       });
       if (!res.ok) throw new Error("rejected");
       setSharedChoice(null);
@@ -1824,9 +1857,25 @@ function OrdinaryCobrowserPane({
     } catch { setCmdError("仅关闭本机网页失败。 "); }
   }, [session?.server_base_url, session?.access_token, localDeviceId, sendCmdTo, fetchSharedTabs]);
 
+  const selectSharedTab = useCallback((shared) => {
+    const local = (shared?.instances || []).some((row) => row?.device_id === localDeviceId);
+    const localTab = local && (tabs || []).find((tab) => tab?.sharedTabId === shared?.shared_tab_id);
+    if (localTab) {
+      setSharedChoice(null);
+      void sendCmd("tab.activate", { id: localTab.id || localTab.windowId });
+      return;
+    }
+    setSharedChoice(shared);
+  }, [localDeviceId, tabs, sendCmd]);
+
   /** 默认页只创建对话 meta，不绑定设备、也不由服务端推向某台执行端。
    * 当前查看端按需在本机恢复；无本机能力仍可保留标签，不能借用远端来冒充本机默认页。 */
   const openNewTab = useCallback(async () => {
+    // v2 owns all newly created tabs. Do not fall through to the legacy
+    // default-page publication path merely because the pane began empty.
+    if (localCanHostSharedTabs) return openSharedTabHere();
+    setCmdError("本机浏览器执行端不可用；共享标签只会在当前机器创建实体。");
+    return;
     const anchor = allTabsRef.current.find(t => t.isCurrentDevice && t.localId === activeId)?.globalId || '';
     // Native default pages are local presentation, not a remote browser action.
     // Allocate/attach over IPC immediately; the same metaSyncedAt ACK used by
@@ -1931,6 +1980,7 @@ function OrdinaryCobrowserPane({
     session?.access_token,
     conversationId,
     localCanHostBrowser,
+    localCanHostSharedTabs,
     localDeviceId,
     targetDeviceId,
     canHostBrowser,
@@ -2199,11 +2249,10 @@ function OrdinaryCobrowserPane({
       initialPageHandledRef.current = true;
       return;
     }
-    const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
-    if (!canHostBrowser(home)) return;
+    if (!localCanHostSharedTabs || !canHostBrowser(localDeviceId)) return;
     void openNewTab();
   }, [paneActive, serverFetchedAt, stateReadyFor, conversationId, targetDeviceId, allTabs,
-      localCanHostBrowser, localDeviceId, canHostBrowser, openNewTab, localNewtabsReady]);
+      localCanHostBrowser, localCanHostSharedTabs, localDeviceId, canHostBrowser, openNewTab, localNewtabsReady]);
 
   // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
   //
@@ -2593,7 +2642,7 @@ function OrdinaryCobrowserPane({
         if (shared && base && tok) void fetch(`${base}/api/cobrowser/shared_tabs/navigate`, {
           method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
           body: JSON.stringify({ shared_tab_id: shared.shared_tab_id, generation: shared.generation,
-            base_revision: shared.canonical_revision, url, source: "explicit" }),
+            base_revision: shared.canonical_revision, url, source: "explicit", device_id: localDeviceId }),
         }).then(() => fetchSharedTabs()).catch(() => {});
       }
     },
@@ -3033,12 +3082,12 @@ function OrdinaryCobrowserPane({
                 const local = (shared.instances || []).find((row) => row?.device_id === localDeviceId);
                 return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${sharedChoice?.shared_tab_id === shared.shared_tab_id ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
-                  onClick={() => setSharedChoice(shared)}
+                  onClick={() => selectSharedTab(shared)}
                   onContextMenu={(e) => { e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); setSharedMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
                   title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
                   <Globe size={14} aria-hidden />
                   <span className="browser-tab-label">{shared.title || UNTITLED_LABEL}</span>
-                  <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); void deleteSharedTab(shared); }}
+                  <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); (shared.instances || []).length > 1 ? setSharedDeleteConfirm(shared) : void deleteSharedTab(shared); }}
                     title="删除共享标签" aria-label="删除共享标签"><X size={12} /></button>
                 </div>;
               })}
@@ -3530,8 +3579,18 @@ function OrdinaryCobrowserPane({
                 const shared = sharedMenu.shared; setSharedMenu(null); void closeSharedLocalInstance(shared);
               }}><X size={12} className="cobrowser-tab-ctx-dropdown__icon" />仅关闭本机网页实体</button> : null}
               <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
-                const shared = sharedMenu.shared; setSharedMenu(null); void deleteSharedTab(shared);
+                const shared = sharedMenu.shared; setSharedMenu(null); (shared.instances || []).length > 1 ? setSharedDeleteConfirm(shared) : void deleteSharedTab(shared);
               }}><XCircle size={12} className="cobrowser-tab-ctx-dropdown__icon" />删除共享标签</button>
+            </div>, document.body,
+          )
+        : null}
+      {paneActive && sharedDeleteConfirm
+        ? createPortal(
+            <div className="cobrowser-shared-confirm" role="dialog" aria-modal="true" aria-label="确认删除共享标签">
+              <div className="cobrowser-shared-confirm__card">
+                <p>此共享标签在 {sharedDeleteConfirm.instances?.length || 0} 台设备有网页实体。删除会关闭全部实体，离线设备回连也不会复活。</p>
+                <div><button type="button" onClick={() => setSharedDeleteConfirm(null)}>取消</button><button type="button" onClick={() => { const tab = sharedDeleteConfirm; setSharedDeleteConfirm(null); void deleteSharedTab(tab); }}>删除共享标签</button></div>
+              </div>
             </div>, document.body,
           )
         : null}
