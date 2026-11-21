@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  adoptLegacySharedInstance, canvasPointToPage, consumeSharedNavigationBudget,
+  acceptSharedTabSelection, adoptLegacySharedInstance, canvasPointToPage, consumeSharedNavigationBudget,
   containedFrameRect, hasSharedTabV2Capability, mayEnterSharedPath,
   needsSharedDeleteConfirmation, sharedTabSelection,
   tabIsSelected,
@@ -51,4 +51,11 @@ test('one shared identity can select locally on one device and show choice on an
   assert.deepEqual(sharedTabSelection(shared, 'windows', []), { kind: 'choose' });
   assert.equal(tabIsSelected({ sharedSelectionId: 'shared-a', sharedTabId: 'shared-a' }), true);
   assert.equal(tabIsSelected({ sharedSelectionId: 'shared-a', localId: 'windows:legacy', activeId: 'windows:legacy', currentDevice: true }), false);
+});
+test('inbox selection revisions accept a newer device click and reject delayed events', () => {
+  const fromMac = { shared_tab_id: 'a', revision: 3 };
+  const fromWindows = { shared_tab_id: 'b', revision: 4 };
+  assert.deepEqual(acceptSharedTabSelection(fromMac, fromWindows), fromWindows);
+  assert.deepEqual(acceptSharedTabSelection(fromWindows, fromMac), fromWindows);
+  assert.deepEqual(acceptSharedTabSelection(fromWindows, { shared_tab_id: 'a', revision: 4 }), fromWindows);
 });

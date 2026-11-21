@@ -48,3 +48,14 @@ export function mayEnterSharedPath({ privateMode, localV2 }) {
 export function tabIsSelected({ sharedSelectionId, sharedTabId, localId, activeId, currentDevice }) {
   return sharedTabId ? sharedSelectionId === sharedTabId : !sharedSelectionId && !!currentDevice && localId === activeId;
 }
+
+export function acceptSharedTabSelection(current, incoming) {
+  const old = current && typeof current === 'object' ? current : { shared_tab_id: '', revision: 0 };
+  const next = incoming && typeof incoming === 'object' ? incoming : null;
+  if (!next) return old;
+  const oldRevision = Number(old.revision || 0);
+  const nextRevision = Number(next.revision || 0);
+  return nextRevision > oldRevision
+    || (nextRevision === oldRevision && next.shared_tab_id === old.shared_tab_id)
+    ? next : old;
+}

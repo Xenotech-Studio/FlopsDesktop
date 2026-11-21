@@ -25,7 +25,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { containedFrameRect, hasSharedTabV2Capability, sharedTabSelection, tabIsSelected } from "./sharedTabLogic.mjs";
+import { acceptSharedTabSelection, containedFrameRect, hasSharedTabV2Capability, sharedTabSelection, tabIsSelected } from "./sharedTabLogic.mjs";
 
 let relayTimingSequence = 0;
 
@@ -308,25 +308,32 @@ function OrdinaryCobrowserPane({
       const data = res.ok ? await res.json() : null;
       const rows = Array.isArray(data?.shared_tabs) ? data.shared_tabs : [];
       setSharedTabs(rows);
-      if (data?.shared_selection && typeof data.shared_selection === "object") setSharedSelection((old) => {
-        const incoming = data.shared_selection;
-        const incomingRevision = Number(incoming.revision || 0);
-        const currentRevision = Number(old.revision || 0);
-        // An older poll must never roll a recent click back.  Same-revision
-        // responses are accepted only when they describe that same record.
-        return incomingRevision > currentRevision
-          || (incomingRevision === currentRevision && incoming.shared_tab_id === old.shared_tab_id)
-          ? incoming : old;
-      });
+      if (data?.shared_selection && typeof data.shared_selection === "object") {
+        setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
+      }
       return rows;
     } catch { return []; }
   }, [session?.server_base_url, session?.access_token, conversationId]);
   useEffect(() => {
     void fetchSharedTabs();
-    if (!paneActive) return undefined;
-    const timer = setInterval(() => void fetchSharedTabs(), 2000);
-    return () => clearInterval(timer);
-  }, [paneActive, fetchSharedTabs]);
+  }, [fetchSharedTabs]);
+
+  // The user-wide inbox SSE is the existing real-time channel for document
+  // and code workspace selections. GET is bootstrap/reconnect reconciliation.
+  useEffect(() => {
+    const onSelection = (event) => {
+      const detail = event?.detail || {};
+      if (String(detail.conversationId || "") !== String(conversationId || "")) return;
+      setSharedSelection((old) => acceptSharedTabSelection(old, detail.selection));
+    };
+    const onInboxReconnected = () => { void fetchSharedTabs(); };
+    window.addEventListener("flopsInboxCobrowserSharedSelection", onSelection);
+    window.addEventListener("flopsInboxReconnected", onInboxReconnected);
+    return () => {
+      window.removeEventListener("flopsInboxCobrowserSharedSelection", onSelection);
+      window.removeEventListener("flopsInboxReconnected", onInboxReconnected);
+    };
+  }, [conversationId, fetchSharedTabs]);
 
   const updateSharedSelection = useCallback((sharedTabId) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");

@@ -1408,6 +1408,21 @@ function App() {
         } catch {
           /* ignore */
         }
+      } else if (ev.type === "cobrowser_shared_selection" && ev.conversation_id != null) {
+        // Same inbox transport as document/code workspace selection; the
+        // payload itself remains under shared-tab CAS authority.
+        const id = String(ev.conversation_id).trim();
+        const selection = ev.selection && typeof ev.selection === "object" ? ev.selection : null;
+        if (!id || !selection) return;
+        try {
+          window.dispatchEvent(
+            new CustomEvent("flopsInboxCobrowserSharedSelection", {
+              detail: { conversationId: id, selection },
+            }),
+          );
+        } catch {
+          /* ignore */
+        }
       } else if (ev.type === "conversation_unread" && ev.conversation_id != null) {
         const id = String(ev.conversation_id).trim();
         if (id) {
