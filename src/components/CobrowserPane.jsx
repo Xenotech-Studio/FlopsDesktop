@@ -333,12 +333,20 @@ function OrdinaryCobrowserPane({
       const detail = event?.detail || {};
       if (String(detail.conversationId || "") !== String(conversationId || "")) return;
       setSharedSelection((old) => acceptSharedTabSelection(old, detail.selection));
+      // Selection and metadata are separate records, so either inbox ordering
+      // must converge without waiting for the normal list refresh.
+      void fetchSharedTabs();
+    };
+    const onSharedTabsChanged = (event) => {
+      if (String(event?.detail?.conversationId || "") === String(conversationId || "")) void fetchSharedTabs();
     };
     const onInboxReconnected = () => { void fetchSharedTabs(); };
     window.addEventListener("flopsInboxCobrowserSharedSelection", onSelection);
+    window.addEventListener("flopsInboxCobrowserSharedTabsChanged", onSharedTabsChanged);
     window.addEventListener("flopsInboxReconnected", onInboxReconnected);
     return () => {
       window.removeEventListener("flopsInboxCobrowserSharedSelection", onSelection);
+      window.removeEventListener("flopsInboxCobrowserSharedTabsChanged", onSharedTabsChanged);
       window.removeEventListener("flopsInboxReconnected", onInboxReconnected);
     };
   }, [conversationId, fetchSharedTabs]);
@@ -1992,6 +2000,9 @@ function OrdinaryCobrowserPane({
       setSharedChoice(null);
       // Follower presentation must not move the Agent's target/pointer.
       void sendCmd("tab.activate", { id: selection.windowId, preserveAgent: true });
+    } else if (selection.kind === "default") {
+      setSharedChoice(null);
+      void sendCmd("sharedtab.default", { sharedTabId: shared.shared_tab_id, generation: shared.generation });
     } else if (selection.kind === "restore") {
       // This device already owns a durable instance. Re-materialize that exact
       // instance after process loss; /instances/open is idempotent per device

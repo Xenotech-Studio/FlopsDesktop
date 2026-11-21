@@ -5,6 +5,7 @@ export function hasSharedTabV2Capability(device) {
 }
 
 export function sharedTabSelection(shared, localDeviceId, tabs) {
+  if (String(shared?.canonical_url || '').replace(/\/$/, '') === 'flops://newtab') return { kind: "default" };
   const local = (shared?.instances || []).some((row) => row?.device_id === localDeviceId);
   const tab = local && (tabs || []).find((item) => item?.sharedTabId === shared?.shared_tab_id);
   if (tab) return { kind: "activate", windowId: tab.id || tab.windowId };

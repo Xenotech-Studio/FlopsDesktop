@@ -8503,6 +8503,7 @@ class RuntimeService:
             # Shared-tab v2 lifecycle. Server dispatches these only to the
             # explicitly selected device; they are never Agent routing hints.
             "sharedtab.open",
+            "sharedtab.default",
             "sharedtab.reap",
             "sharedtab.reap_many",
             "sharedtab.adopt",

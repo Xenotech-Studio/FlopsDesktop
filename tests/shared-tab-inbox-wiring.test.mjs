@@ -12,11 +12,15 @@ test('document/code layout and shared browser selection use the same inbox dispa
   assert.ok(layout >= 0 && browser > layout);
   assert.match(app, /flopsInboxCowriterLayout/);
   assert.match(app, /flopsInboxCobrowserSharedSelection/);
+  assert.match(app, /cobrowser_shared_tabs_changed/);
+  assert.match(app, /flopsInboxCobrowserSharedTabsChanged/);
 });
 
 test('shared browser selection has inbox reconnect reconciliation, not a polling loop', () => {
   const pane = source('src/components/CobrowserPane.jsx');
   assert.match(pane, /flopsInboxReconnected/);
   assert.match(pane, /flopsInboxCobrowserSharedSelection/);
+  assert.match(pane, /flopsInboxCobrowserSharedTabsChanged/);
+  assert.match(pane, /void fetchSharedTabs\(\);/);
   assert.doesNotMatch(pane, /setInterval\(\(\) => void fetchSharedTabs/);
 });

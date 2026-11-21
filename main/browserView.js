@@ -7891,6 +7891,23 @@ async function runCommand(command, a, gkey, ctx) {
       broadcastConvState(gkey);
       return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }
+    case "sharedtab.default": {
+      const tabId = String(a.sharedTabId || "").trim();
+      const generation = Number(a.generation || 0);
+      if (!tabId || !generation) return { ok: false, error: "sharedtab.default requires identity" };
+      const existing = [...windows.values()].find((w) => w.sharedTabId === tabId);
+      if (existing) {
+        attachWindowToConv(gkey, existing.id, { active: true, origin: ctx.origin });
+        broadcastConvState(gkey);
+        return { ok: true, id: existing.id, ...convWindowsPayload(conv) };
+      }
+      const win = await createDefaultSession(gkey, true);
+      win.sharedTabId = tabId;
+      win.sharedGeneration = generation;
+      attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
+      broadcastConvState(gkey);
+      return { ok: true, id: win.id, ...convWindowsPayload(conv) };
+    }
     case "sharedtab.reap": {
       const tabId = String(a.sharedTabId || "").trim();
       const generation = Number(a.generation || 0);
@@ -8916,6 +8933,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     command === "window.unshare" ||
     command === "window.reap" ||
     command === "sharedtab.open" ||
+    command === "sharedtab.default" ||
     command === "sharedtab.reap" ||
     command === "sharedtab.reap_many" ||
     command === "sharedtab.adopt" ||

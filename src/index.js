@@ -1423,6 +1423,14 @@ function App() {
         } catch {
           /* ignore */
         }
+      } else if (ev.type === "cobrowser_shared_tabs_changed" && ev.conversation_id != null) {
+        const id = String(ev.conversation_id).trim();
+        if (!id) return;
+        try {
+          window.dispatchEvent(new CustomEvent("flopsInboxCobrowserSharedTabsChanged", { detail: { conversationId: id } }));
+        } catch {
+          /* ignore */
+        }
       } else if (ev.type === "conversation_unread" && ev.conversation_id != null) {
         const id = String(ev.conversation_id).trim();
         if (id) {
