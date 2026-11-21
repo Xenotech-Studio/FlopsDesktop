@@ -41,3 +41,11 @@ test('a durable local instance lost on restart is restored, while a remote-only 
   assert.match(pane, /\/api\/cobrowser\/shared_tabs\/instances\/open/);
   assert.match(pane, /else setSharedChoice\(shared\)/);
 });
+
+test('device-neutral shared newtab never calls the legacy newtab publisher', () => {
+  const begin = main.indexOf('case "sharedtab.default"');
+  const body = main.slice(begin, main.indexOf('case "sharedtab.reap"', begin));
+  assert.match(body, /createWindow\(\{ ownerConvId: gkey, url: HOME_URL/);
+  assert.doesNotMatch(body, /const win = await createDefaultSession\(/);
+  assert.doesNotMatch(body, /\bpublishLocalNewtab\(win\)/);
+});

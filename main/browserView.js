@@ -7901,7 +7901,14 @@ async function runCommand(command, a, gkey, ctx) {
         broadcastConvState(gkey);
         return { ok: true, id: existing.id, ...convWindowsPayload(conv) };
       }
-      const win = await createDefaultSession(gkey, true);
+      // Do not call createDefaultSession(..., true): that helper is the
+      // legacy '+' path and immediately publishes /windows/open before this
+      // shared identity can be tagged, which feeds the v1 migration loop.
+      // A shared newtab is local-only presentation until an explicit website
+      // navigation materializes the first v2 instance.
+      const win = createWindow({ ownerConvId: gkey, url: HOME_URL, passive: false,
+        id: `newtab-${crypto.randomBytes(8).toString('hex')}` });
+      win._syncedAt = 0;
       win.sharedTabId = tabId;
       win.sharedGeneration = generation;
       attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
