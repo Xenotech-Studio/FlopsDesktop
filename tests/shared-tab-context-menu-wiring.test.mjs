@@ -25,8 +25,15 @@ test('shared menu retains applicable legacy actions and layers entity controls',
 
 test('shared batch actions stay on the tombstone delete path, never legacy closeTabs', () => {
   assert.match(source, /requestSharedTabClose\(targets\)/);
-  assert.match(source, /await deleteSharedTab\(shared\)/);
+  assert.match(source, /shared_tabs\/delete_batch/);
+  assert.match(source, /sharedDeleteBatches\(rows\)/);
   assert.match(source, /sharedCloseTargets\(sharedTabs, tabMenu\.shared\.shared_tab_id, scope\)/);
+});
+
+test('shared batch delete exposes finite progress and can stop later batches', () => {
+  assert.match(source, /正在关闭共享标签：\{sharedDeleteJob\.completed\}/);
+  assert.match(source, /job\.cancelled = true/);
+  assert.match(source, /if \(job\.cancelled\) break/);
 });
 
 test('empty-workspace initialization waits for v2 list evidence and locks before open', () => {

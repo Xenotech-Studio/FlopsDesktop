@@ -8504,6 +8504,7 @@ class RuntimeService:
             # explicitly selected device; they are never Agent routing hints.
             "sharedtab.open",
             "sharedtab.reap",
+            "sharedtab.reap_many",
             "sharedtab.adopt",
             "navigate",
             # 注：本机 ⋮ 菜单已迁到独立的 chrome view（本地视图管线、直连 IPC，不走中继），

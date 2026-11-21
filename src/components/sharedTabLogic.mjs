@@ -29,6 +29,21 @@ export function sharedCloseTargets(sharedTabs, sharedTabId, scope) {
   return [];
 }
 
+export function sharedDeleteBatches(rows, batchSize = 100) {
+  const size = Math.max(1, Math.min(100, Number(batchSize) || 100));
+  const seen = new Set();
+  const targets = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const tabId = String(row?.shared_tab_id || "");
+    if (!tabId || seen.has(tabId)) continue;
+    seen.add(tabId);
+    targets.push({ shared_tab_id: tabId, generation: Number(row?.generation || 0) });
+  }
+  const batches = [];
+  for (let i = 0; i < targets.length; i += size) batches.push(targets.slice(i, i + size));
+  return batches;
+}
+
 export function consumeSharedNavigationBudget({ hasSharedTab, budget, automatic = false }) {
   if (!hasSharedTab || !budget || automatic) return { publish: false, budget: !!budget };
   return { publish: true, budget: false };

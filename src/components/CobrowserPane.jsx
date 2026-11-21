@@ -25,7 +25,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { acceptSharedTabSelection, containedFrameRect, hasSharedTabV2Capability, sharedCloseTargets, sharedTabSelection, tabIsSelected } from "./sharedTabLogic.mjs";
+import { acceptSharedTabSelection, containedFrameRect, hasSharedTabV2Capability, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected } from "./sharedTabLogic.mjs";
 
 let relayTimingSequence = 0;
 
@@ -288,7 +288,8 @@ function OrdinaryCobrowserPane({
   const [sharedPreview, setSharedPreview] = useState("");
   const [sharedDeleteConfirm, setSharedDeleteConfirm] = useState(null);
   const [sharedBatchDeleteConfirm, setSharedBatchDeleteConfirm] = useState(null);
-  const sharedDeleteInFlightRef = useRef(new Set());
+  const [sharedDeleteJob, setSharedDeleteJob] = useState(null);
+  const sharedDeleteJobRef = useRef(null);
   const sharedMigrationAttemptedRef = useRef(new Set());
   const sharedSelectionIntentRef = useRef(0);
   // A list refresh commonly changes object identities.  Remembering the exact
@@ -300,7 +301,8 @@ function OrdinaryCobrowserPane({
     // before exposing the next conversation's rail.
     sharedSelectionIntentRef.current += 1;
     appliedSharedSelectionRef.current = "";
-    setSharedTabs([]); setSharedTabsFetchedFor(""); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedPreview("");
+    if (sharedDeleteJobRef.current) sharedDeleteJobRef.current.cancelled = true;
+    setSharedTabs([]); setSharedTabsFetchedFor(""); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedDeleteJob(null); setSharedPreview("");
   }, [conversationId]);
   const fetchSharedTabs = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
@@ -1035,9 +1037,9 @@ function OrdinaryCobrowserPane({
   // ── 标签右键菜单 ────────────────────────────────────────────────────────────
   const [tabMenu, setTabMenu] = useState(null); // { tab | shared, placement: { top, left } }
   const tabMenuRef = useRef(null);
-  useEscClaim(!!paneActive && (!!tabMenu || !!sharedDeleteConfirm || !!sharedBatchDeleteConfirm));
+  useEscClaim(!!paneActive && (!!tabMenu || !!sharedDeleteConfirm || !!sharedBatchDeleteConfirm || !!sharedDeleteJob));
   // 右键菜单从标签条往下弹，正压在网页视口上；不认领就会被原生视图整个吃掉。
-  useBrowserOcclusionClaim(!!paneActive && (!!tabMenu || !!sharedDeleteConfirm || !!sharedBatchDeleteConfirm));
+  useBrowserOcclusionClaim(!!paneActive && (!!tabMenu || !!sharedDeleteConfirm || !!sharedBatchDeleteConfirm || !!sharedDeleteJob));
   useEffect(() => setTabMenu(null), [conversationId]);
 
   // 位置跟随（窗口 resize / 滚动时同步到 tab 底部左对齐）
@@ -1889,51 +1891,52 @@ function OrdinaryCobrowserPane({
     } catch { setCmdError("本机打开共享标签失败。 "); }
   }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostSharedTabs, conversationId, fetchSharedTabs]);
 
-  const deleteSharedTab = useCallback(async (shared) => {
+  const deleteSharedTabs = useCallback(async (rows) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
-    const tabId = String(shared?.shared_tab_id || "").trim();
-    if (!base || !tok || !tabId) {
-      setCmdError("删除共享标签失败：缺少连接或标签标识。");
+    const batches = sharedDeleteBatches(rows);
+    if (!base || !tok || !batches.length) {
+      if (!batches.length) return false;
+      setCmdError("删除共享标签失败：缺少连接信息。");
       return false;
     }
-    if (sharedDeleteInFlightRef.current.has(tabId)) return false;
-    sharedDeleteInFlightRef.current.add(tabId);
+    if (sharedDeleteJobRef.current) {
+      setCmdError("共享标签关闭正在进行，请等待或停止后续关闭。");
+      return false;
+    }
+    const job = { cancelled: false, total: batches.reduce((n, batch) => n + batch.length, 0), completed: 0, conversationId };
+    sharedDeleteJobRef.current = job;
+    setSharedDeleteJob({ total: job.total, completed: 0, cancelling: false });
     try {
-      const res = await fetch(`${base}/api/cobrowser/shared_tabs/delete`, {
-        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-        body: JSON.stringify({ shared_tab_id: shared.shared_tab_id, generation: shared.generation, device_id: localDeviceId }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || data?.ok === false) throw new Error(String(data?.detail || data?.error || `HTTP ${res.status}`));
-      setSharedChoice(null);
-      if (data?.shared_selection && typeof data.shared_selection === "object") {
-        setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
-      } else {
-        setSharedSelection((old) => old.shared_tab_id === tabId ? { shared_tab_id: "", revision: old.revision } : old);
+      for (const targets of batches) {
+        if (job.cancelled) break;
+        const res = await fetch(`${base}/api/cobrowser/shared_tabs/delete_batch`, {
+          method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ conversation_id: conversationId, targets }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || data?.ok === false) throw new Error(String(data?.detail || data?.error || `HTTP ${res.status}`));
+        job.completed += targets.length;
+        const ids = new Set(targets.map((target) => target.shared_tab_id));
+        setSharedTabs((previous) => previous.filter((tab) => !ids.has(tab.shared_tab_id)));
+        if (data?.shared_selection && typeof data.shared_selection === "object") {
+          setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
+        }
+        if (!job.cancelled) setSharedDeleteJob({ total: job.total, completed: job.completed, cancelling: false });
       }
+      setSharedChoice(null);
       await fetchSharedTabs();
-      return true;
+      return !job.cancelled;
     } catch (error) {
       setCmdError(`删除共享标签失败：${error instanceof Error ? error.message : "网络或服务器未接受请求"}`);
       return false;
     } finally {
-      sharedDeleteInFlightRef.current.delete(tabId);
+      if (sharedDeleteJobRef.current === job) {
+        sharedDeleteJobRef.current = null;
+        setSharedDeleteJob(null);
+      }
     }
-  }, [session?.server_base_url, session?.access_token, localDeviceId, fetchSharedTabs]);
-
-  const deleteSharedTabs = useCallback(async (rows) => {
-    // Keep each delete on the existing tombstone path.  In particular, do not
-    // route v2 identities into closeTabs(), which operates on legacy windows.
-    const seen = new Set();
-    for (const shared of rows || []) {
-      const tabId = String(shared?.shared_tab_id || "");
-      if (!tabId || seen.has(tabId)) continue;
-      seen.add(tabId);
-      const deleted = await deleteSharedTab(shared);
-      if (!deleted) break;
-    }
-  }, [deleteSharedTab]);
+  }, [session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs]);
 
   const requestSharedTabClose = useCallback((rows) => {
     const targets = (rows || []).filter(Boolean);
@@ -3205,7 +3208,7 @@ function OrdinaryCobrowserPane({
                   title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
                   <Globe size={14} aria-hidden />
                   <span className="browser-tab-label">{shared.title || UNTITLED_LABEL}</span>
-                  <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); (shared.instances || []).length > 1 ? setSharedDeleteConfirm(shared) : void deleteSharedTab(shared); }}
+                  <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); (shared.instances || []).length > 1 ? setSharedDeleteConfirm(shared) : void deleteSharedTabs([shared]); }}
                     title="删除共享标签" aria-label="删除共享标签"><X size={12} /></button>
                 </div>;
               })}
@@ -3586,7 +3589,7 @@ function OrdinaryCobrowserPane({
                 setViewTargetOverride(row.device_id);
                 setSharedChoice(null);
               }}>远程查看/控制「{deviceNameOf(row.device_id)}」</button>)}
-              <button type="button" onClick={() => void deleteSharedTab(sharedChoice)}>删除共享标签</button>
+              <button type="button" onClick={() => void deleteSharedTabs([sharedChoice])}>删除共享标签</button>
             </div>
           </div>
         ) : isCross ? (
@@ -3692,7 +3695,7 @@ function OrdinaryCobrowserPane({
             <div className="cobrowser-shared-confirm" role="dialog" aria-modal="true" aria-label="确认删除共享标签">
               <div className="cobrowser-shared-confirm__card">
                 <p>此共享标签在 {sharedDeleteConfirm.instances?.length || 0} 台设备有网页实体。删除会关闭全部实体，离线设备回连也不会复活。</p>
-                <div><button type="button" onClick={() => setSharedDeleteConfirm(null)}>取消</button><button type="button" onClick={() => { const tab = sharedDeleteConfirm; setSharedDeleteConfirm(null); void deleteSharedTab(tab); }}>删除共享标签</button></div>
+                <div><button type="button" onClick={() => setSharedDeleteConfirm(null)}>取消</button><button type="button" onClick={() => { const tab = sharedDeleteConfirm; setSharedDeleteConfirm(null); void deleteSharedTabs([tab]); }}>删除共享标签</button></div>
               </div>
             </div>, document.body,
           )
@@ -3703,6 +3706,21 @@ function OrdinaryCobrowserPane({
               <div className="cobrowser-shared-confirm__card">
                 <p>将删除 {sharedBatchDeleteConfirm.length} 个共享标签，其中包含多设备网页实体。删除会关闭全部实体，离线设备回连也不会复活。</p>
                 <div><button type="button" onClick={() => setSharedBatchDeleteConfirm(null)}>取消</button><button type="button" onClick={() => { const tabs = sharedBatchDeleteConfirm; setSharedBatchDeleteConfirm(null); void deleteSharedTabs(tabs); }}>删除共享标签</button></div>
+              </div>
+            </div>, document.body,
+          )
+        : null}
+      {paneActive && sharedDeleteJob
+        ? createPortal(
+            <div className="cobrowser-shared-confirm" role="dialog" aria-modal="true" aria-label="正在关闭共享标签">
+              <div className="cobrowser-shared-confirm__card">
+                <p>正在关闭共享标签：{sharedDeleteJob.completed} / {sharedDeleteJob.total}。已关闭的标签不会恢复。</p>
+                <div><button type="button" disabled={sharedDeleteJob.cancelling} onClick={() => {
+                  const job = sharedDeleteJobRef.current;
+                  if (!job) return;
+                  job.cancelled = true;
+                  setSharedDeleteJob((previous) => previous ? { ...previous, cancelling: true } : previous);
+                }}>{sharedDeleteJob.cancelling ? "将在当前批次后停止" : "停止后续关闭"}</button></div>
               </div>
             </div>, document.body,
           )

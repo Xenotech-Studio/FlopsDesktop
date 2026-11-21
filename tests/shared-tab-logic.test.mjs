@@ -4,7 +4,7 @@ import {
   acceptSharedTabSelection, adoptLegacySharedInstance, canvasPointToPage, consumeSharedNavigationBudget,
   containedFrameRect, hasSharedTabV2Capability, mayEnterSharedPath,
   needsSharedDeleteConfirmation, sharedTabSelection,
-  sharedCloseTargets,
+  sharedCloseTargets, sharedDeleteBatches,
   tabIsSelected,
 } from '../src/components/sharedTabLogic.mjs';
 
@@ -49,6 +49,13 @@ test('shared batch closes target only current-conversation identities', () => {
   assert.deepEqual(sharedCloseTargets(rows, 'b', 'right').map((x) => x.shared_tab_id), ['c']);
   assert.deepEqual(sharedCloseTargets(rows, 'b', 'all').map((x) => x.shared_tab_id), ['a', 'b', 'c']);
   assert.deepEqual(sharedCloseTargets(rows, 'gone', 'all'), []);
+});
+test('shared delete batches freeze unique identities with a bounded request count', () => {
+  const rows = [{ shared_tab_id: 'a', generation: 1 }, { shared_tab_id: 'a', generation: 1 }, { shared_tab_id: 'b', generation: 2 }, { shared_tab_id: 'c', generation: 3 }];
+  assert.deepEqual(sharedDeleteBatches(rows, 2), [
+    [{ shared_tab_id: 'a', generation: 1 }, { shared_tab_id: 'b', generation: 2 }],
+    [{ shared_tab_id: 'c', generation: 3 }],
+  ]);
 });
 test('shared selection suppresses legacy/newtab highlight so one rail has one selected item', () => {
   assert.equal(tabIsSelected({ sharedSelectionId: 's', sharedTabId: 's' }), true);

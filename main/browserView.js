@@ -7889,6 +7889,22 @@ async function runCommand(command, a, gkey, ctx) {
       }
       return { ok: true, reaped: count };
     }
+    case "sharedtab.reap_many": {
+      const rows = Array.isArray(a.tabs) ? a.tabs : [];
+      let count = 0;
+      for (const row of rows) {
+        const tabId = String(row?.sharedTabId || "").trim();
+        const generation = Number(row?.generation || 0);
+        if (!tabId || !generation) continue;
+        for (const [wid, win] of [...windows]) {
+          if (win.sharedTabId === tabId && Number(win.sharedGeneration || 0) <= generation) {
+            destroyWindow(wid, { forget: false });
+            count += 1;
+          }
+        }
+      }
+      return { ok: true, reaped: count };
+    }
     case "sharedtab.adopt": {
       const tabId = String(a.sharedTabId || "").trim();
       const instanceId = normalizeObjectId(a.instanceId);
@@ -8887,6 +8903,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     command === "window.reap" ||
     command === "sharedtab.open" ||
     command === "sharedtab.reap" ||
+    command === "sharedtab.reap_many" ||
     command === "sharedtab.adopt" ||
     command === "sharedtab.manage" ||
     command === "env.identify";
