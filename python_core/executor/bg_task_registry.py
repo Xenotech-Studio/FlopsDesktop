@@ -496,7 +496,7 @@ class BgTaskRegistry:
             "interrupted_for_question",
             "agent_ok",
             "codex_control", "claude_control", "turn_id", "turn_sequence", "message_id", "message_ids",
-            "delivery", "execution_status",
+            "delivery", "execution_status", "subscription_quota",
         ):
             v = snap.get(k)
             if v is not None and v != "":

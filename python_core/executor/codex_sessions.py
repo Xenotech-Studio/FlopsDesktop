@@ -5,7 +5,9 @@ waiting for inference never holds either lock. Receipts survive controller exit.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -15,6 +17,12 @@ from typing import Any
 
 from .codex_app_server import AppServer, ProtocolError, Rejected, probe_protocol
 from .codex_ledger import Ledger
+from .codex_quota import (
+    DEFAULT_RATE_LIMIT_READ_TIMEOUT,
+    RateLimitTracker,
+    now_iso_utc,
+    unsupported_subscription_quota,
+)
 from . import codex_cli
 from .session_metadata import validate_title_payload, save_explicit_title, read_explicit_title
 
@@ -51,7 +59,15 @@ def legacy_event(method: str, params: dict[str, Any]) -> dict[str, Any] | None:
 
 
 class Owner:
-    def __init__(self, manager: "CodexSessions", cwd: str, sid: str, model: str):
+    def __init__(
+        self,
+        manager: "CodexSessions",
+        cwd: str,
+        sid: str,
+        model: str,
+        *,
+        supports_rate_limits_read: bool = False,
+    ):
         self.manager, self.sid, self.cwd, self.model = manager, sid, cwd, model
         self.lock = threading.RLock()
         self.active = ""
@@ -61,6 +77,11 @@ class Owner:
         self.closed = False
         self.rpc = None
         self.last_activity = time.monotonic()
+        self.supports_rate_limits_read = bool(supports_rate_limits_read)
+        self.quota = RateLimitTracker()
+        self.finalizing_turns: set[str] = set()
+        self._finalizer_threads: list[threading.Thread] = []
+        self._quota_read_seq = 0
         self.rpc = manager.factory(manager.executable, cwd, self.event)
         method = "thread/resume" if sid else "thread/start"
         params: dict[str, Any] = {"cwd": cwd, "approvalPolicy": "never", "sandbox": manager.sandbox}
@@ -94,19 +115,119 @@ class Owner:
                 self.manager.ledger.put("session:" + self.sid, {**saved, "sequence": sequence})
                 self.turns[tid] = {"id": tid, "sequence": sequence, "status": "inProgress",
                     "blocks": codex_cli.codex_agent_blocks_init(), "event": threading.Event(),
+                    "ended": False, "finalizing": False, "subscription_quota": None,
                     "started": time.monotonic(), "last_output": time.monotonic(), "message_ids": []}
             return self.turns[tid]
+
+    def _call_rate_limits_read(self, timeout: float) -> tuple[dict[str, Any], int]:
+        call_fn = self.rpc.call
+        try:
+            params = inspect.signature(call_fn).parameters
+            accepts_timeout = "timeout" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = False
+        if accepts_timeout:
+            return call_fn("account/rateLimits/read", {}, timeout=timeout)
+        return call_fn("account/rateLimits/read", {})
+
+    def _finalize_turn_with_quota(self, turn: dict[str, Any], generation: int, seq: int) -> None:
+        """Query account/rateLimits/read once off the JSON-RPC reader thread, then deliver."""
+        queried_at = now_iso_utc()
+        quota_snapshot: dict[str, Any] | None = None
+        try:
+            answer, _ = self._call_rate_limits_read(self.manager.rate_limit_read_timeout)
+            with self.lock:
+                quota_snapshot = self.quota.apply_full_read(
+                    answer,
+                    queried_at=now_iso_utc(),
+                    expected_generation=generation,
+                    seq=seq,
+                )
+        except Rejected as exc:
+            err_code = exc.error.get("code") if isinstance(exc.error, dict) else None
+            with self.lock:
+                if err_code == -32601:
+                    quota_snapshot = unsupported_subscription_quota(
+                        "app_server_protocol",
+                        "protocol_unsupported",
+                        "Codex app-server does not implement account/rateLimits/read",
+                    )
+                else:
+                    quota_snapshot = self.quota.snapshot_after_failure(
+                        error_code="rate_limits_read_rejected",
+                        reason=str(exc) or "Codex rejected account/rateLimits/read",
+                        queried_at=queried_at,
+                    )
+        except ProtocolError as exc:
+            if getattr(exc, "is_timeout", False) or "timed out" in str(exc).lower():
+                code = "rate_limits_read_timeout"
+            elif exc.code in ("codex_connection_closed", "codex_controller_offline"):
+                code = "rate_limits_connection_closed"
+            else:
+                code = "rate_limits_read_failed"
+            with self.lock:
+                quota_snapshot = self.quota.snapshot_after_failure(
+                    error_code=code,
+                    reason=str(exc) or "Codex account/rateLimits/read failed",
+                    queried_at=queried_at,
+                )
+        except Exception as exc:
+            with self.lock:
+                quota_snapshot = self.quota.snapshot_after_failure(
+                    error_code="rate_limits_read_failed",
+                    reason=f"account/rateLimits/read failed ({type(exc).__name__})",
+                    queried_at=queried_at,
+                )
+        finally:
+            with self.lock:
+                if quota_snapshot is not None:
+                    turn["subscription_quota"] = quota_snapshot
+                turn["finalizing"] = False
+                self.finalizing_turns.discard(turn["id"])
+                self.last_activity = time.monotonic()
+                turn["event"].set()
+                self.finish(turn)
+
+    def wait_finalizing(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            with self.lock:
+                self._finalizer_threads = [t for t in self._finalizer_threads if t.is_alive()]
+                threads = list(self._finalizer_threads)
+            if not threads:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            threads[0].join(timeout=min(remaining, 0.2))
 
     def event(self, method: str, params: dict[str, Any]):
         with self.lock:
             self.last_activity = time.monotonic()
+            if method == "account/rateLimits/updated":
+                self.quota.apply_sparse_update(params)
+                return
+            if method == "account/updated":
+                self.quota.on_account_updated(params)
+                return
+            if method == "account/login/completed":
+                self.quota.on_login_completed(params)
+                return
             if method == "connection/closed":
                 self.closed = True
                 # An EOF is not a successful completion. Retain accepted/unknown
                 # receipt evidence; never restart the task automatically.
                 for turn in self.turns.values():
-                    if not turn["event"].is_set():
+                    if not turn["ended"]:
+                        turn["ended"] = True
                         turn.update(status="failed", error={"message": "Codex controller connection closed", "codexErrorInfo": "other"})
+                        turn["subscription_quota"] = self.quota.snapshot_after_failure(
+                            error_code="rate_limits_connection_closed",
+                            reason="Codex controller connection closed",
+                            queried_at=now_iso_utc(),
+                        )
                         turn["event"].set()
                         self.finish(turn)
                 self.active = ""
@@ -117,7 +238,7 @@ class Owner:
             turn = self.turn(tid)
             turn["last_output"] = time.monotonic()
             if method == "turn/started":
-                if not turn["event"].is_set():
+                if not turn["ended"]:
                     self.active = tid
             if method in ("item/started", "item/completed"):
                 item = params.get("item") or {}
@@ -142,9 +263,40 @@ class Owner:
                     if sub.get("turn_id") == tid:
                         self.progress(sub, converted, turn)
             if method == "turn/completed":
+                if turn["ended"]:
+                    return
+                turn["ended"] = True
                 turn.update(status=params["turn"]["status"], error=params["turn"].get("error"))
                 if self.active == tid:
                     self.active = ""
+                if self.supports_rate_limits_read and not self.closed:
+                    turn["finalizing"] = True
+                    self.finalizing_turns.add(tid)
+                    self._quota_read_seq += 1
+                    seq = self._quota_read_seq
+                    generation = self.quota.generation
+                    self._finalizer_threads = [t for t in self._finalizer_threads if t.is_alive()]
+                    worker = threading.Thread(
+                        target=self._finalize_turn_with_quota,
+                        args=(turn, generation, seq),
+                        daemon=True,
+                        name=f"codex-quota-{tid[:12]}",
+                    )
+                    self._finalizer_threads.append(worker)
+                    worker.start()
+                    return
+                if not self.supports_rate_limits_read:
+                    turn["subscription_quota"] = unsupported_subscription_quota(
+                        "app_server_protocol",
+                        "protocol_unsupported",
+                        "Installed Codex app-server does not support account/rateLimits/read",
+                    )
+                else:
+                    turn["subscription_quota"] = self.quota.snapshot_after_failure(
+                        error_code="rate_limits_connection_closed",
+                        reason="Codex controller connection closed",
+                        queried_at=now_iso_utc(),
+                    )
                 turn["event"].set()
                 self.finish(turn)
 
@@ -198,6 +350,8 @@ class Owner:
             result.update(exit_code=0 if status == "completed" else 1,
                 agent_blocks=turn["blocks"]["blocks"],
                 stdout="\n".join(b.get("content", "") for b in turn["blocks"]["blocks"] if b["type"] == "text"))
+            if isinstance(turn.get("subscription_quota"), dict):
+                result["subscription_quota"] = copy.deepcopy(turn["subscription_quota"])
             if turn.get("error"):
                 result["terminal_error"] = {"code": str(turn["error"].get("codexErrorInfo") or "codex_turn_failed"),
                     "message": str(turn["error"].get("message") or "Codex turn failed"), "source": "codex_app_server"}
@@ -207,7 +361,8 @@ class Owner:
 
 class CodexSessions:
     def __init__(self, executable: str, registry, root: Path, *, factory=AppServer,
-                 probe=probe_protocol, sandbox="danger-full-access", idle_seconds=300, recovery_user_id=None):
+                 probe=probe_protocol, sandbox="danger-full-access", idle_seconds=300, recovery_user_id=None,
+                 rate_limit_read_timeout: float = DEFAULT_RATE_LIMIT_READ_TIMEOUT):
         self.executable, self.registry = executable, registry
         self.factory, self.probe, self.sandbox = factory, probe, sandbox
         self.ledger = Ledger(root)
@@ -217,6 +372,7 @@ class CodexSessions:
         self.callbacks: dict[str, dict[str, Any]] = {}
         self.stopped = threading.Event()
         self.idle_seconds = idle_seconds
+        self.rate_limit_read_timeout = max(0.05, float(rate_limit_read_timeout))
         self.monitor = threading.Thread(target=self._monitor, daemon=True, name="codex-session-monitor")
         self.recoveries = {}
         for sub in self.ledger.all("message:"):
@@ -250,7 +406,7 @@ class CodexSessions:
         self.ledger.put(sub["key"], sub)
         if not first:
             return turn
-        if not turn["event"].is_set():
+        if not turn["ended"]:
             owner.active = tid
         if sub["message_id"] not in turn["message_ids"]:
             turn["message_ids"].append(sub["message_id"])
@@ -275,7 +431,7 @@ class CodexSessions:
             with owner.lock:
                 sub = owner.subscribers.get(task_id)
                 tid = sub.get("turn_id") if sub else None
-                if not tid or owner.turn(tid)["event"].is_set():
+                if not tid or owner.turn(tid)["ended"]:
                     continue
             owner.rpc.call("turn/interrupt", {"threadId": owner.sid, "turnId": tid})
             return True
@@ -371,7 +527,13 @@ class CodexSessions:
                     self.ledger.put(key, {"fingerprint": fp, "status": "preparing", "phase": "preparation", "message_id": mid,
                         "session_id": sid, "delivery": {"status": "not_delivered", "phase": "preparation"}})
                     if not owner:
-                        owner = Owner(self, cwd, sid, str(payload.get("model") or ""))
+                        owner = Owner(
+                            self,
+                            cwd,
+                            sid,
+                            str(payload.get("model") or ""),
+                            supports_rate_limits_read=bool(protocol.get("account_rate_limits_read")),
+                        )
                         self.owners[owner.sid] = owner
                     with owner.lock:
                         active = owner.active
@@ -520,7 +682,7 @@ class CodexSessions:
                     pending_completion = any(s.get("background") and s.get("completed_result") and
                                              not s.get("completion_persisted") for s in owner.subscribers.values())
                     uncertain = any(s["status"] in ("sent", "unknown") for s in owner.subscribers.values())
-                    if (not owner.active and not owner.closed and not pending_completion and not uncertain
+                    if (not owner.active and not owner.finalizing_turns and not owner.closed and not pending_completion and not uncertain
                             and time.monotonic() - owner.last_activity > self.idle_seconds):
                         owner.rpc.close_idle()
                         if owner.rpc.proc.poll() is not None:
@@ -546,6 +708,12 @@ class CodexSessions:
     def close_idle(self):
         with self.submission:
             if any(o.active for o in self.owners.values()):
+                raise RuntimeError("Cannot close a controller with active turns")
+            owners = list(self.owners.values())
+        for owner in owners:
+            owner.wait_finalizing(timeout=self.rate_limit_read_timeout + 1.0)
+        with self.submission:
+            if any(o.active or o.finalizing_turns for o in self.owners.values()):
                 raise RuntimeError("Cannot close a controller with active turns")
             for owner in self.owners.values():
                 owner.rpc.close_idle()

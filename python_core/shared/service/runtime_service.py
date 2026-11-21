@@ -1386,6 +1386,7 @@ class RuntimeService:
         if codex_cli.codex_cli_available():
             caps.append("executor.codex.agent")
             caps.append("executor.codex.steer.v1")
+            caps.append("executor.codex.quota.v1")
         if agy_cli.agy_cli_available():
             caps.append("executor.agy.agent")
             if _agy_acp_steer_enabled():
@@ -5748,6 +5749,13 @@ class RuntimeService:
                 if result_text:
                     # 结论摘要给服务端渲染「子 agent 完成」卡用；正文全量仍在会话里可查，这里只带尾部。
                     out["result_text"] = result_text[-4000:]
+            if agent_kind == "codex":
+                from ...executor.codex_quota import unsupported_subscription_quota
+                out["subscription_quota"] = unsupported_subscription_quota(
+                    "legacy_exec",
+                    "legacy_exec_unsupported",
+                    "Legacy codex exec mode does not support app-server account/rateLimits/read",
+                )
             out.update(state.get("title_fields") or {})
             return out
 
@@ -6762,6 +6770,7 @@ class RuntimeService:
             stdout_str = raw_stdout[-24000:]
         else:
             stdout_str = stdout_str[-24000:]
+        from ...executor.codex_quota import unsupported_subscription_quota
         result: Dict[str, Any] = {
             "ok": exit_code == 0,
             "stdout": stdout_str,
@@ -6769,6 +6778,11 @@ class RuntimeService:
             "exit_code": exit_code,
             "cwd": str(cwd_path),
             "executor_via_user_shell": True,
+            "subscription_quota": unsupported_subscription_quota(
+                "legacy_exec",
+                "legacy_exec_unsupported",
+                "Legacy codex exec mode does not support app-server account/rateLimits/read",
+            ),
         }
         from ...executor.agent_errors import terminal_error
         _terminal = terminal_error(raw_stdout, stderr_str, exit_code)

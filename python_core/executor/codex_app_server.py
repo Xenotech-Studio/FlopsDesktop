@@ -14,9 +14,18 @@ from typing import Any, Callable
 
 
 class ProtocolError(Exception):
-    def __init__(self, code: str, message: str, *, sent: bool = False, rpc_id: int | None = None):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        sent: bool = False,
+        rpc_id: int | None = None,
+        is_timeout: bool = False,
+    ):
         super().__init__(message)
         self.code, self.sent, self.rpc_id = code, sent, rpc_id
+        self.is_timeout = is_timeout
 
 
 class Rejected(ProtocolError):
@@ -64,7 +73,8 @@ def _probe(executable: str, mtime_ns: int) -> dict[str, Any]:
                     "clientUserMessageId" not in schema("TurnStartParams").get("properties", {})):
                 raise ProtocolError("codex_protocol_unsupported", "Installed Codex lacks clientUserMessageId delivery correlation")
             return {"transport": "app-server", "steering": True, "client_message_ids": True,
-                    "thread_name": {"name", "threadId"}.issubset(schema("ThreadSetNameParams").get("required", []))}
+                    "thread_name": {"name", "threadId"}.issubset(schema("ThreadSetNameParams").get("required", [])),
+                    "account_rate_limits_read": "rateLimits" in schema("GetAccountRateLimitsResponse").get("properties", {})}
         except subprocess.TimeoutExpired as exc:
             # This is our schema-only child, with no thread or task loaded.
             proc.terminate()
@@ -110,7 +120,13 @@ class AppServer:
         self.proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode())
         self.proc.stdin.flush()
 
-    def call(self, method: str, params: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any], int]:
         with self.lock:
             if self.closed:
                 raise ProtocolError("codex_controller_offline", "Codex app-server connection is closed")
@@ -124,12 +140,13 @@ class AppServer:
                 self.pending.pop(rid, None)
                 raise ProtocolError("codex_delivery_unknown", "Connection failed while sending to Codex",
                                     sent=True, rpc_id=rid) from exc
+        wait_timeout = self.timeout if timeout is None else timeout
         try:
-            reply = future.result(timeout=self.timeout)
+            reply = future.result(timeout=wait_timeout)
         except FutureTimeout as exc:
             # Never resend: even clientUserMessageId is not an idempotency key.
             raise ProtocolError("codex_delivery_unknown", "Codex response timed out; delivery is unknown",
-                                sent=True, rpc_id=rid) from exc
+                                sent=True, rpc_id=rid, is_timeout=True) from exc
         finally:
             with self.lock:
                 self.pending.pop(rid, None)
