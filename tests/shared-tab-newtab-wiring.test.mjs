@@ -1,0 +1,36 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+const root = new URL('..', import.meta.url);
+const source = (name) => readFileSync(new URL(name, root), 'utf8');
+const main = source('main/browserView.js');
+const pane = source('src/components/CobrowserPane.jsx');
+
+test('a v2 shared home page navigates its existing entity instead of minting a legacy replacement', () => {
+  const begin = main.indexOf('function openFromNewtab(');
+  const end = main.indexOf('/** 对某窗口发一次导航', begin);
+  const replacement = main.slice(begin, end);
+  assert.match(replacement, /if \(win\?\.sharedTabId\) \{/);
+  assert.match(replacement, /void requestNavigation\(win, url\)/);
+  assert.match(main, /isDefaultPageWindow\(win\) && !win\.sharedTabId && normalizeUrl\(url\)/);
+  assert.match(main, /if \(!isDefaultPageWindow\(win\) \|\| win\.sharedTabId\) \{/);
+  assert.match(main, /isDefaultPageWindow\(win\) && !win\.sharedTabId && a\.url/);
+});
+
+test('bookmark IPC still enters the common replacement decision and publishes one explicit shared navigation', () => {
+  const begin = main.indexOf('wc.ipc.handle("browser:homeBookmarks"');
+  const end = main.indexOf('wc.ipc.on("browser:pageIcons"', begin);
+  const bookmark = main.slice(begin, end);
+  assert.match(bookmark, /const child = openFromNewtab\(win, url\)/);
+  assert.match(bookmark, /browser:bookmark-opened/);
+  const beginReplacement = main.indexOf('function openFromNewtab(');
+  const replacement = main.slice(beginReplacement, main.indexOf('/** 对某窗口发一次导航', beginReplacement));
+  assert.match(replacement, /win\._sharedGestureBudget = true/);
+});
+
+test('a v2 local entity is only rendered by the shared rail, with its live title overlay', () => {
+  assert.match(pane, /if \(t\.sharedTabId\) continue/);
+  assert.match(pane, /const localTab = tabs\.find\(\(tab\) => tab\?\.sharedTabId === shared\.shared_tab_id\)/);
+  assert.match(pane, /const sharedLabel = localTab\?\.title \|\| shared\.title \|\| shared\.canonical_url \|\| UNTITLED_LABEL/);
+});

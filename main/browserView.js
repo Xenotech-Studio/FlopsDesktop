@@ -4628,9 +4628,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     });
   } catch (_e) {}
 
-  // Default-page replicas never acquire a device-owned URL. Navigation opens a regular local tab.
+  // Legacy default-page replicas never acquire a device-owned URL. A v2
+  // shared default page is different: it is a real local instance whose
+  // identity survives its first navigation.
   wc.on("will-navigate", (event, nextUrl) => {
-    if (!isDefaultPageWindow(win)) {
+    if (!isDefaultPageWindow(win) || win.sharedTabId) {
       if (!event.defaultPrevented) void publishSharedCanonicalFromGesture(win, nextUrl);
       return;
     }
@@ -4952,6 +4954,18 @@ async function bootstrapWindow(win, target, navigationOptions) {
 }
 
 function openFromNewtab(win, url, origin = "user", conversationId = win.ownerConversationId) {
+  // A v2 shared default page is already the tab identity and its local
+  // WebContentsView instance. It deliberately uses the same flops://newtab
+  // document as a legacy neutral page, but must never take the legacy
+  // replacement path: that would create an untagged child which the renderer
+  // later migrates into a second shared identity. Navigate this instance in
+  // place instead. The home-page IPC has no dependable browser input event,
+  // so count its click as the one explicit navigation publication.
+  if (win?.sharedTabId) {
+    win._sharedGestureBudget = true;
+    void requestNavigation(win, url);
+    return win;
+  }
   // Several queued clicks can arrive before the home WebContents is destroyed.
   const replacement = win._newtabReplacementId && getWindow(win._newtabReplacementId);
   if (replacement) return replacement;
@@ -4978,7 +4992,7 @@ function requestNavigation(win, url, { restore = false } = {}) {
   win._restoreIntent = (win._restoreIntent || 0) + 1;
   if (!restore) win._restoreTarget = null;
   win.requestedUrl = String(url || '');
-  if (isDefaultPageWindow(win) && normalizeUrl(url) !== homePageUrl()) {
+  if (isDefaultPageWindow(win) && !win.sharedTabId && normalizeUrl(url) !== homePageUrl()) {
     const child = openFromNewtab(win, url);
     return child._bootstrap || Promise.resolve();
   }
@@ -8194,7 +8208,7 @@ async function runCommand(command, a, gkey, ctx) {
         win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
         if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       }
-      if (isDefaultPageWindow(win) && a.url && !a.action && normalizeUrl(a.url) !== homePageUrl()) {
+      if (isDefaultPageWindow(win) && !win.sharedTabId && a.url && !a.action && normalizeUrl(a.url) !== homePageUrl()) {
         win = openFromNewtab(win, a.url, ctx.origin, gkey);
       }
       if (isAgent) win.lastAgentAt = nowMs();

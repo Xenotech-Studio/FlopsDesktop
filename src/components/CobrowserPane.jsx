@@ -1381,6 +1381,11 @@ function OrdinaryCobrowserPane({
     // 且随 serverWindows/serverFetchedAt 更新自然重算，不需要额外 tick。
     const firstSeen = firstSeenLiveRef.current;
     for (const t of tabs) {
+      // A shared v2 local entity is rendered exactly once by sharedTabs above.
+      // It has no v1 /windows record by design, so without this fence the
+      // legacy optimistic fallback would draw the same identity a second time
+      // as soon as it navigates away from flops://newtab.
+      if (t.sharedTabId) continue;
       if (isDefaultPageTab(t) && t.special !== "newtab") continue;
       const gid = (t.globalId || `${targetDeviceId}:${t.id}`);
       if (isDefaultPageTab(t) && consumedNewtabIds.has(gid)) continue;
@@ -3201,13 +3206,19 @@ function OrdinaryCobrowserPane({
                   window-id list below during the migration. */}
               {sharedTabs.map((shared) => {
                 const local = (shared.instances || []).find((row) => row?.device_id === localDeviceId);
+                // The server owns the durable shared title; the live local
+                // instance is fresher during its initial navigation/title
+                // event, so use it as a presentation overlay rather than
+                // creating a second legacy tab merely to show that title.
+                const localTab = tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id);
+                const sharedLabel = localTab?.title || shared.title || shared.canonical_url || UNTITLED_LABEL;
                 return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
                   onClick={() => selectSharedTab(shared)}
                   onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setTabMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
                   title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
                   <Globe size={14} aria-hidden />
-                  <span className="browser-tab-label">{shared.title || UNTITLED_LABEL}</span>
+                  <span className="browser-tab-label">{sharedLabel}</span>
                   <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); (shared.instances || []).length > 1 ? setSharedDeleteConfirm(shared) : void deleteSharedTabs([shared]); }}
                     title="删除共享标签" aria-label="删除共享标签"><X size={12} /></button>
                 </div>;
