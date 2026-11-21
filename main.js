@@ -10,6 +10,7 @@ const {
   nativeTheme,
   globalShortcut,
   powerMonitor,
+  screen,
   systemPreferences,
 } = require("electron");
 // Set the native default before any session/renderer is created. In Electron 45,
@@ -28,6 +29,7 @@ const autoUpdater = require("electron-updater").autoUpdater;
 const { registerSystemVolume } = require("./main/systemVolume");
 
 const settings = require("./main/settings");
+const mainWindowState = require("./main/mainWindowState");
 const launchAgent = require("./main/launchAgent");
 const runtime = require("./main/runtime");
 const { registerIpcHandlers } = require("./main/ipcHandlers");
@@ -170,9 +172,12 @@ if (!IS_TRAY_STARTUP_MODE) {
 /** 主窗口默认尺寸（与 createWindow 一致；停靠 DevTools 时在宽度上加 MAIN_DEVTOOLS_DOCKED_EXTRA_WIDTH） */
 const MAIN_WINDOW_DEFAULT_WIDTH = 815;
 const MAIN_WINDOW_DEFAULT_HEIGHT = 650;
+const MAIN_WINDOW_MIN_WIDTH = 400;
+const MAIN_WINDOW_MIN_HEIGHT = 300;
 const MAIN_DEVTOOLS_DOCKED_EXTRA_WIDTH = 700;
 
 let mainWindow;
+let mainWindowStateTracker = null;
 const quickOpenDispatch = require("./main/quickOpenDispatch").createQuickOpenDispatch({
   ipcMain, getMainWindow: () => mainWindow, openLegacy: quickOpenNewChatFromGlobalShortcut,
 });
@@ -185,6 +190,53 @@ let lastOpenConversations = [];
 let runtimeDownConsecutiveCount = 0;
 /** 当前是否已对「窗口内停靠 DevTools」加宽主窗（仅 Shift+F12 路径；关闭任意 DevTools 时需恢复） */
 let mainDockedDevToolsWidthBumpApplied = false;
+let mainDevToolsResizeInProgress = false;
+let mainDevToolsResizeSettleTimer = null;
+/** 全局快捷唤起欢迎页的临时小窗态：未发生后续用户手动调整前，不覆盖持久化的窗口偏好 */
+let welcomeDefaultOverrideActive = false;
+let welcomeDefaultProgrammaticInProgress = false;
+let welcomeDefaultProgrammaticSettleTimer = null;
+
+function getMainWindowStateFilePath() {
+  return path.join(app.getPath("userData"), mainWindowState.MAIN_WINDOW_STATE_FILENAME);
+}
+
+function beginDevToolsResizeSuppression() {
+  mainDevToolsResizeInProgress = true;
+  if (mainDevToolsResizeSettleTimer) clearTimeout(mainDevToolsResizeSettleTimer);
+  mainDevToolsResizeSettleTimer = setTimeout(() => {
+    mainDevToolsResizeSettleTimer = null;
+    mainDevToolsResizeInProgress = false;
+  }, 450);
+}
+
+function beginWelcomeDefaultOverride() {
+  welcomeDefaultOverrideActive = true;
+  welcomeDefaultProgrammaticInProgress = true;
+  if (welcomeDefaultProgrammaticSettleTimer) clearTimeout(welcomeDefaultProgrammaticSettleTimer);
+  welcomeDefaultProgrammaticSettleTimer = setTimeout(() => {
+    welcomeDefaultProgrammaticSettleTimer = null;
+    welcomeDefaultProgrammaticInProgress = false;
+  }, 450);
+}
+
+function clearWelcomeDefaultOverride() {
+  welcomeDefaultOverrideActive = false;
+  welcomeDefaultProgrammaticInProgress = false;
+  if (welcomeDefaultProgrammaticSettleTimer) {
+    clearTimeout(welcomeDefaultProgrammaticSettleTimer);
+    welcomeDefaultProgrammaticSettleTimer = null;
+  }
+}
+
+function isMainWindowStatePersistenceSuppressed() {
+  return Boolean(
+    mainDockedDevToolsWidthBumpApplied ||
+      mainDevToolsResizeInProgress ||
+      welcomeDefaultOverrideActive ||
+      welcomeDefaultProgrammaticInProgress,
+  );
+}
 
 function getMainWindow() {
   return mainWindow;
@@ -285,6 +337,7 @@ function resizeMainWindowForDockedDevTools(expanded) {
   const win = mainWindow;
   if (!win || win.isDestroyed()) return;
   try {
+    beginDevToolsResizeSuppression();
     const [, h] = win.getSize();
     const w = expanded
       ? MAIN_WINDOW_DEFAULT_WIDTH + MAIN_DEVTOOLS_DOCKED_EXTRA_WIDTH
@@ -301,6 +354,7 @@ function resizeMainWindowToWelcomeDefaultSize() {
   const win = mainWindow;
   if (!win || win.isDestroyed()) return;
   try {
+    beginWelcomeDefaultOverride();
     if (win.isFullScreen()) {
       win.setFullScreen(false);
     }
@@ -873,7 +927,7 @@ function quickOpenNewChatFromGlobalShortcut() {
 function runQuickOpenNewChatMainWindowFlow() {
   const createdNew = !mainWindow;
   if (!mainWindow) {
-    createWindow({ fromQuickOpenWin32: process.platform === "win32" });
+    createWindow({ fromQuickOpenWin32: process.platform === "win32", useWelcomeDefaultSize: true });
   } else if (!mainWindow.isVisible()) {
     resizeMainWindowToWelcomeDefaultSize();
     showMainWindow();
@@ -1033,7 +1087,31 @@ async function refreshRuntimeIndicator() {
 
 function createWindow(options = {}) {
   mainDockedDevToolsWidthBumpApplied = false;
+  mainDevToolsResizeInProgress = false;
+  if (mainDevToolsResizeSettleTimer) {
+    clearTimeout(mainDevToolsResizeSettleTimer);
+    mainDevToolsResizeSettleTimer = null;
+  }
   const fromQuickOpenWin32 = Boolean(options.fromQuickOpenWin32);
+  const useWelcomeDefaultSize = Boolean(options.useWelcomeDefaultSize);
+  if (useWelcomeDefaultSize) {
+    beginWelcomeDefaultOverride();
+  } else {
+    clearWelcomeDefaultOverride();
+  }
+
+  const stateFilePath = getMainWindowStateFilePath();
+  const creationState = mainWindowState.prepareWindowCreationState({
+    filePath: stateFilePath,
+    screen,
+    defaults: {
+      width: MAIN_WINDOW_DEFAULT_WIDTH,
+      height: MAIN_WINDOW_DEFAULT_HEIGHT,
+      minWidth: MAIN_WINDOW_MIN_WIDTH,
+      minHeight: MAIN_WINDOW_MIN_HEIGHT,
+    },
+    useWelcomeDefaultSize,
+  });
   const windowIconPath = getSelectedIconPath();
   /**
    * macOS：hiddenInset 保留原生红绿灯 + 可拖标题区，避免 frame:false 时网页盖住按钮。
@@ -1042,11 +1120,11 @@ function createWindow(options = {}) {
    */
   /** Windows：先隐藏直到 ready-to-show，避免首帧未合成时欢迎页 CSS 动画被跳过或跑完才可见（与 Mac 观感对齐） */
   const win32DeferredShow = process.platform === "win32";
+  const hideUntilMaximize = !win32DeferredShow && creationState.shouldRestoreMaximized;
   mainWindow = new BrowserWindow({
-    width: MAIN_WINDOW_DEFAULT_WIDTH,
-    height: MAIN_WINDOW_DEFAULT_HEIGHT,
-    minWidth: 400,
-    minHeight: 300,
+    ...creationState.browserWindowBounds,
+    minWidth: MAIN_WINDOW_MIN_WIDTH,
+    minHeight: MAIN_WINDOW_MIN_HEIGHT,
     ...(process.platform === "darwin"
       ? {
           frame: true,
@@ -1058,7 +1136,9 @@ function createWindow(options = {}) {
     icon: fs.existsSync(windowIconPath) ? windowIconPath : undefined,
     ...(win32DeferredShow
       ? { show: false, backgroundColor: effectiveAppearanceIsDark() ? "#121214" : "#ffffff" }
-      : {}),
+      : hideUntilMaximize
+        ? { show: false }
+        : {}),
     webPreferences: {
       preload: path.join(__dirname, "bridge", "preload.js"),
       contextIsolation: true,
@@ -1073,12 +1153,50 @@ function createWindow(options = {}) {
     },
   });
 
+  if (hideUntilMaximize) {
+    try {
+      mainWindow.maximize();
+      if (!mainWindow.isVisible()) {
+        mainWindow.show();
+      }
+    } catch (_e) {
+      try {
+        mainWindow.show();
+      } catch (_showErr) {}
+    }
+  }
+
+  mainWindowStateTracker = mainWindowState.attachMainWindowState(mainWindow, {
+    filePath: stateFilePath,
+    initialState: creationState.initialTrackedState,
+    screen,
+    isSuppressed: isMainWindowStatePersistenceSuppressed,
+    onUserGeometryEvent: () => {
+      if (welcomeDefaultOverrideActive && !welcomeDefaultProgrammaticInProgress && !mainDockedDevToolsWidthBumpApplied) {
+        welcomeDefaultOverrideActive = false;
+      }
+    },
+    deferInitialMaximize: win32DeferredShow && creationState.shouldRestoreMaximized,
+    minWidth: MAIN_WINDOW_MIN_WIDTH,
+    minHeight: MAIN_WINDOW_MIN_HEIGHT,
+  });
+
   nativeScroll?.attach(mainWindow);
 
   if (win32DeferredShow) {
     mainWindow.once("ready-to-show", () => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
-      mainWindow.show();
+      if (creationState.shouldRestoreMaximized) {
+        try {
+          mainWindow.maximize();
+        } catch (_e) {}
+        if (!mainWindow.isVisible()) {
+          mainWindow.show();
+        }
+        mainWindowStateTracker?.markInitialMaximizeApplied();
+      } else {
+        mainWindow.show();
+      }
       try {
         mainWindow.focus();
       } catch (_e) {}
@@ -1174,6 +1292,7 @@ function createWindow(options = {}) {
   });
 
   mainWindow.on("closed", () => {
+    mainWindowStateTracker = null;
     mainWindow = null;
     if (process.platform === "darwin" && app.dock && !isQuitting) {
       app.dock.hide();
