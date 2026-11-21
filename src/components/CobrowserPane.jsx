@@ -294,8 +294,9 @@ function OrdinaryCobrowserPane({
   // inferred from `tabs` or from a remote device's current selection.
   const [sharedTabs, setSharedTabs] = useState([]);
   const [sharedChoice, setSharedChoice] = useState(null);
+  const [sharedMenu, setSharedMenu] = useState(null);
   const [sharedPreview, setSharedPreview] = useState("");
-  useEffect(() => { setSharedTabs([]); setSharedChoice(null); setSharedPreview(""); }, [conversationId]);
+  useEffect(() => { setSharedTabs([]); setSharedChoice(null); setSharedMenu(null); setSharedPreview(""); }, [conversationId]);
   const fetchSharedTabs = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
@@ -3033,7 +3034,7 @@ function OrdinaryCobrowserPane({
                 return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${sharedChoice?.shared_tab_id === shared.shared_tab_id ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
                   onClick={() => setSharedChoice(shared)}
-                  onContextMenu={(e) => { e.preventDefault(); setSharedChoice(shared); }}
+                  onContextMenu={(e) => { e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); setSharedMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
                   title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
                   <Globe size={14} aria-hidden />
                   <span className="browser-tab-label">{shared.title || UNTITLED_LABEL}</span>
@@ -3519,6 +3520,21 @@ function OrdinaryCobrowserPane({
 
       {/* 标签右键菜单：portal 到 body，对齐 tab 底部左沿（非跟随鼠标 —— 与 cocoder 文件 tab 一致）。
           portal 是必须的：标签条所在的浮动栏有自己的层叠上下文与 overflow，就地渲染会被裁掉。 */}
+      {paneActive && sharedMenu
+        ? createPortal(
+            <div className="webpage-header-subtab-dropdown cobrowser-tab-ctx-dropdown"
+              style={{ position: "fixed", top: sharedMenu.placement.top, left: sharedMenu.placement.left }} role="menu">
+              <div className="cobrowser-tab-ctx-dropdown__device-list">实体设备：{(sharedMenu.shared.instances || []).length
+                ? (sharedMenu.shared.instances || []).map((row) => deviceNameOf(row.device_id)).join("、") : "暂无"}</div>
+              {(sharedMenu.shared.instances || []).some((row) => row?.device_id === localDeviceId) ? <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
+                const shared = sharedMenu.shared; setSharedMenu(null); void closeSharedLocalInstance(shared);
+              }}><X size={12} className="cobrowser-tab-ctx-dropdown__icon" />仅关闭本机网页实体</button> : null}
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
+                const shared = sharedMenu.shared; setSharedMenu(null); void deleteSharedTab(shared);
+              }}><XCircle size={12} className="cobrowser-tab-ctx-dropdown__icon" />删除共享标签</button>
+            </div>, document.body,
+          )
+        : null}
       {paneActive && tabMenu
         ? createPortal(
             <div
