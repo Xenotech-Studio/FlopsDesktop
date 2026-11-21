@@ -68,4 +68,5 @@ test('inbox selection revisions accept a newer device click and reject delayed e
   assert.deepEqual(acceptSharedTabSelection(fromMac, fromWindows), fromWindows);
   assert.deepEqual(acceptSharedTabSelection(fromWindows, fromMac), fromWindows);
   assert.deepEqual(acceptSharedTabSelection(fromWindows, { shared_tab_id: 'a', revision: 4 }), fromWindows);
+  assert.deepEqual(acceptSharedTabSelection(fromWindows, { shared_tab_id: '', revision: 4 }), { shared_tab_id: '', revision: 4 });
 });

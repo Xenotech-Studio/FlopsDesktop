@@ -28,3 +28,9 @@ test('shared batch actions stay on the tombstone delete path, never legacy close
   assert.match(source, /await deleteSharedTab\(shared\)/);
   assert.match(source, /sharedCloseTargets\(sharedTabs, tabMenu\.shared\.shared_tab_id, scope\)/);
 });
+
+test('empty-workspace initialization waits for v2 list evidence and locks before open', () => {
+  assert.match(source, /sharedTabsFetchedFor !== conversationId/);
+  assert.match(source, /if \(allTabs\.length \|\| sharedTabs\.length\)/);
+  assert.match(source, /initialPageHandledRef\.current = true;\n    void openNewTab\(\);/);
+});

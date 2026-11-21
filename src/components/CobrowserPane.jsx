@@ -280,11 +280,15 @@ function OrdinaryCobrowserPane({
   // A shared tab can exist with zero local WebContentsViews, so it must not be
   // inferred from `tabs` or from a remote device's current selection.
   const [sharedTabs, setSharedTabs] = useState([]);
+  // An empty array before the first successful shared-list response is unknown,
+  // not evidence that this workspace has no v2 identities.
+  const [sharedTabsFetchedFor, setSharedTabsFetchedFor] = useState("");
   const [sharedSelection, setSharedSelection] = useState({ shared_tab_id: "", revision: 0 });
   const [sharedChoice, setSharedChoice] = useState(null);
   const [sharedPreview, setSharedPreview] = useState("");
   const [sharedDeleteConfirm, setSharedDeleteConfirm] = useState(null);
   const [sharedBatchDeleteConfirm, setSharedBatchDeleteConfirm] = useState(null);
+  const sharedDeleteInFlightRef = useRef(new Set());
   const sharedMigrationAttemptedRef = useRef(new Set());
   const sharedSelectionIntentRef = useRef(0);
   // A list refresh commonly changes object identities.  Remembering the exact
@@ -296,7 +300,7 @@ function OrdinaryCobrowserPane({
     // before exposing the next conversation's rail.
     sharedSelectionIntentRef.current += 1;
     appliedSharedSelectionRef.current = "";
-    setSharedTabs([]); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedPreview("");
+    setSharedTabs([]); setSharedTabsFetchedFor(""); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedPreview("");
   }, [conversationId]);
   const fetchSharedTabs = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
@@ -305,9 +309,11 @@ function OrdinaryCobrowserPane({
     if (!base || !tok || !cid) return [];
     try {
       const res = await fetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(cid)}`, { headers: { Authorization: `Bearer ${tok}` } });
-      const data = res.ok ? await res.json() : null;
+      if (!res.ok) return [];
+      const data = await res.json();
       const rows = Array.isArray(data?.shared_tabs) ? data.shared_tabs : [];
       setSharedTabs(rows);
+      setSharedTabsFetchedFor(cid);
       if (data?.shared_selection && typeof data.shared_selection === "object") {
         setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
       }
@@ -1029,9 +1035,9 @@ function OrdinaryCobrowserPane({
   // ── 标签右键菜单 ────────────────────────────────────────────────────────────
   const [tabMenu, setTabMenu] = useState(null); // { tab | shared, placement: { top, left } }
   const tabMenuRef = useRef(null);
-  useEscClaim(!!paneActive && !!tabMenu);
+  useEscClaim(!!paneActive && (!!tabMenu || !!sharedDeleteConfirm || !!sharedBatchDeleteConfirm));
   // 右键菜单从标签条往下弹，正压在网页视口上；不认领就会被原生视图整个吃掉。
-  useBrowserOcclusionClaim(!!paneActive && !!tabMenu);
+  useBrowserOcclusionClaim(!!paneActive && (!!tabMenu || !!sharedDeleteConfirm || !!sharedBatchDeleteConfirm));
   useEffect(() => setTabMenu(null), [conversationId]);
 
   // 位置跟随（窗口 resize / 滚动时同步到 tab 底部左对齐）
@@ -1886,21 +1892,47 @@ function OrdinaryCobrowserPane({
   const deleteSharedTab = useCallback(async (shared) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
+    const tabId = String(shared?.shared_tab_id || "").trim();
+    if (!base || !tok || !tabId) {
+      setCmdError("删除共享标签失败：缺少连接或标签标识。");
+      return false;
+    }
+    if (sharedDeleteInFlightRef.current.has(tabId)) return false;
+    sharedDeleteInFlightRef.current.add(tabId);
     try {
       const res = await fetch(`${base}/api/cobrowser/shared_tabs/delete`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
         body: JSON.stringify({ shared_tab_id: shared.shared_tab_id, generation: shared.generation, device_id: localDeviceId }),
       });
-      if (!res.ok) throw new Error("rejected");
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok === false) throw new Error(String(data?.detail || data?.error || `HTTP ${res.status}`));
       setSharedChoice(null);
+      if (data?.shared_selection && typeof data.shared_selection === "object") {
+        setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
+      } else {
+        setSharedSelection((old) => old.shared_tab_id === tabId ? { shared_tab_id: "", revision: old.revision } : old);
+      }
       await fetchSharedTabs();
-    } catch { setCmdError("删除共享标签失败。 "); }
-  }, [session?.server_base_url, session?.access_token, fetchSharedTabs]);
+      return true;
+    } catch (error) {
+      setCmdError(`删除共享标签失败：${error instanceof Error ? error.message : "网络或服务器未接受请求"}`);
+      return false;
+    } finally {
+      sharedDeleteInFlightRef.current.delete(tabId);
+    }
+  }, [session?.server_base_url, session?.access_token, localDeviceId, fetchSharedTabs]);
 
   const deleteSharedTabs = useCallback(async (rows) => {
     // Keep each delete on the existing tombstone path.  In particular, do not
     // route v2 identities into closeTabs(), which operates on legacy windows.
-    for (const shared of rows || []) await deleteSharedTab(shared);
+    const seen = new Set();
+    for (const shared of rows || []) {
+      const tabId = String(shared?.shared_tab_id || "");
+      if (!tabId || seen.has(tabId)) continue;
+      seen.add(tabId);
+      const deleted = await deleteSharedTab(shared);
+      if (!deleted) break;
+    }
   }, [deleteSharedTab]);
 
   const requestSharedTabClose = useCallback((rows) => {
@@ -2325,15 +2357,20 @@ function OrdinaryCobrowserPane({
   // never mistake the initial empty arrays, an offline executor, or a failed meta fetch for emptiness.
   useEffect(() => {
     if (!paneActive || !serverFetchedAt || stateReadyFor !== `${conversationId}:${targetDeviceId}` ||
-        initialPageHandledRef.current || !localNewtabsReady) return;
-    if (allTabs.length) {
+        initialPageHandledRef.current || !localNewtabsReady || sharedTabsFetchedFor !== conversationId) return;
+    if (allTabs.length || sharedTabs.length) {
       initialPageHandledRef.current = true;
       return;
     }
     if (!localCanHostSharedTabs || !canHostBrowser(localDeviceId)) return;
+    // Mark the one automatic empty-workspace initialization *before* its async
+    // request. v2 identities are intentionally outside allTabs, so waiting for
+    // that request to paint used to re-enter this effect and create another
+    // Untitled shared identity on every render.
+    initialPageHandledRef.current = true;
     void openNewTab();
   }, [paneActive, serverFetchedAt, stateReadyFor, conversationId, targetDeviceId, allTabs,
-      localCanHostBrowser, localCanHostSharedTabs, localDeviceId, canHostBrowser, openNewTab, localNewtabsReady]);
+      sharedTabs, sharedTabsFetchedFor, localCanHostBrowser, localCanHostSharedTabs, localDeviceId, canHostBrowser, openNewTab, localNewtabsReady]);
 
   // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
   //

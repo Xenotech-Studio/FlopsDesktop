@@ -71,6 +71,9 @@ export function acceptSharedTabSelection(current, incoming) {
   const oldRevision = Number(old.revision || 0);
   const nextRevision = Number(next.revision || 0);
   return nextRevision > oldRevision
-    || (nextRevision === oldRevision && next.shared_tab_id === old.shared_tab_id)
+    // The server normalizes a deleted active identity to an empty selection.
+    // Older list snapshots can legitimately carry the same revision here, so
+    // do not leave a deleted chip selected until another user click happens.
+    || (nextRevision === oldRevision && (next.shared_tab_id === old.shared_tab_id || !next.shared_tab_id))
     ? next : old;
 }
