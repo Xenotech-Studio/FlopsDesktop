@@ -238,6 +238,12 @@ function isMainWindowStatePersistenceSuppressed() {
   );
 }
 
+function flushMainWindowState() {
+  try {
+    mainWindowStateTracker?.flush();
+  } catch (_e) {}
+}
+
 function getMainWindow() {
   return mainWindow;
 }
@@ -289,6 +295,7 @@ ipcMain.handle("app:warmMacosFilesystemPrivacyProbes", () => warmupMacosFilesyst
  * 仅关主窗时子进程未退的残留（ARM 上更易遇到）。
  */
 async function runQuitAndInstallUpdate() {
+  flushMainWindowState();
   isForceQuitRequested = true;
   try {
     await runtime.stopCoreServiceFromUi();
@@ -320,6 +327,7 @@ async function runQuitAndInstallUpdate() {
  * 或 app.relaunch({ args: process.argv.slice(1).concat(["--relaunch"]) }) 配合新实例侧短延时重试拿锁。
  */
 async function relaunchApp({ coreAlreadyStopped = false } = {}) {
+  flushMainWindowState();
   isForceQuitRequested = true;
   if (!coreAlreadyStopped) {
     try { await runtime.stopCoreServiceFromUi(); } catch (_e) {}
@@ -379,8 +387,8 @@ function toggleDevToolsDetached(focusedWindow) {
     if (wc.isDevToolsOpened()) {
       wc.closeDevTools();
       if (mainDockedDevToolsWidthBumpApplied) {
-        resizeMainWindowForDockedDevTools(false);
         mainDockedDevToolsWidthBumpApplied = false;
+        resizeMainWindowForDockedDevTools(false);
       }
     } else {
       wc.openDevTools({ mode: "detach" });
@@ -398,8 +406,8 @@ function toggleDevToolsDockedRight(focusedWindow) {
     if (wc.isDevToolsOpened()) {
       wc.closeDevTools();
       if (mainDockedDevToolsWidthBumpApplied) {
-        resizeMainWindowForDockedDevTools(false);
         mainDockedDevToolsWidthBumpApplied = false;
+        resizeMainWindowForDockedDevTools(false);
       }
     } else {
       const onOpened = () => {
@@ -422,6 +430,9 @@ function effectiveAppearanceIsDark() {
 }
 
 function hideAllWindowsToBackground() {
+  // Flush before hiding: on macOS Electron 45, BrowserWindow.hide() does not reliably emit "hide",
+  // so relying on the window "hide" event would drop pending debounced geometry updates on Cmd+Q.
+  flushMainWindowState();
   const windows = BrowserWindow.getAllWindows();
   for (const win of windows) {
     // 投屏宿主不能 hide：整窗隐藏会断掉合成，远端正在看的画面当场冻住（实测隐藏后零帧）。
@@ -996,6 +1007,7 @@ function rebuildTrayMenu(isRuntimeRunning) {
     {
       label: "Quit Flops",
       click: async () => {
+        flushMainWindowState();
         isForceQuitRequested = true;
         isQuitting = true;
         await runtime.stopCoreServiceFromUi();
@@ -1238,6 +1250,13 @@ function createWindow(options = {}) {
     mainWindow.loadURL("http://localhost:4000");
   }
 
+  mainWindow.webContents.on("devtools-closed", () => {
+    if (mainDockedDevToolsWidthBumpApplied) {
+      mainDockedDevToolsWidthBumpApplied = false;
+      resizeMainWindowForDockedDevTools(false);
+    }
+  });
+
   if (IS_UNPACKAGED) {
     mainWindow.webContents.on("before-input-event", (event, input) => {
       if (input.type !== "keyDown" || input.key !== "F12") return;
@@ -1477,13 +1496,19 @@ app.whenReady().then(async () => {
   registerGlobalQuickOpenShortcut();
 });
 
+app.on("hide", () => {
+  flushMainWindowState();
+});
+
 app.on("will-quit", () => {
+  flushMainWindowState();
   conversationAudioRegistry.clear();
   globalShortcut.unregisterAll();
   browserView.destroyAll();
 });
 
 app.on("before-quit", (event) => {
+  flushMainWindowState();
   if (!isForceQuitRequested) {
     event.preventDefault();
     isQuitting = false;

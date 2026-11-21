@@ -241,6 +241,23 @@ function resolveInitialWindowState({
     };
   }
 
+  if (validSaved.isMaximized && validSaved.displayWorkArea) {
+    const maximizedWorkArea = findMatchingWorkArea(validSaved.displayWorkArea, workAreas);
+    if (maximizedWorkArea) {
+      const boundsOnMaximizedDisplay = findMatchingWorkArea(validSaved.bounds, [maximizedWorkArea]);
+      const targetBounds = boundsOnMaximizedDisplay
+        ? clampBoundsToWorkArea(validSaved.bounds, maximizedWorkArea, minW, minH)
+        : centerBoundsInWorkArea(validSaved.bounds.width, validSaved.bounds.height, maximizedWorkArea, minW, minH);
+      return {
+        browserWindowBounds: targetBounds,
+        normalBounds: targetBounds,
+        isMaximized: true,
+        displayWorkArea: maximizedWorkArea,
+        hasSavedState: true,
+      };
+    }
+  }
+
   const matchedWorkArea = findMatchingWorkArea(validSaved.bounds, workAreas);
   if (matchedWorkArea) {
     const clamped = clampBoundsToWorkArea(validSaved.bounds, matchedWorkArea, minW, minH);
@@ -385,6 +402,7 @@ function attachMainWindowState(
   let dirty = false;
   let lastPersistedJson = null;
   let awaitingInitialMaximize = Boolean(deferInitialMaximize && initialState && initialState.isMaximized);
+  let inNativeFullScreen = Boolean(typeof win.isFullScreen === "function" && win.isFullScreen());
 
   const state = {
     version: STATE_VERSION,
@@ -394,6 +412,7 @@ function attachMainWindowState(
   };
 
   function isWindowFullscreen() {
+    if (inNativeFullScreen) return true;
     if (typeof win.isFullScreen === "function" && win.isFullScreen()) return true;
     if (typeof win.isSimpleFullScreen === "function" && win.isSimpleFullScreen()) return true;
     return false;
@@ -439,9 +458,16 @@ function attachMainWindowState(
 
     if (maximized) {
       const nb = typeof win.getNormalBounds === "function" ? sanitizeRect(win.getNormalBounds()) : null;
-      // Only adopt getNormalBounds() when it is distinct from the maximized frame;
-      // prevents macOS minimize/fullscreen-corrupted getNormalBounds() and Windows -8px frames from overwriting normal bounds.
-      if (nb && (!cur || !rectsEqual(nb, cur))) {
+      // Only adopt getNormalBounds() when it is distinct from the maximized frame (and not a stale
+      // workArea copy left behind after minimize/fullscreen when we already hold smaller normal bounds).
+      const isStaleWorkAreaCopy = Boolean(
+        nb &&
+          state.bounds &&
+          state.displayWorkArea &&
+          rectsEqual(nb, state.displayWorkArea) &&
+          !rectsEqual(state.bounds, state.displayWorkArea),
+      );
+      if (nb && (!cur || !rectsEqual(nb, cur)) && !isStaleWorkAreaCopy) {
         state.bounds = nb;
       } else if (!state.bounds && (nb || cur)) {
         state.bounds = nb || cur;
@@ -506,6 +532,18 @@ function attachMainWindowState(
     }
   }
 
+  function onEnterFullScreen() {
+    if (detached) return;
+    inNativeFullScreen = true;
+    clearSaveTimer();
+  }
+
+  function onLeaveFullScreen() {
+    if (detached) return;
+    inNativeFullScreen = false;
+    clearSaveTimer();
+  }
+
   function flush() {
     if (detached) return;
     clearSaveTimer();
@@ -552,6 +590,8 @@ function attachMainWindowState(
       win.removeListener("move", scheduleDebouncedSave);
       win.removeListener("maximize", onMaximize);
       win.removeListener("unmaximize", onUnmaximize);
+      win.removeListener("enter-full-screen", onEnterFullScreen);
+      win.removeListener("leave-full-screen", onLeaveFullScreen);
       win.removeListener("hide", flush);
       win.removeListener("close", flush);
       win.removeListener("closed", detach);
@@ -568,6 +608,8 @@ function attachMainWindowState(
   win.on("move", scheduleDebouncedSave);
   win.on("maximize", onMaximize);
   win.on("unmaximize", onUnmaximize);
+  win.on("enter-full-screen", onEnterFullScreen);
+  win.on("leave-full-screen", onLeaveFullScreen);
   win.on("hide", flush);
   win.on("close", flush);
   win.on("closed", detach);

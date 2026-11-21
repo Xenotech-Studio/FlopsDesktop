@@ -570,3 +570,186 @@ test("runtime display-removed handler repositions stranded normal window and lea
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("native fullscreen exit transient frame before leave-full-screen must not corrupt maximized or normal bounds", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-mws-fsexit-"));
+  const filePath = path.join(dir, MAIN_WINDOW_STATE_FILENAME);
+  try {
+    const primary = makeDisplay(1, { x: 0, y: 33, width: 1512, height: 891 }, 2);
+    const fakeScreen = makeFakeScreen([primary]);
+    const normalRect = { x: 140, y: 123, width: 920, height: 680 };
+    const workAreaRect = { x: 0, y: 33, width: 1512, height: 891 };
+    const win = makeFakeWindow({ bounds: workAreaRect, normalBounds: normalRect, maximized: true });
+
+    writeMainWindowState(filePath, {
+      version: 1,
+      bounds: normalRect,
+      isMaximized: true,
+      displayWorkArea: workAreaRect,
+    });
+
+    const tracker = attachMainWindowState(win, {
+      filePath,
+      initialState: { normalBounds: normalRect, isMaximized: true, displayWorkArea: workAreaRect },
+      screen: fakeScreen,
+      debounceMs: 30,
+      platform: "darwin",
+    });
+
+    // Enter native fullscreen
+    win._fullScreen = true;
+    win._maximized = false;
+    win._bounds = { x: 0, y: 33, width: 1512, height: 949 };
+    win.emit("enter-full-screen");
+
+    // Simulate macOS Electron 45 exit-fullscreen transient frame:
+    // isFullScreen() and isMaximized() both flip false ~550ms BEFORE leave-full-screen fires,
+    // with getBounds() === getNormalBounds() === workArea!
+    win._fullScreen = false;
+    win._maximized = false;
+    win._bounds = workAreaRect;
+    win._normalBounds = workAreaRect;
+    win.emit("resize");
+    tracker.flush();
+    await wait(50);
+
+    let persisted = readMainWindowState(filePath);
+    assert.equal(persisted.isMaximized, true);
+    assert.deepEqual(persisted.bounds, normalRect);
+
+    // Fullscreen exit completes -> window settles back to maximized with normalRect
+    win._maximized = true;
+    win._bounds = workAreaRect;
+    win._normalBounds = normalRect;
+    win.emit("leave-full-screen");
+    tracker.flush();
+
+    persisted = readMainWindowState(filePath);
+    assert.equal(persisted.isMaximized, true);
+    assert.deepEqual(persisted.bounds, normalRect);
+
+    // Even if subsequent unmaximize happens after leave-full-screen, normal updates persist cleanly
+    win._maximized = false;
+    win._bounds = { x: 200, y: 150, width: 960, height: 700 };
+    win._normalBounds = { x: 200, y: 150, width: 960, height: 700 };
+    win.emit("unmaximize");
+    persisted = readMainWindowState(filePath);
+    assert.equal(persisted.isMaximized, false);
+    assert.deepEqual(persisted.bounds, { x: 200, y: 150, width: 960, height: 700 });
+
+    tracker.detach();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("maximized window restores onto saved displayWorkArea monitor even when normal bounds originated on primary", () => {
+  const primary = makeDisplay(1, { x: 0, y: 33, width: 1512, height: 891 }, 2);
+  const external = makeDisplay(2, { x: 1512, y: 0, width: 2560, height: 1415 }, 1);
+  const saved = {
+    version: 1,
+    bounds: { x: 140, y: 123, width: 920, height: 680 },
+    isMaximized: true,
+    displayWorkArea: external.workArea,
+  };
+
+  // Both monitors connected -> spawns centered on external so maximize() fills external
+  const res = resolveInitialWindowState({
+    saved,
+    displays: [primary, external],
+    primaryDisplay: primary,
+    defaults: DEFAULTS,
+    platform: "darwin",
+  });
+  assert.equal(res.isMaximized, true);
+  assert.deepEqual(res.displayWorkArea, external.workArea);
+  assert.equal(res.browserWindowBounds.x, 1512 + Math.floor((2560 - 920) / 2));
+  assert.equal(res.browserWindowBounds.y, Math.floor((1415 - 680) / 2));
+  assert.equal(res.browserWindowBounds.width, 920);
+  assert.equal(res.browserWindowBounds.height, 680);
+
+  // External unplugged -> falls back to primary with original normal bounds preserved
+  const resUnplugged = resolveInitialWindowState({
+    saved,
+    displays: [primary],
+    primaryDisplay: primary,
+    defaults: DEFAULTS,
+    platform: "darwin",
+  });
+  assert.equal(resUnplugged.isMaximized, true);
+  assert.deepEqual(resUnplugged.displayWorkArea, primary.workArea);
+  assert.deepEqual(resUnplugged.browserWindowBounds, { x: 140, y: 123, width: 920, height: 680 });
+});
+
+test("stale workArea normalBounds copy after Dock/workArea height change does not overwrite smaller normal bounds", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-mws-stale-nb-"));
+  const filePath = path.join(dir, MAIN_WINDOW_STATE_FILENAME);
+  try {
+    const oldWa = { x: 0, y: 33, width: 1512, height: 891 };
+    const newWa = { x: 0, y: 33, width: 1512, height: 949 };
+    const normalRect = { x: 140, y: 123, width: 920, height: 680 };
+    const fakeScreen = makeFakeScreen([makeDisplay(1, newWa, 2)]);
+    const win = makeFakeWindow({ bounds: newWa, normalBounds: oldWa, maximized: true });
+
+    const tracker = attachMainWindowState(win, {
+      filePath,
+      initialState: { normalBounds: normalRect, isMaximized: true, displayWorkArea: oldWa },
+      screen: fakeScreen,
+      debounceMs: 30,
+      platform: "darwin",
+    });
+
+    tracker.flush();
+    const persisted = readMainWindowState(filePath);
+    assert.equal(persisted.isMaximized, true);
+    assert.deepEqual(persisted.bounds, normalRect);
+    assert.deepEqual(persisted.displayWorkArea, newWa);
+
+    tracker.detach();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit flush() before hide/quit synchronously persists pending move/resize even if hide event never fires", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-mws-flush-hide-"));
+  const filePath = path.join(dir, MAIN_WINDOW_STATE_FILENAME);
+  try {
+    const primary = makeDisplay(1, { x: 0, y: 33, width: 1512, height: 891 }, 2);
+    const fakeScreen = makeFakeScreen([primary]);
+    const initialRect = { x: 60, y: 93, width: 815, height: 650 };
+    const movedRect = { x: 210, y: 150, width: 980, height: 720 };
+    const win = makeFakeWindow({ bounds: initialRect, normalBounds: initialRect });
+
+    writeMainWindowState(filePath, {
+      version: 1,
+      bounds: initialRect,
+      isMaximized: false,
+      displayWorkArea: primary.workArea,
+    });
+
+    const tracker = attachMainWindowState(win, {
+      filePath,
+      initialState: { normalBounds: initialRect, isMaximized: false, displayWorkArea: primary.workArea },
+      screen: fakeScreen,
+      debounceMs: 350,
+      platform: "darwin",
+    });
+
+    win.setBounds(movedRect);
+    win.emit("move");
+    win.emit("resize");
+    // Simulate Cmd+Q -> before-quit -> flushMainWindowState() BEFORE win.hide() (without waiting for debounce or "hide" event)
+    tracker.flush();
+    win._visible = false;
+    win._destroyed = true;
+
+    const persisted = readMainWindowState(filePath);
+    assert.equal(persisted.isMaximized, false);
+    assert.deepEqual(persisted.bounds, movedRect);
+
+    tracker.detach();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -151,15 +151,52 @@ if let restore = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCur
     assert.deepEqual(savedMax.bounds, customNormal, "normal restore bounds must NOT be overwritten by maximized bounds");
     results.push("3_macos_titlebar_dblclick_zoom_persisted_with_normal_bounds");
 
-    // 4. Reopen restores maximized (non-fullscreen), and unmaximize returns to exact customNormal!
+    // 4. Reopen restores maximized (non-fullscreen), and BOTH unmaximize and real macOS titlebar double-click return to exact customNormal!
     const { win: win3 } = createManagedWindow();
-    await win3.loadURL("data:text/html,<div>reopen-max</div>");
+    await win3.loadURL(
+      "data:text/html," +
+        encodeURIComponent(
+          '<style>html,body{margin:0;padding:0}#drag{-webkit-app-region:drag;height:28px;width:100%;background:#ddd}</style><div id="drag"></div>',
+        ),
+    );
     await wait(300);
     assert.equal(win3.isMaximized(), true);
     assert.equal(win3.isFullScreen(), false);
     assert.deepEqual(win3.getBounds(), wa);
-    win3.unmaximize();
-    await wait(400);
+    if (process.platform === "darwin") {
+      win3.setAlwaysOnTop(true);
+      app.focus({ steal: true });
+      win3.focus();
+      await wait(150);
+      const b3 = win3.getBounds();
+      const clickX = Math.round(b3.x + 320);
+      const clickY = Math.round(b3.y + 14);
+      const swiftSrc = `
+import CoreGraphics
+import Foundation
+let src = CGEventSource(stateID: .hidSystemState)
+let saved = CGEvent(source: nil)?.location ?? CGPoint(x: 0, y: 0)
+let pt = CGPoint(x: ${clickX}, y: ${clickY})
+func post(_ type: CGEventType, _ clickState: Int64) {
+  if let e = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: pt, mouseButton: .left) {
+    e.setIntegerValueField(.mouseEventClickState, value: clickState)
+    e.post(tap: .cghidEventTap)
+  }
+}
+post(.mouseMoved, 0); usleep(30000)
+post(.leftMouseDown, 1); usleep(15000); post(.leftMouseUp, 1); usleep(45000)
+post(.leftMouseDown, 2); usleep(15000); post(.leftMouseUp, 2); usleep(80000)
+if let restore = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: saved, mouseButton: .left) {
+  restore.post(tap: .cghidEventTap)
+}
+`;
+      spawnSync("swift", ["-e", swiftSrc], { encoding: "utf8", timeout: 15000 });
+      await wait(450);
+      win3.setAlwaysOnTop(false);
+    } else {
+      win3.unmaximize();
+      await wait(400);
+    }
     assert.equal(win3.isMaximized(), false);
     assert.deepEqual(win3.getBounds(), customNormal, "unmaximize after restart must restore saved small normal bounds");
     results.push("4_reopen_maximized_and_unmaximize_restores_small_normal_bounds");
@@ -224,6 +261,61 @@ if let restore = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCur
     assert.deepEqual(win5b.getBounds(), customNormal);
     await closeAndWait(win5b);
     results.push("6b_normal_native_fullscreen_restores_normal_bounds");
+
+    // 6c. Maximized -> enter-full-screen -> exit-full-screen with flush during transient resize frame must NOT corrupt saved state
+    mainWindowState.writeMainWindowState(stateFilePath, {
+      version: 1,
+      bounds: customNormal,
+      isMaximized: true,
+    });
+    const { win: winFsExit, tracker: trackerFsExit } = createManagedWindow();
+    await winFsExit.loadURL("data:text/html,<div>fs-exit-race</div>");
+    await wait(250);
+    const enteredFs = new Promise((resolve) => winFsExit.once("enter-full-screen", resolve));
+    winFsExit.setFullScreen(true);
+    await enteredFs;
+    await wait(200);
+    let flushedOnTransient = false;
+    winFsExit.on("resize", () => {
+      if (!winFsExit.isFullScreen() && !winFsExit.isMaximized() && !flushedOnTransient) {
+        flushedOnTransient = true;
+        trackerFsExit.flush();
+      }
+    });
+    const leftFs = new Promise((resolve) => winFsExit.once("leave-full-screen", resolve));
+    winFsExit.setFullScreen(false);
+    await leftFs;
+    await wait(250);
+    const savedAfterFsExitRace = mainWindowState.readMainWindowState(stateFilePath);
+    assert.equal(savedAfterFsExitRace.isMaximized, true);
+    assert.deepEqual(savedAfterFsExitRace.bounds, customNormal);
+    await closeAndWait(winFsExit);
+    results.push("6c_fullscreen_exit_transient_flush_preserves_maximized_and_normal_bounds");
+
+    // 6d. Explicit flush() before win.hide() + immediate destroy (Cmd+Q hideAllWindowsToBackground timing)
+    const preHideBounds = {
+      x: wa.x + 150,
+      y: wa.y + 85,
+      width: Math.min(910, wa.width - 180),
+      height: Math.min(690, wa.height - 140),
+    };
+    mainWindowState.writeMainWindowState(stateFilePath, {
+      version: 1,
+      bounds: customNormal,
+      isMaximized: false,
+    });
+    const { win: winHideFlush, tracker: trackerHideFlush } = createManagedWindow();
+    await winHideFlush.loadURL("data:text/html,<div>hide-flush</div>");
+    await wait(150);
+    winHideFlush.setBounds(preHideBounds);
+    await wait(20); // well below 350ms debounce
+    trackerHideFlush.flush();
+    winHideFlush.hide();
+    winHideFlush.destroy();
+    const savedAfterHideFlush = mainWindowState.readMainWindowState(stateFilePath);
+    assert.equal(savedAfterHideFlush.isMaximized, false);
+    assert.deepEqual(savedAfterHideFlush.bounds, preHideBounds);
+    results.push("6d_flush_before_hide_persists_before_debounce");
 
     // Re-seed maximized preference before step 7
     mainWindowState.writeMainWindowState(stateFilePath, {
