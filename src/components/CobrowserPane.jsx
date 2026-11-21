@@ -25,7 +25,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { containedFrameRect, hasSharedTabV2Capability, sharedTabSelection } from "./sharedTabLogic.mjs";
+import { containedFrameRect, hasSharedTabV2Capability, sharedTabSelection, tabIsSelected } from "./sharedTabLogic.mjs";
 
 let relayTimingSequence = 0;
 
@@ -280,12 +280,24 @@ function OrdinaryCobrowserPane({
   // A shared tab can exist with zero local WebContentsViews, so it must not be
   // inferred from `tabs` or from a remote device's current selection.
   const [sharedTabs, setSharedTabs] = useState([]);
+  const [sharedSelection, setSharedSelection] = useState({ shared_tab_id: "", revision: 0 });
   const [sharedChoice, setSharedChoice] = useState(null);
   const [sharedMenu, setSharedMenu] = useState(null);
   const [sharedPreview, setSharedPreview] = useState("");
   const [sharedDeleteConfirm, setSharedDeleteConfirm] = useState(null);
   const sharedMigrationAttemptedRef = useRef(new Set());
-  useEffect(() => { setSharedTabs([]); setSharedChoice(null); setSharedMenu(null); setSharedPreview(""); }, [conversationId]);
+  const sharedSelectionIntentRef = useRef(0);
+  // A list refresh commonly changes object identities.  Remembering the exact
+  // selection application prevents it from replaying tab.activate (and its
+  // user-facing side effects) for every poll.
+  const appliedSharedSelectionRef = useRef("");
+  useEffect(() => {
+    // In-flight requests belong to their original workspace; invalidate them
+    // before exposing the next conversation's rail.
+    sharedSelectionIntentRef.current += 1;
+    appliedSharedSelectionRef.current = "";
+    setSharedTabs([]); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedMenu(null); setSharedPreview("");
+  }, [conversationId]);
   const fetchSharedTabs = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
@@ -296,15 +308,64 @@ function OrdinaryCobrowserPane({
       const data = res.ok ? await res.json() : null;
       const rows = Array.isArray(data?.shared_tabs) ? data.shared_tabs : [];
       setSharedTabs(rows);
+      if (data?.shared_selection && typeof data.shared_selection === "object") setSharedSelection((old) => {
+        const incoming = data.shared_selection;
+        const incomingRevision = Number(incoming.revision || 0);
+        const currentRevision = Number(old.revision || 0);
+        // An older poll must never roll a recent click back.  Same-revision
+        // responses are accepted only when they describe that same record.
+        return incomingRevision > currentRevision
+          || (incomingRevision === currentRevision && incoming.shared_tab_id === old.shared_tab_id)
+          ? incoming : old;
+      });
       return rows;
     } catch { return []; }
   }, [session?.server_base_url, session?.access_token, conversationId]);
   useEffect(() => {
     void fetchSharedTabs();
     if (!paneActive) return undefined;
-    const timer = setInterval(() => void fetchSharedTabs(), 15000);
+    const timer = setInterval(() => void fetchSharedTabs(), 2000);
     return () => clearInterval(timer);
   }, [paneActive, fetchSharedTabs]);
+
+  const updateSharedSelection = useCallback((sharedTabId) => {
+    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+    const tok = String(session?.access_token || "").trim();
+    if (!base || !tok) return;
+    const intent = ++sharedSelectionIntentRef.current;
+    const submit = async (baseRevision, retry = false) => {
+      try {
+        const res = await fetch(`${base}/api/cobrowser/shared_tabs/select`, {
+          method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ conversation_id: conversationId, shared_tab_id: sharedTabId, base_revision: baseRevision }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.selection) {
+          if (intent === sharedSelectionIntentRef.current) setSharedSelection(data.selection);
+          return;
+        }
+        // A rapid second click often races the first CAS.  Rebase the latest
+        // local intent once; a superseded click never gets to overwrite it.
+        if (res.status === 409 && !retry && intent === sharedSelectionIntentRef.current) {
+          const fresh = await fetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(conversationId)}`, { headers: { Authorization: `Bearer ${tok}` } });
+          const snapshot = fresh.ok ? await fresh.json() : null;
+          if (snapshot?.shared_selection && intent === sharedSelectionIntentRef.current) {
+            setSharedSelection(snapshot.shared_selection);
+            await submit(Number(snapshot.shared_selection.revision || 0), true);
+            return;
+          }
+        }
+        if (intent === sharedSelectionIntentRef.current) void fetchSharedTabs();
+      } catch {
+        if (intent === sharedSelectionIntentRef.current) void fetchSharedTabs();
+      }
+    };
+    void submit(sharedSelection.revision);
+  }, [sharedSelection, session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs]);
+
+  const clearSharedSelection = useCallback(() => {
+    if (sharedSelection.shared_tab_id) updateSharedSelection("");
+  }, [sharedSelection.shared_tab_id, updateSharedSelection]);
 
   /** 最近一次**成功**拉取的发起时刻。allTabs 用它判定「本地有、服务端没有」的窗口是新开的
    *  还是已经被别处删掉的：拉取必须晚于本地出现和服务端发布 ACK，缺席才构成删除证据。 */
@@ -1448,6 +1509,7 @@ function OrdinaryCobrowserPane({
    *  分流，所以不能在这里直接发 —— 挂起，等 targetDeviceId 真的变过去（下面那个 effect）。 */
   const onTabClick = useCallback(
     (t) => {
+      clearSharedSelection();
       if (t.special === "newtab" && !localCanHostBrowser) {
         setCmdError("默认页由本机独立显示；本机浏览器执行端不可用，请在桌面端启动本机执行端。");
         return;
@@ -1469,7 +1531,7 @@ function OrdinaryCobrowserPane({
         ownerConversationId: t.ownerConversationId,
       });
     },
-    [sendCmd, onGhostClick, localDeviceId, localCanHostBrowser],
+    [sendCmd, onGhostClick, localDeviceId, localCanHostBrowser, clearSharedSelection],
   );
 
   // A remote executor can select its own replica. Viewing that state must not share its input/page.
@@ -1844,14 +1906,22 @@ function OrdinaryCobrowserPane({
   }, [session?.server_base_url, session?.access_token, localDeviceId, sendCmdTo, fetchSharedTabs]);
 
   const selectSharedTab = useCallback((shared) => {
+    updateSharedSelection(shared.shared_tab_id);
+  }, [updateSharedSelection]);
+
+  useEffect(() => {
+    const shared = sharedTabs.find((row) => row.shared_tab_id === sharedSelection.shared_tab_id);
+    if (!shared) { appliedSharedSelectionRef.current = ""; setSharedChoice(null); return; }
     const selection = sharedTabSelection(shared, localDeviceId, tabs);
+    const applicationKey = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${selection.kind}:${selection.windowId || ""}`;
+    if (appliedSharedSelectionRef.current === applicationKey) return;
+    appliedSharedSelectionRef.current = applicationKey;
     if (selection.kind === "activate") {
       setSharedChoice(null);
-      void sendCmd("tab.activate", { id: selection.windowId });
-      return;
-    }
-    setSharedChoice(shared);
-  }, [localDeviceId, tabs, sendCmd]);
+      // Follower presentation must not move the Agent's target/pointer.
+      void sendCmd("tab.activate", { id: selection.windowId, preserveAgent: true });
+    } else setSharedChoice(shared);
+  }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision, localDeviceId, tabs, sendCmd]);
 
   /** 默认页只创建对话 meta，不绑定设备、也不由服务端推向某台执行端。
    * 当前查看端按需在本机恢复；无本机能力仍可保留标签，不能借用远端来冒充本机默认页。 */
@@ -3065,7 +3135,7 @@ function OrdinaryCobrowserPane({
                   window-id list below during the migration. */}
               {sharedTabs.map((shared) => {
                 const local = (shared.instances || []).find((row) => row?.device_id === localDeviceId);
-                return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${sharedChoice?.shared_tab_id === shared.shared_tab_id ? " is-active" : ""}`}
+                return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
                   onClick={() => selectSharedTab(shared)}
                   onContextMenu={(e) => { e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); setSharedMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
@@ -3094,7 +3164,7 @@ function OrdinaryCobrowserPane({
                 // 关标签时 UI 会立刻把选中态乐观切过去，而它的实体要等执行端恢复完才回来。
                 // 要求 live 的话，那段时间里这一格照样不高亮 —— 正是要消除的"无选中"空缺。
                 // 虚线（未加载）与选中是两个正交的视觉通道，本来就该能同时出现。
-                const selected = t.isCurrentDevice && t.localId === activeId;
+                const selected = tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, localId: t.localId, activeId, currentDevice: t.isCurrentDevice });
                 // 「本地快通路」按**本机**判，不是按当前查看的执行端判：能走近路的定义就是
                 // 「这个窗口长在我这台机器的主进程里」。
                 const nearby = t.special === "newtab" || (!!localDeviceId && t.executorId === localDeviceId);

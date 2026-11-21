@@ -8005,7 +8005,7 @@ async function runCommand(command, a, gkey, ctx) {
           conv.activeWindowId = tid;
           // 人选了哪个标签，agent 的默认目标就跟着走（旧行为）—— 但 agent 正在动手时不动它，
           // 理由同 attachWindowToConv 里那段注释（别把它进行中的操作甩到另一个窗口上）。
-          if (!agentJustActed(conv) || !conv.agentWindowId) conv.agentWindowId = tid;
+          if (!a.preserveAgent && (!agentJustActed(conv) || !conv.agentWindowId)) conv.agentWindowId = tid;
           applyBounds();
           proxyRefresh.activate(getWindow(tid));
         }

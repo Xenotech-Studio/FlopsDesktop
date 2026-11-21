@@ -44,3 +44,7 @@ export function canvasPointToPage(point, rect, frame) {
 export function mayEnterSharedPath({ privateMode, localV2 }) {
   return !privateMode && !!localV2;
 }
+
+export function tabIsSelected({ sharedSelectionId, sharedTabId, localId, activeId, currentDevice }) {
+  return sharedTabId ? sharedSelectionId === sharedTabId : !sharedSelectionId && !!currentDevice && localId === activeId;
+}

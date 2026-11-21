@@ -4,6 +4,7 @@ import {
   adoptLegacySharedInstance, canvasPointToPage, consumeSharedNavigationBudget,
   containedFrameRect, hasSharedTabV2Capability, mayEnterSharedPath,
   needsSharedDeleteConfirmation, sharedTabSelection,
+  tabIsSelected,
 } from '../src/components/sharedTabLogic.mjs';
 
 const v2 = { online: true, capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'] };
@@ -38,4 +39,16 @@ test('contain geometry and input mapping share the same letterbox', () => {
 test('private mode never enters the shared path', () => {
   assert.equal(mayEnterSharedPath({ privateMode: true, localV2: true }), false);
   assert.equal(mayEnterSharedPath({ privateMode: false, localV2: true }), true);
+});
+test('shared selection suppresses legacy/newtab highlight so one rail has one selected item', () => {
+  assert.equal(tabIsSelected({ sharedSelectionId: 's', sharedTabId: 's' }), true);
+  assert.equal(tabIsSelected({ sharedSelectionId: 's', localId: 'v1', activeId: 'v1', currentDevice: true }), false);
+  assert.equal(tabIsSelected({ sharedSelectionId: '', localId: 'v1', activeId: 'v1', currentDevice: true }), true);
+});
+test('one shared identity can select locally on one device and show choice on another', () => {
+  const shared = { shared_tab_id: 'shared-a', instances: [{ device_id: 'mac', window_id: 'mac:1' }] };
+  assert.deepEqual(sharedTabSelection(shared, 'mac', [{ id: 'mac:1', sharedTabId: 'shared-a' }]), { kind: 'activate', windowId: 'mac:1' });
+  assert.deepEqual(sharedTabSelection(shared, 'windows', []), { kind: 'choose' });
+  assert.equal(tabIsSelected({ sharedSelectionId: 'shared-a', sharedTabId: 'shared-a' }), true);
+  assert.equal(tabIsSelected({ sharedSelectionId: 'shared-a', localId: 'windows:legacy', activeId: 'windows:legacy', currentDevice: true }), false);
 });
