@@ -1,5 +1,7 @@
 from concurrent.futures import Future
 from pathlib import Path
+import sys
+import textwrap
 
 import pytest
 
@@ -44,6 +46,15 @@ def _manager(tmp_path):
     return manager
 
 
+def _identity(pid, stamp="first"):
+    return {"pid": pid, "started": stamp, "command_sha256": f"command-{stamp}"}
+
+
+def _restarting_manager(tmp_path, registry, probe):
+    return AgySessions("agy", registry, Path(tmp_path), env={}, factory=FakeAcp,
+                       settings_updater=lambda: None, writer_probe=probe)
+
+
 def test_background_receipt_is_local_acceptance_then_unknown(tmp_path):
     manager = _manager(tmp_path)
     result = manager.run({"prompt":"first", "background":True, "_subagent_track":"notify"}, {}, task_id="t1", cwd=str(tmp_path))
@@ -60,6 +71,124 @@ def test_background_receipt_is_local_acceptance_then_unknown(tmp_path):
         time.sleep(.01)
     assert manager.registry.completed[0][1]["execution_status"] == "unknown"
     assert manager.registry.completed[0][1]["agent_ok"] is False
+
+
+def test_local_fake_acp_disconnect_is_not_mislabeled_as_core_restart(tmp_path):
+    """Exercise the real stdio transport without invoking AGY or any network.
+
+    The owned fake replies to initialize/session-new, receives the prompt, and
+    closes stdout before replying to it.  That is a reader disconnect, not a
+    recovery decision made by a later Core process.
+    """
+    script = tmp_path / "fake-acp.py"
+    script.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, sys
+        for raw in sys.stdin:
+            request = json.loads(raw)
+            method = request.get('method')
+            if method == 'initialize':
+                print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'result': {{}}}}), flush=True)
+            elif method in ('session/new', 'session/resume'):
+                print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'result': {{'sessionId': 'script-s1'}}}}), flush=True)
+            elif method == 'session/prompt':
+                break
+    """), encoding="utf-8")
+    script.chmod(script.stat().st_mode | 0o111)
+    registry = Registry()
+    manager = AgySessions(str(script), registry, tmp_path / "state", env={}, writer_probe=lambda pid: _identity(pid))
+    accepted = manager.run({"prompt": "disconnect", "background": True}, {}, task_id="t", cwd=str(tmp_path))
+    assert accepted["delivery"]["status"] == "accepted"
+    import time
+    for _ in range(100):
+        if registry.completed:
+            break
+        time.sleep(.01)
+    fields = registry.completed[0][1]
+    assert fields["terminal_error"]["code"] == "agy_delivery_unknown"
+    assert fields["terminal_error"]["source"] == "agy_acp"
+
+
+def test_core_restart_dead_writer_finalizes_once_without_resend(tmp_path):
+    first = _restarting_manager(tmp_path, Registry(), lambda pid: _identity(pid))
+    accepted = first.run({"prompt": "first", "background": True, "message_id": "m"},
+                         {"user_id": "u", "conversation_id": "c", "device_id": "d"}, task_id="t", cwd=str(tmp_path))
+    assert accepted["delivery"]["status"] == "accepted"
+    sends_before_recovery = FakeAcp.sequence
+    first.ledger.close()
+
+    recovered_registry = Registry()
+    recovered = _restarting_manager(tmp_path, recovered_registry, lambda pid: None)
+    receipt = recovered.ledger.get(next(iter([x["key"] for x in recovered.ledger.all("message:")])))
+    assert receipt["status"] == "unknown"
+    assert receipt["completed_result"]["terminal_error"]["code"] == "agy_controller_restarted"
+    assert receipt["completed_result"]["execution_status"] == "unknown"
+    assert receipt["completed_result"]["delivery"]["status"] == "unknown"
+    assert len(recovered_registry.completed) == 1
+    assert recovered_registry.completed[0][2] == 1
+    assert recovered_registry.registered[0]["emit_started"] is False
+    recovered.ledger.close()
+
+    # A second restart sees the durable completion and neither writes ACP nor
+    # emits a duplicate terminal task event.
+    again_registry = Registry()
+    again = _restarting_manager(tmp_path, again_registry, lambda pid: None)
+    assert again_registry.completed == []
+    assert FakeAcp.sequence == sends_before_recovery
+
+
+def test_restart_reconciles_each_user_and_conversation_independently(tmp_path):
+    first = _restarting_manager(tmp_path, Registry(), lambda pid: _identity(pid))
+    first.run({"prompt": "one", "background": True, "message_id": "same-mid"},
+              {"user_id": "u1", "conversation_id": "c1", "device_id": "d1"}, task_id="t1", cwd=str(tmp_path))
+    first.run({"prompt": "two", "background": True, "message_id": "same-mid"},
+              {"user_id": "u2", "conversation_id": "c2", "device_id": "d2"}, task_id="t2", cwd=str(tmp_path))
+    first.ledger.close()
+    registry = Registry()
+    recovered = _restarting_manager(tmp_path, registry, lambda pid: None)
+    assert {task_id for task_id, _, _ in registry.completed} == {"t1", "t2"}
+    assert {entry["user_id"] for entry in registry.registered} == {"u1", "u2"}
+    assert all(row.get("status") == "unknown" for row in recovered.ledger.all("message:"))
+
+
+@pytest.mark.parametrize("probe", [
+    lambda pid: _identity(pid),
+    lambda pid: _identity(pid, "pid-reused"),
+])
+def test_core_restart_live_or_reused_pid_stays_unobservable_and_refuses_continue(tmp_path, probe):
+    first = _restarting_manager(tmp_path, Registry(), lambda pid: _identity(pid))
+    accepted = first.run({"prompt": "first", "background": True, "message_id": "m"}, {}, task_id="t", cwd=str(tmp_path))
+    first.ledger.close()
+
+    registry = Registry()
+    recovered = _restarting_manager(tmp_path, registry, probe)
+    message = recovered.ledger.all("message:")[0]
+    assert message["status"] == "writer_unobservable"
+    assert message["delivery"]["status"] == "unknown"
+    assert registry.completed == []
+    continued = recovered.run({"prompt": "continue", "resume_session_id": accepted["session_id"]}, {}, task_id="next", cwd=str(tmp_path))
+    assert continued["error_code"] == "agy_writer_unobservable"
+    assert continued["delivery"]["status"] == "not_delivered"
+
+
+def test_recovery_retries_only_missing_terminal_outbox_commit(tmp_path):
+    first = _restarting_manager(tmp_path, Registry(), lambda pid: _identity(pid))
+    accepted = first.run({"prompt": "first", "background": True, "message_id": "m"}, {}, task_id="t", cwd=str(tmp_path))
+    key = first.ledger.all("message:")[0]["key"]
+    saved = first.ledger.get(key)
+    saved.update(status="unknown", completion_persisted=False,
+                 completed_result={"agent_type": "agy", "agy_control": True, "task_id": "t",
+                                   "session_id": accepted["session_id"], "background": True,
+                                   "delivery": {"status": "unknown"}, "execution_status": "unknown",
+                                   "agent_ok": False, "terminal_error": {"code": "agy_controller_restarted"}})
+    first.ledger.put(key, saved)
+    first.ledger.close()
+
+    registry = Registry()
+    recovered = _restarting_manager(tmp_path, registry, lambda pid: None)
+    assert len(registry.completed) == 1
+    assert registry.completed[0][1]["terminal_error"]["code"] == "agy_controller_restarted"
+    assert recovered.ledger.get(key)["completion_persisted"] is True
 
 
 def test_message_id_is_not_replayed_and_conflicts_are_rejected(tmp_path):

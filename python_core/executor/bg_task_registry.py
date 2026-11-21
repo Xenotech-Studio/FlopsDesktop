@@ -346,7 +346,10 @@ class BgTaskRegistry:
             if rec is None:
                 return False
             sender = self._async_event_sender
-        turn_receipt = bool(rec.get("codex_control") or rec.get("claude_control"))
+        # Controller-managed turns have no child process whose watcher can retry
+        # the event.  Keep their terminal receipt in the durable outbox even
+        # while WS is down; a later reconnect will replay it idempotently.
+        turn_receipt = bool(rec.get("codex_control") or rec.get("claude_control") or rec.get("agy_control"))
         if sender is None and not turn_receipt:
             return False
         payload = self._build_finished_payload(task_id)
@@ -410,14 +413,14 @@ class BgTaskRegistry:
         if rec is None:
             return False
         payload = self._build_started_payload(task_id)
-        if payload is None or (sender is None and not payload.get("claude_control")):
+        if payload is None or (sender is None and not (payload.get("claude_control") or payload.get("agy_control"))):
             return False
         # 可靠投递：同 _emit_finished，task_started 也落 outbox（复合键 {task_id}|started），
         # 重连由 outbox replay 兜底、收 task_event_ack 才删——修「任务在断连窗口内又起又完 → task_started
         # 从未送达 → 服务端从没 SADD 进运行集」（17e8ffd2 现象）。
         try:
             from .result_outbox import get_outbox, task_event_key
-            if payload.get("claude_control") and (payload.get("delivery") or {}).get("status") == "accepted":
+            if (payload.get("claude_control") or payload.get("agy_control")) and (payload.get("delivery") or {}).get("status") == "accepted":
                 payload["event_id"] = "accepted"
             get_outbox().put(task_event_key(task_id, "started", payload.get("event_id", "")), payload)
         except Exception as _ob_e:
@@ -744,6 +747,7 @@ class BgTaskRegistry:
         finalize_hook: Optional[Callable[[], Dict[str, Any]]] = None,
         managed_cancel: Optional[Callable[[], Any]] = None,
         managed_pid: int = 0,
+        emit_started: bool = True,
     ) -> Dict[str, Any]:
         """Adopt 一个已经由调用方（runtime_service 走 run_via_user_shell）起好的进程/PTY job。
 
@@ -810,8 +814,10 @@ class BgTaskRegistry:
             )
             watcher.start()
 
-        # 启动即广播（同 spawn()）：服务端加入会话运行集并推 task_status(running)。
-        self._emit_started(tid)
+        # 恢复一个已经失去 controller 的逻辑任务时，不得重新宣布它正在运行；
+        # 只让其终态进入 outbox。普通注册仍维持启动即广播的既有行为。
+        if emit_started:
+            self._emit_started(tid)
 
         return {
             "task_id": tid,

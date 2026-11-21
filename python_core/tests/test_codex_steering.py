@@ -289,6 +289,34 @@ def test_terminal_outbox_written_while_offline_and_storage_failure_retry(tmp_pat
         outbox.close()
 
 
+def test_agy_terminal_outbox_written_while_offline(tmp_path, monkeypatch):
+    """AGY recovery has no live child watcher, so its unknown terminal event
+    must reach the same durable outbox before a WS sender exists."""
+    from python_core.executor.bg_task_registry import BgTaskRegistry
+    from python_core.executor import result_outbox
+    outbox = result_outbox.ResultOutbox(tmp_path / 'outbox.sqlite')
+    monkeypatch.setattr(result_outbox, 'get_outbox', lambda: outbox)
+    registry = BgTaskRegistry()
+    try:
+        registry.register_managed(task_id='agy-recovered', pid=0, cancel=lambda: None,
+            cwd=str(tmp_path), conversation_id='test-parent', user_id='test-user', device_id='test-device',
+            emit_started=False,
+            extra={'agy_control': True, 'subagent_kind': 'agy', 'subagent_track': 'notify', 'session_id': 's1'})
+        assert registry.complete_managed('agy-recovered', {
+            'agy_control': True, 'execution_status': 'unknown', 'agent_ok': False,
+            'delivery': {'status': 'unknown', 'recovery': 'controller_restarted'},
+            'terminal_error': {'code': 'agy_controller_restarted'},
+        }, 1)
+        pending = list(outbox.iter_pending())
+        assert [key for key, _ in pending] == ['agy-recovered|finished']
+        payload = pending[0][1]
+        assert payload['execution_status'] == 'unknown'
+        assert payload['terminal_error']['code'] == 'agy_controller_restarted'
+    finally:
+        registry.shutdown()
+        outbox.close()
+
+
 def test_unnegotiated_exec_cannot_attach_native_owner(setup, monkeypatch, tmp_path):
     from python_core.shared.service.runtime_service import RuntimeService
     from python_core.executor import codex_cli

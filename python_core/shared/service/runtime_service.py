@@ -9144,6 +9144,13 @@ class RuntimeService:
                         self._claude_controller(claude_cli.resolve_claude_cli() or "claude", recover_only=True)
                     except Exception as exc:
                         print(f"[executor] Claude receipt recovery deferred: {exc}", file=sys.stderr)
+                    # AGY ACP writers cannot be reattached safely after this
+                    # Core process restarts. Reconcile only durable local
+                    # receipts; this launches no AGY process and never resends.
+                    try:
+                        self._agy_controller("", recover_only=True)
+                    except Exception as exc:
+                        print(f"[executor] AGY receipt recovery deferred: {exc}", file=sys.stderr)
                 except Exception:
                     pass
                 try:

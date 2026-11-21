@@ -10,7 +10,7 @@ headless session.
 """
 from __future__ import annotations
 
-import hashlib, json, threading, time
+import errno, hashlib, json, os, subprocess, threading, time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,53 @@ def _fp(value: Any) -> str:
 def failure(exc: ProtocolError, message_id: str = "") -> dict[str, Any]:
     return {"ok": False, "success": False, "agent_type": "agy", "error_code": exc.code, "error": str(exc), "message_id": message_id,
             "delivery": {"status": "unknown" if exc.sent else "not_delivered", "rpc_request_id": exc.rpc_id}}
+
+
+def _writer_identity(pid: int) -> dict[str, Any] | None:
+    """Return a privacy-preserving process incarnation marker, if obtainable.
+
+    PID existence alone is unsafe after a restart: it can have been reused by an
+    unrelated process.  Keep only the launch text's digest, never its arguments.
+    """
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return None
+        # Permission/OS failures are not proof that a writer is dead. A later
+        # continue must refuse rather than risk creating a second writer.
+        return {"pid": pid, "unobservable": True}
+    try:
+        got = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart=", "-o", "command="],
+            check=False, capture_output=True, text=True, timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"pid": pid, "unobservable": True}
+    line = got.stdout.strip()
+    if got.returncode or not line:
+        return {"pid": pid, "unobservable": True}
+    # lstart is the first 24 characters on macOS and GNU ps alike.
+    started, command = line[:24].strip(), line[24:].strip()
+    if not started or not command:
+        return {"pid": pid, "unobservable": True}
+    return {"pid": pid, "started": started, "command_sha256": hashlib.sha256(command.encode()).hexdigest()}
+
+
+def _probe_writer(pid: int, saved: Any, probe=_writer_identity) -> str:
+    """Return dead/match/unobservable without ever trusting PID reuse."""
+    now = probe(pid)
+    if now is None:
+        return "dead"
+    if now.get("unobservable"):
+        return "unobservable"
+    if not isinstance(saved, dict):
+        return "unobservable"
+    if saved.get("pid") == now["pid"] and saved.get("started") == now["started"] and saved.get("command_sha256") == now["command_sha256"]:
+        return "match"
+    return "unobservable"
 
 class _Owner:
     def __init__(self, manager: "AgySessions", cwd: str, sid: str, model: str):
@@ -46,7 +93,12 @@ class _Owner:
         if not self.sid: raise ProtocolError("agy_session_missing", "ACP did not return a session ID")
         models = result.get("models") or {}
         self.model = str(models.get("currentModelId") or result.get("model") or model)
-        manager.ledger.put("session:" + self.sid, {"writer_pid": self.rpc.pid, "cwd": cwd, "agy_control": True})
+        manager.ledger.put("session:" + self.sid, {
+            "writer_pid": self.rpc.pid,
+            "writer_identity": manager.writer_probe(self.rpc.pid),
+            "cwd": cwd,
+            "agy_control": True,
+        })
 
     @property
     def is_running(self) -> bool:
@@ -209,13 +261,93 @@ class _Owner:
                     self._persist_view(force=bool(fed.get("structural")))
 
 class AgySessions:
-    def __init__(self, executable: str, registry, root: Path, *, env: dict[str, str], factory=Acp, settings_updater=None):
+    def __init__(self, executable: str, registry, root: Path, *, env: dict[str, str], factory=Acp, settings_updater=None, writer_probe=_writer_identity):
         self.executable, self.registry, self.env, self.factory = executable, registry, env, factory
         if settings_updater is None:
             from .agy_settings import ensure_new_session_send_immediately
             settings_updater = ensure_new_session_send_immediately
-        self.settings_updater = settings_updater
+        self.settings_updater, self.writer_probe = settings_updater, writer_probe
         self.ledger, self.lock, self.owners, self.callbacks = Ledger(root), threading.RLock(), {}, {}
+        self.recover_pending_receipts()
+
+    def _restarted_result(self, sub: dict[str, Any], writer_state: str) -> dict[str, Any]:
+        delivery = dict(sub.get("delivery") or {})
+        delivery.update(status="unknown", recovery="controller_restarted", writer_state=writer_state)
+        return {
+            "ok": False, "success": False, "agent_ok": False,
+            "agent_type": "agy", "agy_control": True,
+            "task_id": sub.get("task_id", ""), "session_id": sub.get("session_id", ""),
+            "message_id": sub.get("message_id", ""), "background": bool(sub.get("background")),
+            "cwd": str(sub.get("cwd") or ""), "delivery": delivery,
+            "execution_status": "unknown", "stdout": "", "response": "",
+            "terminal_error": {
+                "code": "agy_controller_restarted", "source": "agy_acp_recovery",
+                "message": "Core restarted after a local ACP write; the upstream prompt outcome cannot be proven and was not retried.",
+            },
+            "note": "Core 重启后无法重新连接旧 ACP writer；保留未知终态且不自动重发。",
+        }
+
+    def _persist_recovered_completion(self, sub: dict[str, Any]) -> bool:
+        """Create one durable terminal event for a pre-restart managed task.
+
+        This intentionally does not emit task_started again: the old task may
+        already have reached the server, and a terminal outbox record is enough
+        to clear it there.  Repeating this routine is safe because the outbox
+        key is the task id plus ``finished``.
+        """
+        if not sub.get("background"):
+            return True
+        result = dict(sub.get("completed_result") or {})
+        context = sub.get("context") if isinstance(sub.get("context"), dict) else {}
+        try:
+            self.registry.register_managed(
+                task_id=str(sub.get("task_id") or ""), pid=0, cancel=lambda: False,
+                cwd=str(sub.get("cwd") or context.get("cwd") or ""),
+                conversation_id=str(context.get("conversation_id") or ""),
+                user_id=str(context.get("user_id") or ""), device_id=str(context.get("device_id") or ""),
+                description="Antigravity ACP recovery", emit_started=False,
+                extra={"subagent_kind": "agy", "subagent_track": sub.get("track") or "none",
+                       "session_id": sub.get("session_id") or "", "agy_control": True},
+            )
+            fields = {k: v for k, v in result.items() if k != "agent_blocks"}
+            fields["result_text"] = str(result.get("response") or "")[-4000:]
+            return bool(self.registry.complete_managed(str(sub.get("task_id") or ""), fields, 1))
+        except Exception:
+            return False
+
+    def recover_pending_receipts(self) -> None:
+        """Reconcile only durable, local receipts; never launch or resend ACP."""
+        with self.lock:
+            for sub in self.ledger.all("message:"):
+                if (sub.get("delivery") or {}).get("method") != "session/prompt":
+                    continue
+                terminal = sub.get("completed_result")
+                if terminal:
+                    if sub.get("background") and not sub.get("completion_persisted"):
+                        sub["completion_persisted"] = self._persist_recovered_completion(sub)
+                        self.ledger.put(str(sub.get("key") or "message:" + _fp([sub.get("task_id")])), sub)
+                    continue
+                if sub.get("status") != "accepted":
+                    continue
+                sid = str(sub.get("session_id") or "")
+                session = self.ledger.get("session:" + sid)
+                writer_state = _probe_writer(int(session.get("writer_pid") or 0), session.get("writer_identity"), self.writer_probe)
+                if writer_state != "dead":
+                    delivery = dict(sub.get("delivery") or {})
+                    delivery.update(status="unknown", recovery="writer_unobservable", writer_state=writer_state)
+                    sub.update(status="writer_unobservable", delivery=delivery,
+                               recovery={"state": "writer_unobservable", "writer_state": writer_state, "at": time.time()})
+                    self.ledger.put(str(sub.get("key") or "message:" + _fp([sub.get("task_id")])), sub)
+                    continue
+                result = self._restarted_result(sub, writer_state)
+                sub.update(status="unknown", completed_result=result,
+                           recovery={"state": "controller_restarted", "writer_state": writer_state, "at": time.time()},
+                           completion_persisted=False)
+                # Commit the terminal decision before attempting the outbox.
+                # A second Core restart can then only retry this same event.
+                self.ledger.put(str(sub.get("key") or "message:" + _fp([sub.get("task_id")])), sub)
+                sub["completion_persisted"] = self._persist_recovered_completion(sub)
+                self.ledger.put(str(sub.get("key") or "message:" + _fp([sub.get("task_id")])), sub)
 
     def running_session_ids(self) -> set[str]:
         with self.lock:
@@ -358,7 +490,10 @@ class AgySessions:
                 owner = self.owners.get(sid)
                 if not owner and sid:
                     saved = self.ledger.get("session:" + sid)
-                    if saved.get("writer_pid"): raise ProtocolError("agy_owner_unreachable", "Prior ACP writer may still own this session")
+                    if saved.get("writer_pid"):
+                        writer_state = _probe_writer(int(saved.get("writer_pid") or 0), saved.get("writer_identity"), self.writer_probe)
+                        if writer_state != "dead":
+                            raise ProtocolError("agy_writer_unobservable", "Prior ACP writer may still own this session; no second writer was started")
                 if not owner:
                     # Only start creates a new session and receives the
                     # persistent settings update. Continue preserves a user's
@@ -397,7 +532,7 @@ class AgySessions:
                             "completed": False,
                             "interrupted": False,
                         })
-                    sub = {"key":key,"fingerprint":fingerprint,"task_id":task_id,"message_id":mid,"session_id":owner.sid,
+                    sub = {"key":key,"fingerprint":fingerprint,"task_id":task_id,"message_id":mid,"session_id":owner.sid,"cwd":cwd,
                            "background":bool(payload.get("background")),"track":track,"status":"preparing","context":context,
                            "sequence":owner.sequence,"message_start":len(owner.messages),
                            "delivery":{"status":"not_delivered","phase":"preparation","submission_mode":submission_mode}}
