@@ -50,6 +50,21 @@ export function lsRemove(key) {
   }
 }
 
+/**
+ * Subscribe to Electron local-setting mirror changes (same renderer and other windows).
+ * The callback receives a shallow patch; `__cleared` means callers should re-read their keys.
+ */
+export function lsSubscribe(onChanged) {
+  try {
+    if (hasFacade() && typeof window.localSettings.onChanged === "function") {
+      return window.localSettings.onChanged(onChanged);
+    }
+  } catch (_e) {
+    /* ignore */
+  }
+  return () => {};
+}
+
 /** 存/取 JSON 对象：Electron 侧原生对象直存；fallback 侧 stringify。读时容错解析。 */
 export function lsGetJSON(key, fallback = null) {
   const v = lsGet(key, undefined);

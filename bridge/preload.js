@@ -644,6 +644,16 @@ contextBridge.exposeInMainWorld("cobrowserSplitter", {
 // 主进程写入后广播其它窗口令各自镜像同步。点分命名空间键（layout.* / view.* ...）。
 (() => {
   let mirror = {};
+  const changeListeners = new Set();
+  const notifyChanged = (patch) => {
+    for (const listener of [...changeListeners]) {
+      try {
+        listener(patch);
+      } catch (_e) {
+        // One renderer subscriber must not prevent the remaining subscribers from updating.
+      }
+    }
+  };
   try {
     const snap = ipcRenderer.sendSync("localSettings:hydrate");
     if (snap && typeof snap === "object" && !Array.isArray(snap)) mirror = snap;
@@ -682,12 +692,14 @@ contextBridge.exposeInMainWorld("cobrowserSplitter", {
       } catch (_err) {
         /* ignore */
       }
+      notifyChanged({ __cleared: true });
       return;
     }
     for (const [k, v] of Object.entries(patch)) {
       if (v === null || v === undefined) delete mirror[k];
       else mirror[k] = v;
     }
+    notifyChanged(patch);
   });
 
   const isKey = (k) => typeof k === "string" && k.length > 0;
@@ -710,9 +722,11 @@ contextBridge.exposeInMainWorld("cobrowserSplitter", {
       if (value === undefined || value === null) {
         delete mirror[key];
         schedule(key, null);
+        notifyChanged({ [key]: null });
       } else {
         mirror[key] = value;
         schedule(key, value);
+        notifyChanged({ [key]: value });
       }
     },
     /** 删除单键。 */
@@ -720,6 +734,13 @@ contextBridge.exposeInMainWorld("cobrowserSplitter", {
       if (!isKey(key)) return;
       delete mirror[key];
       schedule(key, null);
+      notifyChanged({ [key]: null });
+    },
+    /** Subscribe to same-renderer writes and main-process broadcasts. Returns an unsubscribe function. */
+    onChanged: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      changeListeners.add(cb);
+      return () => changeListeners.delete(cb);
     },
     /** 全量快照（浅拷贝，避免外部改到镜像）。 */
     getAll: () => ({ ...mirror }),
@@ -732,6 +753,7 @@ contextBridge.exposeInMainWorld("cobrowserSplitter", {
           delete mirror[key];
         }
       }
+      notifyChanged({ __cleared: true });
       return ipcRenderer.invoke("localSettings:clear", nss);
     },
     /** 水合已在 preload 同步完成；提供 Promise 供极少数需 await 的场景。 */

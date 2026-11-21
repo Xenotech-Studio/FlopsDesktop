@@ -178,7 +178,7 @@ import {
   readCowriterChromeTextPreset,
 } from "../utils/cowriterEditorChromePreset.js";
 import { focusOptionsFromServerFocus, serverFocusBodyFromOptions } from "../lib/cowriterServerLayout.js";
-import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
+import { lsGet, lsSet, lsSubscribe, LS_KEYS } from "../lib/localSettings.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import SendQueueItemMeta from "./SendQueueItemMeta.jsx";
@@ -2663,6 +2663,62 @@ function ChatConversationPanel({
     cowriterPaneResizingRef.current = cowriterPaneResizing;
   }, [cowriterPaneResizing]);
 
+  /**
+   * All open conversations stay mounted while inactive, so their useState initializers do not run again when the
+   * user switches tabs. Keep the three device-local width buckets aligned with the shared localSettings mirror.
+   * A remote/sibling write to the bucket currently being dragged is intentionally ignored; mouseup persists the
+   * local gesture as the final value. Other buckets remain independently live.
+   */
+  const syncCowriterPaneWidthsFromLocalSettings = useCallback((patch = { __cleared: true }) => {
+    const all = patch?.__cleared === true;
+    const draggingBucket = cowriterPaneResizingRef.current ? cowriterResizeTargetBucketRef.current : null;
+    const shouldSync = (key, bucket) =>
+      (all || Object.prototype.hasOwnProperty.call(patch || {}, key)) && draggingBucket !== bucket;
+
+    if (shouldSync(LS_KEYS.cowriterDocPaneWidth, "")) {
+      const stored = readCowriterDocPaneWidthFromStorage();
+      cowriterPanePinnedRef.current = stored != null;
+      setCowriterPaneWidth(
+        clampCowriterPaneWidthPx(
+          stored ?? defaultCowriterPaneWidthPx(cowriterChromeTextPreset),
+          undefined,
+          cowriterChromeTextPreset,
+        ),
+      );
+    }
+    if (shouldSync(LS_KEYS.cowriterFlowbasePaneWidth, "flowbase")) {
+      const stored = readCowriterFlowbasePaneWidthFromStorage();
+      setCowriterFlowbasePaneWidth(
+        clampCowriterPaneWidthPx(
+          stored ?? defaultCowriterFlowbasePaneWidthPx(cowriterChromeTextPreset),
+          undefined,
+          cowriterChromeTextPreset,
+          "flowbase",
+        ),
+      );
+    }
+    if (shouldSync(LS_KEYS.cowriterXwidePaneWidth, "xwide")) {
+      const stored = readCowriterXwidePaneWidthFromStorage();
+      setCowriterXwidePaneWidth(
+        clampCowriterPaneWidthPx(
+          stored ?? defaultCowriterXwidePaneWidthPx(cowriterChromeTextPreset),
+          undefined,
+          cowriterChromeTextPreset,
+          "xwide",
+        ),
+      );
+    }
+  }, [cowriterChromeTextPreset]);
+
+  useEffect(() => lsSubscribe(syncCowriterPaneWidthsFromLocalSettings), [syncCowriterPaneWidthsFromLocalSettings]);
+
+  // Reconcile on activation too: hidden panels are long-lived, and this also covers a renderer that missed an IPC
+  // broadcast while suspended. Reads stay in the preload mirror; no server/account or localStorage state is involved.
+  useEffect(() => {
+    if (!isActive) return;
+    syncCowriterPaneWidthsFromLocalSettings();
+  }, [isActive, syncCowriterPaneWidthsFromLocalSettings]);
+
   useEffect(() => {
     try {
       lsSet(LS_KEYS.cowriterChromeTextPreset, cowriterChromeTextPreset);
@@ -2837,9 +2893,16 @@ function ChatConversationPanel({
         cowriterChromeTextPreset,
         bucket,
       );
-      if (bucket === "xwide") setCowriterXwidePaneWidth(next);
-      else if (bucket === "flowbase") setCowriterFlowbasePaneWidth(next);
-      else setCowriterPaneWidth(next);
+      if (bucket === "xwide") {
+        cowriterXwidePaneWidthRef.current = next;
+        setCowriterXwidePaneWidth(next);
+      } else if (bucket === "flowbase") {
+        cowriterFlowbasePaneWidthRef.current = next;
+        setCowriterFlowbasePaneWidth(next);
+      } else {
+        cowriterPaneWidthRef.current = next;
+        setCowriterPaneWidth(next);
+      }
     };
 
     const handleMouseUp = () => {
@@ -2852,6 +2915,7 @@ function ChatConversationPanel({
       } else {
         persistCowriterDocPaneWidthPx(cowriterPaneWidthRef.current);
       }
+      cowriterPaneResizingRef.current = false;
       setCowriterPaneResizing(false);
       document.body.style.userSelect = "";
       document.body.style.cursor = "";
@@ -2926,6 +2990,7 @@ function ChatConversationPanel({
           : bucket === "flowbase"
             ? cowriterFlowbasePaneWidthRef.current
             : cowriterPaneWidthRef.current;
+      cowriterPaneResizingRef.current = true;
       setCowriterPaneResizing(true);
     },
     [chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab],
