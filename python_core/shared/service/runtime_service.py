@@ -6263,7 +6263,7 @@ class RuntimeService:
         except ProtocolError as exc:
             return failure(exc, mid)
 
-    def _agy_controller(self, executable, payload):
+    def _agy_controller(self, executable, payload=None, *, recover_only: bool = False):
         from ...executor.agy_sessions import AgySessions
         import hashlib
         # Scope receipts to this installation. The proxy is passed only to the
@@ -6273,8 +6273,16 @@ class RuntimeService:
                           str(Path.home() / ".flops" / "agy-acp-control" / namespace))
         with self._agy_sessions_lock:
             if self._agy_sessions is None:
-                self._agy_sessions = AgySessions(executable, get_bg_task_registry(), state_root, env=_agy_agent_env(payload))
-            self._agy_sessions.executable = executable
+                if recover_only and not (state_root / "receipts.sqlite").exists():
+                    return None
+                self._agy_sessions = AgySessions(
+                    executable or "",
+                    get_bg_task_registry(),
+                    state_root,
+                    env=_agy_agent_env(payload or {}),
+                )
+            if executable:
+                self._agy_sessions.executable = executable
             # Per-call server policy is applied to the launched ACP process;
             # an existing owner intentionally keeps its original scoped env.
             return self._agy_sessions
@@ -7211,6 +7219,9 @@ class RuntimeService:
         claude_manager = self._claude_sessions
         if agent_type == "claude" and claude_manager:
             result.update(claude_manager.running_session_ids())
+        agy_manager = self._agy_sessions
+        if agent_type == "agy" and agy_manager:
+            result.update(agy_manager.running_session_ids())
         return result
 
     @titled_read("agy")
@@ -7236,12 +7247,88 @@ class RuntimeService:
 
     @titled_read("agy")
     def get_agy_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Read an AGY session's obtainable work blocks (live ACP stream, native transcript, or durable ACP snapshot)."""
         if payload.get("mode") == "metadata":
             from ...executor.session_metadata import read_session_metadata
             return read_session_metadata("agy", str(payload.get("session_id") or "").strip())
-        return {"ok": False, "agent_type": "agy", "error_code": "upstream_transcript_unavailable",
-                "error": "Antigravity CLI does not document a local transcript reader; use the returned session_id with subagent_continue.",
-                "agent_blocks": []}
+        session_id = str(payload.get("session_id") or "").strip()
+        if not session_id:
+            raise RuntimeErrorResponse(400, "session_id is required for subagent_get_session")
+        rounds_mode = str(payload.get("rounds_mode") or "all").strip().lower()
+        running = session_id in self._running_agent_session_ids("agy")
+
+        # 1) Live ACP owner (streaming or recently completed) + durable ACP ledger snapshot
+        acp_view: Optional[Dict[str, Any]] = None
+        manager = self._agy_sessions
+        if manager is None:
+            try:
+                manager = self._agy_controller("", recover_only=True)
+            except Exception:
+                manager = None
+        if manager is not None:
+            try:
+                acp_view = manager.read_session_view(session_id, rounds_mode=rounds_mode)
+            except Exception:
+                acp_view = None
+
+        # 2) Native on-disk AGY transcript.jsonl (survives restarts & covers headless/historical rounds)
+        is_running = bool((acp_view and acp_view.get("running")) or running)
+        transcript_view = agy_cli.agy_read_native_session(
+            session_id, rounds_mode=rounds_mode, running=is_running,
+        )
+
+        data: Optional[Dict[str, Any]] = None
+        if acp_view and acp_view.get("content_source") in ("agy.acp.live", "agy.acp.session"):
+            live_blocks = acp_view.get("agent_blocks") or []
+            if live_blocks:
+                data = dict(acp_view)
+                # Prefer authoritative executed model from transcript when available.
+                if transcript_view and transcript_view.get("model"):
+                    data["model"] = transcript_view["model"]
+            elif transcript_view and (transcript_view.get("agent_blocks") or not is_running):
+                data = dict(transcript_view)
+                data["running"] = is_running
+                if not data.get("model") and acp_view.get("model"):
+                    data["model"] = acp_view["model"]
+            else:
+                data = dict(acp_view)
+        elif transcript_view:
+            data = dict(transcript_view)
+            data["running"] = is_running
+            if not data.get("model") and acp_view and acp_view.get("model"):
+                data["model"] = acp_view["model"]
+        elif acp_view:
+            data = dict(acp_view)
+
+        if not data:
+            return {
+                "ok": False,
+                "agent_type": "agy",
+                "session_id": session_id,
+                "error_code": "agy_session_not_found",
+                "error": f"AGY session not found: {session_id}",
+                "agent_blocks": [],
+            }
+
+        all_blocks = data.pop("agent_blocks", []) or []
+
+        def _int(v, d=0):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return d
+
+        selection = claude_cli.claude_select_agent_blocks(
+            all_blocks,
+            mode=str(payload.get("mode") or "outline"),
+            offset=_int(payload.get("offset")),
+            limit=_int(payload.get("limit")),
+            tail=_int(payload.get("tail")),
+            keyword=str(payload.get("keyword") or ""),
+            context=_int(payload.get("context")),
+        )
+        data.update({"ok": True, "agent_type": "agy", "running": is_running, **selection})
+        return data
 
     @staticmethod
     def _parse_ts_to_epoch(raw: Any) -> float:

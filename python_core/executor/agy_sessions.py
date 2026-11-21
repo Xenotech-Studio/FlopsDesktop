@@ -14,6 +14,7 @@ import hashlib, json, threading, time
 from pathlib import Path
 from typing import Any
 
+from . import agy_cli
 from .agy_acp import Acp
 from .codex_app_server import ProtocolError
 from .codex_ledger import Ledger
@@ -31,7 +32,11 @@ class _Owner:
         self.lock, self.subs, self.closed, self.last_activity = threading.RLock(), {}, False, time.monotonic()
         self.messages: list[str] = []
         self.active_tools: set[str] = set()
+        self.active_subs: set[str] = set()
+        self.rounds: list[dict[str, Any]] = []
         self.sequence = 0
+        self._last_meta_at = 0.0
+        self._last_persist_at = 0.0
         self.rpc = manager.factory(manager.executable, cwd, self.event, env=manager.env)
         params: dict[str, Any] = {"cwd": cwd, "mcpServers": []}
         if model: params["model"] = model
@@ -43,28 +48,165 @@ class _Owner:
         self.model = str(models.get("currentModelId") or result.get("model") or model)
         manager.ledger.put("session:" + self.sid, {"writer_pid": self.rpc.pid, "cwd": cwd, "agy_control": True})
 
+    @property
+    def is_running(self) -> bool:
+        with self.lock:
+            return not self.closed and bool(self.active_subs or self.active_tools)
+
+    def _current_round(self) -> dict[str, Any]:
+        if not self.rounds:
+            self.rounds.append({
+                "sequence": self.sequence,
+                "prompt_preview": "",
+                "blocks_state": agy_cli.agy_acp_blocks_init(),
+                "completed": False,
+                "interrupted": False,
+            })
+        return self.rounds[-1]
+
+    def _snapshot_blocks(self, *, rounds_mode: str = "all") -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
+        total_rounds = len(self.rounds)
+        mode = "current" if str(rounds_mode or "all").strip().lower() == "current" else "all"
+        if mode == "current" and self.rounds:
+            selected = [self.rounds[-1]]
+            shown_from = max(0, total_rounds - 1)
+        else:
+            selected = list(self.rounds)
+            shown_from = 0
+        blocks: list[dict[str, Any]] = []
+        prompt_preview = ""
+        for rnd in selected:
+            if not prompt_preview and rnd.get("prompt_preview"):
+                prompt_preview = str(rnd["prompt_preview"])
+            blocks.extend(
+                agy_cli.agy_acp_finalize_blocks(
+                    rnd["blocks_state"].get("blocks") or [],
+                    interrupted=bool(rnd.get("interrupted") or not rnd.get("completed")),
+                )
+            )
+        round_meta = {
+            "rounds_mode": mode,
+            "total_rounds": total_rounds,
+            "shown_from_round": shown_from,
+            "has_more": mode == "current" and total_rounds > 1,
+        }
+        return blocks, prompt_preview, round_meta
+
+    def snapshot_view(self, *, rounds_mode: str = "all") -> dict[str, Any]:
+        with self.lock:
+            running = not self.closed and bool(self.active_subs or self.active_tools)
+            blocks, prompt_preview, round_meta = self._snapshot_blocks(rounds_mode=rounds_mode)
+            out: dict[str, Any] = {
+                "session_id": self.sid,
+                "cwd": self.cwd,
+                "running": running,
+                "closed": self.closed,
+                "agent_blocks": blocks,
+                "prompt_preview": prompt_preview,
+                "round_meta": round_meta,
+                "content_source": "agy.acp.live" if running else "agy.acp.session",
+            }
+            if self.model:
+                out["model"] = self.model
+            if not blocks:
+                if running:
+                    out["empty_reason"] = "running_no_events_yet"
+                elif self.closed:
+                    out["empty_reason"] = "acp_disconnected_empty"
+                else:
+                    out["empty_reason"] = "provider_no_work_events"
+            return out
+
+    def _persist_view(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_persist_at) < 0.5:
+            return
+        self._last_persist_at = now
+        try:
+            saved_rounds = [
+                {
+                    "sequence": rnd.get("sequence", 0),
+                    "prompt_preview": rnd.get("prompt_preview", ""),
+                    "blocks": agy_cli.agy_acp_finalize_blocks(
+                        rnd["blocks_state"].get("blocks") or [],
+                        interrupted=bool(rnd.get("interrupted") or not rnd.get("completed")),
+                    ),
+                    "completed": bool(rnd.get("completed")),
+                    "interrupted": bool(rnd.get("interrupted")),
+                }
+                for rnd in self.rounds[-20:]
+            ]
+            self.manager.ledger.put(
+                "view:" + self.sid,
+                {
+                    "session_id": self.sid,
+                    "cwd": self.cwd,
+                    "model": self.model or None,
+                    "closed": self.closed,
+                    "rounds": saved_rounds,
+                    "updated_at": time.time(),
+                },
+            )
+        except Exception:
+            pass
+
+    def _emit_meta(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_meta_at) < 0.2:
+            return
+        self._last_meta_at = now
+        blocks, _, _ = self._snapshot_blocks(rounds_mode="current")
+        snapshot: dict[str, Any] = {"agent_blocks": blocks, "session_id": self.sid}
+        if self.model:
+            snapshot["model"] = self.model
+        for sub in list(self.subs.values()):
+            if sub.get("completed_result"):
+                continue
+            callback = self.manager.callbacks.get(sub["task_id"], {}).get("meta")
+            if callback:
+                try:
+                    callback(dict(snapshot))
+                except Exception:
+                    pass
+
     def event(self, method: str, params: dict[str, Any]) -> None:
         with self.lock:
             self.last_activity = time.monotonic()
-            if method == "connection/closed": self.closed = True
+            if method == "connection/closed":
+                self.closed = True
+                for rnd in self.rounds:
+                    if not rnd.get("completed"):
+                        rnd["interrupted"] = True
+                self.active_tools.clear()
+                self._persist_view(force=True)
+                return
             # ACP updates are useful progress only; they have no prompt correlation.
             if method == "session/update":
                 update = params.get("update") or {}
+                if not isinstance(update, dict):
+                    return
                 kind = str(update.get("sessionUpdate") or "")
                 tool_id = str(update.get("toolCallId") or "")
                 if tool_id and kind in ("tool_call", "tool_call_update"):
-                    if str(update.get("status") or "") in ("completed", "failed", "cancelled"):
+                    if str(update.get("status") or "").lower() in ("completed", "failed", "error", "cancelled", "canceled"):
                         self.active_tools.discard(tool_id)
                     else:
                         self.active_tools.add(tool_id)
-                content = update.get("content") or {}
-                text = str(content.get("text") or "") if isinstance(content, dict) else ""
-                if text: self.messages.append(text)
-                for sub in self.subs.values():
-                    callback = self.manager.callbacks.get(sub["task_id"], {}).get("stream")
-                    if callback and text:
-                        try: callback(text)
-                        except Exception: pass
+                rnd = self._current_round()
+                fed = agy_cli.agy_acp_feed_update(update, rnd["blocks_state"])
+                text = str(fed.get("text_delta") or "")
+                if text:
+                    self.messages.append(text)
+                    for sub in list(self.subs.values()):
+                        if sub.get("completed_result"):
+                            continue
+                        callback = self.manager.callbacks.get(sub["task_id"], {}).get("stream")
+                        if callback:
+                            try: callback(text)
+                            except Exception: pass
+                if fed.get("changed"):
+                    self._emit_meta(force=bool(fed.get("structural")))
+                    self._persist_view(force=bool(fed.get("structural")))
 
 class AgySessions:
     def __init__(self, executable: str, registry, root: Path, *, env: dict[str, str], factory=Acp, settings_updater=None):
@@ -75,25 +217,87 @@ class AgySessions:
         self.settings_updater = settings_updater
         self.ledger, self.lock, self.owners, self.callbacks = Ledger(root), threading.RLock(), {}, {}
 
-    def _result(self, sub: dict[str, Any], owner: _Owner, *, terminal: bool = False, response: str = "") -> dict[str, Any]:
+    def running_session_ids(self) -> set[str]:
+        with self.lock:
+            owners = list(self.owners.items())
+        return {sid for sid, owner in owners if owner.is_running}
+
+    def read_session_view(self, session_id: str, *, rounds_mode: str = "all") -> dict[str, Any] | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self.lock:
+            owner = self.owners.get(sid)
+        if owner is not None:
+            return owner.snapshot_view(rounds_mode=rounds_mode)
+        saved = self.ledger.get("view:" + sid)
+        if not saved:
+            return None
+        saved_rounds = saved.get("rounds") if isinstance(saved.get("rounds"), list) else []
+        total_rounds = len(saved_rounds)
+        mode = "current" if str(rounds_mode or "all").strip().lower() == "current" else "all"
+        selected = saved_rounds[-1:] if (mode == "current" and saved_rounds) else saved_rounds
+        shown_from = max(0, total_rounds - 1) if (mode == "current" and saved_rounds) else 0
+        blocks: list[dict[str, Any]] = []
+        prompt_preview = ""
+        for rnd in selected:
+            if not isinstance(rnd, dict):
+                continue
+            if not prompt_preview and rnd.get("prompt_preview"):
+                prompt_preview = str(rnd["prompt_preview"])
+            if isinstance(rnd.get("blocks"), list):
+                blocks.extend(dict(b) for b in rnd["blocks"] if isinstance(b, dict))
+        out: dict[str, Any] = {
+            "session_id": sid,
+            "cwd": str(saved.get("cwd") or ""),
+            "running": False,
+            "closed": bool(saved.get("closed")),
+            "agent_blocks": blocks,
+            "prompt_preview": prompt_preview,
+            "content_source": "agy.acp.snapshot",
+            "round_meta": {
+                "rounds_mode": mode,
+                "total_rounds": total_rounds,
+                "shown_from_round": shown_from,
+                "has_more": mode == "current" and total_rounds > 1,
+            },
+        }
+        if isinstance(saved.get("model"), str) and saved["model"].strip():
+            out["model"] = saved["model"].strip()
+        if not blocks:
+            out["empty_reason"] = "acp_disconnected_empty" if saved.get("closed") else "provider_no_work_events"
+        return out
+
+    def _result(self, sub: dict[str, Any], owner: _Owner, *, terminal: bool = False, response: str = "", agent_blocks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         delivery = dict(sub["delivery"])
         completed = terminal and bool(response)
-        return {"ok": completed or not terminal, "success": completed or not terminal, "agent_ok": True if completed else (False if terminal else None),
-                "agent_type": "agy", "agy_control": True, "task_id": sub["task_id"], "session_id": owner.sid,
-                "message_id": sub["message_id"], "background": sub["background"], "cwd": owner.cwd,
-                # currentModelId is authoritative session configuration, not a
-                # proof that a routed upstream inference used that exact model.
-                "model": owner.model or None, "configured_model": owner.model or None,
-                "configured_model_source": "agy.acp.session_new.models.currentModelId" if owner.model else None,
-                "actual_model": None, "actual_model_source": None, "actual_model_status": "pending", "pid": owner.rpc.pid,
-                "delivery": delivery, "execution_status": "completed" if completed else ("unknown" if terminal else "running"),
-                "agent_permission_policy": "full_access", "agent_permission_source": "agy.--dangerously-skip-permissions",
-                "stdout": response, "response": response,
-                "note": "追加消息已写入 ACP；上游未提供逐消息生效回执。" if not terminal else ("已收到同一最新 prompt 的最终 agent message。" if completed else "ACP 回合已结束，但无法按消息证明最终执行结果。")}
+        is_busy = delivery.get("submission_mode") == "busy"
+        out: dict[str, Any] = {
+            "ok": completed or not terminal, "success": completed or not terminal, "agent_ok": True if completed else (False if terminal else None),
+            "agent_type": "agy", "agy_control": True, "task_id": sub["task_id"], "session_id": owner.sid,
+            "message_id": sub["message_id"], "background": sub["background"], "cwd": owner.cwd,
+            # currentModelId is authoritative session configuration, not a
+            # proof that a routed upstream inference used that exact model.
+            "model": owner.model or None, "configured_model": owner.model or None,
+            "configured_model_source": "agy.acp.session_new.models.currentModelId" if owner.model else None,
+            "actual_model": None, "actual_model_source": None, "actual_model_status": "pending", "pid": owner.rpc.pid,
+            "delivery": delivery, "execution_status": "completed" if completed else ("unknown" if terminal else "running"),
+            "agent_permission_policy": "full_access", "agent_permission_source": "agy.--dangerously-skip-permissions",
+            "stdout": response, "response": response,
+            "note": (
+                ("追加消息已写入本地 ACP 通道；上游未提供逐消息读取/生效回执。" if is_busy else "消息已写入本地 ACP 通道；上游未提供逐消息读取/生效回执。")
+                if not terminal
+                else ("已收到同一最新 prompt 的最终 agent message。" if completed else "ACP 回合已结束，但无法按消息证明最终执行结果。")
+            ),
+        }
+        if terminal and agent_blocks is not None:
+            out["agent_blocks"] = agent_blocks
+        return out
 
     def _complete_unknown(self, owner: _Owner, sub: dict[str, Any]) -> None:
         with owner.lock:
             if sub.get("completed_result"): return
+            owner.active_subs.discard(sub["task_id"])
             # A normal single/latest prompt can be completed only when its own
             # RPC lifecycle has ended, there are no active tools, and a final
             # agent-message arrived after it was submitted.  Any interleaving
@@ -102,7 +306,16 @@ class AgySessions:
             response = ""
             if (sub.get("sequence") == owner.sequence and not owner.active_tools):
                 response = "".join(owner.messages[int(sub.get("message_start") or 0):]).strip()
-            result = self._result(sub, owner, terminal=True, response=response)
+            for rnd in owner.rounds:
+                if sub.get("sequence") in (rnd.get("sequences") or {rnd.get("sequence")}):
+                    if not (owner.active_subs & set(rnd.get("task_ids") or set())):
+                        rnd["completed"] = bool(response)
+                        if owner.closed or not response:
+                            rnd["interrupted"] = True
+            blocks, _, _ = owner._snapshot_blocks(rounds_mode="current")
+            owner._emit_meta(force=True)
+            owner._persist_view(force=True)
+            result = self._result(sub, owner, terminal=True, response=response, agent_blocks=blocks)
             if not response:
                 result["terminal_error"] = {"code":"agy_delivery_unknown", "source":"agy_acp",
                     "message":"ACP did not provide a message-specific execution receipt; the prompt is not retried."}
@@ -113,9 +326,10 @@ class AgySessions:
             sub["status"] = "completed" if response else "unknown"
             self.ledger.put(sub["key"], sub)
             if sub["background"]:
+                bg_fields = {k: v for k, v in result.items() if k != "agent_blocks"}
                 sub["completion_persisted"] = self.registry.complete_managed(
                     sub["task_id"],
-                    {**result, "result_text": response[-4000:]},
+                    {**bg_fields, "result_text": response[-4000:]},
                     0 if response else 1,
                 )
                 self.ledger.put(sub["key"], sub)
@@ -154,24 +368,56 @@ class AgySessions:
                         except Exception as exc:
                             raise ProtocolError("agy_settings_update_failed", str(exc)) from exc
                     owner = _Owner(self, cwd, sid, str(payload.get("model") or "")); self.owners[owner.sid] = owner
+                    if new_session:
+                        try:
+                            agy_cli.persist_agy_session(Path(cwd), str(payload.get("cwd") or "."), owner.sid, prompt, model=owner.model)
+                        except OSError:
+                            pass
                 track = payload.get("_subagent_track") or ("none" if payload.get("background") else "sync")
-                owner.sequence += 1
-                sub = {"key":key,"fingerprint":fingerprint,"task_id":task_id,"message_id":mid,"session_id":owner.sid,
-                       "background":bool(payload.get("background")),"track":track,"status":"preparing","context":context,
-                       "sequence":owner.sequence,"message_start":len(owner.messages),
-                       "delivery":{"status":"not_delivered","phase":"preparation"}}
-                self.ledger.put(key, sub); owner.subs[task_id] = sub; self.callbacks[task_id]={"stream":stream,"meta":meta}
-                if sub["background"]:
-                    self.registry.register_managed(task_id=task_id, pid=owner.rpc.pid, cancel=lambda: False, cwd=cwd,
-                        conversation_id=str(context.get("conversation_id") or ""), user_id=str(context.get("user_id") or ""),
-                        device_id=str(context.get("device_id") or ""), k_conv_blob=str(payload.get("_k_conv_blob") or ""),
-                        k_agent_blob=str(payload.get("_k_agent_blob") or ""), description="Antigravity ACP", extra={"subagent_kind":"agy","subagent_track":track})
-                rid, future = owner.rpc.send("session/prompt", {"sessionId":owner.sid,"prompt":[{"type":"text","text":prompt}]})
-                sub.update(status="accepted", delivery={"status":"accepted","rpc_request_id":rid,"method":"session/prompt",
-                    "transport":"written","upstream_confirmation":"unknown","append_requested":True,
-                    "queue_handling":"set_for_new_session" if new_session else "unchanged_for_continue",
-                    "accepted_at":time.time()})
-                self.ledger.put(key, sub)
+                with owner.lock:
+                    was_busy = bool(owner.active_subs or owner.active_tools)
+                    submission_mode = "busy" if was_busy else "idle"
+                    owner.sequence += 1
+                    if was_busy and owner.rounds:
+                        # Busy append shares the live in-progress round so viewing the
+                        # active turn keeps previously streamed thinking/tools visible.
+                        cur = owner.rounds[-1]
+                        cur.setdefault("sequences", {cur.get("sequence")}).add(owner.sequence)
+                        cur.setdefault("task_ids", set()).add(task_id)
+                        cur["completed"] = False
+                    else:
+                        owner.rounds.append({
+                            "sequence": owner.sequence,
+                            "sequences": {owner.sequence},
+                            "task_ids": {task_id},
+                            "task_id": task_id,
+                            "prompt_preview": prompt.strip()[:200],
+                            "submission_mode": submission_mode,
+                            "blocks_state": agy_cli.agy_acp_blocks_init(),
+                            "completed": False,
+                            "interrupted": False,
+                        })
+                    sub = {"key":key,"fingerprint":fingerprint,"task_id":task_id,"message_id":mid,"session_id":owner.sid,
+                           "background":bool(payload.get("background")),"track":track,"status":"preparing","context":context,
+                           "sequence":owner.sequence,"message_start":len(owner.messages),
+                           "delivery":{"status":"not_delivered","phase":"preparation","submission_mode":submission_mode}}
+                    self.ledger.put(key, sub); owner.subs[task_id] = sub; self.callbacks[task_id]={"stream":stream,"meta":meta}
+                    if sub["background"]:
+                        self.registry.register_managed(task_id=task_id, pid=owner.rpc.pid, cancel=lambda: False, cwd=cwd,
+                            conversation_id=str(context.get("conversation_id") or ""), user_id=str(context.get("user_id") or ""),
+                            device_id=str(context.get("device_id") or ""), k_conv_blob=str(payload.get("_k_conv_blob") or ""),
+                            k_agent_blob=str(payload.get("_k_agent_blob") or ""), description="Antigravity ACP",
+                            extra={"subagent_kind":"agy","subagent_track":track,"session_id":owner.sid,
+                                   "prompt_preview":prompt.strip()[:120],"agent_cwd":owner.cwd,"model":owner.model or None})
+                    rid, future = owner.rpc.send("session/prompt", {"sessionId":owner.sid,"prompt":[{"type":"text","text":prompt}]})
+                    owner.active_subs.add(task_id)
+                    sub.update(status="accepted", delivery={"status":"accepted","rpc_request_id":rid,"method":"session/prompt",
+                        "submission_mode":submission_mode,"transport":"written","upstream_confirmation":"unknown",
+                        "append_requested":was_busy,
+                        "queue_handling":"set_for_new_session" if new_session else "unchanged_for_continue",
+                        "accepted_at":time.time()})
+                    self.ledger.put(key, sub)
+                    owner._persist_view(force=True)
                 def settled() -> None:
                     try: future.result()
                     except Exception: pass

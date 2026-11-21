@@ -126,3 +126,225 @@ def test_new_session_setting_is_independent_of_track(tmp_path, payload):
                           settings_updater=lambda: updates.append("new-session"))
     manager.run({"prompt": "start", **payload}, {}, task_id="first", cwd=str(tmp_path))
     assert updates == ["new-session"]
+
+
+def test_fake_acp_stream_projects_thinking_tools_text_live_and_after_completion(tmp_path):
+    import time
+    manager = _manager(tmp_path)
+    streamed = []
+    metas = []
+    result = manager.run(
+        {"prompt": "inspect repo", "background": True, "_subagent_track": "notify"},
+        {"user_id": "u1", "conversation_id": "c1", "device_id": "d1"},
+        task_id="t-stream", cwd=str(tmp_path), stream=streamed.append, meta=metas.append,
+    )
+    assert result["delivery"]["status"] == "accepted"
+    assert result["delivery"]["submission_mode"] == "idle"
+    assert result["delivery"]["append_requested"] is False
+    assert result["delivery"]["upstream_confirmation"] == "unknown"
+    assert "s1" in manager.running_session_ids()
+
+    owner = manager.owners["s1"]
+    # 1) Thinking chunks stay in thinking block and never pollute answer stream / response.
+    owner.event("session/update", {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Plan step 1. "}}})
+    owner.event("session/update", {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Plan step 2."}}})
+    assert streamed == []
+    assert owner.messages == []
+
+    # 2) Tool call with real input/output + tool call where provider omitted input/output.
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "tool_call", "toolCallId": "tc-1", "toolName": "read_file", "title": "Read file",
+        "status": "in_progress", "rawInput": {"Path": "/repo/app.py"},
+    }})
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "tool_call", "toolCallId": "tc-2", "title": "opaque_provider_tool", "status": "in_progress",
+    }})
+    # Live view while streaming must expose thinking + running tools.
+    live_view = manager.read_session_view("s1", rounds_mode="current")
+    assert live_view["running"] is True
+    assert live_view["content_source"] == "agy.acp.live"
+    assert [b["type"] for b in live_view["agent_blocks"]] == ["thinking", "tool", "tool"]
+    assert live_view["agent_blocks"][0]["content"] == "Plan step 1. Plan step 2."
+    assert live_view["agent_blocks"][1]["tool_name"] == "read_file"
+    assert live_view["agent_blocks"][1]["status"] == "running"
+    assert live_view["agent_blocks"][2]["arguments"] == ""  # never fabricated
+
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed",
+        "rawOutput": "print('hello')",
+    }})
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "tool_call_update", "toolCallId": "tc-2", "status": "completed",
+    }})
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done: "},
+    }})
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "all green."},
+    }})
+    assert streamed == ["Done: ", "all green."]
+    assert any(len(m.get("agent_blocks") or []) == 4 for m in metas)
+
+    owner.rpc.pending[max(owner.rpc.pending)].set_result({"result": {"stopReason": "end_turn"}})
+    for _ in range(50):
+        if manager.registry.completed:
+            break
+        time.sleep(0.01)
+    assert "s1" not in manager.running_session_ids()
+
+    # Completed notification stays concise (final answer only, no thinking/tool JSON bloat).
+    fields = manager.registry.completed[0][1]
+    assert fields["execution_status"] == "completed"
+    assert fields["result_text"] == "Done: all green."
+    assert "Plan step 1" not in fields["result_text"]
+    assert "agent_blocks" not in fields
+
+    # Post-completion view remains accessible with full thinking/tools/text.
+    after_view = manager.read_session_view("s1", rounds_mode="current")
+    assert after_view["running"] is False
+    assert after_view["content_source"] == "agy.acp.session"
+    assert [b["type"] for b in after_view["agent_blocks"]] == ["thinking", "tool", "tool", "text"]
+    assert after_view["agent_blocks"][1]["result"] == {"stdout": "print('hello')", "success": True}
+    assert after_view["agent_blocks"][2]["arguments"] == ""
+    assert after_view["agent_blocks"][2]["result"] is None
+    assert after_view["agent_blocks"][3]["content"] == "Done: all green."
+
+
+def test_acp_submission_mode_distinguishes_start_busy_append_and_idle_continue(tmp_path):
+    import time
+    manager = _manager(tmp_path)
+    first = manager.run({"prompt": "first task", "background": True, "_subagent_track": "notify"}, {}, task_id="t1", cwd=str(tmp_path))
+    assert first["delivery"]["submission_mode"] == "idle"
+    assert first["delivery"]["append_requested"] is False
+
+    owner = manager.owners["s1"]
+    owner.event("session/update", {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "working on first"}}})
+    # Busy append while t1 is still active.
+    busy = manager.run({"prompt": "add constraint", "resume_session_id": "s1", "background": True, "_subagent_track": "none"}, {}, task_id="t2", cwd=str(tmp_path))
+    assert busy["delivery"]["status"] == "accepted"
+    assert busy["delivery"]["submission_mode"] == "busy"
+    assert busy["delivery"]["append_requested"] is True
+    assert busy["delivery"]["upstream_confirmation"] == "unknown"
+    # Viewing current round right after busy append still keeps the active round's thinking block.
+    mid_view = manager.read_session_view("s1", rounds_mode="current")
+    assert mid_view["agent_blocks"][0]["content"] == "working on first"
+
+    # Finish both pending futures, then submit an idle continue.
+    for fut in list(owner.rpc.pending.values()):
+        if not fut.done():
+            fut.set_result({"result": {"stopReason": "end_turn"}})
+    for _ in range(50):
+        if not owner.is_running:
+            break
+        time.sleep(0.01)
+
+    idle_cont = manager.run({"prompt": "second round", "resume_session_id": "s1", "background": True, "_subagent_track": "notify"}, {}, task_id="t3", cwd=str(tmp_path))
+    assert idle_cont["delivery"]["submission_mode"] == "idle"
+    assert idle_cont["delivery"]["append_requested"] is False
+    owner.event("session/update", {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "round 2 answer"}}})
+    cur = manager.read_session_view("s1", rounds_mode="current")
+    all_v = manager.read_session_view("s1", rounds_mode="all")
+    assert cur["round_meta"]["total_rounds"] == 2
+    assert cur["round_meta"]["has_more"] is True
+    assert [b["type"] for b in cur["agent_blocks"]] == ["text"]
+    assert [b["type"] for b in all_v["agent_blocks"]] == ["thinking", "text"]
+
+
+def test_acp_disconnect_preserves_partial_snapshot_and_reports_empty_honestly(tmp_path):
+    manager = _manager(tmp_path)
+    manager.run({"prompt": "disconnect test", "background": True}, {}, task_id="t-disc", cwd=str(tmp_path))
+    owner = manager.owners["s1"]
+    owner.event("session/update", {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-live", "toolName": "run_command", "status": "in_progress"}})
+    owner.event("connection/closed", {})
+    # Never fabricate completed tool status on disconnect.
+    view = manager.read_session_view("s1")
+    assert view["running"] is False
+    assert view["closed"] is True
+    assert view["agent_blocks"][0]["status"] == "running"
+
+    # Simulate restart (fresh ledger reader, no live owners) reading durable snapshot.
+    manager.ledger.close()
+    restarted = AgySessions("agy", Registry(), Path(tmp_path), env={}, factory=FakeAcp, settings_updater=lambda: None)
+    snap = restarted.read_session_view("s1")
+    assert snap["content_source"] == "agy.acp.snapshot"
+    assert snap["closed"] is True
+    assert snap["agent_blocks"][0]["tool_name"] == "run_command"
+
+    # Empty disconnect reports honest empty_reason.
+    m2 = _manager(tmp_path / "empty")
+    m2.run({"prompt": "empty disconnect", "background": True}, {}, task_id="t-empty", cwd=str(tmp_path))
+    m2.owners["s1"].event("connection/closed", {})
+    empty_view = m2.read_session_view("s1")
+    assert empty_view["agent_blocks"] == []
+    assert empty_view["empty_reason"] == "acp_disconnected_empty"
+
+
+def test_runtime_get_agy_agent_session_supports_live_transcript_snapshot_and_missing(monkeypatch, tmp_path):
+    import json
+    from python_core.shared.storage import AppConfigStore, SessionStore
+    from python_core.shared.service.runtime_service import RuntimeService
+
+    cfg = tmp_path / "agy-cfg"
+    monkeypatch.setenv("AGY_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("FLOPS_AGY_ACP_STATE_DIR", str(tmp_path / "acp-state"))
+    monkeypatch.setenv("FLOPS_SUBAGENT_TITLE_DIR", str(tmp_path / "titles"))
+    service = RuntimeService(SessionStore(tmp_path / "session.json"), AppConfigStore(tmp_path / "config.json"))
+
+    # 1) Missing session returns honest not-found error.
+    missing = service.get_agy_agent_session({"session_id": "nonexistent-sid", "mode": "full"})
+    assert missing["ok"] is False
+    assert missing["error_code"] == "agy_session_not_found"
+
+    # 2) Historical native transcript.jsonl (survives restart, skips SYSTEM_MESSAGE, pairs tool outputs).
+    sid = "50faaee9-257e-4648-af42-7bb29e0f328c"
+    tpath = cfg / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+    tpath.write_text("\n".join([
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Round 1 prompt"}),
+        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-carbon-medium", "thinking": "R1 thought", "content": "R1 answer"}),
+        json.dumps({"step_index": 2, "type": "SYSTEM_MESSAGE", "content": "INTERNAL_SYSTEM_MUST_NOT_APPEAR"}),
+        json.dumps({"step_index": 3, "type": "USER_INPUT", "content": "Round 2 prompt"}),
+        json.dumps({
+            "step_index": 4, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "thinking": "R2 thought",
+            "tool_calls": [{"name": "read_file", "args": {"Path": '"/repo/a.py"'}}],
+        }),
+        json.dumps({"step_index": 5, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "file body"}),
+        json.dumps({"step_index": 6, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "content": "R2 final answer"}),
+    ]) + "\n", encoding="utf-8")
+
+    full_cur = service.get_agy_agent_session({"session_id": sid, "mode": "full", "rounds_mode": "current"})
+    assert full_cur["ok"] is True
+    assert full_cur["agent_type"] == "agy"
+    assert full_cur["content_source"] == "agy.transcript"
+    assert full_cur["model"] == "gemini-4-neon-high"
+    assert full_cur["prompt_preview"] == "Round 2 prompt"
+    assert full_cur["round_meta"]["total_rounds"] == 2
+    assert full_cur["round_meta"]["has_more"] is True
+    assert [b["type"] for b in full_cur["blocks"]] == ["thinking", "tool", "text"]
+    assert json.loads(full_cur["blocks"][1]["arguments"]) == {"Path": "/repo/a.py"}
+    assert full_cur["blocks"][1]["result"] == {"stdout": "file body", "success": True}
+    assert "INTERNAL_SYSTEM_MUST_NOT_APPEAR" not in json.dumps(full_cur, ensure_ascii=False)
+
+    outline_all = service.get_agy_agent_session({"session_id": sid, "mode": "outline", "rounds_mode": "all"})
+    assert outline_all["ok"] is True
+    assert outline_all["mode"] == "outline"
+    assert outline_all["total_blocks"] == 5
+
+    # 3) Live ACP owner overrides while streaming and reflects running=True.
+    mgr = _manager(tmp_path / "live-acp")
+    service._agy_sessions = mgr
+    mgr.run({"prompt": "live prompt", "background": True}, {}, task_id="t-live", cwd=str(tmp_path))
+    mgr.owners["s1"].event("session/update", {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "live thinking"}}})
+    live_res = service.get_agy_agent_session({"session_id": "s1", "mode": "full", "rounds_mode": "current"})
+    assert live_res["ok"] is True
+    assert live_res["running"] is True
+    assert live_res["content_source"] == "agy.acp.live"
+    assert live_res["blocks"][0]["type"] == "thinking"
+    assert live_res["blocks"][0]["content"] == "live thinking"
+
+    # 4) mode="metadata" remains lightweight and unchanged.
+    meta = service.get_agy_agent_session({"session_id": sid, "mode": "metadata"})
+    assert meta["ok"] is True
+    assert meta["model"] == "gemini-4-neon-high"
+    assert "blocks" not in meta

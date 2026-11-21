@@ -4,13 +4,16 @@ import { upsertProviderDisplay } from './providerActivity.mjs';
 export function buildExecutorSubagentBlock(result, sessionId, agentType) {
   return {type:'tool',tool_name:'subagent_start',index:0,status:result.running?'running':'completed',
     arguments:JSON.stringify({agent_type:agentType,prompt:typeof result.prompt_preview==='string'?result.prompt_preview:'',session_id:sessionId}),
-    result:{session_id:sessionId,agent_blocks:Array.isArray(result.agent_blocks)?result.agent_blocks:[],...(typeof result.model==='string'?{model:result.model}:{})}};
+    result:{session_id:sessionId,agent_blocks:Array.isArray(result.agent_blocks)?result.agent_blocks:[],
+      ...(typeof result.model==='string'?{model:result.model}:{}),
+      ...(typeof result.empty_reason==='string'?{empty_reason:result.empty_reason}:{}),
+      ...(typeof result.content_source==='string'?{content_source:result.content_source}:{})}};
 }
 
 /** Successful authorized view projection, not raw provider history. No decryption in renderer. */
 export function adaptSubagentView({data,rawMessages,agentType,sessionId}) {
   if (!data || data.success===false || data.ok===false || data.status==='needs_authorization' || data.locked_reason) return null;
-  if (['codex','claude','cursor'].includes(agentType)) {
+  if (['codex','claude','cursor','agy'].includes(agentType)) {
     return [{role:'assistant',content:'',blocks:[buildExecutorSubagentBlock(data,sessionId,agentType)]}];
   }
   if (agentType !== 'grok') return rawMessagesToLocal(rawMessages || []);
