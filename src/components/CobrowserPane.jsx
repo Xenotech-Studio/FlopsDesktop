@@ -3350,7 +3350,7 @@ function OrdinaryCobrowserPane({
                   title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
                   <Globe size={14} aria-hidden />
                   <span className="browser-tab-label">{sharedLabel}</span>
-                  <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); (shared.instances || []).length > 1 ? setSharedDeleteConfirm(shared) : void deleteSharedTabs([shared]); }}
+                  <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); void deleteSharedTabs([shared]); }}
                     title="删除共享标签" aria-label="删除共享标签"><X size={12} /></button>
                 </div>;
               })}

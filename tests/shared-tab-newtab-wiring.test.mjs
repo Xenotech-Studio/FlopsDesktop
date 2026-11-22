@@ -78,3 +78,15 @@ test('local-only close guards both renderer and main against late pre-close even
   assert.match(pane, /locallyClosedSharedTabsRef\.current\.set\(tabId, generation\)/);
   assert.match(pane, /locallyClosedSharedTabsRef\.current\.delete\(shared\.shared_tab_id\)/);
 });
+
+test('shared tab x-button deletes directly without confirmation while context menu keeps confirmation', () => {
+  const chipStart = pane.indexOf('className={`browser-tab browser-tab--shared');
+  const chipEnd = pane.indexOf('</div>;', chipStart);
+  const chip = pane.slice(chipStart, chipEnd);
+  assert.match(chip, /className="browser-tab-close" onClick=\{\(e\) => \{ e\.stopPropagation\(\); void deleteSharedTabs\(\[shared\]\); \}\}/);
+  assert.doesNotMatch(chip, /setSharedDeleteConfirm/);
+  // Context-menu close/batch actions and local-only close remain untouched.
+  assert.match(pane, /setTabMenu\(null\); requestSharedTabClose\(targets\);/);
+  assert.match(pane, /setTabMenu\(null\); requestSharedTabClose\(\[shared\]\);/);
+  assert.match(pane, /仅关闭本机网页实体/);
+});
