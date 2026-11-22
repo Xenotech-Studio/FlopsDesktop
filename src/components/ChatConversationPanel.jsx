@@ -74,6 +74,7 @@ import {
   formatConversationContextCompressionSummary,
   getConversationContextCompressionStats,
 } from "../utils/formatUsage.js";
+import { resolveCompletedAtByAssistantIdx } from "../utils/replyCompletionTime.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { subscribeAppForeground, getForegroundEpoch } from "../lib/appForeground.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
@@ -5325,6 +5326,20 @@ function ChatConversationPanel({
     return m;
   }, [usageRuns, rawServerMessages]);
 
+  const completedAtByAssistantIdx = useMemo(
+    () =>
+      resolveCompletedAtByAssistantIdx({
+        messages: inputPresentation.messages,
+        rawServerMessages,
+        usageRuns,
+        viewStart:
+          messageWindowMeta && Number.isFinite(messageWindowMeta.viewStart)
+            ? messageWindowMeta.viewStart
+            : 0,
+      }),
+    [inputPresentation.messages, rawServerMessages, usageRuns, messageWindowMeta],
+  );
+
   const conversationForContextCompress = useMemo(
     () => ({
       messages: rawServerMessages,
@@ -6481,6 +6496,7 @@ function ChatConversationPanel({
             {
               role: "assistant",
               content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
+              run_id: session.getRunId?.() || v2ResumeRunId || null,
               blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
             },
           ]);
@@ -9445,6 +9461,7 @@ function ChatConversationPanel({
               streamStatus={streamStatus}
               rawServerMessages={rawServerMessages}
               usageByAssistantIdx={usageByAssistantIdx}
+              completedAtByAssistantIdx={completedAtByAssistantIdx}
               contextCompressPlacement={contextCompressPlacement}
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}

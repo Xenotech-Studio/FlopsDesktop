@@ -1894,6 +1894,10 @@ html[data-theme="dark"] .markdown-content-toolbar-end .markdown-audio-btn:hover:
   background: var(--color-bg-muted);
 }
 
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-reply-completed-time {
+  color: var(--color-text-muted);
+}
+
 html[data-theme="dark"] .markdown-content pre {
   background: var(--dt-bg);
   border-color: var(--dt-border);

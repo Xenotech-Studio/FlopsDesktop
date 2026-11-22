@@ -10,6 +10,7 @@ import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js
 import { globalVoiceAudio } from '../utils/globalVoiceAudio.js';
 import TaskEventCard from './TaskEventCard.jsx';
 import AssistantMarkdownWithRefs from './AssistantMarkdownWithRefs.jsx';
+import ReplyCompletedTime from './ReplyCompletedTime.jsx';
 import { useMessageDetailsMenu } from './useMessageDetailsMenu.jsx';
 
 /**
@@ -94,6 +95,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   contextCompressPlacement,
   modelConfigSnapshot,
   usageByAssistantIdx,
+  completedAtByAssistantIdx,
   showTokenUsageInChat,
   usageCurrencyDisplay,
   onActivateCowriterFromDoc,
@@ -535,6 +537,13 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         : -1;
     const pinContinueStream = mergeStreamIntoLastAssistant && isLastAssistantInThread;
     const hideStreamToolbar = pinContinueStream;
+    const completedAtForTurn =
+      !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn
+        ? completedAtByAssistantIdx?.[idx] || null
+        : null;
+    const completedTimeNode = completedAtForTurn ? (
+      <ReplyCompletedTime timestamp={completedAtForTurn} />
+    ) : null;
 
     return (
       <div
@@ -575,6 +584,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                               ? audioLiveStreaming
                               : false,
                           onAudioStopLive: handleStopLiveVoice,
+                          toolbarAfterActions: completedTimeNode,
                         }
                       : null;
                   const usageHintForBlock =
@@ -632,7 +642,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                 ) : null}
               </div>
               {!toolbarInLastText &&
-              (canRegenerate || canContinue) &&
+              (canRegenerate || canContinue || completedTimeNode) &&
               !pinContinueStream &&
               !msgHasAwaitingTool &&
               !hasFollowingAssistantSameTurn &&
@@ -690,6 +700,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       </svg>
                     </button>
                   ) : null}
+                  {completedTimeNode}
                 </div>
               ) : null}
               {showTokenUsageInChat &&
@@ -708,6 +719,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     showContinueAgentButton={!!canContinueAgentTail && !hideStreamToolbar}
                     onContinueAgent={canContinueAgentTail ? requestContinueAgent : undefined}
                     continueAgentDisabled={continueDisabled}
+                    toolbarAfterActions={completedTimeNode}
                     usageHint={!hideStreamToolbar ? segmentTiny || undefined : undefined}
                     usageHoverTitle={!hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined}
                   />
@@ -741,6 +753,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   audioConversationId={conversationId}
                   audioLiveStreaming={!hideStreamToolbar && audioLiveStreaming}
                   onAudioStopLive={handleStopLiveVoice}
+                  toolbarAfterActions={completedTimeNode}
                   usageHint={isLastAssistantInThread && !hideStreamToolbar ? segmentTiny || undefined : undefined}
                   usageHoverTitle={
                     isLastAssistantInThread && !hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined

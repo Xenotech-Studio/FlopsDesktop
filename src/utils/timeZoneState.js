@@ -1,6 +1,7 @@
 const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
 
 let currentTimeZone = DEFAULT_TIME_ZONE;
+const listeners = new Set();
 
 function normalizeTimeZone(value) {
   const raw = String(value || '').trim();
@@ -13,9 +14,26 @@ function normalizeTimeZone(value) {
 }
 
 export function setUserTimeZone(value) {
-  currentTimeZone = normalizeTimeZone(value);
+  const next = normalizeTimeZone(value);
+  if (next === currentTimeZone) return;
+  currentTimeZone = next;
+  for (const fn of listeners) {
+    try {
+      fn(currentTimeZone);
+    } catch {
+      /* ignore subscriber error */
+    }
+  }
 }
 
 export function getUserTimeZone() {
   return currentTimeZone;
+}
+
+export function subscribeUserTimeZone(listener) {
+  if (typeof listener !== 'function') return () => {};
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
 }

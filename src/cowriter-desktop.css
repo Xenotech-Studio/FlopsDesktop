@@ -189,7 +189,8 @@
   --chat-content-max-width: inherit;
 }
 .chat-body--cowriter .chat-area-scroll {
-  padding-left: 0;
+  margin-left: -8px;
+  padding-left: 8px;
   padding-right: var(--chat-cowriter-inline-pad);
   padding-block: var(--space-content);
 }

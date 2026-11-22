@@ -47,6 +47,7 @@ function arePropsEqual(prev, next) {
     prev.streamStatus === next.streamStatus &&
     prev.rawServerMessages === next.rawServerMessages &&
     prev.usageByAssistantIdx === next.usageByAssistantIdx &&
+    prev.completedAtByAssistantIdx === next.completedAtByAssistantIdx &&
     prev.contextCompressPlacement === next.contextCompressPlacement &&
     prev.showTokenUsageInChat === next.showTokenUsageInChat &&
     prev.usageCurrencyDisplay === next.usageCurrencyDisplay &&
@@ -99,6 +100,7 @@ function ChatConversationMessagesInner({
   streamStatus,
   rawServerMessages,
   usageByAssistantIdx,
+  completedAtByAssistantIdx,
   contextCompressPlacement,
   showTokenUsageInChat,
   usageCurrencyDisplay,
@@ -217,6 +219,7 @@ function ChatConversationMessagesInner({
               audioConversationId={panelId}
               audioLiveStreaming={regenOpts?.audioLiveStreaming ?? false}
               onAudioStopLive={regenOpts?.onAudioStopLive}
+              toolbarAfterActions={regenOpts?.toolbarAfterActions}
               usageHint={usageHint || undefined}
               usageHoverTitle={usageHoverTitle || undefined}
               compressHint={compressHint || undefined}
@@ -395,6 +398,7 @@ function ChatConversationMessagesInner({
           contextCompressPlacement={contextCompressPlacement}
           modelConfigSnapshot={modelConfigSnapshot}
           usageByAssistantIdx={usageByAssistantIdx}
+          completedAtByAssistantIdx={completedAtByAssistantIdx}
           showTokenUsageInChat={showTokenUsageInChat}
           usageCurrencyDisplay={usageCurrencyDisplay}
           onActivateCowriterFromDoc={onActivateCowriterFromDoc}

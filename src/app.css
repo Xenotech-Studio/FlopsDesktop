@@ -4295,6 +4295,9 @@ button.context-ring-extreme-btn--disabled {
   scroll-behavior: auto;
   contain: layout style paint;
   will-change: scroll-position;
+  /* 为回复末尾首颗操作钮左探（可见图标左缘对齐正文左缘）留出未裁切绘制区，正文列位置不变 */
+  margin-left: -8px;
+  padding-left: 8px;
   /* 内容与滚动条之间的空隙（WebKit 下滑块在槽内，padding 在条与正文之间） */
   padding-right: 7px;
   /* auto 比 thin 更易点按；WebKit 宽度见上 ::-webkit-scrollbar */
@@ -4446,6 +4449,62 @@ html[data-theme="dark"] .chat-reload-pending-banner {
 .chat-area-scroll .markdown-copy-btn:hover,
 .chat-area-scroll .markdown-regenerate-btn:hover:not(:disabled) {
   color: #4a4a52;
+}
+
+/* 回复末尾操作栏（仅 .markdown-content-toolbar-end，不动用户气泡等其他操作区）：
+   图标贴近 13px 正文单字视觉大小，热区 24×24 相邻无间隙，首颗按钮左移使可见图标左缘对齐上方正文左缘 */
+.chat-area-scroll .markdown-content-toolbar-end {
+  column-gap: 0;
+  row-gap: 2px;
+}
+
+.chat-area-scroll .markdown-content-toolbar-end .markdown-copy-btn,
+.chat-area-scroll .markdown-content-toolbar-end .markdown-regenerate-btn,
+.chat-area-scroll .markdown-content-toolbar-end .markdown-continue-agent-btn,
+.chat-area-scroll .markdown-content-toolbar-end .markdown-audio-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+
+.chat-area-scroll .markdown-content-toolbar-end .markdown-copy-btn svg,
+.chat-area-scroll .markdown-content-toolbar-end .markdown-regenerate-btn svg,
+.chat-area-scroll .markdown-content-toolbar-end .markdown-continue-agent-btn svg,
+.chat-area-scroll .markdown-content-toolbar-end .markdown-audio-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.chat-area-scroll
+  .markdown-content-toolbar-end
+  > :is(
+    .markdown-regenerate-btn,
+    .markdown-copy-btn,
+    .markdown-continue-agent-btn,
+    .markdown-audio-btn
+  ):first-child {
+  margin-left: -6px;
+}
+
+.chat-area-scroll .markdown-content-toolbar-end .markdown-reply-completed-time {
+  font-size: 11px;
+  line-height: 1;
+  color: #737373;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.chat-area-scroll .markdown-content-toolbar-end > button ~ .markdown-reply-completed-time {
+  margin-left: 6px;
+}
+
+.chat-area-scroll
+  .markdown-content-toolbar-end
+  > :is(button, .markdown-reply-completed-time)
+  ~ .markdown-usage-row {
+  padding-left: 8px;
 }
 
 /* 会话已删除：内层居中展示提示，不出现双滚动条 */
