@@ -8298,20 +8298,65 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
 .cobrowser-shared-choice__scrim {
   position: absolute;
   inset: 0;
-  background: rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.46);
 }
 html[data-theme="dark"] .cobrowser-shared-choice__scrim {
   background: rgba(14, 14, 16, 0.52);
 }
-.cobrowser-shared-choice__actions {
+.cobrowser-shared-choice__content {
   position: relative;
   z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: min(460px, 100%);
+  max-height: 100%;
+  overflow-y: auto;
+  box-sizing: border-box;
+  background: transparent;
+  border: none;
+  color: var(--color-text-strong, #111827);
+}
+.cobrowser-shared-choice__content p {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--color-text-strong, #111827);
+  overflow-wrap: anywhere;
+}
+.cobrowser-shared-choice__content .cobrowser-remote-empty-hint {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
+  color: var(--color-text-body, #374151);
+  opacity: 1;
+}
+.cobrowser-shared-choice--with-preview .cobrowser-shared-choice__content p {
+  text-shadow: 0 1px 10px rgba(255, 255, 255, 0.78);
+}
+.cobrowser-shared-choice--with-preview .cobrowser-shared-choice__content .cobrowser-remote-empty-hint {
+  color: var(--color-text-strong, #1f2937);
+}
+html[data-theme="dark"] .cobrowser-shared-choice__content,
+html[data-theme="dark"] .cobrowser-shared-choice__content p {
+  color: var(--dt-text, #f3f4f6);
+}
+html[data-theme="dark"] .cobrowser-shared-choice__content .cobrowser-remote-empty-hint {
+  color: rgba(243, 244, 246, 0.86);
+}
+html[data-theme="dark"] .cobrowser-shared-choice--with-preview .cobrowser-shared-choice__content p {
+  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.82);
+}
+.cobrowser-shared-choice__actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 12px 28px;
   max-width: 100%;
+  margin-top: 8px;
 }
 .cobrowser-shared-choice__actions button {
   appearance: none;

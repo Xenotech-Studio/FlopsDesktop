@@ -3804,14 +3804,20 @@ function OrdinaryCobrowserPane({
                   <div className="cobrowser-shared-choice__scrim" aria-hidden />
                 </div>
               ) : null}
-              <div className="cobrowser-shared-choice__actions">
-                <button type="button" onClick={() => void openSharedTabHere(sharedChoice)} disabled={!localCanHostBrowser}>本机打开</button>
-                {remoteInstance ? <button type="button" onClick={() => {
-                  // Explicit user choice is the only path that switches remote
-                  // viewing; it never changes Agent executor routing.
-                  setViewTargetOverride(remoteInstance.device_id);
-                  setSharedChoice(null);
-                }}>远程查看</button> : null}
+              <div className="cobrowser-shared-choice__content">
+                <p>此共享标签尚未在本机打开</p>
+                <p className="cobrowser-remote-empty-hint">{(sharedChoice.instances || []).length
+                  ? `网页实体位于：${(sharedChoice.instances || []).map((row) => deviceNameOf(row.device_id)).join("、")}。登录态、滚动位置和表单数据始终保留在各自设备。`
+                  : "目前没有任何设备网页实体。"}</p>
+                <div className="cobrowser-shared-choice__actions">
+                  <button type="button" onClick={() => void openSharedTabHere(sharedChoice)} disabled={!localCanHostBrowser}>本机打开</button>
+                  {remoteInstance ? <button type="button" onClick={() => {
+                    // Explicit user choice is the only path that switches remote
+                    // viewing; it never changes Agent executor routing.
+                    setViewTargetOverride(remoteInstance.device_id);
+                    setSharedChoice(null);
+                  }}>远程查看</button> : null}
+                </div>
               </div>
             </div>
           );
