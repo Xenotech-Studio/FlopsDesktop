@@ -354,28 +354,6 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
-    def legacy_summary_trust(
-        self, *, base_url: str, access_token: str, device_id: str,
-        conversation_id: str = "", apply: bool = False, expected_summary_id: str = "",
-        k_conv_bytes: Optional[bytes] = None,
-    ) -> Dict[str, Any]:
-        path = "/api/legacy-summary-trust"
-        body: Optional[Dict[str, Any]] = None
-        if conversation_id:
-            path += "/" + urllib.parse.quote(conversation_id, safe="")
-            body = {"accept_unverified_archive": True, "apply": apply}
-            if apply:
-                body["expected_summary_id"] = expected_summary_id
-            if k_conv_bytes is not None:
-                from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
-                pem = fetch_transport_pubkey(base_url, device_id)
-                body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
-        return request_json(
-            method="POST" if body is not None else "GET",
-            base_url=base_url, path=path, token=access_token, payload=body,
-            extra_headers={"X-Flops-Device-Id": device_id}, timeout=120,
-        )
-
     def compact_conversation(
         self,
         *,

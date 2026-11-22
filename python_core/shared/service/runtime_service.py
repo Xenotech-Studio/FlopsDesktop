@@ -2327,28 +2327,6 @@ class RuntimeService:
         )
         return {"ok": True, **(result if isinstance(result, dict) else {})}
 
-    def legacy_summary_trust(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        session = self._load_session_or_raise()
-        if payload.get("expected_user_id") != session.user_id or (
-            payload.get("expected_server_url") != session.server_base_url
-        ):
-            raise RuntimeErrorResponse(409, "Legacy summary account changed")
-        cid = str(payload.get("conversation_id") or "").strip()
-        apply = payload.get("apply") is True
-        if cid and apply and payload.get("accept_unverified_archive") is not True:
-            raise RuntimeErrorResponse(400, "Legacy summary confirmation required")
-        key = None
-        if cid and payload.get("encrypted") is True:
-            if session.k_user_base64:
-                key = self._resolve_kconv_for_conversation(session, cid)
-            if key is None:
-                return {"status": "client_unlock_required"}
-        return self.client_remote.legacy_summary_trust(
-            base_url=session.server_base_url, access_token=session.access_token,
-            device_id=session.device_id, conversation_id=cid, apply=apply, k_conv_bytes=key,
-            expected_summary_id=str(payload.get("expected_summary_id") or ""),
-        )
-
     def compact_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """手动立即触发当前对话上下文压缩：POST /api/conversations/{id}/compact。
         加密密钥由 Core 现场解包后用 transport.pub 包装，不向 renderer 暴露 K_conv/K_agent。
