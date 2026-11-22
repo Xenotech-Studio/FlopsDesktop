@@ -1910,7 +1910,7 @@ function OrdinaryCobrowserPane({
       const endpoint = shared ? "/api/cobrowser/shared_tabs/instances/open" : "/api/cobrowser/shared_tabs/open";
       const body = shared
         ? { shared_tab_id: shared.shared_tab_id, generation: shared.generation, device_id: localDeviceId }
-        : { conversation_id: conversationId, device_id: localDeviceId, url: HOME_URL };
+        : { conversation_id: conversationId, device_id: localDeviceId, url: HOME_URL, mutation_id: crypto.randomUUID() };
       const res = await fetch(`${base}${endpoint}`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
         body: JSON.stringify(body),

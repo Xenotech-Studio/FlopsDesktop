@@ -7975,7 +7975,7 @@ async function runCommand(command, a, gkey, ctx) {
         const data = await res.json().catch(() => ({}));
         return res.ok ? { ok: true, ...data } : { ok: false, error: data?.detail || "shared tab list failed" };
       }
-      if (op === "new") return post("/api/cobrowser/shared_tabs/open", { conversation_id: gkey, device_id: selfExecutorId, url: String(a.url || HOME_URL) });
+      if (op === "new") return post("/api/cobrowser/shared_tabs/open", { conversation_id: gkey, device_id: selfExecutorId, url: String(a.url || HOME_URL), mutation_id: String(a.mutationId || crypto.randomUUID()) });
       const tabId = String(a.sharedTabId || "").trim();
       const generation = Number(a.generation || 0);
       if (!tabId || !generation) return { ok: false, error: "shared tab identity and generation are required" };
