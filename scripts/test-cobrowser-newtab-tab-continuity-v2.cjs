@@ -1,0 +1,185 @@
+// Coordinator for the real two-process v2 branch of
+// test-cobrowser-newtab-tab-continuity.js.  All state is synthetic and lives in
+// this process; each client has an isolated /tmp profile and hidden window.
+const http = require('node:http');
+const path = require('node:path');
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+
+const root = path.resolve(__dirname, '..');
+const conversationId = 'bookmark-ui-probe';
+const destination = () => `${base}/destination`;
+let base = '';
+let selection = { shared_tab_id: '', revision: 0 };
+let tab = null;
+let instanceSeq = 0;
+const inbox = new Map([['v2-a', []], ['v2-b', []]]);
+const commands = new Map([['v2-a', []], ['v2-b', []]]);
+const reports = new Map();
+const navigatePosts = [];
+let staleA = null;
+const bodyOf = async req => { let raw = ''; for await (const chunk of req) raw += chunk; return raw ? JSON.parse(raw) : {}; };
+const notify = event => { for (const queue of inbox.values()) queue.push(event); };
+const instance = device => ({ device_id: device, instance_id: `${device}-${(++instanceSeq).toString(16).padStart(24, '0')}` });
+const pushOpen = device => {
+  const row = tab?.instances?.find(item => item.device_id === device);
+  if (!row) return;
+  commands.get(device).push({ command: 'sharedtab.open', args: {
+    sharedTabId: tab.shared_tab_id, generation: tab.generation,
+    instanceId: row.instance_id,
+    ownerConversationId: conversationId, url: tab.canonical_url,
+  } });
+};
+
+const pageHtml = pathname => {
+  if (pathname === '/destination') {
+    return '<title>Destination</title><h1 id="destination">Loaded</h1><a id="next-link" href="/article/1">Article 1</a>';
+  }
+  if (pathname === '/article/1' || pathname === '/article/1/details') {
+    return [
+      '<title>Article 1</title>',
+      `<h1 id="route">${pathname === '/article/1/details' ? 'spa-details' : 'article-1'}</h1>`,
+      '<a id="spa-link" href="/article/1/details">SPA Details</a>',
+      '<a id="sensitive-link" href="/oauth/callback?code=SECRET_OAUTH_CODE&state=xyz">OAuth Callback</a>',
+      '<script>',
+      "document.getElementById('spa-link').addEventListener('click', (e) => {",
+      "  e.preventDefault(); history.pushState({ view: 'details' }, '', '/article/1/details');",
+      "  document.getElementById('route').textContent = 'spa-details';",
+      '});',
+      '</script>',
+    ].join('');
+  }
+  if (pathname === '/oauth/callback') {
+    return '<title>OAuth Callback</title><h1 id="oauth">Local Login Only</h1>';
+  }
+  return '<title>Destination</title><h1 id="destination">Loaded</h1>';
+};
+
+const server = http.createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Probe-Device');
+  if (req.method === 'OPTIONS') return res.end();
+  const url = new URL(req.url, base || 'http://127.0.0.1');
+  let data = { ok: true };
+  if (url.pathname === '/api/local_executor/devices') {
+    data.devices = ['v2-a', 'v2-b'].map(device_id => ({ device_id, online: true,
+      capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'] }));
+  } else if (url.pathname === '/api/cobrowser/windows') {
+    data.windows = [];
+  } else if (url.pathname === '/api/cobrowser/shared_tabs' && req.method === 'GET') {
+    const device = req.headers['x-probe-device'];
+    if (device === 'v2-a' && staleA) { data = { shared_tabs: [staleA], shared_selection: selection }; staleA = null; }
+    else data = { shared_tabs: tab ? [tab] : [], shared_selection: selection };
+  } else if (url.pathname === '/api/cobrowser/shared_tabs/open') {
+    const body = await bodyOf(req);
+    assert.equal(body.url, 'flops://newtab');
+    assert.equal(tab, null, 'one explicit + creates one identity');
+    tab = { shared_tab_id: randomUUID(), conversation_id: conversationId, generation: 1,
+      canonical_url: 'flops://newtab', canonical_revision: 1, instances: [] };
+    selection = { shared_tab_id: tab.shared_tab_id, revision: 1 };
+    data = { ok: true, shared_tab: tab, selection };
+    notify({ type: 'cobrowser_shared_selection', conversation_id: conversationId, selection });
+    notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+  } else if (url.pathname === '/api/cobrowser/shared_tabs/navigate') {
+    const body = await bodyOf(req);
+    navigatePosts.push({ url: body.url, device_id: body.device_id, source: body.source });
+    assert.equal(body.shared_tab_id, tab.shared_tab_id);
+    assert.equal(body.base_revision, tab.canonical_revision);
+    assert.equal(body.source, 'explicit');
+    const instances = tab.instances.some(row => row.device_id === body.device_id)
+      ? tab.instances
+      : [...tab.instances, instance(body.device_id)];
+    tab = { ...tab, canonical_url: body.url, canonical_revision: tab.canonical_revision + 1, instances };
+    data = { ok: true, shared_tab: tab };
+    // Mirror server.py: fan out canonical revision to every existing replica.
+    for (const row of tab.instances) pushOpen(row.device_id);
+    notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+  } else if (url.pathname === '/api/cobrowser/shared_tabs/instances/open') {
+    const body = await bodyOf(req);
+    if (!tab.instances.some(row => row.device_id === body.device_id)) {
+      tab = { ...tab, instances: [...tab.instances, instance(body.device_id)] };
+    }
+    pushOpen(body.device_id);
+    data = { ok: true, shared_tab: tab };
+    notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+  } else if (url.pathname === '/api/cobrowser/shared_tabs/instances/close') {
+    const body = await bodyOf(req);
+    const before = structuredClone(tab);
+    tab = { ...tab, instances: tab.instances.filter(row => row.device_id !== body.device_id),
+      canonical_url: `${base}/destination?after-close=1`, canonical_revision: tab.canonical_revision + 1 };
+    staleA = before;
+    data = { ok: true, shared_tab: tab };
+    notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+    if (tab.instances.some(row => row.device_id === 'v2-b')) pushOpen('v2-b');
+    // A queued pre-close relay snapshot arrives after the real reap command.
+    const oldInstance = before.instances.find(row => row.device_id === 'v2-a');
+    if (oldInstance) {
+      setTimeout(() => commands.get('v2-a').push({ command: 'sharedtab.open', args: {
+        sharedTabId: before.shared_tab_id, generation: before.generation,
+        instanceId: oldInstance.instance_id,
+        ownerConversationId: conversationId, url: tab.canonical_url,
+      } }), 350);
+    }
+  } else if (url.pathname === '/api/cobrowser/bookmarks') {
+    data.bookmarks = [{ id: 'fixture', title: 'Destination', url: destination() }];
+  } else if (url.pathname === '/probe/deliver') {
+    const device = url.searchParams.get('device_id');
+    data = { inbox: inbox.get(device).splice(0), commands: commands.get(device).splice(0) };
+  } else if (url.pathname === '/probe/report') {
+    const body = await bodyOf(req); reports.set(`${body.device_id}:${body.phase || 'final'}`, body); data = { ok: true };
+  } else if (url.pathname === '/probe/status') {
+    data = { reports: Object.fromEntries(reports), navigatePosts };
+  } else if (!url.pathname.startsWith('/api/')) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.end(pageHtml(url.pathname));
+  } else {
+    res.statusCode = 404; data = { detail: `unhandled ${req.method} ${url.pathname}` };
+  }
+  res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(data));
+});
+
+server.listen(0, '127.0.0.1', async () => {
+  base = `http://127.0.0.1:${server.address().port}`;
+  const children = [];
+  const spawned = [];
+  const start = device => {
+    const profile = path.join('/tmp', `flops-probe-v2-${device}-${randomUUID()}`);
+    fs.mkdirSync(profile);
+    const child = spawn(path.join(root, 'node_modules/.bin/electron'),
+      [path.join(__dirname, 'test-cobrowser-newtab-tab-continuity.js'), `--user-data-dir=${profile}`], {
+        cwd: root, env: { ...process.env, PROBE_V2_CLIENT: device, PROBE_V2_BASE: base }, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    spawned.push(child);
+    child.stdout.on('data', chunk => process.stdout.write(`[${device}] ${chunk}`));
+    child.stderr.on('data', chunk => process.stderr.write(`[${device}] ${chunk}`));
+    children.push(new Promise((resolve, reject) => child.on('exit', code => code === 0 ? resolve() : reject(Error(`${device} exited ${code}`)))));
+  };
+  start('v2-b'); start('v2-a');
+  try {
+    await Promise.all(children);
+    const final = ['v2-a:final', 'v2-b:final'].map(key => reports.get(key));
+    assert.ok(final.every(Boolean));
+    assert.equal(new Set(final.map(row => row.shared_tab_id)).size, 1);
+    assert.ok(final.every(row => row.url === `${destination()}?after-close=1` && row.tabs === 1));
+    assert.equal(tab.instances.length, 2);
+    assert.ok(navigatePosts.some(p => p.url === destination()), 'bookmark navigation published');
+    assert.ok(navigatePosts.some(p => p.url === `${base}/article/1`), 'in-page full link navigation published');
+    assert.ok(navigatePosts.some(p => p.url === `${base}/article/1/details`), 'in-site SPA route navigation published');
+    assert.ok(!navigatePosts.some(p => String(p.url || '').includes('/oauth/callback') || String(p.url || '').includes('SECRET_OAUTH_CODE')),
+      'sensitive callback URL never broadcast');
+    console.log(JSON.stringify({ pass: true, identity: tab.shared_tab_id, canonical_url: tab.canonical_url,
+      clients: final, instances: tab.instances.map(row => row.device_id), phases: [...reports.keys()],
+      navigateUrls: navigatePosts.map(p => p.url) }));
+    server.close(() => process.exit(0));
+  } catch (error) {
+    // Only stop Electron processes that this coordinator itself spawned.
+    for (const child of spawned) {
+      if (child.exitCode === null && !child.killed) {
+        try { child.kill('SIGTERM'); } catch {}
+      }
+    }
+    console.error(error); server.close(() => process.exit(1));
+  }
+});

@@ -64,3 +64,17 @@ test('window.open guests are isolated from legacy sync until their shared identi
   assert.match(main, /void claimSharedPopup\(child, \{ foreground: true \}\)/);
   assert.match(main, /select: !!foreground/);
 });
+
+test('in-site SPA routing publishes under the fresh gesture budget and never broadcasts sensitive callbacks', () => {
+  assert.match(main, /wc\.on\("did-navigate-in-page", \(_e, navUrl, isMainFrame\) => \{\s*onNav\(\);\s*if \(isMainFrame\) void publishSharedCanonicalFromGesture\(win, navUrl\);/);
+  assert.match(main, /isSensitiveCallbackUrl\(cleanUrl\)/);
+  assert.match(main, /isFreshGestureBudget\(win\._sharedGestureBudget, win\._sharedGestureAt/);
+  assert.match(main, /publicPageUrl\(existing\.view\.webContents\.getURL\(\) \|\| ""\)/);
+});
+
+test('local-only close guards both renderer and main against late pre-close events', () => {
+  assert.match(main, /locallyClosedSharedTabs\.set\(tabId, generation\)/);
+  assert.match(main, /acceptSharedOpenAfterLocalClose\(tabId, generation/);
+  assert.match(pane, /locallyClosedSharedTabsRef\.current\.set\(tabId, generation\)/);
+  assert.match(pane, /locallyClosedSharedTabsRef\.current\.delete\(shared\.shared_tab_id\)/);
+});

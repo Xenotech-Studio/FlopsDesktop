@@ -7,6 +7,8 @@ import {
   sharedCloseTargets, sharedDeleteBatches,
   tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs,
 } from '../src/components/sharedTabLogic.mjs';
+import sharedNav from '../main/cobrowserSharedNavigation.js';
+const { isSensitiveCallbackUrl, isFreshGestureBudget, SHARED_GESTURE_TTL_MS } = sharedNav;
 
 const v2 = { online: true, capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'] };
 test('v2 gate requires online browser and exact protocol capability', () => {
@@ -105,4 +107,24 @@ test('inbox selection revisions accept a newer device click and reject delayed e
   assert.deepEqual(acceptSharedTabSelection(fromWindows, fromMac), fromWindows);
   assert.deepEqual(acceptSharedTabSelection(fromWindows, { shared_tab_id: 'a', revision: 4 }), fromWindows);
   assert.deepEqual(acceptSharedTabSelection(fromWindows, { shared_tab_id: '', revision: 4 }), { shared_tab_id: '', revision: 4 });
+});
+test('sensitive OAuth/auth callback URLs are never broadcast while ordinary links and SPA routes remain publishable', () => {
+  assert.equal(isSensitiveCallbackUrl('https://example.com/article/1'), false);
+  assert.equal(isSensitiveCallbackUrl('https://example.com/article/1/details#section-2'), false);
+  assert.equal(isSensitiveCallbackUrl('https://www.bilibili.com/video/BV1xx411c7mD?p=2'), false);
+  assert.equal(isSensitiveCallbackUrl('https://example.com/search?code=foo'), false);
+  assert.equal(isSensitiveCallbackUrl('https://example.com/oauth/callback?code=abc&state=xyz'), true);
+  assert.equal(isSensitiveCallbackUrl('https://example.com/auth/callback#access_token=eyJ123'), true);
+  assert.equal(isSensitiveCallbackUrl('https://example.com/app?code=abc&state=xyz'), true);
+  assert.equal(isSensitiveCallbackUrl('https://example.com/app#id_token=eyJ123'), true);
+  assert.equal(isSensitiveCallbackUrl('https://example.com/sso?SAMLResponse=xyz'), true);
+  assert.equal(isSensitiveCallbackUrl('https://example.com/magic?token=secret'), true);
+  assert.equal(isSensitiveCallbackUrl('https://user:pass@example.com/page'), true);
+  assert.equal(isSensitiveCallbackUrl('javascript:alert(1)'), true);
+  assert.equal(isSensitiveCallbackUrl('flops://newtab'), true);
+});
+test('gesture budget expires so delayed background navigations cannot inherit an earlier click', () => {
+  assert.equal(isFreshGestureBudget(true, 1000, 1000 + SHARED_GESTURE_TTL_MS), true);
+  assert.equal(isFreshGestureBudget(true, 1000, 1000 + SHARED_GESTURE_TTL_MS + 1), false);
+  assert.equal(isFreshGestureBudget(false, 1000, 1050), false);
 });

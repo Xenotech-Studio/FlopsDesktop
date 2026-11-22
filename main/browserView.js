@@ -46,6 +46,7 @@ const { HistoryStore } = require('./cobrowserHistory');
 const { bindHistory } = require('./cobrowserHistoryNavigation');
 const { installExternalAppNavigation, handleExternalAppPermission, classifyExternalUrl } = require('./cobrowserExternalApps');
 const { createNavigation, navigationOverlay, navigationFailure } = require('./cobrowserNavigation');
+const { SHARED_GESTURE_TTL_MS, isSensitiveCallbackUrl, isFreshGestureBudget } = require('./cobrowserSharedNavigation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installPageNavigationRelay, installFrameNavigation, NAVIGATION_BINDING } = require('./pageNavigationRelay');
 const historyContext = new AsyncLocalStorage();
@@ -378,7 +379,9 @@ const { BROWSER_PARTITION } = require('./cobrowserSession');
 const HOME_URL = "flops://newtab";
 
 function homePageUrl() {
-  return pathToFileURL(path.join(chromeAppRoot(), app.isPackaged ? "dist" : "bridge", "cobrowser-home.html")).href;
+  // cobrowser-home.html is a standalone bridge document whose sibling script
+  // siteIconPresentation.js lives in bridge/ (shipped in both dev and packaged builds).
+  return pathToFileURL(path.join(chromeAppRoot(), "bridge", "cobrowser-home.html")).href;
 }
 
 // Include pre-neutral default-page entities during the migration/reap grace period.
@@ -3862,6 +3865,11 @@ function broadcastActivity(gkey, payload) {
 //
 // 凭据来自渲染层的 env.identify（与 executorId 同一注入点）：主进程本身没有用户 token。
 let serverSync = { baseUrl: "", token: "" };
+// A local-instance close is presentation state, not a shared-tab tombstone.
+// Keep it separately so a queued pre-close relay command cannot recreate the
+// WebContentsView.  A later explicit /instances/open is accepted only after
+// the authoritative list again contains this device.
+const locallyClosedSharedTabs = new Map(); // sharedTabId -> generation
 const syncDirty = new Set(); // 待上报的 windowId
 const syncRemoved = new Set(); // 待删除的 windowId
 let syncTimer = null;
@@ -3872,32 +3880,74 @@ function syncEnabled() {
   return !!(serverSync.baseUrl && serverSync.token && selfExecutorId);
 }
 
+function clearSharedGestureBudget(win) {
+  if (!win) return;
+  win._sharedGestureBudget = false;
+  win._sharedGestureAt = 0;
+}
+
+function promoteSharedDefaultWindow(win, instanceId = "") {
+  if (!win?.sharedTabId) return;
+  if (win.special === "newtab") {
+    win.special = "";
+    win.executorId = selfExecutorId || win.executorId;
+    try { win.view?.setBackgroundColor?.("#ffffff"); } catch (_e) {}
+  }
+  if (instanceId && !win.instanceId) win.instanceId = String(instanceId);
+}
+
 async function publishSharedCanonicalFromGesture(win, url) {
   // A single fresh physical gesture authorizes at most one top-level publish.
-  // Redirect chains (including OAuth callbacks) receive no second budget and
-  // remain local to this device.  This is deliberately conservative: Electron
-  // does not expose a reliable "login redirect" flag.
-  if (!win?.sharedTabId || !win?._sharedGestureBudget || !syncEnabled()) return;
-  win._sharedGestureBudget = false;
+  // Redirect chains and sensitive auth/OAuth callbacks receive no broadcast
+  // and remain local to this device so login sessions stay device-independent.
+  if (!win?.sharedTabId || !syncEnabled()) return;
+  const allowed = isFreshGestureBudget(win._sharedGestureBudget, win._sharedGestureAt, nowMs(), SHARED_GESTURE_TTL_MS);
+  clearSharedGestureBudget(win);
+  if (!allowed) return;
   const cleanUrl = publicPageUrl(url || '');
-  if (!cleanUrl || !/^https?:/i.test(cleanUrl)) return;
+  if (!cleanUrl || !/^https?:/i.test(cleanUrl) || isSensitiveCallbackUrl(cleanUrl)) return;
+  const publish = async () => {
+    try {
+      const base = serverSync.baseUrl.replace(/\/+$/, '');
+      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` };
+      const listed = await businessFetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, { headers, signal: AbortSignal.timeout(4000) });
+      const list = listed.ok ? await listed.json() : null;
+      const tab = Array.isArray(list?.shared_tabs) ? list.shared_tabs.find((x) => x?.shared_tab_id === win.sharedTabId) : null;
+      if (!tab || Number(tab.generation || 0) !== Number(win.sharedGeneration || 0)) return;
+      if (publicPageUrl(tab.canonical_url || '') === cleanUrl) return;
+      const published = await businessFetch(`${base}/api/cobrowser/shared_tabs/navigate`, {
+        method: 'POST', headers,
+        body: JSON.stringify({ shared_tab_id: win.sharedTabId, generation: tab.generation,
+          base_revision: tab.canonical_revision, url: cleanUrl, source: 'explicit', device_id: selfExecutorId }), signal: AbortSignal.timeout(4000),
+      });
+      // A navigation may still proceed locally when the network is unavailable,
+      // but do not make a rejected v2 write indistinguishable from a successful
+      // cross-device publication.  URLs deliberately stay out of diagnostics.
+      if (!published.ok) console.warn('[shared-tab] canonical publish rejected', { status: published.status, tab: win.sharedTabId });
+    } catch (_e) { /* navigation is local even if publication races/fails */ }
+  };
+  win._sharedPublishChain = (win._sharedPublishChain || Promise.resolve()).then(publish, publish);
+  return win._sharedPublishChain;
+}
+
+async function acceptSharedOpenAfterLocalClose(tabId, generation, conversationId, expectedInstanceId = "") {
+  if (Number(locallyClosedSharedTabs.get(tabId) || 0) !== Number(generation || 0)) return { accepted: true, canonicalUrl: "" };
+  if (!syncEnabled()) return { accepted: false, canonicalUrl: "" };
   try {
     const base = serverSync.baseUrl.replace(/\/+$/, '');
-    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` };
-    const listed = await businessFetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, { headers, signal: AbortSignal.timeout(4000) });
-    const list = listed.ok ? await listed.json() : null;
-    const tab = Array.isArray(list?.shared_tabs) ? list.shared_tabs.find((x) => x?.shared_tab_id === win.sharedTabId) : null;
-    if (!tab || Number(tab.generation || 0) !== Number(win.sharedGeneration || 0)) return;
-    const published = await businessFetch(`${base}/api/cobrowser/shared_tabs/navigate`, {
-      method: 'POST', headers,
-      body: JSON.stringify({ shared_tab_id: win.sharedTabId, generation: tab.generation,
-        base_revision: tab.canonical_revision, url: cleanUrl, source: 'explicit', device_id: selfExecutorId }), signal: AbortSignal.timeout(4000),
+    const res = await businessFetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(conversationId || '')}`, {
+      headers: { Authorization: `Bearer ${serverSync.token}` }, signal: AbortSignal.timeout(4000),
     });
-    // A navigation may still proceed locally when the network is unavailable,
-    // but do not make a rejected v2 write indistinguishable from a successful
-    // cross-device publication.  URLs deliberately stay out of diagnostics.
-    if (!published.ok) console.warn('[shared-tab] canonical publish rejected', { status: published.status, tab: win.sharedTabId });
-  } catch (_e) { /* navigation is local even if publication races/fails */ }
+    const data = res.ok ? await res.json() : null;
+    const tab = data?.shared_tabs?.find((row) => row?.shared_tab_id === tabId && Number(row.generation || 0) === Number(generation || 0));
+    const row = (tab?.instances || []).find((item) => item?.device_id === selfExecutorId);
+    if (!row) return { accepted: false, canonicalUrl: "" };
+    if (expectedInstanceId && row.instance_id && String(row.instance_id) !== String(expectedInstanceId)) {
+      return { accepted: false, canonicalUrl: "" };
+    }
+    locallyClosedSharedTabs.delete(tabId);
+    return { accepted: true, canonicalUrl: String(tab?.canonical_url || "") };
+  } catch { return { accepted: false, canonicalUrl: "" }; }
 }
 
 /** 全局组（__global__，无对话上下文的调用归到这里）不属于任何对话，不进服务端对话索引。
@@ -4180,8 +4230,8 @@ function buildPageContextMenu(win, params) {
   // accelerator 仅作**右侧快捷键提示**（弹出菜单不注册快捷键，registerAccelerator:false 显式声明）；
   // 实际按键由 Chromium 在页面里处理（Alt+←/→ 导航、Ctrl+C/V/X/A 编辑本就生效），这里只是显示对齐浏览器习惯。
   const t = [
-    { label: "后退", accelerator: "Alt+Left", registerAccelerator: false, enabled: !!canBack, click: () => { try { nav ? nav.goBack() : wc.goBack(); } catch (_e) {} } },
-    { label: "前进", accelerator: "Alt+Right", registerAccelerator: false, enabled: !!canFwd, click: () => { try { nav ? nav.goForward() : wc.goForward(); } catch (_e) {} } },
+    { label: "后退", accelerator: "Alt+Left", registerAccelerator: false, enabled: !!canBack, click: () => { try { if (win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); } nav ? nav.goBack() : wc.goBack(); } catch (_e) {} } },
+    { label: "前进", accelerator: "Alt+Right", registerAccelerator: false, enabled: !!canFwd, click: () => { try { if (win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); } nav ? nav.goForward() : wc.goForward(); } catch (_e) {} } },
     { label: "重新加载", accelerator: "CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, false) },
     { label: "强制重新加载（忽略缓存）", accelerator: "Shift+CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, true) },
   ];
@@ -4696,10 +4746,16 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // but the automatic redirect sequence which follows cannot overwrite it.
     const type = String(input?.type || event?.type || '');
     const key = String(input?.key || '');
-    if (type === 'mouseDown' || (type === 'keyDown' && key === 'Enter')) win._sharedGestureBudget = true;
+    if (type === 'mouseDown' || (type === 'keyDown' && key === 'Enter')) {
+      win._sharedGestureBudget = true;
+      win._sharedGestureAt = nowMs();
+    }
   };
   wc.on('before-input-event', humanInput);
   wc.on('before-mouse-event', humanInput);
+  wc.on('did-redirect-navigation', (details) => {
+    if (details?.isMainFrame === true) clearSharedGestureBudget(win);
+  });
   bindHistory(wc, { store: browserHistory, tab: win.id, source: () => win._historySource,
     allowed: () => win.recordHistory !== false && !isDefaultPageWindow(win) && win.navigation.historyAllowed() });
   wc.on("page-title-updated", onNav);
@@ -4729,12 +4785,19 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     broadcastWindowConvs(id);
   });
   wc.on("did-navigate", (_e, navUrl) => {
+    // Once a top-level document commits, any unconsumed gesture budget from
+    // the previous document (e.g. a sensitive callback skipped by the gate)
+    // must not leak into automatic pushState/replaceState on the new page.
+    clearSharedGestureBudget(win);
     const u = String(navUrl || "");
     if (!u || u.startsWith("about:")) return; // about:blank 上没有页面脚本，无需注入
     if (win._newDocScriptsAt > 0 && win._lastNavStartAt >= win._newDocScriptsAt) return; // 注册在先，CDP 已覆盖
     void injectNewDocumentScriptsLate(win, u);
   });
-  wc.on("did-navigate-in-page", onNav);
+  wc.on("did-navigate-in-page", (_e, navUrl, isMainFrame) => {
+    onNav();
+    if (isMainFrame) void publishSharedCanonicalFromGesture(win, navUrl);
+  });
   wc.on("did-navigate-in-page", () => wc.send("browser:requestIcons"));
   wc.on("did-start-loading", () => {
     win.documentLoading = win._bootstrapDone ? !!win.navigation.snapshot().loading : wc.isLoadingMainFrame();
@@ -4990,6 +5053,8 @@ function openFromNewtab(win, url, origin = "user", conversationId = win.ownerCon
   // the publisher, making the eventual will-navigate (and redirects) a no-op.
   if (win?.sharedTabId) {
     win._sharedGestureBudget = true;
+    win._sharedGestureAt = nowMs();
+    promoteSharedDefaultWindow(win);
     void publishSharedCanonicalFromGesture(win, url);
     void requestNavigation(win, url);
     return win;
@@ -5023,6 +5088,9 @@ function requestNavigation(win, url, { restore = false } = {}) {
   if (isDefaultPageWindow(win) && !win.sharedTabId && normalizeUrl(url) !== homePageUrl()) {
     const child = openFromNewtab(win, url);
     return child._bootstrap || Promise.resolve();
+  }
+  if (win?.sharedTabId && normalizeUrl(url) !== homePageUrl()) {
+    promoteSharedDefaultWindow(win);
   }
   if (!win._bootstrapDone) {
     win._pendingNavUrl = String(url || "");
@@ -7910,15 +7978,25 @@ async function runCommand(command, a, gkey, ctx) {
         // Canonical fanout is programmatic: it deliberately has no gesture
         // budget, so receiving a revision can never echo it back to the server.
         const targetUrl = String(a.url || "");
-        if (targetUrl && publicPageUrl(existing.webContents.getURL() || "") !== publicPageUrl(targetUrl)) {
+        if (targetUrl && publicPageUrl(normalizeUrl(targetUrl)) !== HOME_URL) {
+          promoteSharedDefaultWindow(existing, a.instanceId);
+        }
+        const currentUrl = publicPageUrl(existing.view.webContents.getURL() || "");
+        const inFlightSame = existing.documentLoading && publicPageUrl(existing.requestedUrl || "") === publicPageUrl(targetUrl);
+        if (targetUrl && currentUrl !== publicPageUrl(targetUrl) && !inFlightSame) {
+          clearSharedGestureBudget(existing);
           void requestNavigation(existing, targetUrl);
         }
         attachWindowToConv(gkey, existing.id, { active: true, origin: ctx.origin });
         broadcastConvState(gkey);
         return { ok: true, id: existing.id, ...convWindowsPayload(conv) };
       }
+      const gate = await acceptSharedOpenAfterLocalClose(tabId, generation, a.ownerConversationId || gkey, a.instanceId);
+      if (!gate.accepted) {
+        return { ok: false, ignored: true, error: "stale shared-tab open after local close" };
+      }
       const win = ensureSession(instanceId, {
-        ownerConvId: String(a.ownerConversationId || gkey), url: String(a.url || HOME_URL),
+        ownerConvId: String(a.ownerConversationId || gkey), url: String(gate.canonicalUrl || a.url || HOME_URL),
         sharedTabId: tabId, sharedGeneration: generation, instanceId: String(a.instanceId || ""),
       });
       attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
@@ -7929,6 +8007,7 @@ async function runCommand(command, a, gkey, ctx) {
       const tabId = String(a.sharedTabId || "").trim();
       const generation = Number(a.generation || 0);
       if (!tabId || !generation) return { ok: false, error: "sharedtab.default requires identity" };
+      if (Number(locallyClosedSharedTabs.get(tabId) || 0) === generation) return { ok: false, ignored: true, error: "shared tab is locally closed" };
       const existing = [...windows.values()].find((w) => w.sharedTabId === tabId);
       if (existing) {
         attachWindowToConv(gkey, existing.id, { active: true, origin: ctx.origin });
@@ -7952,6 +8031,7 @@ async function runCommand(command, a, gkey, ctx) {
     case "sharedtab.reap": {
       const tabId = String(a.sharedTabId || "").trim();
       const generation = Number(a.generation || 0);
+      if (tabId && generation) locallyClosedSharedTabs.set(tabId, generation);
       let count = 0;
       for (const [wid, win] of [...windows]) {
         if (win.sharedTabId === tabId && Number(win.sharedGeneration || 0) <= generation) {
@@ -7973,6 +8053,7 @@ async function runCommand(command, a, gkey, ctx) {
         const tabId = String(row?.sharedTabId || "").trim();
         const generation = Number(row?.generation || 0);
         if (!tabId || !generation) continue;
+        locallyClosedSharedTabs.set(tabId, generation);
         for (const [wid, win] of [...windows]) {
           if (win.sharedTabId === tabId && Number(win.sharedGeneration || 0) <= generation) {
             destroyWindow(wid, { forget: false });
@@ -8286,7 +8367,7 @@ async function runCommand(command, a, gkey, ctx) {
         // An agent's direct navigate is an explicit command, unlike page-driven
         // redirects. Reuse the one-shot publisher; it still cannot publish any
         // redirect that follows this requested URL.
-        if (isAgent && win.sharedTabId) win._sharedGestureBudget = true;
+        if (isAgent && win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); }
         await requestNavigation(win, a.url);
       } else if (!win._bootstrapDone && win._bootstrap) {
         await win._bootstrap;
@@ -8295,9 +8376,11 @@ async function runCommand(command, a, gkey, ctx) {
         if (action && action !== "stop") await waitForIdle(win, a.timeout_ms);
       }
       if (action === "back") {
+        if (win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); }
         if (wc.navigationHistory && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
         else if (wc.canGoBack && wc.canGoBack()) wc.goBack();
       } else if (action === "forward") {
+        if (win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); }
         if (wc.navigationHistory && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
         else if (wc.canGoForward && wc.canGoForward()) wc.goForward();
       } else if (action === "reload") {

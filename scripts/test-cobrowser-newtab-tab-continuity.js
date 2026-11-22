@@ -5,35 +5,60 @@ const { app, BrowserWindow, ipcMain, webContents, nativeTheme } = require('elect
 const fs = require('node:fs'), path = require('node:path'), http = require('node:http');
 const assert = require('node:assert/strict');
 const profile = app.commandLine.getSwitchValue('user-data-dir');
-assert.ok(profile.startsWith('/tmp/flops-probe-'));
+assert.ok(/^\/(?:private\/)?tmp\/flops-probe-/.test(profile));
 app.setPath('userData', profile); app.setPath('sessionData', profile);
 Object.defineProperty(app, 'isPackaged', { value: true });
 const root = path.resolve(__dirname, '..');
 const Module = require('node:module');
 const { execFileSync } = require('node:child_process');
 const closeBaseline = process.env.PROBE_CLOSE === 'baseline';
-const baselineSource = file => execFileSync('git', ['show', `bc471ae:${file}`], { cwd: root, encoding: 'utf8' });
+const v2Baseline = process.env.PROBE_V2_BASELINE === '1';
+const baselineSource = (file, ref = 'bc471ae') => execFileSync('git', ['show', `${ref}:${file}`], { cwd: root, encoding: 'utf8' });
+// Isolated probes run without a Core daemon; route businessFetch directly to
+// the probe's local HTTP server instead of failing Core network initialization.
+const businessNetPath = require.resolve(path.join(root, 'main/businessNetwork.js'));
+require.cache[businessNetPath] = {
+  id: businessNetPath,
+  filename: businessNetPath,
+  loaded: true,
+  exports: {
+    installStartupGate() {},
+    initialize: async () => ({ version: 1, core_effective: false, saved: false, gui_effective: false }),
+    status: () => ({ version: 1, core_effective: false, saved: false, gui_effective: false }),
+    save: async () => ({ version: 1, core_effective: false, saved: false, gui_effective: false }),
+    requireReady() {},
+    businessFetch: (url, options) => fetch(url, options),
+    requestOptions: () => ({}),
+  },
+};
 const moduleFile = path.join(root, 'main/browserView.js');
 const probeModule = new Module(moduleFile, module);
 probeModule.filename = moduleFile; probeModule.paths = Module._nodeModulePaths(path.dirname(moduleFile));
 const restoreDelay = process.env.PROBE_RESTORE ? '\nconst install=installNewDocumentScripts; installNewDocumentScripts=async w=>{await new Promise(r=>setTimeout(r,1000));return install(w)};' : '';
-probeModule._compile((closeBaseline ? baselineSource('main/browserView.js') : fs.readFileSync(moduleFile, 'utf8')) + restoreDelay + '\nmodule.exports.probeWindows = windows;', moduleFile);
+const browserSource = closeBaseline ? baselineSource('main/browserView.js', 'bc471ae')
+  : v2Baseline ? baselineSource('main/browserView.js', 'HEAD')
+  : fs.readFileSync(moduleFile, 'utf8');
+probeModule._compile(browserSource + restoreDelay + '\nmodule.exports.probeWindows = windows;', moduleFile);
 const browser = probeModule.exports;
-const cid = 'bookmark-ui-probe', ctx = { origin: 'user', conversationId: cid };
+const cid = 'bookmark-ui-probe', executorId = process.env.PROBE_V2_CLIENT || cid;
+const ctx = { origin: 'user', conversationId: cid };
 const cmd = (command, args = {}) => browser.execCommand(command, args, ctx);
 const wait = ms => new Promise(r => setTimeout(r, ms));
-async function until(fn) { for (let i = 0; i < 150; i++) { if (await fn()) return; await wait(50); } throw Error('timeout'); }
+async function until(fn) { for (let i = 0; i < (process.env.PROBE_V2_CLIENT ? 600 : 300); i++) { if (await fn()) return; await wait(50); } throw Error('timeout'); }
 ipcMain.on('localSettings:hydrate', e => { e.returnValue = {}; });
 for (const [channel, value] of Object.entries({ 'app:getVersion': 'probe', 'core:settings:getCobrowserZoom': 1,
   'core:settings:getCobrowserWebApiGrants': [], 'core:settings:getCobrowserTrustedInsecureOrigins': [],
   'core:settings:getCobrowserDevtoolsEnhanced': false })) ipcMain.handle(channel, () => value);
 app.on('window-all-closed', () => {});
-setTimeout(() => app.exit(2), process.env.PROBE_REAL_SITES ? 240000 : 120000).unref();
+setTimeout(() => app.exit(2), process.env.PROBE_REAL_SITES || process.env.PROBE_V2_CLIENT ? 240000 : 120000).unref();
 let shell, server, base, serial = 0;
 let rejectNextOpen = false, legacyNextOpen = false;
 let rejectNextClose = false;
 const records = new Map(), events = [];
 app.whenReady().then(async () => {
+  if (process.env.PROBE_V2_BASE) {
+    base = process.env.PROBE_V2_BASE;
+  } else {
   server = http.createServer(async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
@@ -83,10 +108,12 @@ app.whenReady().then(async () => {
     res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(data));
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r)); base = `http://127.0.0.1:${server.address().port}`;
+  }
   const config = require('../config/webpack.config');
-  if (closeBaseline) {
+  if (closeBaseline || v2Baseline) {
+    const ref = closeBaseline ? 'bc471ae' : 'HEAD';
     const loader = path.join(profile, 'baseline-loader.cjs');
-    fs.writeFileSync(loader, `module.exports=function(){return require('node:child_process').execFileSync('git',['show','bc471ae:src/components/CobrowserPane.jsx'],{cwd:${JSON.stringify(root)},encoding:'utf8'})}`);
+    fs.writeFileSync(loader, `module.exports=function(){return require('node:child_process').execFileSync('git',['show',${JSON.stringify(`${ref}:src/components/CobrowserPane.jsx`)}],{cwd:${JSON.stringify(root)},encoding:'utf8'})}`);
     config.module = { ...config.module, rules: [...config.module.rules, { enforce:'pre', test:/CobrowserPane\.jsx$/, use:loader }] };
   }
   await new Promise((resolve, reject) => require('webpack')({ ...config, mode: 'development',
@@ -95,6 +122,7 @@ app.whenReady().then(async () => {
   fs.writeFileSync(path.join(profile, 'pane.html'), `<meta charset="utf-8"><div id="root"></div><script>window.__gapBase=${JSON.stringify(base)}</script><script src="pane.js"></script>`);
   shell = new BrowserWindow({ show: false, width: 1100, height: 650, webPreferences: {
     preload: path.join(root, 'bridge/preload.js'), sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+  if (process.env.PROBE_V2_CLIENT) shell.webContents.on('console-message', event => console.log('[renderer]', event.message));
   browser.configure({ getMainWindow: () => shell, app, appRoot: root }); browser.registerIpcHandlers(ipcMain);
   // A/B: omit the new ACK field to exercise the original renderer predicate.
   if (process.env.PROBE_OLD_PUBLICATION === '1') {
@@ -104,13 +132,148 @@ app.whenReady().then(async () => {
       return send(channel, payload);
     };
   }
-  await cmd('env.identify', { executorId: cid, serverBaseUrl: base, accessToken: 'isolated' });
-  await cmd('tab.new');
+  await cmd('env.identify', { executorId, serverBaseUrl: base, accessToken: 'isolated' });
+  if (!process.env.PROBE_V2_CLIENT) await cmd('tab.new');
   const ghostId = cid + ':win-eeeeeeeeeeeeeeee';
   if (process.env.PROBE_RESTORE) records.set(ghostId, { window_id:ghostId,executor_id:cid,owner_conversation_id:cid,url:base+'/with-icon-restored',title:'Saved site title' });
-  await shell.loadFile(path.join(profile, 'pane.html')); shell.showInactive();
+  await shell.loadFile(path.join(profile, 'pane.html'), process.env.PROBE_V2_CLIENT ? { query: { v2Client: executorId } } : undefined);
+  if (!process.env.PROBE_V2_CLIENT) shell.showInactive();
   const js = code => shell.webContents.executeJavaScript(code);
-  await until(() => js("document.querySelector('[data-cobrowser-tab].is-active') !== null"));
+  if (!process.env.PROBE_V2_CLIENT) await until(() => js("document.querySelector('[data-cobrowser-tab].is-active') !== null"));
+  if (process.env.PROBE_V2_CLIENT) {
+    const clickInPage = async (wc, selector) => {
+      await until(() => wc.executeJavaScript(`!!document.querySelector(${JSON.stringify(selector)})`));
+      const pt = await wc.executeJavaScript(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});el.scrollIntoView({block:'center',inline:'center'});const r=el.getBoundingClientRect();return{x:Math.max(1,Math.round(r.x+r.width/2)),y:Math.max(1,Math.round(r.y+r.height/2))}})()`);
+      wc.sendInputEvent({ type: 'mouseDown', ...pt, button: 'left', clickCount: 1 });
+      wc.sendInputEvent({ type: 'mouseUp', ...pt, button: 'left', clickCount: 1 });
+    };
+    const sharedWindow = async (expectedId = null) => {
+      const state = await cmd('get_state');
+      const row = state.tabs.find(t => expectedId ? t.sharedTabId === expectedId : !!t.sharedTabId);
+      return row ? { state, tab: row, win: browser.probeWindows.get(row.id) } : null;
+    };
+    // Phase 1: Click '+' then bookmark on A; B opens in the same shared tab.
+    if (executorId === 'v2-a') {
+      await until(() => js("!!document.querySelector('.browser-tab-new')"));
+      await js("document.querySelector('.browser-tab-new').click()");
+      await until(async () => (await cmd('get_state')).tabs.some(t => t.sharedTabId));
+      const shared = (await cmd('get_state')).tabs.find(t => t.sharedTabId);
+      const home = browser.probeWindows.get(shared.id).view.webContents;
+      await until(() => home.executeJavaScript("!!document.querySelector('.bookmark')"));
+      await home.executeJavaScript("document.querySelector('.bookmark').click()");
+    }
+    await until(async () => {
+      const cur = await sharedWindow();
+      return !!cur && cur.win?.view.webContents.getURL() === base + '/destination';
+    });
+    const first = await sharedWindow();
+    const tab = first.tab;
+    assert.equal(first.state.tabs.filter(t => t.sharedTabId).length, 1);
+    assert.equal(first.win.view.webContents.getURL(), base + '/destination');
+    assert.equal(first.win.special, '', 'shared tab promotes out of newtab after website navigation');
+    // Seed device-independent login state in each isolated profile.
+    await first.win.view.webContents.executeJavaScript(
+      `document.cookie='device_session=only-${executorId}; path=/'; localStorage.setItem('device_session','only-${executorId}'); true`
+    );
+    const report = (phase, extra = {}) => fetch(base + '/probe/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: executorId, phase, shared_tab_id: tab.sharedTabId, ...extra }) });
+    const reports = async () => (await (await fetch(base + '/probe/status')).json()).reports;
+    await report('ready', { url: base + '/destination', tabs: first.state.tabs.length });
+    await until(async () => (await reports())['v2-a:ready'] && (await reports())['v2-b:ready']);
+
+    // Phase 2a: Full-page link click inside opened page syncs URL to B.
+    if (executorId === 'v2-a') {
+      await clickInPage(first.win.view.webContents, '#next-link');
+    }
+    await until(async () => {
+      const cur = await sharedWindow(tab.sharedTabId);
+      return !!cur && cur.win?.view.webContents.getURL() === base + '/article/1';
+    });
+    {
+      const cur = await sharedWindow(tab.sharedTabId);
+      assert.equal(cur.state.tabs.filter(t => t.sharedTabId).length, 1);
+      const sessionVal = await cur.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')");
+      assert.equal(sessionVal, `only-${executorId}`, 'device-local session preserved across link navigation');
+      await report('link', { url: base + '/article/1', tabs: cur.state.tabs.length });
+    }
+    await until(async () => (await reports())['v2-a:link'] && (await reports())['v2-b:link']);
+
+    // Phase 2b: In-site SPA route (history.pushState) click syncs URL to B.
+    if (executorId === 'v2-a') {
+      const cur = await sharedWindow(tab.sharedTabId);
+      await clickInPage(cur.win.view.webContents, '#spa-link');
+    }
+    await until(async () => {
+      const cur = await sharedWindow(tab.sharedTabId);
+      return !!cur && cur.win?.view.webContents.getURL() === base + '/article/1/details';
+    });
+    {
+      const cur = await sharedWindow(tab.sharedTabId);
+      assert.equal(cur.state.tabs.filter(t => t.sharedTabId).length, 1);
+      await report('spa', { url: base + '/article/1/details', tabs: cur.state.tabs.length });
+    }
+    await until(async () => (await reports())['v2-a:spa'] && (await reports())['v2-b:spa']);
+
+    // Phase 2c: Sensitive OAuth callback & redirect stay local on A, never broadcast to B.
+    if (executorId === 'v2-a') {
+      const cur = await sharedWindow(tab.sharedTabId);
+      await clickInPage(cur.win.view.webContents, '#sensitive-link');
+      await until(async () => cur.win.view.webContents.getURL().includes('/oauth/callback?code=SECRET_OAUTH_CODE'));
+      await cur.win.view.webContents.executeJavaScript("localStorage.setItem('device_session','only-v2-a-logged-in'); true");
+      await wait(600);
+      await report('oauth', { url: cur.win.view.webContents.getURL() });
+      await until(async () => (await reports())['v2-b:oauth_checked']);
+    } else {
+      await until(async () => (await reports())['v2-a:oauth']);
+      await wait(400);
+      const cur = await sharedWindow(tab.sharedTabId);
+      assert.equal(cur.win.view.webContents.getURL(), base + '/article/1/details', 'sensitive OAuth callback never synced to B');
+      const sessionVal = await cur.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')");
+      assert.equal(sessionVal, 'only-v2-b', 'B retains independent login session');
+      await report('oauth_checked', { url: cur.win.view.webContents.getURL(), session: sessionVal });
+    }
+
+    // Phase 3: Local-only close on A does not affect B and is not reopened by late messages.
+    if (executorId === 'v2-a') {
+      await js(`(()=>{const target=document.querySelector('[data-cobrowser-tab].is-active');target.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:40,button:2}));return true})()`);
+      await until(() => js(`[...document.querySelectorAll('[role="menuitem"]')].some(el=>el.textContent.includes('仅关闭本机网页实体'))`));
+      await js(`[...document.querySelectorAll('[role="menuitem"]')].find(el=>el.textContent.includes('仅关闭本机网页实体')).click()`);
+      await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId));
+      await until(() => js("document.body.innerText.includes('此共享标签尚未在本机打开')"));
+      await wait(1800); // stale list, selection, canonical change and queued open all settle
+      assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId), false, 'late events do not resurrect A');
+      await report('closed', { tabs: (await cmd('get_state')).tabs.length });
+      await until(async () => (await reports())['v2-b:unaffected']);
+      await js(`[...document.querySelectorAll('button')].find(el=>el.textContent.includes('在本机打开')).click()`);
+      await until(async () => {
+        const current = await cmd('get_state'); const local = current.tabs.find(t => t.sharedTabId === tab.sharedTabId);
+        return !!local && browser.probeWindows.get(local.id)?.view.webContents.getURL() === base + '/destination?after-close=1';
+      });
+      const reopened = await sharedWindow(tab.sharedTabId);
+      const sessionVal = await reopened.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')");
+      assert.equal(sessionVal, 'only-v2-a-logged-in', 'A preserves its own device-local login across local close/reopen');
+    } else {
+      await until(async () => (await reports())['v2-a:closed']);
+      await until(async () => {
+        const current = await cmd('get_state'); const local = current.tabs.find(t => t.sharedTabId === tab.sharedTabId);
+        return !!local && browser.probeWindows.get(local.id)?.view.webContents.getURL() === base + '/destination?after-close=1';
+      });
+      assert.equal((await cmd('get_state')).tabs.filter(t => t.sharedTabId === tab.sharedTabId).length, 1);
+      const stillB = await sharedWindow(tab.sharedTabId);
+      const sessionVal = await stillB.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')");
+      assert.equal(sessionVal, 'only-v2-b', 'B session stays independent after A local close');
+      await report('unaffected', { tabs: (await cmd('get_state')).tabs.length, session: sessionVal });
+      await until(async () => (await reports())['v2-a:final']);
+    }
+    const finalState = await cmd('get_state');
+    const finalTab = finalState.tabs.find(t => t.sharedTabId === tab.sharedTabId);
+    assert.ok(finalTab);
+    assert.equal(browser.probeWindows.get(finalTab.id).view.webContents.getURL(), base + '/destination?after-close=1');
+    await report('final', { url: base + '/destination?after-close=1', tabs: finalState.tabs.length });
+    console.log(JSON.stringify({ v2: true, device: executorId, sharedTabId: tab.sharedTabId,
+      url: base + '/destination?after-close=1', tabs: finalState.tabs.length }));
+    browser.destroyAll(); shell.destroy(); await wait(100); app.exit(0); return;
+  }
   if (process.env.PROBE_RESTORE) {
     await until(()=>js(`!!document.querySelector('[data-cobrowser-tab="${ghostId}"]')`));
     assert.equal(browser.probeWindows.has('win-eeeeeeeeeeeeeeee'),false);

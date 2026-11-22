@@ -128,7 +128,11 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
   on('did-navigate-in-page', (_e, url, main) => {
     if (!enabled() || main !== true || navigationFailure(state) || externalProtocol(url)) return;
     documentEpoch++; abandonAutomaticChain();
-    state.requestedUrl = url; state.finalUrl = url; state.lastCommittedUrl = url; emit();
+    state.requestedUrl = url; state.finalUrl = url; state.lastCommittedUrl = url;
+    if (state.status === 'loading' && matches(state.sequence, url)) {
+      committed = true; state.status = 'loaded'; state.loading = false;
+    }
+    emit();
   });
   on('did-finish-load', () => { if (enabled()) loaded(state.sequence); });
   on('did-stop-loading', () => {

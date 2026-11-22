@@ -10,6 +10,7 @@ import useBrowserTabEdgeFade from '../lib/useBrowserTabEdgeFade';
 import { projectInsertions } from "../../main/cobrowserTabOrder.js";
 import { selectionRestoreTarget } from "../../main/cobrowserSelectionRestore.js";
 import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
+import { isSensitiveCallbackUrl } from "../../main/cobrowserSharedNavigation.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig, Volume2, VolumeX } from "lucide-react";
@@ -296,6 +297,7 @@ function OrdinaryCobrowserPane({
   // single-flight per conversation; opening an existing local instance has a
   // separate key and remains independently retryable.
   const sharedOpenRequestsRef = useRef(createSharedOpenGate());
+  const locallyClosedSharedTabsRef = useRef(new Map()); // sharedTabId -> generation
   const sharedMigrationAttemptedRef = useRef(new Set());
   const sharedSelectionIntentRef = useRef(0);
   // A list refresh commonly changes object identities.  Remembering the exact
@@ -307,6 +309,7 @@ function OrdinaryCobrowserPane({
     // before exposing the next conversation's rail.
     sharedSelectionIntentRef.current += 1;
     appliedSharedSelectionRef.current = "";
+    locallyClosedSharedTabsRef.current.clear();
     if (sharedDeleteJobRef.current) sharedDeleteJobRef.current.cancelled = true;
     setSharedTabs([]); setSharedTabsFetchedFor(""); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedDeleteJob(null); setSharedPreview("");
   }, [conversationId]);
@@ -1926,6 +1929,11 @@ function OrdinaryCobrowserPane({
       });
       const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error("rejected");
+      if (shared?.shared_tab_id) {
+        const nextShared = data?.shared_tab || shared;
+        locallyClosedSharedTabsRef.current.delete(shared.shared_tab_id);
+        appliedSharedSelectionRef.current = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${nextShared.canonical_revision || 0}:${nextShared.canonical_url || ""}:restore:`;
+      }
       setSharedChoice(null);
       // Creation is a human selection as well as an instance request.  Apply
       // the server's CAS result immediately; the inbox event carries it to the
@@ -1935,7 +1943,7 @@ function OrdinaryCobrowserPane({
       await fetchSharedTabs();
     } catch { setCmdError("本机打开共享标签失败。 "); }
     finally { sharedOpenRequestsRef.current.end(requestKey); }
-  }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostSharedTabs, conversationId, fetchSharedTabs]);
+  }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostSharedTabs, conversationId, sharedSelection.shared_tab_id, sharedSelection.revision, fetchSharedTabs]);
 
   const deleteSharedTabs = useCallback(async (rows) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
@@ -2013,18 +2021,39 @@ function OrdinaryCobrowserPane({
   const closeSharedLocalInstance = useCallback(async (shared) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
+    const tabId = String(shared?.shared_tab_id || "");
+    const generation = Number(shared?.generation || 0);
+    if (!tabId || !generation) return;
+    // Mark local-only close BEFORE awaiting the server response so an early
+    // cobrowser_shared_tabs_changed inbox refresh cannot race in and reopen
+    // this device before sharedtab.reap completes.  Strip localDeviceId from
+    // the card snapshot immediately so the "在本机打开" card renders even if a
+    // stale pre-close snapshot arrives.
+    const stripLocal = (row) => ({
+      ...row,
+      instances: (row?.instances || []).filter((item) => item?.device_id !== localDeviceId),
+    });
+    locallyClosedSharedTabsRef.current.set(tabId, generation);
+    if (sharedSelection.shared_tab_id === tabId) setSharedChoice(stripLocal(shared));
     try {
       const res = await fetch(`${base}/api/cobrowser/shared_tabs/instances/close`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-        body: JSON.stringify({ shared_tab_id: shared.shared_tab_id, generation: shared.generation, device_id: localDeviceId }),
+        body: JSON.stringify({ shared_tab_id: tabId, generation, device_id: localDeviceId }),
       });
+      const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error("rejected");
       // Reap only the local instance. This action never calls open/activate.
-      await sendCmdTo(localDeviceId, "sharedtab.reap", { sharedTabId: shared.shared_tab_id, generation: shared.generation });
-      setSharedChoice(shared);
+      await sendCmdTo(localDeviceId, "sharedtab.reap", { sharedTabId: tabId, generation });
+      if (sharedSelection.shared_tab_id === tabId) {
+        setSharedChoice(stripLocal(data?.shared_tab || shared));
+      }
       await fetchSharedTabs();
-    } catch { setCmdError("仅关闭本机网页失败。 "); }
-  }, [session?.server_base_url, session?.access_token, localDeviceId, sendCmdTo, fetchSharedTabs]);
+    } catch {
+      locallyClosedSharedTabsRef.current.delete(tabId);
+      setSharedChoice((prev) => (prev?.shared_tab_id === tabId ? null : prev));
+      setCmdError("仅关闭本机网页失败。 ");
+    }
+  }, [session?.server_base_url, session?.access_token, localDeviceId, sharedSelection.shared_tab_id, sendCmdTo, fetchSharedTabs]);
 
   const selectSharedTab = useCallback((shared) => {
     updateSharedSelection(shared.shared_tab_id);
@@ -2033,6 +2062,33 @@ function OrdinaryCobrowserPane({
   useEffect(() => {
     const shared = sharedTabs.find((row) => row.shared_tab_id === sharedSelection.shared_tab_id);
     if (!shared) { appliedSharedSelectionRef.current = ""; setSharedChoice(null); return; }
+    // "仅关闭本机" is an explicit presentation choice.  Server snapshots can
+    // legitimately arrive out of order (including a queued pre-close instance
+    // list or subsequent peer canonical navigation), but none of them may
+    // silently undo that choice.  Keep the selected shared identity as a
+    // preview card until this user explicitly clicks "在本机打开".
+    const markedLocallyClosed =
+      Number(locallyClosedSharedTabsRef.current.get(shared.shared_tab_id) || 0) === Number(shared.generation || 0);
+    const locallyClosed = markedLocallyClosed || (
+      sharedChoice?.shared_tab_id === shared.shared_tab_id &&
+      !tabs.some((tab) => tab?.sharedTabId === shared.shared_tab_id)
+    );
+    if (locallyClosed) {
+      const sanitized = {
+        ...shared,
+        instances: (shared.instances || []).filter((row) => row?.device_id !== localDeviceId),
+      };
+      setSharedChoice((prev) => {
+        if (prev && prev.shared_tab_id === sanitized.shared_tab_id &&
+            prev.canonical_revision === sanitized.canonical_revision &&
+            prev.canonical_url === sanitized.canonical_url &&
+            JSON.stringify(prev.instances || []) === JSON.stringify(sanitized.instances || [])) {
+          return prev;
+        }
+        return sanitized;
+      });
+      return;
+    }
     const selection = sharedTabSelection(shared, localDeviceId, tabs);
     // Selection identity normally stays stable across navigation.  Canonical
     // metadata is a separate stream, so it must participate in the apply key:
@@ -2062,7 +2118,8 @@ function OrdinaryCobrowserPane({
       setSharedChoice(null);
       void openSharedTabHere(shared);
     }
-  }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision, localDeviceId, tabs, sendCmd, openSharedTabHere]);
+  }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision, sharedChoice?.shared_tab_id,
+      localDeviceId, tabs, sendCmd, openSharedTabHere]);
 
   /** 默认页只创建对话 meta，不绑定设备、也不由服务端推向某台执行端。
    * 当前查看端按需在本机恢复；无本机能力仍可保留标签，不能借用远端来冒充本机默认页。 */
@@ -2468,8 +2525,9 @@ function OrdinaryCobrowserPane({
     // 而 ChatTab 是 display:none 隐藏、不卸载 —— 切到设置页时 paneActive 依然为真，原生视图
     // 就那么浮在设置页上面。改判「锚点此刻真的画在屏幕上吗」，设置页/项目工作区/docs/
     // 面板收起 全部一次覆盖，将来新增的顶层界面也不用回来补判断。
-    const wantVisible = !!paneActive && !isCross && presence.onScreen && !yieldViewport;
-    browser.setVisible(wantVisible, conversationId, "pane", yieldViewport ? `yield:${stillReason}` : "presence");
+    const showingSharedChoice = !!(sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId));
+    const wantVisible = !!paneActive && !isCross && presence.onScreen && !yieldViewport && !showingSharedChoice;
+    browser.setVisible(wantVisible, conversationId, "pane", yieldViewport ? `yield:${stillReason}` : showingSharedChoice ? "shared-choice" : "presence");
     let frame = 0;
     if (wantVisible) {
       frame = requestAnimationFrame(() => {
@@ -2485,7 +2543,7 @@ function OrdinaryCobrowserPane({
     };
     // Selection is applied by the main process before its broadcast. Renewing
     // this lease on activeId would hide that freshly selected page for a frame.
-  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, sendBounds, refreshState]);
+  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, sharedChoice, localDeviceId, sendBounds, refreshState]);
 
   // 锚点尺寸/位置变化（含分隔条拖拽引起的 shell 宽度变化）→ 重新 setBounds。
   useEffect(() => {
@@ -2834,7 +2892,7 @@ function OrdinaryCobrowserPane({
       // Address-bar submit is an unambiguous explicit user navigation. Browser
       // redirects that follow it are observed only as local instance state and
       // do not issue another publication.
-      if (activeTab?.sharedTabId) {
+      if (activeTab?.sharedTabId && !isSensitiveCallbackUrl(url)) {
         const shared = sharedTabs.find((row) => row.shared_tab_id === activeTab.sharedTabId);
         const base = String(session?.server_base_url || "").replace(/\/+$/, "");
         const tok = String(session?.access_token || "").trim();
@@ -2845,7 +2903,7 @@ function OrdinaryCobrowserPane({
         }).then(() => fetchSharedTabs()).catch(() => {});
       }
     },
-    [sendCmd, activeTab, sharedTabs, session?.server_base_url, session?.access_token, fetchSharedTabs],
+    [sendCmd, activeTab, sharedTabs, session?.server_base_url, session?.access_token, localDeviceId, fetchSharedTabs],
   );
 
   /** 把某个标签页引用进对话。
