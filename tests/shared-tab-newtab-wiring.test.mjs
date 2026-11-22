@@ -120,3 +120,21 @@ test('shared-choice preview fills backdrop with cover + gaussian blur and center
   assert.ok(choice.indexOf('此共享标签尚未在本机打开') < choice.indexOf('cobrowser-shared-choice__actions'));
   assert.doesNotMatch(choice, /删除共享标签|<Globe|<h[1-6]/);
 });
+
+test('live remote canvas routes both VP9 and JPEG through containedFrameRect, redraws on resize, and maps input via canvasPointToPage', () => {
+  const css = source('src/app.css');
+  const canvasCss = css.slice(css.indexOf('.cobrowser-remote-canvas {'), css.indexOf('.cobrowser-shared-choice {'));
+  assert.match(canvasCss, /position:\s*absolute;[\s\S]*inset:\s*0;/);
+  const videoIdx = pane.indexOf('const video = createRelayVideoDecoder(');
+  const videoBlock = pane.slice(videoIdx, pane.indexOf('});', videoIdx) + 3);
+  assert.match(videoBlock, /presentRemoteFrame\(/);
+  assert.doesNotMatch(videoBlock, /canvas\.width\s*!==\s*frame\.displayWidth/);
+  const jpegIdx = pane.indexOf('img.onload = () => {');
+  const jpegBlock = pane.slice(jpegIdx, pane.indexOf('img.src =', jpegIdx));
+  assert.match(jpegBlock, /presentRemoteFrame\(/);
+  assert.match(pane, /const renderRemoteFrame = useCallback\([\s\S]*containedFrameRect\(rect\.width,\s*rect\.height,\s*f\.imgW,\s*f\.imgH\)/);
+  assert.match(pane, /new ResizeObserver\(\(\)\s*=>\s*\{\s*renderRemoteFrame\(\);/);
+  const mapIdx = pane.indexOf('const canvasToPage = useCallback(');
+  const mapBlock = pane.slice(mapIdx, pane.indexOf('const onCanvasClick =', mapIdx));
+  assert.match(mapBlock, /canvasPointToPage\(/);
+});

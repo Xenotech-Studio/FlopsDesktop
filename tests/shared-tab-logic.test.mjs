@@ -69,6 +69,12 @@ test('contain geometry and input mapping share the same letterbox', () => {
   assert.deepEqual(content, { x: 0, y: 25, width: 100, height: 50, scale: 0.5 });
   assert.deepEqual(canvasPointToPage({ x: 50, y: 50 }, { left: 0, top: 0, width: 100, height: 100 }, { content, imgW: 200, imgH: 100, cssW: 200, cssH: 100 }), { x: 100, y: 50 });
   assert.equal(canvasPointToPage({ x: 50, y: 10 }, { left: 0, top: 0, width: 100, height: 100 }, { content, imgW: 200, imgH: 100, cssW: 200, cssH: 100 }), null);
+  // Stale cached content from a pre-resize box must recompute against the live rect.
+  const resized = { left: 10, top: 20, width: 400, height: 100 }; // 200x100 frame fits 200x100 centered at x=[100..300]
+  assert.equal(canvasPointToPage({ x: 60, y: 70 }, resized, { content, boxW: 100, boxH: 100, imgW: 200, imgH: 100, cssW: 200, cssH: 100 }), null);
+  assert.deepEqual(canvasPointToPage({ x: 210, y: 70 }, resized, { content, boxW: 100, boxH: 100, imgW: 200, imgH: 100, cssW: 200, cssH: 100 }), { x: 100, y: 50 });
+  // Empty/cleared frame never dispatches input.
+  assert.equal(canvasPointToPage({ x: 50, y: 50 }, { left: 0, top: 0, width: 100, height: 100 }, { cssW: 0, cssH: 0, imgW: 0, imgH: 0, content: null }), null);
 });
 test('private mode never enters the shared path', () => {
   assert.equal(mayEnterSharedPath({ privateMode: true, localV2: true }), false);

@@ -70,10 +70,26 @@ export function containedFrameRect(boxW, boxH, frameW, frameH) {
 }
 
 export function canvasPointToPage(point, rect, frame) {
-  const content = frame.content || containedFrameRect(rect.width, rect.height, frame.imgW || frame.cssW, frame.imgH || frame.cssH);
+  if (!point || !rect || !frame) return null;
+  const bw = Number(rect.width) || 0, bh = Number(rect.height) || 0;
+  const frameW = Number(frame.imgW) || Number(frame.cssW) || 0;
+  const frameH = Number(frame.imgH) || Number(frame.cssH) || 0;
+  const cssW = Number(frame.cssW) || frameW;
+  const cssH = Number(frame.cssH) || frameH;
+  if (bw <= 0 || bh <= 0 || frameW <= 0 || frameH <= 0 || cssW <= 0 || cssH <= 0) return null;
+  const boxMatches = !!frame.content && (
+    frame.boxW == null || frame.boxH == null
+      ? Math.abs((frame.content.x * 2 + frame.content.width) - bw) <= 0.5
+        && Math.abs((frame.content.y * 2 + frame.content.height) - bh) <= 0.5
+      : Math.abs(frame.boxW - bw) <= 0.5 && Math.abs(frame.boxH - bh) <= 0.5
+  );
+  const content = boxMatches ? frame.content : containedFrameRect(bw, bh, frameW, frameH);
   const x = point.x - rect.left, y = point.y - rect.top;
   if (x < content.x || y < content.y || x > content.x + content.width || y > content.y + content.height) return null;
-  return { x: Math.round(((x - content.x) / content.width) * frame.cssW), y: Math.round(((y - content.y) / content.height) * frame.cssH) };
+  return {
+    x: Math.max(0, Math.min(cssW, Math.round(((x - content.x) / content.width) * cssW))),
+    y: Math.max(0, Math.min(cssH, Math.round(((y - content.y) / content.height) * cssH))),
+  };
 }
 
 export function mayEnterSharedPath({ privateMode, localV2 }) {

@@ -26,7 +26,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { acceptSharedTabSelection, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
+import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
 
 let relayTimingSequence = 0;
 
@@ -474,9 +474,10 @@ function OrdinaryCobrowserPane({
   const crossOffline = isCross && !routing?.targetOnline;
   const anchorRef = useRef(null);
   const canvasRef = useRef(null);
+  const frameBufferRef = useRef(null);
   const relayBusyRef = useRef(false);
   const relayStatsRef = useRef(createRelayStats());
-  const lastFrameRef = useRef({ cssW: 0, cssH: 0, imgW: 0, imgH: 0, content: null });
+  const lastFrameRef = useRef({ cssW: 0, cssH: 0, imgW: 0, imgH: 0, content: null, boxW: 0, boxH: 0 });
 
   // 跨机中继 RPC：POST /api/cobrowser/exec，经 server 转发到**指定** executor 的浏览器（非 LLM 路径）。
   const relayTo = useCallback(
@@ -2653,6 +2654,100 @@ function OrdinaryCobrowserPane({
     if (paneActive) requestAnimationFrame(sendBounds);
   }, [reflowSignal, paneActive, sendBounds]);
 
+  const renderRemoteFrame = useCallback(() => {
+    const canvas = canvasRef.current;
+    const buf = frameBufferRef.current;
+    const f = lastFrameRef.current;
+    if (!canvas || !buf || !f.imgW || !f.imgH || buf.width !== f.imgW || buf.height !== f.imgH) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
+    const pixelW = Math.max(1, Math.round(rect.width * dpr));
+    const pixelH = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== pixelW) canvas.width = pixelW;
+    if (canvas.height !== pixelH) canvas.height = pixelH;
+    const content = containedFrameRect(rect.width, rect.height, f.imgW, f.imgH);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(pixelW / rect.width, 0, 0, pixelH / rect.height, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    ctx.drawImage(buf, content.x, content.y, content.width, content.height);
+    f.content = content;
+    f.boxW = rect.width;
+    f.boxH = rect.height;
+  }, []);
+
+  const presentRemoteFrame = useCallback((source, rawFrameW, rawFrameH, rawCssW, rawCssH) => {
+    const frameW = Math.round(Number(rawFrameW) || 0);
+    const frameH = Math.round(Number(rawFrameH) || 0);
+    if (!source || frameW < 1 || frameH < 1) return;
+    let buf = frameBufferRef.current;
+    if (!buf) {
+      buf = document.createElement("canvas");
+      frameBufferRef.current = buf;
+    }
+    if (buf.width !== frameW) buf.width = frameW;
+    if (buf.height !== frameH) buf.height = frameH;
+    const bctx = buf.getContext("2d");
+    if (!bctx) return;
+    bctx.setTransform(1, 0, 0, 1, 0, 0);
+    bctx.clearRect(0, 0, frameW, frameH);
+    bctx.drawImage(source, 0, 0, frameW, frameH);
+    lastFrameRef.current = {
+      cssW: Number(rawCssW) || frameW,
+      cssH: Number(rawCssH) || frameH,
+      imgW: frameW,
+      imgH: frameH,
+      content: null,
+      boxW: 0,
+      boxH: 0,
+    };
+    renderRemoteFrame();
+  }, [renderRemoteFrame]);
+
+  const clearRemoteCanvas = useCallback(() => {
+    lastFrameRef.current = { cssW: 0, cssH: 0, imgW: 0, imgH: 0, content: null, boxW: 0, boxH: 0 };
+    if (frameBufferRef.current) {
+      frameBufferRef.current.width = 0;
+      frameBufferRef.current.height = 0;
+    }
+    const c = canvasRef.current;
+    if (c) {
+      try {
+        const ctx = c.getContext("2d");
+        if (ctx) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, c.width, c.height);
+        }
+      } catch (_e) {}
+    }
+  }, []);
+
+  const remoteCanvasActive = isCross && !showingSharedChoice;
+
+  // 远端画布随视口尺寸 / 分隔条拖拽 / DPR 变化重绘，静止页 resize 时也不会被 CSS 拉伸。
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!remoteCanvasActive || !canvas) return undefined;
+    renderRemoteFrame();
+    const ro = new ResizeObserver(() => {
+      renderRemoteFrame();
+    });
+    ro.observe(canvas);
+    const onWinResize = () => renderRemoteFrame();
+    window.addEventListener("resize", onWinResize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", onWinResize);
+    };
+  }, [remoteCanvasActive, renderRemoteFrame]);
+
+  useEffect(() => {
+    if (remoteCanvasActive && paneActive) requestAnimationFrame(renderRemoteFrame);
+  }, [reflowSignal, remoteCanvasActive, paneActive, renderRemoteFrame]);
+
   /** 跨机看画面：推流（frame.start/next/stop）+ canvas 绘制，并从帧结果同步标签条/接管态。
    *
    *  老做法是 `frame.grab` 定时轮询（180ms 一发、单发在途守卫）。真正的瓶颈不在那个间隔，而在
@@ -2692,8 +2787,7 @@ function OrdinaryCobrowserPane({
               if (hasNavigationStatus(active.navigation)) {
                 pageUnavailable = true; pixelEpoch++; video.reset();
                 setRelayConnected(true);
-                const c = canvasRef.current;
-                if (c) c.getContext('2d').clearRect(0, 0, c.width, c.height);
+                clearRemoteCanvas();
               }
             }
           }
@@ -2711,13 +2805,15 @@ function OrdinaryCobrowserPane({
     let pageUnavailable = false;
     const video = createRelayVideoDecoder((frame, packet, decodeMs) => {
       if (stopped || pageUnavailable || !canvasRef.current) return;
-      const canvas = canvasRef.current;
-      if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth;
-      if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight;
-      canvas.getContext("2d").drawImage(frame, 0, 0);
+      presentRemoteFrame(
+        frame,
+        frame.displayWidth || frame.codedWidth,
+        frame.displayHeight || frame.codedHeight,
+        packet.cssW,
+        packet.cssH,
+      );
       stats.frames++;
       stats.decodeMs = decodeMs;
-      lastFrameRef.current = { cssW: packet.cssW, cssH: packet.cssH, imgW: frame.displayWidth, imgH: frame.displayHeight };
     });
     /** 已绘制的最大 seq：两条 next 并发时乱序到达，旧帧直接丢。 */
     let drawnSeq = 0;
@@ -2745,35 +2841,24 @@ function OrdinaryCobrowserPane({
       // 远端该对话没有活窗口：主进程如实回报 empty（不再凭空造 about:blank 来截图）。
       // 清掉画布，避免停留在上一台设备的残帧上。
       setRemoteEmpty(!!r.empty);
-      if ((r.empty || r.pageUnavailable) && canvasRef.current) {
-        try {
-          const c = canvasRef.current;
-          c.getContext("2d").clearRect(0, 0, c.width, c.height);
-        } catch (_e) {}
-      }
+      if (r.empty || r.pageUnavailable) clearRemoteCanvas();
       if (r.codec !== "vp9" && r.base64 && canvasRef.current && seq >= drawnSeq) {
         const decodeStarted = performance.now();
         drawnSeq = seq;
-        const canvas = canvasRef.current;
         const img = new Image();
         img.onload = () => {
           // 解码是异步的：等到这里时可能已经有更新的帧画过了，别用旧帧盖掉新帧。
           if (stopped || seq < drawnSeq || epoch !== pixelEpoch) return;
           try {
-            const ctx = canvas.getContext("2d");
-            const rect = canvas.getBoundingClientRect();
-            const boxW = Math.max(1, Math.round(rect.width));
-            const boxH = Math.max(1, Math.round(rect.height));
-            if (canvas.width !== boxW) canvas.width = boxW;
-            if (canvas.height !== boxH) canvas.height = boxH;
-            const content = containedFrameRect(boxW, boxH, img.width, img.height);
-            ctx.fillStyle = "#000";
-            ctx.fillRect(0, 0, boxW, boxH);
-            ctx.drawImage(img, content.x, content.y, content.width, content.height);
+            presentRemoteFrame(
+              img,
+              img.naturalWidth || img.width,
+              img.naturalHeight || img.height,
+              r.cssW,
+              r.cssH,
+            );
             stats.frames += 1;
             stats.decodeMs = performance.now() - decodeStarted;
-            lastFrameRef.current = { cssW: r.cssW || img.width, cssH: r.cssH || img.height,
-              imgW: img.width, imgH: img.height, content };
           } catch (_e) {}
         };
         img.src = `data:image/jpeg;base64,${r.base64}`;
@@ -2884,25 +2969,18 @@ function OrdinaryCobrowserPane({
       if (timer) clearTimeout(timer);
       if (rttTimer) clearTimeout(rttTimer);
       video.reset();
+      clearRemoteCanvas();
       // 退订：面板关掉/切走/换设备后执行端不该再为我们保持合成与编码。不等结果（fire-and-forget）。
       // 即便这条没送到，执行端的 idle 看门狗也会在 6s 后自行停流。
       if (!legacy) void relay("frame.stop", { viewer_id: requestKey });
     };
-  }, [isCross, paneActive, crossDeviceId, crossOffline, relay]);
+  }, [isCross, paneActive, crossDeviceId, crossOffline, relay, presentRemoteFrame, clearRemoteCanvas]);
 
   // 跨机：把 canvas 上的鼠标/滚轮/键盘映射成远端窗口 CSS 像素坐标，经 relay 转 CDP input。
   const canvasToPage = useCallback((e) => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
-    const rect = canvas.getBoundingClientRect();
-    const f = lastFrameRef.current;
-    const cssW = f.cssW || f.imgW || rect.width || 1;
-    const cssH = f.cssH || f.imgH || rect.height || 1;
-    const content = f.content || containedFrameRect(rect.width, rect.height, f.imgW || cssW, f.imgH || cssH);
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    if (x < content.x || y < content.y || x > content.x + content.width || y > content.y + content.height) return null;
-    return { x: Math.round(((x - content.x) / content.width) * cssW), y: Math.round(((y - content.y) / content.height) * cssH) };
+    return canvasPointToPage({ x: e.clientX, y: e.clientY }, canvas.getBoundingClientRect(), lastFrameRef.current);
   }, []);
   const onCanvasClick = useCallback(
     (e) => {
@@ -2931,10 +3009,10 @@ function OrdinaryCobrowserPane({
   );
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!isCross || !canvas) return undefined;
+    if (!remoteCanvasActive || !canvas) return undefined;
     canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onCanvasWheel);
-  }, [isCross, onCanvasWheel]);
+  }, [remoteCanvasActive, onCanvasWheel]);
   const onCanvasKeyDown = useCallback(
     (e) => {
       e.preventDefault();
