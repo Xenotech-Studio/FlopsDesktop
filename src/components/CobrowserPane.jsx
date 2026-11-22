@@ -623,7 +623,30 @@ function OrdinaryCobrowserPane({
   const [agentBusy, setAgentBusy] = useState(false);
 
   const activeTab = tabs.find((t) => t.id === activeId) || null;
-  const addressInput = useBrowserAddress(JSON.stringify([conversationId, targetDeviceId, activeId]), activeTab);
+  const selectedSharedTab = useMemo(
+    () => (sharedSelection.shared_tab_id
+      ? sharedTabs.find((row) => row.shared_tab_id === sharedSelection.shared_tab_id) || null
+      : null),
+    [sharedTabs, sharedSelection.shared_tab_id],
+  );
+  const selectedSharedLocalTab = selectedSharedTab
+    ? tabs.find((t) => t?.sharedTabId === selectedSharedTab.shared_tab_id &&
+      (String(selectedSharedTab.canonical_url || "").replace(/\/$/, "") === HOME_URL || t?.special !== "newtab")) || null
+    : null;
+  const showingSharedChoice = !!(
+    sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId)
+  );
+  // Mirror canonical_url into the address bar whenever the selected shared
+  // identity has no live website entity here (preview-choice / locally closed).
+  const addressTab = selectedSharedTab
+    ? (showingSharedChoice || !selectedSharedLocalTab
+        ? { url: selectedSharedTab.canonical_url || "", navigation: null }
+        : selectedSharedLocalTab)
+    : activeTab;
+  const addressInput = useBrowserAddress(
+    JSON.stringify([conversationId, targetDeviceId, selectedSharedTab?.shared_tab_id || activeId]),
+    addressTab,
+  );
   const address = addressInput.value;
   const remoteDefaultPage = isCross && isDefaultPageTab(activeTab);
   const legacyDefaultPage = isDefaultPageTab(activeTab) && activeTab?.special !== "newtab";
@@ -1932,7 +1955,7 @@ function OrdinaryCobrowserPane({
       if (shared?.shared_tab_id) {
         const nextShared = data?.shared_tab || shared;
         locallyClosedSharedTabsRef.current.delete(shared.shared_tab_id);
-        appliedSharedSelectionRef.current = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${nextShared.canonical_revision || 0}:${nextShared.canonical_url || ""}:restore:`;
+        appliedSharedSelectionRef.current = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${nextShared.canonical_revision || 0}:${nextShared.canonical_url || ""}:restore::`;
       }
       setSharedChoice(null);
       // Creation is a human selection as well as an instance request.  Apply
@@ -2069,11 +2092,7 @@ function OrdinaryCobrowserPane({
     // preview card until this user explicitly clicks "在本机打开".
     const markedLocallyClosed =
       Number(locallyClosedSharedTabsRef.current.get(shared.shared_tab_id) || 0) === Number(shared.generation || 0);
-    const locallyClosed = markedLocallyClosed || (
-      sharedChoice?.shared_tab_id === shared.shared_tab_id &&
-      !tabs.some((tab) => tab?.sharedTabId === shared.shared_tab_id)
-    );
-    if (locallyClosed) {
+    if (markedLocallyClosed) {
       const sanitized = {
         ...shared,
         instances: (shared.instances || []).filter((row) => row?.device_id !== localDeviceId),
@@ -2090,11 +2109,14 @@ function OrdinaryCobrowserPane({
       return;
     }
     const selection = sharedTabSelection(shared, localDeviceId, tabs);
+    const viewingRemoteInstance =
+      isCross && (shared.instances || []).some((row) => row?.device_id === crossDeviceId);
     // Selection identity normally stays stable across navigation.  Canonical
     // metadata is a separate stream, so it must participate in the apply key:
     // otherwise a follower that is locally rendering flops://newtab treats the
-    // later website revision as already applied and never materializes it.
-    const applicationKey = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${shared.canonical_revision || 0}:${shared.canonical_url || ""}:${selection.kind}:${selection.windowId || ""}`;
+    // later website revision as already applied and never switches into the
+    // preview-choice card (or retires its neutral newtab view).
+    const applicationKey = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${shared.canonical_revision || 0}:${shared.canonical_url || ""}:${selection.kind}:${selection.windowId || ""}:${viewingRemoteInstance ? crossDeviceId : ""}`;
     if (appliedSharedSelectionRef.current === applicationKey) return;
     appliedSharedSelectionRef.current = applicationKey;
     if (selection.kind === "activate") {
@@ -2111,15 +2133,57 @@ function OrdinaryCobrowserPane({
       setSharedChoice(null);
       void openSharedTabHere(shared);
     } else {
-      // Strict canonical convergence: selecting a real website identity on a
-      // device which lacks its replica materializes exactly that identity.
-      // This is not used for flops://newtab (handled above as local default
-      // presentation), and /instances/open is idempotent per device.
-      setSharedChoice(null);
-      void openSharedTabHere(shared);
+      // Explicit opt-in only: never auto-create a website entity or load a
+      // mirror on a peer that has no local instance.  Retire any leftover
+      // device-neutral newtab placeholder and show the preview-choice card
+      // (while the address bar reflects canonical_url in real time).
+      const neutralLocal = tabs.find(
+        (tab) => tab?.sharedTabId === shared.shared_tab_id && tab?.special === "newtab",
+      );
+      if (neutralLocal && localDeviceId) {
+        void sendCmdTo(localDeviceId, "sharedtab.reap", {
+          sharedTabId: shared.shared_tab_id,
+          generation: shared.generation,
+          neutralOnly: true,
+        });
+      }
+      if (!viewingRemoteInstance) {
+        const sanitized = {
+          ...shared,
+          instances: (shared.instances || []).filter((row) => row?.device_id !== localDeviceId),
+        };
+        setSharedChoice((prev) => {
+          if (prev && prev.shared_tab_id === sanitized.shared_tab_id &&
+              prev.canonical_revision === sanitized.canonical_revision &&
+              prev.canonical_url === sanitized.canonical_url &&
+              JSON.stringify(prev.instances || []) === JSON.stringify(sanitized.instances || [])) {
+            return prev;
+          }
+          return sanitized;
+        });
+      }
     }
-  }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision, sharedChoice?.shared_tab_id,
-      localDeviceId, tabs, sendCmd, openSharedTabHere]);
+  }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision,
+      localDeviceId, isCross, crossDeviceId, tabs, sendCmd, sendCmdTo, openSharedTabHere]);
+
+  // Retire any background device-neutral newtab placeholder once its shared
+  // identity has moved to a real website on another device without a local
+  // instance here: never keep the bookmark home view or mistake it for a site.
+  useEffect(() => {
+    if (!localDeviceId || !sharedTabs.length || !tabs.length) return;
+    for (const shared of sharedTabs) {
+      if (String(shared?.canonical_url || "").replace(/\/$/, "") === HOME_URL) continue;
+      if ((shared?.instances || []).some((row) => row?.device_id === localDeviceId)) continue;
+      const neutral = tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id && tab?.special === "newtab");
+      if (neutral) {
+        void sendCmdTo(localDeviceId, "sharedtab.reap", {
+          sharedTabId: shared.shared_tab_id,
+          generation: shared.generation,
+          neutralOnly: true,
+        });
+      }
+    }
+  }, [sharedTabs, tabs, localDeviceId, sendCmdTo]);
 
   /** 默认页只创建对话 meta，不绑定设备、也不由服务端推向某台执行端。
    * 当前查看端按需在本机恢复；无本机能力仍可保留标签，不能借用远端来冒充本机默认页。 */
@@ -2525,7 +2589,6 @@ function OrdinaryCobrowserPane({
     // 而 ChatTab 是 display:none 隐藏、不卸载 —— 切到设置页时 paneActive 依然为真，原生视图
     // 就那么浮在设置页上面。改判「锚点此刻真的画在屏幕上吗」，设置页/项目工作区/docs/
     // 面板收起 全部一次覆盖，将来新增的顶层界面也不用回来补判断。
-    const showingSharedChoice = !!(sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId));
     const wantVisible = !!paneActive && !isCross && presence.onScreen && !yieldViewport && !showingSharedChoice;
     browser.setVisible(wantVisible, conversationId, "pane", yieldViewport ? `yield:${stillReason}` : showingSharedChoice ? "shared-choice" : "presence");
     let frame = 0;
@@ -2543,7 +2606,7 @@ function OrdinaryCobrowserPane({
     };
     // Selection is applied by the main process before its broadcast. Renewing
     // this lease on activeId would hide that freshly selected page for a frame.
-  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, sharedChoice, localDeviceId, sendBounds, refreshState]);
+  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, showingSharedChoice, sendBounds, refreshState]);
 
   // 锚点尺寸/位置变化（含分隔条拖拽引起的 shell 宽度变化）→ 重新 setBounds。
   useEffect(() => {
@@ -2888,6 +2951,18 @@ function OrdinaryCobrowserPane({
 
   const go = useCallback(
     (url) => {
+      if (showingSharedChoice && selectedSharedTab) {
+        if (!isSensitiveCallbackUrl(url)) {
+          const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+          const tok = String(session?.access_token || "").trim();
+          if (base && tok) void fetch(`${base}/api/cobrowser/shared_tabs/navigate`, {
+            method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+            body: JSON.stringify({ shared_tab_id: selectedSharedTab.shared_tab_id, generation: selectedSharedTab.generation,
+              base_revision: selectedSharedTab.canonical_revision, url, source: "explicit", device_id: localDeviceId }),
+          }).then(() => fetchSharedTabs()).catch(() => {});
+        }
+        return;
+      }
       sendCmd("navigate", { url, wait: false });
       // Address-bar submit is an unambiguous explicit user navigation. Browser
       // redirects that follow it are observed only as local instance state and
@@ -2903,7 +2978,7 @@ function OrdinaryCobrowserPane({
         }).then(() => fetchSharedTabs()).catch(() => {});
       }
     },
-    [sendCmd, activeTab, sharedTabs, session?.server_base_url, session?.access_token, localDeviceId, fetchSharedTabs],
+    [showingSharedChoice, selectedSharedTab, sendCmd, activeTab, sharedTabs, session?.server_base_url, session?.access_token, localDeviceId, fetchSharedTabs],
   );
 
   /** 把某个标签页引用进对话。
@@ -3265,9 +3340,13 @@ function OrdinaryCobrowserPane({
   /** extra：随 action 一起带给 navigate 的附加参数（目前只有 reload 的 ignore_cache＝强制刷新）。 */
   const navAction = useCallback(
     (action, extra = {}) => {
+      if (showingSharedChoice) {
+        if (action === "reload") void fetchSharedTabs();
+        return;
+      }
       sendCmd("navigate", { action, wait: false, ...extra });
     },
-    [sendCmd],
+    [sendCmd, showingSharedChoice, fetchSharedTabs],
   );
 
   /** 切「视图跟随 agent」。乐观置位 —— 主进程广播（含落盘后的权威值）随后会回填。 */

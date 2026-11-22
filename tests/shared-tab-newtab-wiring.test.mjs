@@ -41,12 +41,17 @@ test('a v2 local entity is only rendered by the shared rail, with its live title
   assert.match(pane, /const sharedLabel = localTab\?\.title \|\| shared\.title \|\| shared\.canonical_url \|\| UNTITLED_LABEL/);
 });
 
-test('a durable local instance lost on restart is restored, while a remote-only selected identity materializes locally', () => {
+test('a durable local instance lost on restart is restored, while a remote-only selected identity shows preview-choice without auto-opening', () => {
   assert.match(pane, /selection\.kind === "restore"/);
   assert.match(pane, /void openSharedTabHere\(shared\)/);
   assert.match(pane, /\/api\/cobrowser\/shared_tabs\/instances\/open/);
-  assert.match(pane, /Strict canonical convergence/);
+  assert.match(pane, /Explicit opt-in only/);
+  assert.match(pane, /neutralOnly: true/);
+  assert.match(pane, /selectedSharedTab\.canonical_url/);
   assert.match(pane, /shared\.canonical_revision/);
+  const chooseStart = pane.indexOf('Explicit opt-in only');
+  const chooseEnd = pane.indexOf('}, [sharedTabs, sharedSelection.shared_tab_id', chooseStart);
+  assert.doesNotMatch(pane.slice(chooseStart, chooseEnd), /openSharedTabHere/);
 });
 
 test('device-neutral shared newtab never calls the legacy newtab publisher', () => {

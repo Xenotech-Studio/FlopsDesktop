@@ -141,6 +141,16 @@ app.whenReady().then(async () => {
   const js = code => shell.webContents.executeJavaScript(code);
   if (!process.env.PROBE_V2_CLIENT) await until(() => js("document.querySelector('[data-cobrowser-tab].is-active') !== null"));
   if (process.env.PROBE_V2_CLIENT) {
+    const siteRequests = [];
+    require('../main/cobrowserSession').getBrowserSession().webRequest.onBeforeRequest({ urls: [`${base}/*`] }, (details, callback) => {
+      try {
+        const pathname = new URL(details.url).pathname;
+        if (!pathname.startsWith('/api/') && !pathname.startsWith('/probe/') && pathname !== '/favicon.ico') {
+          siteRequests.push(details.url);
+        }
+      } catch {}
+      callback({});
+    });
     const clickInPage = async (wc, selector) => {
       await until(() => wc.executeJavaScript(`!!document.querySelector(${JSON.stringify(selector)})`));
       const pt = await wc.executeJavaScript(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});el.scrollIntoView({block:'center',inline:'center'});const r=el.getBoundingClientRect();return{x:Math.max(1,Math.round(r.x+r.width/2)),y:Math.max(1,Math.round(r.y+r.height/2))}})()`);
@@ -152,125 +162,207 @@ app.whenReady().then(async () => {
       const row = state.tabs.find(t => expectedId ? t.sharedTabId === expectedId : !!t.sharedTabId);
       return row ? { state, tab: row, win: browser.probeWindows.get(row.id) } : null;
     };
-    // Phase 1: Click '+' then bookmark on A; B opens in the same shared tab.
+    const addressBar = () => js("document.querySelector('.browser-address-input')?.value || ''");
+    const statusJson = async () => (await fetch(base + '/probe/status')).json();
+    const reports = async () => (await statusJson()).reports;
+    const report = (phase, sharedTabId, extra = {}) => fetch(base + '/probe/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: executorId, phase, shared_tab_id: sharedTabId, ...extra }) });
+
+    // Phase 1: Click '+' on A -> device-neutral flops://newtab renders locally on both A and B.
     if (executorId === 'v2-a') {
       await until(() => js("!!document.querySelector('.browser-tab-new')"));
       await js("document.querySelector('.browser-tab-new').click()");
-      await until(async () => (await cmd('get_state')).tabs.some(t => t.sharedTabId));
-      const shared = (await cmd('get_state')).tabs.find(t => t.sharedTabId);
-      const home = browser.probeWindows.get(shared.id).view.webContents;
-      await until(() => home.executeJavaScript("!!document.querySelector('.bookmark')"));
-      await home.executeJavaScript("document.querySelector('.bookmark').click()");
     }
     await until(async () => {
       const cur = await sharedWindow();
-      return !!cur && cur.win?.view.webContents.getURL() === base + '/destination';
+      return !!cur && cur.win?.special === 'newtab' && cur.win.view.webContents.getURL().endsWith('/cobrowser-home.html');
     });
-    const first = await sharedWindow();
-    const tab = first.tab;
-    assert.equal(first.state.tabs.filter(t => t.sharedTabId).length, 1);
-    assert.equal(first.win.view.webContents.getURL(), base + '/destination');
-    assert.equal(first.win.special, '', 'shared tab promotes out of newtab after website navigation');
-    // Seed device-independent login state in each isolated profile.
-    await first.win.view.webContents.executeJavaScript(
-      `document.cookie='device_session=only-${executorId}; path=/'; localStorage.setItem('device_session','only-${executorId}'); true`
-    );
-    const report = (phase, extra = {}) => fetch(base + '/probe/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_id: executorId, phase, shared_tab_id: tab.sharedTabId, ...extra }) });
-    const reports = async () => (await (await fetch(base + '/probe/status')).json()).reports;
-    await report('ready', { url: base + '/destination', tabs: first.state.tabs.length });
-    await until(async () => (await reports())['v2-a:ready'] && (await reports())['v2-b:ready']);
+    const initial = await sharedWindow();
+    const sharedTabId = initial.tab.sharedTabId;
+    await report('newtab', sharedTabId);
+    await until(async () => (await reports())['v2-a:newtab'] && (await reports())['v2-b:newtab']);
 
-    // Phase 2a: Full-page link click inside opened page syncs URL to B.
+    // Phase 2: A clicks bookmark (/destination) -> A opens website; B updates address bar to
+    // /destination, retires neutral newtab, shows preview-choice card, makes ZERO website requests
+    // and creates ZERO instance record.
     if (executorId === 'v2-a') {
-      await clickInPage(first.win.view.webContents, '#next-link');
-    }
-    await until(async () => {
-      const cur = await sharedWindow(tab.sharedTabId);
-      return !!cur && cur.win?.view.webContents.getURL() === base + '/article/1';
-    });
-    {
-      const cur = await sharedWindow(tab.sharedTabId);
+      const home = initial.win.view.webContents;
+      await until(() => home.executeJavaScript("!!document.querySelector('.bookmark')"));
+      await home.executeJavaScript("document.querySelector('.bookmark').click()");
+      await until(async () => {
+        const cur = await sharedWindow(sharedTabId);
+        return !!cur && cur.win?.view.webContents.getURL() === base + '/destination';
+      });
+      const cur = await sharedWindow(sharedTabId);
       assert.equal(cur.state.tabs.filter(t => t.sharedTabId).length, 1);
-      const sessionVal = await cur.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')");
-      assert.equal(sessionVal, `only-${executorId}`, 'device-local session preserved across link navigation');
-      await report('link', { url: base + '/article/1', tabs: cur.state.tabs.length });
+      assert.equal(cur.win.special, '', 'initiating shared tab promotes out of newtab');
+      await cur.win.view.webContents.executeJavaScript(
+        `document.cookie='device_session=only-${executorId}; path=/'; localStorage.setItem('device_session','only-${executorId}'); true`
+      );
+      await report('bookmark', sharedTabId, { url: base + '/destination' });
+      await until(async () => (await reports())['v2-b:bookmark_preview']);
+    } else {
+      await until(async () => (await reports())['v2-a:bookmark']);
+      await until(async () => (await addressBar()) === base + '/destination');
+      await until(() => js("document.body.innerText.includes('此共享标签尚未在本机打开') && [...document.querySelectorAll('button')].some(b=>b.textContent.includes('在本机打开')) && [...document.querySelectorAll('button')].some(b=>b.textContent.includes('远程查看/控制'))"));
+      await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId));
+      await wait(400);
+      assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId), false, 'B retired neutral newtab and created no website view');
+      assert.equal(siteRequests.length, 0, 'B made zero website HTTP requests before manual open');
+      const st = await statusJson();
+      assert.deepEqual(st.instances, ['v2-a'], 'B has no instance record after A bookmark navigation');
+      await report('bookmark_preview', sharedTabId, { address: await addressBar(), siteRequests: siteRequests.length });
     }
-    await until(async () => (await reports())['v2-a:link'] && (await reports())['v2-b:link']);
 
-    // Phase 2b: In-site SPA route (history.pushState) click syncs URL to B.
+    // Phase 3: While B still has no local website instance, A clicks in-page link (/article/1)
+    // and SPA route (/article/1/details). B also experiences selection replay, reconnect, refresh
+    // click, and delayed change events -> B's address bar tracks every URL in real time with ZERO
+    // website requests and ZERO auto-created instance.
     if (executorId === 'v2-a') {
-      const cur = await sharedWindow(tab.sharedTabId);
+      const cur = await sharedWindow(sharedTabId);
+      await clickInPage(cur.win.view.webContents, '#next-link');
+      await until(async () => cur.win.view.webContents.getURL() === base + '/article/1');
+      await report('a_link1', sharedTabId, { url: base + '/article/1' });
+      await until(async () => (await reports())['v2-b:b_link1_addr']);
+
       await clickInPage(cur.win.view.webContents, '#spa-link');
+      await until(async () => cur.win.view.webContents.getURL() === base + '/article/1/details');
+      await report('a_spa1', sharedTabId, { url: base + '/article/1/details' });
+      await until(async () => (await reports())['v2-b:b_spa1_addr']);
+    } else {
+      await until(async () => (await reports())['v2-a:a_link1']);
+      await until(async () => (await addressBar()) === base + '/article/1');
+      assert.equal(siteRequests.length, 0, 'B still made zero website requests on A in-page link');
+      await report('b_link1_addr', sharedTabId, { address: await addressBar() });
+
+      await until(async () => (await reports())['v2-a:a_spa1']);
+      await until(async () => (await addressBar()) === base + '/article/1/details');
+      // Exercise selection replay, inbox reconnect, toolbar refresh, and delayed change events.
+      await js(`window.dispatchEvent(new CustomEvent('flopsInboxCobrowserSharedSelection', { detail: { conversationId: 'bookmark-ui-probe', selection: { shared_tab_id: ${JSON.stringify(sharedTabId)}, revision: 1 } } })); window.dispatchEvent(new Event('flopsInboxReconnected')); window.dispatchEvent(new CustomEvent('flopsInboxCobrowserSharedTabsChanged', { detail: { conversationId: 'bookmark-ui-probe' } })); document.querySelector('button[aria-label="刷新"]')?.click(); true`);
+      await wait(600);
+      assert.equal(await addressBar(), base + '/article/1/details', 'B address bar stays on latest SPA URL');
+      assert.equal(await js("document.body.innerText.includes('此共享标签尚未在本机打开')"), true, 'B keeps preview-choice state');
+      assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId), false, 'reconnect/refresh/selection replay never auto-creates view');
+      assert.equal(siteRequests.length, 0, 'B still made zero website HTTP requests');
+      assert.deepEqual((await statusJson()).instances, ['v2-a'], 'B still has zero instance records');
+      await report('b_spa1_addr', sharedTabId, { address: await addressBar(), siteRequests: siteRequests.length });
+    }
+
+    // Phase 4: B manually clicks "在本机打开" -> opens directly at latest URL (/article/1/details)
+    // and seeds independent login state.
+    if (executorId === 'v2-b') {
+      await js(`[...document.querySelectorAll('button')].find(el=>el.textContent.includes('在本机打开')).click()`);
+      await until(async () => {
+        const cur = await sharedWindow(sharedTabId);
+        return !!cur && cur.win?.view.webContents.getURL() === base + '/article/1/details';
+      });
+      const cur = await sharedWindow(sharedTabId);
+      assert.equal(cur.state.tabs.filter(t => t.sharedTabId).length, 1);
+      assert.ok(!siteRequests.some(u => u.endsWith('/destination') || u.endsWith('/article/1')),
+        'B opened directly at latest URL without ever loading earlier URLs');
+      await cur.win.view.webContents.executeJavaScript(
+        `document.cookie='device_session=only-${executorId}; path=/'; localStorage.setItem('device_session','only-${executorId}'); true`
+      );
+      await report('b_manual_open', sharedTabId, { url: base + '/article/1/details' });
+    } else {
+      await until(async () => (await reports())['v2-b:b_manual_open']);
+    }
+
+    // Phase 5: Now that B owns an active instance, A's further link & SPA navigations sync to B,
+    // while sensitive OAuth callback stays local to A and independent login sessions remain isolated.
+    if (executorId === 'v2-a') {
+      const cur = await sharedWindow(sharedTabId);
+      await clickInPage(cur.win.view.webContents, '#article2-link');
     }
     await until(async () => {
-      const cur = await sharedWindow(tab.sharedTabId);
-      return !!cur && cur.win?.view.webContents.getURL() === base + '/article/1/details';
+      const cur = await sharedWindow(sharedTabId);
+      return !!cur && cur.win?.view.webContents.getURL() === base + '/article/2';
     });
     {
-      const cur = await sharedWindow(tab.sharedTabId);
-      assert.equal(cur.state.tabs.filter(t => t.sharedTabId).length, 1);
-      await report('spa', { url: base + '/article/1/details', tabs: cur.state.tabs.length });
+      const cur = await sharedWindow(sharedTabId);
+      assert.equal(await cur.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')"), `only-${executorId}`);
+      await report('synced_link2', sharedTabId, { url: base + '/article/2' });
     }
-    await until(async () => (await reports())['v2-a:spa'] && (await reports())['v2-b:spa']);
+    await until(async () => (await reports())['v2-a:synced_link2'] && (await reports())['v2-b:synced_link2']);
 
-    // Phase 2c: Sensitive OAuth callback & redirect stay local on A, never broadcast to B.
     if (executorId === 'v2-a') {
-      const cur = await sharedWindow(tab.sharedTabId);
+      const cur = await sharedWindow(sharedTabId);
+      await clickInPage(cur.win.view.webContents, '#spa2-link');
+    }
+    await until(async () => {
+      const cur = await sharedWindow(sharedTabId);
+      return !!cur && cur.win?.view.webContents.getURL() === base + '/article/2/view';
+    });
+    await report('synced_spa2', sharedTabId, { url: base + '/article/2/view' });
+    await until(async () => (await reports())['v2-a:synced_spa2'] && (await reports())['v2-b:synced_spa2']);
+
+    if (executorId === 'v2-a') {
+      const cur = await sharedWindow(sharedTabId);
       await clickInPage(cur.win.view.webContents, '#sensitive-link');
       await until(async () => cur.win.view.webContents.getURL().includes('/oauth/callback?code=SECRET_OAUTH_CODE'));
       await cur.win.view.webContents.executeJavaScript("localStorage.setItem('device_session','only-v2-a-logged-in'); true");
-      await wait(600);
-      await report('oauth', { url: cur.win.view.webContents.getURL() });
+      await wait(500);
+      await report('oauth', sharedTabId, { url: cur.win.view.webContents.getURL() });
       await until(async () => (await reports())['v2-b:oauth_checked']);
     } else {
       await until(async () => (await reports())['v2-a:oauth']);
       await wait(400);
-      const cur = await sharedWindow(tab.sharedTabId);
-      assert.equal(cur.win.view.webContents.getURL(), base + '/article/1/details', 'sensitive OAuth callback never synced to B');
-      const sessionVal = await cur.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')");
-      assert.equal(sessionVal, 'only-v2-b', 'B retains independent login session');
-      await report('oauth_checked', { url: cur.win.view.webContents.getURL(), session: sessionVal });
+      const cur = await sharedWindow(sharedTabId);
+      assert.equal(cur.win.view.webContents.getURL(), base + '/article/2/view', 'sensitive OAuth callback never synced to B');
+      assert.equal(await cur.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')"), 'only-v2-b');
+      await report('oauth_checked', sharedTabId, { url: cur.win.view.webContents.getURL() });
     }
 
-    // Phase 3: Local-only close on A does not affect B and is not reopened by late messages.
+    // Phase 6: Local-only close on A does not affect B, updates A's address bar to new peer URL,
+    // and is not reopened by stale list, late pre-close sharedtab.open, or peer navigation;
+    // explicit "在本机打开" reopens A at latest URL with A's login intact.
     if (executorId === 'v2-a') {
       await js(`(()=>{const target=document.querySelector('[data-cobrowser-tab].is-active');target.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:40,button:2}));return true})()`);
       await until(() => js(`[...document.querySelectorAll('[role="menuitem"]')].some(el=>el.textContent.includes('仅关闭本机网页实体'))`));
       await js(`[...document.querySelectorAll('[role="menuitem"]')].find(el=>el.textContent.includes('仅关闭本机网页实体')).click()`);
       await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId));
       await until(() => js("document.body.innerText.includes('此共享标签尚未在本机打开')"));
+      await until(async () => (await addressBar()) === base + '/destination?after-close=1');
       await wait(1800); // stale list, selection, canonical change and queued open all settle
-      assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId), false, 'late events do not resurrect A');
-      await report('closed', { tabs: (await cmd('get_state')).tabs.length });
+      assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId), false, 'late events and new URL do not resurrect A');
+      await report('closed', sharedTabId, { tabs: (await cmd('get_state')).tabs.length, address: await addressBar() });
       await until(async () => (await reports())['v2-b:unaffected']);
       await js(`[...document.querySelectorAll('button')].find(el=>el.textContent.includes('在本机打开')).click()`);
       await until(async () => {
-        const current = await cmd('get_state'); const local = current.tabs.find(t => t.sharedTabId === tab.sharedTabId);
-        return !!local && browser.probeWindows.get(local.id)?.view.webContents.getURL() === base + '/destination?after-close=1';
+        const cur = await sharedWindow(sharedTabId);
+        return !!cur && cur.win?.view.webContents.getURL() === base + '/destination?after-close=1';
       });
-      const reopened = await sharedWindow(tab.sharedTabId);
-      const sessionVal = await reopened.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')");
-      assert.equal(sessionVal, 'only-v2-a-logged-in', 'A preserves its own device-local login across local close/reopen');
+      const reopened = await sharedWindow(sharedTabId);
+      assert.equal(await reopened.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')"), 'only-v2-a-logged-in');
     } else {
       await until(async () => (await reports())['v2-a:closed']);
       await until(async () => {
-        const current = await cmd('get_state'); const local = current.tabs.find(t => t.sharedTabId === tab.sharedTabId);
-        return !!local && browser.probeWindows.get(local.id)?.view.webContents.getURL() === base + '/destination?after-close=1';
+        const cur = await sharedWindow(sharedTabId);
+        return !!cur && cur.win?.view.webContents.getURL() === base + '/destination?after-close=1';
       });
-      assert.equal((await cmd('get_state')).tabs.filter(t => t.sharedTabId === tab.sharedTabId).length, 1);
-      const stillB = await sharedWindow(tab.sharedTabId);
-      const sessionVal = await stillB.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')");
-      assert.equal(sessionVal, 'only-v2-b', 'B session stays independent after A local close');
-      await report('unaffected', { tabs: (await cmd('get_state')).tabs.length, session: sessionVal });
+      assert.equal((await cmd('get_state')).tabs.filter(t => t.sharedTabId === sharedTabId).length, 1);
+      const stillB = await sharedWindow(sharedTabId);
+      assert.equal(await stillB.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')"), 'only-v2-b');
+      // Phase 7: Simulate process-local WebContentsView loss for B's durable instance (without
+      // local-only close) and verify durable restore re-materializes it automatically.
+      const beforeRestoreId = stillB.tab.id;
+      browser.destroyAll();
+      await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId));
+      await until(async () => {
+        const cur = await sharedWindow(sharedTabId);
+        return !!cur && cur.win?.view.webContents.getURL() === base + '/destination?after-close=1';
+      });
+      const restoredB = await sharedWindow(sharedTabId);
+      assert.equal(await restoredB.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')"), 'only-v2-b');
+      await report('unaffected', sharedTabId, { tabs: (await cmd('get_state')).tabs.length, restoredFrom: beforeRestoreId });
       await until(async () => (await reports())['v2-a:final']);
     }
     const finalState = await cmd('get_state');
-    const finalTab = finalState.tabs.find(t => t.sharedTabId === tab.sharedTabId);
+    const finalTab = finalState.tabs.find(t => t.sharedTabId === sharedTabId);
     assert.ok(finalTab);
     assert.equal(browser.probeWindows.get(finalTab.id).view.webContents.getURL(), base + '/destination?after-close=1');
-    await report('final', { url: base + '/destination?after-close=1', tabs: finalState.tabs.length });
-    console.log(JSON.stringify({ v2: true, device: executorId, sharedTabId: tab.sharedTabId,
+    await report('final', sharedTabId, { url: base + '/destination?after-close=1', tabs: finalState.tabs.length });
+    console.log(JSON.stringify({ v2: true, device: executorId, sharedTabId,
       url: base + '/destination?after-close=1', tabs: finalState.tabs.length }));
     browser.destroyAll(); shell.destroy(); await wait(100); app.exit(0); return;
   }

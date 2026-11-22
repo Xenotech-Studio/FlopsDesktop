@@ -19,6 +19,8 @@ const inbox = new Map([['v2-a', []], ['v2-b', []]]);
 const commands = new Map([['v2-a', []], ['v2-b', []]]);
 const reports = new Map();
 const navigatePosts = [];
+const instanceOpens = [];
+const pageRequests = [];
 let staleA = null;
 const bodyOf = async req => { let raw = ''; for await (const chunk of req) raw += chunk; return raw ? JSON.parse(raw) : {}; };
 const notify = event => { for (const queue of inbox.values()) queue.push(event); };
@@ -42,11 +44,25 @@ const pageHtml = pathname => {
       '<title>Article 1</title>',
       `<h1 id="route">${pathname === '/article/1/details' ? 'spa-details' : 'article-1'}</h1>`,
       '<a id="spa-link" href="/article/1/details">SPA Details</a>',
-      '<a id="sensitive-link" href="/oauth/callback?code=SECRET_OAUTH_CODE&state=xyz">OAuth Callback</a>',
+      '<a id="article2-link" href="/article/2">Article 2</a>',
       '<script>',
       "document.getElementById('spa-link').addEventListener('click', (e) => {",
       "  e.preventDefault(); history.pushState({ view: 'details' }, '', '/article/1/details');",
       "  document.getElementById('route').textContent = 'spa-details';",
+      '});',
+      '</script>',
+    ].join('');
+  }
+  if (pathname === '/article/2' || pathname === '/article/2/view') {
+    return [
+      '<title>Article 2</title>',
+      `<h1 id="route2">${pathname === '/article/2/view' ? 'spa2-view' : 'article-2'}</h1>`,
+      '<a id="spa2-link" href="/article/2/view">SPA View 2</a>',
+      '<a id="sensitive-link" href="/oauth/callback?code=SECRET_OAUTH_CODE&state=xyz">OAuth Callback</a>',
+      '<script>',
+      "document.getElementById('spa2-link').addEventListener('click', (e) => {",
+      "  e.preventDefault(); history.pushState({ view: 'view2' }, '', '/article/2/view');",
+      "  document.getElementById('route2').textContent = 'spa2-view';",
       '});',
       '</script>',
     ].join('');
@@ -98,6 +114,7 @@ const server = http.createServer(async (req, res) => {
     notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
   } else if (url.pathname === '/api/cobrowser/shared_tabs/instances/open') {
     const body = await bodyOf(req);
+    instanceOpens.push({ device_id: body.device_id, canonical_url: tab?.canonical_url, had_b_manual: reports.has('v2-b:b_spa1_addr') });
     if (!tab.instances.some(row => row.device_id === body.device_id)) {
       tab = { ...tab, instances: [...tab.instances, instance(body.device_id)] };
     }
@@ -130,8 +147,15 @@ const server = http.createServer(async (req, res) => {
   } else if (url.pathname === '/probe/report') {
     const body = await bodyOf(req); reports.set(`${body.device_id}:${body.phase || 'final'}`, body); data = { ok: true };
   } else if (url.pathname === '/probe/status') {
-    data = { reports: Object.fromEntries(reports), navigatePosts };
+    data = {
+      reports: Object.fromEntries(reports),
+      navigatePosts,
+      instanceOpens,
+      instances: tab ? tab.instances.map(row => row.device_id) : [],
+      pageRequests,
+    };
   } else if (!url.pathname.startsWith('/api/')) {
+    if (url.pathname !== '/favicon.ico') pageRequests.push({ path: url.pathname + url.search, instances: tab ? tab.instances.map(r => r.device_id) : [] });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.end(pageHtml(url.pathname));
   } else {
@@ -167,11 +191,17 @@ server.listen(0, '127.0.0.1', async () => {
     assert.ok(navigatePosts.some(p => p.url === destination()), 'bookmark navigation published');
     assert.ok(navigatePosts.some(p => p.url === `${base}/article/1`), 'in-page full link navigation published');
     assert.ok(navigatePosts.some(p => p.url === `${base}/article/1/details`), 'in-site SPA route navigation published');
+    assert.ok(navigatePosts.some(p => p.url === `${base}/article/2`), 'post-manual-open link navigation published');
+    assert.ok(navigatePosts.some(p => p.url === `${base}/article/2/view`), 'post-manual-open SPA route navigation published');
     assert.ok(!navigatePosts.some(p => String(p.url || '').includes('/oauth/callback') || String(p.url || '').includes('SECRET_OAUTH_CODE')),
       'sensitive callback URL never broadcast');
+    assert.ok(!instanceOpens.some(o => o.device_id === 'v2-b' && !o.had_b_manual),
+      'v2-b never called /instances/open before explicit manual open');
+    assert.equal(pageRequests.filter(r => r.path === '/destination').length, 1, '/destination requested only by A');
+    assert.equal(pageRequests.filter(r => r.path === '/article/1').length, 1, '/article/1 requested only by A');
     console.log(JSON.stringify({ pass: true, identity: tab.shared_tab_id, canonical_url: tab.canonical_url,
       clients: final, instances: tab.instances.map(row => row.device_id), phases: [...reports.keys()],
-      navigateUrls: navigatePosts.map(p => p.url) }));
+      navigateUrls: navigatePosts.map(p => p.url), instanceOpens }));
     server.close(() => process.exit(0));
   } catch (error) {
     // Only stop Electron processes that this coordinator itself spawned.

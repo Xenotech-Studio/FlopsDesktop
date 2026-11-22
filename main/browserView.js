@@ -1093,7 +1093,7 @@ function reloadPage(win, hard, { publish = true } = {}) {
   const wc = win && win.view && win.view.webContents;
   if (!wc || wc.isDestroyed()) return false;
   try {
-    if (publish && win.sharedTabId && syncEnabled()) void businessFetch(`${serverSync.baseUrl.replace(/\/+$/, '')}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, { headers: { Authorization: `Bearer ${serverSync.token}` }, signal: AbortSignal.timeout(4000) }).then(r => r.ok ? r.json() : null).then(data => { const tab = data?.shared_tabs?.find(x => x.shared_tab_id === win.sharedTabId); if (tab) return businessFetch(`${serverSync.baseUrl.replace(/\/+$/, '')}/api/cobrowser/shared_tabs/reload`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, shared_tab_id: win.sharedTabId, generation: win.sharedGeneration, canonical_revision: tab.canonical_revision, device_id: selfExecutorId, hard: !!hard }), signal: AbortSignal.timeout(4000) }); }).catch(() => {});
+    if (publish && win.sharedTabId && !isDefaultPageWindow(win) && syncEnabled()) void businessFetch(`${serverSync.baseUrl.replace(/\/+$/, '')}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, { headers: { Authorization: `Bearer ${serverSync.token}` }, signal: AbortSignal.timeout(4000) }).then(r => r.ok ? r.json() : null).then(data => { const tab = data?.shared_tabs?.find(x => x.shared_tab_id === win.sharedTabId); if (tab) return businessFetch(`${serverSync.baseUrl.replace(/\/+$/, '')}/api/cobrowser/shared_tabs/reload`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, shared_tab_id: win.sharedTabId, generation: win.sharedGeneration, canonical_revision: tab.canonical_revision, device_id: selfExecutorId, hard: !!hard }), signal: AbortSignal.timeout(4000) }); }).catch(() => {});
     if (win.navigation) return win.navigation.retry(hard).ok;
     if (hard) wc.reloadIgnoringCache();
     else wc.reload();
@@ -4706,7 +4706,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // identity survives its first navigation.
   wc.on("will-navigate", (event, nextUrl) => {
     if (!isDefaultPageWindow(win) || win.sharedTabId) {
-      if (!event.defaultPrevented) void publishSharedCanonicalFromGesture(win, nextUrl);
+      if (!event.defaultPrevented) {
+        if (win.sharedTabId) win.requestedUrl = String(nextUrl || "");
+        void publishSharedCanonicalFromGesture(win, nextUrl);
+      }
       return;
     }
     if (event.defaultPrevented || normalizeUrl(nextUrl) === homePageUrl()) return;
@@ -5055,6 +5058,7 @@ function openFromNewtab(win, url, origin = "user", conversationId = win.ownerCon
     win._sharedGestureBudget = true;
     win._sharedGestureAt = nowMs();
     promoteSharedDefaultWindow(win);
+    broadcastWindowConvs(win.id);
     void publishSharedCanonicalFromGesture(win, url);
     void requestNavigation(win, url);
     return win;
@@ -7982,7 +7986,9 @@ async function runCommand(command, a, gkey, ctx) {
           promoteSharedDefaultWindow(existing, a.instanceId);
         }
         const currentUrl = publicPageUrl(existing.view.webContents.getURL() || "");
-        const inFlightSame = existing.documentLoading && publicPageUrl(existing.requestedUrl || "") === publicPageUrl(targetUrl);
+        const navSnap = existing.navigation?.snapshot?.();
+        const inFlightUrl = publicPageUrl(navSnap?.requestedUrl || existing.requestedUrl || "");
+        const inFlightSame = (existing.documentLoading || !!navSnap?.loading || existing.view.webContents.isLoadingMainFrame?.()) && inFlightUrl === publicPageUrl(targetUrl);
         if (targetUrl && currentUrl !== publicPageUrl(targetUrl) && !inFlightSame) {
           clearSharedGestureBudget(existing);
           void requestNavigation(existing, targetUrl);
@@ -8031,10 +8037,15 @@ async function runCommand(command, a, gkey, ctx) {
     case "sharedtab.reap": {
       const tabId = String(a.sharedTabId || "").trim();
       const generation = Number(a.generation || 0);
-      if (tabId && generation) locallyClosedSharedTabs.set(tabId, generation);
+      const neutralOnly = !!a.neutralOnly;
+      // Retiring a device-neutral newtab placeholder when another device leaves
+      // flops://newtab is presentation cleanup, not an explicit local-only close
+      // of a website instance.
+      if (tabId && generation && !neutralOnly) locallyClosedSharedTabs.set(tabId, generation);
       let count = 0;
       for (const [wid, win] of [...windows]) {
         if (win.sharedTabId === tabId && Number(win.sharedGeneration || 0) <= generation) {
+          if (neutralOnly && !isDefaultPageWindow(win)) continue;
           destroyWindow(wid, { forget: false });
           count += 1;
         }
@@ -8043,7 +8054,7 @@ async function runCommand(command, a, gkey, ctx) {
     }
     case "sharedtab.reload": {
       const tabId = String(a.sharedTabId || ""); const generation = Number(a.generation || 0);
-      const target = [...windows.values()].find((w) => w.sharedTabId === tabId && Number(w.sharedGeneration || 0) === generation);
+      const target = [...windows.values()].find((w) => w.sharedTabId === tabId && Number(w.sharedGeneration || 0) === generation && !isDefaultPageWindow(w));
       return { ok: !!target && reloadPage(target, !!a.hard, { publish: false }) };
     }
     case "sharedtab.reap_many": {
