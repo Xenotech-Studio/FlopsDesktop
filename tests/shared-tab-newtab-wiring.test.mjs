@@ -54,4 +54,6 @@ test('window.open guests are isolated from legacy sync until their shared identi
   assert.match(main, /_awaitingSharedClaim/);
   assert.match(main, /suppressLegacySync: true/);
   assert.match(main, /void claimSharedPopup\(child, \{ foreground: active \}\)/);
+  assert.match(main, /void claimSharedPopup\(child, \{ foreground: true \}\)/);
+  assert.match(main, /select: !!foreground/);
 });

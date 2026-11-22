@@ -3911,7 +3911,7 @@ async function claimSharedPopup(win, { foreground }) {
   if (!win || !syncEnabled() || !win.ownerConversationId) return false;
   try {
     const base = serverSync.baseUrl.replace(/\/+$/, '');
-    const res = await businessFetch(`${base}/api/cobrowser/shared_tabs/open`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, device_id: selfExecutorId, url: win.requestedUrl || win.url, mutation_id: crypto.randomUUID() }), signal: AbortSignal.timeout(8000) });
+    const res = await businessFetch(`${base}/api/cobrowser/shared_tabs/open`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, device_id: selfExecutorId, url: win.requestedUrl || win.url, mutation_id: crypto.randomUUID(), select: !!foreground }), signal: AbortSignal.timeout(8000) });
     const body = await res.json(); const tab = body?.shared_tab;
     if (!res.ok || !tab?.shared_tab_id) return false;
     win.sharedTabId = String(tab.shared_tab_id); win.sharedGeneration = Number(tab.generation || 0); win.instanceId = String((tab.instances || []).find((x) => x.device_id === selfExecutorId)?.instance_id || '');
@@ -4191,9 +4191,10 @@ function buildPageContextMenu(win, params) {
       label: "在新标签页打开链接",
       click: () => {
         try {
-          const child = createWindow({ ownerConvId: win.ownerConversationId, url: linkURL, passive: true });
+          const child = createWindow({ ownerConvId: win.ownerConversationId, url: linkURL, passive: true, suppressLegacySync: true });
           attachWindowToConv(win.ownerConversationId, child.id, { active: true, insertAfter: globalWindowId(win.id) });
           broadcastConvState(groupKeyOf(win.ownerConversationId));
+          void claimSharedPopup(child, { foreground: true });
         } catch (_e) {}
       },
     });
