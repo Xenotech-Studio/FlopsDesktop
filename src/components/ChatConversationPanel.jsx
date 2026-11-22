@@ -46,6 +46,7 @@ import {
   readCoplannerFocusWatermark,
   writeCoplannerFocusWatermark,
 } from "../flops-chat-ui";
+import LegacySummaryTrust from "./LegacySummaryTrust.jsx";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import { marketIdOf, modelSupportsVision } from "../utils/models.js";
 import ChatSkeleton from "./ChatSkeleton.jsx";
@@ -9679,6 +9680,13 @@ function ChatConversationPanel({
                         runningTasks={panelRunningTasksById?.[panelId]}
                       />
                     ) : null}
+                    {session?.user_id && typeof coreApi?.legacySummaryTrust === "function" && (
+                      <LegacySummaryTrust
+                        key={JSON.stringify([session.server_base_url, session.user_id])}
+                        session={session}
+                        request={coreApi.legacySummaryTrust}
+                      />
+                    )}
                     {composerContextMeter || (showTokenUsageInChat && !panelId && !bootLoading && !conversationDeleted) ? (
                       <ContextRingHoverCard
                         ringPercent={composerContextMeter ? composerContextMeter.ringPercent : null}

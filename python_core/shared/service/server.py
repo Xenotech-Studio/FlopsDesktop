@@ -386,6 +386,10 @@ def build_handler(
                     else:
                         _json_response(self, 400, {"ok": False, "error": "conversation id required"})
                     return
+                if path == "/core/chat/legacy-summary-trust":
+                    args = payload if isinstance(payload, dict) else {}
+                    _json_response(self, 200, service.legacy_summary_trust(args))
+                    return
                 if path.startswith("/core/chat/conversations/") and path.endswith("/compact"):
                     conv_id = urllib.parse.unquote(path[: -len("/compact")].rsplit("/", 1)[-1])
                     if conv_id:

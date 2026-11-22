@@ -620,6 +620,13 @@ function registerIpcHandlers(opts) {
       { method: "POST", body: JSON.stringify({ title }) },
     );
   });
+  ipcMain.handle("core:chat:legacySummaryTrust", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/chat/legacy-summary-trust", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 135000,
+    }),
+  );
   ipcMain.handle("core:chat:compactConversation", async (_event, payload) => {
     const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();
     if (!cid) throw new Error("conversation_id is required");
