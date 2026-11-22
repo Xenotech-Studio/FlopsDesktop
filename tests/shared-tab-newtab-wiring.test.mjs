@@ -95,3 +95,17 @@ test('shared tab x-button deletes directly without confirmation while context me
   assert.match(pane, /setTabMenu\(null\); requestSharedTabClose\(\[shared\]\);/);
   assert.match(pane, /仅关闭本机网页实体/);
 });
+
+test('shared-choice preview fills backdrop with cover + gaussian blur without edge bleed and centers content', () => {
+  const css = source('src/app.css');
+  const start = css.indexOf('.cobrowser-shared-choice {');
+  const end = css.indexOf('.cobrowser-shared-confirm', start);
+  const block = css.slice(start, end);
+  assert.match(block, /\.cobrowser-shared-choice__preview[\s\S]*object-fit:\s*cover;/);
+  assert.match(block, /\.cobrowser-shared-choice__preview[\s\S]*filter:\s*blur\(/);
+  assert.match(block, /\.cobrowser-shared-choice__preview[\s\S]*inset:\s*-\d+px;/);
+  assert.match(block, /\.cobrowser-shared-choice__backdrop[\s\S]*overflow:\s*hidden;/);
+  assert.match(block, /\.cobrowser-shared-choice__content[\s\S]*z-index:\s*1;/);
+  assert.match(pane, /cobrowser-shared-choice__backdrop/);
+  assert.match(pane, /cobrowser-shared-choice__content/);
+});
