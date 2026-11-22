@@ -95,9 +95,10 @@ class Acp:
         finally:
             with self.lock:
                 self.closed = True
-                for rid, future in self.pending.items():
-                    if not future.done(): future.set_exception(ProtocolError(code, message, sent=True, rpc_id=rid))
+                pending = list(self.pending.items())
             self.on_event("connection/closed", {})
+            for rid, future in pending:
+                if not future.done(): future.set_exception(ProtocolError(code, message, sent=True, rpc_id=rid))
 
     def _drain_stderr(self) -> None:
         try:

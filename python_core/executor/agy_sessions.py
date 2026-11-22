@@ -94,11 +94,17 @@ class _Owner:
         if not self.sid: raise ProtocolError("agy_session_missing", "ACP did not return a session ID")
         models = result.get("models") or {}
         self.model = str(models.get("currentModelId") or result.get("model") or model)
+        prev_session = manager.ledger.get("session:" + self.sid)
+        prev_seq = prev_session.get("last_sequence")
+        if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) and prev_seq > 0:
+            self.sequence = prev_seq
         manager.ledger.put("session:" + self.sid, {
+            **prev_session,
             "writer_pid": self.rpc.pid,
             "writer_identity": manager.writer_probe(self.rpc.pid),
             "cwd": cwd,
             "agy_control": True,
+            "last_sequence": self.sequence,
         })
 
     @property
@@ -274,19 +280,23 @@ class AgySessions:
     def _restarted_result(self, sub: dict[str, Any], writer_state: str) -> dict[str, Any]:
         delivery = dict(sub.get("delivery") or {})
         delivery.update(status="unknown", recovery="controller_restarted", writer_state=writer_state)
-        return {
+        seq = sub.get("sequence")
+        out: dict[str, Any] = {
             "ok": False, "success": False, "agent_ok": False,
             "agent_type": "agy", "agy_control": True,
             "task_id": sub.get("task_id", ""), "session_id": sub.get("session_id", ""),
             "message_id": sub.get("message_id", ""), "background": bool(sub.get("background")),
             "cwd": str(sub.get("cwd") or ""), "delivery": delivery,
-            "execution_status": "unknown", "stdout": "", "response": "",
+            "execution_status": "unknown", "result_state": "receipt_unknown", "stdout": "", "response": "",
             "terminal_error": {
                 "code": "agy_controller_restarted", "source": "agy_acp_recovery",
                 "message": "Core restarted after a local ACP write; the upstream prompt outcome cannot be proven and was not retried.",
             },
             "note": "Core 重启后无法重新连接旧 ACP writer；保留未知终态且不自动重发。",
         }
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
+            out["turn_sequence"] = seq
+        return out
 
     def _persist_recovered_completion(self, sub: dict[str, Any]) -> bool:
         """Create one durable terminal event for a pre-restart managed task.
@@ -300,6 +310,15 @@ class AgySessions:
             return True
         result = dict(sub.get("completed_result") or {})
         context = sub.get("context") if isinstance(sub.get("context"), dict) else {}
+        seq = sub.get("sequence")
+        extra: dict[str, Any] = {
+            "subagent_kind": "agy",
+            "subagent_track": sub.get("track") or "none",
+            "session_id": sub.get("session_id") or "",
+            "agy_control": True,
+        }
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
+            extra["turn_sequence"] = seq
         try:
             self.registry.register_managed(
                 task_id=str(sub.get("task_id") or ""), pid=0, cancel=lambda: False,
@@ -307,11 +326,12 @@ class AgySessions:
                 conversation_id=str(context.get("conversation_id") or ""),
                 user_id=str(context.get("user_id") or ""), device_id=str(context.get("device_id") or ""),
                 description="Antigravity ACP recovery", emit_started=False,
-                extra={"subagent_kind": "agy", "subagent_track": sub.get("track") or "none",
-                       "session_id": sub.get("session_id") or "", "agy_control": True},
+                extra=extra,
             )
             fields = {k: v for k, v in result.items() if k != "agent_blocks"}
             fields["result_text"] = str(result.get("response") or "")[-4000:]
+            if not fields["result_text"] and result.get("execution_status") == "unknown":
+                fields.setdefault("result_state", "receipt_unknown")
             return bool(self.registry.complete_managed(str(sub.get("task_id") or ""), fields, 1))
         except Exception:
             return False
@@ -484,10 +504,23 @@ class AgySessions:
                 # rounds and falsely classify the next idle continue as busy.
                 owner.active_tools.clear()
             sub_seq = int(sub.get("sequence") or 0)
-            rpc_ok = (not owner.closed) and (rpc_exc is None) and not (isinstance(rpc_reply, dict) and "error" in rpc_reply)
+            is_closed = owner.closed or bool(getattr(owner.rpc, "closed", False))
+            stop_reason = ""
+            if isinstance(rpc_reply, dict):
+                res_obj = rpc_reply.get("result")
+                if isinstance(res_obj, dict):
+                    stop_reason = str(res_obj.get("stopReason") or "").strip().lower()
+            non_terminal_stop = stop_reason in ("cancelled", "canceled", "refusal", "error")
+            rpc_ok = (
+                (not is_closed)
+                and (rpc_exc is None)
+                and not (isinstance(rpc_reply, dict) and "error" in rpc_reply)
+                and not non_terminal_stop
+            )
             # If a newer prompt has already been submitted on the same live ACP
             # session, this older submission was superseded rather than failed.
-            superseded = (not owner.closed) and (sub_seq < owner.sequence)
+            # Never classify a disconnected/errored transport as superseded.
+            superseded = (not is_closed) and (rpc_exc is None) and (sub_seq < owner.sequence)
             # A latest prompt whose RPC returned cleanly completes with its
             # actual streamed reply even if a background tool is still active.
             response = ""
@@ -564,6 +597,9 @@ class AgySessions:
                             "session_id":previous.get("session_id"), "delivery":previous.get("delivery", {"status":"unknown"})}
                 if sid and payload.get("_legacy_exec_busy"): raise ProtocolError("legacy_exec_session_not_steerable", "A legacy headless writer is running; no second ACP writer was started")
                 owner = self.owners.get(sid)
+                if owner is not None and (owner.closed or bool(getattr(owner.rpc, "closed", False))):
+                    self.owners.pop(sid, None)
+                    owner = None
                 if not owner and sid:
                     saved = self.ledger.get("session:" + sid)
                     if saved.get("writer_pid"):
@@ -586,10 +622,37 @@ class AgySessions:
                             pass
                 track = payload.get("_subagent_track") or ("none" if payload.get("background") else "sync")
                 with owner.lock:
+                    if owner.closed or bool(getattr(owner.rpc, "closed", False)):
+                        raise ProtocolError("agy_controller_offline", "Antigravity ACP connection is closed")
                     was_busy = bool(owner.active_subs)
                     submission_mode = "busy" if was_busy else "idle"
-                    owner.sequence += 1
+                    next_seq = owner.sequence + 1
+                    sub = {"key":key,"fingerprint":fingerprint,"task_id":task_id,"message_id":mid,"session_id":owner.sid,"cwd":cwd,
+                           "background":bool(payload.get("background")),"track":track,"status":"preparing","context":context,
+                           "sequence":next_seq,"message_start":len(owner.messages),
+                           "delivery":{"status":"not_delivered","phase":"preparation","submission_mode":submission_mode}}
+                    self.ledger.put(key, sub)
+                    try:
+                        rid, future = owner.rpc.send("session/prompt", {"sessionId":owner.sid,"prompt":[{"type":"text","text":prompt}]})
+                    except ProtocolError as exc:
+                        if not exc.sent:
+                            self.ledger.delete(key)
+                        else:
+                            sub.update(
+                                status="unknown",
+                                delivery={"status":"unknown","rpc_request_id":exc.rpc_id,"submission_mode":submission_mode},
+                            )
+                            self.ledger.put(key, sub)
+                        raise
+                    except Exception:
+                        self.ledger.delete(key)
+                        raise
+                    owner.sequence = next_seq
                     owner.latest_task_id = task_id
+                    sess_meta = self.ledger.get("session:" + owner.sid)
+                    if sess_meta:
+                        sess_meta["last_sequence"] = owner.sequence
+                        self.ledger.put("session:" + owner.sid, sess_meta)
                     if was_busy and owner.rounds:
                         # Busy append shares the live in-progress round so viewing the
                         # active turn keeps previously streamed thinking/tools visible.
@@ -609,11 +672,15 @@ class AgySessions:
                             "completed": False,
                             "interrupted": False,
                         })
-                    sub = {"key":key,"fingerprint":fingerprint,"task_id":task_id,"message_id":mid,"session_id":owner.sid,"cwd":cwd,
-                           "background":bool(payload.get("background")),"track":track,"status":"preparing","context":context,
-                           "sequence":owner.sequence,"message_start":len(owner.messages),
-                           "delivery":{"status":"not_delivered","phase":"preparation","submission_mode":submission_mode}}
-                    self.ledger.put(key, sub); owner.subs[task_id] = sub; self.callbacks[task_id]={"stream":stream,"meta":meta}
+                    owner.subs[task_id] = sub
+                    self.callbacks[task_id] = {"stream": stream, "meta": meta}
+                    owner.active_subs.add(task_id)
+                    sub.update(status="accepted", delivery={"status":"accepted","rpc_request_id":rid,"method":"session/prompt",
+                        "submission_mode":submission_mode,"transport":"written","upstream_confirmation":"unknown",
+                        "append_requested":was_busy,
+                        "queue_handling":"set_for_new_session" if new_session else "unchanged_for_continue",
+                        "accepted_at":time.time()})
+                    self.ledger.put(key, sub)
                     if sub["background"]:
                         self.registry.register_managed(task_id=task_id, pid=owner.rpc.pid, cancel=lambda: False, cwd=cwd,
                             conversation_id=str(context.get("conversation_id") or ""), user_id=str(context.get("user_id") or ""),
@@ -622,14 +689,6 @@ class AgySessions:
                             extra={"subagent_kind":"agy","subagent_track":track,"session_id":owner.sid,
                                    "agy_control":True,"turn_sequence":owner.sequence,
                                    "prompt_preview":prompt.strip()[:120],"agent_cwd":owner.cwd,"model":owner.model or None})
-                    rid, future = owner.rpc.send("session/prompt", {"sessionId":owner.sid,"prompt":[{"type":"text","text":prompt}]})
-                    owner.active_subs.add(task_id)
-                    sub.update(status="accepted", delivery={"status":"accepted","rpc_request_id":rid,"method":"session/prompt",
-                        "submission_mode":submission_mode,"transport":"written","upstream_confirmation":"unknown",
-                        "append_requested":was_busy,
-                        "queue_handling":"set_for_new_session" if new_session else "unchanged_for_continue",
-                        "accepted_at":time.time()})
-                    self.ledger.put(key, sub)
                     owner._persist_view(force=True)
                 def settled() -> None:
                     rpc_reply: Any = None
@@ -641,7 +700,13 @@ class AgySessions:
             result = self._result(sub, owner)
             if not sub["background"]:
                 # Sync waits only for the ACP RPC lifecycle; it is not a steer receipt.
-                rpc_reply = future.result(timeout=float(payload.get("timeout_seconds") or 30))
+                try:
+                    rpc_reply = future.result(timeout=float(payload.get("timeout_seconds") or 30))
+                except ProtocolError as exc:
+                    self._settle(owner, sub, rpc_exc=exc)
+                    raise
+                except TimeoutError as exc:
+                    raise ProtocolError("agy_delivery_unknown", "ACP prompt timed out; delivery outcome is unknown", sent=True, rpc_id=rid) from exc
                 self._settle(owner, sub, rpc_reply=rpc_reply); result = sub["completed_result"]
             return result
         except ProtocolError as exc: return failure(exc, mid)

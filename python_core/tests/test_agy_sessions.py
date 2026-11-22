@@ -655,3 +655,159 @@ def test_acp_disconnect_after_partial_text_still_reports_unknown(tmp_path):
     assert fields["execution_status"] == "unknown"
     assert fields["agent_ok"] is False
     assert fields["terminal_error"]["code"] == "agy_delivery_unknown"
+
+
+def test_latest_prompt_cancelled_stop_reason_does_not_report_false_success(tmp_path):
+    import time
+    manager = _manager(tmp_path)
+    manager.run({"prompt": "first", "background": True}, {}, task_id="t1", cwd=str(tmp_path))
+    owner = manager.owners["s1"]
+    owner.event("session/update", {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial text before cancel"}}})
+    owner.rpc.pending[max(owner.rpc.pending)].set_result({"result": {"stopReason": "cancelled"}})
+    for _ in range(50):
+        if manager.registry.completed:
+            break
+        time.sleep(0.01)
+    fields, rc = manager.registry.completed[0][1], manager.registry.completed[0][2]
+    assert rc == 1
+    assert fields["execution_status"] == "unknown"
+    assert fields["agent_ok"] is False
+    assert fields["result_text"] == ""
+    assert fields["result_state"] == "receipt_unknown"
+    assert fields["terminal_error"]["code"] == "agy_delivery_unknown"
+
+
+def test_acp_disconnect_during_consecutive_appends_never_marks_old_task_superseded(tmp_path):
+    """Real stdio ACP disconnect while two prompts are in-flight must mark both unknown, never superseded."""
+    import time
+    script = tmp_path / "fake-acp-append-crash.py"
+    script.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, sys
+        prompts = 0
+        for raw in sys.stdin:
+            request = json.loads(raw)
+            method = request.get('method')
+            if method == 'initialize':
+                print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'result': {{}}}}), flush=True)
+            elif method in ('session/new', 'session/resume'):
+                print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'result': {{'sessionId': 'crash-s1'}}}}), flush=True)
+            elif method == 'session/prompt':
+                prompts += 1
+                if prompts >= 2:
+                    break
+    """), encoding="utf-8")
+    script.chmod(script.stat().st_mode | 0o111)
+    registry = Registry()
+    manager = AgySessions(str(script), registry, tmp_path / "state", env={}, settings_updater=lambda: None,
+                          writer_probe=lambda pid: _identity(pid))
+    r1 = manager.run({"prompt": "first", "background": True}, {}, task_id="t1", cwd=str(tmp_path))
+    r2 = manager.run({"prompt": "second", "resume_session_id": r1["session_id"], "background": True}, {}, task_id="t2", cwd=str(tmp_path))
+    assert r1["turn_sequence"] == 1 and r2["turn_sequence"] == 2
+    for _ in range(100):
+        if len(registry.completed) >= 2:
+            break
+        time.sleep(0.01)
+    by_id = {tid: (fields, rc) for tid, fields, rc in registry.completed}
+    assert set(by_id) == {"t1", "t2"}
+    for tid, seq in (("t1", 1), ("t2", 2)):
+        fields, rc = by_id[tid]
+        assert rc == 1
+        assert fields["execution_status"] == "unknown"
+        assert fields.get("superseded") is not True
+        assert fields["agent_ok"] is False
+        assert fields["turn_sequence"] == seq
+        assert fields["terminal_error"]["code"] == "agy_delivery_unknown"
+
+
+def test_closed_owner_evicted_on_continue_and_preserves_monotonic_turn_sequence(tmp_path):
+    import time
+    from python_core.executor.codex_app_server import ProtocolError
+
+    alive = {"dead": False}
+    probe = lambda pid: None if alive["dead"] else _identity(pid)
+    registry = Registry()
+    manager = AgySessions("agy", registry, Path(tmp_path), env={}, factory=FakeAcp,
+                          settings_updater=lambda: None, writer_probe=probe)
+    r1 = manager.run({"prompt": "round 1", "background": True}, {}, task_id="t1", cwd=str(tmp_path))
+    r2 = manager.run({"prompt": "round 2", "resume_session_id": "s1", "background": True}, {}, task_id="t2", cwd=str(tmp_path))
+    assert r1["turn_sequence"] == 1 and r2["turn_sequence"] == 2
+    old_owner = manager.owners["s1"]
+    old_owner.event("connection/closed", {})
+    for fut in old_owner.rpc.pending.values():
+        if not fut.done():
+            fut.set_exception(ProtocolError("agy_connection_closed", "closed", sent=True, rpc_id=3))
+    for _ in range(50):
+        if len(registry.completed) >= 2:
+            break
+        time.sleep(0.01)
+
+    # While old writer PID is still alive, continue must refuse without leaking a running task.
+    reg_before = len(registry.registered)
+    refused = manager.run({"prompt": "round 3 while alive", "resume_session_id": "s1", "background": True},
+                          {}, task_id="t3-refused", cwd=str(tmp_path))
+    assert refused["ok"] is False
+    assert refused["error_code"] == "agy_writer_unobservable"
+    assert len(registry.registered) == reg_before
+
+    # Once old writer is confirmed dead, continue spawns a fresh owner with monotonic sequence 3.
+    alive["dead"] = True
+    r3 = manager.run({"prompt": "round 3", "resume_session_id": "s1", "background": True},
+                     {}, task_id="t3", cwd=str(tmp_path))
+    assert r3["ok"] is True
+    assert r3["turn_sequence"] == 3
+    assert r3["delivery"]["submission_mode"] == "idle"
+    assert manager.owners["s1"] is not old_owner
+
+
+def test_failed_rpc_send_does_not_leak_managed_task_or_bump_sequence(tmp_path):
+    from python_core.executor.codex_app_server import ProtocolError
+
+    class FailingSecondSendAcp(FakeAcp):
+        def __init__(self, executable, cwd, on_event, *, env):
+            super().__init__(executable, cwd, on_event, env=env)
+            self.sends = 0
+        def send(self, method, params):
+            self.sends += 1
+            if self.sends == 2:
+                raise ProtocolError("agy_delivery_unknown", "broken pipe", sent=True, rpc_id=99)
+            return super().send(method, params)
+
+    registry = Registry()
+    manager = AgySessions("agy", registry, Path(tmp_path), env={}, factory=FailingSecondSendAcp, settings_updater=lambda: None)
+    r1 = manager.run({"prompt": "first", "background": True}, {}, task_id="t1", cwd=str(tmp_path))
+    assert r1["ok"] is True and r1["turn_sequence"] == 1
+    assert len(registry.registered) == 1
+
+    r2 = manager.run({"prompt": "second fails send", "resume_session_id": "s1", "background": True, "message_id": "m2"},
+                     {}, task_id="t2", cwd=str(tmp_path))
+    assert r2["ok"] is False
+    assert r2["delivery"]["status"] == "unknown"
+    # Must NOT have registered a zombie background task or bumped sequence (so t1 is not falsely superseded).
+    assert len(registry.registered) == 1
+    assert manager.owners["s1"].sequence == 1
+    assert manager.owners["s1"].latest_task_id == "t1"
+
+
+def test_core_restart_recovery_preserves_turn_sequence_and_monotonic_next_round(tmp_path):
+    first = _restarting_manager(tmp_path, Registry(), lambda pid: _identity(pid))
+    r1 = first.run({"prompt": "one", "background": True, "message_id": "m1"},
+                   {"user_id": "u", "conversation_id": "c", "device_id": "d"}, task_id="t1", cwd=str(tmp_path))
+    r2 = first.run({"prompt": "two", "resume_session_id": r1["session_id"], "background": True, "message_id": "m2"},
+                   {"user_id": "u", "conversation_id": "c", "device_id": "d"}, task_id="t2", cwd=str(tmp_path))
+    assert r1["turn_sequence"] == 1 and r2["turn_sequence"] == 2
+    first.ledger.close()
+
+    recovered_registry = Registry()
+    recovered = _restarting_manager(tmp_path, recovered_registry, lambda pid: None)
+    by_id = {tid: (fields, rc) for tid, fields, rc in recovered_registry.completed}
+    assert by_id["t1"][0]["turn_sequence"] == 1
+    assert by_id["t2"][0]["turn_sequence"] == 2
+    assert by_id["t1"][0]["result_state"] == "receipt_unknown"
+    assert by_id["t2"][0]["result_state"] == "receipt_unknown"
+
+    r3 = recovered.run({"prompt": "three after restart", "resume_session_id": r1["session_id"], "background": True, "message_id": "m3"},
+                       {"user_id": "u", "conversation_id": "c", "device_id": "d"}, task_id="t3", cwd=str(tmp_path))
+    assert r3["ok"] is True
+    assert r3["turn_sequence"] == 3
+    recovered.ledger.close()
