@@ -5,7 +5,7 @@ import {
   containedFrameRect, hasSharedTabV2Capability, mayEnterSharedPath,
   needsSharedDeleteConfirmation, sharedTabSelection,
   sharedCloseTargets, sharedDeleteBatches,
-  tabIsSelected, workspaceHasVisibleTabs,
+  tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs,
 } from '../src/components/sharedTabLogic.mjs';
 
 const v2 = { online: true, capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'] };
@@ -43,6 +43,12 @@ test('a remote shared page or device-neutral newtab keeps the workspace open aft
   assert.equal(workspaceHasVisibleTabs({ legacyTabs: [], sharedTabs: [{ shared_tab_id: 'remote' }] }), true);
   assert.equal(workspaceHasVisibleTabs({ legacyTabs: [], sharedTabs: [{ shared_tab_id: 'newtab', canonical_url: 'flops://newtab' }] }), true);
   assert.equal(workspaceHasVisibleTabs({ legacyTabs: [], sharedTabs: [] }), false);
+});
+test('close fallback follows the complete mixed rail, left first then right, and ignores batch targets', () => {
+  const rail = [{ globalId: 'shared:new', sharedTabId: 'new' }, { globalId: 'mac:1' }, { globalId: 'shared:remote', sharedTabId: 'remote' }, { globalId: 'win:2' }];
+  assert.equal(visibleCloseFallback(rail, 'shared:remote', new Set(['shared:remote'])).globalId, 'mac:1');
+  assert.equal(visibleCloseFallback(rail, 'shared:new', new Set(['shared:new'])).globalId, 'mac:1');
+  assert.equal(visibleCloseFallback(rail, 'win:2', new Set(['shared:new', 'mac:1', 'win:2'])).globalId, 'shared:remote');
 });
 test('explicit navigation publishes once; redirects cannot consume/publish', () => {
   assert.deepEqual(consumeSharedNavigationBudget({ hasSharedTab: true, budget: true }), { publish: true, budget: false });

@@ -25,7 +25,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { acceptSharedTabSelection, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
+import { acceptSharedTabSelection, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
 
 let relayTimingSequence = 0;
 
@@ -357,7 +357,7 @@ function OrdinaryCobrowserPane({
     };
   }, [conversationId, fetchSharedTabs]);
 
-  const updateSharedSelection = useCallback((sharedTabId) => {
+  const updateSharedSelection = useCallback((sharedTabId, requestedBaseRevision = sharedSelection.revision) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     if (!base || !tok) return;
@@ -389,7 +389,7 @@ function OrdinaryCobrowserPane({
         if (intent === sharedSelectionIntentRef.current) void fetchSharedTabs();
       }
     };
-    void submit(sharedSelection.revision);
+    void submit(requestedBaseRevision);
   }, [sharedSelection, session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs]);
 
   const clearSharedSelection = useCallback(() => {
@@ -1481,6 +1481,13 @@ function OrdinaryCobrowserPane({
 
   // 镜像同步：拖拽回调经 allTabsRef 读当前列表（见上面的声明注释）。
   allTabsRef.current = allTabs;
+  // Keep the decision order identical to the rendered rail: v2 shared chips
+  // precede legacy chips today.  The entries are presentation only; only an
+  // explicit shared selection can mutate the collaborative selection state.
+  const visibleRail = useMemo(() => [
+    ...sharedTabs.map((shared) => ({ globalId: `shared:${shared.shared_tab_id}`, sharedTabId: shared.shared_tab_id, shared })),
+    ...allTabs,
+  ], [sharedTabs, allTabs]);
   const presentedTabOrder = JSON.stringify(allTabs.map(t => t.globalId));
   useEffect(() => {
     if (!browser || !localCanHostBrowser || targetDeviceId !== localDeviceId) return;
@@ -1815,7 +1822,7 @@ function OrdinaryCobrowserPane({
       // 否则会回落到一个下一秒也要消失的标签上。
       const closing = new Set(gids);
       const activeItem = items.find((t) => t.isCurrentDevice && t.live && t.localId === activeId);
-      const fallback = activeItem ? pickFallbackTab(activeItem, allTabsRef.current || [], closing) : null;
+      const fallback = activeItem ? visibleCloseFallback(visibleRail, activeItem.globalId, closing) : null;
       // **选中态跟着乐观隐藏一起走，不等执行端。**
       //
       // 少了这一句就是用户看到的那个中间态：标签格立刻没了（乐观隐藏是本地的），可 activeId
@@ -1826,7 +1833,9 @@ function OrdinaryCobrowserPane({
       // Native presentation follows the same optimistic transition as the strip.
       // Retain (but detach) the old page until metadata confirms deletion, so a
       // rejected close can restore it without a reload or lost form state.
-      if (activeItem && fallback) setActiveId(fallback.localId);
+      if (activeItem && fallback?.sharedTabId) updateSharedSelection(fallback.sharedTabId);
+      else if (activeItem && fallback?.isCurrentDevice) setActiveId(fallback.localId);
+      else if (activeItem && fallback) onTabClick(fallback);
       initialPageHandledRef.current = true;
       const localItems = browser && targetDeviceId === localDeviceId ? items.filter(t => t.isCurrentDevice) : [];
       const token = crypto.randomUUID();
@@ -1835,7 +1844,7 @@ function OrdinaryCobrowserPane({
         try {
           const raw = await browser.command('view.closeTransition', {
             phase: 'prepare', token, ids: localItems.map(t => t.localId),
-            fallback: fallback ? { id: fallback.localId, url: fallback.url, ownerConversationId: fallback.ownerConversationId } : null,
+            fallback: fallback?.isCurrentDevice ? { id: fallback.localId, url: fallback.url, ownerConversationId: fallback.ownerConversationId } : null,
           }, conversationId);
           prepared = cmdPayload(raw)?.ok === true;
         } catch (error) { console.warn('[cobrowser] close presentation unavailable', error); }
@@ -1890,7 +1899,7 @@ function OrdinaryCobrowserPane({
         onClosePane?.();
       }
     },
-    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane, consumedNewtabIds, browser, localDeviceId, conversationId, sharedTabs],
+    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane, consumedNewtabIds, browser, localDeviceId, conversationId, sharedTabs, visibleRail, updateSharedSelection, onTabClick],
   );
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
@@ -1932,6 +1941,11 @@ function OrdinaryCobrowserPane({
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const batches = sharedDeleteBatches(rows);
+    const closingIds = new Set(batches.flat().map((row) => `shared:${row.shared_tab_id}`));
+    const activeSharedId = sharedSelection.shared_tab_id;
+    const fallback = activeSharedId && closingIds.has(`shared:${activeSharedId}`)
+      ? visibleCloseFallback(visibleRail, `shared:${activeSharedId}`, closingIds) : null;
+    let finalSelection = null;
     if (!base || !tok || !batches.length) {
       if (!batches.length) return false;
       setCmdError("删除共享标签失败：缺少连接信息。");
@@ -1958,11 +1972,20 @@ function OrdinaryCobrowserPane({
         setSharedTabs((previous) => previous.filter((tab) => !ids.has(tab.shared_tab_id)));
         if (data?.shared_selection && typeof data.shared_selection === "object") {
           setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
+          finalSelection = data.shared_selection;
         }
         if (!job.cancelled) setSharedDeleteJob({ total: job.total, completed: job.completed, cancelling: false });
       }
       setSharedChoice(null);
       await fetchSharedTabs();
+      // Deleting the selected shared chip is the sole case that may move
+      // focus.  Rebase against the server's delete revision so a delayed
+      // pre-delete inbox event cannot restore the tombstoned identity.
+      if (!job.cancelled && fallback?.sharedTabId) {
+        updateSharedSelection(fallback.sharedTabId, Number(finalSelection?.revision || 0));
+      } else if (!job.cancelled && fallback) {
+        onTabClick(fallback);
+      }
       return !job.cancelled;
     } catch (error) {
       setCmdError(`删除共享标签失败：${error instanceof Error ? error.message : "网络或服务器未接受请求"}`);
@@ -1973,7 +1996,7 @@ function OrdinaryCobrowserPane({
         setSharedDeleteJob(null);
       }
     }
-  }, [session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs]);
+  }, [session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs, sharedSelection.shared_tab_id, visibleRail, updateSharedSelection, onTabClick]);
 
   const requestSharedTabClose = useCallback((rows) => {
     const targets = (rows || []).filter(Boolean);

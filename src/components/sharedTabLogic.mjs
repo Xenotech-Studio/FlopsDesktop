@@ -114,6 +114,17 @@ export function workspaceHasVisibleTabs({ legacyTabs, sharedTabs }) {
     || (Array.isArray(sharedTabs) && sharedTabs.length > 0);
 }
 
+/** The rail, not a device's live WebContentsView list, defines close fallback. */
+export function visibleCloseFallback(rail, closedId, closingIds = new Set()) {
+  const list = Array.isArray(rail) ? rail : [];
+  const i = list.findIndex((row) => row?.globalId === closedId);
+  if (i < 0) return null;
+  const usable = (row) => row && !closingIds.has(row.globalId);
+  for (let n = i - 1; n >= 0; n -= 1) if (usable(list[n])) return list[n];
+  for (let n = i + 1; n < list.length; n += 1) if (usable(list[n])) return list[n];
+  return null;
+}
+
 export function tabIsSelected({ sharedSelectionId, sharedTabId, localId, activeId, currentDevice }) {
   return sharedTabId ? sharedSelectionId === sharedTabId : !sharedSelectionId && !!currentDevice && localId === activeId;
 }
