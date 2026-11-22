@@ -8298,93 +8298,59 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
 .cobrowser-shared-choice__scrim {
   position: absolute;
   inset: 0;
-  background: rgba(255, 255, 255, 0.34);
+  background: rgba(255, 255, 255, 0.42);
 }
 html[data-theme="dark"] .cobrowser-shared-choice__scrim {
-  background: rgba(14, 14, 16, 0.48);
+  background: rgba(14, 14, 16, 0.52);
 }
-.cobrowser-shared-choice__content {
+.cobrowser-shared-choice__actions {
   position: relative;
   z-index: 1;
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  width: min(440px, 100%);
-  max-height: 100%;
-  overflow-y: auto;
-  box-sizing: border-box;
-  padding: 20px 22px;
-  border-radius: 16px;
-  color: var(--color-text, #1f2937);
-}
-.cobrowser-shared-choice--with-preview .cobrowser-shared-choice__content {
-  background: rgba(255, 255, 255, 0.86);
-  border: 1px solid rgba(15, 23, 42, 0.09);
-  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.14);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-}
-html[data-theme="dark"] .cobrowser-shared-choice--with-preview .cobrowser-shared-choice__content {
-  background: rgba(24, 24, 27, 0.86);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
-}
-.cobrowser-shared-choice__content p {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--color-text-strong, #111827);
-  overflow-wrap: anywhere;
-}
-.cobrowser-shared-choice__content .cobrowser-remote-empty-hint {
-  font-size: 12px;
-  font-weight: 400;
-  line-height: 1.55;
-  color: var(--color-text-body, #4b5563);
-  opacity: 1;
-}
-.cobrowser-shared-choice__actions {
-  display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: center;
-  gap: 8px;
-  width: 100%;
-  margin-top: 4px;
+  gap: 12px 28px;
+  max-width: 100%;
 }
 .cobrowser-shared-choice__actions button {
-  max-width: 100%;
-  min-height: 32px;
-  padding: 6px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--color-border, #d1d5db);
-  background: var(--color-bg, #fff);
+  appearance: none;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin: 0;
   color: var(--color-text-strong, #111827);
   font: inherit;
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 500;
-  line-height: 1.25;
+  line-height: 1.4;
   cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+  transition: opacity 0.14s ease;
 }
-.cobrowser-shared-choice__actions button:hover:not(:disabled) {
-  background: var(--color-bg-muted, #f3f4f6);
-  border-color: var(--color-border-strong, #9ca3af);
-}
-.cobrowser-shared-choice__actions button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+.cobrowser-shared-choice--with-preview .cobrowser-shared-choice__actions button {
+  text-shadow: 0 1px 10px rgba(255, 255, 255, 0.72);
 }
 html[data-theme="dark"] .cobrowser-shared-choice__actions button {
-  background: var(--dt-muted, #262626);
-  border-color: var(--dt-border, #3e3e3e);
-  color: var(--dt-text, #ededed);
+  color: var(--dt-text, #f3f4f6);
 }
-html[data-theme="dark"] .cobrowser-shared-choice__actions button:hover:not(:disabled) {
-  background: var(--dt-hover, #303030);
-  border-color: var(--dt-strong, #525252);
+html[data-theme="dark"] .cobrowser-shared-choice--with-preview .cobrowser-shared-choice__actions button {
+  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.78);
+}
+.cobrowser-shared-choice__actions button:hover:not(:disabled) {
+  opacity: 0.68;
+}
+.cobrowser-shared-choice__actions button:active:not(:disabled) {
+  opacity: 0.5;
+}
+.cobrowser-shared-choice__actions button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+.cobrowser-shared-choice__actions button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 .cobrowser-shared-confirm { position: fixed; inset: 0; z-index: 10020; display: grid; place-items: center; background: color-mix(in srgb, #000 42%, transparent); }
 .cobrowser-shared-confirm__card { width: min(430px, calc(100vw - 32px)); padding: 18px; border-radius: 12px; background: var(--surface, #fff); box-shadow: 0 18px 55px #0006; }

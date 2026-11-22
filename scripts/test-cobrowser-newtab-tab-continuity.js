@@ -204,7 +204,7 @@ app.whenReady().then(async () => {
     } else {
       await until(async () => (await reports())['v2-a:bookmark']);
       await until(async () => (await addressBar()) === base + '/destination');
-      await until(() => js("document.body.innerText.includes('此共享标签尚未在本机打开') && [...document.querySelectorAll('button')].some(b=>b.textContent.includes('在本机打开')) && [...document.querySelectorAll('button')].some(b=>b.textContent.includes('远程查看/控制'))"));
+      await until(() => js("!!document.querySelector('.cobrowser-shared-choice') && [...document.querySelectorAll('.cobrowser-shared-choice__actions button')].map(b=>b.textContent.trim()).join('|') === '本机打开|远程查看'"));
       await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId));
       await wait(400);
       assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId), false, 'B retired neutral newtab and created no website view');
@@ -241,17 +241,17 @@ app.whenReady().then(async () => {
       await js(`window.dispatchEvent(new CustomEvent('flopsInboxCobrowserSharedSelection', { detail: { conversationId: 'bookmark-ui-probe', selection: { shared_tab_id: ${JSON.stringify(sharedTabId)}, revision: 1 } } })); window.dispatchEvent(new Event('flopsInboxReconnected')); window.dispatchEvent(new CustomEvent('flopsInboxCobrowserSharedTabsChanged', { detail: { conversationId: 'bookmark-ui-probe' } })); document.querySelector('button[aria-label="刷新"]')?.click(); true`);
       await wait(600);
       assert.equal(await addressBar(), base + '/article/1/details', 'B address bar stays on latest SPA URL');
-      assert.equal(await js("document.body.innerText.includes('此共享标签尚未在本机打开')"), true, 'B keeps preview-choice state');
+      assert.equal(await js("!!document.querySelector('.cobrowser-shared-choice')"), true, 'B keeps preview-choice state');
       assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId), false, 'reconnect/refresh/selection replay never auto-creates view');
       assert.equal(siteRequests.length, 0, 'B still made zero website HTTP requests');
       assert.deepEqual((await statusJson()).instances, ['v2-a'], 'B still has zero instance records');
       await report('b_spa1_addr', sharedTabId, { address: await addressBar(), siteRequests: siteRequests.length });
     }
 
-    // Phase 4: B manually clicks "在本机打开" -> opens directly at latest URL (/article/1/details)
+    // Phase 4: B manually clicks "本机打开" -> opens directly at latest URL (/article/1/details)
     // and seeds independent login state.
     if (executorId === 'v2-b') {
-      await js(`[...document.querySelectorAll('button')].find(el=>el.textContent.includes('在本机打开')).click()`);
+      await js(`[...document.querySelectorAll('.cobrowser-shared-choice__actions button')].find(el=>el.textContent.trim()==='本机打开').click()`);
       await until(async () => {
         const cur = await sharedWindow(sharedTabId);
         return !!cur && cur.win?.view.webContents.getURL() === base + '/article/1/details';
@@ -321,13 +321,13 @@ app.whenReady().then(async () => {
       await until(() => js(`[...document.querySelectorAll('[role="menuitem"]')].some(el=>el.textContent.includes('仅关闭本机网页实体'))`));
       await js(`[...document.querySelectorAll('[role="menuitem"]')].find(el=>el.textContent.includes('仅关闭本机网页实体')).click()`);
       await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId));
-      await until(() => js("document.body.innerText.includes('此共享标签尚未在本机打开')"));
+      await until(() => js("!!document.querySelector('.cobrowser-shared-choice') && [...document.querySelectorAll('.cobrowser-shared-choice__actions button')].some(b=>b.textContent.trim()==='本机打开')"));
       await until(async () => (await addressBar()) === base + '/destination?after-close=1');
       await wait(1800); // stale list, selection, canonical change and queued open all settle
       assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId), false, 'late events and new URL do not resurrect A');
       await report('closed', sharedTabId, { tabs: (await cmd('get_state')).tabs.length, address: await addressBar() });
       await until(async () => (await reports())['v2-b:unaffected']);
-      await js(`[...document.querySelectorAll('button')].find(el=>el.textContent.includes('在本机打开')).click()`);
+      await js(`[...document.querySelectorAll('.cobrowser-shared-choice__actions button')].find(el=>el.textContent.trim()==='本机打开').click()`);
       await until(async () => {
         const cur = await sharedWindow(sharedTabId);
         return !!cur && cur.win?.view.webContents.getURL() === base + '/destination?after-close=1';

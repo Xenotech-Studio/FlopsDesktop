@@ -96,7 +96,7 @@ test('shared tab x-button deletes directly without confirmation while context me
   assert.match(pane, /仅关闭本机网页实体/);
 });
 
-test('shared-choice preview fills backdrop with cover + gaussian blur without edge bleed and centers content', () => {
+test('shared-choice preview fills backdrop with cover + gaussian blur and renders only borderless text actions', () => {
   const css = source('src/app.css');
   const start = css.indexOf('.cobrowser-shared-choice {');
   const end = css.indexOf('.cobrowser-shared-confirm', start);
@@ -105,7 +105,14 @@ test('shared-choice preview fills backdrop with cover + gaussian blur without ed
   assert.match(block, /\.cobrowser-shared-choice__preview[\s\S]*filter:\s*blur\(/);
   assert.match(block, /\.cobrowser-shared-choice__preview[\s\S]*inset:\s*-\d+px;/);
   assert.match(block, /\.cobrowser-shared-choice__backdrop[\s\S]*overflow:\s*hidden;/);
-  assert.match(block, /\.cobrowser-shared-choice__content[\s\S]*z-index:\s*1;/);
-  assert.match(pane, /cobrowser-shared-choice__backdrop/);
-  assert.match(pane, /cobrowser-shared-choice__content/);
+  assert.match(block, /\.cobrowser-shared-choice__actions[\s\S]*z-index:\s*1;/);
+  assert.match(block, /\.cobrowser-shared-choice__actions button[\s\S]*background:\s*transparent;[\s\S]*border:\s*none;/);
+  assert.match(block, /\.cobrowser-shared-choice__actions button:focus-visible/);
+  assert.doesNotMatch(block, /\.cobrowser-shared-choice__content/);
+  const choiceStart = pane.indexOf('role="region" aria-label="共享标签设备选择"');
+  const choiceEnd = pane.indexOf(': isCross ?', choiceStart);
+  const choice = pane.slice(choiceStart, choiceEnd);
+  assert.match(choice, />本机打开</);
+  assert.match(choice, />远程查看</);
+  assert.doesNotMatch(choice, /删除共享标签|此共享标签尚未在本机打开|网页实体位于|<Globe/);
 });

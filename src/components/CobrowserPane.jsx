@@ -3794,33 +3794,28 @@ function OrdinaryCobrowserPane({
             </div>
           </div>
         ) : null}
-        {sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId) ? (
-          <div className={`cobrowser-shared-choice${sharedPreview ? " cobrowser-shared-choice--with-preview" : ""}`} role="region" aria-label="共享标签设备选择">
-            {sharedPreview ? (
-              <div className="cobrowser-shared-choice__backdrop">
-                <img className="cobrowser-shared-choice__preview" src={sharedPreview} alt="远端网页模糊预览" />
-                <div className="cobrowser-shared-choice__scrim" aria-hidden />
-              </div>
-            ) : null}
-            <div className="cobrowser-shared-choice__content">
-              <Globe size={24} strokeWidth={1.5} aria-hidden />
-              <p>此共享标签尚未在本机打开</p>
-              <p className="cobrowser-remote-empty-hint">{(sharedChoice.instances || []).length
-                ? `网页实体位于：${(sharedChoice.instances || []).map((row) => deviceNameOf(row.device_id)).join("、")}。登录态、滚动位置和表单数据始终保留在各自设备。`
-                : "目前没有任何设备网页实体。"}</p>
+        {sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId) ? (() => {
+          const remoteInstance = (sharedChoice.instances || []).find((row) => row?.device_id && row.device_id !== localDeviceId) || null;
+          return (
+            <div className={`cobrowser-shared-choice${sharedPreview ? " cobrowser-shared-choice--with-preview" : ""}`} role="region" aria-label="共享标签设备选择">
+              {sharedPreview ? (
+                <div className="cobrowser-shared-choice__backdrop">
+                  <img className="cobrowser-shared-choice__preview" src={sharedPreview} alt="远端网页模糊预览" />
+                  <div className="cobrowser-shared-choice__scrim" aria-hidden />
+                </div>
+              ) : null}
               <div className="cobrowser-shared-choice__actions">
-                <button type="button" onClick={() => void openSharedTabHere(sharedChoice)} disabled={!localCanHostBrowser}>在本机打开</button>
-                {(sharedChoice.instances || []).map((row) => <button key={row.instance_id} type="button" onClick={() => {
+                <button type="button" onClick={() => void openSharedTabHere(sharedChoice)} disabled={!localCanHostBrowser}>本机打开</button>
+                {remoteInstance ? <button type="button" onClick={() => {
                   // Explicit user choice is the only path that switches remote
                   // viewing; it never changes Agent executor routing.
-                  setViewTargetOverride(row.device_id);
+                  setViewTargetOverride(remoteInstance.device_id);
                   setSharedChoice(null);
-                }}>远程查看/控制「{deviceNameOf(row.device_id)}」</button>)}
-                <button type="button" onClick={() => void deleteSharedTabs([sharedChoice])}>删除共享标签</button>
+                }}>远程查看</button> : null}
               </div>
             </div>
-          </div>
-        ) : isCross ? (
+          );
+        })() : isCross ? (
           <>
             {!remoteDefaultPage && <CobrowserRelayStats
               key={`${conversationId}:${crossDeviceId}:${paneActive}:${crossOffline}`}
