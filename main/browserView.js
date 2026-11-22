@@ -7879,6 +7879,12 @@ async function runCommand(command, a, gkey, ctx) {
       const existing = [...windows.values()].find((w) => w.sharedTabId === tabId);
       if (existing) {
         if (Number(existing.sharedGeneration || 0) !== generation) return { ok: false, error: "stale shared-tab generation" };
+        // Canonical fanout is programmatic: it deliberately has no gesture
+        // budget, so receiving a revision can never echo it back to the server.
+        const targetUrl = String(a.url || "");
+        if (targetUrl && publicPageUrl(existing.webContents.getURL() || "") !== publicPageUrl(targetUrl)) {
+          void requestNavigation(existing, targetUrl);
+        }
         attachWindowToConv(gkey, existing.id, { active: true, origin: ctx.origin });
         broadcastConvState(gkey);
         return { ok: true, id: existing.id, ...convWindowsPayload(conv) };

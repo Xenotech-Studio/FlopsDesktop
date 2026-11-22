@@ -2050,7 +2050,14 @@ function OrdinaryCobrowserPane({
       // and never creates an entity on a device that did not own one.
       setSharedChoice(null);
       void openSharedTabHere(shared);
-    } else setSharedChoice(shared);
+    } else {
+      // Strict canonical convergence: selecting a real website identity on a
+      // device which lacks its replica materializes exactly that identity.
+      // This is not used for flops://newtab (handled above as local default
+      // presentation), and /instances/open is idempotent per device.
+      setSharedChoice(null);
+      void openSharedTabHere(shared);
+    }
   }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision, localDeviceId, tabs, sendCmd, openSharedTabHere]);
 
   /** 默认页只创建对话 meta，不绑定设备、也不由服务端推向某台执行端。
