@@ -3904,7 +3904,21 @@ function syncableWindow(win) {
   // Shared-tab v2 is stored through its own contract. Never mirror its local
   // instance into v1 /windows/sync, or a stale legacy client could recreate a
   // device-bound substitute for the shared identity.
-  return !!win && !win.sharedTabId && win.special !== "newtab" && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
+  return !!win && !win._awaitingSharedClaim && !win.sharedTabId && win.special !== "newtab" && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
+}
+
+async function claimSharedPopup(win, { foreground }) {
+  if (!win || !syncEnabled() || !win.ownerConversationId) return false;
+  try {
+    const base = serverSync.baseUrl.replace(/\/+$/, '');
+    const res = await businessFetch(`${base}/api/cobrowser/shared_tabs/open`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, device_id: selfExecutorId, url: win.requestedUrl || win.url, mutation_id: crypto.randomUUID() }), signal: AbortSignal.timeout(8000) });
+    const body = await res.json(); const tab = body?.shared_tab;
+    if (!res.ok || !tab?.shared_tab_id) return false;
+    win.sharedTabId = String(tab.shared_tab_id); win.sharedGeneration = Number(tab.generation || 0); win.instanceId = String((tab.instances || []).find((x) => x.device_id === selfExecutorId)?.instance_id || '');
+    win._awaitingSharedClaim = false;
+    if (foreground && body?.selection) broadcastConvState(groupKeyOf(win.ownerConversationId));
+    return true;
+  } catch (_e) { return false; }
 }
 
 /** 主进程 session → tab-object 记录。上报的是 **object**（身份 + 归属 + url/title 状态），
@@ -4247,7 +4261,7 @@ function popupNavigationOptions({ referrer, postBody }) {
   };
 }
 
-function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner,
+function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner, suppressLegacySync = false,
   sharedTabId = "", sharedGeneration = 0, instanceId = "" }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
@@ -4293,6 +4307,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     _restoreTarget: usableRestoreUrl(url) ? publicPageUrl(normalizeUrl(url)) : null,
     title: "",
     passive: !!passive,
+    _awaitingSharedClaim: !!suppressLegacySync,
     createdAt: nowMs(),
     /** 服务端**确认收下**这条记录的时刻（flushSync 拿到 ACK 才写）。0 = 从未同步成功。
      *
@@ -4592,6 +4607,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 externalPopupOwner: { openerId: win.id, opener: wc, document: openerDocument },
                 navigationOptions: popupNavigationOptions(details),
                 recordHistory: win.recordHistory !== false,
+                suppressLegacySync: true,
               });
               child._historySource = origin;
               // Cmd/middle-click requests a background tab: keep the user's
@@ -4601,6 +4617,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
               attachWindowToConv(win.ownerConversationId, child.id, { active, origin, insertAfter: globalWindowId(win.id) });
               broadcastConvState(ownerKey);
               inheritExternalInput(child.view.webContents);
+              void claimSharedPopup(child, { foreground: active });
               return child.view.webContents;
             } catch (error) {
               console.warn("[browser] popup creation failed", error?.message || "unknown error");

@@ -49,3 +49,9 @@ test('device-neutral shared newtab never calls the legacy newtab publisher', () 
   assert.doesNotMatch(body, /const win = await createDefaultSession\(/);
   assert.doesNotMatch(body, /\bpublishLocalNewtab\(win\)/);
 });
+
+test('window.open guests are isolated from legacy sync until their shared identity is claimed', () => {
+  assert.match(main, /_awaitingSharedClaim/);
+  assert.match(main, /suppressLegacySync: true/);
+  assert.match(main, /void claimSharedPopup\(child, \{ foreground: active \}\)/);
+});
