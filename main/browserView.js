@@ -1086,10 +1086,11 @@ function reloadChordOf(input) {
 
 /** 刷新**这一页**：只动网页 view 的 webContents。chrome view / 设备外壳 / devtools 都是我们自己的
  *  常驻 UI 页，"刷新"对它们没有意义，任何入口都不该刷到它们。 */
-function reloadPage(win, hard) {
+function reloadPage(win, hard, { publish = true } = {}) {
   const wc = win && win.view && win.view.webContents;
   if (!wc || wc.isDestroyed()) return false;
   try {
+    if (publish && win.sharedTabId && syncEnabled()) void businessFetch(`${serverSync.baseUrl.replace(/\/+$/, '')}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, { headers: { Authorization: `Bearer ${serverSync.token}` }, signal: AbortSignal.timeout(4000) }).then(r => r.ok ? r.json() : null).then(data => { const tab = data?.shared_tabs?.find(x => x.shared_tab_id === win.sharedTabId); if (tab) return businessFetch(`${serverSync.baseUrl.replace(/\/+$/, '')}/api/cobrowser/shared_tabs/reload`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, shared_tab_id: win.sharedTabId, generation: win.sharedGeneration, canonical_revision: tab.canonical_revision, device_id: selfExecutorId, hard: !!hard }), signal: AbortSignal.timeout(4000) }); }).catch(() => {});
     if (win.navigation) return win.navigation.retry(hard).ok;
     if (hard) wc.reloadIgnoringCache();
     else wc.reload();
@@ -7950,6 +7951,11 @@ async function runCommand(command, a, gkey, ctx) {
         }
       }
       return { ok: true, reaped: count };
+    }
+    case "sharedtab.reload": {
+      const tabId = String(a.sharedTabId || ""); const generation = Number(a.generation || 0);
+      const target = [...windows.values()].find((w) => w.sharedTabId === tabId && Number(w.sharedGeneration || 0) === generation);
+      return { ok: !!target && reloadPage(target, !!a.hard, { publish: false }) };
     }
     case "sharedtab.reap_many": {
       const rows = Array.isArray(a.tabs) ? a.tabs : [];
