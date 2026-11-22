@@ -318,8 +318,10 @@ app.whenReady().then(async () => {
     // explicit "在本机打开" reopens A at latest URL with A's login intact.
     if (executorId === 'v2-a') {
       await js(`(()=>{const target=document.querySelector('[data-cobrowser-tab].is-active');target.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:40,button:2}));return true})()`);
-      await until(() => js(`[...document.querySelectorAll('[role="menuitem"]')].some(el=>el.textContent.includes('仅关闭本机网页实体'))`));
-      await js(`[...document.querySelectorAll('[role="menuitem"]')].find(el=>el.textContent.includes('仅关闭本机网页实体')).click()`);
+      await until(() => js(`!!document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn')`));
+      await js(`document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn').click()`);
+      await until(() => js(`[...document.querySelectorAll('#cobrowser-tab-close-submenu [role="menuitem"]')].some(el=>el.textContent.includes('仅关闭本机网页') && !el.disabled)`));
+      await js(`[...document.querySelectorAll('#cobrowser-tab-close-submenu [role="menuitem"]')].find(el=>el.textContent.includes('仅关闭本机网页')).click()`);
       await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId));
       await until(() => js("!!document.querySelector('.cobrowser-shared-choice') && [...document.querySelectorAll('.cobrowser-shared-choice__actions button')].some(b=>b.textContent.trim()==='本机打开')"));
       await until(async () => (await addressBar()) === base + '/destination?after-close=1');

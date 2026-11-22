@@ -7,15 +7,26 @@ const source = await readFile(new URL('../src/components/CobrowserPane.jsx', imp
 test('shared chips use the common tab menu rather than a replacement menu', () => {
   assert.match(source, /setTabMenu\(\{ shared, placement:/);
   assert.doesNotMatch(source, /const \[sharedMenu,/);
-  assert.match(source, /tabMenu\.shared \? <>/);
+  assert.match(source, /tabMenu\.shared \? \(\(\) => \{/);
 });
 
-test('shared menu retains applicable legacy actions and layers entity controls', () => {
+test('shared menu retains applicable legacy actions and hides local-entity close behind close-row submenu', () => {
   for (const label of ['关闭其他标签页', '关闭右侧标签页', '关闭左侧标签页', '全部关闭', '复制链接', '新建标签页']) {
     assert.match(source, new RegExp(label));
   }
-  assert.match(source, /实体设备：/);
-  assert.match(source, /仅关闭本机网页实体/);
+  const menuStart = source.indexOf('tabMenu.shared ? (() => {');
+  const menuEnd = source.indexOf('})() : <>', menuStart);
+  const primaryMenu = source.slice(menuStart, menuEnd);
+  assert.match(primaryMenu, /cobrowser-tab-ctx-dropdown__close-row/);
+  assert.match(primaryMenu, /cobrowser-tab-ctx-dropdown__more-btn/);
+  assert.doesNotMatch(primaryMenu, /实体设备：|仅关闭本机网页/);
+  const subStart = source.indexOf('id="cobrowser-tab-close-submenu"');
+  const subEnd = source.indexOf('document.body,', subStart);
+  const subMenu = source.slice(subStart, subEnd);
+  assert.match(subMenu, /仅关闭本机网页/);
+  assert.match(subMenu, /disabled=\{!hasLocalInstance\}/);
+  assert.match(subMenu, /closeSharedLocalInstance\(shared\)/);
+  assert.match(subMenu, /实体设备：/);
   assert.match(source, /canonical_url/);
   // References retain the existing browser_tab_full protocol through a local
   // window, instead of inventing a shared-id reference understood by no agent.
@@ -36,8 +47,8 @@ test('shared batch delete exposes finite progress and can stop later batches', (
   assert.match(source, /if \(job\.cancelled\) break/);
 });
 
-test('empty-workspace initialization waits for v2 list evidence and locks before open', () => {
+test('empty-workspace initialization waits for v2 list evidence and locks without auto-opening', () => {
   assert.match(source, /sharedTabsFetchedFor !== conversationId/);
   assert.match(source, /if \(allTabs\.length \|\| sharedTabs\.length\)/);
-  assert.match(source, /initialPageHandledRef\.current = true;\n    void openNewTab\(\);/);
+  assert.match(source, /initialPageHandledRef\.current = true;/);
 });

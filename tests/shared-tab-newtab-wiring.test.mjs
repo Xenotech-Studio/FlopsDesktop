@@ -91,9 +91,9 @@ test('shared tab x-button deletes directly without confirmation while context me
   assert.match(chip, /className="browser-tab-close" onClick=\{\(e\) => \{ e\.stopPropagation\(\); void deleteSharedTabs\(\[shared\]\); \}\}/);
   assert.doesNotMatch(chip, /setSharedDeleteConfirm/);
   // Context-menu close/batch actions and local-only close remain untouched.
-  assert.match(pane, /setTabMenu\(null\); requestSharedTabClose\(targets\);/);
-  assert.match(pane, /setTabMenu\(null\); requestSharedTabClose\(\[shared\]\);/);
-  assert.match(pane, /仅关闭本机网页实体/);
+  assert.match(pane, /setTabMenu\(null\);\s*requestSharedTabClose\(targets\);/);
+  assert.match(pane, /setTabMenu\(null\);\s*requestSharedTabClose\(\[shared\]\);/);
+  assert.match(pane, /仅关闭本机网页/);
 });
 
 test('shared-choice preview fills backdrop with cover + gaussian blur and centers status text above borderless actions', () => {

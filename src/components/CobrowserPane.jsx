@@ -13,7 +13,7 @@ import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiG
 import { isSensitiveCallbackUrl } from "../../main/cobrowserSharedNavigation.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig, Volume2, VolumeX } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreHorizontal, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig, Volume2, VolumeX } from "lucide-react";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
 import { supportsRelayVp9, createRelayVideoDecoder } from "../lib/cobrowserVideo.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
@@ -1078,12 +1078,25 @@ function OrdinaryCobrowserPane({
   // ── 标签右键菜单 ────────────────────────────────────────────────────────────
   const [tabMenu, setTabMenu] = useState(null); // { tab | shared, placement: { top, left } }
   const tabMenuRef = useRef(null);
+  const [tabCloseSubmenuOpen, setTabCloseSubmenuOpen] = useState(false);
+  const [tabCloseSubmenuPos, setTabCloseSubmenuPos] = useState({ top: 0, left: 0, side: "right" });
+  const tabCloseSubmenuOpenRef = useRef(false);
+  const tabCloseSubmenuRef = useRef(null);
+  const tabCloseMoreBtnRef = useRef(null);
+  const tabCloseSubmenuFocusRef = useRef(false);
+  tabCloseSubmenuOpenRef.current = tabCloseSubmenuOpen;
   useEscClaim(!!paneActive && (!!tabMenu || !!sharedDeleteConfirm || !!sharedBatchDeleteConfirm || !!sharedDeleteJob));
   // 右键菜单从标签条往下弹，正压在网页视口上；不认领就会被原生视图整个吃掉。
   useBrowserOcclusionClaim(!!paneActive && (!!tabMenu || !!sharedDeleteConfirm || !!sharedBatchDeleteConfirm || !!sharedDeleteJob));
-  useEffect(() => setTabMenu(null), [conversationId]);
+  useEffect(() => {
+    setTabMenu(null);
+    setTabCloseSubmenuOpen(false);
+  }, [conversationId]);
+  useEffect(() => {
+    setTabCloseSubmenuOpen(false);
+  }, [tabMenu?.tab?.globalId, tabMenu?.shared?.shared_tab_id, tabMenu]);
 
-  // 位置跟随（窗口 resize / 滚动时同步到 tab 底部左对齐）
+  // 位置跟随（窗口 resize / 滚动时同步到 tab 底部左对齐，并贴边防溢出视口）
   useLayoutEffect(() => {
     if (!tabMenu) return undefined;
     const sync = () => {
@@ -1091,26 +1104,89 @@ function OrdinaryCobrowserPane({
       const el = tabId ? document.querySelector(`[data-cobrowser-tab="${CSS.escape(tabId)}"]`) : null;
       if (!el) return;
       const r = el.getBoundingClientRect();
-      setTabMenu((prev) => (prev ? { ...prev, placement: { top: r.bottom + 2, left: r.left } } : null));
+      const box = tabMenuRef.current?.getBoundingClientRect();
+      const menuW = box?.width || 0;
+      const menuH = box?.height || 0;
+      const maxLeft = Math.max(8, window.innerWidth - menuW - 8);
+      const maxTop = Math.max(8, window.innerHeight - menuH - 8);
+      const left = Math.max(8, Math.min(r.left, maxLeft));
+      const top = Math.max(8, Math.min(r.bottom + 2, maxTop));
+      setTabMenu((prev) => {
+        if (!prev) return null;
+        if (prev.placement.top === top && prev.placement.left === left) return prev;
+        return { ...prev, placement: { top, left } };
+      });
     };
     sync();
+    const ro = typeof ResizeObserver === "undefined" || !tabMenuRef.current ? null : new ResizeObserver(sync);
+    if (ro && tabMenuRef.current) ro.observe(tabMenuRef.current);
     window.addEventListener("resize", sync);
     window.addEventListener("scroll", sync, true);
     return () => {
+      ro?.disconnect();
       window.removeEventListener("resize", sync);
       window.removeEventListener("scroll", sync, true);
     };
   }, [tabMenu?.tab?.globalId, tabMenu?.shared?.shared_tab_id]);
 
+  // 「关闭」行右侧「⋯」二级菜单贴边定位：默认贴主菜单右缘展开，右侧空间不足时自动翻到左侧。
+  useLayoutEffect(() => {
+    if (!tabMenu || !tabCloseSubmenuOpen) return undefined;
+    const place = () => {
+      const menuEl = tabMenuRef.current;
+      const triggerEl = tabCloseMoreBtnRef.current;
+      const subEl = tabCloseSubmenuRef.current;
+      if (!menuEl || !triggerEl || !subEl) return;
+      const menuRect = menuEl.getBoundingClientRect();
+      const rowRect = triggerEl.getBoundingClientRect();
+      const subRect = subEl.getBoundingClientRect();
+      const gap = 4;
+      const rightLeft = menuRect.right + gap;
+      const rightFits = rightLeft + subRect.width <= window.innerWidth - 8;
+      const rawLeft = rightFits ? rightLeft : menuRect.left - subRect.width - gap;
+      const left = Math.max(8, Math.min(rawLeft, window.innerWidth - subRect.width - 8));
+      const top = Math.max(8, Math.min(rowRect.top - 4, window.innerHeight - subRect.height - 8));
+      const side = rightFits ? "right" : "left";
+      setTabCloseSubmenuPos((prev) => (prev.left === left && prev.top === top && prev.side === side ? prev : { left, top, side }));
+    };
+    place();
+    if (tabCloseSubmenuFocusRef.current) {
+      tabCloseSubmenuFocusRef.current = false;
+      const subEl = tabCloseSubmenuRef.current;
+      if (subEl) (subEl.querySelector("button:not(:disabled)") || subEl).focus();
+    }
+    const ro = typeof ResizeObserver === "undefined" || !tabCloseSubmenuRef.current ? null : new ResizeObserver(place);
+    if (ro && tabCloseSubmenuRef.current) ro.observe(tabCloseSubmenuRef.current);
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [tabMenu, tabCloseSubmenuOpen]);
+
   useEffect(() => {
     if (!tabMenu) return undefined;
-    const close = () => setTabMenu(null);
+    const close = () => {
+      setTabCloseSubmenuOpen(false);
+      setTabMenu(null);
+    };
     const onPointerDown = (ev) => {
-      if (tabMenuRef.current?.contains(ev.target)) return;
+      if (tabMenuRef.current?.contains(ev.target) || tabCloseSubmenuRef.current?.contains(ev.target)) return;
       close();
     };
     const onKey = (ev) => {
-      if (ev.key === "Escape") close();
+      if (ev.key === "Escape") {
+        if (tabCloseSubmenuOpenRef.current) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setTabCloseSubmenuOpen(false);
+          requestAnimationFrame(() => tabCloseMoreBtnRef.current?.focus());
+          return;
+        }
+        close();
+      }
     };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKey);
@@ -4034,6 +4110,7 @@ function OrdinaryCobrowserPane({
         : null}
       {paneActive && tabMenu
         ? createPortal(
+            <>
             <div
               ref={tabMenuRef}
               className="webpage-header-subtab-dropdown cobrowser-tab-ctx-dropdown"
@@ -4041,15 +4118,50 @@ function OrdinaryCobrowserPane({
               role="menu"
               onClick={(e) => e.stopPropagation()}
             >
-              {tabMenu.shared ? <>
-                <div className="cobrowser-tab-ctx-dropdown__device-list">实体设备：{(tabMenu.shared.instances || []).length
-                  ? (tabMenu.shared.instances || []).map((row) => deviceNameOf(row.device_id)).join("、") : "暂无"}</div>
-                {(tabMenu.shared.instances || []).some((row) => row?.device_id === localDeviceId) ? <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
-                  const shared = tabMenu.shared; setTabMenu(null); void closeSharedLocalInstance(shared);
-                }}><X size={12} className="cobrowser-tab-ctx-dropdown__icon" />仅关闭本机网页实体</button> : null}
-                <div className="cobrowser-tab-ctx-dropdown__sep" role="separator" />
+              {tabMenu.shared ? (() => {
+                const closeTargets = sharedCloseTargets(sharedTabs, tabMenu.shared.shared_tab_id, "one");
+                return <>
+                <div className="cobrowser-tab-ctx-dropdown__close-row">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="webpage-header-subtab-dropdown__item cobrowser-tab-ctx-dropdown__close-main"
+                    disabled={!closeTargets.length}
+                    onClick={() => {
+                      setTabCloseSubmenuOpen(false);
+                      setTabMenu(null);
+                      requestSharedTabClose(closeTargets);
+                    }}
+                  >
+                    <X size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 关闭
+                  </button>
+                  <button
+                    ref={tabCloseMoreBtnRef}
+                    type="button"
+                    role="menuitem"
+                    className={`cobrowser-tab-ctx-dropdown__more-btn${tabCloseSubmenuOpen ? " is-open" : ""}`}
+                    aria-label="更多关闭选项"
+                    title="更多关闭选项"
+                    aria-haspopup="menu"
+                    aria-expanded={tabCloseSubmenuOpen}
+                    aria-controls={tabCloseSubmenuOpen ? "cobrowser-tab-close-submenu" : undefined}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setTabCloseSubmenuOpen((open) => !open);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowRight" || e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        tabCloseSubmenuFocusRef.current = true;
+                        setTabCloseSubmenuOpen(true);
+                      }
+                    }}
+                  >
+                    <MoreHorizontal size={13} aria-hidden />
+                  </button>
+                </div>
                 {[
-                  ["one", "关闭", X],
                   ["others", "关闭其他标签页", XCircle],
                   ["right", "关闭右侧标签页", ChevronRight],
                   ["left", "关闭左侧标签页", ChevronLeft],
@@ -4057,24 +4169,35 @@ function OrdinaryCobrowserPane({
                 ].map(([scope, label, Icon]) => {
                   const targets = sharedCloseTargets(sharedTabs, tabMenu.shared.shared_tab_id, scope);
                   return <button key={scope} type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" disabled={!targets.length} onClick={() => {
-                    setTabMenu(null); requestSharedTabClose(targets);
+                    setTabCloseSubmenuOpen(false);
+                    setTabMenu(null);
+                    requestSharedTabClose(targets);
                   }}><Icon size={12} className="cobrowser-tab-ctx-dropdown__icon" /> {label}</button>;
                 })}
                 <div className="cobrowser-tab-ctx-dropdown__sep" role="separator" />
                 {onInsertRef && (() => {
                   const localTab = tabs.find((tab) => tab?.sharedTabId === tabMenu.shared.shared_tab_id);
                   return localTab ? <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
-                    setTabMenu(null); insertTabRef(localTab);
+                    setTabCloseSubmenuOpen(false);
+                    setTabMenu(null);
+                    insertTabRef(localTab);
                   }}><AtSign size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 引用此标签页</button> : null;
                 })()}
                 <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" disabled={!tabMenu.shared.canonical_url} onClick={() => {
-                  const url = tabMenu.shared.canonical_url || ""; setTabMenu(null); if (url) void navigator.clipboard?.writeText(url).catch(() => {});
+                  const url = tabMenu.shared.canonical_url || "";
+                  setTabCloseSubmenuOpen(false);
+                  setTabMenu(null);
+                  if (url) void navigator.clipboard?.writeText(url).catch(() => {});
                 }}><Copy size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 复制链接</button>
-                <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => { setTabMenu(null); void openNewTab(); }}><Plus size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 新建标签页</button>
+                <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => { setTabCloseSubmenuOpen(false); setTabMenu(null); void openNewTab(); }}><Plus size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 新建标签页</button>
                 <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
-                  const shared = tabMenu.shared; setTabMenu(null); requestSharedTabClose([shared]);
+                  const shared = tabMenu.shared;
+                  setTabCloseSubmenuOpen(false);
+                  setTabMenu(null);
+                  requestSharedTabClose([shared]);
                 }}><XCircle size={12} className="cobrowser-tab-ctx-dropdown__icon" />删除共享标签</button>
-              </> : <>
+              </>;
+              })() : <>
               <button
                 type="button"
                 role="menuitem"
@@ -4177,7 +4300,51 @@ function OrdinaryCobrowserPane({
                 <Plus size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 新建标签页
               </button>
               </>}
-            </div>,
+            </div>
+            {tabMenu.shared && tabCloseSubmenuOpen ? (() => {
+              const hasLocalInstance = (tabMenu.shared.instances || []).some((row) => row?.device_id === localDeviceId);
+              const deviceNames = (tabMenu.shared.instances || []).map((row) => deviceNameOf(row.device_id));
+              return (
+                <div
+                  ref={tabCloseSubmenuRef}
+                  id="cobrowser-tab-close-submenu"
+                  className="webpage-header-subtab-dropdown cobrowser-tab-ctx-dropdown cobrowser-tab-ctx-dropdown__submenu"
+                  style={{ position: "fixed", top: tabCloseSubmenuPos.top, left: tabCloseSubmenuPos.left }}
+                  role="menu"
+                  aria-label="关闭选项"
+                  tabIndex={-1}
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowLeft" || e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setTabCloseSubmenuOpen(false);
+                      requestAnimationFrame(() => tabCloseMoreBtnRef.current?.focus());
+                    }
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="webpage-header-subtab-dropdown__item"
+                    disabled={!hasLocalInstance}
+                    onClick={() => {
+                      const shared = tabMenu.shared;
+                      setTabCloseSubmenuOpen(false);
+                      setTabMenu(null);
+                      void closeSharedLocalInstance(shared);
+                    }}
+                  >
+                    <X size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 仅关闭本机网页
+                  </button>
+                  <div className="cobrowser-tab-ctx-dropdown__sep" role="separator" />
+                  <div className="cobrowser-tab-ctx-dropdown__submenu-meta">
+                    实体设备：{deviceNames.length ? deviceNames.join("、") : "暂无"}
+                  </div>
+                </div>
+              );
+            })() : null}
+            </>,
             document.body,
           )
         : null}

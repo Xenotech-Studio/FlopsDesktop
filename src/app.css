@@ -8737,6 +8737,73 @@ html[data-theme="dark"] .cobrowser-tab-drop-line {
  * 菜单是 10050，都远高于面板内的覆盖层。 */
 .cobrowser-tab-ctx-dropdown {
   z-index: 9999;
+  display: flex;
+  flex-direction: column;
+}
+.cobrowser-tab-ctx-dropdown__close-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.cobrowser-tab-ctx-dropdown__close-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.cobrowser-tab-ctx-dropdown__more-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  margin-right: 2px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-muted, #6b7280);
+  opacity: 0.72;
+  cursor: pointer;
+}
+.cobrowser-tab-ctx-dropdown__more-btn:hover,
+.cobrowser-tab-ctx-dropdown__more-btn.is-open {
+  opacity: 1;
+  color: var(--color-text-strong, #111827);
+  background: var(--color-bg-hover, rgba(15, 23, 42, 0.06));
+}
+.cobrowser-tab-ctx-dropdown__more-btn:focus-visible {
+  opacity: 1;
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
+}
+html[data-theme="dark"] .cobrowser-tab-ctx-dropdown__more-btn {
+  color: var(--dt-muted-text, #a1a1aa);
+}
+html[data-theme="dark"] .cobrowser-tab-ctx-dropdown__more-btn:hover,
+html[data-theme="dark"] .cobrowser-tab-ctx-dropdown__more-btn.is-open {
+  color: var(--dt-text, #f4f4f5);
+  background: rgba(255, 255, 255, 0.09);
+}
+.webpage-header-subtab-dropdown.cobrowser-tab-ctx-dropdown__submenu {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  z-index: 10000;
+  min-width: 152px;
+  max-width: min(240px, calc(100vw - 16px));
+}
+.cobrowser-tab-ctx-dropdown__submenu-meta {
+  padding: 4px 10px 3px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--color-text-muted, #6b7280);
+  opacity: 0.78;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: none;
+}
+html[data-theme="dark"] .cobrowser-tab-ctx-dropdown__submenu-meta {
+  color: rgba(237, 237, 237, 0.54);
 }
 .cobrowser-tab-ctx-dropdown__sep {
   height: 1px;
