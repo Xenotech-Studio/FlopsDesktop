@@ -305,6 +305,27 @@ def _safe_local_tool_meta_send(meta_sender: Optional[Any], payload: Dict[str, An
         pass
 
 
+
+def _mark_shared_device_names(payload: Any) -> Any:
+    """别的账号共享给我的执行端（服务端 shared=True）：显示名加 " · shared" 后缀。
+
+    桌面端各处设备列表（后台任务胶囊、技能页等）都经本代理取数，在这里统一打标，
+    不必逐个组件改；原始 shared / owner_user_id 字段照旧透传。
+    """
+    if not isinstance(payload, dict):
+        return payload
+    devices = payload.get("devices")
+    if not isinstance(devices, list):
+        return payload
+    out = []
+    for d in devices:
+        if isinstance(d, dict) and d.get("shared") is True:
+            base = str(d.get("device_name") or d.get("raw_device_id") or d.get("device_id") or "")
+            if not base.endswith(" · shared"):
+                d = {**d, "device_name": f"{base} · shared"}
+        out.append(d)
+    return {**payload, "devices": out}
+
 class _AttachmentTransferProgressEmitter:
     """节流推送 attachment_transfer，经 stream_meta → SSE tool_result_chunk.set。"""
 
@@ -1373,6 +1394,9 @@ class RuntimeService:
         # "unknown tool" 的空。新位一出，后端按能力过滤，老端自然看不到这个工具。
         caps.append("executor.terminal.input")
         caps.append("executor.subagent.title.v1")
+        # 共享执行端：被授权账号的加密对话在本机跑后台命令时，服务端随 run_tool 下发**该对话**的
+        # K_conv（k_conv_escrow），本机只在内存里随任务记录暂存，完成时包成 k_conv_wire 回传唤醒。
+        caps.append("executor.keys.conv_escrow.v1")
         # agent 自建/关闭终端（local_terminal_open / local_terminal_close）再单列一位：
         # 同上，只有带 open_session 的执行端才该被后端暴露这两个工具。
         caps.append("executor.terminal.open")
@@ -3632,6 +3656,8 @@ class RuntimeService:
             # 存进任务记录，task_finished 时由 registry 的 wire_provider 算 k_conv_wire 回传。
             k_conv_blob_bg = str(payload.get("_k_conv_blob") or "").strip()
             k_agent_blob_bg = str(payload.get("_k_agent_blob") or "").strip()
+            # 共享执行端：别的账号的对话密钥（base64 K_conv），只进内存任务记录，见 bg_task_registry。
+            k_conv_escrow_bg = str(payload.get("_k_conv_escrow") or "").strip()
             via_user_shell_bg = False
             try:
                 # 统一 launcher（Windows 原生 PowerShell / WSL / Unix 三平台同构）：与前台完全同一条
@@ -3681,6 +3707,7 @@ class RuntimeService:
                     device_id=device_info_bg.get("device_id", ""),
                     k_conv_blob=k_conv_blob_bg,
                     k_agent_blob=k_agent_blob_bg,
+                    k_conv_escrow=k_conv_escrow_bg,
                 )
             except Exception as e:
                 return {
@@ -8911,10 +8938,11 @@ class RuntimeService:
 
     def proxy_local_executor_devices(self) -> Any:
         session = self._load_session_or_raise()
-        return self.client_remote.local_executor_devices(
+        payload = self.client_remote.local_executor_devices(
             base_url=session.server_base_url,
             access_token=session.access_token,
         )
+        return _mark_shared_device_names(payload)
 
     def proxy_local_executor_bg_tasks(self, device_id: str, running_only: bool = True) -> Any:
         session = self._load_session_or_raise()
@@ -9147,8 +9175,15 @@ class RuntimeService:
                         print(f"[executor] bg wire provider error: {e}", file=sys.stderr)
                     return out
 
+                # 共享执行端暂存的别人对话的 K_conv → 用 server transport.pub 包成 wire（不需要 K_user）。
+                def _escrow_wrapper(kconv: bytes, _session: Any = session, _device: Dict[str, Any] = device) -> str:
+                    from ...client.srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+                    pub = fetch_transport_pubkey(_session.server_base_url, _device["device_id"])
+                    return wrap_kconv_for_wire(kconv, pub)
+
                 try:
                     get_bg_task_registry().set_wire_provider(_bg_wire_provider)
+                    get_bg_task_registry().set_escrow_wrapper(_escrow_wrapper)
                     # Restore terminal receipts whose outbox commit was interrupted.
                     # This starts no Codex process and never resumes unfinished work.
                     try:

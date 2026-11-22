@@ -19,6 +19,7 @@ from __future__ import annotations
 from python_core.shared.device_attribution import current_origin_device_id, origin_environment
 
 import atexit
+import base64
 import os
 import signal
 import subprocess
@@ -254,6 +255,8 @@ class BgTaskRegistry:
         # 解出 K_conv / K_agent 再用 server transport.pub 包成 wire。返回 {"k_conv_wire","k_agent_wire"}。
         # registry 本身不碰密钥/网络，保持低层纯净。
         self._wire_provider: Optional[Callable[[str, str], Dict[str, str]]] = None
+        # 共享执行端：把内存里暂存的别人对话的 K_conv 包成 wire（server transport.pub）。
+        self._escrow_wrapper: Optional[Callable[[bytes], str]] = None
         self._retention_seconds = float(retention_seconds)
         self._gc_interval = float(gc_interval_seconds)
         self._log_tail_bytes = int(log_tail_bytes)
@@ -330,6 +333,54 @@ class BgTaskRegistry:
         except Exception as e:
             print(f"[bg_task_registry] emit_async_event failed: {e}", file=sys.stderr)
             return False
+
+    def set_escrow_wrapper(self, wrapper: Optional[Callable[[bytes], str]]) -> None:
+        with self._lock:
+            self._escrow_wrapper = wrapper
+
+    def forget_conv_keys(self, task_ids: List[str]) -> int:
+        """丢弃指定任务暂存的对话密钥（含已算好的 wire）。返回实际清掉的条数。任务本身不受影响。"""
+        wanted = {str(t).strip() for t in task_ids or [] if str(t).strip()}
+        n = 0
+        with self._lock:
+            for tid, rec in self._tasks.items():
+                if tid in wanted and (rec.get("_k_conv_escrow") or rec.get("_k_conv_escrow_wire")):
+                    rec["_k_conv_escrow"] = ""
+                    rec["_k_conv_escrow_wire"] = ""
+                    n += 1
+        return n
+
+    def _escrow_wire_for(self, task_id: str) -> str:
+        """共享执行端任务：第一次需要时把暂存的 K_conv 包成 wire 并缓存，随即丢掉明文 K_conv。
+
+        之后（含重连重发）复用缓存的 wire；包失败（如暂时拿不到传输公钥）保留明文待下次重试。
+        """
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is None:
+                return ""
+            cached = str(rec.get("_k_conv_escrow_wire") or "")
+            if cached:
+                return cached
+            raw_b64 = str(rec.get("_k_conv_escrow") or "")
+            wrapper = self._escrow_wrapper
+        if not raw_b64 or wrapper is None:
+            return ""
+        try:
+            kconv = base64.b64decode(raw_b64)
+            if len(kconv) != 32:
+                raise ValueError("escrowed key has wrong length")
+            wire = str(wrapper(kconv) or "")
+        except Exception as e:
+            # 只打异常类型：消息里不可能也不允许带出密钥材料。
+            print(f"[bg_task_registry] escrow wire failed for {task_id}: {type(e).__name__}", file=sys.stderr)
+            return ""
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is not None and wire and rec.get("_k_conv_escrow"):
+                rec["_k_conv_escrow_wire"] = wire
+                rec["_k_conv_escrow"] = ""
+        return wire
 
     def set_wire_provider(
         self, provider: Optional[Callable[[str, str], Dict[str, str]]]
@@ -552,6 +603,11 @@ class BgTaskRegistry:
                     f"[bg_task_registry] wire_provider failed for {task_id}: {e}",
                     file=sys.stderr,
                 )
+        # 共享执行端：本任务属于被授权账号，没有可用的 K_user blob，用暂存的对话密钥。
+        if not wires.get("k_conv_wire"):
+            escrow_wire = self._escrow_wire_for(task_id)
+            if escrow_wire:
+                wires["k_conv_wire"] = escrow_wire
         log_path = snap.get("log_path") or ""
         tail = _read_log_tail(log_path, self._log_tail_bytes) if log_path else {
             "text": "",
@@ -748,6 +804,7 @@ class BgTaskRegistry:
         managed_cancel: Optional[Callable[[], Any]] = None,
         managed_pid: int = 0,
         emit_started: bool = True,
+        k_conv_escrow: str = "",
     ) -> Dict[str, Any]:
         """Adopt 一个已经由调用方（runtime_service 走 run_via_user_shell）起好的进程/PTY job。
 
@@ -788,6 +845,9 @@ class BgTaskRegistry:
             "kind": (kind or "command").strip() or "command",
             "_k_conv_blob": (k_conv_blob or "").strip(),
             "_k_agent_blob": (k_agent_blob or "").strip(),
+            # 共享执行端：别的账号这一个对话的 K_conv（base64），仅内存；下划线字段不进任何对外快照。
+            "_k_conv_escrow": (k_conv_escrow or "").strip(),
+            "_k_conv_escrow_wire": "",
             "_proc": proc,
             "_reader_thread": reader_thread,
             "_log_fp": log_fp,

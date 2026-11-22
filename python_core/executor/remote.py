@@ -416,6 +416,17 @@ class ExecutorRemote:
                             except Exception as e:
                                 print(f"[executor] terminal message error ({mtype}): {e}", file=sys.stderr)
                         continue
+                    if data.get("type") == "conv_keys_forget":
+                        # 主账号撤回了某个被授权账号：丢弃为它的任务暂存的对话密钥（任务本身不动）。
+                        try:
+                            from .bg_task_registry import get_registry as _get_bg_registry
+                            _tids = data.get("task_ids")
+                            _get_bg_registry().forget_conv_keys(
+                                [str(t) for t in _tids] if isinstance(_tids, list) else []
+                            )
+                        except Exception as e:
+                            print(f"[executor] conv_keys_forget failed: {type(e).__name__}", file=sys.stderr)
+                        continue
                     if data.get("type") != "run_tool":
                         continue
                     task_id = str(data.get("task_id") or "").strip()
@@ -433,6 +444,12 @@ class ExecutorRemote:
                     _kab = data.get("k_agent_blob")
                     if isinstance(_kab, str) and _kab.strip():
                         arguments = {**arguments, "_k_agent_blob": _kab.strip()}
+                    # 共享执行端：服务端为**别的账号**的加密对话下发的该对话 K_conv（base64）。
+                    # 私字段随 background 分支进内存任务记录；不打印、不落盘（见 bg_task_registry）。
+                    _kce = data.get("k_conv_escrow")
+                    # 只有后台命令会用到；其它工具一律不接收，免得私字段随参数流到别处（如浏览器桥）。
+                    if isinstance(_kce, str) and _kce.strip() and str(data.get("tool_name") or "") == "local_exec_command":
+                        arguments = {**arguments, "_k_conv_escrow": _kce.strip()}
                     if not task_id or not tool_name:
                         with ws_send_lock:
                             ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": "missing task_id or tool_name"}))
