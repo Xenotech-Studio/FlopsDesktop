@@ -1879,6 +1879,21 @@ html[data-theme="dark"] .markdown-regenerate-btn:hover:not(:disabled) {
   color: var(--color-text-strong);
 }
 
+/* 回复末尾操作栏：与「继续生成」及亮色一致，暗色常态无圆角矩形底框，悬停再显浅底 */
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-copy-btn,
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-regenerate-btn,
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-continue-agent-btn,
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-audio-btn {
+  background: transparent;
+}
+
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-copy-btn:hover:not(:disabled),
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-regenerate-btn:hover:not(:disabled),
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-continue-agent-btn:hover:not(:disabled),
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-audio-btn:hover:not(:disabled) {
+  background: var(--color-bg-muted);
+}
+
 html[data-theme="dark"] .markdown-content pre {
   background: var(--dt-bg);
   border-color: var(--dt-border);
