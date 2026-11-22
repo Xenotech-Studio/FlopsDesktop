@@ -151,6 +151,16 @@ export default function TaskEventCard({
   // 结论摘要：flops 走 summary（末条 assistant），CLI 走 result_text（stream-json 文本块拼接）
   const saConclusion = String(ev.summary || ev.result_text || '').trim();
   const saSubject = String(ev.title || ev.prompt_preview || ev.description || '').trim();
+  const isAgyReceiptUnknown =
+    isSubagentDone &&
+    saKind === 'agy' &&
+    (ev.execution_status === 'unknown' || ev.result_state === 'receipt_unknown');
+  const saErrorText =
+    ev.terminal_error && typeof ev.terminal_error === 'object'
+      ? String(ev.terminal_error.message || ev.terminal_error.code || '').trim()
+      : typeof ev.terminal_error === 'string'
+        ? ev.terminal_error.trim()
+        : '';
 
   // 标题不再写死。下载事件分三态，子 agent 按执行体分标签，其余保持原文案。
   const title = isDownload
@@ -162,7 +172,9 @@ export default function TaskEventCard({
     : isWechat
       ? wxSender || wxSession || '微信消息'
       : isSubagentDone
-        ? `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
+        ? isAgyReceiptUnknown
+          ? `子 agent 回执未知 · ${saLabel}`
+          : `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
         : '后台任务完成';
 
   // 中间那行「desc」槽位：后台命令用它显示 description，下载事件显示文件名，
@@ -364,6 +376,8 @@ export default function TaskEventCard({
       {!isCloudAgent && <><TaskEventField label="cwd" value={ev.agent_cwd || ev.cwd} mono />
       <TaskEventField label="log" value={logVal} mono />
       <TaskEventField label="device_id" value={ev.device_id} mono /></>}
+      <TaskEventField label="后台工具" value={ev.background_tools_pending ? '回合结束时仍有后台工具在执行' : ''} />
+      <TaskEventField label="错误" value={saErrorText} />
       <TaskEventField label="完成时间" value={ev.observed_at || ev.ended_at} />
     </>
   ) : (

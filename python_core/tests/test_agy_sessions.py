@@ -477,3 +477,181 @@ def test_runtime_get_agy_agent_session_supports_live_transcript_snapshot_and_mis
     assert meta["ok"] is True
     assert meta["model"] == "gemini-4-neon-high"
     assert "blocks" not in meta
+
+
+def test_consecutive_append_marks_old_request_superseded_and_completes_latest(tmp_path):
+    import time
+    manager = _manager(tmp_path)
+    first = manager.run({"prompt": "first", "background": True, "_subagent_track": "notify"}, {}, task_id="t1", cwd=str(tmp_path))
+    assert first["delivery"]["submission_mode"] == "idle"
+    assert first["turn_sequence"] == 1
+    owner = manager.owners["s1"]
+    fut1 = owner.rpc.pending[max(owner.rpc.pending)]
+
+    second = manager.run({"prompt": "second", "resume_session_id": "s1", "background": True, "_subagent_track": "notify"}, {}, task_id="t2", cwd=str(tmp_path))
+    assert second["delivery"]["submission_mode"] == "busy"
+    assert second["delivery"]["append_requested"] is True
+    assert second["turn_sequence"] == 2
+    fut2 = owner.rpc.pending[max(owner.rpc.pending)]
+
+    third = manager.run({"prompt": "third", "resume_session_id": "s1", "background": True, "_subagent_track": "notify"}, {}, task_id="t3", cwd=str(tmp_path))
+    assert third["delivery"]["submission_mode"] == "busy"
+    assert third["turn_sequence"] == 3
+    fut3 = owner.rpc.pending[max(owner.rpc.pending)]
+
+    # ACP resolves older prompts while t3 is still running (including via cancelled JSON-RPC error).
+    fut1.set_result({"result": {"stopReason": "cancelled"}})
+    fut2.set_result({"error": {"code": -32800, "message": "Request cancelled"}})
+    for _ in range(50):
+        if len(manager.registry.completed) >= 2:
+            break
+        time.sleep(0.01)
+    by_id = {tid: (fields, rc) for tid, fields, rc in manager.registry.completed}
+    for old_tid, old_seq in (("t1", 1), ("t2", 2)):
+        fields, rc = by_id[old_tid]
+        assert rc == 0
+        assert fields["execution_status"] == "superseded"
+        assert fields["superseded"] is True
+        assert fields["superseded_by_task_id"] == "t3"
+        assert fields["superseded_by_sequence"] == 3
+        assert fields["turn_sequence"] == old_seq
+        assert fields["agy_control"] is True
+        assert fields["agent_ok"] is True
+        assert "terminal_error" not in fields
+    # Latest task t3 is still running on the live session.
+    assert owner.is_running is True
+    assert "s1" in manager.running_session_ids()
+
+    # Now t3 produces its real final answer and finishes cleanly.
+    owner.event("session/update", {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "final reply after appends"}}})
+    fut3.set_result({"result": {"stopReason": "end_turn"}})
+    for _ in range(50):
+        if len(manager.registry.completed) >= 3:
+            break
+        time.sleep(0.01)
+    by_id = {tid: (fields, rc) for tid, fields, rc in manager.registry.completed}
+    t3_fields, t3_rc = by_id["t3"]
+    assert t3_rc == 0
+    assert t3_fields["execution_status"] == "completed"
+    assert t3_fields["agent_ok"] is True
+    assert t3_fields["result_text"] == "final reply after appends"
+    assert "terminal_error" not in t3_fields
+    assert owner.is_running is False
+    assert "s1" not in manager.running_session_ids()
+
+
+def test_background_tool_residual_does_not_drop_reply_or_misclassify_next_round_busy(tmp_path):
+    import time
+    manager = _manager(tmp_path)
+    first = manager.run({"prompt": "run build and push", "background": True, "_subagent_track": "notify"}, {}, task_id="t1", cwd=str(tmp_path))
+    assert first["delivery"]["submission_mode"] == "idle"
+    owner = manager.owners["s1"]
+    fut1 = owner.rpc.pending[max(owner.rpc.pending)]
+
+    # Background command + timer stay in_progress when session/prompt returns end_turn.
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "tool_call", "toolCallId": "bg-cmd-1", "toolName": "run_command", "status": "in_progress",
+    }})
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "tool_call", "toolCallId": "bg-timer-1", "toolName": "schedule", "status": "in_progress",
+    }})
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "已提交，后台命令执行中，完成后回报。"},
+    }})
+    fut1.set_result({"result": {"stopReason": "end_turn"}})
+    for _ in range(50):
+        if manager.registry.completed:
+            break
+        time.sleep(0.01)
+    fields1, rc1 = manager.registry.completed[0][1], manager.registry.completed[0][2]
+    assert rc1 == 0
+    assert fields1["execution_status"] == "completed"
+    assert fields1["agent_ok"] is True
+    assert fields1["result_text"] == "已提交，后台命令执行中，完成后回报。"
+    assert fields1["background_tools_pending"] is True
+    assert "terminal_error" not in fields1
+    assert owner.is_running is False
+    assert owner.active_tools == set()
+    assert "s1" not in manager.running_session_ids()
+    assert manager.read_session_view("s1")["running"] is False
+
+    # Late post-turn tool updates while idle must not repopulate active_tools or flip next round to busy.
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "tool_call", "toolCallId": "late-bg-2", "toolName": "run_command", "status": "in_progress",
+    }})
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "tool_call_update", "toolCallId": "bg-cmd-1", "status": "completed",
+    }})
+    assert owner.active_tools == set()
+
+    second = manager.run({"prompt": "follow up round 2", "resume_session_id": "s1", "background": True, "_subagent_track": "notify"}, {}, task_id="t2", cwd=str(tmp_path))
+    assert second["delivery"]["submission_mode"] == "idle"
+    assert second["delivery"]["append_requested"] is False
+    fut2 = owner.rpc.pending[max(owner.rpc.pending)]
+    owner.event("session/update", {"update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "第二轮正常完成"},
+    }})
+    fut2.set_result({"result": {"stopReason": "end_turn"}})
+    for _ in range(50):
+        if len(manager.registry.completed) >= 2:
+            break
+        time.sleep(0.01)
+    fields2, rc2 = manager.registry.completed[1][1], manager.registry.completed[1][2]
+    assert rc2 == 0
+    assert fields2["execution_status"] == "completed"
+    assert fields2["result_text"] == "第二轮正常完成"
+    assert "background_tools_pending" not in fields2
+    cur = manager.read_session_view("s1", rounds_mode="current")
+    assert cur["round_meta"]["total_rounds"] == 2
+    assert cur["round_meta"]["has_more"] is True
+
+
+def test_session_resume_replayed_running_tool_does_not_mark_first_turn_busy(tmp_path):
+    import time
+
+    class ReplayingFakeAcp(FakeAcp):
+        def call(self, method, params, *, timeout=20):
+            if method == "session/resume":
+                # Replay an unfinished tool_call from a previous process before resume returns.
+                self.on_event("session/update", {"update": {
+                    "sessionUpdate": "tool_call", "toolCallId": "old-replayed-tool",
+                    "toolName": "run_command", "status": "in_progress",
+                }})
+                return {"sessionId": params["sessionId"]}, 2
+            return super().call(method, params, timeout=timeout)
+
+    manager = AgySessions("agy", Registry(), Path(tmp_path), env={}, factory=ReplayingFakeAcp, settings_updater=lambda: None)
+    resumed = manager.run({"prompt": "resume cleanly", "resume_session_id": "s-resumed", "background": True}, {}, task_id="t-res", cwd=str(tmp_path))
+    assert resumed["delivery"]["submission_mode"] == "idle"
+    assert resumed["delivery"]["append_requested"] is False
+    owner = manager.owners["s-resumed"]
+    assert owner.active_tools == set()
+    owner.event("session/update", {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "resumed ok"}}})
+    owner.rpc.pending[max(owner.rpc.pending)].set_result({"result": {"stopReason": "end_turn"}})
+    for _ in range(50):
+        if manager.registry.completed:
+            break
+        time.sleep(0.01)
+    assert manager.registry.completed[0][1]["execution_status"] == "completed"
+    assert manager.registry.completed[0][1]["result_text"] == "resumed ok"
+
+
+def test_acp_disconnect_after_partial_text_still_reports_unknown(tmp_path):
+    import time
+    manager = _manager(tmp_path)
+    manager.run({"prompt": "partial then crash", "background": True}, {}, task_id="t-crash", cwd=str(tmp_path))
+    owner = manager.owners["s1"]
+    fut = owner.rpc.pending[max(owner.rpc.pending)]
+    owner.event("session/update", {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial before crash"}}})
+    owner.event("connection/closed", {})
+    from python_core.executor.codex_app_server import ProtocolError
+    fut.set_exception(ProtocolError("agy_connection_closed", "closed", sent=True, rpc_id=3))
+    for _ in range(50):
+        if manager.registry.completed:
+            break
+        time.sleep(0.01)
+    fields, rc = manager.registry.completed[0][1], manager.registry.completed[0][2]
+    assert rc == 1
+    assert fields["execution_status"] == "unknown"
+    assert fields["agent_ok"] is False
+    assert fields["terminal_error"]["code"] == "agy_delivery_unknown"

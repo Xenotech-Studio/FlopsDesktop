@@ -82,6 +82,7 @@ class _Owner:
         self.active_subs: set[str] = set()
         self.rounds: list[dict[str, Any]] = []
         self.sequence = 0
+        self.latest_task_id = ""
         self._last_meta_at = 0.0
         self._last_persist_at = 0.0
         self.rpc = manager.factory(manager.executable, cwd, self.event, env=manager.env)
@@ -103,7 +104,7 @@ class _Owner:
     @property
     def is_running(self) -> bool:
         with self.lock:
-            return not self.closed and bool(self.active_subs or self.active_tools)
+            return not self.closed and bool(self.active_subs)
 
     def _current_round(self) -> dict[str, Any]:
         if not self.rounds:
@@ -146,7 +147,7 @@ class _Owner:
 
     def snapshot_view(self, *, rounds_mode: str = "all") -> dict[str, Any]:
         with self.lock:
-            running = not self.closed and bool(self.active_subs or self.active_tools)
+            running = not self.closed and bool(self.active_subs)
             blocks, prompt_preview, round_meta = self._snapshot_blocks(rounds_mode=rounds_mode)
             out: dict[str, Any] = {
                 "session_id": self.sid,
@@ -242,7 +243,7 @@ class _Owner:
                 if tool_id and kind in ("tool_call", "tool_call_update"):
                     if str(update.get("status") or "").lower() in ("completed", "failed", "error", "cancelled", "canceled"):
                         self.active_tools.discard(tool_id)
-                    else:
+                    elif self.active_subs:
                         self.active_tools.add(tool_id)
                 rnd = self._current_round()
                 fed = agy_cli.agy_acp_feed_update(update, rnd["blocks_state"])
@@ -400,69 +401,144 @@ class AgySessions:
             out["empty_reason"] = "acp_disconnected_empty" if saved.get("closed") else "provider_no_work_events"
         return out
 
-    def _result(self, sub: dict[str, Any], owner: _Owner, *, terminal: bool = False, response: str = "", agent_blocks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def _result(
+        self,
+        sub: dict[str, Any],
+        owner: _Owner,
+        *,
+        terminal: bool = False,
+        response: str = "",
+        agent_blocks: list[dict[str, Any]] | None = None,
+        superseded: bool = False,
+        background_tools_pending: bool = False,
+        superseded_by_task_id: str = "",
+        superseded_by_sequence: int = 0,
+    ) -> dict[str, Any]:
         delivery = dict(sub["delivery"])
-        completed = terminal and bool(response)
+        completed = terminal and not superseded and bool(response)
         is_busy = delivery.get("submission_mode") == "busy"
+        ok_flag = completed or superseded or not terminal
+        exec_status = (
+            "superseded"
+            if superseded
+            else ("completed" if completed else ("unknown" if terminal else "running"))
+        )
+        if not terminal:
+            note = (
+                "追加消息已写入本地 ACP 通道；上游未提供逐消息读取/生效回执。"
+                if is_busy
+                else "消息已写入本地 ACP 通道；上游未提供逐消息读取/生效回执。"
+            )
+        elif superseded:
+            note = "同一会话已有后续追加请求接管，当前请求已交由最新任务继续执行。"
+        elif completed:
+            note = (
+                "已收到同一最新 prompt 的最终 agent message（仍有后台工具在执行，后续动态可在会话视图查看）。"
+                if background_tools_pending
+                else "已收到同一最新 prompt 的最终 agent message。"
+            )
+        else:
+            note = "ACP 回合已结束，但无法按消息证明最终执行结果。"
         out: dict[str, Any] = {
-            "ok": completed or not terminal, "success": completed or not terminal, "agent_ok": True if completed else (False if terminal else None),
+            "ok": ok_flag, "success": ok_flag, "agent_ok": True if (completed or superseded) else (False if terminal else None),
             "agent_type": "agy", "agy_control": True, "task_id": sub["task_id"], "session_id": owner.sid,
+            "turn_sequence": int(sub.get("sequence") or 0),
             "message_id": sub["message_id"], "background": sub["background"], "cwd": owner.cwd,
             # currentModelId is authoritative session configuration, not a
             # proof that a routed upstream inference used that exact model.
             "model": owner.model or None, "configured_model": owner.model or None,
             "configured_model_source": "agy.acp.session_new.models.currentModelId" if owner.model else None,
             "actual_model": None, "actual_model_source": None, "actual_model_status": "pending", "pid": owner.rpc.pid,
-            "delivery": delivery, "execution_status": "completed" if completed else ("unknown" if terminal else "running"),
+            "delivery": delivery, "execution_status": exec_status,
             "agent_permission_policy": "full_access", "agent_permission_source": "agy.--dangerously-skip-permissions",
             "stdout": response, "response": response,
-            "note": (
-                ("追加消息已写入本地 ACP 通道；上游未提供逐消息读取/生效回执。" if is_busy else "消息已写入本地 ACP 通道；上游未提供逐消息读取/生效回执。")
-                if not terminal
-                else ("已收到同一最新 prompt 的最终 agent message。" if completed else "ACP 回合已结束，但无法按消息证明最终执行结果。")
-            ),
+            "note": note,
         }
+        if superseded:
+            out["superseded"] = True
+            if superseded_by_task_id:
+                out["superseded_by_task_id"] = superseded_by_task_id
+            if superseded_by_sequence:
+                out["superseded_by_sequence"] = superseded_by_sequence
+        if completed and background_tools_pending:
+            out["background_tools_pending"] = True
         if terminal and agent_blocks is not None:
             out["agent_blocks"] = agent_blocks
         return out
 
-    def _complete_unknown(self, owner: _Owner, sub: dict[str, Any]) -> None:
+    def _settle(
+        self,
+        owner: _Owner,
+        sub: dict[str, Any],
+        *,
+        rpc_reply: Any = None,
+        rpc_exc: BaseException | None = None,
+    ) -> None:
         with owner.lock:
             if sub.get("completed_result"): return
             owner.active_subs.discard(sub["task_id"])
-            # A normal single/latest prompt can be completed only when its own
-            # RPC lifecycle has ended, there are no active tools, and a final
-            # agent-message arrived after it was submitted.  Any interleaving
-            # (including a safe-boundary steer) stays unknown instead of being
-            # attributed to the wrong original turn.
+            had_active_tools = bool(owner.active_tools)
+            if not owner.active_subs:
+                # Residual background tool state (e.g., background commands or
+                # timers that outlive a prompt RPC) must not bleed into later
+                # rounds and falsely classify the next idle continue as busy.
+                owner.active_tools.clear()
+            sub_seq = int(sub.get("sequence") or 0)
+            rpc_ok = (not owner.closed) and (rpc_exc is None) and not (isinstance(rpc_reply, dict) and "error" in rpc_reply)
+            # If a newer prompt has already been submitted on the same live ACP
+            # session, this older submission was superseded rather than failed.
+            superseded = (not owner.closed) and (sub_seq < owner.sequence)
+            # A latest prompt whose RPC returned cleanly completes with its
+            # actual streamed reply even if a background tool is still active.
             response = ""
-            if (sub.get("sequence") == owner.sequence and not owner.active_tools):
+            if not superseded and rpc_ok and sub_seq == owner.sequence:
                 response = "".join(owner.messages[int(sub.get("message_start") or 0):]).strip()
             for rnd in owner.rounds:
                 if sub.get("sequence") in (rnd.get("sequences") or {rnd.get("sequence")}):
                     if not (owner.active_subs & set(rnd.get("task_ids") or set())):
-                        rnd["completed"] = bool(response)
-                        if owner.closed or not response:
+                        if response:
+                            rnd["completed"] = True
+                            rnd["interrupted"] = False
+                        elif not superseded:
+                            rnd["completed"] = False
                             rnd["interrupted"] = True
             blocks, _, _ = owner._snapshot_blocks(rounds_mode="current")
             owner._emit_meta(force=True)
             owner._persist_view(force=True)
-            result = self._result(sub, owner, terminal=True, response=response, agent_blocks=blocks)
-            if not response:
+            result = self._result(
+                sub,
+                owner,
+                terminal=True,
+                response=response,
+                agent_blocks=blocks,
+                superseded=superseded,
+                background_tools_pending=bool(response and had_active_tools),
+                superseded_by_task_id=owner.latest_task_id if superseded else "",
+                superseded_by_sequence=owner.sequence if superseded else 0,
+            )
+            if not response and not superseded:
                 result["terminal_error"] = {"code":"agy_delivery_unknown", "source":"agy_acp",
                     "message":"ACP did not provide a message-specific execution receipt; the prompt is not retried."}
-            # A latest, non-interleaved turn has enough evidence for a normal
-            # completion.  Do not turn a real final response into an unknown
-            # failed managed task merely because ACP lacks a *steer* receipt.
             sub["completed_result"] = result
-            sub["status"] = "completed" if response else "unknown"
+            sub["status"] = "superseded" if superseded else ("completed" if response else "unknown")
             self.ledger.put(sub["key"], sub)
             if sub["background"]:
                 bg_fields = {k: v for k, v in result.items() if k != "agent_blocks"}
+                if response:
+                    bounded = agy_cli.agy_format_bounded_response(response)
+                    bg_fields["result_text"] = bounded["text"]
+                    bg_fields["result_state"] = "truncated" if bounded["truncated"] else "ok"
+                    if bounded["truncated"]:
+                        bg_fields["result_text_truncated"] = True
+                        bg_fields["result_text_total_chars"] = bounded["total_chars"]
+                else:
+                    bg_fields["result_text"] = ""
+                    if not superseded:
+                        bg_fields["result_state"] = "receipt_unknown"
                 sub["completion_persisted"] = self.registry.complete_managed(
                     sub["task_id"],
-                    {**bg_fields, "result_text": response[-4000:]},
-                    0 if response else 1,
+                    bg_fields,
+                    0 if (response or superseded) else 1,
                 )
                 self.ledger.put(sub["key"], sub)
 
@@ -510,9 +586,10 @@ class AgySessions:
                             pass
                 track = payload.get("_subagent_track") or ("none" if payload.get("background") else "sync")
                 with owner.lock:
-                    was_busy = bool(owner.active_subs or owner.active_tools)
+                    was_busy = bool(owner.active_subs)
                     submission_mode = "busy" if was_busy else "idle"
                     owner.sequence += 1
+                    owner.latest_task_id = task_id
                     if was_busy and owner.rounds:
                         # Busy append shares the live in-progress round so viewing the
                         # active turn keeps previously streamed thinking/tools visible.
@@ -543,6 +620,7 @@ class AgySessions:
                             device_id=str(context.get("device_id") or ""), k_conv_blob=str(payload.get("_k_conv_blob") or ""),
                             k_agent_blob=str(payload.get("_k_agent_blob") or ""), description="Antigravity ACP",
                             extra={"subagent_kind":"agy","subagent_track":track,"session_id":owner.sid,
+                                   "agy_control":True,"turn_sequence":owner.sequence,
                                    "prompt_preview":prompt.strip()[:120],"agent_cwd":owner.cwd,"model":owner.model or None})
                     rid, future = owner.rpc.send("session/prompt", {"sessionId":owner.sid,"prompt":[{"type":"text","text":prompt}]})
                     owner.active_subs.add(task_id)
@@ -554,15 +632,17 @@ class AgySessions:
                     self.ledger.put(key, sub)
                     owner._persist_view(force=True)
                 def settled() -> None:
-                    try: future.result()
-                    except Exception: pass
-                    self._complete_unknown(owner, sub)
+                    rpc_reply: Any = None
+                    rpc_exc: BaseException | None = None
+                    try: rpc_reply = future.result()
+                    except BaseException as exc: rpc_exc = exc
+                    self._settle(owner, sub, rpc_reply=rpc_reply, rpc_exc=rpc_exc)
                 threading.Thread(target=settled, daemon=True, name="agy-acp-receipt").start()
             result = self._result(sub, owner)
             if not sub["background"]:
                 # Sync waits only for the ACP RPC lifecycle; it is not a steer receipt.
-                future.result(timeout=float(payload.get("timeout_seconds") or 30))
-                self._complete_unknown(owner, sub); result = sub["completed_result"]
+                rpc_reply = future.result(timeout=float(payload.get("timeout_seconds") or 30))
+                self._settle(owner, sub, rpc_reply=rpc_reply); result = sub["completed_result"]
             return result
         except ProtocolError as exc: return failure(exc, mid)
         except Exception as exc: return failure(ProtocolError("agy_controller_error", type(exc).__name__), mid)

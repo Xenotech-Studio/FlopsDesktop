@@ -291,6 +291,60 @@ test('Desktop SubagentViewModal and TaskEventCard reuse shared ThinkingBlock for
     assert.equal(opened.length, 1);
     assert.equal(opened[0].agentType, 'agy');
     assert.equal(opened[0].sessionId, 'agy-session-1');
+
+    // TaskEventCard shows background_tools_pending on normal completion without marking failure.
+    await act(async () => {
+      root.render(React.createElement(TaskEventCard, {
+        key: 'agy-bg-ok',
+        taskEvent: {
+          kind: 'subagent_done',
+          subagent_kind: 'agy',
+          session_id: 'agy-session-1',
+          device_id: 'mac-dev',
+          cwd: '/repo',
+          status: 'done',
+          exit_code: 0,
+          agent_ok: true,
+          execution_status: 'completed',
+          background_tools_pending: true,
+          summary: '已提交，后台命令执行中。',
+        },
+        onOpenSubagentView: () => {},
+      }));
+    });
+    assert.match(document.body.textContent, /子 agent 完成 · Antigravity CLI/);
+    assert.equal(document.querySelector('.task-event-row--failed'), null);
+    await act(async () => {
+      document.querySelector('.task-event-head').click();
+    });
+    assert.match(document.body.textContent, /回合结束时仍有后台工具在执行/);
+    assert.match(document.body.textContent, /已提交，后台命令执行中。/);
+
+    // TaskEventCard distinguishes genuine AGY receipt unknown and displays terminal_error when expanded.
+    await act(async () => {
+      root.render(React.createElement(TaskEventCard, {
+        key: 'agy-receipt-unknown',
+        taskEvent: {
+          kind: 'subagent_done',
+          subagent_kind: 'agy',
+          session_id: 'agy-session-1',
+          device_id: 'mac-dev',
+          cwd: '/repo',
+          status: 'failed',
+          exit_code: 1,
+          agent_ok: false,
+          execution_status: 'unknown',
+          result_state: 'receipt_unknown',
+          terminal_error: { code: 'agy_delivery_unknown', message: 'ACP connection closed' },
+        },
+        onOpenSubagentView: () => {},
+      }));
+    });
+    assert.match(document.body.textContent, /子 agent 回执未知 · Antigravity CLI/);
+    await act(async () => {
+      document.querySelector('.task-event-head').click();
+    });
+    assert.match(document.body.textContent, /ACP connection closed/);
   } finally {
     await act(() => root.unmount());
     dom.window.close();

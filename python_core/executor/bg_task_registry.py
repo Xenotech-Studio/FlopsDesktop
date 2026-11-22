@@ -549,8 +549,9 @@ class BgTaskRegistry:
             "pending_question",
             "interrupted_for_question",
             "agent_ok",
-            "codex_control", "claude_control", "turn_id", "turn_sequence", "message_id", "message_ids",
+            "codex_control", "claude_control", "agy_control", "turn_id", "turn_sequence", "message_id", "message_ids",
             "delivery", "execution_status", "subscription_quota",
+            "superseded", "superseded_by_task_id", "superseded_by_sequence", "background_tools_pending",
         ):
             v = snap.get(k)
             if v is not None and v != "":
