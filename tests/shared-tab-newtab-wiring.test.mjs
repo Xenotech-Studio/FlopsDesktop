@@ -27,6 +27,12 @@ test('bookmark IPC still enters the common replacement decision and publishes on
   const beginReplacement = main.indexOf('function openFromNewtab(');
   const replacement = main.slice(beginReplacement, main.indexOf('/** 对某窗口发一次导航', beginReplacement));
   assert.match(replacement, /win\._sharedGestureBudget = true/);
+  // The privileged flops:// home IPC is not a browser click.  Its load may
+  // bypass Chromium's will-navigate notification, so the production handoff
+  // must submit the canonical mutation before asking the local view to load.
+  const publishAt = replacement.indexOf('void publishSharedCanonicalFromGesture(win, url)');
+  const loadAt = replacement.indexOf('void requestNavigation(win, url)');
+  assert.ok(publishAt >= 0 && publishAt < loadAt, 'bookmark handoff publishes before local navigation');
 });
 
 test('a v2 local entity is only rendered by the shared rail, with its live title overlay', () => {

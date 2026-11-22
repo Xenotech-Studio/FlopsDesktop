@@ -3888,11 +3888,15 @@ async function publishSharedCanonicalFromGesture(win, url) {
     const list = listed.ok ? await listed.json() : null;
     const tab = Array.isArray(list?.shared_tabs) ? list.shared_tabs.find((x) => x?.shared_tab_id === win.sharedTabId) : null;
     if (!tab || Number(tab.generation || 0) !== Number(win.sharedGeneration || 0)) return;
-    await businessFetch(`${base}/api/cobrowser/shared_tabs/navigate`, {
+    const published = await businessFetch(`${base}/api/cobrowser/shared_tabs/navigate`, {
       method: 'POST', headers,
       body: JSON.stringify({ shared_tab_id: win.sharedTabId, generation: tab.generation,
         base_revision: tab.canonical_revision, url: cleanUrl, source: 'explicit', device_id: selfExecutorId }), signal: AbortSignal.timeout(4000),
     });
+    // A navigation may still proceed locally when the network is unavailable,
+    // but do not make a rejected v2 write indistinguishable from a successful
+    // cross-device publication.  URLs deliberately stay out of diagnostics.
+    if (!published.ok) console.warn('[shared-tab] canonical publish rejected', { status: published.status, tab: win.sharedTabId });
   } catch (_e) { /* navigation is local even if publication races/fails */ }
 }
 
@@ -4979,9 +4983,14 @@ function openFromNewtab(win, url, origin = "user", conversationId = win.ownerCon
   // replacement path: that would create an untagged child which the renderer
   // later migrates into a second shared identity. Navigate this instance in
   // place instead. The home-page IPC has no dependable browser input event,
-  // so count its click as the one explicit navigation publication.
+  // so count its click as the one explicit navigation publication.  Publish
+  // *before* issuing the local load: relying on Chromium's later
+  // `will-navigate` loses this path when the privileged home IPC replaces the
+  // document without emitting that event. The gesture budget is consumed by
+  // the publisher, making the eventual will-navigate (and redirects) a no-op.
   if (win?.sharedTabId) {
     win._sharedGestureBudget = true;
+    void publishSharedCanonicalFromGesture(win, url);
     void requestNavigation(win, url);
     return win;
   }
