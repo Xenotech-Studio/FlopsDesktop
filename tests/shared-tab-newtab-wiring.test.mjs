@@ -40,6 +40,7 @@ test('a durable local instance lost on restart is restored, while a remote-only 
   assert.match(pane, /void openSharedTabHere\(shared\)/);
   assert.match(pane, /\/api\/cobrowser\/shared_tabs\/instances\/open/);
   assert.match(pane, /Strict canonical convergence/);
+  assert.match(pane, /shared\.canonical_revision/);
 });
 
 test('device-neutral shared newtab never calls the legacy newtab publisher', () => {

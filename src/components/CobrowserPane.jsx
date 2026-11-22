@@ -2034,7 +2034,11 @@ function OrdinaryCobrowserPane({
     const shared = sharedTabs.find((row) => row.shared_tab_id === sharedSelection.shared_tab_id);
     if (!shared) { appliedSharedSelectionRef.current = ""; setSharedChoice(null); return; }
     const selection = sharedTabSelection(shared, localDeviceId, tabs);
-    const applicationKey = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${selection.kind}:${selection.windowId || ""}`;
+    // Selection identity normally stays stable across navigation.  Canonical
+    // metadata is a separate stream, so it must participate in the apply key:
+    // otherwise a follower that is locally rendering flops://newtab treats the
+    // later website revision as already applied and never materializes it.
+    const applicationKey = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${shared.canonical_revision || 0}:${shared.canonical_url || ""}:${selection.kind}:${selection.windowId || ""}`;
     if (appliedSharedSelectionRef.current === applicationKey) return;
     appliedSharedSelectionRef.current = applicationKey;
     if (selection.kind === "activate") {
