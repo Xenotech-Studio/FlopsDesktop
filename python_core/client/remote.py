@@ -1386,6 +1386,39 @@ class ClientRemote:
             token=access_token,
         )
 
+    def local_executor_shares(self, *, base_url: str, access_token: str, device_id: str) -> Any:
+        """主账号查看某台执行端授权给了谁（服务端只认设备主人，转授 / 越权一律 403/404）。"""
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/local_executor/devices/{urllib.parse.quote(device_id, safe='')}/shares",
+            token=access_token,
+        )
+
+    def local_executor_share_grant(
+        self, *, base_url: str, access_token: str, device_id: str, grantee_user_id: str
+    ) -> Any:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/local_executor/devices/{urllib.parse.quote(device_id, safe='')}/shares",
+            token=access_token,
+            payload={"user_id": grantee_user_id},
+        )
+
+    def local_executor_share_revoke(
+        self, *, base_url: str, access_token: str, device_id: str, grantee_user_id: str
+    ) -> Any:
+        return request_json(
+            method="DELETE",
+            base_url=base_url,
+            path=(
+                f"/api/local_executor/devices/{urllib.parse.quote(device_id, safe='')}"
+                f"/shares/{urllib.parse.quote(grantee_user_id, safe='')}"
+            ),
+            token=access_token,
+        )
+
     def local_executor_bg_tasks(
         self, *, base_url: str, access_token: str, device_id: str, running_only: bool = True
     ) -> Any:

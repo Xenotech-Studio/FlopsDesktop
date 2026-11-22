@@ -20,6 +20,22 @@ from . import runtime_lock
 from .runtime_service import RuntimeService
 
 
+
+def _executor_share_path(path: str) -> Optional[Tuple[str, Optional[str]]]:
+    """``/core/local_executor/devices/{device_id}/shares[/{grantee}]`` → (device_id, grantee|None)。"""
+    prefix = "/core/local_executor/devices/"
+    if not path.startswith(prefix):
+        return None
+    parts = [p for p in path[len(prefix):].split("/") if p]
+    if len(parts) == 2 and parts[1] == "shares":
+        did = urllib.parse.unquote(parts[0]).strip()
+        return (did, None) if did else None
+    if len(parts) == 3 and parts[1] == "shares":
+        did = urllib.parse.unquote(parts[0]).strip()
+        grantee = urllib.parse.unquote(parts[2]).strip()
+        return (did, grantee) if did and grantee else None
+    return None
+
 def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Dict[str, Any]) -> None:
     payload = dict(payload)
     response_headers = payload.pop("_response_headers", {})
@@ -242,6 +258,10 @@ def build_handler(
                     return
                 if path == "/core/local_executor/devices":
                     _json_response(self, 200, service.proxy_local_executor_devices())
+                    return
+                share_target = _executor_share_path(path)
+                if share_target is not None and share_target[1] is None:
+                    _json_response(self, 200, service.proxy_local_executor_shares(share_target[0]))
                     return
                 if path.startswith("/core/local_executor/") and "/bg_tasks" in path:
                     # /core/local_executor/{device_id}/bg_tasks[/{task_id}]
@@ -681,6 +701,12 @@ def build_handler(
                 if path == "/core/skill-registry/install-to-executor":
                     _json_response(self, 200, service.proxy_skill_registry_install(payload))
                     return
+                share_target = _executor_share_path(path)
+                if share_target is not None and share_target[1] is None:
+                    _json_response(
+                        self, 200, service.proxy_local_executor_share_grant(share_target[0], payload)
+                    )
+                    return
                 if path == "/core/skill-registry/uninstall-from-executor":
                     _json_response(self, 200, service.proxy_skill_registry_uninstall(payload))
                     return
@@ -714,6 +740,14 @@ def build_handler(
         def do_DELETE(self) -> None:  # noqa: N802
             path = _normalize_api_path(urllib.parse.urlparse(self.path).path)
             try:
+                share_target = _executor_share_path(path)
+                if share_target is not None and share_target[1]:
+                    _json_response(
+                        self,
+                        200,
+                        service.proxy_local_executor_share_revoke(share_target[0], share_target[1]),
+                    )
+                    return
                 if path.startswith("/core/chat/conversations/"):
                     # /core/chat/conversations/{id}/send_queue/{item_id}
                     inner = path[len("/core/chat/conversations/") :]

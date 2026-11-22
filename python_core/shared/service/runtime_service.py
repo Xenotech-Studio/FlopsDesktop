@@ -1396,7 +1396,7 @@ class RuntimeService:
         caps.append("executor.subagent.title.v1")
         # 共享执行端：被授权账号的加密对话在本机跑后台命令时，服务端随 run_tool 下发**该对话**的
         # K_conv（k_conv_escrow），本机只在内存里随任务记录暂存，完成时包成 k_conv_wire 回传唤醒。
-        caps.append("executor.keys.conv_escrow.v1")
+        caps.extend(["executor.keys.conv_escrow.v1", "executor.keys.subagent_escrow.v1"])
         # agent 自建/关闭终端（local_terminal_open / local_terminal_close）再单列一位：
         # 同上，只有带 open_session 的执行端才该被后端暴露这两个工具。
         caps.append("executor.terminal.open")
@@ -3657,7 +3657,6 @@ class RuntimeService:
             k_conv_blob_bg = str(payload.get("_k_conv_blob") or "").strip()
             k_agent_blob_bg = str(payload.get("_k_agent_blob") or "").strip()
             # 共享执行端：别的账号的对话密钥（base64 K_conv），只进内存任务记录，见 bg_task_registry。
-            k_conv_escrow_bg = str(payload.get("_k_conv_escrow") or "").strip()
             via_user_shell_bg = False
             try:
                 # 统一 launcher（Windows 原生 PowerShell / WSL / Unix 三平台同构）：与前台完全同一条
@@ -3707,7 +3706,6 @@ class RuntimeService:
                     device_id=device_info_bg.get("device_id", ""),
                     k_conv_blob=k_conv_blob_bg,
                     k_agent_blob=k_agent_blob_bg,
-                    k_conv_escrow=k_conv_escrow_bg,
                 )
             except Exception as e:
                 return {
@@ -8943,6 +8941,35 @@ class RuntimeService:
             access_token=session.access_token,
         )
         return _mark_shared_device_names(payload)
+
+    def proxy_local_executor_shares(self, device_id: str) -> Any:
+        session = self._load_session_or_raise()
+        return self.client_remote.local_executor_shares(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=device_id,
+        )
+
+    def proxy_local_executor_share_grant(self, device_id: str, payload: Dict[str, Any]) -> Any:
+        grantee = str((payload or {}).get("user_id") or "").strip()
+        if not grantee:
+            raise RuntimeErrorResponse(400, "user_id is required")
+        session = self._load_session_or_raise()
+        return self.client_remote.local_executor_share_grant(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=device_id,
+            grantee_user_id=grantee,
+        )
+
+    def proxy_local_executor_share_revoke(self, device_id: str, grantee_user_id: str) -> Any:
+        session = self._load_session_or_raise()
+        return self.client_remote.local_executor_share_revoke(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=device_id,
+            grantee_user_id=grantee_user_id,
+        )
 
     def proxy_local_executor_bg_tasks(self, device_id: str, running_only: bool = True) -> Any:
         session = self._load_session_or_raise()

@@ -45,6 +45,7 @@ import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import DictationDuckingSettings from "./DictationDuckingSettings.jsx";
 import ComposerPerfDiagSettings from "./ComposerPerfDiagSettings.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
+import ExecutorSharingSection from "./ExecutorSharingSection.jsx";
 import EditProfileModal from "./userAuth/EditProfileModal.jsx";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
 import ChangePasswordModal from "./userAuth/ChangePasswordModal.jsx";
@@ -2453,6 +2454,7 @@ export default function SettingsTab({
                 runtimeInfoRefreshing={runtimeInfoRefreshing}
                 runtimeControlError={runtimeControlError}
               />
+              <ExecutorSharingSection coreApi={coreApi} runtimeUp={runtimeUp} />
             </section>
           ) : null}
         </div>

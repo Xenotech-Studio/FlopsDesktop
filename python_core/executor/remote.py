@@ -445,11 +445,15 @@ class ExecutorRemote:
                     if isinstance(_kab, str) and _kab.strip():
                         arguments = {**arguments, "_k_agent_blob": _kab.strip()}
                     # 共享执行端：服务端为**别的账号**的加密对话下发的该对话 K_conv（base64）。
-                    # 私字段随 background 分支进内存任务记录；不打印、不落盘（见 bg_task_registry）。
+                    # 先登记在内存，撤权可在工作线程实际注册任务前清掉它。
                     _kce = data.get("k_conv_escrow")
-                    # 只有后台命令会用到；其它工具一律不接收，免得私字段随参数流到别处（如浏览器桥）。
-                    if isinstance(_kce, str) and _kce.strip() and str(data.get("tool_name") or "") == "local_exec_command":
-                        arguments = {**arguments, "_k_conv_escrow": _kce.strip()}
+                    arguments.pop("_k_conv_escrow", None)
+                    if task_id and isinstance(_kce, str) and _kce.strip() and tool_name in {
+                        "local_exec_command", "local_codex_agent", "local_claude_agent",
+                        "local_cursor_agent", "local_agy_agent",
+                    }:
+                        from .bg_task_registry import get_registry
+                        get_registry().stage_conv_key(task_id, _kce.strip())
                     if not task_id or not tool_name:
                         with ws_send_lock:
                             ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": "missing task_id or tool_name"}))

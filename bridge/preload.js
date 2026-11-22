@@ -348,6 +348,9 @@ contextBridge.exposeInMainWorld("flopsCore", {
   skillRegistryDetail: (query) => ipcRenderer.invoke("core:skillRegistry:detail", query),
   localExecutorDevices: () => ipcRenderer.invoke("core:localExecutor:devices"),
   localExecutorBgTasks: (payload) => ipcRenderer.invoke("core:localExecutor:bgTasks", payload),
+  localExecutorShares: (payload) => ipcRenderer.invoke("core:localExecutor:shares", payload),
+  localExecutorShareGrant: (payload) => ipcRenderer.invoke("core:localExecutor:shareGrant", payload),
+  localExecutorShareRevoke: (payload) => ipcRenderer.invoke("core:localExecutor:shareRevoke", payload),
   localExecutorBgTaskDetail: (payload) =>
     ipcRenderer.invoke("core:localExecutor:bgTaskDetail", payload),
   skillRegistryInstall: (payload) => ipcRenderer.invoke("core:skillRegistry:install", payload),

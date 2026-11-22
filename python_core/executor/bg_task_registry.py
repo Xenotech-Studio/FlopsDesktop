@@ -248,6 +248,7 @@ class BgTaskRegistry:
         log_tail_bytes: int = _DEFAULT_LOG_TAIL_BYTES,
     ) -> None:
         self._lock = threading.Lock()
+        self._pending_conv_keys: Dict[str, tuple[float, str]] = {}
         self._tasks: Dict[str, Dict[str, Any]] = {}
         # 外部注入：在 WS 已建立时，bg_task_registry 通过它把 task_finished 发给 server
         self._async_event_sender: Optional[Callable[[Dict[str, Any]], None]] = None
@@ -338,11 +339,19 @@ class BgTaskRegistry:
         with self._lock:
             self._escrow_wrapper = wrapper
 
+    def stage_conv_key(self, task_id: str, key: str) -> None:
+        """Keep dispatch keys in memory while the execution controller starts."""
+        with self._lock:
+            self._pending_conv_keys[task_id] = (time.monotonic() + 300, key)
+
     def forget_conv_keys(self, task_ids: List[str]) -> int:
         """丢弃指定任务暂存的对话密钥（含已算好的 wire）。返回实际清掉的条数。任务本身不受影响。"""
         wanted = {str(t).strip() for t in task_ids or [] if str(t).strip()}
         n = 0
         with self._lock:
+            for tid in wanted:
+                if self._pending_conv_keys.pop(tid, None) is not None:
+                    n += 1
             for tid, rec in self._tasks.items():
                 if tid in wanted and (rec.get("_k_conv_escrow") or rec.get("_k_conv_escrow_wire")):
                     rec["_k_conv_escrow"] = ""
@@ -864,6 +873,9 @@ class BgTaskRegistry:
                     continue
                 record[ks] = v
         with self._lock:
+            pending = self._pending_conv_keys.pop(tid, None)
+            if pending is not None and pending[0] > time.monotonic():
+                record["_k_conv_escrow"] = pending[1]
             self._tasks[tid] = record
 
         if managed_cancel is None:
@@ -1348,6 +1360,10 @@ class BgTaskRegistry:
         cutoff = time.time() - self._retention_seconds
         evict: List[tuple] = []
         with self._lock:
+            now = time.monotonic()
+            for tid, (deadline, _) in list(self._pending_conv_keys.items()):
+                if deadline <= now:
+                    self._pending_conv_keys.pop(tid, None)
             for tid, r in list(self._tasks.items()):
                 if r.get("status") == "running":
                     continue

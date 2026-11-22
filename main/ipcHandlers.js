@@ -899,6 +899,31 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("core:localExecutor:devices", async () =>
     requestRuntimeWithAutoStart("/core/local_executor/devices"),
   );
+  // 执行端共享（主账号授权管理）：服务端只认设备主人；共享来的设备转授会被 403。
+  ipcMain.handle("core:localExecutor:shares", async (_event, payload) => {
+    const deviceId = String(payload?.deviceId || "").trim();
+    if (!deviceId) return { ok: false, error: "deviceId is required" };
+    return requestRuntimeWithAutoStart(`/core/local_executor/devices/${encodeURIComponent(deviceId)}/shares`);
+  });
+  ipcMain.handle("core:localExecutor:shareGrant", async (_event, payload) => {
+    const deviceId = String(payload?.deviceId || "").trim();
+    const userId = String(payload?.userId || "").trim();
+    if (!deviceId || !userId) return { ok: false, error: "deviceId and userId are required" };
+    return requestRuntimeWithAutoStart(`/core/local_executor/devices/${encodeURIComponent(deviceId)}/shares`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: userId }),
+    });
+  });
+  ipcMain.handle("core:localExecutor:shareRevoke", async (_event, payload) => {
+    const deviceId = String(payload?.deviceId || "").trim();
+    const userId = String(payload?.userId || "").trim();
+    if (!deviceId || !userId) return { ok: false, error: "deviceId and userId are required" };
+    return requestRuntimeWithAutoStart(
+      `/core/local_executor/devices/${encodeURIComponent(deviceId)}/shares/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    );
+  });
   ipcMain.handle("core:localExecutor:bgTasks", async (_event, payload) => {
     const deviceId = String(payload?.deviceId || "").trim();
     if (!deviceId) return { ok: false, error: "deviceId is required" };
