@@ -575,19 +575,21 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
   ready: () => ipcRenderer.invoke("cobrowserChrome:ready"),
   /** 代理下拉里切模式：direct | proxy | auto（当前状态随 present 一起下发）。 */
   setProxyMode: (mode) => ipcRenderer.invoke("cobrowserChrome:setProxyMode", { mode }),
+  setManualProxySource: (sourceId) => ipcRenderer.invoke("cobrowserChrome:setManualProxySource", { sourceId }),
   addProxyConditions: payload => ipcRenderer.invoke('cobrowserChrome:addProxyConditions', payload),
   dismiss: () => ipcRenderer.invoke("cobrowserChrome:dismiss"),
 });
 
-// ── window.cobrowserProxy：内建浏览器的代理（一台服务器 + 三种模式 + auto 规则表）──────
+// ── window.cobrowserProxy：内建浏览器的代理（以账号方案为唯一来源 + 独立运行模式）──────
 // 代理是 session 级的，作用于整条 persist:flopsbrowser 分区（= 本机所有 cobrowser 页面）。
 // 模型与 PAC 编译都在主进程 main/cobrowserProxy.js，这里只是转发。
 contextBridge.exposeInMainWorld("cobrowserProxy", {
   getState: () => ipcRenderer.invoke("cobrowserProxy:getState"),
-  /** 切模式：direct | proxy | auto。 */
+  /** 切模式：direct | proxy | auto（仅当前设备运行选择，不写入方案）。 */
   setMode: (mode) => ipcRenderer.invoke("cobrowserProxy:setMode", { mode }),
-  /** 整份保存：{ server:{host,port,protocol,auth:{username,password}}, mode, rules, fallback }。
-   *  密码：空串 = 不改，null = 清掉（密码不会回传给 UI，只能这么约定）。 */
+  /** 选择手动代理模式要走的命名来源 ID（从当前激活方案选择，不写入方案）。 */
+  setManualSource: (sourceId) => ipcRenderer.invoke("cobrowserProxy:setManualSource", { sourceId }),
+  /** 保存运行选择：{ mode, manualSourceId }。 */
   save: (config) => ipcRenderer.invoke("cobrowserProxy:save", config || {}),
   /** 功能区那颗按钮显不显示（只管显示，不影响代理本身）。 */
   setButtonEnabled: (enabled) => ipcRenderer.invoke("cobrowserProxy:setButtonEnabled", { enabled }),
@@ -601,11 +603,11 @@ contextBridge.exposeInMainWorld("cobrowserProxy", {
     ipcRenderer.on("cobrowserProxy:state", listener);
     return () => ipcRenderer.removeListener("cobrowserProxy:state", listener);
   },
-  /** 这条 URL 现在会走哪儿（auto 模式下用来验规则）。 */
+  /** 这条 URL 现在会走哪儿（用来验路由结果）。 */
   resolve: (url) => ipcRenderer.invoke("cobrowserProxy:resolve", { url }),
   /** 当前生效的 PAC 源码（auto 模式的编译结果，设置页可预览）。 */
   currentPac: () => ipcRenderer.invoke("cobrowserProxy:currentPac"),
-  /** 注入/清除服务端在线方案鉴权（仅主窗口渲染层在登录/登出/切号时调用）。 */
+  /** 注入/清除服务端方案鉴权（仅主窗口渲染层在登录/登出/切号时调用）。 */
   setAuth: (payload) => ipcRenderer.invoke("cobrowserProxy:setAuth", payload || {}),
   sync: (payload) => ipcRenderer.invoke("cobrowserProxy:sync", payload || {}),
   createPreference: (payload) => ipcRenderer.invoke("cobrowserProxy:createPreference", payload || {}),
@@ -618,7 +620,6 @@ contextBridge.exposeInMainWorld("cobrowserProxy", {
   activatePreference: (payload) => ipcRenderer.invoke("cobrowserProxy:activatePreference", payload || {}),
   approveActiveAddresses: (payload) => ipcRenderer.invoke("cobrowserProxy:approveActiveAddresses", payload || {}),
   deactivatePreference: () => ipcRenderer.invoke("cobrowserProxy:deactivatePreference"),
-  importLocalToNewPreference: (payload) => ipcRenderer.invoke("cobrowserProxy:importLocalToNewPreference", payload || {}),
 });
 
 // ── window.cobrowserDevice：设备模拟工具条的桥 ─────────────────────────────────// ── window.cobrowserDevice：设备模拟工具条的桥 ─────────────────────────────────

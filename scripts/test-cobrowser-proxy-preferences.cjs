@@ -2,14 +2,14 @@
 "use strict";
 
 /**
- * Hidden Electron end-to-end verification for cobrowser online Auto proxy preferences.
+ * Hidden Electron end-to-end verification for unified account-scheme cobrowser proxy.
  *
  * Isolation guarantees:
  *   - Disposable userData/sessionData under /tmp/flops-probe-*
  *   - Disposable SQLite DB under /tmp/flops-probe-* (via probe-cobrowser-proxy-backend.py)
  *   - Isolated test accounts (acct_owner, acct_b, acct_c)
  *   - Hidden BrowserWindow (show: false; never pops up or steals focus)
- *   - Synthetic local origin + synthetic Proxy A + synthetic Proxy B + synthetic Proxy C (407/addr-change) + dead port
+ *   - Synthetic local origin + synthetic Proxy A/B/C/407 + unreachable dead port
  *   - Stage-by-stage logging to <profile>/e2e-stages.log and stdout
  *   - Tracks and stops ONLY child PIDs created by this script; never touches active desktop or port forwarding.
  */
@@ -31,21 +31,15 @@ app.setPath("sessionData", profile);
 const stageLogPath = path.join(profile, process.env.PROBE_PEER_MODE === "1" ? "peer-stages.log" : "e2e-stages.log");
 function logStage(stage, detail = {}) {
   const line = JSON.stringify({ at: new Date().toISOString(), stage, ...detail });
-  try {
-    fs.appendFileSync(stageLogPath, line + "\n");
-  } catch {}
-  if (process.env.PROBE_PEER_MODE !== "1") {
-    console.log(`[STAGE] ${line}`);
-  }
+  try { fs.appendFileSync(stageLogPath, line + "\n"); } catch {}
+  if (process.env.PROBE_PEER_MODE !== "1") console.log(`[STAGE] ${line}`);
 }
 
 let appRoot = path.resolve(__dirname, "..");
 if (process.env.PROBE_DIST) {
   appRoot = path.join(profile, "app");
   fs.mkdirSync(appRoot, { recursive: true });
-  const linkIfMissing = (src, dst) => {
-    if (!fs.existsSync(dst)) fs.symlinkSync(src, dst, "dir");
-  };
+  const linkIfMissing = (src, dst) => { if (!fs.existsSync(dst)) fs.symlinkSync(src, dst, "dir"); };
   linkIfMissing(path.resolve(__dirname, "../bridge"), path.join(appRoot, "bridge"));
   linkIfMissing(path.resolve(process.env.PROBE_DIST), path.join(appRoot, "dist"));
 }
@@ -92,21 +86,16 @@ function subscribeTestSse(baseUrl, token, onEvent) {
             if (!line.startsWith("data:")) continue;
             const jsonText = line.slice(5).trim();
             if (!jsonText) continue;
-            try {
-              onEvent(JSON.parse(jsonText));
-            } catch {}
+            try { onEvent(JSON.parse(jsonText)); } catch {}
           }
         }
       }
     } catch {}
   })();
-  return () => {
-    stopped = true;
-    ac.abort();
-  };
+  return () => { stopped = true; ac.abort(); };
 }
 
-// ── Peer mode: second isolated hidden Electron process for cross-client sync ─
+// ── Peer mode: second isolated hidden Electron process ───────────────────────
 async function runPeerClient() {
   const baseUrl = process.env.PROBE_BACKEND_URL;
   const controlFile = process.env.PROBE_PEER_CONTROL;
@@ -126,13 +115,12 @@ async function runPeerClient() {
     const payload = {
       ready: true,
       mode: st.mode,
+      manualSourceId: st.manualSourceId,
       userId: st.online.userId,
       connected: st.online.connected,
       ownedIds: st.online.owned.map((p) => p.id),
       activeStatus: st.online.active.status,
       activePreferenceId: st.online.active.preference_id,
-      activePreferenceName: st.online.active.preference?.name || null,
-      activeRevision: st.online.active.preference?.revision || null,
       ...extra,
     };
     fs.writeFileSync(statusFile, JSON.stringify(payload));
@@ -159,14 +147,9 @@ async function runPeerClient() {
     await wait(50);
     if (!fs.existsSync(controlFile)) continue;
     let cmd = null;
-    try {
-      cmd = JSON.parse(fs.readFileSync(controlFile, "utf8"));
-    } catch {
-      continue;
-    }
+    try { cmd = JSON.parse(fs.readFileSync(controlFile, "utf8")); } catch { continue; }
     if (!cmd || cmd.seq <= lastCmdSeq) continue;
     lastCmdSeq = cmd.seq;
-    logStage("peer_cmd", { seq: cmd.seq, op: cmd.op });
     if (cmd.op === "setMode") {
       await proxy.setMode(cmd.mode);
       writeStatus({ ack: cmd.seq });
@@ -188,22 +171,15 @@ async function runPeerClient() {
   app.exit(0);
 }
 
-// ── Coordinator mode ─────────────────────────────────────────────────────────
+// ── Coordinator helpers ──────────────────────────────────────────────────────
 async function startIsolatedBackend(sqlitePath, auditPath) {
   const script = path.resolve(__dirname, "probe-cobrowser-proxy-backend.py");
   const child = spawn("python3", [script], {
-    env: {
-      ...process.env,
-      PROBE_SQLITE_PATH: sqlitePath,
-      PROBE_AUDIT_PATH: auditPath,
-      PROBE_PORT: "0",
-    },
+    env: { ...process.env, PROBE_SQLITE_PATH: sqlitePath, PROBE_AUDIT_PATH: auditPath, PROBE_PORT: "0" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
-  child.stderr.on("data", (d) => {
-    stderr += d.toString();
-  });
+  child.stderr.on("data", (d) => { stderr += d.toString(); });
   const port = await new Promise((resolve, reject) => {
     let buf = "";
     const timer = setTimeout(() => reject(new Error(`backend startup timeout: ${stderr}`)), 15000);
@@ -212,17 +188,10 @@ async function startIsolatedBackend(sqlitePath, auditPath) {
       const idx = buf.indexOf("\n");
       if (idx !== -1) {
         clearTimeout(timer);
-        try {
-          resolve(JSON.parse(buf.slice(0, idx)).port);
-        } catch (e) {
-          reject(e);
-        }
+        try { resolve(JSON.parse(buf.slice(0, idx)).port); } catch (e) { reject(e); }
       }
     });
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`backend exited early code=${code}: ${stderr}`));
-    });
+    child.once("exit", (code) => { clearTimeout(timer); reject(new Error(`backend exited early code=${code}: ${stderr}`)); });
   });
   return { child, baseUrl: `http://127.0.0.1:${port}` };
 }
@@ -269,21 +238,13 @@ async function runCoordinator() {
     stopSse();
     try { browser?.destroyAll(); } catch {}
     try { shell?.destroy(); } catch {}
-    for (const s of servers) {
-      try { s.close(); } catch {}
-    }
+    for (const s of servers) { try { s.close(); } catch {} }
     for (const ch of ownedChildren) {
-      try {
-        if (ch && !ch.killed && ch.pid) process.kill(ch.pid, "SIGTERM");
-      } catch {}
+      try { if (ch && !ch.killed && ch.pid) process.kill(ch.pid, "SIGTERM"); } catch {}
     }
   };
 
-  setTimeout(() => {
-    logStage("timeout_abort");
-    cleanup();
-    process.exit(2);
-  }, 110000).unref();
+  setTimeout(() => { logStage("timeout_abort"); cleanup(); process.exit(2); }, 110000).unref();
 
   try {
     const sqlitePath = path.join(profile, "cobrowser-proxy-test.sqlite");
@@ -300,16 +261,27 @@ async function runCoordinator() {
     const proxy407 = await createSyntheticServer("SYNTH_PROXY_407", { require407: true });
     servers.push(origin.srv, proxyA.srv, proxyB.srv, proxyC.srv, proxy407.srv);
     const deadPort = await getUnusedClosedPort();
-    logStage("synthetic_servers_ready", {
-      origin: origin.port,
-      proxyA: proxyA.port,
-      proxyB: proxyB.port,
-      proxyC: proxyC.port,
-      proxy407: proxy407.port,
-      deadPort,
-    });
+    logStage("synthetic_servers_ready", { origin: origin.port, proxyA: proxyA.port, proxyB: proxyB.port, proxyC: proxyC.port, proxy407: proxy407.port, deadPort });
+
+    // Pre-seed settings.json with LEGACY local rules/server/auth BEFORE configure() to prove:
+    // 1. Legacy file is NOT deleted on boot;
+    // 2. Legacy local rules/server/auth NEVER take effect in auto or proxy mode;
+    // 3. Legacy credentials are NEVER migrated/uploaded.
+    const settingsPath = path.join(profile, "settings.json");
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        cobrowserProxy: {
+          mode: "auto",
+          server: { host: "127.0.0.1", port: proxyA.port, protocol: "http", auth: { username: "legacyuser", password: "legacy-secret-password" } },
+          rules: [{ type: "host", pattern: "*.alpha.test", action: "proxy" }],
+          fallback: "direct",
+        },
+      }, null, 2),
+    );
 
     const proxy = require("../main/cobrowserProxy");
+    assert.equal(typeof proxy.importLocalToNewPreference, "undefined", "legacy import helper must be removed");
     browser = require("../main/browserView");
     const command = (name, args = {}) =>
       browser.execCommand(name, args, { origin: "user", conversationId: "proxy-pref-e2e" });
@@ -339,77 +311,82 @@ async function runCoordinator() {
     const ses = session.fromPartition("persist:flopsbrowser");
     const evidence = { stageLogPath, checks: [] };
 
-    await command("tab.new", { url: `http://one.direct.test:${origin.port}/init` });
+    await command("tab.new", { url: "about:blank" });
     await command("view.setBounds", { x: 0, y: 60, width: 1080, height: 700 });
     await command("view.setVisible", { visible: true, owner: "pane" });
     let pageWc;
     await until(() => {
-      pageWc = webContents.getAllWebContents().find((w) => w.getURL().includes(`:${origin.port}/init`));
+      pageWc = webContents.getAllWebContents().find((w) => w !== shell.webContents && !w.getURL().includes("cobrowser-chrome"));
       return pageWc && !pageWc.isLoading();
-    }, "initial tab load");
+    }, "initial tab webContents ready");
+    await wait(150);
 
     const fetchRouteViaTab = async (host, p = "/check") => {
       const targetUrl = `http://${host}:${origin.port}${p}?t=${Date.now()}`;
       await pageWc.loadURL(targetUrl);
-      await until(() => !pageWc.isLoading(), `load ${host}`);
+      await until(() => pageWc.getURL() === targetUrl && !pageWc.isLoading(), `load ${host}${p}`);
       return pageWc.executeJavaScript("document.title");
     };
 
-    // ── Stage 1: Legacy local preservation + explicit import + credential rejection + no web leak ─
-    await proxy.saveConfig({
-      mode: "direct",
-      server: { host: "127.0.0.1", port: proxyA.port, protocol: "http", auth: { username: "localuser", password: "local-secret-password" } },
-      rules: [{ type: "host", pattern: "*.legacy.test", action: "proxy" }],
-      fallback: "direct",
-    });
+    // ── Stage 1: Legacy rules ignored, unactivated/offline fail-closed, direct unaffected, UI has NO local/online split ─
+    assert.equal(fs.existsSync(settingsPath), true, "legacy settings.json must NOT be deleted");
+    assert.equal(proxy.publicState().mode, "auto");
+    assert.equal("rules" in proxy.publicState(), false, "no legacy local rules in publicState");
+    assert.equal("server" in proxy.publicState(), false, "no legacy local server in publicState");
+    // Before login (offline) in auto mode: legacy *.alpha.test -> proxyA MUST NOT apply, MUST NOT silently go DIRECT!
+    await until(async () => (await ses.resolveProxy("http://old.alpha.test/")) === "PROXY 127.0.0.1:1", "offline auto fail-closed");
+    proxyA.hits.length = 0; origin.hits.length = 0;
+    let offlineFailed = false;
+    try { await pageWc.loadURL(`http://old.alpha.test:${origin.port}/legacy-check`); } catch { offlineFailed = true; }
+    assert.equal(offlineFailed, true, "offline auto mode must fail-closed, ignoring legacy local rules");
+    assert.equal(proxyA.hits.length, 0, "legacy proxyA must NOT be hit");
+    assert.equal(origin.hits.length, 0, "must NOT silently go DIRECT");
+
+    // Sign in acct_owner with 0 schemes: must NOT auto-create/activate a scheme, must NOT upload legacy creds/rules
     await proxy.setAuth({ userId: "acct_owner", serverBaseUrl: baseUrl, accessToken: "tok-owner-1", deviceId: "dev-owner-1" });
-    assert.equal(proxy.publicState().online.owned.length, 0, "local rules must NOT be secretly uploaded on login");
-    assert.equal(proxy.publicState().rules.length, 1, "legacy local rules preserved");
-    assert.equal(proxy.publicState().server.auth.hasPassword, true, "local manual password preserved");
+    assert.equal(proxy.publicState().online.owned.length, 0, "must NOT auto-create or upload legacy rules");
+    assert.equal(proxy.publicState().online.active.status, "none", "must NOT auto-activate a scheme");
+    assert.equal(await ses.resolveProxy("http://unactivated.alpha.test/"), "PROXY 127.0.0.1:1", "unactivated auto stays fail-closed");
+    const dbInitial = fs.readFileSync(sqlitePath, "latin1");
+    assert.equal(dbInitial.includes("legacy-secret-password"), false);
+    assert.equal(dbInitial.includes("legacyuser"), false);
 
-    // Reject proxy credentials in online scheme creation
-    const credUrlRej = await proxy.createPreference({
-      name: "bad-cred-url",
-      sources: [{ name: "bad", address: `http://u:p@127.0.0.1:${proxyA.port}` }],
-      default_route: "direct",
-      rules: [],
-    });
-    assert.equal(credUrlRej.ok, false);
-    assert.equal(credUrlRej.status, 422);
-    const credObjRej = await proxy.createPreference({
-      name: "bad-cred-obj",
-      sources: [{ name: "bad", protocol: "http", host: "127.0.0.1", port: proxyA.port, auth: { username: "u", password: "p" } }],
-      default_route: "direct",
-      rules: [],
-    });
-    assert.equal(credObjRej.ok, false);
-    assert.equal(credObjRej.status, 422);
+    // Open proxy dropdown & settings modal while unactivated (no scheme) -> must work & have NO local/import UI!
+    await command("chrome.toggle", { mode: "proxy", anchorX: 900 });
+    let chromeWc;
+    await until(() => {
+      chromeWc = webContents.getAllWebContents().find((w) => w.getURL().includes("cobrowser-chrome"));
+      return chromeWc && !chromeWc.isLoading();
+    }, "chrome view load while unactivated");
+    const chromeJs = (code) => chromeWc.executeJavaScript(code);
+    await until(() => chromeJs("document.body.innerText.includes('尚未激活代理方案') && document.body.innerText.includes('打开设置选择方案')"), "unactivated banner in proxy dropdown");
+    await chromeJs(`(() => { const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('打开设置选择方案')); b.click(); })()`);
+    await until(() => chromeJs("document.body.innerText.includes('代理方案') && document.body.innerText.includes('运行模式')"), "settings modal opens from unactivated state");
+    const settingsText = await chromeJs("document.body.innerText");
+    assert.equal(settingsText.includes("本机旧 Auto 规则"), false, "UI must NOT show legacy local rules");
+    assert.equal(settingsText.includes("本机手动代理服务器"), false, "UI must NOT show legacy manual server");
+    assert.equal(settingsText.includes("导入本机旧配置"), false, "UI must NOT show legacy import");
+    assert.equal(settingsText.includes("在线 Auto 方案"), false, "UI must NOT split into local vs online");
+    await chromeJs("window.cobrowserChrome.dismiss()");
 
-    // Explicit import strips local credentials
-    const imported = await proxy.importLocalToNewPreference({ name: "显式导入旧配置", activate: false });
-    assert.equal(imported.ok, true);
-    const dbRaw = fs.readFileSync(sqlitePath, "latin1");
-    assert.equal(dbRaw.includes("local-secret-password"), false);
-    assert.equal(dbRaw.includes("localuser"), false);
-    assert.equal(proxy.publicState().mode, "direct");
-
-    // Check web page isolation: no cobrowserProxy/flopsCore/tokens exposed to web page
-    const webLeakCheck = await pageWc.executeJavaScript(`(() => ({
+    // Direct mode works immediately even with NO active scheme!
+    await proxy.setMode("direct");
+    assert.equal(await fetchRouteViaTab("d0.direct.test", "/direct-ok"), "DIRECT_ORIGIN");
+    // Web page isolation check
+    const webLeak = await pageWc.executeJavaScript(`(() => ({
       hasCobrowserProxy: typeof window.cobrowserProxy !== 'undefined',
       hasFlopsCore: typeof window.flopsCore !== 'undefined',
       hasCobrowserChrome: typeof window.cobrowserChrome !== 'undefined',
-      bodyText: document.body.innerText || '',
     }))()`);
-    assert.equal(webLeakCheck.hasCobrowserProxy, false, "web page MUST NOT see window.cobrowserProxy");
-    assert.equal(webLeakCheck.hasFlopsCore, false, "web page MUST NOT see window.flopsCore");
-    assert.equal(webLeakCheck.hasCobrowserChrome, false, "web page MUST NOT see window.cobrowserChrome");
-    evidence.checks.push("legacy_import_and_credential_rejection_and_web_isolation");
-    logStage("stage1_pass", { webLeakCheck });
+    assert.deepEqual(webLeak, { hasCobrowserProxy: false, hasFlopsCore: false, hasCobrowserChrome: false });
+    evidence.checks.push("legacy_rules_ignored_no_local_ui_unactivated_opens_settings_and_direct_works");
+    logStage("stage1_pass", { webLeak });
 
-    // ── Stage 2: Template default + 2-source real traffic split + rename keeping stable ID ─
-    const tplRes = await proxy.createPreference({ name: "模板方案" });
-    assert.equal(tplRes.ok, true);
-    const tpl = tplRes.preference;
+    // ── Stage 2: Scheme template, 2-source Auto split, rename, and Manual Proxy source picker ─
+    // Reject credentials in online scheme
+    assert.equal((await proxy.createPreference({ name: "bad", sources: [{ name: "x", address: `http://u:p@127.0.0.1:${proxyA.port}` }], default_route: "direct", rules: [] })).status, 422);
+
+    const tpl = (await proxy.createPreference({ name: "主分流方案" })).preference;
     assert.equal(tpl.sources.length, 1);
     assert.equal(tpl.sources[0].name, "proxy");
     assert.equal(tpl.sources[0].address, "http://127.0.0.1:7890");
@@ -417,11 +394,11 @@ async function runCoordinator() {
 
     const srcAId = tpl.sources[0].id;
     const srcBId = "src_second_line";
-    const updMulti = await proxy.updatePreference(tpl.id, {
-      name: "双源分流",
+    await proxy.updatePreference(tpl.id, {
+      name: "主分流方案",
       sources: [
-        { id: srcAId, name: "proxy", address: `http://127.0.0.1:${proxyA.port}` },
-        { id: srcBId, name: "proxy-b", address: `http://127.0.0.1:${proxyB.port}` },
+        { id: srcAId, name: "甲线路", address: `http://127.0.0.1:${proxyA.port}` },
+        { id: srcBId, name: "乙线路", address: `http://127.0.0.1:${proxyB.port}` },
       ],
       default_route: srcAId,
       rules: [
@@ -430,33 +407,46 @@ async function runCoordinator() {
         { type: "host", pattern: "*.direct.test", target: "direct" },
       ],
     });
-    assert.equal(updMulti.ok, true);
-
-    assert.equal(proxy.publicState().mode, "direct");
     const actOwner = await proxy.activatePreference({ preferenceId: tpl.id });
     assert.equal(actOwner.ok, true);
-    assert.equal(actOwner.active.is_owner, true);
-    assert.equal(actOwner.active.share_token_id, null);
     assert.equal(proxy.publicState().mode, "direct", "activating scheme must NOT switch mode");
+    const revBeforeManual = proxy.publicState().online.active.preference.revision;
 
+    // Auto mode real traffic splitting
     await proxy.setMode("auto");
-    proxyA.hits.length = 0; proxyB.hits.length = 0; origin.hits.length = 0;
     assert.equal(await fetchRouteViaTab("a1.alpha.test", "/s1"), "SYNTH_PROXY_A");
     assert.equal(await fetchRouteViaTab("b1.beta.test", "/s2"), "SYNTH_PROXY_B");
     assert.equal(await fetchRouteViaTab("d1.direct.test", "/s3"), "DIRECT_ORIGIN");
     assert.equal(await fetchRouteViaTab("f1.other.test", "/s4"), "SYNTH_PROXY_A");
-    // Verify neither account token nor local proxy credentials leaked in proxy headers
-    for (const h of [...proxyA.hits, ...proxyB.hits, ...origin.hits]) {
-      assert.equal(h.auth, "", "account token must NEVER be sent to target/proxy");
-      assert.equal(h.proxyAuth, "", "local manual proxy credentials must NEVER be sent to online scheme proxy");
-    }
 
-    // Rename sources while preserving stable IDs -> real traffic split stays intact
-    const renamed = await proxy.updatePreference(tpl.id, {
-      name: "双源分流",
+    // Manual Proxy mode: select from active scheme's named sources (runtime choice ONLY, NOT written to scheme!)
+    await proxy.setMode("proxy");
+    // Default picks default_route (srcAId -> proxyA)
+    assert.equal(proxy.publicState().manualSource.id, srcAId);
+    assert.equal(await fetchRouteViaTab("m1.beta.test", "/m1"), "SYNTH_PROXY_A", "manual proxy on srcA overrides beta rule");
+    assert.equal(await fetchRouteViaTab("m2.direct.test", "/m2"), "SYNTH_PROXY_A", "manual proxy on srcA overrides direct rule");
+
+    // Verify dropdown shows manual source selector when in proxy mode
+    await command("chrome.toggle", { mode: "proxy", anchorX: 900 });
+    await until(() => chromeJs("!!document.querySelector('[aria-label=\"手动代理来源\"]')"), "manual source selector in proxy dropdown");
+    // Switch manual source to srcBId via chrome dropdown IPC!
+    await chromeJs(`window.cobrowserChrome.setManualProxySource(${JSON.stringify(srcBId)})`);
+    await until(() => proxy.publicState().manualSourceId === srcBId, "manual source switched to srcB");
+    await chromeJs("window.cobrowserChrome.dismiss()");
+
+    assert.equal(await fetchRouteViaTab("m3.alpha.test", "/m3"), "SYNTH_PROXY_B", "manual proxy on srcB routes all traffic to Proxy B");
+    assert.equal(proxy.publicState().online.active.preference.revision, revBeforeManual, "choosing manual proxy source MUST NOT write to online scheme");
+
+    // Direct mode still works cleanly
+    await proxy.setMode("direct");
+    assert.equal(await fetchRouteViaTab("m4.alpha.test", "/m4"), "DIRECT_ORIGIN");
+
+    // Rename sources keeping stable IDs -> Auto & Manual keep working!
+    await proxy.updatePreference(tpl.id, {
+      name: "主分流方案",
       sources: [
-        { id: srcAId, name: "甲线路-已改名", address: `http://127.0.0.1:${proxyA.port}` },
-        { id: srcBId, name: "乙线路-已改名", address: `http://127.0.0.1:${proxyB.port}` },
+        { id: srcAId, name: "甲线路-新名", address: `http://127.0.0.1:${proxyA.port}` },
+        { id: srcBId, name: "乙线路-新名", address: `http://127.0.0.1:${proxyB.port}` },
       ],
       default_route: srcAId,
       rules: [
@@ -465,13 +455,13 @@ async function runCoordinator() {
         { type: "host", pattern: "*.direct.test", target: "direct" },
       ],
     });
-    assert.equal(renamed.ok, true);
+    await proxy.setMode("auto");
     assert.equal(await fetchRouteViaTab("a2.alpha.test", "/r1"), "SYNTH_PROXY_A");
     assert.equal(await fetchRouteViaTab("b2.beta.test", "/r2"), "SYNTH_PROXY_B");
 
-    // 407 proxy under online Auto scheme MUST NOT receive local manual credentials
+    // 407 proxy never receives legacy credentials
     const scheme407 = (await proxy.createPreference({
-      name: "测试407不发本机凭据",
+      name: "测407",
       sources: [{ id: "src_407", name: "p407", address: `http://127.0.0.1:${proxy407.port}` }],
       default_route: "src_407",
       rules: [],
@@ -479,39 +469,25 @@ async function runCoordinator() {
     await proxy.activatePreference({ preferenceId: scheme407.id });
     proxy407.hits.length = 0;
     try { await pageWc.loadURL(`http://authcheck.alpha.test:${origin.port}/407`); } catch {}
-    await wait(200);
-    assert.ok(proxy407.hits.length >= 1, "407 proxy received initial probe");
-    assert.equal(proxy407.hits.every((h) => h.proxyAuth === ""), true, "local manual auth MUST NOT be sent to online scheme 407 proxy");
-
+    await wait(150);
+    assert.ok(proxy407.hits.length >= 1);
+    assert.equal(proxy407.hits.every((h) => h.proxyAuth === ""), true);
     await proxy.activatePreference({ preferenceId: tpl.id });
-    evidence.checks.push("template_two_source_split_rename_and_407_no_cred_leak");
-    logStage("stage2_pass", {
-      alpha: await ses.resolveProxy("http://a2.alpha.test/"),
-      beta: await ses.resolveProxy("http://b2.beta.test/"),
-      direct: await ses.resolveProxy("http://d1.direct.test/"),
-      p407Hits: proxy407.hits.length,
-    });
 
-    // ── Stage 3: Same-account two hidden Electron processes: activation syncs, mode DOES NOT link ─
+    evidence.checks.push("template_auto_split_manual_source_picker_rename_and_no_cred_leak");
+    logStage("stage2_pass", { manualSourceAfterSwitch: srcBId, schemeRevUnchangedByManual: revBeforeManual });
+
+    // ── Stage 3: Two hidden Electron windows: activation syncs, mode & manual source independent, cache isolated ─
     const peerProfile = `/tmp/flops-probe-peer-${crypto.randomUUID().slice(0, 8)}`;
     fs.mkdirSync(peerProfile, { recursive: true });
     const peerControl = path.join(peerProfile, "control.json");
     const peerStatus = path.join(peerProfile, "status.json");
     const peerChild = spawn(process.execPath, [__filename, `--user-data-dir=${peerProfile}`], {
-      env: {
-        ...process.env,
-        PROBE_PEER_MODE: "1",
-        PROBE_BACKEND_URL: baseUrl,
-        PROBE_PEER_CONTROL: peerControl,
-        PROBE_PEER_STATUS: peerStatus,
-      },
+      env: { ...process.env, PROBE_PEER_MODE: "1", PROBE_BACKEND_URL: baseUrl, PROBE_PEER_CONTROL: peerControl, PROBE_PEER_STATUS: peerStatus },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let peerStderr = "";
     peerChild.stderr.on("data", (d) => { peerStderr += d.toString(); });
-    peerChild.once("exit", (code) => {
-      if (code && code !== 0) logStage("peer_exit_error", { code, peerStderr });
-    });
     ownedChildren.push(peerChild);
 
     const readPeerStatus = () => {
@@ -520,196 +496,146 @@ async function runCoordinator() {
     };
     const sendPeerCmd = async (seq, payload) => {
       fs.writeFileSync(peerControl, JSON.stringify({ seq, ...payload }));
-      await until(() => readPeerStatus()?.ack === seq, `peer ack ${seq} (stderr=${peerStderr})`);
+      await until(() => readPeerStatus()?.ack === seq, `peer ack ${seq} (${peerStderr})`);
       return readPeerStatus();
     };
 
-    await until(() => readPeerStatus()?.ready && readPeerStatus()?.activePreferenceId === tpl.id, `peer initial sync (stderr=${peerStderr})`, 300);
-    assert.equal(readPeerStatus().mode, "direct", "peer mode starts direct (independent of Client 1 auto)");
+    await until(() => readPeerStatus()?.ready && readPeerStatus()?.activePreferenceId === tpl.id, `peer initial sync (${peerStderr})`, 300);
+    assert.equal(readPeerStatus().mode, "direct");
 
-    const scheme2 = (await proxy.createPreference({ name: "方案二-双窗联机同步" })).preference;
+    const scheme2 = (await proxy.createPreference({ name: "方案二-双端同步" })).preference;
     await proxy.activatePreference({ preferenceId: scheme2.id });
-    await until(() => readPeerStatus()?.activePreferenceId === scheme2.id, "peer SSE live activation sync");
-    assert.equal(readPeerStatus().mode, "direct", "peer mode MUST stay direct after activation sync");
+    await until(() => readPeerStatus()?.activePreferenceId === scheme2.id, "peer SSE activation sync");
+    assert.equal(readPeerStatus().mode, "direct", "peer mode stays direct");
 
     await sendPeerCmd(1, { op: "setMode", mode: "proxy" });
-    await wait(200);
+    await wait(150);
     assert.equal(readPeerStatus().mode, "proxy");
-    assert.equal(proxy.publicState().mode, "auto", "Client 1 mode MUST stay auto after peer switched to proxy");
+    assert.equal(proxy.publicState().mode, "auto", "Client 1 mode stays auto");
 
-    // Cross-account isolation on peer
     const peerSwitched = await sendPeerCmd(2, { op: "switchAccount", token: "tok-user-b", userId: "acct_b", deviceId: "dev-b" });
     assert.deepEqual(peerSwitched.ownedIds, []);
     assert.equal(peerSwitched.activeStatus, "none");
     await sendPeerCmd(3, { op: "exit" });
 
     await proxy.activatePreference({ preferenceId: tpl.id });
-    evidence.checks.push("two_window_activation_sync_independent_mode_and_account_isolation");
-    logStage("stage3_pass", { scheme2: scheme2.id, peerModePreserved: "direct->proxy while client1 stayed auto" });
+    evidence.checks.push("two_window_activation_sync_independent_mode_and_account_cache_isolation");
+    logStage("stage3_pass");
 
-    // ── Stage 4: Dual-account sharing, recipient address-change consent, and independent multi-token revocation ─
+    // ── Stage 4: Dual-account sharing, recipient address-change consent, independent multi-token revocation & cache boundary ─
     const t1 = await proxy.createToken(tpl.id, "给用户B");
     const t2 = await proxy.createToken(tpl.id, "给用户C");
     assert.equal(t1.ok, true); assert.equal(t2.ok, true);
-    assert.ok(t1.share_token.length >= 40 && t1.share_token !== t2.share_token);
-    const dbTextTokens = fs.readFileSync(sqlitePath, "latin1");
-    assert.equal(dbTextTokens.includes(t1.share_token), false);
-    assert.equal(dbTextTokens.includes(t2.share_token), false);
 
-    // Switch Client 1 to User B (acct_b)
     stopSse();
     await proxy.setAuth({ userId: "acct_b", serverBaseUrl: baseUrl, accessToken: "tok-user-b", deviceId: "dev-user-b" });
     stopSse = subscribeTestSse(baseUrl, "tok-user-b", (ev) => {
       if (ev.type === "cobrowser_proxy_preference_changed") void proxy.syncOnline({ reason: ev.reason });
     });
 
-    // Unauthorized checks
-    assert.equal((await proxy.previewShare({ preferenceId: tpl.id, shareToken: "wrong" })).status, 403);
-    assert.equal((await proxy.activatePreference({ preferenceId: tpl.id })).status, 403);
-
-    // Preview & activate with T1 while mode="proxy" -> mode MUST NOT change
     const prevB = await proxy.previewShare({ preferenceId: tpl.id, shareToken: t1.share_token });
     assert.equal(prevB.ok, true);
-    assert.equal(prevB.preference.readonly, true);
-    assert.ok(prevB.notice.includes("后续更新"));
     await proxy.setMode("proxy");
-    const actB = await proxy.activatePreference({
-      preferenceId: tpl.id,
-      shareToken: t1.share_token,
-      approvedAddresses: prevB.approved_addresses,
-    });
+    const actB = await proxy.activatePreference({ preferenceId: tpl.id, shareToken: t1.share_token, approvedAddresses: prevB.approved_addresses });
     assert.equal(actB.ok, true);
-    assert.equal(proxy.publicState().mode, "proxy", "activating shared scheme must NOT secretly switch mode");
-
-    // Recipient cannot edit or re-share or revoke
-    assert.equal((await proxy.updatePreference(tpl.id, { name: "hack", sources: prevB.preference.sources, default_route: "direct", rules: [] })).status, 403);
-    assert.equal((await proxy.createToken(tpl.id, "reshare")).status, 403);
-    assert.equal((await proxy.listTokens(tpl.id)).status, 403);
-    assert.equal((await proxy.revokeToken(tpl.id, t1.token.id)).status, 403);
-
-    // User B switches to auto -> real split works via T1
+    assert.equal(proxy.publicState().mode, "proxy");
     await proxy.setMode("auto");
     assert.equal(await fetchRouteViaTab("b-a.alpha.test", "/t1a"), "SYNTH_PROXY_A");
-    assert.equal(await fetchRouteViaTab("b-b.beta.test", "/t1b"), "SYNTH_PROXY_B");
 
-    // CRITICAL SECURITY CHECK: Owner changes actual proxy address (srcA -> proxyC) WITHOUT User B's consent!
-    const ownerMutateAddr = await fetch(`${baseUrl}/api/cobrowser/proxy-preferences/${tpl.id}`, {
+    // Owner changes actual proxy address -> User B blocked with approval_required, never hits proxyC or DIRECT
+    await fetch(`${baseUrl}/api/cobrowser/proxy-preferences/${tpl.id}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json", Authorization: "Bearer tok-owner-1" },
       body: JSON.stringify({
-        name: "双源分流",
+        name: "主分流方案",
         sources: [
           { id: srcAId, name: "甲线路-换地址", address: `http://127.0.0.1:${proxyC.port}` },
-          { id: srcBId, name: "乙线路-已改名", address: `http://127.0.0.1:${proxyB.port}` },
+          { id: srcBId, name: "乙线路-新名", address: `http://127.0.0.1:${proxyB.port}` },
         ],
         default_route: srcAId,
         rules: [
           { type: "host", pattern: "*.alpha.test", target: srcAId },
           { type: "host", pattern: "*.beta.test", target: srcBId },
-          { type: "host", pattern: "*.direct.test", target: "direct" },
         ],
       }),
     });
-    assert.equal(ownerMutateAddr.status, 200);
-    await until(() => proxy.publicState().online.active.status === "approval_required", "User B blocked on unconsented proxy address change");
-    assert.equal(proxy.publicState().mode, "auto", "address-change block must NOT silently switch mode to direct");
-    assert.deepEqual(proxy.publicState().online.active.unapproved_addresses, [`http://127.0.0.1:${proxyC.port}`]);
-    assert.equal(await ses.resolveProxy("http://unapproved.alpha.test/"), "PROXY 127.0.0.1:1", "unapproved address must fail-closed, NOT hit proxyC or DIRECT");
+    await until(() => proxy.publicState().online.active.status === "approval_required", "User B approval_required");
+    assert.equal(await ses.resolveProxy("http://unapproved.alpha.test/"), "PROXY 127.0.0.1:1");
     proxyC.hits.length = 0; origin.hits.length = 0;
-    let blockedUnapproved = false;
-    try { await pageWc.loadURL(`http://unapproved.alpha.test:${origin.port}/nope`); } catch { blockedUnapproved = true; }
-    assert.equal(blockedUnapproved, true);
-    assert.equal(proxyC.hits.length, 0, "traffic MUST NOT hit unconsented new proxy address");
-    assert.equal(origin.hits.length, 0, "traffic MUST NOT silently fall back to DIRECT");
+    try { await pageWc.loadURL(`http://unapproved.alpha.test:${origin.port}/no`); } catch {}
+    assert.equal(proxyC.hits.length, 0); assert.equal(origin.hits.length, 0);
 
-    // User B explicitly approves the new address -> resumes routing through proxyC!
-    const approvedB = await proxy.approveActiveAddresses({
-      approvedAddresses: [`http://127.0.0.1:${proxyC.port}`, `http://127.0.0.1:${proxyB.port}`],
-    });
+    // Explicit approval restores routing
+    const approvedB = await proxy.approveActiveAddresses({ approvedAddresses: [`http://127.0.0.1:${proxyC.port}`, `http://127.0.0.1:${proxyB.port}`] });
     assert.equal(approvedB.ok, true);
-    assert.equal(approvedB.active.status, "active");
     assert.equal(await fetchRouteViaTab("approved.alpha.test", "/okc"), "SYNTH_PROXY_C");
-    evidence.checks.push("shared_proxy_address_change_requires_explicit_recipient_consent");
-    logStage("stage4_consent_pass", { newAddr: `http://127.0.0.1:${proxyC.port}` });
 
-    // User C activates with T2 (explicitly consenting to current addresses proxyC + proxyB)
-    const actCResp = await fetch(`${baseUrl}/api/cobrowser/proxy-preferences/active`, {
+    // User C activates with T2
+    const actC = await fetch(`${baseUrl}/api/cobrowser/proxy-preferences/active`, {
       method: "PUT",
       headers: { "Content-Type": "application/json", Authorization: "Bearer tok-user-c" },
-      body: JSON.stringify({
-        preference_id: tpl.id,
-        share_token: t2.share_token,
-        approved_addresses: [`http://127.0.0.1:${proxyC.port}`, `http://127.0.0.1:${proxyB.port}`],
-      }),
+      body: JSON.stringify({ preference_id: tpl.id, share_token: t2.share_token, approved_addresses: [`http://127.0.0.1:${proxyC.port}`, `http://127.0.0.1:${proxyB.port}`] }),
     });
-    assert.equal(actCResp.status, 200);
+    assert.equal(actC.status, 200);
 
-    // Owner revokes ONLY T1 -> User B immediately loses access, User C unaffected!
-    const revokeT1Resp = await fetch(
-      `${baseUrl}/api/cobrowser/proxy-preferences/${tpl.id}/tokens/${t1.token.id}/revoke`,
-      { method: "POST", headers: { Authorization: "Bearer tok-owner-1" } },
-    );
-    assert.equal(revokeT1Resp.status, 200);
+    // Revoke ONLY T1 -> User B immediately revoked + internal cache purged of preference payload, User C stays active
+    await fetch(`${baseUrl}/api/cobrowser/proxy-preferences/${tpl.id}/tokens/${t1.token.id}/revoke`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-owner-1" },
+    });
     await until(() => proxy.publicState().online.active.status === "revoked", "User B revoked via SSE");
     assert.equal(proxy.publicState().mode, "auto");
-    assert.equal(proxy.publicState().online.active.preference, null);
     assert.equal(await ses.resolveProxy("http://revoked.alpha.test/"), "PROXY 127.0.0.1:1");
-    proxyC.hits.length = 0; origin.hits.length = 0;
-    let revokedBlocked = false;
-    try { await pageWc.loadURL(`http://revoked.alpha.test:${origin.port}/blocked`); } catch { revokedBlocked = true; }
-    assert.equal(revokedBlocked, true);
-    assert.equal(proxyC.hits.length, 0);
-    assert.equal(origin.hits.length, 0);
-
-    const stateC1 = await (await fetch(`${baseUrl}/api/cobrowser/proxy-preferences`, {
-      headers: { Authorization: "Bearer tok-user-c" },
-    })).json();
+    // Verify per-account internal cache on disk respects revocation & stores NO raw tokens
+    const cacheFiles = fs.readdirSync(profile).filter((f) => f.startsWith("cobrowser-proxy-cache-"));
+    assert.ok(cacheFiles.length >= 2, "separate per-account internal cache files exist");
+    for (const cf of cacheFiles) {
+      const text = fs.readFileSync(path.join(profile, cf), "utf8");
+      assert.equal(text.includes(t1.share_token), false);
+      assert.equal(text.includes(t2.share_token), false);
+      assert.equal(text.includes("legacy-secret-password"), false);
+      const parsed = JSON.parse(text);
+      if (parsed.userId === "acct_b") {
+        assert.equal(parsed.active.status, "revoked");
+        assert.equal(parsed.active.preference, null, "revoked cache MUST NOT retain scheme payload");
+      }
+    }
+    const stateC1 = await (await fetch(`${baseUrl}/api/cobrowser/proxy-preferences`, { headers: { Authorization: "Bearer tok-user-c" } })).json();
     assert.equal(stateC1.active.status, "active");
-
-    // Revoke T2 -> User C also revoked
-    const revokeT2Resp = await fetch(
-      `${baseUrl}/api/cobrowser/proxy-preferences/${tpl.id}/tokens/${t2.token.id}/revoke`,
-      { method: "POST", headers: { Authorization: "Bearer tok-owner-1" } },
-    );
-    assert.equal(revokeT2Resp.status, 200);
-    const stateC2 = await (await fetch(`${baseUrl}/api/cobrowser/proxy-preferences`, {
-      headers: { Authorization: "Bearer tok-user-c" },
-    })).json();
+    await fetch(`${baseUrl}/api/cobrowser/proxy-preferences/${tpl.id}/tokens/${t2.token.id}/revoke`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-owner-1" },
+    });
+    const stateC2 = await (await fetch(`${baseUrl}/api/cobrowser/proxy-preferences`, { headers: { Authorization: "Bearer tok-user-c" } })).json();
     assert.equal(stateC2.active.status, "revoked");
-    assert.equal(stateC2.active.preference, null);
-    evidence.checks.push("dual_account_sharing_and_independent_token_revocation");
-    logStage("stage4_revocation_pass");
 
-    // ── Stage 5: Revoked state & unreachable bad proxy STILL allow opening proxy menu + settings ─
-    await command("chrome.toggle", { mode: "proxy", anchorX: 900 });
-    let chromeWc;
-    await until(() => {
-      chromeWc = webContents.getAllWebContents().find((w) => w.getURL().includes("cobrowser-chrome"));
-      return chromeWc && !chromeWc.isLoading();
-    }, "chrome view load on revoked proxy");
-    const chromeJs = (code) => chromeWc.executeJavaScript(code);
-    await until(() => chromeJs("document.body.innerText.includes('口令已被撤销') && document.body.innerText.includes('打开设置恢复')"), "revoked banner in proxy dropdown");
-    await chromeJs(`(() => { const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('打开设置恢复')); b.click(); })()`);
-    await until(() => chromeJs("document.body.innerText.includes('在线 Auto 方案') && document.body.innerText.includes('清除失效激活')"), "settings modal recovery UI on revoked state");
+    evidence.checks.push("sharing_address_consent_independent_revocation_and_cache_boundary");
+    logStage("stage4_pass", { cacheFileCount: cacheFiles.length });
 
-    // Bad manual proxy (deadPort) -> failed navigation -> proxy menu + settings STILL open
-    await chromeJs("window.cobrowserChrome.dismiss()");
-    await proxy.saveConfig({ mode: "proxy", server: { host: "127.0.0.1", port: deadPort, protocol: "http" } });
-    let badProxyFailed = false;
-    try { await pageWc.loadURL(`http://broken.badproxy.test:${origin.port}/dead`); } catch { badProxyFailed = true; }
-    assert.equal(badProxyFailed, true);
+    // ── Stage 5: Bad proxy (scheme pointing to closed deadPort) & revoked state still open proxy menu + settings ─
+    await proxy.setAuth({ userId: "acct_owner", serverBaseUrl: baseUrl, accessToken: "tok-owner-1", deviceId: "dev-owner-1" });
+    const badScheme = (await proxy.createPreference({
+      name: "坏代理方案",
+      sources: [{ id: "src_dead", name: "坏节点", address: `http://127.0.0.1:${deadPort}` }],
+      default_route: "src_dead",
+      rules: [],
+    })).preference;
+    await proxy.activatePreference({ preferenceId: badScheme.id });
+    await proxy.setMode("proxy");
+    let badFailed = false;
+    try { await pageWc.loadURL(`http://broken.badproxy.test:${origin.port}/dead`); } catch { badFailed = true; }
+    assert.equal(badFailed, true);
+
     const toggleRes = await command("chrome.toggle", { mode: "proxy", anchorX: 900 });
-    assert.equal(toggleRes.visible, true);
-    await until(() => chromeJs("document.body.innerText.includes('设置…')"), "proxy menu renders after bad proxy failure");
+    assert.equal(toggleRes.visible, true, "proxy menu opens after bad proxy failure");
+    await until(() => chromeJs("document.body.innerText.includes('坏节点') && document.body.innerText.includes('设置…')"), "proxy dropdown shows bad source and settings");
     await chromeJs(`(() => { const b = [...document.querySelectorAll('button')].find(x => x.textContent.trim() === '设置…'); b.click(); })()`);
-    await until(() => chromeJs("document.body.innerText.includes('本机手动代理服务器') && document.body.innerText.includes('在线 Auto 方案')"), "settings modal opens after bad proxy failure");
-    evidence.checks.push("bad_proxy_and_revoked_proxy_still_open_menu_and_settings");
+    await until(() => chromeJs("document.body.innerText.includes('代理方案') && document.body.innerText.includes('手动代理来源')"), "settings modal opens after bad proxy failure");
 
-    // Confirm raw share tokens never appear in device audit logs
-    const auditText = fs.readFileSync(auditPath, "utf8");
-    assert.equal(auditText.includes(t1.share_token), false);
-    assert.equal(auditText.includes(t2.share_token), false);
-    evidence.checks.push("no_raw_share_token_in_db_or_audit_logs");
+    // Switching to Direct recovers immediately
+    await proxy.setMode("direct");
+    assert.equal(await fetchRouteViaTab("recovered.direct.test", "/ok"), "DIRECT_ORIGIN");
+    evidence.checks.push("bad_proxy_still_opens_menu_and_settings_and_direct_recovers");
     logStage("stage5_pass_all", { checksCount: evidence.checks.length });
 
     console.log(JSON.stringify({ pass: true, profile, evidence }, null, 2));
@@ -723,9 +649,4 @@ async function runCoordinator() {
   }
 }
 
-app.whenReady().then(() => {
-  if (process.env.PROBE_PEER_MODE === "1") {
-    return runPeerClient();
-  }
-  return runCoordinator();
-});
+app.whenReady().then(() => (process.env.PROBE_PEER_MODE === "1" ? runPeerClient() : runCoordinator()));

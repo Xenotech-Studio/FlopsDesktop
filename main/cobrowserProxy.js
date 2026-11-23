@@ -1,43 +1,42 @@
 /**
- * 内建浏览器的代理切换（SwitchyOmega / ZeroOmega 的等价物，自研）。
+ * 内建浏览器的代理控制（以账号在线方案为唯一配置来源，无面向用户的本地配置层）。
  *
  * 模型：
- *   - 本地运行模式（绝不上传/不同步）：
- *       direct  直连 —— 完全无视代理配置
- *       proxy   手动代理 —— 全部请求走本机手动 server（保留既有行为，含本机可选认证）
- *       auto    自动切换 —— 优先使用当前账号在线激活的方案（多命名代理来源 + 稳定 ID 引用 + 域名策略 + 默认路由）；
- *               若已激活的共享方案被撤销/删除，则 fail-closed（不继续用已失权缓存、不静默切直连、代理菜单仍可打开恢复）；
- *               若未激活在线方案，则回退使用保留的本机旧规则与本机地址（不偷偷上传，提供显式导入）。
- *
- * 作用范围：整条 persist:flopsbrowser 分区 = 本机所有 cobrowser 页面。
- * 绝不触碰 defaultSession / flops-business-direct，因此坏代理或失权状态永远不会阻塞代理设置菜单与恢复请求。
+ *   - 运行选择（仅当前设备运行态，绝不写入方案、不同步到其他设备）：
+ *       mode            direct | proxy | auto
+ *       manualSourceId  手动代理（proxy 模式）从当前激活方案已有命名来源中选定的 source.id
+ *   - 代理方案（唯一真源在服务端 cobrowser_proxy_preference，内部按账号隔离缓存）：
+ *       auto   按激活方案的域名策略 + 默认路由编译 PAC 分流
+ *       proxy  按激活方案中选定的命名代理来源转发全部请求
+ *       direct 完全直连，不受方案状态影响
+ *   - 边界保护：
+ *       未激活、离线无有效缓存、失权（revoked/deleted）或共享地址变更待确认（approval_required）时，
+ *       auto 与 proxy 模式均 fail-closed（绝不沿用失权缓存、绝不暗中直连、绝不自动创建/激活方案），
+ *       同时永不触碰 defaultSession / flops-business-direct，保证右上角代理菜单与设置页始终可打开恢复。
  */
 
 const { app, session } = require("electron");
-const crypto = require("node:crypto");
 const settings = require("./settings");
 const businessNetwork = require("./businessNetwork");
 const failures = require("./cobrowserProxyFailures").createFailureTracker(() => notify());
 const {
-  REVOKED_ACTIVE_PAC,
-  parseSafeProxyAddress,
+  FAIL_CLOSED_AUTO_PAC,
+  FAIL_CLOSED_MANUAL_PROXY,
   normalizeOnlinePreference,
   normalizeActiveState,
   emptyActive,
+  manualProxyRulesForSource,
+  resolveManualSource,
   compileOnlinePreferencePac,
   accountKeyFor,
+  createAccountCache,
   createOnlineProxyClient,
 } = require("./cobrowserProxyPreferences");
 
 const MODES = new Set(["direct", "proxy", "auto"]);
-const ACTIONS = new Set(["proxy", "direct"]);
-const PROTOCOLS = new Set(["http", "socks5"]);
-const RULE_TYPES = new Set(["host", "url", "regex", "hostRegex", "keyword"]);
-
-const DEFAULT_SERVER = { host: "127.0.0.1", port: 7890, protocol: "http" };
 
 let deps = { getPartition: () => "persist:flopsbrowser", onChange: () => {} };
-let state = { server: { ...DEFAULT_SERVER }, mode: "direct", rules: [], fallback: "direct" };
+let state = { mode: "direct", manualSourceId: "" };
 /** 地址栏功能区那颗按钮显不显示。只管显示，不影响代理本身。 */
 let buttonEnabled = false;
 let applied = { key: "", pac: "" };
@@ -45,7 +44,7 @@ let desired = state;
 let changeVersion = 0;
 let applyQueue = Promise.resolve();
 
-// ── 在线 Auto 方案状态（按账号严格隔离，不与运行模式耦合）───────────────────────
+// ── 账号在线方案状态（按账号严格隔离，内部缓存不可跨账号/不可越过失权或同意边界）──
 let authState = { userId: "", serverBaseUrl: "", accessToken: "", deviceId: "", accountKey: "" };
 let authGeneration = 0;
 let online = {
@@ -57,6 +56,16 @@ let online = {
   active: emptyActive(),
 };
 let syncInflight = null;
+
+const accountCache = createAccountCache({
+  getUserDataDir: () => {
+    try {
+      return app.getPath("userData");
+    } catch {
+      return "";
+    }
+  },
+});
 
 function defaultFetchImpl() {
   try {
@@ -74,61 +83,17 @@ const onlineClient = createOnlineProxyClient({
 
 // ── 规范化 ───────────────────────────────────────────────────────────────────
 
-function guessRuleType(pattern) {
-  const p = String(pattern || "").trim();
-  if (p.length > 1 && p.startsWith("/") && p.endsWith("/")) return "regex";
-  if (p.toLowerCase().startsWith("host:/") && p.endsWith("/")) return "hostRegex";
-  if (p.toLowerCase().startsWith("kw:")) return "keyword";
-  if (p.includes("://") || p.includes("/")) return "url";
-  return "host";
-}
-
-function normalizeRule(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  const pattern = String(raw.pattern == null ? "" : raw.pattern).trim();
-  if (!pattern) return null;
-  let type = String(raw.type || "").trim();
-  if (!RULE_TYPES.has(type)) type = guessRuleType(pattern);
-  const action = ACTIONS.has(String(raw.action)) ? String(raw.action) : "proxy";
-  return { type, pattern, action };
-}
-
-function normalizeServer(raw) {
-  const src = raw && typeof raw === "object" ? raw : {};
-  const out = {
-    host: String(src.host || "").trim().slice(0, 200) || DEFAULT_SERVER.host,
-    port: (() => {
-      const n = Math.round(Number(src.port) || 0);
-      return n > 0 ? Math.min(65535, n) : DEFAULT_SERVER.port;
-    })(),
-    protocol: PROTOCOLS.has(String(src.protocol)) ? String(src.protocol) : DEFAULT_SERVER.protocol,
-  };
-  const u = src.auth && String(src.auth.username || "");
-  const p = src.auth && String(src.auth.password || "");
-  if (u || p) out.auth = { username: u || "", password: p || "" };
-  return out;
-}
-
 function normalizeConfig(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   return {
-    server: normalizeServer(src.server),
     mode: MODES.has(String(src.mode)) ? String(src.mode) : "direct",
-    rules: Array.isArray(src.rules) ? src.rules.map(normalizeRule).filter(Boolean).slice(0, 500) : [],
-    fallback: ACTIONS.has(String(src.fallback)) ? String(src.fallback) : "direct",
+    manualSourceId: typeof src.manualSourceId === "string" ? src.manualSourceId.trim().slice(0, 64) : "",
   };
 }
 
 // ── 规则表 → PAC ─────────────────────────────────────────────────────────────
 
 const jsStr = (s) => JSON.stringify(String(s));
-
-function pacProxyTarget(server) {
-  const s = server || state.server;
-  const host = String(s.host || "");
-  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  return `${s.protocol === "socks5" ? "SOCKS5" : "PROXY"} ${formattedHost}:${s.port}`;
-}
 
 function ruleCondition(rule) {
   const p = rule.pattern;
@@ -163,24 +128,19 @@ function ruleIsValid(rule) {
   return true;
 }
 
-function compileAutoPac(cfg, onlineSnapshot = online) {
-  const c = cfg || state;
-  const active = onlineSnapshot && onlineSnapshot.active;
-  if (active && active.status === "active" && active.preference) {
-    return compileOnlinePreferencePac(active.preference, { ruleCondition, ruleIsValid });
+function activeAuthorizedPreference(onlineSnapshot = online) {
+  const act = onlineSnapshot && onlineSnapshot.active;
+  if (!onlineSnapshot || !onlineSnapshot.connected) return null;
+  if (!act || act.status !== "active" || !act.preference) return null;
+  return act.preference;
+}
+
+function compileAutoPac(_cfg, onlineSnapshot = online) {
+  const pref = activeAuthorizedPreference(onlineSnapshot);
+  if (pref) {
+    return compileOnlinePreferencePac(pref, { ruleCondition, ruleIsValid });
   }
-  if (active && ["revoked", "deleted", "approval_required"].includes(active.status)) {
-    return REVOKED_ACTIVE_PAC;
-  }
-  const proxyStr = pacProxyTarget(c.server);
-  const target = (action) => (action === "proxy" ? proxyStr : "DIRECT");
-  const lines = [];
-  for (const r of Array.isArray(c.rules) ? c.rules : []) {
-    const rule = normalizeRule(r);
-    if (!rule || !ruleIsValid(rule)) continue;
-    lines.push(`  if (${ruleCondition(rule)}) return ${jsStr(target(rule.action))};`);
-  }
-  return ["function FindProxyForURL(url, host) {", ...lines, `  return ${jsStr(target(c.fallback))};`, "}"].join("\n");
+  return FAIL_CLOSED_AUTO_PAC;
 }
 
 function pacDataUrl(pac) {
@@ -191,12 +151,19 @@ function pacDataUrl(pac) {
 
 function proxyConfigOf(cfg, onlineSnapshot = online) {
   const c = cfg || state;
-  const s = c.server;
+  if (c.mode === "direct") {
+    return { config: { mode: "direct" }, pac: "" };
+  }
   if (c.mode === "proxy") {
-    const host = String(s.host || "");
-    const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-    const rules = s.protocol === "socks5" ? `socks5://${formattedHost}:${s.port}` : `http=${formattedHost}:${s.port};https=${formattedHost}:${s.port}`;
-    return { config: { proxyRules: rules, proxyBypassRules: "<local>" }, pac: "" };
+    const pref = activeAuthorizedPreference(onlineSnapshot);
+    const chosen = resolveManualSource(pref, c.manualSourceId);
+    if (!chosen) {
+      return { config: { ...FAIL_CLOSED_MANUAL_PROXY }, pac: "" };
+    }
+    return {
+      config: { proxyRules: manualProxyRulesForSource(chosen), proxyBypassRules: "<local>" },
+      pac: "",
+    };
   }
   if (c.mode === "auto") {
     const pac = compileAutoPac(c, onlineSnapshot);
@@ -228,29 +195,6 @@ async function applyCurrent({ force = false, cfg = state, onlineSnapshot = onlin
   }
 }
 
-// ── 代理认证（407）────────────────────────────────────────────────────────────
-// 仅在真正走本机手动代理服务器（或未激活在线方案的本机 Auto）且 host/port 匹配时提供本机凭据。
-// 绝不把本机代理凭据送给在线/共享方案的代理来源。
-function wireAuth() {
-  if (wireAuth.wired) return;
-  wireAuth.wired = true;
-  try {
-    app.on("login", (event, _wc, _details, authInfo, callback) => {
-      if (!authInfo || !authInfo.isProxy) return;
-      const usingLocalServer =
-        state.mode === "proxy" || (state.mode === "auto" && online.active.status === "none");
-      if (!usingLocalServer) return;
-      const s = state.server;
-      const auth = s && s.auth;
-      if (!auth || !auth.username) return;
-      if (authInfo.host && String(authInfo.host).toLowerCase() !== String(s.host || "").toLowerCase()) return;
-      if (authInfo.port && Number(authInfo.port) !== Number(s.port)) return;
-      event.preventDefault();
-      callback(auth.username, auth.password || "");
-    });
-  } catch (_e) {}
-}
-
 // ── 对外状态 ─────────────────────────────────────────────────────────────────
 
 function loadFromSettings() {
@@ -266,15 +210,31 @@ function loadFromSettings() {
 
 function persist() {
   try {
-    settings.writeWindowCloseSetting({ cobrowserProxy: state });
+    settings.writeWindowCloseSetting({ cobrowserProxy: { mode: state.mode, manualSourceId: state.manualSourceId } });
   } catch (_e) {}
 }
 
 function buildEffectiveAutoSummary() {
   const act = online.active;
+  if (!online.connected) {
+    return {
+      kind: "online_offline",
+      status: "offline",
+      reason: "not_connected",
+      preferenceId: null,
+      name: "",
+      isOwner: false,
+      readonly: true,
+      defaultRoute: "",
+      sources: [],
+      rules: [],
+    };
+  }
   if (act.status === "active" && act.preference) {
     return {
       kind: "online_active",
+      status: "active",
+      reason: null,
       preferenceId: act.preference.id,
       name: act.preference.name,
       isOwner: !!act.is_owner,
@@ -284,10 +244,10 @@ function buildEffectiveAutoSummary() {
       rules: act.preference.rules.map((r) => ({ ...r })),
     };
   }
-  if (act.status === "revoked" || act.status === "deleted" || act.status === "approval_required") {
+  if (act.status === "approval_required") {
     return {
-      kind: act.status === "approval_required" ? "online_approval_required" : "online_revoked",
-      status: act.status,
+      kind: "online_approval_required",
+      status: "approval_required",
       reason: act.reason,
       preferenceId: act.preference_id,
       name: act.preference ? act.preference.name : "",
@@ -300,39 +260,56 @@ function buildEffectiveAutoSummary() {
       rules: [],
     };
   }
+  if (act.status === "revoked" || act.status === "deleted") {
+    return {
+      kind: "online_revoked",
+      status: act.status,
+      reason: act.reason,
+      preferenceId: act.preference_id,
+      name: "",
+      isOwner: false,
+      readonly: true,
+      defaultRoute: "",
+      sources: [],
+      rules: [],
+    };
+  }
+  if (online.syncError) {
+    return {
+      kind: "online_error",
+      status: "error",
+      reason: "sync_error",
+      syncError: online.syncError,
+      preferenceId: null,
+      name: "",
+      isOwner: false,
+      readonly: true,
+      defaultRoute: "",
+      sources: [],
+      rules: [],
+    };
+  }
   return {
-    kind: "local",
+    kind: "online_none",
+    status: "none",
+    reason: "no_active_preference",
     preferenceId: null,
     name: "",
-    isOwner: true,
+    isOwner: false,
     readonly: false,
-    defaultRoute: state.fallback,
-    sources: [
-      {
-        id: "proxy",
-        name: "proxy",
-        protocol: state.server.protocol,
-        host: state.server.host,
-        port: state.server.port,
-        address: `${state.server.protocol}://${state.server.host}:${state.server.port}`,
-      },
-    ],
-    rules: state.rules.map((r) => ({ type: r.type, pattern: r.pattern, target: r.action })),
+    defaultRoute: "",
+    sources: [],
+    rules: [],
   };
 }
 
 function publicState(tabId = null) {
-  const s = state.server;
+  const pref = activeAuthorizedPreference(online);
+  const chosenManual = resolveManualSource(pref, state.manualSourceId);
   return {
-    server: {
-      host: s.host,
-      port: s.port,
-      protocol: s.protocol,
-      auth: s.auth ? { username: s.auth.username, hasPassword: !!s.auth.password } : undefined,
-    },
     mode: state.mode,
-    rules: state.rules.map((r) => ({ ...r })),
-    fallback: state.fallback,
+    manualSourceId: chosenManual ? chosenManual.id : state.manualSourceId,
+    manualSource: chosenManual ? { ...chosenManual } : null,
     buttonEnabled,
     failureTabId: tabId,
     failures: failures.list(tabId),
@@ -371,7 +348,6 @@ function configure(options) {
   deps = { ...deps, ...(options || {}) };
   loadFromSettings();
   desired = state;
-  wireAuth();
   failures.wire(browserSession());
   applyQueue = applyQueue.then(() => applyCurrent({ force: true }));
 }
@@ -404,21 +380,18 @@ function changeConfig(next) {
   return task;
 }
 
-/** 仅当 Auto 模式下在线方案变化导致最终 PAC 变更时重下发（绝不改动 mode）。 */
+/** 仅当方案变化导致当前有效代理配置变更时重下发（绝不改动 mode，且绝不取消进行中的用户 mode/source 切换）。 */
 function applyOnlineChange() {
-  const version = ++changeVersion;
-  const context = desired.mode === "auto" ? deps.captureRefresh?.() : null;
   const task = applyQueue.then(async () => {
-    if (version !== changeVersion) return false;
+    const context = state.mode !== "direct" ? deps.captureRefresh?.() : null;
     const prevKey = applied.key;
     const ok = await applyCurrent({ force: false, cfg: state, onlineSnapshot: online });
-    if (version !== changeVersion) return false;
-    if (ok && applied.key !== prevKey && state.mode === "auto") {
+    if (ok && applied.key !== prevKey && state.mode !== "direct") {
       try {
         deps.onApplied?.(context);
       } catch {}
     }
-    if (version === changeVersion) deps.onSettled?.();
+    deps.onSettled?.();
     notify();
     return ok;
   });
@@ -431,19 +404,18 @@ async function setMode(mode) {
   return changeConfig({ ...desired, mode: String(mode) });
 }
 
+/** 选择手动代理模式（proxy）要走的命名来源 ID（仅本机运行选择，绝不修改在线方案）。 */
+async function setManualSource(sourceId) {
+  const id = String(sourceId || "").trim().slice(0, 64);
+  const pref = activeAuthorizedPreference(online);
+  if (!pref || !pref.sources.some((s) => s.id === id)) return false;
+  return changeConfig({ ...desired, manualSourceId: id });
+}
+
+/** 仅保存本机运行选择（mode / manualSourceId）；不接受旧版 server/rules/fallback。 */
 async function saveConfig(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
-  const next = normalizeConfig({ ...desired, ...src, server: { ...desired.server, ...(src.server || {}) } });
-  const incomingAuth = src.server && src.server.auth;
-  if (incomingAuth && typeof incomingAuth === "object") {
-    const username = String(incomingAuth.username || "");
-    let password = desired.server.auth ? desired.server.auth.password : "";
-    if (incomingAuth.password === null) password = "";
-    else if (typeof incomingAuth.password === "string" && incomingAuth.password) password = incomingAuth.password;
-    next.server.auth = username || password ? { username, password } : undefined;
-  } else if (src.server && "auth" in src.server && !incomingAuth) {
-    next.server.auth = undefined;
-  }
+  const next = normalizeConfig({ ...desired, ...src });
   return changeConfig(next);
 }
 
@@ -470,17 +442,18 @@ function resetOnlineState(connected) {
 }
 
 async function setAuth(payload = {}) {
+  const prevAccountKey = authState.accountKey;
   const nextBase = String(payload.serverBaseUrl || "").trim().replace(/\/+$/, "");
   const nextToken = String(payload.accessToken || "").trim();
-  const nextDevice = String(payload.deviceId || payload.executorId || "").trim() || (
-    nextBase === authState.serverBaseUrl && nextToken === authState.accessToken ? authState.deviceId : ""
-  );
+  const nextDevice =
+    String(payload.deviceId || payload.executorId || "").trim() ||
+    (nextBase === authState.serverBaseUrl && nextToken === authState.accessToken ? authState.deviceId : "");
   const suppliedUser = String(payload.userId || "").trim();
   const nextUser =
     suppliedUser ||
     (nextBase === authState.serverBaseUrl && nextToken === authState.accessToken ? authState.userId : "");
   const nextKey = accountKeyFor({ serverBaseUrl: nextBase, accessToken: nextToken, userId: nextUser });
-  const accountChanged = nextKey !== authState.accountKey;
+  const accountChanged = nextKey !== prevAccountKey;
   const credsChanged =
     accountChanged ||
     nextBase !== authState.serverBaseUrl ||
@@ -498,16 +471,23 @@ async function setAuth(payload = {}) {
   if (!nextKey) {
     authGeneration += 1;
     syncInflight = null;
+    if (prevAccountKey) accountCache.clear(prevAccountKey);
     resetOnlineState(false);
     await applyOnlineChange();
     return { ok: true, connected: false, state: publicState() };
   }
 
   if (accountChanged) {
-    // 切换账号时立即清空上一个账号的在线方案与激活缓存，绝不串账号。
+    // 切换账号时立即清空上一个账号的内存态，并仅按新账号 key 读取该账号自身的内部缓存（绝不串账号）。
     authGeneration += 1;
     syncInflight = null;
     resetOnlineState(true);
+    const cached = accountCache.read(nextKey);
+    if (cached) {
+      online.userId = cached.userId || nextUser;
+      online.owned = cached.owned;
+      online.active = cached.active;
+    }
     await applyOnlineChange();
   } else if (!credsChanged && online.connected && !online.syncError) {
     return { ok: true, connected: true, state: publicState() };
@@ -517,7 +497,8 @@ async function setAuth(payload = {}) {
 }
 
 async function syncOnline() {
-  if (!authState.accountKey) {
+  const key = authState.accountKey;
+  if (!key) {
     resetOnlineState(false);
     await applyOnlineChange();
     return { ok: false, error: "未登录", state: publicState() };
@@ -532,9 +513,10 @@ async function syncOnline() {
     online.loading = false;
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) {
-        // 鉴权失效：绝不继续沿用旧账号或已失权缓存。
+        // 鉴权失效：立即清空内存与内部缓存，绝不沿用已失权缓存。
         online.owned = [];
         online.active = emptyActive();
+        accountCache.clear(key);
       }
       online.syncError = res.error || "同步失败";
       await applyOnlineChange();
@@ -545,6 +527,7 @@ async function syncOnline() {
     online.owned = Array.isArray(data.owned) ? data.owned.map(normalizeOnlinePreference).filter(Boolean) : [];
     online.active = normalizeActiveState(data.active);
     online.syncError = "";
+    accountCache.write(key, online);
     await applyOnlineChange();
     return { ok: true, state: publicState() };
   })();
@@ -631,11 +614,13 @@ async function previewShare({ preferenceId, shareToken } = {}) {
 /** 激活在线方案（绝不偷偷切换当前本机运行模式 direct/proxy/auto）。 */
 async function activatePreference({ preferenceId, shareToken, approvedAddresses } = {}) {
   const gen = authGeneration;
+  const key = authState.accountKey;
   const res = await onlineClient.activate(preferenceId, shareToken, approvedAddresses);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) return { ok: false, status: res.status, error: res.error, state: publicState() };
   online.active = normalizeActiveState(res.data.active);
   online.syncError = "";
+  if (key) accountCache.write(key, online);
   await applyOnlineChange();
   return { ok: true, active: online.active, state: publicState() };
 }
@@ -643,59 +628,28 @@ async function activatePreference({ preferenceId, shareToken, approvedAddresses 
 /** 接收者显式确认共享方案变更后的新代理地址（绝不改动本机运行模式）。 */
 async function approveActiveAddresses({ approvedAddresses } = {}) {
   const gen = authGeneration;
+  const key = authState.accountKey;
   const res = await onlineClient.approveActiveAddresses(approvedAddresses);
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) return { ok: false, status: res.status, error: res.error, state: publicState() };
   online.active = normalizeActiveState(res.data.active);
   online.syncError = "";
+  if (key) accountCache.write(key, online);
   await applyOnlineChange();
   return { ok: true, active: online.active, state: publicState() };
 }
 
 async function deactivatePreference() {
   const gen = authGeneration;
+  const key = authState.accountKey;
   const res = await onlineClient.deactivate();
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) return { ok: false, status: res.status, error: res.error, state: publicState() };
   online.active = emptyActive();
   online.syncError = "";
+  if (key) accountCache.write(key, online);
   await applyOnlineChange();
   return { ok: true, active: online.active, state: publicState() };
-}
-
-/** 显式导入本机旧配置（仅地址/规则/fallback；绝不上传本机代理用户名/密码，绝不自动调用）。 */
-async function importLocalToNewPreference({ name = "本机导入方案", activate = false } = {}) {
-  const localSrv = state.server || DEFAULT_SERVER;
-  const host = String(localSrv.host || DEFAULT_SERVER.host).trim();
-  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  const rawAddr = `${localSrv.protocol || "http"}://${formattedHost}:${localSrv.port || 7890}`;
-  const parsed = parseSafeProxyAddress(rawAddr);
-  if (!parsed) {
-    return { ok: false, error: "本机代理地址不符合安全解析规范，请先检查主机与端口", state: publicState() };
-  }
-  const sourceId = `src_${crypto.randomBytes(6).toString("hex")}`;
-  const sources = [{ id: sourceId, name: "proxy", address: parsed.address }];
-  const rules = (state.rules || [])
-    .map((r) => normalizeRule(r))
-    .filter(Boolean)
-    .map((r) => ({
-      type: r.type,
-      pattern: r.pattern,
-      target: r.action === "direct" ? "direct" : sourceId,
-    }));
-  const defaultRoute = state.fallback === "proxy" ? sourceId : "direct";
-  const created = await createPreference({
-    name: String(name || "").trim() || "本机导入方案",
-    sources,
-    default_route: defaultRoute,
-    rules,
-  });
-  if (!created.ok) return created;
-  if (activate && created.preference && created.preference.id) {
-    const act = await activatePreference({ preferenceId: created.preference.id });
-    if (!act.ok) return { ...act, preference: created.preference };
-  }
-  return { ok: true, preference: created.preference, state: publicState() };
 }
 
 // ── IPC ──────────────────────────────────────────────────────────────────────
@@ -704,6 +658,10 @@ function registerIpcHandlers(ipcMain) {
   ipcMain.handle("cobrowserProxy:getState", () => publicState());
   ipcMain.handle("cobrowserProxy:setMode", async (_e, payload) => {
     const ok = await setMode(payload && payload.mode);
+    return { ok, state: publicState() };
+  });
+  ipcMain.handle("cobrowserProxy:setManualSource", async (_e, payload) => {
+    const ok = await setManualSource(payload && payload.sourceId);
     return { ok, state: publicState() };
   });
   ipcMain.handle("cobrowserProxy:save", async (_e, payload) => {
@@ -726,7 +684,6 @@ function registerIpcHandlers(ipcMain) {
   });
   ipcMain.handle("cobrowserProxy:currentPac", () => ({ pac: applied.pac || "" }));
 
-  // 在线方案相关通道（主进程统一持有 token，不把账号 token 暴露给 chrome view / 网页）
   ipcMain.handle("cobrowserProxy:setAuth", (_e, payload) => setAuth(payload || {}));
   ipcMain.handle("cobrowserProxy:sync", (_e, payload) => syncOnline(payload || {}));
   ipcMain.handle("cobrowserProxy:createPreference", (_e, payload) => createPreference(payload || {}));
@@ -745,16 +702,13 @@ function registerIpcHandlers(ipcMain) {
   ipcMain.handle("cobrowserProxy:activatePreference", (_e, payload) => activatePreference(payload || {}));
   ipcMain.handle("cobrowserProxy:approveActiveAddresses", (_e, payload) => approveActiveAddresses(payload || {}));
   ipcMain.handle("cobrowserProxy:deactivatePreference", () => deactivatePreference());
-  ipcMain.handle("cobrowserProxy:importLocalToNewPreference", (_e, payload) =>
-    importLocalToNewPreference(payload || {}),
-  );
 }
 
-// ── 快捷加规则（当前域名 / 失败域名弹窗）──────────────────────────────────────
+// ── 快捷加规则（当前域名 / 失败域名弹窗，仅作用于已激活的自有方案）────────────
 
 let additions = Promise.resolve();
-function upsertDomainRules(rows, action, existingRules = desired.rules, field = "action") {
-  const byPattern = new Map(rows.map((row) => [row.pattern, { type: "host", pattern: row.pattern, [field]: action }]));
+function upsertDomainRules(rows, target, existingRules) {
+  const byPattern = new Map(rows.map((row) => [row.pattern, { type: "host", pattern: row.pattern, target }]));
   const handled = new Set();
   const next = [];
   for (const rule of existingRules) {
@@ -772,7 +726,7 @@ function upsertDomainRules(rows, action, existingRules = desired.rules, field = 
   return next;
 }
 
-/** Persist host choices without changing the current proxy mode. Existing host rules are updated in place. */
+/** Persist host choices to the active owned online scheme without changing runtime mode. */
 function addProxyConditions(payload = {}) {
   const task = additions.then(async () => {
     if (!Array.isArray(payload.domains)) return { ok: false };
@@ -784,40 +738,39 @@ function addProxyConditions(payload = {}) {
         : pending.filter((row) => selected.has(row.domain));
     if (!rows.length) return { ok: false };
 
-    const act = online.active;
-    if (act.status === "revoked" || act.status === "deleted" || act.status === "approval_required") {
-      return { ok: false, reason: act.status === "approval_required" ? "approval_required" : "revoked", state: publicState(payload.tabId) };
+    if (!online.connected) {
+      return { ok: false, reason: "offline", state: publicState(payload.tabId) };
     }
-    if (act.status === "active" && act.preference) {
-      if (act.readonly || !act.is_owner) {
-        return { ok: false, reason: "readonly", state: publicState(payload.tabId) };
-      }
-      const pref = act.preference;
-      const validIds = new Set(pref.sources.map((s) => s.id));
-      let target = String(payload.action || "").trim();
-      if (target === "proxy" && !validIds.has("proxy") && pref.sources.length > 0) {
-        const namedProxy = pref.sources.find((s) => s.name === "proxy") || pref.sources[0];
-        target = namedProxy.id;
-      }
-      if (target !== "direct" && !validIds.has(target)) return { ok: false, state: publicState(payload.tabId) };
-      const rules = upsertDomainRules(rows, target, pref.rules, "target");
-      if (rules.length > 500) return { ok: false, reason: "limit", state: publicState(payload.tabId) };
-      const res = await updatePreference(pref.id, {
-        name: pref.name,
-        default_route: pref.default_route,
-        sources: pref.sources,
-        rules,
-      });
-      if (res.ok && payload.source !== "current") failures.acknowledge(payload.tabId, rows);
-      return { ok: !!res.ok, error: res.error, state: publicState(payload.tabId) };
+    const act = online.active;
+    if (act.status === "revoked" || act.status === "deleted") {
+      return { ok: false, reason: "revoked", state: publicState(payload.tabId) };
+    }
+    if (act.status === "approval_required") {
+      return { ok: false, reason: "approval_required", state: publicState(payload.tabId) };
+    }
+    if (act.status !== "active" || !act.preference) {
+      return { ok: false, reason: "no_active_preference", state: publicState(payload.tabId) };
+    }
+    if (act.readonly || !act.is_owner) {
+      return { ok: false, reason: "readonly", state: publicState(payload.tabId) };
     }
 
-    if (!ACTIONS.has(payload.action)) return { ok: false };
-    const rules = upsertDomainRules(rows, payload.action, desired.rules, "action");
-    if (rules.length > 500) return { ok: false, reason: "limit" };
-    const ok = await saveConfig({ rules });
-    if (ok && payload.source !== "current") failures.acknowledge(payload.tabId, rows);
-    return { ok, state: publicState(payload.tabId) };
+    const pref = act.preference;
+    const validIds = new Set(pref.sources.map((s) => s.id));
+    const target = String(payload.action || "").trim();
+    if (target !== "direct" && !validIds.has(target)) {
+      return { ok: false, state: publicState(payload.tabId) };
+    }
+    const rules = upsertDomainRules(rows, target, pref.rules);
+    if (rules.length > 500) return { ok: false, reason: "limit", state: publicState(payload.tabId) };
+    const res = await updatePreference(pref.id, {
+      name: pref.name,
+      default_route: pref.default_route,
+      sources: pref.sources,
+      rules,
+    });
+    if (res.ok && payload.source !== "current") failures.acknowledge(payload.tabId, rows);
+    return { ok: !!res.ok, error: res.error, state: publicState(payload.tabId) };
   });
   additions = task.catch(() => {});
   return task;
@@ -829,6 +782,7 @@ module.exports = {
   registerIpcHandlers,
   publicState,
   setMode,
+  setManualSource,
   saveConfig,
   setButtonEnabled,
   setAuth,
@@ -843,17 +797,14 @@ module.exports = {
   activatePreference,
   approveActiveAddresses,
   deactivatePreference,
-  importLocalToNewPreference,
   trackPage: (wc, tabId) => failures.track(wc, tabId),
   addProxyConditions,
   __test__: {
     compileAutoPac,
     normalizeConfig,
-    normalizeRule,
-    guessRuleType,
     proxyConfigOf,
-    pacProxyTarget,
     upsertDomainRules,
-    REVOKED_ACTIVE_PAC,
+    FAIL_CLOSED_AUTO_PAC,
+    FAIL_CLOSED_MANUAL_PROXY,
   },
 };

@@ -1244,23 +1244,33 @@ function OrdinaryCobrowserPane({
     })();
     return bridge.onState ? bridge.onState((st) => st && setProxyState(st)) : undefined;
   }, []);
-  // 图标状态：直连灰、走代理蓝、自动切换蓝（都算"代理在起作用"）
+  // 图标状态：直连灰、代理蓝、自动切换蓝（都算"代理在起作用"）
   const proxyMode = proxyState.mode || "direct";
   const proxyOn = proxyMode !== "direct";
-  const proxyActiveStatus = proxyState.online?.active?.status || "none";
-  const proxyActiveName = proxyState.online?.active?.preference?.name || "";
+  const effectiveAuto = proxyState.effectiveAuto || {};
+  const manualSource = proxyState.manualSource || null;
   const proxyModeLabel =
-    proxyMode === "proxy"
-      ? "走代理"
-      : proxyMode === "auto"
-        ? proxyActiveStatus === "revoked" || proxyActiveStatus === "deleted"
-          ? "自动切换（共享方案已失效，点此恢复）"
-          : proxyActiveStatus === "approval_required"
-            ? "自动切换（共享方案代理地址变更待确认）"
-            : proxyActiveName
-              ? `自动切换（${proxyActiveName}）`
-              : "自动切换"
-        : "直接连接";
+    proxyMode === "direct"
+      ? "直接连接"
+      : proxyMode === "proxy"
+        ? manualSource
+          ? `代理（${manualSource.name}）`
+          : effectiveAuto.kind === "online_revoked"
+            ? "代理（共享方案已失效，点此恢复）"
+            : effectiveAuto.kind === "online_approval_required"
+              ? "代理（共享方案地址变更待确认）"
+              : "代理（未激活方案，点此设置）"
+        : effectiveAuto.kind === "online_active"
+          ? `自动切换（${effectiveAuto.name}）`
+          : effectiveAuto.kind === "online_revoked"
+            ? "自动切换（共享方案已失效，点此恢复）"
+            : effectiveAuto.kind === "online_approval_required"
+              ? "自动切换（共享方案地址变更待确认）"
+              : effectiveAuto.kind === "online_offline"
+                ? "自动切换（未登录或连接中断，点此设置）"
+                : effectiveAuto.kind === "online_error"
+                  ? "自动切换（方案同步失败，点此设置）"
+                  : "自动切换（未激活方案，点此设置）";
   const chromeToggleViewport = useCallback((btnRef) => {
     const surfaceEl = viewportWrapRef.current || anchorRef.current;
     let anchorX = null;

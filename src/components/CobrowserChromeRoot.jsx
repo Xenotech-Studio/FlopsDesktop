@@ -290,7 +290,7 @@ export default function CobrowserChromeRoot() {
 
   // 代理状态（随 present 下发）：一台服务器 + 三种模式。切模式即刻生效于整条 persist:flopsbrowser
   // 分区；已打开的页面要刷新才会走新线路 —— 与 Chrome 换代理同理，所以切完顺手收起菜单。
-  const proxy = (present && present.proxy) || { mode: "direct", server: null };
+  const proxy = (present && present.proxy) || { mode: "direct", manualSource: null, effectiveAuto: null };
   const pickProxyMode = useCallback(
     (m) => {
       try {
@@ -300,6 +300,11 @@ export default function CobrowserChromeRoot() {
     },
     [bridge, dismiss],
   );
+  const pickManualProxySource = useCallback(async (sourceId) => {
+    try {
+      await bridge?.setManualProxySource?.(sourceId);
+    } catch (_e) {}
+  }, [bridge]);
   const pickCurrentDomain = useCallback(async (action) => {
     const row = present?.activeProxyDomain;
     if (!row) return;
@@ -307,23 +312,55 @@ export default function CobrowserChromeRoot() {
       await bridge?.addProxyConditions?.({ source: 'current', domains: [row.domain], action });
     } catch (_e) {}
   }, [bridge, present?.activeProxyDomain]);
-  const serverLabel = proxy.server ? `${proxy.server.protocol === "socks5" ? "socks5" : "http"} ${proxy.server.host}:${proxy.server.port}` : "";
   const proxyFailureCount = (proxy.failures || []).reduce((sum, row) => sum + Math.max(0, Number(row.count) || 0), 0);
-  const effectiveAuto = proxy.effectiveAuto || { kind: "local", readonly: false, sources: [{ id: "proxy", name: "proxy" }], rules: [] };
+  const effectiveAuto = proxy.effectiveAuto || { kind: "online_none", readonly: false, sources: [], rules: [] };
   const activeOnline = proxy.online?.active || { status: "none" };
+  const manualSource = proxy.manualSource || null;
+  const proxyKindLabel =
+    effectiveAuto.kind === "online_active"
+      ? manualSource
+        ? `${manualSource.name} · ${manualSource.host}:${manualSource.port}`
+        : "方案无代理来源"
+      : effectiveAuto.kind === "online_revoked"
+        ? "方案已失效"
+        : effectiveAuto.kind === "online_approval_required"
+          ? "地址待确认"
+          : effectiveAuto.kind === "online_offline"
+            ? "未登录"
+            : effectiveAuto.kind === "online_error"
+              ? "同步失败"
+              : "未激活方案";
   const autoKindLabel =
-    effectiveAuto.kind === "online_revoked"
-      ? "方案已失效"
-      : effectiveAuto.kind === "online_approval_required"
-        ? "地址变更待确认"
-        : effectiveAuto.kind === "online_active"
-          ? `${effectiveAuto.readonly ? "共享:" : "方案:"}${effectiveAuto.name}`
-          : "本机规则";
+    effectiveAuto.kind === "online_active"
+      ? `${effectiveAuto.readonly ? "共享:" : ""}${effectiveAuto.name}`
+      : effectiveAuto.kind === "online_revoked"
+        ? "方案已失效"
+        : effectiveAuto.kind === "online_approval_required"
+          ? "地址待确认"
+          : effectiveAuto.kind === "online_offline"
+            ? "未登录"
+            : effectiveAuto.kind === "online_error"
+              ? "同步失败"
+              : "未激活方案";
   const PROXY_MODES = [
-    { id: "direct", label: "直连连接", kind: "" },
-    { id: "proxy", label: "走代理", kind: serverLabel },
+    { id: "direct", label: "直接连接", kind: "" },
+    { id: "proxy", label: "代理", kind: proxyKindLabel },
     { id: "auto", label: "自动切换", kind: autoKindLabel },
   ];
+  const proxyAlertMessage =
+    effectiveAuto.kind === "online_revoked"
+      ? activeOnline.status === "deleted"
+        ? "已激活的共享方案已被所有者删除，已停用旧缓存且未切直连。"
+        : "已激活的共享方案口令已被撤销，已停用旧缓存且未切直连。"
+      : effectiveAuto.kind === "online_approval_required"
+        ? "共享方案的实际代理地址已变更，未经确认不会使用新地址（未切直连）。"
+        : proxy.mode !== "direct" && effectiveAuto.kind === "online_offline"
+          ? "当前未登录或连接中断，暂无可用方案（未切直连）。"
+          : proxy.mode !== "direct" && effectiveAuto.kind === "online_error"
+            ? "代理方案同步失败，当前暂停转发（未切直连）。"
+            : proxy.mode !== "direct" && effectiveAuto.kind === "online_none"
+              ? "尚未激活代理方案，当前不会暗中直连或自动创建方案。"
+              : "";
 
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
@@ -539,23 +576,37 @@ export default function CobrowserChromeRoot() {
               <span className="kind">{m.kind}</span>
             </button>
           ))}
-          {["revoked", "deleted", "approval_required"].includes(activeOnline.status) ? (
+          {proxyAlertMessage ? (
             <div className="cbchrome-proxy-alert" role="alert">
-              <div>
-                {activeOnline.status === "deleted"
-                  ? "已激活的共享方案已被所有者删除，已停用旧缓存且未切直连。"
-                  : activeOnline.status === "approval_required"
-                    ? "共享方案的实际代理地址已变更，未经确认不会使用新地址（未切直连）。"
-                    : "已激活的共享方案口令已被撤销，已停用旧缓存且未切直连。"}
-              </div>
+              <div>{proxyAlertMessage}</div>
               <button type="button" onClick={() => openSettings("proxy")}>
-                {activeOnline.status === "approval_required" ? "打开设置确认…" : "打开设置恢复…"}
+                {effectiveAuto.kind === "online_approval_required"
+                  ? "打开设置确认…"
+                  : effectiveAuto.kind === "online_revoked"
+                    ? "打开设置恢复…"
+                    : "打开设置选择方案…"}
               </button>
             </div>
           ) : null}
+          {proxy.mode === "proxy" && effectiveAuto.kind === "online_active" && (effectiveAuto.sources || []).length > 0 ? (
+            <label className="cbchrome-domain-choice">
+              <span>代理来源</span>
+              <select
+                aria-label="手动代理来源"
+                value={proxy.manualSourceId || manualSource?.id || ""}
+                onChange={(e) => {
+                  if (e.target.value) void pickManualProxySource(e.target.value);
+                }}
+              >
+                {(effectiveAuto.sources || []).map((s) => (
+                  <option key={s.id} value={s.id}>{s.name}</option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           {!!proxy.failures?.length && <button className="cbchrome-item" onClick={() => bridge?.setMode?.('proxyFailures')}>{proxyFailureCount} 个资源加载失败</button>}
-          {proxy.mode === 'auto' && present.activeProxyDomain && !["online_revoked", "online_approval_required"].includes(effectiveAuto.kind) ? (
-            effectiveAuto.kind === "online_active" && effectiveAuto.readonly ? (
+          {proxy.mode === 'auto' && present.activeProxyDomain && effectiveAuto.kind === "online_active" ? (
+            effectiveAuto.readonly ? (
               <div className="cbchrome-domain-choice" title="只读共享方案不可修改原规则">
                 <span>当前域名: {present.activeProxyDomain.domain}</span>
                 <span className="kind">只读共享</span>
@@ -565,22 +616,16 @@ export default function CobrowserChromeRoot() {
                 <span title={present.activeProxyDomain.domain}>当前域名: {present.activeProxyDomain.domain}</span>
                 <select
                   aria-label={`当前域名 ${present.activeProxyDomain.domain}`}
-                  value={
-                    effectiveAuto.kind === "online_active"
-                      ? (effectiveAuto.rules || []).find((r) => r.type === "host" && r.pattern === present.activeProxyDomain.pattern)?.target || ""
-                      : (proxy.rules || []).find((r) => r.type === "host" && r.pattern === present.activeProxyDomain.pattern)?.action || ""
-                  }
+                  value={(effectiveAuto.rules || []).find((r) => r.type === "host" && r.pattern === present.activeProxyDomain.pattern)?.target || ""}
                   onChange={(e) => {
                     if (e.target.value) void pickCurrentDomain(e.target.value);
                   }}
                 >
                   <option value="" disabled>选择…</option>
                   <option value="direct">直连</option>
-                  {effectiveAuto.kind === "online_active"
-                    ? (effectiveAuto.sources || []).map((s) => (
-                        <option key={s.id} value={s.id}>{s.name}</option>
-                      ))
-                    : <option value="proxy">走代理</option>}
+                  {(effectiveAuto.sources || []).map((s) => (
+                    <option key={s.id} value={s.id}>{s.name}</option>
+                  ))}
                 </select>
               </label>
             )

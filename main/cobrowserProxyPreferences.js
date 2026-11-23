@@ -1,16 +1,19 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const fs = require("node:fs");
 const { isIP } = require("node:net");
+const path = require("node:path");
 
 const ALLOWED_PROTOCOLS = new Set(["http", "socks5"]);
 const RULE_TYPES = new Set(["host", "url", "regex", "hostRegex", "keyword"]);
 const SOURCE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const HOSTNAME_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 
-// Fail-closed PAC used when mode === "auto" and the user's active shared scheme
-// has been revoked or deleted. Never uses revoked proxy cache and never falls back to DIRECT.
-const REVOKED_ACTIVE_PAC = 'function FindProxyForURL(url, host) {\n  return "PROXY 127.0.0.1:1";\n}';
+// Fail-closed routing used when mode === "auto" or "proxy" has no authorized/approved online scheme.
+// Never uses revoked/unapproved cache and never silently falls back to DIRECT.
+const FAIL_CLOSED_AUTO_PAC = 'function FindProxyForURL(url, host) {\n  return "PROXY 127.0.0.1:1";\n}';
+const FAIL_CLOSED_MANUAL_PROXY = { proxyRules: "http=127.0.0.1:1;https=127.0.0.1:1", proxyBypassRules: "" };
 
 const jsStr = (s) => JSON.stringify(String(s));
 
@@ -154,7 +157,6 @@ function normalizeActiveState(raw) {
   const approvedAddresses = Array.isArray(raw.approved_addresses) ? raw.approved_addresses.map(String) : [];
   let unapprovedAddresses = Array.isArray(raw.unapproved_addresses) ? raw.unapproved_addresses.map(String) : [];
   if (status === "active" && !pref) {
-    // Malformed active preference payload fails closed rather than falling back to direct.
     return {
       status: "revoked",
       preference_id: raw.preference_id ? String(raw.preference_id) : null,
@@ -202,9 +204,31 @@ function pacTargetForSource(src) {
   return `${src.protocol === "socks5" ? "SOCKS5" : "PROXY"} ${formattedHost}:${src.port}`;
 }
 
+function manualProxyRulesForSource(src) {
+  const host = String(src.host || "");
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return src.protocol === "socks5"
+    ? `socks5://${formattedHost}:${src.port}`
+    : `http=${formattedHost}:${src.port};https=${formattedHost}:${src.port}`;
+}
+
+function resolveManualSource(preference, manualSourceId) {
+  if (!preference || !Array.isArray(preference.sources) || preference.sources.length === 0) return null;
+  const want = String(manualSourceId || "").trim();
+  if (want) {
+    const exact = preference.sources.find((s) => s.id === want);
+    if (exact) return exact;
+  }
+  if (preference.default_route && preference.default_route !== "direct") {
+    const def = preference.sources.find((s) => s.id === preference.default_route);
+    if (def) return def;
+  }
+  return preference.sources[0];
+}
+
 function compileOnlinePreferencePac(preference, { ruleCondition, ruleIsValid }) {
   const pref = normalizeOnlinePreference(preference);
-  if (!pref) return REVOKED_ACTIVE_PAC;
+  if (!pref) return FAIL_CLOSED_AUTO_PAC;
   const sourceById = new Map(pref.sources.map((s) => [s.id, s]));
   const resolveTarget = (targetId) => {
     if (targetId === "direct") return "DIRECT";
@@ -245,6 +269,78 @@ function accountKeyFor(auth) {
     .update(`${base}\n${subject || token}`)
     .digest("hex")
     .slice(0, 24);
+}
+
+/**
+ * Internal per-account cache for fast startup hydration.
+ * Not user-facing: strictly isolated by accountKey, never stores raw tokens or credentials,
+ * and immediately cleared/overwritten on revocation, deletion, address-change block, or auth failure.
+ */
+function createAccountCache({ getUserDataDir }) {
+  function filePathFor(accountKey) {
+    if (!accountKey || !/^[0-9a-f]{16,32}$/.test(accountKey)) return "";
+    const dir = typeof getUserDataDir === "function" ? getUserDataDir() : "";
+    if (!dir) return "";
+    return path.join(dir, `cobrowser-proxy-cache-${accountKey}.json`);
+  }
+
+  function read(accountKey) {
+    const file = filePathFor(accountKey);
+    if (!file) return null;
+    try {
+      if (!fs.existsSync(file)) return null;
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!parsed || parsed.version !== 1 || parsed.accountKey !== accountKey) return null;
+      const owned = Array.isArray(parsed.owned) ? parsed.owned.map(normalizeOnlinePreference).filter(Boolean) : [];
+      const active = normalizeActiveState(parsed.active);
+      return {
+        userId: String(parsed.userId || ""),
+        owned,
+        active,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function write(accountKey, snapshot) {
+    const file = filePathFor(accountKey);
+    if (!file) return;
+    try {
+      const active = normalizeActiveState(snapshot.active);
+      // Never persist revoked/deleted preference payloads in cache.
+      const safeActive =
+        active.status === "revoked" || active.status === "deleted"
+          ? { ...active, preference: null }
+          : active;
+      const payload = {
+        version: 1,
+        accountKey,
+        userId: String(snapshot.userId || ""),
+        owned: Array.isArray(snapshot.owned) ? snapshot.owned.map(normalizeOnlinePreference).filter(Boolean) : [],
+        active: safeActive,
+        cachedAt: Date.now(),
+      };
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch {
+      /* cache write is best-effort */
+    }
+  }
+
+  function clear(accountKey) {
+    const file = filePathFor(accountKey);
+    if (!file) return;
+    try {
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { read, write, clear };
 }
 
 function createOnlineProxyClient({ getAuth, getFetch, timeoutMs = 10000 }) {
@@ -343,7 +439,9 @@ function createOnlineProxyClient({ getAuth, getFetch, timeoutMs = 10000 }) {
 }
 
 module.exports = {
-  REVOKED_ACTIVE_PAC,
+  FAIL_CLOSED_AUTO_PAC,
+  FAIL_CLOSED_MANUAL_PROXY,
+  REVOKED_ACTIVE_PAC: FAIL_CLOSED_AUTO_PAC,
   parseSafeProxyAddress,
   validateSafeHost,
   normalizeOnlineSource,
@@ -351,7 +449,10 @@ module.exports = {
   normalizeActiveState,
   emptyActive,
   pacTargetForSource,
+  manualProxyRulesForSource,
+  resolveManualSource,
   compileOnlinePreferencePac,
   accountKeyFor,
+  createAccountCache,
   createOnlineProxyClient,
 };

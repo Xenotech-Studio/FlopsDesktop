@@ -3430,9 +3430,20 @@ function chromeBoundsFor(rect, mode) {
   const proxyState = cobrowserProxy.publicState(activeWindowOf(chromeView.gkey || "")?.id);
   const failureRows = proxyState.failures.length;
   const active = activeWindowOf(chromeView.gkey || "");
-  const hasCurrentDomain = proxyState.mode === "auto" && !!failureDomain(activeWindowUrl(active));
-  const proxyRevoked = ["revoked", "deleted", "approval_required"].includes(proxyState.online?.active?.status || "");
-  const desiredH = mode === "proxyFailures" ? (w < 360 ? 340 : 260) + Math.min(6, failureRows) * 32 : mode === "proxy" ? CHROME_PROXY_H + (proxyRevoked ? 76 : 0) + (failureRows ? 30 : 0) + (hasCurrentDomain ? 40 : 0) : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
+  const effectiveAuto = proxyState.effectiveAuto || {};
+  const hasCurrentDomain =
+    proxyState.mode === "auto" &&
+    effectiveAuto.kind === "online_active" &&
+    !!failureDomain(activeWindowUrl(active));
+  const hasManualPicker =
+    proxyState.mode === "proxy" &&
+    effectiveAuto.kind === "online_active" &&
+    Array.isArray(effectiveAuto.sources) &&
+    effectiveAuto.sources.length > 0;
+  const proxyAlert =
+    effectiveAuto.kind !== "online_active" &&
+    (proxyState.mode !== "direct" || ["revoked", "deleted", "approval_required"].includes(proxyState.online?.active?.status || ""));
+  const desiredH = mode === "proxyFailures" ? (w < 360 ? 340 : 260) + Math.min(6, failureRows) * 32 : mode === "proxy" ? CHROME_PROXY_H + (proxyAlert ? 86 : 0) + (hasManualPicker ? 40 : 0) + (failureRows ? 30 : 0) + (hasCurrentDomain ? 40 : 0) : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
   const h = Math.min(desiredH, rect.height);
   // 代理下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
   const anchor = ["proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
@@ -9520,10 +9531,20 @@ function registerIpcHandlers(ipcMain) {
     }
     return result;
   });
-  /** 代理下拉里切模式（direct / proxy / auto）。设置页那套整份保存走 cobrowserProxy 自己的通道。 */
+  /** 代理下拉里切模式（direct / proxy / auto）。 */
   ipcMain.handle("cobrowserChrome:setProxyMode", async (_e, payload) => {
     try {
       const ok = await cobrowserProxy.setMode(payload && payload.mode);
+      if (!ok) { sendChromePresent(); return { ok: false, state: cobrowserProxy.publicState() }; }
+    } catch (_err) {
+      return { ok: false };
+    }
+    sendChromePresent();
+    return { ok: true, state: cobrowserProxy.publicState() };
+  });
+  ipcMain.handle("cobrowserChrome:setManualProxySource", async (_e, payload) => {
+    try {
+      const ok = await cobrowserProxy.setManualSource(payload && payload.sourceId);
       if (!ok) { sendChromePresent(); return { ok: false, state: cobrowserProxy.publicState() }; }
     } catch (_err) {
       return { ok: false };
