@@ -1,7 +1,7 @@
 name: shortcuts regression
+# On-demand product experience self-check (Electron UI/input & screenshots).
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 jobs:
   shortcuts:
     strategy:

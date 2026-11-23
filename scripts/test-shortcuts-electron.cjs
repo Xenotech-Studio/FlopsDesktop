@@ -29,7 +29,7 @@ window.startShortcutInputTest=()=>{
       const mutation=conversationCollapseMutation(window.shortcutInput.rows,'active',collapsed);
       if(mutation)window.shortcutInput.rows[0].collapsed=mutation.collapsed;
     });
-  window.addEventListener('keydown',e=>eventBinding(e)&&window.shortcutInput.events.push({key:e.key,code:e.code,shiftKey:e.shiftKey,ctrlKey:e.ctrlKey,handled:e.defaultPrevented,binding:eventBinding(e),canonical:canonical(eventBinding(e)||e.key),registered:getBinding("chat.tab.expand")}),true);
+  window.addEventListener('keydown',e=>eventBinding(e)&&window.shortcutInput.events.push({key:e.key,code:e.code,shiftKey:e.shiftKey,ctrlKey:e.ctrlKey,metaKey:e.metaKey,handled:e.defaultPrevented,binding:eventBinding(e),canonical:canonical(eventBinding(e)||e.key),registered:getBinding("chat.tab.expand")}),true);
   document.activeElement?.blur();
 };
 const runtimeInfoStore={subscribe:()=>()=>{},getSnapshot:()=>null};
@@ -70,9 +70,13 @@ app.whenReady().then(async()=>{
   assert.ok(await js('document.body.innerText.includes("折叠当前对话")'));
   assert.equal(await js('document.querySelector("button").disabled'),false);
   const click=text=>js('Array.from(document.querySelectorAll("button")).find(b=>b.textContent==='+JSON.stringify(text)+').click()');
-  const navigation=await js('Array.from(document.querySelectorAll(".settings-sidebar-item")).map(b=>({label:b.textContent,icon:b.querySelector("svg").getAttribute("class")}))');
-  assert.deepEqual(navigation.map(item=>item.label),['偏好设置','模型','用量统计','身份与记忆','桌宠','技能','快捷键','账号','应用更新','Executor']);
-  assert.equal(new Set(navigation.map(item=>item.icon)).size,navigation.length,'settings sections must have distinct icons');
+  const navigation=await js('Array.from(document.querySelectorAll(".settings-sidebar-item")).map(b=>({label:b.textContent,icon:b.querySelector("svg").getAttribute("class"),inMain:Boolean(b.closest(".settings-sidebar-main"))}))');
+  assert.deepEqual(navigation.map(item=>item.label),['偏好设置','模型','用量统计','身份与记忆','桌宠','设备管理','技能','快捷键','账号','应用更新','Executor']);
+  const mainNavigation=navigation.filter(item=>item.inMain);
+  assert.equal(mainNavigation.length,navigation.length-1,'sidebar footer should hold Executor separately');
+  assert.equal(new Set(mainNavigation.map(item=>item.icon)).size,mainNavigation.length,'main settings sections must have distinct icons');
+  assert.ok(navigation.find(item=>item.label==='设备管理').icon.includes('lucide-monitor'));
+  assert.ok(navigation.find(item=>item.label==='Executor').icon.includes('lucide-monitor'));
   assert.ok(navigation.find(item=>item.label==='快捷键').icon.includes('lucide-keyboard'));
   for(const theme of ['light','dark']){
     await js('document.documentElement.dataset.theme='+JSON.stringify(theme));await wait();
@@ -83,13 +87,15 @@ app.whenReady().then(async()=>{
       assert.ok(await js('document.querySelector(".settings-sections").textContent.trim().length>0'),'section must render: '+item.label);
     }
   }
+  const mac=process.platform==='darwin';
+  const modEvent=mac?{metaKey:true}:{ctrlKey:true};
   await js('Array.from(document.querySelectorAll(".settings-sidebar-item")).find(b=>b.textContent==="快捷键").click()');await wait();
   await click('修改');await wait();
-  await js('window.dispatchEvent(new KeyboardEvent("keydown",{key:"c",ctrlKey:true,bubbles:true}))');await wait();
+  await js('window.dispatchEvent(new KeyboardEvent("keydown",'+JSON.stringify({key:'c',...modEvent,bubbles:true})+'))');await wait();
   assert.ok(await js('document.body.innerText.includes("系统保留键不可使用")'));
   assert.equal(await js('Array.from(document.querySelectorAll("button")).find(b=>b.textContent==="保存").disabled'),true);
   await click('重新录制');await wait();
-  await js('window.dispatchEvent(new KeyboardEvent("keydown",{key:"r",ctrlKey:true,bubbles:true}))');await wait();
+  await js('window.dispatchEvent(new KeyboardEvent("keydown",'+JSON.stringify({key:'r',...modEvent,bubbles:true})+'))');await wait();
   assert.ok(await js('document.body.innerText.includes("已被「刷新当前对话」占用")'));
   for(const theme of ['light','dark']){
     await js('document.documentElement.dataset.theme='+JSON.stringify(theme));await wait();
@@ -146,7 +152,7 @@ app.whenReady().then(async()=>{
         child.on('error',reject);child.on('exit',code=>code===0?resolve():reject(new Error('Native input failed: '+code)));
       });
     }else{
-      const modifiers=['control',...(shift?['shift']:[])];
+      const modifiers=[mac?'meta':'control',...(shift?['shift']:[])];
       win.webContents.sendInputEvent({type:'keyDown',keyCode:key,modifiers});
       win.webContents.sendInputEvent({type:'keyUp',keyCode:key,modifiers});
     }
@@ -165,8 +171,9 @@ app.whenReady().then(async()=>{
   await press('-');
   assert.equal(await js('window.shortcutInput.rows[0].collapsed'),true);
   const inputEvents=await js('window.shortcutInput.events');
-  assert.ok(inputEvents.some(e=>e.key==='='&&!e.shiftKey&&e.ctrlKey&&e.handled));
-  assert.ok(inputEvents.some(e=>e.key==='+'&&e.shiftKey&&e.ctrlKey&&e.handled));
+  const hasMod=e=>mac?e.metaKey:e.ctrlKey;
+  assert.ok(inputEvents.some(e=>e.key==='='&&!e.shiftKey&&hasMod(e)&&e.handled));
+  assert.ok(inputEvents.some(e=>e.key==='+'&&e.shiftKey&&hasMod(e)&&e.handled));
   if(nativeInput)assert.ok(inputEvents.filter(e=>e.key==='='||e.key==='+').every(e=>e.code==='Equal'));
   fs.writeFileSync(path.join(${JSON.stringify(screenshots)},'input-events.json'),JSON.stringify(inputEvents,null,2));
   console.log('PASS: '+(nativeInput?'Windows OS keyboard input':'Chromium input')+' collapse/expand/collapse',JSON.stringify(inputEvents));
