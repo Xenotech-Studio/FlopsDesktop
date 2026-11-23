@@ -8125,10 +8125,16 @@ class RuntimeService:
         continue_agent = payload.get("continue_agent") is True
         subscribe_only = payload.get("subscribe_only") is True
         run_id = str(payload.get("run_id") or "").strip()
-        # regenerate 二次确认安全闸 + task_event 重新处理锚 + thinking_strength：
+        # regenerate 二次确认安全闸 + 全套稳定消息 ID 锚点 + 兼容旧 task_id/user 序号 + thinking_strength：
         # JS 端（ChatConversationPanel）在 initialPayload 里发了这些，Core 必须原样转发给
-        # 服务器 chat_v2，否则确认重试拿不到 confirm_non_latest_regenerate=true，闸放行不了。
-        confirm_non_latest_regenerate = payload.get("confirm_non_latest_regenerate") is True
+        # 服务器 chat_v2，否则稳定锚点被丢弃会退化为无锚 regenerate、误回退到更早的 user。
+        confirm_non_latest_regenerate = (
+            payload.get("confirm_non_latest_regenerate") is True
+            or payload.get("force_truncate") is True
+        )
+        regenerate_user_message_id = str(payload.get("regenerate_user_message_id") or "").strip()
+        regenerate_reply_message_id = str(payload.get("regenerate_reply_message_id") or "").strip()
+        regenerate_after_message_id = str(payload.get("regenerate_after_message_id") or "").strip()
         regenerate_after_task_id = str(payload.get("regenerate_after_task_id") or "").strip()
         thinking_strength = payload.get("thinking_strength")
         flops_refs = None
@@ -8217,6 +8223,9 @@ class RuntimeService:
             client_msg_id=durable_id,
             device_id=session.device_id,
             regenerate=regenerate,
+            regenerate_user_message_id=regenerate_user_message_id,
+            regenerate_reply_message_id=regenerate_reply_message_id,
+            regenerate_after_message_id=regenerate_after_message_id,
             regenerate_after_task_id=regenerate_after_task_id,
             confirm_non_latest_regenerate=confirm_non_latest_regenerate,
             continue_agent=continue_agent,

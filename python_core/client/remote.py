@@ -770,6 +770,9 @@ class ClientRemote:
         message: Any = "",
         client_msg_id: str = "",
         regenerate: bool = False,
+        regenerate_user_message_id: str = "",
+        regenerate_reply_message_id: str = "",
+        regenerate_after_message_id: str = "",
         regenerate_after_task_id: str = "",
         confirm_non_latest_regenerate: bool = False,
         continue_agent: bool = False,
@@ -801,8 +804,13 @@ class ClientRemote:
             body["replay_from"] = max(0, int(replay_from))
         elif regenerate:
             body["regenerate"] = True
-            # task_event "重新处理"：按 task_id 锚定（regenerate_after_task_id），否则按 after_user_index。
-            # 与 FlopsWeb 发往 chat_v2 的 body 一致；二者 JS 端互斥（reprocess 走 task_id）。
+            # 稳定消息 ID 锚点与兼容旧 task_id / after_user_index 原样透传，由 server 做互斥校验与权威回退。
+            if regenerate_user_message_id:
+                body["regenerate_user_message_id"] = regenerate_user_message_id
+            if regenerate_reply_message_id:
+                body["regenerate_reply_message_id"] = regenerate_reply_message_id
+            if regenerate_after_message_id:
+                body["regenerate_after_message_id"] = regenerate_after_message_id
             if regenerate_after_task_id:
                 body["regenerate_after_task_id"] = regenerate_after_task_id
             if after_user_index is not None:
