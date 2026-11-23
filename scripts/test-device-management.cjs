@@ -17,6 +17,7 @@ global.HTMLInputElement = dom.window.HTMLInputElement;
 global.Event = dom.window.Event;
 global.MouseEvent = dom.window.MouseEvent;
 global.KeyboardEvent = dom.window.KeyboardEvent;
+global.CompositionEvent = dom.window.CompositionEvent;
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
 const React = require("react");
@@ -561,4 +562,130 @@ test("Desktop DeviceManagementPanel does not wake stopped Core when runtimeUp is
     await tick();
   });
   assert.equal(wentToExecutor, 1);
+});
+
+test("Desktop DeviceManagementPanel guards IME composing Enter, keyCode 229, and post-compositionend timing on share & rename inputs", async (t) => {
+  document.body.innerHTML = '<main id="root"></main>';
+  const escClaims = { active: 0, events: [] };
+  const { DeviceManagementPanel } = loadDesktopComponents({ escClaims });
+  const root = createRoot(document.getElementById("root"));
+  const api = createCoreApi();
+  const renames = [];
+
+  t.after(async () => {
+    await act(async () => root.unmount());
+    document.body.innerHTML = "";
+  });
+
+  await act(async () => {
+    root.render(
+      React.createElement(DeviceManagementPanel, {
+        coreApi: api.coreApi,
+        runtimeUp: true,
+        pollIntervalMs: 0,
+        renameDevice: async (deviceId, nextName) => {
+          renames.push({ deviceId, nextName });
+          const target = api.getDevices().find((d) => d.device_id === deviceId);
+          target.device_name = nextName;
+          return nextName;
+        },
+      }),
+    );
+    await tick();
+  });
+
+  const fireKey = async (el, opts = {}) => {
+    await act(async () => {
+      const ev = new dom.window.KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+        isComposing: Boolean(opts.isComposing),
+      });
+      if (opts.keyCode != null) {
+        Object.defineProperty(ev, "keyCode", { value: opts.keyCode });
+      }
+      el.dispatchEvent(ev);
+      await tick();
+    });
+  };
+
+  // 1) Inline rename input: composing Enter / keyCode 229 / immediate post-compositionend Enter must NOT submit
+  const localCard = [...document.querySelectorAll(".device-card")].find((c) => c.textContent.includes("MacBook Pro"));
+  await act(async () => {
+    localCard.querySelector(".device-card-name-edit-btn").click();
+    await tick();
+  });
+  const renameInput = localCard.querySelector("input.device-card-name-input");
+  await setInputValue(dom.window, renameInput, "中文设备名");
+
+  await fireKey(renameInput, { isComposing: true });
+  await fireKey(renameInput, { keyCode: 229 });
+  await act(async () => {
+    renameInput.dispatchEvent(new dom.window.CompositionEvent("compositionstart", { bubbles: true }));
+    await tick();
+  });
+  await fireKey(renameInput, { isComposing: false });
+  await act(async () => {
+    renameInput.dispatchEvent(new dom.window.CompositionEvent("compositionend", { bubbles: true, data: "中文设备名" }));
+    await tick();
+  });
+  // Immediate Safari-style Enter right after compositionend -> swallowed
+  await fireKey(renameInput, { isComposing: false });
+  assert.equal(renames.length, 0);
+  assert.ok(localCard.querySelector("input.device-card-name-input"));
+
+  // Next normal Enter submits cleanly
+  await fireKey(renameInput, { isComposing: false });
+  assert.deepEqual(renames, [{ deviceId: "dev-local", nextName: "中文设备名" }]);
+
+  // 2) Share modal input: composing Enter / keyCode 229 / immediate post-compositionend Enter must NOT grant
+  await act(async () => {
+    localCard.querySelector("button.device-fold-trigger").click();
+    await tick();
+  });
+  const dialog = () => document.querySelector('[role="dialog"]');
+  const shareInput = dialog().querySelector('input[aria-label="被授权账号 ID"]');
+  const grantCalls = () => api.calls.filter((c) => c.op === "grant");
+
+  await setInputValue(dom.window, shareInput, "zhangsan");
+  await fireKey(shareInput, { isComposing: true });
+  await fireKey(shareInput, { keyCode: 229 });
+  await act(async () => {
+    shareInput.dispatchEvent(new dom.window.CompositionEvent("compositionstart", { bubbles: true }));
+    await tick();
+  });
+  await fireKey(shareInput, { isComposing: false });
+  await act(async () => {
+    shareInput.dispatchEvent(new dom.window.CompositionEvent("compositionend", { bubbles: true, data: "zhangsan" }));
+    await tick();
+  });
+  await fireKey(shareInput, { isComposing: false });
+  assert.equal(grantCalls().length, 0);
+
+  // Subsequent normal Enter grants cleanly
+  await fireKey(shareInput, { isComposing: false });
+  assert.equal(grantCalls().length, 1);
+  assert.equal(grantCalls()[0].userId, "zhangsan");
+
+  // Non-Enter composition end (>50ms ago) does NOT block normal Enter
+  await setInputValue(dom.window, shareInput, "lisi");
+  await act(async () => {
+    shareInput.dispatchEvent(new dom.window.CompositionEvent("compositionstart", { bubbles: true }));
+    shareInput.dispatchEvent(new dom.window.CompositionEvent("compositionend", { bubbles: true, data: "lisi" }));
+    await new Promise((r) => setTimeout(r, 65));
+  });
+  await fireKey(shareInput, { isComposing: false });
+  assert.equal(grantCalls().length, 2);
+  assert.equal(grantCalls()[1].userId, "lisi");
+
+  // Button click still grants normally
+  await setInputValue(dom.window, shareInput, "wangwu");
+  const grantBtn = [...dialog().querySelectorAll("button")].find((b) => b.textContent.trim() === "授权");
+  await act(async () => {
+    grantBtn.click();
+    await tick();
+  });
+  assert.equal(grantCalls().length, 3);
+  assert.equal(grantCalls()[2].userId, "wangwu");
 });
