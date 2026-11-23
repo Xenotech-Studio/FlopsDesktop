@@ -332,9 +332,9 @@ function registerIpcHandlers(opts) {
   });
   ipcMain.handle("core:composerDraft:set", (_event, payload) => {
     const cid = payload && typeof payload === "object" ? payload.conversationId : undefined;
-    const text = payload && typeof payload === "object" ? payload.text : undefined;
-    console.log("[draft IPC] set called", { conversationId: cid, len: typeof text === "string" ? text.length : -1 });
-    return settings.writeComposerDraft(cid, text);
+    const draft = payload && typeof payload === "object" ? payload.draft : undefined;
+    const updatedAt = payload && typeof payload === "object" ? payload.updatedAt : undefined;
+    return settings.writeComposerDraft(cid, draft, updatedAt);
   });
 
   // 项目视口(pan/zoom)持久化 —— flowtask-core ViewportStore 的 Desktop 落盘后端

@@ -172,24 +172,33 @@ function readComposerDrafts() {
 function readComposerDraft(conversationId) {
   const drafts = readComposerDrafts();
   const key = String(conversationId);
-  return typeof drafts[key] === "string" ? drafts[key] : "";
+  const entry = drafts[key];
+  // v1: { cid: "plain text" }; v2: { cid: { updatedAt, draft|null } }.
+  if (typeof entry === "string") return entry;
+  return entry && typeof entry === "object" && Object.prototype.hasOwnProperty.call(entry, "draft")
+    ? entry.draft
+    : null;
 }
 
-function writeComposerDraft(conversationId, text) {
+function writeComposerDraft(conversationId, draft, updatedAt = Date.now()) {
   try {
     const drafts = readComposerDrafts();
     const key = String(conversationId);
-    const value = typeof text === "string" ? text.trim() : "";
-    if (value) {
-      drafts[key] = value;
-    } else {
-      delete drafts[key];
-    }
+    if (!key || key === "undefined" || key === "null") return false;
+    const stamp = Number.isFinite(Number(updatedAt)) ? Number(updatedAt) : Date.now();
+    const current = drafts[key];
+    const currentStamp = current && typeof current === "object" ? Number(current.updatedAt) || 0 : 0;
+    // A delayed debounce/write from before send-clear must never resurrect the draft.
+    if (stamp < currentStamp) return false;
+    drafts[key] = { updatedAt: stamp, draft: draft == null ? null : draft };
     const p = getComposerDraftsPath();
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify(drafts, null, 2), "utf8");
+    const tmp = `${p}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(drafts, null, 2), "utf8");
+    fs.renameSync(tmp, p);
+    return true;
   } catch (_e) {
-    // ignore
+    return false;
   }
 }
 

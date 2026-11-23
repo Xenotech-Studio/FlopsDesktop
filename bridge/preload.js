@@ -281,10 +281,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
     console.log("[preload] getComposerDraft called", { conversationId });
     return ipcRenderer.invoke("core:composerDraft:get", conversationId);
   },
-  setComposerDraft: (conversationId, text) => {
-    console.log("[preload] setComposerDraft called", { conversationId, len: typeof text === "string" ? text.length : -1 });
-    return ipcRenderer.invoke("core:composerDraft:set", { conversationId, text });
-  },
+  setComposerDraft: (conversationId, draft, updatedAt) =>
+    ipcRenderer.invoke("core:composerDraft:set", { conversationId, draft, updatedAt }),
   // 项目视口(pan/zoom)持久化：flowtask-core ViewportStore 的 Desktop 后端
   getViewportState: (projectId) => ipcRenderer.invoke("core:viewportState:get", projectId),
   setViewportState: (projectId, kind, vp) =>

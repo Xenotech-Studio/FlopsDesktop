@@ -213,6 +213,16 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
     });
   }, []);
 
+  /** 草稿恢复专用：先释放当前 blob URL，再以已校验的持久化条目整体替换。 */
+  const replacePendingAttachments = useCallback((items) => {
+    setPendingAttachments((prev) => {
+      for (const x of prev) {
+        if (x?.previewUrl?.startsWith?.("blob:")) URL.revokeObjectURL(x.previewUrl);
+      }
+      return Array.isArray(items) ? items : [];
+    });
+  }, []);
+
   /** 按 id 定点移除（入队只带走图片段 → 只清掉被带走的那几张，非图片附件仍留在行里）。 */
   const removePendingAttachmentsByIds = useCallback((ids) => {
     const kill = new Set((ids || []).filter(Boolean));
@@ -233,6 +243,7 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
     handleAttachmentFiles,
     handleRemoveAttachment,
     clearPendingAttachments,
+    replacePendingAttachments,
     removePendingAttachmentsByIds,
   };
 }

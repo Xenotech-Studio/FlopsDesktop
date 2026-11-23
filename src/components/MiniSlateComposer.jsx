@@ -574,7 +574,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     const empty = isEditorEmpty(editor);
     const isMultiline =
       isMultilineRef.current !== null ? isMultilineRef.current : measureIsMultilineSync(editableContainerRef.current);
-    onChange({ text, skillSlug, refKeys, pendingRefCount: pendingRefCount(editor), isMultiline, isEmpty: empty });
+    onChange({ text, skillSlug, refKeys, document: editor.children, pendingRefCount: pendingRefCount(editor), isMultiline, isEmpty: empty });
   }, [editor, onChange, refLifecycle]);
   changeRef.current = reportChange;
 
@@ -627,6 +627,15 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           children: [{ text: line }],
         }));
         replaceEditorChildren(editor, paras);
+        reportChange();
+      },
+      /** 恢复版本化草稿；调用方已完成节点白名单校验。 */
+      setDraftDocument: (document) => {
+        const next = Array.isArray(document) && document.length > 0
+          ? document
+          : [{ type: "paragraph", children: [{ text: "" }] }];
+        refLifecycle.cancelAll();
+        replaceEditorChildren(editor, next);
         reportChange();
       },
       insertRefPill: (refData) => {

@@ -80,6 +80,7 @@ import { subscribeAppForeground, getForegroundEpoch } from "../lib/appForeground
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
 import { globalVoiceAudio } from "../utils/globalVoiceAudio.js";
 import { ConversationAudioProvider } from "../utils/conversationAudio.js";
+import { createComposerDraft, isComposerDraftEmpty, restoreComposerDraft } from "../utils/composerDraft.js";
 import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, markEotGetConv, markStopClick, markStopStage, reportStopReady } from "../lib/regenerateTimer.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CoplannerPane from "./CoplannerPane.jsx";
@@ -939,6 +940,7 @@ function ChatConversationPanel({
     text: "",
     skillSlug: null,
     refKeys: [],
+    document: [{ type: "paragraph", children: [{ text: "" }] }],
     isMultiline: false,
     isEmpty: true,
   });
@@ -1189,44 +1191,42 @@ function ChatConversationPanel({
     composerPerfDebug.setContextSnapshot({ activeConversationMessageCount: messages.length });
   }, [isActive, messages.length]);
 
-  /**
-   * composer 草稿持久化（经 coreApi IPC → 主进程 composer-drafts.json）：
-   *  - pendingDraftTextRef：最新纯文本，供 debounce/flush 写入
-   *  - draftWriteTimerRef：debounce(600ms) 写入计时器
-   *  - draftRestoredRef：本面板只在 boot 完成那次恢复一次，之后 composer 自持其内容
-   *  - draftPersistEnabledRef：恢复流程跑完前禁止落盘——MiniSlateComposer 挂载时会
-   *    reportChange("") 一次，若此时就 setComposerDraft(id,"") 会把磁盘上的草稿删掉
-   *    （刷新后草稿丢失的真因）。恢复读盘 settle 后才打开写盘开关。
-   */
-  const pendingDraftTextRef = useRef("");
+  /** 版本化多模态草稿；附件 hook 声明较晚，通过 ref 汇合，避免两个状态源互相覆盖。 */
+  const latestComposerDocumentRef = useRef([{ type: "paragraph", children: [{ text: "" }] }]);
+  const pendingAttachmentsForDraftRef = useRef([]);
+  const latestDraftRef = useRef(null);
+  const draftChangedAtRef = useRef(0);
   const draftWriteTimerRef = useRef(null);
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
 
-  /** composer 内容变化：更新快照 + 草稿持久化（纯文本 debounce 写、清空即时删）。 */
+  const buildCurrentDraft = useCallback((document = latestComposerDocumentRef.current) => createComposerDraft({
+    document,
+    refs: Array.from(refDataByKeyRef.current.values()),
+    attachments: pendingAttachmentsForDraftRef.current,
+  }), []);
+
+  const persistComposerDraft = useCallback((draft, immediate = false) => {
+    latestDraftRef.current = draft;
+    draftChangedAtRef.current = Math.max(Date.now(), draftChangedAtRef.current + 1);
+    if (!panelId || !draftPersistEnabledRef.current) return;
+    if (draftWriteTimerRef.current) window.clearTimeout(draftWriteTimerRef.current);
+    const write = () => {
+      draftWriteTimerRef.current = null;
+      const value = isComposerDraftEmpty(latestDraftRef.current) ? null : latestDraftRef.current;
+      coreApi?.setComposerDraft?.(panelId, value, draftChangedAtRef.current).catch(() => {});
+    };
+    if (immediate || isComposerDraftEmpty(draft)) write();
+    else draftWriteTimerRef.current = window.setTimeout(write, 600);
+  }, [panelId, coreApi]);
+
   const handleComposerChange = useCallback(
     (snap) => {
       setComposerSnapshot(snap);
-      if (!panelId) return; // 欢迎态（无 cid）不落草稿
-      const text = typeof snap?.text === "string" ? snap.text : "";
-      pendingDraftTextRef.current = text;
-      // 恢复完成前不写盘：挡掉挂载时的 reportChange("") 把已存草稿删掉
-      if (!draftPersistEnabledRef.current) return;
-      if (draftWriteTimerRef.current) {
-        window.clearTimeout(draftWriteTimerRef.current);
-        draftWriteTimerRef.current = null;
-      }
-      if (text.length === 0) {
-        // 清空 / 发送后 clear()：立刻删，不留 600ms 残窗
-        coreApi?.setComposerDraft?.(panelId, "").catch(() => {});
-        return;
-      }
-      draftWriteTimerRef.current = window.setTimeout(() => {
-        draftWriteTimerRef.current = null;
-        coreApi?.setComposerDraft?.(panelId, pendingDraftTextRef.current).catch(() => {});
-      }, 600);
+      if (Array.isArray(snap?.document)) latestComposerDocumentRef.current = snap.document;
+      persistComposerDraft(buildCurrentDraft(snap?.document));
     },
-    [panelId, coreApi],
+    [buildCurrentDraft, persistComposerDraft],
   );
 
   /** 立刻把待写草稿落盘并清掉计时器（切对话 / 卸载时调）。 */
@@ -1237,8 +1237,8 @@ function ChatConversationPanel({
     }
     if (!panelId) return;
     if (!draftPersistEnabledRef.current) return;
-    console.log("[ChatPanel] flushing draft", { panelId, text: pendingDraftTextRef.current });
-    coreApi?.setComposerDraft?.(panelId, pendingDraftTextRef.current).catch(() => {});
+    const value = isComposerDraftEmpty(latestDraftRef.current) ? null : latestDraftRef.current;
+    coreApi?.setComposerDraft?.(panelId, value, draftChangedAtRef.current || Date.now()).catch(() => {});
   }, [panelId, coreApi]);
 
   const refDataByKeyRef = useRef(new Map());
@@ -1564,11 +1564,17 @@ function ChatConversationPanel({
     handleAttachmentFiles,
     handleRemoveAttachment,
     clearPendingAttachments,
+    replacePendingAttachments,
     removePendingAttachmentsByIds,
   } = useChatImageAttachments({
     getServerBaseUrl,
     getUploadHeaders: getAuthHeaders,
   });
+
+  useEffect(() => {
+    pendingAttachmentsForDraftRef.current = pendingAttachments;
+    persistComposerDraft(buildCurrentDraft());
+  }, [pendingAttachments, buildCurrentDraft, persistComposerDraft]);
 
   /* 粘贴 / 拖拽图片·文件作为附件（与 FlopsWeb Chat.jsx 一致）。 */
   const fileDragDepthRef = useRef(0);
@@ -6104,6 +6110,7 @@ function ChatConversationPanel({
       text: "",
       skillSlug: null,
       refKeys: [],
+      document: [{ type: "paragraph", children: [{ text: "" }] }],
       isMultiline: false,
       isEmpty: true,
     });
@@ -8537,12 +8544,19 @@ function ChatConversationPanel({
     let cancelled = false;
     coreApi
       .getComposerDraft(panelId)
-      .then((draft) => {
-        if (cancelled || typeof draft !== "string" || !draft) return;
+      .then((rawDraft) => {
+        if (cancelled) return;
+        const draft = restoreComposerDraft(rawDraft);
+        if (!draft || isComposerDraftEmpty(draft)) return;
         // 异步读盘期间用户已敲了内容则不覆盖
         if ((composerRef.current?.getText?.() || "").trim().length > 0) return;
-        pendingDraftTextRef.current = draft;
-        composerRef.current?.setPlainText?.(draft);
+        const refs = new Map(draft.refs.map(ref => [ref.key, ref]));
+        refDataByKeyRef.current = refs;
+        latestComposerDocumentRef.current = draft.document;
+        pendingAttachmentsForDraftRef.current = draft.attachments;
+        latestDraftRef.current = draft;
+        replacePendingAttachments(draft.attachments);
+        composerRef.current?.setDraftDocument?.(draft.document);
       })
       .catch(() => {})
       .finally(() => {
@@ -8553,7 +8567,7 @@ function ChatConversationPanel({
     return () => {
       cancelled = true;
     };
-  }, [panelId, isActive, coreApi]);
+  }, [panelId, isActive, coreApi, replacePendingAttachments]);
 
   /** 切走当前对话（isActive true→false）：立刻 flush 一次草稿。 */
   const wasActiveForDraftRef = useRef(isActive);
