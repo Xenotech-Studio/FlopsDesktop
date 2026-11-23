@@ -36,7 +36,7 @@ export default function CobrowserNavigationStatus({ navigation: n, device = '本
   const [title, text] = MESSAGES[n.error?.category] || MESSAGES.unknown;
   let site = '当前页面';
   try { const u = new URL(n.requestedUrl); site = u.origin === 'null' ? u.protocol : u.host; } catch {}
-  return <section className="cobrowser-navigation-status" role="status" aria-live="polite">
+  return <section className="cobrowser-navigation-status" data-native-viewport-surface="navigation-status" role="status" aria-live="polite">
     <div className="cobrowser-navigation-card">
       <AlertTriangle size={30} aria-hidden="true" />
       <h2>{title}</h2><p className="cobrowser-navigation-site">{site}</p><p>{text}</p>

@@ -23,7 +23,7 @@ import CobrowserDialog from "./CobrowserDialog";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim, useIsBrowserOccluded, isBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
 import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
-import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
+import { useNativeViewportPresence, useViewportSurfacePresence, probeAnchor, probeSurfaceVisible } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
 import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
@@ -472,6 +472,7 @@ function OrdinaryCobrowserPane({
   const crossDeviceId = isCross ? targetDeviceId : "";
   const crossDeviceName = routing?.targetName || targetDeviceId;
   const crossOffline = isCross && !routing?.targetOnline;
+  const viewportWrapRef = useRef(null);
   const anchorRef = useRef(null);
   const canvasRef = useRef(null);
   const frameBufferRef = useRef(null);
@@ -667,7 +668,12 @@ function OrdinaryCobrowserPane({
   /** 视口此刻**真的**在屏幕上吗 / 上面压着东西吗 —— 观察 DOM 得出，不枚举页面和浮层。
    *  见 lib/nativeViewportVisibility.js：判据是锚点的 checkVisibility + elementsFromPoint 采样。
    *  跨机时不必探测（那边是 DOM 画布，浮层本来就盖得住）。 */
-  const presence = useNativeViewportPresence(anchorRef, { active: !!paneActive && !isCross, refreshKey: activeId });
+  const surfacePresence = useViewportSurfacePresence(viewportWrapRef, { active: !!paneActive && !isCross, refreshKey: reflowSignal });
+  const presence = useNativeViewportPresence(anchorRef, {
+    active: !!paneActive && !isCross,
+    refreshKey: `${activeId}:${showingSharedChoice}`,
+    targetKey: `${isCross}:${showingSharedChoice}`,
+  });
   /** 显式认领**降级为逃生舱**：几何探测看不见 pointer-events:none 的装饰浮层，也赶不上
    *  「浮层已决定要开、但还没落进 DOM」的那一帧。主路是上面的 presence。 */
   const occludedByClaim = useIsBrowserOccluded();
@@ -1242,19 +1248,30 @@ function OrdinaryCobrowserPane({
   const proxyMode = proxyState.mode || "direct";
   const proxyOn = proxyMode !== "direct";
   const proxyModeLabel = proxyMode === "proxy" ? "走代理" : proxyMode === "auto" ? "自动切换" : "直接连接";
+  const chromeToggleViewport = useCallback((btnRef) => {
+    const surfaceEl = viewportWrapRef.current || anchorRef.current;
+    let anchorX = null;
+    let bounds = null;
+    try {
+      const surface = probeSurfaceVisible(surfaceEl);
+      if (surface.onScreen && surface.rect) {
+        bounds = surface.rect;
+        const btn = btnRef?.current?.getBoundingClientRect?.();
+        if (btn) anchorX = Math.round(btn.right - surface.rect.x);
+      }
+    } catch (_e) {}
+    return { anchorX, bounds };
+  }, []);
   const onProxyClick = useCallback(async () => {
     if (isCross) return; // chrome view 只在本机画
-    let anchorX = null;
+    const { anchorX, bounds } = chromeToggleViewport(proxyBtnRef);
     try {
-      const btn = proxyBtnRef.current?.getBoundingClientRect();
-      const anchor = anchorRef.current?.getBoundingClientRect();
-      if (btn && anchor) anchorX = Math.round(btn.right - anchor.left);
-    } catch (_e) {}
-    try {
-      await api?.browser?.command?.("chrome.toggle", { mode: "proxy", anchorX }, conversationId);
-    } catch (_e) {}
-    setChromeMenuOpen((v) => !v);
-  }, [isCross, api, conversationId]);
+      const res = await api?.browser?.command?.("chrome.toggle", { mode: "proxy", anchorX, bounds }, conversationId);
+      setChromeMenuOpen(!!cmdPayload(res)?.visible);
+    } catch (_e) {
+      setChromeMenuOpen(false);
+    }
+  }, [isCross, api, conversationId, chromeToggleViewport]);
 
   const onMoreClick = useCallback(async () => {
     if (isCross) {
@@ -1264,12 +1281,15 @@ function OrdinaryCobrowserPane({
     }
     // 本机：切独立 chrome view 的 ⋮ 菜单（不冻结页面、能戳出视口边界、页面零感知）。
     // 归本地视图管线（直连 IPC，不走服务器中继）——见主进程 chrome.toggle 命令。
+    const { bounds } = chromeToggleViewport(null);
     try {
       // 显式带上 mode：主进程按它决定开哪一种（menu = ⋮，proxy = 功能区那颗代理按钮）
-      await api?.browser?.command?.("chrome.toggle", { mode: "menu" }, conversationId);
-    } catch (_e) {}
-    setChromeMenuOpen((v) => !v);
-  }, [isCross, api, conversationId, openShellMoreMenu]);
+      const res = await api?.browser?.command?.("chrome.toggle", { mode: "menu", bounds }, conversationId);
+      setChromeMenuOpen(!!cmdPayload(res)?.visible);
+    } catch (_e) {
+      setChromeMenuOpen(false);
+    }
+  }, [isCross, api, conversationId, openShellMoreMenu, chromeToggleViewport]);
 
   const bookmarkBtnRef = useRef(null);
   const bookmarkListBtnRef = useRef(null);
@@ -1291,25 +1311,30 @@ function OrdinaryCobrowserPane({
     void fetchServerWindows();
   }), [browser, myGroupKey, localDeviceId, fetchServerWindows]);
   const bookmarked = !!activeTab?.url && bookmarks.some((item) => item.url === activeTab.url);
-  const bookmarkAnchorX = useCallback((ref) => {
-    try {
-      const btn = ref.current?.getBoundingClientRect();
-      const anchor = anchorRef.current?.getBoundingClientRect();
-      return btn && anchor ? Math.round(btn.right - anchor.left) : null;
-    } catch (_e) { return null; }
-  }, []);
   const onBookmarkClick = useCallback(async () => {
     if (!activeTab?.url || activeTab.url === "flops://newtab") return;
-    await api?.browser?.command?.("chrome.toggle", {
-      mode: "bookmark", anchorX: bookmarkAnchorX(bookmarkBtnRef),
-      page: { url: activeTab.url, title: activeTab.title || activeTab.url, iconCandidates: activeTab.iconCandidates },
-    }, conversationId);
-  }, [activeTab?.url, activeTab?.title, activeTab?.iconCandidates, api, bookmarkAnchorX, conversationId]);
+    const { anchorX, bounds } = chromeToggleViewport(bookmarkBtnRef);
+    try {
+      const res = await api?.browser?.command?.("chrome.toggle", {
+        mode: "bookmark", anchorX, bounds,
+        page: { url: activeTab.url, title: activeTab.title || activeTab.url, iconCandidates: activeTab.iconCandidates },
+      }, conversationId);
+      setChromeMenuOpen(!!cmdPayload(res)?.visible);
+    } catch (_e) {
+      setChromeMenuOpen(false);
+    }
+  }, [activeTab?.url, activeTab?.title, activeTab?.iconCandidates, api, chromeToggleViewport, conversationId]);
   const onBookmarkListClick = useCallback(async () => {
-    await api?.browser?.command?.("chrome.toggle", {
-      mode: "bookmarks", anchorX: bookmarkAnchorX(bookmarkListBtnRef),
-    }, conversationId);
-  }, [api, bookmarkAnchorX, conversationId]);
+    const { anchorX, bounds } = chromeToggleViewport(bookmarkListBtnRef);
+    try {
+      const res = await api?.browser?.command?.("chrome.toggle", {
+        mode: "bookmarks", anchorX, bounds,
+      }, conversationId);
+      setChromeMenuOpen(!!cmdPayload(res)?.visible);
+    } catch (_e) {
+      setChromeMenuOpen(false);
+    }
+  }, [api, chromeToggleViewport, conversationId]);
 
   // 方案 b：chrome ⋮ 菜单开着时，点外壳其它地方（chrome view 盖不到的区域）→ 外壳补发 dismiss。
   // 点网页由主进程的 page-focus 兜底关闭；点菜单本身进不了外壳（被 chrome view 吃掉）。
@@ -1318,6 +1343,8 @@ function OrdinaryCobrowserPane({
     const onDown = (ev) => {
       if (moreBtnRef.current?.contains(ev.target)) return; // 点 ⋮ 由 onMoreClick 自己 toggle
       if (proxyBtnRef.current?.contains(ev.target)) return; // 代理按钮同理，由 onProxyClick 自己 toggle
+      if (bookmarkBtnRef.current?.contains(ev.target)) return; // 收藏按钮同理
+      if (bookmarkListBtnRef.current?.contains(ev.target)) return; // 收藏夹按钮同理
       try {
         window.cobrowserChrome?.dismiss?.();
       } catch (_e) {}
@@ -2685,6 +2712,20 @@ function OrdinaryCobrowserPane({
     // this lease on activeId would hide that freshly selected page for a frame.
   }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, showingSharedChoice, sendBounds, refreshState]);
 
+  // 分栏自身在屏态与视口矩形（与网页视图让位解耦）：chrome 菜单（代理/⋮/收藏）只看分栏本身是否在屏。
+  useEffect(() => {
+    if (!browser) return;
+    const visible = !!paneActive && !isCross && surfacePresence.onScreen;
+    void browser.command("view.setPanePresence", { visible, bounds: visible ? surfacePresence.rect : null }, conversationId).catch(() => {});
+  }, [browser, conversationId, paneActive, isCross, surfacePresence.onScreen, surfacePresence.rectKey]);
+
+  useEffect(() => {
+    if (!browser) return undefined;
+    return () => {
+      void browser.command("view.setPanePresence", { visible: false }, conversationId).catch(() => {});
+    };
+  }, [browser, conversationId]);
+
   // 锚点尺寸/位置变化（含分隔条拖拽引起的 shell 宽度变化）→ 重新 setBounds。
   useEffect(() => {
     if (!browser || !anchorRef.current) return undefined;
@@ -2700,7 +2741,7 @@ function OrdinaryCobrowserPane({
       ro.disconnect();
       window.removeEventListener("resize", onWinResize);
     };
-  }, [browser, paneActive, sendBounds]);
+  }, [browser, paneActive, isCross, showingSharedChoice, sendBounds]);
 
   /** 明暗主题切换 → 重发一次 bounds，让底部遮罩换成新主题的面板背景色。
    *  只观察 documentElement 的 data-theme/class：主题就是在那儿翻的，观察面更大只会白跑。 */
@@ -3860,7 +3901,7 @@ function OrdinaryCobrowserPane({
       {(!isCross || !crossOffline) && <CobrowserNavigationNotice navigation={activeTab?.navigation} onStop={() => navAction('stop')} />}
       {isCross && !crossOffline && activeTab?.pendingDialog?.via === 'cdp' &&
         <div className="cobrowser-navigation-notice" role="status">执行设备上有原生网页对话框，请在执行设备上处理；这里不会重复弹出确认卡。</div>}
-      <div className="cobrowser-viewport-wrap">
+      <div className="cobrowser-viewport-wrap" ref={viewportWrapRef}>
         {(!isCross || !crossOffline) && <CobrowserNavigationStatus navigation={activeTab?.navigation}
           device={isCross ? crossDeviceName : '本机'} onRetry={() => navAction('reload')}
           onStop={() => navAction('stop')} onBack={() => navAction('back')} canGoBack={activeTab?.canGoBack} />}
@@ -4052,7 +4093,7 @@ function OrdinaryCobrowserPane({
             {/* 没有活标签：显示空态而不是自动开一个页面（UI 不创建资源）。
                 虚线标签＝服务端有记录但当前无活 session，点它就地恢复。 */}
             {tabs.length === 0 ? (
-              <div className="cobrowser-remote-empty">
+              <div className="cobrowser-remote-empty" data-native-viewport-surface="empty">
                 <Globe size={22} strokeWidth={1.5} aria-hidden />
                 <p>这个对话还没有打开的标签页</p>
                 <p className="cobrowser-remote-empty-hint">{emptyHint}</p>

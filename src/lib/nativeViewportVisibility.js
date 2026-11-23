@@ -47,6 +47,7 @@ const EDGE_INSET_PX = 16;
  *  —— 破坏性且莫名其妙。现在反过来：探测链路任何一环出问题，结果都是「浏览器没出来」，
  *  同样是 bug，但无害且一眼看得见。 */
 const HIDDEN = { onScreen: false, occluded: false, rectKey: "" };
+const HIDDEN_SURFACE = { onScreen: false, rect: null, rectKey: "" };
 
 /** 遮挡持续这么久还没解除就告警一次：万一有个常驻元素压在采样点上，会表现为「浏览器永远不出现」。
  *  这种静默卡死最难查，所以宁可在控制台留一条线索。 */
@@ -58,6 +59,11 @@ function isVisibleEl(el) {
     return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
   }
   return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+}
+
+function isOwnViewportSurface(el, top) {
+  const surface = typeof top.closest === "function" ? top.closest("[data-native-viewport-surface]") : null;
+  return !!surface && !!el.parentElement && el.parentElement.contains(surface);
 }
 
 /** 纯函数，便于单测：给定锚点元素，算出它此刻该不该让原生视图上屏。 */
@@ -89,7 +95,7 @@ export function probeAnchor(el) {
     // **空数组要显式处理**：点落在视口外时 elementsFromPoint 返回 []，top 是 undefined。
     // 实测踩过这个坑（探针把它当成了「被遮挡」）。这里按不可见处理，语义才对。
     if (!top) return HIDDEN;
-    if (top !== el && !el.contains(top)) {
+    if (top !== el && !el.contains(top) && !isOwnViewportSurface(el, top)) {
       blocker = top;
       break;
     }
@@ -186,15 +192,80 @@ function observeMove(element, onMove) {
   return cleanup;
 }
 
+/** 纯函数：只判断容器本身此刻是否真画在屏幕上及其矩形，不判内部子覆盖层遮挡。
+ *  供浏览器 chrome（代理/⋮/收藏等独立原生叠加视图）定位用：无论网页加载失败、卡加载、空态、
+ *  共享标签选择卡还是弹窗让位，只要分栏视口容器本身在屏幕上，工具栏菜单就应该可打开。 */
+export function probeSurfaceVisible(el) {
+  if (!el || !el.isConnected || !isVisibleEl(el)) return HIDDEN_SURFACE;
+  const r = el.getBoundingClientRect();
+  if (!(r.width > 1 && r.height > 1)) return HIDDEN_SURFACE;
+  const vw = window.innerWidth || 0;
+  const vh = window.innerHeight || 0;
+  if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) return HIDDEN_SURFACE;
+  const rect = { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
+  return { onScreen: true, rect, rectKey: `${rect.x},${rect.y},${rect.width},${rect.height}` };
+}
+
+/** 订阅分栏视口容器自身的在屏状态与矩形（独立于网页视图让位/遮挡）。 */
+export function useViewportSurfacePresence(surfaceRef, { active = true, refreshKey = null } = {}) {
+  const [surface, setSurface] = useState(HIDDEN_SURFACE);
+  const rafRef = useRef(0);
+
+  const schedule = useCallback(() => {
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = 0;
+      const next = probeSurfaceVisible(surfaceRef.current);
+      setSurface((prev) =>
+        prev.onScreen === next.onScreen && prev.rectKey === next.rectKey ? prev : next,
+      );
+    });
+  }, [surfaceRef]);
+
+  useEffect(() => {
+    if (!active) {
+      setSurface(HIDDEN_SURFACE);
+      return undefined;
+    }
+    const el = surfaceRef.current;
+    if (!el) {
+      setSurface(HIDDEN_SURFACE);
+      return undefined;
+    }
+    schedule();
+    const ro = new ResizeObserver(schedule);
+    ro.observe(el);
+    const io = new IntersectionObserver(schedule, { threshold: [0, 0.01, 1] });
+    io.observe(el);
+    const stopMove = observeMove(el, schedule);
+    const onWin = () => schedule();
+    window.addEventListener("resize", onWin);
+    window.addEventListener("scroll", onWin, true);
+    return () => {
+      ro.disconnect();
+      io.disconnect();
+      stopMove();
+      window.removeEventListener("resize", onWin);
+      window.removeEventListener("scroll", onWin, true);
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    };
+  }, [active, surfaceRef, schedule]);
+
+  useEffect(() => { if (active) schedule(); }, [active, refreshKey, schedule]);
+  return surface;
+}
+
 /**
  * 订阅锚点的「该不该上屏 / 有没有被盖住 / 几何变没变」。
  *
  * @param anchorRef 视口占位元素的 ref（原生视图就贴在它的矩形上）
  * @param active    false 时停掉所有观察并直接报不可见（对话切走、跨机中继等场景没必要探测）
+ * @param targetKey 锚点 DOM 可能卸载/重挂时的键（如共享标签选择卡切换），变化时重挂观察器
  * @returns {{ onScreen: boolean, occluded: boolean, rectKey: string }}
  *          rectKey 是锚点矩形的指纹，变了就说明该重新贴合原生视图（含纯平移）。
  */
-export function useNativeViewportPresence(anchorRef, { active = true, refreshKey = null } = {}) {
+export function useNativeViewportPresence(anchorRef, { active = true, refreshKey = null, targetKey = null } = {}) {
   const [presence, setPresence] = useState(HIDDEN);
   const rafRef = useRef(0);
   const occludedRef = useRef(false);
@@ -288,7 +359,7 @@ export function useNativeViewportPresence(anchorRef, { active = true, refreshKey
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       rafRef.current = 0;
     };
-  }, [active, anchorRef, schedule]);
+  }, [active, anchorRef, schedule, targetKey]);
 
   // Selection can change without geometry or input events (new tab / programmatic focus).
   useEffect(() => { if (active) schedule(); }, [active, refreshKey, schedule]);

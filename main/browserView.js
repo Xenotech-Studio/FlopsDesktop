@@ -997,6 +997,9 @@ function getConv(gkey) {
        *  另一边，顺序无关。（当前只剩 cobrowser 左栏一个消费者，集合语义留着不动。） */
       visibleOwners: new Set(),
       bounds: null,
+      /** 分栏容器自身是否在屏及矩形（独立于网页视图让位/共享选择卡，专供 chrome 菜单定位）。 */
+      paneVisible: false,
+      paneBounds: null,
       controlHolder: "idle",
       lastActivity: nowMs(),
       lastAgentAt: 0, // 最后一次 agent 工具调用；GC 的主判据（见 gcSweep）
@@ -3362,13 +3365,19 @@ function broadcastProxyState(st) {
   } catch (_e) {}
 }
 
+function activeWindowUrl(w) {
+  if (!w) return "";
+  const docUrl = w.view?.webContents?.getURL?.() || w.url || "";
+  return navigationAddress(w.navigation?.snapshot(), docUrl, !w._bootstrapDone ? w.requestedUrl : "") || docUrl;
+}
+
 /** 把「让 chrome UI 渲染什么」推给它。渲染层还没 ready 时先挂起，did-finish-load 再 flush。 */
 function sendChromePresent() {
   // 菜单里已经没有开发者工具那一组了（F12 开关 + devtools 自己顶栏的 Dock side 就够用），
   // 所以这里也不再推它的开关/形态。
   const activePage = (!["proxy", "proxyFailures"].includes(chromeView.mode) && chromeView.page) || (() => {
     const w = activeWindowOf(chromeView.gkey || "");
-    return w ? { url: w.view?.webContents?.getURL?.() || w.url || "", title: w.view?.webContents?.getTitle?.() || w.title || "", iconCandidates: w.iconCandidates || [] } : null;
+    return w ? { url: activeWindowUrl(w), title: w.view?.webContents?.getTitle?.() || w.title || "", iconCandidates: w.iconCandidates || [] } : null;
   })();
   const payload = {
     mode: chromeView.mode,
@@ -3421,7 +3430,7 @@ function chromeBoundsFor(rect, mode) {
   const proxyState = cobrowserProxy.publicState(activeWindowOf(chromeView.gkey || "")?.id);
   const failureRows = proxyState.failures.length;
   const active = activeWindowOf(chromeView.gkey || "");
-  const hasCurrentDomain = proxyState.mode === "auto" && !!failureDomain(active?.view?.webContents?.getURL?.() || active?.url || "");
+  const hasCurrentDomain = proxyState.mode === "auto" && !!failureDomain(activeWindowUrl(active));
   const desiredH = mode === "proxyFailures" ? (w < 360 ? 340 : 260) + Math.min(6, failureRows) * 32 : mode === "proxy" ? CHROME_PROXY_H + (failureRows ? 30 : 0) + (hasCurrentDomain ? 40 : 0) : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
   const h = Math.min(desiredH, rect.height);
   // 代理下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
@@ -3451,7 +3460,8 @@ function applyChromeBounds(rect) {
     chromeView.view.setBounds(chromeBoundsFor(rect, chromeView.mode));
     chromeView.view.setVisible(true);
   } catch (_e) {}
-  if (chromeView.orderDirty) raiseChromeView();
+  const mainWin = getMainWindow();
+  if (chromeView.orderDirty || (mainWin && mainWin.contentView.children.at(-1) !== chromeView.view)) raiseChromeView();
 }
 
 function showChromeView(gkey, mode) {
@@ -3483,7 +3493,7 @@ function toggleChromeView(gkey, mode) {
     return { ok: true, visible: false };
   }
   showChromeView(gkey, want);
-  return { ok: true, visible: true };
+  return { ok: true, visible: chromeView.visible };
 }
 
 /** 渲染层请求切模式（菜单里点「设置…」→ settings：把 view 从菜单小矩形放大到整块视口）。 */
@@ -3720,6 +3730,27 @@ function applyBounds() {
   applyScreenOverlays(overlayPlan);
   applySplitterBounds(seamRect, seamAxis, seamFull, seamSide);
   applyDeviceBarBounds(deviceBarRect);
+  // Chrome menus belong to the visible CoBrowser pane even when no live page is
+  // presented (e.g., 0 tabs, shared-choice card, failed/loading page, or dialog/occlusion yield).
+  if (!privatePresented && !chromeRect) {
+    const targetConv = chromeView.gkey ? convs.get(chromeView.gkey) : null;
+    if (targetConv) {
+      const rect = targetConv.paneVisible
+        ? (targetConv.paneBounds || targetConv.bounds)
+        : (targetConv.visible ? targetConv.bounds : null);
+      if (hasArea(rect)) chromeRect = roundRect(rect);
+    } else {
+      for (const [, conv] of convs) {
+        const rect = conv.paneVisible
+          ? (conv.paneBounds || conv.bounds)
+          : (conv.visible ? conv.bounds : null);
+        if (hasArea(rect)) {
+          chromeRect = roundRect(rect);
+          break;
+        }
+      }
+    }
+  }
   applyChromeBounds(chromeRect);
   htmlFullscreen.raise(); // Native-fullscreen shell: page covers every auxiliary view.
   embeddedPrivateBrowser?.reconcile();
@@ -7849,6 +7880,16 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, visible: conv.visible, owners: Array.from(conv.visibleOwners) };
     }
 
+    case "view.setPanePresence": {
+      conv.paneVisible = !!a.visible;
+      if (a.bounds && hasArea(a.bounds)) conv.paneBounds = roundRect(a.bounds);
+      if (!conv.paneVisible && chromeView.visible && chromeView.gkey === gkey) {
+        hideChromeView("pane-hidden");
+      }
+      applyBounds();
+      return { ok: true, visible: conv.paneVisible };
+    }
+
     // chrome view 的 ⋮ 开关（本机独立叠加视图，承载缩放菜单 / 设置弹窗）。归**本地视图管线**
     // （和 setBounds/setVisible/viewportStill 同列，直连 IPC，不走服务器中继）：chrome view 只在
     // 本机画、跨机看不到，语义上没有「远端」可言。据 gkey 定位上屏视口，menu 模式 show/hide。
@@ -7856,6 +7897,10 @@ async function runCommand(command, a, gkey, ctx) {
       // mode: menu | proxy | bookmark（当前页编辑）| bookmarks（收藏列表）。
       // **参数在这个 switch 里叫 a，不叫 payload** —— 上一版写成 payload 直接 ReferenceError，
       // 命令整条抛掉、被渲染层的 try/catch 静默吞了，表现就是"点 ⋮ 没反应"。
+      if (a.bounds && hasArea(a.bounds) && !embeddedPrivateBrowser?.blocksOrdinary()) {
+        conv.paneBounds = roundRect(a.bounds);
+        conv.paneVisible = true;
+      }
       chromeView.anchorX = Number.isFinite(Number(a.anchorX)) ? Number(a.anchorX) : null;
       chromeView.page = a.page && typeof a.page === "object" ? { url: String(a.page.url || ""), title: String(a.page.title || ""), iconCandidates: Array.isArray(a.page.iconCandidates) ? a.page.iconCandidates.slice(0, 12).map(safeIconUrl).filter(Boolean) : [] } : null;
       if (a.mode === "bookmark") {
@@ -9055,6 +9100,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     command === "view.closeTransition" ||
     command === "view.setBounds" ||
     command === "view.setVisible" ||
+    command === "view.setPanePresence" ||
     command === "view.setZoom" ||
     command === "view.getZoom" ||
     command === "chrome.toggle" ||
@@ -9409,6 +9455,7 @@ function registerIpcHandlers(ipcMain) {
   cobrowserProxy.registerIpcHandlers(ipcMain);
   ipcMain.handle("cobrowserChrome:ready", (event) => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+    chromeView.ready = true;
     sendChromePresent();
     return { ok: true };
   });
@@ -9452,7 +9499,7 @@ function registerIpcHandlers(ipcMain) {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
     if (payload?.source === "current") {
       const w = activeWindowOf(chromeView.gkey || "");
-      const row = failureDomain(w?.view?.webContents?.getURL?.() || w?.url || "");
+      const row = failureDomain(activeWindowUrl(w));
       if (!row || !payload.domains?.includes(row.domain)) return { ok: false };
       return cobrowserProxy.addProxyConditions({ ...payload, rows: [row] });
     }

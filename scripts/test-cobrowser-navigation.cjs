@@ -351,3 +351,66 @@ test('layout has native failure branch before cast hosting; independent relay po
   assert(polling.includes('mergeNavigationTabs(previous, result.tabs)'));
   assert(polling.includes('pageUnavailable = true; pixelEpoch++; video.reset()'));
 });
+test('error/empty viewport surfaces do not falsely occlude anchor, while external overlays still do', () => {
+  const html = require('react-dom/server').renderToStaticMarkup(
+    require('react').createElement(loadComponent(), { navigation: { status: 'failed', requestedUrl: A, canRetry: true, error: { code: 'ERR_PROXY_CONNECTION_FAILED', category: 'proxy', stage: 'proxy' } } }),
+  );
+  assert(html.includes('data-native-viewport-surface="navigation-status"'));
+  const code = require('@babel/core').transformFileSync(require.resolve('../src/lib/nativeViewportVisibility.js'), {
+    configFile: false, babelrc: false, presets: [['@babel/preset-env', { targets: { node: 'current' } }]],
+  }).code;
+  const mod = { exports: {} };
+  let topEl = null;
+  const wrap = { contains: node => node === anchor || node === ownSurface || node === ownChild };
+  const ownSurface = { closest: sel => sel === '[data-native-viewport-surface]' ? ownSurface : null };
+  const ownChild = { closest: sel => sel === '[data-native-viewport-surface]' ? ownSurface : null };
+  const externalOverlay = { closest: () => null };
+  const anchor = {
+    isConnected: true,
+    parentElement: wrap,
+    checkVisibility: () => true,
+    getBoundingClientRect: () => ({ left: 0, top: 100, right: 800, bottom: 700, width: 800, height: 600 }),
+    contains: () => false,
+  };
+  vm.runInNewContext(code, {
+    module: mod, exports: mod.exports,
+    require: id => id === 'react' ? {} : require(id),
+    window: { innerWidth: 1200, innerHeight: 800 },
+    document: { elementsFromPoint: () => [topEl] },
+  });
+  topEl = ownChild;
+  assert.equal(mod.exports.probeAnchor(anchor).occluded, false);
+  topEl = externalOverlay;
+  assert.equal(mod.exports.probeAnchor(anchor).occluded, true);
+  assert.equal(mod.exports.probeAnchor(anchor).blocker, externalOverlay);
+});
+test('chrome menu layout uses pane presence independently of page-view yield and keeps chrome on top', () => {
+  const layout = extract('applyBounds');
+  assert(layout.includes('targetConv.paneVisible'));
+  assert(layout.includes('targetConv.paneBounds || targetConv.bounds'));
+  assert(extract('applyChromeBounds').includes('contentView.children.at(-1) !== chromeView.view'));
+  assert(extract('toggleChromeView').includes('visible: chromeView.visible'));
+  assert(extract('activeWindowUrl').includes('navigationAddress('));
+
+  const code = require('@babel/core').transformFileSync(require.resolve('../src/lib/nativeViewportVisibility.js'), {
+    configFile: false, babelrc: false, presets: [['@babel/preset-env', { targets: { node: 'current' } }]],
+  }).code;
+  const mod = { exports: {} };
+  vm.runInNewContext(code, {
+    module: mod, exports: mod.exports,
+    require: id => id === 'react' ? {} : require(id),
+    window: { innerWidth: 1200, innerHeight: 800 },
+    document: { elementsFromPoint: () => [] },
+  });
+  const visibleWrap = {
+    isConnected: true,
+    checkVisibility: () => true,
+    getBoundingClientRect: () => ({ x: 10, y: 100, left: 10, top: 100, right: 810, bottom: 700, width: 800, height: 600 }),
+  };
+  const hiddenWrap = { ...visibleWrap, checkVisibility: () => false };
+  const s1 = mod.exports.probeSurfaceVisible(visibleWrap);
+  assert.equal(s1.onScreen, true);
+  assert.deepEqual({ ...s1.rect }, { x: 10, y: 100, width: 800, height: 600 });
+  assert.equal(mod.exports.probeSurfaceVisible(hiddenWrap).onScreen, false);
+  assert.equal(mod.exports.probeSurfaceVisible(null).onScreen, false);
+});
