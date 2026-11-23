@@ -38,47 +38,79 @@ window.__clicks = { regen: 0, cont: 0 };
 function App() {
   const params = new URLSearchParams(window.location.search);
   const isCowriter = params.get('mode') === 'cowriter';
+  const topEdge = params.get('edge') === 'top';
   return (
     <div className="app-content" style={{ width: '100vw', height: '100vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <div className={isCowriter ? 'chat-body chat-body--cowriter' : 'chat-body'} style={{ flex: 1, minHeight: 0, display: 'flex' }}>
         <div className="chat-body-main" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-          <div className="chat-area" style={{ flex: 1, minHeight: 0 }}>
-            <div className="chat-area-scroll">
+          <div className="chat-area" style={{ flex: 1, minHeight: 0, ...(topEdge ? { paddingTop: 0 } : {}) }}>
+            <div className="chat-area-scroll" style={topEdge ? { paddingTop: 0 } : undefined}>
               <div className="chat-area-scroll-inner">
-                <div id="user-row">
-                  <UserMessageBubbleRow content="用户消息" metadata={{ timestamp: '2026-11-22T08:55:00.000Z' }} onStartEdit={() => {}} />
-                </div>
-                <div id="reply-full" className="assistant-bubble-wrap">
-                  <div className="bubble assistant-bubble">
-                    <div className="assistant-text-block">
-                      <MarkdownContent
-                        text={"这是一段中文回复正文，验收回复末尾操作按钮排版。\\n\\nEnglish reply paragraph."}
-                        showRegenerateButton={true}
-                        onRegenerate={() => { window.__clicks.regen += 1; }}
-                        showCopyButton={true}
-                        showContinueAgentButton={true}
-                        onContinueAgent={() => { window.__clicks.cont += 1; }}
-                        audio={{ segments: ['https://example.invalid/a.mp3'], encrypted: false }}
-                        toolbarAfterActions={<ReplyCompletedTime timestamp="2026-11-22T09:01:00.000Z" nowMs={FIXED_NOW} />}
-                        usageHint="1.2k tokens"
-                      />
+                {topEdge ? (
+                  <div id="reply-edge" className="assistant-bubble-wrap">
+                    <div className="bubble assistant-bubble">
+                      <div className="assistant-text-block">
+                        <MarkdownContent
+                          text=""
+                          showRegenerateButton={true}
+                          onRegenerate={() => {}}
+                          showCopyButton={true}
+                          toolbarAfterActions={<ReplyCompletedTime timestamp="2026-11-22T09:01:00.000Z" nowMs={FIXED_NOW} />}
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
-                <div id="reply-copy-first" className="assistant-bubble-wrap">
-                  <div className="bubble assistant-bubble">
-                    <div className="assistant-text-block">
-                      <MarkdownContent
-                        text="仅复制与继续按钮时的首图标对齐验收。"
-                        showRegenerateButton={false}
-                        showCopyButton={true}
-                        showContinueAgentButton={true}
-                        onContinueAgent={() => {}}
-                        usageHint="850 tokens"
-                      />
+                ) : (
+                  <>
+                    <div id="user-row">
+                      <UserMessageBubbleRow content="用户消息" metadata={{ timestamp: '2026-11-22T08:55:00.000Z' }} onStartEdit={() => {}} />
                     </div>
-                  </div>
-                </div>
+                    <div id="reply-full" className="assistant-bubble-wrap">
+                      <div className="bubble assistant-bubble">
+                        <div className="assistant-text-block">
+                          <MarkdownContent
+                            text={"这是一段中文回复正文，验收回复末尾操作按钮排版。\\n\\nEnglish reply paragraph."}
+                            showRegenerateButton={true}
+                            onRegenerate={() => { window.__clicks.regen += 1; }}
+                            showCopyButton={true}
+                            showContinueAgentButton={true}
+                            onContinueAgent={() => { window.__clicks.cont += 1; }}
+                            audio={{ segments: ['https://example.invalid/a.mp3'], encrypted: false }}
+                            toolbarAfterActions={<ReplyCompletedTime timestamp="2026-11-22T09:01:00.000Z" nowMs={FIXED_NOW} />}
+                            usageHint="1.2k tokens"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                    <div id="reply-history" className="assistant-bubble-wrap">
+                      <div className="bubble assistant-bubble">
+                        <div className="assistant-text-block">
+                          <MarkdownContent
+                            text="历史消息时间验收。"
+                            showRegenerateButton={true}
+                            onRegenerate={() => {}}
+                            showCopyButton={true}
+                            toolbarAfterActions={<ReplyCompletedTime timestamp="2026-10-01T00:30:00.000Z" nowMs={FIXED_NOW} />}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                    <div id="reply-copy-first" className="assistant-bubble-wrap">
+                      <div className="bubble assistant-bubble">
+                        <div className="assistant-text-block">
+                          <MarkdownContent
+                            text="仅复制与继续按钮时的首图标对齐验收。"
+                            showRegenerateButton={false}
+                            showCopyButton={true}
+                            showContinueAgentButton={true}
+                            onContinueAgent={() => {}}
+                            usageHint="850 tokens"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -175,7 +207,7 @@ async function measureInkEdge(pngPath, widthCss, block) {
   return { textInkX, iconInkX };
 }
 
-test('reply-end toolbar icons are compact, zero-gap adjacent, and visually left-aligned with body text in light and dark modes', async () => {
+test('reply-end toolbar layout, hover feedback, zero-delay custom tooltip, keyboard focus, and edge flip work in light and dark modes', async () => {
   const workDir = mkdtempSync(join(tmpdir(), 'flops-reply-toolbar-layout-'));
   try {
     await bundleFixture(workDir);
@@ -192,6 +224,9 @@ app.setPath('userData', path.join(workDir, 'user-data'));
 app.disableHardwareAcceleration();
 setTimeout(() => { console.error('TIMEOUT'); app.exit(2); }, 30000).unref();
 
+const nextPaint = (win) =>
+  win.webContents.executeJavaScript('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+
 async function probeCase(win, { name, theme, mode, width, height }) {
   win.setContentSize(width, height);
   const htmlFile = path.join(workDir, name + '.html');
@@ -201,7 +236,8 @@ async function probeCase(win, { name, theme, mode, width, height }) {
     #user-row .user-bubble-toolbar{opacity:1!important;pointer-events:auto!important}</style>
   </head><body><div id="root"></div><script src="./bundle.js"></script></body></html>\`);
   await win.loadURL('file://' + htmlFile + '?mode=' + mode);
-  await new Promise(r => setTimeout(r, 200));
+  await new Promise(r => setTimeout(r, 180));
+  await nextPaint(win);
 
   const readState = () => win.webContents.executeJavaScript(\`(() => {
     const scroll = document.querySelector('.chat-area-scroll');
@@ -213,7 +249,10 @@ async function probeCase(win, { name, theme, mode, width, height }) {
       const usage = root.querySelector('.markdown-usage-row');
       const usageRect = usage ? usage.getBoundingClientRect() : null;
       const timeEl = root.querySelector('.markdown-reply-completed-time');
+      const timeInner = timeEl ? timeEl.querySelector('time') : null;
       const timeRect = timeEl ? timeEl.getBoundingClientRect() : null;
+      const timeInnerRect = timeInner ? timeInner.getBoundingClientRect() : null;
+      const timeCs = timeEl ? getComputedStyle(timeEl) : null;
       const btns = Array.from(root.querySelectorAll('.markdown-content-toolbar-end > button'));
       return {
         pLeft: pRect.left,
@@ -224,12 +263,19 @@ async function probeCase(win, { name, theme, mode, width, height }) {
         completedTime: timeEl
           ? {
               text: timeEl.textContent,
-              title: timeEl.title,
-              color: getComputedStyle(timeEl).color,
+              triggerTitle: timeEl.getAttribute('title'),
+              timeTitle: timeInner ? timeInner.getAttribute('title') : null,
+              ariaDescribedBy: timeEl.getAttribute('aria-describedby'),
+              tabIndex: timeEl.tabIndex,
+              color: timeCs.color,
+              bg: timeCs.backgroundColor,
+              radius: timeCs.borderTopLeftRadius,
+              h: timeRect.height,
               left: timeRect.left,
               right: timeRect.right,
               top: timeRect.top,
               bottom: timeRect.bottom,
+              innerLeft: timeInnerRect ? timeInnerRect.left : timeRect.left,
             }
           : null,
         btns: btns.map(b => {
@@ -245,12 +291,15 @@ async function probeCase(win, { name, theme, mode, width, height }) {
             h: r.height,
             radius: cs.borderTopLeftRadius,
             bg: cs.backgroundColor,
+            color: cs.color,
             svgW: s.width,
             svgH: s.height,
           };
         }),
       };
     };
+    const panel = document.querySelector('.usage-hover-tooltip-panel.reply-completed-time-tooltip');
+    const panelRect = panel ? panel.getBoundingClientRect() : null;
     const userBtns = Array.from(document.querySelectorAll('#user-row .user-bubble-toolbar button')).map(b => {
       const r = b.getBoundingClientRect();
       const s = b.querySelector('svg').getBoundingClientRect();
@@ -260,8 +309,23 @@ async function probeCase(win, { name, theme, mode, width, height }) {
       scrollLeft: scrollRect.left,
       scrollWidth: scroll.scrollWidth,
       clientWidth: scroll.clientWidth,
+      viewportW: window.innerWidth,
+      viewportH: window.innerHeight,
       full: readBlock('reply-full'),
+      history: readBlock('reply-history'),
       copyFirst: readBlock('reply-copy-first'),
+      tooltip: panel
+        ? {
+            id: panel.id,
+            role: panel.getAttribute('role'),
+            text: panel.textContent,
+            left: panelRect.left,
+            top: panelRect.top,
+            right: panelRect.right,
+            bottom: panelRect.bottom,
+            inBody: panel.parentElement === document.body,
+          }
+        : null,
       userBtns,
     };
   })()\`);
@@ -276,43 +340,124 @@ async function probeCase(win, { name, theme, mode, width, height }) {
   const b1 = rest.full.btns[1];
   const midY = Math.round(b0.top + b0.h / 2);
   win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.floor(b0.right) - 1, y: midY });
-  await new Promise(r => setTimeout(r, 60));
+  await nextPaint(win);
   const hoverAtB0RightEdge = await readState();
 
   win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.ceil(b1.left) + 1, y: midY });
-  await new Promise(r => setTimeout(r, 60));
+  await nextPaint(win);
   const hoverAtB1LeftEdge = await readState();
 
+  // Hover relative completion time: immediate custom tooltip (no setTimeout delay!) + matching hover background
+  const tRect = rest.full.completedTime;
+  win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round((tRect.left + tRect.right) / 2), y: Math.round((tRect.top + tRect.bottom) / 2) });
+  await nextPaint(win);
+  const hoverTime = await readState();
+
+  // Pointer leave: immediately dismisses tooltip and restores rest background
+  win.webContents.sendInputEvent({ type: 'mouseMove', x: 1, y: 1 });
+  await nextPaint(win);
+  const afterLeaveTime = await readState();
+
+  // Hover historical (>30d) completion time
+  const histRect = rest.history.completedTime;
+  win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round((histRect.left + histRect.right) / 2), y: Math.round((histRect.top + histRect.bottom) / 2) });
+  await nextPaint(win);
+  const hoverHistory = await readState();
+
+  win.webContents.sendInputEvent({ type: 'mouseMove', x: 1, y: 1 });
+  await nextPaint(win);
+
+  // Keyboard focus opens tooltip immediately, Escape closes it, blur closes it
+  win.webContents.focus();
+  await win.webContents.executeJavaScript("document.querySelector('#reply-full .markdown-reply-completed-time').focus()");
+  await nextPaint(win);
+  const focusTime = await readState();
+
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  await nextPaint(win);
+  const afterEscape = await readState();
+
+  await win.webContents.executeJavaScript("document.querySelector('#reply-full .markdown-reply-completed-time').blur()");
+  await win.webContents.executeJavaScript("document.querySelector('#reply-full .markdown-reply-completed-time').focus()");
+  await nextPaint(win);
+  const refocusTime = await readState();
+  await win.webContents.executeJavaScript("document.querySelector('#reply-full .markdown-reply-completed-time').blur()");
+  await nextPaint(win);
+  const afterBlur = await readState();
+
   // Click regen and continue buttons to confirm clickability
-  const b2 = rest.full.btns[2];
-  await win.webContents.executeJavaScript(\`(() => {
+  const clicks = await win.webContents.executeJavaScript(\`(() => {
     const btns = document.querySelectorAll('#reply-full .markdown-content-toolbar-end > button');
     btns[0].click();
     btns[2].click();
     return window.__clicks;
   })()\`);
-  const clicks = await win.webContents.executeJavaScript('window.__clicks');
 
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: 1, y: 1 });
   return {
     pngPath,
     width,
     rest,
     hoverB0Bg: hoverAtB0RightEdge.full.btns[0].bg,
     hoverB1Bg: hoverAtB1LeftEdge.full.btns[1].bg,
+    hoverTime,
+    afterLeaveTime,
+    hoverHistory,
+    focusTime,
+    afterEscape,
+    refocusTime,
+    afterBlur,
     clicks,
   };
 }
 
+async function probeTopEdge(win, theme) {
+  win.setContentSize(420, 180);
+  const htmlFile = path.join(workDir, 'edge-' + theme + '.html');
+  const attr = theme === 'dark' ? ' data-theme="dark"' : '';
+  fs.writeFileSync(htmlFile, \`<!doctype html><html\${attr}><head><meta charset="utf-8">
+    <style>html,body{margin:0;padding:0;overflow:hidden;height:100%}</style>
+  </head><body><div id="root"></div><script src="./bundle.js"></script></body></html>\`);
+  await win.loadURL('file://' + htmlFile + '?mode=cowriter&edge=top');
+  await new Promise(r => setTimeout(r, 150));
+  await nextPaint(win);
+  const rect = await win.webContents.executeJavaScript(\`(() => {
+    const el = document.querySelector('#reply-edge .markdown-reply-completed-time');
+    const r = el.getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+  })()\`);
+  win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round((rect.left + rect.right) / 2), y: Math.round((rect.top + rect.bottom) / 2) });
+  await nextPaint(win);
+  const res = await win.webContents.executeJavaScript(\`(() => {
+    const el = document.querySelector('#reply-edge .markdown-reply-completed-time');
+    const tr = el.getBoundingClientRect();
+    const panel = document.querySelector('.usage-hover-tooltip-panel.reply-completed-time-tooltip');
+    const pr = panel ? panel.getBoundingClientRect() : null;
+    return {
+      viewportW: window.innerWidth,
+      viewportH: window.innerHeight,
+      triggerTop: tr.top,
+      triggerBottom: tr.bottom,
+      panel: pr ? { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom, text: panel.textContent } : null,
+    };
+  })()\`);
+  win.webContents.sendInputEvent({ type: 'mouseMove', x: 1, y: 1 });
+  return res;
+}
+
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: false, width: 660, height: 480, webPreferences: { nodeIntegration: false, contextIsolation: true } });
+  const win = new BrowserWindow({ show: false, width: 660, height: 520, webPreferences: { nodeIntegration: false, contextIsolation: true } });
   const cases = {
-    lightNormal: await probeCase(win, { name: 'light-normal', theme: 'light', mode: 'normal', width: 660, height: 480 }),
-    darkNormal: await probeCase(win, { name: 'dark-normal', theme: 'dark', mode: 'normal', width: 660, height: 480 }),
-    lightCowriter: await probeCase(win, { name: 'light-cowriter', theme: 'light', mode: 'cowriter', width: 460, height: 480 }),
-    darkCowriter: await probeCase(win, { name: 'dark-cowriter', theme: 'dark', mode: 'cowriter', width: 460, height: 480 }),
+    lightNormal: await probeCase(win, { name: 'light-normal', theme: 'light', mode: 'normal', width: 660, height: 520 }),
+    darkNormal: await probeCase(win, { name: 'dark-normal', theme: 'dark', mode: 'normal', width: 660, height: 520 }),
+    lightCowriter: await probeCase(win, { name: 'light-cowriter', theme: 'light', mode: 'cowriter', width: 460, height: 520 }),
+    darkCowriter: await probeCase(win, { name: 'dark-cowriter', theme: 'dark', mode: 'cowriter', width: 460, height: 520 }),
   };
-  process.stdout.write(JSON.stringify(cases));
+  const topEdges = {
+    light: await probeTopEdge(win, 'light'),
+    dark: await probeTopEdge(win, 'dark'),
+  };
+  process.stdout.write(JSON.stringify({ cases, topEdges }));
   win.destroy();
   app.quit();
 }).catch(err => { console.error(err); app.exit(1); });
@@ -321,11 +466,13 @@ app.whenReady().then(async () => {
 
     const res = spawnSync(electronPath, [runnerPath], { encoding: 'utf8', timeout: 30000 });
     assert.equal(res.status, 0, `electron probe failed: ${res.stderr}`);
-    const cases = JSON.parse(res.stdout);
+    const { cases, topEdges } = JSON.parse(res.stdout);
 
     for (const [name, c] of Object.entries(cases)) {
       const isDark = name.startsWith('dark');
       const { rest } = c;
+      const expectedHoverBg = isDark ? 'rgb(38, 38, 38)' : 'rgb(249, 250, 251)';
+      const expectedHoverColor = isDark ? 'rgb(222, 222, 222)' : 'rgb(74, 74, 82)';
 
       // No horizontal overflow introduced in scroll container
       assert.ok(
@@ -337,7 +484,7 @@ app.whenReady().then(async () => {
         ['full', rest.full],
         ['copyFirst', rest.copyFirst],
       ]) {
-        // Button box size: 24x24 (compact, comfortably clickable) with 6px radius; SVG icon: 13x13
+        // Button box size: 24x24 with 6px radius; SVG icon: 13x13
         for (const btn of block.btns) {
           assert.equal(btn.w, 24, `${name}.${blockName}: button width`);
           assert.equal(btn.h, 24, `${name}.${blockName}: button height`);
@@ -355,7 +502,7 @@ app.whenReady().then(async () => {
           );
         }
 
-        // Button box starts left of body text (not flush with body text), without clipping left of scroll container
+        // First button shifts left so visible icon left ink aligns with text left ink (not button box left)
         assert.ok(
           block.btns[0].left < block.pLeft,
           `${name}.${blockName}: first button box should shift left of text`,
@@ -365,14 +512,14 @@ app.whenReady().then(async () => {
           `${name}.${blockName}: first button box must not clip past scroll container left edge`,
         );
 
-        // Right-aligned usage hint stays flush with right edge of body text
+        // Usage hint stays flush-right
         assert.equal(
           Math.round(block.usageRight),
           Math.round(block.pRight),
           `${name}.${blockName}: usage row right alignment`,
         );
 
-        // Actual rendered pixel ink edge of visible icon aligns with body text left ink edge (<= 1px)
+        // Rendered pixel ink edge of visible icon aligns with body text left ink edge (<= 1px)
         const ink = await measureInkEdge(c.pngPath, c.width, block);
         assert.notEqual(ink.textInkX, null, `${name}.${blockName}: text ink detected`);
         assert.notEqual(ink.iconInkX, null, `${name}.${blockName}: icon ink detected`);
@@ -382,31 +529,62 @@ app.whenReady().then(async () => {
         );
       }
 
-      // Hover triggers right up to the shared boundary of adjacent buttons
-      const expectedHoverBg = isDark ? 'rgb(38, 38, 38)' : 'rgb(249, 250, 251)';
+      // Hover triggers right up to shared boundary of adjacent buttons
       assert.equal(c.hoverB0Bg, expectedHoverBg, `${name}: hover near right edge of button 0`);
       assert.equal(c.hoverB1Bg, expectedHoverBg, `${name}: hover near left edge of button 1`);
 
       // Click wiring intact
       assert.deepEqual(c.clicks, { regen: 1, cont: 1 }, `${name}: clicks fire handlers`);
 
-      // Reply completion time appears after the last action button and before usage row
+      // Relative completion time layout, matching hover pill, zero-delay custom tooltip, and no native title
       const fullTime = rest.full.completedTime;
       assert.ok(fullTime, `${name}: completed time should render on full reply`);
       assert.equal(fullTime.text, '29 分钟前', `${name}: relative completion text`);
-      assert.ok(fullTime.title && fullTime.title.length > 0, `${name}: absolute completion tooltip`);
+      assert.equal(fullTime.triggerTitle, null, `${name}: no native title on trigger`);
+      assert.equal(fullTime.timeTitle, null, `${name}: no native title on <time>`);
+      assert.equal(fullTime.bg, 'rgba(0, 0, 0, 0)', `${name}: transparent rest background`);
+      assert.equal(fullTime.h, 24, `${name}: completed time pill matches 24px button height`);
+      assert.equal(fullTime.radius, '6px', `${name}: completed time pill matches 6px button radius`);
+      assert.equal(fullTime.tabIndex, 0, `${name}: completed time is keyboard-focusable`);
+      assert.equal(rest.tooltip, null, `${name}: no tooltip visible at rest`);
+
       const lastBtn = rest.full.btns[rest.full.btns.length - 1];
-      assert.ok(fullTime.left > lastBtn.right, `${name}: completed time follows last action button`);
+      assert.equal(fullTime.left, lastBtn.right, `${name}: completed time hover pill adjoins last action button`);
+      assert.ok(fullTime.innerLeft > lastBtn.right, `${name}: inner text has breathing room after last button`);
       assert.ok(fullTime.right < rest.full.usageLeft, `${name}: completed time precedes usage row`);
-      assert.ok(
-        Math.abs((fullTime.top + fullTime.bottom) / 2 - (lastBtn.top + lastBtn.bottom) / 2) <= 2,
-        `${name}: completed time vertically centered with action buttons`,
-      );
       assert.equal(
         fullTime.color,
         isDark ? 'rgb(145, 145, 145)' : 'rgb(115, 115, 115)',
-        `${name}: completed time theme color`,
+        `${name}: completed time rest theme color`,
       );
+
+      // Pointer enter: hover background/color matches left buttons + zero-delay portaled tooltip appears
+      assert.equal(c.hoverTime.full.completedTime.bg, expectedHoverBg, `${name}: time hover bg matches action buttons`);
+      assert.equal(c.hoverTime.full.completedTime.color, expectedHoverColor, `${name}: time hover color matches action buttons`);
+      assert.ok(c.hoverTime.tooltip, `${name}: custom tooltip appears immediately on hover`);
+      assert.equal(c.hoverTime.tooltip.role, 'tooltip');
+      assert.equal(c.hoverTime.tooltip.inBody, true, `${name}: tooltip portaled to document.body`);
+      assert.ok(c.hoverTime.tooltip.text.includes('5:01'), `${name}: tooltip shows account-timezone time (${c.hoverTime.tooltip.text})`);
+      assert.equal(c.hoverTime.full.completedTime.ariaDescribedBy, c.hoverTime.tooltip.id);
+      assert.ok(c.hoverTime.tooltip.bottom <= fullTime.top, `${name}: tooltip renders above trigger when space permits`);
+      assert.ok(c.hoverTime.tooltip.left >= 8 && c.hoverTime.tooltip.right <= rest.viewportW - 8, `${name}: tooltip stays inside horizontal viewport`);
+
+      // Pointer leave: immediately hides tooltip and restores rest background
+      assert.equal(c.afterLeaveTime.tooltip, null, `${name}: tooltip hides immediately on pointer leave`);
+      assert.equal(c.afterLeaveTime.full.completedTime.bg, 'rgba(0, 0, 0, 0)', `${name}: rest bg restored after pointer leave`);
+
+      // Historical message (>30d) shows account-timezone date and opens custom tooltip on hover
+      assert.ok(rest.history.completedTime, `${name}: historical completed time rendered`);
+      assert.ok(c.hoverHistory.tooltip, `${name}: historical message opens custom tooltip on hover`);
+      assert.equal(c.hoverHistory.tooltip.text, rest.history.completedTime.text);
+
+      // Keyboard focus opens tooltip immediately, Escape dismisses, blur dismisses
+      assert.ok(c.focusTime.tooltip, `${name}: tooltip opens immediately on keyboard focus`);
+      assert.equal(c.focusTime.full.completedTime.ariaDescribedBy, c.focusTime.tooltip.id);
+      assert.equal(c.afterEscape.tooltip, null, `${name}: Escape dismisses focused tooltip`);
+      assert.ok(c.refocusTime.tooltip, `${name}: refocusing opens tooltip again`);
+      assert.equal(c.afterBlur.tooltip, null, `${name}: blur dismisses tooltip`);
+
       // Reply without completion timestamp must not fabricate one
       assert.equal(rest.copyFirst.completedTime, null, `${name}: missing completion time renders nothing`);
 
@@ -423,6 +601,14 @@ app.whenReady().then(async () => {
         1,
         `${name}: user toolbar gap unchanged`,
       );
+    }
+
+    // Near scroll/viewport top edge: tooltip flips below trigger without clipping
+    for (const [theme, edge] of Object.entries(topEdges)) {
+      assert.ok(edge.panel, `${theme} topEdge: tooltip rendered`);
+      assert.ok(edge.panel.top >= edge.triggerBottom, `${theme} topEdge: tooltip flipped below trigger`);
+      assert.ok(edge.panel.top >= 8 && edge.panel.bottom <= edge.viewportH - 8, `${theme} topEdge: tooltip vertically unclipped`);
+      assert.ok(edge.panel.left >= 8 && edge.panel.right <= edge.viewportW - 8, `${theme} topEdge: tooltip horizontally unclipped`);
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true });

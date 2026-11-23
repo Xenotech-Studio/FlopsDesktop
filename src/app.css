@@ -4487,6 +4487,12 @@ html[data-theme="dark"] .chat-reload-pending-banner {
 }
 
 .chat-area-scroll .markdown-content-toolbar-end .markdown-reply-completed-time {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: transparent;
   font-size: 11px;
   line-height: 1;
   color: #737373;
@@ -4494,10 +4500,26 @@ html[data-theme="dark"] .chat-reload-pending-banner {
   white-space: nowrap;
   user-select: none;
   flex-shrink: 0;
+  cursor: default;
 }
 
-.chat-area-scroll .markdown-content-toolbar-end > button ~ .markdown-reply-completed-time {
-  margin-left: 6px;
+.chat-area-scroll .markdown-content-toolbar-end .markdown-reply-completed-time:hover,
+.chat-area-scroll .markdown-content-toolbar-end .markdown-reply-completed-time:focus-visible {
+  background: #f9fafb;
+  color: #4a4a52;
+}
+
+.chat-area-scroll .markdown-content-toolbar-end .markdown-reply-completed-time:focus {
+  outline: none;
+}
+
+.chat-area-scroll .markdown-content-toolbar-end .markdown-reply-completed-time:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, currentColor 42%, transparent);
+  outline-offset: -1.5px;
+}
+
+.chat-area-scroll .markdown-content-toolbar-end > .markdown-reply-completed-time:first-child {
+  margin-left: -6px;
 }
 
 .chat-area-scroll
@@ -4505,6 +4527,17 @@ html[data-theme="dark"] .chat-reload-pending-banner {
   > :is(button, .markdown-reply-completed-time)
   ~ .markdown-usage-row {
   padding-left: 8px;
+}
+
+.usage-hover-tooltip-panel.reply-completed-time-tooltip {
+  padding: 5px 8px;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.04);
+  pointer-events: none;
 }
 
 /* 会话已删除：内层居中展示提示，不出现双滚动条 */

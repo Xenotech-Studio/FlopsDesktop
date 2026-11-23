@@ -1895,7 +1895,18 @@ html[data-theme="dark"] .markdown-content-toolbar-end .markdown-audio-btn:hover:
 }
 
 html[data-theme="dark"] .markdown-content-toolbar-end .markdown-reply-completed-time {
+  background: transparent;
   color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-reply-completed-time:hover,
+html[data-theme="dark"] .markdown-content-toolbar-end .markdown-reply-completed-time:focus-visible {
+  background: var(--color-bg-muted);
+  color: var(--color-text-strong);
+}
+
+html[data-theme="dark"] .usage-hover-tooltip-panel.reply-completed-time-tooltip {
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48), 0 0 0 1px var(--dt-border);
 }
 
 html[data-theme="dark"] .markdown-content pre {
