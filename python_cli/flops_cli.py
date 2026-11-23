@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
 import install_agents
+import ports_cli
 
 try:
     import readline  # noqa: F401 — 交互模式下启用行编辑与历史（若系统提供）
@@ -3082,6 +3083,7 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
 
     network = sub.add_parser("network", help="Core-owned network preferences (does not auto-start Core)")
     network.add_argument("action", choices=["status", "on", "off"], default="status", nargs="?")
+    ports_cli.add_ports_parser(sub)
     sub.add_parser("logout", help="Clear local session")
     sub.add_parser(
         "restart",
@@ -3212,6 +3214,8 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
 
 
 def dispatch(args: argparse.Namespace) -> int:
+    if args.command == "ports":
+        return ports_cli.run_ports(args)
     if args.command == "network":
         return run_network(args.action)
     if args.command == "login":
@@ -3459,7 +3463,7 @@ def _configure_stdio_utf8() -> None:
 
 def main() -> int:
     _configure_stdio_utf8()
-    if sys.argv[1:2] == ["network"]:
+    if sys.argv[1:2] in (["network"], ["ports"]):
         return dispatch(build_parser().parse_args())
     _print_cli_version_hint_if_outdated()
     # Pillar 3 (0.1.0):server 上有更高 stable 版本时 banner 提示,交互模式 prompt 一键升级。

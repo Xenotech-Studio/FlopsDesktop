@@ -1,0 +1,78 @@
+"""端口转发控制通道的 Unix 实现：私有目录 / socket 权限、对端 uid 校验、CLI 端点推导一致。"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import stat
+import struct
+import sys
+from pathlib import Path
+from typing import Any, Dict
+
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="Unix socket control channel")
+
+from python_core.portfwd import control as control_mod  # noqa: E402
+from python_core.portfwd.control import ControlServer, control_endpoint  # noqa: E402
+
+
+class _StubManager:
+    def status(self) -> Dict[str, Any]:
+        return {"connected": False}
+
+
+@pytest.fixture
+def server(tmp_path: Path):
+    srv = ControlServer(_StubManager(), tmp_path / ".flops-desktop")  # type: ignore[arg-type]
+    assert srv.start(), srv.error
+    yield srv
+    srv.stop()
+
+
+def _call(path: str) -> Dict[str, Any]:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect(path)
+    body = json.dumps({"v": 1, "op": "status"}).encode()
+    s.sendall(struct.pack(">I", len(body)) + body)
+    (n,) = struct.unpack(">I", s.recv(4))
+    data = b""
+    while len(data) < n:
+        data += s.recv(n - len(data))
+    s.close()
+    return json.loads(data)
+
+
+def test_socket_and_directory_are_private(server: ControlServer):
+    path = Path(server.endpoint)
+    assert stat.S_IMODE(os.stat(path.parent).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert os.stat(path).st_uid == os.getuid()
+    assert _call(server.endpoint) == {"ok": True, "result": {"connected": False}}
+
+
+def test_foreign_uid_peer_is_refused(server: ControlServer, monkeypatch):
+    monkeypatch.setattr(control_mod, "_peer_uid", lambda sock: os.getuid() + 1)
+    with pytest.raises((ConnectionError, struct.error, OSError)):
+        _call(server.endpoint)
+
+
+def test_group_readable_directory_is_rejected(tmp_path: Path):
+    base = tmp_path / ".flops-desktop"
+    (base / "portfwd").mkdir(parents=True)
+    os.chmod(base / "portfwd", 0o755)
+    srv = ControlServer(_StubManager(), base)  # type: ignore[arg-type]
+    # 启动时会把目录收紧回 0700；收不紧（不是自己的目录）才拒绝
+    assert srv.start(), srv.error
+    assert stat.S_IMODE(os.stat(base / "portfwd").st_mode) == 0o700
+    srv.stop()
+
+
+def test_cli_derives_same_endpoint(tmp_path: Path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python_cli"))
+    import ports_cli
+
+    base = tmp_path / ".flops-desktop"
+    assert ports_cli.control_endpoint(base) == control_endpoint(base)

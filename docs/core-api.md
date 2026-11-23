@@ -98,6 +98,12 @@
 
 ---
 
+### 3.7 私有端口转发（不在本 HTTP API 上）
+
+端口转发（`flops ports export/import/ls/revoke`）**刻意不经** `127.0.0.1:18300`：这里无鉴权、CORS 全开，本机任何进程和网页都摸得到。Core 另起一条只对当前 OS 用户开放的控制通道（Windows 命名管道 + 显式 DACL；macOS / Linux 私有 Unix socket），实现见 `python_core/portfwd/`，用法见 `python_cli/README.md`。本 HTTP API 不提供任何端口转发路由。
+
+---
+
 ## 4. 与服务器的对应关系
 
 除健康检查、运行时启停、本机执行器上报等本地行为外，Core 的多数接口会**代理**到用户登录时指定的 Flops 服务器（`server_base_url`），并在请求头中带上该用户的 `Authorization: Bearer {access_token}`。具体路径对应关系由 Core 实现决定，例如：

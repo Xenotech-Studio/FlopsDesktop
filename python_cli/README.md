@@ -210,6 +210,38 @@ flops drive download "https://flowdrive-12345.cos.ap-shanghai.myqcloud.com/raw/x
 
 ---
 
+## 私有端口转发（`ports`）
+
+首次使用先显式执行 `flops ports pair`；普通连接不会自动配对。设备凭据只用于端口转发的
+Ed25519 持有证明。`flops ports unpair` 会在中继撤销当前设备凭据并删除本机私钥；撤销后必须
+再次显式配对才能导出或导入端口。
+
+把本机一个**回环开发服务端口**（Vite / Next / 自写服务等）导出给**同一账号的其它已验证设备**，在那台设备上导入到它自己的 `127.0.0.1`。字节流经独立中继转发：不开放公网、不跨账号、不进局域网，也不是任意代理。
+
+可信设备凭据尚未接入，产品层中继当前拒绝转发会话。以下命令展示接入后的流程。
+
+```bash
+# 设备 A：导出本机 5173（必须是当前 OS 用户的进程在回环上监听）
+flops ports export 5173 --name vite
+# 设备 B：看同账号有哪些导出，导入到本机 127.0.0.1（默认同端口号，冲突时用 --local-port）
+flops ports ls --remote
+flops ports import ex_XXXXXXXXXXXX --local-port 5173
+# 两边都可以看 / 撤销；撤销立即断开所有长连接（含 WebSocket / HMR）
+flops ports ls
+flops ports revoke ex_XXXXXXXXXXXX      # 导出方：export id 或端口号
+flops ports revoke im_XXXXXXXX          # 导入方：import id 或本地端口号
+```
+
+所有子命令都支持 `--json`。要点：
+
+- **只经本机私有控制通道**（Windows 命名管道，显式 DACL 仅当前用户；macOS / Linux 为 `~/.flops-desktop/portfwd/control.sock`，0700 目录 + 对端 uid 校验），不走 18300 HTTP API；**不会自动拉起 Core**，Core 没在跑时直接报 `core_not_running`。
+- **不可导出**：1024 以下端口、远程管理 / 调试端口（RDP、WinRM、VNC、9222、9229、OAuth 回调 1455）、Core 自己的内部端口（Core API、浏览器桥、CDP、导入监听）、调试协议端点、别的 OS 用户的服务。
+- 导入监听只绑 `127.0.0.1`，且只接受本 OS 用户进程发起的连接。
+- 全部状态只在内存：Core 重启、登出、掉线即清空，**不自动恢复**；导入授权短时续期，导出方离线 / 撤权后自动拆除。
+- 中继地址：`FLOPS_PORTFWD_RELAY_URL` > `~/.flops-desktop/config.json` 的 `portfwd_relay_url` > 由登录服务器推出（`/portfwd/v1/session`）。非回环中继必须 `wss://`。
+
+---
+
 ## 故障排查
 
 - **Core 起不来 / 一直连不上 18300**：确认无其它程序占用该端口；若曾用旧版 Flops Desktop 或其它 runtime，先结束对应进程再重试。开发时可用 `yarn cli` 确保拉起的是本仓库 `runtime.py`。
@@ -227,3 +259,5 @@ flops drive download "https://flowdrive-12345.cos.ap-shanghai.myqcloud.com/raw/x
 | `scripts/build-cli.js` | PyInstaller 构建 CLI 安装目录 |
 | `scripts/build-headless.js` | 组装 CLI + Core + `bin/flops` 包装脚本 |
 | `docs/core-api.md` | Core HTTP API 说明 |
+| `python_cli/ports_cli.py` | `flops ports`：经本机私有控制通道驱动端口转发 |
+| `python_core/portfwd/` | Core 侧端口转发（中继会话、导出 / 导入、流控、控制通道） |

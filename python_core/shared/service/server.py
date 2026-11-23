@@ -844,6 +844,7 @@ def run_server(host: str, port: int) -> None:
     _install_signal_handlers(_request_shutdown)
 
     service.start_executor_presence_loop()
+    portfwd = _start_port_forwarding(service, port)
     print(f"[runtime] HTTP server listening on http://{host}:{port}", file=sys.stderr)
     print(
         f"[runtime] pid={identity['pid']} launcher={identity['launcher']} "
@@ -860,6 +861,9 @@ def run_server(host: str, port: int) -> None:
         # 杀进程组带不走它们——只有走到这里的 stop_executor_presence_loop() 才能清干净。
         # SIGTERM 之所以必须有 handler，就是为了让信号也能走到这一段（默认行为会直接
         # 终止进程，连 atexit 都不跑）。
+        if portfwd is not None:
+            portfwd[1].stop()
+            portfwd[0].shutdown()
         service.stop_executor_presence_loop()
         try:
             service.set_executor_offline()
@@ -868,6 +872,33 @@ def run_server(host: str, port: int) -> None:
         server.server_close()
         runtime_lock.release_lock()
         print("[runtime] 已停止（后台任务与终端会话已清理）。", file=sys.stderr)
+
+
+def _start_port_forwarding(service: RuntimeService, port: int) -> Optional[Tuple[Any, Any]]:
+    """端口转发只经本机私有控制通道（命名管道 / Unix socket）驱动，不在本 HTTP API 上暴露。"""
+    if os.environ.get("FLOPS_PORTFWD_DISABLE") == "1":
+        return None
+    try:
+        from ...portfwd import ControlServer, PortForwardManager
+
+        def _session() -> Optional[Dict[str, str]]:
+            sess = service.store.load()
+            if sess is None:
+                return None
+            device_id = sess.device_id or str(service.config_store.load().get("device_id") or "")
+            return {"user_id": sess.user_id, "access_token": sess.access_token,
+                    "device_id": device_id, "server_base_url": sess.server_base_url}
+
+        manager = PortForwardManager(_session, core_port=port, config_file=str(CONFIG_FILE))
+        control = ControlServer(manager, SESSION_FILE.parent)
+        if not control.start():
+            print(f"[runtime] 端口转发控制通道不可用：{control.error}", file=sys.stderr)
+        else:
+            print(f"[runtime] 端口转发控制通道：{control.endpoint}", file=sys.stderr)
+        return manager, control
+    except Exception as exc:
+        print(f"[runtime] 端口转发未启用：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
 
 
 def _install_signal_handlers(request_shutdown: Callable[[], None]) -> None:

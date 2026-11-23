@@ -1,0 +1,261 @@
+"""端口转发的本机控制通道：只有**同一 OS 用户**的进程能驱动导出 / 导入 / 撤销。
+
+刻意不走 Core 的 HTTP API（127.0.0.1:18300 无鉴权、CORS 全开，本机任何进程和网页都摸得到）。
+
+- Windows：命名管道，显式 DACL 只授当前用户（见 winsec 模块说明），拒远程客户端；
+  接入后再核对客户端进程令牌的用户 SID。
+- macOS / Linux：``~/.flops-desktop/portfwd/control.sock``，目录 0700、socket 0600，
+  接入后用 SO_PEERCRED / LOCAL_PEERCRED 核对对端 uid。
+
+管道 / socket 名由「当前用户 SID + Core 数据目录」决定，CLI 用同一算法找到它
+（python_cli/ports_cli.py 里有一份同样的推导，两边测试固定了结果一致）。
+
+报文：4 字节大端长度 + UTF-8 JSON，一问一答，单条 ≤ 64 KiB。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import socket
+import stat
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
+
+from .manager import PortForwardManager, PortFwdError
+
+logger = logging.getLogger("flops.portfwd.control")
+
+MAX_MESSAGE = 64 * 1024
+READ_TIMEOUT_S = 10.0
+MAX_HANDLERS = 8
+
+
+def control_endpoint(session_dir: Path) -> str:
+    resolved = os.path.normcase(str(Path(session_dir).expanduser().resolve()))
+    if sys.platform == "win32":
+        from . import winsec
+
+        digest = hashlib.sha256(f"{winsec.current_user_sid()}|{resolved}".encode("utf-8")).hexdigest()[:24]
+        return rf"\\.\pipe\flops-portfwd-{digest}"
+    return str(Path(resolved) / "portfwd" / "control.sock")
+
+
+def _decode(raw: bytes) -> Dict[str, Any]:
+    msg: Any = json.loads(raw.decode("utf-8"))
+    if not isinstance(msg, dict):
+        raise ValueError("request must be an object")
+    return {str(k): v for k, v in msg.items()}  # pyright: ignore[reportUnknownVariableType]
+
+
+def _encode(payload: Dict[str, Any]) -> bytes:
+    body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+    return struct.pack(">I", len(body)) + body
+
+
+class ControlServer:
+    def __init__(self, manager: PortForwardManager, session_dir: Path) -> None:
+        self.manager = manager
+        self.endpoint = control_endpoint(session_dir)
+        self._stop = threading.Event()
+        self._slots = threading.BoundedSemaphore(MAX_HANDLERS)
+        self._thread: Optional[threading.Thread] = None
+        self._unix_sock: Optional[socket.socket] = None
+        self.error = ""
+        self._ready = threading.Event()
+
+    # ------------------------------------------------------------------ 分发
+
+    def handle(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        op = req.get("op")
+        m = self.manager
+        ops: Dict[str, Callable[[], Any]] = {
+            "status": lambda: m.status(),
+            "pair": lambda: m.pair_device(),
+            "unpair": lambda: m.unpair_device(),
+            "export": lambda: m.export(req.get("port"), req.get("name")),
+            "import": lambda: m.import_(req.get("export"), req.get("local_port")),
+            "revoke": lambda: m.revoke(req.get("id")),
+            "remote_ls": lambda: m.remote_list(),
+            "stats": lambda: m.stream_stats(),
+        }
+        fn = ops.get(op) if isinstance(op, str) else None
+        if fn is None:
+            return {"ok": False, "error": "unknown_op", "message": f"unknown op {op!r}"}
+        try:
+            return {"ok": True, "result": fn()}
+        except PortFwdError as exc:
+            return {"ok": False, "error": exc.code, "message": exc.message}
+        except Exception as exc:  # 控制通道永不因单个请求崩掉
+            logger.exception("portfwd control op=%s failed", op)
+            return {"ok": False, "error": "internal_error", "message": type(exc).__name__}
+
+    # ------------------------------------------------------------------ 生命周期
+
+    def start(self) -> bool:
+        target = self._serve_windows if sys.platform == "win32" else self._serve_unix
+        self._thread = threading.Thread(target=target, name="portfwd-control", daemon=True)
+        self._thread.start()
+        self._ready.wait(5.0)
+        return not self.error
+
+    def stop(self) -> None:
+        self._stop.set()
+        if sys.platform == "win32":
+            from . import winsec
+
+            try:  # 用一次自连接把阻塞在 ConnectNamedPipe 上的线程叫醒
+                winsec.close_handle(winsec.open_pipe_client(self.endpoint, timeout_s=0.5))
+            except OSError:
+                pass
+        elif self._unix_sock is not None:
+            try:
+                self._unix_sock.close()
+            except OSError:
+                pass
+            try:
+                os.unlink(self.endpoint)
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+
+    # ------------------------------------------------------------------ Windows
+
+    def _serve_windows(self) -> None:
+        from . import winsec
+
+        first = True
+        while not self._stop.is_set():
+            try:
+                handle = winsec.create_pipe(self.endpoint, first=first)
+            except OSError as exc:
+                # 首实例失败 = 名字被别人占了（或权限异常）：不共用，控制通道关闭。
+                self.error = f"control pipe unavailable: {exc}"
+                logger.error("portfwd %s", self.error)
+                self._ready.set()
+                return
+            if first:
+                first = False
+                self._ready.set()
+            try:
+                winsec.connect_pipe(handle)
+            except OSError:
+                winsec.close_handle(handle)
+                continue
+            if self._stop.is_set():
+                winsec.close_handle(handle)
+                break
+            if not self._slots.acquire(blocking=False):
+                winsec.close_handle(handle)
+                continue
+            threading.Thread(target=self._windows_client, args=(handle,), name="portfwd-control-client",
+                             daemon=True).start()
+
+    def _windows_client(self, handle: int) -> None:
+        from . import winsec
+
+        try:
+            pid = winsec.pipe_client_pid(handle)
+            if winsec.process_user_sid(pid) != winsec.current_user_sid():
+                logger.warning("portfwd control rejected client pid=%s (different user)", pid)
+                return
+            deadline = time.monotonic() + READ_TIMEOUT_S
+            (size,) = struct.unpack(">I", winsec.read_exact(handle, 4, deadline))
+            if size > MAX_MESSAGE:
+                return
+            try:
+                req = _decode(winsec.read_exact(handle, size, deadline))
+            except ValueError:
+                winsec.write_all(handle, _encode({"ok": False, "error": "bad_request"}))
+                return
+            winsec.write_all(handle, _encode(self.handle(req)))
+            winsec.disconnect_pipe(handle)
+        except (OSError, TimeoutError, struct.error):
+            pass
+        finally:
+            winsec.close_handle(handle)
+            self._slots.release()
+
+    # ------------------------------------------------------------------ Unix
+
+    def _serve_unix(self) -> None:
+        path = Path(self.endpoint)
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(path.parent, 0o700)
+            st = os.lstat(path.parent)
+            if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077 or not stat.S_ISDIR(st.st_mode):
+                raise OSError("control directory is not private to this user")
+            if path.exists() or path.is_symlink():
+                if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                    raise OSError("control path exists and is not a socket")
+                path.unlink()
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old = os.umask(0o177)
+            try:
+                srv.bind(str(path))
+            finally:
+                os.umask(old)
+            os.chmod(path, 0o600)
+            srv.listen(8)
+        except OSError as exc:
+            self.error = f"control socket unavailable: {exc}"
+            logger.error("portfwd %s", self.error)
+            self._ready.set()
+            return
+        self._unix_sock = srv
+        self._ready.set()
+        while not self._stop.is_set():
+            try:
+                client, _ = srv.accept()
+            except OSError:
+                break
+            if not self._slots.acquire(blocking=False):
+                client.close()
+                continue
+            threading.Thread(target=self._unix_client, args=(client,), daemon=True).start()
+
+    def _unix_client(self, client: socket.socket) -> None:
+        try:
+            if _peer_uid(client) != os.getuid():
+                return
+            client.settimeout(READ_TIMEOUT_S)
+            (size,) = struct.unpack(">I", _recv_exact(client, 4))
+            if size > MAX_MESSAGE:
+                return
+            try:
+                req = _decode(_recv_exact(client, size))
+            except ValueError:
+                client.sendall(_encode({"ok": False, "error": "bad_request"}))
+                return
+            client.sendall(_encode(self.handle(req)))
+        except (OSError, struct.error):
+            pass
+        finally:
+            client.close()
+            self._slots.release()
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("peer closed")
+        buf += chunk
+    return bytes(buf)
+
+
+def _peer_uid(sock: socket.socket) -> int:
+    if sys.platform.startswith("linux"):
+        raw = sock.getsockopt(socket.SOL_SOCKET, getattr(socket, "SO_PEERCRED", 17), struct.calcsize("3i"))
+        return struct.unpack("3i", raw)[1]
+    # macOS / BSD：LOCAL_PEERCRED → struct xucred { u_int cr_version; uid_t cr_uid; ... }
+    raw = sock.getsockopt(0, 0x001, 76)
+    return struct.unpack_from("I", raw, 4)[0]
