@@ -5,6 +5,7 @@ const path = require("path");
 const vm = require("vm");
 const babel = require("@babel/core");
 const { JSDOM } = require("jsdom");
+
 const dom = new JSDOM('<main id="root"></main>', { url: "http://localhost/" });
 global.window = dom.window;
 global.document = dom.window.document;
@@ -30,6 +31,13 @@ function loadDesktopComponents({ escClaims }) {
 
   function load(file) {
     if (file.endsWith(".css")) return {};
+    if (file.endsWith("/flops-chat-ui")) {
+      const dm = load(path.join(file, "DeviceManagementView.jsx"));
+      return {
+        DeviceManagementView: dm.default,
+        DeviceShareModal: dm.DeviceShareModal,
+      };
+    }
     if (file.endsWith("/lib/escClaimRegistry.js")) {
       return {
         useEscClaim(active) {
@@ -71,7 +79,6 @@ function loadDesktopComponents({ escClaims }) {
         },
       };
     }
-    // Stub unrelated SettingsTab sub-panels so SettingsTab mounts cleanly in isolation
     if (
       /\/components\/(NetworkSettings|XResearchSettings|OAuthProviderModal|ModelPicker|ModelCapabilityIcons|ModelTooltip|ShortcutSettings|UsageStatsPanel|SettingsSkillsHub|DictationDuckingSettings|ComposerPerfDiagSettings)\.jsx$/.test(
         file,
@@ -243,7 +250,7 @@ async function setInputValue(w, el, value) {
   });
 }
 
-test("Desktop SettingsTab adds 设备管理 tab and leaves local Executor config intact", async (t) => {
+test("Desktop SettingsTab adds 设备管理 tab with shared Web-aligned cards and leaves Executor intact", async (t) => {
   document.body.innerHTML = '<main id="root"></main>';
   const escClaims = { active: 0, events: [] };
   const { SettingsTab } = loadDesktopComponents({ escClaims });
@@ -283,11 +290,13 @@ test("Desktop SettingsTab adds 设备管理 tab and leaves local Executor config
   assert.ok(!navLabels.includes("执行端管理"));
   assert.equal(document.querySelector(".settings-main-section-heading").textContent.trim(), "设备管理");
   assert.ok(document.querySelector(".settings-main--devices"));
-  assert.equal(document.querySelectorAll("button.dm-card").length, 3);
+  assert.equal(document.querySelectorAll(".device-card").length, 3);
 
-  // Switch to Executor tab: local ExecuterTab untouched, redirect button leads to devices
   await renderSection("executor");
-  assert.equal(document.querySelector('[data-testid="local-executor-tab"]').textContent, "LOCAL_EXECUTOR:up:/Users/steven/work");
+  assert.equal(
+    document.querySelector('[data-testid="local-executor-tab"]').textContent,
+    "LOCAL_EXECUTOR:up:/Users/steven/work",
+  );
   const goBtn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "前往设备管理");
   assert.ok(goBtn);
   await act(async () => {
@@ -297,7 +306,7 @@ test("Desktop SettingsTab adds 设备管理 tab and leaves local Executor config
   assert.deepEqual(sectionChanges, ["devices"]);
 });
 
-test("Desktop DeviceManagementPanel: card click -> modal close, Esc claim, keyboard trap, rename, shares, shared/offline states", async (t) => {
+test("Desktop DeviceManagementPanel: card body does not open modal; inline rename & details stay; share row opens dedicated share modal", async (t) => {
   document.body.innerHTML = '<main id="root"></main>';
   const escClaims = { active: 0, events: [] };
   const { DeviceManagementPanel } = loadDesktopComponents({ escClaims });
@@ -333,29 +342,68 @@ test("Desktop DeviceManagementPanel: card click -> modal close, Esc claim, keybo
   });
 
   const findCard = (text) =>
-    [...document.querySelectorAll("button.dm-card")].find((b) => b.textContent.includes(text));
+    [...document.querySelectorAll(".device-card")].find((c) => c.textContent.includes(text));
   const dialog = () => document.querySelector('[role="dialog"]');
-  const backdrop = () => document.querySelector(".dm-modal-backdrop");
+  const backdrop = () => document.querySelector(".device-share-modal-backdrop");
 
-  // Shared device strips duplicate " · shared" suffix and shows explicit shared badge
+  // Shared card strips duplicate " · shared" suffix, shows notice on card, has NO rename button & NO share row
   const sharedCard = findCard("Team Mac");
   assert.ok(sharedCard);
-  assert.doesNotMatch(sharedCard.querySelector(".dm-card-name").textContent, /· shared/);
+  assert.doesNotMatch(sharedCard.querySelector(".device-card-name").textContent, /· shared/);
   assert.match(sharedCard.textContent, /shared/);
-  assert.match(sharedCard.textContent, /只读共享/);
+  assert.match(sharedCard.querySelector('[role="note"]').textContent, /机器主人 owner9 可见输出/);
+  assert.equal(sharedCard.querySelector(".device-card-name-edit-btn"), null);
+  assert.equal(sharedCard.querySelector("button.device-fold-trigger"), null);
+  assert.equal(sharedCard.querySelectorAll("details.device-fold").length, 2);
 
-  // Open owned online local device
+  // Clicking device card body or header does NOT open modal
   const localCard = findCard("MacBook Pro");
-  assert.match(localCard.textContent, /已共享 1/);
+  assert.equal(localCard.tagName, "DIV");
+  assert.equal(localCard.querySelectorAll("details.device-fold").length, 2);
   await act(async () => {
     localCard.click();
+    localCard.querySelector(".device-card-meta-grid").click();
+    await tick();
+  });
+  assert.equal(dialog(), null);
+
+  // Inline rename via Pencil button + Enter works directly on card without modal
+  const editBtn = localCard.querySelector(".device-card-name-edit-btn");
+  assert.ok(editBtn);
+  await act(async () => {
+    editBtn.click();
+    await tick();
+  });
+  const inlineInput = localCard.querySelector("input.device-card-name-input");
+  assert.ok(inlineInput);
+  await setInputValue(dom.window, inlineInput, "Steven-Workstation");
+  await act(async () => {
+    inlineInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await tick();
+  });
+  assert.deepEqual(renames, [{ deviceId: "dev-local", nextName: "Steven-Workstation" }]);
+  assert.equal(runtimeRefreshCount, 1);
+  assert.equal(localCard.querySelector(".device-card-name").textContent, "Steven-Workstation");
+  assert.equal(dialog(), null);
+
+  // Clicking the 「共享给其他账号」 row opens dedicated share modal
+  const shareTrigger = localCard.querySelector("button.device-fold-trigger");
+  assert.ok(shareTrigger);
+  assert.match(shareTrigger.textContent, /共享给其他账号/);
+  assert.equal(shareTrigger.querySelector(".device-fold-summary-count").textContent, "1");
+
+  await act(async () => {
+    shareTrigger.click();
     await tick();
   });
   assert.ok(dialog());
   assert.equal(escClaims.active, 1);
   assert.equal(document.activeElement, dialog());
+  // Modal is dedicated to sharing (no rename input or skills list inside)
+  assert.equal(dialog().querySelector('input[aria-label="设备名"]'), null);
+  assert.ok(dialog().querySelector('input[aria-label="被授权账号 ID"]'));
 
-  // Tab wraps inside modal
+  // Tab trap wraps inside share modal
   const focusables = [...dialog().querySelectorAll("button:not(:disabled), input:not(:disabled)")];
   focusables.at(-1).focus();
   await act(async () => {
@@ -364,22 +412,7 @@ test("Desktop DeviceManagementPanel: card click -> modal close, Esc claim, keybo
   });
   assert.equal(document.activeElement, focusables[0]);
 
-  // Rename local device -> calls renameDevice + onRefreshRuntimeInfo + updates card
-  const nameInput = dialog().querySelector('input[aria-label="设备名"]');
-  await setInputValue(dom.window, nameInput, "Steven-Workstation");
-  const saveBtn = [...dialog().querySelectorAll("button")].find((b) => b.textContent.trim() === "保存");
-  assert.ok(saveBtn, "save button should exist");
-  assert.equal(saveBtn.disabled, false, `save button should be enabled, input value=${nameInput.value}`);
-  await act(async () => {
-    saveBtn.click();
-    await tick();
-  });
-  assert.deepEqual(renames, [{ deviceId: "dev-local", nextName: "Steven-Workstation" }]);
-  assert.equal(runtimeRefreshCount, 1);
-  assert.match(dialog().textContent, /设备名已更新/);
-  assert.ok(findCard("Steven-Workstation"));
-
-  // Grant share via Enter key -> updates both modal list and card count
+  // Grant share via Enter -> updates modal list AND card share row count immediately
   const shareInput = dialog().querySelector('input[aria-label="被授权账号 ID"]');
   await setInputValue(dom.window, shareInput, "bob");
   await act(async () => {
@@ -387,10 +420,10 @@ test("Desktop DeviceManagementPanel: card click -> modal close, Esc claim, keybo
     await tick();
   });
   assert.match(dialog().textContent, /已授权给 bob/);
-  assert.match(dialog().querySelector(".dm-share-list").textContent, /bob/);
-  assert.match(findCard("Steven-Workstation").textContent, /已共享 2/);
+  assert.match(dialog().querySelector(".device-share-list").textContent, /bob/);
+  assert.equal(shareTrigger.querySelector(".device-fold-summary-count").textContent, "2");
 
-  // Unknown grantee error
+  // Unknown account error
   await setInputValue(dom.window, shareInput, "unknown-u");
   const grantBtn = [...dialog().querySelectorAll("button")].find((b) => b.textContent.trim() === "授权");
   await act(async () => {
@@ -399,16 +432,16 @@ test("Desktop DeviceManagementPanel: card click -> modal close, Esc claim, keybo
   });
   assert.match(dialog().querySelector('[role="alert"]').textContent, /找不到该账号/);
 
-  // Revoke alice -> updates modal list and card count back to 1
-  const aliceRow = [...dialog().querySelectorAll(".dm-share-row")].find((r) => r.textContent.includes("alice"));
+  // Revoke alice -> updates modal list AND card count back to 1
+  const aliceRow = [...dialog().querySelectorAll(".device-share-row")].find((r) => r.textContent.includes("alice"));
   assert.ok(aliceRow);
   await act(async () => {
     aliceRow.querySelector("button").click();
     await tick();
   });
   assert.match(dialog().textContent, /已撤回 alice 的授权/);
-  assert.doesNotMatch(dialog().querySelector(".dm-share-list").textContent, /alice/);
-  assert.match(findCard("Steven-Workstation").textContent, /已共享 1/);
+  assert.doesNotMatch(dialog().querySelector(".device-share-list").textContent, /alice/);
+  assert.equal(shareTrigger.querySelector(".device-fold-summary-count").textContent, "1");
 
   // Drag from inside modal onto backdrop must NOT close
   await act(async () => {
@@ -418,47 +451,31 @@ test("Desktop DeviceManagementPanel: card click -> modal close, Esc claim, keybo
   });
   assert.ok(dialog());
 
-  // Escape closes modal, releases Esc claim, restores focus to card
+  // Escape closes modal, releases Esc claim, restores focus to share trigger row
   await act(async () => {
     document.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     await tick();
   });
   assert.equal(dialog(), null);
   assert.equal(escClaims.active, 0);
-  assert.equal(document.activeElement, findCard("Steven-Workstation"));
+  assert.equal(document.activeElement, shareTrigger);
 
-  // Open shared device -> cannot rename or re-share; shows custody notice; backdrop click closes
+  // Offline owned device: cannot inline rename, but clicking its share row opens share modal
+  const offlineCard = findCard("Linux Box");
+  assert.ok(offlineCard.classList.contains("is-offline"));
+  assert.equal(offlineCard.querySelector(".device-card-name-edit-btn"), null);
+  const offlineShareTrigger = offlineCard.querySelector("button.device-fold-trigger");
+  assert.ok(offlineShareTrigger);
   await act(async () => {
-    sharedCard.click();
+    offlineShareTrigger.click();
     await tick();
   });
-  assert.equal(dialog().querySelector('input[aria-label="设备名"]'), null);
-  assert.equal(dialog().querySelector('input[aria-label="被授权账号 ID"]'), null);
-  assert.equal(
-    [...dialog().querySelectorAll("button")].some((b) => ["授权", "撤回", "保存"].includes(b.textContent.trim())),
-    false,
-  );
-  assert.match(dialog().textContent, /不可再转授给其他账号/);
-  assert.match(dialog().querySelector('[role="note"]').textContent, /机器主人 owner9 可见输出/);
+  assert.ok(dialog());
+  assert.match(dialog().textContent, /offline/);
+  assert.ok(dialog().querySelector('input[aria-label="被授权账号 ID"]'));
   await act(async () => {
     backdrop().dispatchEvent(new dom.window.MouseEvent("mousedown", { bubbles: true }));
     backdrop().dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
-    await tick();
-  });
-  assert.equal(dialog(), null);
-
-  // Open offline owned device -> cannot rename, can still share, close via × button
-  const offlineCard = findCard("Linux Box");
-  assert.ok(offlineCard.classList.contains("is-offline"));
-  await act(async () => {
-    offlineCard.click();
-    await tick();
-  });
-  assert.equal(dialog().querySelector('input[aria-label="设备名"]'), null);
-  assert.match(dialog().textContent, /设备当前离线，暂不支持改名/);
-  assert.ok(dialog().querySelector('input[aria-label="被授权账号 ID"]'));
-  await act(async () => {
-    dialog().querySelector('button[aria-label="关闭弹窗"]').click();
     await tick();
   });
   assert.equal(dialog(), null);
