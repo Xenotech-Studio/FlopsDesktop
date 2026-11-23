@@ -399,18 +399,62 @@ test("Desktop DeviceManagementPanel: card body does not open modal; inline renam
   assert.ok(dialog());
   assert.equal(escClaims.active, 1);
   assert.equal(document.activeElement, dialog());
-  // Modal is dedicated to sharing (no rename input or skills list inside)
+  // Modal is dedicated to sharing: title "<name>’s Sharing", no yellow notice block, non-clickable circle-i info tooltip
+  assert.equal(dialog().querySelector(".device-share-modal-title").textContent, "Steven-Workstation’s Sharing");
+  assert.equal(dialog().querySelector(".device-share-notice"), null);
   assert.equal(dialog().querySelector('input[aria-label="设备名"]'), null);
   assert.ok(dialog().querySelector('input[aria-label="被授权账号 ID"]'));
 
-  // Tab trap wraps inside share modal
-  const focusables = [...dialog().querySelectorAll("button:not(:disabled), input:not(:disabled)")];
+  const infoTrigger = dialog().querySelector(".device-share-info-trigger");
+  assert.ok(infoTrigger);
+  assert.equal(infoTrigger.tagName, "SPAN");
+  assert.equal(infoTrigger.getAttribute("role"), null);
+  assert.equal(infoTrigger.tabIndex, 0);
+  // Hovering info icon opens full verbatim explanation tooltip; clicking it does nothing
+  await act(async () => {
+    infoTrigger.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true }));
+    infoTrigger.dispatchEvent(new dom.window.MouseEvent("mouseenter", { bubbles: false }));
+    infoTrigger.click();
+    await tick();
+  });
+  const hoverTooltip = document.querySelector('[role="tooltip"].device-share-info-tooltip-panel');
+  assert.ok(hoverTooltip);
+  assert.equal(
+    hoverTooltip.textContent,
+    "被授权的账号可以像操作自己的设备一样操作这台机器（浏览器能力暂不共享），不能再转授；你可以随时撤回。 共享执行端上运行的命令、文件和输出对机器主人可见；加密对话在这台机器上跑后台任务时，该对话的解密密钥会临时保存在这台机器上（仅该对话，不含账号主密钥），机器主人有能力获取它，也能修改自己设备上已派发任务的输出和完成状态。",
+  );
+  assert.ok(dialog(), "clicking non-button info icon must not close modal");
+
+  // Keyboard focus opens tooltip with aria-describedby; first Escape closes tooltip without closing modal
+  await act(async () => {
+    infoTrigger.dispatchEvent(new dom.window.MouseEvent("mouseout", { bubbles: true }));
+    infoTrigger.dispatchEvent(new dom.window.MouseEvent("mouseleave", { bubbles: false }));
+    infoTrigger.focus();
+    await tick();
+  });
+  const focusTooltipId = infoTrigger.getAttribute("aria-describedby");
+  assert.ok(focusTooltipId);
+  assert.ok(document.getElementById(focusTooltipId));
+  await act(async () => {
+    document.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await tick();
+  });
+  assert.ok(dialog(), "Escape on focused info tooltip closes tooltip first, keeping modal open");
+  assert.equal(document.querySelector('[role="tooltip"].device-share-info-tooltip-panel'), null);
+
+  // Tab trap wraps inside share modal (includes tabIndex=0 info trigger)
+  const focusables = [...dialog().querySelectorAll('button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])')];
   focusables.at(-1).focus();
   await act(async () => {
     document.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
     await tick();
   });
   assert.equal(document.activeElement, focusables[0]);
+  // Blur info trigger before continuing interactions
+  await act(async () => {
+    focusables.at(-1).focus();
+    await tick();
+  });
 
   // Grant share via Enter -> updates modal list AND card share row count immediately
   const shareInput = dialog().querySelector('input[aria-label="被授权账号 ID"]');
