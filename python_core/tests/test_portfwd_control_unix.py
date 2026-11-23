@@ -7,6 +7,7 @@ import socket
 import stat
 import struct
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict
 
@@ -24,8 +25,16 @@ class _StubManager:
 
 
 @pytest.fixture
-def server(tmp_path: Path):
-    srv = ControlServer(_StubManager(), tmp_path / ".flops-desktop")  # type: ignore[arg-type]
+def short_base():
+    # macOS sockaddr_un.sun_path is only 104 bytes; pytest's descriptive
+    # tmp_path can exceed it before the control code is exercised.
+    with tempfile.TemporaryDirectory(prefix="pf-", dir="/tmp") as raw:
+        yield Path(raw) / "d"
+
+
+@pytest.fixture
+def server(short_base: Path):
+    srv = ControlServer(_StubManager(), short_base)  # type: ignore[arg-type]
     assert srv.start(), srv.error
     yield srv
     srv.stop()
@@ -59,8 +68,8 @@ def test_foreign_uid_peer_is_refused(server: ControlServer, monkeypatch):
         _call(server.endpoint)
 
 
-def test_group_readable_directory_is_rejected(tmp_path: Path):
-    base = tmp_path / ".flops-desktop"
+def test_group_readable_directory_is_rejected(short_base: Path):
+    base = short_base
     (base / "portfwd").mkdir(parents=True)
     os.chmod(base / "portfwd", 0o755)
     srv = ControlServer(_StubManager(), base)  # type: ignore[arg-type]
@@ -70,9 +79,9 @@ def test_group_readable_directory_is_rejected(tmp_path: Path):
     srv.stop()
 
 
-def test_cli_derives_same_endpoint(tmp_path: Path):
+def test_cli_derives_same_endpoint(short_base: Path):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python_cli"))
     import ports_cli
 
-    base = tmp_path / ".flops-desktop"
+    base = short_base
     assert ports_cli.control_endpoint(base) == control_endpoint(base)

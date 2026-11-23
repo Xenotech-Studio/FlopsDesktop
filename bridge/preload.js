@@ -67,6 +67,13 @@ ipcRenderer.on("app:quick-open-command", async (_event, command) => {
 });
 
 contextBridge.exposeInMainWorld("flopsCore", {
+  ports: {
+    status: () => ipcRenderer.invoke("core:ports:control", { op: "status" }),
+    remoteList: () => ipcRenderer.invoke("core:ports:control", { op: "remote_ls" }),
+    exportPort: payload => ipcRenderer.invoke("core:ports:control", { op: "export", ...payload }),
+    importPort: payload => ipcRenderer.invoke("core:ports:control", { op: "import", ...payload }),
+    stop: payload => ipcRenderer.invoke("core:ports:control", { op: "revoke", ...payload }),
+  },
   networkGet: () => ipcRenderer.invoke('core:network:get'),
   networkSet: (value) => ipcRenderer.invoke('core:network:set', value),
   networkRestart: () => ipcRenderer.invoke('core:network:restart'),

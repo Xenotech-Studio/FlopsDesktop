@@ -20,6 +20,22 @@ if __name__ == "__main__":
         from python_core.executor.cli_models import main as catalog_main
         catalog_main(sys.argv[2:])
         raise SystemExit(0)
+    # Trusted desktop one-shot client.  It reuses python_cli's verified Unix
+    # peer-owner / Windows SID + server-process-SID checks and never starts the
+    # HTTP runtime or a second Core.
+    if sys.argv[1:2] == ["--port-control"]:
+        import json
+        from python_cli.ports_cli import ControlError, call
+        try:
+            request = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+            op = str(request.pop("op", ""))
+            result = call(op, **request)
+            print(json.dumps({"ok": True, "result": result}, separators=(",", ":")))
+        except ControlError as exc:
+            print(json.dumps({"ok": False, "error": exc.code, "message": exc.message}, separators=(",", ":")))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": "bad_request", "message": type(exc).__name__}, separators=(",", ":")))
+        raise SystemExit(0)
     from python_core.shared.service.server import parse_args, run_server
     host_arg, port_arg = parse_args()
     print("CORE_RUNTIME_ENTRY", file=sys.stderr, flush=True)

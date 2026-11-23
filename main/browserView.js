@@ -4002,7 +4002,7 @@ function syncableWindow(win) {
   // Shared-tab v2 is stored through its own contract. Never mirror its local
   // instance into v1 /windows/sync, or a stale legacy client could recreate a
   // device-bound substitute for the shared identity.
-  return !!win && !win._awaitingSharedClaim && !win.sharedTabId && win.special !== "newtab" && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
+  return !!win && !win._localOnly && !win._awaitingSharedClaim && !win.sharedTabId && win.special !== "newtab" && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
 }
 
 async function claimSharedPopup(win, { foreground }) {
@@ -4360,7 +4360,7 @@ function popupNavigationOptions({ referrer, postBody }) {
   };
 }
 
-function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner, suppressLegacySync = false,
+function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner, suppressLegacySync = false, localOnly = false,
   sharedTabId = "", sharedGeneration = 0, instanceId = "" }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
@@ -4407,6 +4407,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     title: "",
     passive: !!passive,
     _awaitingSharedClaim: !!suppressLegacySync,
+    _localOnly: !!localOnly,
     createdAt: nowMs(),
     /** 服务端**确认收下**这条记录的时刻（flushSync 拿到 ACK 才写）。0 = 从未同步成功。
      *
@@ -5333,7 +5334,7 @@ async function restoreSession(id, info, conversationId) {
 }
 
 function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title = '', faviconUrls,
-  sharedTabId = '', sharedGeneration = 0, instanceId = '' } = {}) {
+  sharedTabId = '', sharedGeneration = 0, instanceId = '', localOnly = false } = {}) {
   pruneDeadWindows();
   const objId = normalizeObjectId(rawObjectId);
   if (objId && consumedNewtabs(selfExecutorId).has(globalWindowId(objId))) {
@@ -5354,7 +5355,7 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title =
   // legacy id（早期的进程内自增 win-N）：不可复用作 object 身份，分配一个新的。
   // 这里**不做任何服务端清理** —— legacy 记录由一次性脚本
   // backend/scripts/purge_legacy_cobrowser.py 统一清掉，代码里不留常驻清理机制。
-  return createWindow({ ownerConvId, url, passive });
+  return createWindow({ ownerConvId, url, passive, localOnly });
 }
 
 /** 把窗口挂进某对话（owner 或 share）；asShare=false 由调用语义决定（owner 打开 vs 引用）。
@@ -8197,7 +8198,7 @@ async function runCommand(command, a, gkey, ctx) {
       const win = !a.windowId && normalizeUrl(a.url) === homePageUrl()
         ? await createDefaultSession(ownerConvId, a.localFirst === true && ctx.origin === 'user', insertAfter)
         : a.windowId ? await restoreSession(a.windowId, { ownerConvId, url: a.url, title: a.title, faviconUrls: a.faviconUrls }, gkey)
-        : ensureSession(a.windowId, { ownerConvId, url: a.url });
+        : ensureSession(a.windowId, { ownerConvId, url: a.url, localOnly: a.localOnly === true && ctx.origin === 'user' });
       if (!win) return { ok: false, error: 'Window closed during restoration' };
       // origin 决定新标签抢不抢用户前台：人点「＋」/点影子标签/切设备 → 抢（不受跟随开关影响）；
       // agent 的 local_browser_tabs(op=new) → 只动 agent 指针，视图由 execCommand 末尾按跟随决定。

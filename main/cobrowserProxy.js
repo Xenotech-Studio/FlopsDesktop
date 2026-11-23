@@ -22,6 +22,7 @@ const failures = require("./cobrowserProxyFailures").createFailureTracker(() => 
 const {
   FAIL_CLOSED_AUTO_PAC,
   FAIL_CLOSED_MANUAL_PROXY,
+  LOOPBACK_PROXY_BYPASS,
   normalizeOnlinePreference,
   normalizeActiveState,
   emptyActive,
@@ -163,7 +164,11 @@ function proxyConfigOf(cfg, onlineSnapshot = online) {
       return { config: { ...FAIL_CLOSED_MANUAL_PROXY }, pac: "" };
     }
     return {
-      config: { proxyRules: manualProxyRulesForSource(chosen), proxyBypassRules: "<local>" },
+      // Chromium's <local> token covers hostnames without dots, but not every
+      // loopback IP/IPv6 WebSocket form. Imported development pages must keep
+      // both HTTP and HMR WS on the trusted local listener instead of sending
+      // either leg to a business proxy.
+      config: { proxyRules: manualProxyRulesForSource(chosen), proxyBypassRules: LOOPBACK_PROXY_BYPASS },
       pac: "",
     };
   }

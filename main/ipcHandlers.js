@@ -7,6 +7,7 @@ const { screen, dialog, BrowserWindow, nativeTheme } = require("electron");
 const { createAgentReadRequests } = require("./agentReadRequests");
 const quickOpenGlobal = require("./quickOpenGlobalShortcut");
 const { createDownloadManager } = require("./downloadManager");
+const portForwardControl = require("./portForwardControl");
 
 function registerIpcHandlers(opts) {
   const {
@@ -53,6 +54,15 @@ function registerIpcHandlers(opts) {
   const startCoreServiceFromUi = runtime.startCoreServiceFromUi.bind(runtime);
   const restartCoreServiceFromUi = runtime.restartCoreServiceFromUi.bind(runtime);
   const stopCoreServiceFromUi = runtime.stopCoreServiceFromUi.bind(runtime);
+
+  const trustedMainFrame = event => {
+    const win = getMainWindow();
+    return Boolean(win && event.sender === win.webContents && event.senderFrame === event.sender.mainFrame);
+  };
+  ipcMain.handle("core:ports:control", (event, payload) => {
+    if (!trustedMainFrame(event)) return { ok: false, error: "forbidden" };
+    return portForwardControl.request(payload, 5000, runtime.getRuntimeLaunchTarget());
+  });
 
   /** composer 性能诊断用：GPU 子进程本次运行里崩溃/异常退出过几次（main.js 顶部强制
    *  ignore-gpu-blocklist 后，机器本身驱动有问题时更容易撞上——崩溃后 Chromium 会话内自动

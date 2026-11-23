@@ -140,7 +140,10 @@ def connection_owner(local_port: int, remote_port: int) -> str:
             return "unknown"
         return "mine" if all(uid == os.getuid() for uid in owned) else "foreign"
     # lsof 按端口取到的是这条连接两端（以及同端口上其它连接）的进程：粒度更粗，只会多拒不会多放。
-    uids = _lsof_uids([f"-iTCP:{local_port}", "-sTCP:ESTABLISHED"])
+    # 客户端可能在 accept 后、属主查询前已经 shutdown(SHUT_WR)，此时连接会进入
+    # FIN_WAIT/CLOSE_WAIT 而不再属于 ESTABLISHED。仍按客户端临时端口精确查询，
+    # 但不按 TCP 状态过滤；查不到继续返回 unknown 并默认拒绝。
+    uids = _lsof_uids([f"-iTCP:{local_port}"])
     if not uids:
         return "unknown"
     return "mine" if all(uid == os.getuid() for uid in uids) else "foreign"

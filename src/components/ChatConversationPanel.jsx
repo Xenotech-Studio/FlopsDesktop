@@ -85,6 +85,7 @@ import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, ma
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CoplannerPane from "./CoplannerPane.jsx";
 import CocoderPane from "../cocoder-ui-core/components/CocoderPane.jsx";
+import CocoderPorts from "./CocoderPorts.jsx";
 import CobrowserPane from "./CobrowserPane.jsx";
 import CocoderFileTree from "../cocoder-ui-core/components/CocoderFileTree.jsx";
 import CocoderAddRootModal from "../cocoder-ui-core/components/CocoderAddRootModal.jsx";
@@ -9278,6 +9279,7 @@ function ChatConversationPanel({
             onExpandedChange={handleCocoderExpandedChange}
             paneActive={isActive}
           />
+          <CocoderPorts visible={isActive} />
           <div
             className="cowriter-doc-pane-resize-handle"
             onMouseDown={onCowriterPaneResizeStart}

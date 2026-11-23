@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -167,6 +168,23 @@ def test_import_peer_from_other_same_user_process_is_accepted():
             proc.wait(10)
     finally:
         srv.close()
+
+
+def test_macos_half_closed_import_peer_is_still_owner_checked(monkeypatch):
+    """FIN_WAIT is not ESTABLISHED, but remains attributable by its ephemeral port."""
+    calls = []
+    monkeypatch.setattr(owner.sys, "platform", "darwin")
+    monkeypatch.setattr(owner, "_lsof_uids", lambda args: calls.append(args) or [os.getuid()])
+
+    assert owner.connection_is_mine(49152, 15173) is True
+    assert calls == [["-iTCP:49152"]]
+
+
+def test_macos_unattributable_half_closed_import_peer_remains_denied(monkeypatch):
+    monkeypatch.setattr(owner.sys, "platform", "darwin")
+    monkeypatch.setattr(owner, "_lsof_uids", lambda _args: [])
+
+    assert owner.connection_is_mine(49153, 15173) is False
 
 
 def test_import_listener_binds_loopback_and_detects_conflict():

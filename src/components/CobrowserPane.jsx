@@ -13,7 +13,7 @@ import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiG
 import { isSensitiveCallbackUrl } from "../../main/cobrowserSharedNavigation.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreHorizontal, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig, Volume2, VolumeX } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreHorizontal, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig, Volume2, VolumeX, Cable } from "lucide-react";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
 import { supportsRelayVp9, createRelayVideoDecoder } from "../lib/cobrowserVideo.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
@@ -3582,6 +3582,42 @@ function OrdinaryCobrowserPane({
   /** agent 此刻在**别的**标签上干活（跟随关掉时的常态）。用于把状态药丸说清楚。 */
   const agentElsewhere = !!agentActiveId && !!activeId && agentActiveId !== activeId;
 
+  const [forwardOpenBusy, setForwardOpenBusy] = useState(false);
+  const forwardedDevPage = useMemo(() => {
+    if (!isCross || !activeTab?.url || !crossDeviceId) return null;
+    try {
+      const parsed = new URL(activeTab.url);
+      if (!['localhost', '127.0.0.1', '[::1]', '::1'].includes(parsed.hostname)) return null;
+      const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+      return Number.isInteger(port) && port > 0 ? { parsed, port } : null;
+    } catch (_e) { return null; }
+  }, [isCross, activeTab?.url, crossDeviceId]);
+  const openThroughForward = useCallback(async () => {
+    if (!forwardedDevPage || forwardOpenBusy) return;
+    const ports = typeof window !== 'undefined' ? window.flopsCore?.ports : null;
+    if (!ports) { setCmdError('当前 Desktop 不支持端口转发'); return; }
+    setForwardOpenBusy(true);
+    try {
+      // remoteList is the Core's already-authorized export view.  Match both
+      // source device and port; never treat a remote localhost URL as local.
+      const listed = await ports.remoteList();
+      const match = listed?.ok && Array.isArray(listed.result) ? listed.result.find(row =>
+        String(row?.device_id || '') === String(crossDeviceId) && Number(row?.port) === forwardedDevPage.port) : null;
+      if (!match?.export) { setCmdError('源设备尚未显式导出这个端口，请先在 Cocoder「端口」中创建转发'); return; }
+      const current = await ports.status();
+      const existing = current?.ok && Array.isArray(current.result?.imports) ? current.result.imports.find(row =>
+        String(row?.remote_device || '') === String(crossDeviceId) && Number(row?.remote_port) === forwardedDevPage.port) : null;
+      const imported = existing ? { ok: true, result: existing } : await ports.importPort({ export: match.export });
+      if (!imported?.ok) { setCmdError(imported?.message || '连接转发失败'); return; }
+      const localPort = Number(imported.result?.local_port);
+      if (!Number.isInteger(localPort) || localPort <= 0) { setCmdError('Core 未返回本机转发端口'); return; }
+      const local = new URL(forwardedDevPage.parsed.toString());
+      local.hostname = '127.0.0.1'; local.port = String(localPort);
+      const opened = await browser.command('tab.new', { url: local.toString(), localFirst: true, localOnly: true }, conversationId);
+      if (!opened?.ok) setCmdError(opened?.error || '无法在本机打开转发页面');
+    } finally { setForwardOpenBusy(false); }
+  }, [forwardedDevPage, forwardOpenBusy, crossDeviceId, browser, conversationId]);
+
   const lastActivity = activityLog[0] || null;
   const statusText = useMemo(() => {
     // 用户操作失败优先级最高：它是对刚才那一次点击的直接回应，压过 agent 的状态播报。
@@ -3850,6 +3886,10 @@ function OrdinaryCobrowserPane({
             <Star size={15} strokeWidth={2} fill={bookmarked ? "currentColor" : "none"} />
           </button>
         </form>
+        {forwardedDevPage ? <button type="button" className="cobrowser-control-btn" disabled={forwardOpenBusy}
+          onClick={() => void openThroughForward()} title="仅在点击后按源设备与已授权导出匹配并建立连接">
+          <Cable size={13}/><span>{forwardOpenBusy ? '正在连接…' : '通过转发打开'}</span>
+        </button> : null}
         {/* 「视图跟随 Agent」开关（原来这个位置是「接管 / 交还」）。**它只管视图，不拦 agent**：
             开 = agent 读/查/跳转/开新标签，这一列都跟着切过去；
             关 = 你浏览你的，agent 在后台标签里做它的（新标签在未选中状态打开）。

@@ -14,6 +14,7 @@ const HOSTNAME_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 // Never uses revoked/unapproved cache and never silently falls back to DIRECT.
 const FAIL_CLOSED_AUTO_PAC = 'function FindProxyForURL(url, host) {\n  return "PROXY 127.0.0.1:1";\n}';
 const FAIL_CLOSED_MANUAL_PROXY = { proxyRules: "http=127.0.0.1:1;https=127.0.0.1:1", proxyBypassRules: "" };
+const LOOPBACK_PROXY_BYPASS = "localhost,127.0.0.1,[::1],<local>";
 
 const jsStr = (s) => JSON.stringify(String(s));
 
@@ -252,6 +253,7 @@ function compileOnlinePreferencePac(preference, { ruleCondition, ruleIsValid }) 
   }
   return [
     "function FindProxyForURL(url, host) {",
+    '  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") return "DIRECT";',
     ...lines,
     `  return ${jsStr(resolveTarget(pref.default_route))};`,
     "}",
@@ -452,6 +454,7 @@ function createOnlineProxyClient({ getAuth, getFetch, timeoutMs = 10000 }) {
 module.exports = {
   FAIL_CLOSED_AUTO_PAC,
   FAIL_CLOSED_MANUAL_PROXY,
+  LOOPBACK_PROXY_BYPASS,
   REVOKED_ACTIVE_PAC: FAIL_CLOSED_AUTO_PAC,
   parseSafeProxyAddress,
   validateSafeHost,
