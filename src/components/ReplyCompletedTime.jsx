@@ -33,7 +33,7 @@ export default function ReplyCompletedTime({ timestamp, nowMs }) {
 
   return (
     <UsageHoverTooltip
-      content={absoluteText}
+      content={`工作完成于：${absoluteText}`}
       className="markdown-reply-completed-time"
       panelClassName="reply-completed-time-tooltip"
       placement="above"

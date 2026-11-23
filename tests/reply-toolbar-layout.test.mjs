@@ -564,6 +564,7 @@ app.whenReady().then(async () => {
       assert.ok(c.hoverTime.tooltip, `${name}: custom tooltip appears immediately on hover`);
       assert.equal(c.hoverTime.tooltip.role, 'tooltip');
       assert.equal(c.hoverTime.tooltip.inBody, true, `${name}: tooltip portaled to document.body`);
+      assert.ok(c.hoverTime.tooltip.text.startsWith('工作完成于：'), `${name}: tooltip has expected prefix (${c.hoverTime.tooltip.text})`);
       assert.ok(c.hoverTime.tooltip.text.includes('5:01'), `${name}: tooltip shows account-timezone time (${c.hoverTime.tooltip.text})`);
       assert.equal(c.hoverTime.full.completedTime.ariaDescribedBy, c.hoverTime.tooltip.id);
       assert.ok(c.hoverTime.tooltip.bottom <= fullTime.top, `${name}: tooltip renders above trigger when space permits`);
@@ -576,7 +577,7 @@ app.whenReady().then(async () => {
       // Historical message (>30d) shows account-timezone date and opens custom tooltip on hover
       assert.ok(rest.history.completedTime, `${name}: historical completed time rendered`);
       assert.ok(c.hoverHistory.tooltip, `${name}: historical message opens custom tooltip on hover`);
-      assert.equal(c.hoverHistory.tooltip.text, rest.history.completedTime.text);
+      assert.equal(c.hoverHistory.tooltip.text, `工作完成于：${rest.history.completedTime.text}`);
 
       // Keyboard focus opens tooltip immediately, Escape dismisses, blur dismisses
       assert.ok(c.focusTime.tooltip, `${name}: tooltip opens immediately on keyboard focus`);
