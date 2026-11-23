@@ -689,3 +689,105 @@ test("Desktop DeviceManagementPanel guards IME composing Enter, keyCode 229, and
   assert.equal(grantCalls().length, 3);
   assert.equal(grantCalls()[2].userId, "wangwu");
 });
+
+test("Desktop SettingsTab layout wraps heading and sections in .settings-main-inner with full-width devices/agents and centered constrained sections", async (t) => {
+  document.body.innerHTML = '<main id="root"></main>';
+  const escClaims = { active: 0, events: [] };
+  const { SettingsTab } = loadDesktopComponents({ escClaims });
+  const root = createRoot(document.getElementById("root"));
+  const { coreApi } = createCoreApi();
+  const runtimeSnapshot = { device: { device_id: "dev-local", device_name: "MacBook Pro" } };
+  const runtimeInfoStore = {
+    subscribe: () => () => {},
+    getSnapshot: () => runtimeSnapshot,
+  };
+
+  t.after(async () => {
+    await act(async () => root.unmount());
+    document.body.innerHTML = "";
+  });
+
+  const allSections = [
+    "general",
+    "models",
+    "usage",
+    "agents",
+    "deskPet",
+    "devices",
+    "skills",
+    "shortcuts",
+    "account",
+    "updates",
+    "executor",
+  ];
+
+  for (const sectionId of allSections) {
+    await act(async () => {
+      root.render(
+        React.createElement(SettingsTab, {
+          coreApi,
+          activeSection: sectionId,
+          onSectionChange: () => {},
+          runtimeInfoStore,
+          runtimeUp: true,
+          executorWorkspaceRoot: "/Users/steven/work",
+          session: { user_id: "steven", device_id: "dev-local" },
+          startupSetting: { enabled: false, supported: true },
+          windowCloseBehavior: { minimizeToTray: true, supported: true },
+          quickOpenGlobalShortcut: { accelerator: "CommandOrControl+Shift+Space", enabled: true },
+          appIcon: { appIcon: "default" },
+          appIconOptions: [{ id: "default", label: "默认" }],
+          appearanceMode: "system",
+          allowlistSelectedIds: new Set(),
+          allowlistProviderKeys: new Set(),
+          allowlistProvidersExpanded: {},
+          appVersion: "0.2.50",
+          updateStatus: "idle",
+          versionHistory: [],
+          changelogByVersion: {},
+        }),
+      );
+      await tick();
+    });
+
+    const main = document.querySelector(".settings-main");
+    assert.ok(main, `section ${sectionId} renders .settings-main`);
+    assert.equal(main.getAttribute("data-settings-section"), sectionId);
+    assert.ok(main.classList.contains(`settings-main--section-${sectionId}`));
+    assert.equal(main.classList.contains("settings-main--agents"), sectionId === "agents");
+    assert.equal(main.classList.contains("settings-main--devices"), sectionId === "devices");
+
+    const inner = main.querySelector(":scope > .settings-main-inner");
+    assert.ok(inner, `section ${sectionId} renders .settings-main-inner directly inside .settings-main`);
+    assert.ok(inner.querySelector(":scope > .settings-main-heading-row"), `section ${sectionId} heading is inside .settings-main-inner`);
+    assert.ok(inner.querySelector(":scope > .settings-sections"), `section ${sectionId} sections are inside .settings-main-inner`);
+  }
+
+  // Verify CSS layout contract in app.css
+  const css = fs.readFileSync(path.join(base, "src/app.css"), "utf8");
+  const ruleBody = (selectorPattern) => {
+    const m = css.match(new RegExp(`${selectorPattern}\\s*\\{([^}]*)\\}`));
+    assert.ok(m, `expected CSS rule matching ${selectorPattern}`);
+    return m[1];
+  };
+
+  assert.match(ruleBody("\\.settings-main"), /overflow-x:\s*hidden/);
+  const innerRule = ruleBody("\\.settings-main-inner");
+  assert.match(innerRule, /margin-inline:\s*auto/);
+  assert.match(innerRule, /max-width:\s*var\(--settings-content-max-width/);
+
+  assert.match(ruleBody("\\.settings-main--agents\\s+\\.settings-main-inner"), /--settings-content-max-width:\s*none/);
+  assert.match(ruleBody("\\.settings-main--devices\\s+\\.settings-main-inner"), /--settings-content-max-width:\s*none/);
+
+  for (const constrained of ["general", "models", "usage", "deskPet", "skills", "shortcuts", "account", "updates", "executor"]) {
+    assert.match(
+      css,
+      new RegExp(`\\.settings-main--section-${constrained}\\s+\\.settings-main-inner[\\s\\S]*?--settings-content-max-width:\\s*\\d+px`),
+      `section ${constrained} must define an explicit --settings-content-max-width`,
+    );
+  }
+
+  const sectionsRule = ruleBody("\\.settings-sections");
+  assert.match(sectionsRule, /max-width:\s*none/);
+  assert.doesNotMatch(sectionsRule, /max-width:\s*600px/);
+});

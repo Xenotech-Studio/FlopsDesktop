@@ -770,7 +770,11 @@ export default function SettingsTab({
           </ul>
         </div>
       </nav>
-      <div className={`settings-main${activeSection === "agents" ? " settings-main--agents" : ""}${activeSection === "devices" ? " settings-main--devices" : ""}`}>
+      <div
+        className={`settings-main settings-main--section-${activeSection}${activeSection === "agents" ? " settings-main--agents" : ""}${activeSection === "devices" ? " settings-main--devices" : ""}`}
+        data-settings-section={activeSection}
+      >
+        <div className="settings-main-inner">
         {activeSectionLabel ? (
           <div className="settings-main-heading-row">
             <h2 className="settings-main-section-heading">{activeSectionLabel}</h2>
@@ -2480,6 +2484,7 @@ export default function SettingsTab({
               </div>
             </section>
           ) : null}
+        </div>
         </div>
         <EditProfileModal
           open={editProfileOpen}
