@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.60",
+    "date": "2026-11-23",
+    "changes": [
+      "随包升级 Core 至 0.2.50，修复 Antigravity 子 agent ACP 断连、异常 stopReason、断连续接与回执序号可靠性"
+    ]
+  },
+  {
     "version": "0.1.59",
     "date": "2026-11-22",
     "changes": [

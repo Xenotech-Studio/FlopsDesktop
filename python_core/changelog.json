@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.50",
+    "date": "2026-11-23",
+    "changes": [
+      "加固 Antigravity ACP 回执判定：区分连接断开与正常覆盖、将取消/拒绝/错误 stopReason 标记为非成功、清理已关闭连接后再续接会话，并保持 turn_sequence 跨重启单调递增"
+    ]
+  },
+  {
     "version": "0.2.49",
     "date": "2026-11-22",
     "changes": [
