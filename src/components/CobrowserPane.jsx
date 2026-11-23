@@ -1247,7 +1247,20 @@ function OrdinaryCobrowserPane({
   // 图标状态：直连灰、走代理蓝、自动切换蓝（都算"代理在起作用"）
   const proxyMode = proxyState.mode || "direct";
   const proxyOn = proxyMode !== "direct";
-  const proxyModeLabel = proxyMode === "proxy" ? "走代理" : proxyMode === "auto" ? "自动切换" : "直接连接";
+  const proxyActiveStatus = proxyState.online?.active?.status || "none";
+  const proxyActiveName = proxyState.online?.active?.preference?.name || "";
+  const proxyModeLabel =
+    proxyMode === "proxy"
+      ? "走代理"
+      : proxyMode === "auto"
+        ? proxyActiveStatus === "revoked" || proxyActiveStatus === "deleted"
+          ? "自动切换（共享方案已失效，点此恢复）"
+          : proxyActiveStatus === "approval_required"
+            ? "自动切换（共享方案代理地址变更待确认）"
+            : proxyActiveName
+              ? `自动切换（${proxyActiveName}）`
+              : "自动切换"
+        : "直接连接";
   const chromeToggleViewport = useCallback((btnRef) => {
     const surfaceEl = viewportWrapRef.current || anchorRef.current;
     let anchorX = null;
@@ -2644,9 +2657,14 @@ function OrdinaryCobrowserPane({
   useEffect(() => {
     if (!browser || typeof browser.identify !== "function" || !localDeviceId) return;
     try {
-      browser.identify(localDeviceId, String(session?.server_base_url || ""), String(session?.access_token || ""));
+      browser.identify(
+        localDeviceId,
+        String(session?.server_base_url || ""),
+        String(session?.access_token || ""),
+        String(session?.user_id || ""),
+      );
     } catch (_e) {}
-  }, [browser, localDeviceId, session?.server_base_url, session?.access_token]);
+  }, [browser, localDeviceId, session?.server_base_url, session?.access_token, session?.user_id]);
 
   // UI 消费者引用计数：挂载 +1、卸载 -1，供主进程 GC 判定不回收有 UI 的对话。
   useEffect(() => {

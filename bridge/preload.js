@@ -160,10 +160,10 @@ contextBridge.exposeInMainWorld("flopsCore", {
     /** 客观归属：注入本机 executor id，供窗口资源标注 executorId + 跨机检测。
      *  同时注入服务端同步凭据（主进程自身没有用户 token）：窗口注册表的元数据据此镜像到服务器，
      *  实现跨设备可见与重启后恢复。凭据变化（登录/刷新 token）时重新调用即可。 */
-    identify: (executorId, serverBaseUrl, accessToken) =>
+    identify: (executorId, serverBaseUrl, accessToken, userId) =>
       ipcRenderer.invoke("browser:command", {
         command: "env.identify",
-        args: { executorId, serverBaseUrl, accessToken },
+        args: { executorId, serverBaseUrl, accessToken, ...(userId ? { userId } : {}) },
       }),
     /** 双向查：对话→窗口。 */
     windowsForConversation: (conversationId) =>
@@ -605,6 +605,20 @@ contextBridge.exposeInMainWorld("cobrowserProxy", {
   resolve: (url) => ipcRenderer.invoke("cobrowserProxy:resolve", { url }),
   /** 当前生效的 PAC 源码（auto 模式的编译结果，设置页可预览）。 */
   currentPac: () => ipcRenderer.invoke("cobrowserProxy:currentPac"),
+  /** 注入/清除服务端在线方案鉴权（仅主窗口渲染层在登录/登出/切号时调用）。 */
+  setAuth: (payload) => ipcRenderer.invoke("cobrowserProxy:setAuth", payload || {}),
+  sync: (payload) => ipcRenderer.invoke("cobrowserProxy:sync", payload || {}),
+  createPreference: (payload) => ipcRenderer.invoke("cobrowserProxy:createPreference", payload || {}),
+  updatePreference: (id, data) => ipcRenderer.invoke("cobrowserProxy:updatePreference", { id, data }),
+  deletePreference: (id) => ipcRenderer.invoke("cobrowserProxy:deletePreference", { id }),
+  listTokens: (id) => ipcRenderer.invoke("cobrowserProxy:listTokens", { id }),
+  createToken: (id, label) => ipcRenderer.invoke("cobrowserProxy:createToken", { id, label }),
+  revokeToken: (id, tokenId) => ipcRenderer.invoke("cobrowserProxy:revokeToken", { id, tokenId }),
+  previewShare: (payload) => ipcRenderer.invoke("cobrowserProxy:previewShare", payload || {}),
+  activatePreference: (payload) => ipcRenderer.invoke("cobrowserProxy:activatePreference", payload || {}),
+  approveActiveAddresses: (payload) => ipcRenderer.invoke("cobrowserProxy:approveActiveAddresses", payload || {}),
+  deactivatePreference: () => ipcRenderer.invoke("cobrowserProxy:deactivatePreference"),
+  importLocalToNewPreference: (payload) => ipcRenderer.invoke("cobrowserProxy:importLocalToNewPreference", payload || {}),
 });
 
 // ── window.cobrowserDevice：设备模拟工具条的桥 ─────────────────────────────────// ── window.cobrowserDevice：设备模拟工具条的桥 ─────────────────────────────────

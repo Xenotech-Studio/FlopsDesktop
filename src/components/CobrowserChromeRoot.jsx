@@ -128,7 +128,10 @@ const CSS = `
 .cbchrome-proxy .kind { color: var(--cbchrome-muted); font-size: 11px; }
 .cbchrome-domain-choice { min-width: 0; display: flex; align-items: center; gap: 8px; padding: 6px 12px; }
 .cbchrome-domain-choice span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cbchrome-domain-choice select { flex: 0 1 auto; min-width: 0; max-width: 98px; border: 0; border-radius: 6px; padding: 5px; color: inherit; background: var(--cbchrome-bg-muted); }
+.cbchrome-domain-choice select { flex: 0 1 auto; min-width: 0; max-width: 118px; border: 0; border-radius: 6px; padding: 5px; color: inherit; background: var(--cbchrome-bg-muted); }
+.cbchrome-proxy-alert { margin: 4px 6px; padding: 8px 10px; border-radius: 8px; background: rgba(180, 35, 24, 0.1); color: #b42318; font-size: 11px; line-height: 1.45; }
+.cbchrome-proxy-alert button { margin-top: 6px; padding: 4px 8px; border: 1px solid rgba(180, 35, 24, 0.35); border-radius: 6px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+@media (prefers-color-scheme: dark) { .cbchrome-proxy-alert { background: rgba(242, 139, 130, 0.14); color: #f28b82; } }
 .cbchrome-proxy-failures { width: calc(100% - 56px); padding: 16px; display: flex; flex-direction: column; gap: 12px; max-height: calc(100vh - 56px); box-sizing: border-box; overflow: auto; }
 .cbchrome-proxy-failures h3 { margin: 0; font-size: 15px; }
 .cbchrome-proxy-failures p { margin: 0; font-size: 12px; line-height: 1.5; color: var(--cbchrome-muted); }
@@ -306,10 +309,20 @@ export default function CobrowserChromeRoot() {
   }, [bridge, present?.activeProxyDomain]);
   const serverLabel = proxy.server ? `${proxy.server.protocol === "socks5" ? "socks5" : "http"} ${proxy.server.host}:${proxy.server.port}` : "";
   const proxyFailureCount = (proxy.failures || []).reduce((sum, row) => sum + Math.max(0, Number(row.count) || 0), 0);
+  const effectiveAuto = proxy.effectiveAuto || { kind: "local", readonly: false, sources: [{ id: "proxy", name: "proxy" }], rules: [] };
+  const activeOnline = proxy.online?.active || { status: "none" };
+  const autoKindLabel =
+    effectiveAuto.kind === "online_revoked"
+      ? "方案已失效"
+      : effectiveAuto.kind === "online_approval_required"
+        ? "地址变更待确认"
+        : effectiveAuto.kind === "online_active"
+          ? `${effectiveAuto.readonly ? "共享:" : "方案:"}${effectiveAuto.name}`
+          : "本机规则";
   const PROXY_MODES = [
     { id: "direct", label: "直连连接", kind: "" },
     { id: "proxy", label: "走代理", kind: serverLabel },
-    { id: "auto", label: "自动切换", kind: "按规则" },
+    { id: "auto", label: "自动切换", kind: autoKindLabel },
   ];
 
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
@@ -526,8 +539,52 @@ export default function CobrowserChromeRoot() {
               <span className="kind">{m.kind}</span>
             </button>
           ))}
+          {["revoked", "deleted", "approval_required"].includes(activeOnline.status) ? (
+            <div className="cbchrome-proxy-alert" role="alert">
+              <div>
+                {activeOnline.status === "deleted"
+                  ? "已激活的共享方案已被所有者删除，已停用旧缓存且未切直连。"
+                  : activeOnline.status === "approval_required"
+                    ? "共享方案的实际代理地址已变更，未经确认不会使用新地址（未切直连）。"
+                    : "已激活的共享方案口令已被撤销，已停用旧缓存且未切直连。"}
+              </div>
+              <button type="button" onClick={() => openSettings("proxy")}>
+                {activeOnline.status === "approval_required" ? "打开设置确认…" : "打开设置恢复…"}
+              </button>
+            </div>
+          ) : null}
           {!!proxy.failures?.length && <button className="cbchrome-item" onClick={() => bridge?.setMode?.('proxyFailures')}>{proxyFailureCount} 个资源加载失败</button>}
-          {proxy.mode === 'auto' && present.activeProxyDomain && <label className="cbchrome-domain-choice"><span title={present.activeProxyDomain.domain}>当前域名: {present.activeProxyDomain.domain}</span><select aria-label={`当前域名 ${present.activeProxyDomain.domain}`} value={proxy.rules.find(r => r.type === 'host' && r.pattern === present.activeProxyDomain.pattern)?.action || ''} onChange={e => { if (e.target.value) void pickCurrentDomain(e.target.value); }}><option value="" disabled>选择…</option><option value="direct">直连</option><option value="proxy">走代理</option></select></label>}
+          {proxy.mode === 'auto' && present.activeProxyDomain && !["online_revoked", "online_approval_required"].includes(effectiveAuto.kind) ? (
+            effectiveAuto.kind === "online_active" && effectiveAuto.readonly ? (
+              <div className="cbchrome-domain-choice" title="只读共享方案不可修改原规则">
+                <span>当前域名: {present.activeProxyDomain.domain}</span>
+                <span className="kind">只读共享</span>
+              </div>
+            ) : (
+              <label className="cbchrome-domain-choice">
+                <span title={present.activeProxyDomain.domain}>当前域名: {present.activeProxyDomain.domain}</span>
+                <select
+                  aria-label={`当前域名 ${present.activeProxyDomain.domain}`}
+                  value={
+                    effectiveAuto.kind === "online_active"
+                      ? (effectiveAuto.rules || []).find((r) => r.type === "host" && r.pattern === present.activeProxyDomain.pattern)?.target || ""
+                      : (proxy.rules || []).find((r) => r.type === "host" && r.pattern === present.activeProxyDomain.pattern)?.action || ""
+                  }
+                  onChange={(e) => {
+                    if (e.target.value) void pickCurrentDomain(e.target.value);
+                  }}
+                >
+                  <option value="" disabled>选择…</option>
+                  <option value="direct">直连</option>
+                  {effectiveAuto.kind === "online_active"
+                    ? (effectiveAuto.sources || []).map((s) => (
+                        <option key={s.id} value={s.id}>{s.name}</option>
+                      ))
+                    : <option value="proxy">走代理</option>}
+                </select>
+              </label>
+            )
+          ) : null}
           <div className="cbchrome-sep" />
           <button type="button" className="cbchrome-item" onClick={() => openSettings("proxy")}>
             设置…

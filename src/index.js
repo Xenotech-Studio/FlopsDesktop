@@ -449,6 +449,20 @@ function App() {
     setDesktopApiContext({ base, headers });
   }, [session?.server_base_url, session?.access_token, session?.device_id]);
 
+  // 同步当前登录态给主进程 cobrowserProxy（退出/切号会立即清空在线方案缓存，绝不串账号）。
+  useEffect(() => {
+    try {
+      void window.cobrowserProxy?.setAuth?.({
+        userId: String(session?.user_id || "").trim(),
+        serverBaseUrl: String(session?.server_base_url || "").trim(),
+        accessToken: String(session?.access_token || "").trim(),
+        deviceId: String(session?.device_id || "").trim(),
+      });
+    } catch {
+      /* ignore */
+    }
+  }, [session?.user_id, session?.server_base_url, session?.access_token, session?.device_id]);
+
   /** macOS hiddenInset / Win frameless：顶栏布局类名 */
   useLayoutEffect(() => {
     const core = typeof window !== "undefined" ? window.flopsCore : null;
@@ -1428,6 +1442,15 @@ function App() {
         if (!id) return;
         try {
           window.dispatchEvent(new CustomEvent("flopsInboxCobrowserSharedTabsChanged", { detail: { conversationId: id } }));
+        } catch {
+          /* ignore */
+        }
+      } else if (ev.type === "cobrowser_proxy_preference_changed") {
+        try {
+          void window.cobrowserProxy?.sync?.({
+            reason: String(ev.reason || "sse"),
+            preferenceId: String(ev.preference_id || ""),
+          });
         } catch {
           /* ignore */
         }

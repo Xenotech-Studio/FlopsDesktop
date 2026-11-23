@@ -3431,7 +3431,8 @@ function chromeBoundsFor(rect, mode) {
   const failureRows = proxyState.failures.length;
   const active = activeWindowOf(chromeView.gkey || "");
   const hasCurrentDomain = proxyState.mode === "auto" && !!failureDomain(activeWindowUrl(active));
-  const desiredH = mode === "proxyFailures" ? (w < 360 ? 340 : 260) + Math.min(6, failureRows) * 32 : mode === "proxy" ? CHROME_PROXY_H + (failureRows ? 30 : 0) + (hasCurrentDomain ? 40 : 0) : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
+  const proxyRevoked = ["revoked", "deleted", "approval_required"].includes(proxyState.online?.active?.status || "");
+  const desiredH = mode === "proxyFailures" ? (w < 360 ? 340 : 260) + Math.min(6, failureRows) * 32 : mode === "proxy" ? CHROME_PROXY_H + (proxyRevoked ? 76 : 0) + (failureRows ? 30 : 0) + (hasCurrentDomain ? 40 : 0) : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
   const h = Math.min(desiredH, rect.height);
   // 代理下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
   const anchor = ["proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
@@ -9039,6 +9040,12 @@ async function runCommand(command, a, gkey, ctx) {
       // 服务端同步凭据随身份一起注入（主进程自身没有用户 token）。渲染层在登录/换 token 时重注入。
       if (a.serverBaseUrl != null) serverSync.baseUrl = String(a.serverBaseUrl || "").trim();
       if (a.accessToken != null) serverSync.token = String(a.accessToken || "").trim();
+      void cobrowserProxy.setAuth({
+        userId: a.userId != null ? String(a.userId || "").trim() : "",
+        serverBaseUrl: serverSync.baseUrl,
+        accessToken: serverSync.token,
+        deviceId: selfExecutorId || "",
+      });
       // 首次拿到完整凭据 → 把已存在的窗口补报一次（凭据到位前创建的窗口没能上报）。
       // 注意这里**只能补报，不能反向对账**（"我这儿只有这些，其余请删掉"）：新进程的 windows
       // 才刚开始填，那么做会把上一次会话留下的记录全删光，而那正是「重启可恢复」要读的东西。

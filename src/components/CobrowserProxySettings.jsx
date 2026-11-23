@@ -1,34 +1,28 @@
-import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 
 /**
- * 内建浏览器「代理」设置页（浏览器设置弹窗的一页）。
+ * 内建浏览器「代理」设置页（浏览器设置弹窗的一页，原位适配在线 Auto 方案）。
  *
- * 形态照 ZeroOmega：**一台代理服务器 + 三种模式**。
- *   · 代理服务器：主机 / 端口 / 协议 / 可选用户名密码（默认 127.0.0.1:7890）
- *   · 模式：直连 / 走代理 / 自动切换
- *   · 自动切换：一张规则表（匹配式 + 走代理/直连），都不命中走 fallback
- * 早先一版做成了"若干情景各配各的代理"，被用户指出过度设计 —— 现实里代理就一台，切的只是走不走。
- *
- * 为什么是自研而不是装 SwitchyOmega：实测 ZeroOmega 3.5.1 在我们这版 Electron 上开机自检就失败
- * （没有 chrome.proxy）。Electron 的 session.setProxy 是一级 API，三种模式实测全通。
- *
- * 真源在主进程 main/cobrowserProxy.js（模型、规则表→PAC、下发到 persist:flopsbrowser），这里只
- * 负责编辑。作用范围是整条分区 = 本机所有 cobrowser 页面（代理是 session 级的）。
- *
- * 编辑即保存：这一页没有「保存」按钮 —— 任何改动都会在防抖后自动 cobrowserProxy.save 并立即生效，
- * 底下只有一行状态（保存中… / 已自动保存 ✓）。用户实测过"编辑完直接关窗口、重开就没了"，靠"记得点保存"
- * 不现实；而既然每次改动都已经生效了，再放一颗「应用」按钮反而让人疑惑它还要应用什么。
+ * 严格分离两层状态：
+ *   1. 本机运行态（settings.json，绝不上传/不同步）：
+ *      - 运行模式：直连 / 走代理（手动） / 自动切换（Auto）
+ *      - 本机手动代理服务器（含本机可选用户名密码，凭据绝不上传到在线方案）
+ *      - 本机旧 Auto 规则与 fallback（保留不丢，不偷偷上传，仅提供显式导入）
+ *   2. 在线 Auto 方案（独立表 cobrowser_proxy_preference，联机同步、按账号严格隔离）：
+ *      - 多套可命名方案，每个账号在线只激活一套（激活关系与方案分离，绝不存运行模式）
+ *      - 方案仅存：Auto 默认路由 + 域名策略 + 该方案的命名代理来源（稳定 ID 引用，改名不破规则）
+ *      - 分享：方案 ID + 多个独立高熵口令（仅创建时回显，服务端仅存散列），实时只读，不可改原方案/转授
+ *      - 失权恢复：口令撤销或原方案删除后 fail-closed，不沿用失权缓存、不静默切直连，可在此随时恢复
  */
 
 const api = () => (typeof window !== "undefined" ? window.cobrowserProxy : null) || null;
 
 const MODES = [
-  { id: "direct", label: "直接连接", hint: "完全不走代理" },
-  { id: "proxy", label: "走代理", hint: "全部请求都走上面那台代理" },
-  { id: "auto", label: "自动切换", hint: "按下面的规则表决定；都不命中走 fallback" },
+  { id: "direct", label: "直接连接", hint: "完全不走代理（仅本机模式，不同步）" },
+  { id: "proxy", label: "走代理", hint: "全部请求走下方本机手动代理（仅本机模式，不同步）" },
+  { id: "auto", label: "自动切换", hint: "优先按已激活的在线 Auto 方案分流；未激活时使用本机旧规则" },
 ];
 
-/** 规则种类：与 SwitchyOmega 的条件类型一一对应。 */
 const RULE_TYPES = [
   { id: "host", label: "主机通配", placeholder: "*.example.com", tip: "*.a.com 含主域；**.a.com 只含子域；不带 * 为精确主机名" },
   { id: "url", label: "URL 通配", placeholder: "http://*.example.com/path/*", tip: "对整个 URL 通配，协议要写对" },
@@ -37,16 +31,13 @@ const RULE_TYPES = [
   { id: "keyword", label: "关键词", placeholder: "kw:doubleclick", tip: "URL 含该子串，且只匹配 http（SwitchyOmega 定义）" },
 ];
 
-const emptyRule = () => ({ type: "host", pattern: "", action: "proxy" });
+const emptyLocalRule = () => ({ type: "host", pattern: "", action: "proxy" });
+const makeSourceId = () => `src_${Math.random().toString(16).slice(2, 10)}${Date.now().toString(16).slice(-4)}`;
 
-/** 自动保存的防抖。打字（主机 / 端口 / 用户名 / 匹配式）攒 TYPE_MS 再存，一次连续输入只存一次；
- *  单击类改动（模式 / 规则增删挪 / 各下拉）攒 QUICK_MS —— 连点几下 ↑ 也只存一次，人感觉不到延迟。 */
 const TYPE_MS = 500;
 const QUICK_MS = 150;
 
-/** 会被自动保存盯着的字段的指纹；密码不在里面（见下）。
- *  匹配式为空的规则行不算数（保存时也会被滤掉）：点「+ 添加规则」只是多了个空行，不值得存一次。 */
-const fingerprint = (o) =>
+const localFingerprint = (o) =>
   JSON.stringify({
     host: String(o.server.host || ""),
     port: String(o.server.port || ""),
@@ -59,75 +50,196 @@ const fingerprint = (o) =>
     fallback: o.fallback,
   });
 
+const schemeFingerprint = (d) =>
+  !d
+    ? ""
+    : JSON.stringify({
+        id: d.id || "",
+        name: String(d.name || "").trim(),
+        default_route: d.default_route || "direct",
+        sources: (d.sources || []).map((s) => [s.id, String(s.name || "").trim(), s.protocol || "http", String(s.host || "").trim(), String(s.port || "")]),
+        rules: (d.rules || [])
+          .filter((r) => r.pattern && r.pattern.trim())
+          .map((r) => [r.type || "host", r.pattern.trim(), r.target || "direct"]),
+      });
+
 const STATUS_TEXT = {
-  idle: "改动会自动保存并立即生效",
-  pending: "有改动，马上自动保存…",
+  idle: "本机模式与手动代理改动会自动保存并立即生效",
+  pending: "有本机改动，马上自动保存…",
   saving: "保存中…",
-  saved: "已自动保存 ✓ 已生效（当前本机页面自动刷新，表单提交页除外）",
+  saved: "已自动保存 ✓ 已生效",
   error: "保存失败",
 };
 
-/** 外面（CobrowserSettingsModal）在关窗 / 切页前通过这个句柄兜底冲一次：
- *    ref.current.isDirty()  还有没落盘的草稿（含防抖计时中的、密码框里没提交的）
- *    ref.current.save()     跳过防抖立刻存，连密码框一起
- *  正常情况下自动保存早就存完了，这只是关窗恰好撞上防抖窗口时的保险。 */
+function formatTime(ts) {
+  if (!ts) return "";
+  try {
+    return new Date(Number(ts) * 1000).toLocaleString();
+  } catch {
+    return "";
+  }
+}
+
+function sourceDisplayName(sources, targetId) {
+  if (targetId === "direct") return "直连";
+  const found = (sources || []).find((s) => s.id === targetId);
+  return found ? `${found.name} (${found.address})` : targetId;
+}
+
 const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props, ref) {
   const bridge = api();
+
+  // ── 本机配置状态（保留既有形态）──────────────────────────────────────────────
   const [server, setServer] = useState({ host: "127.0.0.1", port: 7890, protocol: "http", auth: undefined });
   const [username, setUsername] = useState("");
-  const [password, setPassword] = useState(""); // 空串 = 不改
+  const [password, setPassword] = useState("");
   const [clearPassword, setClearPassword] = useState(false);
   const [mode, setMode] = useState("direct");
   const [rules, setRules] = useState([]);
   const [fallback, setFallback] = useState("direct");
   const [buttonEnabled, setButtonEnabled] = useState(false);
-  const [status, setStatus] = useState("idle"); // idle | pending | saving | saved | error
+  const [status, setStatus] = useState("idle");
   const [msg, setMsg] = useState("");
+  const [showLegacyLocal, setShowLegacyLocal] = useState(false);
+
+  // ── 在线 Auto 方案状态 ──────────────────────────────────────────────────────
+  const [online, setOnline] = useState({
+    connected: false,
+    userId: "",
+    loading: false,
+    syncError: "",
+    owned: [],
+    active: { status: "none", preference: null },
+  });
+  const [selectedId, setSelectedId] = useState(""); // owned preference id OR "__active_shared__"
+  const [draft, setDraft] = useState(null);
+  const [schemeBusy, setSchemeBusy] = useState(false);
+  const [schemeMsg, setSchemeMsg] = useState("");
+  const [schemeError, setSchemeError] = useState("");
+  const [newSchemeName, setNewSchemeName] = useState("");
+  const [showCreateBox, setShowCreateBox] = useState(false);
+  const [showImportLocalBox, setShowImportLocalBox] = useState(false);
+  const [importLocalName, setImportLocalName] = useState("本机导入方案");
+
+  // ── 分享口令管理（仅所有者）──────────────────────────────────────────────────
+  const [showShareMgr, setShowShareMgr] = useState(false);
+  const [tokens, setTokens] = useState([]);
+  const [tokenLabel, setTokenLabel] = useState("");
+  const [tokensBusy, setTokensBusy] = useState(false);
+  const [createdTokenOnce, setCreatedTokenOnce] = useState(null); // { preferenceId, tokenId, label, shareToken }
+  const [copyHint, setCopyHint] = useState("");
+
+  // ── 导入共享方案（预览 + 显式激活）──────────────────────────────────────────
+  const [showShareImport, setShowShareImport] = useState(false);
+  const [shareInputId, setShareInputId] = useState("");
+  const [shareInputToken, setShareInputToken] = useState("");
+  const [sharePreview, setSharePreview] = useState(null); // { preference, notice }
+  const [shareImportBusy, setShareImportBusy] = useState(false);
+  const [shareImportError, setShareImportError] = useState("");
+
+  // ── PAC / 探测工具 ──────────────────────────────────────────────────────────
   const [pac, setPac] = useState("");
   const [showPac, setShowPac] = useState(false);
   const [probeUrl, setProbeUrl] = useState("https://www.google.com/");
   const [probeResult, setProbeResult] = useState("");
 
-  /** 上次从主进程读到 / 存过的那份的指纹；草稿指纹与它不一样就是有没存的改动。 */
   const baselineRef = useRef("");
-  /** 还没从主进程读到真值前，别把初始默认值当成"改动"存回去。 */
   const loadedRef = useRef(false);
   const timerRef = useRef(null);
-  /** 下一次自动保存用的防抖时长；单击类改动把它压到 QUICK_MS，effect 消费后复位。 */
   const delayRef = useRef(TYPE_MS);
-  /** 保存串行化：上一次还没回来就又要存，排队而不是并发（避免旧请求后到把新值盖掉）。 */
   const chainRef = useRef(Promise.resolve(false));
   const inflightRef = useRef(0);
+  const schemeBaselineRef = useRef("");
+  const draftDirtyRef = useRef(false);
+  const selectedIdRef = useRef("");
 
-  const hydrate = useCallback((s) => {
-    if (!s) return;
-    const srv = s.server || {};
-    const user = (srv.auth && srv.auth.username) || "";
-    setServer(srv);
-    setUsername(user);
-    setMode(s.mode || "direct");
-    setRules(Array.isArray(s.rules) ? s.rules : []);
-    setFallback(s.fallback || "direct");
-    setButtonEnabled(!!s.buttonEnabled);
-    baselineRef.current = fingerprint({ server: srv, username: user, mode: s.mode || "direct", rules: s.rules || [], fallback: s.fallback || "direct" });
-    loadedRef.current = true;
+  const applyOnlineSnapshot = useCallback((nextOnline) => {
+    if (!nextOnline) return;
+    setOnline(nextOnline);
+    const owned = Array.isArray(nextOnline.owned) ? nextOnline.owned : [];
+    const active = nextOnline.active || { status: "none", preference: null };
+    const curSel = selectedIdRef.current;
+
+    let nextSel = curSel;
+    const ownedHasCur = owned.some((p) => p.id === curSel);
+    const hasActiveShared = active.status === "active" && active.readonly && active.preference;
+    if (curSel === "__active_shared__" && !hasActiveShared) nextSel = "";
+    else if (curSel && curSel !== "__active_shared__" && !ownedHasCur) nextSel = "";
+
+    if (!nextSel) {
+      if (active.status === "active" && active.is_owner && active.preference) nextSel = active.preference.id;
+      else if (hasActiveShared) nextSel = "__active_shared__";
+      else if (owned.length > 0) nextSel = owned[0].id;
+    }
+    selectedIdRef.current = nextSel;
+    setSelectedId(nextSel);
+
+    if (nextSel && nextSel !== "__active_shared__") {
+      const target = owned.find((p) => p.id === nextSel);
+      if (target && (!draftDirtyRef.current || curSel !== nextSel)) {
+        const cloned = {
+          id: target.id,
+          name: target.name,
+          default_route: target.default_route,
+          sources: (target.sources || []).map((s) => ({ ...s })),
+          rules: (target.rules || []).map((r) => ({ ...r })),
+          revision: target.revision,
+        };
+        setDraft(cloned);
+        schemeBaselineRef.current = schemeFingerprint(cloned);
+      }
+    } else {
+      setDraft(null);
+      schemeBaselineRef.current = "";
+    }
   }, []);
 
-  const draftFp = fingerprint({ server, username, mode, rules, fallback });
-  const dirty = !!password || clearPassword || draftFp !== baselineRef.current;
+  const hydrate = useCallback(
+    (s) => {
+      if (!s) return;
+      const srv = s.server || {};
+      const user = (srv.auth && srv.auth.username) || "";
+      setServer(srv);
+      setUsername(user);
+      setMode(s.mode || "direct");
+      setRules(Array.isArray(s.rules) ? s.rules : []);
+      setFallback(s.fallback || "direct");
+      setButtonEnabled(!!s.buttonEnabled);
+      baselineRef.current = localFingerprint({
+        server: srv,
+        username: user,
+        mode: s.mode || "direct",
+        rules: s.rules || [],
+        fallback: s.fallback || "direct",
+      });
+      loadedRef.current = true;
+      if (s.online) applyOnlineSnapshot(s.online);
+    },
+    [applyOnlineSnapshot],
+  );
+
+  const localDraftFp = localFingerprint({ server, username, mode, rules, fallback });
+  const localDirty = !!password || clearPassword || localDraftFp !== baselineRef.current;
+  const schemeDirty = !!draft && schemeFingerprint(draft) !== schemeBaselineRef.current;
+  draftDirtyRef.current = schemeDirty;
 
   useEffect(() => {
     if (!bridge) return undefined;
     void (async () => {
       try {
-        hydrate(await bridge.getState());
+        const st = await bridge.getState();
+        hydrate(st);
+        if (st?.online?.connected && typeof bridge.sync === "function") {
+          const synced = await bridge.sync({ reason: "settings_open" });
+          if (synced?.state?.online) applyOnlineSnapshot(synced.state.online);
+        }
       } catch (_e) {}
     })();
-    // 别处切了模式这里也要跟着变 —— 那是外面的真值，基线一并更新，别把它当成未保存的草稿。
-    // 但自己的保存回声 / 还有草稿在防抖里时不动：不能让外面的值把正在编辑的草稿盖掉。
     return bridge.onState
       ? bridge.onState((s) => {
-          if (!s || inflightRef.current > 0 || timerRef.current) return;
+          if (!s) return;
+          if (s.online) applyOnlineSnapshot(s.online);
+          if (inflightRef.current > 0 || timerRef.current) return;
           setMode(s.mode || "direct");
           try {
             const b = JSON.parse(baselineRef.current || "{}");
@@ -136,20 +248,18 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
           } catch (_e) {}
         })
       : undefined;
-  }, [bridge, hydrate]);
+  }, [bridge, hydrate, applyOnlineSnapshot]);
 
-  /** 真正发一次 save。withPassword=false 时密码传空串（= 不改）：自动保存只管指纹里的字段，
-   *  密码框里打了一半的内容不会被顺手送出去；密码只在失焦 / 勾「清除密码」/ 关窗兜底时提交。 */
-  const doSave = useCallback(
+  // ── 本机配置自动保存 ────────────────────────────────────────────────────────
+  const doSaveLocal = useCallback(
     async (withPassword) => {
       if (!bridge) return false;
-      const fp = fingerprint({ server, username, mode, rules, fallback });
+      const fp = localFingerprint({ server, username, mode, rules, fallback });
       const prevBaseline = baselineRef.current;
       const pw = withPassword ? (clearPassword ? null : password) : "";
       inflightRef.current += 1;
       setStatus("saving");
       setMsg("");
-      // 先把基线推到这一版：关窗兜底看到的就是"没有没存的"，不会再重复发一次
       baselineRef.current = fp;
       let ok = false;
       try {
@@ -161,7 +271,6 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
         });
         ok = !!(res && res.ok);
         if (res && res.state) {
-          // 不整份 hydrate（会把正在打的字冲掉），只同步主进程才知道的：有没有密码、按钮开关
           const srv = res.state.server || {};
           setServer((cur) => ({ ...cur, auth: srv.auth }));
           setButtonEnabled(!!res.state.buttonEnabled);
@@ -184,9 +293,57 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
     [bridge, server, username, password, clearPassword, mode, rules, fallback],
   );
 
-  // 最新的 doSave/dirty 放进 ref：计时器回调、卸载清理、外面的句柄都可能持着旧闭包
-  const latest = useRef({ doSave, dirty, clearPassword });
-  latest.current = { doSave, dirty, clearPassword };
+  // ── 在线方案保存 ────────────────────────────────────────────────────────────
+  const saveOnlineScheme = useCallback(async () => {
+    if (!bridge || !draft || !draft.id) return false;
+    setSchemeBusy(true);
+    setSchemeError("");
+    setSchemeMsg("");
+    try {
+      const payload = {
+        name: String(draft.name || "").trim(),
+        default_route: draft.default_route || "direct",
+        sources: (draft.sources || []).map((s) => ({
+          id: s.id,
+          name: String(s.name || "").trim(),
+          protocol: s.protocol || "http",
+          host: String(s.host || "").trim(),
+          port: Number(s.port) || 0,
+        })),
+        rules: (draft.rules || [])
+          .filter((r) => r.pattern && r.pattern.trim())
+          .map((r) => ({ type: r.type || "host", pattern: r.pattern.trim(), target: r.target || "direct" })),
+      };
+      const res = await bridge.updatePreference(draft.id, payload);
+      if (!res?.ok) {
+        setSchemeError(res?.error || "保存在线方案失败");
+        return false;
+      }
+      if (res.preference) {
+        const saved = {
+          id: res.preference.id,
+          name: res.preference.name,
+          default_route: res.preference.default_route,
+          sources: (res.preference.sources || []).map((s) => ({ ...s })),
+          rules: (res.preference.rules || []).map((r) => ({ ...r })),
+          revision: res.preference.revision,
+        };
+        setDraft(saved);
+        schemeBaselineRef.current = schemeFingerprint(saved);
+      }
+      if (res.state?.online) applyOnlineSnapshot(res.state.online);
+      setSchemeMsg("在线方案已保存并同步");
+      return true;
+    } catch {
+      setSchemeError("保存在线方案失败");
+      return false;
+    } finally {
+      setSchemeBusy(false);
+    }
+  }, [bridge, draft, applyOnlineSnapshot]);
+
+  const latest = useRef({ doSaveLocal, saveOnlineScheme, localDirty, schemeDirty, clearPassword });
+  latest.current = { doSaveLocal, saveOnlineScheme, localDirty, schemeDirty, clearPassword };
 
   const cancelTimer = () => {
     if (timerRef.current) {
@@ -194,56 +351,433 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
       timerRef.current = null;
     }
   };
-  const runSave = useCallback((withPassword) => {
-    const p = chainRef.current.then(() => latest.current.doSave(withPassword)).catch(() => false);
+  const runSaveLocal = useCallback((withPassword) => {
+    const p = chainRef.current.then(() => latest.current.doSaveLocal(withPassword)).catch(() => false);
     chainRef.current = p;
     return p;
   }, []);
 
-  // 自动保存：指纹里的任何字段变了就（重新）起防抖；计时到了存最新的草稿。
-  // 「清除密码」也走这里（它不在指纹里，单独当条件），此时带上密码字段。
   useEffect(() => {
     const delay = delayRef.current;
     delayRef.current = TYPE_MS;
     if (!loadedRef.current) return;
-    if (draftFp === baselineRef.current && !clearPassword) return;
+    if (localDraftFp === baselineRef.current && !clearPassword) return;
     cancelTimer();
     setStatus("pending");
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
-      void runSave(latest.current.clearPassword);
+      void runSaveLocal(latest.current.clearPassword);
     }, delay);
-  }, [draftFp, clearPassword, runSave]);
+  }, [localDraftFp, clearPassword, runSaveLocal]);
 
-  // 卸载（关窗 / 切页 / 主进程把 chrome view 切去别的模式）时防抖还没到点：立刻发出去，别让这几百毫秒里的改动丢了
   useEffect(
     () => () => {
       if (!timerRef.current) return;
       cancelTimer();
-      void runSave(latest.current.clearPassword);
+      void runSaveLocal(latest.current.clearPassword);
     },
-    [runSave],
+    [runSaveLocal],
   );
 
-  const saveNow = useCallback(() => {
+  const saveNow = useCallback(async () => {
     cancelTimer();
-    return runSave(true);
-  }, [runSave]);
+    let ok = true;
+    if (latest.current.localDirty) ok = await runSaveLocal(true);
+    if (latest.current.schemeDirty) {
+      const okScheme = await latest.current.saveOnlineScheme();
+      ok = ok && okScheme;
+    }
+    return ok;
+  }, [runSaveLocal]);
 
   useImperativeHandle(
     ref,
     () => ({
-      isDirty: () => latest.current.dirty || !!timerRef.current,
+      isDirty: () => latest.current.localDirty || latest.current.schemeDirty || !!timerRef.current,
       save: () => saveNow(),
     }),
     [saveNow],
   );
 
-  /** 单击类改动：把这次自动保存的防抖压短。 */
   const quick = (fn) => (...args) => {
     delayRef.current = QUICK_MS;
     fn(...args);
   };
+
+  // ── 在线方案操作处理 ────────────────────────────────────────────────────────
+  const selectScheme = (id) => {
+    selectedIdRef.current = id;
+    setSelectedId(id);
+    setSchemeError("");
+    setSchemeMsg("");
+    setShowShareMgr(false);
+    setCreatedTokenOnce(null);
+    if (id === "__active_shared__") {
+      setDraft(null);
+      schemeBaselineRef.current = "";
+      return;
+    }
+    const found = (online.owned || []).find((p) => p.id === id);
+    if (found) {
+      const cloned = {
+        id: found.id,
+        name: found.name,
+        default_route: found.default_route,
+        sources: (found.sources || []).map((s) => ({ ...s })),
+        rules: (found.rules || []).map((r) => ({ ...r })),
+        revision: found.revision,
+      };
+      setDraft(cloned);
+      schemeBaselineRef.current = schemeFingerprint(cloned);
+    } else {
+      setDraft(null);
+      schemeBaselineRef.current = "";
+    }
+  };
+
+  const handleCreateTemplate = async () => {
+    if (!bridge || schemeBusy) return;
+    setSchemeBusy(true);
+    setSchemeError("");
+    setSchemeMsg("");
+    try {
+      const name = String(newSchemeName || "").trim() || `方案 ${(online.owned || []).length + 1}`;
+      const res = await bridge.createPreference({ name });
+      if (!res?.ok) {
+        setSchemeError(res?.error || "新建方案失败");
+        return;
+      }
+      setNewSchemeName("");
+      setShowCreateBox(false);
+      if (res.preference?.id) {
+        selectedIdRef.current = res.preference.id;
+        setSelectedId(res.preference.id);
+        const cloned = {
+          id: res.preference.id,
+          name: res.preference.name,
+          default_route: res.preference.default_route,
+          sources: (res.preference.sources || []).map((s) => ({ ...s })),
+          rules: (res.preference.rules || []).map((r) => ({ ...r })),
+          revision: res.preference.revision,
+        };
+        setDraft(cloned);
+        schemeBaselineRef.current = schemeFingerprint(cloned);
+      }
+      if (res.state?.online) applyOnlineSnapshot(res.state.online);
+      setSchemeMsg("已按默认模板创建（来源 proxy → http://127.0.0.1:7890）");
+    } finally {
+      setSchemeBusy(false);
+    }
+  };
+
+  const handleImportLocal = async () => {
+    if (!bridge || schemeBusy) return;
+    setSchemeBusy(true);
+    setSchemeError("");
+    setSchemeMsg("");
+    try {
+      const res = await bridge.importLocalToNewPreference({
+        name: String(importLocalName || "").trim() || "本机导入方案",
+        activate: false,
+      });
+      if (!res?.ok) {
+        setSchemeError(res?.error || "导入本机配置失败");
+        return;
+      }
+      setShowImportLocalBox(false);
+      if (res.preference?.id) {
+        selectedIdRef.current = res.preference.id;
+        setSelectedId(res.preference.id);
+        const cloned = {
+          id: res.preference.id,
+          name: res.preference.name,
+          default_route: res.preference.default_route,
+          sources: (res.preference.sources || []).map((s) => ({ ...s })),
+          rules: (res.preference.rules || []).map((r) => ({ ...r })),
+          revision: res.preference.revision,
+        };
+        setDraft(cloned);
+        schemeBaselineRef.current = schemeFingerprint(cloned);
+      }
+      if (res.state?.online) applyOnlineSnapshot(res.state.online);
+      setSchemeMsg("已将本机旧地址与规则显式导入为新在线方案（未上传代理密码，未改动运行模式）");
+    } finally {
+      setSchemeBusy(false);
+    }
+  };
+
+  const handleActivateOwned = async (prefId) => {
+    if (!bridge || schemeBusy) return;
+    setSchemeBusy(true);
+    setSchemeError("");
+    setSchemeMsg("");
+    try {
+      const res = await bridge.activatePreference({ preferenceId: prefId });
+      if (!res?.ok) {
+        setSchemeError(res?.error || "激活方案失败");
+        return;
+      }
+      if (res.state?.online) applyOnlineSnapshot(res.state.online);
+      setSchemeMsg("已设为当前在线激活方案（本机运行模式保持不变）");
+    } finally {
+      setSchemeBusy(false);
+    }
+  };
+
+  const handleDeactivate = async () => {
+    if (!bridge || schemeBusy) return;
+    setSchemeBusy(true);
+    setSchemeError("");
+    setSchemeMsg("");
+    try {
+      const res = await bridge.deactivatePreference();
+      if (!res?.ok) {
+        setSchemeError(res?.error || "停用方案失败");
+        return;
+      }
+      if (res.state?.online) applyOnlineSnapshot(res.state.online);
+      setSchemeMsg("已停用在线方案（本机运行模式保持不变，自动切换回退至本机旧规则）");
+    } finally {
+      setSchemeBusy(false);
+    }
+  };
+
+  const handleDeleteScheme = async (prefId) => {
+    if (!bridge || schemeBusy) return;
+    setSchemeBusy(true);
+    setSchemeError("");
+    setSchemeMsg("");
+    try {
+      const res = await bridge.deletePreference(prefId);
+      if (!res?.ok) {
+        setSchemeError(res?.error || "删除方案失败");
+        return;
+      }
+      selectedIdRef.current = "";
+      setDraft(null);
+      schemeBaselineRef.current = "";
+      setShowShareMgr(false);
+      setCreatedTokenOnce(null);
+      if (res.state?.online) applyOnlineSnapshot(res.state.online);
+      setSchemeMsg("已删除方案");
+    } finally {
+      setSchemeBusy(false);
+    }
+  };
+
+  // ── 分享口令管理 ────────────────────────────────────────────────────────────
+  const loadTokens = async (prefId) => {
+    if (!bridge || !prefId) return;
+    setTokensBusy(true);
+    try {
+      const res = await bridge.listTokens(prefId);
+      if (res?.ok) setTokens(res.tokens || []);
+      else setSchemeError(res?.error || "加载口令列表失败");
+    } finally {
+      setTokensBusy(false);
+    }
+  };
+
+  const toggleShareManager = () => {
+    const next = !showShareMgr;
+    setShowShareMgr(next);
+    setCreatedTokenOnce(null);
+    if (next && draft?.id) void loadTokens(draft.id);
+  };
+
+  const handleIssueToken = async () => {
+    if (!bridge || !draft?.id || tokensBusy) return;
+    setTokensBusy(true);
+    setSchemeError("");
+    try {
+      const res = await bridge.createToken(draft.id, tokenLabel);
+      if (!res?.ok) {
+        setSchemeError(res?.error || "签发口令失败");
+        return;
+      }
+      setTokenLabel("");
+      setCreatedTokenOnce({
+        preferenceId: draft.id,
+        tokenId: res.token?.id || "",
+        label: res.token?.label || "",
+        shareToken: res.share_token || "",
+      });
+      if (res.state?.online) applyOnlineSnapshot(res.state.online);
+      await loadTokens(draft.id);
+    } finally {
+      setTokensBusy(false);
+    }
+  };
+
+  const handleRevokeToken = async (tokenId) => {
+    if (!bridge || !draft?.id || tokensBusy) return;
+    setTokensBusy(true);
+    setSchemeError("");
+    try {
+      const res = await bridge.revokeToken(draft.id, tokenId);
+      if (!res?.ok) {
+        setSchemeError(res?.error || "撤销口令失败");
+        return;
+      }
+      if (createdTokenOnce?.tokenId === tokenId) setCreatedTokenOnce(null);
+      if (res.state?.online) applyOnlineSnapshot(res.state.online);
+      await loadTokens(draft.id);
+    } finally {
+      setTokensBusy(false);
+    }
+  };
+
+  const copyText = async (text, label) => {
+    try {
+      await navigator.clipboard.writeText(String(text || ""));
+      setCopyHint(`已复制${label}`);
+      setTimeout(() => setCopyHint(""), 2000);
+    } catch {
+      setCopyHint("复制失败，请手动选中复制");
+    }
+  };
+
+  // ── 分享导入（预览 + 显式激活）──────────────────────────────────────────────
+  const handlePreviewShare = async () => {
+    if (!bridge || shareImportBusy) return;
+    setShareImportBusy(true);
+    setShareImportError("");
+    setSharePreview(null);
+    try {
+      const res = await bridge.previewShare({
+        preferenceId: shareInputId.trim(),
+        shareToken: shareInputToken.trim(),
+      });
+      if (!res?.ok || !res.preference) {
+        setShareImportError(res?.error || "方案 ID 或分享口令无效");
+        return;
+      }
+      setSharePreview({ preference: res.preference, notice: res.notice || "" });
+    } finally {
+      setShareImportBusy(false);
+    }
+  };
+
+  const handleActivateShared = async () => {
+    if (!bridge || shareImportBusy || !sharePreview?.preference) return;
+    setShareImportBusy(true);
+    setShareImportError("");
+    try {
+      const approvedAddresses = (sharePreview.preference.sources || []).map((s) => s.address).filter(Boolean);
+      const res = await bridge.activatePreference({
+        preferenceId: shareInputId.trim(),
+        shareToken: shareInputToken.trim(),
+        approvedAddresses,
+      });
+      if (!res?.ok) {
+        setShareImportError(res?.error || "激活共享方案失败");
+        return;
+      }
+      setShowShareImport(false);
+      setShareInputId("");
+      setShareInputToken("");
+      setSharePreview(null);
+      if (res.state?.online) applyOnlineSnapshot(res.state.online);
+      setSchemeMsg("已激活共享方案（只读实时跟随，本机运行模式保持不变）");
+    } finally {
+      setShareImportBusy(false);
+    }
+  };
+
+  const handleApproveUpdatedAddresses = async () => {
+    if (!bridge || schemeBusy || !active?.preference) return;
+    setSchemeBusy(true);
+    setSchemeError("");
+    setSchemeMsg("");
+    try {
+      const approvedAddresses = (active.preference.sources || []).map((s) => s.address).filter(Boolean);
+      const res = await bridge.approveActiveAddresses({ approvedAddresses });
+      if (!res?.ok) {
+        setSchemeError(res?.error || "确认新代理地址失败");
+        return;
+      }
+      if (res.state?.online) applyOnlineSnapshot(res.state.online);
+      setSchemeMsg("已确认新的共享代理地址并恢复自动分流（本机运行模式保持不变）");
+    } finally {
+      setSchemeBusy(false);
+    }
+  };
+
+  // ── 方案来源 / 规则编辑 ─────────────────────────────────────────────────────
+  const patchSource = (idx, patch) => {
+    setDraft((d) => (!d ? d : { ...d, sources: d.sources.map((s, k) => (k === idx ? { ...s, ...patch } : s)) }));
+  };
+
+  const addSource = () => {
+    setDraft((d) => {
+      if (!d) return d;
+      const nextNum = (d.sources || []).length + 1;
+      const id = makeSourceId();
+      return {
+        ...d,
+        sources: [
+          ...(d.sources || []),
+          { id, name: `proxy-${nextNum}`, protocol: "http", host: "127.0.0.1", port: 7890, address: "http://127.0.0.1:7890" },
+        ],
+      };
+    });
+  };
+
+  const removeSource = (idx) => {
+    setDraft((d) => {
+      if (!d) return d;
+      const target = d.sources[idx];
+      if (!target) return d;
+      const referenced =
+        d.default_route === target.id || (d.rules || []).some((r) => r.target === target.id);
+      if (referenced) {
+        setSchemeError(`来源「${target.name}」仍被默认路由或域名规则引用，请先修改引用后再删除。`);
+        return d;
+      }
+      setSchemeError("");
+      return { ...d, sources: d.sources.filter((_s, k) => k !== idx) };
+    });
+  };
+
+  const patchSchemeRule = (idx, patch) => {
+    setDraft((d) => (!d ? d : { ...d, rules: d.rules.map((r, k) => (k === idx ? { ...r, ...patch } : r)) }));
+  };
+
+  const addSchemeRule = () => {
+    setDraft((d) => {
+      if (!d) return d;
+      const defaultTarget = d.sources?.[0]?.id || "direct";
+      return { ...d, rules: [...(d.rules || []), { type: "host", pattern: "", target: defaultTarget }] };
+    });
+  };
+
+  const removeSchemeRule = (idx) => {
+    setDraft((d) => (!d ? d : { ...d, rules: d.rules.filter((_r, k) => k !== idx) }));
+  };
+
+  const moveSchemeRule = (idx, dir) => {
+    setDraft((d) => {
+      if (!d) return d;
+      const j = idx + dir;
+      if (j < 0 || j >= d.rules.length) return d;
+      const arr = [...d.rules];
+      [arr[idx], arr[j]] = [arr[j], arr[idx]];
+      return { ...d, rules: arr };
+    });
+  };
+
+  // ── 本机旧规则编辑 ──────────────────────────────────────────────────────────
+  const patchLocalRule = (i, next) => setRules((list) => list.map((r, k) => (k === i ? { ...r, ...next } : r)));
+  const removeLocalRule = quick((i) => setRules((list) => list.filter((_r, k) => k !== i)));
+  const moveLocalRule = quick((i, dir) =>
+    setRules((list) => {
+      const j = i + dir;
+      if (j < 0 || j >= list.length) return list;
+      const arr = [...list];
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+      return arr;
+    }),
+  );
 
   const loadPac = async () => {
     if (!bridge) return;
@@ -253,6 +787,7 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
       setShowPac(true);
     } catch (_e) {}
   };
+
   const probe = async () => {
     if (!bridge) return;
     try {
@@ -263,16 +798,15 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
     }
   };
 
-  const patchRule = (i, next) => setRules((list) => list.map((r, k) => (k === i ? { ...r, ...next } : r)));
-  const removeRule = quick((i) => setRules((list) => list.filter((_r, k) => k !== i)));
-  const moveRule = quick((i, dir) =>
-    setRules((list) => {
-      const j = i + dir;
-      if (j < 0 || j >= list.length) return list;
-      const arr = [...list];
-      [arr[i], arr[j]] = [arr[j], arr[i]];
-      return arr;
-    }),
+  const active = online.active || { status: "none", preference: null };
+  const activeSharedPref = active.status === "active" && active.readonly ? active.preference : null;
+  const isRevoked = active.status === "revoked" || active.status === "deleted";
+  const needsAddressApproval = active.status === "approval_required";
+  const hasLocalLegacy = rules.length > 0 || fallback !== "direct" || server.host !== "127.0.0.1" || Number(server.port) !== 7890 || server.protocol !== "http";
+
+  const showLegacySection = useMemo(
+    () => showLegacyLocal || (mode === "auto" && active.status === "none"),
+    [showLegacyLocal, mode, active.status],
   );
 
   if (!bridge) {
@@ -287,11 +821,11 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
   const hasPassword = !!(server.auth && server.auth.hasPassword);
 
   return (
-    <section className="cobrowser-settings-section">
+    <section className="cobrowser-settings-section cbproxy">
       <h3 className="cobrowser-settings-section-title">代理</h3>
       <p className="cobrowser-settings-desc">
-        与 ZeroOmega 同构：一台代理服务器，三种模式。作用于本机内建浏览器的<strong>全部</strong>页面
-        （代理是 session 级的，做不到每个标签各用各的）。改动生效后自动刷新当前本机页面；后台正常页不刷新，后台网络错误页在激活时重试。表单提交页不会自动重放。
+        运行模式（直连 / 走代理 / 自动切换）与手动代理服务器<strong>仅保存在本机</strong>，不会跨设备同步；
+        「自动切换」使用的多来源分流方案支持在线保存、多端激活同步与实时只读分享。
       </p>
 
       <label className="cobrowser-settings-check">
@@ -308,12 +842,601 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
         />
         <span>在功能区域显示 proxy 控制按钮</span>
       </label>
-      <p className="cobrowser-settings-hint" style={{ marginTop: 0 }}>
-        开了之后地址栏「跟随 Agent」右边会多一颗代理按钮，点它就能切模式。关掉只是不显示那颗按钮，代理照常生效。
-      </p>
 
-      {/* ── 代理服务器 ─────────────────────────────────────────────────────── */}
-      <h4 className="cbset-h4">代理服务器</h4>
+      {/* ── 本机运行模式 ───────────────────────────────────────────────────── */}
+      <h4 className="cbset-h4">本机运行模式（不同步）</h4>
+      <div className="cbset-modes">
+        {MODES.map((m) => (
+          <label key={m.id} className={`cbset-mode${mode === m.id ? " is-on" : ""}`}>
+            <input type="radio" name="cbset-mode" checked={mode === m.id} onChange={quick(() => setMode(m.id))} />
+            <span className="cbset-mode-label">{m.label}</span>
+            <span className="cbset-mode-hint">{m.hint}</span>
+          </label>
+        ))}
+      </div>
+
+      {/* ── 在线 Auto 方案 ─────────────────────────────────────────────────── */}
+      <div className="cbset-online-box">
+        <div className="cbset-row" style={{ justifyContent: "space-between", marginBottom: 4 }}>
+          <h4 className="cbset-h4" style={{ margin: 0 }}>在线 Auto 方案（跨设备同步）</h4>
+          {online.connected ? (
+            <button
+              type="button"
+              className="cbset-btn"
+              disabled={online.loading}
+              onClick={() => void bridge.sync?.({ reason: "manual" })}
+            >
+              {online.loading ? "同步中…" : "刷新同步"}
+            </button>
+          ) : null}
+        </div>
+
+        {!online.connected ? (
+          <p className="cobrowser-settings-hint">未登录或未连接服务端；在线方案同步需登录账号。当前可使用本机手动代理与本机旧规则。</p>
+        ) : (
+          <>
+            {/* 当前在线激活态横幅 */}
+            {needsAddressApproval ? (
+              <div className="cbset-alert is-danger" role="alert">
+                <div>
+                  <strong>共享方案的实际代理地址已变更，等待你的显式同意</strong>：
+                  在确认之前已暂停使用新地址，且未静默切换直连。
+                </div>
+                <div className="cbset-preview-detail" style={{ marginTop: 6 }}>
+                  <div><strong>新增/变更的未确认代理地址</strong>：</div>
+                  <ul>
+                    {(active.unapproved_addresses || []).map((addr) => (
+                      <li key={addr}><code>{addr}</code></li>
+                    ))}
+                  </ul>
+                  {(active.approved_addresses || []).length ? (
+                    <div>
+                      <strong>此前已同意的地址</strong>：{(active.approved_addresses || []).join("、")}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="cbset-row" style={{ marginTop: 6, marginBottom: 0 }}>
+                  <button type="button" className="cbset-btn is-primary" disabled={schemeBusy} onClick={() => void handleApproveUpdatedAddresses()}>
+                    同意新代理地址并继续使用
+                  </button>
+                  <button type="button" className="cbset-btn" disabled={schemeBusy} onClick={() => void handleDeactivate()}>
+                    拒绝并停用方案
+                  </button>
+                </div>
+              </div>
+            ) : isRevoked ? (
+              <div className="cbset-alert is-danger" role="alert">
+                <div>
+                  <strong>
+                    {active.status === "deleted"
+                      ? "已激活的共享方案已被所有者删除"
+                      : "已激活的共享方案分享口令已被撤销"}
+                  </strong>
+                  ：已立即停用旧缓存，未静默切换直连。你可以激活其它方案、重新导入新的有效分享口令，或停用在线方案以恢复。
+                </div>
+                <div className="cbset-row" style={{ marginTop: 6, marginBottom: 0 }}>
+                  <button type="button" className="cbset-btn" disabled={schemeBusy} onClick={() => void handleDeactivate()}>
+                    清除失效激活（回退本机规则）
+                  </button>
+                  <button
+                    type="button"
+                    className="cbset-btn"
+                    onClick={() => {
+                      setShowShareImport(true);
+                      setShareInputId(active.preference_id || "");
+                    }}
+                  >
+                    使用新口令重新导入…
+                  </button>
+                </div>
+              </div>
+            ) : active.status === "active" && active.preference ? (
+              <div className="cbset-active-bar">
+                <div className="cbset-active-info">
+                  <span>
+                    当前在线激活：<strong>{active.preference.name}</strong>
+                  </span>
+                  <span className={`cbset-badge${active.readonly ? " is-shared" : ""}`}>
+                    {active.readonly ? "只读共享方案" : "我的方案"}
+                  </span>
+                </div>
+                <button type="button" className="cbset-btn" disabled={schemeBusy} onClick={() => void handleDeactivate()}>
+                  停用在线方案
+                </button>
+                {active.readonly ? (
+                  <p className="cobrowser-settings-hint" style={{ width: "100%", margin: "4px 0 0" }}>
+                    实时跟随所有者更新：所有者后续修改来源或规则会影响已激活本端；不能修改原方案或转授。
+                  </p>
+                ) : null}
+              </div>
+            ) : (
+              <p className="cobrowser-settings-hint">
+                当前未激活在线方案（自动切换模式将使用下方本机旧规则）。激活或切换在线方案不会改动本机运行模式。
+              </p>
+            )}
+
+            {online.syncError ? <p className="cobrowser-settings-hint cobrowser-settings-bad">同步提示：{online.syncError}</p> : null}
+
+            {/* 顶部方案操作栏 */}
+            <div className="cbset-row" style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="cbset-btn"
+                onClick={() => {
+                  setShowCreateBox((v) => !v);
+                  setShowImportLocalBox(false);
+                  setShowShareImport(false);
+                }}
+              >
+                + 新建方案
+              </button>
+              <button
+                type="button"
+                className="cbset-btn"
+                onClick={() => {
+                  setShowShareImport((v) => !v);
+                  setShowCreateBox(false);
+                  setShowImportLocalBox(false);
+                  setShareImportError("");
+                }}
+              >
+                导入共享方案…
+              </button>
+              {hasLocalLegacy ? (
+                <button
+                  type="button"
+                  className="cbset-btn"
+                  onClick={() => {
+                    setShowImportLocalBox((v) => !v);
+                    setShowCreateBox(false);
+                    setShowShareImport(false);
+                  }}
+                >
+                  导入本机旧配置…
+                </button>
+              ) : null}
+            </div>
+
+            {/* 新建方案框 */}
+            {showCreateBox ? (
+              <div className="cbset-subcard">
+                <p className="cobrowser-settings-hint" style={{ marginTop: 0 }}>
+                  新建模板默认包含名为 <code>proxy</code>、地址 <code>http://127.0.0.1:7890</code> 的代理来源，且默认路由指向该来源。
+                </p>
+                <div className="cbset-row" style={{ marginBottom: 0 }}>
+                  <input
+                    className="cobrowser-settings-input cbset-grow"
+                    value={newSchemeName}
+                    onChange={(e) => setNewSchemeName(e.target.value)}
+                    placeholder="新方案名称（如：日常分流）"
+                  />
+                  <button type="button" className="cbset-btn" disabled={schemeBusy} onClick={() => void handleCreateTemplate()}>
+                    创建
+                  </button>
+                  <button type="button" className="cbset-btn" onClick={() => setShowCreateBox(false)}>
+                    取消
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {/* 显式导入本机旧配置框 */}
+            {showImportLocalBox ? (
+              <div className="cbset-subcard">
+                <p className="cobrowser-settings-hint" style={{ marginTop: 0 }}>
+                  将把当前本机代理地址（<code>{server.protocol}://{server.host}:{server.port}</code>，<strong>不含用户名和密码</strong>）
+                  以及 {rules.length} 条本机旧规则与默认动作（{fallback === "proxy" ? "走代理" : "直连"}）导入为一套新的在线方案。本机旧配置会继续保留。
+                </p>
+                <div className="cbset-row" style={{ marginBottom: 0 }}>
+                  <input
+                    className="cobrowser-settings-input cbset-grow"
+                    value={importLocalName}
+                    onChange={(e) => setImportLocalName(e.target.value)}
+                    placeholder="导入后的方案名称"
+                  />
+                  <button type="button" className="cbset-btn" disabled={schemeBusy} onClick={() => void handleImportLocal()}>
+                    确认显式导入
+                  </button>
+                  <button type="button" className="cbset-btn" onClick={() => setShowImportLocalBox(false)}>
+                    取消
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {/* 导入共享方案（预览 + 显式激活） */}
+            {showShareImport ? (
+              <div className="cbset-subcard">
+                <p className="cobrowser-settings-hint" style={{ marginTop: 0 }}>
+                  输入分享方提供的<strong>方案 ID</strong> 与<strong>分享口令</strong>先预览来源和规则，再显式激活。口令仅通过请求体提交，不写入 URL。
+                </p>
+                <div className="cbset-row">
+                  <input
+                    className="cobrowser-settings-input cbset-grow cbset-mono"
+                    value={shareInputId}
+                    onChange={(e) => {
+                      setShareInputId(e.target.value);
+                      setSharePreview(null);
+                    }}
+                    placeholder="方案 ID（pxp_...）"
+                  />
+                </div>
+                <div className="cbset-row">
+                  <input
+                    className="cobrowser-settings-input cbset-grow cbset-mono"
+                    type="password"
+                    value={shareInputToken}
+                    onChange={(e) => {
+                      setShareInputToken(e.target.value);
+                      setSharePreview(null);
+                    }}
+                    placeholder="分享口令（Token）"
+                  />
+                  <button
+                    type="button"
+                    className="cbset-btn"
+                    disabled={shareImportBusy || !shareInputId.trim() || !shareInputToken.trim()}
+                    onClick={() => void handlePreviewShare()}
+                  >
+                    {shareImportBusy ? "校验中…" : "预览方案"}
+                  </button>
+                  <button
+                    type="button"
+                    className="cbset-btn"
+                    onClick={() => {
+                      setShowShareImport(false);
+                      setSharePreview(null);
+                      setShareImportError("");
+                    }}
+                  >
+                    取消
+                  </button>
+                </div>
+                {shareImportError ? <p className="cobrowser-settings-hint cobrowser-settings-bad">{shareImportError}</p> : null}
+                {sharePreview?.preference ? (
+                  <div className="cbset-preview-box">
+                    <div className="cbset-row" style={{ justifyContent: "space-between" }}>
+                      <strong>预览：{sharePreview.preference.name}</strong>
+                      <span className="cbset-badge is-shared">实时只读</span>
+                    </div>
+                    <p className="cobrowser-settings-hint cobrowser-settings-warn" style={{ marginBottom: 8 }}>
+                      {sharePreview.notice || "共享方案为实时只读方案：不能修改原方案或再次转授；方案所有者后续更新会影响已激活用户。激活不会切换当前本机运行模式。"}
+                    </p>
+                    <div className="cbset-preview-detail">
+                      <div><strong>代理来源（{(sharePreview.preference.sources || []).length}）</strong>：</div>
+                      <ul>
+                        {(sharePreview.preference.sources || []).map((s) => (
+                          <li key={s.id}><code>{s.name}</code> → <code>{s.address}</code></li>
+                        ))}
+                      </ul>
+                      <div>
+                        <strong>默认路由</strong>：{sourceDisplayName(sharePreview.preference.sources, sharePreview.preference.default_route)}
+                      </div>
+                      <div><strong>域名策略（{(sharePreview.preference.rules || []).length}）</strong>：</div>
+                      {(sharePreview.preference.rules || []).length ? (
+                        <ul>
+                          {sharePreview.preference.rules.map((r, i) => (
+                            <li key={i}>
+                              <code>{r.pattern}</code> → {sourceDisplayName(sharePreview.preference.sources, r.target)}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <div className="cobrowser-settings-hint">无自定义域名规则</div>
+                      )}
+                    </div>
+                    <div className="cbset-row" style={{ marginTop: 8, marginBottom: 0 }}>
+                      <button
+                        type="button"
+                        className="cbset-btn is-primary"
+                        disabled={shareImportBusy}
+                        onClick={() => void handleActivateShared()}
+                      >
+                        确认激活此共享方案
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* 方案切换标签栏 */}
+            {(online.owned.length > 0 || activeSharedPref) ? (
+              <div className="cbset-scheme-tabs" role="tablist" aria-label="在线方案列表">
+                {online.owned.map((p) => {
+                  const isActive = active.status === "active" && active.preference_id === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selectedId === p.id}
+                      className={`cbset-scheme-tab${selectedId === p.id ? " is-selected" : ""}${isActive ? " is-active" : ""}`}
+                      onClick={() => selectScheme(p.id)}
+                    >
+                      {isActive ? "● " : ""}
+                      {p.name}
+                    </button>
+                  );
+                })}
+                {activeSharedPref ? (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={selectedId === "__active_shared__"}
+                    className={`cbset-scheme-tab is-shared${selectedId === "__active_shared__" ? " is-selected" : ""} is-active`}
+                    onClick={() => selectScheme("__active_shared__")}
+                  >
+                    ● 共享：{activeSharedPref.name}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {schemeError ? <p className="cobrowser-settings-hint cobrowser-settings-bad" role="alert">{schemeError}</p> : null}
+            {schemeMsg ? <p className="cobrowser-settings-hint cbset-status is-saved" role="status">{schemeMsg}</p> : null}
+
+            {/* 只读查看当前激活的共享方案 */}
+            {selectedId === "__active_shared__" && activeSharedPref ? (
+              <div className="cbset-subcard">
+                <div className="cbset-row" style={{ justifyContent: "space-between" }}>
+                  <strong>{activeSharedPref.name}</strong>
+                  <span className="cbset-badge is-shared">只读共享 · 修订 v{activeSharedPref.revision}</span>
+                </div>
+                <p className="cobrowser-settings-hint cobrowser-settings-warn" style={{ marginBottom: 8 }}>
+                  此方案由他人共享：不可修改原方案，也不可再次转授。所有者后续更新会实时同步并影响本端。
+                </p>
+                <div className="cbset-preview-detail">
+                  <div><strong>命名代理来源</strong>：</div>
+                  <ul>
+                    {(activeSharedPref.sources || []).map((s) => (
+                      <li key={s.id}><code>{s.name}</code> → <code>{s.address}</code></li>
+                    ))}
+                  </ul>
+                  <div>
+                    <strong>Auto 默认路由</strong>：{sourceDisplayName(activeSharedPref.sources, activeSharedPref.default_route)}
+                  </div>
+                  <div><strong>域名策略</strong>：</div>
+                  {(activeSharedPref.rules || []).length ? (
+                    <ul>
+                      {activeSharedPref.rules.map((r, i) => (
+                        <li key={i}>
+                          <code>{r.pattern}</code> → {sourceDisplayName(activeSharedPref.sources, r.target)}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="cobrowser-settings-hint">无自定义域名规则</div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+
+            {/* 所有者编辑区 */}
+            {draft && selectedId !== "__active_shared__" ? (
+              <div className="cbset-subcard">
+                <div className="cbset-row">
+                  <input
+                    className="cobrowser-settings-input cbset-grow"
+                    value={draft.name}
+                    onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                    placeholder="方案名称"
+                    aria-label="方案名称"
+                  />
+                  {!(active.status === "active" && active.preference_id === draft.id) ? (
+                    <button
+                      type="button"
+                      className="cbset-btn"
+                      disabled={schemeBusy}
+                      onClick={() => void handleActivateOwned(draft.id)}
+                    >
+                      设为当前激活
+                    </button>
+                  ) : (
+                    <span className="cbset-badge">当前激活</span>
+                  )}
+                  <button type="button" className="cbset-btn" onClick={toggleShareManager}>
+                    {showShareMgr ? "收起分享" : "分享口令"}
+                  </button>
+                  <button
+                    type="button"
+                    className="cbset-btn"
+                    disabled={schemeBusy}
+                    onClick={() => void handleDeleteScheme(draft.id)}
+                    title="删除此方案"
+                  >
+                    删除
+                  </button>
+                </div>
+
+                {/* 所有者分享口令管理 */}
+                {showShareMgr ? (
+                  <div className="cbset-share-box">
+                    <div className="cbset-row">
+                      <span className="cobrowser-settings-hint" style={{ margin: 0 }}>方案 ID：</span>
+                      <code className="cbset-mono" style={{ fontSize: 11 }}>{draft.id}</code>
+                      <button type="button" className="cbset-btn" onClick={() => void copyText(draft.id, "方案 ID")}>
+                        复制 ID
+                      </button>
+                      {copyHint ? <span className="cobrowser-settings-hint" style={{ margin: 0 }}>{copyHint}</span> : null}
+                    </div>
+                    <div className="cbset-row">
+                      <input
+                        className="cobrowser-settings-input cbset-grow"
+                        value={tokenLabel}
+                        onChange={(e) => setTokenLabel(e.target.value)}
+                        placeholder="口令备注（可选，如：给同事A）"
+                      />
+                      <button type="button" className="cbset-btn" disabled={tokensBusy} onClick={() => void handleIssueToken()}>
+                        + 签发新口令
+                      </button>
+                    </div>
+                    {createdTokenOnce && createdTokenOnce.preferenceId === draft.id ? (
+                      <div className="cbset-alert is-warn">
+                        <div><strong>新口令已签发（仅本次显示，服务端只存散列，关闭后不可再查）：</strong></div>
+                        <div className="cbset-row" style={{ marginTop: 4, marginBottom: 0 }}>
+                          <code className="cbset-mono cbset-token-once">{createdTokenOnce.shareToken}</code>
+                          <button
+                            type="button"
+                            className="cbset-btn"
+                            onClick={() => void copyText(createdTokenOnce.shareToken, "分享口令")}
+                          >
+                            复制口令
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                    <div className="cbset-token-list">
+                      {tokens.length === 0 ? (
+                        <p className="cobrowser-settings-hint" style={{ margin: 0 }}>尚未签发分享口令。同一方案可签发多个口令并独立撤销。</p>
+                      ) : (
+                        tokens.map((t) => (
+                          <div key={t.id} className="cbset-row cbset-token-row">
+                            <span className="cbset-grow">
+                              <strong>{t.label || "未命名口令"}</strong>
+                              <span className="cobrowser-settings-hint" style={{ marginLeft: 6 }}>
+                                {formatTime(t.created_at)}
+                              </span>
+                            </span>
+                            <span className={`cbset-badge${t.active ? "" : " is-revoked"}`}>
+                              {t.active ? "有效" : "已撤销"}
+                            </span>
+                            {t.active ? (
+                              <button
+                                type="button"
+                                className="cbset-btn"
+                                disabled={tokensBusy}
+                                onClick={() => void handleRevokeToken(t.id)}
+                              >
+                                撤销
+                              </button>
+                            ) : null}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* 命名代理来源 */}
+                <h5 className="cbset-h5">命名代理来源（稳定 ID 引用，改名不破规则；不保存代理凭据）</h5>
+                {(draft.sources || []).map((s, idx) => (
+                  <div key={s.id} className="cbset-row cbset-source-row">
+                    <input
+                      className="cobrowser-settings-input cbset-src-name"
+                      value={s.name || ""}
+                      onChange={(e) => patchSource(idx, { name: e.target.value })}
+                      placeholder="来源名"
+                      aria-label={`代理来源名称 ${idx + 1}`}
+                    />
+                    <select
+                      value={s.protocol || "http"}
+                      onChange={(e) => patchSource(idx, { protocol: e.target.value })}
+                      aria-label={`代理来源协议 ${idx + 1}`}
+                    >
+                      <option value="http">http</option>
+                      <option value="socks5">socks5</option>
+                    </select>
+                    <input
+                      className="cobrowser-settings-input cbset-grow cbset-mono"
+                      value={s.host || ""}
+                      onChange={(e) => patchSource(idx, { host: e.target.value })}
+                      placeholder="127.0.0.1"
+                      aria-label={`代理来源主机 ${idx + 1}`}
+                    />
+                    <span className="cbset-x">:</span>
+                    <input
+                      className="cobrowser-settings-input cbset-port cbset-mono"
+                      value={s.port || ""}
+                      onChange={(e) => patchSource(idx, { port: e.target.value })}
+                      placeholder="7890"
+                      aria-label={`代理来源端口 ${idx + 1}`}
+                    />
+                    <button type="button" className="cbset-btn" onClick={() => removeSource(idx)} title="删除来源">
+                      ✕
+                    </button>
+                  </div>
+                ))}
+                <div className="cbset-row">
+                  <button type="button" className="cbset-btn" onClick={addSource}>+ 新增代理来源</button>
+                </div>
+
+                {/* 域名策略与默认路由 */}
+                <h5 className="cbset-h5">Auto 域名策略与默认路由</h5>
+                {(draft.rules || []).map((r, i) => {
+                  const t = RULE_TYPES.find((x) => x.id === r.type) || RULE_TYPES[0];
+                  return (
+                    <div key={i} className="cbset-row cbset-rule">
+                      <select value={r.type || "host"} onChange={(e) => patchSchemeRule(i, { type: e.target.value })} title={t.tip}>
+                        {RULE_TYPES.map((x) => (
+                          <option key={x.id} value={x.id}>{x.label}</option>
+                        ))}
+                      </select>
+                      <input
+                        className="cobrowser-settings-input cbset-grow cbset-mono"
+                        value={r.pattern || ""}
+                        onChange={(e) => patchSchemeRule(i, { pattern: e.target.value })}
+                        placeholder={t.placeholder}
+                        title={t.tip}
+                      />
+                      <select
+                        value={r.target || "direct"}
+                        onChange={(e) => patchSchemeRule(i, { target: e.target.value })}
+                        aria-label={`规则路由目标 ${i + 1}`}
+                      >
+                        <option value="direct">直连</option>
+                        {(draft.sources || []).map((s) => (
+                          <option key={s.id} value={s.id}>{s.name || s.id}</option>
+                        ))}
+                      </select>
+                      <span className="cbset-btns">
+                        <button type="button" className="cbset-btn" onClick={() => moveSchemeRule(i, -1)} title="上移">↑</button>
+                        <button type="button" className="cbset-btn" onClick={() => moveSchemeRule(i, 1)} title="下移">↓</button>
+                        <button type="button" className="cbset-btn" onClick={() => removeSchemeRule(i)} title="删除">✕</button>
+                      </span>
+                    </div>
+                  );
+                })}
+                <div className="cbset-row">
+                  <button type="button" className="cbset-btn" onClick={addSchemeRule}>+ 添加规则</button>
+                  <span className="cbset-grow" />
+                  <label className="cobrowser-settings-hint cbset-inline-check">
+                    默认路由（都不命中时）
+                    <select
+                      value={draft.default_route || "direct"}
+                      onChange={(e) => setDraft({ ...draft, default_route: e.target.value })}
+                      style={{ marginLeft: 6 }}
+                      aria-label="方案默认路由"
+                    >
+                      <option value="direct">直连</option>
+                      {(draft.sources || []).map((s) => (
+                        <option key={s.id} value={s.id}>{s.name || s.id}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="cbset-row" style={{ marginTop: 8, marginBottom: 0 }}>
+                  <button
+                    type="button"
+                    className="cbset-btn is-primary"
+                    disabled={schemeBusy || !schemeDirty}
+                    onClick={() => void saveOnlineScheme()}
+                  >
+                    {schemeBusy ? "保存中…" : schemeDirty ? "保存方案" : "方案已保存"}
+                  </button>
+                  <span className="cobrowser-settings-hint" style={{ margin: 0 }}>
+                    修订 v{draft.revision || 1}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+
+      {/* ── 本机手动代理服务器（保留既有手动代理行为与本机认证）─────────────── */}
+      <h4 className="cbset-h4">本机手动代理服务器（「走代理」模式使用，凭据仅存本机）</h4>
       <div className="cbset-row">
         <select value={server.protocol || "http"} onChange={quick((e) => setServer({ ...server, protocol: e.target.value }))}>
           <option value="http">HTTP</option>
@@ -338,7 +1461,7 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
           className="cobrowser-settings-input cbset-grow"
           value={username}
           onChange={(e) => setUsername(e.target.value)}
-          placeholder="用户名（可选）"
+          placeholder="用户名（可选，仅本机）"
         />
         <input
           className="cobrowser-settings-input cbset-grow"
@@ -349,10 +1472,9 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
             setClearPassword(false);
           }}
           onBlur={() => {
-            // 密码不逐字自动存（半截密码不该送出去），离开输入框时一次提交
             if (password) void saveNow();
           }}
-          placeholder={hasPassword ? "密码（已设置，留空不改）" : "密码（可选）"}
+          placeholder={hasPassword ? "密码（已设置，留空不改）" : "密码（可选，仅本机）"}
         />
         {hasPassword ? (
           <label className="cobrowser-settings-hint cbset-inline-check">
@@ -361,59 +1483,52 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
         ) : null}
       </div>
 
-      {/* ── 模式 ───────────────────────────────────────────────────────────── */}
-      <h4 className="cbset-h4">模式</h4>
-      <div className="cbset-modes">
-        {MODES.map((m) => (
-          <label key={m.id} className={`cbset-mode${mode === m.id ? " is-on" : ""}`}>
-            <input type="radio" name="cbset-mode" checked={mode === m.id} onChange={quick(() => setMode(m.id))} />
-            <span className="cbset-mode-label">{m.label}</span>
-            <span className="cbset-mode-hint">{m.hint}</span>
-          </label>
-        ))}
+      {/* ── 本机旧 Auto 规则（保留不丢，不自动上传）────────────────────────── */}
+      <div className="cbset-row" style={{ marginTop: 10 }}>
+        <h4 className="cbset-h4" style={{ margin: 0 }}>
+          本机旧 Auto 规则（{rules.length} 条，保留不自动上传）
+        </h4>
+        <span className="cbset-grow" />
+        <button type="button" className="cbset-btn" onClick={() => setShowLegacyLocal((v) => !v)}>
+          {showLegacySection ? "收起" : "展开查看/编辑"}
+        </button>
       </div>
-
-      {/* ── 自动切换的规则表 ─────────────────────────────────────────────── */}
-      {mode === "auto" ? (
+      {showLegacySection ? (
         <div className="cbset-rules">
           <p className="cobrowser-settings-hint" style={{ marginTop: 0 }}>
-            从上到下第一条命中的规则说了算。匹配式语法与 SwitchyOmega 相同：
-            <code>*.example.com</code>（含主域）、<code>**.example.com</code>（只含子域）、
-            <code>http://x.com/*</code>、<code>/正则/</code>、<code>host:/正则/</code>、<code>kw:关键词</code>。
+            未激活在线方案时，「自动切换」继续使用这份本机规则与上方本机代理地址。
           </p>
           {rules.map((r, i) => {
             const t = RULE_TYPES.find((x) => x.id === r.type) || RULE_TYPES[0];
             return (
               <div key={i} className="cbset-row cbset-rule">
-                <select value={r.type || "host"} onChange={quick((e) => patchRule(i, { type: e.target.value }))} title={t.tip}>
+                <select value={r.type || "host"} onChange={quick((e) => patchLocalRule(i, { type: e.target.value }))} title={t.tip}>
                   {RULE_TYPES.map((x) => (
-                    <option key={x.id} value={x.id}>
-                      {x.label}
-                    </option>
+                    <option key={x.id} value={x.id}>{x.label}</option>
                   ))}
                 </select>
                 <input
                   className="cobrowser-settings-input cbset-grow cbset-mono"
                   value={r.pattern || ""}
-                  onChange={(e) => patchRule(i, { pattern: e.target.value })}
+                  onChange={(e) => patchLocalRule(i, { pattern: e.target.value })}
                   placeholder={t.placeholder}
                   title={t.tip}
                 />
-                <select value={r.action || "proxy"} onChange={quick((e) => patchRule(i, { action: e.target.value }))}>
+                <select value={r.action || "proxy"} onChange={quick((e) => patchLocalRule(i, { action: e.target.value }))}>
                   <option value="proxy">走代理</option>
                   <option value="direct">直连</option>
                 </select>
                 <span className="cbset-btns">
-                  <button type="button" className="cbset-btn" onClick={() => moveRule(i, -1)} title="上移">↑</button>
-                  <button type="button" className="cbset-btn" onClick={() => moveRule(i, 1)} title="下移">↓</button>
-                  <button type="button" className="cbset-btn" onClick={() => removeRule(i)} title="删除">✕</button>
+                  <button type="button" className="cbset-btn" onClick={() => moveLocalRule(i, -1)} title="上移">↑</button>
+                  <button type="button" className="cbset-btn" onClick={() => moveLocalRule(i, 1)} title="下移">↓</button>
+                  <button type="button" className="cbset-btn" onClick={() => removeLocalRule(i)} title="删除">✕</button>
                 </span>
               </div>
             );
           })}
           <div className="cbset-row">
-            <button type="button" className="cbset-btn" onClick={quick(() => setRules((list) => [...list, emptyRule()]))}>
-              + 添加规则
+            <button type="button" className="cbset-btn" onClick={quick(() => setRules((list) => [...list, emptyLocalRule()]))}>
+              + 添加本机规则
             </button>
             <span className="cbset-grow" />
             <label className="cobrowser-settings-hint cbset-inline-check">
@@ -427,7 +1542,7 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
         </div>
       ) : null}
 
-      <div className="cobrowser-settings-actions" style={{ gap: 8, flexWrap: "wrap" }}>
+      <div className="cobrowser-settings-actions" style={{ gap: 8, flexWrap: "wrap", marginTop: 12 }}>
         <span className={`cbset-status is-${status}`} role="status">
           {STATUS_TEXT[status]}
           {msg ? `：${msg}` : ""}
