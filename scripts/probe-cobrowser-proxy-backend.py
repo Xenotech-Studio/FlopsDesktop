@@ -61,6 +61,11 @@ TOKENS: Dict[str, str] = {
     "tok-owner-2": "acct_owner",
     "tok-user-b": "acct_b",
     "tok-user-c": "acct_c",
+    "tok-empty-1": "acct_empty",
+    "tok-empty-2": "acct_empty",
+    "tok-owned-1": "acct_owned",
+    "tok-owned-2": "acct_owned",
+    "tok-del-1": "acct_del",
 }
 
 SUBSCRIBERS: Dict[str, List[asyncio.Queue[str]]] = {}

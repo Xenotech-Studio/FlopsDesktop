@@ -49,6 +49,7 @@ let authState = { userId: "", serverBaseUrl: "", accessToken: "", deviceId: "", 
 let authGeneration = 0;
 let online = {
   connected: false,
+  synced: false,
   userId: "",
   loading: false,
   syncError: "",
@@ -56,6 +57,7 @@ let online = {
   active: emptyActive(),
 };
 let syncInflight = null;
+let autoInitInflight = null;
 
 const accountCache = createAccountCache({
   getUserDataDir: () => {
@@ -401,7 +403,11 @@ function applyOnlineChange() {
 
 async function setMode(mode) {
   if (!MODES.has(String(mode))) return false;
-  return changeConfig({ ...desired, mode: String(mode) });
+  const ok = await changeConfig({ ...desired, mode: String(mode) });
+  if (ok && state.mode === "auto") {
+    await maybeAutoInitializeForAuto();
+  }
+  return ok;
 }
 
 /** 选择手动代理模式（proxy）要走的命名来源 ID（仅本机运行选择，绝不修改在线方案）。 */
@@ -433,12 +439,60 @@ function setButtonEnabled(v) {
 function resetOnlineState(connected) {
   online = {
     connected: !!connected,
+    synced: false,
     userId: authState.userId || "",
     loading: false,
     syncError: "",
     owned: [],
     active: emptyActive(),
   };
+}
+
+/**
+ * 账号级首次 Auto 自动初始化：
+ *   - 仅在已成功同步服务端状态、当前处于 Auto 模式、且服务端表明账号从未做过方案选择
+ *     （status === "none" && has_selection === false）时调用服务端原子幂等接口；
+ *   - 绝不在加载中、断网、鉴权失败或仅命中本地缓存时写入；绝不用本机标记代替账号状态；
+ *   - 既有激活、明确停用、撤销、删除或地址待确认（has_selection === true）一律不触发。
+ */
+async function maybeAutoInitializeForAuto() {
+  const key = authState.accountKey;
+  if (!key || !online.connected || !online.synced || online.syncError) return false;
+  if (desired.mode !== "auto") return false;
+  if (online.active.status !== "none" || online.active.has_selection !== false) return false;
+  if (autoInitInflight) return autoInitInflight;
+
+  const gen = authGeneration;
+  const run = (async () => {
+    const res = await onlineClient.autoInitialize();
+    if (gen !== authGeneration) return false;
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        online.synced = false;
+        online.owned = [];
+        online.active = emptyActive();
+        accountCache.clear(key);
+        online.syncError = res.error || "鉴权失败";
+        await applyOnlineChange();
+      }
+      return false;
+    }
+    const data = res.data || {};
+    online.userId = String(data.user_id || authState.userId || "");
+    online.owned = Array.isArray(data.owned) ? data.owned.map(normalizeOnlinePreference).filter(Boolean) : [];
+    online.active = normalizeActiveState(data.active);
+    online.synced = true;
+    online.syncError = "";
+    accountCache.write(key, online);
+    await applyOnlineChange();
+    return true;
+  })();
+  autoInitInflight = run;
+  try {
+    return await run;
+  } finally {
+    if (autoInitInflight === run) autoInitInflight = null;
+  }
 }
 
 async function setAuth(payload = {}) {
@@ -471,6 +525,7 @@ async function setAuth(payload = {}) {
   if (!nextKey) {
     authGeneration += 1;
     syncInflight = null;
+    autoInitInflight = null;
     if (prevAccountKey) accountCache.clear(prevAccountKey);
     resetOnlineState(false);
     await applyOnlineChange();
@@ -481,6 +536,7 @@ async function setAuth(payload = {}) {
     // 切换账号时立即清空上一个账号的内存态，并仅按新账号 key 读取该账号自身的内部缓存（绝不串账号）。
     authGeneration += 1;
     syncInflight = null;
+    autoInitInflight = null;
     resetOnlineState(true);
     const cached = accountCache.read(nextKey);
     if (cached) {
@@ -489,7 +545,8 @@ async function setAuth(payload = {}) {
       online.active = cached.active;
     }
     await applyOnlineChange();
-  } else if (!credsChanged && online.connected && !online.syncError) {
+  } else if (!credsChanged && online.connected && online.synced && !online.syncError) {
+    if (desired.mode === "auto") await maybeAutoInitializeForAuto();
     return { ok: true, connected: true, state: publicState() };
   }
 
@@ -512,6 +569,7 @@ async function syncOnline() {
     if (gen !== authGeneration) return { ok: false, stale: true, state: publicState() };
     online.loading = false;
     if (!res.ok) {
+      online.synced = false;
       if (res.status === 401 || res.status === 403) {
         // 鉴权失效：立即清空内存与内部缓存，绝不沿用已失权缓存。
         online.owned = [];
@@ -526,9 +584,13 @@ async function syncOnline() {
     online.userId = String(data.user_id || authState.userId || "");
     online.owned = Array.isArray(data.owned) ? data.owned.map(normalizeOnlinePreference).filter(Boolean) : [];
     online.active = normalizeActiveState(data.active);
+    online.synced = true;
     online.syncError = "";
     accountCache.write(key, online);
     await applyOnlineChange();
+    if (desired.mode === "auto" && online.active.status === "none" && online.active.has_selection === false) {
+      await maybeAutoInitializeForAuto();
+    }
     return { ok: true, state: publicState() };
   })();
   syncInflight = run;
@@ -645,7 +707,7 @@ async function deactivatePreference() {
   const res = await onlineClient.deactivate();
   if (gen !== authGeneration) return { ok: false, error: "账号已切换", state: publicState() };
   if (!res.ok) return { ok: false, status: res.status, error: res.error, state: publicState() };
-  online.active = emptyActive();
+  online.active = normalizeActiveState(res.data.active);
   online.syncError = "";
   if (key) accountCache.write(key, online);
   await applyOnlineChange();

@@ -133,6 +133,7 @@ function normalizeOnlinePreference(raw) {
 function emptyActive() {
   return {
     status: "none",
+    has_selection: false,
     preference_id: null,
     is_owner: false,
     readonly: false,
@@ -152,13 +153,21 @@ function normalizeActiveState(raw) {
   let status = ["none", "active", "revoked", "deleted", "approval_required"].includes(String(raw.status))
     ? String(raw.status)
     : "none";
-  if (status === "none") return emptyActive();
+  if (status === "none") {
+    return {
+      ...emptyActive(),
+      has_selection: raw.has_selection === true,
+      updated_at: raw.updated_at != null ? Number(raw.updated_at) : null,
+      updated_by_device: String(raw.updated_by_device || ""),
+    };
+  }
   const pref = ["active", "approval_required"].includes(status) ? normalizeOnlinePreference(raw.preference) : null;
   const approvedAddresses = Array.isArray(raw.approved_addresses) ? raw.approved_addresses.map(String) : [];
   let unapprovedAddresses = Array.isArray(raw.unapproved_addresses) ? raw.unapproved_addresses.map(String) : [];
   if (status === "active" && !pref) {
     return {
       status: "revoked",
+      has_selection: true,
       preference_id: raw.preference_id ? String(raw.preference_id) : null,
       is_owner: false,
       readonly: true,
@@ -184,6 +193,7 @@ function normalizeActiveState(raw) {
   }
   return {
     status,
+    has_selection: true,
     preference_id: raw.preference_id ? String(raw.preference_id) : pref ? pref.id : null,
     is_owner: pref ? !!pref.is_owner : raw.is_owner === true,
     readonly: pref ? !!pref.readonly : true,
@@ -435,6 +445,7 @@ function createOnlineProxyClient({ getAuth, getFetch, timeoutMs = 10000 }) {
         body: { approved_addresses: Array.isArray(approvedAddresses) ? approvedAddresses.map(String) : [] },
       }),
     deactivate: () => request("/api/cobrowser/proxy-preferences/active", { method: "DELETE" }),
+    autoInitialize: () => request("/api/cobrowser/proxy-preferences/auto-initialize", { method: "POST", body: {} }),
   };
 }
 
