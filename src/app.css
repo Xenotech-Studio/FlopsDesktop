@@ -692,6 +692,12 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   gap: 0;
 }
 
+/* 设备管理：放宽内容区宽度以便卡片网格多列排布（对齐 Web） */
+.settings-main--devices .settings-sections {
+  max-width: 1080px;
+  width: 100%;
+}
+
 .settings-section--agents {
   flex: 1;
   min-height: 0;

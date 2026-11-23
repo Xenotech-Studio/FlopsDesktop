@@ -45,7 +45,7 @@ import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import DictationDuckingSettings from "./DictationDuckingSettings.jsx";
 import ComposerPerfDiagSettings from "./ComposerPerfDiagSettings.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
-import ExecutorSharingSection from "./ExecutorSharingSection.jsx";
+import DeviceManagementPanel from "./DeviceManagementPanel.jsx";
 import EditProfileModal from "./userAuth/EditProfileModal.jsx";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
 import ChangePasswordModal from "./userAuth/ChangePasswordModal.jsx";
@@ -683,6 +683,7 @@ export default function SettingsTab({
     { id: "usage", label: "用量统计", Icon: ChartColumn },
     { id: "agents", label: "身份与记忆", Icon: BrainCog },
     { id: "deskPet", label: "桌宠", Icon: PawPrint },
+    { id: "devices", label: "设备管理", Icon: Monitor },
     { id: "skills", label: "技能", Icon: Zap },
     { id: "shortcuts", label: "快捷键", Icon: Keyboard },
     { id: "account", label: "账号", Icon: User },
@@ -769,7 +770,7 @@ export default function SettingsTab({
           </ul>
         </div>
       </nav>
-      <div className={`settings-main${activeSection === "agents" ? " settings-main--agents" : ""}`}>
+      <div className={`settings-main${activeSection === "agents" ? " settings-main--agents" : ""}${activeSection === "devices" ? " settings-main--devices" : ""}`}>
         {activeSectionLabel ? (
           <div className="settings-main-heading-row">
             <h2 className="settings-main-section-heading">{activeSectionLabel}</h2>
@@ -2425,6 +2426,17 @@ export default function SettingsTab({
             </section>
           ) : null}
 
+          {activeSection === "devices" ? (
+            <DeviceManagementPanel
+              coreApi={coreApi}
+              runtimeUp={runtimeUp}
+              timeZone={timeZone}
+              localDeviceId={runtimeInfo?.device?.device_id || session?.device_id || ""}
+              onRefreshRuntimeInfo={onRefreshRuntimeInfo}
+              onGoToExecutorTab={() => onSectionChange("executor")}
+            />
+          ) : null}
+
           {activeSection === "executor" ? (
             <section className="settings-section settings-section--executor">
               <h4 className="settings-section-title">Executor</h4>
@@ -2454,7 +2466,18 @@ export default function SettingsTab({
                 runtimeInfoRefreshing={runtimeInfoRefreshing}
                 runtimeControlError={runtimeControlError}
               />
-              <ExecutorSharingSection coreApi={coreApi} runtimeUp={runtimeUp} />
+              <div className="executor-devices-redirect">
+                <p className="executor-devices-redirect-text">
+                  多设备查看、改名与账号共享已统一移至「设备管理」标签页。
+                </p>
+                <button
+                  type="button"
+                  className="app-update-check-btn"
+                  onClick={() => onSectionChange("devices")}
+                >
+                  前往设备管理
+                </button>
+              </div>
             </section>
           ) : null}
         </div>
