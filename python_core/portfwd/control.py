@@ -76,8 +76,6 @@ class ControlServer:
         m = self.manager
         ops: Dict[str, Callable[[], Any]] = {
             "status": lambda: m.status(),
-            "pair": lambda: m.pair_device(),
-            "unpair": lambda: m.unpair_device(),
             "export": lambda: m.export(req.get("port"), req.get("name")),
             "import": lambda: m.import_(req.get("export"), req.get("local_port")),
             "revoke": lambda: m.revoke(req.get("id")),

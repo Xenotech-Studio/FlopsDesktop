@@ -206,20 +206,6 @@ def run_ports(args: Any) -> int:
     action = getattr(args, "ports_action", None)
     as_json = bool(getattr(args, "json", False))
     try:
-        if action == "pair":
-            result = call("pair")
-            if as_json:
-                print(json.dumps(result, ensure_ascii=False))
-            else:
-                print(f"paired port-forward identity for {result['device_id']}  key {result['key_id']}")
-            return 0
-        if action == "unpair":
-            result = call("unpair")
-            if as_json:
-                print(json.dumps(result, ensure_ascii=False))
-            else:
-                print(f"revoked port-forward identity for {result['device_id']}")
-            return 0
         if action == "export":
             result = call("export", port=args.port, name=args.name or "")
             if as_json:
@@ -279,7 +265,7 @@ def run_ports(args: Any) -> int:
         else:
             print(f"[ports] {exc.code}: {exc.message}", file=sys.stderr)
         return 2 if exc.code in ("core_not_running", "control_unavailable", "control_untrusted") else 1
-    print("usage: flops ports {pair,unpair,export,import,ls,revoke} ...", file=sys.stderr)
+    print("usage: flops ports {export,import,ls,revoke} ...", file=sys.stderr)
     return 2
 
 
@@ -293,10 +279,6 @@ def add_ports_parser(sub: Any) -> None:
         ),
     )
     psub = ports.add_subparsers(dest="ports_action", required=True, metavar="<action>")
-    p_pair = psub.add_parser("pair", help="Explicitly pair this device for port forwarding")
-    p_pair.add_argument("--json", action="store_true")
-    p_unpair = psub.add_parser("unpair", help="Revoke this device's port-forward credential")
-    p_unpair.add_argument("--json", action="store_true")
     p_exp = psub.add_parser("export", help="Export one loopback dev-server port of this machine")
     p_exp.add_argument("port", type=int)
     p_exp.add_argument("--name", default="")

@@ -27,7 +27,6 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Union
 from urllib.parse import urlparse, urlunparse
 
 from . import owner, policy
-from .identity import DeviceCredential, DeviceKeyError, DeviceKeyStore
 from .wire import DEFAULT_WINDOW, MAX_DATA_PAYLOAD, PROTOCOL_VERSION, SESSION_PATH, decode_data, encode_data
 
 logger = logging.getLogger("flops.portfwd")
@@ -286,8 +285,7 @@ class FwdStream:
 # ====================================================================== 中继连接
 
 class RelayConnection:
-    def __init__(self, mgr: "PortForwardManager", url: str, session: SessionInfo,
-                 credential: DeviceCredential) -> None:
+    def __init__(self, mgr: "PortForwardManager", url: str, session: SessionInfo) -> None:
         import websocket  # websocket-client：Core 已有依赖（执行端 WS 同款）
 
         self.mgr = mgr
@@ -311,15 +309,8 @@ class RelayConnection:
         try:
             self.ws.send(json.dumps({"type": "hello", "v": PROTOCOL_VERSION,
                                      "access_token": session["access_token"],
-                                     "device_id": session["device_id"],
-                                     "public_key": credential.public_key}))
+                                     "device_id": session["device_id"]}))
             reply: Any = json.loads(self.ws.recv())
-            if not isinstance(reply, dict) or reply.get("type") != "auth_challenge":  # pyright: ignore[reportUnknownMemberType]
-                code = str(reply.get("code") if isinstance(reply, dict) else "") or "auth_challenge_missing"  # pyright: ignore[reportUnknownMemberType]
-                raise PortFwdError(code)
-            self.ws.send(json.dumps({"type": "auth_proof",
-                                     "signature": credential.sign_challenge(reply.get("challenge"))}))  # pyright: ignore[reportUnknownMemberType]
-            reply = json.loads(self.ws.recv())
         except Exception:
             self.ws.close()
             raise
@@ -465,7 +456,6 @@ class PortForwardManager:
         self._session_loader = session_loader
         self._core_port = core_port
         self._config_file = config_file
-        self._key_store = DeviceKeyStore(config_file) if config_file else None
         self._lock = threading.RLock()
         self._conn: Optional[RelayConnection] = None
         self._exports: Dict[str, LocalExport] = {}
@@ -492,66 +482,13 @@ class PortForwardManager:
             session = self._session()
             url = resolve_relay_url(session, self._config_file)
             try:
-                if self._key_store is None:
-                    raise PortFwdError("device_key_unavailable", "Core has no device-key storage path")
-                credential = self._key_store.load(session["device_id"])
-                self._conn = RelayConnection(self, url, session, credential)
-            except DeviceKeyError as exc:
-                raise PortFwdError("device_not_paired", str(exc)) from exc
+                self._conn = RelayConnection(self, url, session)
             except PortFwdError:
                 raise
             except Exception as exc:
                 raise PortFwdError("relay_unreachable", f"cannot reach relay: {type(exc).__name__}: {exc}") from exc
             self._last_error = ""
             return self._conn
-
-    def pair_device(self) -> Dict[str, Any]:
-        """Explicit, one-shot enrollment.  Never called by normal connect/retry."""
-        session = self._session()
-        if self._key_store is None:
-            raise PortFwdError("device_key_unavailable")
-        credential = self._key_store.load_or_create(session["device_id"])
-        url = resolve_relay_url(session, self._config_file)
-        import websocket
-        opts: Dict[str, Any] = {"timeout": SOCKET_TIMEOUT_S, "suppress_origin": True, "enable_multithread": True}
-        parsed = urlparse(url)
-        host = parsed.hostname or ""
-        from ..shared import network_policy
-        if _is_loopback_host(host) or network_policy.websocket_options():
-            opts["socket"] = _direct_socket(parsed.scheme, host, parsed.port)
-        ws = websocket.create_connection(url, **opts)
-        try:
-            ws.send(json.dumps({"type": "pair", "v": PROTOCOL_VERSION,
-                                "access_token": session["access_token"],
-                                "device_id": session["device_id"],
-                                "public_key": credential.public_key}))
-            challenge: Any = json.loads(ws.recv())
-            if not isinstance(challenge, dict) or challenge.get("type") != "pair_challenge":  # pyright: ignore[reportUnknownMemberType]
-                code = str(challenge.get("code") if isinstance(challenge, dict) else "") or "pairing_failed"  # pyright: ignore[reportUnknownMemberType]
-                raise PortFwdError(code)
-            ws.send(json.dumps({"type": "pair_proof",
-                                "signature": credential.sign_challenge(challenge.get("challenge"))}))  # pyright: ignore[reportUnknownMemberType]
-            result: Any = json.loads(ws.recv())
-            if not isinstance(result, dict) or result.get("type") != "pair_ok":  # pyright: ignore[reportUnknownMemberType]
-                code = str(result.get("code") if isinstance(result, dict) else "") or "pairing_failed"  # pyright: ignore[reportUnknownMemberType]
-                raise PortFwdError(code)
-            return {"device_id": str(result.get("device_id") or session["device_id"]),  # pyright: ignore[reportUnknownMemberType]
-                    "key_id": str(result.get("key_id") or "")}  # pyright: ignore[reportUnknownMemberType]
-        except PortFwdError:
-            raise
-        except Exception as exc:
-            raise PortFwdError("pairing_failed", f"pairing failed: {type(exc).__name__}") from exc
-        finally:
-            ws.close()
-
-    def unpair_device(self) -> Dict[str, Any]:
-        session = self._session()
-        conn = self._connection()
-        result = conn.request({"type": "revoke_device"})
-        if self._key_store is not None:
-            self._key_store.delete(session["device_id"])
-        self._teardown_all("device_revoked")
-        return {"device_id": str(result.get("device_id") or session["device_id"]), "revoked": True}
 
     def send_json(self, msg: Dict[str, Any]) -> None:
         conn = self._conn
