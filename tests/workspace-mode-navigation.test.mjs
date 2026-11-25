@@ -92,16 +92,28 @@ test('mac page capture reserves Command backquote/project digits and Command D e
   const base = { isTrusted: true, metaKey: true, ctrlKey: false, altKey: false, shiftKey: false,
     composedPath: () => [{tagName:'INPUT'}], preventDefault() { this.prevented = true; },
     stopImmediatePropagation() { this.stopped = true; } };
-  const prefix = {...base, type:'keydown', key:'`', code:'Backquote'};
+  for (const [key, shiftKey] of [['`', false], ['·', false], ['~', true]]) {
+    const prefix = {...base, key, code:'Backquote', shiftKey};
+    handlers.keydown(prefix);
+    assert.equal(prefix.prevented, true, `physical Backquote with key=${key}`);
+    handlers.keyup({...prefix});
+  }
+  const prefix = {...base, key:'·', code:'Backquote'};
   handlers.keydown(prefix);
-  assert.equal(prefix.prevented, true);
   const digit = {...base, key:'1', code:'Digit1'};
   handlers.keydown(digit);
   assert.equal(digit.prevented, true);
   const docs = {...base, key:'d', code:'KeyD'};
   handlers.keydown(docs);
   assert.equal(docs.prevented, true);
-  assert.deepEqual(messages.map((item) => item.code), ['Backquote', 'Digit1', 'KeyD']);
+  assert.deepEqual(messages.map((item) => item.code), [
+    'Backquote', 'Backquote', 'Backquote', 'Backquote', 'Backquote', 'Backquote',
+    'Backquote', 'Digit1', 'KeyD',
+  ]);
+  const composingCount = messages.length;
+  handlers.keydown({...prefix, isComposing:true});
+  handlers.keydown({...prefix, keyCode:229});
+  assert(messages.slice(composingCount).every((item) => item.type === 'keyup' && item.key === 'Meta'));
   handlers.blur();
   const before = messages.length;
   const afterBlur = {...base, key:'1', code:'Digit1'};

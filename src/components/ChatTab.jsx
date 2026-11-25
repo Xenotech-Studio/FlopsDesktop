@@ -477,7 +477,8 @@ export default function ChatTab({
           return;
         }
       } else {
-        if (!((e.code === 'Backquote' || e.key === '`') && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey)) return;
+        if (e.isComposing || e.keyCode === 229 || e.repeat) return;
+        if (!(e.code === 'Backquote' && e.metaKey && !e.ctrlKey && !e.altKey)) return;
         if (isEscClaimActive() || hasVisibleAriaModal()) return;
       }
       e.preventDefault();
@@ -506,12 +507,13 @@ export default function ChatTab({
       }
     };
     const onBlur = () => { escHeldRef.current = false; };
-    window.addEventListener('keydown', onDown);
-    window.addEventListener('keyup', onUp);
+    const captureMacPhysicalKey = isMac();
+    window.addEventListener('keydown', onDown, captureMacPhysicalKey);
+    window.addEventListener('keyup', onUp, captureMacPhysicalKey);
     window.addEventListener('blur', onBlur);
     return () => {
-      window.removeEventListener('keydown', onDown);
-      window.removeEventListener('keyup', onUp);
+      window.removeEventListener('keydown', onDown, captureMacPhysicalKey);
+      window.removeEventListener('keyup', onUp, captureMacPhysicalKey);
       window.removeEventListener('blur', onBlur);
     };
   }, [historyDropdownOpen, setHistoryDropdownOpen]);

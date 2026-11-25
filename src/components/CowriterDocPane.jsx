@@ -1726,7 +1726,7 @@ export default function CowriterDocPane({
     if (!paneActive || hideInlineTreeUI || !/Mac/i.test(navigator.platform || '')) return undefined;
     const toggleInlineTree = (e) => {
       if (e.type !== 'keydown' || e.repeat || e.isComposing || e.keyCode === 229) return;
-      if (!(e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.code === 'Backquote' || e.key === '`'))) return;
+      if (!(e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'Backquote')) return;
       e.preventDefault();
       e.stopPropagation();
       setTreeSidebarOpen((open) => !open);

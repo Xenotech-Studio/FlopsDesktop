@@ -37,7 +37,8 @@ if (isCobrowser) {
     const digitModifier = mac && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey;
     const digitAlias = digitModifier && digit;
     const modifier = ['Meta', 'Alt', 'Control', 'Shift'].includes(e.key);
-    const commandBackquote = mac && e.metaKey && !e.altKey && !e.ctrlKey && !e.shiftKey && e.code === 'Backquote';
+    // Physical key left of Digit1. Shift only changes ` to ~ and must not change the gesture.
+    const commandBackquote = mac && e.metaKey && !e.altKey && !e.ctrlKey && e.code === 'Backquote';
     const commandDocs = mac && e.metaKey && !e.altKey && !e.ctrlKey && !e.shiftKey && e.code === 'KeyD';
     if (type === 'keydown' && commandBackquote) commandBackquoteHeld = true;
     const projectDigit = commandBackquoteHeld && mac && e.metaKey && !e.altKey && !e.ctrlKey && digit;

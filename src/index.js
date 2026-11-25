@@ -743,7 +743,8 @@ function App() {
         projectJumpEscConsumedRef.current = false;
         return;
       }
-      if ((e.code === "Backquote" || e.key === "`") && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      if (e.isComposing || e.keyCode === 229 || e.repeat) return;
+      if (e.code === "Backquote" && e.metaKey && !e.ctrlKey && !e.altKey) {
         dispatcher.setCommandBackquoteHeld(true);
         projectJumpEscConsumedRef.current = false;
         return;
@@ -774,15 +775,16 @@ function App() {
         // 这里留给 ChatTab keyup 读完即可。
       }
     };
-    window.addEventListener("keydown", onDown);
-    window.addEventListener("keyup", onUp);
+    const captureProjectPrefix = isMac();
+    window.addEventListener("keydown", onDown, captureProjectPrefix);
+    window.addEventListener("keyup", onUp, captureProjectPrefix);
     // 防线 3：焦点离开本渲染层（切到 WebContentsView / 别的窗口）后 keyup 必然收不到，就地清残留。
     const clearProjectPrefix = () => { clearEscHold(); dispatcher.setCommandBackquoteHeld(false); };
     window.addEventListener("blur", clearProjectPrefix);
     return () => {
       releaseProjects.forEach(fn=>fn());releaseDocs();
-      window.removeEventListener("keydown", onDown);
-      window.removeEventListener("keyup", onUp);
+      window.removeEventListener("keydown", onDown, captureProjectPrefix);
+      window.removeEventListener("keyup", onUp, captureProjectPrefix);
       window.removeEventListener("blur", clearProjectPrefix);
     };
   }, [projectMenuList, activeTab]);

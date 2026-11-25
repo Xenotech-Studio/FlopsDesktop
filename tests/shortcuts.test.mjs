@@ -244,6 +244,9 @@ test("macOS Command+Backquote hold consumes a following project digit", () => {
   d.setCommandBackquoteHeld(true);
   assert.equal(d.dispatch(event("Mod+1", true)), true);
   assert.equal(hits, 1);
+  d.setCommandBackquoteHeld(true);
+  assert.equal(d.dispatch(event("Mod+Shift+1", true)), true);
+  assert.equal(hits, 2);
   d.setCommandBackquoteHeld(false);
   assert.equal(d.dispatch(event("Mod+1", true)), false);
 });

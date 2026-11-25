@@ -276,7 +276,7 @@ export function createDispatcher({
       const commandBackquoteHeld = mac && commandBackquoteAt !== null && now() - commandBackquoteAt <= 5000;
       const rawCanonical = canonical(raw, mac);
       const stroke = commandBackquoteHeld
-        ? `CommandBackquoteHold+${rawCanonical.split("+").filter((part) => part !== "Meta").join("+")}`
+        ? `CommandBackquoteHold+${rawCanonical.split("+").filter((part) => part !== "Meta" && part !== "Shift").join("+")}`
         : canonical((held ? "EscapeHold+" : "") + raw, mac),
         input = !!e.target?.closest?.(
           'input,textarea,select,[contenteditable]:not([contenteditable="false"]),.cm-editor,.xterm',
