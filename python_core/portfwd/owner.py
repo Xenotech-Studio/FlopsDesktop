@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import subprocess
 import sys
-from typing import List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 LISTEN_ANY = ("0.0.0.0", "::")
 
@@ -119,6 +120,49 @@ def listener_status(port: int) -> str:
     if not uids:
         return "not_listening"
     return "mine" if all(uid == os.getuid() for uid in uids) else "foreign"
+
+
+def listener_observations(ports: Iterable[int]) -> Dict[int, str]:
+    """批量观察源端口是否监听：``listening`` / ``not_listening`` / ``unknown``。
+
+    仅查询 OS 的 TCP 表，不连接端口。任何权限、工具或解析失败都返回 unknown，绝不把未知
+    伪装成端口空闲。一次 status 最多做一次系统查询，避免按 export 数量放大开销。
+    """
+    wanted = {int(port) for port in ports if 0 < int(port) <= 65535}
+    if not wanted:
+        return {}
+    unknown = {port: "unknown" for port in wanted}
+    try:
+        if sys.platform == "win32":
+            from . import winsec
+
+            listening = {row.local_port for row in winsec.tcp_rows()
+                         if row.state == winsec.MIB_TCP_STATE_LISTEN and _is_loopback_or_any(row.local_addr)}
+        elif sys.platform.startswith("linux"):
+            readable = any(os.access(path, os.R_OK) for path in ("/proc/net/tcp", "/proc/net/tcp6"))
+            if not readable:
+                return unknown
+            listening = {local for local, _remote, state, _uid, _inode in _linux_rows() if state == 0x0A}
+        else:
+            proc = subprocess.run(["lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fn"],
+                                  capture_output=True, text=True, timeout=1.5)
+            # lsof: 0=有匹配，1=无匹配；其它退出码或权限报错均不可确认。
+            if proc.returncode not in (0, 1) or (proc.stderr.strip() and proc.returncode != 0):
+                return unknown
+            listening = set()
+            for line in proc.stdout.splitlines():
+                if not line.startswith("n"):
+                    continue
+                match = re.search(r":(\d+)$", line)
+                if match:
+                    listening.add(int(match.group(1)))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return unknown
+    return {port: ("listening" if port in listening else "not_listening") for port in wanted}
+
+
+def listener_observation(port: int) -> str:
+    return listener_observations([port]).get(port, "unknown")
 
 
 def connection_owner(local_port: int, remote_port: int) -> str:

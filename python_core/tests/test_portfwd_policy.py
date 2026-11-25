@@ -14,7 +14,7 @@ from typing import Any, Dict, List
 import pytest
 
 from python_core.portfwd import owner, policy
-from python_core.portfwd.manager import FwdStream, PortForwardManager, PortFwdError, resolve_relay_url
+from python_core.portfwd.manager import FwdStream, LocalExport, PortForwardManager, PortFwdError, resolve_relay_url
 
 
 def _listen_in_child(script_body: str) -> "tuple[subprocess.Popen[bytes], int]":
@@ -185,6 +185,46 @@ def test_macos_unattributable_half_closed_import_peer_remains_denied(monkeypatch
     monkeypatch.setattr(owner, "_lsof_uids", lambda _args: [])
 
     assert owner.connection_is_mine(49153, 15173) is False
+
+
+def test_listener_observation_distinguishes_running_and_free_port(child_http: int):
+    free = _free_port()
+    observed = owner.listener_observations([child_http, free])
+    assert observed[child_http] == "listening"
+    assert observed[free] == "not_listening"
+
+
+def test_listener_observation_tracks_source_start_and_stop():
+    port = _free_port()
+    assert owner.listener_observation(port) == "not_listening"
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", port))
+    listener.listen()
+    try:
+        assert owner.listener_observation(port) == "listening"
+    finally:
+        listener.close()
+    assert owner.listener_observation(port) == "not_listening"
+
+
+def test_listener_observation_reports_unknown_when_os_check_fails(monkeypatch):
+    monkeypatch.setattr(owner.sys, "platform", "darwin")
+    monkeypatch.setattr(owner.subprocess, "run", lambda *args, **kwargs: (_ for _ in ()).throw(PermissionError()))
+    assert owner.listener_observation(5173) == "unknown"
+
+
+def test_status_adds_listener_state_without_removing_legacy_export_fields(monkeypatch):
+    manager = object.__new__(PortForwardManager)
+    manager._lock = threading.RLock()
+    manager._conn = None
+    manager._exports = {"ex_old": LocalExport("ex_old", 5173, "legacy name", created_at=12.0)}
+    manager._imports = {}
+    manager._streams = {}
+    manager._last_error = ""
+    monkeypatch.setattr(owner, "listener_observations", lambda ports: {port: "listening" for port in ports})
+    export = manager.status()["exports"][0]
+    assert export == {"export": "ex_old", "port": 5173, "name": "legacy name", "streams": 0,
+                      "created_at": 12.0, "source_listener": "listening"}
 
 
 def test_import_listener_binds_loopback_and_detects_conflict():

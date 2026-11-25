@@ -680,14 +680,19 @@ class PortForwardManager:
     def status(self) -> Dict[str, Any]:
         with self._lock:
             conn = self._conn
-            return {
+            exports = [self._export_info(e, "unknown") for e in self._exports.values()]
+            result = {
                 "connected": bool(conn is not None and not conn.closed),
                 "relay": conn.url if conn is not None else "",
-                "exports": [self._export_info(e) for e in self._exports.values()],
+                "exports": exports,
                 "imports": [self._import_info(i) for i in self._imports.values()],
                 "streams": len(self._streams),
                 "last_error": self._last_error,
             }
+        source_listeners = owner.listener_observations(e["port"] for e in exports)
+        for export in exports:
+            export["source_listener"] = source_listeners.get(export["port"], "unknown")
+        return result
 
     def stream_stats(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -699,9 +704,10 @@ class PortForwardManager:
 
     # ------------------------------------------------------------------ 内部
 
-    def _export_info(self, e: LocalExport) -> Dict[str, Any]:
+    def _export_info(self, e: LocalExport, source_listener: Optional[str] = None) -> Dict[str, Any]:
         return {"export": e.export_id, "port": e.port, "name": e.name, "streams": len(e.streams),
-                "created_at": e.created_at}
+                "created_at": e.created_at,
+                "source_listener": source_listener or owner.listener_observation(e.port)}
 
     def _import_info(self, i: LocalImport) -> Dict[str, Any]:
         return {"import": i.import_id, "export": i.export_id, "remote_device": i.remote_device,

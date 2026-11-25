@@ -34,7 +34,8 @@
 .port-forward-backdrop { display: block; }
 .port-forward-dialog.cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tree-panel--open {
   width: min(580px, 92vw);
-  max-height: min(76vh, 620px);
+  min-height: min(520px, calc(100vh - 32px));
+  max-height: min(680px, calc(100vh - 32px));
 }
 .port-forward-header { padding: 14px 12px 10px 20px; border-bottom: 0; }
 .port-forward-header > div { min-width: 0; }
@@ -85,7 +86,7 @@
   flex: 1;
   align-content: start;
   gap: 6px;
-  min-height: 112px;
+  min-height: 0;
   padding: 8px 12px;
   overflow: auto;
   scrollbar-gutter: stable;
@@ -108,9 +109,15 @@
   transition: background .12s ease;
 }
 .port-forward-row:hover { background: color-mix(in srgb, var(--color-text) 6%, transparent); }
-.port-forward-row > div { display: grid; gap: 1px; min-width: 118px; }
+.port-forward-row > div { display: grid; gap: 1px; min-width: 190px; }
 .port-forward-row strong { color: var(--color-text); font-size: 12px; }
 .port-forward-row span, .port-forward-empty, .port-forward-loading { color: var(--color-text-muted); font-size: 12px; }
+.port-forward-route strong, .port-forward-route > span { display: flex; align-items: center; gap: 5px; }
+.port-forward-route strong > span, .port-forward-route b { width: 44px; color: var(--color-text-muted); font-size: 10px; font-weight: 500; }
+.port-forward-listener { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.port-forward-listener i { width: 6px; height: 6px; border-radius: 50%; background: var(--color-text-muted); }
+.port-forward-listener.is-listening i { background: #22a06b; }
+.port-forward-listener.is-not_listening i { background: #d97706; }
 .port-forward-row code {
   flex: 1;
   min-width: 0;
@@ -155,7 +162,7 @@
 .port-forward-add:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 .port-forward-form {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  grid-template-columns: 1fr auto;
   gap: 8px;
   padding: 6px 8px;
   border: 1px dashed var(--color-border-strong);
@@ -187,4 +194,5 @@ html[data-theme="dark"] .port-forward-row:hover {
 @media (max-width: 560px) {
   .port-forward-form { grid-template-columns: 1fr; }
   .port-forward-row { align-items: flex-start; flex-wrap: wrap; }
+  .port-forward-row code { display: none; }
 }

@@ -59,18 +59,21 @@ app.whenReady().then(async () => {
   const calls = { windows: 0, server: 0 };
   let finishSlowWindows;
   ipcMain.handle('core:ports:control', (_event, payload) => {
-    if (payload.op === 'status') return { ok: true, result: { exports: [], imports: [] } };
+    if (payload.op === 'status') return { ok: true, result: { exports: [], imports: [{ import: 'im-win', export: 'win-vite',
+      remote_device: 'windows', remote_port: 5173, local_port: 15173 }] } };
     if (payload.op === 'remote_ls') return { ok: true, result: [] };
     if (payload.op === 'device_status') {
       calls[payload.device_id] += 1;
       if (payload.device_id === 'windows' && calls.windows === 1) {
-        return { ok: true, result: { exports: [{ export: 'win-vite', port: 5173, name: 'Vite' }], imports: [] } };
+        return { ok: true, result: { exports: [{ export: 'win-vite', port: 5173, name: 'Vite', source_listener: 'listening' }], imports: [] } };
       }
       if (payload.device_id === 'windows' && calls.windows === 2) {
         return new Promise(resolve => { finishSlowWindows = () => resolve({ ok: true, result: {
           exports: [{ export: 'stale-windows', port: 8828, name: 'STALE' }], imports: [] } }); });
       }
       if (payload.device_id === 'server' && calls.server === 2) return { ok: false, error: 'control_timeout', message: null };
+      if (payload.device_id === 'other') return { ok: true, result: { exports: Array.from({ length: 18 }, (_, index) => ({
+        export: 'other-' + index, port: 7000 + index, source_listener: index % 2 ? 'not_listening' : 'unknown' })), imports: [] } };
       return { ok: true, result: { exports: [], imports: [] } };
     }
     return { ok: true, result: {} };
@@ -83,7 +86,9 @@ app.whenReady().then(async () => {
   assert.equal(await win.webContents.executeJavaScript("document.querySelectorAll('.port-forward-tabs [role=tab]').length"), 3);
   assert.equal(await win.webContents.executeJavaScript("!!document.querySelector('.port-forward-more')"), true);
   await win.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs [role=tab]')].find(x=>x.textContent.includes('Windows')).click()");
-  await until(() => win.webContents.executeJavaScript("document.querySelector('.port-forward-row span')?.textContent.includes('Vite')"), 'remote status row');
+  await until(() => win.webContents.executeJavaScript("document.querySelector('.port-forward-row')?.textContent.includes('Windows-XENO-PC:5173')"), 'remote status row');
+  assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-row').textContent.includes('127.0.0.1:15173')"), true);
+  assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-row').textContent.includes('正在监听')"), true);
   fs.mkdirSync(outputDir, { recursive: true });
   await win.webContents.executeJavaScript("document.documentElement.dataset.theme='light'");
   fs.writeFileSync(path.join(outputDir, 'portfwd-modal-nonempty-light.png'), (await win.capturePage()).toPNG());
@@ -114,6 +119,16 @@ app.whenReady().then(async () => {
   await wait(100);
   fs.writeFileSync(path.join(outputDir, 'portfwd-modal-empty-dark.png'), (await win.capturePage()).toPNG());
   assert.ok(Math.abs((await win.webContents.executeJavaScript("document.querySelector('.port-forward-dialog').getBoundingClientRect().height")) - stableHeight) <= 2);
+  await win.webContents.executeJavaScript("document.querySelector('.port-forward-more').click()");
+  await win.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs [role=tab]')].find(x=>x.textContent.includes('其余')).click()");
+  await until(() => win.webContents.executeJavaScript("document.querySelectorAll('.port-forward-row').length===18"), 'long list');
+  assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-row').textContent.includes('未连接')"), true);
+  assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-row').textContent.includes('无法确认')"), true);
+  await win.setSize(520, 360);
+  await wait(100);
+  assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-body').scrollHeight > document.querySelector('.port-forward-body').clientHeight"), true);
+  assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-dialog').getBoundingClientRect().bottom <= innerHeight - 15"), true);
+  assert.equal(await win.webContents.executeJavaScript("!!document.querySelector('.port-forward-header') && !!document.querySelector('.port-forward-dialog footer')"), true);
   console.log('PASS dedupe/expander, nonempty-to-empty, late reply isolation, transient error recovery, stable size, light/dark captures');
   win.destroy();
   app.quit();

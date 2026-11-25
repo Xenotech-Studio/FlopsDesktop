@@ -28,3 +28,12 @@ test('remote creation and revoke use the selected device control chain', () => {
   assert.match(ports, /deviceStop\(\{ device_id: selected, id \}\)/);
   assert.match(ports, /deviceStatus\?\.\(\{ device_id: deviceId \}\)/);
 });
+
+test('port rows distinguish source, local mapping and listener state without a name field', () => {
+  assert.match(ports, />源端口</);
+  assert.match(ports, />本机端口</);
+  assert.match(ports, /source_listener/);
+  assert.match(ports, /mapping\?\.local_port/);
+  assert.doesNotMatch(ports, /placeholder="名称（可选）"/);
+  assert.match(ports, /name: ""/);
+});
