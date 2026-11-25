@@ -33,14 +33,14 @@
 /* 外壳直接复用 Composer「+ → 选择文档」的 backdrop / dialog / header / close classes。 */
 .port-forward-backdrop { display: block; }
 .port-forward-dialog.cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tree-panel--open {
-  width: min(620px, 92vw);
+  width: min(580px, 92vw);
   max-height: min(76vh, 620px);
 }
 .port-forward-header { padding: 14px 12px 10px 20px; border-bottom: 0; }
 .port-forward-header > div { min-width: 0; }
 .port-forward-header h2 { margin: 0; }
 .port-forward-header p {
-  margin: 4px 0 0;
+  margin: 2px 0 0;
   color: var(--color-text-muted);
   font-size: 12px;
 }
@@ -50,7 +50,7 @@
   flex: 0 0 auto;
   align-items: center;
   gap: 2px;
-  min-height: 38px;
+  min-height: 34px;
   padding: 0 12px;
   border-bottom: 1px solid var(--color-border);
   overflow-x: auto;
@@ -61,14 +61,15 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 38px;
-  padding: 0 10px;
+  height: 34px;
+  padding: 0 8px;
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--color-text-muted);
   white-space: nowrap;
   cursor: pointer;
+  font-size: 13px;
 }
 .port-forward-tabs > button:hover:not(:disabled) { color: var(--color-text); }
 .port-forward-tabs > button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -3px; }
@@ -82,15 +83,16 @@
 .port-forward-body {
   display: grid;
   flex: 1;
-  gap: 8px;
-  min-height: 190px;
-  padding: 12px;
+  align-content: start;
+  gap: 6px;
+  min-height: 112px;
+  padding: 8px 12px;
   overflow: auto;
   scrollbar-gutter: stable;
 }
 .port-forward-message {
   margin: 0;
-  padding: 8px 10px;
+  padding: 7px 9px;
   border-radius: 8px;
   background: color-mix(in srgb, #dc5050 12%, transparent);
   color: var(--color-text-muted);
@@ -100,15 +102,15 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 48px;
-  padding: 8px 10px;
+  min-height: 40px;
+  padding: 5px 8px;
   border-radius: 8px;
   transition: background .12s ease;
 }
 .port-forward-row:hover { background: color-mix(in srgb, var(--color-text) 6%, transparent); }
-.port-forward-row > div { display: grid; gap: 2px; min-width: 125px; }
-.port-forward-row strong { color: var(--color-text); font-size: 13px; }
-.port-forward-row span, .port-forward-empty { color: var(--color-text-muted); font-size: 12px; }
+.port-forward-row > div { display: grid; gap: 1px; min-width: 118px; }
+.port-forward-row strong { color: var(--color-text); font-size: 12px; }
+.port-forward-row span, .port-forward-empty, .port-forward-loading { color: var(--color-text-muted); font-size: 12px; }
 .port-forward-row code {
   flex: 1;
   min-width: 0;
@@ -123,8 +125,8 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-height: 30px;
-  padding: 6px 10px;
+  min-height: 28px;
+  padding: 4px 8px;
   border: 1px solid var(--color-border);
   border-radius: 8px;
   background: transparent;
@@ -135,13 +137,14 @@
 .port-forward-dialog footer button:hover:not(:disabled) { background: var(--color-bg-muted); }
 .port-forward-row button:disabled, .port-forward-form button:disabled,
 .port-forward-dialog footer button:disabled { opacity: .5; cursor: default; }
-.port-forward-empty { align-self: center; margin: 0; padding: 16px; text-align: center; }
+.port-forward-empty, .port-forward-loading { margin: 0; padding: 8px; text-align: center; }
+.port-forward-loading { opacity: .78; }
 .port-forward-add {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-height: 46px;
+  min-height: 40px;
   border: 1px dashed var(--color-border-strong);
   border-radius: 8px;
   background: transparent;
@@ -154,14 +157,14 @@
   display: grid;
   grid-template-columns: 1fr 1fr auto;
   gap: 8px;
-  padding: 10px;
+  padding: 6px 8px;
   border: 1px dashed var(--color-border-strong);
   border-radius: 8px;
 }
 .port-forward-form input {
   min-width: 0;
-  min-height: 34px;
-  padding: 7px 10px;
+  min-height: 30px;
+  padding: 5px 8px;
   border: 1px solid var(--color-border);
   border-radius: 8px;
   outline: none;
@@ -173,7 +176,7 @@
   display: flex;
   flex: 0 0 auto;
   justify-content: flex-end;
-  padding: 10px 12px 12px;
+  padding: 7px 12px 9px;
   border-top: 1px solid var(--color-border);
 }
 

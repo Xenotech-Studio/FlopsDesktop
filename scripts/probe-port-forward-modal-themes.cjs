@@ -56,12 +56,23 @@ app.whenReady().then(async () => {
   await buildFixture();
   ipcMain.on('native-scroll:available', event => { event.returnValue = false; });
   ipcMain.on('scroll-perf:available', event => { event.returnValue = false; });
+  const calls = { windows: 0, server: 0 };
+  let finishSlowWindows;
   ipcMain.handle('core:ports:control', (_event, payload) => {
     if (payload.op === 'status') return { ok: true, result: { exports: [], imports: [] } };
     if (payload.op === 'remote_ls') return { ok: true, result: [] };
-    if (payload.op === 'device_status') return { ok: true, result: payload.device_id === 'windows'
-      ? { exports: [{ export: 'win-vite', port: 5173, name: 'Vite' }], imports: [] }
-      : { exports: [], imports: [] } };
+    if (payload.op === 'device_status') {
+      calls[payload.device_id] += 1;
+      if (payload.device_id === 'windows' && calls.windows === 1) {
+        return { ok: true, result: { exports: [{ export: 'win-vite', port: 5173, name: 'Vite' }], imports: [] } };
+      }
+      if (payload.device_id === 'windows' && calls.windows === 2) {
+        return new Promise(resolve => { finishSlowWindows = () => resolve({ ok: true, result: {
+          exports: [{ export: 'stale-windows', port: 8828, name: 'STALE' }], imports: [] } }); });
+      }
+      if (payload.device_id === 'server' && calls.server === 2) return { ok: false, error: 'control_timeout', message: null };
+      return { ok: true, result: { exports: [], imports: [] } };
+    }
     return { ok: true, result: {} };
   });
   const win = new BrowserWindow({ show: false, width: 1120, height: 760,
@@ -75,11 +86,35 @@ app.whenReady().then(async () => {
   await until(() => win.webContents.executeJavaScript("document.querySelector('.port-forward-row span')?.textContent.includes('Vite')"), 'remote status row');
   fs.mkdirSync(outputDir, { recursive: true });
   await win.webContents.executeJavaScript("document.documentElement.dataset.theme='light'");
-  fs.writeFileSync(path.join(outputDir, 'portfwd-modal-light.png'), (await win.capturePage()).toPNG());
+  fs.writeFileSync(path.join(outputDir, 'portfwd-modal-nonempty-light.png'), (await win.capturePage()).toPNG());
   await win.webContents.executeJavaScript("document.documentElement.dataset.theme='dark'");
   await wait(100);
-  fs.writeFileSync(path.join(outputDir, 'portfwd-modal-dark.png'), (await win.capturePage()).toPNG());
-  console.log('PASS deduplicated roots, remaining-device expander, remote status, light/dark captures');
+  fs.writeFileSync(path.join(outputDir, 'portfwd-modal-nonempty-dark.png'), (await win.capturePage()).toPNG());
+
+  await win.webContents.executeJavaScript("[...document.querySelectorAll('footer button')].find(x=>x.textContent.includes('刷新')).click()");
+  await until(() => Boolean(finishSlowWindows), 'slow Windows request');
+  await win.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs [role=tab]')].find(x=>x.textContent.includes('Server')).click()");
+  await until(() => win.webContents.executeJavaScript("document.querySelector('.port-forward-empty')?.textContent.includes('还没有')"), 'server empty state');
+  const stableHeight = await win.webContents.executeJavaScript("document.querySelector('.port-forward-dialog').getBoundingClientRect().height");
+  finishSlowWindows();
+  await wait(100);
+  assert.equal(await win.webContents.executeJavaScript("document.body.textContent.includes('STALE')"), false, 'late old-device reply ignored');
+
+  await win.webContents.executeJavaScript("[...document.querySelectorAll('footer button')].find(x=>x.textContent.includes('刷新')).click()");
+  await until(() => win.webContents.executeJavaScript("document.querySelector('.port-forward-message')?.textContent.includes('响应超时')"), 'readable transient error');
+  assert.equal(await win.webContents.executeJavaScript("document.body.textContent.includes('None')"), false);
+  assert.equal(await win.webContents.executeJavaScript("!!document.querySelector('.port-forward-empty')"), false, 'error is not presented as empty');
+  assert.ok(Math.abs((await win.webContents.executeJavaScript("document.querySelector('.port-forward-dialog').getBoundingClientRect().height")) - stableHeight) <= 2);
+  await win.webContents.executeJavaScript("[...document.querySelectorAll('footer button')].find(x=>x.textContent.includes('刷新')).click()");
+  await until(() => win.webContents.executeJavaScript("document.querySelector('.port-forward-empty')?.textContent.includes('还没有')"), 'error recovery');
+  await win.webContents.executeJavaScript("document.documentElement.dataset.theme='light'");
+  await wait(100);
+  fs.writeFileSync(path.join(outputDir, 'portfwd-modal-empty-light.png'), (await win.capturePage()).toPNG());
+  await win.webContents.executeJavaScript("document.documentElement.dataset.theme='dark'");
+  await wait(100);
+  fs.writeFileSync(path.join(outputDir, 'portfwd-modal-empty-dark.png'), (await win.capturePage()).toPNG());
+  assert.ok(Math.abs((await win.webContents.executeJavaScript("document.querySelector('.port-forward-dialog').getBoundingClientRect().height")) - stableHeight) <= 2);
+  console.log('PASS dedupe/expander, nonempty-to-empty, late reply isolation, transient error recovery, stable size, light/dark captures');
   win.destroy();
   app.quit();
 }).catch(error => { console.error(error.stack || error); app.exit(1); });

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Cable, ChevronRight, Plus, RefreshCw, Square, X } from "lucide-react";
 import "./CocoderPorts.css";
 
@@ -49,12 +49,22 @@ export function CocoderPortIndicator({ visible = true, className = "", showAllDe
 
 const deviceIdOf = (row) => String(row?.deviceId || row?.device_id || "").trim();
 const unique = (items) => [...new Set(items.map(String).map((v) => v.trim()).filter(Boolean))];
+const emptyRemoteState = { deviceId: "", status: null, loading: false, error: "" };
+const readableRemoteError = (result) => {
+  const raw = result?.message ?? result?.error;
+  const text = raw == null ? "" : String(raw).trim();
+  if (!text || text.toLowerCase() === "none" || text.toLowerCase() === "null") return "暂时无法读取此设备的端口转发状态";
+  if (text === "device_not_found") return "设备当前不可用或未在线";
+  if (text === "control_timeout") return "设备响应超时，请稍后重试";
+  return text;
+};
 
 export default function PortForwardDialogHost({ visible, devices = [], roots = [], localDeviceId = "" }) {
   const [open, setOpen] = useState(false), [showAll, setShowAll] = useState(false);
   const [initialIds, setInitialIds] = useState([]), [selected, setSelected] = useState("");
   const [adding, setAdding] = useState(false), [port, setPort] = useState(""), [name, setName] = useState("");
-  const [remoteStatus, setRemoteStatus] = useState(null);
+  const [remoteState, setRemoteState] = useState(emptyRemoteState);
+  const remoteRequest = useRef(0);
   const [busy, setBusy] = useState(false);
   const state = usePortForwardState(visible && open);
   const allDevices = useMemo(() => {
@@ -81,12 +91,32 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
   }, [visible]);
   useEffect(() => { if (open && !shown.some((d) => d.id === selected)) setSelected(shown[0]?.id || ""); }, [open, shown, selected]);
   const local = selected === localDeviceId;
-  const refreshRemote = useCallback(async (deviceId) => {
-    if (!deviceId || deviceId === localDeviceId) { setRemoteStatus(null); return; }
-    const result = await api()?.deviceStatus?.({ device_id: deviceId });
-    setRemoteStatus(result?.ok ? result.result : { error: result?.message || result?.error || "无法读取设备端口" });
+  const refreshRemote = useCallback(async (deviceId, { clear = false } = {}) => {
+    const requestId = ++remoteRequest.current;
+    if (!deviceId || deviceId === localDeviceId) { setRemoteState(emptyRemoteState); return; }
+    setRemoteState((current) => ({ deviceId, status: clear || current.deviceId !== deviceId ? null : current.status, loading: true, error: "" }));
+    let result;
+    try {
+      result = await api()?.deviceStatus?.({ device_id: deviceId });
+    } catch (error) {
+      result = { ok: false, message: error?.message };
+    }
+    if (requestId !== remoteRequest.current) return;
+    if (result?.ok) {
+      const status = result.result && typeof result.result === "object" ? result.result : { exports: [], imports: [] };
+      setRemoteState({ deviceId, status, loading: false, error: "" });
+    } else {
+      setRemoteState((current) => ({ deviceId, status: current.deviceId === deviceId ? current.status : null,
+        loading: false, error: readableRemoteError(result) }));
+    }
   }, [localDeviceId]);
-  useEffect(() => { if (open && !local) void refreshRemote(selected); }, [open, local, selected, refreshRemote]);
+  useEffect(() => {
+    if (!open || local) { remoteRequest.current += 1; setRemoteState(emptyRemoteState); return undefined; }
+    void refreshRemote(selected, { clear: true });
+    const timer = setInterval(() => void refreshRemote(selected), 5000);
+    return () => { clearInterval(timer); remoteRequest.current += 1; };
+  }, [open, local, selected, refreshRemote]);
+  const remoteStatus = remoteState.deviceId === selected ? remoteState.status : null;
   const rows = local ? [...(state.status?.exports || []).map((r) => ({ ...r, kind: "export" })), ...(state.status?.imports || []).map((r) => ({ ...r, kind: "import" }))]
     : [...(Array.isArray(remoteStatus?.exports) ? remoteStatus.exports : state.remote.filter((r) => String(r.device_id || "") === selected))].map((r) => ({ ...r, kind: "remote" }));
   const act = useCallback(async (fn) => { setBusy(true); try { const result = await fn(); if (!result?.ok) snapshot.message = result?.message || result?.error || "操作失败"; await refreshState(); if (!local) await refreshRemote(selected); } finally { setBusy(false); } }, [local, refreshRemote, selected]);
@@ -100,11 +130,12 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
         {rows.map((row) => { const id = row.import || row.export; const shownPort = row.kind === "export" ? row.port : row.local_port;
           return <div className="port-forward-row" key={`${row.kind}:${id}`}><Cable size={15}/><div><strong>127.0.0.1:{shownPort || "—"}</strong><span>{row.name || (row.kind === "export" ? "本机服务" : `远端端口 ${row.port || row.remote_port || ""}`)}</span></div><code title={id}>{id}</code>
             {row.kind === "remote" ? <><button disabled={busy} onClick={() => void act(() => api().importPort({ export: row.export }))}>连接到本机</button><button className="port-forward-icon" disabled={busy} title="撤销远端转发" onClick={() => void act(() => api().deviceStop({ device_id: selected, id }))}><Square size={13}/></button></> : <button className="port-forward-icon" disabled={busy} title="停止转发" onClick={() => void act(() => api().stop({ id }))}><Square size={13}/></button>}</div>; })}
-        {!local && remoteStatus?.error ? <p className="port-forward-message">{remoteStatus.error}</p> : null}
-        {!rows.length && !state.loading ? <p className="port-forward-empty">此设备还没有端口转发</p> : null}
+        {!local && remoteState.error ? <p className="port-forward-message" role="alert">{remoteState.error}</p> : null}
+        {!local && remoteState.loading && !rows.length ? <p className="port-forward-loading" role="status">正在读取端口转发…</p> : null}
+        {!rows.length && !state.loading && (local || (!remoteState.loading && !remoteState.error)) ? <p className="port-forward-empty">此设备还没有端口转发</p> : null}
         {adding ? <form className="port-forward-form" onSubmit={(e) => { e.preventDefault(); const create = local ? () => api().exportPort({ port: Number(port), name: name.trim() || `端口 ${port}` }) : () => api().deviceExport({ device_id: selected, port: Number(port), name: name.trim() || `端口 ${port}` }); void act(create).then(() => { setPort(""); setName(""); setAdding(false); }); }}><input value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))} placeholder="设备端口，如 5173" autoFocus/><input value={name} onChange={(e) => setName(e.target.value)} placeholder="名称（可选）"/><button disabled={busy || !port || !selected}>添加</button></form>
           : <button className="port-forward-add" onClick={() => setAdding(true)}><Plus size={16}/>增加端口转发</button>}
-      </div><footer><button disabled={state.loading || busy} onClick={() => void refreshState()}><RefreshCw size={13}/>刷新</button></footer>
+      </div><footer><button disabled={state.loading || busy || (!local && remoteState.loading)} onClick={() => { void refreshState(); if (!local) void refreshRemote(selected); }}><RefreshCw size={13}/>刷新</button></footer>
     </section>
   </div>;
 }

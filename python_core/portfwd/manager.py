@@ -656,8 +656,12 @@ class PortForwardManager:
         finally:
             ws.close(timeout=1)
         if not isinstance(reply, dict) or not reply.get("ok"):
-            code = str(reply.get("error") if isinstance(reply, dict) else "") or "control_failed"
-            message = str(reply.get("message") if isinstance(reply, dict) else "") or code
+            raw_code = reply.get("error") if isinstance(reply, dict) else None
+            raw_message = reply.get("message") if isinstance(reply, dict) else None
+            code = str(raw_code).strip() if raw_code is not None else ""
+            message = str(raw_message).strip() if raw_message is not None else ""
+            code = code or "control_failed"
+            message = message or code
             raise PortFwdError(code, message)
         return reply.get("result")
 

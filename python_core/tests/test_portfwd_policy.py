@@ -253,6 +253,30 @@ def test_device_control_non_loopback_wss_loads_network_policy(monkeypatch):
     assert calls[1]["device_id"] == "windows"
 
 
+def test_device_control_null_message_falls_back_to_error_code(monkeypatch):
+    class _FakeWs:
+        def send(self, raw: str) -> None:
+            pass
+
+        def recv(self) -> str:
+            return json.dumps({"ok": False, "error": "control_timeout", "message": None})
+
+        def close(self, timeout: float = 0) -> None:
+            pass
+
+    import websocket
+    monkeypatch.setattr(websocket, "create_connection", lambda url, **opts: _FakeWs())
+    manager = object.__new__(PortForwardManager)
+    manager._session_loader = lambda: {  # type: ignore[attr-defined]
+        "user_id": "u", "device_id": "mac", "access_token": "token",
+        "server_base_url": "https://flops.example",
+    }
+    with pytest.raises(PortFwdError) as caught:
+        manager.device_status("windows")
+    assert caught.value.code == "control_timeout"
+    assert caught.value.message == "control_timeout"
+
+
 # ---------------------------------------------------------------------- 逐流信用窗口
 
 
