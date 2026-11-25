@@ -1,6 +1,6 @@
 import { useAgentLoopDebug } from "../hooks/useAgentLoopDebug.js";
 import { dispatcher, useShortcut, useShortcutScope, useKeymap } from '../shortcuts/store.js';
-import { formatBinding } from '../shortcuts/core.mjs';
+import { formatBinding, isMac } from '../shortcuts/core.mjs';
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -121,7 +121,7 @@ export default function ChatTab({
   docsChatOpen = false,
   setDocsChatOpen,
   composerFocusTickle,
-  /** index.js Esc+数字消费标记：数字被消费后 ChatTab Esc keyup 不再打开侧边栏 */
+  /** index.js 项目前缀+数字消费标记：数字被消费后不再打开侧边栏 */
   projectJumpEscConsumedRef,
   /** 双击 Esc（500ms 内快速开→关侧边栏）时清除项目/Docs 工作区，切回全局 Chat */
   onClearWorkspace,
@@ -459,45 +459,52 @@ export default function ChatTab({
      其余浮层各自认领（useEscClaim）或带 aria-modal 由 DOM 兜底覆盖。 */
   useEscClaim(!!conversationInfoModalId);
 
-  /** Esc 切换侧边栏（对齐 CLI 行为）；有 Esc 认领（modal/菜单开着）时跳过让浮层自己收 Esc
-   *  （escClaimRegistry 计数 + 可见 aria-modal 的 DOM 兜底）。
-   *  Esc 改为 keyup 触发：按住不松配合数字键可直切项目（对齐 Cmd+数字切换对话的肌肉记忆）。
-   *  keydown 只标记 escHeldRef，不打开侧边栏。双击 Esc（500ms 内开→关）额外清除项目/Docs 工作区。 */
+  /** macOS Command+` 切换侧栏。若按住物理 ` 再按数字，则只切项目、不额外切侧栏。
+   *  单按动作延后到 Backquote keyup；Meta 先松或窗口失焦会取消，避免残留态误触发。 */
   const escHeldRef = useRef(false);
   const lastEscOpenTimeRef = useRef(0);
   useEffect(() => {
     const onDown = (e) => {
-      if (e.key !== 'Escape') return;
-      if (isEscClaimActive() || hasVisibleAriaModal()) return;
-      // 侧边栏已打开 → Esc 立刻收（keydown，不等到 keyup）
-      if (historyDropdownOpen) {
-        e.preventDefault();
-        e.stopPropagation();
-        sidebarRestorePendingRef.current = true;
-        setHistoryDropdownOpen(false);
-        // 双击 Esc（500ms 内开→关）：清除项目/Docs 工作区回全局 Chat
-        if (Date.now() - lastEscOpenTimeRef.current < 500) {
-          onClearWorkspace?.();
+      if (!isMac()) {
+        if (e.key !== 'Escape') return;
+        if (isEscClaimActive() || hasVisibleAriaModal()) return;
+        if (historyDropdownOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          sidebarRestorePendingRef.current = true;
+          setHistoryDropdownOpen(false);
+          if (Date.now() - lastEscOpenTimeRef.current < 500) onClearWorkspace?.();
+          return;
         }
-        return;
+      } else {
+        if (!((e.code === 'Backquote' || e.key === '`') && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey)) return;
+        if (isEscClaimActive() || hasVisibleAriaModal()) return;
       }
       e.preventDefault();
+      e.stopPropagation();
       escHeldRef.current = true;
       sidebarPrevFocusRef.current = document.activeElement;
     };
     const onUp = (e) => {
-      if (e.key !== 'Escape') return;
+      if (!isMac()) {
+        if (e.key !== 'Escape') return;
+      } else {
+        if (e.key === 'Meta') { escHeldRef.current = false; return; }
+        if (!(e.code === 'Backquote' || e.key === '`')) return;
+      }
       if (escHeldRef.current) {
         escHeldRef.current = false;
         if (!projectJumpEscConsumedRef?.current) {
-          setHistoryDropdownOpen(true);
-          lastEscOpenTimeRef.current = Date.now();
+          if (historyDropdownOpen) {
+            sidebarRestorePendingRef.current = true;
+            setHistoryDropdownOpen(false);
+          } else {
+            setHistoryDropdownOpen(true);
+            if (!isMac()) lastEscOpenTimeRef.current = Date.now();
+          }
         }
       }
     };
-    /** escHeldRef 和 index.js 的 projectJumpEscHeldRef 同源问题：只由 Esc keyup 清，keyup 一丢
-     *  就永久残留。残留后下一次「keydown 落在别处、keyup 落回渲染层」的孤立 keyup 会凭空开侧边栏。
-     *  焦点离开渲染层时 keyup 必然收不到，就地清掉。 */
     const onBlur = () => { escHeldRef.current = false; };
     window.addEventListener('keydown', onDown);
     window.addEventListener('keyup', onUp);
@@ -509,7 +516,7 @@ export default function ChatTab({
     };
   }, [historyDropdownOpen, setHistoryDropdownOpen]);
 
-  /** Esc 关闭侧边栏后，把焦点还给打开前聚焦的元素（对话输入框/文档编辑器等）。
+  /** Command+` 关闭侧边栏后，把焦点还给打开前聚焦的元素（对话输入框/文档编辑器等）。
       useEffect 在 DOM commit 后跑，此时侧边栏搜索框已卸载，focus 不会被它再抢走。 */
   useEffect(() => {
     if (historyDropdownOpen) return;

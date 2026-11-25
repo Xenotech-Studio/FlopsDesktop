@@ -9223,6 +9223,7 @@ function ChatConversationPanel({
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CocoderPane
+            paneActive={isActive}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
             onClosePane={closeCocoderMode}

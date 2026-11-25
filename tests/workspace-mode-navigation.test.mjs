@@ -84,6 +84,31 @@ test('page capture preserves editing and unrelated keys, and clears held hints',
   assert.equal(messages.length, before);
 });
 
+test('mac page capture reserves Command backquote/project digits and Command D even in editors', () => {
+  const handlers = {}, messages = [];
+  vm.runInNewContext(capture, { isCobrowser: true, process: { platform: 'darwin' },
+    ipcRenderer: { send: (_channel, data) => messages.push(data) }, document: {},
+    window: { addEventListener: (type, fn) => { handlers[type] = fn; } } });
+  const base = { isTrusted: true, metaKey: true, ctrlKey: false, altKey: false, shiftKey: false,
+    composedPath: () => [{tagName:'INPUT'}], preventDefault() { this.prevented = true; },
+    stopImmediatePropagation() { this.stopped = true; } };
+  const prefix = {...base, type:'keydown', key:'`', code:'Backquote'};
+  handlers.keydown(prefix);
+  assert.equal(prefix.prevented, true);
+  const digit = {...base, key:'1', code:'Digit1'};
+  handlers.keydown(digit);
+  assert.equal(digit.prevented, true);
+  const docs = {...base, key:'d', code:'KeyD'};
+  handlers.keydown(docs);
+  assert.equal(docs.prevented, true);
+  assert.deepEqual(messages.map((item) => item.code), ['Backquote', 'Digit1', 'KeyD']);
+  handlers.blur();
+  const before = messages.length;
+  const afterBlur = {...base, key:'1', code:'Digit1'};
+  handlers.keydown(afterBlur);
+  assert.equal(messages.length, before); // prefix state was cleared; editable-page Command+1 keeps its old behavior
+});
+
 test('page relay preserves raw event data and clears only its own held hints', async () => {
   const { installPageNavigationRelay } = await import('../main/pageNavigationRelay.js');
   const { EventEmitter } = await import('node:events');

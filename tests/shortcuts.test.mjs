@@ -9,6 +9,7 @@ import {
   validateOverrides,
   createDispatcher,
   conversationCollapseMutation,
+  defaultBindingFor,
 } from "../main/shortcuts.mjs";
 
 function event(binding, mac = false, input = false) {
@@ -224,6 +225,27 @@ test("held Escape expires and is cleared when released", () => {
   d.setEscapeHeld(true);
   d.setEscapeHeld(false);
   assert.equal(d.dispatch(event("1")), false);
+});
+test("macOS defaults move project prefix and Docs without changing other platforms", () => {
+  const project = actions.find((a) => a.id === "workspace.project.select.1");
+  const docs = actions.find((a) => a.id === "workspace.docs.open");
+  assert.equal(defaultBindingFor(project, true), "CommandBackquoteHold+1");
+  assert.equal(defaultBindingFor(project, false), "EscapeHold+1");
+  assert.equal(defaultBindingFor(docs, true), "Mod+D");
+  assert.equal(defaultBindingFor(docs, false), "EscapeHold+`");
+});
+test("macOS Command+Backquote hold consumes a following project digit", () => {
+  let hits = 0;
+  const d = createDispatcher({
+    mac: true,
+    getBinding: () => "CommandBackquoteHold+1",
+  });
+  d.register("workspace.project.select.1", () => hits++);
+  d.setCommandBackquoteHeld(true);
+  assert.equal(d.dispatch(event("Mod+1", true)), true);
+  assert.equal(hits, 1);
+  d.setCommandBackquoteHeld(false);
+  assert.equal(d.dispatch(event("Mod+1", true)), false);
 });
 test("plain printable rebindings never steal composer text even for navigation actions", () => {
   const d = createDispatcher({ getBinding: () => "J" });

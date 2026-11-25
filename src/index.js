@@ -2,7 +2,7 @@ import { createConversationRunState } from "./lib/conversationRunState.js";
 import SubscriptionUsageRing from "./components/SubscriptionUsageRing.jsx";
 import { reduceBackgroundTasks } from './flops-chat-ui/backgroundTasks.js';
 import { dispatcher, useShortcut, useShortcutHost } from './shortcuts/store.js';
-import { conversationCollapseMutation } from './shortcuts/core.mjs';
+import { conversationCollapseMutation, isMac } from './shortcuts/core.mjs';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
@@ -718,75 +718,72 @@ function App() {
   }, [session?.server_base_url]);
 
   /**
-   * Esc + 数字 1-9 直切到第 N 个项目工作区（对齐 Cmd+数字切换已打开对话的肌肉记忆）。
-   * 按住 Esc 记 escHeldRef，配合数字键消费；松开 Esc 清标记。projectMenuList 已在上面 mount 预加载。
+   * macOS 按住 Command+` 再按数字 1-9 直切项目；Windows/Linux 保留 Esc 按住+数字。
+   * projectMenuList 已在上面 mount 预加载。
    * 项目工作区仅在 activeTab==="chat" 时可见（见渲染处 selectedProject && activeTab==="chat"），故先切回 chat。
    *
-   * held 唯一的清除路径是 Esc keyup，而这个 keyup 有多条正常丢失的路径：按键中途焦点换到
+   * 前缀 keyup 有多条正常丢失路径：按键中途焦点换到
    * WebContentsView（cobrowser 关浮层回焦、主进程 mw.webContents.focus()）、窗口失焦、原生菜单
    * 弹出、以及点过原生 video 控制条后的 Esc 黑洞。丢一次 held 就永久卡 true，此后在侧边栏搜索框
    * 打 1/2/3 会直接切项目。故补三道互相独立的防线：侧边栏 gate + 按住时长上限 + window blur 兜底。
    *
-   * 注意这只是数字消费的其中一条路径：ConversationSidebar.jsx 自己还有一条不需要 Esc 的独立
+   * 注意这只是数字消费的其中一条路径：ConversationSidebar.jsx 自己还有一条无前缀的独立
    * 「侧边栏开着 + 按数字」监听（选项目，不依赖这里的 held），那条路径自己挡输入法/搜索框打字。
    */
-  /** 跨组件信号：ChatTab Esc keyup 检查此标记，若已被 index.js 数字消费则跳过开侧栏 */
+  /** 跨组件信号：Command+` 后续数字已消费时，ChatTab 不再切换侧栏。 */
   const projectJumpEscConsumedRef = useRef(false);
-  /**
-   * 侧边栏开关的 ref 镜像。刻意**不**把 historyDropdownOpen 写进下面 effect 的 deps：
-   * 开侧边栏是 ChatTab 的 Esc keyup 监听触发的，两个监听之间栈清空会触发微任务检查点，React 对
-   * discrete 事件的 SyncLane 更新会就地 flush passive effect；本 effect 若因 deps 变化被重跑，
-   * 其 keyup 监听会在**同一次派发中**被 remove，而 DOM 规范规定派发中被移除的监听器直接跳过
-   * ⇒ 本该清 held 的 onUp 当次不执行，反而复现要修的残留。用 ref 读值即可绕开整个时序问题。
-   */
-  const historyDropdownOpenRef = useRef(historyDropdownOpen);
-  historyDropdownOpenRef.current = historyDropdownOpen;
   useEffect(() => {
-    // 按住态和 5 秒超时由 dispatcher 管理；此处保留与侧边栏 keyup 的协调。
+    // 按住态和 5 秒超时由 dispatcher 管理；macOS 用 Command+` 作为项目导航前缀。
     const clearEscHold = () => {
       dispatcher.setEscapeHeld(false);
     };
     const onDown = (e) => {
-      if (e.key === "Escape") {
+      if (!isMac() && e.key === "Escape") {
         dispatcher.setEscapeHeld(true);
+        projectJumpEscConsumedRef.current = false;
+        return;
+      }
+      if ((e.code === "Backquote" || e.key === "`") && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        dispatcher.setCommandBackquoteHeld(true);
         projectJumpEscConsumedRef.current = false;
         return;
       }
 
     };
-    const canJump = () => {
-      if (!historyDropdownOpenRef.current) return true;
-      clearEscHold();
-      return false;
-    };
     const releaseProjects = Array.from({length:9}, (_,i) => dispatcher.register(`workspace.project.select.${i+1}`, () => {
       const proj=projectMenuList[i];if(!proj)return;
       projectJumpEscConsumedRef.current=true;
       setActiveTab('chat');setDocsOpen(false);setSelectedProject(proj);
+      setHistoryDropdownOpen(false);
       setProjectSubTab(lsGet(LS_KEYS.projectSubtab, '') || PROJECT_SUBTABS[0].key);
-    }, canJump));
+    }));
     const releaseDocs = dispatcher.register('workspace.docs.open', () => {
       clearEscHold();projectJumpEscConsumedRef.current=true;
-      setSelectedProject(null);setDocsOpen(true);
-    }, canJump);
+      setSelectedProject(null);setDocsOpen(true);setHistoryDropdownOpen(false);
+    });
     const onUp = (e) => {
-      if (e.key === "Escape") {
+      if (!isMac() && e.key === "Escape") {
         clearEscHold();
-        // 注意：不要在这里 reset projectJumpEscConsumedRef。它和 ChatTab 的 Esc keyup
+        return;
+      }
+      if (e.code === "Backquote" || e.key === "`" || e.key === "Meta") {
+        dispatcher.setCommandBackquoteHeld(false);
+        // 注意：不要在这里 reset projectJumpEscConsumedRef。它和 ChatTab 的 Backquote keyup
         // 都挂在 window 上，触发顺序不保证；若 index.js 的 keyup 先跑会把标记清成 false，
-        // ChatTab keyup 读到 false 就误开侧边栏。consumed 已在每次 Esc keydown（上面）重置，
+        // ChatTab keyup 读到 false 就误开侧边栏。consumed 已在每次 Backquote keydown（上面）重置，
         // 这里留给 ChatTab keyup 读完即可。
       }
     };
     window.addEventListener("keydown", onDown);
     window.addEventListener("keyup", onUp);
     // 防线 3：焦点离开本渲染层（切到 WebContentsView / 别的窗口）后 keyup 必然收不到，就地清残留。
-    window.addEventListener("blur", clearEscHold);
+    const clearProjectPrefix = () => { clearEscHold(); dispatcher.setCommandBackquoteHeld(false); };
+    window.addEventListener("blur", clearProjectPrefix);
     return () => {
       releaseProjects.forEach(fn=>fn());releaseDocs();
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
-      window.removeEventListener("blur", clearEscHold);
+      window.removeEventListener("blur", clearProjectPrefix);
     };
   }, [projectMenuList, activeTab]);
 

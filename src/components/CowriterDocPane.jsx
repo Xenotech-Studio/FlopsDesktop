@@ -1722,6 +1722,18 @@ export default function CowriterDocPane({
   const paneRef = useRef(null);
   const docStackRef = useRef(null);
   const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
+  useEffect(() => {
+    if (!paneActive || hideInlineTreeUI || !/Mac/i.test(navigator.platform || '')) return undefined;
+    const toggleInlineTree = (e) => {
+      if (e.type !== 'keydown' || e.repeat || e.isComposing || e.keyCode === 229) return;
+      if (!(e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.code === 'Backquote' || e.key === '`'))) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setTreeSidebarOpen((open) => !open);
+    };
+    window.addEventListener('keydown', toggleInlineTree, true);
+    return () => window.removeEventListener('keydown', toggleInlineTree, true);
+  }, [paneActive, hideInlineTreeUI]);
   const [tabsScrollOverflowing, setTabsScrollOverflowing] = useState(false);
   /** 文档区内向下滚 → tab 收矮；向上滚 → 还原。切会话/换文档时回正常状态。 */
   const [tabsCollapsed, setTabsCollapsed] = useState(false);

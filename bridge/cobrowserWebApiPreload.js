@@ -18,9 +18,11 @@ if (isCobrowser) {
   // Mirror of src/utils/navModifiers.js. Keep modifier/digit rules in sync.
   const mac = process.platform === 'darwin';
   let held = false;
+  let commandBackquoteHeld = false;
   const clear = () => {
     if (held) ipcRenderer.send('browser:navigation-key', { type: 'keyup', key: 'Meta' });
     held = false;
+    commandBackquoteHeld = false;
   };
   const editable = e => document.designMode === 'on' || e.composedPath().some(node =>
     node?.isContentEditable || /^(INPUT|TEXTAREA|SELECT|IFRAME|WEBVIEW)$/.test(node?.tagName || ''));
@@ -35,25 +37,30 @@ if (isCobrowser) {
     const digitModifier = mac && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey;
     const digitAlias = digitModifier && digit;
     const modifier = ['Meta', 'Alt', 'Control', 'Shift'].includes(e.key);
+    const commandBackquote = mac && e.metaKey && !e.altKey && !e.ctrlKey && !e.shiftKey && e.code === 'Backquote';
+    const commandDocs = mac && e.metaKey && !e.altKey && !e.ctrlKey && !e.shiftKey && e.code === 'KeyD';
+    if (type === 'keydown' && commandBackquote) commandBackquoteHeld = true;
+    const projectDigit = commandBackquoteHeld && mac && e.metaKey && !e.altKey && !e.ctrlKey && digit;
     const aliasHint = mac && modifier && (digitModifier || held);
-    if (editable(e) && !chatScroll && !scrollRelease && !digitAlias && !aliasHint) {
+    if (editable(e) && !chatScroll && !scrollRelease && !digitAlias && !aliasHint && !commandBackquote && !commandDocs && !projectDigit) {
       if (!digitModifier) clear();
       return;
     }
     const navigation = digitAlias || mod && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key) ||
       (e.shiftKey && ['ArrowUp', 'ArrowDown'].includes(e.key)));
-    if (!navigation && !chatScroll && !modifier && !scrollRelease) return;
-    if (navigation || chatScroll) {
+    if (!navigation && !chatScroll && !modifier && !scrollRelease && !commandBackquote && !commandDocs && !projectDigit) return;
+    if (navigation || chatScroll || commandBackquote || commandDocs || projectDigit) {
       // Noneditable page shortcuts with these chords intentionally lose to app
       // navigation (including custom editors that do not expose editable DOM).
       e.preventDefault();
       e.stopImmediatePropagation();
     }
-    if (mod || digitModifier || held || navigation || chatScroll) ipcRenderer.send('browser:navigation-key', {
+    if (mod || digitModifier || held || navigation || chatScroll || commandBackquote || commandDocs || projectDigit) ipcRenderer.send('browser:navigation-key', {
       type, key: e.key, code: e.code, repeat: e.repeat,
       metaKey: e.metaKey, altKey: e.altKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey,
     });
     held = !!(mod || digitModifier || chatScroll);
+    if ((type === 'keyup' && e.code === 'Backquote') || e.key === 'Meta') commandBackquoteHeld = false;
   }, true);
   window.addEventListener('blur', clear);
   window.addEventListener('pagehide', clear);

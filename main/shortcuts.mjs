@@ -66,7 +66,7 @@ export const actions = [
       `EscapeHold+${i + 1}`,
       "global",
       "工作区",
-      { allowInInput: true },
+      { allowInInput: true, macDefaultBinding: `CommandBackquoteHold+${i + 1}` },
     ),
   ),
   action(
@@ -75,7 +75,7 @@ export const actions = [
     "EscapeHold+`",
     "global",
     "工作区",
-    { allowInInput: true },
+    { allowInInput: true, macDefaultBinding: "Mod+D" },
   ),
   action("app.theme.toggle", "切换亮色 / 暗色", "Mod+F1", "global", "应用", {
     allowInInput: true,
@@ -111,12 +111,12 @@ export function canonical(binding, mac = isMac()) {
         throw new Error("不支持的按键");
       if (
         parts.some(
-          (p) => !["EscapeHold", "Meta", "Ctrl", "Alt", "Shift"].includes(p),
+          (p) => !["EscapeHold", "CommandBackquoteHold", "Meta", "Ctrl", "Alt", "Shift"].includes(p),
         ) ||
         new Set(parts).size !== parts.length
       )
         throw new Error("无效修饰键");
-      return ["EscapeHold", "Meta", "Ctrl", "Alt", "Shift"]
+      return ["EscapeHold", "CommandBackquoteHold", "Meta", "Ctrl", "Alt", "Shift"]
         .filter((p) => parts.includes(p))
         .concat(key)
         .join("+");
@@ -201,11 +201,15 @@ export function validateOverrides(value) {
 export function actionBindings(a, binding = a.defaultBinding, mac = isMac()) {
   return [binding, ...(mac ? a.macAlternateBindings || [] : [])].filter(Boolean);
 }
+export function defaultBindingFor(a, mac = isMac()) {
+  return mac && Object.hasOwn(a, "macDefaultBinding") ? a.macDefaultBinding : a.defaultBinding;
+}
 
 export function formatBinding(binding) {
   return (
     binding
       .replace(/EscapeHold/g, "Esc（按住）")
+      .replace(/CommandBackquoteHold/g, "Command `（按住）")
       .replace(/Nav/g, isMac() ? "Command" : "Alt")
       .replace(/Mod/g, isMac() ? "Command" : "Ctrl")
       .replace(/Alt/g, isMac() ? "Option" : "Alt")
@@ -221,7 +225,8 @@ export function createDispatcher({
   const handlers = new Map(),
     scopes = ["global"];
   let pending = null,
-    escapeAt = null;
+    escapeAt = null,
+    commandBackquoteAt = null;
   return {
     register(id, run, enabled = () => true) {
       const entry = { run, enabled };
@@ -241,9 +246,14 @@ export function createDispatcher({
       escapeAt = held ? now() : null;
       pending = null;
     },
+    setCommandBackquoteHeld(held) {
+      commandBackquoteAt = held ? now() : null;
+      pending = null;
+    },
     clear() {
       pending = null;
       escapeAt = null;
+      commandBackquoteAt = null;
     },
     dispatch(e) {
       if (
@@ -263,7 +273,11 @@ export function createDispatcher({
         return false;
       }
       const held = escapeAt !== null && now() - escapeAt <= 5000;
-      const stroke = canonical((held ? "EscapeHold+" : "") + raw, mac),
+      const commandBackquoteHeld = mac && commandBackquoteAt !== null && now() - commandBackquoteAt <= 5000;
+      const rawCanonical = canonical(raw, mac);
+      const stroke = commandBackquoteHeld
+        ? `CommandBackquoteHold+${rawCanonical.split("+").filter((part) => part !== "Meta").join("+")}`
+        : canonical((held ? "EscapeHold+" : "") + raw, mac),
         input = !!e.target?.closest?.(
           'input,textarea,select,[contenteditable]:not([contenteditable="false"]),.cm-editor,.xterm',
         );
@@ -281,6 +295,7 @@ export function createDispatcher({
                   e.altKey ||
                   /^F\d+$/i.test(e.key) ||
                   held ||
+                  commandBackquoteHeld ||
                   pending))),
         )
         .sort(

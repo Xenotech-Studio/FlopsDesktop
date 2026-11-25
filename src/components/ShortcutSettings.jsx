@@ -84,9 +84,8 @@ export default function ShortcutSettings() {
           秒内依次触发）。折叠 / 展开在输入框和编辑器中停用。
         </p>
         <p className="settings-section-desc">
-          同键冲突优先当前作用域，同作用域按列表顺序响应。系统编辑与退出键受保护。内嵌浏览器的原生菜单键、编辑器内部快捷键及
-          Esc
-          侧边栏开关仍由各自模块管理；本页改键仅作用于桌面渲染层。Esc（按住）是既有导航手势，改键时可录制普通组合键或两段快捷键。
+          同键冲突优先当前作用域，同作用域按列表顺序响应。系统编辑与退出键受保护。macOS 的 Command ` 侧栏/项目手势与 Option ` 目录抽屉由各自模块管理；
+          Command D 在 Cocoder 代码编辑器聚焦时让路给“选中下一个相同词”。本页改键仅作用于桌面渲染层。
           流式回复中的立刻穿插固定为 Windows Alt Enter、macOS Command Enter（Linux 保持 Ctrl/Meta Enter）；若与本页改键冲突，本页快捷键优先。
         </p>
         <button

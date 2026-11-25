@@ -1,6 +1,6 @@
 import { mountBrowserNavigationKeys } from "./browserNavigationKeys.js";
 import { useEffect, useSyncExternalStore } from "react";
-import { actions, createDispatcher, validateOverrides } from "./core.mjs";
+import { actions, createDispatcher, defaultBindingFor, validateOverrides } from "./core.mjs";
 import {
   isEscClaimActive,
   hasVisibleAriaModal,
@@ -16,7 +16,7 @@ const emit = () => {
   listeners.forEach((fn) => fn());
 };
 export const getBinding = (id) =>
-  overrides[id] ?? actions.find((a) => a.id === id)?.defaultBinding ?? "";
+  overrides[id] ?? defaultBindingFor(actions.find((a) => a.id === id) || {}) ?? "";
 export const dispatcher = createDispatcher({ getBinding });
 export function useKeymap() {
   useSyncExternalStore(
@@ -72,6 +72,11 @@ export function useShortcutHost(coreApi) {
       });
     const unmountBrowserKeys = mountBrowserNavigationKeys(coreApi?.browser);
     const onKey = (e) => {
+        const cocoderOwnsCommandD = /Mac/i.test(globalThis.navigator?.platform || "") &&
+          e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey &&
+          String(e.key || "").toLowerCase() === "d" &&
+          e.target?.closest?.(".left-pane-cocoder .cm-editor");
+        if (cocoderOwnsCommandD) return;
         if (ready && !isEscClaimActive() && !hasVisibleAriaModal())
           dispatcher.dispatch(e);
       },
