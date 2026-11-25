@@ -640,6 +640,7 @@ class PortForwardManager:
         if session is None:
             raise PortFwdError("not_logged_in")
         import websocket
+        from ..shared import network_policy
 
         url = _control_url(session)
         parsed = urlparse(url)

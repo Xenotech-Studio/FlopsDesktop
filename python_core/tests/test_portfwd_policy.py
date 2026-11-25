@@ -14,7 +14,7 @@ from typing import Any, Dict, List
 import pytest
 
 from python_core.portfwd import owner, policy
-from python_core.portfwd.manager import FwdStream, PortFwdError, resolve_relay_url
+from python_core.portfwd.manager import FwdStream, PortForwardManager, PortFwdError, resolve_relay_url
 
 
 def _listen_in_child(script_body: str) -> "tuple[subprocess.Popen[bytes], int]":
@@ -225,6 +225,32 @@ def test_relay_url_derived_from_server_and_config(tmp_path, monkeypatch):
     cfg.write_text(json.dumps({"portfwd_relay_url": "wss://relay.example/portfwd/v1/session"}))
     assert resolve_relay_url({"server_base_url": "http://flops.example/"}, str(cfg)) == \
         "wss://relay.example/portfwd/v1/session"
+
+
+def test_device_control_non_loopback_wss_loads_network_policy(monkeypatch):
+    """生产域名不能因回环测试短路而漏掉 network_policy 的作用域错误。"""
+    calls: List[Dict[str, Any]] = []
+
+    class _FakeWs:
+        def send(self, raw: str) -> None:
+            calls.append(json.loads(raw))
+
+        def recv(self) -> str:
+            return json.dumps({"ok": True, "result": {"exports": [], "imports": []}})
+
+        def close(self, timeout: float = 0) -> None:
+            calls.append({"closed": timeout})
+
+    import websocket
+    monkeypatch.setattr(websocket, "create_connection", lambda url, **opts: (calls.append({"url": url, "opts": opts}) or _FakeWs()))
+    manager = object.__new__(PortForwardManager)
+    manager._session_loader = lambda: {  # type: ignore[attr-defined]
+        "user_id": "u", "device_id": "mac", "access_token": "token",
+        "server_base_url": "https://flops.example",
+    }
+    assert manager.device_status("windows") == {"exports": [], "imports": []}
+    assert calls[0]["url"] == "wss://flops.example/api/ws/port-control"
+    assert calls[1]["device_id"] == "windows"
 
 
 # ---------------------------------------------------------------------- 逐流信用窗口

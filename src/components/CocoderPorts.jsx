@@ -91,9 +91,9 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
     : [...(Array.isArray(remoteStatus?.exports) ? remoteStatus.exports : state.remote.filter((r) => String(r.device_id || "") === selected))].map((r) => ({ ...r, kind: "remote" }));
   const act = useCallback(async (fn) => { setBusy(true); try { const result = await fn(); if (!result?.ok) snapshot.message = result?.message || result?.error || "操作失败"; await refreshState(); if (!local) await refreshRemote(selected); } finally { setBusy(false); } }, [local, refreshRemote, selected]);
   if (!visible || !open) return null;
-  return <div className="port-forward-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) setOpen(false); }}>
-    <section className="port-forward-dialog" role="dialog" aria-modal="true" aria-label="端口转发">
-      <header><div><h2>端口转发</h2><p>设备级配置，不绑定当前根目录</p></div><button className="port-forward-icon" onClick={() => setOpen(false)} aria-label="关闭"><X size={16}/></button></header>
+  return <div className="cowriter-flowdoc-tree-backdrop cowriter-flowdoc-tree-backdrop--visible cowriter-flowdoc-tree-backdrop--fixed port-forward-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) setOpen(false); }}>
+    <section className="cowriter-flowdoc-tree-panel cowriter-flowdoc-tree-panel--dialog cowriter-flowdoc-tree-panel--open port-forward-dialog" role="dialog" aria-modal="true" aria-label="端口转发">
+      <header className="cowriter-flowdoc-tree-panel-header port-forward-header"><div><h2 className="cowriter-flowdoc-tree-panel-title">端口转发</h2><p>设备级配置，不绑定当前根目录</p></div><button className="cowriter-flowdoc-tree-panel-close" onClick={() => setOpen(false)} aria-label="关闭" title="关闭"><X size={16}/></button></header>
       <div className="port-forward-tabs" role="tablist">{shown.map((d) => <button key={d.id} role="tab" aria-selected={selected === d.id} className={selected === d.id ? "is-active" : ""} disabled={!d.online} onClick={() => setSelected(d.id)}><i className={d.online ? "is-online" : ""}/>{d.name}</button>)}
         {hasMore ? <button className="port-forward-more" aria-label="显示其余所有执行端" onClick={() => setShowAll(true)}><ChevronRight/><ChevronRight/></button> : null}</div>
       <div className="port-forward-body">{state.message ? <p className="port-forward-message">{state.message}</p> : null}
