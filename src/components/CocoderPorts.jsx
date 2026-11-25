@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Cable, ChevronRight, Plus, RefreshCw, Square, X } from "lucide-react";
+import { backdropDismiss } from "../cocoder-ui-core/lib/backdropDismiss.js";
+import { useEscClaim } from "../cocoder-ui-core/lib/escClaim.js";
+import "../cocoder-ui-core/components/cocoder-desktop.css";
 import "./CocoderPorts.css";
 
 const OPEN_EVENT = "flops:port-forward:open";
 const CHANGED_EVENT = "flops:port-forward:changed";
-const snapshot = { status: null, remote: [], message: "", loading: false };
+const snapshot = { status: null, remote: [], remoteKnown: false, message: "", loading: false };
 let refreshFlight = null;
 const api = () => (typeof window !== "undefined" ? window.flopsCore?.ports : null);
 const emit = () => window.dispatchEvent(new CustomEvent(CHANGED_EVENT, { detail: { ...snapshot } }));
@@ -14,7 +18,7 @@ async function refreshState() {
   if (refreshFlight) return refreshFlight;
   const bridge = api();
   if (!bridge) {
-    const next = { status: null, remote: [], message: "此版本 Desktop 不支持端口转发", loading: false };
+    const next = { status: null, remote: [], remoteKnown: false, message: "此版本 Desktop 不支持端口转发", loading: false };
     if (!sameValue(snapshot, next)) { Object.assign(snapshot, next); emit(); }
     return undefined;
   }
@@ -22,6 +26,7 @@ async function refreshState() {
   refreshFlight = Promise.all([bridge.status(), bridge.remoteList()]).then(([status, remote]) => {
     const next = { status: status?.ok ? status.result : null,
       remote: remote?.ok && Array.isArray(remote.result) ? remote.result : [],
+      remoteKnown: Boolean(remote?.ok && Array.isArray(remote.result)),
       message: status?.ok ? "" : (status?.message || "当前 Core 不支持端口转发"), loading: false };
     if (!sameValue(snapshot, next)) { Object.assign(snapshot, next); emit(); }
   }).finally(() => { refreshFlight = null; });
@@ -73,17 +78,44 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
   const [adding, setAdding] = useState(false), [port, setPort] = useState("");
   const [remoteState, setRemoteState] = useState(emptyRemoteState);
   const remoteRequest = useRef(0);
+  const tabsRef = useRef(null);
   const [busy, setBusy] = useState(false);
+  useEscClaim(visible && open);
   const state = usePortForwardState(visible && open);
   const allDevices = useMemo(() => {
     const rows = devices.map((d) => ({ id: deviceIdOf(d), name: d.name || d.device_name || deviceIdOf(d), online: d.online !== false }))
-      .filter((d) => d.id && d.id !== localDeviceId);
+      .filter((d) => d.id && d.id !== localDeviceId && d.online);
     return rows;
   }, [devices, localDeviceId]);
   const rootIds = useMemo(() => unique(roots.map(deviceIdOf)).filter((id) => id !== localDeviceId), [roots, localDeviceId]);
   const primaryIds = initialIds.length ? initialIds : rootIds;
   const shown = useMemo(() => (showAll || !primaryIds.length ? allDevices : allDevices.filter((d) => primaryIds.includes(d.id))), [showAll, primaryIds, allDevices]);
   const hasMore = !showAll && allDevices.some((d) => !shown.some((s) => s.id === d.id));
+  const cachedRemoteCounts = useMemo(() => {
+    if (!state.remoteKnown) return null;
+    const counts = new Map();
+    state.remote.forEach((row) => {
+      const id = String(row?.device_id || "").trim();
+      if (id) counts.set(id, (counts.get(id) || 0) + 1);
+    });
+    return counts;
+  }, [state.remote, state.remoteKnown]);
+  const onTabsWheel = useCallback((event) => {
+    const tabs = tabsRef.current;
+    if (!tabs || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    const max = tabs.scrollWidth - tabs.clientWidth;
+    if (max <= 0) return;
+    const next = Math.max(0, Math.min(max, tabs.scrollLeft + event.deltaY));
+    if (next === tabs.scrollLeft) return;
+    event.preventDefault();
+    tabs.scrollLeft = next;
+  }, []);
+  useEffect(() => {
+    const tabs = tabsRef.current;
+    if (!open || !tabs) return undefined;
+    tabs.addEventListener("wheel", onTabsWheel, { passive: false });
+    return () => tabs.removeEventListener("wheel", onTabsWheel);
+  }, [open, onTabsWheel]);
   useEffect(() => {
     if (!visible) return undefined;
     const handler = (event) => {
@@ -97,6 +129,12 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
     if (!visible) return undefined;
     return api()?.onOpenRequested?.(() => openPortForwardDialog({ showAllDevices: true }));
   }, [visible]);
+  useEffect(() => {
+    if (!visible || !open) return undefined;
+    const closeOnEscape = (event) => { if (event.key === "Escape") setOpen(false); };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [visible, open]);
   useEffect(() => { if (open && !shown.some((d) => d.id === selected)) setSelected(shown[0]?.id || ""); }, [open, shown, selected]);
   const local = selected === localDeviceId;
   const refreshRemote = useCallback(async (deviceId, { clear = false } = {}) => {
@@ -138,10 +176,10 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
   const deviceName = (id) => allDevices.find((device) => device.id === id)?.name || id || "未知设备";
   const act = useCallback(async (fn) => { setBusy(true); try { const result = await fn(); if (!result?.ok) snapshot.message = result?.message || result?.error || "操作失败"; await refreshState(); if (!local) await refreshRemote(selected); } finally { setBusy(false); } }, [local, refreshRemote, selected]);
   if (!visible || !open) return null;
-  return <div className="cowriter-flowdoc-tree-backdrop cowriter-flowdoc-tree-backdrop--visible cowriter-flowdoc-tree-backdrop--fixed port-forward-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) setOpen(false); }}>
-    <section className="cowriter-flowdoc-tree-panel cowriter-flowdoc-tree-panel--dialog cowriter-flowdoc-tree-panel--open port-forward-dialog" role="dialog" aria-modal="true" aria-label="端口转发">
-      <header className="cowriter-flowdoc-tree-panel-header port-forward-header"><div><h2 className="cowriter-flowdoc-tree-panel-title">端口转发</h2><p>设备级配置，不绑定当前根目录</p></div><button className="cowriter-flowdoc-tree-panel-close" onClick={() => setOpen(false)} aria-label="关闭" title="关闭"><X size={16}/></button></header>
-      <div className="port-forward-tabs" role="tablist">{shown.map((d) => <button key={d.id} role="tab" aria-selected={selected === d.id} className={selected === d.id ? "is-active" : ""} disabled={!d.online} onClick={() => setSelected(d.id)}><i className={d.online ? "is-online" : ""}/>{d.name}</button>)}
+  return createPortal(<div className="cocoder-add-backdrop port-forward-backdrop" {...backdropDismiss(() => setOpen(false))}>
+    <section className="cocoder-add-modal port-forward-dialog" role="dialog" aria-modal="true" aria-label="端口转发">
+      <header className="cocoder-add-header port-forward-header"><div><h2 className="cocoder-add-title">端口转发</h2><p>设备级配置，不绑定当前根目录</p></div><button className="cocoder-add-close" onClick={() => setOpen(false)} aria-label="关闭" title="关闭"><X size={16}/></button></header>
+      <div className="port-forward-tabs" role="tablist" ref={tabsRef}>{shown.map((d) => { const selectedCount = remoteState.deviceId === d.id && remoteState.status ? (remoteState.status.exports?.length || 0) : null; const count = selectedCount ?? cachedRemoteCounts?.get(d.id) ?? 0; return <button key={d.id} role="tab" aria-selected={selected === d.id} className={selected === d.id ? "is-active" : ""} onClick={() => setSelected(d.id)}>{d.name}{count > 0 ? <span className="port-forward-tab-count" aria-label={`${count} 项端口转发`}><Cable size={12}/><b>{count}</b></span> : null}</button>; })}
         {hasMore ? <button className="port-forward-more" aria-label="显示其余所有执行端" onClick={() => setShowAll(true)}><ChevronRight/><ChevronRight/></button> : null}</div>
       <div className="port-forward-body">{state.message ? <p className="port-forward-message">{state.message}</p> : null}
         {rows.map((row) => { const id = row.import || row.export;
@@ -160,5 +198,5 @@ export default function PortForwardDialogHost({ visible, devices = [], roots = [
           : <button className="port-forward-add" disabled={!selected} onClick={() => setAdding(true)}><Plus size={16}/>增加端口转发</button>}
       </div><footer><button disabled={state.loading || busy || (!local && remoteState.loading)} onClick={() => { void refreshState(); if (!local) void refreshRemote(selected); }}><RefreshCw size={13}/>刷新</button></footer>
     </section>
-  </div>;
+  </div>, document.body);
 }

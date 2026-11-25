@@ -7,6 +7,7 @@ const ports = await readFile(new URL('../src/components/CocoderPorts.jsx', impor
 const tree = await readFile(new URL('../src/cocoder-ui-core/components/CocoderFileTree.jsx', import.meta.url), 'utf8');
 const browser = await readFile(new URL('../src/components/CobrowserPane.jsx', import.meta.url), 'utf8');
 const chrome = await readFile(new URL('../src/components/CobrowserChromeRoot.jsx', import.meta.url), 'utf8');
+const browserView = await readFile(new URL('../main/browserView.js', import.meta.url), 'utf8');
 
 test('root devices are deduplicated and the expander reveals all available executors', () => {
   assert.match(panel, /new Set\(cocoderRoots\.map\(\(root\) => root\.deviceId\)\.filter\(Boolean\)\)/);
@@ -14,7 +15,17 @@ test('root devices are deduplicated and the expander reveals all available execu
   assert.match(ports, /hasMore \? <button className="port-forward-more"/);
   assert.match(ports, /d\.id !== localDeviceId/);
   assert.match(ports, /filter\(\(id\) => id !== localDeviceId\)/);
+  assert.match(ports, /d\.id !== localDeviceId && d\.online/);
+  assert.doesNotMatch(ports, /className=\{d\.online \? "is-online"/);
   assert.match(tree, />\s*端口转发\s*</);
+});
+
+test('tabs show cached forwarding counts and only consume a useful vertical wheel', () => {
+  assert.match(ports, /remoteKnown: Boolean/);
+  assert.match(ports, /className="port-forward-tab-count"/);
+  assert.match(ports, /if \(max <= 0\) return/);
+  assert.match(ports, /if \(next === tabs\.scrollLeft\) return/);
+  assert.match(ports, /event\.preventDefault\(\)/);
 });
 
 test('identical refreshes are coalesced and empty state adds no extra copy', () => {
@@ -23,9 +34,20 @@ test('identical refreshes are coalesced and empty state adds no extra copy', () 
   assert.doesNotMatch(ports, /此设备还没有端口转发/);
 });
 
+test('dialog reuses the actual workspace-picker shell and body portal', () => {
+  assert.match(ports, /createPortal\(<div className="cocoder-add-backdrop port-forward-backdrop"/);
+  assert.match(ports, /className="cocoder-add-modal port-forward-dialog"/);
+  assert.match(ports, /className="cocoder-add-close"/);
+  assert.match(ports, /backdropDismiss\(\(\) => setOpen\(false\)\)/);
+  assert.match(ports, /document\.body\)/);
+  assert.doesNotMatch(ports, /cowriter-flowdoc-tree-backdrop/);
+});
+
 test('both browser entries open the same all-device dialog and count-driven icons collapse when empty', () => {
   assert.match(browser, /openPortForwardDialog\(\{ showAllDevices: true \}\)/);
   assert.match(chrome, /bridge\.openPortForward\(\)/);
+  assert.match(browserView, /ipcMain\.handle\('cobrowserChrome:openPortForward'/);
+  assert.match(browserView, /getMainWindow\(\)\?\.webContents\.send\('core:ports:open'\)/);
   assert.match(ports, /if \(!visible \|\| !count\) return null/);
   assert.match(ports, /portForwardCount = \(status\)/);
   assert.match(panel, /endControls=\{<CocoderPortIndicator visible=\{isActive\}/);

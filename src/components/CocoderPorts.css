@@ -30,14 +30,16 @@
   font: 600 9px/1 system-ui;
 }
 
-/* 外壳直接复用 Composer「+ → 选择文档」的 backdrop / dialog / header / close classes。 */
-.port-forward-backdrop { display: block; }
-.port-forward-dialog.cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tree-panel--open {
+/* 外壳复用 Cocoder「打开工作区」弹窗的 backdrop / modal / header / close classes。 */
+.port-forward-dialog.cocoder-add-modal {
   width: min(580px, 92vw);
+  max-width: none;
   min-height: min(520px, calc(100vh - 32px));
   max-height: min(680px, calc(100vh - 32px));
+  padding: 0;
+  overflow: hidden;
 }
-.port-forward-header { padding: 14px 12px 10px 20px; border-bottom: 0; }
+.port-forward-header { padding: 14px 12px 10px 20px; margin-bottom: 0; border-bottom: 0; }
 .port-forward-header > div { min-width: 0; }
 .port-forward-header h2 { margin: 0; }
 .port-forward-header p {
@@ -76,8 +78,27 @@
 .port-forward-tabs > button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -3px; }
 .port-forward-tabs > button.is-active { border-bottom-color: var(--color-accent); color: var(--color-text); }
 .port-forward-tabs > button:disabled { opacity: .48; cursor: default; }
-.port-forward-tabs i { width: 7px; height: 7px; border-radius: 50%; background: var(--color-text-muted); }
-.port-forward-tabs i.is-online { background: #22a06b; }
+.port-forward-tab-count {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  margin-left: 2px;
+}
+.port-forward-tab-count b {
+  position: absolute;
+  top: -7px;
+  right: -8px;
+  display: grid;
+  place-items: center;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 2px;
+  border: 1px solid var(--color-bg);
+  border-radius: 999px;
+  background: var(--color-accent);
+  color: #fff;
+  font: 600 8px/1 system-ui;
+}
 .port-forward-tabs .port-forward-more svg { width: 15px; }
 .port-forward-tabs .port-forward-more svg + svg { margin-left: -10px; }
 
