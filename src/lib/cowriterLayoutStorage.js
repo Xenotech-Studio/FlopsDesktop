@@ -270,6 +270,24 @@ export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx, chromeTextP
 }
 
 /**
+ * 窗口行宽变化时更新普通 Cowriter 的「用户宽度 state」。已固定的偏好原样保留，窗口约束只交给
+ * effectiveCowriterPaneWidthPx；未固定时继续按产品既有默认公式响应窗口宽度。
+ */
+export function cowriterPanePreferenceForRowPx(
+  userW,
+  pinned,
+  rowInnerWidthPx,
+  chromeTextPreset = "default",
+) {
+  if (pinned) return userW;
+  return clampCowriterPaneWidthPx(
+    defaultCowriterPaneWidthPx(chromeTextPreset),
+    rowInnerWidthPx,
+    chromeTextPreset,
+  );
+}
+
+/**
  * flowbase / coplanner 宽区默认宽度占窗口宽的比例。
  * 之前默认铺到本类型上限（99999 → 有效值被行宽钳成 row-388，几乎占满整行，偏宽）；
  * 改为按窗口宽度取一个更收敛的比例默认，整体收窄一档。仍可手动拖更宽（flowbase 拖拽 cap 不限）。

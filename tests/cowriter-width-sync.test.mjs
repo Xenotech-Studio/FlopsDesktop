@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import {
   clampCowriterChatContentMaxWidthPx,
+  cowriterPanePreferenceForRowPx,
   effectiveCowriterPaneWidthPx,
 } from '../src/lib/cowriterLayoutStorage.js';
 
@@ -187,4 +188,23 @@ test('window constraints affect rendered width without shrinking the synchronize
   assert.equal(clampCowriterChatContentMaxWidthPx(userWidth, 500, 10), 480);
   assert.equal(clampCowriterChatContentMaxWidthPx(userWidth, 350, 10), 330);
   assert.equal(clampCowriterChatContentMaxWidthPx(userWidth, 1600, 10), userWidth);
+});
+
+test('pinned ordinary pane preference survives shrink and expands like wide buckets', () => {
+  const ordinaryPreference = 800;
+  const afterShrink = cowriterPanePreferenceForRowPx(ordinaryPreference, true, 800, 'default');
+  assert.equal(afterShrink, ordinaryPreference, 'window resize must not replace the ordinary user preference');
+  assert.equal(effectiveCowriterPaneWidthPx(afterShrink, 800, 'default', ''), 412);
+  assert.equal(effectiveCowriterPaneWidthPx(afterShrink, 2000, 'default', ''), ordinaryPreference);
+
+  assert.equal(
+    cowriterPanePreferenceForRowPx(ordinaryPreference, false, 400, 'default'),
+    12,
+    'an unpinned pane keeps the existing responsive-default policy in an extremely narrow row',
+  );
+  assert.equal(
+    cowriterPanePreferenceForRowPx(12, false, 2000, 'default'),
+    530,
+    'an unpinned pane recomputes the default when the window grows',
+  );
 });

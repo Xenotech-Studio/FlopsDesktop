@@ -151,6 +151,7 @@ import {
   defaultCowriterPaneWidthPx,
   clampCowriterPaneWidthPx,
   effectiveCowriterPaneWidthPx,
+  cowriterPanePreferenceForRowPx,
   readCowriterDocPaneWidthFromStorage,
   persistCowriterDocPaneWidthPx,
   readCowriterFlowbasePaneWidthFromStorage,
@@ -2774,13 +2775,9 @@ function ChatConversationPanel({
       !conversationDeleted;
     if (vis && !cowriterWasVisibleRef.current) {
       const row = chatBodyRowWidthRef.current > 0 ? chatBodyRowWidthRef.current : undefined;
-      if (!cowriterPanePinnedRef.current) {
-        setCowriterPaneWidth(
-          clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(cowriterChromeTextPreset), row, cowriterChromeTextPreset),
-        );
-      } else {
-        setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, row, cowriterChromeTextPreset));
-      }
+      setCowriterPaneWidth((w) =>
+        cowriterPanePreferenceForRowPx(w, cowriterPanePinnedRef.current, row, cowriterChromeTextPreset),
+      );
     }
     cowriterWasVisibleRef.current = vis;
   }, [chatLayoutMode, cowriterOpenDocIds.length, conversationDeleted, cowriterChromeTextPreset]);
@@ -2793,20 +2790,17 @@ function ChatConversationPanel({
     if (!isActive) return;
     if (!cowriterLayoutSyncRef.current) return;
     if (cowriterPaneResizingRef.current) return;
-    // 用抽屉无关全宽：存储的文档分栏宽度只随真实窗口缩放重夹，开合抽屉不再触发 setCowriterPaneWidth
-    // → 切断「重夹 pane → cowriterPaneEffectiveWidthPx 变 → chat-main relayout → 二次重算」的级联。
+    // 已固定的用户偏好不写回 state；渲染侧 effectiveCowriterPaneWidthPx 会按当前全宽临时压缩，
+    // 窗口恢复后即可从原偏好自动回弹。这里只保留「尚未手动设定」时的默认宽度响应窗口策略。
     if (cowriterFullRowWidthPx <= 0) return;
-    if (!cowriterPanePinnedRef.current) {
-      setCowriterPaneWidth(
-        clampCowriterPaneWidthPx(
-          defaultCowriterPaneWidthPx(cowriterChromeTextPreset),
-          cowriterFullRowWidthPx,
-          cowriterChromeTextPreset,
-        ),
-      );
-    } else {
-      setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, cowriterFullRowWidthPx, cowriterChromeTextPreset));
-    }
+    setCowriterPaneWidth((w) =>
+      cowriterPanePreferenceForRowPx(
+        w,
+        cowriterPanePinnedRef.current,
+        cowriterFullRowWidthPx,
+        cowriterChromeTextPreset,
+      ),
+    );
   }, [cowriterFullRowWidthPx, isActive, cowriterChromeTextPreset]);
 
   /** 测量 `.chat-body` 行宽 */
@@ -8366,13 +8360,6 @@ function ChatConversationPanel({
       return (freeSpace - maxDiff) / 2;
     }
   }, [leftPaneLayoutActive, cowriterWideTreeActive, cowriterExternalTreeWidth, cowriterPaneEffectiveWidthPx, cowriterLayoutRowWidthPx, cowriterChatMainLayoutOuterPx]);
-
-  useEffect(() => {
-    if (!cowriterVisible) return;
-    if (cowriterFullRowWidthPx <= 0) return;
-    // 抽屉无关全宽：避免开合抽屉时随稳定宽变化重夹存储宽度（与 effect@chatBodyRowWidth 同口径）
-    setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, cowriterFullRowWidthPx, cowriterChromeTextPreset));
-  }, [cowriterChromeTextPreset, cowriterVisible, cowriterFullRowWidthPx]);
 
   useLayoutEffect(() => {
     if (!onActivePanelCowriterChange || !isActive) return;
