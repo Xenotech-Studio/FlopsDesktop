@@ -938,9 +938,18 @@ function registerIpcHandlers(opts) {
     const deviceId = String(payload?.deviceId || "").trim();
     if (!deviceId) return { ok: false, error: "deviceId is required" };
     const runningOnly = payload?.runningOnly === false ? "false" : "true";
-    return requestRuntimeWithAutoStart(
-      `/core/local_executor/${encodeURIComponent(deviceId)}/bg_tasks?running_only=${runningOnly}`,
-    );
+    try {
+      return await requestRuntimeWithAutoStart(
+        `/core/local_executor/${encodeURIComponent(deviceId)}/bg_tasks?running_only=${runningOnly}`,
+      );
+    } catch (error) {
+      // 记录过的执行端已删除 / 共享被撤销 / 属于别的账号：这是常态而非异常，
+      // 按「离线且不可访问」回给面板（面板据此休眠该设备），不抛出、不刷主进程错误日志。
+      if (error?.coreError && error.status === 404) {
+        return { ok: false, gone: true, online: false, device_id: deviceId, tasks: [], count: 0, error: "执行端不存在或已无访问权限" };
+      }
+      throw error;
+    }
   });
   ipcMain.handle("core:localExecutor:bgTaskDetail", async (_event, payload) => {
     const deviceId = String(payload?.deviceId || "").trim();

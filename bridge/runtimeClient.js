@@ -18,6 +18,9 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 180000;
 /** 探活类请求：必须快速失败，否则整条停止/状态链路都被拖住。 */
 const HEALTH_TIMEOUT_MS = 2000;
 
+/** Core 路由未命中时的通用 404 文案；业务 404（如后端的 device not found）文案不同。 */
+const ROUTE_NOT_FOUND_ERROR = "Not found";
+
 function legacyV1PathForCorePath(pathname) {
   if (!pathname || typeof pathname !== "string") return null;
   if (!pathname.startsWith(`${CORE_API_PREFIX}/`)) return null;
@@ -45,6 +48,17 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_REQUEST_T
   }
 }
 
+/**
+ * HTTP 响应带回的错误：附上 status；回包是 Core 格式的 JSON 错误（有 error 字段）时再标 coreError，
+ * 调用方据此区分「Core 活着、请求本身失败」和「连不上 Core / 端口上是别的进程」（后者才需要自动拉起）。
+ */
+function runtimeHttpError(message, status, coreError) {
+  const error = new Error(message);
+  error.status = status;
+  error.coreError = coreError;
+  return error;
+}
+
 async function requestRuntime(path, options = {}) {
   const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, responseHeaders = [], ...fetchOptions } = options;
   const url = (p) => `${RUNTIME_BASE_URL}${p}`;
@@ -67,15 +81,18 @@ async function requestRuntime(path, options = {}) {
 
   let { response, payload } = await doFetch(path);
   const fallback = path.startsWith('/core/network/') ? null : legacyV1PathForCorePath(path);
-  if (!response.ok && response.status === 404 && fallback) {
+  // 只有「路由不存在」才说明可能是旧版 Core，值得退回 /v1；业务 404 要原样抛出，
+  // 否则真实原因会被 /v1 的通用 Not found 盖掉，还白发一次请求。
+  const routeMissing = !payload?.error || payload.error === ROUTE_NOT_FOUND_ERROR;
+  if (!response.ok && response.status === 404 && fallback && routeMissing) {
     ({ response, payload } = await doFetch(fallback));
   }
 
   if (!response.ok) {
-    throw new Error(payload.error || `Runtime request failed: ${response.status}`);
+    throw runtimeHttpError(payload.error || `Runtime request failed: ${response.status}`, response.status, !!payload?.error);
   }
   if (payload && typeof payload === "object" && payload.error) {
-    throw new Error(payload.error);
+    throw runtimeHttpError(payload.error, response.status, true);
   }
 
   if (Array.isArray(responseHeaders) && responseHeaders.length > 0 && payload && typeof payload === "object") {

@@ -537,6 +537,11 @@ async function requestRuntimeWithAutoStart(pathname, init) {
   } catch (_error) {
     // 主动取消不能触发自动启动或重试。
     init?.signal?.throwIfAborted();
+    // Core 回了 HTTP 响应（业务错误，如 404 device not found）= 它活着，
+    // 拉起 + 重试只会把一次失败放大成多次请求。
+    if (_error?.coreError) {
+      throw _error;
+    }
     // 用户刚在设置页停掉了 Core：这里有几十处调用点，任何一处自动重启都会让
     // 「停止」看上去没生效。要恢复请显式点启动/重启。
     if (coreStoppedByUser) {
