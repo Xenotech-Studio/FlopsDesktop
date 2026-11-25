@@ -12,7 +12,15 @@ test('root devices are deduplicated and the expander reveals all available execu
   assert.match(panel, /new Set\(cocoderRoots\.map\(\(root\) => root\.deviceId\)\.filter\(Boolean\)\)/);
   assert.match(ports, /const unique = \(items\) => \[\.\.\.new Set/);
   assert.match(ports, /hasMore \? <button className="port-forward-more"/);
+  assert.match(ports, /d\.id !== localDeviceId/);
+  assert.match(ports, /filter\(\(id\) => id !== localDeviceId\)/);
   assert.match(tree, />\s*端口转发\s*</);
+});
+
+test('identical refreshes are coalesced and empty state adds no extra copy', () => {
+  assert.match(ports, /if \(refreshFlight\) return refreshFlight/);
+  assert.match(ports, /return sameValue\(current, next\) \? current : next/);
+  assert.doesNotMatch(ports, /此设备还没有端口转发/);
 });
 
 test('both browser entries open the same all-device dialog and count-driven icons collapse when empty', () => {

@@ -31,13 +31,19 @@ async function buildFixture() {
     import ${JSON.stringify(path.join(root, 'src/cowriter-desktop.css'))};
     const devices=[
       {device_id:'mac',name:'Steven的主MacBookPro',online:true},
+      {device_id:'mac-other',name:'Steven的主MacBookPro',online:true},
       {device_id:'windows',name:'Windows-XENO-PC',online:true},
       {device_id:'server',name:'FlopsServer',online:true},
       {device_id:'other',name:'其余执行端',online:true},
     ];
-    createRoot(document.getElementById('root')).render(<Ports visible devices={devices}
-      roots={[{deviceId:'mac'},{deviceId:'mac'},{deviceId:'windows'},{deviceId:'server'}]} localDeviceId="mac"/>);
+    const root=createRoot(document.getElementById('root'));
+    const render=(nextDevices=devices,nextRoots=[{deviceId:'mac'},{deviceId:'mac'},{deviceId:'windows'},{deviceId:'server'}])=>
+      root.render(<Ports visible devices={nextDevices} roots={nextRoots} localDeviceId="mac"/>);
+    render();
     window.openPorts=()=>openPortForwardDialog({initialDeviceIds:['mac','mac','windows','server']});
+    window.renderOnlyLocal=()=>render([{device_id:'mac',name:'Steven的主MacBookPro',online:true}],[{deviceId:'mac'}]);
+    window.startPortObservation=()=>{ window.portMutationCount=0; window.portObserver=new MutationObserver(records=>{window.portMutationCount+=records.length}); window.portObserver.observe(document.querySelector('.port-forward-dialog'),{subtree:true,childList:true,attributes:true,characterData:true}); };
+    window.readPortGeometry=()=>{const dialog=document.querySelector('.port-forward-dialog').getBoundingClientRect(),body=document.querySelector('.port-forward-body');return {dialog:[dialog.x,dialog.y,dialog.width,dialog.height],body:[body.clientWidth,body.clientHeight,body.scrollHeight],scrollTop:body.scrollTop,mutations:window.portMutationCount};};
   `);
   fs.writeFileSync(path.join(profile, 'ui.html'), '<!doctype html><meta charset="utf-8"><style>html,body,#root{margin:0;width:100%;height:100%}body{background:var(--color-bg,#fff)}</style><div id="root"></div><script src="ui.js"></script>');
   const webpack = require('webpack');
@@ -82,8 +88,9 @@ app.whenReady().then(async () => {
     webPreferences: { sandbox: true, contextIsolation: true, preload: path.join(root, 'bridge/preload.js') } });
   await win.loadFile(path.join(profile, 'ui.html'));
   await win.webContents.executeJavaScript('window.openPorts()');
-  await until(() => win.webContents.executeJavaScript("document.querySelectorAll('.port-forward-tabs [role=tab]').length===3"), 'deduplicated root tabs');
-  assert.equal(await win.webContents.executeJavaScript("document.querySelectorAll('.port-forward-tabs [role=tab]').length"), 3);
+  await until(() => win.webContents.executeJavaScript("document.querySelectorAll('.port-forward-tabs [role=tab]').length===2"), 'deduplicated remote root tabs');
+  assert.equal(await win.webContents.executeJavaScript("document.querySelectorAll('.port-forward-tabs [role=tab]').length"), 2);
+  assert.equal(await win.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs [role=tab]')].some(x=>x.textContent.includes('主MacBookPro'))"), false);
   assert.equal(await win.webContents.executeJavaScript("!!document.querySelector('.port-forward-more')"), true);
   await win.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs [role=tab]')].find(x=>x.textContent.includes('Windows')).click()");
   await until(() => win.webContents.executeJavaScript("document.querySelector('.port-forward-row')?.textContent.includes('Windows-XENO-PC:5173')"), 'remote status row');
@@ -91,6 +98,7 @@ app.whenReady().then(async () => {
   assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-row').textContent.includes('正在监听')"), true);
   fs.mkdirSync(outputDir, { recursive: true });
   await win.webContents.executeJavaScript("document.documentElement.dataset.theme='light'");
+  await wait(100);
   fs.writeFileSync(path.join(outputDir, 'portfwd-modal-nonempty-light.png'), (await win.capturePage()).toPNG());
   await win.webContents.executeJavaScript("document.documentElement.dataset.theme='dark'");
   await wait(100);
@@ -99,7 +107,7 @@ app.whenReady().then(async () => {
   await win.webContents.executeJavaScript("[...document.querySelectorAll('footer button')].find(x=>x.textContent.includes('刷新')).click()");
   await until(() => Boolean(finishSlowWindows), 'slow Windows request');
   await win.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs [role=tab]')].find(x=>x.textContent.includes('Server')).click()");
-  await until(() => win.webContents.executeJavaScript("document.querySelector('.port-forward-empty')?.textContent.includes('还没有')"), 'server empty state');
+  await until(() => win.webContents.executeJavaScript("!document.querySelector('.port-forward-row') && !document.querySelector('.port-forward-loading') && !document.querySelector('.port-forward-message')"), 'server empty state');
   const stableHeight = await win.webContents.executeJavaScript("document.querySelector('.port-forward-dialog').getBoundingClientRect().height");
   finishSlowWindows();
   await wait(100);
@@ -111,7 +119,7 @@ app.whenReady().then(async () => {
   assert.equal(await win.webContents.executeJavaScript("!!document.querySelector('.port-forward-empty')"), false, 'error is not presented as empty');
   assert.ok(Math.abs((await win.webContents.executeJavaScript("document.querySelector('.port-forward-dialog').getBoundingClientRect().height")) - stableHeight) <= 2);
   await win.webContents.executeJavaScript("[...document.querySelectorAll('footer button')].find(x=>x.textContent.includes('刷新')).click()");
-  await until(() => win.webContents.executeJavaScript("document.querySelector('.port-forward-empty')?.textContent.includes('还没有')"), 'error recovery');
+  await until(() => win.webContents.executeJavaScript("!document.querySelector('.port-forward-row') && !document.querySelector('.port-forward-loading') && !document.querySelector('.port-forward-message')"), 'error recovery');
   await win.webContents.executeJavaScript("document.documentElement.dataset.theme='light'");
   await wait(100);
   fs.writeFileSync(path.join(outputDir, 'portfwd-modal-empty-light.png'), (await win.capturePage()).toPNG());
@@ -120,6 +128,7 @@ app.whenReady().then(async () => {
   fs.writeFileSync(path.join(outputDir, 'portfwd-modal-empty-dark.png'), (await win.capturePage()).toPNG());
   assert.ok(Math.abs((await win.webContents.executeJavaScript("document.querySelector('.port-forward-dialog').getBoundingClientRect().height")) - stableHeight) <= 2);
   await win.webContents.executeJavaScript("document.querySelector('.port-forward-more').click()");
+  assert.equal(await win.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs [role=tab]')].filter(x=>x.textContent.includes('主MacBookPro')).length"), 1, 'same-name remote remains');
   await win.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs [role=tab]')].find(x=>x.textContent.includes('其余')).click()");
   await until(() => win.webContents.executeJavaScript("document.querySelectorAll('.port-forward-row').length===18"), 'long list');
   assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-row').textContent.includes('未连接')"), true);
@@ -129,6 +138,26 @@ app.whenReady().then(async () => {
   assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-body').scrollHeight > document.querySelector('.port-forward-body').clientHeight"), true);
   assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-dialog').getBoundingClientRect().bottom <= innerHeight - 15"), true);
   assert.equal(await win.webContents.executeJavaScript("!!document.querySelector('.port-forward-header') && !!document.querySelector('.port-forward-dialog footer')"), true);
+  await win.webContents.executeJavaScript("document.querySelector('.port-forward-body').scrollTop=40;window.startPortObservation()");
+  const beforeRefresh = await win.webContents.executeJavaScript("window.readPortGeometry()");
+  for (let i = 0; i < 3; i += 1) {
+    await win.webContents.executeJavaScript("[...document.querySelectorAll('footer button')].find(x=>x.textContent.includes('刷新')).click()");
+    await wait(80);
+  }
+  await wait(5100);
+  const afterRefresh = await win.webContents.executeJavaScript("window.readPortGeometry()");
+  assert.deepEqual(afterRefresh.dialog, beforeRefresh.dialog, 'dialog geometry stable across manual/automatic refresh');
+  assert.deepEqual(afterRefresh.body, beforeRefresh.body, 'list geometry stable across manual/automatic refresh');
+  assert.equal(afterRefresh.scrollTop, beforeRefresh.scrollTop, 'scroll position stable across manual/automatic refresh');
+  assert.equal(afterRefresh.mutations, 0, 'identical refresh does not mutate dialog DOM');
+  await win.setSize(1120, 760);
+  await win.webContents.executeJavaScript("window.portObserver.disconnect();window.renderOnlyLocal()");
+  await wait(100);
+  await win.webContents.executeJavaScript("window.openPorts()");
+  await until(() => win.webContents.executeJavaScript("!!document.querySelector('.port-forward-dialog')"), 'only-local dialog');
+  assert.equal(await win.webContents.executeJavaScript("document.querySelectorAll('.port-forward-tabs [role=tab]').length"), 0);
+  assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-add').disabled"), true);
+  assert.equal(await win.webContents.executeJavaScript("document.body.textContent.includes('此设备还没有端口转发')"), false);
   console.log('PASS dedupe/expander, nonempty-to-empty, late reply isolation, transient error recovery, stable size, light/dark captures');
   win.destroy();
   app.quit();
