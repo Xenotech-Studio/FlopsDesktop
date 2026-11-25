@@ -5005,7 +5005,7 @@ const MODIFIED_LINK_GESTURE_JS = `(() => {
 /** Default utilities run in an isolated world. Public API, dialogs and media
  * interception are separately enabled by document-start policy or an action. */
 function newDocumentScripts(win) {
-  return [COLOR_SCHEME_DEFAULT_JS, MODIFIED_LINK_GESTURE_JS];
+  return [MODIFIED_LINK_GESTURE_JS];
 }
 
 /** 经 CDP 把脚本注册到「之后创建的每个文档」。**全部确认注册**才返回 true 并记下时刻。
@@ -5735,44 +5735,9 @@ function normalizeUrl(input) {
 }
 
 // ── webContents.debugger（进程内 CDP）──────────────────────────────────────────
-/** 默认 color-scheme 兜底脚本（经 Page.addScriptToEvaluateOnNewDocument，document-start 注入）。
- *
- *  背景：nativeTheme.themeSource 已让内页的 prefers-color-scheme 跟随外壳亮暗，但 Chromium 的**默认
- *  滚动条 / 表单控件 / 默认画布底色**看的是根元素的 used `color-scheme`，不是 prefers-color-scheme。
- *  页面若没声明 color-scheme（CSS `:root{color-scheme}` 或 `<meta name=color-scheme>` 都算），used 值
- *  是 `normal` → Chromium 一律按浅色画 UA 控件 → 暗色模式下滚动条仍是浅色。
- *
- *  兜底做法：页面**完全没声明**时，补一个 `<meta name="color-scheme" content="light dark">`。
- *  'light dark' = 由 prefers-color-scheme 决定（已跟随外壳），于是默认滚动条/表单控件跟着外壳亮暗走。
- *
- *  **绝不覆盖网页自己的声明**（用户明确要求）：
- *   - DOMContentLoaded 时先查 getComputedStyle(:root).colorScheme，非 'normal' 说明页面已声明 → 直接放手；
- *   - 用 meta 而非注入 CSS：页面自己的 CSS `color-scheme` 永远压过 meta，即便外链样式表晚于我们的检查
- *     才生效、站点声明依旧胜出，我们只填「页面啥都没声明」这一种情况。 */
-
-const COLOR_SCHEME_DEFAULT_JS = `(function () {
-  if (window.__flopsColorSchemeInstalled) return;   // 幂等：导航重放 / 重复注入都安全
-  window.__flopsColorSchemeInstalled = true;
-  function ensureDefaultColorScheme() {
-    try {
-      var de = document.documentElement;
-      if (!de) return;
-      var used = "";
-      try { used = (getComputedStyle(de).colorScheme || "").trim().toLowerCase(); } catch (e) {}
-      if (used && used !== "normal") return;                       // 页面已声明 → 尊重，不动
-      if (document.querySelector('meta[name="color-scheme"]')) return; // 已有（含站点自己的）meta → 不重复
-      var m = document.createElement("meta");
-      m.setAttribute("name", "color-scheme");
-      m.setAttribute("content", "light dark");
-      (document.head || de).appendChild(m);
-    } catch (e) {}
-  }
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", ensureDefaultColorScheme, { once: true });
-  } else {
-    ensureDefaultColorScheme();
-  }
-})();`;
+// Web content owns its color scheme. A missing declaration does not imply dark
+// support: dark UA canvas colors can make author-styled black text unreadable.
+// nativeTheme still supplies prefers-color-scheme; application UI keeps its theme.
 
 /** 在页面里就地计算「选区多重锚点」（W3C Web Annotation 式）。经 webContents.executeJavaScript
  *  **按需**求值（右键「引用选中文字」时才跑，不常驻注入），IIFE 直接把锚点对象回给主进程。
