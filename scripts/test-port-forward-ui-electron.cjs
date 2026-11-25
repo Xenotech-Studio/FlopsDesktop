@@ -17,7 +17,7 @@ async function until(fn, label) {
   throw new Error(`timeout: ${label}`);
 }
 async function buildFixture() {
-  fs.writeFileSync(path.join(profile, 'ui.jsx'), `import React from 'react';import{createRoot}from'react-dom/client';import Ports from ${JSON.stringify(path.join(root,'src/components/CocoderPorts.jsx'))};import Cobrowser from ${JSON.stringify(path.join(root,'src/components/CobrowserPane.jsx'))};import ${JSON.stringify(path.join(root,'src/app.css'))};const r=createRoot(document.getElementById('root'));r.render(React.createElement(Ports,{visible:true}));window.showCobrowser=(base)=>r.render(React.createElement(Cobrowser,{conversationId:'port-ui',layoutMode:'cobrowser',paneActive:true,hideModeSwitcher:true,onClosePane:()=>{},session:{device_id:'dev_ui_B',server_base_url:base,access_token:'synthetic-token'}}));`);
+  fs.writeFileSync(path.join(profile, 'ui.jsx'), `import React from 'react';import{createRoot}from'react-dom/client';import Ports,{openPortForwardDialog} from ${JSON.stringify(path.join(root,'src/components/CocoderPorts.jsx'))};import Cobrowser from ${JSON.stringify(path.join(root,'src/components/CobrowserPane.jsx'))};import ${JSON.stringify(path.join(root,'src/app.css'))};const r=createRoot(document.getElementById('root'));r.render(React.createElement(Ports,{visible:true,localDeviceId:'dev_ui_B',devices:[{device_id:'dev_ui_A',name:'source',online:true},{device_id:'dev_ui_B',name:'local',online:true}]}));window.openPorts=()=>openPortForwardDialog({initialDeviceIds:['dev_ui_A']});window.showCobrowser=(base)=>r.render(React.createElement(Cobrowser,{conversationId:'port-ui',layoutMode:'cobrowser',paneActive:true,hideModeSwitcher:true,onClosePane:()=>{},session:{device_id:'dev_ui_B',server_base_url:base,access_token:'synthetic-token'}}));`);
   fs.writeFileSync(path.join(profile, 'ui.html'), '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="ui.js"></script>');
   const webpack = require('webpack');
   await new Promise((resolve, reject) => webpack({mode:'development',devtool:false,entry:path.join(profile,'ui.jsx'),output:{path:profile,filename:'ui.js'},resolve:{extensions:['.js','.jsx'],modules:[path.join(root,'node_modules')]},module:{rules:[{test:/\.jsx?$/,exclude:/node_modules/,use:{loader:require.resolve('babel-loader'),options:{configFile:false,babelrc:false,presets:[require.resolve('@babel/preset-react')]} }},{test:/\.css$/,use:[require.resolve('style-loader'),require.resolve('css-loader')]}]}},(e,s)=>e||s.hasErrors()?reject(e||Error(s.toString({all:false,errors:true}))):resolve()));
@@ -29,6 +29,12 @@ app.whenReady().then(async () => {
   ipcMain.on('native-scroll:available', e => { e.returnValue = false; });
   ipcMain.on('scroll-perf:available', e => { e.returnValue = false; });
   ipcMain.handle('core:ports:control', async (_e, payload) => {
+    if (payload?.op === 'device_status') {
+      const listed = await request({op:'remote_ls'});
+      console.log('DEVICE_STATUS', JSON.stringify(payload), JSON.stringify(listed));
+      if (!listed.ok) return listed;
+      return {ok:true,result:{exports:(listed.result||[]).filter(row=>row.device_id===payload.device_id),imports:[]}};
+    }
     const isolated = payload?.op === 'import' && payload.local_port == null
       ? {...payload, local_port:Number(process.env.FLOPS_UI_IMPORT_PORT)} : payload;
     const result=await request(isolated);console.log('PORT_IPC',JSON.stringify(isolated),JSON.stringify(result));return result;
@@ -45,15 +51,16 @@ app.whenReady().then(async () => {
   browser.registerIpcHandlers(ipcMain);
   const shell = new BrowserWindow({show:false,width:1050,height:760,webPreferences:{sandbox:true,contextIsolation:true,preload:path.join(root,'bridge/preload.js')}});
   await shell.loadFile(path.join(profile,'ui.html'));
-  await until(()=>shell.webContents.executeJavaScript("!!document.querySelector('.cocoder-ports-trigger')"),'port trigger');
   const before = await request({op:'status'}); assert.equal(before.result.imports.length,0);
   console.log('PASS no import before explicit UI action');
-  await shell.webContents.executeJavaScript("document.querySelector('.cocoder-ports-trigger').click()");
-  await until(()=>shell.webContents.executeJavaScript("!!document.querySelector('.cocoder-port-remote button')"),'remote export');
-  console.log('REMOTE_BUTTON', await shell.webContents.executeJavaScript("document.querySelector('.cocoder-port-remote button').textContent"));
-  await shell.webContents.executeJavaScript("document.querySelector('.cocoder-port-remote button').click()");
+  await wait(500); // allow React effects to attach the shared dialog-open listener
+  await shell.webContents.executeJavaScript("window.openPorts()");
+  await until(()=>shell.webContents.executeJavaScript("!!document.querySelector('.port-forward-dialog')"),'port dialog');
+  console.log('PORT_DEVICE', await shell.webContents.executeJavaScript("document.querySelector('.port-forward-tabs [aria-selected=true]')?.textContent||''"));
+  await until(()=>shell.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-row button')].some(b=>b.textContent.includes('连接到本机'))"),'remote export');
+  await shell.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-row button')].find(b=>b.textContent.includes('连接到本机')).click()");
   await wait(500);
-  console.log('PANEL_STATUS', await shell.webContents.executeJavaScript("document.querySelector('.cocoder-ports-message')?.textContent||''"));
+  console.log('PANEL_STATUS', await shell.webContents.executeJavaScript("document.querySelector('.port-forward-message')?.textContent||''"));
   const imported = await until(async()=>{const s=await request({op:'status'});return s.result?.imports?.[0];},'UI import');
   console.log('PASS Cocoder formal port panel imported', imported.local_port);
   browser.configure({getMainWindow:()=>shell,app,appRoot:root});
@@ -68,7 +75,11 @@ app.whenReady().then(async () => {
   await until(()=>page.executeJavaScript("document.querySelector('#version')?.textContent==='v2'").catch(()=>false),'real HMR v2');
   console.log('PASS real Vite HMR applied file modification');
   const image=await page.capturePage(); fs.mkdirSync(path.join(root,'tmp'),{recursive:true}); fs.writeFileSync(path.join(root,'tmp','portfwd-ui-vite.png'),image.toPNG());
-  await shell.webContents.executeJavaScript("document.querySelector('.cocoder-port-row button[title=\"停止转发\"]').click()");
+  await shell.webContents.executeJavaScript("document.querySelector('.port-forward-more')?.click()");
+  await until(()=>shell.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs button')].some(b=>b.textContent.includes('local'))"),'local device tab');
+  await shell.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs button')].find(b=>b.textContent.includes('local')).click()");
+  await until(()=>shell.webContents.executeJavaScript("!!document.querySelector('.port-forward-row button[title=\"停止转发\"]')"),'local import row');
+  await shell.webContents.executeJavaScript("document.querySelector('.port-forward-row button[title=\"停止转发\"]').click()");
   await until(async()=>{const s=await request({op:'status'});return s.result?.imports?.length===0;},'UI revoke');
   fs.writeFileSync(process.env.FLOPS_VITE_SOURCE, "document.querySelector('#version').textContent='v3';\nif(import.meta.hot) import.meta.hot.accept();\n");
   await wait(1200); assert.equal(await page.executeJavaScript("document.querySelector('#version')?.textContent"),'v2');

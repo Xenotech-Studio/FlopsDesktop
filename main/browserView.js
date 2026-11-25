@@ -9421,6 +9421,12 @@ function registerIpcHandlers(ipcMain) {
     try { await embeddedPrivateBrowser.openFor(chromeView.gkey); hideChromeView('private'); return { ok: true }; }
     catch { return { ok: false, error: '无法打开临时浏览会话' }; }
   });
+  ipcMain.handle('cobrowserChrome:openPortForward', event => {
+    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+    getMainWindow()?.webContents.send('core:ports:open');
+    hideChromeView('port-forward');
+    return { ok: true };
+  });
   ipcMain.handle('browser:iconAsset', (event, payload) => {
     if (event.senderFrame !== event.sender.mainFrame ||
         ![getMainWindow()?.webContents, chromeView.view?.webContents].includes(event.sender)) return null;

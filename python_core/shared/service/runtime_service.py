@@ -1292,6 +1292,29 @@ class RuntimeService:
         # 磁盘透镜（Disk Lens）扫描生命周期：scan_id -> 扫描状态，本执行端进程内存维护，
         # 重启即丢——与 bg_task_registry 同一套"看不见即不在"的取舍，见 disk_scan.py 顶部注释。
         self._disk_scans = DiskScanRegistry()
+        self._portfwd_manager: Optional[Any] = None
+
+    def set_portfwd_manager(self, manager: Any) -> None:
+        self._portfwd_manager = manager
+
+    def _handle_portfwd_control(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        manager = self._portfwd_manager
+        if manager is None:
+            return {"ok": False, "error": "portfwd_unavailable"}
+        op = str(payload.get("op") or "")
+        try:
+            if op == "status":
+                result = manager.status()
+            elif op == "export":
+                result = manager.export(payload.get("port"), payload.get("name"))
+            elif op == "revoke":
+                result = manager.revoke(payload.get("id"))
+            else:
+                return {"ok": False, "error": "unknown_op"}
+            return {"ok": True, "result": result}
+        except Exception as exc:
+            return {"ok": False, "error": str(getattr(exc, "code", "internal_error")),
+                    "message": str(getattr(exc, "message", ""))}
 
     def cancel_executor_tool_task(self, task_id: str) -> None:
         """由执行端 WebSocket 收到 cancel_tool 时调用：终止该 task 对应子进程 / 搜索线程。"""
@@ -1400,6 +1423,7 @@ class RuntimeService:
         # agent 自建/关闭终端（local_terminal_open / local_terminal_close）再单列一位：
         # 同上，只有带 open_session 的执行端才该被后端暴露这两个工具。
         caps.append("executor.terminal.open")
+        caps.append("executor.portfwd.control.v1")
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
         if claude_cli.claude_cli_available():
@@ -9264,6 +9288,7 @@ class RuntimeService:
                         resolve_file_path=self._resolve_workspace_path,
                         on_terminal_message=get_terminal_manager().handle_message,
                         set_terminal_event_sender=get_terminal_manager().set_sender,
+                        on_portfwd_control=self._handle_portfwd_control,
                         get_connection_config=self._executor_connection_config,
                         on_state=self._update_executor_connection_state,
                     )

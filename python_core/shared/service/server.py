@@ -890,6 +890,7 @@ def _start_port_forwarding(service: RuntimeService, port: int) -> Optional[Tuple
                     "device_id": device_id, "server_base_url": sess.server_base_url}
 
         manager = PortForwardManager(_session, core_port=port, config_file=str(CONFIG_FILE))
+        service.set_portfwd_manager(manager)
         control = ControlServer(manager, SESSION_FILE.parent)
         if not control.start():
             print(f"[runtime] 端口转发控制通道不可用：{control.error}", file=sys.stderr)

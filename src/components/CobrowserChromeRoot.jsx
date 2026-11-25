@@ -684,6 +684,7 @@ export default function CobrowserChromeRoot() {
           catch { setPrivateError('无法打开无痕，请重试'); }
         }}>{privateError || '新建无痕标签…'}</button>
         <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('permissions')}>网站权限…</button>
+        <button type="button" className="cbchrome-item" onClick={() => bridge.openPortForward()}>端口转发…</button>
         <button type="button" className="cbchrome-item" onClick={() => openSettings("")}>
           设置…
         </button>

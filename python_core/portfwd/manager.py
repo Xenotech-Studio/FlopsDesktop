@@ -79,6 +79,19 @@ def resolve_relay_url(session: SessionInfo, config_file: Optional[str]) -> str:
     raise PortFwdError("relay_insecure", f"relay URL must be wss:// (plain ws:// only for loopback): {raw!r}")
 
 
+def _control_url(session: SessionInfo) -> str:
+    base = urlparse(session.get("server_base_url") or "")
+    url = urlunparse(({"https": "wss", "http": "ws"}.get(base.scheme, base.scheme),
+                      base.netloc, "/api/ws/port-control", "", "", ""))
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "wss" and host:
+        return url
+    if parsed.scheme == "ws" and host and _is_loopback_host(host):
+        return url
+    raise PortFwdError("control_insecure", "device control requires wss://")
+
+
 def _direct_socket(scheme: str, host: str, port: Optional[int]) -> socket.socket:
     import ssl
 
@@ -619,6 +632,45 @@ class PortForwardManager:
             self._maybe_disconnect()
         items: Any = reply.get("exports") or []
         return [dict(x) for x in items if isinstance(x, dict)]  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]
+
+    def _device_control(self, device_id: Any, op: str, **fields: Any) -> Any:
+        if not isinstance(device_id, str) or not device_id.strip() or len(device_id) > 128:
+            raise PortFwdError("bad_device", "device id required")
+        session = self._session_loader()
+        if session is None:
+            raise PortFwdError("not_logged_in")
+        import websocket
+
+        url = _control_url(session)
+        parsed = urlparse(url)
+        opts: Dict[str, Any] = {"timeout": REQUEST_TIMEOUT_S, "suppress_origin": True}
+        if _is_loopback_host(parsed.hostname or "") or network_policy.websocket_options():
+            opts["socket"] = _direct_socket(parsed.scheme, parsed.hostname or "", parsed.port)
+        ws = websocket.create_connection(url, **opts)
+        try:
+            ws.send(json.dumps({"access_token": session["access_token"], "device_id": device_id.strip(),
+                                "op": op, **fields}, separators=(",", ":")))
+            raw: Any = ws.recv()
+            reply: Any = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else {}
+        finally:
+            ws.close(timeout=1)
+        if not isinstance(reply, dict) or not reply.get("ok"):
+            code = str(reply.get("error") if isinstance(reply, dict) else "") or "control_failed"
+            message = str(reply.get("message") if isinstance(reply, dict) else "") or code
+            raise PortFwdError(code, message)
+        return reply.get("result")
+
+    def device_status(self, device_id: Any) -> Dict[str, Any]:
+        result = self._device_control(device_id, "status")
+        return dict(result) if isinstance(result, dict) else {}
+
+    def device_export(self, device_id: Any, port: Any, name: Any = "") -> Dict[str, Any]:
+        result = self._device_control(device_id, "export", port=port, name=name)
+        return dict(result) if isinstance(result, dict) else {}
+
+    def device_revoke(self, device_id: Any, ident: Any) -> Dict[str, Any]:
+        result = self._device_control(device_id, "revoke", id=ident)
+        return dict(result) if isinstance(result, dict) else {}
 
     def status(self) -> Dict[str, Any]:
         with self._lock:

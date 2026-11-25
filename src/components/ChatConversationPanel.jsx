@@ -86,7 +86,7 @@ import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, ma
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CoplannerPane from "./CoplannerPane.jsx";
 import CocoderPane from "../cocoder-ui-core/components/CocoderPane.jsx";
-import CocoderPorts from "./CocoderPorts.jsx";
+import PortForwardDialogHost, { CocoderPortIndicator, openPortForwardDialog } from "./CocoderPorts.jsx";
 import CobrowserPane from "./CobrowserPane.jsx";
 import CocoderFileTree from "../cocoder-ui-core/components/CocoderFileTree.jsx";
 import CocoderAddRootModal from "../cocoder-ui-core/components/CocoderAddRootModal.jsx";
@@ -9031,6 +9031,7 @@ function ChatConversationPanel({
               onInsertDirRef={insertCocoderDirRef}
               onInsertFileRef={insertCocoderFileRef}
               onRemoveRoot={removeCocoderRoot}
+              onOpenPortForward={() => openPortForwardDialog({ initialDeviceIds: [...new Set(cocoderRoots.map((root) => root.deviceId).filter(Boolean))] })}
               safeMode={cocoderSafeMode}
               onToggleSafeMode={toggleCocoderSafeMode}
               onOpenTerminal={openCocoderTerminal}
@@ -9249,6 +9250,8 @@ function ChatConversationPanel({
             onCloseFiles={closeCocoderFiles}
             onReorderFiles={reorderCocoderFiles}
             onRemoveRoot={removeCocoderRoot}
+            onOpenPortForward={() => openPortForwardDialog({ initialDeviceIds: [...new Set(cocoderRoots.map((root) => root.deviceId).filter(Boolean))] })}
+            endControls={<CocoderPortIndicator visible={isActive} />}
             onInsertSelectionRef={insertCocoderSelectionRef}
             mdDefaultView={cocoderMdDefaultView}
             onMdViewModeChange={handleCocoderMdViewModeChange}
@@ -9286,7 +9289,6 @@ function ChatConversationPanel({
             onExpandedChange={handleCocoderExpandedChange}
             paneActive={isActive}
           />
-          <CocoderPorts visible={isActive} />
           <div
             className="cowriter-doc-pane-resize-handle"
             onMouseDown={onCowriterPaneResizeStart}
@@ -9337,6 +9339,7 @@ function ChatConversationPanel({
           />
         </div>
       ) : null}
+      <PortForwardDialogHost visible={isActive} devices={cocoderDevices} roots={cocoderRoots} localDeviceId={session?.device_id || ""} />
       {isActive && cobrowserShowDocPick ? (
         <CocoderAddRootModal
           session={session}

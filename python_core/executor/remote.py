@@ -67,6 +67,7 @@ class ExecutorRemote:
         resolve_file_path: Optional[Callable[[str], Any]] = None,
         on_terminal_message: Optional[Callable[[Dict[str, Any]], None]] = None,
         set_terminal_event_sender: Optional[Callable[[Optional[Callable[[Dict[str, Any]], None]]], None]] = None,
+        on_portfwd_control: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         get_connection_config: Optional[Callable[[], Dict[str, Any]]] = None,
         on_state: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
@@ -383,6 +384,24 @@ class ExecutorRemote:
                             acknowledge_task_event(get_outbox(), data)
                         except Exception:
                             pass
+                        continue
+                    if data.get("type") == "portfwd_control":
+                        req_id = str(data.get("request_id") or "").strip()
+                        def _run_portfwd_control(request: Dict[str, Any], request_id: str) -> None:
+                            reply: Dict[str, Any] = {"type": "portfwd_control_result", "request_id": request_id}
+                            if not request_id or not on_portfwd_control:
+                                reply.update({"ok": False, "error": "portfwd_unavailable"})
+                            else:
+                                try:
+                                    reply.update(on_portfwd_control(request))
+                                except Exception as exc:
+                                    reply.update({"ok": False, "error": "internal_error", "message": type(exc).__name__})
+                            try:
+                                with ws_send_lock:
+                                    ws.send(json.dumps(reply, ensure_ascii=False))
+                            except Exception:
+                                pass
+                        pool.submit(_run_portfwd_control, dict(data), req_id)
                         continue
                     if data.get("type") == "set_device_name":
                         new_name = str(data.get("device_name") or "").strip()

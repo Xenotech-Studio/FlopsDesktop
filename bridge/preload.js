@@ -73,6 +73,14 @@ contextBridge.exposeInMainWorld("flopsCore", {
     exportPort: payload => ipcRenderer.invoke("core:ports:control", { op: "export", ...payload }),
     importPort: payload => ipcRenderer.invoke("core:ports:control", { op: "import", ...payload }),
     stop: payload => ipcRenderer.invoke("core:ports:control", { op: "revoke", ...payload }),
+    deviceStatus: payload => ipcRenderer.invoke("core:ports:control", { op: "device_status", ...payload }),
+    deviceExport: payload => ipcRenderer.invoke("core:ports:control", { op: "device_export", ...payload }),
+    deviceStop: payload => ipcRenderer.invoke("core:ports:control", { op: "device_revoke", ...payload }),
+    onOpenRequested: callback => {
+      const listener = () => callback();
+      ipcRenderer.on("core:ports:open", listener);
+      return () => ipcRenderer.removeListener("core:ports:open", listener);
+    },
   },
   networkGet: () => ipcRenderer.invoke('core:network:get'),
   networkSet: (value) => ipcRenderer.invoke('core:network:set', value),
@@ -577,6 +585,7 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
   /** page：settings 模式打开时先落在哪一页（"proxy" | "security"）。 */
   setMode: (mode, page) => ipcRenderer.invoke("cobrowserChrome:setMode", { mode, page }),
   openPrivate: () => ipcRenderer.invoke('cobrowserChrome:private'),
+  openPortForward: () => ipcRenderer.invoke('cobrowserChrome:openPortForward'),
   ready: () => ipcRenderer.invoke("cobrowserChrome:ready"),
   /** 代理下拉里切模式：direct | proxy | auto（当前状态随 present 一起下发）。 */
   setProxyMode: (mode) => ipcRenderer.invoke("cobrowserChrome:setProxyMode", { mode }),

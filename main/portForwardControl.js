@@ -4,7 +4,8 @@ const path = require("path");
 const { execFile } = require("child_process");
 
 const MAX_MESSAGE = 64 * 1024;
-const ALLOWED = new Set(["status", "remote_ls", "export", "import", "revoke"]);
+const ALLOWED = new Set(["status", "remote_ls", "export", "import", "revoke",
+  "device_status", "device_export", "device_revoke"]);
 
 function endpoint() {
   // Core and the CLI deliberately share this per-user data directory.  Windows
@@ -20,6 +21,11 @@ function cleanRequest(raw) {
   if (op === "export") return { op, port: raw.port, name: String(raw.name || "Desktop").slice(0, 64) };
   if (op === "import") return { op, export: String(raw.export || "").slice(0, 64), local_port: raw.local_port };
   if (op === "revoke") return { op, id: String(raw.id || "").slice(0, 128) };
+  if (op === "device_status") return { op, device_id: String(raw.device_id || "").slice(0, 128) };
+  if (op === "device_export") return { op, device_id: String(raw.device_id || "").slice(0, 128),
+    port: raw.port, name: String(raw.name || "Desktop").slice(0, 64) };
+  if (op === "device_revoke") return { op, device_id: String(raw.device_id || "").slice(0, 128),
+    id: String(raw.id || "").slice(0, 128) };
   return { op };
 }
 

@@ -27,6 +27,7 @@ import { useNativeViewportPresence, useViewportSurfacePresence, probeAnchor, pro
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
 import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
+import { CocoderPortIndicator, openPortForwardDialog } from "./CocoderPorts.jsx";
 
 let relayTimingSequence = 0;
 
@@ -2168,12 +2169,13 @@ function OrdinaryCobrowserPane({
     void deleteSharedTabs(targets);
   }, [deleteSharedTabs]);
 
-  const closeSharedLocalInstance = useCallback(async (shared) => {
+  const closeSharedInstance = useCallback(async (shared, targetDeviceId) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const tabId = String(shared?.shared_tab_id || "");
     const generation = Number(shared?.generation || 0);
-    if (!tabId || !generation) return;
+    const deviceId = String(targetDeviceId || "").trim();
+    if (!tabId || !generation || !deviceId || !(shared?.instances || []).some((row) => row?.device_id === deviceId)) return;
     // Mark local-only close BEFORE awaiting the server response so an early
     // cobrowser_shared_tabs_changed inbox refresh cannot race in and reopen
     // this device before sharedtab.reap completes.  Strip localDeviceId from
@@ -2183,27 +2185,36 @@ function OrdinaryCobrowserPane({
       ...row,
       instances: (row?.instances || []).filter((item) => item?.device_id !== localDeviceId),
     });
-    locallyClosedSharedTabsRef.current.set(tabId, generation);
-    if (sharedSelection.shared_tab_id === tabId) setSharedChoice(stripLocal(shared));
+    const isLocalTarget = deviceId === localDeviceId;
+    if (isLocalTarget) {
+      locallyClosedSharedTabsRef.current.set(tabId, generation);
+      if (sharedSelection.shared_tab_id === tabId) setSharedChoice(stripLocal(shared));
+    }
     try {
       const res = await fetch(`${base}/api/cobrowser/shared_tabs/instances/close`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-        body: JSON.stringify({ shared_tab_id: tabId, generation, device_id: localDeviceId }),
+        body: JSON.stringify({ shared_tab_id: tabId, generation, device_id: deviceId }),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error("rejected");
-      // Reap only the local instance. This action never calls open/activate.
-      await sendCmdTo(localDeviceId, "sharedtab.reap", { sharedTabId: tabId, generation });
+      // Reap only the selected instance. This action never calls open/activate.
+      await sendCmdTo(deviceId, "sharedtab.reap", { sharedTabId: tabId, generation });
       if (sharedSelection.shared_tab_id === tabId) {
-        setSharedChoice(stripLocal(data?.shared_tab || shared));
+        const next = data?.shared_tab || { ...shared, instances: (shared.instances || []).filter((row) => row?.device_id !== deviceId) };
+        setSharedChoice(isLocalTarget ? stripLocal(next) : next);
       }
+      setTabMenu((prev) => prev?.shared?.shared_tab_id === tabId
+        ? { ...prev, shared: data?.shared_tab || { ...prev.shared, instances: (prev.shared.instances || []).filter((row) => row?.device_id !== deviceId) } }
+        : prev);
       await fetchSharedTabs();
     } catch {
-      locallyClosedSharedTabsRef.current.delete(tabId);
-      setSharedChoice((prev) => (prev?.shared_tab_id === tabId ? null : prev));
-      setCmdError("仅关闭本机网页失败。 ");
+      if (isLocalTarget) {
+        locallyClosedSharedTabsRef.current.delete(tabId);
+        setSharedChoice((prev) => (prev?.shared_tab_id === tabId ? null : prev));
+      }
+      setCmdError(`关闭 ${deviceNameOf(deviceId)} 上的网页实体失败。`);
     }
-  }, [session?.server_base_url, session?.access_token, localDeviceId, sharedSelection.shared_tab_id, sendCmdTo, fetchSharedTabs]);
+  }, [session?.server_base_url, session?.access_token, localDeviceId, sharedSelection.shared_tab_id, sendCmdTo, fetchSharedTabs, deviceNameOf]);
 
   const selectSharedTab = useCallback((shared) => {
     updateSharedSelection(shared.shared_tab_id);
@@ -3917,6 +3928,7 @@ function OrdinaryCobrowserPane({
           )}
           <span>{followAgent ? "正在跟随 Agent" : "静默浏览中"}</span>
         </button>
+        <CocoderPortIndicator visible={paneActive} className="cobrowser-port-forward-indicator" showAllDevices />
         {!isCross && proxyState.buttonEnabled ? (
           <button
             ref={proxyBtnRef}
@@ -4411,8 +4423,9 @@ function OrdinaryCobrowserPane({
               </>}
             </div>
             {tabMenu.shared && tabCloseSubmenuOpen ? (() => {
-              const hasLocalInstance = (tabMenu.shared.instances || []).some((row) => row?.device_id === localDeviceId);
-              const deviceNames = (tabMenu.shared.instances || []).map((row) => deviceNameOf(row.device_id));
+              const instances = [...(tabMenu.shared.instances || [])]
+                .filter((row) => row?.device_id)
+                .sort((a, b) => Number(b.device_id === localDeviceId) - Number(a.device_id === localDeviceId));
               return (
                 <div
                   ref={tabCloseSubmenuRef}
@@ -4432,24 +4445,17 @@ function OrdinaryCobrowserPane({
                     }
                   }}
                 >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="webpage-header-subtab-dropdown__item"
-                    disabled={!hasLocalInstance}
-                    onClick={() => {
-                      const shared = tabMenu.shared;
-                      setTabCloseSubmenuOpen(false);
-                      setTabMenu(null);
-                      void closeSharedLocalInstance(shared);
-                    }}
-                  >
-                    <X size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 仅关闭本机网页
-                  </button>
-                  <div className="cobrowser-tab-ctx-dropdown__sep" role="separator" />
-                  <div className="cobrowser-tab-ctx-dropdown__submenu-meta">
-                    实体设备：{deviceNames.length ? deviceNames.join("、") : "暂无"}
-                  </div>
+                  {instances.map((row) => {
+                    const name = deviceNameOf(row.device_id);
+                    const label = row.device_id === localDeviceId ? `本机（${name}）` : name;
+                    return <div className="cobrowser-instance-close-row" key={row.device_id} role="group" aria-label={label}>
+                      <span>{label}</span>
+                      <button type="button" className="cobrowser-instance-close-row__button" aria-label={`关闭 ${label} 的网页实体`}
+                        title={`只关闭 ${label} 的网页实体`} onClick={() => void closeSharedInstance(tabMenu.shared, row.device_id)}>
+                        <X size={12} aria-hidden />
+                      </button>
+                    </div>;
+                  })}
                 </div>
               );
             })() : null}
@@ -4469,7 +4475,7 @@ function OrdinaryCobrowserPane({
               role="menu"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="cobrowser-more-zoom" role="group" aria-label="显示比例">
+          <div className="cobrowser-more-zoom" role="group" aria-label="显示比例">
                 <span className="cobrowser-more-zoom__label">显示比例</span>
                 <div className="cobrowser-more-zoom__ctrl">
                   <button
@@ -4502,6 +4508,11 @@ function OrdinaryCobrowserPane({
                   </button>
                 </div>
               </div>
+              <div className="cobrowser-tab-ctx-dropdown__sep" role="separator" />
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={() => {
+                setMoreMenu(null);
+                openPortForwardDialog({ showAllDevices: true });
+              }}><Cable size={13} className="cobrowser-tab-ctx-dropdown__icon" /> 端口转发…</button>
             </div>,
             document.body,
           )

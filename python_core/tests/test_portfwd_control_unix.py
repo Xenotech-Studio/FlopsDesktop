@@ -9,7 +9,7 @@ import struct
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import pytest
 
@@ -22,6 +22,15 @@ from python_core.portfwd.control import ControlServer, control_endpoint  # noqa:
 class _StubManager:
     def status(self) -> Dict[str, Any]:
         return {"connected": False}
+
+    def device_status(self, device_id: Any) -> Dict[str, Any]:
+        return {"device_id": device_id, "exports": []}
+
+    def device_export(self, device_id: Any, port: Any, name: Any) -> Dict[str, Any]:
+        return {"device_id": device_id, "port": port, "name": name}
+
+    def device_revoke(self, device_id: Any, ident: Any) -> Dict[str, Any]:
+        return {"device_id": device_id, "id": ident}
 
 
 @pytest.fixture
@@ -40,11 +49,11 @@ def server(short_base: Path):
     srv.stop()
 
 
-def _call(path: str) -> Dict[str, Any]:
+def _call(path: str, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(5)
     s.connect(path)
-    body = json.dumps({"v": 1, "op": "status"}).encode()
+    body = json.dumps(request or {"v": 1, "op": "status"}).encode()
     s.sendall(struct.pack(">I", len(body)) + body)
     (n,) = struct.unpack(">I", s.recv(4))
     data = b""
@@ -60,6 +69,13 @@ def test_socket_and_directory_are_private(server: ControlServer):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert os.stat(path).st_uid == os.getuid()
     assert _call(server.endpoint) == {"ok": True, "result": {"connected": False}}
+
+
+def test_device_control_forwards_only_explicit_fields(server: ControlServer):
+    assert _call(server.endpoint, {"op": "device_status", "device_id": "dev_b"})["result"]["device_id"] == "dev_b"
+    assert _call(server.endpoint, {"op": "device_export", "device_id": "dev_b", "port": 5173,
+                                   "name": "web"})["result"]["port"] == 5173
+    assert _call(server.endpoint, {"op": "device_revoke", "device_id": "dev_b", "id": "ex_1"})["result"]["id"] == "ex_1"
 
 
 def test_foreign_uid_peer_is_refused(server: ControlServer, monkeypatch):

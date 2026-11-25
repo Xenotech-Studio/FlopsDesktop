@@ -80,6 +80,9 @@ class ControlServer:
             "import": lambda: m.import_(req.get("export"), req.get("local_port")),
             "revoke": lambda: m.revoke(req.get("id")),
             "remote_ls": lambda: m.remote_list(),
+            "device_status": lambda: m.device_status(req.get("device_id")),
+            "device_export": lambda: m.device_export(req.get("device_id"), req.get("port"), req.get("name")),
+            "device_revoke": lambda: m.device_revoke(req.get("device_id"), req.get("id")),
             "stats": lambda: m.stream_stats(),
         }
         fn = ops.get(op) if isinstance(op, str) else None
