@@ -981,7 +981,7 @@ export default function ChatTab({
           <div className="conversation-tabs">
             {conversationList.map((c) => {
               const tabStreaming = Boolean(panelStreamingById?.[c.id]);
-              // 后台任务运行中：agent 未在流式回答（否则 spinner 已覆盖），但该会话仍有运行中的后台任务。
+              // 有未完成后台任务：agent 未在流式回答（否则 spinner 已覆盖），但该会话仍有未完成的后台任务（包括等待解锁）。
               // 优先级 streaming spinner > 后台任务 ⏳ > 未读绿点 > 普通。
               const tabHasTasks =
                 !tabStreaming &&
@@ -998,7 +998,7 @@ export default function ChatTab({
               const tabStatusLabel = tabStreaming
                 ? "回复生成中"
                 : tabHasTasks
-                  ? "后台任务运行中"
+                  ? "有未完成后台任务"
                   : tabUnread
                     ? "有新回复"
                     : "";
@@ -1050,8 +1050,8 @@ export default function ChatTab({
                   /* 三种状态（转圈 / 时钟 / 对勾）共用固定宽度状态槽，切换状态不改变布局宽度、消除抖动 */
                   <span
                     className="conversation-tab-status"
-                    aria-label={tabStreaming ? "回复生成中" : tabHasTasks ? "后台任务运行中" : "有新回复"}
-                    title={tabStreaming ? "回复生成中" : tabHasTasks ? "后台任务运行中" : "新回复"}
+                    aria-label={tabStreaming ? "回复生成中" : tabHasTasks ? "有未完成后台任务" : "有新回复"}
+                    title={tabStreaming ? "回复生成中" : tabHasTasks ? "有未完成后台任务" : "新回复"}
                   >
                     {tabStreaming ? (
                       <span className="conversation-tab-stream-spinner" aria-hidden="true" />

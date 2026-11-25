@@ -1,3 +1,4 @@
+import { CLOUD_KIND, cloudTaskPresentation } from '../flops-chat-ui/backgroundTasks.js';
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
@@ -93,9 +94,9 @@ export default function ConversationTabHoverCard({ conversation, tasks, unread, 
         <div className="conversation-tab-hover-tasks">
           {tasks.map((task) => (
             <div className="conversation-tab-hover-task" key={task.id}>
-              <span className="conversation-tab-hover-task-icon" aria-label="后台任务运行中">↻</span>
+              <span className="conversation-tab-hover-task-icon" aria-label="有未完成后台任务">↻</span>
               <span className="conversation-tab-hover-task-name">{task.description || `后台任务 ${task.id.slice(0, 8)}`}</span>
-              <span className="conversation-tab-hover-task-meta">{formatTaskElapsed(task.startedAt, now)}</span>
+              <span className="conversation-tab-hover-task-meta" title={task.kind === CLOUD_KIND ? cloudTaskPresentation(task).detail : undefined}>{task.kind === CLOUD_KIND ? cloudTaskPresentation(task).label : formatTaskElapsed(task.startedAt, now)}</span>
             </div>
           ))}
         </div>

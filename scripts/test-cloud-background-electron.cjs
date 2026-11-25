@@ -18,6 +18,19 @@ app.whenReady().then(async()=>{
   assert.equal(await js(`document.querySelectorAll('.executor-pill-task-item[role=button]').length`),0);
   await js(`document.querySelector('.executor-pill-task-item').click()`);await wait(50);
   assert.equal(await js('window.detailCalls||0'),0);
+  await js(`window.dispatchInbox({...window.fixture,type:'cloud_background',cloud_revision:'2',cloud_tasks:{parent:{
+   'flops:child-a':{...window.fixture.cloud_tasks.parent['flops:child-a'],status:'waiting_key',waiting_key_count:2},
+   'flops:child-b':{...window.fixture.cloud_tasks.parent['flops:child-b'],status:'running',waiting_key_count:1}
+  }}})`);await wait(100);
+  const lockedFacts=await js(`({count:document.querySelector('.composer-executor-pill-count').textContent,
+   cards:[...document.querySelectorAll('.executor-pill-task-item')].map(x=>x.textContent),
+   hover:[...document.querySelectorAll('.conversation-tab-hover-task-meta')].map(x=>x.textContent)})`);
+  assert.equal(lockedFacts.count,'4');
+  assert.match(lockedFacts.cards[0],/等待解锁.*2 条输入等待解锁，尚未执行/s);
+  assert.match(lockedFacts.cards[0],/绑定的 Agent.*打开目标对话.*申请授权/s);
+  assert(!/已跑|等待完成通知/.test(lockedFacts.cards[0]));
+  assert.match(lockedFacts.cards[1],/正在执行.*1 条输入等待解锁/s);
+  assert(lockedFacts.hover.includes('等待解锁'));
   fs.writeFileSync('/tmp/flops-cloud-background-'+await js('window.product')+'-running.png',(await win.webContents.capturePage()).toPNG());
   await js(`window.dispatchInbox({type:'cloud_background',cloud_revision:'3',cloud_tasks:{}})`);await wait(100);
   assert.equal(await js(`document.querySelector('.composer-executor-pill-count')?.textContent`),'2');
