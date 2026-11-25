@@ -1,6 +1,6 @@
 import { useAgentLoopDebug } from "../hooks/useAgentLoopDebug.js";
 import { dispatcher, useShortcut, useShortcutScope, useKeymap } from '../shortcuts/store.js';
-import { formatBinding, isMac } from '../shortcuts/core.mjs';
+import { formatBinding, isCommandBackquotePress, isCommandBackquoteRelease, isMac } from '../shortcuts/core.mjs';
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -460,7 +460,7 @@ export default function ChatTab({
   useEscClaim(!!conversationInfoModalId);
 
   /** macOS Command+` 切换侧栏。若按住物理 ` 再按数字，则只切项目、不额外切侧栏。
-   *  单按动作延后到 Backquote keyup；Meta 先松或窗口失焦会取消，避免残留态误触发。 */
+   *  单按动作延后到物理键或 Command 任一先松开时；窗口失焦会取消，避免残留态误触发。 */
   const escHeldRef = useRef(false);
   const lastEscOpenTimeRef = useRef(0);
   useEffect(() => {
@@ -477,8 +477,7 @@ export default function ChatTab({
           return;
         }
       } else {
-        if (e.isComposing || e.keyCode === 229 || e.repeat) return;
-        if (!(e.code === 'Backquote' && e.metaKey && !e.ctrlKey && !e.altKey)) return;
+        if (!isCommandBackquotePress(e)) return;
         if (isEscClaimActive() || hasVisibleAriaModal()) return;
       }
       e.preventDefault();
@@ -490,8 +489,7 @@ export default function ChatTab({
       if (!isMac()) {
         if (e.key !== 'Escape') return;
       } else {
-        if (e.key === 'Meta') { escHeldRef.current = false; return; }
-        if (!(e.code === 'Backquote' || e.key === '`')) return;
+        if (!isCommandBackquoteRelease(e)) return;
       }
       if (escHeldRef.current) {
         escHeldRef.current = false;

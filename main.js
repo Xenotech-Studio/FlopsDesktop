@@ -38,6 +38,7 @@ const { installExternalUrlGuard, routeToRenderer } = require("./main/externalUrl
 const browserView = require("./main/browserView");
 const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
 const { registerNativeScroll } = require("./main/nativeScroll");
+const { installMacWorkspaceKeyRelay } = require("./main/macWorkspaceKeyRelay");
 let nativeScroll;
 
 // GPU 加速: Electron 默认 blocklist 会关掉 M 芯片的硬件合成，强制软件渲染
@@ -1164,6 +1165,9 @@ function createWindow(options = {}) {
       backgroundThrottling: false,
     },
   });
+  // AppKit owns Command+Backquote for window cycling. Intercept before Chromium's
+  // DOM/menu dispatch and relay a normalized physical-key event to the existing host handlers.
+  installMacWorkspaceKeyRelay(mainWindow.webContents, () => mainWindow?.webContents);
 
   if (hideUntilMaximize) {
     try {

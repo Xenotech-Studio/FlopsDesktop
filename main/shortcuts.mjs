@@ -85,6 +85,11 @@ export const isMac = () =>
   typeof window !== "undefined" &&
   (window.flopsCore?.platform === "darwin" ||
     /Mac/i.test(globalThis.navigator?.platform || ""));
+export const isCommandBackquotePress = (e, mac = isMac()) =>
+  mac && !e?.isComposing && e?.keyCode !== 229 && !e?.repeat &&
+  e?.code === "Backquote" && !!e?.metaKey && !e?.ctrlKey && !e?.altKey;
+export const isCommandBackquoteRelease = (e, mac = isMac()) =>
+  mac && (e?.code === "Backquote" || e?.key === "Meta");
 export function conversationCollapseMutation(rows, id, collapsed) {
   const row = rows.find((item) => item.id === id);
   if (!row) return null;

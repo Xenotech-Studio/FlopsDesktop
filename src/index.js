@@ -2,7 +2,7 @@ import { createConversationRunState } from "./lib/conversationRunState.js";
 import SubscriptionUsageRing from "./components/SubscriptionUsageRing.jsx";
 import { reduceBackgroundTasks } from './flops-chat-ui/backgroundTasks.js';
 import { dispatcher, useShortcut, useShortcutHost } from './shortcuts/store.js';
-import { conversationCollapseMutation, isMac } from './shortcuts/core.mjs';
+import { conversationCollapseMutation, isCommandBackquotePress, isCommandBackquoteRelease, isMac } from './shortcuts/core.mjs';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
@@ -743,8 +743,7 @@ function App() {
         projectJumpEscConsumedRef.current = false;
         return;
       }
-      if (e.isComposing || e.keyCode === 229 || e.repeat) return;
-      if (e.code === "Backquote" && e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (isCommandBackquotePress(e)) {
         dispatcher.setCommandBackquoteHeld(true);
         projectJumpEscConsumedRef.current = false;
         return;
@@ -767,7 +766,7 @@ function App() {
         clearEscHold();
         return;
       }
-      if (e.code === "Backquote" || e.key === "`" || e.key === "Meta") {
+      if (isCommandBackquoteRelease(e)) {
         dispatcher.setCommandBackquoteHeld(false);
         // 注意：不要在这里 reset projectJumpEscConsumedRef。它和 ChatTab 的 Backquote keyup
         // 都挂在 window 上，触发顺序不保证；若 index.js 的 keyup 先跑会把标记清成 false，

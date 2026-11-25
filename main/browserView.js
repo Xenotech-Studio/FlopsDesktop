@@ -49,6 +49,7 @@ const { createNavigation, navigationOverlay, navigationFailure } = require('./co
 const { SHARED_GESTURE_TTL_MS, isSensitiveCallbackUrl, isFreshGestureBudget } = require('./cobrowserSharedNavigation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installPageNavigationRelay, installFrameNavigation, NAVIGATION_BINDING } = require('./pageNavigationRelay');
+const { installMacWorkspaceKeyRelay } = require('./macWorkspaceKeyRelay');
 const historyContext = new AsyncLocalStorage();
 let browserHistory = null; // Resolve userData after main.js has set the application name.
 let historyLifecycleInstalled = false;
@@ -4909,6 +4910,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // before-input-event handler cannot inspect the focused DOM without an async
   // round trip (and preventing first would already break native text editing).
   win._relayPageNavigation = installPageNavigationRelay(wc, () => getMainWindow()?.webContents);
+  win._relayMacWorkspaceKeys = installMacWorkspaceKeyRelay(
+    wc,
+    () => getMainWindow()?.webContents,
+    { relayCommandD: true },
+  );
   win._zoomShortcut = zoomShortcut;
 
   // 外壳那一侧的同款快捷键（焦点还在 React UI 上时兜底）。挂一次即可，WeakSet 去重。

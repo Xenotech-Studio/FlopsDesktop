@@ -10,6 +10,8 @@ import {
   createDispatcher,
   conversationCollapseMutation,
   defaultBindingFor,
+  isCommandBackquotePress,
+  isCommandBackquoteRelease,
 } from "../main/shortcuts.mjs";
 
 function event(binding, mac = false, input = false) {
@@ -249,6 +251,15 @@ test("macOS Command+Backquote hold consumes a following project digit", () => {
   assert.equal(hits, 2);
   d.setCommandBackquoteHeld(false);
   assert.equal(d.dispatch(event("Mod+1", true)), false);
+});
+test("macOS physical Backquote gesture finishes whichever key is released first", () => {
+  for (const key of ["`", "·", "~"])
+    assert.equal(isCommandBackquotePress({ key, code: "Backquote", metaKey: true }, true), true);
+  assert.equal(isCommandBackquotePress({ key: "·", code: "Backquote", metaKey: true, isComposing: true }, true), false);
+  assert.equal(isCommandBackquotePress({ key: "·", code: "Backquote", metaKey: true, keyCode: 229 }, true), false);
+  assert.equal(isCommandBackquoteRelease({ key: "Meta", code: "MetaLeft" }, true), true);
+  assert.equal(isCommandBackquoteRelease({ key: "·", code: "Backquote" }, true), true);
+  assert.equal(isCommandBackquoteRelease({ key: "Meta", code: "MetaLeft" }, false), false);
 });
 test("plain printable rebindings never steal composer text even for navigation actions", () => {
   const d = createDispatcher({ getBinding: () => "J" });
