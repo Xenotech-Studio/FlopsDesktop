@@ -1,3 +1,4 @@
+import { normalizeCocoderLayout } from "../cocoder-ui-core/lib/cocoderIdentity.js";
 import { mergeDocumentBlocks } from "../utils/mergeCallDocumentBlocks.js";
 import { injectionBlocks, reconcileInjections } from "../utils/injectionIdentity.mjs";
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../utils/inputPresentation.mjs';
@@ -3010,7 +3011,7 @@ function ChatConversationPanel({
 
     const seq = Math.floor(Number(payload?.seq));
     if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return hydrateDone();
-    const layout = payload?.layout;
+    const layout = normalizeCocoderLayout(payload?.layout);
     if (!layout || typeof layout !== "object") return hydrateDone();
 
     // 分桶格式（无 layout_mode 字段）：per-mode 子桶 + active_mode，一次性恢复所有 mode 的打开项，
