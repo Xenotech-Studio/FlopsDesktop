@@ -113,6 +113,29 @@ async function main() {
     640,
   );
 
+  await first.webContents.executeJavaScript(
+    `window.localSettings.set('layout.cowriter.chatContentMaxWidth', 730)`,
+  );
+  await delay(250);
+  assert.equal(
+    await second.webContents.executeJavaScript(
+      `window.localSettings.get('layout.cowriter.chatContentMaxWidth')`,
+    ),
+    730,
+    'chat content preference must cross renderer windows on the same device',
+  );
+
+  const firstReloaded = loaded(first);
+  first.reload();
+  await firstReloaded;
+  assert.equal(
+    await first.webContents.executeJavaScript(
+      `window.localSettings.get('layout.cowriter.chatContentMaxWidth')`,
+    ),
+    730,
+    'chat content preference must rehydrate after refresh',
+  );
+
   first.destroy();
   second.destroy();
 }

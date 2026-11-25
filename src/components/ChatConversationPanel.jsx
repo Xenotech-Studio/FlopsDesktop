@@ -2717,6 +2717,22 @@ function ChatConversationPanel({
         ),
       );
     }
+    // Chat width is one device-local preference shared by every collaboration layout. Keep the
+    // unconstrained user value here; each mounted panel applies its own live main-column cap below.
+    // This is deliberately a separate drag domain from the three left-pane buckets.
+    if (
+      (all || Object.prototype.hasOwnProperty.call(patch || {}, LS_KEYS.cowriterChatContentMaxWidth)) &&
+      !cowriterChatContentResizingRef.current
+    ) {
+      const stored = readCowriterChatContentMaxWidthFromStorage();
+      const next = clampCowriterChatContentMaxWidthPx(
+        stored ?? COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX,
+        0,
+        COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+      );
+      cowriterChatContentUserPxRef.current = next;
+      setCowriterChatContentUserPx(next);
+    }
   }, [cowriterChromeTextPreset]);
 
   useEffect(() => lsSubscribe(syncCowriterPaneWidthsFromLocalSettings), [syncCowriterPaneWidthsFromLocalSettings]);
@@ -2954,10 +2970,12 @@ function ChatConversationPanel({
         mainW > 0 ? mainW : undefined,
         COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
       );
+      cowriterChatContentUserPxRef.current = next;
       setCowriterChatContentUserPx(next);
     };
 
     const handleMouseUp = () => {
+      cowriterChatContentResizingRef.current = false;
       setCowriterChatContentResizing(false);
       persistCowriterChatContentMaxWidthPx(cowriterChatContentUserPxRef.current);
       document.body.style.userSelect = "";
@@ -2982,6 +3000,7 @@ function ChatConversationPanel({
     e.stopPropagation();
     cowriterChatResizeStartX.current = e.clientX;
     cowriterChatResizeStartUserPx.current = cowriterChatContentUserPxRef.current;
+    cowriterChatContentResizingRef.current = true;
     setCowriterChatContentResizing(true);
   }, []);
 

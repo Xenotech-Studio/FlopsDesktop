@@ -129,11 +129,12 @@ export function clampCowriterChatContentMaxWidthPx(
   const min = COWRITER_CHAT_CONTENT_MIN_PX;
   const maxByMain =
     mainInnerWidthPx > 0
-      ? Math.max(min, Math.floor(mainInnerWidthPx - 2 * inlinePadPx))
+      ? Math.max(0, Math.floor(mainInnerWidthPx - 2 * inlinePadPx))
       : COWRITER_CHAT_CONTENT_HARD_MAX_PX;
   const max = Math.min(COWRITER_CHAT_CONTENT_HARD_MAX_PX, maxByMain);
   const x = Math.round(Number(userPx));
-  if (!Number.isFinite(x)) return COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX;
+  if (max < min) return max;
+  if (!Number.isFinite(x)) return Math.min(max, COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX);
   return Math.max(min, Math.min(max, x));
 }
 
@@ -143,8 +144,7 @@ export function maxCowriterChatContentWidthForMainPx(
   inlinePadPx = COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
 ) {
   if (mainInnerWidthPx <= 0) return 0;
-  const min = COWRITER_CHAT_CONTENT_MIN_PX;
-  const maxByMain = Math.max(min, Math.floor(mainInnerWidthPx - 2 * inlinePadPx));
+  const maxByMain = Math.max(0, Math.floor(mainInnerWidthPx - 2 * inlinePadPx));
   return Math.min(COWRITER_CHAT_CONTENT_HARD_MAX_PX, maxByMain);
 }
 
