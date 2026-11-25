@@ -52,5 +52,5 @@ app.whenReady().then(async()=>{
   fs.writeFileSync('/tmp/flops-cloud-background-'+await js('window.product')+'-ui-result.json',JSON.stringify({passed:true,checks:['production tab clock','production tab hover list','shared pill count/list/dropdown','cloud noninteractive','executor detail unchanged','terminal convergence','stale event ignored','reconnect identity','no cloud executor RPC']},null,2));
   console.log('PASS: production DOM integration (three surfaces)');
  }catch(e){console.error(e);process.exitCode=1;}
- finally{win.close();app.quit();}
+ finally{win.close();app.exit(process.exitCode||0);}
 });

@@ -62,10 +62,12 @@ window.fixture={type:'inbox_snapshot', tasks:{parent:['mac-task','linux-task']},
 }}};
 `;
 fs.writeFileSync(path.join(out,'entry.jsx'),entry);
+// The isolated task preview has no signed-in settings tree; use a fixed test zone.
+fs.writeFileSync(path.join(out,'display-settings.js'),"export const useDisplaySettings=()=>({timeZone:'Asia/Shanghai'});");
 fs.writeFileSync(path.join(out,'index.html'),'<meta charset="utf-8"><div id="root"></div><script src="bundle.js"></script>');
-webpack({mode:'development',devtool:false,context:base,entry:path.join(out,'entry.jsx'),output:{path:out,filename:'bundle.js'},
- resolve:{modules:[path.join(base,'node_modules')],extensions:['.js','.jsx','.json']},resolveLoader:{modules:[path.join(base,'node_modules')]},
- module:{rules:[{test:/\.jsx?$/,exclude:/node_modules/,use:{loader:'babel-loader',options:{babelrc:false,configFile:false,presets:[require.resolve('@babel/preset-env'),require.resolve('@babel/preset-react')]}}},{test:/\.css$/,use:['style-loader','css-loader']},{test:/\.(svg|png|woff2?|ttf)$/,type:'asset/resource'}]},
+webpack({mode:'development',devtool:false,plugins:[new webpack.NormalModuleReplacementPlugin(/DisplaySettingsContext\.jsx$/,path.join(out,'display-settings.js'))],context:base,entry:path.join(out,'entry.jsx'),output:{path:out,filename:'bundle.js'},
+ resolve:{modules:[path.join(base,'node_modules'),path.resolve(base,'../FlopsWeb/node_modules')],extensions:['.js','.jsx','.json']},resolveLoader:{modules:[path.join(base,'node_modules')]},
+ module:{rules:[{test:/\.jsx?$/,exclude:/node_modules/,resolve:{fullySpecified:false},use:{loader:'babel-loader',options:{babelrc:false,configFile:false,presets:[require.resolve('@babel/preset-env'),require.resolve('@babel/preset-react')]}}},{test:/\.css$/,use:['style-loader','css-loader']},{test:/\.(svg|png|woff2?|ttf)$/,type:'asset/resource'}]},
 },(err,stats)=>{
  if(err||stats.hasErrors()){console.error(err||stats.toString({all:false,errors:true}));process.exitCode=1;return;}
  fs.writeFileSync('/tmp/flops-cloud-ui-dir',out);console.log(out);
