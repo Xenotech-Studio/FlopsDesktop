@@ -76,3 +76,4 @@ htmlcov/
 .flops/
 
 native/system-volume/bin/
+native/mac-workspace-keys/bin/

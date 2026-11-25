@@ -5,10 +5,11 @@
   "license": "MIT",
   "scripts": {
     "postinstall": "node scripts/init-submodules.js && node scripts/write-bundled-manifest.js",
-    "prestart": "node scripts/build-native-scroll.cjs && node scripts/build-system-volume.cjs",
+    "prestart": "node scripts/build-native-scroll.cjs && node scripts/build-system-volume.cjs && node scripts/build-mac-workspace-keys.cjs",
     "start": "webpack serve --config config/webpack.config.js --mode development",
-    "preelectron": "node scripts/build-native-scroll.cjs && node scripts/build-system-volume.cjs",
+    "preelectron": "node scripts/build-native-scroll.cjs && node scripts/build-system-volume.cjs && node scripts/build-mac-workspace-keys.cjs",
     "build:native-scroll": "node scripts/build-native-scroll.cjs",
+    "build:mac-workspace-keys": "node scripts/build-mac-workspace-keys.cjs",
     "electron": "electron .",
     "fuse:dev": "node scripts/fuse-dev.cjs",
     "predev": "node scripts/check-dev-idle.cjs",
@@ -89,7 +90,7 @@
     "webpack-dev-server": "^5.2.3"
   },
   "build": {
-    "asarUnpack": ["native/scroll/bin/**/*.node", "native/system-volume/bin/**/*.node"],
+    "asarUnpack": ["native/scroll/bin/**/*.node", "native/system-volume/bin/**/*.node", "native/mac-workspace-keys/bin/**/*.node"],
     "beforePack": "scripts/mac-before-pack.cjs",
     "afterPack": "scripts/verify-packed-runtime.cjs",
     "afterSign": "scripts/mac-notarization.cjs",
@@ -114,6 +115,7 @@
       "main/**/*",
       "native/scroll/bin/**/*.node",
       "native/system-volume/bin/**/*.node",
+      "native/mac-workspace-keys/bin/**/*.node",
       "assets/**/*",
       "bridge/**/*",
       "dist/**/*",

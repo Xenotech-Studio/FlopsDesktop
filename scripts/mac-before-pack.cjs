@@ -14,5 +14,6 @@ module.exports = function beforePack(context) {
     const arch = typeof context.arch === 'string' ? context.arch : require('builder-util').Arch[context.arch];
     require('./build-native-scroll.cjs').buildNativeScroll(arch);
     require('./build-system-volume.cjs').buildSystemVolume(arch);
+    require('./build-mac-workspace-keys.cjs').buildMacWorkspaceKeys(arch);
   }
 };

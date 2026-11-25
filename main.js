@@ -38,8 +38,10 @@ const { installExternalUrlGuard, routeToRenderer } = require("./main/externalUrl
 const browserView = require("./main/browserView");
 const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
 const { registerNativeScroll } = require("./main/nativeScroll");
+const { registerNativeWorkspaceKeys } = require("./main/nativeWorkspaceKeys");
 const { installMacWorkspaceKeyRelay } = require("./main/macWorkspaceKeyRelay");
 let nativeScroll;
+let nativeWorkspaceKeys;
 
 // GPU 加速: Electron 默认 blocklist 会关掉 M 芯片的硬件合成，强制软件渲染
 // 导致 FlowTask 画布平移/网页渲染严重卡顿；三条 flag 恢复 Metal 硬件路径。
@@ -1165,9 +1167,12 @@ function createWindow(options = {}) {
       backgroundThrottling: false,
     },
   });
-  // AppKit owns Command+Backquote for window cycling. Intercept before Chromium's
-  // DOM/menu dispatch and relay a normalized physical-key event to the existing host handlers.
-  installMacWorkspaceKeyRelay(mainWindow.webContents, () => mainWindow?.webContents);
+  // AppKit owns Command+Backquote (Symbolic HotKey #27/#220) and Chromium's
+  // RenderWidgetHostViewCocoa drops system-reserved hotkeys before before-input-event.
+  // Prefer the process-local AppKit NSEvent monitor; keep before-input-event as fallback.
+  if (!nativeWorkspaceKeys?.available) {
+    installMacWorkspaceKeyRelay(mainWindow.webContents, () => mainWindow?.webContents);
+  }
 
   if (hideUntilMaximize) {
     try {
@@ -1198,6 +1203,7 @@ function createWindow(options = {}) {
   });
 
   nativeScroll?.attach(mainWindow);
+  nativeWorkspaceKeys?.attach(mainWindow);
 
   if (win32DeferredShow) {
     mainWindow.once("ready-to-show", () => {
@@ -1389,6 +1395,7 @@ function setupSystemResumeBroadcast() {
 app.whenReady().then(async () => {
   businessNetwork.installStartupGate();
   nativeScroll = registerNativeScroll({ app, ipcMain, getMainWindow });
+  nativeWorkspaceKeys = registerNativeWorkspaceKeys({ app, getMainWindow });
   reportOtherPathInstancesBestEffort();
   // 内建浏览器反向通道：须在 spawn python_core 之前起好（await 确保 env 已写入），
   // 端口/token 才能随 env 继承给 Core。
