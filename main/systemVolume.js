@@ -67,6 +67,7 @@ class VolumeController {
     if (changed) this.save();
   }
   tick() {
+    if (!this.active && !this.entries.length) return;
     try {
       let devices = this.api.snapshot();
       const current = devices.find(d => d.default);
@@ -107,25 +108,36 @@ class VolumeController {
 }
 
 function registerSystemVolume({ app, ipcMain, setDictationMuted = () => {} }) {
-  let controller, owner, session;
-  const end = () => { setDictationMuted(false); controller?.stop(); if (owner) {
-    for (const name of ['destroyed', 'render-process-gone', 'did-start-navigation']) owner.removeListener(name, end);
-  } owner = null; session = null; };
+  let controller, owner, session, closing;
+  const end = () => {
+    setDictationMuted(false);
+    const result = controller?.stop();
+    if (owner) {
+      for (const name of ['destroyed', 'render-process-gone', 'did-start-navigation']) owner.removeListener(name, end);
+    }
+    owner = null;
+    session = null;
+    return result;
+  };
   app.whenReady().then(() => {
     if (!['darwin', 'win32'].includes(process.platform)) return;
     try {
-      const api = process.platform === 'win32'
-        ? require('./windowsSystemVolume').createWindowsVolumeApi(app.isPackaged
+      const journal = path.join(app.getPath('userData'), 'system-volume-recovery.json');
+      if (process.platform === 'win32') {
+        const executable = app.isPackaged
           ? path.join(process.resourcesPath, 'system-volume', 'system-volume.exe')
-          : path.join(__dirname, '../native/system-volume/bin', process.arch, 'system-volume.exe'))
-        : require(path.join(__dirname, '../native/system-volume/bin', process.arch, 'system_volume.node'));
-      controller = new VolumeController(api, path.join(app.getPath('userData'), 'system-volume-recovery.json'));
+          : path.join(__dirname, '../native/system-volume/bin', process.arch, 'system-volume.exe');
+        controller = require('./windowsSystemVolume').createWindowsVolumeController(executable, journal);
+        return;
+      }
+      const api = require(path.join(__dirname, '../native/system-volume/bin', process.arch, 'system_volume.node'));
+      controller = new VolumeController(api, journal);
       const timer = setInterval(() => controller.tick(), 200); timer.unref();
     } catch (error) { console.warn('[system-volume] unavailable:', error.message); }
   });
   ipcMain.handle('system-volume:start', (event, args = {}) => {
     trace('system-volume:start', { session: args.session, owner: owner?.id, sender: event.sender.id });
-    if (typeof args.session !== 'string' || args.session.length > 128 || owner) return { ok: false };
+    if (typeof args.session !== 'string' || args.session.length > 128 || owner || closing) return { ok: false };
     owner = event.sender; session = args.session;
     for (const name of ['destroyed', 'render-process-gone', 'did-start-navigation']) owner.once(name, end);
     // Source mute works even when the optional native helper is unavailable.
@@ -134,14 +146,26 @@ function registerSystemVolume({ app, ipcMain, setDictationMuted = () => {} }) {
   });
   ipcMain.handle('system-volume:stop', (event, args = {}) => {
     trace('system-volume:stop', { session: args.session, sender: event.sender.id });
-    if (owner === event.sender && session === args.session) end();
+    if (owner === event.sender && session === args.session) return end() || { ok: true };
     return { ok: true };
   });
   ipcMain.handle('system-volume:set-enabled', (_event, { enabled } = {}) => {
-    if (!enabled) end(); return { ok: true };
+    if (!enabled) return end() || { ok: true };
+    return { ok: true };
   });
   app.on('before-quit', end);
-  app.on('will-quit', end);
+  app.on('will-quit', event => {
+    if (!controller?.close) return end();
+    event.preventDefault();
+    if (closing) return;
+    // Give the Windows worker time to restore volume before Electron exits.
+    closing = controller.close().catch(error => {
+      console.warn('[system-volume] could not close worker:', error.message);
+    }).then(() => {
+      controller = null;
+      app.quit();
+    });
+  });
   process.once('exit', end);
 }
 module.exports = { VolumeController, registerSystemVolume };

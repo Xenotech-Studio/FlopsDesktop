@@ -20,7 +20,8 @@ const {
 // explicit device-emulation overrides still take precedence.
 app.userAgentFallback = app.userAgentFallback.replace(/\sElectron\/[^\s]+/g, "");
 
-const { spawnSync } = require("child_process");
+const { execFile, spawnSync } = require("child_process");
+const execFileAsync = require("node:util").promisify(execFile);
 const fs = require("fs");
 const path = require("path");
 const businessNetwork = require('./main/businessNetwork');
@@ -635,13 +636,13 @@ function getSelectedIconPath() {
  * 参考: https://stackoverflow.com/questions/60837862 — 键缺失时任务栏侧常按深色处理。
  * reg.exe 在部分区域设置/输出格式下难解析，优先用 PowerShell 取整数值。
  */
-function windowsSystemUsesLightThemeDword() {
+async function windowsSystemUsesLightThemeDword() {
   if (process.platform !== "win32") return null;
   const sysRoot = process.env.SystemRoot || "C:\\Windows";
   const psExe = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   try {
     if (fs.existsSync(psExe)) {
-      const out = spawnSync(
+      const out = await execFileAsync(
         psExe,
         [
           "-NoProfile",
@@ -651,7 +652,7 @@ function windowsSystemUsesLightThemeDword() {
         ],
         { encoding: "utf8", windowsHide: true, timeout: 8000 },
       );
-      if (!out.error && typeof out.stdout === "string") {
+      if (typeof out.stdout === "string") {
         const stdout = out.stdout.replace(/^\uFEFF/, "");
         const line = stdout.split(/\r?\n/).find((s) => /^\s*(0x)?[0-9a-fA-F]+\s*$/i.test(s.trim()));
         if (line !== undefined) {
@@ -664,7 +665,7 @@ function windowsSystemUsesLightThemeDword() {
   } catch (_e) {}
 
   try {
-    const out = spawnSync(
+    const out = await execFileAsync(
       "reg",
       ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "SystemUsesLightTheme"],
       { encoding: "utf8", windowsHide: true, timeout: 5000 },
@@ -684,24 +685,13 @@ function windowsSystemUsesLightThemeDword() {
   return null;
 }
 
-function windowsTaskbarIsDarkFromRegistry() {
-  if (process.platform !== "win32") return null;
-  const dword = windowsSystemUsesLightThemeDword();
-  if (dword === null) {
-    // 读不到该值时，多数讨论里任务栏按深色兜底（缺省 0）
-    return true;
-  }
-  if (dword === 0) return true;
-  if (dword === 1) return false;
-  return dword !== 1;
-}
+let windowsTaskbarDark = null;
 
 /**
  * 托盘是否踩在深色任务栏上：注册表优先，其次 Electron 系统一体化 UI，再退回 shouldUseDarkColors。
  */
 function windowsTrayUsesDarkTaskbar() {
-  const fromReg = windowsTaskbarIsDarkFromRegistry();
-  if (fromReg !== null) return fromReg;
+  if (windowsTaskbarDark !== null) return windowsTaskbarDark;
   if (typeof nativeTheme.shouldUseDarkColorsForSystemIntegratedUI === "boolean") {
     return nativeTheme.shouldUseDarkColorsForSystemIntegratedUI;
   }
@@ -1042,6 +1032,7 @@ function ensureTrayVisible(isRuntimeRunning) {
     tray.on("right-click", () => {
       if (trayMenu) tray.popUpContextMenu(trayMenu);
     });
+    refreshTrayIconForSystemTheme();
   } else {
     tray.setImage(makeTrayImage(isRuntimeRunning));
     tray.setTitle("");
@@ -1050,14 +1041,26 @@ function ensureTrayVisible(isRuntimeRunning) {
   rebuildTrayMenu(isRuntimeRunning);
 }
 
-function refreshTrayIconForSystemTheme() {
+let trayThemeRefreshRunning = false;
+let trayThemeRefreshPending = false;
+
+async function refreshTrayIconForSystemTheme() {
   if (process.platform !== "win32" || !tray) return;
-  runtime.isRuntimeReachable().then((running) => {
-    if (!tray) return;
-    try {
-      tray.setImage(makeTrayImage(running));
-    } catch (_e) {}
-  });
+  trayThemeRefreshPending = true;
+  if (trayThemeRefreshRunning) return;
+  trayThemeRefreshRunning = true;
+  try {
+    while (trayThemeRefreshPending && tray) {
+      trayThemeRefreshPending = false;
+      const prior = windowsTrayUsesDarkTaskbar();
+      windowsTaskbarDark = (await windowsSystemUsesLightThemeDword()) !== 1;
+      if (tray && prior !== windowsTaskbarDark) tray.setImage(makeTrayImage(true));
+    }
+  } catch (_error) {
+    // The tray can be destroyed while the system theme query is in flight.
+  } finally {
+    trayThemeRefreshRunning = false;
+  }
 }
 
 function onNativeThemeUpdated() {

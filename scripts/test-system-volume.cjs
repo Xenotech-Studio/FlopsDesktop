@@ -42,6 +42,28 @@ test('failed restore is retained and retried; journal failure prevents lowering'
 test('unsupported and failing hardware do not block recording callers',t=>{
   const f=fixture(t,[]);assert.equal(f.c.start().ok,true);f.api.snapshot=()=>{throw Error('unavailable');};assert.equal(f.c.stop().ok,true);
 });
+test('an idle controller skips hardware polling but still attempts pending recovery', t => {
+  const f = fixture(t);
+  const snapshot = f.api.snapshot;
+  let snapshots = 0;
+  f.api.snapshot = () => { snapshots++; return snapshot(); };
+  f.c.tick();
+  f.c.stop();
+  assert.equal(snapshots, 0);
+  f.c.start();
+  const set = f.api.set;
+  f.api.set = () => { throw Error('temporarily unavailable'); };
+  f.c.stop();
+  assert.equal(f.c.entries.length, 1);
+  const beforeRetry = snapshots;
+  f.api.set = set;
+  f.c.tick();
+  assert.ok(snapshots > beforeRetry);
+  assert.equal(f.c.entries.length, 0);
+  const afterRestore = snapshots;
+  f.c.tick();
+  assert.equal(snapshots, afterRestore);
+});
 function renderer(enabled=true, platform='darwin') {
   const vm=require('node:vm');
   const source=fs.readFileSync(require.resolve('../src/utils/voiceDictation.js'),'utf8').replace(/^import .*;$/gm,'');
@@ -92,7 +114,9 @@ test('main IPC restores on renderer loss, navigation, disable, normal quit; stal
     const app=new EventEmitter();app.whenReady=()=>Promise.resolve();app.getPath=()=>path.dirname(f.journal);
     const proc=new EventEmitter();proc.platform=process.platform === 'win32' ? 'win32' : 'darwin';proc.arch=process.arch;
     const context={module:{exports:{}},__dirname:path.resolve(__dirname,'../main'),process:proc,console,Date,
-      setInterval:()=>({unref(){}}),require:name=>name==='./windowsSystemVolume'?{createWindowsVolumeApi:()=>f.api}:name.endsWith('.node')?f.api:require(name)};
+      setInterval:()=>({unref(){}}),require:name=>name==='./windowsSystemVolume'
+        ?{createWindowsVolumeController:(_executable,journal)=>new VolumeController(f.api,journal,{platform:'win32'})}
+        :name.endsWith('.node')?f.api:require(name)};
     vm.runInNewContext(fs.readFileSync(require.resolve('../main/systemVolume'),'utf8'),context);
     const muted=[];
     context.module.exports.registerSystemVolume({app,ipcMain:{handle:(k,fn)=>{handlers[k]=fn;}},setDictationMuted:value=>muted.push(value)});
