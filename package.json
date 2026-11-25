@@ -91,6 +91,7 @@
   "build": {
     "asarUnpack": ["native/scroll/bin/**/*.node", "native/system-volume/bin/**/*.node"],
     "beforePack": "scripts/mac-before-pack.cjs",
+    "afterPack": "scripts/verify-packed-runtime.cjs",
     "afterSign": "scripts/mac-notarization.cjs",
     "artifactBuildCompleted": "scripts/mac-notarization.cjs",
     "afterAllArtifactBuild": "scripts/mac-notarization.cjs",

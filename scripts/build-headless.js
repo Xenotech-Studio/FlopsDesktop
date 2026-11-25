@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const { spawnSync } = require("child_process");
+const { copyBundle, verifyLinks } = require("./bundle-portability.cjs");
 
 const rootDir = path.resolve(__dirname, "..");
 const platformKey = process.platform;
@@ -21,6 +22,7 @@ function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
     stdio: "inherit",
     cwd: options.cwd || rootDir,
+    env: { ...process.env, COPYFILE_DISABLE: "1" },
   });
   if (result.error) {
     throw result.error;
@@ -47,8 +49,8 @@ fs.rmSync(path.join(binDir, cliBundleName), { recursive: true, force: true });
 
 const runtimeTargetPath = path.join(binDir, runtimeBundleName);
 const cliTargetPath = path.join(binDir, cliBundleName);
-fs.cpSync(runtimeBuiltPath, runtimeTargetPath, { recursive: true });
-fs.cpSync(cliBuiltPath, cliTargetPath, { recursive: true });
+copyBundle(runtimeBuiltPath, runtimeTargetPath);
+copyBundle(cliBuiltPath, cliTargetPath);
 
 if (process.platform === "win32") {
   writeFile(
@@ -84,7 +86,7 @@ fs.rmSync(stagedDir, { recursive: true, force: true });
 fs.mkdirSync(stagedBin, { recursive: true });
 
 for (const dirname of [runtimeBundleName, cliBundleName]) {
-  fs.cpSync(path.join(binDir, dirname), path.join(stagedBin, dirname), { recursive: true });
+  copyBundle(path.join(binDir, dirname), path.join(stagedBin, dirname));
 }
 const commandSource = path.join(binDir, commandName);
 const commandTarget = path.join(stagedBin, commandName);
@@ -114,6 +116,7 @@ writeFile(
 );
 
 fs.mkdirSync(releaseDir, { recursive: true });
+verifyLinks(stagedDir);
 
 if (process.platform === "win32") {
   // 用系统自带 PowerShell Compress-Archive，避免引第三方 archiver 依赖。
