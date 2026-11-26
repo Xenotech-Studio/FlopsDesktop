@@ -18,7 +18,7 @@ async function bundleFixture(workDir) {
   writeFileSync(
     entryPath,
     `
-import React from 'react';
+import React, { useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import ${JSON.stringify(join(root, 'src/app.css'))};
 import ${JSON.stringify(join(root, 'src/flops-chat-ui/chat-ui.css'))};
@@ -36,6 +36,7 @@ const FIXED_NOW = Date.parse('2026-11-22T09:30:00.000Z');
 window.__clicks = { regen: 0, cont: 0 };
 
 function App() {
+  useLayoutEffect(() => { window.__fixtureReady = true; }, []);
   const params = new URLSearchParams(window.location.search);
   const isCowriter = params.get('mode') === 'cowriter';
   const topEdge = params.get('edge') === 'top';
@@ -226,6 +227,15 @@ setTimeout(() => { console.error('TIMEOUT'); app.exit(2); }, 30000).unref();
 
 const nextPaint = (win) =>
   win.webContents.executeJavaScript('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+const moveMouse = (win, x, y) =>
+  win.webContents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+
+async function loadFixture(win, htmlFile, query) {
+  await win.loadFile(htmlFile, { query });
+  await win.webContents.executeJavaScript('(async () => { while (!window.__fixtureReady) await new Promise(requestAnimationFrame); await document.fonts.ready; })()');
+  await moveMouse(win, 1, 1);
+  await nextPaint(win);
+}
 
 async function probeCase(win, { name, theme, mode, width, height }) {
   win.setContentSize(width, height);
@@ -235,9 +245,7 @@ async function probeCase(win, { name, theme, mode, width, height }) {
     <style>html,body{margin:0;padding:0;overflow:hidden;height:100%}
     #user-row .user-bubble-toolbar{opacity:1!important;pointer-events:auto!important}</style>
   </head><body><div id="root"></div><script src="./bundle.js"></script></body></html>\`);
-  await win.loadURL('file://' + htmlFile + '?mode=' + mode);
-  await new Promise(r => setTimeout(r, 180));
-  await nextPaint(win);
+  await loadFixture(win, htmlFile, { mode });
 
   const readState = () => win.webContents.executeJavaScript(\`(() => {
     const scroll = document.querySelector('.chat-area-scroll');
@@ -339,42 +347,42 @@ async function probeCase(win, { name, theme, mode, width, height }) {
   const b0 = rest.full.btns[0];
   const b1 = rest.full.btns[1];
   const midY = Math.round(b0.top + b0.h / 2);
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.floor(b0.right) - 1, y: midY });
+  await moveMouse(win, Math.floor(b0.right) - 1, midY);
   await nextPaint(win);
   const hoverAtB0RightEdge = await readState();
 
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.ceil(b1.left) + 1, y: midY });
+  await moveMouse(win, Math.ceil(b1.left) + 1, midY);
   await nextPaint(win);
   const hoverAtB1LeftEdge = await readState();
 
   // Hover relative completion time: immediate custom tooltip (no setTimeout delay!) + matching hover background
   const tRect = rest.full.completedTime;
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round((tRect.left + tRect.right) / 2), y: Math.round((tRect.top + tRect.bottom) / 2) });
+  await moveMouse(win, Math.round((tRect.left + tRect.right) / 2), Math.round((tRect.top + tRect.bottom) / 2));
   await nextPaint(win);
   const hoverTime = await readState();
 
   // Pointer leave: immediately dismisses tooltip and restores rest background
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: 1, y: 1 });
+  await moveMouse(win, 1, 1);
   await nextPaint(win);
   const afterLeaveTime = await readState();
 
   // Hover historical (>30d) completion time
   const histRect = rest.history.completedTime;
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round((histRect.left + histRect.right) / 2), y: Math.round((histRect.top + histRect.bottom) / 2) });
+  await moveMouse(win, Math.round((histRect.left + histRect.right) / 2), Math.round((histRect.top + histRect.bottom) / 2));
   await nextPaint(win);
   const hoverHistory = await readState();
 
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: 1, y: 1 });
+  await moveMouse(win, 1, 1);
   await nextPaint(win);
 
   // Keyboard focus opens tooltip immediately, Escape closes it, blur closes it
-  win.webContents.focus();
   await win.webContents.executeJavaScript("document.querySelector('#reply-full .markdown-reply-completed-time').focus()");
   await nextPaint(win);
   const focusTime = await readState();
 
-  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
-  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  for (const type of ['keyDown', 'keyUp']) {
+    await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  }
   await nextPaint(win);
   const afterEscape = await readState();
 
@@ -418,15 +426,13 @@ async function probeTopEdge(win, theme) {
   fs.writeFileSync(htmlFile, \`<!doctype html><html\${attr}><head><meta charset="utf-8">
     <style>html,body{margin:0;padding:0;overflow:hidden;height:100%}</style>
   </head><body><div id="root"></div><script src="./bundle.js"></script></body></html>\`);
-  await win.loadURL('file://' + htmlFile + '?mode=cowriter&edge=top');
-  await new Promise(r => setTimeout(r, 150));
-  await nextPaint(win);
+  await loadFixture(win, htmlFile, { mode: 'cowriter', edge: 'top' });
   const rect = await win.webContents.executeJavaScript(\`(() => {
     const el = document.querySelector('#reply-edge .markdown-reply-completed-time');
     const r = el.getBoundingClientRect();
     return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
   })()\`);
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round((rect.left + rect.right) / 2), y: Math.round((rect.top + rect.bottom) / 2) });
+  await moveMouse(win, Math.round((rect.left + rect.right) / 2), Math.round((rect.top + rect.bottom) / 2));
   await nextPaint(win);
   const res = await win.webContents.executeJavaScript(\`(() => {
     const el = document.querySelector('#reply-edge .markdown-reply-completed-time');
@@ -441,12 +447,12 @@ async function probeTopEdge(win, theme) {
       panel: pr ? { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom, text: panel.textContent } : null,
     };
   })()\`);
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: 1, y: 1 });
   return res;
 }
 
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: false, width: 660, height: 520, webPreferences: { nodeIntegration: false, contextIsolation: true } });
+  const win = new BrowserWindow({ show: false, width: 660, height: 520, webPreferences: { backgroundThrottling: false, nodeIntegration: false, contextIsolation: true } });
+  win.webContents.debugger.attach();
   const cases = {
     lightNormal: await probeCase(win, { name: 'light-normal', theme: 'light', mode: 'normal', width: 660, height: 520 }),
     darkNormal: await probeCase(win, { name: 'dark-normal', theme: 'dark', mode: 'normal', width: 660, height: 520 }),
@@ -464,7 +470,8 @@ app.whenReady().then(async () => {
 `,
     );
 
-    const res = spawnSync(electronPath, [runnerPath], { encoding: 'utf8', timeout: 30000 });
+    const res = spawnSync(electronPath, [runnerPath, '--user-data-dir=' + join(workDir, 'user-data')], { encoding: 'utf8', timeout: 30000 });
+    if (res.error) throw res.error;
     assert.equal(res.status, 0, `electron probe failed: ${res.stderr}`);
     const { cases, topEdges } = JSON.parse(res.stdout);
 

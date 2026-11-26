@@ -69,7 +69,8 @@ async function probeTheme(win, theme) {
   const htmlFile = path.join(workDir, theme + '.html');
   fs.writeFileSync(htmlFile, buildHtml(theme));
   await win.loadFile(htmlFile);
-  await new Promise(r => setTimeout(r, 80));
+  const moveMouse = (x, y) => win.webContents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  await moveMouse(1, 1);
   const ids = ['btn-regen', 'btn-copy', 'btn-continue', 'btn-audio', 'btn-audio-playing', 'btn-regen-disabled', 'btn-continue-disabled', 'user-copy'];
   const read = () => win.webContents.executeJavaScript(\`(() => {
     const out = {};
@@ -83,6 +84,7 @@ async function probeTheme(win, theme) {
         borderTopWidth: cs.borderTopWidth,
         boxShadow: cs.boxShadow,
         opacity: cs.opacity,
+        hovered: el.matches(':hover'),
         x: Math.round(rect.left + rect.width / 2),
         y: Math.round(rect.top + rect.height / 2),
       };
@@ -92,17 +94,17 @@ async function probeTheme(win, theme) {
   const rest = await read();
   const hover = {};
   for (const id of ids) {
-    win.webContents.sendInputEvent({ type: 'mouseMove', x: rest[id].x, y: rest[id].y });
+    await moveMouse(rest[id].x, rest[id].y);
     await new Promise(r => setTimeout(r, 60));
     const cur = await read();
-    hover[id] = { backgroundColor: cur[id].backgroundColor, color: cur[id].color, opacity: cur[id].opacity };
+    hover[id] = cur[id];
   }
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: 1, y: 1 });
   return { rest, hover };
 }
 
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: false, width: 700, height: 400, webPreferences: { nodeIntegration: false, contextIsolation: true } });
+  const win = new BrowserWindow({ show: false, width: 700, height: 400, webPreferences: { backgroundThrottling: false, nodeIntegration: false, contextIsolation: true } });
+  win.webContents.debugger.attach();
   const light = await probeTheme(win, 'light');
   const dark = await probeTheme(win, 'dark');
   process.stdout.write(JSON.stringify({ light, dark }));
@@ -112,9 +114,16 @@ app.whenReady().then(async () => {
 `);
 
   try {
-    const res = spawnSync(electronPath, [runnerPath], { encoding: 'utf8', timeout: 30000 });
+    const res = spawnSync(electronPath, [runnerPath, '--user-data-dir=' + join(workDir, 'user-data')], { encoding: 'utf8', timeout: 30000 });
+    if (res.error) throw res.error;
     assert.equal(res.status, 0, `electron probe failed: ${res.stderr}`);
     const { light, dark } = JSON.parse(res.stdout);
+    for (const theme of [light, dark]) {
+      for (const id of Object.keys(theme.rest)) {
+        assert.equal(theme.rest[id].hovered, false, 'resting pointer for ' + id);
+        assert.equal(theme.hover[id].hovered, true, 'hover hit target for ' + id);
+      }
+    }
 
     // Dark mode: all reply-end toolbar buttons match continue-agent (transparent rest, no box)
     const toolbarIds = ['btn-regen', 'btn-copy', 'btn-continue', 'btn-audio', 'btn-audio-playing', 'btn-regen-disabled', 'btn-continue-disabled'];
