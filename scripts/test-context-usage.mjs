@@ -13,7 +13,7 @@ test('500K model window, direct current usage, reanchor and wire estimate never 
   store.accept('conversation:a', raw());
   assert.equal(meter(store.read('conversation:a')).ringPercent, 40);
   assert.equal(meter(store.read('conversation:a')).hoverDetail,
-    '上下文：约 200 K tokens（估算）\n模型窗口：500 K tokens\n占用率：约 40%');
+    '上下文：200 K tokens\n模型窗口：500 K tokens\n占用率：40%');
   store.accept('conversation:a', raw({ current_tokens: 220000, last_input: { tokens: 210000, model_id: 'owner:siwc/model' }, estimated_added_tokens: 10000, as_of: 101 }));
   assert.equal(meter(store.read('conversation:a')).currentTokens, 220000);
   store.accept('conversation:a', raw({ basis: 'wire_estimate', current_tokens: 230000, as_of: 102, output_tokens: 999999 }));
@@ -23,9 +23,9 @@ test('500K model window, direct current usage, reanchor and wire estimate never 
 
 test('popup token counts use compact units without a rounded 1000 K boundary', () => {
   const detail = currentTokens => meter({ raw: raw({ basis: 'wire_estimate', current_tokens: currentTokens }) }).hoverDetail;
-  assert.match(detail(999), /上下文：约 999 tokens/);
-  assert.match(detail(230728), /上下文：约 230\.7 K tokens/);
-  assert.match(detail(999999), /上下文：约 1 M tokens/);
+  assert.match(detail(999), /上下文：999 tokens/);
+  assert.match(detail(230728), /上下文：230\.7 K tokens/);
+  assert.match(detail(999999), /上下文：1 M tokens/);
   assert.doesNotMatch(detail(999999), /1000 K/);
   const millionWindow = contextUsageMeter({ raw: raw() }, 'owner:siwc/model', {
     model_context_window_info: {
@@ -133,9 +133,11 @@ test('partial display, measured, estimated and unavailable remain separate and i
   assert.equal(view.currentTokens, null);
   assert.equal(view.displayTokens, 100000);
   assert.equal(view.quality, 'partial');
-  assert.match(view.hoverDetail, /约 100 K tokens（部分估算）/);
-  assert.match(view.hoverDetail, /约 20%（仅已计入部分）/);
-  assert.match(view.hoverDetail, /未计入：图片 1 项、音频 2 项/);
+  assert.equal(view.hoverDetail, '上下文：100 K tokens\n模型窗口：500 K tokens\n占用率：20%');
+  const normal = meter({ raw: raw({ basis: 'wire_estimate', current_tokens: 100000 }) });
+  assert.equal(view.hoverDetail, normal.hoverDetail);
+  assert.equal(view.ariaLabel, normal.ariaLabel);
+  assert.equal(view.ringPercent, normal.ringPercent);
   for (const reason of ['history_changed', 'stream_ended', 'unknown']) {
     assert.equal(meter({ raw: partial, invalidReason: reason }).displayTokens, null);
   }
@@ -155,6 +157,8 @@ test('real isolated Desktop HTTP response renders partial usage', { skip: !proce
   assert.equal(view.quality, 'partial');
   assert.equal(view.currentTokens, null);
   assert.ok(view.displayTokens > 0);
-  assert.match(view.hoverDetail, /约 .*部分估算/);
-  assert.match(view.hoverDetail, /未计入：图片 1 项/);
+  assert.equal(view.hoverDetail.split('\n').length, 3);
+  assert.doesNotMatch(view.hoverDetail, /约|部分|已计入|未计入|可能更高/);
+  const normal = contextUsageMeter({ raw: { ...usage, basis: 'wire_estimate', reason: '', current_tokens: usage.display_estimate.tokens } }, usage.selected_model_id);
+  assert.equal(view.hoverDetail, normal.hoverDetail);
 });

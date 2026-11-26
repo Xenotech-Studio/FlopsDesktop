@@ -115,20 +115,13 @@ export function contextUsageMeter(entry, selectedModel, config) {
   const approximate = quality === 'estimated' || quality === 'partial';
   const valid = current !== null;
   const percent = display === null ? null : display / windowInfo.tokens * 100;
-  const contextText = display === null ? '未知' : `${approximate ? '约 ' : ''}${tokens(display)} tokens${partialValid ? '（部分估算）' : quality === 'estimated' ? '（估算）' : '（实测）'}`;
+  const contextText = display === null ? '未知' : `${tokens(display)} tokens`;
   const windowText = `${tokens(windowInfo.tokens)} tokens${windowInfo.is_fallback ? '（估计）' : ''}`;
   const lines = [
     `上下文：${contextText}`,
     `模型窗口：${windowText}`,
-    `占用率：${percent === null ? '未知' : `${approximate ? '约 ' : ''}${percentText(percent)}${partialValid ? '（仅已计入部分）' : ''}`}`,
+    `占用率：${percent === null ? '未知' : percentText(percent)}`,
   ];
-  if (partialValid) {
-    const labels = { image: '图片', audio: '音频', video: '视频', file: '文件', other: '其他非文本' };
-    const omitted = Object.entries(partial.omitted).filter(([, n]) => count(n) && n > 0)
-      .map(([kind, n]) => `${labels[kind] || labels.other} ${n} 项`).join('、');
-    lines.push('已计入：文本、摘要、系统与工具结构', `未计入：${omitted}`,
-      '实际总占用可能更高，不能据此判断剩余容量');
-  }
   return { ringPercent: percent, displayTokens: display, quality, approximate, hoverDetail: lines.join('\n'), ariaLabel: lines.join('。'), currentTokens: current,
     windowTokens: windowInfo.tokens, switched: valid && switched };
 }

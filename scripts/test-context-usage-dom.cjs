@@ -138,7 +138,8 @@ test('production Chat meter DOM + hook + all send/retry/continue/reconnect strea
     assert.equal(meter.quality, 'partial');
     assert.equal(meter.ringPercent, 30);
     assert.equal(document.querySelector('svg text'), null);
-    assert.match(document.querySelector('span').getAttribute('aria-label'), /部分估算.*图片 1 项.*实际总占用可能更高/);
+    assert.equal(meter.hoverDetail, '上下文：150 K tokens\n模型窗口：500 K tokens\n占用率：30%');
+    assert.doesNotMatch(document.querySelector('span').getAttribute('aria-label'), /约|部分|已计入|未计入|可能更高/);
     props.model = 'owner:siwc/small'; await render(); unknown();
   } finally {
     await act(() => root.unmount()); dom.window.close();
