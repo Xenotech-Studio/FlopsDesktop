@@ -45,10 +45,12 @@ function fixture(messages, flags = {}) {
     userMessageRegenDisabled: false, UserMessageBubbleRow: 'UserMessageBubbleRow', MiniSlateComposer: 'Editor',
     MarkdownContent: 'MarkdownContent', AssistantMarkdownWithRefs: 'MarkdownContent', ContextCompressDivider: 'Divider', Fragment: 'Fragment',
     contextCompressPlacement: null, showTokenUsageInChat: false, usageByAssistantIdx: {},
+    completedAtByAssistantIdx: {}, ReplyCompletedTime: 'ReplyCompletedTime',
     mergeStreamIntoLastAssistant: false, streamingFromResume: false, assistantBubbleName: 'Flops',
     handleStopLiveVoice: noop, voicePlayback: {}, conversation: {}, onShowMessageDetails: null,
     onActivateCowriterFromDoc: noop, streamBlocksForRender: [],
     renderBlock: (...args) => { const opts = args.find(v => v && typeof v === 'object' && 'continueAgentDisabled' in v); return opts ? { tag: 'block-actions', props: opts, children: [] } : null; },
+    renderCallBlock: (message, blocks, ...args) => scope.renderBlock(...args),
     h: (tag, props, ...children) => ({ tag, props: props || {}, children }),
     useState: value => [value, noop], useCallback: fn => fn, useEffect: noop, useLayoutEffect: noop,
     useRef: initial => ({ current: initial }),
@@ -119,10 +121,14 @@ for (const blocks of [[], [{ type: 'tool', tool_name: 'fixture', status: 'comple
   });
 }
 test('busy continuation and regeneration remain disabled with a valid target', () => {
-  const { scope } = fixture([{ role: 'assistant', _msg_id: 'a', content: 'partial', blocks: [] }], { loading: true });
+  const completedAt = '2026-11-22T09:01:00.000Z';
+  const { scope } = fixture([{ role: 'assistant', _msg_id: 'a', content: 'partial', blocks: [] }], {
+    loading: true, completedAtByAssistantIdx: { 0: completedAt },
+  });
   const actions = nodes(scope.renderAssistantAtIdx(0)).find(n => n.tag === 'MarkdownContent');
   assert.equal(actions.props.regenerateDisabled, true);
   assert.equal(actions.props.continueAgentDisabled, true);
+  assert.equal(actions.props.toolbarAfterActions.props.timestamp, completedAt);
 });
 
 test('sending an editable anchored message preserves attachments and uses its identity', () => {
