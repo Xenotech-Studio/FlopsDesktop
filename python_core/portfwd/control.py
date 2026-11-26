@@ -78,6 +78,7 @@ class ControlServer:
             "status": lambda: m.status(),
             "export": lambda: m.export(req.get("port"), req.get("name")),
             "import": lambda: m.import_(req.get("export"), req.get("local_port")),
+            "suggest_local_port": lambda: m.suggest_local_port(req.get("source_port")),
             "revoke": lambda: m.revoke(req.get("id")),
             "remote_ls": lambda: m.remote_list(),
             "device_status": lambda: m.device_status(req.get("device_id")),

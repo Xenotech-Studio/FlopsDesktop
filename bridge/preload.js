@@ -72,6 +72,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
     remoteList: () => ipcRenderer.invoke("core:ports:control", { op: "remote_ls" }),
     exportPort: payload => ipcRenderer.invoke("core:ports:control", { op: "export", ...payload }),
     importPort: payload => ipcRenderer.invoke("core:ports:control", { op: "import", ...payload }),
+    suggestLocalPort: payload => ipcRenderer.invoke("core:ports:control", { op: "suggest_local_port", ...payload }),
     stop: payload => ipcRenderer.invoke("core:ports:control", { op: "revoke", ...payload }),
     deviceStatus: payload => ipcRenderer.invoke("core:ports:control", { op: "device_status", ...payload }),
     deviceExport: payload => ipcRenderer.invoke("core:ports:control", { op: "device_export", ...payload }),

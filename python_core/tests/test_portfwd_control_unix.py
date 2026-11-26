@@ -32,6 +32,9 @@ class _StubManager:
     def device_revoke(self, device_id: Any, ident: Any) -> Dict[str, Any]:
         return {"device_id": device_id, "id": ident}
 
+    def suggest_local_port(self, source_port: Any) -> Dict[str, Any]:
+        return {"local_port": source_port}
+
 
 @pytest.fixture
 def short_base():
@@ -76,6 +79,7 @@ def test_device_control_forwards_only_explicit_fields(server: ControlServer):
     assert _call(server.endpoint, {"op": "device_export", "device_id": "dev_b", "port": 5173,
                                    "name": "web"})["result"]["port"] == 5173
     assert _call(server.endpoint, {"op": "device_revoke", "device_id": "dev_b", "id": "ex_1"})["result"]["id"] == "ex_1"
+    assert _call(server.endpoint, {"op": "suggest_local_port", "source_port": 5173})["result"] == {"local_port": 5173}
 
 
 def test_foreign_uid_peer_is_refused(server: ControlServer, monkeypatch):

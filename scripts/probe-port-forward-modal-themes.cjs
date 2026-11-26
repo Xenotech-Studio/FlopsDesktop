@@ -69,8 +69,23 @@ app.whenReady().then(async () => {
   ipcMain.on('scroll-perf:available', event => { event.returnValue = false; });
   ipcMain.on('localSettings:hydrate', event => { event.returnValue = {}; });
   const calls = { windows: 0, server: 0 };
+  const forwardCalls = [];
   let finishSlowWindows;
   ipcMain.handle('core:ports:control', (_event, payload) => {
+    if (payload.op === 'suggest_local_port') {
+      forwardCalls.push({...payload});
+      return { ok: true, result: { local_port: payload.source_port === 8080 ? 8081 : payload.source_port } };
+    }
+    if (payload.op === 'device_export') {
+      forwardCalls.push({...payload});
+      return { ok: true, result: { export: 'created-' + payload.port, port: payload.port } };
+    }
+    if (payload.op === 'import') {
+      forwardCalls.push({...payload});
+      return payload.local_port === 6200 ? { ok: false, error: 'local_port_in_use' }
+        : { ok: true, result: { import: 'imported-' + payload.local_port, local_port: payload.local_port } };
+    }
+    if (payload.op === 'device_revoke') { forwardCalls.push({...payload}); return { ok: true, result: { revoked: 'export' } }; }
     if (payload.op === 'status') return { ok: true, result: { exports: [], imports: [{ import: 'im-win', export: 'win-vite',
       remote_device: 'windows', remote_port: 5173, local_port: 15173 }] } };
     if (payload.op === 'remote_ls') return { ok: true, result: [
@@ -147,6 +162,31 @@ app.whenReady().then(async () => {
   assert.ok(Math.abs((await win.webContents.executeJavaScript("document.querySelector('.port-forward-dialog').getBoundingClientRect().height")) - stableHeight) <= 2);
   await win.webContents.executeJavaScript("[...document.querySelectorAll('footer button')].find(x=>x.textContent.includes('刷新')).click()");
   await until(() => win.webContents.executeJavaScript("!document.querySelector('.port-forward-row') && !document.querySelector('.port-forward-loading') && !document.querySelector('.port-forward-message')"), 'error recovery');
+  await win.webContents.executeJavaScript("document.querySelector('.port-forward-add').click()");
+  await until(() => win.webContents.executeJavaScript("!!document.querySelector('[aria-label=源机端口]')"), 'new forwarding form');
+  await win.webContents.executeJavaScript("(()=>{const input=document.querySelector('[aria-label=源机端口]');input.focus();document.execCommand('insertText',false,'8080')})()");
+  await until(() => win.webContents.executeJavaScript("document.querySelector('[aria-label=本机端口]').placeholder==='8081'"), 'occupied port increment suggestion');
+  await win.webContents.executeJavaScript("document.documentElement.dataset.theme='light'"); await wait(80);
+  fs.writeFileSync(path.join(outputDir, 'portfwd-create-two-ports-light.png'), (await win.capturePage()).toPNG());
+  await win.webContents.executeJavaScript("document.documentElement.dataset.theme='dark'"); await wait(80);
+  fs.writeFileSync(path.join(outputDir, 'portfwd-create-two-ports-dark.png'), (await win.capturePage()).toPNG());
+  await win.webContents.executeJavaScript("(()=>{const input=document.querySelector('[aria-label=本机端口]');input.focus();document.execCommand('insertText',false,'9090')})()");
+  await win.webContents.executeJavaScript("(()=>{const input=document.querySelector('[aria-label=源机端口]');input.focus();input.select();document.execCommand('insertText',false,'8082')})()");
+  await wait(250);
+  assert.equal(await win.webContents.executeJavaScript("document.querySelector('[aria-label=本机端口]').value"), '9090', 'manual target survives source suggestion changes');
+  await win.webContents.executeJavaScript("document.querySelector('.port-forward-form').requestSubmit()");
+  await until(() => forwardCalls.some(call => call.op === 'import' && call.local_port === 9090), 'remote export and explicit local import');
+  assert.ok(forwardCalls.some(call => call.op === 'device_export' && call.device_id === 'server' && call.port === 8082));
+  assert.ok(forwardCalls.some(call => call.op === 'import' && call.export === 'created-8082' && call.local_port === 9090));
+  await win.webContents.executeJavaScript("document.querySelector('.port-forward-add').click()");
+  await until(() => win.webContents.executeJavaScript("!!document.querySelector('[aria-label=源机端口]')"), 'second forwarding form');
+  await win.webContents.executeJavaScript("(()=>{const source=document.querySelector('[aria-label=源机端口]');source.focus();document.execCommand('insertText',false,'6100')})()");
+  await until(() => win.webContents.executeJavaScript("document.querySelector('[aria-label=本机端口]').placeholder==='6100'"), 'same-port suggestion');
+  await win.webContents.executeJavaScript("(()=>{const input=document.querySelector('[aria-label=本机端口]');input.focus();document.execCommand('insertText',false,'6200');document.querySelector('.port-forward-form').requestSubmit()})()");
+  await until(() => forwardCalls.some(call => call.op === 'device_revoke' && call.id === 'created-6100'), 'failed import compensation');
+  assert.equal(await win.webContents.executeJavaScript("document.querySelector('.port-forward-message[role=alert]')?.textContent.includes('占用')"), true);
+  await win.webContents.executeJavaScript("[...document.querySelectorAll('.port-forward-tabs [role=tab]')].find(x=>x.textContent.includes('Windows')).click()");
+  await until(() => win.webContents.executeJavaScript("!document.querySelector('.port-forward-form') && !document.querySelector('.port-forward-message[role=alert]')"), 'device switch clears create state');
   await win.webContents.executeJavaScript("document.documentElement.dataset.theme='light'");
   await wait(100);
   fs.writeFileSync(path.join(outputDir, 'portfwd-modal-empty-light.png'), (await win.capturePage()).toPNG());

@@ -10,6 +10,8 @@ test('desktop port bridge exposes only the fixed user operations', () => {
     { op: 'export', port: 5173, name: 'dev' });
   assert.deepEqual(cleanRequest({ op: 'import', export: 'ex_1', local_port: 15173, credential: 'x' }),
     { op: 'import', export: 'ex_1', local_port: 15173 });
+  assert.deepEqual(cleanRequest({ op: 'suggest_local_port', source_port: 5173, url: 'drop' }),
+    { op: 'suggest_local_port', source_port: 5173 });
   assert.deepEqual(cleanRequest({ op: 'revoke', id: 'im_1', force: true }), { op: 'revoke', id: 'im_1' });
   assert.deepEqual(cleanRequest({ op: 'device_export', device_id: 'dev_b', port: 5173, url: 'drop' }),
     { op: 'device_export', device_id: 'dev_b', port: 5173, name: 'Desktop' });

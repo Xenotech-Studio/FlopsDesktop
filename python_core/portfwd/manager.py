@@ -17,6 +17,7 @@ import ipaddress
 import json
 import logging
 import os
+import errno
 import socket
 import threading
 import secrets
@@ -593,6 +594,32 @@ class PortForwardManager:
         threading.Thread(target=self._accept_loop, args=(imp,), name=f"portfwd-accept-{lp}", daemon=True).start()
         logger.info("portfwd imported export=%s local_port=%s", export_id, lp)
         return self._import_info(imp)
+
+    def suggest_local_port(self, source_port: Any) -> Dict[str, int]:
+        """Return the first bindable loopback port at or above ``source_port``.
+
+        This is deliberately advisory: the probe socket is closed immediately,
+        and :meth:`import_` performs the authoritative bind again.
+        """
+        try:
+            start = policy.check_port_number(source_port)
+        except policy.PortPolicyError as exc:
+            raise PortFwdError(exc.code, exc.message) from exc
+        unavailable = self.internal_ports()
+        for candidate in range(start, policy.MAX_PORT + 1):
+            if candidate in unavailable:
+                continue
+            try:
+                probe = policy.bind_import_listener(candidate)
+            except OSError as exc:
+                if exc.errno in (errno.EADDRINUSE, errno.EADDRNOTAVAIL):
+                    continue
+                if exc.errno in (errno.EACCES, errno.EPERM):
+                    raise PortFwdError("port_check_denied", f"cannot check local port {candidate}: permission denied") from exc
+                raise PortFwdError("port_check_failed", f"cannot check local port {candidate}: {exc}") from exc
+            probe.close()
+            return {"local_port": candidate}
+        raise PortFwdError("no_available_local_port", f"no available local port at or above {start}")
 
     def revoke(self, ident: Any) -> Dict[str, Any]:
         if not isinstance(ident, str) or not ident:
