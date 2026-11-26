@@ -8580,8 +8580,8 @@ html[data-theme="dark"] .cobrowser-shared-choice--with-preview .cobrowser-shared
   gap: 8px;
   padding: 24px;
   text-align: center;
-  color: var(--text-secondary, #6b7280);
-  background: var(--bg-primary, #fff);
+  color: var(--color-text-muted, #6b7280);
+  background: var(--color-bg, #fff);
 }
 .cobrowser-remote-empty p {
   margin: 0;

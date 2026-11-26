@@ -46,6 +46,12 @@ const cmd = (command, args = {}) => browser.execCommand(command, args, ctx);
 const wait = ms => new Promise(r => setTimeout(r, ms));
 async function until(fn) { for (let i = 0; i < (process.env.PROBE_V2_CLIENT ? 600 : 300); i++) { if (await fn()) return; await wait(50); } throw Error('timeout'); }
 ipcMain.on('localSettings:hydrate', e => { e.returnValue = {}; });
+ipcMain.on('native-scroll:available', e => { e.returnValue = false; });
+ipcMain.on('scroll-perf:available', e => { e.returnValue = false; });
+ipcMain.handle('core:ports:control', (_event, payload) => {
+  if (payload?.op === 'remote_ls') return { ok: true, result: [] };
+  return { ok: true, result: { exports: [], imports: [] } };
+});
 for (const [channel, value] of Object.entries({ 'app:getVersion': 'probe', 'core:settings:getCobrowserZoom': 1,
   'core:settings:getCobrowserWebApiGrants': [], 'core:settings:getCobrowserTrustedInsecureOrigins': [],
   'core:settings:getCobrowserDevtoolsEnhanced': false })) ipcMain.handle(channel, () => value);
@@ -171,11 +177,23 @@ app.whenReady().then(async () => {
     // Phase 1: Click '+' on A -> device-neutral flops://newtab renders locally on both A and B.
     if (executorId === 'v2-a') {
       await until(() => js("!!document.querySelector('.browser-tab-new')"));
+      // The button shell renders before the asynchronous executor capability
+      // snapshot.  Wait for that initial hydration so this remains a genuine
+      // explicit click instead of racing the fixture's device GET.
+      await wait(750);
       await js("document.querySelector('.browser-tab-new').click()");
     }
     await until(async () => {
       const cur = await sharedWindow();
       return !!cur && cur.win?.special === 'newtab' && cur.win.view.webContents.getURL().endsWith('/cobrowser-home.html');
+    }).catch(async error => {
+      console.error('[v2-probe] shared newtab timeout', JSON.stringify({
+        device: executorId,
+        state: await cmd('get_state'),
+        text: await js('document.body.innerText'),
+        status: await statusJson(),
+      }));
+      throw error;
     });
     const initial = await sharedWindow();
     const sharedTabId = initial.tab.sharedTabId;
@@ -320,8 +338,8 @@ app.whenReady().then(async () => {
       await js(`(()=>{const target=document.querySelector('[data-cobrowser-tab].is-active');target.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:40,button:2}));return true})()`);
       await until(() => js(`!!document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn')`));
       await js(`document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn').click()`);
-      await until(() => js(`[...document.querySelectorAll('#cobrowser-tab-close-submenu [role="menuitem"]')].some(el=>el.textContent.includes('仅关闭本机网页') && !el.disabled)`));
-      await js(`[...document.querySelectorAll('#cobrowser-tab-close-submenu [role="menuitem"]')].find(el=>el.textContent.includes('仅关闭本机网页')).click()`);
+      await until(() => js(`!!document.querySelector('#cobrowser-tab-close-submenu .cobrowser-instance-close-row__button[aria-label^="关闭 本机（"]')`));
+      await js(`document.querySelector('#cobrowser-tab-close-submenu .cobrowser-instance-close-row__button[aria-label^="关闭 本机（"]').click()`);
       await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId));
       await until(() => js("!!document.querySelector('.cobrowser-shared-choice') && [...document.querySelectorAll('.cobrowser-shared-choice__actions button')].some(b=>b.textContent.trim()==='本机打开')"));
       await until(async () => (await addressBar()) === base + '/destination?after-close=1');

@@ -22,6 +22,7 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
   const commands = new Map([['v2-a', []], ['v2-b', []]]);
   const reports = new Map();
   let failNextDelete = false;
+  let commandDeliveryReadyAt = 0;
   const bodyOf = async (req) => { let raw = ''; for await (const chunk of req) raw += chunk; return raw ? JSON.parse(raw) : {}; };
   const notify = (event) => { for (const queue of inbox.values()) queue.push(event); };
   const pushReapMany = (device, entries) => {
@@ -108,7 +109,8 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
       data = { ok: true };
     } else if (url.pathname === '/probe/deliver') {
       const device = url.searchParams.get('device_id');
-      data = { inbox: inbox.get(device).splice(0), commands: commands.get(device).splice(0) };
+      if (!commandDeliveryReadyAt) commandDeliveryReadyAt = Date.now() + 10000;
+      data = { inbox: inbox.get(device).splice(0), commands: Date.now() >= commandDeliveryReadyAt ? commands.get(device).splice(0) : [] };
     } else if (url.pathname === '/probe/report') {
       const body = await bodyOf(req);
       reports.set(`${body.device_id}:${body.phase}`, body);
@@ -252,6 +254,11 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
   };
 
   ipcMain.on('localSettings:hydrate', (e) => { e.returnValue = {}; });
+  ipcMain.on('native-scroll:available', (e) => { e.returnValue = false; });
+  ipcMain.on('scroll-perf:available', (e) => { e.returnValue = false; });
+  ipcMain.handle('core:ports:control', (_event, payload) => payload?.op === 'remote_ls'
+    ? { ok: true, result: [] }
+    : { ok: true, result: { exports: [], imports: [] } });
   for (const [channel, value] of Object.entries({
     'app:getVersion': 'probe',
     'core:settings:getCobrowserZoom': 1,
@@ -295,6 +302,23 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
     });
     const status = async () => (await fetch(`${base}/probe/status`)).json();
 
+    // Exact reopen race from the field report: cloud tabs + selection are
+    // already painted, while the local WebContentsView restore command is
+    // deliberately delayed. The content pane must describe restoration, never
+    // claim that the conversation has no tabs. Capture both application themes
+    // from the real component while it is in that state.
+    await until(() => js("document.body.innerText.includes('正在恢复上次选中的标签页')"));
+    assert.equal(await js("document.body.innerText.includes('这个对话还没有打开的标签页')"), false);
+    const themeColors = {};
+    for (const theme of ['light', 'dark']) {
+      themeColors[theme] = await js(`(()=>{document.documentElement.dataset.theme=${JSON.stringify(theme)};const el=document.querySelector('[data-native-viewport-surface="shared-pending"]');const s=getComputedStyle(el);return{background:s.backgroundColor,color:s.color}})()`);
+      await wait(100);
+      fs.writeFileSync(path.join(profile, `shared-status-${theme}.png`), (await shell.webContents.capturePage()).toPNG());
+    }
+    await js('delete document.documentElement.dataset.theme');
+    assert.notEqual(themeColors.light.background, themeColors.dark.background, 'status surface follows light/dark application theme');
+    await report('pending-theme', { themeColors });
+
     // Wait until all 3 multi-instance shared tabs are materialized locally and T2 is active.
     await until(async () => {
       const state = await cmd('get_state');
@@ -307,10 +331,12 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
     // Case 1: Click × on multi-instance active tab T2 -> no confirmation modal,
     // deletes ONLY T2 on both devices, falls back to left neighbor T1.
     if (executorId === 'v2-a') {
+      await js(`window.sharedCloseDialogMounts=[];window.sharedCloseDialogObserver=new MutationObserver(records=>{for(const record of records)for(const node of record.addedNodes){if(node.nodeType===1&&(node.matches?.('.cobrowser-shared-confirm')||node.querySelector?.('.cobrowser-shared-confirm')))sharedCloseDialogMounts.push(node.textContent)}});sharedCloseDialogObserver.observe(document.body,{childList:true,subtree:true})`);
       await js(`document.querySelector('[data-cobrowser-tab="${t2}"] .browser-tab-close').click()`);
       await wait(150);
       const confirmShown = await js("document.body.innerText.includes('删除会关闭全部实体')");
       assert.equal(confirmShown, false, 'clicking × on a multi-instance shared tab must not open confirmation');
+      assert.deepEqual(await js('sharedCloseDialogMounts'), [], 'tab × must never mount confirmation or progress dialog, even for one frame');
     }
     await until(async () => {
       const state = await cmd('get_state');
@@ -327,6 +353,7 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
       await js(`document.querySelector('[data-cobrowser-tab="${t1}"] .browser-tab-close').click()`);
       await wait(150);
       assert.equal(await js("document.body.innerText.includes('删除会关闭全部实体')"), false, 'no confirmation on second × click');
+      assert.deepEqual(await js('sharedCloseDialogMounts'), [], 'consecutive tab × closes never mount a shared dialog');
     }
     await until(async () => {
       const state = await cmd('get_state');
@@ -344,7 +371,9 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
       await js(`document.querySelector('[data-cobrowser-tab="${t3}"] .browser-tab-close').click()`);
       await until(() => js("document.body.innerText.includes('删除共享标签失败：simulated delete failure')"));
       assert.equal((await cmd('get_state')).tabs.some((tab) => tab.sharedTabId === t3), true, 'failed delete preserves tab');
+      assert.deepEqual(await js('sharedCloseDialogMounts'), [], 'failed tab × delete also stays dialog-free');
 
+      await js('sharedCloseDialogObserver.disconnect()');
       await js(`(()=>{const target=document.querySelector('[data-cobrowser-tab="${t3}"]');target.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:40,button:2}));return true})()`);
       await until(() => js(`[...document.querySelectorAll('[role="menuitem"]')].some(el=>el.textContent.includes('删除共享标签'))`));
       await js(`[...document.querySelectorAll('[role="menuitem"]')].find(el=>el.textContent.includes('删除共享标签')).click()`);

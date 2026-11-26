@@ -54,6 +54,26 @@ test('a durable local instance lost on restart is restored, while a remote-only 
   assert.doesNotMatch(pane.slice(chooseStart, chooseEnd), /openSharedTabHere/);
 });
 
+test('selected shared content never falls through to the true-empty state while executor capability hydrates', () => {
+  assert.match(pane, /localCanHostSharedTabs \? "ready" : "waiting"/);
+  assert.match(pane, /if \(localCanHostSharedTabs\) void openSharedTabHere\(shared\)/);
+  assert.match(pane, /selectedSharedTab && !selectedSharedLocalTab/);
+  assert.match(pane, /正在恢复上次选中的标签页/);
+  assert.match(pane, /上次选中的标签页正在等待本机浏览器执行端/);
+  assert.match(pane, /tabs\.length === 0 && sharedTabsFetchedFor === conversationId && sharedTabs\.length === 0/);
+  assert.match(pane, /tabs\.length === 0 && sharedTabs\.length > 0/);
+});
+
+test('cobrowser product status surfaces use application theme variables', () => {
+  const css = source('src/app.css');
+  const start = css.indexOf('.cobrowser-remote-empty {');
+  const end = css.indexOf('.cobrowser-remote-empty p', start);
+  const rule = css.slice(start, end);
+  assert.match(rule, /background: var\(--color-bg, #fff\)/);
+  assert.match(rule, /color: var\(--color-text-muted, #6b7280\)/);
+  assert.doesNotMatch(rule, /--bg-primary/);
+});
+
 test('device-neutral shared newtab never calls the legacy newtab publisher', () => {
   const begin = main.indexOf('case "sharedtab.default"');
   const body = main.slice(begin, main.indexOf('case "sharedtab.reap"', begin));
@@ -88,12 +108,14 @@ test('shared tab x-button deletes directly without confirmation while context me
   const chipStart = pane.indexOf('className={`browser-tab browser-tab--shared');
   const chipEnd = pane.indexOf('</div>;', chipStart);
   const chip = pane.slice(chipStart, chipEnd);
-  assert.match(chip, /className="browser-tab-close" onClick=\{\(e\) => \{ e\.stopPropagation\(\); void deleteSharedTabs\(\[shared\]\); \}\}/);
+  assert.match(chip, /className="browser-tab-close" onClick=\{\(e\) => \{ e\.stopPropagation\(\); void deleteSharedTabs\(\[shared\], \{ presentProgress: false \}\); \}\}/);
   assert.doesNotMatch(chip, /setSharedDeleteConfirm/);
-  // Context-menu close/batch actions and local-only close remain untouched.
+  assert.match(pane, /if \(presentProgress\) setSharedDeleteJob/);
+  // Context-menu close/batch actions and per-device instance close remain untouched.
   assert.match(pane, /setTabMenu\(null\);\s*requestSharedTabClose\(targets\);/);
   assert.match(pane, /setTabMenu\(null\);\s*requestSharedTabClose\(\[shared\]\);/);
-  assert.match(pane, /仅关闭本机网页/);
+  assert.match(pane, /aria-label=\{`关闭 \$\{label\} 的网页实体`\}/);
+  assert.match(pane, /closeSharedInstance\(tabMenu\.shared, row\.device_id\)/);
 });
 
 test('shared-choice preview fills backdrop with cover + gaussian blur and centers status text above borderless actions', () => {

@@ -636,6 +636,9 @@ function OrdinaryCobrowserPane({
     ? tabs.find((t) => t?.sharedTabId === selectedSharedTab.shared_tab_id &&
       (String(selectedSharedTab.canonical_url || "").replace(/\/$/, "") === HOME_URL || t?.special !== "newtab")) || null
     : null;
+  const selectedSharedHasLocalInstance = !!selectedSharedTab?.instances?.some(
+    (row) => row?.device_id === localDeviceId,
+  );
   const showingSharedChoice = !!(
     sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId)
   );
@@ -2096,7 +2099,7 @@ function OrdinaryCobrowserPane({
     finally { sharedOpenRequestsRef.current.end(requestKey); }
   }, [session?.server_base_url, session?.access_token, localDeviceId, localCanHostSharedTabs, conversationId, sharedSelection.shared_tab_id, sharedSelection.revision, fetchSharedTabs]);
 
-  const deleteSharedTabs = useCallback(async (rows) => {
+  const deleteSharedTabs = useCallback(async (rows, { presentProgress = true } = {}) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const batches = sharedDeleteBatches(rows);
@@ -2116,7 +2119,7 @@ function OrdinaryCobrowserPane({
     }
     const job = { cancelled: false, total: batches.reduce((n, batch) => n + batch.length, 0), completed: 0, conversationId };
     sharedDeleteJobRef.current = job;
-    setSharedDeleteJob({ total: job.total, completed: 0, cancelling: false });
+    if (presentProgress) setSharedDeleteJob({ total: job.total, completed: 0, cancelling: false });
     try {
       for (const targets of batches) {
         if (job.cancelled) break;
@@ -2133,7 +2136,7 @@ function OrdinaryCobrowserPane({
           setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
           finalSelection = data.shared_selection;
         }
-        if (!job.cancelled) setSharedDeleteJob({ total: job.total, completed: job.completed, cancelling: false });
+        if (presentProgress && !job.cancelled) setSharedDeleteJob({ total: job.total, completed: job.completed, cancelling: false });
       }
       setSharedChoice(null);
       await fetchSharedTabs();
@@ -2152,7 +2155,7 @@ function OrdinaryCobrowserPane({
     } finally {
       if (sharedDeleteJobRef.current === job) {
         sharedDeleteJobRef.current = null;
-        setSharedDeleteJob(null);
+        if (presentProgress) setSharedDeleteJob(null);
       }
     }
   }, [session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs, sharedSelection.shared_tab_id, visibleRail, updateSharedSelection, onTabClick]);
@@ -2254,7 +2257,11 @@ function OrdinaryCobrowserPane({
     // otherwise a follower that is locally rendering flops://newtab treats the
     // later website revision as already applied and never switches into the
     // preview-choice card (or retires its neutral newtab view).
-    const applicationKey = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${shared.canonical_revision || 0}:${shared.canonical_url || ""}:${selection.kind}:${selection.windowId || ""}:${viewingRemoteInstance ? crossDeviceId : ""}`;
+    // Capability hydration is part of presentation readiness. A durable local
+    // instance can be selected before /devices reports this executor; treating
+    // that first offline-looking pass as applied strands the content pane in
+    // its empty state even though the selected chip is already correct.
+    const applicationKey = `${sharedSelection.shared_tab_id}:${sharedSelection.revision}:${shared.canonical_revision || 0}:${shared.canonical_url || ""}:${selection.kind}:${selection.windowId || ""}:${viewingRemoteInstance ? crossDeviceId : ""}:${localCanHostSharedTabs ? "ready" : "waiting"}`;
     if (appliedSharedSelectionRef.current === applicationKey) return;
     appliedSharedSelectionRef.current = applicationKey;
     if (selection.kind === "activate") {
@@ -2269,7 +2276,7 @@ function OrdinaryCobrowserPane({
       // instance after process loss; /instances/open is idempotent per device
       // and never creates an entity on a device that did not own one.
       setSharedChoice(null);
-      void openSharedTabHere(shared);
+      if (localCanHostSharedTabs) void openSharedTabHere(shared);
     } else {
       // Explicit opt-in only: never auto-create a website entity or load a
       // mirror on a peer that has no local instance.  Retire any leftover
@@ -2302,7 +2309,7 @@ function OrdinaryCobrowserPane({
       }
     }
   }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision,
-      localDeviceId, isCross, crossDeviceId, tabs, sendCmd, sendCmdTo, openSharedTabHere]);
+      localDeviceId, localCanHostSharedTabs, isCross, crossDeviceId, tabs, sendCmd, sendCmdTo, openSharedTabHere]);
 
   // Retire any background device-neutral newtab placeholder once its shared
   // identity has moved to a real website on another device without a local
@@ -3699,7 +3706,7 @@ function OrdinaryCobrowserPane({
                   title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
                   <Globe size={14} aria-hidden />
                   <span className="browser-tab-label">{sharedLabel}</span>
-                  <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); void deleteSharedTabs([shared]); }}
+                  <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); void deleteSharedTabs([shared], { presentProgress: false }); }}
                     title="删除共享标签" aria-label="删除共享标签"><X size={12} /></button>
                 </div>;
               })}
@@ -4172,11 +4179,29 @@ function OrdinaryCobrowserPane({
             <div className="browser-viewport-anchor cobrowser-viewport-anchor" ref={anchorRef} />
             {/* 没有活标签：显示空态而不是自动开一个页面（UI 不创建资源）。
                 虚线标签＝服务端有记录但当前无活 session，点它就地恢复。 */}
-            {tabs.length === 0 ? (
+            {selectedSharedTab && !selectedSharedLocalTab ? (
+              <div className="cobrowser-remote-empty" data-native-viewport-surface="shared-pending" role="status">
+                {localCanHostSharedTabs ? <RotateCw size={22} strokeWidth={1.5} className="cobrowser-connecting-spin" aria-hidden /> : <MonitorOff size={22} strokeWidth={1.5} aria-hidden />}
+                <p>{selectedSharedHasLocalInstance
+                  ? (localCanHostSharedTabs ? "正在恢复上次选中的标签页…" : "上次选中的标签页正在等待本机浏览器执行端")
+                  : "此共享标签尚未在本机打开"}</p>
+                <p className="cobrowser-remote-empty-hint">{selectedSharedHasLocalInstance
+                  ? (localCanHostSharedTabs
+                      ? "正在恢复这台设备已有的网页实体；不会新建标签或改变云端选中项。"
+                      : "顶部标签和云端选中项仍然有效；本机执行端上线后会恢复这台设备已有的网页实体。")
+                  : "这里只同步标签身份、网址和预览；未明确在本机打开前，不会加载网站或发送网页请求。"}</p>
+              </div>
+            ) : tabs.length === 0 && sharedTabsFetchedFor === conversationId && sharedTabs.length === 0 ? (
               <div className="cobrowser-remote-empty" data-native-viewport-surface="empty">
                 <Globe size={22} strokeWidth={1.5} aria-hidden />
                 <p>这个对话还没有打开的标签页</p>
                 <p className="cobrowser-remote-empty-hint">{emptyHint}</p>
+              </div>
+            ) : tabs.length === 0 && sharedTabs.length > 0 ? (
+              <div className="cobrowser-remote-empty" data-native-viewport-surface="shared-unselected" role="status">
+                <Globe size={22} strokeWidth={1.5} aria-hidden />
+                <p>请选择上方的共享标签页</p>
+                <p className="cobrowser-remote-empty-hint">共享标签仍然存在；这里不会把“尚未选中”误报成“没有标签页”。</p>
               </div>
             ) : null}
             {statusText ? (

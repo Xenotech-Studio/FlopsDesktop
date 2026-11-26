@@ -73,6 +73,6 @@ const v2Client = new URLSearchParams(location.search).get('v2Client');
 createRoot(document.getElementById('root')).render(
   <div style={{ height: '100%', display: 'flex', padding: 32 }}>
     <CobrowserPane conversationId="bookmark-ui-probe" layoutMode="cobrowser"
-      onClosePane={() => {}} hideModeSwitcher session={{ device_id: v2Client || 'bookmark-ui-probe', server_base_url: window.__gapBase || 'https://bookmark-ui.invalid', access_token: (window.__recoveryProbe || window.__gapBase) ? 'isolated-fixture' : '' }} />
+      paneActive onClosePane={() => {}} hideModeSwitcher session={{ device_id: v2Client || 'bookmark-ui-probe', server_base_url: window.__gapBase || 'https://bookmark-ui.invalid', access_token: (window.__recoveryProbe || window.__gapBase) ? 'isolated-fixture' : '' }} />
   </div>,
 );
