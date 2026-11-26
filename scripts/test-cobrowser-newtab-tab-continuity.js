@@ -314,6 +314,59 @@ app.whenReady().then(async () => {
     await report('synced_spa2', sharedTabId, { url: base + '/article/2/view' });
     await until(async () => (await reports())['v2-a:synced_spa2'] && (await reports())['v2-b:synced_spa2']);
 
+    // Phase 5b: exercise the real target=_blank/window.open pipeline. The new
+    // shared identity, cloud selection, local active WebContentsView, address
+    // bar and actual document must move as one unit. Repeated switching catches
+    // the field failure where the URL/chip changed but the previous native view
+    // stayed attached. The peer only receives metadata and must not request it.
+    if (executorId === 'v2-a') {
+      const source = await sharedWindow(sharedTabId);
+      await clickInPage(source.win.view.webContents, '#popup-link');
+      let popup;
+      await until(async () => {
+        const state = await cmd('get_state');
+        const row = state.tabs.find(t => t.sharedTabId && t.sharedTabId !== sharedTabId);
+        if (!row) return false;
+        popup = { state, tab: row, win: browser.probeWindows.get(row.id) };
+        return popup.win?.view.webContents.getURL() === base + '/popup-blue';
+      });
+      const popupSharedId = popup.tab.sharedTabId;
+      const assertPresented = async (expectedSharedId, marker, expectedUrl) => {
+        await until(async () => {
+          const current = await sharedWindow(expectedSharedId);
+          const selected = await js(`!!document.querySelector('[data-cobrowser-tab="${expectedSharedId}"].is-active')`);
+          return !!current && current.state.activeId === current.tab.id && selected &&
+            current.win.view.getVisible() && shell.contentView.children.includes(current.win.view);
+        });
+        const current = await sharedWindow(expectedSharedId);
+        assert.equal(current.win.view.webContents.getURL(), expectedUrl);
+        assert.equal(await current.win.view.webContents.executeJavaScript(`!!document.querySelector(${JSON.stringify(marker)})`), true);
+        assert.equal(await addressBar(), expectedUrl);
+      };
+      await assertPresented(popupSharedId, '#popup-blue', base + '/popup-blue');
+      for (const [id, marker, url] of [
+        [sharedTabId, '#route2', base + '/article/2/view'],
+        [popupSharedId, '#popup-blue', base + '/popup-blue'],
+        [sharedTabId, '#route2', base + '/article/2/view'],
+      ]) {
+        await js(`document.querySelector('[data-cobrowser-tab="${id}"]').click()`);
+        await assertPresented(id, marker, url);
+      }
+      await wait(500);
+      assert.equal(await js("document.querySelectorAll('.browser-tab-agent-dot').length"), 0,
+        'popup claim and user switching leave no permanent blue agent indicator');
+      await report('popup_switching', sharedTabId, { popup_shared_tab_id: popupSharedId, popup_url: base + '/popup-blue' });
+    } else {
+      await until(async () => (await reports())['v2-a:popup_switching']);
+      await until(() => js("document.querySelectorAll('.browser-tab--shared').length === 2"));
+      assert.equal(siteRequests.some(url => url.endsWith('/popup-blue')), false,
+        'metadata-only peer never requests or materializes the popup website');
+      const popupId = (await reports())['v2-a:popup_switching'].popup_shared_tab_id;
+      assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId === popupId), false);
+      await report('popup_peer_metadata', sharedTabId, { siteRequests: siteRequests.length });
+    }
+    await until(async () => (await reports())['v2-a:popup_switching'] && (await reports())['v2-b:popup_peer_metadata']);
+
     if (executorId === 'v2-a') {
       const cur = await sharedWindow(sharedTabId);
       await clickInPage(cur.win.view.webContents, '#sensitive-link');
@@ -340,11 +393,11 @@ app.whenReady().then(async () => {
       await js(`document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn').click()`);
       await until(() => js(`!!document.querySelector('#cobrowser-tab-close-submenu .cobrowser-instance-close-row__button[aria-label^="关闭 本机（"]')`));
       await js(`document.querySelector('#cobrowser-tab-close-submenu .cobrowser-instance-close-row__button[aria-label^="关闭 本机（"]').click()`);
-      await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId));
+      await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId));
       await until(() => js("!!document.querySelector('.cobrowser-shared-choice') && [...document.querySelectorAll('.cobrowser-shared-choice__actions button')].some(b=>b.textContent.trim()==='本机打开')"));
       await until(async () => (await addressBar()) === base + '/destination?after-close=1');
       await wait(1800); // stale list, selection, canonical change and queued open all settle
-      assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId), false, 'late events and new URL do not resurrect A');
+      assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId), false, 'late events and new URL do not resurrect A');
       await report('closed', sharedTabId, { tabs: (await cmd('get_state')).tabs.length, address: await addressBar() });
       await until(async () => (await reports())['v2-b:unaffected']);
       await js(`[...document.querySelectorAll('.cobrowser-shared-choice__actions button')].find(el=>el.textContent.trim()==='本机打开').click()`);

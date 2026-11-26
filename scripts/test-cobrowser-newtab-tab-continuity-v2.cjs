@@ -14,6 +14,7 @@ const destination = () => `${base}/destination`;
 let base = '';
 let selection = { shared_tab_id: '', revision: 0 };
 let tab = null;
+let popupTab = null;
 let instanceSeq = 0;
 const inbox = new Map([['v2-a', []], ['v2-b', []]]);
 const commands = new Map([['v2-a', []], ['v2-b', []]]);
@@ -22,6 +23,7 @@ const navigatePosts = [];
 const instanceOpens = [];
 const pageRequests = [];
 let staleA = null;
+let rejectFirstPopupClaim = true;
 const bodyOf = async req => { let raw = ''; for await (const chunk of req) raw += chunk; return raw ? JSON.parse(raw) : {}; };
 const notify = event => { for (const queue of inbox.values()) queue.push(event); };
 const instance = device => ({ device_id: device, instance_id: `${device}-${(++instanceSeq).toString(16).padStart(24, '0')}` });
@@ -59,6 +61,7 @@ const pageHtml = pathname => {
       `<h1 id="route2">${pathname === '/article/2/view' ? 'spa2-view' : 'article-2'}</h1>`,
       '<a id="spa2-link" href="/article/2/view">SPA View 2</a>',
       '<a id="sensitive-link" href="/oauth/callback?code=SECRET_OAUTH_CODE&state=xyz">OAuth Callback</a>',
+      '<a id="popup-link" target="_blank" href="/popup-blue">Popup Blue</a>',
       '<script>',
       "document.getElementById('spa2-link').addEventListener('click', (e) => {",
       "  e.preventDefault(); history.pushState({ view: 'view2' }, '', '/article/2/view');",
@@ -69,6 +72,9 @@ const pageHtml = pathname => {
   }
   if (pathname === '/oauth/callback') {
     return '<title>OAuth Callback</title><h1 id="oauth">Local Login Only</h1>';
+  }
+  if (pathname === '/popup-blue') {
+    return '<title>Popup Blue</title><body style="background:#075985;color:white"><h1 id="popup-blue">POPUP BLUE PAGE</h1></body>';
   }
   return '<title>Destination</title><h1 id="destination">Loaded</h1>';
 };
@@ -86,18 +92,43 @@ const server = http.createServer(async (req, res) => {
     data.windows = [];
   } else if (url.pathname === '/api/cobrowser/shared_tabs' && req.method === 'GET') {
     const device = req.headers['x-probe-device'];
-    if (device === 'v2-a' && staleA) { data = { shared_tabs: [staleA], shared_selection: selection }; staleA = null; }
-    else data = { shared_tabs: tab ? [tab] : [], shared_selection: selection };
+    if (device === 'v2-a' && staleA) { data = { shared_tabs: [staleA, popupTab].filter(Boolean), shared_selection: selection }; staleA = null; }
+    else data = { shared_tabs: [tab, popupTab].filter(Boolean), shared_selection: selection };
   } else if (url.pathname === '/api/cobrowser/shared_tabs/open') {
     const body = await bodyOf(req);
-    assert.equal(body.url, 'flops://newtab');
-    assert.equal(tab, null, 'one explicit + creates one identity');
-    tab = { shared_tab_id: randomUUID(), conversation_id: conversationId, generation: 1,
-      canonical_url: 'flops://newtab', canonical_revision: 1, instances: [] };
-    selection = { shared_tab_id: tab.shared_tab_id, revision: 1 };
-    data = { ok: true, shared_tab: tab, selection };
+    let opened;
+    if (body.url === 'flops://newtab') {
+      assert.equal(tab, null, 'one explicit + creates one identity');
+      tab = { shared_tab_id: randomUUID(), conversation_id: conversationId, generation: 1,
+        canonical_url: 'flops://newtab', canonical_revision: 1, instances: [] };
+      opened = tab;
+    } else {
+      assert.equal(body.url, `${base}/popup-blue`, 'popup claim preserves the actual target URL');
+      if (rejectFirstPopupClaim) {
+        rejectFirstPopupClaim = false;
+        res.statusCode = 503;
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({ detail: 'simulated transient claim failure' }));
+      }
+      assert.equal(popupTab, null, 'one target=_blank gesture creates one popup identity');
+      popupTab = { shared_tab_id: randomUUID(), conversation_id: conversationId, generation: 1,
+        canonical_url: body.url, canonical_revision: 1, instances: [instance(body.device_id)] };
+      opened = popupTab;
+    }
+    if (body.select !== false) selection = { shared_tab_id: opened.shared_tab_id, revision: selection.revision + 1 };
+    data = { ok: true, shared_tab: opened, selection };
     notify({ type: 'cobrowser_shared_selection', conversation_id: conversationId, selection });
     notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+  } else if (url.pathname === '/api/cobrowser/shared_tabs/select') {
+    const body = await bodyOf(req);
+    if (Number(body.base_revision) !== Number(selection.revision)) {
+      res.statusCode = 409;
+      data = { detail: 'selection conflict', selection };
+    } else {
+      selection = { shared_tab_id: String(body.shared_tab_id || ''), revision: selection.revision + 1 };
+      data = { ok: true, selection };
+      notify({ type: 'cobrowser_shared_selection', conversation_id: conversationId, selection });
+    }
   } else if (url.pathname === '/api/cobrowser/shared_tabs/navigate') {
     const body = await bodyOf(req);
     navigatePosts.push({ url: body.url, device_id: body.device_id, source: body.source });
@@ -186,7 +217,9 @@ server.listen(0, '127.0.0.1', async () => {
     const final = ['v2-a:final', 'v2-b:final'].map(key => reports.get(key));
     assert.ok(final.every(Boolean));
     assert.equal(new Set(final.map(row => row.shared_tab_id)).size, 1);
-    assert.ok(final.every(row => row.url === `${destination()}?after-close=1` && row.tabs === 1));
+    assert.ok(final.every(row => row.url === `${destination()}?after-close=1`));
+    assert.equal(reports.get('v2-a:final').tabs, 2, 'popup owner retains both independent shared entities');
+    assert.equal(reports.get('v2-b:final').tabs, 1, 'metadata-only peer never materializes the popup entity');
     assert.equal(tab.instances.length, 2);
     assert.ok(navigatePosts.some(p => p.url === destination()), 'bookmark navigation published');
     assert.ok(navigatePosts.some(p => p.url === `${base}/article/1`), 'in-page full link navigation published');

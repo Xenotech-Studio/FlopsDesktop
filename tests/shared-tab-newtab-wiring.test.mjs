@@ -88,6 +88,11 @@ test('window.open guests are isolated from legacy sync until their shared identi
   assert.match(main, /void claimSharedPopup\(child, \{ foreground: active \}\)/);
   assert.match(main, /void claimSharedPopup\(child, \{ foreground: true \}\)/);
   assert.match(main, /select: !!foreground/);
+  assert.match(main, /win\._sharedClaimMutationId \|\|= crypto\.randomUUID\(\)/);
+  assert.match(main, /popup claim retry scheduled/);
+  assert.match(main, /awaitingSharedClaim: !!win\._awaitingSharedClaim/);
+  assert.match(pane, /activePendingSharedClaim/);
+  assert.match(pane, /t\.awaitingSharedClaim\s*\? t\.isCurrentDevice && t\.localId === activeId/);
 });
 
 test('in-site SPA routing publishes under the fresh gesture budget and never broadcasts sensitive callbacks', () => {

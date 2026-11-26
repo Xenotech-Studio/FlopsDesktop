@@ -3811,6 +3811,7 @@ function windowSummary(win, conv) {
     sharedTabId: win.sharedTabId || "",
     sharedGeneration: Number(win.sharedGeneration || 0),
     instanceId: win.instanceId || "",
+    awaitingSharedClaim: !!win._awaitingSharedClaim,
     iconCandidates: win.iconCandidates || [],
     faviconUrls: win.faviconUrls || [],
     audible: !!win.audible,
@@ -4007,17 +4008,46 @@ function syncableWindow(win) {
 }
 
 async function claimSharedPopup(win, { foreground }) {
-  if (!win || !syncEnabled() || !win.ownerConversationId) return false;
+  if (!win || win.sharedTabId || !syncEnabled() || !win.ownerConversationId) return !!win?.sharedTabId;
+  if (win._sharedClaimInFlight) return false;
+  win._sharedClaimInFlight = true;
+  win._sharedClaimMutationId ||= crypto.randomUUID();
   try {
     const base = serverSync.baseUrl.replace(/\/+$/, '');
-    const res = await businessFetch(`${base}/api/cobrowser/shared_tabs/open`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, device_id: selfExecutorId, url: win.requestedUrl || win.url, mutation_id: crypto.randomUUID(), select: !!foreground }), signal: AbortSignal.timeout(8000) });
+    const res = await businessFetch(`${base}/api/cobrowser/shared_tabs/open`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, device_id: selfExecutorId, url: win.requestedUrl || win.url, mutation_id: win._sharedClaimMutationId, select: !!foreground }), signal: AbortSignal.timeout(8000) });
     const body = await res.json(); const tab = body?.shared_tab;
-    if (!res.ok || !tab?.shared_tab_id) return false;
+    if (!res.ok || !tab?.shared_tab_id) throw new Error(`shared popup claim rejected (${res.status})`);
     win.sharedTabId = String(tab.shared_tab_id); win.sharedGeneration = Number(tab.generation || 0); win.instanceId = String((tab.instances || []).find((x) => x.device_id === selfExecutorId)?.instance_id || '');
     win._awaitingSharedClaim = false;
-    if (foreground && body?.selection) broadcastConvState(groupKeyOf(win.ownerConversationId));
+    win._sharedClaimAttempts = 0;
+    clearTimeout(win._sharedClaimTimer); win._sharedClaimTimer = null;
+    // Background popups also change presentation identity (legacy local row ->
+    // shared chip). Always publish the transition; cloud selection itself still
+    // comes from the authoritative response/inbox stream.
+    broadcastConvState(groupKeyOf(win.ownerConversationId));
     return true;
-  } catch (_e) { return false; }
+  } catch (error) {
+    // A transient offline/5xx response used to strand the guest forever in
+    // `_awaitingSharedClaim`: its native view was active, while the old cloud
+    // chip stayed selected and the new local row showed the blue agent dot.
+    // Retry the exact same mutation id so an ambiguous committed response is
+    // idempotent and can never mint another shared identity.
+    if (windows.get(win.id) === win && !win.view.webContents.isDestroyed()) {
+      const attempt = Math.min(8, Number(win._sharedClaimAttempts || 0) + 1);
+      win._sharedClaimAttempts = attempt;
+      const delay = Math.min(30000, 250 * (2 ** (attempt - 1)));
+      clearTimeout(win._sharedClaimTimer);
+      win._sharedClaimTimer = setTimeout(() => {
+        win._sharedClaimTimer = null;
+        void claimSharedPopup(win, { foreground });
+      }, delay);
+      win._sharedClaimTimer.unref?.();
+      console.warn('[shared-tab] popup claim retry scheduled', { windowId: win.id, attempt, delay, error: String(error?.message || error) });
+    }
+    return false;
+  } finally {
+    win._sharedClaimInFlight = false;
+  }
 }
 
 /** 主进程 session → tab-object 记录。上报的是 **object**（身份 + 归属 + url/title 状态），
@@ -5496,6 +5526,7 @@ function destroyWindow(wid, { forget = false } = {}) {
   try {
     clearTimeout(win._mountRetryTimer);
     clearTimeout(win._repaintTimer);
+    clearTimeout(win._sharedClaimTimer);
     for (const host of BrowserWindow.getAllWindows()) detachPage(host, win, "destroy");
     castHosted.delete(wid);
     win._castHosted = false;

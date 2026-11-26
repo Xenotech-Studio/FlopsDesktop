@@ -626,6 +626,7 @@ function OrdinaryCobrowserPane({
   const [agentBusy, setAgentBusy] = useState(false);
 
   const activeTab = tabs.find((t) => t.id === activeId) || null;
+  const activePendingSharedClaim = !!activeTab?.awaitingSharedClaim;
   const selectedSharedTab = useMemo(
     () => (sharedSelection.shared_tab_id
       ? sharedTabs.find((row) => row.shared_tab_id === sharedSelection.shared_tab_id) || null
@@ -1531,6 +1532,7 @@ function OrdinaryCobrowserPane({
         metaSyncedAt: live?.metaSyncedAt,
         faviconUrls: live?.faviconUrls || [],
         loading: !!live?.loading,
+        awaitingSharedClaim: !!live?.awaitingSharedClaim,
         audible: !!live?.audible,
         dictationMuted: !!live?.dictationMuted,
         title: (live && live.title) || w.title || "",
@@ -1595,6 +1597,7 @@ function OrdinaryCobrowserPane({
         metaSyncedAt: t.metaSyncedAt,
         faviconUrls: t.faviconUrls || [],
         loading: !!t.loading,
+        awaitingSharedClaim: !!t.awaitingSharedClaim,
         audible: !!t.audible,
         dictationMuted: !!t.dictationMuted,
         title: t.title || "",
@@ -3699,7 +3702,7 @@ function OrdinaryCobrowserPane({
                 // creating a second legacy tab merely to show that title.
                 const localTab = tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id);
                 const sharedLabel = localTab?.title || shared.title || shared.canonical_url || UNTITLED_LABEL;
-                return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
+                return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${!activePendingSharedClaim && tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
                   onClick={() => selectSharedTab(shared)}
                   onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setTabMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
@@ -3728,7 +3731,9 @@ function OrdinaryCobrowserPane({
                 // 关标签时 UI 会立刻把选中态乐观切过去，而它的实体要等执行端恢复完才回来。
                 // 要求 live 的话，那段时间里这一格照样不高亮 —— 正是要消除的"无选中"空缺。
                 // 虚线（未加载）与选中是两个正交的视觉通道，本来就该能同时出现。
-                const selected = tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, localId: t.localId, activeId, currentDevice: t.isCurrentDevice });
+                const selected = t.awaitingSharedClaim
+                  ? t.isCurrentDevice && t.localId === activeId
+                  : tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, localId: t.localId, activeId, currentDevice: t.isCurrentDevice });
                 // 「本地快通路」按**本机**判，不是按当前查看的执行端判：能走近路的定义就是
                 // 「这个窗口长在我这台机器的主进程里」。
                 const nearby = t.special === "newtab" || (!!localDeviceId && t.executorId === localDeviceId);
