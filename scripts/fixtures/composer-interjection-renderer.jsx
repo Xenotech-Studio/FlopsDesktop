@@ -25,7 +25,6 @@ function Fixture() {
     <Composer
       composerRef={composerRef}
       attachmentInputRef={attachmentInputRef}
-      composerSnapshot={snapshot}
       onComposerChange={setSnapshot}
       onComposerKeyDown={onComposerKeyDown}
       onSubmit={event => { event.preventDefault(); window.probe.sends++; }}

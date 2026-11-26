@@ -10,14 +10,15 @@ const originalStart = VoiceDictationSession.prototype.start;
 VoiceDictationSession.prototype.start = function () { window.probe.sessions.push(this); return originalStart.call(this); };
 function Fixture() {
   const composerRef = useRef(null), attachmentInputRef = useRef(null);
-  const [snapshot, setSnapshot] = useState({ isEmpty: false, text: '按钮验证', pendingRefCount: 0 });
   const [loading, setLoading] = useState(false);
   window.probe.dictation = useLocalDictation();
-  window.probe.setLoading = setLoading;
+  window.probe.setLoading = value => {
+    if (value) composerRef.current?.clear();
+    setLoading(value);
+  };
   return <div style={{ width: 700, margin: '180px auto' }}>
     <Composer composerRef={composerRef} attachmentInputRef={attachmentInputRef}
-      composerSnapshot={loading ? { ...snapshot, isEmpty: true } : snapshot}
-      onComposerChange={setSnapshot} canSend loading={loading}
+      canSend loading={loading}
       onSubmit={e => { e.preventDefault(); window.probe.sends++; }}
       onStop={() => { window.probe.stops++; setLoading(false); }} />
   </div>;

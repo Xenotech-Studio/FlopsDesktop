@@ -10,7 +10,6 @@ function Harness() {
   const [target, setTarget] = useState('original');
   const [chat, setChat] = useState(true);
   const [disabled, setDisabled] = useState(false);
-  const [snapshot, setSnapshot] = useState({ isEmpty: true, isMultiline: false, text: '' });
   const composerRef = useRef(null);
   const attachmentInputRef = useRef(null);
   const registry = useRemoteMicRegistry();
@@ -32,7 +31,7 @@ function Harness() {
     <button id="outside">Outside composer</button>
     <div style={{ display: chat ? 'block' : 'none' }}>
       <DesktopChatComposerPill key={target} composerRef={composerRef} conversationId={target}
-        composerSnapshot={snapshot} onComposerChange={setSnapshot} disabled={disabled}
+        disabled={disabled}
         attachmentInputRef={attachmentInputRef} getAuthHeaders={() => ({})}
         serverBaseUrl={session.server_base_url} token={session.access_token}
         onSubmit={e => { e.preventDefault(); window.test.sent = (window.test.sent || 0) + 1; }}/>

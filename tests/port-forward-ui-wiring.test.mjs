@@ -50,7 +50,8 @@ test('both browser entries open the same all-device dialog and count-driven icon
   assert.match(browserView, /getMainWindow\(\)\?\.webContents\.send\('core:ports:open'\)/);
   assert.match(ports, /if \(!visible \|\| !count\) return null/);
   assert.match(ports, /portForwardCount = \(status\)/);
-  assert.match(panel, /endControls=\{<CocoderPortIndicator visible=\{isActive\}/);
+  assert.match(panel, /const cocoderPortIndicator = useMemo\(\(\) => <CocoderPortIndicator visible=\{isActive\} \/>, \[isActive\]\)/);
+  assert.match(panel, /endControls=\{cocoderPortIndicator\}/);
 });
 
 test('remote creation and revoke use the selected device control chain', () => {

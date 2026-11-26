@@ -652,6 +652,12 @@ function queueItemClipboardText(item) {
   return lines.join("\n");
 }
 
+// Composer updates may render the conversation without changing the workspace.
+const MemoCocoderPane = memo(CocoderPane);
+const MemoCocoderFileTree = memo(CocoderFileTree);
+
+const EMPTY_COMPOSER_STATUS = { isEmpty: true, hasPendingRefs: false, hasSkill: false };
+
 /**
  * 单个已打开会话：独立消息/流式状态；与 App 中空列表首条流式分离（由 hydrateMessages 注入）。
  */
@@ -939,14 +945,7 @@ function ChatConversationPanel({
   activeSummaryIdForCompactRef.current = activeContextSummaryId;
   const contextUsage = useContextUsage(session, panelId);
   const acceptContextUsageGet = contextUsage.acceptGet;
-  const [composerSnapshot, setComposerSnapshot] = useState({
-    text: "",
-    skillSlug: null,
-    refKeys: [],
-    document: [{ type: "paragraph", children: [{ text: "" }] }],
-    isMultiline: false,
-    isEmpty: true,
-  });
+  const [composerStatus, setComposerStatus] = useState(EMPTY_COMPOSER_STATUS);
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
@@ -971,7 +970,10 @@ function ChatConversationPanel({
   /** P2 待发队列（agent 在跑时用户发的消息排这里，服务端存、多端可见）+ 立刻穿插乐观钉 */
   const [sendQueue, setSendQueue] = useState([]);
   const [directInputs, setDirectInputs] = useState([]);
-  const inputPresentation = projectInputPresentation(messages, sendQueue, directInputs, panelId);
+  const inputPresentation = useMemo(
+    () => projectInputPresentation(messages, sendQueue, directInputs, panelId),
+    [messages, sendQueue, directInputs, panelId],
+  );
   useEffect(() => {
     const deliveredIds = new Set(messages.map(message => message.metadata?.client_msg_id).filter(Boolean));
     if (deliveredIds.size) setDirectInputs(current => current.filter(item =>
@@ -1197,52 +1199,56 @@ function ChatConversationPanel({
   /** 版本化多模态草稿；附件 hook 声明较晚，通过 ref 汇合，避免两个状态源互相覆盖。 */
   const latestComposerDocumentRef = useRef([{ type: "paragraph", children: [{ text: "" }] }]);
   const pendingAttachmentsForDraftRef = useRef([]);
-  const latestDraftRef = useRef(null);
   const draftChangedAtRef = useRef(0);
   const draftWriteTimerRef = useRef(null);
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
 
-  const buildCurrentDraft = useCallback((document = latestComposerDocumentRef.current) => createComposerDraft({
-    document,
-    refs: Array.from(refDataByKeyRef.current.values()),
-    attachments: pendingAttachmentsForDraftRef.current,
-  }), []);
-
-  const persistComposerDraft = useCallback((draft, immediate = false) => {
-    latestDraftRef.current = draft;
-    draftChangedAtRef.current = Math.max(Date.now(), draftChangedAtRef.current + 1);
-    if (!panelId || !draftPersistEnabledRef.current) return;
-    if (draftWriteTimerRef.current) window.clearTimeout(draftWriteTimerRef.current);
-    const write = () => {
-      draftWriteTimerRef.current = null;
-      const value = isComposerDraftEmpty(latestDraftRef.current) ? null : latestDraftRef.current;
-      coreApi?.setComposerDraft?.(panelId, value, draftChangedAtRef.current).catch(() => {});
-    };
-    if (immediate || isComposerDraftEmpty(draft)) write();
-    else draftWriteTimerRef.current = window.setTimeout(write, 600);
-  }, [panelId, coreApi]);
-
-  const handleComposerChange = useCallback(
-    (snap) => {
-      setComposerSnapshot(snap);
-      if (Array.isArray(snap?.document)) latestComposerDocumentRef.current = snap.document;
-      persistComposerDraft(buildCurrentDraft(snap?.document));
-    },
-    [buildCurrentDraft, persistComposerDraft],
-  );
-
-  /** 立刻把待写草稿落盘并清掉计时器（切对话 / 卸载时调）。 */
-  const flushComposerDraft = useCallback(() => {
+  /** 防抖结束、切对话或卸载时，再整理并写入最新的编辑器内容。 */
+  const flushComposerDraft = useCallback((empty = false) => {
     if (draftWriteTimerRef.current) {
       window.clearTimeout(draftWriteTimerRef.current);
       draftWriteTimerRef.current = null;
     }
-    if (!panelId) return;
-    if (!draftPersistEnabledRef.current) return;
-    const value = isComposerDraftEmpty(latestDraftRef.current) ? null : latestDraftRef.current;
+    if (!panelId || !draftPersistEnabledRef.current) return;
+    const draft = empty ? null : createComposerDraft({
+      document: latestComposerDocumentRef.current,
+      refs: Array.from(refDataByKeyRef.current.values()),
+      attachments: pendingAttachmentsForDraftRef.current,
+    });
+    const value = isComposerDraftEmpty(draft) ? null : draft;
     coreApi?.setComposerDraft?.(panelId, value, draftChangedAtRef.current || Date.now()).catch(() => {});
   }, [panelId, coreApi]);
+
+  const scheduleComposerDraft = useCallback(() => {
+    draftChangedAtRef.current = Math.max(Date.now(), draftChangedAtRef.current + 1);
+    if (!panelId || !draftPersistEnabledRef.current) return;
+    // 清空（含只剩空段落）立即删盘。其他内容由防抖回调统一整理。
+    const empty = !pendingAttachmentsForDraftRef.current.length &&
+      latestComposerDocumentRef.current.every(paragraph =>
+        paragraph.children?.every(node => !node.type && node.text === ""));
+    if (empty) {
+      flushComposerDraft(true);
+      return;
+    }
+    if (draftWriteTimerRef.current) window.clearTimeout(draftWriteTimerRef.current);
+    draftWriteTimerRef.current = window.setTimeout(flushComposerDraft, 600);
+  }, [panelId, flushComposerDraft]);
+
+  const handleComposerChange = useCallback(
+    (snap) => {
+      latestComposerDocumentRef.current = snap.document;
+      scheduleComposerDraft();
+      const { isEmpty } = snap;
+      const hasPendingRefs = snap.pendingRefCount > 0;
+      const hasSkill = Boolean(snap.skillSlug);
+      setComposerStatus(previous =>
+        previous.isEmpty === isEmpty && previous.hasPendingRefs === hasPendingRefs && previous.hasSkill === hasSkill
+          ? previous
+          : { isEmpty, hasPendingRefs, hasSkill });
+    },
+    [scheduleComposerDraft],
+  );
 
   const refDataByKeyRef = useRef(new Map());
   const editComposerBridgeRef = useRef(null);
@@ -1576,8 +1582,8 @@ function ChatConversationPanel({
 
   useEffect(() => {
     pendingAttachmentsForDraftRef.current = pendingAttachments;
-    persistComposerDraft(buildCurrentDraft());
-  }, [pendingAttachments, buildCurrentDraft, persistComposerDraft]);
+    scheduleComposerDraft();
+  }, [pendingAttachments, scheduleComposerDraft]);
 
   /* 粘贴 / 拖拽图片·文件作为附件（与 FlopsWeb Chat.jsx 一致）。 */
   const fileDragDepthRef = useRef(0);
@@ -6042,11 +6048,11 @@ function ChatConversationPanel({
   );
 
   const canSend = useMemo(() => {
-    if (!session || loading || composerSnapshot.pendingRefCount > 0) return false;
+    if (!session || loading || composerStatus.hasPendingRefs) return false;
     const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
     if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
-    return Boolean(!composerSnapshot.isEmpty || hasReady);
-  }, [session, loading, pendingAttachments, composerSnapshot.isEmpty, composerSnapshot.pendingRefCount]);
+    return Boolean(!composerStatus.isEmpty || hasReady);
+  }, [session, loading, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs]);
 
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -6121,14 +6127,7 @@ function ChatConversationPanel({
     autoFollowRef.current = true;
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
-    setComposerSnapshot({
-      text: "",
-      skillSlug: null,
-      refKeys: [],
-      document: [{ type: "paragraph", children: [{ text: "" }] }],
-      isMultiline: false,
-      isEmpty: true,
-    });
+    setComposerStatus(EMPTY_COMPOSER_STATUS);
     setConversationDeleted(false);
     setV2ResumeRunId(null);
     v2ResumeInFlightRef.current = false;
@@ -8562,7 +8561,6 @@ function ChatConversationPanel({
         refDataByKeyRef.current = refs;
         latestComposerDocumentRef.current = draft.document;
         pendingAttachmentsForDraftRef.current = draft.attachments;
-        latestDraftRef.current = draft;
         replacePendingAttachments(draft.attachments);
         composerRef.current?.setDraftDocument?.(draft.document);
       })
@@ -8845,6 +8843,18 @@ function ChatConversationPanel({
 
   /* ===================== /B1 welcome chrome ===================== */
 
+  const openCocoderPortForward = useCallback(() => {
+    openPortForwardDialog({ initialDeviceIds: [...new Set(cocoderRoots.map((root) => root.deviceId).filter(Boolean))] });
+  }, [cocoderRoots]);
+  const cocoderPortIndicator = useMemo(() => <CocoderPortIndicator visible={isActive} />, [isActive]);
+  const cocoderTreeHeader = useMemo(() => (
+    <SidebarModeSwitcher
+      mode={chatLayoutMode}
+      onSelectMode={switchLeftPaneMode}
+      activeModes={activeLeftPaneModes}
+    />
+  ), [chatLayoutMode, switchLeftPaneMode, activeLeftPaneModes]);
+
   if (showWelcomeChrome) {
     return (
       <ConversationReferencesProvider api={conversationRefsApi}>
@@ -8866,7 +8876,6 @@ function ChatConversationPanel({
           <div className="composer-empty-row">
             <DesktopChatComposerPill
               composerRef={composerRef}
-              composerSnapshot={composerSnapshot}
               onComposerChange={handleComposerChange}
               onSubmit={stableSendForComposer}
               onComposerKeyDown={handleComposerKeyDown}
@@ -8887,7 +8896,7 @@ function ChatConversationPanel({
               onOpenCobrowser={handleOpenCobrowserFromComposer}
               onPasteText={onComposerPasteText}
               placeholder={
-                composerSnapshot.skillSlug ? "追加内容（可选）…" : "输入你的第一句话..."
+                composerStatus.hasSkill ? "追加内容（可选）…" : "输入你的第一句话..."
               }
               showStopButton={false}
               className="composer-centered"
@@ -9013,7 +9022,7 @@ function ChatConversationPanel({
               }
             />
           ) : cocoderVisible ? (
-            <CocoderFileTree
+            <MemoCocoderFileTree
               roots={cocoderRoots}
               session={session}
               sessionId={panelId}
@@ -9031,19 +9040,13 @@ function ChatConversationPanel({
               onInsertDirRef={insertCocoderDirRef}
               onInsertFileRef={insertCocoderFileRef}
               onRemoveRoot={removeCocoderRoot}
-              onOpenPortForward={() => openPortForwardDialog({ initialDeviceIds: [...new Set(cocoderRoots.map((root) => root.deviceId).filter(Boolean))] })}
+              onOpenPortForward={openCocoderPortForward}
               safeMode={cocoderSafeMode}
               onToggleSafeMode={toggleCocoderSafeMode}
               onOpenTerminal={openCocoderTerminal}
               onOpenGitGraph={openCocoderGitGraph}
               onOpenDiskLens={openCocoderDiskLens}
-              headerSlot={
-                <SidebarModeSwitcher
-                  mode={chatLayoutMode}
-                  onSelectMode={switchLeftPaneMode}
-                  activeModes={activeLeftPaneModes}
-                />
-              }
+              headerSlot={cocoderTreeHeader}
             />
           ) : (
             <LeftPaneSidebarPlaceholder
@@ -9222,7 +9225,7 @@ function ChatConversationPanel({
           data-cowriter-doc-kind={leftPaneWidthKind === "flowbase" ? "flowbase" : undefined}
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
-          <CocoderPane
+          <MemoCocoderPane
             paneActive={isActive}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
@@ -9251,8 +9254,8 @@ function ChatConversationPanel({
             onCloseFiles={closeCocoderFiles}
             onReorderFiles={reorderCocoderFiles}
             onRemoveRoot={removeCocoderRoot}
-            onOpenPortForward={() => openPortForwardDialog({ initialDeviceIds: [...new Set(cocoderRoots.map((root) => root.deviceId).filter(Boolean))] })}
-            endControls={<CocoderPortIndicator visible={isActive} />}
+            onOpenPortForward={openCocoderPortForward}
+            endControls={cocoderPortIndicator}
             onInsertSelectionRef={insertCocoderSelectionRef}
             mdDefaultView={cocoderMdDefaultView}
             onMdViewModeChange={handleCocoderMdViewModeChange}
@@ -9648,7 +9651,6 @@ function ChatConversationPanel({
                 />
                 <DesktopChatComposerPill
                   composerRef={composerRef}
-                  composerSnapshot={composerSnapshot}
                   onComposerChange={handleComposerChange}
                   onSubmit={stableSendForComposer}
                   onComposerKeyDown={handleComposerKeyDown}
@@ -9672,7 +9674,7 @@ function ChatConversationPanel({
                   onOpenCobrowser={disableLeftPane ? null : handleOpenCobrowserFromComposer}
                   onPasteText={onComposerPasteText}
                   placeholder={
-                    composerSnapshot.skillSlug ? "追加内容（可选）…" : "Type a message"
+                    composerStatus.hasSkill ? "追加内容（可选）…" : "Type a message"
                   }
                 />
               </div>

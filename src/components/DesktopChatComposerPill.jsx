@@ -15,6 +15,7 @@ import {
 
 const MIC_LONG_PRESS_MS = 200;
 const MIC_SLIDE_DEADZONE = 6;
+const EMPTY_COMPOSER_UI = { isEmpty: true, isMultiline: false, hasPendingRefs: false, slashQuery: null };
 
 /**
  * 桌面端 composer：与 FlopsWeb 对齐的 Slate 内联 ref/skill pill + 加号菜单 + 发送。
@@ -23,7 +24,6 @@ const MIC_SLIDE_DEADZONE = 6;
  */
 function DesktopChatComposerPill({
   composerRef,
-  composerSnapshot,
   onComposerChange,
   onSubmit,
   onComposerKeyDown,
@@ -52,19 +52,29 @@ function DesktopChatComposerPill({
 }) {
   const formRef = useRef(null);
   const textareaDisabledFinal = typeof textareaDisabled === "boolean" ? textareaDisabled : disabled;
-  const composerStacked = useComposerStackedForSlate({
-    isEmpty: composerSnapshot.isEmpty,
-    isMultiline: composerSnapshot.isMultiline,
-  });
-
-  const isEmpty = Boolean(composerSnapshot.isEmpty);
+  const [composerUi, setComposerUi] = useState(EMPTY_COMPOSER_UI);
+  const { isEmpty, isMultiline, hasPendingRefs, slashQuery } = composerUi;
+  const composerStacked = useComposerStackedForSlate({ isEmpty, isMultiline });
+  const handleComposerChange = useCallback((snapshot) => {
+    const { isEmpty, isMultiline, skillSlug, text } = snapshot;
+    const hasPendingRefs = snapshot.pendingRefCount > 0;
+    const slash = !skillSlug && text.startsWith("/")
+      ? text.split("\n", 1)[0].match(/^\/([^\s]*)$/)
+      : null;
+    const slashQuery = slash?.[1] ?? null;
+    setComposerUi(previous =>
+      previous.isEmpty === isEmpty && previous.isMultiline === isMultiline &&
+      previous.hasPendingRefs === hasPendingRefs && previous.slashQuery === slashQuery
+        ? previous
+        : { isEmpty, isMultiline, hasPendingRefs, slashQuery });
+    onComposerChange?.(snapshot);
+  }, [onComposerChange]);
 
   // -------------------- skill 斜杠菜单（与 FlopsWeb Chat.jsx 同源） --------------------
   // 输入首行 `/xxx` 触发下拉，懒加载 /api/global-skills（native + 用户全局），键盘/鼠标选中后
   // 经 composer.insertSkillPillFromSlash 插入 skill-pill（发送时序列化为 `/slug\n`）。
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   useEscClaim(slashMenuOpen);
-  const [slashQuery, setSlashQuery] = useState("");
   const [slashMenuActiveIdx, setSlashMenuActiveIdx] = useState(0);
   const [slashMenuSkills, setSlashMenuSkills] = useState([]);
   const [slashMenuLoading, setSlashMenuLoading] = useState(false);
@@ -100,15 +110,7 @@ function DesktopChatComposerPill({
 
   // 检测首行 `/xxx`：已有 skill-pill（skillSlug）时收起；否则据当前查询开合并更新过滤。
   useEffect(() => {
-    const snap = composerSnapshot || {};
-    if (snap.skillSlug) {
-      if (slashMenuOpen) setSlashMenuOpen(false);
-      return;
-    }
-    const firstLine = (snap.text || "").split("\n", 1)[0] || "";
-    const m = firstLine.match(/^\/([^\s]*)$/);
-    if (m) {
-      setSlashQuery(m[1]);
+    if (slashQuery !== null) {
       setSlashMenuActiveIdx(0);
       if (!slashMenuOpen) {
         setSlashMenuOpen(true);
@@ -117,10 +119,10 @@ function DesktopChatComposerPill({
     } else if (slashMenuOpen) {
       setSlashMenuOpen(false);
     }
-  }, [composerSnapshot, slashMenuOpen, loadSlashSkills]);
+  }, [slashQuery, slashMenuOpen, loadSlashSkills]);
 
   const slashMenuFiltered = useMemo(() => {
-    const q = slashQuery.toLowerCase().trim();
+    const q = slashQuery?.toLowerCase().trim();
     if (!q) return slashMenuSkills;
     return slashMenuSkills.filter(
       (s) =>
@@ -138,7 +140,6 @@ function DesktopChatComposerPill({
       if (!slug) return;
       composerRef.current?.insertSkillPillFromSlash(slug);
       setSlashMenuOpen(false);
-      setSlashQuery("");
       requestAnimationFrame(() => composerRef.current?.focus());
     },
     [composerRef],
@@ -586,7 +587,7 @@ function DesktopChatComposerPill({
             ref={composerRef}
             disabled={textareaDisabledFinal}
             placeholder={placeholder}
-            onChange={onComposerChange}
+            onChange={handleComposerChange}
             onSend={handleComposerSend}
             onKeyDown={handleComposerKeyDownWithSlash}
             onPasteText={onPasteText}
@@ -863,7 +864,7 @@ function DesktopChatComposerPill({
         <button
           type="button"
           onClick={isStopMode ? onStop : handleComposerSend}
-          disabled={isStopMode ? false : composerSnapshot.pendingRefCount > 0 || (loading ? isEmpty : !canSend)}
+          disabled={isStopMode ? false : hasPendingRefs || (loading ? isEmpty : !canSend)}
           className={`send-button${isStopMode ? " is-stop" : ""}`}
           aria-label={isStopMode ? "Stop" : "Send"}
         >
