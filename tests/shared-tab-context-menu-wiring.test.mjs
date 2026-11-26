@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
 const source = await readFile(new URL('../src/components/CobrowserPane.jsx', import.meta.url), 'utf8');
+const css = await readFile(new URL('../src/app.css', import.meta.url), 'utf8');
 
 test('shared chips use the common tab menu rather than a replacement menu', () => {
   assert.match(source, /setTabMenu\(\{ shared, placement:/);
@@ -34,6 +35,19 @@ test('shared menu retains legacy actions and lists instance close buttons in the
   // window, instead of inventing a shared-id reference understood by no agent.
   assert.match(source, /tab\?\.sharedTabId === tabMenu\.shared\.shared_tab_id/);
   assert.match(source, /insertTabRef\(localTab\)/);
+});
+
+test('per-device close rows stay single-line, bounded and independently closable', () => {
+  const submenuStart = css.indexOf('.webpage-header-subtab-dropdown.cobrowser-tab-ctx-dropdown__submenu {');
+  const submenuEnd = css.indexOf('}', submenuStart);
+  const submenuRule = css.slice(submenuStart, submenuEnd);
+  assert.match(submenuRule, /width: max-content/);
+  assert.match(submenuRule, /max-width: min\(320px, calc\(100vw - 16px\)\)/);
+  const rowStart = css.lastIndexOf('.cobrowser-instance-close-row{');
+  const rowRules = css.slice(rowStart, css.indexOf('.cobrowser-port-forward-indicator', rowStart));
+  assert.match(rowRules, /border-radius:5px/);
+  assert.match(rowRules, />span\{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/);
+  assert.match(rowRules, /__button\{display:grid;place-items:center;flex:0 0 24px/);
 });
 
 test('per-device instance close is authorized, generation-scoped, and reaps only its target', () => {

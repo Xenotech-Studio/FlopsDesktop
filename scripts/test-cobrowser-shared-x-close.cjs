@@ -52,6 +52,9 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
     if (url.pathname === '/api/local_executor/devices') {
       data.devices = ['v2-a', 'v2-b'].map((device_id) => ({
         device_id,
+        name: device_id === 'v2-a'
+          ? 'Steven的主MacBookPro'
+          : 'Windows工作站-这是一个用于验证极长设备名称不会挤掉关闭按钮的名字',
         online: true,
         capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'],
       }));
@@ -295,6 +298,16 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
     await cmd('env.identify', { executorId, serverBaseUrl: base, accessToken: 'isolated' });
     await shell.loadFile(path.join(profile, 'pane.html'), { query: { v2Client: executorId } });
     const js = (code) => shell.webContents.executeJavaScript(code);
+    const forceHover = async (selector) => {
+      const dbg = shell.webContents.debugger;
+      if (!dbg.isAttached()) dbg.attach('1.3');
+      await dbg.sendCommand('DOM.enable');
+      await dbg.sendCommand('CSS.enable');
+      const { root: documentNode } = await dbg.sendCommand('DOM.getDocument');
+      const { nodeId } = await dbg.sendCommand('DOM.querySelector', { nodeId: documentNode.nodeId, selector });
+      assert.ok(nodeId, `hover target exists: ${selector}`);
+      await dbg.sendCommand('CSS.forcePseudoState', { nodeId, forcedPseudoClasses: ['hover'] });
+    };
     const report = (phase, extra = {}) => fetch(`${base}/probe/report`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -327,6 +340,58 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
     });
     await report('boot');
     await until(async () => { const s = await status(); return s.reports['v2-a:boot'] && s.reports['v2-b:boot']; });
+
+    // The per-device close submenu is the only menu in scope here. Its name
+    // column is one line, grows naturally up to a viewport-bounded cap, then
+    // ellipsizes while the independent close button remains visible/clickable.
+    // Capture real light/dark hover pixels plus a narrow-window layout.
+    if (executorId === 'v2-a') {
+      await js(`(()=>{const target=document.querySelector('[data-cobrowser-tab="${t2}"]');target.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:40,button:2}));return true})()`);
+      await until(() => js(`!!document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn')`));
+      await js(`document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn').click()`);
+      await until(() => js(`document.querySelectorAll('#cobrowser-tab-close-submenu .cobrowser-instance-close-row').length===2`));
+      const assertRows = async (expectEllipsis) => {
+        const metrics = await js(`(()=>{const menu=document.querySelector('#cobrowser-tab-close-submenu');const rows=[...menu.querySelectorAll('.cobrowser-instance-close-row')];return{menu:{left:menu.getBoundingClientRect().left,right:menu.getBoundingClientRect().right,width:menu.getBoundingClientRect().width},rows:rows.map(row=>{const label=row.querySelector('span'),button=row.querySelector('button'),r=row.getBoundingClientRect(),l=label.getBoundingClientRect(),b=button.getBoundingClientRect(),s=getComputedStyle(label),rs=getComputedStyle(row);return{text:label.textContent,rowHeight:r.height,labelHeight:l.height,labelClient:label.clientWidth,labelScroll:label.scrollWidth,whiteSpace:s.whiteSpace,overflow:s.overflow,textOverflow:s.textOverflow,borderRadius:rs.borderRadius,button:{left:b.left,right:b.right,width:b.width,height:b.height,pointerEvents:getComputedStyle(button).pointerEvents,disabled:button.disabled},inside:b.left>=r.left&&b.right<=r.right&&b.right<=menu.getBoundingClientRect().right}})}})()`);
+        assert.equal(metrics.rows.length, 2);
+        for (const row of metrics.rows) {
+          assert.equal(row.whiteSpace, 'nowrap');
+          assert.equal(row.overflow, 'hidden');
+          assert.equal(row.textOverflow, 'ellipsis');
+          assert.equal(row.borderRadius, '5px');
+          assert.ok(row.labelHeight < row.rowHeight, 'device label stays on one line');
+          assert.deepEqual([row.button.width, row.button.height, row.button.disabled, row.inside], [24, 24, false, true]);
+          assert.notEqual(row.button.pointerEvents, 'none');
+        }
+        assert.equal(metrics.rows[0].text, '本机（Steven的主MacBookPro）');
+        assert.ok(!expectEllipsis || metrics.rows.some((row) => row.labelScroll > row.labelClient), 'long name is measurably ellipsized');
+        return metrics;
+      };
+      await assertRows(true);
+      for (const [theme, index] of [['light', 0], ['dark', 1]]) {
+        await js(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
+        await forceHover(`#cobrowser-tab-close-submenu .cobrowser-instance-close-row:nth-child(${index + 1})`);
+        await wait(80);
+        fs.writeFileSync(path.join(profile, `device-close-${theme}-${index === 0 ? 'first' : 'last'}-hover.png`), (await shell.webContents.capturePage()).toPNG());
+      }
+      await js(`delete document.documentElement.dataset.theme;document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn')?.click()`);
+      await until(() => js(`!document.querySelector('#cobrowser-tab-close-submenu')`));
+      shell.setSize(260, 420);
+      await wait(120);
+      await js(`(()=>{const target=document.querySelector('[data-cobrowser-tab="${t2}"]');target.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:40,button:2}));return true})()`);
+      await until(() => js(`!!document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn')`));
+      await js(`document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn').click()`);
+      await until(() => js(`document.querySelectorAll('#cobrowser-tab-close-submenu .cobrowser-instance-close-row').length===2`));
+      await wait(150);
+      const narrow = await assertRows(true);
+      assert.ok(narrow.menu.width <= 244, 'submenu remains inside a 260px viewport');
+      fs.writeFileSync(path.join(profile, 'device-close-narrow.png'), (await shell.webContents.capturePage()).toPNG());
+      await js(`document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn')?.click()`);
+      await until(() => js(`!document.querySelector('#cobrowser-tab-close-submenu')`));
+      shell.setSize(1100, 650);
+      await report('device-menu-layout', { narrowWidth: narrow.menu.width });
+    } else {
+      await until(async () => (await status()).reports['v2-a:device-menu-layout']);
+    }
 
     // Case 1: Click × on multi-instance active tab T2 -> no confirmation modal,
     // deletes ONLY T2 on both devices, falls back to left neighbor T1.
