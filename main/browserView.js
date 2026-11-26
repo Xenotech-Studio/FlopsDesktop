@@ -8178,9 +8178,13 @@ async function runCommand(command, a, gkey, ctx) {
       legacy.sharedTabId = tabId;
       legacy.sharedGeneration = generation;
       legacy.instanceId = String(a.instanceId || "");
-      attachWindowToConv(gkey, legacy.id, { active: true, origin: ctx.origin });
+      // Re-labelling a live entity is not a presentation gesture: migrating
+      // several v1 tabs must not leave the last one in front.  Report whether
+      // it is the presented tab so the server can carry its highlight over to
+      // an unselected workspace (see server _cobrowser_adopt_legacy_shared_instance).
+      attachWindowToConv(gkey, legacy.id, { active: false, origin: ctx.origin });
       broadcastConvState(gkey);
-      return { ok: true, id: legacy.id, ...convWindowsPayload(conv) };
+      return { ok: true, id: legacy.id, presented: conv.activeWindowId === legacy.id, ...convWindowsPayload(conv) };
     }
     // Agent-facing v2 lifecycle.  The selected executor is this process;
     // server metadata remains authoritative and the server still performs the

@@ -2144,11 +2144,17 @@ function OrdinaryCobrowserPane({
       setSharedChoice(null);
       await fetchSharedTabs();
       // Deleting the selected shared chip is the sole case that may move
-      // focus.  Rebase against the server's delete revision so a delayed
-      // pre-delete inbox event cannot restore the tombstoned identity.
-      if (!job.cancelled && fallback?.sharedTabId) {
+      // focus.  The server moves the selection to the left-first shared
+      // neighbour in the delete transaction itself, whoever deletes; writing
+      // it again here would only race other devices' explicit choices.  This
+      // rail's fallback applies only when the server selected nothing (no
+      // shared neighbour, or an older server).  Rebase against the server's
+      // delete revision so a delayed pre-delete inbox event cannot restore
+      // the tombstoned identity.
+      const serverMovedSelection = !!finalSelection?.shared_tab_id;
+      if (!job.cancelled && !serverMovedSelection && fallback?.sharedTabId) {
         updateSharedSelection(fallback.sharedTabId, Number(finalSelection?.revision || 0));
-      } else if (!job.cancelled && fallback) {
+      } else if (!job.cancelled && !serverMovedSelection && fallback) {
         onTabClick(fallback);
       }
       return !job.cancelled;
