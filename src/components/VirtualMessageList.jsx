@@ -109,6 +109,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   streamBlocks,
   liveInjections,
   streamStatusLabel,
+  autoCompacting,
   assistantBubbleName,
   editingUserAfterIndex,
   setEditingUserAfterIndex,
@@ -170,6 +171,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     }
     return acc;
   }, [messages]);
+
+  const compactionPlaceholder = autoCompacting ? (
+    <div className="assistant-text-block" role="status">
+      <MarkdownContent deferredMarkdown={false} text="Compressing Context ..." />
+    </div>
+  ) : null;
 
   const virtualRows = useMemo(() => {
     if (conversationFetchLoading) return [];
@@ -764,7 +771,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           )}
           {pinContinueStream ? (
             <div className="assistant-continue-stream" aria-live="polite">
-              {streamBlocksForRender.length > 0 ? (
+              {streamBlocksForRender.length > 0 || compactionPlaceholder ? (
                 <div className="tool-cards-wrap">
                   {streamBlocksForRender.map((block, blockIdx) =>
                     renderCallBlock({ role: 'assistant', blocks: currentAssistantBlocks }, streamBlocksForRender,
@@ -782,6 +789,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       block.llm_call ? e => openMenuAt(e, { role: 'assistant', blocks: currentAssistantBlocks, _llmCallId: block.llm_call.id }) : undefined,
                     ),
                   )}
+                  {compactionPlaceholder}
                 </div>
               ) : (
                 <div className="assistant-text-block assistant-continue-hint">
@@ -888,10 +896,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
             <div className="bubble assistant-bubble">
               {!streamIsResumeContinuation ? (
                 <span className="bubble-role">
-                  {assistantBubbleName} ({streamStatusLabel})
+                  {assistantBubbleName}{streamStatusLabel ? ` (${streamStatusLabel})` : null}
                 </span>
               ) : null}
-              {streamBlocksForRender.length > 0 ? (
+              {streamBlocksForRender.length > 0 || compactionPlaceholder ? (
                 <div className="tool-cards-wrap">
                   {streamBlocksForRender.map((block, blockIdx) =>
                     renderCallBlock({ role: 'assistant', blocks: currentAssistantBlocks }, streamBlocksForRender,
@@ -909,6 +917,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       block.llm_call ? e => openMenuAt(e, { role: 'assistant', blocks: currentAssistantBlocks, _llmCallId: block.llm_call.id }) : undefined,
                     ),
                   )}
+                  {compactionPlaceholder}
                 </div>
               ) : (
                 <div className="assistant-text-block">

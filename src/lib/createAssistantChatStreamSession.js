@@ -62,6 +62,7 @@ export function createAssistantChatStreamSession({
   onContextUsageEvent,
   onContextUsageHistory,
   onContextUsageEnd,
+  onCompactionActivity,
   contextUsageRunId = null,
   /** SSE history_revision：持久化消息被服务端修订，需与 GET 会话对齐（流式中勿清块） */
   onHistoryRevision,
@@ -85,6 +86,17 @@ export function createAssistantChatStreamSession({
   onTextDelta,
 }) {
   const activityToken = {};
+  let compactionRunning = false;
+  let compactionHeartbeatTimer = null;
+  const setCompactionRunning = (running) => {
+    clearTimeout(compactionHeartbeatTimer);
+    compactionHeartbeatTimer = running
+      ? setTimeout(() => setCompactionRunning(false), 2500)
+      : null;
+    if (compactionRunning === running) return;
+    compactionRunning = running;
+    onCompactionActivity?.(activityId, activityToken, running);
+  };
   let activityId = panelId;
   let activityRun = '';
   const activity = (type, rid = activityRun) => onStreamingChange?.(activityId, type !== 'done' && type !== 'release', { type, token: activityToken, runId: rid });
@@ -121,6 +133,7 @@ export function createAssistantChatStreamSession({
    *  （调用方紧接着会自己把 React state 清空/换成最终态，迟到的 flush 绝不能再覆盖回去）。 */
   const cancelPendingSync = () => {
     if (!disposed) activity('release');
+    setCompactionRunning(false);
     if (flushHandle != null) {
       cancelRaf(flushHandle);
       flushHandle = null;
@@ -285,6 +298,16 @@ export function createAssistantChatStreamSession({
 
   function onEvent(eventPayload) {
     if (disposed) return;
+    if (eventPayload.type === "context_compaction_activity") {
+      if (!streamDone && !suspendedAwaitingUser && typeof eventPayload.running === "boolean") {
+        setCompactionRunning(eventPayload.running);
+      }
+      return;
+    }
+    if (eventPayload.error || eventPayload.done === true
+        || ["error", "cancelled", "suspended_awaiting_user", "v2_reload_pending"].includes(eventPayload.type)) {
+      setCompactionRunning(false);
+    }
     const identity = eventPayload?.llm_call;
     if (identity && typeof identity.request_id === 'string' && identity.request_id
         && typeof identity.run_id === 'string' && identity.run_id
@@ -829,6 +852,7 @@ export function createAssistantChatStreamSession({
 
   return {
     onEvent,
+    onDisconnect: () => setCompactionRunning(false),
     async applyStopDocSnapshot() {
       if (stopDocSavePromise) {
         const snapshotId = await stopDocSavePromise;

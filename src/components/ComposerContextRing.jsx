@@ -6,7 +6,7 @@ import React from "react";
  */
 const VB = 16;
 
-export default function ComposerContextRing({ percent }) {
+export default function ComposerContextRing({ percent, compacting = false }) {
   const known = typeof percent === "number" && Number.isFinite(percent);
   const p = known ? Math.min(100, Math.max(0, percent)) : 0;
   const stroke = 2;
@@ -25,7 +25,16 @@ export default function ComposerContextRing({ percent }) {
       aria-hidden
     >
       <circle className="composer-context-ring-track" cx={cx} cy={cy} r={r} fill="none" strokeWidth={stroke} />
-      {known ? <circle
+      {compacting ? <circle
+        className="composer-context-ring-progress composer-context-ring-activity"
+        cx={cx}
+        cy={cy}
+        r={r}
+        fill="none"
+        strokeWidth={stroke}
+        strokeLinecap="round"
+        strokeDasharray="9 13 3 19"
+      /> : known ? <circle
         className="composer-context-ring-progress"
         cx={cx}
         cy={cy}

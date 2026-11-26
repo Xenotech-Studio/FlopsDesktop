@@ -42,6 +42,7 @@ function arePropsEqual(prev, next) {
     prev.nonVirtual === next.nonVirtual &&
     prev.loading === next.loading &&
     prev.streamingText === next.streamingText &&
+    prev.autoCompacting === next.autoCompacting &&
     prev.streamBlocksForUi === next.streamBlocksForUi &&
     prev.liveInjections === next.liveInjections &&
     prev.streamStatus === next.streamStatus &&
@@ -95,6 +96,7 @@ function ChatConversationMessagesInner({
   nonVirtual,
   loading,
   streamingText,
+  autoCompacting,
   streamBlocksForUi,
   liveInjections,
   streamStatus,
@@ -134,15 +136,15 @@ function ChatConversationMessagesInner({
 }) {
   const streamBlocksEffective = useMemo(() => {
     if (streamBlocksForUi.length > 0) return streamBlocksForUi;
-    if (streamingText) return mergeDocumentBlocks([{ type: "text", content: streamingText }]);
+    if (!autoCompacting && streamingText) return mergeDocumentBlocks([{ type: "text", content: streamingText }]);
     return [];
-  }, [streamBlocksForUi, streamingText]);
+  }, [streamBlocksForUi, streamingText, autoCompacting]);
 
   const currentAssistantEffective = useMemo(() => {
     if (currentAssistantBlocks && currentAssistantBlocks.length > 0) return currentAssistantBlocks;
-    if (streamingText) return [{ type: "text", content: streamingText }];
+    if (!autoCompacting && streamingText) return [{ type: "text", content: streamingText }];
     return [];
-  }, [currentAssistantBlocks, streamingText]);
+  }, [currentAssistantBlocks, streamingText, autoCompacting]);
 
   const streamStatusLabel = useMemo(() => {
     if (streamStatus === "thinking") return "thinking";
@@ -411,7 +413,8 @@ function ChatConversationMessagesInner({
           currentAssistantBlocks={withoutPersistedInjections(currentAssistantEffective, messages)}
           streamBlocks={withoutPersistedInjections(streamBlocksEffective, messages)}
           liveInjections={liveInjections}
-          streamStatusLabel={streamStatusLabel}
+          streamStatusLabel={autoCompacting ? null : streamStatusLabel}
+          autoCompacting={autoCompacting}
           assistantBubbleName="Flops"
           editingUserAfterIndex={editingUserAfterIndex}
           setEditingUserAfterIndex={setEditingUserAfterIndex}

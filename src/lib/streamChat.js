@@ -270,7 +270,12 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, s
           } else {
             replayFrom += 1;
           }
-          onEvent(parsed);
+          // A historical start can outlive its worker after a server reload.
+          // Resumed subscriptions render activity only from live heartbeats.
+          if (!(payload.subscribe_only && parsed.type === "context_compaction_activity"
+              && parsed.running === true && !Number.isFinite(parsed._replay_from))) {
+            onEvent(parsed);
+          }
           // 流终结判定：done:true，或本轮挂起等用户（suspended_awaiting_user）。后者 server 不一定
           // 附带 done:true——run 已 parked 等用户输入，再不会有新输出，但 SSE 会被服务端关闭。若不在此
           // 收口，loop 会把它当"断线"反复 reconnect（每次都 subscribe_only 重放同一挂起态 → 重跑
@@ -289,6 +294,7 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, s
       console.warn(`[chat_v2 desktop] reconnect fetch failed (attempt ${reconnectAttempt}):`, err?.message || err);
     }
     if (signal?.aborted || completed) return;
+    init?.onDisconnect?.();
     if (reconnectAttempt >= CHAT_V2_RECONNECT_MAX) {
       throw new Error("chat_v2 订阅重连次数已达上限");
     }

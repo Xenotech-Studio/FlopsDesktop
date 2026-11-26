@@ -2561,6 +2561,18 @@ button.context-ring-extreme-btn--disabled {
   stroke: #737373;
 }
 
+.composer-context-ring-activity {
+  transform-origin: center;
+  animation: context-ring-compact-spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-context-ring-activity,
+  .context-ring-compact-spinner {
+    animation: none;
+  }
+}
+
 .chat-composer-wrap .chat-composer-model-agent-row > .model-row {
   width: auto;
   max-width: 100%;

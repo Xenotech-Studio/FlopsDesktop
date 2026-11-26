@@ -934,11 +934,18 @@ function ChatConversationPanel({
   }, [session?.device_id, conversationDefaultDeviceId, recentMentionedDeviceId]);
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
+  const [automaticCompaction, setAutomaticCompaction] = useState(null);
+  const onCompactionActivity = useCallback((conversationId, token, running) => {
+    setAutomaticCompaction((current) => running
+      ? { conversationId, token }
+      : current?.token === token ? null : current);
+  }, []);
   const [manualCompactByConv, setManualCompactByConv] = useState({});
   const [manualCompactCapabilitiesByConv, setManualCompactCapabilitiesByConv] = useState({});
   const [manualCompactMonitorNonce, setManualCompactMonitorNonce] = useState(0);
   const [locatingContextCompress, setLocatingContextCompress] = useState(false);
   const manualCompactInflightRef = useRef(new Set());
+  const manualCompactStatusEpochRef = useRef(new Map());
   const activePanelIdForCompactRef = useRef(panelId);
   activePanelIdForCompactRef.current = panelId;
   const activeSummaryIdForCompactRef = useRef(activeContextSummaryId);
@@ -5511,6 +5518,9 @@ function ChatConversationPanel({
     }
     let disposed = false;
     let timer = null;
+    const statusEpoch = manualCompactStatusEpochRef.current.get(cid);
+    const isStale = () => disposed || statusEpoch !== manualCompactStatusEpochRef.current.get(cid)
+      || manualCompactInflightRef.current.has(cid);
 
     const applyStatus = (payload) => {
       const capability = readManualCompactionCapability(payload);
@@ -5518,7 +5528,9 @@ function ChatConversationPanel({
         prev[cid]?.extreme === capability.extreme ? prev : { ...prev, [cid]: capability }
       ));
       payload = normalizeManualCompactionStatusPayload(payload, cid);
-      const next = manualCompactionStatusForUi(payload);
+      const next = payload?.trigger_kind === "automatic" && payload?.status === "running"
+        ? null
+        : manualCompactionStatusForUi(payload);
       setManualCompactByConv((prev) => {
         if (disposed) return prev;
         if (next) return { ...prev, [cid]: next };
@@ -5531,6 +5543,7 @@ function ChatConversationPanel({
     };
 
     const readStatus = async () => {
+      if (isStale()) return;
       try {
         let payload = null;
         if (typeof coreApi.getCompactionStatus === "function") {
@@ -5548,7 +5561,7 @@ function ChatConversationPanel({
           throw new Error("桌面核心服务未就绪");
         }
         payload = normalizeManualCompactionStatusPayload(payload, cid);
-        if (disposed) return;
+        if (isStale()) return;
         const next = applyStatus(payload);
         if (next?.state === "running") {
           timer = window.setTimeout(readStatus, 1500);
@@ -5559,7 +5572,7 @@ function ChatConversationPanel({
           typeof coreApi.getConversationMeta === "function"
         ) {
           const metaResult = await coreApi.getConversationMeta(cid);
-          if (disposed) return;
+          if (isStale()) return;
           const conv = metaResult?.conversation;
           if (conv && typeof conv === "object") {
             setActiveContextSummaryId(
@@ -5572,7 +5585,7 @@ function ChatConversationPanel({
           }
         }
       } catch (err) {
-        if (disposed) return;
+        if (isStale()) return;
         applyStatus({
           status: "unknown",
           message: String(err?.message || "暂时无法确认压缩状态，请稍后刷新。"),
@@ -5595,13 +5608,24 @@ function ChatConversationPanel({
     acceptContextUsageGet,
   ]);
 
+  const autoCompacting = Boolean(isActive && loading && automaticCompaction
+    && automaticCompaction.conversationId === panelId);
   const manualCompactControl = useMemo(() => {
     const cid = String(panelId || "").trim();
     if (!cid) {
       return { canCompact: false, disabledReason: "尚未创建对话，暂无可压缩内容" };
     }
-    if (bootLoading || conversationDeleted) {
+    if (conversationDeleted) {
+      return { canCompact: false, disabledReason: "对话已删除" };
+    }
+    if (bootLoading) {
       return { canCompact: false, disabledReason: "对话加载中，请稍候" };
+    }
+    if (!coreApi?.compactConversation && !coreApi?.runtimeBaseUrl) {
+      return { canCompact: false, disabledReason: "桌面核心服务未就绪" };
+    }
+    if (autoCompacting || manualCompactByConv[cid]?.state === "running") {
+      return { canCompact: false, disabledReason: "当前对话正在压缩中，请稍候" };
     }
     const runBusy = Boolean(
       loading ||
@@ -5627,11 +5651,14 @@ function ChatConversationPanel({
     panelId,
     bootLoading,
     conversationDeleted,
+    coreApi,
     loading,
     streamingText,
     streamStatus,
     currentAssistantBlocks,
     v2ResumeRunId,
+    autoCompacting,
+    manualCompactByConv,
     messageWindowMeta,
     rawServerMessages,
     messages.length,
@@ -5645,6 +5672,7 @@ function ChatConversationPanel({
     const clientRequestId = extreme ? createManualCompactionRequestId() : "";
     if (manualCompactInflightRef.current.has(cid)) return;
     manualCompactInflightRef.current.add(cid);
+    manualCompactStatusEpochRef.current.set(cid, {});
     setManualCompactByConv((prev) => ({
       ...prev,
       [cid]: { state: "running", message: "正在压缩当前对话上下文…" },
@@ -6471,6 +6499,7 @@ function ChatConversationPanel({
         onContextUsageEvent: contextUsage.acceptEvent,
         onContextUsageHistory: contextUsage.history,
         onContextUsageEnd: contextUsage.finish,
+        onCompactionActivity,
         contextUsageRunId: v2ResumeRunId,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
@@ -6493,7 +6522,7 @@ function ChatConversationPanel({
         // 流自然结束 / 重连耗尽时由 streamChatV2SubscribeLoop 内部正常返回或抛出，统一在 catch 静默兜底。
         await streamChatV2SubscribeLoop(
           coreApi.runtimeBaseUrl,
-          { conversation_id: panelId, run_id: v2ResumeRunId },
+          { conversation_id: panelId, run_id: v2ResumeRunId, onDisconnect: session.onDisconnect },
           session.onEvent,
           ac.signal,
         );
@@ -7201,6 +7230,7 @@ function ChatConversationPanel({
         onContextUsageEvent: contextUsage.acceptEvent,
         onContextUsageHistory: contextUsage.history,
         onContextUsageEnd: contextUsage.finish,
+        onCompactionActivity,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
@@ -7240,6 +7270,7 @@ function ChatConversationPanel({
         streamChatV2SubscribeLoop(
           coreApi.runtimeBaseUrl,
           {
+            onDisconnect: session.onDisconnect,
             ...(sendingFromWelcome ? {} : { conversation_id: panelId }),
             initialPayload: {
               client_msg_id: clientMessageId,
@@ -7474,6 +7505,7 @@ function ChatConversationPanel({
         onContextUsageEvent: contextUsage.acceptEvent,
         onContextUsageHistory: contextUsage.history,
         onContextUsageEnd: contextUsage.finish,
+        onCompactionActivity,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
@@ -7487,6 +7519,7 @@ function ChatConversationPanel({
           coreApi.runtimeBaseUrl,
           {
             conversation_id: panelId,
+            onDisconnect: session.onDisconnect,
             initialPayload: regenerateRequestBody(request, confirmNonLatestRegenerate),
           },
           session.onEvent,
@@ -7609,6 +7642,7 @@ function ChatConversationPanel({
         onContextUsageEvent: contextUsage.acceptEvent,
         onContextUsageHistory: contextUsage.history,
         onContextUsageEnd: contextUsage.finish,
+        onCompactionActivity,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
@@ -7629,6 +7663,7 @@ function ChatConversationPanel({
             // 把本地（仍带打断文案的旧 messages）替换成 server 真相，再叠流式 CCCC，避免流结束 hydrate
             // 时本地与 canonical 错位导致旧消息被当作截断/越窗而消失。不带 truncateForActiveV2（=web
             // skipActiveRunTruncate:true）：此刻 active run 的打断 partial 要保留显示，等 SSE replay 续填。
+            onDisconnect: session.onDisconnect,
             onConnected: () => hydrateFromServerConversation(),
           },
           session.onEvent,
@@ -9487,6 +9522,7 @@ function ChatConversationPanel({
               nonVirtual={USE_NON_VIRTUAL}
               loading={loading}
               streamingText={streamingText}
+              autoCompacting={autoCompacting}
               streamBlocksForUi={streamBlocksForUi}
               streamStatus={streamStatus}
               rawServerMessages={rawServerMessages}
@@ -9747,6 +9783,7 @@ function ChatConversationPanel({
                         canCompact={manualCompactControl.canCompact}
                         disabledReason={manualCompactControl.disabledReason}
                         compactStatus={panelId ? manualCompactByConv[panelId] || null : null}
+                        autoCompacting={autoCompacting}
                         onCompactNow={handleManualCompact}
                         canExtremeCompact={Boolean(
                           manualCompactControl.canCompact && panelId && manualCompactCapabilitiesByConv[panelId]?.extreme

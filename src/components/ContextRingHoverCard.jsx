@@ -44,6 +44,7 @@ export default function ContextRingHoverCard({
   canCompact = false,
   disabledReason = "",
   compactStatus = null,
+  autoCompacting = false,
   onCompactNow,
   canExtremeCompact = false,
   extremeDisabledReason = "当前服务端尚未支持极致压缩",
@@ -62,7 +63,8 @@ export default function ContextRingHoverCard({
   const pointerInsideRef = useRef(false);
   const suppressFocusOpenRef = useRef(false);
 
-  const isCompacting = compactStatus?.state === "running";
+  const isCompacting = autoCompacting || compactStatus?.state === "running";
+  const compactingReason = "当前对话正在压缩中，请稍候";
   const isButtonDisabled = !canCompact || isCompacting || typeof onCompactNow !== "function";
   const isExtremeDisabled = !canExtremeCompact || isCompacting || typeof onExtremeCompact !== "function";
   const clickableTrigger = Boolean(scrollable && typeof onScrollToSummary === "function");
@@ -294,7 +296,7 @@ export default function ContextRingHoverCard({
 
   let statusText = "";
   let statusTone = "muted";
-  const showSummaryAtStatusPosition = compactStatus?.state === "compacted";
+  const showSummaryAtStatusPosition = !isCompacting && compactStatus?.state === "compacted";
   if (isCompacting) {
     statusText = compactStatus?.message || "正在压缩当前对话上下文…";
     statusTone = "running";
@@ -329,8 +331,8 @@ export default function ContextRingHoverCard({
         title={clickableTrigger ? "点击滚动到摘要位置" : undefined}
       >
         <span className="chat-composer-context-ring-pack">
-          <span className="chat-composer-context-ring-sr-only">{ariaLabel}</span>
-          <ComposerContextRing percent={ringPercent} />
+          <span className="chat-composer-context-ring-sr-only">{isCompacting ? `${ariaLabel} · 正在压缩` : ariaLabel}</span>
+          <ComposerContextRing percent={ringPercent} compacting={isCompacting} />
         </span>
       </span>
       {open && panelStyle && typeof document !== "undefined"
@@ -401,6 +403,7 @@ export default function ContextRingHoverCard({
                         isButtonDisabled ? " context-ring-compact-btn--disabled" : ""
                       }${isCompacting ? " context-ring-compact-btn--busy" : ""}`}
                       aria-disabled={isButtonDisabled}
+                      title={isButtonDisabled ? (isCompacting ? compactingReason : disabledReason) : undefined}
                       onClick={handleCompactButtonClick}
                       onKeyDown={handleCompactButtonKeyDown}
                     >
@@ -430,7 +433,7 @@ export default function ContextRingHoverCard({
                           role="menuitem"
                           className={`context-ring-extreme-btn${isExtremeDisabled ? " context-ring-extreme-btn--disabled" : ""}`}
                           aria-disabled={isExtremeDisabled}
-                          title={isExtremeDisabled ? extremeDisabledReason : undefined}
+                          title={isExtremeDisabled ? (isCompacting ? compactingReason : extremeDisabledReason) : undefined}
                           onClick={handleExtremeClick}
                         >
                           极致压缩
