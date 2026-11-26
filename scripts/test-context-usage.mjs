@@ -13,7 +13,7 @@ test('500K model window, direct current usage, reanchor and wire estimate never 
   store.accept('conversation:a', raw());
   assert.equal(meter(store.read('conversation:a')).ringPercent, 40);
   assert.equal(meter(store.read('conversation:a')).hoverDetail,
-    '上下文：200 K tokens\n模型窗口：500 K tokens\n占用率：40%');
+    '上下文：约 200 K tokens（估算）\n模型窗口：500 K tokens\n占用率：约 40%');
   store.accept('conversation:a', raw({ current_tokens: 220000, last_input: { tokens: 210000, model_id: 'owner:siwc/model' }, estimated_added_tokens: 10000, as_of: 101 }));
   assert.equal(meter(store.read('conversation:a')).currentTokens, 220000);
   store.accept('conversation:a', raw({ basis: 'wire_estimate', current_tokens: 230000, as_of: 102, output_tokens: 999999 }));
@@ -23,9 +23,9 @@ test('500K model window, direct current usage, reanchor and wire estimate never 
 
 test('popup token counts use compact units without a rounded 1000 K boundary', () => {
   const detail = currentTokens => meter({ raw: raw({ basis: 'wire_estimate', current_tokens: currentTokens }) }).hoverDetail;
-  assert.match(detail(999), /上下文：999 tokens/);
-  assert.match(detail(230728), /上下文：230\.7 K tokens/);
-  assert.match(detail(999999), /上下文：1 M tokens/);
+  assert.match(detail(999), /上下文：约 999 tokens/);
+  assert.match(detail(230728), /上下文：约 230\.7 K tokens/);
+  assert.match(detail(999999), /上下文：约 1 M tokens/);
   assert.doesNotMatch(detail(999999), /1000 K/);
   const millionWindow = contextUsageMeter({ raw: raw() }, 'owner:siwc/model', {
     model_context_window_info: {
@@ -124,4 +124,37 @@ test('GET history boundary prevents later stale SSE from reviving pre-compressio
   assert.equal(meter(store.read('conversation:a')).ringPercent, null);
   store.event({ conversation_id: 'conversation:a', context_usage: raw({ as_of: 102, history_boundary: { history_revision: 2 } }) });
   assert.equal(meter(store.read('conversation:a')).ringPercent, 40);
+});
+
+test('partial display, measured, estimated and unavailable remain separate and invalidate safely', () => {
+  const partial = raw({ current_tokens: null, basis: 'unknown', reason: 'final_wire_unavailable',
+    display_estimate: { version: 1, kind: 'partial', source: 'text_tools_projection', tokens: 100000, omitted: { image: 1, audio: 2 } } });
+  const view = meter({ raw: partial });
+  assert.equal(view.currentTokens, null);
+  assert.equal(view.displayTokens, 100000);
+  assert.equal(view.quality, 'partial');
+  assert.match(view.hoverDetail, /约 100 K tokens（部分估算）/);
+  assert.match(view.hoverDetail, /约 20%（仅已计入部分）/);
+  assert.match(view.hoverDetail, /未计入：图片 1 项、音频 2 项/);
+  for (const reason of ['history_changed', 'stream_ended', 'unknown']) {
+    assert.equal(meter({ raw: partial, invalidReason: reason }).displayTokens, null);
+  }
+  assert.equal(contextUsageMeter({ raw: partial }, 'other').displayTokens, null);
+  assert.equal(contextUsageMeter({ raw: partial }, partial.model_id, { model_context_window_info: { [partial.model_id]: { tokens: 1000000 } } }).displayTokens, null);
+  assert.equal(meter({ raw: raw({ estimated: false, estimated_added_tokens: 0 }) }).quality, 'measured');
+  assert.equal(meter({ raw: raw() }).quality, 'estimated');
+  assert.equal(meter({ raw: { ...partial, display_estimate: null } }).quality, 'unknown');
+  assert.equal(meter({ raw: { ...partial, display_estimate: { ...partial.display_estimate, tokens: -1 } } }).quality, 'unknown');
+});
+
+test('real isolated Desktop HTTP response renders partial usage', { skip: !process.env.FLOPS_PARTIAL_USAGE_ARTIFACT }, async () => {
+  const fs = await import('node:fs');
+  const usage = JSON.parse(fs.readFileSync(process.env.FLOPS_PARTIAL_USAGE_ARTIFACT, 'utf8'));
+  const store = createContextUsageStore(); store.accept(usage.conversation_id, usage);
+  const view = contextUsageMeter(store.read(usage.conversation_id), usage.selected_model_id);
+  assert.equal(view.quality, 'partial');
+  assert.equal(view.currentTokens, null);
+  assert.ok(view.displayTokens > 0);
+  assert.match(view.hoverDetail, /约 .*部分估算/);
+  assert.match(view.hoverDetail, /未计入：图片 1 项/);
 });

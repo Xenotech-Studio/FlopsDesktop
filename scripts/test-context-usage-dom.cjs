@@ -124,13 +124,22 @@ test('production Chat meter DOM + hook + all send/retry/continue/reconnect strea
     await get(raw({ as_of: stamp++, current_tokens: null, basis: 'unknown', history_boundary: { history_revision: 2 } })); unknown();
     props.model = 'owner:siwc/large'; await render(); unknown();
     await get(raw({ as_of: stamp++, current_tokens: 0, last_input: { tokens: 0, model_id: props.model },
-      estimated_added_tokens: 0, history_boundary: { history_revision: 2 } }));
+      estimated_added_tokens: 0, estimated: false, history_boundary: { history_revision: 2 } }));
     assert.equal(meter.ringPercent, 0); assert.ok(document.querySelector('.composer-context-ring-progress')); assert.equal(document.querySelector('svg text'), null);
     await get(raw({ as_of: stamp++, basis: 'wire_estimate', current_tokens: 615000,
       history_boundary: { history_revision: 2 } }));
     assert.match(meter.hoverDetail, /123%/);
     const [dash, circle] = document.querySelector('.composer-context-ring-progress').getAttribute('stroke-dasharray').split(' ').map(Number);
     assert.equal(dash, circle);
+    await get(raw({ as_of: stamp++, basis: 'unknown', reason: 'final_wire_unavailable', current_tokens: null,
+      history_boundary: { history_revision: 2 }, display_estimate: { version: 1, kind: 'partial',
+        source: 'text_tools_projection', tokens: 150000, omitted: { image: 1 } } }));
+    assert.equal(meter.currentTokens, null);
+    assert.equal(meter.quality, 'partial');
+    assert.equal(meter.ringPercent, 30);
+    assert.equal(document.querySelector('svg text'), null);
+    assert.match(document.querySelector('span').getAttribute('aria-label'), /部分估算.*图片 1 项.*实际总占用可能更高/);
+    props.model = 'owner:siwc/small'; await render(); unknown();
   } finally {
     await act(() => root.unmount()); dom.window.close();
     global.window = previous.window; global.document = previous.document; global.IS_REACT_ACT_ENVIRONMENT = previous.act;
