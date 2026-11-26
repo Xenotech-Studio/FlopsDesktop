@@ -204,6 +204,25 @@ class ClientRemote:
                 return [str(x).strip() for x in raw if str(x).strip()]
         return []
 
+    def preview_fork_context_usage(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str,
+        k_conv_bytes: Optional[bytes] = None, k_agent_bytes: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        """Read-only telemetry; keys are wrapped locally, never sent to the renderer."""
+        body: Dict[str, Any] = {}
+        if k_conv_bytes is not None or k_agent_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kagent_for_wire, wrap_kconv_for_wire
+            pem = fetch_transport_pubkey(base_url, device_id)
+            if k_conv_bytes is not None:
+                body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if k_agent_bytes is not None:
+                body["k_agent_wire"] = wrap_kagent_for_wire(k_agent_bytes, pem)
+        return request_json(
+            method="POST", base_url=base_url,
+            path=f"/api/conversations/{urllib.parse.quote(conversation_id, safe='')}/context-usage",
+            token=access_token, payload=body, extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def get_agent_profile_remote(
         self, *, base_url: str, access_token: str, device_id: str, agent_id: str
     ) -> Dict[str, Any]:

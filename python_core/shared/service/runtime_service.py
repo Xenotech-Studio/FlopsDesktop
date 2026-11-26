@@ -1773,7 +1773,7 @@ class RuntimeService:
     def continue_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """从已存在对话整段 fork 出新对话（续聊）。加密路径全在本机做密钥派生/包装（明文与密钥不出本机）：
         K_parent（缓存或从源 conv 的 k_conv_blob 派生）+ 现场生成 K_child；server 解 wire 后把消息密文
-        从 K_parent 重加密到 K_child 落库。明文路径仅发 new_title。与 FlopsWeb handleContinueConversation 同契约。"""
+        从 K_parent 重加密到 K_child 落库。明文会话也独立携带人设密钥，以估算实际 system 开销。"""
         session = self._load_session_or_raise()
         payload = payload or {}
         src_id = str(payload.get("conversation_id") or "").strip()
@@ -1841,6 +1841,17 @@ class RuntimeService:
         else:
             body["new_title"] = new_title
 
+        # Identity encryption is independent of conversation encryption. Even a
+        # plaintext fork needs K_agent to estimate its actual system prompt.
+        try:
+            self._prime_conv_crypto_caches(session, src_id, src_conv)
+            k_agent = self._resolve_kagent_for_conv(session, src_id)
+            if k_agent is not None:
+                from ...client.srp_client import fetch_transport_pubkey, wrap_kagent_for_wire
+                body["k_agent_wire"] = wrap_kagent_for_wire(
+                    k_agent, fetch_transport_pubkey(session.server_base_url, session.device_id))
+        except Exception:
+            pass  # Fork still succeeds; a missing key means an unknown estimate.
         created = self.client_remote.continue_conversation(
             base_url=session.server_base_url,
             access_token=session.access_token,
@@ -1945,6 +1956,31 @@ class RuntimeService:
             agents.append({"agent_id": aid, "display_name": dn})
         return {"ok": True, "agents": agents}
 
+    def _refresh_fork_context_usage(self, session: Session, conversation_id: str, conversation: Dict[str, Any]) -> None:
+        """Key-bearing read-only recovery for forks created before usage was available."""
+        usage = conversation.get("context_usage") or {}
+        if (conversation.get("forked_from") and not conversation.get("active_chat_v2_run_id")
+                and (not isinstance(usage, dict) or usage.get("current_tokens") is None)):
+            try:
+                preview = self.client_remote.preview_fork_context_usage(
+                    base_url=session.server_base_url, access_token=session.access_token,
+                    device_id=session.device_id, conversation_id=conversation_id,
+                    k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
+                    k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
+                ).get("context_usage")
+                boundary = (preview.get("history_boundary") or {}) if isinstance(preview, dict) else {}
+                previous_boundary = usage.get("history_boundary") if isinstance(usage, dict) else None
+                if (isinstance(preview, dict) and preview.get("conversation_id") == conversation_id
+                        and boundary.get("message_count") == conversation.get("message_count")
+                        and (boundary.get("summary_id") or "") == (conversation.get("active_context_summary_id") or "")
+                        and (boundary.get("history_revision") or 0) == (conversation.get("history_revision") or 0)
+                        and (not previous_boundary or boundary == previous_boundary)
+                        and (not isinstance(usage, dict) or not usage.get("model_id")
+                             or preview.get("model_id") == (usage.get("selected_model_id") or usage.get("model_id")))):
+                    conversation["context_usage"] = preview
+            except Exception:
+                pass  # Older/offline servers or missing keys preserve unknown.
+
     def get_conversation(
         self, conversation_id: str, messages_limit: Optional[int] = None, mark_read: bool = True
     ) -> Dict[str, Any]:
@@ -1978,6 +2014,7 @@ class RuntimeService:
                 self._prime_conv_crypto_caches(session, conversation_id, conversation)
             except Exception:
                 pass
+            self._refresh_fork_context_usage(session, conversation_id, conversation)
         # 加密对话：本机派 K_conv 解 messages，让 renderer 拿到的是明文
         if isinstance(conversation, dict) and conversation.get("encrypted"):
             try:
@@ -2072,6 +2109,7 @@ class RuntimeService:
                 self._prime_conv_crypto_caches(session, conversation_id, conversation)
             except Exception:
                 pass
+            self._refresh_fork_context_usage(session, conversation_id, conversation)
             if conversation.get("encrypted"):
                 # Same unlock contract as get_conversation: prime resolves the local
                 # blob or parent-held child key; metadata alone is not proof of a key.
