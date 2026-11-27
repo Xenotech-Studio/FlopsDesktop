@@ -8,6 +8,17 @@ import pytest
 from python_core.executor.agy_sessions import AgySessions
 
 
+@pytest.fixture(autouse=True)
+def isolated_agy_home(monkeypatch, tmp_path):
+    home = tmp_path / "isolated-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOMEDRIVE", "")
+    monkeypatch.setenv("HOMEPATH", str(home))
+    monkeypatch.setenv("AGY_CONFIG_DIR", str(home / "agy"))
+
+
 class Registry:
     def __init__(self): self.registered = []; self.completed = []
     def register_managed(self, **kwargs): self.registered.append(kwargs); return kwargs
@@ -50,6 +61,48 @@ def _identity(pid, stamp="first"):
     return {"pid": pid, "started": stamp, "command_sha256": f"command-{stamp}"}
 
 
+def test_real_acp_entry_uses_isolated_settings_and_fake_cli(monkeypatch, tmp_path):
+    """Exercise the real session and stdio entry without real AGY or a network."""
+    import json
+    import os
+    from python_core.executor import agy_acp
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOMEDRIVE", "")
+    monkeypatch.setenv("HOMEPATH", str(home))
+    monkeypatch.setenv("AGY_CONFIG_DIR", str(home / "agy"))
+    script = tmp_path / "fake_agy.py"
+    script.write_text(textwrap.dedent('''\
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            method = request.get("method")
+            result = {"sessionId": "fake-session"} if method in ("session/new", "session/resume") else {}
+            if method == "session/prompt": result = {"stopReason": "end_turn"}
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+            if method == "session/prompt": break
+    '''), encoding="utf-8")
+    monkeypatch.setattr(agy_acp, "acp_argv", lambda executable: [sys.executable, str(script)])
+    manager = AgySessions("fake-only", Registry(), tmp_path / "state", env=dict(os.environ),
+                          writer_probe=lambda pid: _identity(pid))
+    result = manager.run({"prompt": "fake only", "background": True}, {}, task_id="fake", cwd=str(tmp_path))
+    assert result["delivery"]["status"] == "accepted"
+    settings = home / ".gemini" / "antigravity-cli" / "settings.json"
+    assert json.loads(settings.read_text(encoding="utf-8")) == {"queuedMessages": "send-immediately"}
+    manager.owners["fake-session"].rpc.proc.wait(timeout=10)
+
+
+def test_continue_does_not_update_settings(tmp_path):
+    manager = _manager(tmp_path)
+    result = manager.run({"prompt": "continue", "resume_session_id": "s1", "background": True},
+                         {}, task_id="continue", cwd=str(tmp_path))
+    assert result["ok"] is True
+    assert manager.settings_updates == []
+
+
 def _restarting_manager(tmp_path, registry, probe):
     return AgySessions("agy", registry, Path(tmp_path), env={}, factory=FakeAcp,
                        settings_updater=lambda: None, writer_probe=probe)
@@ -73,7 +126,7 @@ def test_background_receipt_is_local_acceptance_then_unknown(tmp_path):
     assert manager.registry.completed[0][1]["agent_ok"] is False
 
 
-def test_local_fake_acp_disconnect_is_not_mislabeled_as_core_restart(tmp_path):
+def test_local_fake_acp_disconnect_is_not_mislabeled_as_core_restart(monkeypatch, tmp_path):
     """Exercise the real stdio transport without invoking AGY or any network.
 
     The owned fake replies to initialize/session-new, receives the prompt, and
@@ -95,6 +148,8 @@ def test_local_fake_acp_disconnect_is_not_mislabeled_as_core_restart(tmp_path):
                 break
     """), encoding="utf-8")
     script.chmod(script.stat().st_mode | 0o111)
+    from python_core.executor import agy_acp
+    monkeypatch.setattr(agy_acp, "acp_argv", lambda executable: [sys.executable, str(script)])
     registry = Registry()
     manager = AgySessions(str(script), registry, tmp_path / "state", env={}, writer_probe=lambda pid: _identity(pid))
     accepted = manager.run({"prompt": "disconnect", "background": True}, {}, task_id="t", cwd=str(tmp_path))
@@ -677,7 +732,7 @@ def test_latest_prompt_cancelled_stop_reason_does_not_report_false_success(tmp_p
     assert fields["terminal_error"]["code"] == "agy_delivery_unknown"
 
 
-def test_acp_disconnect_during_consecutive_appends_never_marks_old_task_superseded(tmp_path):
+def test_acp_disconnect_during_consecutive_appends_never_marks_old_task_superseded(monkeypatch, tmp_path):
     """Real stdio ACP disconnect while two prompts are in-flight must mark both unknown, never superseded."""
     import time
     script = tmp_path / "fake-acp-append-crash.py"
@@ -698,6 +753,8 @@ def test_acp_disconnect_during_consecutive_appends_never_marks_old_task_supersed
                     break
     """), encoding="utf-8")
     script.chmod(script.stat().st_mode | 0o111)
+    from python_core.executor import agy_acp
+    monkeypatch.setattr(agy_acp, "acp_argv", lambda executable: [sys.executable, str(script)])
     registry = Registry()
     manager = AgySessions(str(script), registry, tmp_path / "state", env={}, settings_updater=lambda: None,
                           writer_probe=lambda pid: _identity(pid))

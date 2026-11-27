@@ -80,11 +80,64 @@ def _same_snapshot(path: Path, before: bytes | None) -> bool:
         return False
 
 
+def _copy_windows_dacl(source: Path, target: str) -> None:
+    """Protect the empty replacement with the existing file's DACL before writing."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    get_security = advapi.GetFileSecurityW
+    get_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID,
+                             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    get_security.restype = wintypes.BOOL
+    get_control = advapi.GetSecurityDescriptorControl
+    get_control.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)]
+    get_control.restype = wintypes.BOOL
+    get_owner = advapi.GetSecurityDescriptorOwner
+    get_owner.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.BOOL)]
+    get_owner.restype = wintypes.BOOL
+    equal_sid = advapi.EqualSid
+    equal_sid.argtypes = [wintypes.LPVOID, wintypes.LPVOID]
+    equal_sid.restype = wintypes.BOOL
+    set_security = advapi.SetFileSecurityW
+    set_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID]
+    set_security.restype = wintypes.BOOL
+    dacl, owner = 0x00000004, 0x00000001
+    def read_descriptor(path: str, flags: int):
+        needed = wintypes.DWORD()
+        get_security(path, flags, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        result = ctypes.create_string_buffer(needed.value)
+        if not get_security(path, flags, result, needed, ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return result
+
+    descriptor = read_descriptor(str(source), dacl | owner)
+    target_descriptor = read_descriptor(target, owner)
+    source_sid, target_sid = wintypes.LPVOID(), wintypes.LPVOID()
+    defaulted = wintypes.BOOL()
+    if not get_owner(descriptor, ctypes.byref(source_sid), ctypes.byref(defaulted)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not get_owner(target_descriptor, ctypes.byref(target_sid), ctypes.byref(defaulted)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not source_sid or not target_sid or not equal_sid(source_sid, target_sid):
+        raise OSError("AGY settings owner cannot be preserved")
+    control, revision = wintypes.WORD(), wintypes.DWORD()
+    if not get_control(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    protection = 0x80000000 if control.value & 0x1000 else 0x20000000
+    if not set_security(target, dacl | protection, descriptor):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def ensure_new_session_send_immediately(home: Path | None = None, *, retries: int = 3) -> bool:
     """Set only top-level ``queuedMessages`` before a *new* AGY session starts.
 
-    Returns whether the file contents changed. Existing fields and the existing
-    mode are retained; a missing file is created as mode 0600. The lock is a
+    Returns whether the file contents changed. On POSIX, existing modes are
+    retained and a missing file is created as 0600. On Windows, existing DACLs
+    are copied when the owner matches; new files inherit the directory ACL.
+    The lock is a
     best-effort Flops-local lock plus atomic replace. AGY or another editor
     need not honor it, so an external write immediately after the final
     snapshot check can still race; we never overwrite malformed input.
@@ -110,7 +163,12 @@ def ensure_new_session_send_immediately(home: Path | None = None, *, retries: in
             tmp_name = ""
             try:
                 fd, tmp_name = tempfile.mkstemp(prefix=".flops-agy-settings-", dir=parent)
-                os.fchmod(fd, mode if mode is not None else 0o600)
+                # Windows has no fchmod; preserve the existing DACL before writing.
+                if os.name == "nt":
+                    if before is not None:
+                        _copy_windows_dacl(path, tmp_name)
+                else:
+                    os.fchmod(fd, mode if mode is not None else 0o600)
                 with os.fdopen(fd, "wb", closefd=True) as handle:
                     fd = -1
                     handle.write(rendered)
