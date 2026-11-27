@@ -1,5 +1,6 @@
 import { ZOOM_LADDER, ZOOM_DEFAULT, nextZoom, normalizeZoom } from "../lib/cobrowserZoom.mjs";
 import ExternalReferenceCard from "./ExternalReferenceCard";
+import ExternalWaitCard from "./ExternalWaitCard";
 import { dialogForCard } from '../../main/cobrowserDialogPresentation';
 import CobrowserNavigationStatus, { hasNavigationStatus, CobrowserNavigationNotice } from './CobrowserNavigationStatus';
 import { olderNavigation, mergeNavigationTabs } from '../../main/cobrowserNavigationProjection';
@@ -686,12 +687,15 @@ function OrdinaryCobrowserPane({
   /** 网页 showDocument 请求的确认卡（见下方 showDoc 一节）：与 JS 弹窗同款，也要原生视图让位。 */
   const [showDocCard, setShowDocCard] = useState(null);
   const [externalRefBusy, setExternalRefBusy] = useState(false);
+  const [externalWaitBusy, setExternalWaitBusy] = useState(false);
   const stillReason = pendingDialog
     ? `dialog:${dialogKey}`
     : showDocCard
       ? `showdoc:${showDocCard.requestId}`
       : externalRefBusy
         ? "external-reference"
+        : externalWaitBusy
+        ? "external-wait"
         : occluded
         ? "overlay"
         : "";
@@ -2566,7 +2570,7 @@ function OrdinaryCobrowserPane({
     const restore = async (reason) => {
       if (!browser || isCross || !paneActive) return;
       const current = probeAnchor(anchorRef.current);
-      const blocked = current.occluded || isBrowserOccluded() || !!pendingDialog || !!showDocCard || externalRefBusy;
+      const blocked = current.occluded || isBrowserOccluded() || !!pendingDialog || !!showDocCard || externalRefBusy || externalWaitBusy;
       if (!current.onScreen || blocked) return;
       try {
         sendBounds();
@@ -2577,7 +2581,7 @@ function OrdinaryCobrowserPane({
     };
     restorePresentationRef.current = restore;
     return () => { if (restorePresentationRef.current === restore) restorePresentationRef.current = null; };
-  }, [browser, isCross, paneActive, pendingDialog, showDocCard, externalRefBusy, sendBounds, conversationId]);
+  }, [browser, isCross, paneActive, pendingDialog, showDocCard, externalRefBusy, externalWaitBusy, sendBounds, conversationId]);
 
   const refreshState = useCallback(async () => {
     // 与所有命令一样走统一通路：读的永远是「当前查看的那台设备」的状态，本机远端同一套代码。
@@ -4025,6 +4029,10 @@ function OrdinaryCobrowserPane({
         <ExternalReferenceCard browser={browser} conversationId={conversationId} windowId={activeTab?.id}
           active={!!paneActive && !isCross} blocked={!!pendingDialog || !!showDocCard}
           onInsert={onInsertExternalReference} onBusy={setExternalRefBusy} />
+        {/* 网页 waitForTask 确认卡：每次都要确认，绑定此刻呈现该标签页的对话与来源。 */}
+        <ExternalWaitCard browser={browser} conversationId={conversationId} windowId={activeTab?.id}
+          active={!!paneActive && !isCross} blocked={!!pendingDialog || !!showDocCard || externalRefBusy}
+          onBusy={setExternalWaitBusy} />
         {showDocCardVisible ? (
           <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true">
             <div className="cobrowser-jsdialog-card cobrowser-showdoc-card" tabIndex={-1}>

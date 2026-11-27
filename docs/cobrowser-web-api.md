@@ -37,7 +37,7 @@
 const canShowDocument = typeof window.flops?.showDocument === "function";
 ```
 
-对象是冻结的：`window.flops = Object.freeze({ version: 1, showDocument, insertReference })`。`version` 目前为 `1`，
+对象是冻结的：`window.flops = Object.freeze({ version: 1, showDocument, insertReference, waitForTask })`。`version` 目前为 `1`，
 以后有不兼容变更时递增；新增字段/新方法不会递增。
 
 **普通页面脚本避免顶层声明 `const flops` / `let flops`**：注入的 `window.flops` 属性不可配置，
@@ -293,3 +293,9 @@ if (typeof window.flops?.insertReference === 'function') {
 未授权来源显示确认卡；勾选“总是允许”保存当前显式 scope（`showDocument`、`insertReference`），不覆盖未来 API。已有 `insertReference` 授权的同来源不再弹卡，校验当前目标后直接插入 composer 草稿，**不发送消息、不自动读取**；撤销授权后恢复询问。
 `window.flops.version` 仍为 1；已解锁加密会话支持插入；缺钥、未解锁或 Core 未明确确认解锁时返回 `encrypted_unavailable`（保留旧错误码）。消息发送后，完整 refs 由接收对话的 `K_conv` 加密，网站无需加密。本地纯文本草稿的既有持久化不在此加密保证内。
 未知 provider 使用现有通用 FileText pill；访问/文档/图标声明可保存，但专用展示、点击与模型读取待跨端阶段 2。
+
+## waitForTask：让 Flops 等待网站任务完成（v1）
+
+`mode: "frontend"` 由原网页调用 `heartbeatTask` 和 `finishTask`，适用于网页仍能观察任务的场景。`mode: "backend"` 由网站后端凭认领码登记，即使关闭网页和 Desktop 也可续租并回报。
+
+两种模式都需要用户逐次确认。结果回到点击时呈现标签页的对话。完整签名、后端协议与结果留存契约见 [waitForTask 接入指南](/docs/build/cobrowser-web-api/wait-for-task)。

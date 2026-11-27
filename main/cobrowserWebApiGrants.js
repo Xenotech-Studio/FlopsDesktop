@@ -2,6 +2,9 @@
 // 当前可授权的 API；新增 API 只能加入此表，不能修改历史通配符快照。
 const COBROWSER_WEB_API_SCOPES = Object.freeze(["showDocument", "insertReference"]);
 const LEGACY_WEB_API_SCOPES = Object.freeze(["showDocument"]);
+// 只能逐次确认、永不进授权表的 API：waitForTask 会给第三方后端签发凭据，不允许“总是允许”，
+// 也不被“当前全部”覆盖。normalizeWebApiScopes 只收 COBROWSER_WEB_API_SCOPES，所以它天然存不进去。
+const PER_REQUEST_WEB_API_SCOPES = Object.freeze(["waitForTask"]);
 const WEB_API_GRANT_SCHEMA_VERSION = 2;
 
 function normalizeWebApiOrigin(value) {
@@ -73,6 +76,7 @@ function webApiGrantSelection(selection) {
 
 module.exports = {
   COBROWSER_WEB_API_SCOPES,
+  PER_REQUEST_WEB_API_SCOPES,
   WEB_API_GRANT_SCHEMA_VERSION,
   normalizeWebApiOrigin,
   normalizeWebApiScopes,

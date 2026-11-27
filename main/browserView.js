@@ -294,6 +294,80 @@ const externalRequests = createExternalReferenceRequests({
       && win.view.webContents.mainFrame.url === context.documentUrl;
   },
 });
+// Consent is per request. Follow-up IPC is independently bound to the approved document.
+const { createExternalWaitRequests } = require("./externalWaitRequests");
+function serverBase() { return serverSync.baseUrl ? serverSync.baseUrl.replace(/\/+$/, '') : ''; }
+let waitSession = 0;
+let waitUserId = '';
+function waitDocument(win, frame) {
+  if (!win || !frame || frame !== win.view.webContents.mainFrame || win._waitNavigating) return null;
+  try {
+    const origin = new URL(frame.url).origin;
+    if (!/^https?:\/\//.test(origin)) return null;
+    return { windowId: win.id, documentId: win._navSeq, origin, session: waitSession };
+  } catch (_) { return null; }
+}
+function isWaitDocumentCurrent(context) {
+  const win = windows.get(context.windowId);
+  if (!win || win.view.webContents.isDestroyed()) return false;
+  const current = waitDocument(win, win.view.webContents.mainFrame);
+  return current?.documentId === context.documentId && current.origin === context.origin &&
+    current.session === context.session;
+}
+async function postWait(path, payload) {
+  const base = serverBase();
+  const token = serverSync.token;
+  if (!base || !token) return { ok: false };
+  const res = await businessFetch(`${base}/api/cobrowser/waits${path}`, {
+    method: 'POST', redirect: 'error',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload), signal: AbortSignal.timeout(8000),
+  });
+  if (res.ok) return { ok: true, body: await res.json(), base };
+  const body = await res.json().catch(() => ({}));
+  return { ok: false, error: body?.error, field: body?.field, retryAfterMs: Number(body?.retry_after) * 1000 || undefined };
+}
+const externalWaits = createExternalWaitRequests({
+  notify: (requests) => {
+    const wc = getMainWindow()?.webContents;
+    try { if (wc && !wc.isDestroyed()) wc.send("browser:externalWaits", requests); } catch (_) {}
+  },
+  isCurrent: context => isWaitDocumentCurrent(context) &&
+    presentingConvKeyForWindow(context.windowId) === context.conversationId,
+  isDocumentCurrent: isWaitDocumentCurrent,
+  authorize: async (context, parsed) => {
+    const payload = { mode: parsed.mode, conversation_id: context.conversationId, origin: context.origin,
+      request_id: parsed.requestId, title: '网站任务',
+      lease_seconds: parsed.leaseSeconds, max_duration_seconds: parsed.maxDurationSeconds };
+    let reply;
+    try { reply = await postWait('/authorize', payload); }
+    catch (error) {
+      if (parsed.mode !== 'frontend' || !isWaitDocumentCurrent(context)) throw error;
+      reply = await postWait('/authorize', payload);
+    }
+    if (!reply.ok) return reply;
+    const { body, base } = reply;
+    if (parsed.mode === 'frontend') {
+      if (body?.mode !== 'frontend' || body.state !== 'active' || !body.wait_id ||
+          !body.lease_expires_at || !Number.isFinite(body.heartbeat_interval_ms)) return { ok: false };
+      return { ok: true, waitId: body.wait_id, leaseExpiresAt: body.lease_expires_at,
+        heartbeatIntervalMs: body.heartbeat_interval_ms };
+    }
+    return { ok: true, waitId: body.wait_id, claimCode: body.claim_code, claimExpiresAt: body.claim_expires_at,
+      endpoint: `${base}/api/external-waits` };
+  },
+  update: async (waitId, operation, payload) => {
+    const reply = await postWait(`/${encodeURIComponent(waitId)}/${operation}`, payload);
+    if (!reply.ok) return reply;
+    const body = reply.body;
+    if (body?.wait_id !== waitId) return { ok: false };
+    return { ok: true, leaseExpiresAt: body.lease_expires_at, state: body.state,
+      resultBody: body.result_body, idempotent: body.idempotent };
+  },
+  revoke: async (waitId, context) => {
+    if (context.session === waitSession) await postWait(`/${encodeURIComponent(waitId)}/revoke`);
+  },
+});
 const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption");
 const cobrowserProxy = require("./cobrowserProxy");
 const { failureDomain } = require("./cobrowserProxyFailures");
@@ -4697,9 +4771,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     });
   } catch (_e) {}
 
-  wc.on("destroyed", () => externalRequests.abort(win.id, true));
+  wc.on("destroyed", () => { externalRequests.abort(win.id, true); externalWaits.abort(win.id, true); });
   wc.on("render-process-gone", () => {
     externalRequests.abort(win.id, true);
+    externalWaits.abort(win.id, true);
     win.documentLoading = false;
     broadcastWindowConvs(id);
   });
@@ -4848,7 +4923,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // 保守：多补一次是幂等空转，漏补一次就是 window.flops 不存在 / 弹原生 alert。
   wc.on("did-start-navigation", (details) => {
     const d = details && typeof details === "object" ? details : {};
-    if (d.isMainFrame === false || d.isSameDocument || classifyExternalUrl(d.url).kind !== 'web') return;
+    if (d.isMainFrame === false || d.isSameDocument) return;
+    win._waitNavigating = true;
+    externalWaits.abort(win.id);
+    if (classifyExternalUrl(d.url).kind !== 'web') return;
     refreshIconBytes(win._faviconPageUrl || win.url, [...(win.faviconUrls || []), ...(win.iconCandidates || [])]);
     // Retain a known icon on reload, not on another document (even same origin).
     try {
@@ -4863,6 +4941,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     broadcastWindowConvs(id);
   });
   wc.on("did-navigate", (_e, navUrl) => {
+    win._waitNavigating = false;
     // Once a top-level document commits, any unconsumed gesture budget from
     // the previous document (e.g. a sensitive callback skipped by the gate)
     // must not leak into automatic pushState/replaceState on the new page.
@@ -4881,7 +4960,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     win.documentLoading = win._bootstrapDone ? !!win.navigation.snapshot().loading : wc.isLoadingMainFrame();
     onNav();
   });
-  wc.on("did-stop-loading", () => { win.documentLoading = !!win.navigation.snapshot().loading; onNav(); });
+  wc.on("did-stop-loading", () => { if (!wc.isLoadingMainFrame()) win._waitNavigating = false; win.documentLoading = !!win.navigation.snapshot().loading; onNav(); });
   wc.on("did-finish-load", () => { win.documentLoading = !!win.navigation.snapshot().loading; onNav(); });
   wc.on("dom-ready", () => releasePresentedPlayback(win));
   wc.on("did-frame-finish-load", () => releasePresentedPlayback(win));
@@ -5510,6 +5589,7 @@ function destroyWindow(wid, { forget = false } = {}) {
   if (forget && win.special !== "newtab") markWindowRemoved(wid, win.ownerConversationId);
   // Release native dialog callbacks before destroying their renderer.
   externalRequests.abort(wid, true);
+  externalWaits.abort(wid, true);
   win.dialogs?.cancel("window-closed");
   abortDialogWaiters(wid);
   cancelWaitsForWindow(wid);
@@ -5955,7 +6035,21 @@ const WEB_API_JS = (nonce) => `(function () {
       return window.__flopsReferenceBridge.insert(params).catch(function () { return { success: false, reason: 'unavailable' }; });
     } catch (e) { return Promise.resolve({ success: false, reason: 'invalid_params' }); }
   }
-  var api = Object.freeze({ version: 1, showDocument: showDocument, insertReference: insertReference });
+  function waitForTask(params) {
+    try {
+      if (!window.__flopsReferenceBridge || !window.__flopsReferenceBridge.waitForTask) return Promise.resolve({ success: false, reason: 'unavailable' });
+      return window.__flopsReferenceBridge.waitForTask(params).catch(function () { return { success: false, reason: 'unavailable' }; });
+    } catch (e) { return Promise.resolve({ success: false, reason: 'invalid_params' }); }
+  }
+  function reportTask(method, waitId, options) {
+    try {
+      if (!window.__flopsReferenceBridge || !window.__flopsReferenceBridge[method]) return Promise.resolve({ success: false, reason: 'unavailable' });
+      return window.__flopsReferenceBridge[method](waitId, options).catch(function () { return { success: false, reason: 'unavailable' }; });
+    } catch (e) { return Promise.resolve({ success: false, reason: 'invalid_params' }); }
+  }
+  var api = Object.freeze({ version: 1, showDocument: showDocument, insertReference: insertReference, waitForTask: waitForTask,
+    heartbeatTask: function (waitId, options) { return reportTask('heartbeatTask', waitId, options); },
+    finishTask: function (waitId, options) { return reportTask('finishTask', waitId, options); } });
   try { Object.defineProperty(window, 'flops', { value: api, writable: false, configurable: false, enumerable: false }); }
   catch (e) { window.flops = api; }
 })()`;
@@ -9091,6 +9185,13 @@ async function runCommand(command, a, gkey, ctx) {
         }
       }
       // 服务端同步凭据随身份一起注入（主进程自身没有用户 token）。渲染层在登录/换 token 时重注入。
+      const nextWaitUserId = a.userId == null ? waitUserId : String(a.userId || '').trim();
+      if (nextWaitUserId !== waitUserId || (a.serverBaseUrl != null && String(a.serverBaseUrl || '').trim() !== serverSync.baseUrl) ||
+          (a.accessToken != null && (!nextWaitUserId || !String(a.accessToken).trim()) && String(a.accessToken || '').trim() !== serverSync.token)) {
+        waitSession += 1;
+        for (const [id] of windows) externalWaits.abort(id);
+      }
+      waitUserId = nextWaitUserId;
       if (a.serverBaseUrl != null) serverSync.baseUrl = String(a.serverBaseUrl || "").trim();
       if (a.accessToken != null) serverSync.token = String(a.accessToken || "").trim();
       void cobrowserProxy.setAuth({
@@ -9489,6 +9590,25 @@ function registerIpcHandlers(ipcMain) {
     if (!/^https?:\/\//.test(origin)) return { success: false, reason: "forbidden" };
     return externalRequests.request(raw, { windowId: win.id, documentId: win._navSeq,
       documentUrl: frame.url, origin, conversationId: presentingConvKeyForWindow(win.id) });
+  });
+  function waitIpcDocument(event) {
+    const win = [...windows.values()].find(w => w.view.webContents === event.sender);
+    return waitDocument(win, event.senderFrame);
+  }
+  ipcMain.handle("browser:waitForTask", (event, raw) => {
+    const context = waitIpcDocument(event);
+    if (!context) return { success: false, reason: "forbidden" };
+    const conversationId = presentingConvKeyForWindow(context.windowId);
+    return externalWaits.request(raw, { ...context,
+      conversationId: conversationId && conversationId !== GLOBAL_GROUP ? conversationId : null });
+  });
+  ipcMain.handle("browser:heartbeatTask", (event, raw) => externalWaits.report("heartbeat", raw, waitIpcDocument(event)));
+  ipcMain.handle("browser:finishTask", (event, raw) => externalWaits.report("complete", raw, waitIpcDocument(event)));
+  // Trusted desktop renderer only (the confirmation card).
+  ipcMain.handle("browser:externalWaitAction", (event, payload) => {
+    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { success: false, reason: "forbidden" };
+    try { return payload?.action === "list" ? externalWaits.list() : externalWaits.action(payload); }
+    catch (_) { return { success: false, reason: "unavailable" }; }
   });
   // Never expose host decisions through browser:command / executor relay / webpage preload.
   ipcMain.handle("browser:externalReferenceAction", (event, payload) => {

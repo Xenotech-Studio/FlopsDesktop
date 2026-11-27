@@ -1,5 +1,6 @@
 import { useState, useCallback } from 'react';
 import { ChevronDown, ExternalLink, Maximize2, Cloud } from 'lucide-react';
+import { fetchDesktopApi } from '../lib/clientCompat';
 import { formatMessageTime, parseWechatSender } from '../flops-chat-ui';
 
 /** runtime_seconds → 紧凑文案（<60s 显示秒，否则分秒） */
@@ -102,6 +103,7 @@ export default function TaskEventCard({
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [revokeState, setRevokeState] = useState('');
   const ev = taskEvent || {};
   const status = String(ev.status || 'exited').trim();
   const exitCode = ev.exit_code;
@@ -112,6 +114,13 @@ export default function TaskEventCard({
   const isSubagentDone = kind === 'subagent_done';
   /** 资源节点微信监听：来了新消息触发唤醒。不是"任务完成"，直接把消息内容显示出来。 */
   const isWechat = kind === 'wechat_message';
+  // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。站点文本不进卡片标题。
+  const isExternalWait = kind === 'external_wait';
+  const xwState = String(ev.state || '').trim();
+  const xwTitle = String(ev.phase || '') === 'registered'
+    ? '网站任务等待已登记'
+    : `网站任务${{ succeeded: '成功', failed: '失败', cancelled: '已被站点取消', revoked: '等待已撤销',
+      expired: '等待中断', timed_out: '等待超时' }[xwState] || '等待结束'}`;
   const wxSession = String(ev.session_name || '').trim();
   // sender 原始串混了 [N] 序号前缀 + [You were mentioned] 标记 → 清洗成纯名字（被@徽章已下线，仅取名字）。
   const { name: wxSender } = parseWechatSender(ev.sender);
@@ -175,7 +184,9 @@ export default function TaskEventCard({
         ? isAgyReceiptUnknown
           ? `子 agent 回执未知 · ${saLabel}`
           : `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
-        : '后台任务完成';
+        : isExternalWait
+          ? xwTitle
+          : '后台任务完成';
 
   // 中间那行「desc」槽位：后台命令用它显示 description，下载事件显示文件名，
   // 子 agent 显示它接的活（标题 / 委托 prompt 开头）——那是这类事件里最该一眼看到的东西。
@@ -185,6 +196,8 @@ export default function TaskEventCard({
       ? wxBody.replace(/\s+/g, ' ')
       : isSubagentDone
         ? saSubject
+        : isExternalWait
+          ? String(ev.origin || '') + (ev.title ? ' · ' + String(ev.title) : '')
         : typeof ev.description === 'string'
           ? ev.description.trim()
           : '';
@@ -406,6 +419,31 @@ export default function TaskEventCard({
   const unknownKind = !!kind && !isDownload && !isSubagentDone && !isWechat;
   const rawContent = typeof content === 'string' ? content.trim() : '';
 
+  async function revokeWait() {
+    setRevokeState('pending');
+    try {
+      const response = await fetchDesktopApi(`/api/cobrowser/waits/${encodeURIComponent(ev.wait_id)}/revoke`, { method: 'POST' });
+      if (!response.ok) throw new Error('revoke failed');
+      const receipt = await response.json();
+      setRevokeState(receipt.state === 'revoked' ? 'revoked' : 'ended');
+    } catch {
+      setRevokeState('error');
+    }
+  }
+
+  const revokeButton = isExternalWait && phase === 'registered' && ev.wait_id && (
+    <div className="task-event-hint">
+      {revokeState === 'revoked' ? '等待已撤销' : revokeState === 'ended' ? '等待已结束' : (
+        <>
+          <button type="button" disabled={revokeState === 'pending'} onClick={() => void revokeWait()}>
+            {revokeState === 'pending' ? '正在撤销…' : '撤销等待'}
+          </button>
+          {revokeState === 'error' && <span role="status"> 撤销失败，请重试</span>}
+        </>
+      )}
+    </div>
+  );
+
   const body = open ? (
     <div className={variant === 'trigger' ? 'task-event-body task-event-body--trigger' : 'task-event-body'}>
       {unknownKind && rawContent ? (
@@ -438,6 +476,7 @@ export default function TaskEventCard({
           <div className="task-event-hint">{hint}</div>
         </>
       )}
+      {revokeButton}
     </div>
   ) : null;
 

@@ -193,6 +193,18 @@ if (process.isMainFrame) {
   const enableWebApi = source => {
     if (webApiInstalled || typeof source !== 'string' || !source) return;
     webApiInstalled = true;
+    const reportTask = async (channel, waitId, options) => {
+      let raw;
+      try {
+        if (typeof waitId !== 'string' || !options || typeof options !== 'object' || Array.isArray(options)) {
+          return { success: false, reason: 'invalid_params' };
+        }
+        raw = JSON.stringify({ waitId, options });
+        if (new TextEncoder().encode(raw).length > 16 * 1024) return { success: false, reason: 'payload_too_large' };
+      } catch (_) { return { success: false, reason: 'invalid_params' }; }
+      try { return await ipcRenderer.invoke(channel, raw); }
+      catch (_) { return { success: false, reason: 'unavailable' }; }
+    };
     contextBridge.exposeInMainWorld('__flopsReferenceBridge', {
     insert: async (params) => {
       let raw;
@@ -212,6 +224,24 @@ if (process.isMainFrame) {
         if (new TextEncoder().encode(raw).length > 96 * 1024) return { success: false, reason: 'payload_too_large' };
       } catch (_) { return { success: false, reason: 'invalid_params' }; }
       try { return await ipcRenderer.invoke('browser:insertReference', raw); }
+      catch (_) { return { success: false, reason: 'unavailable' }; }
+    },
+    heartbeatTask: (waitId, options = {}) => reportTask('browser:heartbeatTask', waitId, options),
+    finishTask: (waitId, options) => reportTask('browser:finishTask', waitId, options),
+    waitForTask: async (params) => {
+      let raw;
+      try {
+        if (!params || typeof params !== 'object' || Array.isArray(params)) return { success: false, reason: 'invalid_params' };
+        const plain = {};
+        for (const k of Object.keys(params)) {
+          const v = params[k];
+          if (v !== undefined && v !== null && !['string', 'number', 'boolean'].includes(typeof v)) return { success: false, reason: 'invalid_params' };
+          plain[k] = v;
+        }
+        raw = JSON.stringify(plain);
+        if (new TextEncoder().encode(raw).length > 16 * 1024) return { success: false, reason: 'payload_too_large' };
+      } catch (_) { return { success: false, reason: 'invalid_params' }; }
+      try { return await ipcRenderer.invoke('browser:waitForTask', raw); }
       catch (_) { return { success: false, reason: 'unavailable' }; }
     },
     });

@@ -128,6 +128,12 @@ contextBridge.exposeInMainWorld("flopsCore", {
     },
     openPasswords: (windowId) => ipcRenderer.invoke("browser:passwords:open", { windowId }),
     externalReferenceAction: (payload) => ipcRenderer.invoke("browser:externalReferenceAction", payload),
+    externalWaitAction: (payload) => ipcRenderer.invoke("browser:externalWaitAction", payload),
+    onExternalWaits: (cb) => {
+      const listener = (_event, requests) => cb(requests);
+      ipcRenderer.on("browser:externalWaits", listener);
+      return () => ipcRenderer.removeListener("browser:externalWaits", listener);
+    },
     onExternalReferences: (cb) => {
       const listener = (_event, requests) => cb(requests);
       ipcRenderer.on("browser:externalReferences", listener);
