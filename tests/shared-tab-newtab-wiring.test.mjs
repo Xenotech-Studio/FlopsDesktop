@@ -39,6 +39,9 @@ test('a v2 local entity is only rendered by the shared rail, with its live title
   assert.match(pane, /if \(t\.sharedTabId\) continue/);
   assert.match(pane, /const localTab = tabs\.find\(\(tab\) => tab\?\.sharedTabId === shared\.shared_tab_id\)/);
   assert.match(pane, /const sharedLabel = localTab\?\.title \|\| shared\.title \|\| shared\.canonical_url \|\| UNTITLED_LABEL/);
+  assert.match(pane, /const localAudioTab = targetDeviceId === localDeviceId \? localTab : null/);
+  assert.match(pane, /localAudioTab\?\.audible/);
+  assert.match(pane, /localAudioTab\?\.dictationMuted/);
 });
 
 test('a durable local instance lost on restart is restored, while a remote-only selected identity shows preview-choice without auto-opening', () => {

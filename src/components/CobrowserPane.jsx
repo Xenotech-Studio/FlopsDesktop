@@ -3718,6 +3718,10 @@ function OrdinaryCobrowserPane({
                 // creating a second legacy tab merely to show that title.
                 const localTab = tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id);
                 const sharedLabel = localTab?.title || shared.title || shared.canonical_url || UNTITLED_LABEL;
+                // Per-tab sound is a property of a live WebContents on this
+                // Mac, not of the shared cloud identity. A peer may own and
+                // play the same identity without making this machine audible.
+                const localAudioTab = targetDeviceId === localDeviceId ? localTab : null;
                 return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${!activePendingSharedClaim && tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
                   onClick={() => selectSharedTab(shared)}
@@ -3725,6 +3729,15 @@ function OrdinaryCobrowserPane({
                   title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
                   <Globe size={14} aria-hidden />
                   <span className="browser-tab-label">{sharedLabel}</span>
+                  {localAudioTab?.special !== "newtab" && localAudioTab?.dictationMuted ? (
+                    <span className="browser-tab-audible" role="img" aria-label="听写期间暂时静音" title="听写期间暂时静音，结束后恢复声音">
+                      <VolumeX size={16} strokeWidth={2} aria-hidden="true" />
+                    </span>
+                  ) : localAudioTab?.special !== "newtab" && localAudioTab?.audible ? (
+                    <span className="browser-tab-audible" role="img" aria-label="正在播放声音" title="正在播放声音">
+                      <Volume2 size={16} strokeWidth={2} aria-hidden="true" />
+                    </span>
+                  ) : null}
                   <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); void deleteSharedTabs([shared], { presentProgress: false }); }}
                     title="删除共享标签" aria-label="删除共享标签"><X size={12} /></button>
                 </div>;

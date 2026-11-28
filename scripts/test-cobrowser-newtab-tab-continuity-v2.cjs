@@ -39,8 +39,14 @@ const pushOpen = device => {
 };
 
 const pageHtml = pathname => {
+  const audioFixture = `<script>
+    window.startTone=async()=>{if(window.__tone)return;const C=window.AudioContext||window.webkitAudioContext,c=new C(),o=c.createOscillator(),g=c.createGain();g.gain.value=.08;o.frequency.value=440;o.connect(g).connect(c.destination);o.start();await c.resume();window.__tone={c,o,g}}
+    window.pauseTone=async()=>{if(window.__tone)await window.__tone.c.suspend()}
+    window.resumeTone=async()=>{if(window.__tone)await window.__tone.c.resume()}
+    window.stopTone=async()=>{const t=window.__tone;if(!t)return;t.o.stop();t.g.disconnect();await t.c.close();window.__tone=null}
+  </script>`;
   if (pathname === '/destination') {
-    return '<title>Destination</title><h1 id="destination">Loaded</h1><a id="next-link" href="/article/1">Article 1</a>';
+    return '<title>Destination</title><h1 id="destination">Loaded</h1><a id="next-link" href="/article/1">Article 1</a>' + audioFixture;
   }
   if (pathname === '/article/1' || pathname === '/article/1/details') {
     return [
@@ -53,7 +59,7 @@ const pageHtml = pathname => {
       "  e.preventDefault(); history.pushState({ view: 'details' }, '', '/article/1/details');",
       "  document.getElementById('route').textContent = 'spa-details';",
       '});',
-      '</script>',
+      '</script>', audioFixture,
     ].join('');
   }
   if (pathname === '/article/2' || pathname === '/article/2/view') {
@@ -68,14 +74,14 @@ const pageHtml = pathname => {
       "  e.preventDefault(); history.pushState({ view: 'view2' }, '', '/article/2/view');",
       "  document.getElementById('route2').textContent = 'spa2-view';",
       '});',
-      '</script>',
+      '</script>', audioFixture,
     ].join('');
   }
   if (pathname === '/oauth/callback') {
-    return '<title>OAuth Callback</title><h1 id="oauth">Local Login Only</h1>';
+    return '<title>OAuth Callback</title><h1 id="oauth">Local Login Only</h1>' + audioFixture;
   }
   if (pathname === '/popup-blue') {
-    return '<title>Popup Blue</title><body style="background:#075985;color:white"><h1 id="popup-blue">POPUP BLUE PAGE</h1></body>';
+    return '<title>Popup Blue</title><body style="background:#075985;color:white"><h1 id="popup-blue">POPUP BLUE PAGE</h1>' + audioFixture + '</body>';
   }
   return '<title>Destination</title><h1 id="destination">Loaded</h1>';
 };

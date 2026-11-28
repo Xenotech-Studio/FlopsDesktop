@@ -371,6 +371,49 @@ app.whenReady().then(async () => {
     }
     await until(async () => (await reports())['v2-a:popup_switching'] && (await reports())['v2-b:popup_peer_metadata']);
 
+    // Per-tab audio belongs to this executor's live WebContents, even though
+    // the rail identity is shared. Cover background playback, two simultaneous
+    // tabs, stop transitions, and a peer playing the same shared identity.
+    if (executorId === 'v2-a') {
+      const source = await sharedWindow(sharedTabId);
+      const popupId = (await reports())['v2-a:popup_switching'].popup_shared_tab_id;
+      const popup = await sharedWindow(popupId);
+      await source.win.view.webContents.executeJavaScript('startTone()', true);
+      await until(async () => (await cmd('get_state')).tabs.find(t => t.sharedTabId === sharedTabId)?.audible === true);
+      await source.win.view.webContents.executeJavaScript('pauseTone()');
+      await until(async () => (await cmd('get_state')).tabs.find(t => t.sharedTabId === sharedTabId)?.audible === false);
+      await source.win.view.webContents.executeJavaScript('resumeTone()', true);
+      await until(async () => (await cmd('get_state')).tabs.find(t => t.sharedTabId === sharedTabId)?.audible === true);
+      browser.setDictationMuted(true);
+      await until(() => js(`!!document.querySelector('[data-cobrowser-tab="${sharedTabId}"] .browser-tab-audible[aria-label="听写期间暂时静音"]')`));
+      browser.setDictationMuted(false);
+      await until(async () => (await cmd('get_state')).tabs.find(t => t.sharedTabId === sharedTabId)?.audible === true);
+      await js(`document.querySelector('[data-cobrowser-tab="${popupId}"]').click()`);
+      await until(() => js(`!!document.querySelector('[data-cobrowser-tab="${sharedTabId}"] .browser-tab-audible[aria-label="正在播放声音"]')`));
+      await popup.win.view.webContents.executeJavaScript('startTone()', true);
+      await until(() => js("document.querySelectorAll('.browser-tab--shared .browser-tab-audible[aria-label=\"正在播放声音\"]').length===2"));
+      await report('audio_both_local', sharedTabId, { popup_shared_tab_id: popupId });
+      await until(async () => (await reports())['v2-b:audio_local_peer']);
+      await source.win.view.webContents.executeJavaScript('stopTone()');
+      await popup.win.view.webContents.executeJavaScript('stopTone()');
+      await until(() => js("document.querySelectorAll('.browser-tab--shared .browser-tab-audible').length===0"));
+      assert.equal((await cmd('get_state')).tabs.some(t => t.audible), false);
+      await js(`document.querySelector('[data-cobrowser-tab="${sharedTabId}"]').click()`);
+      await until(() => js(`document.querySelector('[data-cobrowser-tab="${sharedTabId}"]')?.classList.contains('is-active')===true`));
+      await report('audio_peer_not_local', sharedTabId);
+    } else {
+      await until(async () => (await reports())['v2-a:audio_both_local']);
+      const source = await sharedWindow(sharedTabId);
+      await source.win.view.webContents.executeJavaScript('startTone()', true);
+      await until(() => js(`!!document.querySelector('[data-cobrowser-tab="${sharedTabId}"] .browser-tab-audible[aria-label="正在播放声音"]')`));
+      await report('audio_local_peer', sharedTabId);
+      await until(async () => (await reports())['v2-a:audio_peer_not_local']);
+      assert.equal(await js(`!!document.querySelector('[data-cobrowser-tab="${sharedTabId}"] .browser-tab-audible')`), true,
+        'peer playback remains visible only on the peer that owns the audible WebContents');
+      await source.win.view.webContents.executeJavaScript('stopTone()');
+      await until(() => js("document.querySelectorAll('.browser-tab--shared .browser-tab-audible').length===0"));
+    }
+
     if (executorId === 'v2-a') {
       const cur = await sharedWindow(sharedTabId);
       await clickInPage(cur.win.view.webContents, '#sensitive-link');
@@ -392,6 +435,9 @@ app.whenReady().then(async () => {
     // and is not reopened by stale list, late pre-close sharedtab.open, or peer navigation;
     // explicit "在本机打开" reopens A at latest URL with A's login intact.
     if (executorId === 'v2-a') {
+      const closingSource = await sharedWindow(sharedTabId);
+      await closingSource.win.view.webContents.executeJavaScript('startTone()', true);
+      await until(() => js(`!!document.querySelector('[data-cobrowser-tab="${sharedTabId}"] .browser-tab-audible[aria-label="正在播放声音"]')`));
       await js(`(()=>{const target=document.querySelector('[data-cobrowser-tab].is-active');target.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:40,button:2}));return true})()`);
       await until(() => js(`!!document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn')`));
       await js(`document.querySelector('.cobrowser-tab-ctx-dropdown__more-btn').click()`);
@@ -399,6 +445,8 @@ app.whenReady().then(async () => {
       await js(`document.querySelector('#cobrowser-tab-close-submenu .cobrowser-instance-close-row__button[aria-label^="关闭 本机（"]').click()`);
       await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId));
       await until(() => js("!!document.querySelector('.cobrowser-shared-choice') && [...document.querySelectorAll('.cobrowser-shared-choice__actions button')].some(b=>b.textContent.trim()==='本机打开')"));
+      assert.equal(await js(`!!document.querySelector('[data-cobrowser-tab="${sharedTabId}"] .browser-tab-audible')`), false,
+        'closing an audible local entity removes its per-tab speaker immediately');
       await until(async () => (await addressBar()) === base + '/destination?after-close=1');
       await wait(1800); // stale list, selection, canonical change and queued open all settle
       assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId), false, 'late events and new URL do not resurrect A');
@@ -411,6 +459,8 @@ app.whenReady().then(async () => {
       });
       const reopened = await sharedWindow(sharedTabId);
       assert.equal(await reopened.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')"), 'only-v2-a-logged-in');
+      assert.equal(await js(`!!document.querySelector('[data-cobrowser-tab="${sharedTabId}"] .browser-tab-audible')`), false,
+        'a restored entity does not inherit audio state from the closed WebContents');
     } else {
       await until(async () => (await reports())['v2-a:closed']);
       await until(async () => {
