@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.55",
+    "date": "2026-11-28",
+    "changes": [
+      "Windows 配置替换前读回验证 DACL 的所有者、ACE 和继承保护，并修正独立 Core 验收用例。"
+    ]
+  },
+  {
     "version": "0.2.54",
     "date": "2026-11-28",
     "changes": [

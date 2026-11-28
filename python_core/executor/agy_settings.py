@@ -80,55 +80,97 @@ def _same_snapshot(path: Path, before: bytes | None) -> bool:
         return False
 
 
+_DACL_AUTO_INHERIT_REQ = 0x0100
+_DACL_AUTO_INHERITED = 0x0400
+_DACL_PROTECTED = 0x1000
+_DACL_INHERITANCE = _DACL_AUTO_INHERIT_REQ | _DACL_AUTO_INHERITED | _DACL_PROTECTED
+
+
+def _same_windows_dacl(source, replacement):
+    old_owner, old_aces, old_control = source
+    new_owner, new_aces, new_control = replacement
+    mask = _DACL_INHERITANCE
+    if old_control & _DACL_PROTECTED and new_control & _DACL_PROTECTED:
+        # AI can describe how a protected file's DACL was formed. Protection
+        # controls propagation, and the full ACE sequence must still match.
+        mask &= ~_DACL_AUTO_INHERITED
+    return (old_owner == new_owner and old_aces == new_aces
+            and (old_control & mask) == (new_control & mask))
+
+
 def _copy_windows_dacl(source: Path, target: str) -> None:
-    """Protect the empty replacement with the existing file's DACL before writing."""
+    """Apply and verify the existing file's access rules before writing content."""
     import ctypes
     from ctypes import wintypes
 
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    get_security = advapi.GetFileSecurityW
-    get_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID,
-                             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
-    get_security.restype = wintypes.BOOL
-    get_control = advapi.GetSecurityDescriptorControl
-    get_control.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)]
-    get_control.restype = wintypes.BOOL
-    get_owner = advapi.GetSecurityDescriptorOwner
-    get_owner.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.BOOL)]
-    get_owner.restype = wintypes.BOOL
-    equal_sid = advapi.EqualSid
-    equal_sid.argtypes = [wintypes.LPVOID, wintypes.LPVOID]
-    equal_sid.restype = wintypes.BOOL
-    set_security = advapi.SetFileSecurityW
-    set_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID]
-    set_security.restype = wintypes.BOOL
-    dacl, owner = 0x00000004, 0x00000001
-    def read_descriptor(path: str, flags: int):
-        needed = wintypes.DWORD()
-        get_security(path, flags, None, 0, ctypes.byref(needed))
-        if not needed.value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        result = ctypes.create_string_buffer(needed.value)
-        if not get_security(path, flags, result, needed, ctypes.byref(needed)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return result
 
-    descriptor = read_descriptor(str(source), dacl | owner)
-    target_descriptor = read_descriptor(target, owner)
-    source_sid, target_sid = wintypes.LPVOID(), wintypes.LPVOID()
-    defaulted = wintypes.BOOL()
-    if not get_owner(descriptor, ctypes.byref(source_sid), ctypes.byref(defaulted)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    if not get_owner(target_descriptor, ctypes.byref(target_sid), ctypes.byref(defaulted)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    if not source_sid or not target_sid or not equal_sid(source_sid, target_sid):
-        raise OSError("AGY settings owner cannot be preserved")
-    control, revision = wintypes.WORD(), wintypes.DWORD()
-    if not get_control(descriptor, ctypes.byref(control), ctypes.byref(revision)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    protection = 0x80000000 if control.value & 0x1000 else 0x20000000
-    if not set_security(target, dacl | protection, descriptor):
-        raise ctypes.WinError(ctypes.get_last_error())
+    def bind(name, result, *args):
+        fn = getattr(advapi, name)
+        fn.argtypes = args
+        fn.restype = result
+        return fn
+
+    lpvoid, dword, boolean = wintypes.LPVOID, wintypes.DWORD, wintypes.BOOL
+    pdword, ppvoid = ctypes.POINTER(dword), ctypes.POINTER(lpvoid)
+    get_sd = bind("GetFileSecurityW", boolean, wintypes.LPCWSTR, dword, lpvoid, dword, pdword)
+    get_control = bind("GetSecurityDescriptorControl", boolean, lpvoid, ctypes.POINTER(wintypes.WORD), pdword)
+    get_owner = bind("GetSecurityDescriptorOwner", boolean, lpvoid, ppvoid, ctypes.POINTER(boolean))
+    get_dacl = bind("GetSecurityDescriptorDacl", boolean, lpvoid, ctypes.POINTER(boolean), ppvoid,
+                    ctypes.POINTER(boolean))
+    sid_size = bind("GetLengthSid", dword, lpvoid)
+    acl_info = bind("GetAclInformation", boolean, lpvoid, lpvoid, dword, ctypes.c_int)
+    get_ace = bind("GetAce", boolean, lpvoid, dword, ppvoid)
+    set_sd = bind("SetFileSecurityW", boolean, wintypes.LPCWSTR, dword, lpvoid)
+    set_named = bind("SetNamedSecurityInfoW", dword, wintypes.LPCWSTR, ctypes.c_int, dword,
+                     lpvoid, lpvoid, lpvoid, lpvoid)
+    owner, dacl = 0x1, 0x4
+
+    def require(ok):
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def read(path):
+        needed = dword()
+        get_sd(path, owner | dacl, None, 0, ctypes.byref(needed))
+        require(needed.value)
+        descriptor = ctypes.create_string_buffer(needed.value)
+        require(get_sd(path, owner | dacl, descriptor, len(descriptor), ctypes.byref(needed)))
+        sid, acl = lpvoid(), lpvoid()
+        present, defaulted = boolean(), boolean()
+        control, revision = wintypes.WORD(), dword()
+        require(get_owner(descriptor, ctypes.byref(sid), ctypes.byref(defaulted)))
+        require(get_dacl(descriptor, ctypes.byref(present), ctypes.byref(acl), ctypes.byref(defaulted)))
+        require(get_control(descriptor, ctypes.byref(control), ctypes.byref(revision)))
+        if not sid or not present.value or not acl:
+            raise OSError("Cannot copy a file security descriptor with missing owner or null DACL")
+        sizes = (dword * 3)()  # ACL_SIZE_INFORMATION: AceCount, AclBytesInUse, AclBytesFree.
+        require(acl_info(acl, sizes, ctypes.sizeof(sizes), 2))  # AclSizeInformation.
+        entries = []
+        for index in range(sizes[0]):
+            ace = lpvoid()
+            require(get_ace(acl, index, ctypes.byref(ace)))
+            size = wintypes.WORD.from_address(ace.value + 2).value  # ACE_HEADER.AceSize.
+            entries.append(ctypes.string_at(ace, size))
+        snapshot = (ctypes.string_at(sid, sid_size(sid)), tuple(entries), control.value)
+        return descriptor, acl, snapshot
+
+    descriptor, acl, original = read(str(source))
+    _, _, current = read(target)
+    if original[0] != current[0]:
+        raise OSError("Settings file owner cannot be preserved")
+    if _same_windows_dacl(original, current):
+        return
+    if original[2] & _DACL_PROTECTED:
+        require(set_sd(target, dacl | 0x80000000, descriptor))  # PROTECTED_DACL_SECURITY_INFORMATION.
+    else:
+        # Let Windows calculate inheritance from the real parent directory.
+        # If it produces different ACEs or inheritance state, abort the save.
+        status = set_named(target, 1, dacl | 0x20000000, None, None, acl, None)
+        if status:
+            raise ctypes.WinError(status)
+    if not _same_windows_dacl(original, read(target)[2]):
+        raise OSError("Windows could not preserve the settings file's access rules")
 
 
 def ensure_new_session_send_immediately(home: Path | None = None, *, retries: int = 3) -> bool:

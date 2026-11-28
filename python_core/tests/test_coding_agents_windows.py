@@ -234,8 +234,36 @@ def test_windows_cli_never_retries_delivered_install(monkeypatch, failure, fallb
     assert calls.count("coding_agents.start_install") == 1
 
 
+def test_dacl_equivalence_keeps_aces_owner_protection_and_live_inheritance():
+    protected = agy_settings._DACL_PROTECTED
+    inherited = agy_settings._DACL_AUTO_INHERITED
+    requested = agy_settings._DACL_AUTO_INHERIT_REQ
+    owner, entries = b"owner", (b"deny ACE", b"allow ACE")
+    same = agy_settings._same_windows_dacl
+
+    assert same((owner, entries, protected | inherited), (owner, entries, protected))
+    assert not same((owner, entries, inherited), (owner, entries, 0))
+    assert not same((owner, entries, protected), (owner, entries, 0))
+    assert not same((owner, entries, protected | requested), (owner, entries, protected))
+    assert not same((owner, entries, protected), (b"other owner", entries, protected))
+    assert not same((owner, entries, protected), (owner, entries[::-1], protected))
+    assert not same((owner, entries, protected), (owner, (b"allow ACE",), protected))
+
+
+def _windows_acl_contract(sddl):
+    owner, separator, dacl = sddl.partition("D:")
+    assert owner.startswith("O:") and separator
+    flags, ace_start, entries = dacl.partition("(")
+    if "P" in flags:
+        # SDDL AI on a protected file is historical metadata. Never normalize
+        # its protection flag, owner, ACE flags, or entries.
+        flags = flags.replace("AI", "")
+    return owner, flags, ace_start + entries
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="native Windows pipe and file security")
-def test_native_windows_pipe_restart_and_config_dacl(isolated, monkeypatch):
+@pytest.mark.parametrize("protected", [False, True])
+def test_native_windows_pipe_restart_and_config_dacl(isolated, monkeypatch, protected, record_property):
     from python_core.portfwd import winsec
 
     service, home = isolated
@@ -245,18 +273,21 @@ def test_native_windows_pipe_restart_and_config_dacl(isolated, monkeypatch):
     path.parent.mkdir()
     path.write_text("# fixture\n")
     sid = winsec.current_user_sid()
-    subprocess.run(["icacls.exe", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(F)"],
+    inheritance = ["/inheritance:r"] if protected else []
+    subprocess.run(["icacls.exe", str(path), *inheritance, "/grant:r", f"*{sid}:(F)"],
                    check=True, capture_output=True, timeout=10)
     env = {**os.environ, "FLOPS_TEST_CONFIG_FILE": str(path)}
 
     def access_sddl():
         return subprocess.check_output(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             "(Get-Acl -LiteralPath $env:FLOPS_TEST_CONFIG_FILE).GetSecurityDescriptorSddlForm('Access')"],
+             "(Get-Acl -LiteralPath $env:FLOPS_TEST_CONFIG_FILE).GetSecurityDescriptorSddlForm('Owner, Access')"],
             env=env, text=True, timeout=10,
         ).strip()
 
     acl_before = access_sddl()
+    assert ("P" in acl_before.partition("D:")[2].partition("(")[0]) == protected
+    record_property("initial_sddl", acl_before)
     for mode in ("local", "direct"):
         control = portfwd.ControlServer(None, home, namespace="coding-agents", dispatch=service.handle)
         assert control.start(), control.error
@@ -267,7 +298,9 @@ def test_native_windows_pipe_restart_and_config_dacl(isolated, monkeypatch):
                                     mode=mode, expected_revision=state["revision"], accept_replace_http_proxy_keys=True,
                                     **({"proxy_url": "127.0.0.1:9"} if mode == "local" else {}))
             assert update["effective_mode"] == mode
-            assert access_sddl() == acl_before
+            acl_after = access_sddl()
+            record_property(f"{mode}_sddl", acl_after)
+            assert _windows_acl_contract(acl_after) == _windows_acl_contract(acl_before)
             idle_client = winsec.open_pipe_client(control.endpoint)
         finally:
             try:
@@ -298,7 +331,7 @@ def test_native_windows_core_bootstraps_control_with_port_forwarding_disabled(is
                                 cwd=home, env=env, stdout=output, stderr=subprocess.STDOUT)
     identity = None
 
-    def http(method, path, payload=None):
+    def request_fixture_http(method, path, payload=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
         try:
             conn.request(method, path, json.dumps(payload) if payload is not None else None,
@@ -312,7 +345,7 @@ def test_native_windows_core_bootstraps_control_with_port_forwarding_disabled(is
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline and proc.poll() is None:
             try:
-                status, value = http("GET", "/health")
+                status, value = request_fixture_http("GET", "/health")
                 if status == 200 and value.get("pid") == proc.pid:
                     identity = value
                     break
@@ -325,11 +358,11 @@ def test_native_windows_core_bootstraps_control_with_port_forwarding_disabled(is
         result = ports_cli.call("coding_agents.update_config", control_namespace="coding-agents",
                                 agent_id="claude", mode="direct", expected_revision=state["revision"])
         assert result["effective_mode"] == "direct"
-        assert http("POST", "/core/coding_agents/start_install", {})[0] == 404
+        assert request_fixture_http("POST", "/core/coding_agents/start_install", {})[0] == 404
     finally:
         if proc.poll() is None:
             if identity is not None:
-                http("POST", "/core/runtime/shutdown-verified",
+                request_fixture_http("POST", "/core/runtime/shutdown-verified",
                      {"pid": proc.pid, "shutdown_token": identity["shutdown_token"]})
             else:
                 proc.terminate()
