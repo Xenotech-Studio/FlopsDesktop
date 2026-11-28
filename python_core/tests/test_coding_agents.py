@@ -319,15 +319,12 @@ def test_installer_uses_registered_url_and_argv_without_interpolation(monkeypatc
     calls = []
     monkeypatch.setattr(coding_agent_install.sys, "platform", "darwin")
 
-    class Response:
-        def __enter__(self): return self
-        def __exit__(self, *_exc): return None
-        def geturl(self): return "https://antigravity.google/cli/install.sh"
-        def read(self, _limit): return marker + b"\n"
-
-    def opener(proxy_handler, _redirect):
-        assert proxy_handler.proxies == {"http": proxy, "https": proxy}
-        return SimpleNamespace(open=lambda url, timeout: calls.append((url, timeout)) or Response())
+    def download(url, path, env, explicit_proxy):
+        calls.append(url)
+        assert path.name == "install.sh"
+        assert explicit_proxy and env["HTTPS_PROXY"] == proxy
+        assert not any(key.lower() == "no_proxy" for key in env)
+        return marker + b"\n"
 
     def run(argv, **kw):
         assert argv[0] == "/bin/bash"
@@ -336,8 +333,8 @@ def test_installer_uses_registered_url_and_argv_without_interpolation(monkeypatc
         assert proxy not in argv
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(coding_agent_install.urllib.request, "build_opener", opener)
+    monkeypatch.setattr(coding_agent_install, "_download_installer", download)
     monkeypatch.setattr(coding_agent_install.subprocess, "run", run)
     assert coding_agent_install._run_install("agy", proxy, phase=phases.append, quiet=True) == 0
     assert phases == ["downloading", "executing"]
-    assert calls == [("https://antigravity.google/cli/install.sh", 30)]
+    assert calls == ["https://antigravity.google/cli/install.sh"]

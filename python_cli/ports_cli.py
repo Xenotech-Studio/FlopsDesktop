@@ -32,6 +32,10 @@ class ControlError(Exception):
         self.message = message
 
 
+class ControlConnectRefused(ControlError):
+    """The Unix connect failed before any request bytes could be sent."""
+
+
 def session_dir() -> Path:
     return Path.home() / ".flops-desktop"
 
@@ -155,6 +159,8 @@ def _unix_roundtrip(path: str, payload: bytes) -> bytes:
             sock.connect(path)
         except FileNotFoundError as exc:
             raise ControlError("core_not_running", "Flops Core is not running for this user") from exc
+        except ConnectionRefusedError as exc:
+            raise ControlConnectRefused("control_unavailable", f"cannot open Core control socket: {exc}") from exc
         except OSError as exc:
             raise ControlError("control_unavailable", f"cannot open Core control socket: {exc}") from exc
         st = os.stat(path)

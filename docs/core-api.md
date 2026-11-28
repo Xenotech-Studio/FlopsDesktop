@@ -141,7 +141,9 @@ Core 0.2.51 在 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用�
 | `coding_agents.start_install` | `agent_id`、`idempotency_key`、可选 `force`、可选 `download_route: inherit \| local_proxy`，仅 local_proxy 传 `download_proxy_url` | `job_id`、`agent_id`、`state`、`phase` |
 | `coding_agents.install_status` | `job_id` | 安装快照，结束时可有 `exit_code`、`available_after`、`skipped`、`error` |
 
-响应为 `{ok:true,result:…}` 或 `{ok:false,error:code,message:…}`。Agent ID 为 `codex`、`claude`、`cursor`、`agy`。安装任务与能力状态以正在运行的 Core 为准，同一时刻只接受一个安装任务。任务状态保留在 Core 内存中。旧 CLI 的安装命令可使用同一安装器独立运行。
+响应为 `{ok:true,result:…}` 或 `{ok:false,error:code,message:…}`。Agent ID 为 `codex`、`claude`、`cursor`、`agy`。安装任务与能力状态以正在运行的 Core 为准，同一时刻只接受一个安装任务。任务状态保留在 Core 内存中。CLI 的安装命令可使用同一安装器独立运行。已有私有 socket 的首次连接被拒绝时，CLI 仅在确认没有本机 Core 且 socket 未被替换后独立安装。请求发出后遇到断连或结果未知时，不会重投。
+
+显式安装代理接受 `host:port`（HTTP）或 HTTP(S) URL。固定安装脚本使用 curl 禁用绕过并经该代理下载，执行阶段只对子进程移除 `NO_PROXY`、`ALL_PROXY` 及其大小写变体，并设置同一 HTTP(S) 代理。Windows PowerShell 同时设置进程内的 .NET 默认代理。显式代理失败或 curl 不可用时安装失败。未指定代理时沿用当前环境。
 
 配置保留在对应工具已有的配置位置。Codex 和 Claude 使用实际配置根的 `.env` 与 `settings.json`，HTTP/HTTPS 值由原生 CLI 读取。Codex 用一条 dotenv 注释、Claude 用 `env.FLOPS_CODING_AGENT_PROXY_MODE` 标记用户明确的档位。AGY 在原有 `flops-agy-use-settings.json` 加入版本以区分过去的资格优先语义。Cursor 仅为 Flops 注入在 Cursor 配置根创建 `flops-cursor-use-settings.json`，保留原生 CLI 设置。回退旧 Core 前需先评估新格式，尤其是 AGY 的显式档位。
 

@@ -167,58 +167,98 @@ def _install_env(agent_key: str, proxy: Optional[str]) -> Dict[str, str]:
         env["CODEX_NON_INTERACTIVE"] = "1"
     if proxy:
         for key in list(env):
-            if key.lower() in ("http_proxy", "https_proxy", "all_proxy"):
+            if key.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
                 env.pop(key)
         env.update(_proxy_env_vars(proxy))
     return env
 
 
+class _HTTPSRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != "https":
+            raise ValueError("non-HTTPS installer redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_installer(url, path, env, explicit_proxy):
+    limit = 2 * 1024 * 1024
+    if explicit_proxy:
+        address = urlsplit(env["HTTPS_PROXY"])
+        if address.scheme not in ("http", "https") or not address.hostname or address.port == 0:
+            raise ValueError("invalid HTTP(S) proxy")
+        curl = "/usr/bin/curl" if sys.platform == "darwin" else shutil.which(
+            "curl.exe" if sys.platform == "win32" else "curl"
+        )
+        if not curl:
+            raise OSError("curl is required for explicit proxy downloads")
+        # --disable must be first. The explicit environment is private to this
+        # install, and --noproxy "" also overrides the client's bypass defaults.
+        subprocess.run(
+            [curl, "--disable", "--noproxy", "", "--fail", "--silent", "--show-error",
+             "--location", "--proto", "=https", "--proto-redir", "=https", "--max-time", "30",
+             "--max-filesize", str(limit), "--output", str(path), "--", url],
+            env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35, check=True,
+        )
+        with path.open("rb") as script:
+            source = script.read(limit + 1)
+    else:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(), _HTTPSRedirect())
+        with opener.open(url, timeout=30) as response:
+            if urlsplit(response.geturl()).scheme != "https":
+                raise ValueError("non-HTTPS installer response")
+            source = response.read(limit + 1)
+    if not source.strip() or len(source) > limit:
+        raise ValueError("invalid installer size")
+    return source
+
+
+def _windows_proxy_bootstrap(folder):
+    """Windows PowerShell 5.1's web cmdlets use .NET's default proxy."""
+    script = folder / "run-install.ps1"
+    script.write_text(r"""
+$ErrorActionPreference = 'Stop'
+$uri = [uri]$env:HTTPS_PROXY
+$proxy = New-Object System.Net.WebProxy -ArgumentList $uri, $false
+if ($uri.UserInfo) {
+    $user, $password = $uri.UserInfo.Split(':', 2)
+    $proxy.Credentials = New-Object System.Net.NetworkCredential -ArgumentList (
+        [uri]::UnescapeDataString($user)), ([uri]::UnescapeDataString([string]$password))
+}
+[System.Net.WebRequest]::DefaultWebProxy = $proxy
+& (Join-Path $PSScriptRoot 'install.ps1')
+if (-not $?) { exit 1 }
+""", encoding="ascii")
+    return script
+
+
 def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: None, quiet=False) -> int:
-    """Run only the installer registered for this agent, under the Core user.
-
-    Installer output stays on the calling CLI's terminal. Core jobs expose
-    phase and exit status without retaining vendor output or credentials.
-    """
-    class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            if urlsplit(newurl).scheme != "https":
-                raise ValueError("non-HTTPS installer redirect")
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-
+    """Run only the registered vendor installer under the current OS user."""
     env = _install_env(agent_key, proxy)
     agent = AGENTS[agent_key]
     windows = sys.platform == "win32"
     url = agent["install_windows_url" if windows else "install_unix_url"]
-    phase("downloading")
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": _full_http_proxy_url(proxy), "https": _full_http_proxy_url(proxy)})
-        if proxy else urllib.request.ProxyHandler(),
-        HTTPSRedirect(),
-    )
-    try:
-        with opener.open(url, timeout=30) as response:
-            if urlsplit(response.geturl()).scheme != "https":
-                raise ValueError("non-HTTPS installer response")
-            source = response.read(2 * 1024 * 1024 + 1)
-        if not source.strip() or len(source) > 2 * 1024 * 1024:
-            raise ValueError("invalid installer size")
-    except (OSError, ValueError):
-        _eprint(f"[install:{agent_key}] 下载官方安装脚本失败")
-        return 1
-    if agent_key == "agy" and not windows:
-        marker = b'"$BINARY_PATH" install'
-        count = source.count(marker)
-        if count not in (1, 2):
-            _eprint("[install:agy] 官方脚本结构已变化，无法安全跳过 shell-profile 修改")
-            return 1
-        source = source.replace(marker, b": # Flops: do not mutate shell profiles")
-    phase("executing")
     with tempfile.TemporaryDirectory(prefix="flops-agent-install-") as folder:
-        script = Path(folder) / ("install.ps1" if windows else "install.sh")
-        script.write_bytes(source)
-        argv = (["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)]
-                if windows else [agent["install_unix_shell"], str(script)])
+        path = Path(folder) / ("install.ps1" if windows else "install.sh")
+        phase("downloading")
         try:
+            source = _download_installer(url, path, env, bool(proxy))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            _eprint(f"[install:{agent_key}] 下载官方安装脚本失败")
+            return 1
+        if agent_key == "agy" and not windows:
+            marker = b'"$BINARY_PATH" install'
+            if source.count(marker) not in (1, 2):
+                _eprint("[install:agy] 官方脚本结构已变化，无法安全跳过 shell-profile 修改")
+                return 1
+            source = source.replace(marker, b": # Flops: do not mutate shell profiles")
+        phase("executing")
+        try:
+            path.write_bytes(source)
+            if windows:
+                entry = _windows_proxy_bootstrap(path.parent) if proxy else path
+                argv = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(entry)]
+            else:
+                argv = [agent["install_unix_shell"], str(path)]
             return subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, timeout=600,
                                   stdout=subprocess.DEVNULL if quiet else None,
                                   stderr=subprocess.DEVNULL if quiet else None).returncode
