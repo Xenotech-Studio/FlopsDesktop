@@ -308,6 +308,9 @@ def test_runtime_auto_policy_never_treats_unknown_as_nonmember(monkeypatch):
     monkeypatch.setattr(member_proxy, "member_status", lambda _: (True, True))
     assert service._ensure_member_proxy(False) == "http://127.0.0.1:17890"
     assert starts == [True]
+    service.store = SimpleNamespace(load=lambda: None)
+    with pytest.raises(AgyProxyConfigError, match="requires login"):
+        service._ensure_member_proxy(False)
 
 
 def test_account_switch_refreshes_status():

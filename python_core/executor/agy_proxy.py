@@ -24,9 +24,15 @@ def load_proxy(home: Path | None = None, *, member_proxy=None) -> str:
     ``settings.json``. Socks is rejected until it has an AGY-supported,
     integration-tested transport contract.
     """
+    # Membership is authoritative for every new child, including when a local
+    # proxy or direct mode is configured. An unknown status must raise here.
+    if member_proxy is not None:
+        selected = member_proxy(False)
+        if selected:
+            return selected
     path = settings_path(home)
     if not path.exists():
-        return member_proxy(False) if member_proxy is not None else ""
+        return ""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -38,12 +44,10 @@ def load_proxy(home: Path | None = None, *, member_proxy=None) -> str:
     if mode not in ("direct", "member", "auto"):
         raise AgyProxyConfigError("AGY proxy mode must be direct, member or auto")
     if value in (None, ""):
-        if mode in ("member", "auto"):
+        if mode == "member":
             if member_proxy is None:
-                if mode == "member":
-                    raise AgyProxyConfigError("member proxy is unavailable")
-                return ""
-            return member_proxy(mode == "member")
+                raise AgyProxyConfigError("member proxy is unavailable")
+            raise AgyProxyConfigError("membership required")
         return ""
     if not isinstance(value, str):
         raise AgyProxyConfigError("AGY local proxy must be a string")

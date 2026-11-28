@@ -78,6 +78,32 @@ def test_new_owner_reads_current_environment_without_changing_existing_owner(tmp
     assert observed == [{"HTTP_PROXY": "first"}, {"HTTP_PROXY": "second"}]
 
 
+def test_new_owner_applies_latest_membership_over_local_proxy(monkeypatch, tmp_path):
+    from python_core.executor import agy_proxy
+    from python_core.executor.agy_sessions import _Owner
+
+    settings = tmp_path / "proxy.json"
+    settings.write_text('{"proxy":"http://local.test:1234"}')
+    monkeypatch.setattr(agy_proxy, "settings_path", lambda _home=None: settings)
+    selected = [""]
+    observed = []
+
+    class RecordingAcp(FakeAcp):
+        def __init__(self, executable, cwd, on_event, *, env):
+            observed.append(dict(env))
+            super().__init__(executable, cwd, on_event, env=env)
+
+    manager = AgySessions("agy", Registry(), tmp_path / "state",
+                          env_factory=lambda: agy_proxy.child_env({}, member_proxy=lambda required: selected[0]),
+                          factory=RecordingAcp, settings_updater=lambda: None,
+                          writer_probe=lambda pid: None)
+    first = _Owner(manager, str(tmp_path), "", "")
+    selected[0] = "http://127.0.0.1:17890"
+    second = _Owner(manager, str(tmp_path), "resumed", "")
+    assert first.rpc is not second.rpc
+    assert [item["HTTPS_PROXY"] for item in observed] == ["http://local.test:1234", "http://127.0.0.1:17890"]
+
+
 def _identity(pid, stamp="first"):
     return {"pid": pid, "started": stamp, "command_sha256": f"command-{stamp}"}
 
