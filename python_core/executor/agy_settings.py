@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import logging
 import os
 from pathlib import Path
 import stat
@@ -98,6 +99,19 @@ def _same_windows_dacl(source, replacement):
             and (old_control & mask) == (new_control & mask))
 
 
+def _verify_windows_dacl(source, replacement):
+    if not _same_windows_dacl(source, replacement):
+        raise OSError("Windows could not preserve the settings file's access rules")
+    original_ai, replacement_ai = (bool(snapshot[2] & _DACL_AUTO_INHERITED)
+                                   for snapshot in (source, replacement))
+    if original_ai != replacement_ai:
+        logging.getLogger(__name__).info(
+            "Protected settings DACL auto-inherited flag changed from %s to %s; "
+            "owner, ordered ACEs and inheritance protection match",
+            original_ai, replacement_ai,
+        )
+
+
 def _copy_windows_dacl(source: Path, target: str) -> None:
     """Apply and verify the existing file's access rules before writing content."""
     import ctypes
@@ -159,18 +173,17 @@ def _copy_windows_dacl(source: Path, target: str) -> None:
     _, _, current = read(target)
     if original[0] != current[0]:
         raise OSError("Settings file owner cannot be preserved")
-    if _same_windows_dacl(original, current):
-        return
-    if original[2] & _DACL_PROTECTED:
-        require(set_sd(target, dacl | 0x80000000, descriptor))  # PROTECTED_DACL_SECURITY_INFORMATION.
-    else:
-        # Let Windows calculate inheritance from the real parent directory.
-        # If it produces different ACEs or inheritance state, abort the save.
-        status = set_named(target, 1, dacl | 0x20000000, None, None, acl, None)
-        if status:
-            raise ctypes.WinError(status)
-    if not _same_windows_dacl(original, read(target)[2]):
-        raise OSError("Windows could not preserve the settings file's access rules")
+    if not _same_windows_dacl(original, current):
+        if original[2] & _DACL_PROTECTED:
+            require(set_sd(target, dacl | 0x80000000, descriptor))  # PROTECTED_DACL_SECURITY_INFORMATION.
+        else:
+            # Let Windows calculate inheritance from the real parent directory.
+            # If it produces different ACEs or inheritance state, abort the save.
+            status = set_named(target, 1, dacl | 0x20000000, None, None, acl, None)
+            if status:
+                raise ctypes.WinError(status)
+        _, _, current = read(target)
+    _verify_windows_dacl(original, current)
 
 
 def ensure_new_session_send_immediately(home: Path | None = None, *, retries: int = 3) -> bool:

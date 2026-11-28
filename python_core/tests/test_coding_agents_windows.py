@@ -250,6 +250,18 @@ def test_dacl_equivalence_keeps_aces_owner_protection_and_live_inheritance():
     assert not same((owner, entries, protected), (owner, (b"allow ACE",), protected))
 
 
+def test_protected_dacl_records_only_verified_ai_metadata_change(caplog):
+    protected = agy_settings._DACL_PROTECTED
+    inherited = agy_settings._DACL_AUTO_INHERITED
+    original = (b"owner", (b"ACE",), protected | inherited)
+    with caplog.at_level("INFO", logger=agy_settings.__name__):
+        agy_settings._verify_windows_dacl(original, (b"owner", (b"ACE",), protected))
+        with pytest.raises(OSError, match="access rules"):
+            agy_settings._verify_windows_dacl(original, (b"owner", (b"other ACE",), protected))
+    assert len(caplog.records) == 1
+    assert "flag changed from True to False" in caplog.text
+
+
 def _windows_acl_contract(sddl):
     owner, separator, dacl = sddl.partition("D:")
     assert owner.startswith("O:") and separator

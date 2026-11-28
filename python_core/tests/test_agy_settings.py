@@ -155,17 +155,46 @@ def test_windows_owner_mismatch_fails_closed(monkeypatch, tmp_path):
     path.parent.mkdir(parents=True)
     path.write_bytes(b'{"other": true}')
     real_win_dll = ctypes.WinDLL
-    class DifferentOwners:
-        def __call__(self, *args):
-            return False
+    from ctypes import wintypes
+
+    real_advapi = real_win_dll("advapi32", use_last_error=True)
+    real_get_owner = real_advapi.GetSecurityDescriptorOwner
+    real_get_owner.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.BOOL)]
+    real_get_owner.restype = wintypes.BOOL
+    real_sid_size = real_advapi.GetLengthSid
+    real_sid_size.argtypes = [wintypes.LPVOID]
+    real_sid_size.restype = wintypes.DWORD
+    observed_owners = []
+    sid_buffers = []
+
+    class ReadOwners:
+        def __call__(self, descriptor, owner_out, defaulted):
+            result = real_get_owner(descriptor, owner_out, defaulted)
+            assert result
+            owner = ctypes.cast(owner_out, ctypes.POINTER(wintypes.LPVOID))
+            sid = bytearray(ctypes.string_at(owner.contents, real_sid_size(owner.contents)))
+            assert len(sid) >= 12 and sid[1] > 0
+            if observed_owners:
+                # Keep a valid SID while changing the final subauthority.
+                sid[-4] ^= 1
+                sid_buffers.append(ctypes.create_string_buffer(bytes(sid)))
+                owner[0] = ctypes.addressof(sid_buffers[-1])
+            observed_owners.append(bytes(sid))
+            return result
+
     class Library:
-        def __init__(self, real):
-            self.real = real
-            self.EqualSid = DifferentOwners()
+        GetSecurityDescriptorOwner = ReadOwners()
+
         def __getattr__(self, name):
-            return getattr(self.real, name)
-    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: Library(real_win_dll(*args, **kwargs)))
-    with pytest.raises(agy_settings.AgySettingsError):
+            return getattr(real_advapi, name)
+
+    def load_library(name, *args, **kwargs):
+        return Library() if name.lower() == "advapi32" else real_win_dll(name, *args, **kwargs)
+
+    monkeypatch.setattr(ctypes, "WinDLL", load_library)
+    with pytest.raises(agy_settings.AgySettingsError) as error:
         agy_settings.ensure_new_session_send_immediately()
+    assert str(error.value.__cause__) == "Settings file owner cannot be preserved"
+    assert len(observed_owners) == 2 and observed_owners[0] != observed_owners[1]
     assert path.read_bytes() == b'{"other": true}'
     assert not list(path.parent.glob(".flops-agy-settings-*"))
