@@ -345,6 +345,7 @@ app.whenReady().then(async () => {
         await clickInPage(source.win.view.webContents, '#background-tab-link', ['meta']);
         await wait(80);
         source.win.view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Meta' });
+        await report(`background_gesture_released_${backgroundIds.length + 1}`, sharedTabId);
         let background;
         await until(async () => {
           const state = await cmd('get_state');

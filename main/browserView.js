@@ -4133,6 +4133,32 @@ async function claimSharedPopup(win, { foreground }) {
   }
 }
 
+// A native OpenURLFromTab callback can run before the originating Cmd-click's
+// mouse/key release. Publishing the shared identity in that interval inserts a
+// new React chip underneath the still-live pointer; the release then selects
+// that chip through the real cloud-selection path and legitimately foregrounds
+// the page. Keep only the metadata publication behind the physical gesture.
+// The WebContents already exists (and remains hidden), so this neither delays
+// navigation nor changes the foreground-popup path.
+function claimBackgroundPopupAfterGesture(win, opener) {
+  const beganAt = nowMs();
+  const releaseGraceMs = 300;
+  const maxWaitMs = 1500;
+  const attempt = () => {
+    if (windows.get(win.id) !== win || win.view.webContents.isDestroyed()) return;
+    const sinceInput = nowMs() - Number(opener?._humanPopupGestureAt || 0);
+    const gestureLive = !!opener?._humanMetaDown || !!opener?._humanPointerDown || sinceInput < releaseGraceMs;
+    if (gestureLive && nowMs() - beganAt < maxWaitMs) {
+      win._backgroundClaimTimer = setTimeout(attempt, 25);
+      win._backgroundClaimTimer.unref?.();
+      return;
+    }
+    win._backgroundClaimTimer = null;
+    void claimSharedPopup(win, { foreground: false });
+  };
+  attempt();
+}
+
 /** 主进程 session → tab-object 记录。上报的是 **object**（身份 + 归属 + url/title 状态），
  *  不含任何 session 引用：session 是否活着由持有它的进程实时回答（见 windows Map 注释），
  *  落库只会立刻陈旧。window_id 仍带 {executorId} 前缀，保持服务端按执行端索引的能力。 */
@@ -4862,7 +4888,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
               }
               broadcastConvState(ownerKey);
               inheritExternalInput(child.view.webContents);
-              void claimSharedPopup(child, { foreground: active });
+              if (background) claimBackgroundPopupAfterGesture(child, win);
+              else void claimSharedPopup(child, { foreground: active });
               return child.view.webContents;
             } catch (error) {
               console.warn("[browser] popup creation failed", error?.message || "unknown error");
@@ -4938,6 +4965,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // but the automatic redirect sequence which follows cannot overwrite it.
     const type = String(input?.type || event?.type || '');
     const key = String(input?.key || '');
+    if (type === 'keyDown' && key === 'Meta') win._humanMetaDown = true;
+    if (type === 'keyUp' && key === 'Meta') win._humanMetaDown = false;
+    if (type === 'mouseDown') win._humanPointerDown = true;
+    if (type === 'mouseUp') win._humanPointerDown = false;
     if (type === 'mouseDown' || (type === 'keyDown' && (key === 'Enter' || key === 'Meta'))) {
       // Electron's before-mouse/input events precede setWindowOpenHandler for
       // genuine local gestures. CDP agent input does not pass through this

@@ -112,6 +112,8 @@ const server = http.createServer(async (req, res) => {
       opened = tab;
     } else if (body.url === 'https://flops.xenotech.studio/_dev/browser-test/target.html?visit=background') {
       assert.equal(body.select, false, 'Cmd-click claims a background identity without selecting it');
+      assert.ok(reports.has(`v2-a:background_gesture_released_${backgroundTabs.length + 1}`),
+        'background identity is not published beneath the still-live native Cmd-click');
       await new Promise(resolve => setTimeout(resolve, 350));
       const backgroundTab = { shared_tab_id: randomUUID(), conversation_id: conversationId, generation: 1,
         canonical_url: body.url, canonical_revision: 1, instances: [instance(body.device_id)] };
