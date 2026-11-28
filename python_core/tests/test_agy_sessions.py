@@ -57,6 +57,27 @@ def _manager(tmp_path):
     return manager
 
 
+def test_new_owner_reads_current_environment_without_changing_existing_owner(tmp_path):
+    from python_core.executor.agy_sessions import _Owner
+
+    observed = []
+    current = {"HTTP_PROXY": "first"}
+
+    class RecordingAcp(FakeAcp):
+        def __init__(self, executable, cwd, on_event, *, env):
+            observed.append(dict(env))
+            super().__init__(executable, cwd, on_event, env=env)
+
+    manager = AgySessions("agy", Registry(), tmp_path, env_factory=lambda: dict(current),
+                          factory=RecordingAcp, settings_updater=lambda: None,
+                          writer_probe=lambda pid: None)
+    first = _Owner(manager, str(tmp_path), "", "")
+    current["HTTP_PROXY"] = "second"
+    second = _Owner(manager, str(tmp_path), "resumed", "")
+    assert first.rpc is not second.rpc
+    assert observed == [{"HTTP_PROXY": "first"}, {"HTTP_PROXY": "second"}]
+
+
 def _identity(pid, stamp="first"):
     return {"pid": pid, "started": stamp, "command_sha256": f"command-{stamp}"}
 

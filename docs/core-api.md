@@ -122,3 +122,9 @@
 ### 4.1 执行器 WebSocket 与 `core_version`
 
 本机 Core 在连接部署端**执行器 WebSocket** 时，首条 `auth` 消息中应携带 `core_version` 字段，语义与上文 `GET /core/runtime/info` 的 `core_version` 一致。服务器可将该版本与配置的最低支持版本比较；过旧时返回 `auth_fail`，客户端应提示升级桌面端或 headless 包。
+
+### AGY 会员代理（本机）
+
+默认情况下 Core 查询当前账号的会员状态：具备资格且服务端已配置时，新启动的 AGY 进程使用 `127.0.0.1:17890` CONNECT 入口；明确非会员保持直连，状态不可用则报错。可在本机用户目录的 `.gemini/antigravity-cli/flops-agy-use-settings.json` 中用 `{"mode":"member"}` 要求会员代理，或用 `{"mode":"direct"}` 明确直连；有效的 `proxy` 字段优先。旧式 `{"proxy":""}` 继续表示明确直连。每条连接仍由服务器重新授权，拒绝或不可用时不会回退到直连。修改只影响新进程，现有 ACP owner 保持原环境。Core 不修改 AGY 的原生代理配置。
+
+该入口只接受 HTTP/1.1 CONNECT 到 443，监听回环地址，但回环并非操作系统用户认证边界，本机其他进程也可能访问。Core 不会复用已经被其他进程占用的端口。状态查询只用于选择策略，不替代每条连接的授权；其他执行器不受此设置影响。

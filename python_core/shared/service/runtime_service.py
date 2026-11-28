@@ -1045,12 +1045,12 @@ def _agy_redacted_shell_command(*, exe: str, model: str, resume_session_id: Opti
     )
 
 
-def _agy_agent_env(payload: Dict[str, Any]) -> Dict[str, str]:
+def _agy_agent_env(payload: Dict[str, Any], member_proxy=None) -> Dict[str, str]:
     """Per-turn environment from the target device's Flops-owned proxy file."""
     from ...executor.agy_proxy import AgyProxyConfigError, child_env
     _ = payload  # server-supplied proxy fields are deliberately ignored.
     try:
-        return child_env(dict(os.environ))
+        return child_env(dict(os.environ), member_proxy=member_proxy)
     except AgyProxyConfigError as exc:
         # Never include a configuration value in an error/result/log.
         raise RuntimeErrorResponse(400, str(exc)) from exc
@@ -1250,6 +1250,8 @@ class RuntimeService:
         from ..network_policy import NetworkPreferences
         self.network_preferences = NetworkPreferences(store._file.parent / "network-settings.json")
         self.store = store
+        self._member_proxy_lock = threading.Lock()
+        self._member_proxy = None
         self.config_store = config_store
         self.client_remote = ClientRemote()
         from .oauth_loopback import OAuthLoopback
@@ -6361,9 +6363,39 @@ class RuntimeService:
         except ProtocolError as exc:
             return failure(exc, mid)
 
+    def _ensure_member_proxy(self, required=False):
+        from ...executor.agy_proxy import AgyProxyConfigError
+        from ...executor.member_proxy import MemberProxy, ProxyError, member_status
+        with self._member_proxy_lock:
+            session = self.store.load()
+            if session is None or not session.access_token:
+                raise AgyProxyConfigError("member proxy requires login")
+            try:
+                eligible, configured = member_status(session)
+                current = self.store.load()
+                if current is None or (current.user_id, current.access_token, current.device_id, current.server_base_url) != (session.user_id, session.access_token, session.device_id, session.server_base_url):
+                    raise ProxyError("member proxy login changed")
+                if not eligible:
+                    if required:
+                        raise ProxyError("membership required")
+                    return ""
+                if not configured:
+                    raise ProxyError("member proxy service unavailable")
+                if self._member_proxy is None:
+                    self._member_proxy = MemberProxy(self.store.load, status_loader=member_status)
+            except ProxyError as exc:
+                raise AgyProxyConfigError(str(exc)) from exc
+            return "http://127.0.0.1:17890"
+
     def _agy_controller(self, executable, payload=None, *, recover_only: bool = False):
         from ...executor.agy_sessions import AgySessions
+        from ...executor.codex_app_server import ProtocolError
         import hashlib
+        def current_env():
+            try:
+                return _agy_agent_env({}, self._ensure_member_proxy)
+            except RuntimeErrorResponse as exc:
+                raise ProtocolError("agy_proxy_unavailable", exc.detail) from exc
         # Scope receipts to this installation. The proxy is passed only to the
         # child process for this request; it is never persisted here.
         namespace = hashlib.sha256(str(Path.home()).encode()).hexdigest()[:16]
@@ -6377,7 +6409,7 @@ class RuntimeService:
                     executable or "",
                     get_bg_task_registry(),
                     state_root,
-                    env=_agy_agent_env(payload or {}),
+                    env_factory=current_env,
                 )
             if executable:
                 self._agy_sessions.executable = executable
@@ -6441,7 +6473,7 @@ class RuntimeService:
                 raise RuntimeErrorResponse(400, str(exc)) from exc
         if sid: self._mark_agent_session_running("agy", sid)
         cmd = _build_agy_agent_shell_command(exe=exe, model=str(payload.get("model") or "").strip(), resume_session_id=sid, prompt=prompt)
-        env = _agy_agent_env(payload)
+        env = _agy_agent_env(payload, self._ensure_member_proxy)
         # The shared background runner persists session IDs and blocks, and does
         # not expose its child environment in task metadata/log labels.
         if payload.get("background"):
@@ -9355,6 +9387,10 @@ class RuntimeService:
         self._git_queries.warmup()
 
     def stop_executor_presence_loop(self) -> None:
+        with self._member_proxy_lock:
+            if self._member_proxy is not None:
+                self._member_proxy.close()
+                self._member_proxy = None
         self._oauth.cancel_active()
         self._stop_event.set()
         self._git_queries.close()

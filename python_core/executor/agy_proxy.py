@@ -17,7 +17,7 @@ def settings_path(home: Path | None = None) -> Path:
     return (home or Path.home()) / ".gemini" / "antigravity-cli" / FILENAME
 
 
-def load_proxy(home: Path | None = None) -> str:
+def load_proxy(home: Path | None = None, *, member_proxy=None) -> str:
     """Return a validated proxy or direct-connect marker (empty string).
 
     This intentionally never creates, edits, or reads Antigravity's
@@ -26,15 +26,24 @@ def load_proxy(home: Path | None = None) -> str:
     """
     path = settings_path(home)
     if not path.exists():
-        return ""
+        return member_proxy(False) if member_proxy is not None else ""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AgyProxyConfigError("AGY local proxy settings are unreadable or invalid JSON") from exc
-    if not isinstance(data, dict) or set(data) - {"proxy"}:
-        raise AgyProxyConfigError("AGY local proxy settings must contain only the optional proxy field")
+    if not isinstance(data, dict) or set(data) - {"proxy", "mode"}:
+        raise AgyProxyConfigError("AGY local proxy settings contain unsupported fields")
     value = data.get("proxy", "")
+    mode = data.get("mode", "direct" if "proxy" in data else "auto")
+    if mode not in ("direct", "member", "auto"):
+        raise AgyProxyConfigError("AGY proxy mode must be direct, member or auto")
     if value in (None, ""):
+        if mode in ("member", "auto"):
+            if member_proxy is None:
+                if mode == "member":
+                    raise AgyProxyConfigError("member proxy is unavailable")
+                return ""
+            return member_proxy(mode == "member")
         return ""
     if not isinstance(value, str):
         raise AgyProxyConfigError("AGY local proxy must be a string")
@@ -44,12 +53,12 @@ def load_proxy(home: Path | None = None) -> str:
     return value
 
 
-def child_env(base: dict[str, str], home: Path | None = None) -> dict[str, str]:
+def child_env(base: dict[str, str], home: Path | None = None, *, member_proxy=None) -> dict[str, str]:
     """Construct a clean one-process environment without exposing its value."""
     env = dict(base)
     for key in _PROXY_KEYS:
         env.pop(key, None)
-    proxy = load_proxy(home)
+    proxy = load_proxy(home, member_proxy=member_proxy)
     if proxy:
         env.update({"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy})
     return env

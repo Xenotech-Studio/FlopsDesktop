@@ -85,7 +85,7 @@ class _Owner:
         self.latest_task_id = ""
         self._last_meta_at = 0.0
         self._last_persist_at = 0.0
-        self.rpc = manager.factory(manager.executable, cwd, self.event, env=manager.env)
+        self.rpc = manager.factory(manager.executable, cwd, self.event, env=manager.env_factory())
         params: dict[str, Any] = {"cwd": cwd, "mcpServers": []}
         if model: params["model"] = model
         if sid: params["sessionId"] = sid
@@ -268,8 +268,9 @@ class _Owner:
                     self._persist_view(force=bool(fed.get("structural")))
 
 class AgySessions:
-    def __init__(self, executable: str, registry, root: Path, *, env: dict[str, str], factory=Acp, settings_updater=None, writer_probe=_writer_identity):
-        self.executable, self.registry, self.env, self.factory = executable, registry, env, factory
+    def __init__(self, executable: str, registry, root: Path, *, env: dict[str, str] | None = None, env_factory=None, factory=Acp, settings_updater=None, writer_probe=_writer_identity):
+        self.executable, self.registry, self.factory = executable, registry, factory
+        self.env_factory = env_factory if env_factory is not None else lambda: dict(env or {})
         if settings_updater is None:
             from .agy_settings import ensure_new_session_send_immediately
             settings_updater = ensure_new_session_send_immediately
