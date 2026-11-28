@@ -45,7 +45,10 @@ export const actions = [
   ].map(([id, title, key]) =>
     action(`workspace.nav.${id}`, title, `Nav+Shift+${key}`, "chat", "工作区导航", {
       fixedBinding: true,
-      macAlternateBindings: /^[1-9]$/.test(key) ? [`Alt+${key}`] : [],
+      macAlternateBindings:
+        /^[1-9]$/.test(key) || key === "ArrowLeft" || key === "ArrowRight"
+          ? [`Alt+${key}`]
+          : [],
       allowInInput: true,
     }),
   ),
@@ -80,6 +83,10 @@ export const actions = [
   action("app.theme.toggle", "切换亮色 / 暗色", "Mod+F1", "global", "应用", {
     allowInInput: true,
   }),
+  action("settings.executor.open", "打开设置 → Executor", "", "global", "应用", {
+    allowInInput: true,
+    macDefaultBinding: "Mod+Escape",
+  }),
 ];
 export const isMac = () =>
   typeof window !== "undefined" &&
@@ -90,6 +97,10 @@ export const isCommandBackquotePress = (e, mac = isMac()) =>
   e?.code === "Backquote" && !!e?.metaKey && !e?.ctrlKey && !e?.altKey;
 export const isCommandBackquoteRelease = (e, mac = isMac()) =>
   mac && (e?.code === "Backquote" || e?.key === "Meta");
+export const isMacCatalogDrawerShortcut = (e, mac = isMac()) =>
+  mac && !e?.isComposing && e?.keyCode !== 229 && !e?.repeat &&
+  !!e?.altKey && !e?.metaKey && !e?.ctrlKey &&
+  (e?.code === "Backquote" || (!e?.shiftKey && (e?.code === "Tab" || e?.key === "Tab")));
 export function conversationCollapseMutation(rows, id, collapsed) {
   const row = rows.find((item) => item.id === id);
   if (!row) return null;

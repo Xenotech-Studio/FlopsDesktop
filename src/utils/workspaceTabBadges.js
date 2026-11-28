@@ -33,7 +33,7 @@ export function mountWorkspaceTabBadges(readState) {
   layer.setAttribute('aria-hidden', 'true');
   let frame = null;
   let previousLayout = "";
-  let numbersOnly = false;
+  let optionAlias = false;
   const update = () => {
     const state = readState();
     const nodes = [];
@@ -45,8 +45,15 @@ export function mountWorkspaceTabBadges(readState) {
         .map(tab => ({ ...tab, attribute: 'data-workspace-mode', targetId: tab.mode })),
     ];
     hints.forEach((hint) => {
-      const tab = numbersOnly ? { ...hint, direction: null, tabDirection: null } : hint;
-      if (tab.number == null && !tab.direction) return;
+      // Mac Option supports 1..9 and horizontal ←/→ tab stepping (including cross-mode tabDirection),
+      // while vertical ↑/↓ remains chat scrolling (only ⌘⇧↑/↓ switches modes).
+      const tab = optionAlias
+        ? {
+            ...hint,
+            direction: hint.direction === 'up' || hint.direction === 'down' ? null : hint.direction,
+          }
+        : hint;
+      if (tab.number == null && !tab.direction && !tab.tabDirection) return;
       const attribute = tab.attribute;
       for (const target of document.querySelectorAll(`${attribute === 'data-workspace-mode' ? 'button' : ''}[${attribute}]`)) {
         if (target.getAttribute(attribute) !== tab.targetId || !target.getClientRects().length) continue;
@@ -110,8 +117,8 @@ export function mountWorkspaceTabBadges(readState) {
     previousLayout = "";
   };
   return {
-    setVisible(visible, onlyNumbers = false) {
-      numbersOnly = onlyNumbers;
+    setVisible(visible, optionAliasOnly = false) {
+      optionAlias = optionAliasOnly;
       if (!visible) return stop();
       if (frame !== null) return;
       document.body.append(layer);

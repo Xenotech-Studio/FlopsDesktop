@@ -10,7 +10,8 @@
  *   对话层        ⌘ + N / ⌘ + ←→        Alt + N / Alt + ←→
  *   工作区层      ⌘⇧ + N / ←→ / ↑↓     Alt+Shift + N / ←→ / ↑↓
  *
- * Mac 另有 Option+1..9 数字备用键；独立判据只用于数字和纯数字角标，不能用于方向键。
+ * Mac 另有 Option+1..9 与 Option+←→ 协同工作区备用键；独立判据只用于数字与左右切 tab
+ * （以及对应的数字/左右箭头角标），不能用于上下方向键（Option+↑↓ 保留为对话平滑滚动）。
  *
  * Windows 用 Alt 而不是 Ctrl 做对话层，是为了让键位的**物理位置**与 mac 的 Command 对齐
  * （Alt 就在空格左边那颗），肌肉记忆两平台一致。
@@ -76,7 +77,8 @@ export function isWorkspaceNavModifier(e, opts) {
     : !!(e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey);
 }
 
-/** Mac-only numeric alias. Never use this predicate for workspace arrows. */
+/** Mac-only Option alias for workspace digits 1..9 and horizontal tab arrows (←/→).
+ *  Never use this predicate for vertical arrows (Option+↑/↓ scrolls chat). */
 export function isWorkspaceDigitAliasModifier(e, opts) {
   return !!(e && resolveIsMac(opts) && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey);
 }

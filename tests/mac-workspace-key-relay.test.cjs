@@ -43,12 +43,15 @@ test('held prefix relays physical project digits and ignores unrelated keys', ()
   assert.deepEqual(sent.map(({data}) => data.code), ['Backquote', 'Digit1', 'Backquote']);
 });
 
-test('Command D is reserved only for CoBrowser relays and non-mac installs nothing', () => {
+test('Command D and Command Escape are reserved only for CoBrowser relays and non-mac installs nothing', () => {
   const shell = setup();
   assert.equal(shell.emit({ type:'keyDown', key:'d', code:'KeyD', meta:true }).prevented, false);
-  const page = setup({ relayCommandD: true });
+  assert.equal(shell.emit({ type:'keyDown', key:'Escape', code:'Escape', meta:true }).prevented, false);
+  const page = setup({ relayCommandD: true, relayCommandEscape: true });
   assert.equal(page.emit({ type:'keyDown', key:'d', code:'KeyD', meta:true }).prevented, true);
-  assert.equal(page.sent[0].data.code, 'KeyD');
+  assert.equal(page.emit({ type:'keyDown', key:'Escape', code:'Escape', meta:true }).prevented, true);
+  assert.equal(page.emit({ type:'keyDown', key:'Escape', code:'Escape', meta:true, shift:true }).prevented, false);
+  assert.deepEqual(page.sent.map(({ data }) => data.code), ['KeyD', 'Escape']);
   const wc = new EventEmitter();
   installMacWorkspaceKeyRelay(wc, { send: () => assert.fail() }, { platform:'win32' });
   assert.equal(wc.listenerCount('before-input-event'), 0);

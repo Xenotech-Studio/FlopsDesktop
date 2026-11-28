@@ -1,7 +1,8 @@
 import { useDeletedTreeTabs } from "./useDeletedTreeTabs.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useEscClaim } from '../lib/escClaimRegistry.js';
+import { hasVisibleAriaModal, useEscClaim } from '../lib/escClaimRegistry.js';
+import { isMac, isMacCatalogDrawerShortcut } from '../shortcuts/core.mjs';
 import { backdropDismiss } from '../utils/backdropDismiss.js';
 import {
   Check,
@@ -1723,10 +1724,12 @@ export default function CowriterDocPane({
   const docStackRef = useRef(null);
   const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
   useEffect(() => {
-    if (!paneActive || hideInlineTreeUI || !/Mac/i.test(navigator.platform || '')) return undefined;
+    if (!paneActive || hideInlineTreeUI || !isMac()) return undefined;
     const toggleInlineTree = (e) => {
-      if (e.type !== 'keydown' || e.repeat || e.isComposing || e.keyCode === 229) return;
-      if (!(e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'Backquote')) return;
+      if (e.type !== 'keydown' || !isMacCatalogDrawerShortcut(e)) return;
+      const el = paneRef.current;
+      if (!el || el.getClientRects().length === 0 || el.closest('[inert]')) return;
+      if (hasVisibleAriaModal()) return;
       e.preventDefault();
       e.stopPropagation();
       setTreeSidebarOpen((open) => !open);

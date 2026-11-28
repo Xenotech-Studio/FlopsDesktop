@@ -2664,9 +2664,15 @@ function App() {
   }, []);
 
   const handleGoToExecutorInSettings = useCallback(() => {
+    setHistoryDropdownOpen(false);
+    setProjectMenuOpen(false);
+    setModelMenuOpen(false);
+    setAgentMenuOpen(false);
+    setTabContextMenu(null);
     selectMainTab("settings");
     setActiveSettingsSection("executor");
   }, [selectMainTab]);
+  useShortcut("settings.executor.open", handleGoToExecutorInSettings, Boolean(session));
 
   const agentPickerOptions = useMemo(
     () => agentIds.map((id) => ({ value: id, label: formatAgentDisplayLabel(id) })),

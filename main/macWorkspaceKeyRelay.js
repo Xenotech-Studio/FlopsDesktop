@@ -1,4 +1,8 @@
-function installMacWorkspaceKeyRelay(wc, host, { relayCommandD = false, platform = process.platform } = {}) {
+function installMacWorkspaceKeyRelay(
+  wc,
+  host,
+  { relayCommandD = false, relayCommandEscape = false, platform = process.platform } = {},
+) {
   if (platform !== 'darwin' || !wc?.on) return () => {};
   let prefixHeld = false;
   const send = (input) => {
@@ -23,10 +27,13 @@ function installMacWorkspaceKeyRelay(wc, host, { relayCommandD = false, platform
     const cleanCommand = !!input.meta && !input.alt && !input.control;
     const digit = /^(?:Digit|Numpad)[1-9]$/.test(input.code || '');
     const docs = relayCommandD && down && cleanCommand && !input.shift && input.code === 'KeyD';
+    const commandEscape =
+      relayCommandEscape && down && cleanCommand && !input.shift &&
+      (input.code === 'Escape' || input.key === 'Escape');
     if (down && backquote && cleanCommand && !input.isAutoRepeat) prefixHeld = true;
     const projectDigit = prefixHeld && cleanCommand && digit;
     const prefixRelease = prefixHeld && ((up && backquote) || metaRelease);
-    if (!(backquote && (prefixHeld || cleanCommand)) && !projectDigit && !prefixRelease && !docs) return;
+    if (!(backquote && (prefixHeld || cleanCommand)) && !projectDigit && !prefixRelease && !docs && !commandEscape) return;
     event.preventDefault();
     if (!input.isAutoRepeat) send(input);
     if (prefixRelease) prefixHeld = false;

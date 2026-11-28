@@ -5022,7 +5022,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   win._relayMacWorkspaceKeys = installMacWorkspaceKeyRelay(
     wc,
     () => getMainWindow()?.webContents,
-    { relayCommandD: true },
+    { relayCommandD: true, relayCommandEscape: true },
   );
   win._zoomShortcut = zoomShortcut;
 

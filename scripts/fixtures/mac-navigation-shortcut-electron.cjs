@@ -20,7 +20,7 @@ app.whenReady().then(async () => {
   installMacWorkspaceKeyRelay(first.webContents, {
     isDestroyed: () => false,
     send: (_channel, data) => relayed.push(data),
-  }, { relayCommandD: true });
+  }, { relayCommandD: true, relayCommandEscape: true });
   if (visible) { first.show(); first.focus(); }
   first.webContents.focus();
   const send = (type, keyCode, modifiers = ['meta']) => first.webContents.sendInputEvent({ type, keyCode, modifiers });
@@ -31,12 +31,13 @@ app.whenReady().then(async () => {
   send('keyDown', '`', ['meta', 'shift']);
   send('keyDown', '1');
   send('keyDown', 'D');
+  send('keyDown', 'Escape');
   await new Promise(resolve => setTimeout(resolve, 150));
   const focusedStayed = !visible || BrowserWindow.getFocusedWindow()?.id === first.id;
   const codes = relayed.map(event => `${event.type}:${event.code}`);
   const expected = [
     'keydown:Backquote', 'keydown:Backquote', 'keydown:Digit1',
-    'keydown:KeyD',
+    'keydown:KeyD', 'keydown:Escape',
   ];
   if (!focusedStayed || JSON.stringify(codes) !== JSON.stringify(expected)) throw new Error(JSON.stringify({ raw, relayed, focusedStayed }));
   process.stdout.write(JSON.stringify({ raw, relayed, focusedStayed, visible }) + '\n');

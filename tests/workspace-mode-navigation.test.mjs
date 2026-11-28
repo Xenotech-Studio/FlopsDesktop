@@ -20,7 +20,8 @@ for (const platform of ['darwin', 'win32', 'linux']) test(`page capture modifier
       composedPath: () => [], preventDefault: () => { prevented = true; }, stopImmediatePropagation() {} };
     const opts = { isMac: platform === 'darwin' };
     const chatScroll = platform === 'darwin' && e.altKey && !e.metaKey && !e.ctrlKey && ['ArrowUp','ArrowDown'].includes(key);
-    const expected = (isWorkspaceDigitAliasModifier(e,opts) && parseNavDigit(e) != null) || chatScroll || isWorkspaceNavModifier(e,opts) || (isConversationNavModifier(e,opts) && !['ArrowUp','ArrowDown'].includes(key));
+    const optionAlias = isWorkspaceDigitAliasModifier(e,opts) && (parseNavDigit(e) != null || ['ArrowLeft','ArrowRight'].includes(key));
+    const expected = optionAlias || chatScroll || isWorkspaceNavModifier(e,opts) || (isConversationNavModifier(e,opts) && !['ArrowUp','ArrowDown'].includes(key));
     const before = messages.length; handlers.keydown(e);
     assert.equal(prevented, expected); assert.equal(messages.length-before, Number(expected));
   }
@@ -79,12 +80,12 @@ test('page capture preserves editing and unrelated keys, and clears held hints',
   for (const node of [{tagName:'INPUT'}, {tagName:'TEXTAREA'}, {isContentEditable:true}, {tagName:'SELECT'}])
     for (const key of ['ArrowLeft','ArrowRight','1','9'])
       handlers.keydown({...event,key,composedPath:()=>[node]});
-  for (const key of ['Escape','F1','F2','F3','F12','a']) handlers.keydown({...event,key});
+  for (const key of ['F1','F2','F3','F12','a']) handlers.keydown({...event,key});
   handlers.keydown({...event,key:'1',isTrusted:false});
   assert.equal(messages.length, before);
 });
 
-test('mac page capture reserves Command backquote/project digits and Command D even in editors', () => {
+test('mac page capture reserves Command backquote/project digits, Command D, and Command Escape even in editors', () => {
   const handlers = {}, messages = [];
   vm.runInNewContext(capture, { isCobrowser: true, process: { platform: 'darwin' },
     ipcRenderer: { send: (_channel, data) => messages.push(data) }, document: {},
@@ -106,10 +107,17 @@ test('mac page capture reserves Command backquote/project digits and Command D e
   const docs = {...base, key:'d', code:'KeyD'};
   handlers.keydown(docs);
   assert.equal(docs.prevented, true);
+  const esc = {...base, key:'Escape', code:'Escape'};
+  handlers.keydown(esc);
+  assert.equal(esc.prevented, true);
   assert.deepEqual(messages.map((item) => item.code), [
     'Backquote', 'Backquote', 'Backquote', 'Backquote', 'Backquote', 'Backquote',
-    'Backquote', 'Digit1', 'KeyD',
+    'Backquote', 'Digit1', 'KeyD', 'Escape',
   ]);
+  const shiftEsc = {...base, key:'Escape', code:'Escape', shiftKey:true};
+  handlers.keydown(shiftEsc);
+  assert.equal(shiftEsc.prevented, undefined);
+  assert.equal(messages.some((item) => item.code === 'Escape' && item.shiftKey), false);
   const composingCount = messages.length;
   handlers.keydown({...prefix, isComposing:true});
   handlers.keydown({...prefix, keyCode:229});
@@ -132,8 +140,13 @@ test('page relay preserves raw event data and clears only its own held hints', a
   wc.ipc.emit('browser:navigation-key',{sender:{}},data); assert.equal(messages.length,0);
   wc.ipc.emit('browser:navigation-key',{sender:wc},data);
   assert.deepEqual(messages[0],{channel:'browser:navigation-key',data});
-  wc.emit('blur'); assert.deepEqual(messages[1].data,{type:'keyup',key:'Meta'});
-  wc.emit('destroyed'); assert.equal(messages.length,2);
+  wc.ipc.emit('browser:navigation-key',{sender:wc},{type:'keydown',key:'Escape',code:'Escape',repeat:false,metaKey:false,altKey:false,ctrlKey:false,shiftKey:false});
+  assert.equal(messages.length,1);
+  wc.ipc.emit('browser:navigation-key',{sender:wc},{type:'keydown',key:'Escape',code:'Escape',repeat:false,metaKey:true,altKey:false,ctrlKey:false,shiftKey:false});
+  assert.equal(messages.length,2);
+  assert.equal(messages[1].data.code,'Escape');
+  wc.emit('blur'); assert.deepEqual(messages[2].data,{type:'keyup',key:'Meta'});
+  wc.emit('destroyed'); assert.equal(messages.length,3);
 });
 
 test('composer native focus capability belongs only to the shell and installs once', async () => {
@@ -155,7 +168,7 @@ test('composer native focus capability belongs only to the shell and installs on
 });
 
 
-test('top page and iframe mirrors consume only Option digits in editors and clear hints', async () => {
+test('top page and iframe mirrors consume Option digits and Option Left/Right in editors and clear hints', async () => {
   const { frameNavigationScript, NAVIGATION_BINDING } = await import('../main/pageNavigationRelay.js');
   for (const frame of [false,true]) for (const node of [{tagName:'INPUT'},{tagName:'TEXTAREA'},{isContentEditable:true}]) {
     const handlers={}, messages=[];
@@ -172,31 +185,52 @@ test('top page and iframe mirrors consume only Option digits in editors and clea
       const e={...event,key:'¡',code:code+n};const before=messages.length;
       handlers.keydown(e);assert.equal(e.prevented,true);assert.equal(e.stopped,true);assert.equal(messages.length-before,1);
     }
-    for(const key of ['ArrowLeft','ArrowRight',' ','0','a']) {
+    for(const key of ['ArrowLeft','ArrowRight']) {
+      const e={...event,key,code:key};const before=messages.length;
+      handlers.keydown(e);assert.equal(e.prevented,true);assert.equal(e.stopped,true);assert.equal(messages.length-before,1);
+      const shifted={...event,key,code:key,shiftKey:true};
+      handlers.keydown(shifted);assert.equal(shifted.prevented,undefined);
+    }
+    for(const key of [' ','0','a']) {
       const e={...event,key,code:key==='0'?'Digit0':key};handlers.keydown(e);assert.equal(e.prevented,undefined);
     }
     handlers.keydown({...event,key:'Alt'});handlers.keyup({...event,key:'Alt',altKey:false});
     assert.equal(messages.at(-1).altKey,false);
     const before=messages.length;handlers.keydown({...event,key:'1',code:'Digit1',isTrusted:false});assert.equal(messages.length,before);
     const e={...event,key:'1',code:'Digit1',isComposing:true};handlers.keydown(e);assert.equal(e.prevented,undefined);
+    const eArrow={...event,key:'ArrowLeft',code:'ArrowLeft',isComposing:true};handlers.keydown(eArrow);assert.equal(eArrow.prevented,undefined);
   }
 });
 
 
-test('workspace capture treats Option numpad arrows as digits and leaves other Option keys alone', () => {
-  const guard=panel.indexOf('if (!isWorkspaceNavModifier(e) &&');
+test('workspace capture handles Option Left/Right and Option numpad arrows as digits while leaving other Option keys alone', () => {
+  const guard=panel.indexOf('if (!isShiftWorkspace && !isOptionAlias) return;');
   const source=panel.slice(panel.lastIndexOf('    const onKey = (e) => {',guard),panel.indexOf('    window.addEventListener("keydown", onKey, true);',guard));
   const jumps=[],steps=[];
   const ctx={isActiveRef:{current:true},isWorkspaceNavModifier:e=>isWorkspaceNavModifier(e,{isMac:true}),
     isWorkspaceDigitAliasModifier:e=>isWorkspaceDigitAliasModifier(e,{isMac:true}),parseNavDigit,
-    stepWorkspaceFlatTab:(...args)=>steps.push(args),jumpWorkspaceFlatTab:n=>jumps.push(n)};
+    stepWorkspaceFlatTab:(...args)=>{steps.push(args);return true;},jumpWorkspaceFlatTab:n=>jumps.push(n)};
   vm.runInNewContext(source+';globalThis.onKey=onKey',ctx);
-  for(const [code,key] of [['Numpad2','ArrowDown'],['Numpad8','ArrowUp'],['Digit1','¡']]) {
+  for(const [code,key] of [['Numpad2','ArrowDown'],['Numpad8','ArrowUp'],['Numpad4','ArrowLeft'],['Numpad6','ArrowRight'],['Digit1','¡']]) {
     const e={code,key,altKey:true,preventDefault(){this.prevented=true},stopPropagation(){}};
     ctx.onKey(e);assert.equal(e.prevented,true);
   }
-  assert.deepEqual(jumps,[2,8,1]);assert.deepEqual(steps,[]);
-  for(const [code,key] of [['ArrowDown','ArrowDown'],['Space',' '],['Digit0','º']]) {
-    ctx.onKey({code,key,altKey:true,preventDefault(){assert.fail('unrelated Option chord consumed')},stopPropagation(){}});
+  assert.deepEqual(jumps,[2,8,4,6,1]);assert.deepEqual(steps,[]);
+  for(const [code,key] of [['ArrowLeft','ArrowLeft'],['ArrowRight','ArrowRight']]) {
+    const e={code,key,altKey:true,preventDefault(){this.prevented=true},stopPropagation(){}};
+    ctx.onKey(e);assert.equal(e.prevented,true);
   }
+  assert.deepEqual(steps,[[-1,'tab'],[1,'tab']]);
+  for(const [code,key,extra] of [
+    ['ArrowUp','ArrowUp',{}],['ArrowDown','ArrowDown',{}],['Space',' ',{}],['Digit0','º',{}],
+    ['ArrowLeft','ArrowLeft',{shiftKey:true}],['ArrowLeft','ArrowLeft',{isComposing:true}],['ArrowRight','ArrowRight',{keyCode:229}],
+  ]) {
+    ctx.onKey({code,key,altKey:true,...extra,preventDefault(){assert.fail('unrelated Option chord consumed: '+code)},stopPropagation(){}});
+  }
+  // Hidden/inert host or visible modal must not steal Option+ArrowLeft
+  ctx.chatBodyRef = { current: { getClientRects: () => [], closest: () => null } };
+  ctx.onKey({code:'ArrowLeft',key:'ArrowLeft',altKey:true,preventDefault(){assert.fail('hidden panel consumed')},stopPropagation(){}});
+  ctx.chatBodyRef = { current: { getClientRects: () => [{}], closest: () => null } };
+  ctx.hasVisibleAriaModal = () => true;
+  ctx.onKey({code:'ArrowLeft',key:'ArrowLeft',altKey:true,preventDefault(){assert.fail('modal bypassed')},stopPropagation(){}});
 });

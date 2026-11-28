@@ -203,6 +203,7 @@ import {
   planFlatTabJump,
 } from "../utils/workspaceFlatTabs.js";
 import { mountWorkspaceTabBadges } from "../utils/workspaceTabBadges.js";
+import { hasVisibleAriaModal } from "../lib/escClaimRegistry.js";
 import { isMac } from "../../main/shortcuts.mjs";
 import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseNavDigit } from "../utils/navModifiers.js";
 import { composerInterjectionKeyAction } from "../utils/composerInterjectionShortcut.mjs";
@@ -4690,10 +4691,10 @@ function ChatConversationPanel({
     const CLS = "workspace-tab-cmd-badge-on";
     const badges = mountWorkspaceTabBadges(readWorkspaceFlatState);
     const sync = (e) => {
-      const numbersOnly = isWorkspaceDigitAliasModifier(e);
-      const visible = isWorkspaceNavModifier(e) || numbersOnly;
+      const optionAlias = isWorkspaceDigitAliasModifier(e);
+      const visible = isWorkspaceNavModifier(e) || optionAlias;
       root.classList.toggle(CLS, visible);
-      badges.setVisible(visible, numbersOnly);
+      badges.setVisible(visible, optionAlias);
     };
     const clear = () => { root.classList.remove(CLS); badges.setVisible(false); };
     window.addEventListener("keydown", sync);
@@ -4726,26 +4727,34 @@ function ChatConversationPanel({
     const onKey = (e) => {
       if (!isActiveRef.current) return;
       if (e.isComposing || e.keyCode === 229) return;
-      if (!isWorkspaceNavModifier(e) &&
-          !(isWorkspaceDigitAliasModifier(e) && parseNavDigit(e) != null)) return;
-      if (isWorkspaceNavModifier(e) && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+      const hostEl = typeof chatBodyRef !== "undefined" ? chatBodyRef.current : null;
+      if (hostEl && (hostEl.getClientRects?.().length === 0 || hostEl.closest?.("[inert]"))) return;
+      if (typeof hasVisibleAriaModal === "function" && hasVisibleAriaModal()) return;
+      const isShiftWorkspace = isWorkspaceNavModifier(e);
+      const isOptionAlias = isWorkspaceDigitAliasModifier(e);
+      if (!isShiftWorkspace && !isOptionAlias) return;
+      // ⌘⇧+1..9（Mac 也支持 Option+1..9）直达第 N 格（N = tab 上的角标）。用 e.code（KeyboardEvent.code 不随修饰键变）
+      // 取物理数字键而不是 e.key，并先于方向键判定，避免 NumLock 关掉时 Numpad4/6/2/8（key=Arrow*）被误当成方向键。
+      const n = parseNavDigit(e);
+      if (n != null) {
+        // **识别出数字就吞**，哪怕这一格不存在 / 没有工作区可导航。理由同对话层：
+        // 防止漏给编辑器或页面，把导航数字当成文本输入。
+        e.preventDefault();
+        e.stopPropagation();
+        jumpWorkspaceFlatTab(n);
+        return;
+      }
+      const isHorizontalArrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
+      const isVerticalArrow = e.key === "ArrowUp" || e.key === "ArrowDown";
+      if ((isShiftWorkspace && (isHorizontalArrow || isVerticalArrow)) || (isOptionAlias && isHorizontalArrow)) {
         // 到头了动不了也照样吞掉（planFlatTabStep 在两端返回 handled:true / tab:null）：
-        // 漏下去会变成编辑器的「选到行首」，同一个键在最后一格上突然换个行为最费解。
-        const axis = e.key === "ArrowUp" || e.key === "ArrowDown" ? "mode" : "tab";
+        // 漏下去会变成编辑器的「选到行首」或 Option 按词移动，同一个键在最后一格上突然换个行为最费解。
+        const axis = isVerticalArrow ? "mode" : "tab";
         if (!stepWorkspaceFlatTab(e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1, axis)) return;
         e.preventDefault();
         e.stopPropagation();
         return;
       }
-      // ⌘⇧+1..9（Mac 也支持 Option+1..9）直达第 N 格（N = tab 上的角标）。用 e.code（KeyboardEvent.code 不随修饰键变）
-      // 取物理数字键而不是 e.key：带修饰键时 e.key 可能是符号或死键，各平台/布局还不一样。
-      const n = parseNavDigit(e);
-      if (n == null) return;
-      // **识别出数字就吞**，哪怕这一格不存在 / 没有工作区可导航。理由同对话层：
-      // 防止漏给编辑器或页面，把导航数字当成文本输入。
-      e.preventDefault();
-      e.stopPropagation();
-      jumpWorkspaceFlatTab(n);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);

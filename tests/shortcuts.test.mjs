@@ -12,6 +12,7 @@ import {
   defaultBindingFor,
   isCommandBackquotePress,
   isCommandBackquoteRelease,
+  isMacCatalogDrawerShortcut,
 } from "../main/shortcuts.mjs";
 
 function event(binding, mac = false, input = false) {
@@ -87,25 +88,31 @@ for (const mac of [false, true]) {
       const d = createDispatcher({
         mac,
         getBinding: (id) =>
-          overrides[id] ?? actions.find((a) => a.id === id).defaultBinding,
+          overrides[id] ?? defaultBindingFor(actions.find((a) => a.id === id), mac),
       });
       d.pushScope("chat");
       d.register(action.id, () => hits++);
       const trigger = (b) => {
         d.setEscapeHeld(b.startsWith("EscapeHold+"));
-        return d.dispatch(event(b.replace("EscapeHold+", ""), mac));
+        d.setCommandBackquoteHeld(b.startsWith("CommandBackquoteHold+"));
+        return d.dispatch(event(b.replace(/^(?:EscapeHold|CommandBackquoteHold)\+/, ""), mac));
       };
-      assert.equal(trigger(action.defaultBinding), true, action.id);
-      assert.equal(hits, 1);
+      const def = defaultBindingFor(action, mac);
+      if (def) {
+        assert.equal(trigger(def), true, action.id);
+        assert.equal(hits, 1);
+      }
       overrides[action.id] = "Mod+Shift+J";
-      assert.equal(trigger(action.defaultBinding), false, action.id);
+      if (def) assert.equal(trigger(def), false, action.id);
       assert.equal(trigger(overrides[action.id]), true);
-      assert.equal(hits, 2);
+      assert.equal(hits, def ? 2 : 1);
       overrides[action.id] = "";
       assert.equal(trigger("Mod+Shift+J"), false);
       delete overrides[action.id];
-      assert.equal(trigger(action.defaultBinding), true);
-      assert.equal(hits, 3);
+      if (def) {
+        assert.equal(trigger(def), true);
+        assert.equal(hits, 3);
+      }
     }
   });
   test(`${mac ? "macOS" : "Windows"}: plus key, composer scope and strict collapse/expand`, () => {
@@ -231,10 +238,49 @@ test("held Escape expires and is cleared when released", () => {
 test("macOS defaults move project prefix and Docs without changing other platforms", () => {
   const project = actions.find((a) => a.id === "workspace.project.select.1");
   const docs = actions.find((a) => a.id === "workspace.docs.open");
+  const executor = actions.find((a) => a.id === "settings.executor.open");
   assert.equal(defaultBindingFor(project, true), "CommandBackquoteHold+1");
   assert.equal(defaultBindingFor(project, false), "EscapeHold+1");
   assert.equal(defaultBindingFor(docs, true), "Mod+D");
   assert.equal(defaultBindingFor(docs, false), "EscapeHold+`");
+  assert.equal(defaultBindingFor(executor, true), "Mod+Escape");
+  assert.equal(defaultBindingFor(executor, false), "");
+});
+test("macOS Command+Escape opens settings Executor even from editable inputs", () => {
+  let hits = 0;
+  const executor = actions.find((a) => a.id === "settings.executor.open");
+  const d = createDispatcher({
+    mac: true,
+    getBinding: (id) => (id === executor.id ? defaultBindingFor(executor, true) : ""),
+  });
+  d.register(executor.id, () => hits++);
+  assert.equal(
+    d.dispatch({ ...event("Mod+Escape", true, true), key: "Escape", code: "Escape" }),
+    true,
+  );
+  assert.equal(hits, 1);
+  assert.equal(
+    d.dispatch({ ...event("Mod+Shift+Escape", true, true), key: "Escape", code: "Escape" }),
+    false,
+  );
+  assert.equal(
+    d.dispatch({ ...event("Escape", true, true), key: "Escape", code: "Escape" }),
+    false,
+  );
+  assert.equal(hits, 1);
+});
+test("macOS catalog drawer shortcut accepts Option+Backquote and Option+Tab only", () => {
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: true, code: "Backquote", key: "Dead" }, true), true);
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: true, shiftKey: true, code: "Backquote", key: "~" }, true), true);
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: true, code: "Tab", key: "Tab" }, true), true);
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: true, shiftKey: true, code: "Tab", key: "Tab" }, true), false);
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: false, code: "Tab", key: "Tab" }, true), false);
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: true, metaKey: true, code: "Tab", key: "Tab" }, true), false);
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: true, ctrlKey: true, code: "Tab", key: "Tab" }, true), false);
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: true, code: "Tab", key: "Tab", repeat: true }, true), false);
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: true, code: "Tab", key: "Tab", isComposing: true }, true), false);
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: true, code: "Tab", key: "Tab", keyCode: 229 }, true), false);
+  assert.equal(isMacCatalogDrawerShortcut({ altKey: true, code: "Tab", key: "Tab" }, false), false);
 });
 test("macOS Command+Backquote hold consumes a following project digit", () => {
   let hits = 0;
@@ -339,14 +385,24 @@ test('workspace navigation declares fixed Shift bindings without changing conver
 });
 
 
-test('Mac numeric aliases are centralized and cannot double dispatch old overrides', async () => {
+test('Mac Option workspace aliases (digits and horizontal arrows) are centralized and cannot double dispatch old overrides', async () => {
   const { actionBindings } = await import('../main/shortcuts.mjs');
   for (const a of actions.filter(a => a.id.startsWith('workspace.nav.'))) {
     const digit = a.id.match(/jump\.([1-9])$/)?.[1];
-    assert.deepEqual(actionBindings(a, a.defaultBinding, true), digit ? [a.defaultBinding, 'Alt+'+digit] : [a.defaultBinding]);
+    const horizontal = a.id === 'workspace.nav.tab.previous' ? 'ArrowLeft'
+      : a.id === 'workspace.nav.tab.next' ? 'ArrowRight' : null;
+    const alt = digit ? 'Alt+' + digit : horizontal ? 'Alt+' + horizontal : null;
+    assert.deepEqual(actionBindings(a, a.defaultBinding, true), alt ? [a.defaultBinding, alt] : [a.defaultBinding]);
     assert.deepEqual(actionBindings(a, a.defaultBinding, false), [a.defaultBinding]);
   }
-  const d = createDispatcher({getBinding: () => 'Alt+1', mac:true});
-  d.pushScope('chat'); d.register('chat.refresh', () => assert.fail('alias double consumed'));
-  assert.equal(d.dispatch({...event('Alt+1',true),code:'Digit1',key:'¡'}),false);
+  for (const [override, ev] of [
+    ['Alt+1', { ...event('Alt+1', true), code: 'Digit1', key: '¡' }],
+    ['Alt+ArrowLeft', { ...event('Alt+ArrowLeft', true), code: 'ArrowLeft', key: 'ArrowLeft' }],
+    ['Alt+ArrowRight', { ...event('Alt+ArrowRight', true), code: 'ArrowRight', key: 'ArrowRight' }],
+  ]) {
+    const d = createDispatcher({ getBinding: () => override, mac: true });
+    d.pushScope('chat');
+    d.register('chat.refresh', () => assert.fail('alias double consumed: ' + override));
+    assert.equal(d.dispatch(ev), false, override);
+  }
 });
