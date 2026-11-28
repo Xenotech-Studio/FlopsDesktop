@@ -2592,6 +2592,9 @@ function OrdinaryCobrowserPane({
         setStateReadyFor(`${conversationId}:${targetDeviceId}`);
         setTabs(previous => mergeNavigationTabs(previous, r.tabs || []));
         setActiveId(r.activeId || null);
+        if (r.sharedSelection && typeof r.sharedSelection === "object") {
+          setSharedSelection((old) => acceptSharedTabSelection(old, r.sharedSelection));
+        }
         setAgentActiveId(r.agentActiveId || null);
         if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
         if (typeof r.followAgent === "boolean") setFollowAgentState(r.followAgent);
@@ -2618,6 +2621,9 @@ function OrdinaryCobrowserPane({
       setStateReadyFor(`${conversationId}:${targetDeviceId}`);
       setTabs(previous => mergeNavigationTabs(previous, data.tabs || []));
       setActiveId(data.activeId || null);
+      if (data.sharedSelection && typeof data.sharedSelection === "object") {
+        setSharedSelection((old) => acceptSharedTabSelection(old, data.sharedSelection));
+      }
       const syncError = data.tabs?.find(t => t.metaSyncError)?.metaSyncError;
       if (syncError) setCmdError(syncError);
       setAgentActiveId(data.agentActiveId || null);

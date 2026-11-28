@@ -3939,6 +3939,9 @@ function convWindowsPayload(conv) {
     // 否则"agent 在后台干活"对用户就是全然不可见的，只剩一句状态药丸。
     agentActiveId: conv.agentWindowId || conv.activeWindowId,
     pendingDialog: (act && act.pendingDialog) || null,
+    // Memory-only relay of a server mutation response, not a second authority.
+    // Inbox/GET values share the revision domain and supersede it naturally.
+    sharedSelection: conv._sharedSelection || null,
   };
 }
 
@@ -4095,6 +4098,12 @@ async function claimSharedPopup(win, { foreground }) {
     win._awaitingSharedClaim = false;
     win._sharedClaimAttempts = 0;
     clearTimeout(win._sharedClaimTimer); win._sharedClaimTimer = null;
+    // `/open` already returns the authoritative post-CAS selection. Do not
+    // discard it and wait for the independently scheduled user inbox: during
+    // that gap the popup view is foreground while the rail still highlights
+    // its opener. The renderer applies the same revision guard as inbox/GET.
+    const conv = convs.get(groupKeyOf(win.ownerConversationId));
+    if (conv && body?.selection && typeof body.selection === 'object') conv._sharedSelection = body.selection;
     // Background popups also change presentation identity (legacy local row ->
     // shared chip). Always publish the transition; cloud selection itself still
     // comes from the authoritative response/inbox stream.

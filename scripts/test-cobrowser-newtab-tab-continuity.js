@@ -344,6 +344,10 @@ app.whenReady().then(async () => {
         assert.equal(await addressBar(), expectedUrl);
       };
       await assertPresented(popupSharedId, '#popup-blue', base + '/popup-blue');
+      // The coordinator still withholds the selection inbox and serves the
+      // previous selection from GET here. The authoritative `/open` response
+      // alone must already align chip, address, active id and visible guest.
+      await report('popup_response_consistent', popupSharedId, { popup_url: base + '/popup-blue' });
       for (const [id, marker, url] of [
         [sharedTabId, '#route2', base + '/article/2/view'],
         [popupSharedId, '#popup-blue', base + '/popup-blue'],

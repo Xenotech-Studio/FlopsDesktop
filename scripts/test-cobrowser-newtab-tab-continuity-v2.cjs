@@ -24,6 +24,7 @@ const instanceOpens = [];
 const pageRequests = [];
 let staleA = null;
 let rejectFirstPopupClaim = true;
+let laggedPopupSelection = null;
 const bodyOf = async req => { let raw = ''; for await (const chunk of req) raw += chunk; return raw ? JSON.parse(raw) : {}; };
 const notify = event => { for (const queue of inbox.values()) queue.push(event); };
 const instance = device => ({ device_id: device, instance_id: `${device}-${(++instanceSeq).toString(16).padStart(24, '0')}` });
@@ -93,7 +94,7 @@ const server = http.createServer(async (req, res) => {
   } else if (url.pathname === '/api/cobrowser/shared_tabs' && req.method === 'GET') {
     const device = req.headers['x-probe-device'];
     if (device === 'v2-a' && staleA) { data = { shared_tabs: [staleA, popupTab].filter(Boolean), shared_selection: selection }; staleA = null; }
-    else data = { shared_tabs: [tab, popupTab].filter(Boolean), shared_selection: selection };
+    else data = { shared_tabs: [tab, popupTab].filter(Boolean), shared_selection: laggedPopupSelection || selection };
   } else if (url.pathname === '/api/cobrowser/shared_tabs/open') {
     const body = await bodyOf(req);
     let opened;
@@ -115,9 +116,14 @@ const server = http.createServer(async (req, res) => {
         canonical_url: body.url, canonical_revision: 1, instances: [instance(body.device_id)] };
       opened = popupTab;
     }
+    const beforeSelection = selection;
     if (body.select !== false) selection = { shared_tab_id: opened.shared_tab_id, revision: selection.revision + 1 };
     data = { ok: true, shared_tab: opened, selection };
-    notify({ type: 'cobrowser_shared_selection', conversation_id: conversationId, selection });
+    // Reproduce the field race: the mutation response reaches the executor
+    // before the independently delivered inbox/GET selection stream. Metadata
+    // is visible, but list reads temporarily return the previous selection.
+    if (opened === popupTab) laggedPopupSelection = beforeSelection;
+    else notify({ type: 'cobrowser_shared_selection', conversation_id: conversationId, selection });
     notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
   } else if (url.pathname === '/api/cobrowser/shared_tabs/select') {
     const body = await bodyOf(req);
@@ -177,6 +183,10 @@ const server = http.createServer(async (req, res) => {
     data = { inbox: inbox.get(device).splice(0), commands: commands.get(device).splice(0) };
   } else if (url.pathname === '/probe/report') {
     const body = await bodyOf(req); reports.set(`${body.device_id}:${body.phase || 'final'}`, body); data = { ok: true };
+    if (body.phase === 'popup_response_consistent' && laggedPopupSelection) {
+      laggedPopupSelection = null;
+      notify({ type: 'cobrowser_shared_selection', conversation_id: conversationId, selection });
+    }
   } else if (url.pathname === '/probe/status') {
     data = {
       reports: Object.fromEntries(reports),
