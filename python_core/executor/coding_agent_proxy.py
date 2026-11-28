@@ -65,6 +65,7 @@ def _object(text):
 
 def _safe_config_file(info):
     return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1024 * 1024
+            and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
             and (os.name == "nt" or info.st_uid == os.getuid()))
 
 
@@ -223,7 +224,7 @@ def _write(snapshot, content):
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".flops-proxy-", delete=False) as output:
             tmp = Path(output.name)
             if snapshot.info is not None:
-                if os.name == "nt":
+                if sys.platform == "win32":
                     from .agy_settings import _copy_windows_dacl
                     _copy_windows_dacl(path, str(tmp))
                 else:
@@ -256,21 +257,23 @@ def _write(snapshot, content):
                 pass
 
 
-def _native_conflicts(snapshot, cwd, mode, url):
+def _native_conflicts(snapshot, cwd, mode, url, managed_claude_dir):
     if snapshot.agent == "codex" and mode in ("direct", "member") and any(
         snapshot.values.get(key) for key in ALL_KEYS + (BYPASS_KEYS if mode == "member" else ())
     ):
         raise AgentConfigError("proxy_conflict", "Codex reloads ALL_PROXY or NO_PROXY from its .env.")
     if snapshot.agent != "claude":
         return
-    managed = {
+    managed = managed_claude_dir or {
         "darwin": Path("/Library/Application Support/ClaudeCode"),
-        "win32": Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "ClaudeCode",
+        "win32": Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ClaudeCode",
     }.get(sys.platform, Path("/etc/claude-code"))
     files = [managed / "managed-settings.json", *sorted((managed / "managed-settings.d").glob("*.json"))]
     if cwd is not None:
-        for root in (Path(cwd), *Path(cwd).parents):
-            files.extend((root / ".claude" / "settings.json", root / ".claude" / "settings.local.json"))
+        project = Path(cwd).resolve() / ".claude"
+        if project.resolve() != project:
+            raise AgentConfigError("proxy_conflict", "Claude project settings directory is redirected.")
+        files.extend((project / "settings.json", project / "settings.local.json"))
     for path in files:
         if not path.exists() and not path.is_symlink():
             continue
@@ -290,11 +293,12 @@ class LaunchPolicy:
 
     def command(self, command):
         if sys.platform == "win32":
-            keys = "; ".join(f"Remove-Item Env:{key} -ErrorAction SilentlyContinue" for key in self.removed_keys)
+            keys = "; ".join(f"Remove-Item Env:{key} -ErrorAction SilentlyContinue" for key in dict.fromkeys(key.upper() for key in self.removed_keys))
             values = dict(self.values)
             if self.config_root:
                 values.update([self.config_root])
-            setup = "; ".join(f"$env:{key} = '{value.replace(chr(39), chr(39)*2)}'" for key, value in values.items())
+            setup = "; ".join(f"$env:{key} = '{value.replace(chr(39), chr(39)*2)}'"
+                              for key, value in {key.upper(): value for key, value in values.items()}.items())
             return "; ".join(part for part in (keys, setup, command) if part)
         prefix = self.argv_prefix()
         return "exec " + shlex.join(prefix) + " " + command.removeprefix("exec ")
@@ -324,7 +328,8 @@ def member_sandbox(port):
 
 
 class AgentProxySettings:
-    def __init__(self, home=None):
+    def __init__(self, home=None, *, managed_claude_dir=None):
+        self.managed_claude_dir = managed_claude_dir
         self.home = Path(home or Path.home()).resolve()
         self.lock = threading.RLock()
 
@@ -356,7 +361,7 @@ class AgentProxySettings:
                 raise AgentConfigError("proxy_conflict", "An existing native NO_PROXY can bypass the member bridge.")
             if snapshot.agent in ("claude", "codex") and any(snapshot.values.get(key) for key in ALL_KEYS):
                 raise AgentConfigError("proxy_conflict", "The CLI can reload ALL_PROXY from its native settings.")
-            _native_conflicts(snapshot, cwd, mode, url)
+            _native_conflicts(snapshot, cwd, mode, url, self.managed_claude_dir)
             return _write(snapshot, snapshot.render(mode, url))
 
     def legacy_setup(self, agent, url):
@@ -386,7 +391,7 @@ class AgentProxySettings:
             if any(raw_values):
                 raise AgentConfigError("proxy_conflict", "Native HTTP/HTTPS entries conflict with the selected mode.")
             url = ""
-        _native_conflicts(snapshot, cwd, mode, url)
+        _native_conflicts(snapshot, cwd, mode, url, self.managed_claude_dir)
         if snapshot.values.get("ALL_PROXY") or snapshot.values.get("all_proxy"):
             raise AgentConfigError("proxy_conflict", "The CLI can reload ALL_PROXY from native settings.")
         values = {}

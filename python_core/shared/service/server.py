@@ -845,13 +845,7 @@ def run_server(host: str, port: int) -> None:
 
     service.start_executor_presence_loop()
     portfwd = _start_port_forwarding(service, port)
-    coding_control = None
-    if sys.platform == "darwin":
-        from ...portfwd import ControlServer
-        coding_control = ControlServer(None, SESSION_FILE.parent, namespace="coding-agents",
-                                       dispatch=service.coding_agents.handle)
-        if not coding_control.start():
-            print("[runtime] Coding-agent control channel unavailable", file=sys.stderr)
+    coding_control = _start_coding_agent_control(service)
     print(f"[runtime] HTTP server listening on http://{host}:{port}", file=sys.stderr)
     print(
         f"[runtime] pid={identity['pid']} launcher={identity['launcher']} "
@@ -881,6 +875,21 @@ def run_server(host: str, port: int) -> None:
         server.server_close()
         runtime_lock.release_lock()
         print("[runtime] 已停止（后台任务与终端会话已清理）。", file=sys.stderr)
+
+
+def _start_coding_agent_control(service: RuntimeService):
+    if sys.platform not in ("darwin", "win32"):
+        return None
+    from ...portfwd import ControlServer
+    try:
+        control = ControlServer(None, SESSION_FILE.parent, namespace="coding-agents",
+                                dispatch=service.coding_agents.handle)
+        if control.start():
+            return control
+        print(f"[runtime] Coding-agent control channel unavailable: {control.error}", file=sys.stderr)
+    except OSError as exc:
+        print(f"[runtime] Coding-agent control channel unavailable: {exc}", file=sys.stderr)
+    return None
 
 
 def _start_port_forwarding(service: RuntimeService, port: int) -> Optional[Tuple[Any, Any]]:

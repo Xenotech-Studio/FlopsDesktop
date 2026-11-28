@@ -129,22 +129,32 @@
 
 该入口只接受 HTTP/1.1 CONNECT 到 443，监听回环地址，但回环并非操作系统用户认证边界，本机其他进程也可能访问。Core 不会复用已经被其他进程占用的端口。状态查询只用于选择策略，不替代每条连接的授权；其他执行器不受此设置影响。
 
-### Mac Coding Agent 本机控制
+### macOS / Windows Coding Agent 本机控制
 
-Core 0.2.51 在 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户的私有控制。目录权限为 0700，socket 为 0600，服务端核对 peer UID。协议沿用端口转发的 4 字节大端长度及 UTF-8 JSON，请求和响应各至多 64 KiB。Desktop 主进程从受信任主窗口调用，CLI 也可直接使用。本机通用 HTTP、Web 及执行端 WS 不提供写配置或安装路由。
+macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户的私有控制。目录权限为 0700，socket 为 0600，服务端核对 peer UID。Windows 从 Core 0.2.54 起使用 `\\.\pipe\flops-coding-agents-<hash>`，后缀由用户 SID 和 Core 数据目录派生。端口转发关闭时仍启动该管道。管道拒绝远程客户端，从两端校验进程 SID，Desktop 通过启动目标的 `--coding-agent-control` 子命令接入。协议沿用端口转发的 4 字节大端长度及 UTF-8 JSON，请求和响应各至多 64 KiB。Desktop 主进程从受信任主窗口调用，CLI 也可直接使用。本机通用 HTTP、Web 及执行端 WS 不提供写配置或安装路由。
 
 | `op` | 请求字段 | `result` |
 |---|---|---|
 | `coding_agents.list` | 无 | `agents[]`，含 `agent_id`、`label`、`available`、`capability_tags`、`install_supported` |
-| `coding_agents.get_config` | `agent_id` | `configured_mode`、`effective_mode`、`revision`、`config_file`、`proxy_url`（仅无口令的单一值，否则 null）、`has_http_proxy`、`conflicts[]`、`supported_modes[]`、`eligibility`、`bridge_supported`、`bridge_state`、`applies_to` |
+| `coding_agents.get_config` | `agent_id` | `configured_mode`、`effective_mode`、`revision`、`config_file`、`proxy_url`（仅无口令的单一值，否则 null）、`has_http_proxy`、`conflicts[]`、`supported_modes[]`、`eligibility`、`bridge_supported`、`bridge_unsupported_reason`、`bridge_state`、`applies_to` |
 | `coding_agents.update_config` | `agent_id`、`mode`、`expected_revision`，仅 local 传 `proxy_url`，替换已有不同 HTTP/HTTPS 项时传 `accept_replace_http_proxy_keys: true` | 最新配置及 `changed` |
 | `coding_agents.start_install` | `agent_id`、`idempotency_key`、可选 `force`、可选 `download_route: inherit \| local_proxy`，仅 local_proxy 传 `download_proxy_url` | `job_id`、`agent_id`、`state`、`phase` |
 | `coding_agents.install_status` | `job_id` | 安装快照，结束时可有 `exit_code`、`available_after`、`skipped`、`error` |
 
-响应为 `{ok:true,result:…}` 或 `{ok:false,error:code,message:…}`。Agent ID 为 `codex`、`claude`、`cursor`、`agy`。安装任务与能力状态以正在运行的 Core 为准，同一时刻只接受一个安装任务。任务状态保留在 Core 内存中。CLI 的安装命令可使用同一安装器独立运行。已有私有 socket 的首次连接被拒绝时，CLI 仅在确认没有本机 Core 且 socket 未被替换后独立安装。请求发出后遇到断连或结果未知时，不会重投。
+响应为 `{ok:true,result:…}` 或 `{ok:false,error:code,message:…}`。Agent ID 为 `codex`、`claude`、`cursor`、`agy`。安装任务与能力状态以正在运行的 Core 为准，同一时刻只接受一个安装任务。任务状态保留在 Core 内存中。CLI 的安装命令可使用同一安装器独立运行。已有私有 socket 的首次连接被拒绝时，CLI 仅在确认没有本机 Core 且 socket 未被替换后独立安装。Windows 也仅在管道不存在且确认无本机 Core 时独立安装。请求发出后遇到断连或结果未知时，不会重投。
 
 显式安装代理接受 `host:port`（HTTP）或 HTTP(S) URL。固定安装脚本使用 curl 禁用绕过并经该代理下载，执行阶段只对子进程移除 `NO_PROXY`、`ALL_PROXY` 及其大小写变体，并设置同一 HTTP(S) 代理。Windows PowerShell 同时设置进程内的 .NET 默认代理。显式代理失败或 curl 不可用时安装失败。使用显式代理时，安装脚本还会继承一个临时 `CURL_HOME`。其中的最小配置替代 curl 自动加载的用户配置，原文件和用户 HOME 保持原样。此约束适用于遵循 curl 默认配置查找和代理环境的调用。脚本主动传入 `--noproxy` 或 `--config`、改写环境、使用其他网络客户端或直接打开 socket，均超出该约束。未指定代理时沿用当前环境和 curl 配置。
 
 配置保留在对应工具已有的配置位置。Codex 和 Claude 使用实际配置根的 `.env` 与 `settings.json`，HTTP/HTTPS 值由原生 CLI 读取。Codex 用一条 dotenv 注释、Claude 用 `env.FLOPS_CODING_AGENT_PROXY_MODE` 标记用户明确的档位。AGY 在原有 `flops-agy-use-settings.json` 加入版本以区分过去的资格优先语义。Cursor 仅为 Flops 注入在 Cursor 配置根创建 `flops-cursor-use-settings.json`，保留原生 CLI 设置。回退旧 Core 前需先评估新格式，尤其是 AGY 的显式档位。
 
 没有新标记的配置继续使用原逻辑。配置更新影响之后开启的进程，仍在使用旧配置的 owner 不接受新提交，已有工作自然收尾。直连在目标进程去掉 HTTP/HTTPS/ALL_PROXY，保留磁盘上的 NO_PROXY 及无关设置。会重新导入代理的原生配置需先解决冲突。桥接按当前账号验证，使用账号绑定的回环入口和 Mac 子进程出站约束，桥不可用、权限未知或失效时阻断。当前桥接验证范围为 Mac Codex 0.172.0、Claude Code 2.1.267、AGY 1.5.14。Cursor 的供应商传输尚未验证，仅开放本机配置和直连。服务端状态 `configured` 表示出口已配置，实际目标连接仍由桥逐条授权。
+
+Windows 支持显式本机配置和直连。没有已验证的 Windows 会员桥出站约束，因此选项不可用，已有显式桥接档保持保存状态且启动失败。旧版未明确选档的 AGY 保持原有解析和路由。Claude 的项目冲突检查使用启动工作目录的 `.claude`，无需向父目录查找。Windows 替换既有配置前给空临时文件复制 DACL，并核对所有者一致。复制失败时原文件保持原样。新文件继承目录 ACL。
+
+Windows 部署前在 **FlopsDesktop 仓库根目录**用现有 Python 环境执行以下隔离验收。用例使用临时用户目录、独立管道及端口，覆盖真实管道启动、关闭和重开、跨客户端访问取舍、写文件及 DACL 保留。安装作业用固定夹具替代供应商安装，便于在验收机上重复。测试会自行启动和关闭它创建的 Core 实例。
+
+```powershell
+python -m pytest python_core/tests/test_coding_agents_windows.py python_core/tests/test_portfwd_control_windows.py python_core/tests/test_coding_agent_install_routing.py -q
+```
+
+Windows PowerShell 安装阶段为进程配置 .NET 默认代理。验收曾观察到 `Invoke-WebRequest` 对 localhost 仍直连，应将它作为单独的回环用例。测试公网等价路径时使用受控、非回环名称的 HTTPS 目标和受控代理分别观察 CONNECT 与直连连接；localhost 的结果不能用来判断公网路径。无 OS 级出站隔离可约束任意第三方安装脚本。

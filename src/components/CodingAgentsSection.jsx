@@ -11,7 +11,7 @@ const errorLabels = {
   membership_required: "当前账号没有会员桥接权限。",
   eligibility_unknown: "暂时无法确认会员资格。",
   bridge_unavailable: "会员桥接暂不可用。",
-  bridge_unsupported: "此 CLI 版本尚未通过会员桥接验证。",
+  bridge_unsupported: "当前平台或 CLI 版本尚未通过会员桥接验证。",
   install_busy: "已有 Coding Agent 正在安装。",
   install_failed: "安装失败，请检查网络及安装权限。",
   installed_not_discoverable: "安装脚本已完成，但 Core 尚未在 PATH 中找到可用的 CLI。",
@@ -210,7 +210,8 @@ export default function CodingAgentsSection({ api }) {
               {currentConfig.eligibility === "unknown" &&
                 <p className="executor-hint-line executor-hint-line--warn">会员资格暂时无法确认，已保存的档位会保留。</p>}
               {currentConfig.eligibility === "eligible" && !currentConfig.bridge_supported &&
-                <p className="executor-hint-line">此 CLI 版本尚未验证会员桥接。</p>}
+                <p className="executor-hint-line">{currentConfig.bridge_unsupported_reason === "platform"
+                  ? "当前平台尚未开放会员桥接。" : "此 CLI 版本尚未验证会员桥接。"}</p>}
               {currentConfig.effective_mode === "blocked" &&
                 <p className="executor-hint-line executor-hint-line--warn">当前档位不可用。新进程会等待配置或资格恢复。</p>}
               <button type="submit" className="executor-config-input" disabled={!canSave}>{saving ? "保存中…" : "保存"}</button>

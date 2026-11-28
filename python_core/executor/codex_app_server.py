@@ -43,7 +43,8 @@ def launch_pipes(argv: list[str], cwd: str, env: dict[str, str], *, launch_polic
     """
     if os.name == "nt":
         from .shell_runner import popen_windows_cli_pipes
-        return popen_windows_cli_pipes(argv, cwd, launch_policy.environment(env) if launch_policy else env)
+        kwargs = {"launch_policy": launch_policy} if launch_policy is not None else {}
+        return popen_windows_cli_pipes(argv, cwd, env, **kwargs)
     from ..shared.noninteractive_exec_env import merge_noninteractive_exec_env
     shell = env.get("SHELL") or "/bin/bash"
     command = (launch_policy.command(shlex.join(argv)) if launch_policy else "exec " + shlex.join(argv)) + " 1>&3 3>&-"

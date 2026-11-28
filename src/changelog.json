@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.5.4",
+    "date": "2026-11-28",
+    "changes": [
+      "Windows 执行端新增 Coding Agent 管理，支持本机代理和直连。"
+    ]
+  },
+  {
     "version": "0.5.3",
     "date": "2026-11-28",
     "changes": [

@@ -23,13 +23,14 @@ if __name__ == "__main__":
     # Trusted desktop one-shot client.  It reuses python_cli's verified Unix
     # peer-owner / Windows SID + server-process-SID checks and never starts the
     # HTTP runtime or a second Core.
-    if sys.argv[1:2] == ["--port-control"]:
+    if sys.argv[1:2] in (["--port-control"], ["--coding-agent-control"]):
         import json
         from python_cli.ports_cli import ControlError, call
         try:
             request = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
             op = str(request.pop("op", ""))
-            result = call(op, **request)
+            namespace = "coding-agents" if sys.argv[1] == "--coding-agent-control" else "portfwd"
+            result = call(op, control_namespace=namespace, **request)
             print(json.dumps({"ok": True, "result": result}, separators=(",", ":")))
         except ControlError as exc:
             print(json.dumps({"ok": False, "error": exc.code, "message": exc.message}, separators=(",", ":")))

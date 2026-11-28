@@ -71,7 +71,7 @@ function registerIpcHandlers(opts) {
     } catch {
       return { ok: false, error: "forbidden" };
     }
-    return portForwardControl.requestCodingAgent(payload);
+    return portForwardControl.requestCodingAgent(payload, 26000, runtime.getRuntimeLaunchTarget());
   });
   ipcMain.handle("core:ports:control", (event, payload) => {
     if (!trustedMainFrame(event)) return { ok: false, error: "forbidden" };

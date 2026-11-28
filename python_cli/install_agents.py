@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from python_core.executor.coding_agent_install import _run_install, add_install_subparser, dispatch as _dispatch
-from .ports_cli import ControlConnectRefused, ControlError, call, control_endpoint
+from .ports_cli import ControlConnectRefused, ControlEndpointMissing, ControlError, call, control_endpoint, session_dir
 
 
 def _core_absent(session_dir):
@@ -31,6 +31,9 @@ def _core_absent(session_dir):
             identity = None
         else:
             if not isinstance(identity, dict) or type(identity.get("pid")) is not int or identity["pid"] <= 0:
+                return False
+            if sys.platform == "win32":
+                # A recorded Windows PID is ambiguous without an authenticated pipe.
                 return False
             try:
                 os.kill(identity["pid"], 0)
@@ -53,27 +56,33 @@ def _core_absent(session_dir):
 
 
 def dispatch(args):
-    if sys.platform != "darwin" or args.install_cmd == "list":
+    if sys.platform not in ("darwin", "win32") or args.install_cmd == "list":
         return _dispatch(args)
 
     def install(agent, proxy):
-        endpoint = Path(control_endpoint(namespace="coding-agents"))
+        endpoint = None
         try:
-            info = endpoint.lstat()
-        except FileNotFoundError:
-            # Keep working with old Core versions and on a headless Mac.
-            return _run_install(agent, proxy)
-        try:
-            parent = endpoint.parent.lstat()
-            if (not stat.S_ISSOCK(info.st_mode) or not stat.S_ISDIR(parent.st_mode)
-                    or any(item.st_uid != os.getuid() or item.st_mode & 0o077 for item in (info, parent))):
-                raise ControlError("control_untrusted", "Coding-agent control socket is not private")
+            if sys.platform == "darwin":
+                endpoint = Path(control_endpoint(namespace="coding-agents"))
+                try:
+                    info = endpoint.lstat()
+                except FileNotFoundError:
+                    # Keep working with old Core versions and on a headless Mac.
+                    return _run_install(agent, proxy)
+                parent = endpoint.parent.lstat()
+                if (not stat.S_ISSOCK(info.st_mode) or not stat.S_ISDIR(parent.st_mode)
+                        or any(item.st_uid != os.getuid() or item.st_mode & 0o077 for item in (info, parent))):
+                    raise ControlError("control_untrusted", "Coding-agent control socket is not private")
             try:
                 job = call("coding_agents.start_install", control_namespace="coding-agents",
                            agent_id=agent, force=args.force, idempotency_key=uuid.uuid4().hex,
                            download_route="local_proxy" if proxy else "inherit", download_proxy_url=proxy)
+            except ControlEndpointMissing:
+                if sys.platform == "win32" and _core_absent(session_dir()):
+                    return _run_install(agent, proxy)
+                raise
             except ControlConnectRefused:
-                if _core_absent(endpoint.parent.parent) and os.path.samestat(info, endpoint.lstat()):
+                if endpoint is not None and _core_absent(endpoint.parent.parent) and os.path.samestat(info, endpoint.lstat()):
                     return _run_install(agent, proxy)
                 raise
             last = None

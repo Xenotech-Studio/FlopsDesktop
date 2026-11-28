@@ -15,6 +15,8 @@ from .coding_agent_proxy import (
 )
 from .member_proxy import MemberProxy, ProxyError, member_status, websocket
 
+MANAGED_PLATFORMS = ("darwin", "win32")
+
 PROBES = {
     "agy": (agy_cli.agy_cli_available, agy_cli.resolve_agy_cli),
     "claude": (claude_cli.claude_cli_available, claude_cli.resolve_claude_cli),
@@ -50,7 +52,7 @@ class CodingAgents:
         return {"agents": [
             {"agent_id": agent, "label": item["label"], "available": f"executor.{agent}.agent" in labels,
              "capability_tags": [tag for tag in labels if tag.startswith(f"executor.{agent}.")],
-             "install_supported": sys.platform == "darwin"}
+             "install_supported": sys.platform in MANAGED_PLATFORMS}
             for agent, item in AGENTS.items()
         ]}
 
@@ -91,7 +93,7 @@ class CodingAgents:
 
     def _require_member(self, agent):
         if not self._bridge_supported(agent):
-            raise AgentConfigError("bridge_unsupported", "Member bridge is not verified for this CLI build on this Mac.")
+            raise AgentConfigError("bridge_unsupported", "Member bridge is not verified for this CLI build and platform.")
         state, configured = self._eligibility()
         if state != "eligible":
             code = "eligibility_unknown" if state == "unknown" else "membership_required"
@@ -147,7 +149,7 @@ class CodingAgents:
         if any(snapshot.values.get(key) for key in BYPASS_KEYS):
             conflicts.append("native_no_proxy")
         supports_member = self._bridge_supported(agent)
-        modes = ["local", "direct"] if sys.platform == "darwin" else []
+        modes = ["local", "direct"] if sys.platform in MANAGED_PLATFORMS else []
         if eligibility == "eligible" and supports_member:
             modes.insert(0, "member")
         effective = snapshot.mode
@@ -168,14 +170,16 @@ class CodingAgents:
                 "config_file": str(snapshot.path), "revision": snapshot.revision, "proxy_url": url,
                 "has_http_proxy": bool(values), "conflicts": conflicts, "supported_modes": modes,
                 "eligibility": eligibility, "bridge_supported": supports_member,
+                "bridge_unsupported_reason": ("platform" if sys.platform != "darwin" else "cli_build")
+                if not supports_member else None,
                 "bridge_state": ("unknown" if eligibility in ("unknown", "signed_out") else
                                  "configured" if configured else "unconfigured"),
                 "applies_to": "new_processes"}
 
     def update_config(self, req):
         agent, mode = req["agent_id"], req.get("mode")
-        if sys.platform != "darwin":
-            raise AgentConfigError("unsupported_platform", "Managed coding-agent settings are available on Mac.")
+        if sys.platform not in MANAGED_PLATFORMS:
+            raise AgentConfigError("unsupported_platform", "Managed coding-agent settings are available on macOS and Windows.")
         if mode not in MODES:
             raise AgentConfigError("invalid_mode", "Select a supported proxy mode.")
         revision = req.get("expected_revision")
@@ -191,8 +195,8 @@ class CodingAgents:
         return {**self.get_config(agent), "changed": changed}
 
     def start_install(self, req):
-        if sys.platform != "darwin":
-            raise AgentConfigError("unsupported_platform", "Core installation jobs are available on Mac.")
+        if sys.platform not in MANAGED_PLATFORMS:
+            raise AgentConfigError("unsupported_platform", "Core installation jobs are available on macOS and Windows.")
         agent = req["agent_id"]
         key, force, route = req.get("idempotency_key"), req.get("force", False), req.get("download_route", "inherit")
         if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key) or type(force) is not bool:

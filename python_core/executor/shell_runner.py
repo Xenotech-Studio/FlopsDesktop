@@ -235,7 +235,7 @@ def run_via_user_shell(
     return proc, reader_thread, result_holder
 
 
-def _windows_powershell_script(command: str) -> Tuple[List[str], str]:
+def _windows_powershell_script(command: str, *, load_profile: bool = True) -> Tuple[List[str], str]:
     """Shared script launcher for regular commands and duplex CLI catalogs."""
     fd, path = tempfile.mkstemp(suffix=".ps1", prefix="flops-exec-")
     try:
@@ -243,15 +243,15 @@ def _windows_powershell_script(command: str) -> Tuple[List[str], str]:
             f.write(command + ("" if command.endswith("\n") else "\n"))
         pwsh = shutil.which("pwsh")
         if pwsh:
-            return [pwsh, "-Login", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path], path
+            return [pwsh, "-Login" if load_profile else "-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path], path
         ps = shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-        return [ps, "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path], path
+        return [ps, *([] if load_profile else ["-NoProfile"]), "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path], path
     except Exception:
         os.unlink(path)
         raise
 
 
-def popen_windows_cli_pipes(argv: List[str], cwd: str, env: Dict[str, str]) -> Tuple[subprocess.Popen, str]:
+def popen_windows_cli_pipes(argv: List[str], cwd: str, env: Dict[str, str], *, launch_policy=None) -> Tuple[subprocess.Popen, str]:
     """Native .cmd/.bat wrappers with inherited duplex stdin, no PS pipeline.
 
     The caller owns the process and must remove the returned temporary script.
@@ -259,7 +259,10 @@ def popen_windows_cli_pipes(argv: List[str], cwd: str, env: Dict[str, str]) -> T
     invocation as agent start; JSON protocol data travels over stdin unchanged.
     """
     command = "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in argv)
-    shell_argv, path = _windows_powershell_script(command + "\nexit $LASTEXITCODE\n")
+    if launch_policy is not None:
+        command = launch_policy.command(command)
+    options = {"load_profile": False} if launch_policy is not None else {}
+    shell_argv, path = _windows_powershell_script(command + "\nexit $LASTEXITCODE\n", **options)
     try:
         return subprocess.Popen(shell_argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

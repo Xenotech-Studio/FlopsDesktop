@@ -71,6 +71,8 @@ class ControlServer:
         self._unix_sock: Optional[socket.socket] = None
         self.error = ""
         self._ready = threading.Event()
+        self._workers_lock = threading.Lock()
+        self._windows_workers: set[threading.Thread] = set()
 
     # ------------------------------------------------------------------ 分发
 
@@ -117,18 +119,14 @@ class ControlServer:
         self._thread = threading.Thread(target=target, name=f"{self.namespace}-control", daemon=True)
         self._thread.start()
         self._ready.wait(5.0)
-        return self._ready.is_set() and not self.error
+        if not self._ready.is_set():
+            self.error = "control startup timed out"
+            self.stop()
+        return not self.error
 
     def stop(self) -> None:
         self._stop.set()
-        if sys.platform == "win32":
-            from . import winsec
-
-            try:  # 用一次自连接把阻塞在 ConnectNamedPipe 上的线程叫醒
-                winsec.close_handle(winsec.open_pipe_client(self.endpoint, timeout_s=0.5))
-            except OSError:
-                pass
-        elif self._unix_sock is not None:
+        if self._unix_sock is not None:
             try:
                 self._unix_sock.close()
             except OSError:
@@ -139,38 +137,44 @@ class ControlServer:
                 pass
         if self._thread is not None:
             self._thread.join(timeout=3.0)
+        with self._workers_lock:
+            workers = tuple(self._windows_workers)
+        deadline = time.monotonic() + 3
+        for worker in workers:
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
 
     # ------------------------------------------------------------------ Windows
 
     def _serve_windows(self) -> None:
         from . import winsec
 
-        first = True
-        while not self._stop.is_set():
-            try:
-                handle = winsec.create_pipe(self.endpoint, first=first)
-            except OSError as exc:
-                # 首实例失败 = 名字被别人占了（或权限异常）：不共用，控制通道关闭。
-                self.error = f"control pipe unavailable: {exc}"
-                logger.error("portfwd %s", self.error)
-                self._ready.set()
-                return
-            if first:
-                first = False
-                self._ready.set()
-            try:
-                winsec.connect_pipe(handle)
-            except OSError:
-                winsec.close_handle(handle)
-                continue
-            if self._stop.is_set():
-                winsec.close_handle(handle)
-                break
-            if not self._slots.acquire(blocking=False):
-                winsec.close_handle(handle)
-                continue
-            threading.Thread(target=self._windows_client, args=(handle,), name="portfwd-control-client",
-                             daemon=True).start()
+        pending = None
+        try:
+            pending = winsec.create_pipe(self.endpoint, first=True, nonblocking=True)
+            self._ready.set()
+            while not self._stop.is_set():
+                if not winsec.poll_pipe_client(pending):
+                    self._stop.wait(0.05)
+                    continue
+                # Keep an instance open while handing off the connected one.
+                # This avoids a name-ownership gap even if the worker exits immediately.
+                next_handle = winsec.create_pipe(self.endpoint, first=False, nonblocking=True)
+                connected, pending = pending, next_handle
+                if not self._stop.is_set() and self._slots.acquire(blocking=False):
+                    worker = threading.Thread(target=self._windows_client, args=(connected,),
+                                              name=f"{self.namespace}-control-client", daemon=True)
+                    with self._workers_lock:
+                        self._windows_workers.add(worker)
+                        worker.start()
+                else:
+                    winsec.close_handle(connected)
+        except OSError as exc:
+            self.error = f"control pipe unavailable: {exc}"
+            logger.error("%s %s", self.namespace, self.error)
+        finally:
+            if pending is not None:
+                winsec.close_handle(pending)
+            self._ready.set()
 
     def _windows_client(self, handle: int) -> None:
         from . import winsec
@@ -181,21 +185,27 @@ class ControlServer:
                 logger.warning("portfwd control rejected client pid=%s (different user)", pid)
                 return
             deadline = time.monotonic() + READ_TIMEOUT_S
-            (size,) = struct.unpack(">I", winsec.read_exact(handle, 4, deadline))
+            (size,) = struct.unpack(">I", winsec.read_exact(handle, 4, deadline, stop=self._stop))
             if size > MAX_MESSAGE:
                 return
             try:
-                req = _decode(winsec.read_exact(handle, size, deadline))
+                req = _decode(winsec.read_exact(handle, size, deadline, stop=self._stop))
             except ValueError:
-                winsec.write_all(handle, _encode({"ok": False, "error": "bad_request"}))
-                return
-            winsec.write_all(handle, _encode(self.handle(req)))
-            winsec.disconnect_pipe(handle)
+                response = {"ok": False, "error": "bad_request"}
+            else:
+                response = self.handle(req)
+            frame = _encode(response)
+            if len(frame) > MAX_MESSAGE:
+                frame = _encode({"ok": False, "error": "oversized_reply"})
+            winsec.write_all(handle, frame)
+            winsec.wait_for_pipe_reader(handle, self._stop, time.monotonic() + READ_TIMEOUT_S)
         except (OSError, TimeoutError, struct.error):
             pass
         finally:
             winsec.close_handle(handle)
             self._slots.release()
+            with self._workers_lock:
+                self._windows_workers.discard(threading.current_thread())
 
     # ------------------------------------------------------------------ Unix
 

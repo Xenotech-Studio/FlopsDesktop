@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.54",
+    "date": "2026-11-28",
+    "changes": [
+      "Windows Core 通过同用户命名管道提供 Coding Agent 状态、配置与安装作业。"
+    ]
+  },
+  {
     "version": "0.2.53",
     "date": "2026-11-28",
     "changes": [

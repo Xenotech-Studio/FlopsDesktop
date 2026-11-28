@@ -32,6 +32,10 @@ class ControlError(Exception):
         self.message = message
 
 
+class ControlEndpointMissing(ControlError):
+    """The named pipe was absent before any request bytes could be sent."""
+
+
 class ControlConnectRefused(ControlError):
     """The Unix connect failed before any request bytes could be sent."""
 
@@ -57,8 +61,6 @@ if sys.platform == "win32":
     _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _k32.GetNamedPipeServerProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
     _k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
-    _k32.ReadFile.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
-                              wintypes.LPVOID]
     _k32.WriteFile.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
                                wintypes.LPVOID]
     _k32.LocalFree.argtypes = [wintypes.HLOCAL]
@@ -116,8 +118,7 @@ if sys.platform == "win32":
                 _k32.WaitNamedPipeW(name, 200)
                 continue
             if code == 2:
-                raise ControlError("core_not_running",
-                                   "Flops Core is not running (or port forwarding is disabled) for this user")
+                raise ControlEndpointMissing("core_not_running", "Core control pipe does not exist for this user")
             raise ControlError("control_unavailable", f"cannot open Core control pipe: {ctypes.FormatError(code).strip()}")
         try:
             pid = wintypes.ULONG(0)
@@ -126,19 +127,15 @@ if sys.platform == "win32":
             written = wintypes.DWORD(0)
             if not _k32.WriteFile(handle, payload, len(payload), ctypes.byref(written), None) or written.value != len(payload):
                 raise ControlError("control_unavailable", "write to Core control pipe failed")
-            out = bytearray()
-            want: Optional[int] = None
-            while want is None or len(out) < want:
-                buf = ctypes.create_string_buffer(65536)
-                got = wintypes.DWORD(0)
-                if not _k32.ReadFile(handle, buf, len(buf), ctypes.byref(got), None) or got.value == 0:
-                    raise ControlError("control_unavailable", "Core closed the control pipe")
-                out += buf.raw[: got.value]
-                if want is None and len(out) >= 4:
-                    want = 4 + struct.unpack(">I", bytes(out[:4]))[0]
-                    if want > MAX_MESSAGE + 4:
-                        raise ControlError("control_unavailable", "oversized reply")
-            return bytes(out[4:want])
+            from python_core.portfwd.winsec import read_exact
+
+            deadline = time.monotonic() + TIMEOUT_S
+            size = struct.unpack(">I", read_exact(handle, 4, deadline))[0]
+            if size > MAX_MESSAGE:
+                raise ControlError("control_unavailable", "oversized reply")
+            return read_exact(handle, size, deadline)
+        except (OSError, TimeoutError) as exc:
+            raise ControlError("control_unavailable", "Core control pipe response unavailable") from exc
         finally:
             _k32.CloseHandle(handle)
 
@@ -189,6 +186,8 @@ def _unix_roundtrip(path: str, payload: bytes) -> bytes:
 
 def call(op: str, *, control_namespace: str = "portfwd", **params: Any) -> Any:
     body = json.dumps({"v": 1, "op": op, **params}).encode("utf-8")
+    if len(body) > MAX_MESSAGE:
+        raise ControlError("bad_request", "oversized control request")
     payload = struct.pack(">I", len(body)) + body
     endpoint = control_endpoint(namespace=control_namespace)
     raw = _win_roundtrip(endpoint, payload) if sys.platform == "win32" else _unix_roundtrip(endpoint, payload)

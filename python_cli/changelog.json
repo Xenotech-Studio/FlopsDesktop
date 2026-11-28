@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.65",
+    "date": "2026-11-28",
+    "changes": [
+      "Windows 的 flops install 优先通过 Core 私有控制通道运行安装作业。"
+    ]
+  },
+  {
     "version": "0.1.64",
     "date": "2026-11-28",
     "changes": [

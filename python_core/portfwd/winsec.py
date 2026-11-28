@@ -34,6 +34,7 @@ FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
 PIPE_TYPE_BYTE = 0x0
 PIPE_READMODE_BYTE = 0x0
 PIPE_WAIT = 0x0
+PIPE_NOWAIT = 0x1
 PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
 PIPE_UNLIMITED_INSTANCES = 255
 GENERIC_READ = 0x80000000
@@ -56,6 +57,7 @@ ERROR_INSUFFICIENT_BUFFER = 122
 ERROR_PIPE_BUSY = 231
 ERROR_NO_DATA = 232
 ERROR_PIPE_CONNECTED = 535
+ERROR_PIPE_LISTENING = 536
 AF_INET = 2
 AF_INET6 = 23
 TCP_TABLE_OWNER_PID_ALL = 5
@@ -82,6 +84,8 @@ _sig(kernel32.CloseHandle, wintypes.BOOL, wintypes.HANDLE)
 _sig(kernel32.LocalFree, wintypes.HLOCAL, wintypes.HLOCAL)
 _sig(kernel32.CreateNamedPipeW, wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
      wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(SECURITY_ATTRIBUTES))
+_sig(kernel32.SetNamedPipeHandleState, wintypes.BOOL, wintypes.HANDLE,
+     ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID, wintypes.LPVOID)
 _sig(kernel32.ConnectNamedPipe, wintypes.BOOL, wintypes.HANDLE, wintypes.LPVOID)
 _sig(kernel32.DisconnectNamedPipe, wintypes.BOOL, wintypes.HANDLE)
 _sig(kernel32.GetNamedPipeClientProcessId, wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG))
@@ -95,7 +99,6 @@ _sig(kernel32.WriteFile, wintypes.BOOL, wintypes.HANDLE, wintypes.LPCVOID, winty
      ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID)
 _sig(kernel32.PeekNamedPipe, wintypes.BOOL, wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
      ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD))
-_sig(kernel32.FlushFileBuffers, wintypes.BOOL, wintypes.HANDLE)
 _sig(advapi32.OpenProcessToken, wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
 _sig(advapi32.GetTokenInformation, wintypes.BOOL, wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
      wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
@@ -206,12 +209,12 @@ def object_sddl(handle: int) -> str:
 
 # ---------------------------------------------------------------------- 命名管道
 
-def create_pipe(name: str, *, first: bool) -> int:
+def create_pipe(name: str, *, first: bool, nonblocking: bool = False) -> int:
     sa = _SecurityAttributes(pipe_sddl(current_user_sid()))
     try:
         open_mode = PIPE_ACCESS_DUPLEX | (FILE_FLAG_FIRST_PIPE_INSTANCE if first else 0)
         handle = kernel32.CreateNamedPipeW(
-            name, open_mode, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            name, open_mode, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | (PIPE_NOWAIT if nonblocking else PIPE_WAIT) | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, ctypes.byref(sa.sa))
     finally:
         sa.free()
@@ -225,6 +228,25 @@ def connect_pipe(handle: int) -> None:
         code = ctypes.get_last_error()
         if code != ERROR_PIPE_CONNECTED:
             raise OSError(code, f"ConnectNamedPipe failed: {code}", None, code)
+
+
+def poll_pipe_client(handle: int) -> bool:
+    """Check a PIPE_NOWAIT instance and restore blocking I/O once connected."""
+    if kernel32.ConnectNamedPipe(handle, None):
+        # In NOWAIT mode success can only mean the instance became available.
+        return False
+    code = ctypes.get_last_error()
+    if code == ERROR_PIPE_LISTENING:
+        return False
+    if code == ERROR_NO_DATA:
+        kernel32.DisconnectNamedPipe(handle)
+        return False
+    if code != ERROR_PIPE_CONNECTED:
+        raise OSError(code, f"ConnectNamedPipe failed: {code}", None, code)
+    mode = wintypes.DWORD(PIPE_READMODE_BYTE | PIPE_WAIT)
+    if not kernel32.SetNamedPipeHandleState(handle, ctypes.byref(mode), None, None):
+        raise _err("SetNamedPipeHandleState")
+    return True
 
 
 def pipe_client_pid(handle: int) -> int:
@@ -259,9 +281,13 @@ def close_handle(handle: int) -> None:
     kernel32.CloseHandle(handle)
 
 
-def disconnect_pipe(handle: int) -> None:
-    kernel32.FlushFileBuffers(handle)
-    kernel32.DisconnectNamedPipe(handle)
+def wait_for_pipe_reader(handle: int, stop, deadline: float) -> None:
+    # The protocol client closes after consuming the reply. Leave it buffered
+    # for that interval without an unbounded server-side FlushFileBuffers.
+    while not stop.is_set() and time.monotonic() < deadline:
+        if not kernel32.PeekNamedPipe(handle, None, 0, None, None, None):
+            return
+        stop.wait(0.01)
 
 
 def write_all(handle: int, data: bytes) -> None:
@@ -274,10 +300,12 @@ def write_all(handle: int, data: bytes) -> None:
         view = view[written.value:]
 
 
-def read_exact(handle: int, n: int, deadline: float) -> bytes:
+def read_exact(handle: int, n: int, deadline: float, *, stop=None) -> bytes:
     """读满 n 字节；先 Peek 再读，避免恶意 / 卡住的对端把线程永久挂在 ReadFile 上。"""
     out = bytearray()
     while len(out) < n:
+        if stop is not None and stop.is_set():
+            raise OSError("control server is stopping")
         avail = wintypes.DWORD(0)
         if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None):
             raise _err("PeekNamedPipe")
@@ -289,7 +317,7 @@ def read_exact(handle: int, n: int, deadline: float) -> bytes:
         want = min(n - len(out), avail.value)
         buf = ctypes.create_string_buffer(want)
         got = wintypes.DWORD(0)
-        if not kernel32.ReadFile(handle, buf, want, ctypes.byref(got), None):
+        if not kernel32.ReadFile(handle, buf, want, ctypes.byref(got), None) or not got.value:
             raise _err("ReadFile")
         out += buf.raw[: got.value]
     return bytes(out)

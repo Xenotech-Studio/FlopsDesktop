@@ -32,7 +32,7 @@ def settings(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(runtime_service, "_prepare_agy_new_session_queue_setting", lambda _sid: False)
-    return AgentProxySettings(tmp_path)
+    return AgentProxySettings(tmp_path, managed_claude_dir=tmp_path / "managed-claude")
 
 
 def seed(settings, agent, data):

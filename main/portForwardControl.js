@@ -31,14 +31,14 @@ function cleanRequest(raw) {
   return { op };
 }
 
-function requestWindows(raw, launchTarget, timeoutMs) {
+function requestWindows(raw, launchTarget, timeoutMs, codingAgent = false) {
   if (!launchTarget?.command || !Array.isArray(launchTarget.args)) {
     return Promise.resolve({ ok: false, error: "control_unavailable", message: "Core 控制客户端不可用" });
   }
   let cleaned;
-  try { cleaned = cleanRequest(raw); } catch (error) { return Promise.resolve({ ok: false, error: error.message }); }
+  try { cleaned = codingAgent ? raw : cleanRequest(raw); } catch (error) { return Promise.resolve({ ok: false, error: error.message }); }
   return new Promise(resolve => {
-    execFile(launchTarget.command, [...launchTarget.args, "--port-control", JSON.stringify(cleaned)], {
+    execFile(launchTarget.command, [...launchTarget.args, codingAgent ? "--coding-agent-control" : "--port-control", JSON.stringify(cleaned)], {
       cwd: launchTarget.cwd, windowsHide: true, timeout: timeoutMs, maxBuffer: MAX_MESSAGE,
     }, (error, stdout) => {
       if (error && !stdout) return resolve({ ok: false, error: "control_unavailable", message: "Core 控制客户端不可用" });
@@ -54,7 +54,7 @@ function request(raw, timeoutMs = 5000, launchTarget = null) {
   catch (error) { return Promise.resolve({ ok: false, error: error.message }); }
 }
 
-function requestCodingAgent(raw, timeoutMs = 26000) {
+function requestCodingAgent(raw, timeoutMs = 26000, launchTarget = null) {
   const allowed = {
     "coding_agents.list": [],
     "coding_agents.get_config": ["agent_id"],
@@ -62,9 +62,10 @@ function requestCodingAgent(raw, timeoutMs = 26000) {
     "coding_agents.start_install": ["agent_id", "force", "download_route", "download_proxy_url", "idempotency_key"],
     "coding_agents.install_status": ["job_id"],
   };
-  if (process.platform !== "darwin") return Promise.resolve({ ok: false, error: "unsupported_platform" });
+  if (!["darwin", "win32"].includes(process.platform)) return Promise.resolve({ ok: false, error: "unsupported_platform" });
   if (!Object.hasOwn(allowed, raw?.op)) return Promise.resolve({ ok: false, error: "unsupported_operation" });
   const payload = Object.fromEntries([["op", raw.op], ...allowed[raw.op].map(key => [key, raw[key]])]);
+  if (process.platform === "win32") return requestWindows(payload, launchTarget, timeoutMs, true);
   const target = path.join(os.homedir(), ".flops-desktop", "coding-agents", "control.sock");
   try {
     const dir = fs.lstatSync(path.dirname(target));

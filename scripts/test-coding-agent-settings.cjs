@@ -108,3 +108,30 @@ test("agent settings preserve disabled member choice, confirm replacement and sh
     delete global.IS_REACT_ACT_ENVIRONMENT;
   }
 });
+
+test("Windows coding-agent IPC uses the authenticated Core helper", async () => {
+  const childProcess = require("node:child_process");
+  const originalExec = childProcess.execFile;
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const modulePath = require.resolve("../main/portForwardControl");
+  const calls = [];
+  childProcess.execFile = (exe, args, options, done) => {
+    calls.push({ exe, args, options });
+    done(null, JSON.stringify(reply({ agents: [] })));
+  };
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+  delete require.cache[modulePath];
+  try {
+    const { requestCodingAgent } = require(modulePath);
+    const target = { command: "flops-core.exe", args: [], cwd: "C:\\Flops" };
+    assert.equal((await requestCodingAgent({ op: "coding_agents.list", control_namespace: "portfwd" }, 2000, target)).ok, true);
+    assert.equal((await requestCodingAgent({ op: "export" }, 2000, target)).ok, false);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].exe, target.command);
+    assert.deepEqual(calls[0].args, ["--coding-agent-control", '{"op":"coding_agents.list"}']);
+  } finally {
+    childProcess.execFile = originalExec;
+    Object.defineProperty(process, "platform", platform);
+    delete require.cache[modulePath];
+  }
+});

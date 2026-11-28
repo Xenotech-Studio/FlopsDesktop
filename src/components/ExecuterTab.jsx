@@ -547,7 +547,7 @@ export default function ExecuterTab({
         <p className="executor-muted-line">能力上报载入中…</p>
       ) : null}
 
-      {runtimeUp && window.flopsCore?.platform === "darwin" && <CodingAgentsSection api={window.flopsCore.codingAgents} />}
+      {runtimeUp && ["darwin", "win32"].includes(window.flopsCore?.platform) && <CodingAgentsSection api={window.flopsCore.codingAgents} />}
 
       {runtimeUp ? (
         <section className="executor-tab-section">
