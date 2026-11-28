@@ -1252,6 +1252,8 @@ class RuntimeService:
         self.store = store
         self._member_proxy_lock = threading.Lock()
         self._member_proxy = None
+        from ...executor.coding_agents import CodingAgents
+        self.coding_agents = CodingAgents(self._base_executor_capabilities, lambda: self.store.load())
         self.config_store = config_store
         self.client_remote = ClientRemote()
         from .oauth_loopback import OAuthLoopback
@@ -5430,8 +5432,10 @@ class RuntimeService:
         proc = None
         reader = None
         try:
+            _, managed_command = self._coding_command(kind, str(cwd_path), command)
             proc, reader, _holder = run_via_user_shell(
-                command, str(cwd_path), env=_claude_agent_env() if kind == "claude" else dict(os.environ),
+                managed_command, str(cwd_path), env=_claude_agent_env() if kind == "claude" else dict(os.environ),
+                log_command=command,
                 stream_sender=sink, stop_event=stop, retain_output=False, pipe_encoding="utf-8",
             )
             reader.start()
@@ -5995,8 +5999,6 @@ class RuntimeService:
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
 
         resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
-        if resume_session_id:
-            self._mark_agent_session_running("cursor", resume_session_id)
         model = str(payload.get("model") or "auto").strip()
         shell_cmd = _build_cursor_agent_shell_command(
             exe=exe,
@@ -6005,6 +6007,10 @@ class RuntimeService:
             resume_session_id=resume_session_id,
             prompt=prompt,
         )
+        log_command = shell_cmd
+        _, shell_cmd = self._coding_command("cursor", str(cwd_path), shell_cmd)
+        if resume_session_id:
+            self._mark_agent_session_running("cursor", resume_session_id)
         # 异步档（服务端 track=notify/none → background=true）：交给 bg_task_registry 托管，立即返回
         if bool(payload.get("background")):
             return self._run_agent_background(
@@ -6012,6 +6018,7 @@ class RuntimeService:
                 cli_mod=cursor_cli,
                 payload=payload,
                 shell_cmd=shell_cmd,
+                log_command=log_command,
                 cwd_path=cwd_path,
                 cwd_input=cwd_input,
                 prompt=prompt,
@@ -6111,6 +6118,7 @@ class RuntimeService:
                 str(cwd_path),
                 env=origin_environment(dict(os.environ)),
                 stream_sender=stream_for_shell,
+                log_command=log_command,
                 stop_event=stop_reader,
                 # Cursor stream-json 为 UTF-8；中文 Windows 上 preferred_pipe_decode_encoding 常为 GBK，会乱码
                 pipe_encoding="utf-8",
@@ -6244,8 +6252,32 @@ class RuntimeService:
         sessions = sessions[-limit:][::-1]
         return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
 
+    def _coding_launch(self, agent, cwd):
+        from ...executor.coding_agent_proxy import AgentConfigError
+        from ...executor.codex_app_server import ProtocolError
+        try:
+            return self.coding_agents.settings.launch(agent, cwd, self.coding_agents.bridge)
+        except AgentConfigError as exc:
+            raise ProtocolError(exc.code, str(exc)) from None
+
+    def _coding_owner_guard(self, agent, cwd, transport):
+        from ...executor.codex_app_server import ProtocolError
+        policy = self._coding_launch(agent, cwd)
+        if policy != getattr(transport, "launch_policy", None):
+            raise ProtocolError("agent_proxy_restart_required",
+                                "This session still uses its previous proxy settings. Wait for its process to exit.")
+
+    def _coding_command(self, agent, cwd, command):
+        from ...executor.codex_app_server import ProtocolError
+        try:
+            policy = self._coding_launch(agent, cwd)
+        except ProtocolError as exc:
+            raise RuntimeErrorResponse(409, str(exc), {"code": exc.code}) from None
+        return policy, policy.command(command) if policy else command
+
     def _codex_controller(self, executable, *, recover_only=False):
         from ...executor.codex_sessions import CodexSessions
+        from ...executor.codex_app_server import AppServer
         import hashlib
         account_home = str(Path(os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")).expanduser().resolve())
         namespace = hashlib.sha256(account_home.encode()).hexdigest()[:16]
@@ -6256,7 +6288,11 @@ class RuntimeService:
                 if recover_only and not (state_root / "receipts.sqlite").exists():
                     return None
                 session = self.store.load()
-                self._codex_sessions = CodexSessions(executable, get_bg_task_registry(), state_root,
+                def factory(exe, cwd, event):
+                    return AppServer(exe, cwd, event, launch_policy=self._coding_launch("codex", cwd))
+
+                self._codex_sessions = CodexSessions(executable, get_bg_task_registry(), state_root, factory=factory,
+                    owner_guard=lambda owner: self._coding_owner_guard("codex", owner.cwd, owner.rpc),
                     recovery_user_id=session.user_id if session else "")
             self._codex_sessions.executable = executable
             return self._codex_sessions
@@ -6300,7 +6336,7 @@ class RuntimeService:
             return failure(exc, str(payload.get("message_id") or task_id or ""))
 
     def _claude_controller(self, executable, *, recover_only=False):
-        from ...executor.claude_sessions import ClaudeSessions
+        from ...executor.claude_sessions import ClaudeSessions, ClaudeStream
         import hashlib
         config_home = str(Path(os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")).expanduser().resolve())
         namespace = hashlib.sha256(config_home.encode()).hexdigest()[:16]
@@ -6317,12 +6353,16 @@ class RuntimeService:
                     env.pop("CLAUDECODE", None)
                     return env
 
+                def factory(argv, cwd, event, *, env):
+                    return ClaudeStream(argv, cwd, event, env=env, launch_policy=self._coding_launch("claude", cwd))
+
                 def _legacy_running(sid: str) -> bool:
                     with self._active_process_lock:
                         return sid in self._running_agent_sessions.get("claude", set())
 
                 self._claude_sessions = ClaudeSessions(
-                    executable, get_bg_task_registry(), state_root, env_factory=_env,
+                    executable, get_bg_task_registry(), state_root, env_factory=_env, factory=factory,
+                    owner_guard=lambda owner: self._coding_owner_guard("claude", owner.cwd, owner.stream),
                     legacy_running=_legacy_running, recovery_user_id=session.user_id if session else "")
             self._claude_sessions.executable = executable
             return self._claude_sessions
@@ -6389,13 +6429,17 @@ class RuntimeService:
 
     def _agy_controller(self, executable, payload=None, *, recover_only: bool = False):
         from ...executor.agy_sessions import AgySessions
+        from ...executor.agy_acp import Acp
         from ...executor.codex_app_server import ProtocolError
         import hashlib
-        def current_env():
-            try:
-                return _agy_agent_env({}, self._ensure_member_proxy)
-            except RuntimeErrorResponse as exc:
-                raise ProtocolError("agy_proxy_unavailable", exc.detail) from exc
+        def factory(exe, cwd, event, *, env):
+            policy = self._coding_launch("agy", cwd)
+            if policy is None:
+                try:
+                    env = _agy_agent_env({}, self._ensure_member_proxy)
+                except RuntimeErrorResponse as exc:
+                    raise ProtocolError("agy_proxy_unavailable", exc.detail) from exc
+            return Acp(exe, cwd, event, env=env, launch_policy=policy)
         # Scope receipts to this installation. The proxy is passed only to the
         # child process for this request; it is never persisted here.
         namespace = hashlib.sha256(str(Path.home()).encode()).hexdigest()[:16]
@@ -6409,7 +6453,8 @@ class RuntimeService:
                     executable or "",
                     get_bg_task_registry(),
                     state_root,
-                    env_factory=current_env,
+                    env_factory=lambda: dict(os.environ), factory=factory,
+                    owner_guard=lambda owner: self._coding_owner_guard("agy", owner.cwd, owner.rpc),
                 )
             if executable:
                 self._agy_sessions.executable = executable
@@ -6462,6 +6507,9 @@ class RuntimeService:
         if not cwd_path.is_dir():
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
         sid = str(payload.get("resume_session_id") or "").strip() or None
+        cmd = _build_agy_agent_shell_command(exe=exe, model=str(payload.get("model") or "").strip(), resume_session_id=sid, prompt=prompt)
+        policy, cmd = self._coding_command("agy", str(cwd_path), cmd)
+        env = dict(os.environ) if policy else _agy_agent_env(payload, self._ensure_member_proxy)
         if not sid:
             # This is the only headless path that creates a new AGY session.
             # Continue/resume intentionally leaves a user's later setting
@@ -6471,9 +6519,8 @@ class RuntimeService:
                 _prepare_agy_new_session_queue_setting(sid)
             except AgySettingsError as exc:
                 raise RuntimeErrorResponse(400, str(exc)) from exc
-        if sid: self._mark_agent_session_running("agy", sid)
-        cmd = _build_agy_agent_shell_command(exe=exe, model=str(payload.get("model") or "").strip(), resume_session_id=sid, prompt=prompt)
-        env = _agy_agent_env(payload, self._ensure_member_proxy)
+        if sid:
+            self._mark_agent_session_running("agy", sid)
         # The shared background runner persists session IDs and blocks, and does
         # not expose its child environment in task metadata/log labels.
         if payload.get("background"):
@@ -6682,8 +6729,6 @@ class RuntimeService:
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
 
         resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
-        if resume_session_id:
-            self._mark_agent_session_running("codex", resume_session_id)
         model = str(payload.get("model") or "").strip()
         shell_cmd = _build_codex_agent_shell_command(
             exe=exe,
@@ -6693,6 +6738,10 @@ class RuntimeService:
             prompt=prompt,
             cwd=str(cwd_path),
         )
+        log_command = shell_cmd
+        _, shell_cmd = self._coding_command("codex", str(cwd_path), shell_cmd)
+        if resume_session_id:
+            self._mark_agent_session_running("codex", resume_session_id)
         # 异步档（服务端 track=notify/none → background=true）：交给 bg_task_registry 托管，立即返回
         if bool(payload.get("background")):
             return self._run_agent_background(
@@ -6700,6 +6749,7 @@ class RuntimeService:
                 cli_mod=codex_cli,
                 payload=payload,
                 shell_cmd=shell_cmd,
+                log_command=log_command,
                 cwd_path=cwd_path,
                 cwd_input=cwd_input,
                 prompt=prompt,
@@ -6819,6 +6869,7 @@ class RuntimeService:
                 str(cwd_path),
                 env=origin_environment(dict(os.environ)),
                 stream_sender=stream_for_shell,
+                log_command=log_command,
                 stop_event=stop_reader,
                 # Codex NDJSON 为 UTF-8；中文 Windows 上 preferred_pipe_decode_encoding 常为 GBK，会乱码
                 pipe_encoding="utf-8",
@@ -7020,6 +7071,8 @@ class RuntimeService:
             title=(payload.get("update_title", payload.get("title"))
                    if ("title" in payload or "update_title" in payload) and claude_cli.supports_session_name(exe) else None),
         )
+        log_command = shell_cmd
+        policy, shell_cmd = self._coding_command("claude", str(cwd_path), shell_cmd)
         if resume_session_id:
             # Single writer per session file: a one-shot process must not start
             # beside a live stream controller or another one-shot process.
@@ -7043,6 +7096,7 @@ class RuntimeService:
                 cli_mod=claude_cli,
                 payload=payload,
                 shell_cmd=shell_cmd,
+                log_command=log_command,
                 cwd_path=cwd_path,
                 cwd_input=cwd_input,
                 prompt=prompt,
@@ -7193,10 +7247,11 @@ class RuntimeService:
         try:
             _claude_env = _claude_agent_env()
             proc, reader_thread, result_holder = run_via_user_shell(
-                shell_cmd if sys.platform == "win32" else "exec " + shell_cmd,
+                shell_cmd if policy or sys.platform == "win32" else "exec " + shell_cmd,
                 str(cwd_path),
                 env=origin_environment(_claude_env),
                 stream_sender=stream_for_shell,
+                log_command=log_command,
                 stop_event=stop_reader,
                 pipe_encoding="utf-8",
             )
@@ -9387,6 +9442,7 @@ class RuntimeService:
         self._git_queries.warmup()
 
     def stop_executor_presence_loop(self) -> None:
+        self.coding_agents.close()
         with self._member_proxy_lock:
             if self._member_proxy is not None:
                 self._member_proxy.close()

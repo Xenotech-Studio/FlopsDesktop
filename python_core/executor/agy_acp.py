@@ -26,10 +26,17 @@ def acp_argv(executable: str) -> list[str]:
 
 
 class Acp:
-    def __init__(self, executable: str, cwd: str, on_event: Callable[[str, dict[str, Any]], None], *, env: dict[str, str]):
+    def __init__(self, executable: str, cwd: str, on_event: Callable[[str, dict[str, Any]], None], *, env: dict[str, str], launch_policy=None):
         self.on_event, self.lock, self.pending = on_event, threading.RLock(), {}
         self.counter, self.closed = 0, False
-        self.proc = subprocess.Popen(acp_argv(executable), cwd=cwd, env=env,
+        self.launch_policy = launch_policy
+        argv = acp_argv(executable)
+        if launch_policy:
+            env = launch_policy.environment(env)
+            if launch_policy.sandbox_port is not None:
+                from .coding_agent_proxy import member_sandbox
+                argv = member_sandbox(launch_policy.sandbox_port) + argv
+        self.proc = subprocess.Popen(argv, cwd=cwd, env=env,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      start_new_session=True, close_fds=True)
         self.reader = threading.Thread(target=self._read, daemon=True, name="agy-acp-reader")

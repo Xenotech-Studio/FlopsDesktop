@@ -362,7 +362,8 @@ class Owner:
 class CodexSessions:
     def __init__(self, executable: str, registry, root: Path, *, factory=AppServer,
                  probe=probe_protocol, sandbox="danger-full-access", idle_seconds=300, recovery_user_id=None,
-                 rate_limit_read_timeout: float = DEFAULT_RATE_LIMIT_READ_TIMEOUT):
+                 rate_limit_read_timeout: float = DEFAULT_RATE_LIMIT_READ_TIMEOUT, owner_guard=None):
+        self.owner_guard = owner_guard or (lambda _owner: None)
         self.executable, self.registry = executable, registry
         self.factory, self.probe, self.sandbox = factory, probe, sandbox
         self.ledger = Ledger(root)
@@ -512,6 +513,8 @@ class CodexSessions:
                         if any(t["status"] == "failed" for t in owner.turns.values()):
                             raise ProtocolError("codex_controller_offline", "Session controller exited; inspect its result before continuing")
                         raise ProtocolError("codex_controller_offline", "Session controller is closed")
+                    if owner:
+                        self.owner_guard(owner)
                     if not owner and sid:
                         from .bg_task_registry import _pid_alive
                         saved = self.ledger.get("session:" + sid)

@@ -1,0 +1,273 @@
+"""Core operations for local coding-agent discovery, configuration and installation."""
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import threading
+import uuid
+from pathlib import Path
+
+from . import agy_cli, claude_cli, codex_cli, cursor_cli
+from .coding_agent_install import AGENTS, _run_install
+from .coding_agent_proxy import (
+    ALL_KEYS, BYPASS_KEYS, HTTP_KEYS, MODES, AgentConfigError, AgentProxySettings, member_sandbox, proxy_url,
+)
+from .member_proxy import MemberProxy, ProxyError, member_status, websocket
+
+PROBES = {
+    "agy": (agy_cli.agy_cli_available, agy_cli.resolve_agy_cli),
+    "claude": (claude_cli.claude_cli_available, claude_cli.resolve_claude_cli),
+    "codex": (codex_cli.codex_cli_available, lambda: codex_cli.resolve_codex_cli()[0]),
+    "cursor": (cursor_cli.cursor_cli_available, lambda: cursor_cli.resolve_cursor_agent_cli()[0]),
+}
+# These Mac builds were observed making vendor CONNECT requests with an
+# isolated HOME and a rejecting local proxy. Cursor only reached auth/bootstrap.
+VERIFIED_BRIDGE_VERSIONS = {
+    "agy": "1.5.14",
+    "claude": "2.1.267 (Claude Code)",
+    "codex": "codex-cli 0.172.0",
+}
+
+
+def _identity(session):
+    return (session.user_id, session.server_base_url) if session and session.access_token else None
+
+
+class CodingAgents:
+    def __init__(self, capabilities, session_loader):
+        self.capabilities = capabilities
+        self.session_loader = session_loader
+        self.settings = AgentProxySettings()
+        self._lock = threading.RLock()
+        self._jobs = {}
+        self._proxies = {}
+        self._version_cache = {}
+        self._closed = False
+
+    def list(self):
+        labels = self.capabilities()
+        return {"agents": [
+            {"agent_id": agent, "label": item["label"], "available": f"executor.{agent}.agent" in labels,
+             "capability_tags": [tag for tag in labels if tag.startswith(f"executor.{agent}.")],
+             "install_supported": sys.platform == "darwin"}
+            for agent, item in AGENTS.items()
+        ]}
+
+    def _eligibility(self):
+        session = self.session_loader()
+        if _identity(session) is None:
+            return "signed_out", False
+        try:
+            eligible, configured = member_status(session)
+            current = self.session_loader()
+            if (_identity(current) != _identity(session) or current.access_token != session.access_token):
+                return "unknown", False
+        except ProxyError:
+            return "unknown", False
+        return ("eligible" if eligible else "ineligible"), configured
+
+    def _bridge_supported(self, agent):
+        if (sys.platform != "darwin" or agent not in VERIFIED_BRIDGE_VERSIONS or websocket is None
+                or not Path("/usr/bin/sandbox-exec").is_file()):
+            return False
+        exe = PROBES[agent][1]()
+        if not exe:
+            return False
+        try:
+            info = Path(exe).stat()
+            key = (exe, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+            with self._lock:
+                if agent in self._version_cache and self._version_cache[agent][0] == key:
+                    return self._version_cache[agent][1]
+            check = subprocess.run([*member_sandbox(1), exe, "--version"], stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=5)
+            supported = check.returncode == 0 and check.stdout.strip() == VERIFIED_BRIDGE_VERSIONS[agent]
+        except (OSError, UnicodeError, subprocess.TimeoutExpired):
+            return False
+        with self._lock:
+            self._version_cache[agent] = (key, supported)
+        return supported
+
+    def _require_member(self, agent):
+        if not self._bridge_supported(agent):
+            raise AgentConfigError("bridge_unsupported", "Member bridge is not verified for this CLI build on this Mac.")
+        state, configured = self._eligibility()
+        if state != "eligible":
+            code = "eligibility_unknown" if state == "unknown" else "membership_required"
+            raise AgentConfigError(code, "Could not verify member bridge access." if state == "unknown"
+                                   else "This account does not have member bridge access.")
+        if not configured:
+            raise AgentConfigError("bridge_unavailable", "Member bridge is not configured by the service.")
+
+    def bridge(self, agent):
+        session = self.session_loader()
+        identity = _identity(session)
+        self._require_member(agent)
+        with self._lock:
+            current = self.session_loader()
+            if self._closed or identity is None or _identity(current) != identity or current.access_token != session.access_token:
+                raise AgentConfigError("bridge_unavailable", "The Core account or bridge changed.")
+            if identity not in self._proxies:
+                if len(self._proxies) >= 8:
+                    raise AgentConfigError("bridge_unavailable", "Restart Core to release old account bridge listeners.")
+
+                def pinned_session():
+                    active = self.session_loader()
+                    return active if _identity(active) == identity else None
+
+                try:
+                    self._proxies[identity] = MemberProxy(pinned_session, port=0, status_loader=member_status, direct_relay=True)
+                except ProxyError as exc:
+                    raise AgentConfigError("bridge_unavailable", str(exc)) from None
+            return self._proxies[identity].port
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for bridge in self._proxies.values():
+                bridge.close()
+            self._proxies.clear()
+
+    def get_config(self, agent):
+        snapshot = self.settings.read(agent)
+        eligibility, configured = self._eligibility()
+        values = [snapshot.values[key] for key in HTTP_KEYS if snapshot.values.get(key)]
+        url = None
+        conflicts = []
+        if values:
+            try:
+                if len(set(values)) != 1:
+                    raise ValueError
+                url = proxy_url(values[0])
+            except (ValueError, TypeError, AgentConfigError):
+                conflicts.append("existing_http_proxy_values")
+        if any(snapshot.values.get(key) for key in ALL_KEYS):
+            conflicts.append("native_all_proxy")
+        if any(snapshot.values.get(key) for key in BYPASS_KEYS):
+            conflicts.append("native_no_proxy")
+        supports_member = self._bridge_supported(agent)
+        modes = ["local", "direct"] if sys.platform == "darwin" else []
+        if eligibility == "eligible" and supports_member:
+            modes.insert(0, "member")
+        effective = snapshot.mode
+        if effective == "legacy":
+            # Legacy Codex/Claude/Cursor can be overridden by external settings.
+            # Legacy AGY also evaluates member eligibility at launch.
+            effective = "unknown"
+        elif effective == "member" and (eligibility != "eligible" or not configured or not supports_member):
+            effective = "blocked"
+        else:
+            try:
+                # Assess local configuration only. A read never starts a listener.
+                self.settings.launch(agent, None, lambda _agent: 1)
+            except AgentConfigError as exc:
+                conflicts.append(exc.code)
+                effective = "blocked"
+        return {"agent_id": agent, "configured_mode": snapshot.mode, "effective_mode": effective,
+                "config_file": str(snapshot.path), "revision": snapshot.revision, "proxy_url": url,
+                "has_http_proxy": bool(values), "conflicts": conflicts, "supported_modes": modes,
+                "eligibility": eligibility, "bridge_supported": supports_member,
+                "bridge_state": ("unknown" if eligibility in ("unknown", "signed_out") else
+                                 "configured" if configured else "unconfigured"),
+                "applies_to": "new_processes"}
+
+    def update_config(self, req):
+        agent, mode = req["agent_id"], req.get("mode")
+        if sys.platform != "darwin":
+            raise AgentConfigError("unsupported_platform", "Managed coding-agent settings are available on Mac.")
+        if mode not in MODES:
+            raise AgentConfigError("invalid_mode", "Select a supported proxy mode.")
+        revision = req.get("expected_revision")
+        accept = req.get("accept_replace_http_proxy_keys", False)
+        if not isinstance(revision, str) or len(revision) != 64 or type(accept) is not bool:
+            raise AgentConfigError("bad_request", "A configuration revision is required.")
+        url = proxy_url(req.get("proxy_url")) if mode == "local" else None
+        if mode != "local" and req.get("proxy_url") is not None:
+            raise AgentConfigError("bad_request", "Only local mode takes a proxy address.")
+        if mode == "member":
+            self._require_member(agent)
+        changed = self.settings.save(agent, mode, url, revision, replace_existing=accept)
+        return {**self.get_config(agent), "changed": changed}
+
+    def start_install(self, req):
+        if sys.platform != "darwin":
+            raise AgentConfigError("unsupported_platform", "Core installation jobs are available on Mac.")
+        agent = req["agent_id"]
+        key, force, route = req.get("idempotency_key"), req.get("force", False), req.get("download_route", "inherit")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key) or type(force) is not bool:
+            raise AgentConfigError("bad_request", "A valid install idempotency key is required.")
+        if route not in ("inherit", "local_proxy") or (route == "inherit" and req.get("download_proxy_url") is not None):
+            raise AgentConfigError("bad_request", "Invalid installer download routing.")
+        proxy = proxy_url(req.get("download_proxy_url")) if route == "local_proxy" else None
+        with self._lock:
+            for job in self._jobs.values():
+                if job["key"] == key:
+                    if job["request"] != (agent, force, proxy):
+                        raise AgentConfigError("idempotency_conflict", "The install key belongs to a different request.")
+                    return self._public(job)
+            if any(job["state"] == "running" for job in self._jobs.values()):
+                raise AgentConfigError("install_busy", "Another coding-agent installation is in progress.")
+            if self._closed:
+                raise AgentConfigError("control_unavailable", "Core is shutting down.")
+            job_id = uuid.uuid4().hex
+            job = {"job_id": job_id, "key": key, "request": (agent, force, proxy),
+                   "agent_id": agent, "state": "running", "phase": "queued"}
+            self._jobs[job_id] = job
+            if len(self._jobs) > 32:
+                self._jobs.pop(next(iter(self._jobs)))
+            # Non-daemon keeps a running vendor install from being abandoned on a normal Core shutdown.
+            threading.Thread(target=self._install, args=(job, agent, force, proxy),
+                             name="coding-agent-install").start()
+            return self._public(job)
+
+    @staticmethod
+    def _public(job):
+        return {key: value for key, value in job.items() if key not in ("key", "request")}
+
+    def install_status(self, req):
+        job_id = req.get("job_id")
+        with self._lock:
+            job = self._jobs.get(job_id) if isinstance(job_id, str) else None
+            if job is None:
+                raise AgentConfigError("install_not_found", "This installation is no longer tracked by Core.")
+            return self._public(job)
+
+    def _install(self, job, agent, force, proxy):
+        def update(**fields):
+            with self._lock:
+                job.update(fields)
+
+        probe = PROBES[agent][0]
+        try:
+            update(phase="probing")
+            if probe(force_refresh=True) and not force:
+                update(phase="complete", state="succeeded", available_after=True, skipped=True)
+                return
+            exit_code = _run_install(agent, proxy, phase=lambda phase: update(phase=phase), quiet=True)
+            if exit_code:
+                update(state="failed", exit_code=exit_code, error="install_failed")
+                return
+            update(phase="probing")
+            available = probe(force_refresh=True)
+            update(phase="complete", state="succeeded" if available else "failed",
+                   available_after=available, exit_code=0, error=None if available else "installed_not_discoverable")
+        except Exception:
+            update(phase="complete", state="failed", error="install_failed")
+
+    def handle(self, req):
+        op = req.get("op")
+        if op == "coding_agents.list":
+            return self.list()
+        if op == "coding_agents.install_status":
+            return self.install_status(req)
+        agent = req.get("agent_id")
+        if not isinstance(agent, str) or agent not in AGENTS:
+            raise AgentConfigError("unknown_agent", "Unknown coding agent.")
+        if op == "coding_agents.get_config":
+            return self.get_config(agent)
+        if op == "coding_agents.update_config":
+            return self.update_config(req)
+        if op == "coding_agents.start_install":
+            return self.start_install(req)
+        raise AgentConfigError("unknown_op", "Unknown coding-agent control operation.")

@@ -1,4 +1,5 @@
 const net = require("net");
+const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { execFile } = require("child_process");
@@ -49,9 +50,37 @@ function requestWindows(raw, launchTarget, timeoutMs) {
 
 function request(raw, timeoutMs = 5000, launchTarget = null) {
   if (process.platform === "win32") return requestWindows(raw, launchTarget, timeoutMs);
-  const target = endpoint();
+  try { return unixRequest(endpoint(), cleanRequest(raw), timeoutMs); }
+  catch (error) { return Promise.resolve({ ok: false, error: error.message }); }
+}
+
+function requestCodingAgent(raw, timeoutMs = 26000) {
+  const allowed = {
+    "coding_agents.list": [],
+    "coding_agents.get_config": ["agent_id"],
+    "coding_agents.update_config": ["agent_id", "mode", "proxy_url", "expected_revision", "accept_replace_http_proxy_keys"],
+    "coding_agents.start_install": ["agent_id", "force", "download_route", "download_proxy_url", "idempotency_key"],
+    "coding_agents.install_status": ["job_id"],
+  };
+  if (process.platform !== "darwin") return Promise.resolve({ ok: false, error: "unsupported_platform" });
+  if (!Object.hasOwn(allowed, raw?.op)) return Promise.resolve({ ok: false, error: "unsupported_operation" });
+  const payload = Object.fromEntries([["op", raw.op], ...allowed[raw.op].map(key => [key, raw[key]])]);
+  const target = path.join(os.homedir(), ".flops-desktop", "coding-agents", "control.sock");
+  try {
+    const dir = fs.lstatSync(path.dirname(target));
+    const socket = fs.lstatSync(target);
+    if (!dir.isDirectory() || !socket.isSocket() || [dir, socket].some(info => info.uid !== process.getuid() || (info.mode & 0o077))) {
+      return Promise.resolve({ ok: false, error: "control_untrusted" });
+    }
+  } catch {
+    return Promise.resolve({ ok: false, error: "control_unavailable" });
+  }
+  return unixRequest(target, payload, timeoutMs);
+}
+
+function unixRequest(target, payload, timeoutMs) {
   let body;
-  try { body = Buffer.from(JSON.stringify(cleanRequest(raw)), "utf8"); }
+  try { body = Buffer.from(JSON.stringify(payload), "utf8"); }
   catch (error) { return Promise.resolve({ ok: false, error: error.message }); }
   if (body.length > MAX_MESSAGE) return Promise.resolve({ ok: false, error: "bad_request" });
   const frame = Buffer.allocUnsafe(body.length + 4);
@@ -72,9 +101,9 @@ function request(raw, timeoutMs = 5000, launchTarget = null) {
       }
     });
     socket.on("timeout", () => finish({ ok: false, error: "control_timeout", message: "Core 控制通道超时" }));
-    socket.on("error", () => finish({ ok: false, error: "control_unavailable", message: "当前 Core 不支持桌面端口控制，或 Core 未运行" }));
+    socket.on("error", () => finish({ ok: false, error: "control_unavailable", message: "Core 控制通道不可用" }));
     socket.on("close", () => finish({ ok: false, error: "control_closed", message: "Core 控制通道已关闭" }));
   });
 }
 
-module.exports = { endpoint, cleanRequest, request, requestWindows };
+module.exports = { endpoint, cleanRequest, request, requestWindows, requestCodingAgent };

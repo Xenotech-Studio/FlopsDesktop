@@ -139,12 +139,12 @@ if sys.platform == "win32":
             _k32.CloseHandle(handle)
 
 
-def control_endpoint(base: Optional[Path] = None) -> str:
+def control_endpoint(base: Optional[Path] = None, *, namespace: str = "portfwd") -> str:
     resolved = os.path.normcase(str((base or session_dir()).expanduser().resolve()))
     if sys.platform == "win32":
         digest = hashlib.sha256(f"{current_user_sid()}|{resolved}".encode("utf-8")).hexdigest()[:24]
-        return rf"\\.\pipe\flops-portfwd-{digest}"
-    return str(Path(resolved) / "portfwd" / "control.sock")
+        return rf"\\.\pipe\flops-{namespace}-{digest}"
+    return str(Path(resolved) / namespace / "control.sock")
 
 
 def _unix_roundtrip(path: str, payload: bytes) -> bytes:
@@ -181,10 +181,10 @@ def _unix_roundtrip(path: str, payload: bytes) -> bytes:
         sock.close()
 
 
-def call(op: str, **params: Any) -> Any:
+def call(op: str, *, control_namespace: str = "portfwd", **params: Any) -> Any:
     body = json.dumps({"v": 1, "op": op, **params}).encode("utf-8")
     payload = struct.pack(">I", len(body)) + body
-    endpoint = control_endpoint()
+    endpoint = control_endpoint(namespace=control_namespace)
     raw = _win_roundtrip(endpoint, payload) if sys.platform == "win32" else _unix_roundtrip(endpoint, payload)
     reply: Any = json.loads(raw.decode("utf-8"))
     if not isinstance(reply, dict):

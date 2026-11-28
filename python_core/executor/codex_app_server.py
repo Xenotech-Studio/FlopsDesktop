@@ -35,7 +35,7 @@ class Rejected(ProtocolError):
         self.error = error
 
 
-def launch_pipes(argv: list[str], cwd: str, env: dict[str, str]):
+def launch_pipes(argv: list[str], cwd: str, env: dict[str, str], *, launch_policy=None):
     """Preserve the executor login environment, keep protocol stdout off the PTY.
 
     FD 3 preserves the original stdout pipe across Unix login startup. Profile
@@ -43,10 +43,10 @@ def launch_pipes(argv: list[str], cwd: str, env: dict[str, str]):
     """
     if os.name == "nt":
         from .shell_runner import popen_windows_cli_pipes
-        return popen_windows_cli_pipes(argv, cwd, env)
+        return popen_windows_cli_pipes(argv, cwd, launch_policy.environment(env) if launch_policy else env)
     from ..shared.noninteractive_exec_env import merge_noninteractive_exec_env
     shell = env.get("SHELL") or "/bin/bash"
-    command = "exec " + shlex.join(argv) + " 1>&3 3>&-"
+    command = (launch_policy.command(shlex.join(argv)) if launch_policy else "exec " + shlex.join(argv)) + " 1>&3 3>&-"
     wrapper = "exec 3>&1; exec " + shlex.quote(shell) + " -ilc " + shlex.quote(command) + " 1>&2"
     return subprocess.Popen(["/bin/sh", "-c", wrapper], cwd=cwd,
         env=merge_noninteractive_exec_env(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -94,9 +94,11 @@ class AppServer:
     MAX_FRAME_BYTES = 64 * 1024 * 1024
 
     def __init__(self, executable: str, cwd: str, on_event: Callable[[str, dict[str, Any]], None],
-                 *, env: dict[str, str] | None = None, timeout: float = 20):
+                 *, env: dict[str, str] | None = None, timeout: float = 20, launch_policy=None):
         self.on_event, self.timeout = on_event, timeout
-        self.proc, self.script = launch_pipes([executable, "app-server"], cwd, env or dict(os.environ))
+        self.launch_policy = launch_policy
+        kwargs = {"launch_policy": launch_policy} if launch_policy is not None else {}
+        self.proc, self.script = launch_pipes([executable, "app-server"], cwd, env or dict(os.environ), **kwargs)
         self.lock = threading.RLock()
         self.pending: dict[int, Future] = {}
         self.counter = 0

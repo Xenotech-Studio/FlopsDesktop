@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.5.3",
+    "date": "2026-11-28",
+    "changes": [
+      "Mac 执行端能力列表下新增 Coding Agent 安装与代理模式设置，随包升级 Core 至 0.2.51。"
+    ]
+  },
+  {
     "version": "0.5.2",
     "date": "2026-11-22",
     "changes": [

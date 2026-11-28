@@ -36,14 +36,14 @@ READ_TIMEOUT_S = 10.0
 MAX_HANDLERS = 8
 
 
-def control_endpoint(session_dir: Path) -> str:
+def control_endpoint(session_dir: Path, namespace: str = "portfwd") -> str:
     resolved = os.path.normcase(str(Path(session_dir).expanduser().resolve()))
     if sys.platform == "win32":
         from . import winsec
 
         digest = hashlib.sha256(f"{winsec.current_user_sid()}|{resolved}".encode("utf-8")).hexdigest()[:24]
-        return rf"\\.\pipe\flops-portfwd-{digest}"
-    return str(Path(resolved) / "portfwd" / "control.sock")
+        return rf"\\.\pipe\flops-{namespace}-{digest}"
+    return str(Path(resolved) / namespace / "control.sock")
 
 
 def _decode(raw: bytes) -> Dict[str, Any]:
@@ -59,9 +59,12 @@ def _encode(payload: Dict[str, Any]) -> bytes:
 
 
 class ControlServer:
-    def __init__(self, manager: PortForwardManager, session_dir: Path) -> None:
+    def __init__(self, manager: Optional[PortForwardManager], session_dir: Path, *,
+                 namespace: str = "portfwd", dispatch: Optional[Callable[[Dict[str, Any]], Any]] = None) -> None:
         self.manager = manager
-        self.endpoint = control_endpoint(session_dir)
+        self.dispatch = dispatch
+        self.namespace = namespace
+        self.endpoint = control_endpoint(session_dir, namespace)
         self._stop = threading.Event()
         self._slots = threading.BoundedSemaphore(MAX_HANDLERS)
         self._thread: Optional[threading.Thread] = None
@@ -73,7 +76,17 @@ class ControlServer:
 
     def handle(self, req: Dict[str, Any]) -> Dict[str, Any]:
         op = req.get("op")
+        if self.dispatch is not None:
+            from ..executor.coding_agent_proxy import AgentConfigError
+            try:
+                return {"ok": True, "result": self.dispatch(req)}
+            except AgentConfigError as exc:
+                return {"ok": False, "error": exc.code, "message": str(exc)}
+            except Exception as exc:
+                return {"ok": False, "error": "internal_error", "message": type(exc).__name__}
         m = self.manager
+        if m is None:
+            return {"ok": False, "error": "unknown_op"}
         ops: Dict[str, Callable[[], Any]] = {
             "status": lambda: m.status(),
             "export": lambda: m.export(req.get("port"), req.get("name")),
@@ -101,10 +114,10 @@ class ControlServer:
 
     def start(self) -> bool:
         target = self._serve_windows if sys.platform == "win32" else self._serve_unix
-        self._thread = threading.Thread(target=target, name="portfwd-control", daemon=True)
+        self._thread = threading.Thread(target=target, name=f"{self.namespace}-control", daemon=True)
         self._thread.start()
         self._ready.wait(5.0)
-        return not self.error
+        return self._ready.is_set() and not self.error
 
     def stop(self) -> None:
         self._stop.set()
@@ -190,23 +203,22 @@ class ControlServer:
         path = Path(self.endpoint)
         try:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chmod(path.parent, 0o700)
             st = os.lstat(path.parent)
-            if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077 or not stat.S_ISDIR(st.st_mode):
+            if st.st_uid != os.getuid() or not stat.S_ISDIR(st.st_mode):
                 raise OSError("control directory is not private to this user")
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                os.chmod(path.parent, 0o700)
             if path.exists() or path.is_symlink():
                 if not stat.S_ISSOCK(os.lstat(path).st_mode):
                     raise OSError("control path exists and is not a socket")
                 path.unlink()
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            old = os.umask(0o177)
-            try:
-                srv.bind(str(path))
-            finally:
-                os.umask(old)
+            srv.bind(str(path))
             os.chmod(path, 0o600)
             srv.listen(8)
         except OSError as exc:
+            if "srv" in locals():
+                srv.close()
             self.error = f"control socket unavailable: {exc}"
             logger.error("portfwd %s", self.error)
             self._ready.set()

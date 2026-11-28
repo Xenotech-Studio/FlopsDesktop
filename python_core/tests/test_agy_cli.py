@@ -13,8 +13,11 @@ from python_core.shared.service.runtime_service import RuntimeService, _build_ag
 
 
 @pytest.fixture(autouse=True)
-def _never_write_real_agy_settings(monkeypatch):
+def _never_write_real_agy_settings(monkeypatch, tmp_path):
     """Every CLI adapter test is fake-only; never touch the developer's AGY file."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(RuntimeService, "_ensure_member_proxy", lambda _self, required=False: "")
     monkeypatch.setattr(runtime_service, "_prepare_agy_new_session_queue_setting", lambda _sid: False)
 
 

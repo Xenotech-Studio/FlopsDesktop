@@ -85,6 +85,7 @@ run(py, [
   // 模块侥幸能跑，构建机 setuptools 升级后就漏了，显式声明保底。
   "--hidden-import=appdirs",
   "--hidden-import=packaging",
+  "--paths", rootDir,
   cliSource,
 ]);
 

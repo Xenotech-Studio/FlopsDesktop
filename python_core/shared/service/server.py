@@ -845,6 +845,13 @@ def run_server(host: str, port: int) -> None:
 
     service.start_executor_presence_loop()
     portfwd = _start_port_forwarding(service, port)
+    coding_control = None
+    if sys.platform == "darwin":
+        from ...portfwd import ControlServer
+        coding_control = ControlServer(None, SESSION_FILE.parent, namespace="coding-agents",
+                                       dispatch=service.coding_agents.handle)
+        if not coding_control.start():
+            print("[runtime] Coding-agent control channel unavailable", file=sys.stderr)
     print(f"[runtime] HTTP server listening on http://{host}:{port}", file=sys.stderr)
     print(
         f"[runtime] pid={identity['pid']} launcher={identity['launcher']} "
@@ -861,6 +868,8 @@ def run_server(host: str, port: int) -> None:
         # 杀进程组带不走它们——只有走到这里的 stop_executor_presence_loop() 才能清干净。
         # SIGTERM 之所以必须有 handler，就是为了让信号也能走到这一段（默认行为会直接
         # 终止进程，连 atexit 都不跑）。
+        if coding_control is not None:
+            coding_control.stop()
         if portfwd is not None:
             portfwd[1].stop()
             portfwd[0].shutdown()

@@ -1,3 +1,4 @@
+import CodingAgentsSection from "./CodingAgentsSection";
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Loader2, Monitor, Play, RotateCw, Shield, Square } from "lucide-react";
@@ -545,6 +546,8 @@ export default function ExecuterTab({
       ) : runtimeUp ? (
         <p className="executor-muted-line">能力上报载入中…</p>
       ) : null}
+
+      {runtimeUp && window.flopsCore?.platform === "darwin" && <CodingAgentsSection api={window.flopsCore.codingAgents} />}
 
       {runtimeUp ? (
         <section className="executor-tab-section">

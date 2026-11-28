@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.62",
+    "date": "2026-11-28",
+    "changes": [
+      "保留 flops install 命令，Mac 优先使用 Core 安装任务，离线使用同一个内置安装器。"
+    ]
+  },
+  {
     "version": "0.1.61",
     "date": "2026-11-25",
     "changes": [

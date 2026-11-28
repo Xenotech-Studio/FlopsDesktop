@@ -574,6 +574,7 @@ def test_legacy_sync_cancel_keeps_claim_until_process_exits(tmp_path, monkeypatc
     service._active_processes = {}
     service._cancelled_tool_task_ids = {"cancelled-task"}
     monkeypatch.setattr(service, "_claude_controller", lambda *_a, **_kw: None)
+    monkeypatch.setattr(service, "_coding_launch", lambda _agent, _cwd: None)
     monkeypatch.setattr(service, "_resolve_subagent_cwd", lambda _: tmp_path)
     monkeypatch.setattr(claude_cli, "resolve_claude_cli", lambda: "claude")
     monkeypatch.setattr(claude_cli, "claude_find_session_cwd", lambda _: None)

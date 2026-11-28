@@ -73,9 +73,11 @@ class ClaudeStream:
     MAX_QUEUED_WRITES = 16
 
     def __init__(self, argv: list[str], cwd: str, on_event: Callable[[dict[str, Any]], None],
-                 *, env: dict[str, str]):
+                 *, env: dict[str, str], launch_policy=None):
         self.on_event = on_event
-        self.proc, self.script = launch_pipes(argv, cwd, env)
+        self.launch_policy = launch_policy
+        kwargs = {"launch_policy": launch_policy} if launch_policy is not None else {}
+        self.proc, self.script = launch_pipes(argv, cwd, env, **kwargs)
         self.lock = threading.Lock()
         self.stdin_closed = False
         self.poisoned = False
@@ -480,7 +482,8 @@ class ClaudeSessions:
                  pid_alive: Callable[[int], bool] | None = None,
                  linger_seconds: float = 3.0, exit_wait_seconds: float = 10.0,
                  interrupt_grace_seconds: float = 30.0, monitor: bool = True,
-                 recovery_user_id: str | None = None):
+                 recovery_user_id: str | None = None, owner_guard=None):
+        self.owner_guard = owner_guard or (lambda _owner: None)
         self.executable, self.registry, self.factory = executable, registry, factory
         self.env_factory = env_factory or (lambda: dict(os.environ))
         self.legacy_running = legacy_running or (lambda _sid: False)
@@ -862,6 +865,7 @@ class ClaudeSessions:
                         raise ProtocolError("claude_steer_overrides_unsupported",
                                             "Cannot change cwd/model while appending to a running Claude turn")
                     if not differs:
+                        self.owner_guard(owner)
                         return owner, False
                     # Idle but configured differently: let it exit, then relaunch.
                     owner.stdin_closed = True

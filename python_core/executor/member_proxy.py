@@ -12,7 +12,10 @@ import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-import websocket
+try:
+    import websocket
+except ImportError:
+    websocket = None
 
 WINDOW = 262144
 CHUNK = 32768
@@ -103,9 +106,12 @@ def _target(header: bytes) -> str:
 
 
 class MemberProxy:
-    def __init__(self, session_loader, port=PORT, status_loader=None):
+    def __init__(self, session_loader, port=PORT, status_loader=None, *, direct_relay=False):
+        if websocket is None:
+            raise ProxyError("member proxy transport unavailable")
         self._session_loader = session_loader
         self._status_loader = status_loader
+        self._direct_relay = direct_relay
         self._lock = threading.RLock()
         self._clients = set()
         self._limit = threading.BoundedSemaphore(32)
@@ -231,7 +237,7 @@ class MemberProxy:
             url = _relay_url(session.server_base_url)
             parsed_url = urlsplit(url)
             options = {"timeout": 10, "suppress_origin": True, "enable_multithread": True}
-            if parsed_url.hostname in ("localhost", "127.0.0.1", "::1"):
+            if self._direct_relay or parsed_url.hostname in ("localhost", "127.0.0.1", "::1"):
                 from ..portfwd.manager import _direct_socket
                 options["socket"] = _direct_socket(parsed_url.scheme, parsed_url.hostname, parsed_url.port)
             ws = websocket.create_connection(url, **options)

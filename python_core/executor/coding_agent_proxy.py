@@ -1,0 +1,404 @@
+"""Device-local proxy settings for Core-managed coding-agent processes."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import stat
+import sys
+import tempfile
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+HTTP_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+ALL_KEYS = ("ALL_PROXY", "all_proxy")
+BYPASS_KEYS = ("NO_PROXY", "no_proxy")
+PROXY_KEYS = HTTP_KEYS + ALL_KEYS + BYPASS_KEYS
+MARKER = "FLOPS_CODING_AGENT_PROXY_MODE"
+DOTENV_MARKER = "# " + MARKER + "="
+MODES = ("direct", "local", "member")
+ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z_0-9]*)\s*=")
+
+
+class AgentConfigError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def proxy_url(value):
+    if not isinstance(value, str) or not value or len(value) > 1024 or not value.isascii() or any(
+        c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "'\"\\`$" for c in value
+    ):
+        raise AgentConfigError("invalid_proxy_url", "Enter an HTTP(S) proxy address without credentials.")
+    url = value if "://" in value else f"http://{value}"
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None
+                or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+(?::[0-9]+)?", parts.netloc)
+                or parts.netloc.endswith(":") or parts.path not in ("", "/")
+                or "?" in url or "#" in url or parts.port == 0):
+            raise ValueError
+    except ValueError:
+        raise AgentConfigError("invalid_proxy_url", "Enter an HTTP(S) proxy address without credentials.") from None
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _object(text):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    data = json.loads(text or "{}", object_pairs_hook=pairs)
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return data
+
+
+def _safe_config_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1024 * 1024
+            and (os.name == "nt" or info.st_uid == os.getuid()))
+
+
+def _read(path):
+    try:
+        info = path.lstat()
+        if not _safe_config_file(info):
+            raise ValueError("unsafe file")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            opened = os.fstat(source.fileno())
+            if not _safe_config_file(opened) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise ValueError("file was replaced while opening")
+            raw = source.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError("oversized file")
+            return raw, opened
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError):
+        raise AgentConfigError("config_unreadable", f"Cannot safely read {path.name}.") from None
+
+
+@dataclass
+class Snapshot:
+    path: Path
+    raw: bytes | None
+    info: os.stat_result | None
+    agent: str
+    data: dict
+    mode: str
+    values: dict
+    lines: list[str]
+    indices: set[int]
+
+    @property
+    def revision(self):
+        return hashlib.sha256((b"missing" if self.raw is None else b"file\0" + self.raw)).hexdigest()
+
+    def render(self, mode, url):
+        if self.agent == "codex":
+            retained = [line for index, line in enumerate(self.lines) if index not in self.indices]
+            ending = "\r\n" if self.raw and b"\r\n" in self.raw else "\n"
+            if retained and not retained[-1].endswith(("\n", "\r")):
+                retained.append(ending)
+            retained.append(DOTENV_MARKER + mode + ending)
+            if mode == "local":
+                retained.extend(f"{key}={url}{ending}" for key in HTTP_KEYS[:2])
+            return "".join(retained).encode()
+        if self.agent == "claude":
+            env = self.data.setdefault("env", {})
+            for key in HTTP_KEYS:
+                env.pop(key, None)
+            env[MARKER] = mode
+            if mode == "local":
+                env.update({key: url for key in HTTP_KEYS[:2]})
+        else:
+            self.data.update(version=1, mode=mode)
+            self.data.pop("proxy", None)
+            if mode == "local":
+                self.data["proxy"] = url
+        return (json.dumps(self.data, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def _load(path, agent, *, allow_legacy_invalid=False):
+    raw, info = _read(path)
+    values, data, lines, indices = {}, {}, [], set()
+    mode = "legacy"
+    try:
+        text = raw.decode("utf-8") if raw is not None else ""
+        if agent == "codex":
+            if text.startswith("\ufeff"):
+                raise ValueError("ambiguous dotenv format")
+            lines = text.splitlines(keepends=True)
+            for index, line in enumerate(lines):
+                if line.startswith(DOTENV_MARKER):
+                    if mode != "legacy":
+                        raise ValueError("duplicate mode")
+                    mode = line[len(DOTENV_MARKER):].strip()
+                    if mode not in MODES:
+                        raise ValueError("invalid mode")
+                    indices.add(index)
+                    continue
+                match = ASSIGNMENT.match(line)
+                if not match:
+                    continue
+                key, value = match[1], line[match.end():].strip()
+                if key not in PROXY_KEYS:
+                    # A multiline quoted value may contain apparent proxy
+                    # assignments. Refuse edits until it can be parsed safely.
+                    if value.startswith(("'", '"')):
+                        shlex.split(value, comments=True)
+                    continue
+                if key in values:
+                    raise ValueError("duplicate proxy key")
+                # Quoted single-line values and inline comments are common. Reject
+                # interpolation and multiline values before editing their assignment.
+                tokens = shlex.split(value, comments=True)
+                if len(tokens) > 1 or "$" in value or "\\" in value:
+                    raise ValueError("ambiguous dotenv proxy")
+                values[key] = tokens[0] if tokens else ""
+                if key in HTTP_KEYS:
+                    indices.add(index)
+        else:
+            data = _object(text)
+            if agent == "claude":
+                env = data.get("env", {})
+                if not isinstance(env, dict):
+                    raise ValueError("invalid env")
+                mode = env.get(MARKER, "legacy")
+                values = {key: env[key] for key in PROXY_KEYS if key in env}
+            else:
+                if data.keys() - {"version", "mode", "proxy"}:
+                    raise ValueError("unknown proxy setting")
+                if "version" in data:
+                    if type(data["version"]) is not int or data["version"] != 1 or data.get("mode") not in MODES:
+                        raise ValueError("invalid proxy mode")
+                    mode = data["mode"]
+                elif agent == "cursor" and data:
+                    raise ValueError("unrecognized Cursor proxy settings")
+                elif agent == "agy" and data.get("mode", "auto") not in ("auto", "direct", "member"):
+                    raise ValueError("unrecognized AGY proxy settings")
+                if "proxy" in data:
+                    values = {"HTTPS_PROXY": data["proxy"]}
+        if mode != "legacy" and mode not in MODES:
+            raise ValueError("invalid proxy mode")
+    except (ValueError, UnicodeError, RecursionError):
+        # Upgrading Core must not disable legacy users with files we cannot edit.
+        marker = b'"version"' if agent == "agy" else MARKER.encode()
+        if allow_legacy_invalid and agent != "cursor" and marker not in (raw or b""):
+            return Snapshot(path, raw, info, agent, {}, "legacy", {}, [], set())
+        raise AgentConfigError("config_unreadable", f"{path.name} has duplicate, ambiguous or invalid settings.") from None
+    return Snapshot(path, raw, info, agent, data, mode, values, lines, indices)
+
+
+def _copy_macos_metadata(source, target):
+    import ctypes
+
+    copyfile = ctypes.CDLL(None, use_errno=True).copyfile
+    copyfile.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32)
+    copyfile.restype = ctypes.c_int
+    # COPYFILE_ACL | COPYFILE_XATTR. Content and POSIX mode are handled separately.
+    if copyfile(os.fsencode(source), os.fsencode(target), None, 0x1 | 0x4) != 0:
+        raise OSError(ctypes.get_errno(), "cannot preserve macOS ACL and extended attributes")
+
+
+def _write(snapshot, content):
+    path = snapshot.path
+    if snapshot.raw == content:
+        return False
+    tmp = None
+    try:
+        if path.parent.resolve() != path.parent:
+            raise OSError("unexpected symlink")
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".flops-proxy-", delete=False) as output:
+            tmp = Path(output.name)
+            if snapshot.info is not None:
+                if os.name == "nt":
+                    from .agy_settings import _copy_windows_dacl
+                    _copy_windows_dacl(path, str(tmp))
+                else:
+                    os.fchown(output.fileno(), -1, snapshot.info.st_gid)
+                    os.fchmod(output.fileno(), stat.S_IMODE(snapshot.info.st_mode))
+                    if sys.platform == "darwin":
+                        _copy_macos_metadata(path, tmp)
+                    elif hasattr(os, "listxattr") and os.listxattr(path):
+                        raise OSError("extended attributes require manual editing")
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        current, info = _read(path)
+        if current != snapshot.raw or info != snapshot.info:
+            # Reads may change atime. Compare the identity and the write metadata.
+            fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_mtime_ns", "st_ctime_ns")
+            if current != snapshot.raw or any(
+                getattr(info, key, None) != getattr(snapshot.info, key, None) for key in fields
+            ):
+                raise AgentConfigError("revision_conflict", "Proxy settings changed while saving. Reload and retry.")
+        os.replace(tmp, path)
+        return True
+    except (OSError, ValueError):
+        raise AgentConfigError("config_not_writable", f"Cannot safely replace {path.name}.") from None
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _native_conflicts(snapshot, cwd, mode, url):
+    if snapshot.agent == "codex" and mode in ("direct", "member") and any(
+        snapshot.values.get(key) for key in ALL_KEYS + (BYPASS_KEYS if mode == "member" else ())
+    ):
+        raise AgentConfigError("proxy_conflict", "Codex reloads ALL_PROXY or NO_PROXY from its .env.")
+    if snapshot.agent != "claude":
+        return
+    managed = {
+        "darwin": Path("/Library/Application Support/ClaudeCode"),
+        "win32": Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "ClaudeCode",
+    }.get(sys.platform, Path("/etc/claude-code"))
+    files = [managed / "managed-settings.json", *sorted((managed / "managed-settings.d").glob("*.json"))]
+    if cwd is not None:
+        for root in (Path(cwd), *Path(cwd).parents):
+            files.extend((root / ".claude" / "settings.json", root / ".claude" / "settings.local.json"))
+    for path in files:
+        if not path.exists() and not path.is_symlink():
+            continue
+        env = _load(path, "claude").values
+        if any(env.get(key) and (mode != "local" or env[key] != url) for key in HTTP_KEYS + ALL_KEYS):
+            raise AgentConfigError("proxy_conflict", f"Claude has an overriding proxy in {path}.")
+        if mode == "member" and any(env.get(key) for key in BYPASS_KEYS):
+            raise AgentConfigError("proxy_conflict", f"Claude has an overriding bypass list in {path}.")
+
+
+@dataclass(frozen=True)
+class LaunchPolicy:
+    mode: str
+    values: dict
+    config_root: tuple[str, str] | None = None
+    sandbox_port: int | None = None
+
+    def command(self, command):
+        if sys.platform == "win32":
+            keys = "; ".join(f"Remove-Item Env:{key} -ErrorAction SilentlyContinue" for key in self.removed_keys)
+            values = dict(self.values)
+            if self.config_root:
+                values.update([self.config_root])
+            setup = "; ".join(f"$env:{key} = '{value.replace(chr(39), chr(39)*2)}'" for key, value in values.items())
+            return "; ".join(part for part in (keys, setup, command) if part)
+        prefix = self.argv_prefix()
+        return "exec " + shlex.join(prefix) + " " + command.removeprefix("exec ")
+
+    @property
+    def removed_keys(self):
+        return PROXY_KEYS if self.mode == "member" else HTTP_KEYS + ALL_KEYS
+
+    def argv_prefix(self):
+        values = dict(self.values)
+        if self.config_root:
+            values.update([self.config_root])
+        prefix = ["/usr/bin/env", *(arg for key in self.removed_keys for arg in ("-u", key)),
+                  *(f"{key}={value}" for key, value in values.items())]
+        if self.sandbox_port is not None:
+            prefix.extend(member_sandbox(self.sandbox_port))
+        return prefix
+
+    def environment(self, base):
+        return {**{key: value for key, value in base.items() if key.lower() not in self.removed_keys},
+                **self.values, **dict([self.config_root] if self.config_root else [])}
+
+
+def member_sandbox(port):
+    profile = f'(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip "localhost:{port}"))'
+    return ["/usr/bin/sandbox-exec", "-p", profile]
+
+
+class AgentProxySettings:
+    def __init__(self, home=None):
+        self.home = Path(home or Path.home()).resolve()
+        self.lock = threading.RLock()
+
+    def _root(self, agent):
+        if agent == "agy":
+            return None, self.home / ".gemini" / "antigravity-cli"
+        variable = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "cursor": "CURSOR_CONFIG_DIR"}[agent]
+        root = self.home / ("." + agent)
+        if agent == "cursor" and sys.platform.startswith(("linux", "freebsd")) and os.environ.get("XDG_CONFIG_HOME"):
+            root = Path(os.environ["XDG_CONFIG_HOME"]) / "cursor"
+        return variable, Path(os.environ.get(variable) or root).expanduser().absolute()
+
+    def read(self, agent, *, allow_legacy_invalid=False):
+        _, root = self._root(agent)
+        filename = {"codex": ".env", "claude": "settings.json", "cursor": "flops-cursor-use-settings.json",
+                    "agy": "flops-agy-use-settings.json"}[agent]
+        return _load(root / filename, agent, allow_legacy_invalid=allow_legacy_invalid)
+
+    def save(self, agent, mode, url, expected_revision, *, replace_existing=False, cwd=None):
+        with self.lock:
+            snapshot = self.read(agent)
+            if snapshot.revision != expected_revision:
+                raise AgentConfigError("revision_conflict", "Proxy settings changed. Reload and retry.")
+            values = [snapshot.values[key] for key in HTTP_KEYS if snapshot.values.get(key)]
+            desired = [url] if mode == "local" else []
+            if values and any(value not in desired for value in values) and not replace_existing:
+                raise AgentConfigError("proxy_conflict", "Confirm replacement of existing HTTP/HTTPS proxy entries.")
+            if mode == "member" and any(snapshot.values.get(key) for key in BYPASS_KEYS):
+                raise AgentConfigError("proxy_conflict", "An existing native NO_PROXY can bypass the member bridge.")
+            if snapshot.agent in ("claude", "codex") and any(snapshot.values.get(key) for key in ALL_KEYS):
+                raise AgentConfigError("proxy_conflict", "The CLI can reload ALL_PROXY from its native settings.")
+            _native_conflicts(snapshot, cwd, mode, url)
+            return _write(snapshot, snapshot.render(mode, url))
+
+    def legacy_setup(self, agent, url):
+        with self.lock:
+            snapshot = self.read(agent)
+            if snapshot.mode != "legacy":
+                return self.save(agent, "local", url, snapshot.revision, replace_existing=True)
+            if agent == "codex":
+                data = snapshot.render("local", url).decode().splitlines(keepends=True)
+                return _write(snapshot, "".join(line for line in data if not line.startswith(DOTENV_MARKER)).encode())
+            snapshot.render("local", url)
+            del snapshot.data["env"][MARKER]
+            return _write(snapshot, (json.dumps(snapshot.data, indent=2, ensure_ascii=False) + "\n").encode())
+
+    def launch(self, agent, cwd, bridge):
+        with self.lock:
+            snapshot = self.read(agent, allow_legacy_invalid=True)
+        mode = snapshot.mode
+        if mode == "legacy":
+            return None
+        raw_values = [snapshot.values[key] for key in HTTP_KEYS if key in snapshot.values]
+        if mode == "local":
+            if not raw_values or any(value != raw_values[0] for value in raw_values):
+                raise AgentConfigError("proxy_conflict", "HTTP and HTTPS proxy entries differ or are missing.")
+            url = proxy_url(raw_values[0])
+        else:
+            if any(raw_values):
+                raise AgentConfigError("proxy_conflict", "Native HTTP/HTTPS entries conflict with the selected mode.")
+            url = ""
+        _native_conflicts(snapshot, cwd, mode, url)
+        if snapshot.values.get("ALL_PROXY") or snapshot.values.get("all_proxy"):
+            raise AgentConfigError("proxy_conflict", "The CLI can reload ALL_PROXY from native settings.")
+        values = {}
+        port = None
+        if mode == "member":
+            if any(snapshot.values.get(key) for key in BYPASS_KEYS):
+                raise AgentConfigError("proxy_conflict", "An existing native NO_PROXY can bypass the member bridge.")
+            port = bridge(agent)
+            url = f"http://127.0.0.1:{port}"
+        if url:
+            values.update({key: url for key in HTTP_KEYS})
+            if agent == "cursor":
+                values["NODE_USE_ENV_PROXY"] = "1"
+        key, root = self._root(agent)
+        return LaunchPolicy(mode, values, (key, str(root)) if key else None, port)

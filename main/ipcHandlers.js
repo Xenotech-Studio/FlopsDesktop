@@ -3,6 +3,7 @@ const fs = require("fs");
 const http = require("http");
 const https = require("https");
 const path = require("path");
+const { fileURLToPath } = require("url");
 const { screen, dialog, BrowserWindow, nativeTheme } = require("electron");
 const { createAgentReadRequests } = require("./agentReadRequests");
 const quickOpenGlobal = require("./quickOpenGlobalShortcut");
@@ -59,6 +60,19 @@ function registerIpcHandlers(opts) {
     const win = getMainWindow();
     return Boolean(win && event.sender === win.webContents && event.senderFrame === event.sender.mainFrame);
   };
+  ipcMain.handle("core:coding-agents:control", (event, payload) => {
+    if (!trustedMainFrame(event)) return { ok: false, error: "forbidden" };
+    try {
+      const sender = new URL(event.senderFrame.url);
+      const trustedPage = app.isPackaged
+        ? sender.protocol === "file:" && fileURLToPath(sender) === path.resolve(__dirname, "../dist/index.html")
+        : sender.origin === "http://localhost:4000";
+      if (!trustedPage) return { ok: false, error: "forbidden" };
+    } catch {
+      return { ok: false, error: "forbidden" };
+    }
+    return portForwardControl.requestCodingAgent(payload);
+  });
   ipcMain.handle("core:ports:control", (event, payload) => {
     if (!trustedMainFrame(event)) return { ok: false, error: "forbidden" };
     return portForwardControl.request(payload, 5000, runtime.getRuntimeLaunchTarget());

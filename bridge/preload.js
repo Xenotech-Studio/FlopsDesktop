@@ -67,6 +67,17 @@ ipcRenderer.on("app:quick-open-command", async (_event, command) => {
 });
 
 contextBridge.exposeInMainWorld("flopsCore", {
+  codingAgents: {
+    list: () => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.list" }),
+    getConfig: agent_id => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.get_config", agent_id }),
+    updateConfig: (agent_id, fields) => ipcRenderer.invoke("core:coding-agents:control", {
+      ...fields, agent_id, op: "coding_agents.update_config",
+    }),
+    startInstall: (agent_id, fields) => ipcRenderer.invoke("core:coding-agents:control", {
+      ...fields, agent_id, op: "coding_agents.start_install",
+    }),
+    installStatus: job_id => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.install_status", job_id }),
+  },
   ports: {
     status: () => ipcRenderer.invoke("core:ports:control", { op: "status" }),
     remoteList: () => ipcRenderer.invoke("core:ports:control", { op: "remote_ls" }),

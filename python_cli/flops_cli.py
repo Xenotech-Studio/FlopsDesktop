@@ -32,8 +32,11 @@ from urllib.parse import quote, urlencode, urlparse
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
-import install_agents
-import ports_cli
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if not getattr(sys, "frozen", False) and str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from python_cli import install_agents, ports_cli
 
 try:
     import readline  # noqa: F401 — 交互模式下启用行编辑与历史（若系统提供）
@@ -54,7 +57,6 @@ except ImportError:
 
 RUNTIME_BASE_URL = os.environ.get("FLOPS_RUNTIME_URL", "http://127.0.0.1:18300").rstrip("/")
 DEFAULT_SERVER_URL = "https://flops.xenotech.studio/"
-ROOT_DIR = Path(__file__).resolve().parents[1]
 RUNTIME_SCRIPT = ROOT_DIR / "python_core" / "runtime.py"
 # 源码态:cli_version.txt 在 FlopsDesktop 根目录(ROOT_DIR)。
 # PyInstaller bundled 态:__file__ 的相对位置已被打散,只有 sys._MEIPASS 才指

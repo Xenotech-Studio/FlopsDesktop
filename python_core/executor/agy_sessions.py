@@ -268,7 +268,8 @@ class _Owner:
                     self._persist_view(force=bool(fed.get("structural")))
 
 class AgySessions:
-    def __init__(self, executable: str, registry, root: Path, *, env: dict[str, str] | None = None, env_factory=None, factory=Acp, settings_updater=None, writer_probe=_writer_identity):
+    def __init__(self, executable: str, registry, root: Path, *, env: dict[str, str] | None = None, env_factory=None, factory=Acp, settings_updater=None, writer_probe=_writer_identity, owner_guard=None):
+        self.owner_guard = owner_guard or (lambda _owner: None)
         self.executable, self.registry, self.factory = executable, registry, factory
         self.env_factory = env_factory if env_factory is not None else lambda: dict(env or {})
         if settings_updater is None:
@@ -601,6 +602,8 @@ class AgySessions:
                 if owner is not None and (owner.closed or bool(getattr(owner.rpc, "closed", False))):
                     self.owners.pop(sid, None)
                     owner = None
+                if owner:
+                    self.owner_guard(owner)
                 if not owner and sid:
                     saved = self.ledger.get("session:" + sid)
                     if saved.get("writer_pid"):
