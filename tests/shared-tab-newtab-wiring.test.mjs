@@ -106,7 +106,10 @@ test('a physical popup gesture overrides the agent timing heuristic for Cmd-clic
   assert.match(main, /const origin = background \|\| physicalGesture \? "user" : agentJustActed/);
   assert.match(main, /const active = origin === "agent" \|\| !background/);
   assert.match(main, /child\._popupOrigin = origin/);
-  assert.match(main, /const agentNewIds = newIds\.filter\(\(wid\) => getWindow\(wid\)\?\._popupOrigin === 'agent'\)/);
+  assert.match(main, /child\._backgroundPopup = background/);
+  assert.match(main, /ignoredBackgroundClaimActivation: true/);
+  assert.match(main, /win\?\._popupOrigin === 'agent' && !win\?\._backgroundPopup/);
+  assert.match(main, /background-popup-lifecycle/);
 });
 
 test('in-site SPA routing publishes under the fresh gesture budget and never broadcasts sensitive callbacks', () => {

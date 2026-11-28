@@ -4836,11 +4836,30 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
               });
               child._historySource = origin;
               child._popupOrigin = origin;
+              child._backgroundPopup = background;
               // Cmd/middle-click requests a background tab: keep the user's
               // current view selected. Foreground agent popups still advance
               // its own pointer; follow mode independently decides visibility.
               const active = origin === "agent" || !background;
               attachWindowToConv(win.ownerConversationId, child.id, { active, origin, insertAfter: globalWindowId(win.id) });
+              if (background) {
+                // OpenURLFromTab (a plain link Cmd/middle-click, unlike a
+                // target=_blank guest) makes the adopted WebContentsView
+                // visible once more after createWindow returns. Reassert the
+                // registry's selected-view layout on the next main-loop turn,
+                // before the compositor can present that background page over
+                // the still-selected opener.
+                child.view.setVisible(false);
+                pageBounds(child, hiddenBoundsFor(child), "background-popup-create");
+                const enforceHidden = () => setImmediate(() => {
+                  if (windows.get(child.id) !== child || child.view.webContents.isDestroyed() || !child._backgroundPopup) return;
+                  child.view.setVisible(false);
+                  pageBounds(child, hiddenBoundsFor(child), "background-popup-lifecycle");
+                  applyBounds();
+                });
+                for (const event of ["did-start-loading", "dom-ready", "did-finish-load"]) child.view.webContents.on(event, enforceHidden);
+                enforceHidden();
+              }
               broadcastConvState(ownerKey);
               inheritExternalInput(child.view.webContents);
               void claimSharedPopup(child, { foreground: active });
@@ -8395,6 +8414,17 @@ async function runCommand(command, a, gkey, ctx) {
       const tid = normalizeObjectId(a.id);
       if (conv.windowIds.includes(tid) && !conv._closingIds?.has(tid)) {
         const current = getWindow(tid);
+        // A background shared popup briefly exists as an awaiting local chip.
+        // The originating native Cmd-click can leak its tail click into that
+        // optimistic shell chip after OpenURLFromTab rearranges native views.
+        // Do not turn that same gesture into a foreground activation. Once the
+        // claim completes, an explicit click on its shared chip is applied via
+        // cloud selection with preserveAgent:true; explicit agent activation
+        // remains valid too.
+        if (current?._backgroundPopup && !a.preserveAgent && !isAgent) {
+          return { ok: true, ignoredBackgroundClaimActivation: true, ...convWindowsPayload(conv) };
+        }
+        if (current) current._backgroundPopup = false;
         if (!current || (isBlankPage(current.view.webContents.getURL()) && (a.url || current._restoreEligible))) {
           const restored = await restoreSession(a.id, { ownerConvId: a.ownerConversationId || gkey, url: a.url, title: a.title }, gkey);
           if (!restored) return { ok: false, error: 'Window closed during restoration' };
@@ -9418,7 +9448,10 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     const newIds = afterIds.filter((wid) => !windowIdsBefore.includes(wid));
     // A real user gesture can race an agent command. Only popups attributed to
     // that agent command may be reported or become follow-mode's destination.
-    const agentNewIds = newIds.filter((wid) => getWindow(wid)?._popupOrigin === 'agent');
+    const agentNewIds = newIds.filter((wid) => {
+      const win = getWindow(wid);
+      return win?._popupOrigin === 'agent' && !win?._backgroundPopup;
+    });
     // agent 视角的"操作后当前窗口"：setWindowOpenHandler 把新弹窗设成了 agent 指针，所以这里能看见。
     const activeAfter = agentWindowOf(gkey);
     // **活动窗口变化信号**：agent 的 click / type(submit) / press(Enter) / navigate 可能触发

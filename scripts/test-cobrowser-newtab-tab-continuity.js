@@ -148,7 +148,7 @@ app.whenReady().then(async () => {
   if (!process.env.PROBE_V2_CLIENT) await until(() => js("document.querySelector('[data-cobrowser-tab].is-active') !== null"));
   if (process.env.PROBE_V2_CLIENT) {
     const siteRequests = [];
-    require('../main/cobrowserSession').getBrowserSession().webRequest.onBeforeRequest({ urls: [`${base}/*`] }, (details, callback) => {
+    require('../main/cobrowserSession').getBrowserSession().webRequest.onBeforeRequest({ urls: [`${base}/*`, 'https://flops.xenotech.studio/_dev/browser-test/*'] }, (details, callback) => {
       try {
         const pathname = new URL(details.url).pathname;
         if (!pathname.startsWith('/api/') && !pathname.startsWith('/probe/') && pathname !== '/favicon.ico') {
@@ -319,37 +319,61 @@ app.whenReady().then(async () => {
     // not change the local active view/address/highlight or cloud selection.
     if (executorId === 'v2-a') {
       const source = await sharedWindow(sharedTabId);
-      const agentWait = browser.execCommand('wait', { ms: 700 }, { origin: 'agent', conversationId: cid });
-      await wait(50);
-      source.win.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Meta', modifiers: ['meta'] });
-      await clickInPage(source.win.view.webContents, '#background-popup-link', ['meta']);
-      source.win.view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Meta' });
-      let background;
-      await until(async () => {
-        const state = await cmd('get_state');
-        const row = state.tabs.find(t => t.sharedTabId && t.sharedTabId !== sharedTabId && t.url === base + '/popup-green');
-        if (!row) return false;
-        background = { state, tab: row, win: browser.probeWindows.get(row.id) };
-        return background.win?.view.webContents.getURL() === base + '/popup-green';
-      });
-      await agentWait;
-      await wait(100);
-      const after = await sharedWindow(sharedTabId);
-      assert.equal(after.state.activeId, source.tab.id, 'Cmd-click leaves the source local entity active');
-      assert.equal(after.win.view.getVisible(), true, 'Cmd-click leaves the source WebContentsView visible');
-      assert.equal(background.win.view.getVisible(), false, 'Cmd-click keeps the new WebContentsView hidden');
-      assert.equal(await addressBar(), base + '/article/2/view', 'Cmd-click leaves the source address visible');
-      assert.equal(await js(`document.querySelector('[data-cobrowser-tab="${sharedTabId}"]').classList.contains('is-active')`), true,
-        'Cmd-click leaves the source shared chip highlighted');
-      await report('background_popup_consistent', sharedTabId, { background_shared_tab_id: background.tab.sharedTabId });
+      const publicSource = 'https://flops.xenotech.studio/_dev/browser-test#navigation';
+      const publicTarget = 'https://flops.xenotech.studio/_dev/browser-test/target.html?visit=background';
+      await source.win.view.webContents.loadURL(publicSource);
+      await until(() => source.win.view.webContents.executeJavaScript("!!document.querySelector('#background-tab-link')"));
+      const backgroundIds = [];
+      const runCmdClick = async (follow) => {
+        await cmd('control.setFollow', { follow });
+        const beforeIds = new Set((await cmd('get_state')).tabs.map(t => t.id));
+        const frames = [];
+        let sampling = true;
+        const sampler = (async () => { while (sampling) {
+          const state = await cmd('get_state');
+          const row = state.tabs.find(t => !beforeIds.has(t.id));
+          const created = row ? browser.probeWindows.get(row.id) : null;
+          frames.push({ activeId: state.activeId, sourceVisible: source.win.view.getVisible(), targetVisible: created?.view.getVisible() || false,
+            sourceAttached: shell.contentView.children.includes(source.win.view), targetAttached: !!created && shell.contentView.children.includes(created.view),
+            address: await addressBar(), selected: await js(`document.querySelector('[data-cobrowser-tab="${sharedTabId}"]')?.classList.contains('is-active')===true`) });
+          await wait(10);
+        } })();
+        const agentWait = browser.execCommand('wait', { ms: 700 }, { origin: 'agent', conversationId: cid });
+        await wait(50);
+        source.win.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Meta', modifiers: ['meta'] });
+        await wait(80);
+        await clickInPage(source.win.view.webContents, '#background-tab-link', ['meta']);
+        await wait(80);
+        source.win.view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Meta' });
+        let background;
+        await until(async () => {
+          const state = await cmd('get_state');
+          const row = state.tabs.find(t => !beforeIds.has(t.id) && t.url === publicTarget);
+          if (!row) return false;
+          background = { state, tab: row, win: browser.probeWindows.get(row.id) };
+          return background.win?.view.webContents.getURL() === publicTarget;
+        });
+        await agentWait; await wait(100); sampling = false; await sampler;
+        const badFrames = frames.filter(frame => frame.activeId !== source.tab.id || !frame.sourceVisible || !frame.sourceAttached || (frame.targetVisible && frame.targetAttached) || frame.address !== publicSource || !frame.selected);
+        if (badFrames.length) console.error('PUBLIC_V2_CMDCLICK_BAD_FRAMES', JSON.stringify({ follow, count: frames.length, badFrames: badFrames.slice(0, 12) }));
+        assert.ok(frames.length > 5 && badFrames.length === 0, `Cmd-click remains background in every sampled frame (follow=${follow})`);
+        assert.equal(await background.win.view.webContents.executeJavaScript("document.querySelector('h1')?.textContent"), '跳转目标页');
+        backgroundIds.push(background.tab.sharedTabId);
+      };
+      await runCmdClick(true);
+      await runCmdClick(false);
+      await cmd('control.setFollow', { follow: true });
+      await source.win.view.webContents.loadURL(base + '/article/2/view');
+      await until(() => source.win.view.webContents.executeJavaScript("!!document.querySelector('#popup-link')"));
+      await report('background_popup_consistent', sharedTabId, { background_shared_tab_ids: backgroundIds });
       await until(async () => (await reports())['v2-b:background_popup_peer']);
     } else {
       await until(async () => (await reports())['v2-a:background_popup_consistent']);
-      await until(() => js("document.querySelectorAll('.browser-tab--shared').length === 2"));
-      const backgroundId = (await reports())['v2-a:background_popup_consistent'].background_shared_tab_id;
-      assert.equal(siteRequests.some(url => url.endsWith('/popup-green')), false,
+      await until(() => js("document.querySelectorAll('.browser-tab--shared').length === 3"));
+      const backgroundIds = (await reports())['v2-a:background_popup_consistent'].background_shared_tab_ids;
+      assert.equal(siteRequests.some(url => url.includes('/_dev/browser-test/target.html?visit=background')), false,
         'the peer never requests or materializes a Cmd-click background page');
-      assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId === backgroundId), false);
+      assert.equal((await cmd('get_state')).tabs.some(t => backgroundIds.includes(t.sharedTabId)), false);
       assert.equal(await js(`document.querySelector('[data-cobrowser-tab="${sharedTabId}"]').classList.contains('is-active')`), true);
       await report('background_popup_peer', sharedTabId);
     }
@@ -403,7 +427,7 @@ app.whenReady().then(async () => {
       await report('popup_switching', sharedTabId, { popup_shared_tab_id: popupSharedId, popup_url: base + '/popup-blue' });
     } else {
       await until(async () => (await reports())['v2-a:popup_switching']);
-      await until(() => js("document.querySelectorAll('.browser-tab--shared').length === 3"));
+      await until(() => js("document.querySelectorAll('.browser-tab--shared').length === 4"));
       assert.equal(siteRequests.some(url => url.endsWith('/popup-blue')), false,
         'metadata-only peer never requests or materializes the popup website');
       const popupId = (await reports())['v2-a:popup_switching'].popup_shared_tab_id;
@@ -769,6 +793,7 @@ app.whenReady().then(async () => {
     console.log(JSON.stringify({ plus: true, runs, median: Object.fromEntries(Object.keys(runs[0]).map(k=>[k,runs.map(r=>r[k]).sort((a,b)=>a-b)[2]])), profile }));
     browser.destroyAll(); shell.destroy(); server.close(); await wait(300); app.exit(0); return;
   }
+  await until(() => webContents.getAllWebContents().some(w => w.getURL().endsWith('/cobrowser-home.html')));
   const home = webContents.getAllWebContents().find(w => w.getURL().endsWith('/cobrowser-home.html'));
   assert.ok(home);
   await until(() => home.executeJavaScript("!!document.querySelector('.bookmark')"));
@@ -790,6 +815,45 @@ app.whenReady().then(async () => {
   if (process.env.PROBE_OLD_PUBLICATION === '1') assert.ok(gaps.length, 'reproduces original race');
   else assert.equal(gaps.length, 0, 'every DOM mutation and 10ms sample retains a selected tab');
   const page = webContents.getAllWebContents().find(w => w.getURL() === base + '/destination');
+  if (process.env.PROBE_PUBLIC_CMDCLICK === '1') {
+    const sourceUrl = 'https://flops.xenotech.studio/_dev/browser-test#navigation';
+    const targetPrefix = 'https://flops.xenotech.studio/_dev/browser-test/target.html?visit=background';
+    await page.loadURL(sourceUrl);
+    await until(() => page.executeJavaScript("!!document.querySelector('#background-tab-link')"));
+    const before = await cmd('get_state');
+    const sourceId = before.activeId;
+    const point = await page.executeJavaScript(`(()=>{const a=document.querySelector('#background-tab-link');a.scrollIntoView({block:'center'});const r=a.getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
+    page.sendInputEvent({ type: 'keyDown', keyCode: 'Meta', modifiers: ['meta'] });
+    await wait(80);
+    page.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount: 1, modifiers: ['meta'] });
+    page.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount: 1, modifiers: ['meta'] });
+    await wait(80);
+    page.sendInputEvent({ type: 'keyUp', keyCode: 'Meta' });
+    await wait(3000);
+    const after = await cmd('get_state');
+    const target = after.tabs.find(t => t.id !== sourceId);
+    console.log('PUBLIC_CMDCLICK_STATE', JSON.stringify({ after, windows: [...browser.probeWindows.values()].map(w => ({ id: w.id, url: w.view.webContents.getURL(), visible: w.view.getVisible() })) }));
+    assert.ok(target, 'Cmd-click creates a second local entity');
+    const source = browser.probeWindows.get(sourceId);
+    const background = browser.probeWindows.get(target.id);
+    const observed = {
+      sourceId, targetId: target.id, activeId: after.activeId,
+      sourceUrl: source.view.webContents.getURL(), targetUrl: background.view.webContents.getURL(),
+      sourceVisible: source.view.getVisible(), targetVisible: background.view.getVisible(),
+      address: await js("document.querySelector('.browser-address-input')?.value || ''"),
+      selected: await js("document.querySelector('[data-cobrowser-tab].is-active')?.dataset.cobrowserTab || ''"),
+      sourceMarker: await source.view.webContents.executeJavaScript("!!document.querySelector('#background-tab-link')"),
+      targetMarker: await background.view.webContents.executeJavaScript("!!document.querySelector('h1') && document.querySelector('h1').textContent.includes('跳转目标页')"),
+    };
+    console.log('PUBLIC_CMDCLICK', JSON.stringify(observed));
+    assert.equal(observed.activeId, sourceId);
+    assert.equal(observed.sourceVisible, true);
+    assert.equal(observed.targetVisible, false);
+    assert.equal(observed.address, sourceUrl);
+    assert.equal(observed.sourceMarker, true);
+    assert.equal(observed.targetMarker, true);
+    browser.destroyAll(); shell.destroy(); server.close(); await wait(300); app.exit(0); return;
+  }
   const point = await page.executeJavaScript(`(()=>{const a=document.createElement('a');a.href='/cmd-click';a.textContent='Open';document.body.prepend(a);const r=a.getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
   page.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount: 1, modifiers: ['meta'] });
   page.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount: 1, modifiers: ['meta'] });

@@ -15,7 +15,7 @@ let base = '';
 let selection = { shared_tab_id: '', revision: 0 };
 let tab = null;
 let popupTab = null;
-let backgroundTab = null;
+const backgroundTabs = [];
 let instanceSeq = 0;
 const inbox = new Map([['v2-a', []], ['v2-b', []]]);
 const commands = new Map([['v2-a', []], ['v2-b', []]]);
@@ -69,7 +69,6 @@ const pageHtml = pathname => {
       `<h1 id="route2">${pathname === '/article/2/view' ? 'spa2-view' : 'article-2'}</h1>`,
       '<a id="spa2-link" href="/article/2/view">SPA View 2</a>',
       '<a id="sensitive-link" href="/oauth/callback?code=SECRET_OAUTH_CODE&state=xyz">OAuth Callback</a>',
-      '<a id="background-popup-link" target="_blank" href="/popup-green">Popup Green</a>',
       '<a id="popup-link" target="_blank" href="/popup-blue">Popup Blue</a>',
       '<script>',
       "document.getElementById('spa2-link').addEventListener('click', (e) => {",
@@ -84,9 +83,6 @@ const pageHtml = pathname => {
   }
   if (pathname === '/popup-blue') {
     return '<title>Popup Blue</title><body style="background:#075985;color:white"><h1 id="popup-blue">POPUP BLUE PAGE</h1>' + audioFixture + '</body>';
-  }
-  if (pathname === '/popup-green') {
-    return '<title>Popup Green</title><body style="background:#166534;color:white"><h1 id="popup-green">POPUP GREEN PAGE</h1></body>';
   }
   return '<title>Destination</title><h1 id="destination">Loaded</h1>';
 };
@@ -104,8 +100,8 @@ const server = http.createServer(async (req, res) => {
     data.windows = [];
   } else if (url.pathname === '/api/cobrowser/shared_tabs' && req.method === 'GET') {
     const device = req.headers['x-probe-device'];
-    if (device === 'v2-a' && staleA) { data = { shared_tabs: [staleA, backgroundTab, popupTab].filter(Boolean), shared_selection: selection }; staleA = null; }
-    else data = { shared_tabs: [tab, backgroundTab, popupTab].filter(Boolean), shared_selection: laggedPopupSelection || selection };
+    if (device === 'v2-a' && staleA) { data = { shared_tabs: [staleA, ...backgroundTabs, popupTab].filter(Boolean), shared_selection: selection }; staleA = null; }
+    else data = { shared_tabs: [tab, ...backgroundTabs, popupTab].filter(Boolean), shared_selection: laggedPopupSelection || selection };
   } else if (url.pathname === '/api/cobrowser/shared_tabs/open') {
     const body = await bodyOf(req);
     let opened;
@@ -114,11 +110,12 @@ const server = http.createServer(async (req, res) => {
       tab = { shared_tab_id: randomUUID(), conversation_id: conversationId, generation: 1,
         canonical_url: 'flops://newtab', canonical_revision: 1, instances: [] };
       opened = tab;
-    } else if (body.url === `${base}/popup-green`) {
+    } else if (body.url === 'https://flops.xenotech.studio/_dev/browser-test/target.html?visit=background') {
       assert.equal(body.select, false, 'Cmd-click claims a background identity without selecting it');
-      assert.equal(backgroundTab, null, 'one Cmd-click creates one background identity');
-      backgroundTab = { shared_tab_id: randomUUID(), conversation_id: conversationId, generation: 1,
+      await new Promise(resolve => setTimeout(resolve, 350));
+      const backgroundTab = { shared_tab_id: randomUUID(), conversation_id: conversationId, generation: 1,
         canonical_url: body.url, canonical_revision: 1, instances: [instance(body.device_id)] };
+      backgroundTabs.push(backgroundTab);
       opened = backgroundTab;
     } else {
       assert.equal(body.url, `${base}/popup-blue`, 'popup claim preserves the actual target URL');
@@ -142,6 +139,7 @@ const server = http.createServer(async (req, res) => {
     if (opened === popupTab) laggedPopupSelection = beforeSelection;
     else notify({ type: 'cobrowser_shared_selection', conversation_id: conversationId, selection });
     notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+    if (backgroundTabs.includes(opened)) notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
   } else if (url.pathname === '/api/cobrowser/shared_tabs/select') {
     const body = await bodyOf(req);
     if (Number(body.base_revision) !== Number(selection.revision)) {
@@ -245,7 +243,7 @@ server.listen(0, '127.0.0.1', async () => {
     assert.ok(final.every(Boolean));
     assert.equal(new Set(final.map(row => row.shared_tab_id)).size, 1);
     assert.ok(final.every(row => row.url === `${destination()}?after-close=1`));
-    assert.equal(reports.get('v2-a:final').tabs, 3, 'popup owner retains source, background and foreground entities');
+    assert.equal(reports.get('v2-a:final').tabs, 4, 'popup owner retains source, two background and foreground entities');
     assert.equal(reports.get('v2-b:final').tabs, 1, 'metadata-only peer never materializes the popup entity');
     assert.equal(tab.instances.length, 2);
     assert.ok(navigatePosts.some(p => p.url === destination()), 'bookmark navigation published');
@@ -259,7 +257,6 @@ server.listen(0, '127.0.0.1', async () => {
       'v2-b never called /instances/open before explicit manual open');
     assert.equal(pageRequests.filter(r => r.path === '/destination').length, 1, '/destination requested only by A');
     assert.equal(pageRequests.filter(r => r.path === '/article/1').length, 1, '/article/1 requested only by A');
-    assert.equal(pageRequests.filter(r => r.path === '/popup-green').length, 1, 'Cmd-click background page requested only by A');
     console.log(JSON.stringify({ pass: true, identity: tab.shared_tab_id, canonical_url: tab.canonical_url,
       clients: final, instances: tab.instances.map(row => row.device_id), phases: [...reports.keys()],
       navigateUrls: navigatePosts.map(p => p.url), instanceOpens }));
