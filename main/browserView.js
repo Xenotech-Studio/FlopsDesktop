@@ -1097,10 +1097,10 @@ function touchConv(gkey) {
  *  windowIdsBefore/after 差集（用来回报 new_window_ids）本来就建立在这个前提上。
  *  1.5s 宽限给异步弹窗（setTimeout(() => window.open(...))、fetch 回来再开）兜底。
  *
- *  **误判方向是安全的**，这是敢用时序归因的全部理由：判成 agent，最坏结果是"新标签没抢前台"
- *  （跟随开着时 execCommand 末尾会把视图切过去，等于没差）；判成 user 才会抢前台，而人点
- *  target=_blank 的链接本就该前台打开（Chrome 就是这个行为）。 */
+ *  真实本机手势和 Chromium 的 background-tab disposition 会在 popup handler 中优先于这条
+ *  启发式；否则用户在此时间窗内 Cmd-click 会被 execCommand 的跟随收尾错误拉到前台。 */
 const AGENT_ACT_GRACE_MS = 1500;
+const HUMAN_POPUP_GESTURE_GRACE_MS = 1500;
 function agentJustActed(conv) {
   if (!conv) return false;
   if ((conv._agentCmdInFlight || 0) > 0) return true;
@@ -4802,7 +4802,17 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
           return { action: "deny" };
         }
         const ownerKey = groupKeyOf(win.ownerConversationId);
-        const origin = agentJustActed(convs.get(ownerKey)) ? "agent" : "user";
+        // A physical click wins over the agent timing heuristic. Without this,
+        // Cmd-click during an agent command is attributed to the agent; its
+        // background popup advances agentWindowId and follow mode later puts
+        // that WebContentsView on screen even though Chromium requested a
+        // background-tab disposition.
+        const background = details.disposition === "background-tab";
+        const physicalGesture = nowMs() - Number(win._humanPopupGestureAt || 0) < HUMAN_POPUP_GESTURE_GRACE_MS;
+        // Chromium's background disposition is itself authoritative: neither a
+        // human nor an agent Cmd/middle-click may advance the presented or
+        // agent pointer and later be pulled foreground by follow mode.
+        const origin = background || physicalGesture ? "user" : agentJustActed(convs.get(ownerKey)) ? "agent" : "user";
         const openerDocument = win.navigation.identity();
         const inheritExternalInput = externalApps.popupInput();
         return {
@@ -4825,10 +4835,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 suppressLegacySync: true,
               });
               child._historySource = origin;
+              child._popupOrigin = origin;
               // Cmd/middle-click requests a background tab: keep the user's
-              // current view selected. Agent popups still advance its own pointer;
-              // follow mode independently decides whether the user sees that tab.
-              const active = origin === "agent" || details.disposition !== "background-tab";
+              // current view selected. Foreground agent popups still advance
+              // its own pointer; follow mode independently decides visibility.
+              const active = origin === "agent" || !background;
               attachWindowToConv(win.ownerConversationId, child.id, { active, origin, insertAfter: globalWindowId(win.id) });
               broadcastConvState(ownerKey);
               inheritExternalInput(child.view.webContents);
@@ -4908,7 +4919,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // but the automatic redirect sequence which follows cannot overwrite it.
     const type = String(input?.type || event?.type || '');
     const key = String(input?.key || '');
-    if (type === 'mouseDown' || (type === 'keyDown' && key === 'Enter')) {
+    if (type === 'mouseDown' || (type === 'keyDown' && (key === 'Enter' || key === 'Meta'))) {
+      // Electron's before-mouse/input events precede setWindowOpenHandler for
+      // genuine local gestures. CDP agent input does not pass through this
+      // hook, so this disambiguates a real Cmd-click from the agent grace
+      // window without changing genuine agent popup/follow semantics.
+      win._humanPopupGestureAt = nowMs();
       win._sharedGestureBudget = true;
       win._sharedGestureAt = nowMs();
     }
@@ -9400,6 +9416,9 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     // 这次操作新出现的窗口（几乎总是被动新标签 target=_blank / window.open）。
     const afterIds = Array.isArray(conv.windowIds) ? conv.windowIds : [];
     const newIds = afterIds.filter((wid) => !windowIdsBefore.includes(wid));
+    // A real user gesture can race an agent command. Only popups attributed to
+    // that agent command may be reported or become follow-mode's destination.
+    const agentNewIds = newIds.filter((wid) => getWindow(wid)?._popupOrigin === 'agent');
     // agent 视角的"操作后当前窗口"：setWindowOpenHandler 把新弹窗设成了 agent 指针，所以这里能看见。
     const activeAfter = agentWindowOf(gkey);
     // **活动窗口变化信号**：agent 的 click / type(submit) / press(Enter) / navigate 可能触发
@@ -9425,7 +9444,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
         result.active_url = au || activeAfter.url || "";
         result.active_title = at || activeAfter.title || "";
       }
-      if (newIds.length) result.new_window_ids = newIds.map((wid) => globalWindowId(wid));
+      if (agentNewIds.length) result.new_window_ids = agentNewIds.map((wid) => globalWindowId(wid));
     }
 
     // ── 视图跟随：**整个开关唯一的执行点** ────────────────────────────────────
@@ -9443,7 +9462,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     //   ⑤ 预解析的目标窗口 —— 兜底（不带 window_id 时它就是 agent 指针本身）
     if (conv.followAgent) {
       const touched =
-        (newIds.length ? newIds[newIds.length - 1] : null) ||
+        (agentNewIds.length ? agentNewIds[agentNewIds.length - 1] : null) ||
         (result && typeof result === "object" && result.id) ||
         (a.window_id && targetWin ? targetWin.id : null) ||
         conv.agentWindowId ||

@@ -157,11 +157,11 @@ app.whenReady().then(async () => {
       } catch {}
       callback({});
     });
-    const clickInPage = async (wc, selector) => {
+    const clickInPage = async (wc, selector, modifiers = []) => {
       await until(() => wc.executeJavaScript(`!!document.querySelector(${JSON.stringify(selector)})`));
       const pt = await wc.executeJavaScript(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});el.scrollIntoView({block:'center',inline:'center'});const r=el.getBoundingClientRect();return{x:Math.max(1,Math.round(r.x+r.width/2)),y:Math.max(1,Math.round(r.y+r.height/2))}})()`);
-      wc.sendInputEvent({ type: 'mouseDown', ...pt, button: 'left', clickCount: 1 });
-      wc.sendInputEvent({ type: 'mouseUp', ...pt, button: 'left', clickCount: 1 });
+      wc.sendInputEvent({ type: 'mouseDown', ...pt, button: 'left', clickCount: 1, modifiers });
+      wc.sendInputEvent({ type: 'mouseUp', ...pt, button: 'left', clickCount: 1, modifiers });
     };
     const sharedWindow = async (expectedId = null) => {
       const state = await cmd('get_state');
@@ -314,7 +314,48 @@ app.whenReady().then(async () => {
     await report('synced_spa2', sharedTabId, { url: base + '/article/2/view' });
     await until(async () => (await reports())['v2-a:synced_spa2'] && (await reports())['v2-b:synced_spa2']);
 
-    // Phase 5b: exercise the real target=_blank/window.open pipeline. The new
+    // Phase 5b: a real physical Cmd-click remains in the background even when
+    // an agent command is in flight. It creates one shared identity, but must
+    // not change the local active view/address/highlight or cloud selection.
+    if (executorId === 'v2-a') {
+      const source = await sharedWindow(sharedTabId);
+      const agentWait = browser.execCommand('wait', { ms: 700 }, { origin: 'agent', conversationId: cid });
+      await wait(50);
+      source.win.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Meta', modifiers: ['meta'] });
+      await clickInPage(source.win.view.webContents, '#background-popup-link', ['meta']);
+      source.win.view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Meta' });
+      let background;
+      await until(async () => {
+        const state = await cmd('get_state');
+        const row = state.tabs.find(t => t.sharedTabId && t.sharedTabId !== sharedTabId && t.url === base + '/popup-green');
+        if (!row) return false;
+        background = { state, tab: row, win: browser.probeWindows.get(row.id) };
+        return background.win?.view.webContents.getURL() === base + '/popup-green';
+      });
+      await agentWait;
+      await wait(100);
+      const after = await sharedWindow(sharedTabId);
+      assert.equal(after.state.activeId, source.tab.id, 'Cmd-click leaves the source local entity active');
+      assert.equal(after.win.view.getVisible(), true, 'Cmd-click leaves the source WebContentsView visible');
+      assert.equal(background.win.view.getVisible(), false, 'Cmd-click keeps the new WebContentsView hidden');
+      assert.equal(await addressBar(), base + '/article/2/view', 'Cmd-click leaves the source address visible');
+      assert.equal(await js(`document.querySelector('[data-cobrowser-tab="${sharedTabId}"]').classList.contains('is-active')`), true,
+        'Cmd-click leaves the source shared chip highlighted');
+      await report('background_popup_consistent', sharedTabId, { background_shared_tab_id: background.tab.sharedTabId });
+      await until(async () => (await reports())['v2-b:background_popup_peer']);
+    } else {
+      await until(async () => (await reports())['v2-a:background_popup_consistent']);
+      await until(() => js("document.querySelectorAll('.browser-tab--shared').length === 2"));
+      const backgroundId = (await reports())['v2-a:background_popup_consistent'].background_shared_tab_id;
+      assert.equal(siteRequests.some(url => url.endsWith('/popup-green')), false,
+        'the peer never requests or materializes a Cmd-click background page');
+      assert.equal((await cmd('get_state')).tabs.some(t => t.sharedTabId === backgroundId), false);
+      assert.equal(await js(`document.querySelector('[data-cobrowser-tab="${sharedTabId}"]').classList.contains('is-active')`), true);
+      await report('background_popup_peer', sharedTabId);
+    }
+    await until(async () => (await reports())['v2-a:background_popup_consistent'] && (await reports())['v2-b:background_popup_peer']);
+
+    // Phase 5c: exercise the foreground target=_blank/window.open pipeline. The new
     // shared identity, cloud selection, local active WebContentsView, address
     // bar and actual document must move as one unit. Repeated switching catches
     // the field failure where the URL/chip changed but the previous native view
@@ -325,7 +366,7 @@ app.whenReady().then(async () => {
       let popup;
       await until(async () => {
         const state = await cmd('get_state');
-        const row = state.tabs.find(t => t.sharedTabId && t.sharedTabId !== sharedTabId);
+        const row = state.tabs.find(t => t.sharedTabId && t.url === base + '/popup-blue');
         if (!row) return false;
         popup = { state, tab: row, win: browser.probeWindows.get(row.id) };
         return popup.win?.view.webContents.getURL() === base + '/popup-blue';
@@ -362,7 +403,7 @@ app.whenReady().then(async () => {
       await report('popup_switching', sharedTabId, { popup_shared_tab_id: popupSharedId, popup_url: base + '/popup-blue' });
     } else {
       await until(async () => (await reports())['v2-a:popup_switching']);
-      await until(() => js("document.querySelectorAll('.browser-tab--shared').length === 2"));
+      await until(() => js("document.querySelectorAll('.browser-tab--shared').length === 3"));
       assert.equal(siteRequests.some(url => url.endsWith('/popup-blue')), false,
         'metadata-only peer never requests or materializes the popup website');
       const popupId = (await reports())['v2-a:popup_switching'].popup_shared_tab_id;

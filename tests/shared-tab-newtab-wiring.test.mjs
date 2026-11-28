@@ -98,6 +98,17 @@ test('window.open guests are isolated from legacy sync until their shared identi
   assert.match(pane, /t\.awaitingSharedClaim\s*\? t\.isCurrentDevice && t\.localId === activeId/);
 });
 
+test('a physical popup gesture overrides the agent timing heuristic for Cmd-click background tabs', () => {
+  assert.match(main, /win\._humanPopupGestureAt = nowMs\(\)/);
+  assert.match(main, /key === 'Enter' \|\| key === 'Meta'/);
+  assert.match(main, /const physicalGesture = nowMs\(\) - Number\(win\._humanPopupGestureAt \|\| 0\) < HUMAN_POPUP_GESTURE_GRACE_MS/);
+  assert.match(main, /const background = details\.disposition === "background-tab"/);
+  assert.match(main, /const origin = background \|\| physicalGesture \? "user" : agentJustActed/);
+  assert.match(main, /const active = origin === "agent" \|\| !background/);
+  assert.match(main, /child\._popupOrigin = origin/);
+  assert.match(main, /const agentNewIds = newIds\.filter\(\(wid\) => getWindow\(wid\)\?\._popupOrigin === 'agent'\)/);
+});
+
 test('in-site SPA routing publishes under the fresh gesture budget and never broadcasts sensitive callbacks', () => {
   assert.match(main, /wc\.on\("did-navigate-in-page", \(_e, navUrl, isMainFrame\) => \{\s*onNav\(\);\s*if \(isMainFrame\) void publishSharedCanonicalFromGesture\(win, navUrl\);/);
   assert.match(main, /isSensitiveCallbackUrl\(cleanUrl\)/);
