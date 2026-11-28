@@ -1,6 +1,6 @@
 import { useAgentLoopDebug } from "../hooks/useAgentLoopDebug.js";
 import { dispatcher, useShortcut, useShortcutScope, useKeymap } from '../shortcuts/store.js';
-import { formatBinding, isCommandBackquotePress, isCommandBackquoteRelease, isMac } from '../shortcuts/core.mjs';
+import { canonical, formatBinding, isCommandBackquotePress, isCommandBackquoteRelease, isMac } from '../shortcuts/core.mjs';
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -433,26 +433,33 @@ export default function ChatTab({
       // 对话层修饰键：mac ⌘ / Windows Alt，且已排掉工作区层多按的那颗（见 navModifiers.js）。
       // 不排的话工作区的组合会连带点亮对话角标、甚至被下面的数字跳转吃掉。
       const held = isConversationNavModifier(e);
-      // 按住 Shift 时也不出对话序号角标：Shift+数字 在 mac 上是 !@#$… 这些符号，本来就跳不了，
-      // 亮着一排数字反而误导。
-      setCmdBadgeVisible(held && !e.shiftKey);
+      // 按住 Shift 或存在可见模态框时不出对话/侧栏角标：Shift+数字在 mac 上是 !@#$…，
+      // 模态框打开时后台入口也不可直接触发。
+      setCmdBadgeVisible(!hasVisibleAriaModal() && held && !e.shiftKey);
 
     };
     // 松开修饰键的那个 keyup 自身 metaKey/altKey 已为 false（修饰键 keyup 反映的是键后状态），
     // 故这里同样只看修饰键状态，无需按 e.key 分辨是哪颗键。
-    const onKeyUp = (e) => setCmdBadgeVisible(isConversationNavModifier(e) && !e.shiftKey);
+    const onKeyUp = (e) => setCmdBadgeVisible(!hasVisibleAriaModal() && isConversationNavModifier(e) && !e.shiftKey);
     // Cmd+Tab 切走 / 焦点进 WebContentsView / 原生菜单弹出时 keyup 收不到（本仓 Esc 按住态踩过），
     // blur 兜底清角标，否则回来后角标永久挂着。
     const onBlur = () => setCmdBadgeVisible(false);
+    const onVisibility = () => { if (document.hidden) setCmdBadgeVisible(false); };
     window.addEventListener("keydown", onKey);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [numberedConversations, openOrSelectConversation]);
+
+  useEffect(() => {
+    if (hidden) setCmdBadgeVisible(false);
+  }, [hidden]);
 
 
   /* 「对话信息」是 ChatTab 内嵌 overlay（无 aria-modal），在这里认领 Esc；
@@ -917,6 +924,12 @@ export default function ChatTab({
       <ConversationSidebar
         open={historyDropdownOpen}
         rootRef={historyDropdownRef}
+        cmdBadgeVisible={cmdBadgeVisible && isMac()}
+        docsCmdHint={(() => {
+          if (!isMac()) return "";
+          const b = getBinding("workspace.docs.open");
+          try { return b && canonical(b, true) === "Meta+d" ? "D" : ""; } catch { return ""; }
+        })()}
         session={session}
         historyList={historyList}
         conversationList={conversationList}
@@ -955,6 +968,11 @@ export default function ChatTab({
               <path d="M3 12h.01" />
               <path d="M3 18h.01" />
             </svg>
+            {cmdBadgeVisible && isMac() ? (
+              <span className="conversation-tab-cmd-badge" data-sidebar-cmd-badge="`" aria-hidden="true">
+                `
+              </span>
+            ) : null}
           </button>
           <button
             type="button"
@@ -1311,6 +1329,7 @@ export default function ChatTab({
               welcomeFocusTick={welcomeComposerFocusTick}
               welcomeEntranceSkipToken={welcomeEntranceSkipToken}
               welcomeHistoryDropdownOpen={historyDropdownOpen}
+              welcomeCmdBadgeVisible={cmdBadgeVisible && isMac()}
               /* 仅激活面板（唯一可见者）需随侧边栏抢占 296px 重算 wide-tree；
                  非激活面板恒传 0，使其 cowriterWideTreeActive useMemo 在侧边栏开合时不重算、
                  不触发外置树列 mount/unmount——根治"一开侧边栏所有面板齐重算 layout"。 */

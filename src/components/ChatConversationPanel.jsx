@@ -205,7 +205,7 @@ import {
 import { mountWorkspaceTabBadges } from "../utils/workspaceTabBadges.js";
 import { hasVisibleAriaModal } from "../lib/escClaimRegistry.js";
 import { isMac } from "../../main/shortcuts.mjs";
-import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseNavDigit } from "../utils/navModifiers.js";
+import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseMacModeStepKey, parseNavDigit } from "../utils/navModifiers.js";
 import { composerInterjectionKeyAction } from "../utils/composerInterjectionShortcut.mjs";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
@@ -732,6 +732,7 @@ function ChatConversationPanel({
   welcomeEntranceSkipToken = 0,
   /** 历史下拉打开时不播入场动画（与原 ChatTab effect 一致） */
   welcomeHistoryDropdownOpen = false,
+  welcomeCmdBadgeVisible = false,
   convSidebarOpenWidthPx = 0,
   composerFocusTickle = 0,
   /**
@@ -4689,23 +4690,34 @@ function ChatConversationPanel({
     const root = typeof document !== "undefined" ? document.body : null;
     if (!root) return undefined;
     const CLS = "workspace-tab-cmd-badge-on";
-    const badges = mountWorkspaceTabBadges(readWorkspaceFlatState);
+    const badges = mountWorkspaceTabBadges(readWorkspaceFlatState, {
+      getHost: () => chatBodyRef.current || emptyStageRef.current,
+      getChatArea: () => chatAreaRef.current,
+    });
     const sync = (e) => {
+      if (hasVisibleAriaModal()) {
+        root.classList.remove(CLS);
+        badges.setVisible(false);
+        return;
+      }
       const optionAlias = isWorkspaceDigitAliasModifier(e);
       const visible = isWorkspaceNavModifier(e) || optionAlias;
       root.classList.toggle(CLS, visible);
       badges.setVisible(visible, optionAlias);
     };
     const clear = () => { root.classList.remove(CLS); badges.setVisible(false); };
+    const onVisibility = () => { if (document.hidden) clear(); };
     window.addEventListener("keydown", sync);
     window.addEventListener("keyup", sync);
     // Cmd+Tab 切走 / 焦点进 WebContentsView / 原生菜单弹出时 keyup 收不到（对话角标那边
-    // 也踩过这条），blur 兜底，否则回来角标永久挂着。
+    // 也踩过这条），blur 与 visibilitychange 兜底，否则回来角标永久挂着。
     window.addEventListener("blur", clear);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("keydown", sync);
       window.removeEventListener("keyup", sync);
       window.removeEventListener("blur", clear);
+      document.removeEventListener("visibilitychange", onVisibility);
       clear();
       badges.destroy();
     };
@@ -4744,12 +4756,21 @@ function ChatConversationPanel({
         jumpWorkspaceFlatTab(n);
         return;
       }
+      // Mac 模态（工作区模式）切换：⌘⇧ 或 Option + 物理 Comma/Period（< / > 键，不分输入法）。
+      // 不再占用 Mac 的 ⌘⇧↑/↓；Windows/Linux 保持 Alt+Shift+↑/↓。
+      const macModeDelta = parseMacModeStepKey(e);
+      if (macModeDelta !== 0) {
+        if (!stepWorkspaceFlatTab(macModeDelta, "mode")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const isHorizontalArrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
-      const isVerticalArrow = e.key === "ArrowUp" || e.key === "ArrowDown";
-      if ((isShiftWorkspace && (isHorizontalArrow || isVerticalArrow)) || (isOptionAlias && isHorizontalArrow)) {
+      const isNonMacVerticalArrow = !isMac() && (e.key === "ArrowUp" || e.key === "ArrowDown");
+      if ((isShiftWorkspace && (isHorizontalArrow || isNonMacVerticalArrow)) || (isOptionAlias && isHorizontalArrow)) {
         // 到头了动不了也照样吞掉（planFlatTabStep 在两端返回 handled:true / tab:null）：
         // 漏下去会变成编辑器的「选到行首」或 Option 按词移动，同一个键在最后一格上突然换个行为最费解。
-        const axis = isVerticalArrow ? "mode" : "tab";
+        const axis = isNonMacVerticalArrow ? "mode" : "tab";
         if (!stepWorkspaceFlatTab(e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1, axis)) return;
         e.preventDefault();
         e.stopPropagation();
@@ -8951,6 +8972,7 @@ function ChatConversationPanel({
               onClick={() => welcomeOpenHistory?.()}
               title="历史对话"
               aria-label="历史对话"
+              style={{ position: "relative" }}
             >
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M8 6h13" />
@@ -8960,6 +8982,11 @@ function ChatConversationPanel({
                 <path d="M3 12h.01" />
                 <path d="M3 18h.01" />
               </svg>
+              {welcomeCmdBadgeVisible ? (
+                <span className="conversation-tab-cmd-badge" data-sidebar-cmd-badge="`" aria-hidden="true">
+                  `
+                </span>
+              ) : null}
             </button>
           </div>
           <div className="chat-composer-model-agent-row chat-empty-model-agent-row">

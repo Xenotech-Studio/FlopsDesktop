@@ -6,24 +6,35 @@ import { selectionRestoreTarget } from '../main/cobrowserSelectionRestore.js';
 
 const preload = readFileSync(new URL('../bridge/cobrowserWebApiPreload.js', import.meta.url), 'utf8');
 const capture = preload.slice(preload.indexOf('// BEGIN PAGE NAVIGATION'), preload.indexOf('// END PAGE NAVIGATION'));
-import { isConversationNavModifier, isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseNavDigit } from '../src/utils/navModifiers.js';
+import { isConversationNavModifier, isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseMacModeStepKey, parseNavDigit } from '../src/utils/navModifiers.js';
 for (const platform of ['darwin', 'win32', 'linux']) test(`page capture modifier matrix on ${platform}`, () => {
   const handlers = {}, messages = [];
   const context = vm.createContext({ isCobrowser: true, process: { platform },
     ipcRenderer: { send: (_channel, data) => messages.push(data) }, document: {},
     window: { addEventListener: (type, fn) => { handlers[type] = fn; } } });
   vm.runInContext(capture, context);
-  for (let bits = 0; bits < 16; bits++) for (const key of ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',...Array.from({length:9},(_,i)=>String(i+1))]) {
+  for (let bits = 0; bits < 16; bits++) for (const [code, key] of [
+    ['ArrowLeft','ArrowLeft'],['ArrowRight','ArrowRight'],['ArrowUp','ArrowUp'],['ArrowDown','ArrowDown'],
+    ['Comma',','],['Period','.'],
+    ...Array.from({length:9},(_,i)=>['Digit'+(i+1),String(i+1)]),
+  ]) {
     let prevented = false;
-    const e = { key, code: /^[1-9]$/.test(key) ? 'Digit'+key : key, isTrusted: true,
+    const e = { key, code, isTrusted: true,
       metaKey: !!(bits&1), ctrlKey: !!(bits&2), altKey: !!(bits&4), shiftKey: !!(bits&8),
       composedPath: () => [], preventDefault: () => { prevented = true; }, stopImmediatePropagation() {} };
     const opts = { isMac: platform === 'darwin' };
     const chatScroll = platform === 'darwin' && e.altKey && !e.metaKey && !e.ctrlKey && ['ArrowUp','ArrowDown'].includes(key);
+    const macMode = parseMacModeStepKey(e, opts) !== 0 && (isWorkspaceNavModifier(e, opts) || isWorkspaceDigitAliasModifier(e, opts));
     const optionAlias = isWorkspaceDigitAliasModifier(e,opts) && (parseNavDigit(e) != null || ['ArrowLeft','ArrowRight'].includes(key));
-    const expected = optionAlias || chatScroll || isWorkspaceNavModifier(e,opts) || (isConversationNavModifier(e,opts) && !['ArrowUp','ArrowDown'].includes(key));
+    const wsArrowsOrDigits = isWorkspaceNavModifier(e, opts) && (
+      parseNavDigit(e) != null || ['ArrowLeft','ArrowRight'].includes(key) ||
+      (platform !== 'darwin' && ['ArrowUp','ArrowDown'].includes(key))
+    );
+    const convNav = isConversationNavModifier(e,opts) && (parseNavDigit(e) != null || ['ArrowLeft','ArrowRight'].includes(key));
+    const expected = macMode || optionAlias || chatScroll || wsArrowsOrDigits || convNav;
     const before = messages.length; handlers.keydown(e);
-    assert.equal(prevented, expected); assert.equal(messages.length-before, Number(expected));
+    assert.equal(prevented, expected, JSON.stringify({ platform, code, key, bits }));
+    assert.equal(messages.length-before, Number(expected));
   }
 });
 
@@ -191,6 +202,14 @@ test('top page and iframe mirrors consume Option digits and Option Left/Right in
       const shifted={...event,key,code:key,shiftKey:true};
       handlers.keydown(shifted);assert.equal(shifted.prevented,undefined);
     }
+    for(const [code,key] of [['Comma','≤'],['Comma','《'],['Period','≥'],['Period','》']]) {
+      const opt={...event,key,code};const before=messages.length;
+      handlers.keydown(opt);assert.equal(opt.prevented,true);assert.equal(opt.stopped,true);assert.equal(messages.length-before,1);
+      const cmdShift={...event,altKey:false,metaKey:true,shiftKey:true,key,code};const before2=messages.length;
+      handlers.keydown(cmdShift);assert.equal(cmdShift.prevented,true);assert.equal(cmdShift.stopped,true);assert.equal(messages.length-before2,1);
+      const optShift={...event,key,code,shiftKey:true};
+      handlers.keydown(optShift);assert.equal(optShift.prevented,undefined);
+    }
     for(const key of [' ','0','a']) {
       const e={...event,key,code:key==='0'?'Digit0':key};handlers.keydown(e);assert.equal(e.prevented,undefined);
     }
@@ -199,16 +218,18 @@ test('top page and iframe mirrors consume Option digits and Option Left/Right in
     const before=messages.length;handlers.keydown({...event,key:'1',code:'Digit1',isTrusted:false});assert.equal(messages.length,before);
     const e={...event,key:'1',code:'Digit1',isComposing:true};handlers.keydown(e);assert.equal(e.prevented,undefined);
     const eArrow={...event,key:'ArrowLeft',code:'ArrowLeft',isComposing:true};handlers.keydown(eArrow);assert.equal(eArrow.prevented,undefined);
+    const eMode={...event,key:'《',code:'Comma',isComposing:true};handlers.keydown(eMode);assert.equal(eMode.prevented,undefined);
   }
 });
 
 
-test('workspace capture handles Option Left/Right and Option numpad arrows as digits while leaving other Option keys alone', () => {
+test('workspace capture handles Mac Comma/Period mode switching, Option Left/Right, and Option numpad digits while keeping non-Mac arrows', () => {
   const guard=panel.indexOf('if (!isShiftWorkspace && !isOptionAlias) return;');
   const source=panel.slice(panel.lastIndexOf('    const onKey = (e) => {',guard),panel.indexOf('    window.addEventListener("keydown", onKey, true);',guard));
   const jumps=[],steps=[];
-  const ctx={isActiveRef:{current:true},isWorkspaceNavModifier:e=>isWorkspaceNavModifier(e,{isMac:true}),
-    isWorkspaceDigitAliasModifier:e=>isWorkspaceDigitAliasModifier(e,{isMac:true}),parseNavDigit,
+  const ctx={isActiveRef:{current:true},isMac:()=>true,isWorkspaceNavModifier:e=>isWorkspaceNavModifier(e,{isMac:true}),
+    isWorkspaceDigitAliasModifier:e=>isWorkspaceDigitAliasModifier(e,{isMac:true}),
+    parseMacModeStepKey:e=>parseMacModeStepKey(e,{isMac:true}),parseNavDigit,
     stepWorkspaceFlatTab:(...args)=>{steps.push(args);return true;},jumpWorkspaceFlatTab:n=>jumps.push(n)};
   vm.runInNewContext(source+';globalThis.onKey=onKey',ctx);
   for(const [code,key] of [['Numpad2','ArrowDown'],['Numpad8','ArrowUp'],['Numpad4','ArrowLeft'],['Numpad6','ArrowRight'],['Digit1','¡']]) {
@@ -220,17 +241,47 @@ test('workspace capture handles Option Left/Right and Option numpad arrows as di
     const e={code,key,altKey:true,preventDefault(){this.prevented=true},stopPropagation(){}};
     ctx.onKey(e);assert.equal(e.prevented,true);
   }
-  assert.deepEqual(steps,[[-1,'tab'],[1,'tab']]);
-  for(const [code,key,extra] of [
-    ['ArrowUp','ArrowUp',{}],['ArrowDown','ArrowDown',{}],['Space',' ',{}],['Digit0','º',{}],
-    ['ArrowLeft','ArrowLeft',{shiftKey:true}],['ArrowLeft','ArrowLeft',{isComposing:true}],['ArrowRight','ArrowRight',{keyCode:229}],
+  for(const [mods,code,key] of [
+    [{altKey:true},'Comma','≤'],[{altKey:true},'Period','≥'],
+    [{altKey:true},'Comma','《'],[{altKey:true},'Period','》'],
+    [{metaKey:true,shiftKey:true},'Comma','<'],[{metaKey:true,shiftKey:true},'Period','>'],
+    [{metaKey:true,shiftKey:true},'Comma','《'],[{metaKey:true,shiftKey:true},'Period','》'],
   ]) {
-    ctx.onKey({code,key,altKey:true,...extra,preventDefault(){assert.fail('unrelated Option chord consumed: '+code)},stopPropagation(){}});
+    const e={code,key,...mods,preventDefault(){this.prevented=true},stopPropagation(){}};
+    ctx.onKey(e);assert.equal(e.prevented,true,JSON.stringify({mods,code,key}));
   }
-  // Hidden/inert host or visible modal must not steal Option+ArrowLeft
+  assert.deepEqual(steps,[
+    [-1,'tab'],[1,'tab'],
+    [-1,'mode'],[1,'mode'],[-1,'mode'],[1,'mode'],
+    [-1,'mode'],[1,'mode'],[-1,'mode'],[1,'mode'],
+  ]);
+  for(const [code,key,extra] of [
+    ['ArrowUp','ArrowUp',{altKey:true}],['ArrowDown','ArrowDown',{altKey:true}],
+    ['ArrowUp','ArrowUp',{metaKey:true,shiftKey:true}],['ArrowDown','ArrowDown',{metaKey:true,shiftKey:true}],
+    ['Space',' ',{altKey:true}],['Digit0','º',{altKey:true}],
+    ['Comma','<',{altKey:true,shiftKey:true}],['Period','>',{metaKey:true}],
+    ['ArrowLeft','ArrowLeft',{altKey:true,shiftKey:true}],['ArrowLeft','ArrowLeft',{altKey:true,isComposing:true}],
+    ['Comma','《',{altKey:true,isComposing:true}],['Period','》',{metaKey:true,shiftKey:true,keyCode:229}],
+  ]) {
+    ctx.onKey({code,key,...extra,preventDefault(){assert.fail('unrelated chord consumed: '+code)},stopPropagation(){}});
+  }
+  // Hidden/inert host or visible modal must not steal Option+ArrowLeft or mode keys
   ctx.chatBodyRef = { current: { getClientRects: () => [], closest: () => null } };
-  ctx.onKey({code:'ArrowLeft',key:'ArrowLeft',altKey:true,preventDefault(){assert.fail('hidden panel consumed')},stopPropagation(){}});
+  ctx.onKey({code:'Comma',key:'≤',altKey:true,preventDefault(){assert.fail('hidden panel consumed')},stopPropagation(){}});
   ctx.chatBodyRef = { current: { getClientRects: () => [{}], closest: () => null } };
   ctx.hasVisibleAriaModal = () => true;
-  ctx.onKey({code:'ArrowLeft',key:'ArrowLeft',altKey:true,preventDefault(){assert.fail('modal bypassed')},stopPropagation(){}});
+  ctx.onKey({code:'Comma',key:'≤',altKey:true,preventDefault(){assert.fail('modal bypassed')},stopPropagation(){}});
+  // Windows/Linux keeps Alt+Shift+Up/Down for mode step and ignores Comma/Period
+  const winSteps=[];
+  const winCtx={isActiveRef:{current:true},isMac:()=>false,isWorkspaceNavModifier:e=>isWorkspaceNavModifier(e,{isMac:false}),
+    isWorkspaceDigitAliasModifier:e=>isWorkspaceDigitAliasModifier(e,{isMac:false}),
+    parseMacModeStepKey:e=>parseMacModeStepKey(e,{isMac:false}),parseNavDigit,
+    stepWorkspaceFlatTab:(...args)=>{winSteps.push(args);return true;},jumpWorkspaceFlatTab(){}};
+  vm.runInNewContext(source+';globalThis.onKey=onKey',winCtx);
+  for(const key of ['ArrowUp','ArrowDown']) {
+    const e={code:key,key,altKey:true,shiftKey:true,preventDefault(){this.prevented=true},stopPropagation(){}};
+    winCtx.onKey(e);assert.equal(e.prevented,true);
+  }
+  winCtx.onKey({code:'Comma',key:'<',altKey:true,shiftKey:true,preventDefault(){assert.fail('win must not bind Comma')},stopPropagation(){}});
+  assert.deepEqual(winSteps,[[-1,'mode'],[1,'mode']]);
 });

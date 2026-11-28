@@ -45,10 +45,16 @@ export const actions = [
   ].map(([id, title, key]) =>
     action(`workspace.nav.${id}`, title, `Nav+Shift+${key}`, "chat", "工作区导航", {
       fixedBinding: true,
+      ...(id === "mode.previous" ? { macDefaultBinding: "Nav+Shift+," } : {}),
+      ...(id === "mode.next" ? { macDefaultBinding: "Nav+Shift+." } : {}),
       macAlternateBindings:
         /^[1-9]$/.test(key) || key === "ArrowLeft" || key === "ArrowRight"
           ? [`Alt+${key}`]
-          : [],
+          : id === "mode.previous"
+            ? ["Alt+,"]
+            : id === "mode.next"
+              ? ["Alt+."]
+              : [],
       allowInInput: true,
     }),
   ),

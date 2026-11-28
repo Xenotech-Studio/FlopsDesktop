@@ -376,29 +376,41 @@ test('workspace navigation declares fixed Shift bindings without changing conver
   assert.equal(workspace.length, 13);
   for (const a of workspace) {
     assert.equal(a.fixedBinding, true);
-    assert.match(canonical(a.defaultBinding, true), /^Meta\+Shift\+/);
-    assert.match(canonical(a.defaultBinding, false), /^Alt\+Shift\+/);
+    assert.match(canonical(defaultBindingFor(a, true), true), /^Meta\+Shift\+/);
+    assert.match(canonical(defaultBindingFor(a, false), false), /^Alt\+Shift\+/);
     assert.throws(() => validateOverrides({ [a.id]: 'Mod+J' }), /固定/);
   }
+  assert.equal(defaultBindingFor(actions.find(a => a.id === 'workspace.nav.mode.previous'), true), 'Nav+Shift+,');
+  assert.equal(defaultBindingFor(actions.find(a => a.id === 'workspace.nav.mode.next'), true), 'Nav+Shift+.');
+  assert.equal(defaultBindingFor(actions.find(a => a.id === 'workspace.nav.mode.previous'), false), 'Nav+Shift+ArrowUp');
+  assert.equal(defaultBindingFor(actions.find(a => a.id === 'workspace.nav.mode.next'), false), 'Nav+Shift+ArrowDown');
   assert.equal(actions.find(a => a.id === 'chat.tab.previous').defaultBinding, 'Nav+ArrowLeft');
   assert.equal(actions.find(a => a.id === 'chat.tab.select.1').defaultBinding, 'Nav+1');
 });
 
 
-test('Mac Option workspace aliases (digits and horizontal arrows) are centralized and cannot double dispatch old overrides', async () => {
+test('Mac Option workspace aliases (digits, horizontal arrows, and Comma/Period modes) are centralized and cannot double dispatch old overrides', async () => {
   const { actionBindings } = await import('../main/shortcuts.mjs');
   for (const a of actions.filter(a => a.id.startsWith('workspace.nav.'))) {
     const digit = a.id.match(/jump\.([1-9])$/)?.[1];
     const horizontal = a.id === 'workspace.nav.tab.previous' ? 'ArrowLeft'
       : a.id === 'workspace.nav.tab.next' ? 'ArrowRight' : null;
-    const alt = digit ? 'Alt+' + digit : horizontal ? 'Alt+' + horizontal : null;
-    assert.deepEqual(actionBindings(a, a.defaultBinding, true), alt ? [a.defaultBinding, alt] : [a.defaultBinding]);
-    assert.deepEqual(actionBindings(a, a.defaultBinding, false), [a.defaultBinding]);
+    const modeKey = a.id === 'workspace.nav.mode.previous' ? ','
+      : a.id === 'workspace.nav.mode.next' ? '.' : null;
+    const alt = digit ? 'Alt+' + digit : horizontal ? 'Alt+' + horizontal : modeKey ? 'Alt+' + modeKey : null;
+    const macDef = defaultBindingFor(a, true);
+    const nonMacDef = defaultBindingFor(a, false);
+    assert.deepEqual(actionBindings(a, macDef, true), alt ? [macDef, alt] : [macDef]);
+    assert.deepEqual(actionBindings(a, nonMacDef, false), [nonMacDef]);
   }
   for (const [override, ev] of [
     ['Alt+1', { ...event('Alt+1', true), code: 'Digit1', key: '¡' }],
     ['Alt+ArrowLeft', { ...event('Alt+ArrowLeft', true), code: 'ArrowLeft', key: 'ArrowLeft' }],
     ['Alt+ArrowRight', { ...event('Alt+ArrowRight', true), code: 'ArrowRight', key: 'ArrowRight' }],
+    ['Alt+,', { ...event('Alt+,', true), code: 'Comma', key: '≤' }],
+    ['Alt+.', { ...event('Alt+.', true), code: 'Period', key: '≥' }],
+    ['Alt+,', { ...event('Alt+,', true), code: 'Comma', key: '《' }],
+    ['Alt+.', { ...event('Alt+.', true), code: 'Period', key: '》' }],
   ]) {
     const d = createDispatcher({ getBinding: () => override, mac: true });
     d.pushScope('chat');

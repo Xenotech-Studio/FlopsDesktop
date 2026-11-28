@@ -35,6 +35,8 @@ if (isCobrowser) {
     const mod = mac ? e.metaKey && !e.altKey && !e.ctrlKey : e.altKey && !e.metaKey && !e.ctrlKey;
     const digit = /^(?:Digit|Numpad)[1-9]$/.test(e.code) || /^[1-9]$/.test(e.key);
     const digitModifier = mac && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey;
+    const modeStepCode = e.code === 'Comma' || e.code === 'Period';
+    const macModeNav = mac && modeStepCode && (digitModifier || (mod && e.shiftKey));
     const optionTabNav = digitModifier && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key));
     const modifier = ['Meta', 'Alt', 'Control', 'Shift'].includes(e.key);
     // Physical key left of Digit1. Shift only changes ` to ~ and must not change the gesture.
@@ -44,12 +46,12 @@ if (isCobrowser) {
     if (type === 'keydown' && commandBackquote) commandBackquoteHeld = true;
     const projectDigit = commandBackquoteHeld && mac && e.metaKey && !e.altKey && !e.ctrlKey && digit;
     const aliasHint = mac && modifier && (digitModifier || held);
-    if (editable(e) && !chatScroll && !scrollRelease && !optionTabNav && !aliasHint && !commandBackquote && !commandDocs && !commandEscape && !projectDigit) {
+    if (editable(e) && !chatScroll && !scrollRelease && !optionTabNav && !macModeNav && !aliasHint && !commandBackquote && !commandDocs && !commandEscape && !projectDigit) {
       if (!digitModifier) clear();
       return;
     }
-    const navigation = optionTabNav || mod && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key) ||
-      (e.shiftKey && ['ArrowUp', 'ArrowDown'].includes(e.key)));
+    const navigation = optionTabNav || macModeNav || mod && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key) ||
+      (!mac && e.shiftKey && ['ArrowUp', 'ArrowDown'].includes(e.key)));
     if (!navigation && !chatScroll && !modifier && !scrollRelease && !commandBackquote && !commandDocs && !commandEscape && !projectDigit) return;
     if (navigation || chatScroll || commandBackquote || commandDocs || commandEscape || projectDigit) {
       // Noneditable page shortcuts with these chords intentionally lose to app

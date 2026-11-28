@@ -618,6 +618,7 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
 }
 
 .settings-sidebar-item {
+  position: relative;
   width: 100%;
   border: none;
   background: transparent;
@@ -3242,6 +3243,30 @@ button.context-ring-extreme-btn--disabled {
   opacity: 0.5;
 }
 
+.workspace-tab-cmd-badge-layer > .workspace-tab-cmd-badge--vertical {
+  flex-direction: column;
+  gap: 3px;
+  padding: 3.5px 2px;
+  transform: translate(-100%, -50%);
+}
+.workspace-tab-cmd-badge--vertical > .workspace-tab-cmd-arrow + .workspace-tab-cmd-arrow {
+  position: relative;
+}
+.workspace-tab-cmd-badge--vertical > .workspace-tab-cmd-arrow + .workspace-tab-cmd-arrow::before {
+  content: "";
+  position: absolute;
+  top: -2px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 7px;
+  height: 1px;
+  background: var(--color-border);
+  opacity: 0.5;
+}
+.workspace-tab-cmd-badge-layer > .workspace-tab-cmd-badge--space {
+  padding: 1.5px 4px;
+}
+
 /* 聊天区 header tab 右键菜单 */
 .conversation-tab-context-menu {
   max-width: calc(100vw - 16px);
@@ -3401,6 +3426,7 @@ button.context-ring-extreme-btn--disabled {
 }
 
 .conversation-icon-btn {
+  position: relative;
   width: 30px;
   height: 30px;
   border: none;

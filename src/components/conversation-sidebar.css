@@ -390,6 +390,7 @@ html[data-theme="dark"] {
 
 /* 项目行（可展开/折叠） */
 .conv-sidebar-project {
+    position: relative;
     width: 100%;
     display: flex;
     align-items: center;

@@ -8,10 +8,10 @@
  * ── 最终形态 ──────────────────────────────────────────────────────────────────
  *                    mac                 Windows / Linux
  *   对话层        ⌘ + N / ⌘ + ←→        Alt + N / Alt + ←→
- *   工作区层      ⌘⇧ + N / ←→ / ↑↓     Alt+Shift + N / ←→ / ↑↓
+ *   工作区层      ⌘⇧ + N / ←→ / , .   Alt+Shift + N / ←→ / ↑↓
  *
- * Mac 另有 Option+1..9 与 Option+←→ 协同工作区备用键；独立判据只用于数字与左右切 tab
- * （以及对应的数字/左右箭头角标），不能用于上下方向键（Option+↑↓ 保留为对话平滑滚动）。
+ * Mac 另有 Option+1..9、Option+←→（切 tab）与 Option+,/.（物理 Comma/Period，切模式）备用键；
+ * Option+↑↓ 保留为对话平滑滚动，绝不用于工作区模式切换。
  *
  * Windows 用 Alt 而不是 Ctrl 做对话层，是为了让键位的**物理位置**与 mac 的 Command 对齐
  * （Alt 就在空格左边那颗），肌肉记忆两平台一致。
@@ -77,10 +77,22 @@ export function isWorkspaceNavModifier(e, opts) {
     : !!(e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey);
 }
 
-/** Mac-only Option alias for workspace digits 1..9 and horizontal tab arrows (←/→).
- *  Never use this predicate for vertical arrows (Option+↑/↓ scrolls chat). */
+/** Mac-only Option alias for workspace digits 1..9, horizontal tab arrows (←/→),
+ *  and physical Comma/Period (< / >) mode switching. Never use for vertical arrows (Option+↑/↓ scrolls chat). */
 export function isWorkspaceDigitAliasModifier(e, opts) {
   return !!(e && resolveIsMac(opts) && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey);
+}
+
+/**
+ * Mac 工作区模式切换（上一个/下一个）：物理 Comma（< 键）与 Period（> 键），
+ * 独立于输入法与字符映射（< / 《 / ， / ≤ 与 > / 》 / 。 / ≥ 均按物理 code 识别）。
+ * Windows / Linux 保持 Alt+Shift+↑ / ↓，此函数恒返回 0。
+ */
+export function parseMacModeStepKey(e, opts) {
+  if (!e || !resolveIsMac(opts)) return 0;
+  if (e.code === "Comma") return -1;
+  if (e.code === "Period") return 1;
+  return 0;
 }
 
 /** 主键盘数字排 + 数字小键盘。`code` 不随修饰键、键盘布局、NumLock 变化，是唯一可靠的口径。 */

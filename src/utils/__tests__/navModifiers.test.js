@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { isConversationNavModifier, isWorkspaceNavModifier, parseNavDigit } from "../navModifiers.js";
+import { isConversationNavModifier, isWorkspaceNavModifier, parseMacModeStepKey, parseNavDigit } from "../navModifiers.js";
 
 const MAC = { isMac: true };
 const WIN = { isMac: false };
@@ -145,4 +145,18 @@ test("空事件不崩", () => {
   assert.equal(parseNavDigit(null), null);
   assert.equal(parseNavDigit(undefined), null);
   assert.equal(parseNavDigit({}), null);
+  assert.equal(parseMacModeStepKey(null, MAC), 0);
+});
+
+test("Mac 工作区模式切键按物理 Comma/Period 识别，独立于输入法字符；非 Mac 恒为 0", () => {
+  for (const key of [",", "<", "≤", "，", "《", "Dead"]) {
+    assert.equal(parseMacModeStepKey({ code: "Comma", key }, MAC), -1);
+    assert.equal(parseMacModeStepKey({ code: "Comma", key }, WIN), 0);
+  }
+  for (const key of [".", ">", "≥", "。", "》", "Dead"]) {
+    assert.equal(parseMacModeStepKey({ code: "Period", key }, MAC), 1);
+    assert.equal(parseMacModeStepKey({ code: "Period", key }, WIN), 0);
+  }
+  assert.equal(parseMacModeStepKey({ code: "ArrowUp", key: "ArrowUp" }, MAC), 0);
+  assert.equal(parseMacModeStepKey({ code: "ArrowDown", key: "ArrowDown" }, MAC), 0);
 });

@@ -148,6 +148,8 @@ function ConversationSidebar({
     docsActive = false,
     /** 点击 Docs 入口 → 进入 Docs 工作区 */
     onSelectDocs,
+    cmdBadgeVisible = false,
+    docsCmdHint = '',
 }) {
     const [query, setQuery] = useState('');
     const [projects, setProjects] = useState([]);
@@ -842,6 +844,11 @@ function ConversationSidebar({
                                                 />
                                                 <span className="conv-sidebar-project-name">Docs</span>
                                             </button>
+                                            {cmdBadgeVisible && docsCmdHint ? (
+                                                <span className="conversation-tab-cmd-badge" data-docs-cmd-badge={docsCmdHint} aria-hidden="true">
+                                                    {docsCmdHint}
+                                                </span>
+                                            ) : null}
                                         </div>
                                     </li>
                                 </ul>

@@ -6,6 +6,10 @@ import ModelCapabilityIcons from "./ModelCapabilityIcons.jsx";
 import ModelTooltip from "./ModelTooltip.jsx";
 import { modelContextWindow } from "../utils/modelContextWindow.mjs";
 import ShortcutSettings from './ShortcutSettings.jsx';
+import { useKeymap } from '../shortcuts/store.js';
+import { canonical, isMac } from '../shortcuts/core.mjs';
+import { isConversationNavModifier } from '../utils/navModifiers.js';
+import { hasVisibleAriaModal } from '../lib/escClaimRegistry.js';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowUpDown,
@@ -725,6 +729,33 @@ export default function SettingsTab({
   ]);
 
   const [oauthProvider, setOAuthProvider] = useState("");
+  const { getBinding: getShortcutBinding } = useKeymap();
+  const [cmdHeld, setCmdHeld] = useState(false);
+  useEffect(() => {
+    if (!isMac()) return undefined;
+    const sync = (e) => setCmdHeld(!hasVisibleAriaModal() && isConversationNavModifier(e) && !e.shiftKey);
+    const clear = () => setCmdHeld(false);
+    const onVisibility = () => { if (document.hidden) clear(); };
+    window.addEventListener("keydown", sync);
+    window.addEventListener("keyup", sync);
+    window.addEventListener("blur", clear);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("keydown", sync);
+      window.removeEventListener("keyup", sync);
+      window.removeEventListener("blur", clear);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+  const executorCmdHint = useMemo(() => {
+    if (!isMac()) return "";
+    const b = getShortcutBinding("settings.executor.open");
+    try {
+      return b && canonical(b, true) === "Meta+escape" ? "Esc" : "";
+    } catch {
+      return "";
+    }
+  }, [getShortcutBinding]);
 
   return (
     <div className="settings-page">
@@ -765,6 +796,11 @@ export default function SettingsTab({
                   <Monitor size={16} strokeWidth={2} />
                 </span>
                 <span className="settings-sidebar-item-label">Executor</span>
+                {cmdHeld && executorCmdHint ? (
+                  <span className="conversation-tab-cmd-badge" data-executor-cmd-badge={executorCmdHint} aria-hidden="true">
+                    {executorCmdHint}
+                  </span>
+                ) : null}
               </button>
             </li>
           </ul>
