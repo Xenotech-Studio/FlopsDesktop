@@ -254,6 +254,17 @@ def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: N
         phase("executing")
         try:
             path.write_bytes(source)
+            if proxy:
+                # curl looks here before the user's normal config directories.
+                # Use an actual config file so lookup doesn't fall through.
+                # This applies to curl's automatic config, including absolute
+                # curl paths, rather than intercepting explicit script flags.
+                curl_home = path.parent / "curl-config"
+                curl_home.mkdir(mode=0o700)
+                names = (".curlrc", "_curlrc") if windows else (".curlrc",)
+                for name in names:
+                    (curl_home / name).write_text('noproxy = ""\n', encoding="ascii")
+                env["CURL_HOME"] = str(curl_home)
             if windows:
                 entry = _windows_proxy_bootstrap(path.parent) if proxy else path
                 argv = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(entry)]

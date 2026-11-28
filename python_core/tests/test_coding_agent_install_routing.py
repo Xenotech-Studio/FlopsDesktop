@@ -35,7 +35,11 @@ def test_explicit_proxy_cleans_bypass_and_preserves_other_environment(monkeypatc
             assert argv[-1] in (installer.AGENTS["claude"]["install_windows_url"],
                                 installer.AGENTS["claude"]["install_unix_url"])
             Path(argv[argv.index("--output") + 1]).write_text("fixture script")
-        elif platform == "win32":
+        else:
+            curl_home = Path(env["CURL_HOME"])
+            assert (curl_home / ".curlrc").read_text() == 'noproxy = ""\n'
+        if argv[0] == "powershell":
+            assert (curl_home / "_curlrc").read_text() == 'noproxy = ""\n'
             bootstrap = Path(argv[-1]).read_text()
             assert "[System.Net.WebRequest]::DefaultWebProxy = $proxy" in bootstrap
             assert "$uri, $false" in bootstrap
@@ -47,6 +51,31 @@ def test_explicit_proxy_cleans_bypass_and_preserves_other_environment(monkeypatc
     assert installer._run_install("claude", "proxy.fixture:8080") == 0
     assert calls == [curl, "powershell" if platform == "win32" else "/bin/bash"]
     assert installer._install_env("claude", None)["NO_PROXY"] == "*"
+
+
+def test_inherited_install_keeps_user_curl_configuration(monkeypatch, tmp_path):
+    monkeypatch.setenv("CURL_HOME", str(tmp_path))
+    monkeypatch.setenv("NO_PROXY", "*")
+    config = tmp_path / ".curlrc"
+    config.write_text('noproxy="*"\n')
+
+    def assert_inherited(env):
+        assert env["CURL_HOME"] == str(tmp_path)
+        assert env["NO_PROXY"] == "*"
+
+    def download(_url, _path, env, explicit_proxy):
+        assert not explicit_proxy
+        assert_inherited(env)
+        return b"fixture script"
+
+    def run(_argv, *, env, **_kwargs):
+        assert_inherited(env)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(installer, "_download_installer", download)
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    assert installer._run_install("claude", None) == 0
+    assert config.read_text() == 'noproxy="*"\n'
 
 
 @pytest.mark.skipif(os.name == "nt" or not shutil.which("curl"), reason="Unix curl fixture")
@@ -171,7 +200,9 @@ def test_delivered_or_unknown_install_is_never_retried(cli_fixture, monkeypatch,
 
 @pytest.mark.skipif(os.name == "nt" or not shutil.which("curl") or not shutil.which("openssl"),
                     reason="Unix curl and openssl fixture")
-def test_both_install_stages_traverse_proxy(monkeypatch, tmp_path):
+@pytest.mark.parametrize("config_location", [None, "HOME", "XDG_CONFIG_HOME", "CURL_HOME"])
+@pytest.mark.parametrize("reject_payload", [False, True])
+def test_both_install_stages_traverse_proxy(monkeypatch, tmp_path, config_location, reject_payload):
     import ssl
 
     cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
@@ -186,8 +217,18 @@ def test_both_install_stages_traverse_proxy(monkeypatch, tmp_path):
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv("no_proxy", "localhost")
     monkeypatch.setenv("CURL_CA_BUNDLE", str(cert))
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("BASH_ENV", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name in ("XDG_CONFIG_HOME", "CURL_HOME", "BASH_ENV"):
+        monkeypatch.delenv(name, raising=False)
+    if config_location:
+        config_dir = home if config_location == "HOME" else tmp_path / config_location
+        config_dir.mkdir(exist_ok=True)
+        monkeypatch.setenv(config_location, str(config_dir))
+        conflict = config_dir / ("curlrc" if config_location == "XDG_CONFIG_HOME" else ".curlrc")
+        conflict.write_text('noproxy="*"\n')
+
     with socket.socket() as proxy, socket.socket() as unproxied:
         for listener in (proxy, unproxied):
             listener.bind(("127.0.0.1", 0))
@@ -200,7 +241,7 @@ def test_both_install_stages_traverse_proxy(monkeypatch, tmp_path):
 
         def respond():
             try:
-                for _ in range(2):
+                for index in range(2):
                     with proxy.accept()[0] as client:
                         client.settimeout(4)
                         with client.makefile("rb", buffering=0) as stream:
@@ -208,6 +249,10 @@ def test_both_install_stages_traverse_proxy(monkeypatch, tmp_path):
                             while stream.readline() not in (b"\r\n", b""):
                                 pass
                         assert request == f"CONNECT {authority} HTTP/1.1".encode()
+                        if index == 1 and reject_payload:
+                            requests.append(b"/payload CONNECT rejected")
+                            client.sendall(b"HTTP/1.1 502 Fixture refused\r\nContent-Length: 0\r\n\r\n")
+                            continue
                         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         with tls.wrap_socket(client, server_side=True) as connection:
                             with connection.makefile("rb") as stream:
@@ -216,20 +261,41 @@ def test_both_install_stages_traverse_proxy(monkeypatch, tmp_path):
                                     pass
                             requests.append(request.split()[1])
                             body = (f'test -z "${{NO_PROXY+x}}${{no_proxy+x}}" || exit 1\n'
-                                    f'curl --disable -fsS {origin}/payload >/dev/null\n').encode() if len(requests) == 1 else b"fixture"
+                                    f'curl -fsS {origin}/payload >/dev/null\n').encode() if len(requests) == 1 else b"fixture"
                             connection.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
                                                + str(len(body)).encode() + b"\r\n\r\n" + body)
             except Exception as exc:
                 fixture_errors.append(exc)
 
+        direct_hits = []
+        done = threading.Event()
+        unproxied.settimeout(0.1)
+
+        def watch_direct():
+            while not done.is_set():
+                try:
+                    with unproxied.accept()[0]:
+                        direct_hits.append(True)
+                        break
+                except TimeoutError:
+                    continue
+
+        watcher = threading.Thread(target=watch_direct)
+        watcher.start()
         thread = threading.Thread(target=respond)
         thread.start()
         try:
-            assert installer._run_install("claude", f"127.0.0.1:{proxy.getsockname()[1]}") == 0
+            result = installer._run_install("claude", f"127.0.0.1:{proxy.getsockname()[1]}")
         finally:
+            done.set()
             thread.join(9)
+            watcher.join(1)
+        assert not direct_hits
         assert not fixture_errors
-        assert requests == [b"/install", b"/payload"]
+        assert requests == [b"/install", b"/payload CONNECT rejected" if reject_payload else b"/payload"]
+        assert (result != 0) == reject_payload
+        if config_location:
+            assert conflict.read_text() == 'noproxy="*"\n'
         unproxied.setblocking(False)
         with pytest.raises(BlockingIOError):
             unproxied.accept()
