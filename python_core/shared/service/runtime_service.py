@@ -5433,9 +5433,15 @@ class RuntimeService:
         proc = None
         reader = None
         try:
-            _, managed_command = self._coding_command(kind, str(cwd_path), command)
+            policy, managed_command = self._coding_command(kind, str(cwd_path), command)
+            env = _claude_agent_env() if kind == "claude" else dict(os.environ)
+            if kind == "agy" and policy is None:
+                try:
+                    env = _agy_agent_env({}, self._ensure_member_proxy)
+                except RuntimeErrorResponse:
+                    return {**base, "discovery_error": "agy_proxy_unavailable"}
             proc, reader, _holder = run_via_user_shell(
-                managed_command, str(cwd_path), env=_claude_agent_env() if kind == "claude" else dict(os.environ),
+                managed_command, str(cwd_path), env=env,
                 log_command=command,
                 stream_sender=sink, stop_event=stop, retain_output=False, pipe_encoding="utf-8",
             )

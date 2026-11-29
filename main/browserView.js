@@ -1104,11 +1104,13 @@ function recordPresentation(gkey, event, extra = {}) {
   const ui = uiPresentationState.get(key) || {};
   const childViews = [];
   try {
-    const pageByView = new Map([...windows.values()].map(win => [win.view, win.id]));
+    const pageByView = new Map([...windows.values()].map(win => [win.view, win]));
     for (const view of host?.contentView?.children || []) {
+      const page = pageByView.get(view);
       childViews.push({
-        kind: pageByView.has(view) ? 'page' : 'aux',
-        wid: pageByView.get(view) || null,
+        kind: page ? 'page' : 'aux',
+        wid: page?.id || null,
+        sharedId: page?.sharedTabId || null,
         visible: typeof view.getVisible === 'function' ? view.getVisible() : false,
         bounds: typeof view.getBounds === 'function' ? view.getBounds() : null,
       });
@@ -8327,8 +8329,26 @@ async function runCommand(command, a, gkey, ctx) {
       const tabId = String(a.sharedTabId || "").trim();
       const instanceId = normalizeObjectId(a.instanceId);
       const generation = Number(a.generation || 0);
+      // Older servers omitted this field and always intended foreground
+      // materialization. New servers mark background claims and canonical
+      // fanout so an asynchronous relay cannot steal presentation.
+      const activate = a.activate !== false;
+      const claimMutationId = String(a.claimMutationId || "").trim();
       if (!tabId || !instanceId || !generation) return { ok: false, error: "sharedtab.open requires identity" };
-      const existing = [...windows.values()].find((w) => w.sharedTabId === tabId);
+      let existing = [...windows.values()].find((w) => w.sharedTabId === tabId);
+      // The relay and HTTP response are independent. If the relay wins, adopt
+      // the native popup awaiting this exact idempotent mutation instead of
+      // creating a second WebContentsView from the server instance id.
+      if (!existing && claimMutationId) {
+        existing = [...windows.values()].find((w) =>
+          w._awaitingSharedClaim && w._sharedClaimMutationId === claimMutationId &&
+          groupKeyOf(w.ownerConversationId) === gkey);
+        if (existing) {
+          existing.sharedTabId = tabId;
+          existing.sharedGeneration = generation;
+          existing.instanceId = String(a.instanceId || "");
+        }
+      }
       if (existing) {
         if (Number(existing.sharedGeneration || 0) !== generation) return { ok: false, error: "stale shared-tab generation" };
         // Canonical fanout is programmatic: it deliberately has no gesture
@@ -8345,7 +8365,7 @@ async function runCommand(command, a, gkey, ctx) {
           clearSharedGestureBudget(existing);
           void requestNavigation(existing, targetUrl);
         }
-        attachWindowToConv(gkey, existing.id, { active: true, origin: ctx.origin });
+        attachWindowToConv(gkey, existing.id, { active: activate, origin: ctx.origin });
         broadcastConvState(gkey);
         return { ok: true, id: existing.id, ...convWindowsPayload(conv) };
       }
@@ -8357,7 +8377,7 @@ async function runCommand(command, a, gkey, ctx) {
         ownerConvId: String(a.ownerConversationId || gkey), url: String(gate.canonicalUrl || a.url || HOME_URL),
         sharedTabId: tabId, sharedGeneration: generation, instanceId: String(a.instanceId || ""),
       });
-      attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
+      attachWindowToConv(gkey, win.id, { active: activate, origin: ctx.origin });
       broadcastConvState(gkey);
       return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }

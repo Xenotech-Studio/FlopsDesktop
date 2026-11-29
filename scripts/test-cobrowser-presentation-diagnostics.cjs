@@ -37,6 +37,18 @@ function fixture() {
 }
 
 async function main() {
+  const childIdentity = fixture();
+  childIdentity.logger.logView('layout-state', { childViews: [{
+    kind: 'page', wid: 'raw-window-secret', sharedId: 'raw-shared-secret',
+    visible: false, bounds: { x: -20000, y: -20000, width: 800, height: 600 },
+  }] });
+  await childIdentity.logger.flush();
+  const childRow = childIdentity.writes.join('').trim().split('\n').map(JSON.parse)
+    .find(row => row.event === 'layout-state');
+  assert.match(childRow.childViews[0].id, /^w\d+$/);
+  assert.match(childRow.childViews[0].sharedId, /^s\d+$/);
+  assert.equal(childIdentity.writes.join('').includes('raw-shared-secret'), false);
+
   const expiry = fixture();
   const expiryTimer = expiry.timers.find(timer => timer.delay === DURATION_MS);
   assert.ok(expiryTimer, '15-minute expiry is armed');

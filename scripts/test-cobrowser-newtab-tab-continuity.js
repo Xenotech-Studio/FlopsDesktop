@@ -80,7 +80,7 @@ async function verifyPresentationDiagnostics(expectEnabled) {
     'pointerDown', 'disposition', 'inputType', 'key', 'origin',
     'bounds', 'before', 'childViews',
   ]);
-  const childLevel = new Set(['order', 'kind', 'id', 'visible', 'bounds']);
+  const childLevel = new Set(['order', 'kind', 'id', 'sharedId', 'visible', 'bounds']);
   for (const row of rows) {
     assert.ok(Object.keys(row).every(key => topLevel.has(key)), `diagnostic field whitelist: ${Object.keys(row)}`);
     assert.match(row.at, /^\d{4}-\d\d-\d\dT/);
@@ -105,6 +105,10 @@ async function verifyPresentationDiagnostics(expectEnabled) {
   assert.ok(rows.some(row => row.event === 'ui-state' && row.uiActiveWindowId), 'renderer active state is recorded');
   assert.ok(rows.some(row => row.childViews?.some(child => child.kind === 'page' && child.bounds && typeof child.visible === 'boolean')),
     'native child order, bounds and visibility are recorded');
+  if (process.env.PROBE_V2_CLIENT) {
+    assert.ok(rows.some(row => row.childViews?.some(child => child.kind === 'page' && child.sharedId)),
+      'native page rows include a session-local shared identity mapping');
+  }
 }
 app.whenReady().then(async () => {
   if (process.env.PROBE_V2_BASE) {
