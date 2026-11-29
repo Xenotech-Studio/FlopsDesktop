@@ -84,6 +84,8 @@ function createCobrowserViewLog(options = {}) {
       if (kind) item.kind = kind;
       const id = shortId('w', row?.wid);
       if (id) item.id = id;
+      const sharedId = shortId('s', row?.sharedId);
+      if (sharedId) item.sharedId = sharedId;
       if (typeof row?.visible === 'boolean') item.visible = row.visible;
       const bounds = rect(row?.bounds);
       if (bounds) item.bounds = bounds;

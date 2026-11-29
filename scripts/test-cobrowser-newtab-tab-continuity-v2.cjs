@@ -29,13 +29,14 @@ let laggedPopupSelection = null;
 const bodyOf = async req => { let raw = ''; for await (const chunk of req) raw += chunk; return raw ? JSON.parse(raw) : {}; };
 const notify = event => { for (const queue of inbox.values()) queue.push(event); };
 const instance = device => ({ device_id: device, instance_id: `${device}-${(++instanceSeq).toString(16).padStart(24, '0')}` });
-const pushOpen = device => {
+const pushOpen = (device, { activate = false, claimMutationId = '' } = {}) => {
   const row = tab?.instances?.find(item => item.device_id === device);
   if (!row) return;
   commands.get(device).push({ command: 'sharedtab.open', args: {
     sharedTabId: tab.shared_tab_id, generation: tab.generation,
     instanceId: row.instance_id,
     ownerConversationId: conversationId, url: tab.canonical_url,
+    activate, claimMutationId: claimMutationId || undefined,
   } });
 };
 
@@ -119,6 +120,16 @@ const server = http.createServer(async (req, res) => {
         canonical_url: body.url, canonical_revision: 1, instances: [instance(body.device_id)] };
       backgroundTabs.push(backgroundTab);
       opened = backgroundTab;
+      // Force the production race observed on macOS: the independent relay is
+      // handled before the `/open` response labels the native popup.
+      const row = opened.instances.find(item => item.device_id === body.device_id);
+      commands.get(body.device_id).push({ command: 'sharedtab.open', args: {
+        sharedTabId: opened.shared_tab_id, generation: opened.generation,
+        instanceId: row.instance_id, ownerConversationId: conversationId,
+        url: opened.canonical_url, activate: false,
+        claimMutationId: body.mutation_id,
+      } });
+      await new Promise(resolve => setTimeout(resolve, 250));
     } else {
       assert.equal(body.url, `${base}/popup-blue`, 'popup claim preserves the actual target URL');
       if (rejectFirstPopupClaim) {
@@ -172,7 +183,7 @@ const server = http.createServer(async (req, res) => {
     if (!tab.instances.some(row => row.device_id === body.device_id)) {
       tab = { ...tab, instances: [...tab.instances, instance(body.device_id)] };
     }
-    pushOpen(body.device_id);
+    pushOpen(body.device_id, { activate: true });
     data = { ok: true, shared_tab: tab };
     notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
   } else if (url.pathname === '/api/cobrowser/shared_tabs/instances/close') {
