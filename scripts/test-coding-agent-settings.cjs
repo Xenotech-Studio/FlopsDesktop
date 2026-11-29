@@ -248,7 +248,7 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     await resolve({ state: "unknown" });
     assert.match(modal().textContent, /无法确认 AGY 登录状态/);
     assert.equal(button("登录 AGY"), undefined);
-    assert.equal(button("打开 AGY 终端").disabled, false);
+    assert.equal(button("登录或切换 AGY 账号").disabled, false);
 
     await check();
     await resolve({ state: "unknown", reason: "probe_cooldown" });
@@ -272,17 +272,26 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     await act(async () => button("登录 AGY").click());
     await act(async () => modal().querySelector("[data-login-finish]").click());
     assert.equal(requests.length, 1);
-    await resolve({ state: "logged_in", reason: "session_list_succeeded",
+    await resolve({ state: "unknown", reason: "session_list_succeeded",
       diagnostics: { stage: "session_list", elapsed_ms: 42, response: "private-session" } });
-    assert.match(modal().textContent, /已返回会话列表/);
+    assert.match(modal().textContent, /AGY 可访问会话，登录有效性未验证/);
+    assert.doesNotMatch(modal().textContent, /无法确认 AGY 登录状态/);
+    assert.equal(button("登录或切换 AGY 账号").disabled, false);
     assert.match(modal().textContent, /42 毫秒/);
     assert.doesNotMatch(modal().textContent, /private-session|AGY 已登录/);
+    await act(async () => button("登录或切换 AGY 账号").click());
+    await act(async () => modal().querySelector("[data-login-finish]").click());
+    await resolve({ state: "unknown", reason: "network_failure", diagnostics: { network_cause: "proxy" } });
+    assert.match(modal().textContent, /代理连接或认证错误/);
+    await check();
+    await resolve({ state: "unknown", reason: "network_failure" });
+    assert.match(modal().textContent, /网络连接错误/);
     await check();
     await resolve({ state: "unknown", reason: "timeout",
       diagnostics: { stage: "initialize", elapsed_ms: 5000 } });
     assert.match(modal().textContent, /响应超时.*握手阶段/);
     await check();
-    await resolve({ state: "unknown", reason: "private-response",
+    await resolve({ state: "logged_in", reason: "private-response",
       diagnostics: { stage: "private-stage", elapsed_ms: "private-duration" } });
     assert.doesNotMatch(modal().textContent, /private-/);
     assert.match(modal().textContent, /无法确认 AGY 登录状态/);

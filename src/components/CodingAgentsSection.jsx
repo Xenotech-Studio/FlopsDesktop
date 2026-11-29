@@ -44,14 +44,14 @@ const loginCommands = { codex: "codex login", claude: "claude", cursor: "cursor-
 const loginStatusLabels = {
   checking: "正在检查 AGY 登录状态…",
   logged_out: "AGY 未登录。",
+  session_available: "AGY 可访问会话，登录有效性未验证。",
   unknown: "无法确认 AGY 登录状态。",
 };
 
 const loginReasonLabels = {
-  session_list_succeeded: "AGY 已返回会话列表。该接口只查询会话。",
   timeout: "AGY 响应超时。",
   cancelled: "检查已取消。",
-  network_failure: "AGY 诊断发现网络或代理错误。",
+  network_failure: "AGY 检查遇到网络连接错误。",
   launch_failed: "无法启动 AGY 检查进程。",
   process_closed: "AGY 在返回结果前关闭了连接。",
   process_failed: "AGY 检查进程异常退出。",
@@ -78,10 +78,16 @@ const loginStageLabels = {
 };
 
 function readLoginStatus(value) {
-  const state = value?.state === "logged_out" ? "logged_out" : "unknown";
-  const reason = state === "unknown" && Object.hasOwn(loginReasonLabels, value?.reason)
+  let state = "unknown";
+  if (value?.state === "logged_out") state = "logged_out";
+  if (value?.state === "unknown" && value.reason === "session_list_succeeded") state = "session_available";
+  let reason = state === "unknown" && Object.hasOwn(loginReasonLabels, value?.reason)
     ? loginReasonLabels[value.reason]
     : "";
+  if (state === "unknown" && value?.reason === "network_failure") {
+    if (value.diagnostics?.network_cause === "proxy") reason = "AGY 检查遇到代理连接或认证错误。";
+    if (value.diagnostics?.network_cause === "auth_service") reason = "AGY 报告认证服务异常。";
+  }
   const { stage, elapsed_ms: elapsed } = value?.diagnostics ?? {};
   const timing = Object.hasOwn(loginStageLabels, stage)
     && Number.isSafeInteger(elapsed) && elapsed >= 0
@@ -348,17 +354,17 @@ function CodingAgentRow({ api, item }) {
             </button>}
             <button type="button" className="coding-agent-button coding-agent-secondary" disabled={loading || saving}
               onClick={() => { setStatus(""); setRefresh(value => value + 1); }}>刷新配置</button>
-            {isAgy && loginStatus.state === "unknown" &&
+            {isAgy && ["unknown", "session_available"].includes(loginStatus.state) &&
               <button type="button" className="coding-agent-button coding-agent-secondary"
                 disabled={saving} onClick={() => void checkLogin()}>重查登录状态</button>}
             {supportsLogin && loginStatus.state !== "checking" &&
               <button type="button" className="coding-agent-button coding-agent-primary"
               disabled={!config || loading || dirty || saving || config.effective_mode === "blocked"}
               onClick={() => { setStatus(""); setError(""); setInteractiveLogin(true); }}>
-                {loginStatus.state === "logged_out" ? "登录 AGY" : "打开 AGY 终端"}
+                {loginStatus.state === "logged_out" ? "登录 AGY" : "登录或切换 AGY 账号"}
               </button>}
           </div>
-          {supportsLogin && loginStatus.state === "logged_out" && dirty && <p className="executor-hint-line">保存所选代理后即可登录。</p>}
+          {supportsLogin && dirty && <p className="executor-hint-line">保存所选代理后即可登录。</p>}
         </form>
       ) : (
         <div className="coding-agent-flow">

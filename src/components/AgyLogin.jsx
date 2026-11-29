@@ -99,7 +99,7 @@ export default function AgyLogin({ api, onExit }) {
         return;
       }
       loginId.current = id;
-      setStatus("按 AGY 提示选择登录方式。完成后可关闭此窗口。");
+      setStatus("按 AGY 提示登录。若需切换账号，请在 AGY 提示框输入 /logout 并按提示操作。如果 AGY 退出，请重新打开此入口登录。");
       return exchange();
     }).catch(() => fail());
 

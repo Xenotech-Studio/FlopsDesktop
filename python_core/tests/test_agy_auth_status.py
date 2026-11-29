@@ -87,13 +87,15 @@ assert sys.stdin.read() == ""
     assert len(children) == 1 and children[0].poll() is not None
 
 
-@pytest.mark.parametrize(("reply", "diagnostic", "exit_code", "expected"), [
-    (_AUTH_REQUIRED, "credential unavailable", 0, "auth_required"),
-    (_AUTH_REQUIRED, "connectex: connection refused", 0, "network_failure"),
-    (_AUTH_REQUIRED, "credential unavailable", 1, "process_failed"),
-    ({"result": {"sessions": [{"sessionId": "private-session"}]}}, "list success", 0, "session_list_succeeded"),
+@pytest.mark.parametrize(("reply", "diagnostic", "exit_code", "expected", "network_cause"), [
+    (_AUTH_REQUIRED, "credential unavailable", 0, "auth_required", None),
+    (_AUTH_REQUIRED, "connectex: connection refused", 0, "network_failure", None),
+    (_AUTH_REQUIRED, "proxyconnect: connection refused private-proxy", 0, "network_failure", "proxy"),
+    (_AUTH_REQUIRED, "failed to refresh OAuth private-value", 0, "network_failure", "auth_service"),
+    (_AUTH_REQUIRED, "credential unavailable", 1, "process_failed", None),
+    ({"result": {"sessions": [{"sessionId": "private-session"}]}}, "list success", 0, "session_list_succeeded", None),
 ])
-def test_windows_agy_status_protocol(tmp_path, monkeypatch, reply, diagnostic, exit_code, expected):
+def test_windows_agy_status_protocol(tmp_path, monkeypatch, reply, diagnostic, exit_code, expected, network_cause):
     monkeypatch.setattr(agy_auth_status.sys, "platform", "win32")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     cwd = tmp_path / ".flops" / "agy-auth-probe"
@@ -137,7 +139,8 @@ def test_windows_agy_status_protocol(tmp_path, monkeypatch, reply, diagnostic, e
         assert details["process"] == ("nonzero_exit" if exit_code else "clean_exit")
         for stage in (details, details["initialize"], details["session_list"]):
             assert type(stage["elapsed_ms"]) is int and stage["elapsed_ms"] >= 0
-        assert "private-session" not in str(status)
+        assert details.get("network_cause") == network_cause
+        assert "private-" not in str(status)
         assert not logs[-1].parent.exists()
     assert logs[0] != logs[1]
     assert list(cwd.iterdir()) == []

@@ -17,11 +17,14 @@ from urllib.parse import urlsplit
 from .cli_models import DiscoveryError, MAX_BYTES, Session
 
 
+_PROXY_FAILURE = re.compile(rb"proxyconnect|proxy authentication required", re.I)
 _NETWORK_FAILURE = re.compile(
-    rb"proxyconnect|proxy authentication required|connection (?:refused|reset)|"
+    rb"connection (?:refused|reset)|"
     rb"no such host|temporary failure in name resolution|network is unreachable|"
     rb"i/o timeout|context deadline exceeded|tls handshake|x509:|"
-    rb"certificate verify failed|dial tcp|connectex:|unexpected eof|"
+    rb"certificate verify failed|dial tcp|connectex:|unexpected eof", re.I,
+)
+_AUTH_DIAGNOSTIC_FAILURE = re.compile(
     rb"(?:failed|error)[^\r\n]*(?:oauth|token refresh|loadCodeAssist)", re.I,
 )
 _GATE = b"G"
@@ -168,10 +171,14 @@ def _network_status(log):
         with log.open("rb") as stream:
             data = stream.read(MAX_BYTES + 1)
     except OSError:
-        return "unavailable"
+        return "unavailable", None
+    if _PROXY_FAILURE.search(data):
+        return "failure_detected", "proxy"
     if _NETWORK_FAILURE.search(data):
-        return "failure_detected"
-    return "no_failure_detected" if data and len(data) <= MAX_BYTES else "unavailable"
+        return "failure_detected", None
+    if _AUTH_DIAGNOSTIC_FAILURE.search(data):
+        return "failure_detected", "auth_service"
+    return ("no_failure_detected" if data and len(data) <= MAX_BYTES else "unavailable"), None
 
 
 def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event):
@@ -227,7 +234,9 @@ def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event):
                     details["process"] = "clean_exit" if session.proc.returncode == 0 else "nonzero_exit"
                 except (OSError, subprocess.SubprocessError):
                     details["process"] = "cleanup_failed"
-            details["network"] = _network_status(log)
+            details["network"], network_cause = _network_status(log)
+            if network_cause:
+                details["network_cause"] = network_cause
             if cancelled.is_set() or outcome == "cancelled":
                 reason = "cancelled"
             elif details["process"] == "cleanup_failed":

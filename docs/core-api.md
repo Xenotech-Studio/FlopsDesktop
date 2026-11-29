@@ -145,7 +145,7 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 AGY 使用独立的 `coding_agents.check_agy_login` 查询（无参数），返回 `state`、`reason` 和探测执行时的 `diagnostics`。打开设置、保存代理、安装完成或退出登录终端时自动查询。macOS Core 在系统沙盒内运行限时 ACP 子进程。沙盒只允许写入临时目录，并禁止外部连接及已配置的本机代理端口，保留 AGY 内部需要的回环连接。当前代理设置及用户启动的 AGY 进程照常工作。探测只握手并查询临时工作目录的会话列表。仅 ACP 明确返回 `-32000 Authentication required` 且没有网络失败迹象时返回 `logged_out`。成功列表、超时、网络异常和 CLI 启动失败均返回 `unknown`。未知时可手动打开 AGY 终端。
 
-`diagnostics` 只包含固定枚举和毫秒整数。 `stage` 指最后进入的阶段（`launch`、`initialize` 或 `session_list`），`elapsed_ms` 是整次探测耗时。已执行的 `initialize` 和 `session_list` 各带 `outcome` 与 `elapsed_ms`。 `process` 表示子进程退出情况，`network` 表示临时诊断日志中是否发现失败迹象。Core 不对外返回 ACP 响应正文、会话、日志原文、账号或凭据。例如 `reason: session_list_succeeded` 表示列表成功，`state` 仍为 `unknown`。
+`diagnostics` 只包含固定枚举和毫秒整数。 `stage` 指最后进入的阶段（`launch`、`initialize` 或 `session_list`），`elapsed_ms` 是整次探测耗时。已执行的 `initialize` 和 `session_list` 各带 `outcome` 与 `elapsed_ms`。 `process` 表示子进程退出情况，`network` 表示临时诊断日志中是否发现失败迹象。Core 不对外返回 ACP 响应正文、会话、日志原文、账号或凭据。诊断可附带 `network_cause: proxy` 或 `network_cause: auth_service`，分别表示明确的代理错误及认证服务异常迹象，顶层原因仍为 `network_failure`。例如 `reason: session_list_succeeded` 表示 AGY 可访问会话，`state` 仍为 `unknown`，因为列表成功无法验证账号登录。桌面设置在这种情况下单独显示会话可访问，并提供登录或切换账号的入口。
 
 Windows Core 使用当前用户权限和已保存的代理档位运行同样的 ACP 查询。查询复用专用空目录，不打开用户项目。AGY 可能按正常启动流程初始化配置、更新日志或缓存。Core 只读取临时诊断日志中的网络故障信号，不读取凭据文件或发送提示。查询在单独的 Windows Job 中运行，超时或取消时仅清理本次启动的进程。Core 一次只运行一个探测，通常至少间隔 30 秒，主动登录结束后可立即复查。
 
