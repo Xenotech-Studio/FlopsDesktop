@@ -553,3 +553,23 @@ def test_agy_member_bridge_does_not_probe_or_gate_version(settings, monkeypatch)
     assert error.value.code == "bridge_unavailable"
     monkeypatch.setattr(coding_agents, "websocket", None)
     assert service.get_config("agy")["bridge_unsupported_reason"] == "transport"
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_agy_login_status_is_unknown_without_a_read_only_probe(settings, monkeypatch, platform):
+    service = coding_agents.CodingAgents(lambda: [], lambda: None)
+    service.settings = settings
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(coding_agents, "websocket", object())
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: sys.executable))
+    monkeypatch.setattr(coding_agents.subprocess, "run", lambda *a, **k: pytest.fail("status must not launch AGY"))
+    path = settings.read("agy").path
+    path.parent.mkdir(parents=True)
+    credentials = path.parent / "oauth_creds.json"
+    credentials.write_text('{"access_token":"fixture-secret"}')
+    before = credentials.read_bytes()
+    reply = service.handle({"op": "coding_agents.get_config", "agent_id": "agy"})
+    assert reply["login_status"] == {"state": "unknown", "reason": "read_only_check_unavailable"}
+    assert "fixture-secret" not in repr(reply)
+    assert credentials.read_bytes() == before
+    assert not path.exists()

@@ -275,6 +275,8 @@ class CodingAgents:
             except AgentConfigError as exc:
                 conflicts.append(exc.code)
                 effective = "blocked"
+        # AGY's ACP startup writes application data. A credentials file, an
+        # ACP handshake, and a CLI exit code cannot establish login status.
         return {"agent_id": agent, "configured_mode": snapshot.mode, "effective_mode": effective,
                 "display_mode": display_mode, "config_file": str(snapshot.path), "revision": snapshot.revision, "proxy_url": url,
                 "has_http_proxy": bool(values), "conflicts": conflicts, "supported_modes": modes,
@@ -286,7 +288,9 @@ class CodingAgents:
                 if supports_member else None,
                 "bridge_state": ("unknown" if eligibility in ("unknown", "signed_out") else
                                  "configured" if configured else "unconfigured"),
-                "applies_to": "new_processes"}
+                "applies_to": "new_processes",
+                **({"login_status": {"state": "unknown", "reason": "read_only_check_unavailable"}}
+                   if agent == "agy" else {})}
 
     def update_config(self, req):
         agent, mode = req["agent_id"], req.get("mode")

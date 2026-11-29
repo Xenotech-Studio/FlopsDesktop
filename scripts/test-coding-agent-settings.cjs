@@ -14,7 +14,8 @@ function loadPanel() {
   component.paths = module.paths;
   const originalRequire = component.require.bind(component);
   component.require = name => {
-    if (name === "./AgyLogin") return () => React.createElement("div", { "data-login": "agy" });
+    if (name === "./AgyLogin") return ({ onExit }) =>
+      React.createElement("button", { "data-login-finish": "agy", onClick: onExit }, "测试终端退出");
     if (name === "../lib/browserOcclusionRegistry") return { useBrowserOcclusionClaim: () => {} };
     return originalRequire(name);
   };
@@ -144,9 +145,9 @@ test("four independent agent rows cover eligibility, saving and installation", a
     assert.match(row("agy").textContent, /正在下载/);
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 550)); completeInstall(); });
     assert.match(row("agy").textContent, /已安装.*安装完成/);
-    assert.match(row("agy").querySelector("dialog").textContent, /第 2 步.*Core 无法确认/);
-    await click("agy", "继续配置代理");
-    assert.match(row("agy").querySelector("dialog").textContent, /第 3 步/);
+    assert.match(row("agy").querySelector("dialog").textContent, /无法确认 AGY 登录状态/);
+    assert.ok(button("agy", "重查登录状态"));
+    assert.equal(button("agy", "登录 AGY"), undefined);
     const member = segment("agy", "会员桥接");
     assert.equal(member.disabled, false);
     assert.equal(member.hasAttribute("aria-describedby"), false);
@@ -203,6 +204,70 @@ test("configuration reads distinguish loading, failure, unknown, and legacy loca
     assert.equal(modal().querySelector('button[type="submit"]').disabled, true);
     await act(async () => modal().querySelector('input:checked').click());
     assert.equal(modal().querySelector('button[type="submit"]').disabled, false);
+  } finally {
+    await act(async () => root.unmount());
+    dom.window.close();
+    delete global.window;
+    delete global.document;
+    delete global.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
+
+test("AGY login UI requires a confirmed signed-out result and checks again after terminal exit", async () => {
+  const dom = new JSDOM("<div id='root'></div>", { url: "http://localhost:4000" });
+  dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  dom.window.HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+    this.dispatchEvent(new dom.window.Event("close"));
+  };
+  global.window = dom.window;
+  global.document = dom.window.document;
+  global.IS_REACT_ACT_ENVIRONMENT = true;
+  const { act } = React;
+  const { createRoot } = require("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  const Panel = loadPanel();
+  const requests = [];
+  const config = { agent_id: "agy", configured_mode: "direct", effective_mode: "direct",
+    supported_modes: ["direct", "local"], eligibility: "ineligible" };
+  const api = {
+    list: async () => reply({ agents: [{ agent_id: "agy", available: true, login_supported: true }] }),
+    getConfig: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
+    login: () => assert.fail("fixture should not start a login process"),
+  };
+  const modal = () => document.querySelector("dialog");
+  const button = label => [...modal().querySelectorAll("button")].find(node => node.textContent === label);
+  const resolve = login_status => act(async () => requests.shift().resolve(reply({ ...config, login_status })));
+  const check = () => act(async () => button("重查登录状态").click());
+  try {
+    await act(async () => root.render(React.createElement(Panel, { api })));
+    await act(async () => document.querySelector('[aria-label="配置 AGY"]').click());
+    assert.match(modal().textContent, /正在检查 AGY 登录状态/);
+    assert.equal(button("登录 AGY"), undefined);
+    await resolve({ state: "unknown", reason: "read_only_check_unavailable" });
+    assert.match(modal().textContent, /无法确认 AGY 登录状态.*只读/);
+    assert.equal(button("登录 AGY"), undefined);
+
+    await check();
+    assert.match(modal().textContent, /正在检查/);
+    await act(async () => requests.shift().reject(new Error("private-network-detail")));
+    assert.match(modal().textContent, /检查失败/);
+    assert.doesNotMatch(modal().textContent, /private-network-detail|AGY 未登录/);
+    assert.equal(button("登录 AGY"), undefined);
+
+    await check();
+    await resolve({ state: "logged_out", account: "private-account" });
+    assert.match(modal().textContent, /AGY 未登录/);
+    assert.doesNotMatch(modal().textContent, /private-account/);
+    await act(async () => button("登录 AGY").click());
+    await act(async () => modal().querySelector("[data-login-finish]").click());
+    assert.equal(requests.length, 1);
+    await resolve({ state: "logged_in" });
+    await act(async () => modal().querySelector("header button").click());
+    assert.equal(button("登录 AGY"), undefined);
+    await resolve({ state: "logged_in" });
+    assert.match(modal().textContent, /AGY 已登录/);
+    assert.equal(button("登录 AGY"), undefined);
   } finally {
     await act(async () => root.unmount());
     dom.window.close();

@@ -20,7 +20,7 @@ function bytesToBase64(bytes) {
   return btoa(String.fromCharCode(...bytes));
 }
 
-export default function AgyLogin({ api }) {
+export default function AgyLogin({ api, onExit }) {
   const terminal = useRef(null);
   const viewport = useRef(null);
   const loginId = useRef(null);
@@ -84,6 +84,7 @@ export default function AgyLogin({ api }) {
       if (reply.exitCode !== null) {
         loginId.current = null;
         setHasBrowser(false);
+        void onExit();
         setStatus(reply.exitCode === 0 ? "AGY 进程已退出。登录状态以 CLI 提示为准。" : "AGY 登录进程已结束。请查看终端提示。");
         return;
       }
@@ -112,7 +113,7 @@ export default function AgyLogin({ api }) {
       loginId.current = null;
       if (id) void api.login("close", { id }).catch(() => {});
     };
-  }, [api]);
+  }, [api, onExit]);
 
   const openSystem = async () => {
     try {

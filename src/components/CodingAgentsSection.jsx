@@ -39,7 +39,23 @@ const agentNames = new Map([
   ["agy", "AGY"],
 ]);
 
-const loginCommands = { codex: "codex login", claude: "claude", cursor: "cursor-agent login", agy: "agy" };
+const loginCommands = { codex: "codex login", claude: "claude", cursor: "cursor-agent login" };
+
+const loginStatusLabels = {
+  checking: "正在检查 AGY 登录状态…",
+  logged_in: "AGY 已登录。",
+  logged_out: "AGY 未登录。",
+  unknown: "无法确认 AGY 登录状态。",
+  error: "AGY 登录状态检查失败，请重查。",
+};
+
+function readLoginStatus(config) {
+  const value = config?.login_status;
+  if (value?.state === "logged_in" || value?.state === "logged_out" || value?.state === "error") {
+    return { state: value.state };
+  }
+  return { state: "unknown", unavailable: value?.reason === "read_only_check_unavailable" };
+}
 
 function CodingAgentRow({ api, item }) {
   const id = useId();
@@ -50,6 +66,9 @@ function CodingAgentRow({ api, item }) {
   useBrowserOcclusionClaim(interactiveLogin);
   const supportsLogin = item.login_supported && typeof api.login === "function";
   const agent = item.agent_id;
+  const isAgy = agent === "agy";
+  const loginCheck = useRef(0);
+  const [loginStatus, setLoginStatus] = useState({ state: "checking" });
   const name = agentNames.get(agent);
   const [availableAfterInstall, setAvailableAfterInstall] = useState(false);
   const installed = item.available || availableAfterInstall;
@@ -74,25 +93,46 @@ function CodingAgentRow({ api, item }) {
     setInput(next.proxy_url || "");
   }, []);
 
+  const checkLogin = useCallback(async () => {
+    const ticket = ++loginCheck.current;
+    setLoginStatus({ state: "checking" });
+    try {
+      const reply = await api.getConfig(agent);
+      if (ticket === loginCheck.current) {
+        setLoginStatus(reply?.ok ? readLoginStatus(reply.result) : { state: "error" });
+      }
+    } catch {
+      if (ticket === loginCheck.current) setLoginStatus({ state: "error" });
+    }
+  }, [api, agent]);
+
+  useEffect(() => () => { loginCheck.current++; }, [api, agent]);
+
   useEffect(() => {
     if (!installed) return;
     let active = true;
+    const ticket = isAgy ? ++loginCheck.current : null;
+    if (isAgy) setLoginStatus({ state: "checking" });
     setLoading(true);
     setReadError("");
     setError("");
     api.getConfig(agent).then(reply => {
       if (!reply?.ok) throw new Error(failure(reply));
-      if (active) adopt(reply.result);
+      if (active) {
+        adopt(reply.result);
+        if (ticket === loginCheck.current) setLoginStatus(readLoginStatus(reply.result));
+      }
     }).catch(err => {
       if (active) {
         setConfig(null);
         setReadError(err.message);
+        if (ticket === loginCheck.current) setLoginStatus({ state: "error" });
       }
     }).finally(() => {
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [api, agent, installed, refresh, adopt]);
+  }, [api, agent, isAgy, installed, refresh, adopt]);
 
   useEffect(() => {
     if (job?.state !== "running" || pollError) return;
@@ -106,7 +146,7 @@ function CodingAgentRow({ api, item }) {
         setJob(next);
         if (next.state === "succeeded") {
           setAvailableAfterInstall(true);
-          setLoginStep(!supportsLogin);
+          setLoginStep(!isAgy);
           setStatus(next.skipped ? "CLI 已安装" : "安装完成");
         } else if (next.state === "failed") {
           installKey.current = null;
@@ -117,7 +157,7 @@ function CodingAgentRow({ api, item }) {
       }
     }, 500);
     return () => { active = false; clearTimeout(timer); };
-  }, [api, job, pollError, supportsLogin]);
+  }, [api, job, pollError, isAgy]);
 
   const options = modeOptions(config, item.label || name);
   const currentMode = currentProxyMode(config);
@@ -139,6 +179,7 @@ function CodingAgentRow({ api, item }) {
       const reply = await api.updateConfig(agent, configRequest(config, mode, input, needsReplacement));
       if (!reply?.ok) throw new Error(failure(reply));
       adopt(reply.result);
+      if (isAgy) void checkLogin();
       setStatus("已保存，新进程将应用此配置。");
     } catch (err) {
       setError(err.message);
@@ -178,17 +219,23 @@ function CodingAgentRow({ api, item }) {
         )}
       </div>
       <button type="button" className="coding-agent-button coding-agent-open"
-        aria-label={installed ? `配置 ${name}` : `设置 ${name}`} onClick={() => dialog.current.showModal()}>
+        aria-label={installed ? `配置 ${name}` : `设置 ${name}`} onClick={() => {
+          dialog.current.showModal();
+          if (isAgy && installed && !loading && loginStatus.state !== "checking") void checkLogin();
+        }}>
         {installed ? <Settings size={15} aria-hidden="true" /> : running ? "查看安装进度" : "开始设置"}
       </button>
       <dialog ref={dialog} className={`coding-agent-dialog${interactiveLogin ? " coding-agent-login-dialog" : ""}`}
-        onClose={() => setInteractiveLogin(false)} aria-labelledby={`${id}-dialog`}>
+        onClose={() => {
+          if (interactiveLogin) void checkLogin();
+          setInteractiveLogin(false);
+        }} aria-labelledby={`${id}-dialog`}>
         <header className="coding-agent-dialog-header">
           <h3 id={`${id}-dialog`}>{interactiveLogin ? "登录 AGY" : installed && !loginStep ? `配置 ${name}` : `设置 ${name}`}</h3>
           <button type="button" className="coding-agent-button coding-agent-icon-button" aria-label={`关闭 ${name} 设置`}
             onClick={() => dialog.current.close()}><X size={16} aria-hidden="true" /></button>
         </header>
-        {interactiveLogin ? <AgyLogin api={api} /> : loginStep ? (
+        {interactiveLogin ? <AgyLogin api={api} onExit={checkLogin} /> : loginStep ? (
           <div className="coding-agent-flow">
             <p className="coding-agent-step">第 2 步 · 登录供应商</p>
             <p>CLI 已可用。请在终端运行 <code>{loginCommands[agent]}</code>，按提示登录或确认已有会话。Core 无法确认供应商登录状态。</p>
@@ -196,7 +243,11 @@ function CodingAgentRow({ api, item }) {
           </div>
         ) : installed ? (
         <form className="coding-agent-settings" onSubmit={save}>
-          {availableAfterInstall && !supportsLogin && <p className="coding-agent-step">第 3 步 · 配置代理</p>}
+          {availableAfterInstall && !isAgy && <p className="coding-agent-step">第 3 步 · 配置代理</p>}
+          {isAgy && <p role="status" className="executor-hint-line">
+            {loginStatusLabels[loginStatus.state]}
+            {loginStatus.unavailable && " 当前 AGY 没有可安全调用的只读状态检查。"}
+          </p>}
           {loading && <p role="status" className="executor-hint-line">正在读取代理配置…</p>}
           {readError && <p role="alert" className="executor-hint-line executor-hint-line--warn coding-agent-feedback">{readError}</p>}
           {config && !loading && (
@@ -261,11 +312,15 @@ function CodingAgentRow({ api, item }) {
             </button>}
             <button type="button" className="coding-agent-button coding-agent-secondary" disabled={loading || saving}
               onClick={() => { setStatus(""); setRefresh(value => value + 1); }}>刷新配置</button>
-            {supportsLogin && <button type="button" className="coding-agent-button coding-agent-primary"
+            {isAgy && ["unknown", "error"].includes(loginStatus.state) &&
+              <button type="button" className="coding-agent-button coding-agent-secondary"
+                disabled={saving} onClick={() => void checkLogin()}>重查登录状态</button>}
+            {supportsLogin && loginStatus.state === "logged_out" &&
+              <button type="button" className="coding-agent-button coding-agent-primary"
               disabled={!config || loading || dirty || saving || config.effective_mode === "blocked"}
               onClick={() => { setStatus(""); setError(""); setInteractiveLogin(true); }}>登录 AGY</button>}
           </div>
-          {supportsLogin && dirty && <p className="executor-hint-line">保存所选代理后即可登录。</p>}
+          {supportsLogin && loginStatus.state === "logged_out" && dirty && <p className="executor-hint-line">保存所选代理后即可登录。</p>}
         </form>
       ) : (
         <div className="coding-agent-flow">
