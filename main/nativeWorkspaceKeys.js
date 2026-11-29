@@ -1,11 +1,12 @@
 'use strict';
 const path = require('node:path');
 
-// Main-process, application-local macOS AppKit key monitor for workspace prefix
-// shortcuts (Command + physical key left of 1, plus held-prefix digits 1-9).
-// Intercepts before AppKit's Symbolic HotKey #27/#220 and Chromium's
-// RenderWidgetHostViewCocoa filter without requesting Accessibility access or
-// affecting any other application.
+// Main-process, application-local macOS key monitor for workspace prefix
+// shortcuts (Command + physical key left of 1, plus held-prefix digits 1-9)
+// and focus-scoped Command+Escape (claiming Symbolic HotKey #260 / Game Overlay
+// strictly while the main window is active & key). Works without Accessibility
+// access, without mutating system shortcut settings, and without affecting any
+// other application.
 function registerNativeWorkspaceKeys({
   app,
   getMainWindow,
@@ -53,17 +54,28 @@ function registerNativeWorkspaceKeys({
     detachCurrentWindow = null;
     if (!available || !win || win.isDestroyed?.()) return;
     windowNumber = addon.setWindow(win.getNativeWindowHandle());
-    const onBlur = () => { addon?.resetPrefix?.(); };
+    const onFocusOrShow = () => { addon?.syncHotKeys?.(); };
+    const onBlurOrHide = () => {
+      addon?.resetPrefix?.();
+      addon?.syncHotKeys?.();
+    };
     const onClosed = () => {
       windowNumber = null;
       addon?.resetPrefix?.();
+      addon?.syncHotKeys?.();
       detachCurrentWindow?.();
       detachCurrentWindow = null;
     };
-    win.on?.('blur', onBlur);
+    win.on?.('focus', onFocusOrShow);
+    win.on?.('show', onFocusOrShow);
+    win.on?.('blur', onBlurOrHide);
+    win.on?.('hide', onBlurOrHide);
     win.once?.('closed', onClosed);
     detachCurrentWindow = () => {
-      win.removeListener?.('blur', onBlur);
+      win.removeListener?.('focus', onFocusOrShow);
+      win.removeListener?.('show', onFocusOrShow);
+      win.removeListener?.('blur', onBlurOrHide);
+      win.removeListener?.('hide', onBlurOrHide);
       win.removeListener?.('closed', onClosed);
     };
   }

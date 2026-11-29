@@ -13,6 +13,7 @@ function setup({ platform = 'darwin', arch = 'arm64', failure = false } = {}) {
   let callback = null;
   let stopped = false;
   let resetCount = 0;
+  let syncCount = 0;
   let attached = false;
   let loadedPath = '';
   const sent = [];
@@ -45,6 +46,7 @@ function setup({ platform = 'darwin', arch = 'arm64', failure = false } = {}) {
         start: (cb) => { callback = cb; return true; },
         setWindow: () => { attached = true; return 42; },
         resetPrefix: () => { resetCount++; },
+        syncHotKeys: () => { syncCount++; },
         stop: () => { stopped = true; },
       };
     },
@@ -59,6 +61,7 @@ function setup({ platform = 'darwin', arch = 'arm64', failure = false } = {}) {
     get loadedPath() { return loadedPath; },
     get stopped() { return stopped; },
     get resetCount() { return resetCount; },
+    get syncCount() { return syncCount; },
     get attached() { return attached; },
   };
 }
@@ -79,27 +82,34 @@ test('routes normalized events only for attached visible main window and resets 
   f.emit({ windowNumber: 99, type: 'keydown', code: 'Backquote', key: '`', metaKey: true });
   assert.equal(f.sent.length, 0);
 
-  // Matching window -> forwarded via browser:navigation-key.
+  // Matching window -> forwarded via browser:navigation-key (including Command+Escape).
   f.emit({ windowNumber: 42, type: 'keydown', code: 'Backquote', key: '`', metaKey: true, shiftKey: false });
   f.emit({ windowNumber: 42, type: 'keydown', code: 'Digit1', key: '1', metaKey: true, shiftKey: false });
   f.emit({ windowNumber: 42, type: 'keyup', code: 'Backquote', key: '`', metaKey: true, shiftKey: false });
+  f.emit({ windowNumber: 42, type: 'keydown', code: 'Escape', key: 'Escape', metaKey: true, shiftKey: false });
   assert.deepEqual(
     f.sent.map((m) => [m.channel, m.data.type, m.data.code, m.data.key, m.data.metaKey]),
     [
       ['browser:navigation-key', 'keydown', 'Backquote', '`', true],
       ['browser:navigation-key', 'keydown', 'Digit1', '1', true],
       ['browser:navigation-key', 'keyup', 'Backquote', '`', true],
+      ['browser:navigation-key', 'keydown', 'Escape', 'Escape', true],
     ],
   );
 
   // Hidden window -> suppressed.
   f.win.isVisible = () => false;
   f.emit({ windowNumber: 42, type: 'keydown', code: 'Backquote', key: '`', metaKey: true });
-  assert.equal(f.sent.length, 3);
+  f.emit({ windowNumber: 42, type: 'keydown', code: 'Escape', key: 'Escape', metaKey: true });
+  assert.equal(f.sent.length, 4);
 
-  // Blur & quit cleanup.
+  // Focus/show/hide/blur/quit lifecycle sync & cleanup.
+  f.winHandlers.focus();
+  f.winHandlers.show();
+  f.winHandlers.hide();
   f.winHandlers.blur();
-  assert.equal(f.resetCount, 1);
+  assert.equal(f.resetCount, 2);
+  assert.equal(f.syncCount, 4);
   f.appHandlers['will-quit']();
   assert.equal(f.stopped, true);
 });

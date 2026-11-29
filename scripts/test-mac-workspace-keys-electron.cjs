@@ -9,7 +9,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { app, BrowserWindow, Menu } = require('electron');
+const { app, BrowserWindow, Menu, globalShortcut } = require('electron');
 const { registerNativeWorkspaceKeys } = require('../main/nativeWorkspaceKeys');
 
 if (process.platform !== 'darwin') {
@@ -37,7 +37,12 @@ function compileTestDriver(tmpDir) {
 
 static NSWindow* g_lastKeyWin = nil;
 static IMP g_origSymHK = nullptr;
+static IMP g_origIsActive = nullptr;
+static bool g_useFakeActive = false;
+static BOOL g_fakeActive = NO;
 static int g_symHKConsumed = 0;
+static CFMachPortRef g_safetyTap = nullptr;
+static CFRunLoopSourceRef g_safetyTapSrc = nullptr;
 
 static NSView* findRWHV(NSView* v) {
   if (!v) return nil;
@@ -55,11 +60,106 @@ static BOOL swiz_symHK(id self, SEL _cmd, NSEvent* ev) {
   return r;
 }
 
+static BOOL swiz_isActive(id self, SEL _cmd) {
+  if (g_useFakeActive) return g_fakeActive;
+  return ((BOOL (*)(id, SEL))g_origIsActive)(self, _cmd);
+}
+
+static CGEventRef SafetyTapCallback(CGEventTapProxy, CGEventType type, CGEventRef event, void*) {
+  if (type == kCGEventKeyDown || type == kCGEventKeyUp) {
+    int64_t targetPid = CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID);
+    if (targetPid == (int64_t)getpid()) return event;
+    int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    CGEventFlags flags = CGEventGetFlags(event);
+    bool hasCmd = (flags & kCGEventFlagMaskCommand) != 0;
+    if (kc == 53 && hasCmd) return NULL; // Never leak synthetic Cmd+Esc to any user app
+    if (kc == 42 && (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) ==
+                    (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) {
+      return NULL;
+    }
+  }
+  return event;
+}
+
 static napi_value Install(napi_env env, napi_callback_info) {
   Class appCls = [NSApp class];
   Method mSym = class_getInstanceMethod(appCls, NSSelectorFromString(@"_handleSymbolicHotKey:"));
   if (mSym) g_origSymHK = method_setImplementation(mSym, (IMP)swiz_symHK);
+  Method mAct = class_getInstanceMethod(appCls, @selector(isActive));
+  if (mAct) g_origIsActive = method_setImplementation(mAct, (IMP)swiz_isActive);
   napi_value u; napi_get_undefined(env, &u); return u;
+}
+
+static napi_value SetFakeAppActive(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  bool active = false;
+  napi_get_value_bool(env, argv[0], &active);
+  g_useFakeActive = true;
+  g_fakeActive = active ? YES : NO;
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:(active ? NSApplicationDidBecomeActiveNotification : NSApplicationDidResignActiveNotification)
+                    object:NSApp];
+  napi_value u; napi_get_undefined(env, &u); return u;
+}
+
+static napi_value InstallSafetyTap(napi_env env, napi_callback_info) {
+  bool ok = false;
+  if (!g_safetyTap) {
+    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    g_safetyTap = CGEventTapCreate(kCGAnnotatedSessionEventTap, kCGTailAppendEventTap,
+                                   kCGEventTapOptionDefault, mask, SafetyTapCallback, nullptr);
+    if (g_safetyTap) {
+      g_safetyTapSrc = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_safetyTap, 0);
+      CFRunLoopAddSource(CFRunLoopGetMain(), g_safetyTapSrc, kCFRunLoopCommonModes);
+      CGEventTapEnable(g_safetyTap, true);
+      ok = true;
+    }
+  } else {
+    ok = true;
+  }
+  napi_value res; napi_get_boolean(env, ok, &res); return res;
+}
+
+static napi_value RemoveSafetyTap(napi_env env, napi_callback_info) {
+  if (g_safetyTap) {
+    CGEventTapEnable(g_safetyTap, false);
+    if (g_safetyTapSrc) {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), g_safetyTapSrc, kCFRunLoopCommonModes);
+      CFRelease(g_safetyTapSrc);
+      g_safetyTapSrc = nullptr;
+    }
+    CFRelease(g_safetyTap);
+    g_safetyTap = nullptr;
+  }
+  napi_value u; napi_get_undefined(env, &u); return u;
+}
+
+static napi_value PostHidKey(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value argv[2];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  uint32_t kc = 53; int64_t flags = 0;
+  napi_get_value_uint32(env, argv[0], &kc);
+  napi_get_value_int64(env, argv[1], &flags);
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  CGEventRef d = CGEventCreateKeyboardEvent(src, (CGKeyCode)kc, true);
+  CGEventSetFlags(d, (CGEventFlags)flags);
+  CGEventRef u = CGEventCreateKeyboardEvent(src, (CGKeyCode)kc, false);
+  CGEventSetFlags(u, (CGEventFlags)flags);
+  CGEventPost(kCGHIDEventTap, d);
+  usleep(20000);
+  CGEventPost(kCGHIDEventTap, u);
+  CFRelease(d); CFRelease(u);
+  if (src) CFRelease(src);
+  napi_value r; napi_get_undefined(env, &r); return r;
+}
+
+static napi_value ProbeCmdEscExclusive(napi_env env, napi_callback_info) {
+  EventHotKeyRef ref = nullptr;
+  OSStatus err = RegisterEventHotKey(kVK_Escape, cmdKey, EventHotKeyID{'PRBE', 99},
+                                     GetApplicationEventTarget(), kEventHotKeyExclusive, &ref);
+  if (err == noErr && ref) UnregisterEventHotKey(ref);
+  napi_value r; napi_create_int32(env, (int32_t)err, &r); return r;
 }
 
 static napi_value SetKeyWindow(napi_env env, napi_callback_info info) {
@@ -120,8 +220,13 @@ static napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor p[] = {
     { "install", 0, Install, 0, 0, 0, napi_default, 0 },
     { "setKeyWindow", 0, SetKeyWindow, 0, 0, 0, napi_default, 0 },
+    { "setFakeAppActive", 0, SetFakeAppActive, 0, 0, 0, napi_default, 0 },
+    { "installSafetyTap", 0, InstallSafetyTap, 0, 0, 0, napi_default, 0 },
+    { "removeSafetyTap", 0, RemoveSafetyTap, 0, 0, 0, napi_default, 0 },
     { "postKey", 0, PostKey, 0, 0, 0, napi_default, 0 },
+    { "postHidKey", 0, PostHidKey, 0, 0, 0, napi_default, 0 },
     { "postFlags", 0, PostFlags, 0, 0, 0, napi_default, 0 },
+    { "probeCmdEscExclusive", 0, ProbeCmdEscExclusive, 0, 0, 0, napi_default, 0 },
     { "resetAndGetSymHK", 0, ResetAndGetSymHK, 0, 0, 0, napi_default, 0 },
   };
   napi_define_properties(env, exports, sizeof(p)/sizeof(p[0]), p);
@@ -189,6 +294,7 @@ app.whenReady().then(async () => {
         window.__state = {
           sidebarOpen: false,
           sidebarToggles: 0,
+          executorOpens: 0,
           projectsSelected: [],
           chatTabsSelected: [],
           rawDomKeys: [],
@@ -196,6 +302,9 @@ app.whenReady().then(async () => {
         const getBinding = (id) => defaultBindingFor(actions.find(a => a.id === id) || {}, true);
         const dispatcher = createDispatcher({ getBinding, mac: true });
         dispatcher.pushScope('chat');
+        dispatcher.register('settings.executor.open', () => {
+          window.__state.executorOpens++;
+        });
         let consumed = false;
         let held = false;
 
@@ -405,7 +514,150 @@ app.whenReady().then(async () => {
     assert.deepEqual(st.chatTabsSelected, [1], 'Cmd+1 after blur/resignKey must act as chat tab 1');
     assert.equal(st.sidebarToggles, 5, 'blur/resignKey must NOT toggle sidebar');
 
+    // 10. Focus-scoped Command+Escape (Symbolic HotKey #260 / Game Overlay) via real WindowServer.
+    //     Uses offscreen showInactive() + test-driver isActive swizzle (never steals user focus)
+    //     and a kCGAnnotatedSessionEventTap safety net so synthetic HID events never leak.
+    //     If another live app (e.g. the user's active FlopsDesktop window) already holds Cmd+Esc
+    //     exclusively, skip posting HID Cmd+Esc so we never interact with the user's window.
+    const nativeAddon = require(path.join(__dirname, '../native/mac-workspace-keys/bin', process.arch, 'workspace_key_monitor.node'));
+    let cmdEscHidVerified = false;
+    let externalCmdEscExclusiveHolder = false;
+    let gsBeforeFired = 0;
+    let gsAfterFired = 0;
+    const gsCtrlAccel = 'Command+Control+Option+Shift+\\';
+    const safetyTapOk = driver.installSafetyTap();
+    try {
+      // Inactive app -> our process MUST NOT hold Cmd+Esc hotkey.
+      driver.setFakeAppActive(false);
+      await wait(40);
+      assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), false, 'inactive app must NOT hold Cmd+Esc hotkey');
+      const initialProbe = driver.probeCmdEscExclusive();
+      externalCmdEscExclusiveHolder = initialProbe === -9878;
+
+      if (!externalCmdEscExclusiveHolder) {
+        assert.equal(initialProbe, 0, 'inactive app must NOT hold Cmd+Esc exclusive hotkey in WindowServer');
+        if (safetyTapOk) {
+          driver.postHidKey(53, CMD);
+          await wait(160);
+          st = await getState();
+          assert.equal(st.executorOpens, 0, 'Cmd+Esc while app inactive must NOT trigger Executor');
+        }
+
+        // Active app + visible key mainWin -> exclusive Cmd+Esc IS held.
+        mainWin.showInactive();
+        driver.setKeyWindow(mainWin.getNativeWindowHandle());
+        driver.setFakeAppActive(true);
+        await wait(60);
+        assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), true, 'active key mainWin must hold Cmd+Esc hotkey');
+        assert.equal(driver.probeCmdEscExclusive(), -9878, 'active key mainWin must hold Cmd+Esc exclusive hotkey');
+
+        if (safetyTapOk) {
+          // Real HID Cmd+Esc goes through WindowServer -> Carbon handler -> browser:navigation-key -> settings.executor.open (once!).
+          driver.postHidKey(53, CMD);
+          await wait(180);
+          st = await getState();
+          assert.equal(st.executorOpens, 1, 'Cmd+Esc while active+key must open Executor exactly once via WindowServer');
+
+          // Non-matching modifiers (Cmd+Shift+Esc) must NOT trigger Cmd+Esc handler.
+          driver.postHidKey(53, CMD | SHIFT);
+          await wait(140);
+          st = await getState();
+          assert.equal(st.executorOpens, 1, 'Cmd+Shift+Esc must NOT trigger settings.executor.open');
+
+          // Switching key window to otherWin immediately releases Cmd+Esc exclusive hotkey.
+          driver.setKeyWindow(otherWin.getNativeWindowHandle());
+          await wait(50);
+          assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), false, 'resignKey must immediately release Cmd+Esc hotkey');
+          assert.equal(driver.probeCmdEscExclusive(), 0, 'resignKey must immediately release Cmd+Esc hotkey in WindowServer');
+          driver.postHidKey(53, CMD);
+          await wait(160);
+          st = await getState();
+          assert.equal(st.executorOpens, 1, 'Cmd+Esc while another window is key must NOT open Executor');
+
+          // Returning focus to mainWin re-acquires Cmd+Esc cleanly.
+          driver.setKeyWindow(mainWin.getNativeWindowHandle());
+          await wait(50);
+          assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), true, 'becomeKey on mainWin must re-acquire Cmd+Esc hotkey');
+          assert.equal(driver.probeCmdEscExclusive(), -9878, 'becomeKey on mainWin must re-acquire Cmd+Esc hotkey');
+          driver.postHidKey(53, CMD);
+          await wait(180);
+          st = await getState();
+          assert.equal(st.executorOpens, 2, 'Cmd+Esc after returning to mainWin must open Executor again');
+
+          // Hiding mainWin (e.g. close-to-tray) immediately releases Cmd+Esc.
+          mainWin.hide();
+          await wait(50);
+          assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), false, 'hide() must immediately release Cmd+Esc hotkey');
+          assert.equal(driver.probeCmdEscExclusive(), 0, 'hide() must immediately release Cmd+Esc hotkey');
+          driver.postHidKey(53, CMD);
+          await wait(160);
+          st = await getState();
+          assert.equal(st.executorOpens, 2, 'Cmd+Esc while mainWin hidden must NOT open Executor');
+
+          // Showing again + resignActive immediately releases Cmd+Esc.
+          mainWin.showInactive();
+          driver.setKeyWindow(mainWin.getNativeWindowHandle());
+          await wait(50);
+          assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), true);
+          driver.setFakeAppActive(false);
+          await wait(50);
+          assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), false, 'resignActive must immediately release Cmd+Esc hotkey');
+          assert.equal(driver.probeCmdEscExclusive(), 0, 'resignActive must immediately release Cmd+Esc hotkey');
+          driver.postHidKey(53, CMD);
+          await wait(160);
+          st = await getState();
+          assert.equal(st.executorOpens, 2, 'Cmd+Esc after resignActive must NOT open Executor');
+          cmdEscHidVerified = true;
+        } else {
+          driver.setFakeAppActive(false);
+          await wait(40);
+          assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), false, 'resignActive must immediately release Cmd+Esc hotkey');
+          assert.equal(driver.probeCmdEscExclusive(), 0, 'resignActive must immediately release Cmd+Esc hotkey');
+        }
+      } else {
+        // Another live app holds Cmd+Esc exclusively: verify we degrade gracefully without throwing,
+        // and verify CGEventPostToPid delivery of Cmd+Esc still opens Executor cleanly.
+        mainWin.showInactive();
+        driver.setKeyWindow(mainWin.getNativeWindowHandle());
+        driver.setFakeAppActive(true);
+        await wait(80);
+        assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), false, 'must not claim ownership when external exclusive holder exists');
+        driver.postKey(true, 53, CMD);
+        driver.postKey(false, 53, CMD);
+        await wait(140);
+        st = await getState();
+        assert.equal(st.executorOpens, 1, 'Cmd+Esc delivered to process must open Executor');
+        driver.setFakeAppActive(false);
+      }
+
+      // Electron globalShortcut coexistence (always verified on unused kc=42 chord).
+      if (safetyTapOk) {
+        assert.equal(globalShortcut.register(gsCtrlAccel, () => { gsBeforeFired++; }), true);
+        await wait(40);
+        driver.postHidKey(42, CMD | CTRL | ALT | SHIFT);
+        await wait(180);
+        assert.equal(gsBeforeFired, 1, 'Electron globalShortcut must keep firing alongside native Cmd+Esc handler');
+        globalShortcut.unregister(gsCtrlAccel);
+      }
+    } finally {
+      globalShortcut.unregisterAll();
+      driver.setFakeAppActive(false);
+      driver.removeSafetyTap();
+      mainWin.hide();
+    }
+
     nativeWorkspaceKeys.stop();
+    assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), false, 'stop() must leave Cmd+Esc hotkey unregistered');
+    if (safetyTapOk) {
+      assert.equal(globalShortcut.register(gsCtrlAccel, () => { gsAfterFired++; }), true);
+      await wait(40);
+      driver.installSafetyTap();
+      driver.postHidKey(42, CMD | CTRL | ALT | SHIFT);
+      await wait(180);
+      driver.removeSafetyTap();
+      assert.equal(gsAfterFired, 1, 'Electron globalShortcut must remain healthy after stop()');
+      globalShortcut.unregister(gsCtrlAccel);
+    }
     otherWin.destroy();
     mainWin.destroy();
     console.log(JSON.stringify({
@@ -413,6 +665,9 @@ app.whenReady().then(async () => {
       arch: process.arch,
       electron: process.versions.electron,
       sidebarToggles: st.sidebarToggles,
+      executorOpens: st.executorOpens,
+      cmdEscHidVerified,
+      externalCmdEscExclusiveHolder,
       verified: [
         'cmd+backquote-release-key-first',
         'cmd+backquote-then-cmd+1-no-stuck-prefix',
@@ -423,6 +678,13 @@ app.whenReady().then(async () => {
         'plain-alt-ctrl-cmdD-cmd1-passthrough',
         'non-main-window-isolation',
         'blur-resign-key-clears-prefix',
+        ...(cmdEscHidVerified
+          ? [
+              'cmd+escape-focus-scoped-windowserver-hotkey',
+              'cmd+escape-release-on-resign-hide-inactive-stop',
+            ]
+          : ['cmd+escape-external-exclusive-graceful-degrade']),
+        'global-shortcut-coexistence',
       ],
     }, null, 2));
     app.quit();

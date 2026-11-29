@@ -5,13 +5,24 @@
 #include <memory>
 #include <string>
 
-// Main-process, application-local AppKit NSEvent monitor for macOS workspace
-// prefix shortcuts (Command + physical key to the left of 1, plus held-prefix
-// digits 1-9). Runs strictly inside this process without Accessibility access
-// and only intercepts events targeting the attached main NSWindow, before both
-// AppKit's -[NSApplication _handleSymbolicHotKey:] (Symbolic HotKey #27/#220)
-// and Chromium's RenderWidgetHostViewCocoa symbolic-hotkey filter.
+// Main-process, application-local macOS key monitor for:
+// 1. Workspace prefix shortcuts (Command + physical key to the left of 1, plus
+//    held-prefix digits 1-9) via [NSEvent addLocalMonitorForEventsMatchingMask:],
+//    intercepting before AppKit's -[NSApplication _handleSymbolicHotKey:]
+//    (Symbolic HotKey #27/#220) and Chromium's RenderWidgetHostViewCocoa filter.
+// 2. Command+Escape via a strictly focus-scoped Carbon RegisterEventHotKey
+//    (kEventHotKeyExclusive), registered ONLY while the attached main NSWindow
+//    is visible, active, key, unminiaturized, and sheet-free, and immediately
+//    unregistered on blur/resign/hide/miniaturize/sheet/close/quit. On macOS
+//    26+, /usr/libexec/GamePolicyAgent registers Symbolic HotKey #260 (Game
+//    Overlay, Cmd+Esc) non-exclusively at WindowServer level, consuming the key
+//    before NSEvent local monitors can see it; exclusive focus-scoped Carbon
+//    registration claims Cmd+Esc only while Flops main window has focus without
+//    Accessibility permissions or modifying system shortcut settings.
 namespace {
+
+constexpr OSType kCmdEscHotKeySignature = 'FLWK';
+constexpr UInt32 kCmdEscHotKeyId = 1;
 
 struct KeyPayload {
   std::string type;
@@ -26,16 +37,76 @@ struct KeyPayload {
 };
 
 static id g_monitor = nil;
-static id g_resignKeyObserver = nil;
-static id g_resignActiveObserver = nil;
+static NSMutableArray* g_windowObservers = nil;
+static NSMutableArray* g_appObservers = nil;
 static __weak NSView* g_targetView = nil;
 static napi_threadsafe_function g_tsfn = nullptr;
+static EventHandlerRef g_hotKeyHandler = nullptr;
+static EventHotKeyRef g_cmdEscHotKey = nullptr;
+static uint64_t g_hotKeySyncGen = 0;
+static bool g_started = false;
 static bool g_prefixHeld = false;
 static bool g_suppressBackquoteUp = false;
 
 static void ResetPrefixState() {
   g_prefixHeld = false;
   g_suppressBackquoteUp = false;
+}
+
+static void UnregisterCommandEscapeHotKey() {
+  g_hotKeySyncGen++;
+  if (g_cmdEscHotKey != nullptr) {
+    UnregisterEventHotKey(g_cmdEscHotKey);
+    g_cmdEscHotKey = nullptr;
+  }
+}
+
+static bool ShouldHoldCommandEscapeHotKey() {
+  if (!g_started || g_hotKeyHandler == nullptr) return false;
+  NSView* view = g_targetView;
+  NSWindow* targetWindow = view ? view.window : nil;
+  if (!targetWindow) return false;
+  if (![NSApp isActive]) return false;
+  if (!targetWindow.isKeyWindow) return false;
+  if (!targetWindow.isVisible || targetWindow.isMiniaturized) return false;
+  if (targetWindow.attachedSheet != nil) return false;
+  return true;
+}
+
+static void TryRegisterCommandEscapeHotKey(bool allowRetry) {
+  if (![NSThread isMainThread]) return;
+  if (!ShouldHoldCommandEscapeHotKey() || g_cmdEscHotKey != nullptr) return;
+  EventHotKeyID hkID = { kCmdEscHotKeySignature, kCmdEscHotKeyId };
+  EventHotKeyRef ref = nullptr;
+  OSStatus status = RegisterEventHotKey(
+      kVK_Escape,
+      cmdKey,
+      hkID,
+      GetApplicationEventTarget(),
+      kEventHotKeyExclusive,
+      &ref);
+  if (status == noErr && ref != nullptr) {
+    g_cmdEscHotKey = ref;
+    return;
+  }
+  // If another Flops instance just resigned active, allow one brief retry on
+  // the main queue before giving up cleanly.
+  if (allowRetry && status == eventHotKeyExistsErr) {
+    uint64_t gen = ++g_hotKeySyncGen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      if (g_hotKeySyncGen != gen) return;
+      TryRegisterCommandEscapeHotKey(false);
+    });
+  }
+}
+
+static void SyncCommandEscapeHotKey() {
+  if (![NSThread isMainThread]) return;
+  if (ShouldHoldCommandEscapeHotKey()) {
+    TryRegisterCommandEscapeHotKey(true);
+  } else {
+    UnregisterCommandEscapeHotKey();
+  }
 }
 
 static bool IsPhysicalBackquoteKey(unsigned short keyCode) {
@@ -120,20 +191,64 @@ static void EmitPayload(std::unique_ptr<KeyPayload> payload) {
   }
 }
 
-static void RemoveWindowObserver() {
-  if (g_resignKeyObserver != nil) {
-    [[NSNotificationCenter defaultCenter] removeObserver:g_resignKeyObserver];
-    g_resignKeyObserver = nil;
+static OSStatus HandleCommandEscapeHotKey(EventHandlerCallRef /*next*/, EventRef event, void* /*userData*/) {
+  EventHotKeyID hkID = { 0, 0 };
+  if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, nullptr, sizeof(hkID), nullptr, &hkID) != noErr) {
+    return eventNotHandledErr;
+  }
+  if (hkID.signature != kCmdEscHotKeySignature || hkID.id != kCmdEscHotKeyId) {
+    // Must pass all other Carbon hotkeys (e.g. Electron's globalShortcut) along the chain.
+    return eventNotHandledErr;
+  }
+  if (!ShouldHoldCommandEscapeHotKey()) {
+    UnregisterCommandEscapeHotKey();
+    return noErr;
+  }
+  NSView* view = g_targetView;
+  NSWindow* targetWindow = view ? view.window : nil;
+  if (!targetWindow) {
+    UnregisterCommandEscapeHotKey();
+    return noErr;
+  }
+  auto payload = std::make_unique<KeyPayload>();
+  payload->type = "keydown";
+  payload->key = "Escape";
+  payload->code = "Escape";
+  payload->repeat = false;
+  payload->metaKey = true;
+  payload->altKey = false;
+  payload->ctrlKey = false;
+  payload->shiftKey = false;
+  payload->windowNumber = targetWindow.windowNumber;
+  EmitPayload(std::move(payload));
+  return noErr;
+}
+
+static void RemoveObserverList(NSMutableArray* __strong& list) {
+  if (list != nil) {
+    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+    for (id obs in list) {
+      [nc removeObserver:obs];
+    }
+    [list removeAllObjects];
+    list = nil;
   }
 }
 
+static void RemoveWindowObserver() {
+  RemoveObserverList(g_windowObservers);
+}
+
 static void StopInternal() {
+  g_started = false;
   ResetPrefixState();
+  UnregisterCommandEscapeHotKey();
   g_targetView = nil;
   RemoveWindowObserver();
-  if (g_resignActiveObserver != nil) {
-    [[NSNotificationCenter defaultCenter] removeObserver:g_resignActiveObserver];
-    g_resignActiveObserver = nil;
+  RemoveObserverList(g_appObservers);
+  if (g_hotKeyHandler != nullptr) {
+    RemoveEventHandler(g_hotKeyHandler);
+    g_hotKeyHandler = nullptr;
   }
   if (g_monitor != nil) {
     [NSEvent removeMonitor:g_monitor];
@@ -170,17 +285,53 @@ static napi_value SetWindow(napi_env env, napi_callback_info info) {
   NSView* view = (__bridge NSView*)pointer;
   g_targetView = view;
   ResetPrefixState();
+  UnregisterCommandEscapeHotKey();
   RemoveWindowObserver();
 
   NSWindow* targetWindow = view ? view.window : nil;
   if (targetWindow != nil) {
-    g_resignKeyObserver = [[NSNotificationCenter defaultCenter]
-        addObserverForName:NSWindowDidResignKeyNotification
-                    object:targetWindow
-                     queue:nil
-                usingBlock:^(__unused NSNotification* note) {
-                  ResetPrefixState();
-                }];
+    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+    g_windowObservers = [NSMutableArray array];
+    [g_windowObservers addObject:[nc addObserverForName:NSWindowDidBecomeKeyNotification
+                                                 object:targetWindow
+                                                  queue:nil
+                                             usingBlock:^(__unused NSNotification* note) {
+                                               SyncCommandEscapeHotKey();
+                                             }]];
+    [g_windowObservers addObject:[nc addObserverForName:NSWindowDidResignKeyNotification
+                                                 object:targetWindow
+                                                  queue:nil
+                                             usingBlock:^(__unused NSNotification* note) {
+                                               ResetPrefixState();
+                                               UnregisterCommandEscapeHotKey();
+                                             }]];
+    [g_windowObservers addObject:[nc addObserverForName:NSWindowWillCloseNotification
+                                                 object:targetWindow
+                                                  queue:nil
+                                             usingBlock:^(__unused NSNotification* note) {
+                                               ResetPrefixState();
+                                               UnregisterCommandEscapeHotKey();
+                                             }]];
+    [g_windowObservers addObject:[nc addObserverForName:NSWindowWillMiniaturizeNotification
+                                                 object:targetWindow
+                                                  queue:nil
+                                             usingBlock:^(__unused NSNotification* note) {
+                                               ResetPrefixState();
+                                               UnregisterCommandEscapeHotKey();
+                                             }]];
+    [g_windowObservers addObject:[nc addObserverForName:NSWindowWillBeginSheetNotification
+                                                 object:targetWindow
+                                                  queue:nil
+                                             usingBlock:^(__unused NSNotification* note) {
+                                               UnregisterCommandEscapeHotKey();
+                                             }]];
+    [g_windowObservers addObject:[nc addObserverForName:NSWindowDidEndSheetNotification
+                                                 object:targetWindow
+                                                  queue:nil
+                                             usingBlock:^(__unused NSNotification* note) {
+                                               SyncCommandEscapeHotKey();
+                                             }]];
+    SyncCommandEscapeHotKey();
   }
   napi_value result = nullptr;
   napi_create_double(env, targetWindow ? static_cast<double>(targetWindow.windowNumber) : 0.0, &result);
@@ -192,6 +343,19 @@ static napi_value ResetPrefix(napi_env env, napi_callback_info /*info*/) {
   napi_value undef = nullptr;
   napi_get_undefined(env, &undef);
   return undef;
+}
+
+static napi_value SyncHotKeys(napi_env env, napi_callback_info /*info*/) {
+  SyncCommandEscapeHotKey();
+  napi_value undef = nullptr;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value IsCommandEscapeHotKeyActive(napi_env env, napi_callback_info /*info*/) {
+  napi_value result = nullptr;
+  napi_get_boolean(env, g_cmdEscHotKey != nullptr, &result);
+  return result;
 }
 
 static napi_value Start(napi_env env, napi_callback_info info) {
@@ -218,13 +382,44 @@ static napi_value Start(napi_env env, napi_callback_info info) {
   // Do not keep the Node event loop alive by itself on shutdown.
   napi_unref_threadsafe_function(env, g_tsfn);
 
-  g_resignActiveObserver = [[NSNotificationCenter defaultCenter]
-      addObserverForName:NSApplicationDidResignActiveNotification
-                  object:NSApp
-                   queue:nil
-              usingBlock:^(__unused NSNotification* note) {
-                ResetPrefixState();
-              }];
+  EventTypeSpec hotKeySpec = { kEventClassKeyboard, kEventHotKeyPressed };
+  if (InstallApplicationEventHandler(NewEventHandlerUPP(HandleCommandEscapeHotKey),
+                                     1,
+                                     &hotKeySpec,
+                                     nullptr,
+                                     &g_hotKeyHandler) != noErr) {
+    g_hotKeyHandler = nullptr;
+  }
+
+  NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+  g_appObservers = [NSMutableArray array];
+  [g_appObservers addObject:[nc addObserverForName:NSApplicationDidBecomeActiveNotification
+                                            object:NSApp
+                                             queue:nil
+                                        usingBlock:^(__unused NSNotification* note) {
+                                          SyncCommandEscapeHotKey();
+                                        }]];
+  [g_appObservers addObject:[nc addObserverForName:NSApplicationDidResignActiveNotification
+                                            object:NSApp
+                                             queue:nil
+                                        usingBlock:^(__unused NSNotification* note) {
+                                          ResetPrefixState();
+                                          UnregisterCommandEscapeHotKey();
+                                        }]];
+  [g_appObservers addObject:[nc addObserverForName:NSApplicationDidHideNotification
+                                            object:NSApp
+                                             queue:nil
+                                        usingBlock:^(__unused NSNotification* note) {
+                                          ResetPrefixState();
+                                          UnregisterCommandEscapeHotKey();
+                                        }]];
+  [g_appObservers addObject:[nc addObserverForName:NSApplicationWillTerminateNotification
+                                            object:NSApp
+                                             queue:nil
+                                        usingBlock:^(__unused NSNotification* note) {
+                                          UnregisterCommandEscapeHotKey();
+                                        }]];
+  g_started = true;
 
   NSEventMask mask = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged;
   g_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent*(NSEvent* event) {
@@ -379,6 +574,8 @@ static napi_value Init(napi_env env, napi_value exports) {
     { "start", nullptr, Start, nullptr, nullptr, nullptr, napi_default_jsproperty, nullptr },
     { "setWindow", nullptr, SetWindow, nullptr, nullptr, nullptr, napi_default_jsproperty, nullptr },
     { "resetPrefix", nullptr, ResetPrefix, nullptr, nullptr, nullptr, napi_default_jsproperty, nullptr },
+    { "syncHotKeys", nullptr, SyncHotKeys, nullptr, nullptr, nullptr, napi_default_jsproperty, nullptr },
+    { "isCommandEscapeHotKeyActive", nullptr, IsCommandEscapeHotKeyActive, nullptr, nullptr, nullptr, napi_default_jsproperty, nullptr },
     { "stop", nullptr, Stop, nullptr, nullptr, nullptr, napi_default_jsproperty, nullptr },
   };
   napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props);
