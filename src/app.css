@@ -5520,6 +5520,29 @@ html[data-theme="dark"] .coding-agent-section {
   overflow-wrap: anywhere;
 }
 
+.coding-agent-login-dialog {
+  width: min(860px, calc(100vw - 48px));
+}
+
+.agy-login {
+  display: grid;
+  gap: 8px;
+}
+
+.agy-login-browser {
+  height: clamp(130px, 39vh, 440px);
+  background: #fff;
+  border-radius: 6px;
+}
+
+.agy-login-terminal {
+  height: clamp(100px, 24vh, 240px);
+  min-width: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: #171a20;
+}
+
 .coding-agent-dialog::backdrop { background: #0006; }
 
 .coding-agent-dialog-header {

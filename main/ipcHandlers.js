@@ -60,19 +60,31 @@ function registerIpcHandlers(opts) {
     const win = getMainWindow();
     return Boolean(win && event.sender === win.webContents && event.senderFrame === event.sender.mainFrame);
   };
-  ipcMain.handle("core:coding-agents:control", (event, payload) => {
-    if (!trustedMainFrame(event)) return { ok: false, error: "forbidden" };
+  const trustedCodingAgentPage = event => {
+    if (!trustedMainFrame(event)) return false;
     try {
       const sender = new URL(event.senderFrame.url);
       const trustedPage = app.isPackaged
         ? sender.protocol === "file:" && fileURLToPath(sender) === path.resolve(__dirname, "../dist/index.html")
         : sender.origin === "http://localhost:4000";
-      if (!trustedPage) return { ok: false, error: "forbidden" };
+      return trustedPage;
     } catch {
+      return false;
+    }
+  };
+  const codingAgentRequest = payload => portForwardControl.requestCodingAgent(payload, 26000, runtime.getRuntimeLaunchTarget());
+  const agyLogin = require("./agyLogin").createAgyLogin({
+    electron: require("electron"), request: codingAgentRequest, shell, getHost: getMainWindow,
+  });
+  ipcMain.handle("core:coding-agents:control", (event, payload) => {
+    if (!trustedCodingAgentPage(event) || payload?.op?.startsWith?.("coding_agents.login_")) {
       return { ok: false, error: "forbidden" };
     }
-    return portForwardControl.requestCodingAgent(payload, 26000, runtime.getRuntimeLaunchTarget());
+    return codingAgentRequest(payload);
   });
+  ipcMain.handle("core:coding-agents:login", (event, action, payload) =>
+    trustedCodingAgentPage(event) ? agyLogin(action, payload) : { ok: false, error: "forbidden" });
+
   ipcMain.handle("core:ports:control", (event, payload) => {
     if (!trustedMainFrame(event)) return { ok: false, error: "forbidden" };
     return portForwardControl.request(payload, 5000, runtime.getRuntimeLaunchTarget());

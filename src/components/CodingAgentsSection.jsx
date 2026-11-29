@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import AgyLogin from "./AgyLogin";
+import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry";
 import { Settings, X } from "lucide-react";
 import { configRequest, currentProxyMode, modeLabels, modeOptions } from "../lib/codingAgentPresentation.mjs";
 
@@ -44,6 +46,9 @@ function CodingAgentRow({ api, item }) {
   const dialog = useRef(null);
   const installKey = useRef(null);
   const [loginStep, setLoginStep] = useState(false);
+  const [interactiveLogin, setInteractiveLogin] = useState(false);
+  useBrowserOcclusionClaim(interactiveLogin);
+  const supportsLogin = item.login_supported && typeof api.login === "function";
   const agent = item.agent_id;
   const name = agentNames.get(agent);
   const [availableAfterInstall, setAvailableAfterInstall] = useState(false);
@@ -101,7 +106,7 @@ function CodingAgentRow({ api, item }) {
         setJob(next);
         if (next.state === "succeeded") {
           setAvailableAfterInstall(true);
-          setLoginStep(true);
+          setLoginStep(!supportsLogin);
           setStatus(next.skipped ? "CLI 已安装" : "安装完成");
         } else if (next.state === "failed") {
           installKey.current = null;
@@ -112,7 +117,7 @@ function CodingAgentRow({ api, item }) {
       }
     }, 500);
     return () => { active = false; clearTimeout(timer); };
-  }, [api, job, pollError]);
+  }, [api, job, pollError, supportsLogin]);
 
   const options = modeOptions(config);
   const currentMode = currentProxyMode(config);
@@ -176,13 +181,14 @@ function CodingAgentRow({ api, item }) {
         aria-label={installed ? `配置 ${name}` : `设置 ${name}`} onClick={() => dialog.current.showModal()}>
         {installed ? <Settings size={15} aria-hidden="true" /> : running ? "查看安装进度" : "开始设置"}
       </button>
-      <dialog ref={dialog} className="coding-agent-dialog" aria-labelledby={`${id}-dialog`}>
+      <dialog ref={dialog} className={`coding-agent-dialog${interactiveLogin ? " coding-agent-login-dialog" : ""}`}
+        onClose={() => setInteractiveLogin(false)} aria-labelledby={`${id}-dialog`}>
         <header className="coding-agent-dialog-header">
-          <h3 id={`${id}-dialog`}>{installed && !loginStep ? `配置 ${name}` : `设置 ${name}`}</h3>
+          <h3 id={`${id}-dialog`}>{interactiveLogin ? "登录 AGY" : installed && !loginStep ? `配置 ${name}` : `设置 ${name}`}</h3>
           <button type="button" className="coding-agent-button coding-agent-icon-button" aria-label={`关闭 ${name} 设置`}
             onClick={() => dialog.current.close()}><X size={16} aria-hidden="true" /></button>
         </header>
-        {loginStep ? (
+        {interactiveLogin ? <AgyLogin api={api} /> : loginStep ? (
           <div className="coding-agent-flow">
             <p className="coding-agent-step">第 2 步 · 登录供应商</p>
             <p>CLI 已可用。请在终端运行 <code>{loginCommands[agent]}</code>，按提示登录或确认已有会话。Core 无法确认供应商登录状态。</p>
@@ -190,7 +196,7 @@ function CodingAgentRow({ api, item }) {
           </div>
         ) : installed ? (
         <form className="coding-agent-settings" onSubmit={save}>
-          {availableAfterInstall && <p className="coding-agent-step">第 3 步 · 配置代理</p>}
+          {availableAfterInstall && !supportsLogin && <p className="coding-agent-step">第 3 步 · 配置代理</p>}
           {loading && <p role="status" className="executor-hint-line">正在读取代理配置…</p>}
           {readError && <p role="alert" className="executor-hint-line executor-hint-line--warn coding-agent-feedback">{readError}</p>}
           {config && !loading && (
@@ -252,7 +258,11 @@ function CodingAgentRow({ api, item }) {
             </button>}
             <button type="button" className="coding-agent-button coding-agent-secondary" disabled={loading || saving}
               onClick={() => { setStatus(""); setRefresh(value => value + 1); }}>刷新配置</button>
+            {supportsLogin && <button type="button" className="coding-agent-button coding-agent-primary"
+              disabled={!config || loading || dirty || saving || config.effective_mode === "blocked"}
+              onClick={() => { setStatus(""); setError(""); setInteractiveLogin(true); }}>登录 AGY</button>}
           </div>
+          {supportsLogin && dirty && <p className="executor-hint-line">保存所选代理后即可登录。</p>}
         </form>
       ) : (
         <div className="coding-agent-flow">

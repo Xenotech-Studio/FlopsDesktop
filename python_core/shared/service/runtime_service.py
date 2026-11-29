@@ -1253,7 +1253,8 @@ class RuntimeService:
         self._member_proxy_lock = threading.Lock()
         self._member_proxy = None
         from ...executor.coding_agents import CodingAgents
-        self.coding_agents = CodingAgents(self._base_executor_capabilities, lambda: self.store.load())
+        self.coding_agents = CodingAgents(self._base_executor_capabilities, lambda: self.store.load(),
+                                          self._ensure_member_proxy)
         self.config_store = config_store
         self.client_remote = ClientRemote()
         from .oauth_loopback import OAuthLoopback

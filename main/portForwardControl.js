@@ -61,6 +61,9 @@ function requestCodingAgent(raw, timeoutMs = 26000, launchTarget = null) {
     "coding_agents.update_config": ["agent_id", "mode", "proxy_url", "expected_revision", "accept_replace_http_proxy_keys"],
     "coding_agents.start_install": ["agent_id", "force", "download_route", "download_proxy_url", "idempotency_key"],
     "coding_agents.install_status": ["job_id"],
+    "coding_agents.login_start": ["login_id"],
+    "coding_agents.login_exchange": ["login_id", "text", "cols", "rows"],
+    "coding_agents.login_close": ["login_id"],
   };
   if (!["darwin", "win32"].includes(process.platform)) return Promise.resolve({ ok: false, error: "unsupported_platform" });
   if (!Object.hasOwn(allowed, raw?.op)) return Promise.resolve({ ok: false, error: "unsupported_operation" });

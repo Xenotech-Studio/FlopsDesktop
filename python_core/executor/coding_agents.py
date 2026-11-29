@@ -1,6 +1,8 @@
 """Core operations for local coding-agent discovery, configuration and installation."""
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import re
 import subprocess
@@ -10,6 +12,8 @@ import uuid
 from pathlib import Path
 
 from . import agy_cli, claude_cli, codex_cli, cursor_cli
+from .agy_login import AgyLogin
+from .agy_proxy import AgyProxyConfigError, child_env as agy_child_env
 from .coding_agent_install import AGENTS, _run_install
 from .coding_agent_proxy import (
     ALL_KEYS, BYPASS_KEYS, CLAUDE_BRIDGE_PORT, HTTP_KEYS, MODES, AgentConfigError, AgentProxySettings,
@@ -43,10 +47,13 @@ def _bridge_key(agent, identity):
 
 
 class CodingAgents:
-    def __init__(self, capabilities, session_loader):
+    def __init__(self, capabilities, session_loader, agy_member_proxy=None):
         self.capabilities = capabilities
         self.session_loader = session_loader
         self.settings = AgentProxySettings()
+        self._agy_member_proxy = agy_member_proxy
+        self._agy_login = None
+        self._login_lock = threading.Lock()
         self._lock = threading.RLock()
         self._jobs = {}
         self._proxies = {}
@@ -58,7 +65,8 @@ class CodingAgents:
         return {"agents": [
             {"agent_id": agent, "label": item["label"], "available": f"executor.{agent}.agent" in labels,
              "capability_tags": [tag for tag in labels if tag.startswith(f"executor.{agent}.")],
-             "install_supported": sys.platform in MANAGED_PLATFORMS}
+             "install_supported": sys.platform in MANAGED_PLATFORMS,
+             "login_supported": agent == "agy" and sys.platform == "darwin"}
             for agent, item in AGENTS.items()
         ]}
 
@@ -169,11 +177,15 @@ class CodingAgents:
             pass
 
     def close(self):
-        with self._lock:
-            self._closed = True
-            for bridge in self._proxies.values():
-                bridge.close()
-            self._proxies.clear()
+        with self._login_lock:
+            if self._agy_login is not None:
+                self._agy_login.close()
+                self._agy_login = None
+            with self._lock:
+                self._closed = True
+                for bridge in self._proxies.values():
+                    bridge.close()
+                self._proxies.clear()
 
     def _legacy_display_mode(self, snapshot, eligibility, configured, url, conflicts):
         """Describe a known legacy route without changing how it is launched."""
@@ -350,8 +362,57 @@ class CodingAgents:
         except Exception:
             update(phase="complete", state="failed", error="install_failed")
 
+    def _login(self, op, req):
+        login_id = req.get("login_id")
+        if sys.platform != "darwin" or not isinstance(login_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", login_id):
+            raise AgentConfigError("login_unavailable", "AGY login is unavailable.")
+        with self._login_lock:
+            login = self._agy_login
+            if op == "coding_agents.login_close":
+                if login is not None and login.id == login_id:
+                    login.close()
+                    self._agy_login = None
+                return {}
+            if op == "coding_agents.login_start":
+                if self._closed:
+                    raise AgentConfigError("login_unavailable", "AGY login is unavailable.")
+                if login is not None and login.id != login_id and login.running():
+                    raise AgentConfigError("login_busy", "AGY login is already running.")
+                if login is not None and login.id == login_id:
+                    return {"proxy": login.proxy}
+                executable = PROBES["agy"][1]()
+                if not executable:
+                    raise AgentConfigError("login_unavailable", "Core could not find AGY.")
+                policy = self.settings.launch("agy", None, self.bridge)
+                if policy is None:
+                    try:
+                        env = agy_child_env(os.environ, member_proxy=self._agy_member_proxy)
+                    except AgyProxyConfigError:
+                        raise AgentConfigError("login_proxy_unavailable", "AGY proxy is unavailable.") from None
+                    prefix = []
+                else:
+                    env = policy.environment(os.environ)
+                    prefix = [] if policy.sandbox_port is None else member_sandbox(policy.sandbox_port)
+                self._agy_login = AgyLogin(executable, env, prefix, login_id)
+                return {"proxy": self._agy_login.proxy}
+            if login is None or login.id != login_id:
+                raise AgentConfigError("login_unavailable", "AGY login session has ended.")
+            text = req.get("text", "")
+            cols, rows = req.get("cols"), req.get("rows")
+            if (not isinstance(text, str) or len(text) > 10924
+                    or type(cols) is not int or not 2 <= cols <= 500
+                    or type(rows) is not int or not 2 <= rows <= 300):
+                raise AgentConfigError("login_invalid_input", "Invalid terminal input or size.")
+            try:
+                data = base64.b64decode(text, validate=True)
+            except (ValueError, binascii.Error):
+                raise AgentConfigError("login_invalid_input", "Invalid terminal input.") from None
+            return login.exchange(data, cols, rows)
+
     def handle(self, req):
         op = req.get("op")
+        if op in ("coding_agents.login_start", "coding_agents.login_exchange", "coding_agents.login_close"):
+            return self._login(op, req)
         if op == "coding_agents.list":
             return self.list()
         if op == "coding_agents.install_status":

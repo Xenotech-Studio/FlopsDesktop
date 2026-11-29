@@ -12,6 +12,12 @@ function loadPanel() {
   const component = new Module(filename, module);
   component.filename = filename;
   component.paths = module.paths;
+  const originalRequire = component.require.bind(component);
+  component.require = name => {
+    if (name === "./AgyLogin") return () => React.createElement("div", { "data-login": "agy" });
+    if (name === "../lib/browserOcclusionRegistry") return { useBrowserOcclusionClaim: () => {} };
+    return originalRequire(name);
+  };
   component._compile(transformSync(fs.readFileSync(filename, "utf8"), {
     babelrc: false,
     configFile: false,

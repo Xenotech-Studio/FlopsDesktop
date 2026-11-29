@@ -70,6 +70,7 @@ ipcRenderer.on("app:quick-open-command", async (_event, command) => {
 
 contextBridge.exposeInMainWorld("flopsCore", {
   codingAgents: {
+    login: (action, payload) => ipcRenderer.invoke("core:coding-agents:login", action, payload),
     list: () => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.list" }),
     getConfig: agent_id => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.get_config", agent_id }),
     updateConfig: (agent_id, fields) => ipcRenderer.invoke("core:coding-agents:control", {
