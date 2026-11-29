@@ -143,7 +143,9 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 响应为 `{ok:true,result:…}` 或 `{ok:false,error:code,message:…}`。Agent ID 为 `codex`、`claude`、`cursor`、`agy`。安装任务与能力状态以正在运行的 Core 为准，同一时刻只接受一个安装任务。任务状态保留在 Core 内存中。CLI 的安装命令可使用同一安装器独立运行。已有私有 socket 的首次连接被拒绝时，CLI 仅在确认没有本机 Core 且 socket 未被替换后独立安装。Windows 也仅在管道不存在且确认无本机 Core 时独立安装。请求发出后遇到断连或结果未知时，不会重投。
 
-AGY 使用独立的 `coding_agents.check_agy_login` 查询（无参数），返回 `state` 和可选的 `reason`。打开设置、保存代理、安装完成或退出登录终端时自动查询。macOS Core 在系统沙盒内运行限时 ACP 子进程。沙盒只允许写入临时目录，并禁止外部连接及已配置的本机代理端口，保留 AGY 内部需要的回环连接。当前代理设置及用户启动的 AGY 进程照常工作。探测只握手并查询临时工作目录的会话列表。仅 ACP 明确返回 `-32000 Authentication required` 且没有网络失败迹象时返回 `logged_out`。成功列表、超时、网络异常和 CLI 启动失败均返回 `unknown`。未知时可手动打开 AGY 终端。
+AGY 使用独立的 `coding_agents.check_agy_login` 查询（无参数），返回 `state`、`reason` 和探测执行时的 `diagnostics`。打开设置、保存代理、安装完成或退出登录终端时自动查询。macOS Core 在系统沙盒内运行限时 ACP 子进程。沙盒只允许写入临时目录，并禁止外部连接及已配置的本机代理端口，保留 AGY 内部需要的回环连接。当前代理设置及用户启动的 AGY 进程照常工作。探测只握手并查询临时工作目录的会话列表。仅 ACP 明确返回 `-32000 Authentication required` 且没有网络失败迹象时返回 `logged_out`。成功列表、超时、网络异常和 CLI 启动失败均返回 `unknown`。未知时可手动打开 AGY 终端。
+
+`diagnostics` 只包含固定枚举和毫秒整数。 `stage` 指最后进入的阶段（`launch`、`initialize` 或 `session_list`），`elapsed_ms` 是整次探测耗时。已执行的 `initialize` 和 `session_list` 各带 `outcome` 与 `elapsed_ms`。 `process` 表示子进程退出情况，`network` 表示临时诊断日志中是否发现失败迹象。Core 不对外返回 ACP 响应正文、会话、日志原文、账号或凭据。例如 `reason: session_list_succeeded` 表示列表成功，`state` 仍为 `unknown`。
 
 Windows Core 使用当前用户权限和已保存的代理档位运行同样的 ACP 查询。查询复用专用空目录，不打开用户项目。AGY 可能按正常启动流程初始化配置、更新日志或缓存。Core 只读取临时诊断日志中的网络故障信号，不读取凭据文件或发送提示。查询在单独的 Windows Job 中运行，超时或取消时仅清理本次启动的进程。Core 一次只运行一个探测，通常至少间隔 30 秒，主动登录结束后可立即复查。
 

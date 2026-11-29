@@ -13,16 +13,15 @@ windows_job = pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Ob
 mac_sandbox = pytest.mark.skipif(not Path("/usr/bin/sandbox-exec").is_file(), reason="macOS write sandbox")
 
 _AUTH_REQUIRED = {"error": {"code": -32000, "message": "Authentication required"}}
-_UNKNOWN = {"state": "unknown", "reason": "unconfirmed"}
 
 
 @mac_sandbox
 @pytest.mark.parametrize(("response", "diagnostic", "expected"), [
-    (_AUTH_REQUIRED, "credential unavailable", {"state": "logged_out"}),
-    ({"result": {"sessions": []}}, "credential available", _UNKNOWN),
-    (_AUTH_REQUIRED, "proxyconnect: connection refused private-details", _UNKNOWN),
-    (_AUTH_REQUIRED, "", _UNKNOWN),
-    ({"error": {"code": -32000, "message": "private-details"}}, "unknown", _UNKNOWN),
+    (_AUTH_REQUIRED, "credential unavailable", "auth_required"),
+    ({"result": {"sessions": []}}, "credential available", "session_list_succeeded"),
+    (_AUTH_REQUIRED, "proxyconnect: connection refused private-details", "network_failure"),
+    (_AUTH_REQUIRED, "", "diagnostics_unavailable"),
+    ({"error": {"code": -32000, "message": "private-details", "data": "private-account"}}, "unknown", "rpc_error"),
 ])
 def test_agy_acp_status(tmp_path, response, diagnostic, expected):
     script = tmp_path / "fake_agy.py"
@@ -49,7 +48,11 @@ print(json.dumps(dict({response!r}, id=request['id'])), flush=True)
 assert list(sys.stdin) == []
 """)
     script.chmod(0o700)
-    assert agy_auth_status.check_agy_auth(str(script), dict(os.environ), Event()) == expected
+    status = agy_auth_status.check_agy_auth(str(script), dict(os.environ), Event())
+    assert status["reason"] == expected
+    assert status["state"] == ("logged_out" if expected == "auth_required" else "unknown")
+    assert status["diagnostics"]["stage"] == "session_list"
+    assert "private-" not in str(status)
     assert not (tmp_path / "forbidden").exists()
 
 
@@ -76,16 +79,19 @@ assert sys.stdin.read() == ""
 
     monkeypatch.setattr(agy_auth_status, "Session", start)
     started = time.monotonic()
-    assert agy_auth_status.check_agy_auth(str(script), {}, cancelled) == _UNKNOWN
+    status = agy_auth_status.check_agy_auth(str(script), {}, cancelled)
+    assert status["state"] == "unknown" and status["reason"] == "cancelled"
+    assert status["diagnostics"]["initialize"]["outcome"] == "cancelled"
+    assert "session_list" not in status["diagnostics"]
     assert time.monotonic() - started < 3
     assert len(children) == 1 and children[0].poll() is not None
 
 
 @pytest.mark.parametrize(("reply", "diagnostic", "exit_code", "expected"), [
-    (_AUTH_REQUIRED, "credential unavailable", 0, {"state": "logged_out"}),
-    (_AUTH_REQUIRED, "connectex: connection refused", 0, _UNKNOWN),
-    (_AUTH_REQUIRED, "credential unavailable", 1, _UNKNOWN),
-    ({"result": {"sessions": []}}, "list success", 0, _UNKNOWN),
+    (_AUTH_REQUIRED, "credential unavailable", 0, "auth_required"),
+    (_AUTH_REQUIRED, "connectex: connection refused", 0, "network_failure"),
+    (_AUTH_REQUIRED, "credential unavailable", 1, "process_failed"),
+    ({"result": {"sessions": [{"sessionId": "private-session"}]}}, "list success", 0, "session_list_succeeded"),
 ])
 def test_windows_agy_status_protocol(tmp_path, monkeypatch, reply, diagnostic, exit_code, expected):
     monkeypatch.setattr(agy_auth_status.sys, "platform", "win32")
@@ -121,8 +127,17 @@ def test_windows_agy_status_protocol(tmp_path, monkeypatch, reply, diagnostic, e
 
     monkeypatch.setattr(agy_auth_status, "_WindowsProbeSession", FakeSession)
     for _ in range(2):
-        assert agy_auth_status.check_agy_auth(exe, {"HTTPS_PROXY": "http://localhost:1234"},
-                                             Event()) == expected
+        status = agy_auth_status.check_agy_auth(exe, {"HTTPS_PROXY": "http://localhost:1234"}, Event())
+        assert status["reason"] == expected
+        assert status["state"] == ("logged_out" if expected == "auth_required" else "unknown")
+        details = status["diagnostics"]
+        assert details["stage"] == "session_list"
+        assert details["initialize"]["outcome"] == "success"
+        assert details["session_list"]["outcome"] == ("auth_required" if "error" in reply else "success")
+        assert details["process"] == ("nonzero_exit" if exit_code else "clean_exit")
+        for stage in (details, details["initialize"], details["session_list"]):
+            assert type(stage["elapsed_ms"]) is int and stage["elapsed_ms"] >= 0
+        assert "private-session" not in str(status)
         assert not logs[-1].parent.exists()
     assert logs[0] != logs[1]
     assert list(cwd.iterdir()) == []
@@ -249,3 +264,44 @@ time.sleep(30)
         finally:
             for handle in handles:
                 conpty._k32.CloseHandle(handle)
+
+
+@pytest.mark.parametrize(("phase", "reply", "outcome"), [
+    ("initialize", {"error": {"code": -32603, "message": "private-value"}}, "rpc_error"),
+    ("initialize", {"result": {"protocolVersion": 2}}, "invalid_reply"),
+    ("initialize", agy_auth_status.DiscoveryError("cli_closed_without_catalog"), "process_closed"),
+    ("session_list", agy_auth_status.DiscoveryError("timeout"), "timeout"),
+    ("session_list", agy_auth_status.DiscoveryError("cancelled"), "cancelled"),
+])
+def test_reports_failed_acp_phase(tmp_path, monkeypatch, phase, reply, outcome):
+    monkeypatch.setattr(agy_auth_status, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    class FakeSession:
+        proc = SimpleNamespace(returncode=2)
+
+        def __init__(self, *_args, **_kwargs):
+            self.requests = []
+
+        def send(self, request):
+            self.requests.append(request["method"])
+
+        def rpc_reply(self, request_id):
+            if request_id == 1 and phase == "session_list":
+                return {"result": {"protocolVersion": 1}}
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        def close(self):
+            expected = ["initialize", "session/list"] if phase == "session_list" else ["initialize"]
+            assert self.requests == expected
+
+    monkeypatch.setattr(agy_auth_status, "_WindowsProbeSession", FakeSession)
+    result = agy_auth_status.check_agy_auth(str(tmp_path / "agy.exe"), {}, Event())
+    assert result["state"] == "unknown" and result["reason"] == outcome
+    details = result["diagnostics"]
+    assert details["stage"] == phase and details[phase]["outcome"] == outcome
+    assert ("session_list" in details) == (phase == "session_list")
+    assert details["process"] == "nonzero_exit"
+    assert "private-value" not in str(result)

@@ -269,9 +269,11 @@ class CodingAgents:
             identity = _identity(self.session_loader())
             env, _ = self._agy_launch()
             status = check_agy_auth(executable, env, cancelled)
-            if (cancelled.is_set() or revision != self.settings.read("agy").revision
+            if cancelled.is_set():
+                return {**status, "state": "unknown", "reason": "cancelled"}
+            if (revision != self.settings.read("agy").revision
                     or identity != _identity(self.session_loader())):
-                return {"state": "unknown", "reason": "configuration_changed"}
+                return {**status, "state": "unknown", "reason": "configuration_changed"}
             return status
         except (AgentConfigError, OSError):
             return {"state": "unknown", "reason": "proxy_unavailable"}

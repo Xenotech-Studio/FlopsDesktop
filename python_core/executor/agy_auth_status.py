@@ -7,9 +7,11 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from functools import partial
 from pathlib import Path
 from threading import Event
+from typing import TypedDict
 from urllib.parse import urlsplit
 
 from .cli_models import DiscoveryError, MAX_BYTES, Session
@@ -22,7 +24,6 @@ _NETWORK_FAILURE = re.compile(
     rb"certificate verify failed|dial tcp|connectex:|unexpected eof|"
     rb"(?:failed|error)[^\r\n]*(?:oauth|token refresh|loadCodeAssist)", re.I,
 )
-_UNKNOWN = {"state": "unknown", "reason": "unconfirmed"}
 _GATE = b"G"
 
 
@@ -124,12 +125,70 @@ def _windows_workspace() -> str:
     return str(workspace)
 
 
+_TRANSPORT_FAILURES = {
+    "cancelled": "cancelled",
+    "timeout": "timeout",
+    "cli_closed_without_catalog": "process_closed",
+    "output_limit": "output_limit",
+}
+
+
+class _RequestStatus(TypedDict):
+    outcome: str
+    elapsed_ms: int
+
+
+def _request_status(session, request_id, method, params, valid_result) -> _RequestStatus:
+    started = time.monotonic()
+    try:
+        session.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        reply = session.rpc_reply(request_id)
+        if "result" in reply and "error" not in reply and valid_result(reply["result"]):
+            outcome = "success"
+        elif "result" not in reply and isinstance(reply.get("error"), dict):
+            error = reply["error"]
+            outcome = ("auth_required" if error.get("code") == -32000
+                       and error.get("message") == "Authentication required" else "rpc_error")
+        else:
+            outcome = "invalid_reply"
+    except DiscoveryError as exc:
+        outcome = _TRANSPORT_FAILURES.get(str(exc), "transport_error")
+    except (OSError, subprocess.SubprocessError):
+        outcome = "transport_error"
+    return {"outcome": outcome, "elapsed_ms": _elapsed_ms(started)}
+
+
+def _elapsed_ms(started):
+    return round((time.monotonic() - started) * 1000)
+
+
+def _network_status(log):
+    # Inspect only the temporary log, and report the category, never the source.
+    try:
+        with log.open("rb") as stream:
+            data = stream.read(MAX_BYTES + 1)
+    except OSError:
+        return "unavailable"
+    if _NETWORK_FAILURE.search(data):
+        return "failure_detected"
+    return "no_failure_detected" if data and len(data) <= MAX_BYTES else "unavailable"
+
+
 def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event):
+    started = time.monotonic()
+    details: dict[str, str | _RequestStatus] = {
+        "stage": "launch", "process": "not_started", "network": "not_checked",
+    }
+
+    def finish(reason):
+        return {"state": "logged_out" if reason == "auth_required" else "unknown",
+                "reason": reason, "diagnostics": {**details, "elapsed_ms": _elapsed_ms(started)}}
+
     windows = sys.platform == "win32"
-    if windows and (not Path(executable).is_absolute() or not executable.lower().endswith(".exe")):
-        return _UNKNOWN
     if cancelled.is_set():
-        return _UNKNOWN
+        return finish("cancelled")
+    if windows and (not Path(executable).is_absolute() or not executable.lower().endswith(".exe")):
+        return finish("unsupported_executable")
     try:
         with tempfile.TemporaryDirectory(prefix="flops-agy-status-") as directory:
             scratch = str(Path(directory).resolve())
@@ -144,30 +203,48 @@ def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event):
             argv = [*prefix, executable, "acp", "--stdio", "--include-default-customizations=false",
                     "--disable-telemetry", "--log-file", str(log)]
             if cancelled.is_set():
-                return _UNKNOWN
+                return finish("cancelled")
             session = session_type(argv, cwd, child_env, 5, cancelled=cancelled)
             try:
-                session.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                              "params": {"protocolVersion": 1, "clientCapabilities": {}}})
-                initialized = session.rpc_reply(1).get("result")
-                if not isinstance(initialized, dict) or initialized.get("protocolVersion") != 1:
-                    return _UNKNOWN
-                session.send({"jsonrpc": "2.0", "id": 2, "method": "session/list",
-                              "params": {"cwd": cwd}})
-                reply = session.rpc_reply(2)
+                details["stage"] = "initialize"
+                initialize = _request_status(
+                    session, 1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}},
+                    lambda result: isinstance(result, dict) and result.get("protocolVersion") == 1,
+                )
+                details["initialize"] = initialize
+                outcome = initialize["outcome"]
+                if outcome == "success" and not cancelled.is_set():
+                    details["stage"] = "session_list"
+                    session_list = _request_status(
+                        session, 2, "session/list", {"cwd": cwd},
+                        lambda result: isinstance(result, dict) and isinstance(result.get("sessions"), list),
+                    )
+                    details["session_list"] = session_list
+                    outcome = session_list["outcome"]
             finally:
-                session.close()
-
-            error = reply.get("error")
-            if (cancelled.is_set() or (windows and session.proc.returncode != 0)
-                    or "result" in reply or not isinstance(error, dict)
-                    or error.get("code") != -32000 or error.get("message") != "Authentication required"):
-                return _UNKNOWN
-            # Diagnostics stay on scratch and only the fixed status leaves Core.
-            with log.open("rb") as stream:
-                diagnostics = stream.read(MAX_BYTES + 1)
-            if not diagnostics or len(diagnostics) > MAX_BYTES or _NETWORK_FAILURE.search(diagnostics):
-                return _UNKNOWN
-            return {"state": "logged_out"}
-    except (DiscoveryError, OSError, ValueError, subprocess.SubprocessError):
-        return _UNKNOWN
+                try:
+                    session.close()
+                    details["process"] = "clean_exit" if session.proc.returncode == 0 else "nonzero_exit"
+                except (OSError, subprocess.SubprocessError):
+                    details["process"] = "cleanup_failed"
+            details["network"] = _network_status(log)
+            if cancelled.is_set() or outcome == "cancelled":
+                reason = "cancelled"
+            elif details["process"] == "cleanup_failed":
+                reason = "cleanup_failed"
+            elif details["network"] == "failure_detected":
+                reason = "network_failure"
+            elif outcome == "success":
+                reason = ("session_list_succeeded" if details["process"] == "clean_exit" else "process_failed")
+            elif outcome == "auth_required":
+                if windows and details["process"] != "clean_exit":
+                    reason = "process_failed"
+                else:
+                    reason = "auth_required" if details["network"] == "no_failure_detected" else "diagnostics_unavailable"
+            else:
+                reason = outcome
+    except DiscoveryError:
+        reason = "workspace_unavailable"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        reason = "launch_failed" if details["stage"] == "launch" else "cleanup_failed"
+    return finish(reason)

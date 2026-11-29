@@ -642,4 +642,4 @@ def test_windows_agy_login_waits_for_probe_cleanup(settings, monkeypatch):
         }) == {"proxy": "direct"}
     finally:
         thread.join(timeout=3)
-    assert results == [{"state": "unknown", "reason": "configuration_changed"}]
+    assert results == [{"state": "unknown", "reason": "cancelled"}]

@@ -272,7 +272,19 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     await act(async () => button("登录 AGY").click());
     await act(async () => modal().querySelector("[data-login-finish]").click());
     assert.equal(requests.length, 1);
-    await resolve({ state: "logged_in" });
+    await resolve({ state: "logged_in", reason: "session_list_succeeded",
+      diagnostics: { stage: "session_list", elapsed_ms: 42, response: "private-session" } });
+    assert.match(modal().textContent, /已返回会话列表/);
+    assert.match(modal().textContent, /42 毫秒/);
+    assert.doesNotMatch(modal().textContent, /private-session|AGY 已登录/);
+    await check();
+    await resolve({ state: "unknown", reason: "timeout",
+      diagnostics: { stage: "initialize", elapsed_ms: 5000 } });
+    assert.match(modal().textContent, /响应超时.*握手阶段/);
+    await check();
+    await resolve({ state: "unknown", reason: "private-response",
+      diagnostics: { stage: "private-stage", elapsed_ms: "private-duration" } });
+    assert.doesNotMatch(modal().textContent, /private-/);
     assert.match(modal().textContent, /无法确认 AGY 登录状态/);
     assert.equal(button("登录 AGY"), undefined);
   } finally {

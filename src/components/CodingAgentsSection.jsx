@@ -47,10 +47,47 @@ const loginStatusLabels = {
   unknown: "无法确认 AGY 登录状态。",
 };
 
+const loginReasonLabels = {
+  session_list_succeeded: "AGY 已返回会话列表。该接口只查询会话。",
+  timeout: "AGY 响应超时。",
+  cancelled: "检查已取消。",
+  network_failure: "AGY 诊断发现网络或代理错误。",
+  launch_failed: "无法启动 AGY 检查进程。",
+  process_closed: "AGY 在返回结果前关闭了连接。",
+  process_failed: "AGY 检查进程异常退出。",
+  cleanup_failed: "无法确认 AGY 检查进程已正常退出。",
+  transport_error: "与 AGY 检查进程通信失败。",
+  rpc_error: "AGY 返回了协议错误。",
+  invalid_reply: "AGY 返回了无法识别的结果。",
+  output_limit: "AGY 响应超过检查大小限制。",
+  diagnostics_unavailable: "无法核实 AGY 的认证提示。",
+  unsupported_executable: "当前 AGY 启动方式不支持后台检查。",
+  workspace_unavailable: "AGY 检查目录不可用。",
+  sandbox_unavailable: "当前环境无法启动 AGY 检查。",
+  cli_missing: "找不到 AGY 命令。",
+  proxy_unavailable: "无法使用已选代理进行检查。",
+  login_busy: "已有 AGY 检查或登录正在进行。",
+  configuration_changed: "检查期间配置已变更，请重查。",
+  probe_cooldown: "请稍后重查。",
+};
+
+const loginStageLabels = {
+  launch: "启动",
+  initialize: "握手",
+  session_list: "查询会话列表",
+};
+
 function readLoginStatus(value) {
-  if (value?.state === "logged_out") return { state: "logged_out" };
-  if (value?.reason === "probe_cooldown") return { state: "unknown", cooldown: true };
-  return { state: "unknown" };
+  const state = value?.state === "logged_out" ? "logged_out" : "unknown";
+  const reason = state === "unknown" && Object.hasOwn(loginReasonLabels, value?.reason)
+    ? loginReasonLabels[value.reason]
+    : "";
+  const { stage, elapsed_ms: elapsed } = value?.diagnostics ?? {};
+  const timing = Object.hasOwn(loginStageLabels, stage)
+    && Number.isSafeInteger(elapsed) && elapsed >= 0
+    ? `${loginStageLabels[stage]}阶段 · 总耗时 ${elapsed} 毫秒`
+    : "";
+  return { state, reason, timing };
 }
 
 function CodingAgentRow({ api, item }) {
@@ -244,7 +281,8 @@ function CodingAgentRow({ api, item }) {
           {availableAfterInstall && !isAgy && <p className="coding-agent-step">第 3 步 · 配置代理</p>}
           {isAgy && <p role="status" className="executor-hint-line">
             {loginStatusLabels[loginStatus.state]}
-            {loginStatus.cooldown && " 请稍后重查。"}
+            {loginStatus.reason && ` ${loginStatus.reason}`}
+            {loginStatus.timing && `（${loginStatus.timing}）`}
           </p>}
           {loading && <p role="status" className="executor-hint-line">正在读取代理配置…</p>}
           {readError && <p role="alert" className="executor-hint-line executor-hint-line--warn coding-agent-feedback">{readError}</p>}
