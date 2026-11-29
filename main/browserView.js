@@ -4094,6 +4094,11 @@ async function publishSharedCanonicalFromGesture(win, url) {
       // but do not make a rejected v2 write indistinguishable from a successful
       // cross-device publication.  URLs deliberately stay out of diagnostics.
       if (!published.ok) console.warn('[shared-tab] canonical publish rejected', { status: published.status, tab: win.sharedTabId });
+      else {
+        const body = await published.json().catch(() => null);
+        const revision = Number(body?.shared_tab?.canonical_revision || 0);
+        if (revision) win.sharedCanonicalRevision = Math.max(Number(win.sharedCanonicalRevision || 0), revision);
+      }
     } catch (_e) { /* navigation is local even if publication races/fails */ }
   };
   win._sharedPublishChain = (win._sharedPublishChain || Promise.resolve()).then(publish, publish);
@@ -4142,7 +4147,7 @@ async function claimSharedPopup(win, { foreground }) {
     const res = await businessFetch(`${base}/api/cobrowser/shared_tabs/open`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, device_id: selfExecutorId, url: win.requestedUrl || win.url, mutation_id: win._sharedClaimMutationId, select: !!foreground }), signal: AbortSignal.timeout(8000) });
     const body = await res.json(); const tab = body?.shared_tab;
     if (!res.ok || !tab?.shared_tab_id) throw new Error(`shared popup claim rejected (${res.status})`);
-    win.sharedTabId = String(tab.shared_tab_id); win.sharedGeneration = Number(tab.generation || 0); win.instanceId = String((tab.instances || []).find((x) => x.device_id === selfExecutorId)?.instance_id || '');
+    win.sharedTabId = String(tab.shared_tab_id); win.sharedGeneration = Number(tab.generation || 0); win.sharedCanonicalRevision = Number(tab.canonical_revision || 0); win.instanceId = String((tab.instances || []).find((x) => x.device_id === selfExecutorId)?.instance_id || '');
     win._awaitingSharedClaim = false;
     win._sharedClaimAttempts = 0;
     clearTimeout(win._sharedClaimTimer); win._sharedClaimTimer = null;
@@ -4549,7 +4554,7 @@ function popupNavigationOptions({ referrer, postBody }) {
 }
 
 function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner, suppressLegacySync = false, localOnly = false,
-  sharedTabId = "", sharedGeneration = 0, instanceId = "" }) {
+  sharedTabId = "", sharedGeneration = 0, sharedCanonicalRevision = 0, instanceId = "" }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
   if (!mainWin) throw new Error("main window not available");
@@ -4581,6 +4586,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // Only metadata is retained here; browser storage remains device-local.
     sharedTabId: String(sharedTabId || ""),
     sharedGeneration: Number(sharedGeneration || 0),
+    sharedCanonicalRevision: Number(sharedCanonicalRevision || 0),
     instanceId: String(instanceId || ""),
     sharedWith: new Set(),
     url: publicPageUrl(normalizeUrl(url)),
@@ -5108,6 +5114,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // Once a top-level document commits, any unconsumed gesture budget from
     // the previous document (e.g. a sensitive callback skipped by the gate)
     // must not leak into automatic pushState/replaceState on the new page.
+    // Publish first: explicit Chromium history back/forward commits here and
+    // do not emit will-navigate. The publisher consumes the one-shot budget
+    // synchronously; ordinary clicks already consumed it in will-navigate.
+    void publishSharedCanonicalFromGesture(win, navUrl);
     clearSharedGestureBudget(win);
     const u = String(navUrl || "");
     if (!u || u.startsWith("about:")) return; // about:blank 上没有页面脚本，无需注入
@@ -5612,7 +5622,7 @@ async function restoreSession(id, info, conversationId) {
 }
 
 function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title = '', faviconUrls,
-  sharedTabId = '', sharedGeneration = 0, instanceId = '', localOnly = false } = {}) {
+  sharedTabId = '', sharedGeneration = 0, sharedCanonicalRevision = 0, instanceId = '', localOnly = false } = {}) {
   pruneDeadWindows();
   const objId = normalizeObjectId(rawObjectId);
   if (objId && consumedNewtabs(selfExecutorId).has(globalWindowId(objId))) {
@@ -5625,7 +5635,7 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title =
     rememberRestoreInfo(objId, info);
     if (alive) { repairBlankSession(alive, info); return alive; }
     const win = createWindow({ ownerConvId: info.ownerConvId, url: info.url, passive, id: objId,
-      sharedTabId, sharedGeneration, instanceId });
+      sharedTabId, sharedGeneration, sharedCanonicalRevision, instanceId });
     win.title = info.title; win.faviconUrls = info.faviconUrls || []; win._restoreEligible = true;
     win._faviconPageUrl = info.url;
     return win;
@@ -8329,6 +8339,7 @@ async function runCommand(command, a, gkey, ctx) {
       const tabId = String(a.sharedTabId || "").trim();
       const instanceId = normalizeObjectId(a.instanceId);
       const generation = Number(a.generation || 0);
+      const canonicalRevision = Number(a.canonicalRevision || 0);
       // Older servers omitted this field and always intended foreground
       // materialization. New servers mark background claims and canonical
       // fanout so an asynchronous relay cannot steal presentation.
@@ -8346,11 +8357,16 @@ async function runCommand(command, a, gkey, ctx) {
         if (existing) {
           existing.sharedTabId = tabId;
           existing.sharedGeneration = generation;
+          existing.sharedCanonicalRevision = canonicalRevision;
           existing.instanceId = String(a.instanceId || "");
         }
       }
       if (existing) {
         if (Number(existing.sharedGeneration || 0) !== generation) return { ok: false, error: "stale shared-tab generation" };
+        if (canonicalRevision && canonicalRevision < Number(existing.sharedCanonicalRevision || 0)) {
+          return { ok: true, ignored: true, error: "stale shared-tab canonical revision" };
+        }
+        if (canonicalRevision) existing.sharedCanonicalRevision = canonicalRevision;
         // A native background-tab disposition is stronger evidence than a
         // missing/legacy relay field. In particular, when the claim response
         // labels this exact popup before an older server's sharedtab.open
@@ -8389,7 +8405,7 @@ async function runCommand(command, a, gkey, ctx) {
       }
       const win = ensureSession(instanceId, {
         ownerConvId: String(a.ownerConversationId || gkey), url: String(gate.canonicalUrl || a.url || HOME_URL),
-        sharedTabId: tabId, sharedGeneration: generation, instanceId: String(a.instanceId || ""),
+        sharedTabId: tabId, sharedGeneration: generation, sharedCanonicalRevision: canonicalRevision, instanceId: String(a.instanceId || ""),
       });
       attachWindowToConv(gkey, win.id, { active: activate, origin: ctx.origin });
       broadcastConvState(gkey);

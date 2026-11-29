@@ -10,6 +10,7 @@ const { randomUUID } = require('node:crypto');
 
 const root = path.resolve(__dirname, '..');
 const backgroundClaimOnly = process.argv.includes('--background-claim-only');
+const historySyncOnly = process.argv.includes('--history-sync-only');
 const conversationId = 'bookmark-ui-probe';
 const destination = () => `${base}/destination`;
 let base = '';
@@ -35,6 +36,7 @@ const pushOpen = (device, { activate = false, claimMutationId = '' } = {}) => {
   if (!row) return;
   commands.get(device).push({ command: 'sharedtab.open', args: {
     sharedTabId: tab.shared_tab_id, generation: tab.generation,
+    canonicalRevision: tab.canonical_revision,
     instanceId: row.instance_id,
     ownerConversationId: conversationId, url: tab.canonical_url,
     activate, claimMutationId: claimMutationId || undefined,
@@ -70,6 +72,7 @@ const pageHtml = pathname => {
       '<title>Article 2</title>',
       `<h1 id="route2">${pathname === '/article/2/view' ? 'spa2-view' : 'article-2'}</h1>`,
       '<a id="spa2-link" href="/article/2/view">SPA View 2</a>',
+      '<a id="history-target-link" href="/history-target">History Target</a>',
       '<a id="sensitive-link" href="/oauth/callback?code=SECRET_OAUTH_CODE&state=xyz">OAuth Callback</a>',
       '<a id="popup-link" target="_blank" href="/popup-blue">Popup Blue</a>',
       '<script>',
@@ -82,6 +85,9 @@ const pageHtml = pathname => {
   }
   if (pathname === '/oauth/callback') {
     return '<title>OAuth Callback</title><h1 id="oauth">Local Login Only</h1>' + audioFixture;
+  }
+  if (pathname === '/history-target') {
+    return '<title>History Target</title><h1 id="history-target">History Target</h1>' + audioFixture;
   }
   if (pathname === '/popup-blue') {
     return '<title>Popup Blue</title><body style="background:#075985;color:white"><h1 id="popup-blue">POPUP BLUE PAGE</h1>' + audioFixture + '</body>';
@@ -188,6 +194,16 @@ const server = http.createServer(async (req, res) => {
     data = { ok: true, shared_tab: tab };
     // Mirror server.py: fan out canonical revision to every existing replica.
     for (const row of tab.instances) pushOpen(row.device_id);
+    // Deliver the prior back revision after the forward revision. A delayed
+    // relay must not roll an already-newer replica back or echo a new write.
+    if (body.url === `${base}/history-target` && navigatePosts.filter(row => row.url === body.url).length > 1) {
+      const row = tab.instances.find(item => item.device_id === 'v2-b');
+      if (row) setTimeout(() => commands.get('v2-b').push({ command: 'sharedtab.open', args: {
+        sharedTabId: tab.shared_tab_id, generation: tab.generation,
+        canonicalRevision: tab.canonical_revision - 1, instanceId: row.instance_id,
+        ownerConversationId: conversationId, url: `${base}/article/2/view`, activate: false,
+      } }), 50);
+    }
     notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
   } else if (url.pathname === '/api/cobrowser/shared_tabs/instances/open') {
     const body = await bodyOf(req);
@@ -266,7 +282,8 @@ server.listen(0, '127.0.0.1', async () => {
       args, {
         cwd: root, shell: process.platform === 'win32',
         env: { ...process.env, PROBE_V2_CLIENT: device, PROBE_V2_BASE: base,
-          PROBE_BACKGROUND_CLAIM_ONLY: backgroundClaimOnly ? '1' : '' }, stdio: ['ignore', 'pipe', 'pipe'],
+          PROBE_BACKGROUND_CLAIM_ONLY: backgroundClaimOnly ? '1' : '',
+          PROBE_HISTORY_SYNC_ONLY: historySyncOnly ? '1' : '' }, stdio: ['ignore', 'pipe', 'pipe'],
       });
     spawned.push(child);
     child.stdout.on('data', chunk => process.stdout.write(`[${device}] ${chunk}`));
@@ -277,6 +294,16 @@ server.listen(0, '127.0.0.1', async () => {
   start('v2-a');
   try {
     await Promise.all(children);
+    if (historySyncOnly) {
+      for (const device of ['v2-a', 'v2-b']) {
+        assert.equal(reports.get(`${device}:history_target`)?.url, `${base}/history-target`);
+        assert.equal(reports.get(`${device}:history_back`)?.url, `${base}/article/2/view`);
+        assert.equal(reports.get(`${device}:history_forward`)?.url, `${base}/history-target`);
+      }
+      console.log(JSON.stringify({ pass: true, historySyncOnly: true,
+        urls: navigatePosts.map(row => row.url) }));
+      return server.close(() => process.exit(0));
+    }
     if (backgroundClaimOnly) {
       const final = reports.get('v2-a:background_claim_only');
       assert.ok(final && final.tabs === 2, 'one source and one adopted background entity remain');

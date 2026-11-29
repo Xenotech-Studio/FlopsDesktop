@@ -122,6 +122,15 @@ test('in-site SPA routing publishes under the fresh gesture budget and never bro
   assert.match(main, /publicPageUrl\(existing\.view\.webContents\.getURL\(\) \|\| ""\)/);
 });
 
+test('cross-document history publishes before clearing its gesture and rejects stale canonical fanout', () => {
+  const commitStart = main.indexOf('wc.on("did-navigate", (_e, navUrl) => {');
+  const commit = main.slice(commitStart, main.indexOf('wc.on("did-navigate-in-page"', commitStart));
+  assert.ok(commitStart >= 0);
+  assert.ok(commit.indexOf('publishSharedCanonicalFromGesture(win, navUrl)') < commit.indexOf('clearSharedGestureBudget(win)'));
+  assert.match(main, /canonicalRevision && canonicalRevision < Number\(existing\.sharedCanonicalRevision \|\| 0\)/);
+  assert.match(main, /win\.sharedCanonicalRevision = Math\.max\(Number\(win\.sharedCanonicalRevision \|\| 0\), revision\)/);
+});
+
 test('local-only close guards both renderer and main against late pre-close events', () => {
   assert.match(main, /locallyClosedSharedTabs\.set\(tabId, generation\)/);
   assert.match(main, /acceptSharedOpenAfterLocalClose\(tabId, generation/);

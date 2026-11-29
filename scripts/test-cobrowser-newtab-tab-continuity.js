@@ -444,6 +444,62 @@ app.whenReady().then(async () => {
     await report('synced_spa2', sharedTabId, { url: base + '/article/2/view' });
     await until(async () => (await reports())['v2-a:synced_spa2'] && (await reports())['v2-b:synced_spa2']);
 
+    // Phase 5a: navigate to a separate document, then exercise Chromium's
+    // cross-document history. Both already-open replicas must follow back and
+    // forward while retaining independent WebContents/session state.
+    if (executorId === 'v2-a') {
+      const cur = await sharedWindow(sharedTabId);
+      await clickInPage(cur.win.view.webContents, '#history-target-link');
+    }
+    await until(async () => {
+      const cur = await sharedWindow(sharedTabId);
+      return !!cur && cur.win?.view.webContents.getURL() === base + '/history-target';
+    });
+    {
+      const cur = await sharedWindow(sharedTabId);
+      assert.equal(await cur.win.view.webContents.executeJavaScript("!!document.querySelector('#history-target')"), true);
+    }
+    await report('history_target', sharedTabId, { url: base + '/history-target' });
+    await until(async () => (await reports())['v2-a:history_target'] && (await reports())['v2-b:history_target']);
+
+    if (executorId === 'v2-a') {
+      const cur = await sharedWindow(sharedTabId);
+      await cmd('navigate', { window_id: cur.win.id, action: 'back' });
+    }
+    await until(async () => {
+      const cur = await sharedWindow(sharedTabId);
+      return !!cur && cur.win?.view.webContents.getURL() === base + '/article/2/view';
+    });
+    {
+      const cur = await sharedWindow(sharedTabId);
+      assert.equal(await cur.win.view.webContents.executeJavaScript("document.querySelector('#route2')?.textContent"), 'spa2-view');
+    }
+    await report('history_back', sharedTabId, { url: base + '/article/2/view' });
+    await until(async () => (await reports())['v2-a:history_back'] && (await reports())['v2-b:history_back']);
+
+    if (executorId === 'v2-a') {
+      const cur = await sharedWindow(sharedTabId);
+      await cmd('navigate', { window_id: cur.win.id, action: 'forward' });
+    }
+    await until(async () => {
+      const cur = await sharedWindow(sharedTabId);
+      return !!cur && cur.win?.view.webContents.getURL() === base + '/history-target';
+    });
+    await wait(350);
+    {
+      const cur = await sharedWindow(sharedTabId);
+      assert.equal(cur.win.view.webContents.getURL(), base + '/history-target', 'late back revision cannot roll forward state back');
+      assert.equal(await cur.win.view.webContents.executeJavaScript("!!document.querySelector('#history-target')"), true);
+      assert.equal(await cur.win.view.webContents.executeJavaScript("localStorage.getItem('device_session')"), `only-${executorId}`);
+    }
+    await report('history_forward', sharedTabId, { url: base + '/history-target' });
+    await until(async () => (await reports())['v2-a:history_forward'] && (await reports())['v2-b:history_forward']);
+    if (process.env.PROBE_HISTORY_SYNC_ONLY) {
+      console.log(JSON.stringify({ v2: true, historySyncOnly: true, device: executorId }));
+      app.exit(0);
+      return;
+    }
+
     // Phase 5b: a real physical platform modifier-click remains in the background even when
     // an agent command is in flight. It creates one shared identity, but must
     // not change the local active view/address/highlight or cloud selection.
