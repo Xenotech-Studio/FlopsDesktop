@@ -100,7 +100,9 @@ function readLoginStatus(value) {
     && Number.isSafeInteger(elapsed) && elapsed >= 0
     ? `${loginStageLabels[stage]}阶段 · 总耗时 ${elapsed} 毫秒`
     : "";
-  return { state, reason, timing };
+  const cleanupWarning = value?.diagnostics?.workspace_cleanup === "failed"
+    || value?.diagnostics?.process_cleanup === "failed";
+  return { state, reason, timing, cleanupWarning };
 }
 
 function CodingAgentRow({ api, item }) {
@@ -296,6 +298,7 @@ function CodingAgentRow({ api, item }) {
             {loginStatusLabels[loginStatus.state]}
             {loginStatus.reason && ` ${loginStatus.reason}`}
             {loginStatus.timing && `（${loginStatus.timing}）`}
+            {loginStatus.cleanupWarning && " 检查资源未能完全清理。"}
           </p>}
           {loading && <p role="status" className="executor-hint-line">正在读取代理配置…</p>}
           {readError && <p role="alert" className="executor-hint-line executor-hint-line--warn coding-agent-feedback">{readError}</p>}

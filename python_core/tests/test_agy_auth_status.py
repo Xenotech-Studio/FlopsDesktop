@@ -324,22 +324,33 @@ def _quota_envelope(**overrides):
 @pytest.mark.parametrize(("code", "output", "diagnostic", "reason", "state"), [
     (0, _quota_envelope(), "", "usage_succeeded", "authenticated"),
     (0, _quota_envelope(response="Gemini Pro — Weekly: 25%"), "", "usage_succeeded", "authenticated"),
-    (0, _quota_envelope(response="Usage unavailable."), "", "invalid_reply", "unknown"),
+    (0, _quota_envelope(response="Usage unavailable."), "context deadline exceeded", "invalid_reply", "unknown"),
+    (0, _quota_envelope(response="Model A — weekly 100.5% remaining"), "", "invalid_reply", "unknown"),
+    (0, _quota_envelope(response="Model A — weekly -1% remaining"), "", "invalid_reply", "unknown"),
     (0, _quota_envelope(usage={}), "", "invalid_reply", "unknown"),
     (0, _quota_envelope(usage={"total_tokens": 1}), "", "unexpected_model_activity", "unknown"),
     (0, _quota_envelope(conversation_id="private-session"), "", "unexpected_model_activity", "unknown"),
     (0, _quota_envelope() + "\n" + _quota_envelope(), "", "invalid_reply", "unknown"),
+    (0, '{"status":"ERROR",' + _quota_envelope()[1:], "", "invalid_reply", "unknown"),
     (1, "invalid", "", "process_failed", "unknown"),
-    (1, _quota_envelope(status="ERROR", error="API key private-key invalid"), "", "usage_error", "unknown"),
+    (1, _quota_envelope(status="ERROR", error="API key private-key invalid"),
+     "background: context deadline exceeded", "usage_error", "unknown"),
     (1, _quota_envelope(status="ERROR", error="proxyconnect: connection refused private-url"), "",
      "network_failure", "unknown"),
-    (0, _quota_envelope(), "failed to refresh OAuth private-value", "network_failure", "unknown"),
+    (0, _quota_envelope(), "background: context deadline exceeded", "usage_succeeded", "authenticated"),
+    (0, _quota_envelope(), "failed to retrieve user quota summary: context deadline exceeded", "network_failure", "unknown"),
+    (0, _quota_envelope(response=(
+        "Model A — weekly window: 82% remaining\nModel A — 5 hours | 14% remaining\n"
+        "Model B (weekly) 100% remaining\nModel B (5-hour) 0% remaining"
+    )), "", "usage_succeeded", "authenticated"),
+    (0, _quota_envelope(response="Model A (weekly) 25% remaining\nModel B (5-hour) 101% remaining"),
+     "", "invalid_reply", "unknown"),
 ])
 def test_windows_quota_status(tmp_path, monkeypatch, code, output, diagnostic, reason, state):
     exe = str(tmp_path / "agy.exe")
     calls = []
 
-    def command(argv, cwd, env, deadline, cancelled):
+    def command(argv, cwd, env, deadline, cancelled, details):
         calls.append(argv)
         assert Path(cwd).parent == Path(env["TEMP"]) == Path(env["TMP"])
         assert not list(Path(cwd).iterdir())
@@ -426,3 +437,83 @@ def test_windows_quota_job_captures_output_and_closes_input(tmp_path):
     )
     assert rc == 0 and "test diagnostic" in output
     assert agy_auth_status._usage_result(output) == ("usage_succeeded", None)
+
+
+@pytest.mark.parametrize("reason", ["timeout", "cancelled"])
+@pytest.mark.parametrize("locks, close_fails", [(2, False), (4, True)])
+def test_usage_preserves_primary_error_during_cleanup(tmp_path, monkeypatch, reason, locks, close_fails):
+    cancelled = Event()
+    real_remove = agy_auth_status.shutil.rmtree
+    cleanup_attempts = []
+    delays = []
+
+    def remove(directory):
+        cleanup_attempts.append(directory)
+        if len(cleanup_attempts) <= locks:
+            error = PermissionError("private locked path")
+            error.winerror = 32
+            raise error
+        real_remove(directory)
+
+    class Session:
+        def __init__(self, argv, *_args, **_kwargs):
+            self.version = argv[1] == "--version"
+            self.proc = SimpleNamespace(stdin=SimpleNamespace(close=lambda: None), returncode=None)
+            self.proc.poll = lambda: self.proc.returncode
+            self.lines = iter(("1.5.20\n", None))
+
+        def line(self):
+            if self.version:
+                return next(self.lines)
+            if reason == "cancelled":
+                cancelled.set()
+            raise agy_auth_status.DiscoveryError(reason)
+
+        def close(self):
+            self.proc.returncode = 0 if self.version else 17
+            if not self.version and close_fails:
+                raise OSError("private pipe error")
+
+    monkeypatch.setattr(agy_auth_status, "_WindowsProbeSession", Session)
+    monkeypatch.setattr(agy_auth_status.shutil, "rmtree", remove)
+    monkeypatch.setattr(agy_auth_status.time, "sleep", delays.append)
+    monkeypatch.setattr(agy_auth_status, "check_agy_auth", pytest.fail)
+    try:
+        result = agy_auth_status.check_agy_usage(str(tmp_path / "agy.exe"), {}, cancelled)
+        assert result["reason"] == reason and result["state"] == "unknown"
+        assert result["diagnostics"]["process"] == "nonzero_exit"
+        assert result["diagnostics"].get("process_cleanup") == ("failed" if close_fails else None)
+        assert result["diagnostics"].get("workspace_cleanup") == ("failed" if locks == 4 else None)
+        assert len(cleanup_attempts) == min(locks + 1, 4)
+        assert sum(delays) <= 0.35 + 0.00001
+        assert "private" not in str(result)
+    finally:
+        if cleanup_attempts and Path(cleanup_attempts[0]).exists():
+            real_remove(cleanup_attempts[0])
+
+
+@windows_job
+def test_windows_probe_workspace_retries_real_delete_sharing_conflict(monkeypatch):
+    details = {}
+    attempts = []
+    locked = None
+    directory = None
+
+    def release(delay):
+        attempts.append(delay)
+        locked.close()
+
+    monkeypatch.setattr(agy_auth_status.time, "sleep", release)
+    try:
+        with agy_auth_status._probe_workspace(details, "flops-test-agy-sharing-") as directory:
+            # The standard Windows CRT file handle does not share deletion.
+            locked = (directory / "fixture.log").open("wb")
+            locked.write(b"fixture")
+            locked.flush()
+        assert attempts == [0.05]
+        assert not directory.exists() and not details
+    finally:
+        if locked is not None:
+            locked.close()
+        if directory is not None and directory.exists():
+            agy_auth_status.shutil.rmtree(directory)

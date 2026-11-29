@@ -293,6 +293,12 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     assert.match(modal().textContent, /查询额度阶段 · 总耗时 34 毫秒/);
     assert.doesNotMatch(modal().textContent, /private-quota|Google OAuth/);
     assert.equal(button("登录 AGY"), undefined);
+    await check();
+    await resolve({ state: "unknown", reason: "timeout",
+      diagnostics: { workspace_cleanup: "failed", process: "nonzero_exit" } });
+    assert.match(modal().textContent, /AGY 响应超时/);
+    assert.match(modal().textContent, /检查资源未能完全清理/);
+    assert.equal(button("登录 AGY"), undefined);
 
     await check();
     await resolve({ state: "unknown", reason: "timeout",

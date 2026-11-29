@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -15,6 +17,7 @@ from typing import TypedDict
 from urllib.parse import urlsplit
 
 from .cli_models import DiscoveryError, MAX_BYTES, Session
+from .proxy_json import read_object
 
 
 _PROXY_FAILURE = re.compile(
@@ -37,8 +40,15 @@ _QUOTA_HEADING = re.compile(
     r"(?im)^[^\w\n]*(?:your )?(?:models? (?:& |and )?)?(?:quotas?|usage)"
     r"(?: (?:summary|status|usage|report))?[ \t:#*\r]*$"
 )
-_QUOTA_VALUE = re.compile(r"(?im)^.*(?<![0-9.])(?:100|[0-9]{1,2})(?:\.[0-9]+)?\s*%.*$")
-_QUOTA_FIELD = re.compile(r"(?i)\b(?:quota(?: remaining)?|5[ -]?(?:h|hours?)|weekly)\s*[:=]")
+_PERCENT = r"(?<![\w.+-])(?:100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*%"
+_QUOTA_VALUE = re.compile(_PERCENT)
+_QUOTA_FIELD = re.compile(r"(?i)\b(?:quota(?: remaining)?|5[ -]?(?:h|hours?)|weekly)\s*[:=]\s*" + _PERCENT)
+_QUOTA_WINDOW = re.compile(r"(?i)\b(?:weekly|[0-9]+[ -]?(?:h|hours?))\b")
+_REMAINING = re.compile(_PERCENT + r"\s+remaining\b|\bremaining\s*[:=]?\s*" + _PERCENT, re.I)
+_QUOTA_FAILURE = re.compile(
+    rb"\b(?:failed to (?:fetch|refresh|retrieve)|error (?:fetching|refreshing|retrieving))"
+    rb" (?:user |model )?(?:quota|usage)\b|\b(?:quota|usage) (?:fetch|refresh|request) failed\b", re.I,
+)
 _ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -222,7 +232,9 @@ def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event, *, ti
     if windows and (not Path(executable).is_absolute() or not executable.lower().endswith(".exe")):
         return finish("unsupported_executable")
     try:
-        with tempfile.TemporaryDirectory(prefix="flops-agy-status-") as directory:
+        workspace = (_probe_workspace(details, "flops-agy-status-") if windows
+                     else tempfile.TemporaryDirectory(prefix="flops-agy-status-"))
+        with workspace as directory:
             scratch = str(Path(directory).resolve())
             log = Path(scratch) / "acp.log"
             if windows:
@@ -283,17 +295,39 @@ def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event, *, ti
     return finish(reason)
 
 
-def _windows_command(argv, cwd, env, deadline, cancelled):
+@contextmanager
+def _probe_workspace(details, prefix):
+    directory = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield Path(directory).resolve()
+    finally:
+        for delay in (0.05, 0.10, 0.20, None):
+            try:
+                shutil.rmtree(directory)
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (32, 33) or delay is None:
+                    details["workspace_cleanup"] = "failed"
+                    break
+                time.sleep(delay)
+            else:
+                break
+
+
+def _windows_command(argv, cwd, env, deadline, cancelled, details=None):
     remaining = deadline - time.monotonic()
     if cancelled.is_set():
         raise DiscoveryError("cancelled")
     if remaining <= 0:
         raise DiscoveryError("timeout")
     session = _WindowsProbeSession(argv, cwd, env, remaining, cancelled=cancelled, stderr=subprocess.STDOUT)
+    if details is not None:
+        details["process"] = "running"
     chunks = []
+    cleanup_failed = False
     try:
-        # The gate has already consumed its release byte. No prompt or input
-        # can be read from this pipe, even when the CLI asks for authentication.
+        # The gate has already consumed its release byte.
         session.proc.stdin.close()
         while (line := session.line()) is not None:
             chunks.append(line)
@@ -301,10 +335,39 @@ def _windows_command(argv, cwd, env, deadline, cancelled):
         try:
             session.close()
         except (OSError, subprocess.SubprocessError):
-            raise DiscoveryError("cleanup_failed") from None
+            cleanup_failed = True
+        try:
+            code = session.proc.poll()
+        except OSError:
+            code = None
+        cleanup_failed |= code is None
+        if details is not None:
+            details["process"] = "exit_unconfirmed" if code is None else "clean_exit" if code == 0 else "nonzero_exit"
+            if cleanup_failed:
+                details["process_cleanup"] = "failed"
     if time.monotonic() >= deadline:
         raise DiscoveryError("timeout")
-    return session.proc.returncode, "".join(chunks)
+    if cleanup_failed:
+        raise DiscoveryError("cleanup_failed")
+    return code, "".join(chunks)
+
+
+def _usage_network_cause(log, output, error, *, nonzero_exit):
+    if isinstance(error, str) and error:
+        # The envelope owns the failure classification. Background activity
+        # must not relabel a credential error as a connection problem.
+        return _network_cause(error.encode("utf-8"))
+    diagnostic = [line.encode("utf-8") for line in output.splitlines() if not line.lstrip().startswith("{")]
+    if nonzero_exit and (cause := _network_cause(b"\n".join(diagnostic))):
+        return cause
+    try:
+        with log.open("rb") as stream:
+            diagnostic.extend(stream.read(MAX_BYTES).splitlines())
+    except OSError:
+        pass
+    # A log failure must name the quota operation to override the result.
+    return next((cause for line in diagnostic if _QUOTA_FAILURE.search(line)
+                 and (cause := _network_cause(line))), None)
 
 
 def _usage_result(output):
@@ -312,15 +375,15 @@ def _usage_result(output):
     for line in output.splitlines():
         if line.lstrip().startswith("{"):
             try:
-                envelopes.append(json.loads(line))
+                envelopes.append(read_object(line.strip()))
             except (ValueError, RecursionError):
                 return "invalid_reply", None
-    if len(envelopes) != 1 or not isinstance(envelopes[0], dict):
+    if len(envelopes) != 1:
         return "invalid_reply", None
     result = envelopes[0]
     if result.get("status") == "ERROR":
         return "usage_error", result.get("error")
-    if result.get("status") != "SUCCESS" or result.get("error"):
+    if result.get("status") != "SUCCESS" or result.get("error") not in (None, ""):
         return "invalid_reply", None
     usage = result.get("usage")
     if not isinstance(usage, dict) or type(usage.get("total_tokens")) is not int:
@@ -328,17 +391,21 @@ def _usage_result(output):
     tokens = [value for key, value in usage.items() if key.endswith("_tokens")]
     if any(type(value) is not int or value < 0 for value in tokens):
         return "invalid_reply", None
-    if any(result.get(key) for key in ("conversation_id", "session_id")) or any(tokens):
+    if any(result.get(key) not in (None, "") for key in ("conversation_id", "session_id")) or any(tokens):
         return "unexpected_model_activity", None
     response = result.get("response")
-    if isinstance(response, str):
-        report = _ANSI_SGR.sub("", response)
-        heading = _QUOTA_HEADING.search(report)
-        if heading and _QUOTA_VALUE.search(report, heading.end()):
-            return "usage_succeeded", None
-        if any(_QUOTA_FIELD.search(row) and _QUOTA_VALUE.search(row) for row in report.splitlines()):
-            return "usage_succeeded", None
-    return "invalid_reply", None
+    if not isinstance(response, str):
+        return "invalid_reply", None
+    report = _ANSI_SGR.sub("", response)
+    rows = [row for row in report.splitlines() if "%" in row]
+    if not rows or any(len(_QUOTA_VALUE.findall(row)) != row.count("%") for row in rows):
+        return "invalid_reply", None
+    has_heading = bool(_QUOTA_HEADING.search(report))
+    for row in rows:
+        if not (_QUOTA_FIELD.search(row) or (_REMAINING.search(row) and
+                                            (has_heading or _QUOTA_WINDOW.search(row)))):
+            return "invalid_reply", None
+    return "usage_succeeded", None
 
 
 def check_agy_usage(executable: str, env: dict[str, str], cancelled: Event):
@@ -351,21 +418,21 @@ def check_agy_usage(executable: str, env: dict[str, str], cancelled: Event):
         if cancelled.is_set():
             reason, logged_out = "cancelled", False
         state = "logged_out" if logged_out else "authenticated" if reason == "usage_succeeded" else "unknown"
-        return {"state": state, "reason": reason, "diagnostics": {**details, "elapsed_ms": _elapsed_ms(started)}}
+        details["elapsed_ms"] = _elapsed_ms(started)
+        return {"state": state, "reason": reason, "diagnostics": details}
 
     if cancelled.is_set():
         return finish("cancelled")
     if not Path(executable).is_absolute() or not executable.lower().endswith(".exe"):
         return finish("unsupported_executable")
     try:
-        with tempfile.TemporaryDirectory(prefix="flops-agy-usage-") as directory:
-            scratch = Path(directory).resolve()
+        with _probe_workspace(details, "flops-agy-usage-") as scratch:
             cwd = scratch / "workspace"
             cwd.mkdir()
             child_env = _windows_probe_env(env, str(scratch))
             details["stage"] = "version"
             code, version = _windows_command([executable, "--version"], str(cwd), child_env,
-                                             min(deadline, time.monotonic() + 3), cancelled)
+                                             min(deadline, time.monotonic() + 3), cancelled, details)
             details["process"] = "clean_exit" if code == 0 else "nonzero_exit"
             if code != 0:
                 return finish("process_failed")
@@ -375,18 +442,14 @@ def check_agy_usage(executable: str, env: dict[str, str], cancelled: Event):
             details.update(stage="usage", process="not_started")
             log = scratch / "agy.log"
             code, output = _windows_command([executable, "-p", "/usage", "--output-format", "json",
-                                            "--log-file", str(log)], str(cwd), child_env, deadline, cancelled)
+                                            "--log-file", str(log)], str(cwd), child_env, deadline, cancelled, details)
             details["process"] = "clean_exit" if code == 0 else "nonzero_exit"
             reason, error = _usage_result(output)
-            details["network"], log_cause = _network_status(log)
-            cause = _network_cause(output.encode("utf-8"))
-            if isinstance(error, str):
-                cause = cause or _network_cause(error.encode("utf-8"))
-            if cause or details["network"] == "failure_detected":
-                details["network"] = "failure_detected"
-                category = cause or log_cause
-                if category and category != "network":
-                    details["network_cause"] = category
+            cause = _usage_network_cause(log, output, error, nonzero_exit=code != 0)
+            details["network"] = "failure_detected" if cause else "no_failure_detected"
+            if cause:
+                if cause != "network":
+                    details["network_cause"] = cause
                 return finish("network_failure")
 
             if code != 0 and reason != "usage_error":
@@ -396,13 +459,16 @@ def check_agy_usage(executable: str, env: dict[str, str], cancelled: Event):
                 # A quota failure alone does not identify an auth method or
                 # prove sign-out. Consult only the existing explicit ACP signal.
                 acp = check_agy_auth(executable, env, cancelled, timeout=min(5, remaining))
+                acp_details = acp.get("diagnostics", {})
+                if acp_details.get("workspace_cleanup") == "failed":
+                    details["workspace_cleanup"] = "failed"
                 if time.monotonic() >= deadline:
                     return finish("timeout")
                 if acp["state"] == "logged_out":
                     return finish("auth_required", logged_out=True)
                 if acp["reason"] == "network_failure":
                     details["network"] = "failure_detected"
-                    cause = acp["diagnostics"].get("network_cause")
+                    cause = acp_details.get("network_cause")
                     if cause:
                         details["network_cause"] = cause
                     return finish("network_failure")
@@ -414,3 +480,5 @@ def check_agy_usage(executable: str, env: dict[str, str], cancelled: Event):
                       else _TRANSPORT_FAILURES.get(str(exc), "transport_error"))
     except (OSError, ValueError, subprocess.SubprocessError):
         return finish("cleanup_failed" if details["process"] != "not_started" else "launch_failed")
+    finally:
+        details["elapsed_ms"] = _elapsed_ms(started)

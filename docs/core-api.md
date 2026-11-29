@@ -149,7 +149,7 @@ AGY 使用独立的 `coding_agents.check_agy_login` 查询（无参数），返�
 
 Windows Core 对 AGY 1.5.20 运行官方 `agy -p /usage --output-format json`，复用受管任务解析的代理档位和当前登录环境，直接启动 CLI，在空的临时工作目录运行。单次运行去掉继承的 `NO_PROXY`，防止系统环境绕开已选代理。版本检查、额度查询和必要的 ACP 检查共享 12 秒执行预算，管道每个子进程限制 1 MiB。独立的 Windows Job 在超时或取消时只清理本次进程。Core 同一时刻只运行一个检查，通常至少间隔 30 秒，交互登录结束后可立即复查。
 
-只有进程正常退出、JSON 返回 `SUCCESS`、包含明确的额度报告、零模型 token 且无会话 ID，才返回 `state: authenticated` 和 `reason: usage_succeeded`。它表示当前 CLI 认证可以完成额度查询。认证方式和缓存贡献未知。额度失败本身不会产生需要登录的提示，只有后续 ACP 返回明确的认证要求才显示该状态。未知版本不会收到 `/usage`，返回 `usage_build_unsupported`。网络、代理、进程、超时、输出上限及未识别格式使用固定原因。Windows 诊断另有 `version` 和 `usage` 阶段，原始输出、额度、账号和凭据均不返回。CLI 仍可按自身启动流程更新用户日志或缓存。
+只有进程正常退出、JSON 返回 `SUCCESS`、包含明确的额度报告、零模型 token 且无会话 ID，才返回 `state: authenticated` 和 `reason: usage_succeeded`。它表示当前 CLI 认证可以完成额度查询。认证方式和缓存贡献未知。额度失败本身不会产生需要登录的提示，只有后续 ACP 返回明确的认证要求才显示该状态。未知版本不会收到 `/usage`，返回 `usage_build_unsupported`。网络、代理、进程、超时、输出上限及未识别格式使用固定原因。Windows 诊断另有 `version` 和 `usage` 阶段。临时目录遇到 Windows 共享冲突会限次重试，最终失败用 `workspace_cleanup` 记录，进程清理故障用 `process_cleanup` 记录。超时或取消仍保留主原因。额度报告与通用后台网络日志独立判读，只有关联额度请求的故障可推翻成功报告。原始输出、额度、账号和凭据均不返回。CLI 仍可按自身启动流程更新用户日志或缓存。
 
 Windows 1.5.20 的终端代理实测返回额度、零模型 token、无会话 ID。不可达代理及阻断 Google 后端均失败。生产验收需用隔离的 Core 在本机代理、会员桥和直连下分别观察已选路由。使用真正无 Windows Credential Manager 凭据的测试账号验证 ACP 认证提示，并分别验证有效 API key/ADC、已撤销或过期的凭据、代理和桥故障、取消和退出清理。终端代理结果仅覆盖终端链路。
 
