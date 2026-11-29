@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import shlex
@@ -14,12 +13,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .proxy_json import patch_object, read_object
+
 HTTP_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 ALL_KEYS = ("ALL_PROXY", "all_proxy")
 BYPASS_KEYS = ("NO_PROXY", "no_proxy")
 PROXY_KEYS = HTTP_KEYS + ALL_KEYS + BYPASS_KEYS
 MARKER = "FLOPS_CODING_AGENT_PROXY_MODE"
 DOTENV_MARKER = "# " + MARKER + "="
+CLAUDE_BRIDGE_PORT = 17891
+CLAUDE_BRIDGE_URL = f"http://127.0.0.1:{CLAUDE_BRIDGE_PORT}"
 MODES = ("direct", "local", "member")
 ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z_0-9]*)\s*=")
 
@@ -46,21 +49,6 @@ def proxy_url(value):
     except ValueError:
         raise AgentConfigError("invalid_proxy_url", "Enter an HTTP(S) proxy address without credentials.") from None
     return f"{parts.scheme}://{parts.netloc}"
-
-
-def _object(text):
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    data = json.loads(text or "{}", object_pairs_hook=pairs)
-    if not isinstance(data, dict):
-        raise ValueError("expected a JSON object")
-    return data
 
 
 def _safe_config_file(info):
@@ -99,40 +87,77 @@ class Snapshot:
     mode: str
     values: dict
     lines: list[str]
-    indices: set[int]
+    indices: dict[int, tuple[str, int, int]]
 
     @property
     def revision(self):
         return hashlib.sha256((b"missing" if self.raw is None else b"file\0" + self.raw)).hexdigest()
 
-    def render(self, mode, url):
+    @property
+    def claude_bridge_written(self):
+        return (self.agent == "claude" and self.mode == "member"
+                and all(self.values.get(key) == CLAUDE_BRIDGE_URL for key in HTTP_KEYS))
+
+    def _local_values(self, url):
+        # Keep existing lowercase aliases while continuing to emit the
+        # uppercase entries expected by the established native setup.
+        return dict.fromkeys(HTTP_KEYS[:2] + tuple(key for key in HTTP_KEYS[2:] if key in self.values), url)
+
+    def render(self, mode, url, *, legacy=False):
         if self.agent == "codex":
-            retained = [line for index, line in enumerate(self.lines) if index not in self.indices]
-            ending = "\r\n" if self.raw and b"\r\n" in self.raw else "\n"
-            if retained and not retained[-1].endswith(("\n", "\r")):
-                retained.append(ending)
-            retained.append(DOTENV_MARKER + mode + ending)
-            if mode == "local":
-                retained.extend(f"{key}={url}{ending}" for key in HTTP_KEYS[:2])
-            return "".join(retained).encode()
+            return self._render_dotenv(mode, url, legacy)
+        text = self.raw.decode("utf-8") if self.raw is not None else "{}\n"
         if self.agent == "claude":
-            env = self.data.setdefault("env", {})
-            for key in HTTP_KEYS:
-                env.pop(key, None)
-            env[MARKER] = mode
+            if any(not isinstance(self.values[key], str) for key in HTTP_KEYS if key in self.values):
+                raise AgentConfigError("config_unreadable", "Claude HTTP/HTTPS proxy entries must be strings.")
+            updates = {} if legacy else {MARKER: mode}
             if mode == "local":
-                env.update({key: url for key in HTTP_KEYS[:2]})
-        else:
-            self.data.update(version=1, mode=mode)
-            self.data.pop("proxy", None)
-            if mode == "local":
-                self.data["proxy"] = url
-        return (json.dumps(self.data, indent=2, ensure_ascii=False) + "\n").encode()
+                updates.update(self._local_values(url))
+            elif mode == "member":
+                updates.update(dict.fromkeys(HTTP_KEYS, CLAUDE_BRIDGE_URL))
+            removals = set(HTTP_KEYS) - updates.keys()
+            return patch_object(text, self.data, updates, removals, parent="env").encode()
+
+        updates = {"version": 1, "mode": mode}
+        if mode == "local":
+            updates["proxy"] = url
+        removals = () if mode == "local" else ("proxy",)
+        return patch_object(text, self.data, updates, removals).encode()
+
+    def _render_dotenv(self, mode, url, legacy):
+        ending = "\r\n" if self.raw and b"\r\n" in self.raw else "\n"
+        updates = {} if legacy else {MARKER: mode}
+        if mode == "local":
+            updates.update(self._local_values(url))
+        retained = []
+        for index, line in enumerate(self.lines):
+            span = self.indices.get(index)
+            if span is None:
+                retained.append(line)
+                continue
+            key, start, end = span
+            if key in updates:
+                value = updates.pop(key)
+                old = line[start:end]
+                if self.values.get(key, self.mode) == value:
+                    retained.append(line)
+                else:
+                    quote = old[:1] if old.startswith(("'", '"')) else ""
+                    retained.append(line[:start] + quote + value + quote + line[end:])
+            elif "#" in line[end:]:
+                # Keep the inline comment as its own line after removing the key.
+                retained.append(line[:len(line) - len(line.lstrip(" \t"))] + line[end:])
+        if updates and retained and not retained[-1].endswith(("\n", "\r")):
+            retained.append(ending)
+        for key, value in updates.items():
+            assignment = DOTENV_MARKER if key == MARKER else f"{key}="
+            retained.append(assignment + value + ending)
+        return "".join(retained).encode()
 
 
 def _load(path, agent, *, allow_legacy_invalid=False):
     raw, info = _read(path)
-    values, data, lines, indices = {}, {}, [], set()
+    values, data, lines, indices = {}, {}, [], {}
     mode = "legacy"
     try:
         text = raw.decode("utf-8") if raw is not None else ""
@@ -141,19 +166,26 @@ def _load(path, agent, *, allow_legacy_invalid=False):
                 raise ValueError("ambiguous dotenv format")
             lines = text.splitlines(keepends=True)
             for index, line in enumerate(lines):
-                if line.startswith(DOTENV_MARKER):
+                marker_line = line.lstrip(" \t")
+                if marker_line.startswith(DOTENV_MARKER):
                     if mode != "legacy":
                         raise ValueError("duplicate mode")
-                    mode = line[len(DOTENV_MARKER):].strip()
+                    suffix = marker_line[len(DOTENV_MARKER):]
+                    mode = suffix.strip()
                     if mode not in MODES:
                         raise ValueError("invalid mode")
-                    indices.add(index)
+                    start = len(line) - len(suffix.lstrip())
+                    indices[index] = (MARKER, start, start + len(mode))
                     continue
                 match = ASSIGNMENT.match(line)
                 if not match:
+                    if marker_line.strip() and not marker_line.startswith("#"):
+                        raise ValueError("unrecognized dotenv line")
                     continue
                 key, value = match[1], line[match.end():].strip()
                 if key not in PROXY_KEYS:
+                    if value.endswith("\\"):
+                        raise ValueError("ambiguous dotenv continuation")
                     # A multiline quoted value may contain apparent proxy
                     # assignments. Refuse edits until it can be parsed safely.
                     if value.startswith(("'", '"')):
@@ -168,9 +200,15 @@ def _load(path, agent, *, allow_legacy_invalid=False):
                     raise ValueError("ambiguous dotenv proxy")
                 values[key] = tokens[0] if tokens else ""
                 if key in HTTP_KEYS:
-                    indices.add(index)
+                    assignment = line[match.end():].rstrip("\r\n")
+                    # Isolate one quoted or bare value and leave comments untouched.
+                    token = re.fullmatch(r"""([ \t]*)("[^"]*"|'[^']*'|[^ \t#'"]*)([ \t]*(?:#.*)?)""", assignment)
+                    if token is None:
+                        raise ValueError("ambiguous dotenv proxy")
+                    start, end = (match.end() + offset for offset in token.span(2))
+                    indices[index] = (key, start, end)
         else:
-            data = _object(text)
+            data = read_object(text if raw is not None else "{}")
             if agent == "claude":
                 env = data.get("env", {})
                 if not isinstance(env, dict):
@@ -178,17 +216,18 @@ def _load(path, agent, *, allow_legacy_invalid=False):
                 mode = env.get(MARKER, "legacy")
                 values = {key: env[key] for key in PROXY_KEYS if key in env}
             else:
-                if data.keys() - {"version", "mode", "proxy"}:
-                    raise ValueError("unknown proxy setting")
                 if "version" in data:
                     if type(data["version"]) is not int or data["version"] != 1 or data.get("mode") not in MODES:
                         raise ValueError("invalid proxy mode")
                     mode = data["mode"]
-                elif agent == "cursor" and data:
+                elif agent == "cursor" and data.keys() & {"mode", "proxy"}:
                     raise ValueError("unrecognized Cursor proxy settings")
                 elif agent == "agy" and data.get("mode", "auto") not in ("auto", "direct", "member"):
                     raise ValueError("unrecognized AGY proxy settings")
                 if "proxy" in data:
+                    value = data["proxy"]
+                    if not isinstance(value, str) and not (agent == "agy" and mode == "legacy" and value is None):
+                        raise ValueError("invalid proxy field")
                     values = {"HTTPS_PROXY": data["proxy"]}
         if mode != "legacy" and mode not in MODES:
             raise ValueError("invalid proxy mode")
@@ -196,7 +235,7 @@ def _load(path, agent, *, allow_legacy_invalid=False):
         # Upgrading Core must not disable legacy users with files we cannot edit.
         marker = b'"version"' if agent == "agy" else MARKER.encode()
         if allow_legacy_invalid and agent != "cursor" and marker not in (raw or b""):
-            return Snapshot(path, raw, info, agent, {}, "legacy", {}, [], set())
+            return Snapshot(path, raw, info, agent, {}, "legacy", {}, [], {})
         raise AgentConfigError("config_unreadable", f"{path.name} has duplicate, ambiguous or invalid settings.") from None
     return Snapshot(path, raw, info, agent, data, mode, values, lines, indices)
 
@@ -275,7 +314,7 @@ def _native_conflicts(snapshot, cwd, mode, url, managed_claude_dir):
             raise AgentConfigError("proxy_conflict", "Claude project settings directory is redirected.")
         files.extend((project / "settings.json", project / "settings.local.json"))
     for path in files:
-        if not path.exists() and not path.is_symlink():
+        if path == snapshot.path or (not path.exists() and not path.is_symlink()):
             continue
         env = _load(path, "claude").values
         if any(env.get(key) and (mode != "local" or env[key] != url) for key in HTTP_KEYS + ALL_KEYS):
@@ -348,13 +387,17 @@ class AgentProxySettings:
                     "agy": "flops-agy-use-settings.json"}[agent]
         return _load(root / filename, agent, allow_legacy_invalid=allow_legacy_invalid)
 
-    def save(self, agent, mode, url, expected_revision, *, replace_existing=False, cwd=None):
+    def save(self, agent, mode, url, expected_revision, *, replace_existing=False, cwd=None, prepare=None):
         with self.lock:
             snapshot = self.read(agent)
             if snapshot.revision != expected_revision:
                 raise AgentConfigError("revision_conflict", "Proxy settings changed. Reload and retry.")
             values = [snapshot.values[key] for key in HTTP_KEYS if snapshot.values.get(key)]
             desired = [url] if mode == "local" else []
+            if agent == "claude" and mode == "member":
+                desired = [CLAUDE_BRIDGE_URL]
+            if snapshot.claude_bridge_written:
+                values = []
             if values and any(value not in desired for value in values) and not replace_existing:
                 raise AgentConfigError("proxy_conflict", "Confirm replacement of existing HTTP/HTTPS proxy entries.")
             if mode == "member" and any(snapshot.values.get(key) for key in BYPASS_KEYS):
@@ -362,19 +405,17 @@ class AgentProxySettings:
             if snapshot.agent in ("claude", "codex") and any(snapshot.values.get(key) for key in ALL_KEYS):
                 raise AgentConfigError("proxy_conflict", "The CLI can reload ALL_PROXY from its native settings.")
             _native_conflicts(snapshot, cwd, mode, url, self.managed_claude_dir)
-            return _write(snapshot, snapshot.render(mode, url))
+            content = snapshot.render(mode, url)
+            if prepare is not None:
+                prepare()
+            return _write(snapshot, content)
 
     def legacy_setup(self, agent, url):
         with self.lock:
             snapshot = self.read(agent)
             if snapshot.mode != "legacy":
                 return self.save(agent, "local", url, snapshot.revision, replace_existing=True)
-            if agent == "codex":
-                data = snapshot.render("local", url).decode().splitlines(keepends=True)
-                return _write(snapshot, "".join(line for line in data if not line.startswith(DOTENV_MARKER)).encode())
-            snapshot.render("local", url)
-            del snapshot.data["env"][MARKER]
-            return _write(snapshot, (json.dumps(snapshot.data, indent=2, ensure_ascii=False) + "\n").encode())
+            return _write(snapshot, snapshot.render("local", url, legacy=True))
 
     def launch(self, agent, cwd, bridge):
         with self.lock:
@@ -388,7 +429,7 @@ class AgentProxySettings:
                 raise AgentConfigError("proxy_conflict", "HTTP and HTTPS proxy entries differ or are missing.")
             url = proxy_url(raw_values[0])
         else:
-            if any(raw_values):
+            if any(raw_values) and not snapshot.claude_bridge_written:
                 raise AgentConfigError("proxy_conflict", "Native HTTP/HTTPS entries conflict with the selected mode.")
             url = ""
         _native_conflicts(snapshot, cwd, mode, url, self.managed_claude_dir)

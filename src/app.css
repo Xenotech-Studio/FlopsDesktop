@@ -5442,6 +5442,299 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   color: #b45309;
 }
 
+.coding-agent-section {
+  --agent-bg: var(--color-bg);
+  --agent-fg: var(--color-text-body);
+  --agent-muted: var(--color-text-muted);
+  --agent-surface: #f5f5f5;
+  --agent-border: var(--color-border);
+  --agent-input-border: var(--color-border-strong);
+  --agent-warn: #92400e;
+  --agent-raised: var(--agent-bg);
+  color: var(--agent-fg);
+}
+
+html[data-theme="dark"] .coding-agent-section {
+  color-scheme: dark;
+  --agent-bg: #202020;
+  --agent-fg: #f5f5f5;
+  --agent-muted: #b3b3b3;
+  --agent-surface: #2a2a2a;
+  --agent-border: #393939;
+  --agent-input-border: #555;
+  --agent-warn: #f1be7e;
+  --agent-raised: #484848;
+}
+
+.coding-agent-section > .executor-inline-heading,
+.coding-agent-section .executor-hint-line {
+  color: var(--agent-muted);
+}
+
+.coding-agent-section .executor-hint-line--warn {
+  color: var(--agent-warn);
+}
+
+.coding-agent-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  gap: 12px;
+}
+
+.coding-agent-row {
+  position: relative;
+  padding: 16px;
+  border: 1px solid var(--agent-border);
+  border-radius: 12px;
+  background: var(--agent-bg);
+}
+
+.coding-agent-open {
+  margin-top: 12px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.coding-agent-open:has(> svg) {
+  position: absolute;
+  inset-block-start: 12px;
+  inset-inline-end: 12px;
+  margin-top: 0;
+}
+
+.coding-agent-row:has(> .coding-agent-open > svg) > .coding-agent-heading {
+  padding-inline-end: 44px;
+}
+
+.coding-agent-dialog {
+  box-sizing: border-box;
+  width: min(440px, calc(100% - 28px));
+  max-height: 85vh;
+  padding: clamp(16px, 5vw, 24px);
+  border: 1px solid var(--agent-border);
+  border-radius: 12px;
+  background: var(--agent-bg);
+  color: var(--agent-fg);
+  box-shadow: 0 16px 56px #0002;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.coding-agent-dialog::backdrop { background: #0006; }
+
+.coding-agent-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.coding-agent-dialog-header h3 { margin: 0; font-size: 17px; font-weight: 650; }
+.coding-agent-step { margin: 0 0 10px; color: var(--agent-muted); font-size: 12px; font-weight: 600; }
+
+.coding-agent-heading,
+.coding-agent-actions,
+.coding-agent-address {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.coding-agent-modes {
+  display: flex;
+  margin-inline-start: -3px;
+  width: fit-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--agent-surface);
+}
+
+.coding-agent-segment {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: center;
+}
+
+.coding-agent-segment input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.coding-agent-segment span {
+  display: block;
+  padding: 7px clamp(7px, 3vw, 14px);
+  border-radius: 999px;
+  color: var(--agent-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.coding-agent-segment input:checked + span {
+  background: var(--agent-raised);
+  color: var(--agent-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 3px #0002;
+}
+
+.coding-agent-segment input:focus-visible + span {
+  outline: 2px solid var(--agent-muted);
+  outline-offset: -2px;
+}
+
+.coding-agent-segment input:disabled + span {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.coding-agent-heading h3 {
+  margin: 0;
+  color: var(--agent-fg);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.coding-agent-badge {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--agent-surface);
+  color: var(--agent-muted);
+  font-size: 11px;
+}
+
+.coding-agent-current {
+  color: var(--agent-muted);
+  margin-top: 2px;
+  font-size: 12px;
+  flex-basis: 100%;
+}
+
+.coding-agent-badge[data-installed="false"] {
+  box-shadow: inset 0 0 0 1px var(--agent-border);
+  background: transparent;
+}
+
+.coding-agent-current strong {
+  color: var(--agent-fg);
+  font-weight: 550;
+}
+
+.coding-agent-dialog .executor-hint-line,
+.coding-agent-flow > p:not(.coding-agent-step) {
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.coding-agent-flow > p:not(.coding-agent-step) {
+  margin: 0 0 14px;
+  color: var(--agent-muted);
+}
+
+.coding-agent-flow code {
+  padding: 2px 5px;
+  border: 1px solid var(--agent-border);
+  border-radius: 4px;
+  background: var(--agent-surface);
+  color: var(--agent-fg);
+}
+
+.coding-agent-settings > .coding-agent-actions {
+  margin-top: 16px;
+}
+
+.coding-agent-address {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--agent-muted);
+}
+
+.coding-agent-address input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--agent-input-border);
+  border-radius: 7px;
+  background: var(--agent-bg);
+  color: var(--agent-fg);
+}
+
+.coding-agent-address input::placeholder {
+  color: var(--agent-muted);
+}
+
+.coding-agent-dialog .coding-agent-feedback {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--agent-border);
+  border-radius: 7px;
+  background: var(--agent-surface);
+}
+
+.coding-agent-button {
+  appearance: none;
+  padding: 6px 11px;
+  border: 1px solid var(--agent-input-border);
+  border-radius: 7px;
+  background: var(--agent-bg);
+  color: var(--agent-fg);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.coding-agent-button:hover:not(:disabled) {
+  background: var(--agent-surface);
+}
+
+.coding-agent-button.coding-agent-primary:not(:disabled),
+.coding-agent-button[type="submit"]:not(:disabled) {
+  background: var(--agent-fg);
+  border-color: var(--agent-fg);
+  color: var(--agent-bg);
+}
+
+.coding-agent-button.coding-agent-secondary,
+.coding-agent-button.coding-agent-icon-button,
+.coding-agent-button.coding-agent-open:has(> svg) {
+  border-color: transparent;
+  color: var(--agent-muted);
+}
+
+.coding-agent-icon-button,
+.coding-agent-button.coding-agent-open:has(> svg) {
+  display: inline-grid;
+  place-items: center;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+}
+
+.coding-agent-button:focus-visible,
+.coding-agent-address input:focus-visible {
+  outline: 2px solid var(--agent-muted);
+  outline-offset: 2px;
+}
+
+.coding-agent-button:disabled {
+  opacity: 0.58;
+  cursor: default;
+}
+
+.coding-agent-actions .executor-hint-line {
+  margin: 0;
+}
+
 .executor-field {
   display: flex;
   flex-direction: column;

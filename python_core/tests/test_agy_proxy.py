@@ -17,7 +17,7 @@ def test_missing_or_empty_is_explicit_direct_and_never_creates(monkeypatch, tmp_
     assert agy_proxy.load_proxy() == ""
 
 
-@pytest.mark.parametrize("text", ["{", "[]", '{"proxy":3}', '{"proxy":"socks5://127.0.0.1:1"}', '{"proxy":"http://host/path"}', '{"proxy":"http://host", "extra":true}'])
+@pytest.mark.parametrize("text", ["{", "[]", '{"proxy":3}', '{"proxy":"socks5://127.0.0.1:1"}', '{"proxy":"http://host/path"}', '{"proxy":"http://host", "extra":{"x":1,"x":2}}'])
 def test_invalid_proxy_is_error_not_direct(monkeypatch, tmp_path, text):
     p = _path(monkeypatch, tmp_path); p.write_text(text)
     with pytest.raises(agy_proxy.AgyProxyConfigError): agy_proxy.child_env({})
@@ -50,6 +50,7 @@ def test_member_proxy_overrides_local_selection(monkeypatch, tmp_path, text):
     ('{"mode":"direct"}', ''),
     ('{"proxy":""}', ''),
     ('{}', ''),
+    ('{"proxy":"http://custom.test:1234","future":{"nested":true}}', 'http://custom.test:1234'),
 ])
 def test_nonmember_preserves_local_choice(monkeypatch, tmp_path, text, expected):
     p = _path(monkeypatch, tmp_path)

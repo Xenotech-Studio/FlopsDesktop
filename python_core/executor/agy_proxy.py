@@ -1,9 +1,10 @@
 """Device-local, Flops-owned proxy policy for Antigravity child processes."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from urllib.parse import urlparse
+
+from .proxy_json import read_object
 
 FILENAME = "flops-agy-use-settings.json"
 _PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")
@@ -34,11 +35,11 @@ def load_proxy(home: Path | None = None, *, member_proxy=None) -> str:
     if not path.exists():
         return ""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = read_object(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise AgyProxyConfigError("AGY local proxy settings are unreadable or invalid JSON") from exc
-    if not isinstance(data, dict) or set(data) - {"proxy", "mode"}:
-        raise AgyProxyConfigError("AGY local proxy settings contain unsupported fields")
+    if "version" in data:
+        raise AgyProxyConfigError("AGY legacy proxy loader cannot apply versioned settings")
     value = data.get("proxy", "")
     mode = data.get("mode", "direct" if "proxy" in data else "auto")
     if mode not in ("direct", "member", "auto"):

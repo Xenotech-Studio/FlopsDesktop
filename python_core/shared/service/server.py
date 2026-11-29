@@ -843,6 +843,7 @@ def run_server(host: str, port: int) -> None:
     atexit.register(runtime_lock.release_lock)
     _install_signal_handlers(_request_shutdown)
 
+    service.coding_agents.prepare_claude_bridge()
     service.start_executor_presence_loop()
     portfwd = _start_port_forwarding(service, port)
     coding_control = _start_coding_agent_control(service)

@@ -1,6 +1,7 @@
 """Core operations for local coding-agent discovery, configuration and installation."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -11,7 +12,8 @@ from pathlib import Path
 from . import agy_cli, claude_cli, codex_cli, cursor_cli
 from .coding_agent_install import AGENTS, _run_install
 from .coding_agent_proxy import (
-    ALL_KEYS, BYPASS_KEYS, HTTP_KEYS, MODES, AgentConfigError, AgentProxySettings, member_sandbox, proxy_url,
+    ALL_KEYS, BYPASS_KEYS, CLAUDE_BRIDGE_PORT, HTTP_KEYS, MODES, AgentConfigError, AgentProxySettings,
+    _native_conflicts, member_sandbox, proxy_url,
 )
 from .member_proxy import MemberProxy, ProxyError, member_status, websocket
 
@@ -110,7 +112,8 @@ class CodingAgents:
             current = self.session_loader()
             if self._closed or identity is None or _identity(current) != identity or current.access_token != session.access_token:
                 raise AgentConfigError("bridge_unavailable", "The Core account or bridge changed.")
-            if identity not in self._proxies:
+            key = ("claude", identity) if agent == "claude" else identity
+            if key not in self._proxies:
                 if len(self._proxies) >= 8:
                     raise AgentConfigError("bridge_unavailable", "Restart Core to release old account bridge listeners.")
 
@@ -119,10 +122,23 @@ class CodingAgents:
                     return active if _identity(active) == identity else None
 
                 try:
-                    self._proxies[identity] = MemberProxy(pinned_session, port=0, status_loader=member_status, direct_relay=True)
+                    self._proxies[key] = MemberProxy(
+                        pinned_session, port=CLAUDE_BRIDGE_PORT if agent == "claude" else 0,
+                        status_loader=member_status, direct_relay=True,
+                    )
                 except ProxyError as exc:
                     raise AgentConfigError("bridge_unavailable", str(exc)) from None
-            return self._proxies[identity].port
+            return self._proxies[key].port
+
+    def prepare_claude_bridge(self):
+        """Restore the on-disk Claude bridge before Core exposes its services."""
+        try:
+            if self.settings.read("claude").claude_bridge_written:
+                self.settings.launch("claude", None, self.bridge)
+        except AgentConfigError:
+            # Never rewrite the user's choice. Managed launches retry and
+            # report the precise failure before starting Claude.
+            pass
 
     def close(self):
         with self._lock:
@@ -131,10 +147,45 @@ class CodingAgents:
                 bridge.close()
             self._proxies.clear()
 
+    def _legacy_display_mode(self, snapshot, eligibility, configured, url, conflicts):
+        """Describe a known legacy route without changing how it is launched."""
+        if snapshot.agent == "agy":
+            # The legacy launcher checks membership before its Flops-owned file.
+            if eligibility == "eligible":
+                return "member" if configured else None
+            if eligibility != "ineligible" or conflicts:
+                return None
+            value = snapshot.data.get("proxy")
+            if value not in (None, ""):
+                return "local" if url and value.startswith(("http://", "https://")) else None
+            return None if snapshot.data.get("mode") == "member" else "direct"
+
+        if conflicts:
+            return None
+        native_values = [snapshot.values[key] for key in HTTP_KEYS if key in snapshot.values]
+        if native_values and url and any(value != native_values[0] for value in native_values):
+            conflicts.append("existing_http_proxy_values")
+            return None
+        # Legacy CLI launches inherit environment and may load native files.
+        # Conflicting or environment-only values cannot be edited here safely.
+        if any(os.environ.get(key) and (not url or os.environ[key] != url) for key in HTTP_KEYS + ALL_KEYS):
+            return None
+        mode = "local" if url else "direct"
+        try:
+            _native_conflicts(snapshot, None, mode, url, self.settings.managed_claude_dir)
+        except AgentConfigError as exc:
+            conflicts.append(exc.code)
+            return None
+        return mode
+
     def get_config(self, agent):
         snapshot = self.settings.read(agent)
         eligibility, configured = self._eligibility()
-        values = [snapshot.values[key] for key in HTTP_KEYS if snapshot.values.get(key)]
+        values = [snapshot.values[key] for key in HTTP_KEYS
+                  if key in snapshot.values and snapshot.values[key] != ""
+                  and (snapshot.agent != "agy" or snapshot.values[key] is not None)]
+        if snapshot.claude_bridge_written:
+            values = []
         url = None
         conflicts = []
         if values:
@@ -153,10 +204,12 @@ class CodingAgents:
         if eligibility == "eligible" and supports_member:
             modes.insert(0, "member")
         effective = snapshot.mode
+        display_mode = snapshot.mode
         if effective == "legacy":
             # Legacy Codex/Claude/Cursor can be overridden by external settings.
             # Legacy AGY also evaluates member eligibility at launch.
             effective = "unknown"
+            display_mode = self._legacy_display_mode(snapshot, eligibility, configured, url, conflicts)
         elif effective == "member" and (eligibility != "eligible" or not configured or not supports_member):
             effective = "blocked"
         else:
@@ -167,8 +220,10 @@ class CodingAgents:
                 conflicts.append(exc.code)
                 effective = "blocked"
         return {"agent_id": agent, "configured_mode": snapshot.mode, "effective_mode": effective,
-                "config_file": str(snapshot.path), "revision": snapshot.revision, "proxy_url": url,
+                "display_mode": display_mode, "config_file": str(snapshot.path), "revision": snapshot.revision, "proxy_url": url,
                 "has_http_proxy": bool(values), "conflicts": conflicts, "supported_modes": modes,
+                "member_config_pending": agent == "claude" and snapshot.mode == "member"
+                and not snapshot.claude_bridge_written,
                 "eligibility": eligibility, "bridge_supported": supports_member,
                 "bridge_unsupported_reason": ("platform" if sys.platform != "darwin" else "cli_build")
                 if not supports_member else None,
@@ -189,9 +244,10 @@ class CodingAgents:
         url = proxy_url(req.get("proxy_url")) if mode == "local" else None
         if mode != "local" and req.get("proxy_url") is not None:
             raise AgentConfigError("bad_request", "Only local mode takes a proxy address.")
+        prepare = None
         if mode == "member":
-            self._require_member(agent)
-        changed = self.settings.save(agent, mode, url, revision, replace_existing=accept)
+            prepare = lambda: self.bridge(agent) if agent == "claude" else self._require_member(agent)
+        changed = self.settings.save(agent, mode, url, revision, replace_existing=accept, prepare=prepare)
         return {**self.get_config(agent), "changed": changed}
 
     def start_install(self, req):

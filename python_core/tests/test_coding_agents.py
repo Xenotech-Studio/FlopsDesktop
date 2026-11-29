@@ -101,7 +101,7 @@ def test_claude_native_config_conflict_and_legacy_cli_update(settings, tmp_path)
     settings.legacy_setup("claude", "http://new:8080")
     edited = json.loads(path.read_text())
     assert edited["permissions"] == {}
-    assert edited["env"] == {"NO_PROXY": "localhost", "HTTP_PROXY": "http://new:8080", "HTTPS_PROXY": "http://new:8080"}
+    assert edited["env"] == {"NO_PROXY": "localhost", **dict.fromkeys(HTTP_KEYS[:2] + ("https_proxy",), "http://new:8080")}
     assert MARKER not in edited["env"]
     project = tmp_path / "workspace" / ".claude"
     project.mkdir(parents=True)
@@ -165,6 +165,57 @@ else:
 """
         subprocess.run([*member_sandbox(port), sys.executable, "-B", "-c", script], check=True, timeout=5)
         proxy.accept()[0].close()
+
+
+@pytest.mark.parametrize(("agent", "content", "eligibility", "expected"), [
+    ("codex", None, "eligible", "direct"),
+    ("codex", "HTTP_PROXY=http://proxy:80\nHTTPS_PROXY=http://proxy:80\n", "eligible", "local"),
+    ("codex", "HTTP_PROXY=http://proxy:80\nHTTPS_PROXY=http://other:80\n", "eligible", None),
+    ("claude", '{"env":{"https_proxy":"http://proxy:80"}}', "eligible", "local"),
+    ("claude", '{"env":{"HTTPS_PROXY":null}}', "eligible", None),
+    ("cursor", None, "ineligible", "direct"),
+    ("agy", '{"proxy":"http://proxy:80"}', "eligible", "member"),
+    ("agy", '{"proxy":"http://proxy:80"}', "ineligible", "local"),
+    ("agy", '{"proxy":"http://proxy:80"}', "unknown", None),
+    ("agy", '{"proxy":"proxy:80"}', "ineligible", None),
+    ("agy", '{"mode":"member"}', "ineligible", None),
+    ("agy", None, "ineligible", "direct"),
+])
+def test_legacy_display_mode_is_read_only(settings, monkeypatch, agent, content, eligibility, expected):
+    for key in HTTP_KEYS + ALL_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    path = settings.read(agent).path if content is None else seed(settings, agent, content)
+    service = coding_agents.CodingAgents(lambda: [], lambda: None)
+    service.settings = settings
+    monkeypatch.setattr(service, "_eligibility", lambda: (eligibility, True))
+    monkeypatch.setattr(service, "_bridge_supported", lambda _agent: False)
+    monkeypatch.setattr(service, "bridge", lambda _agent: pytest.fail("read must not start a bridge"))
+
+    result = service.get_config(agent)
+
+    assert result["configured_mode"] == "legacy"
+    assert result["display_mode"] == expected
+    assert result["effective_mode"] == "unknown"
+    assert settings.launch(agent, None, service.bridge) is None
+    if content is None:
+        assert not path.exists()
+    else:
+        assert path.read_text(encoding="utf-8") == content
+
+
+def test_legacy_display_does_not_hide_external_override(settings, monkeypatch):
+    for key in HTTP_KEYS + ALL_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    service = coding_agents.CodingAgents(lambda: [], lambda: None)
+    service.settings = settings
+    monkeypatch.setattr(service, "_bridge_supported", lambda _agent: False)
+    managed = settings.managed_claude_dir
+    managed.mkdir()
+    (managed / "managed-settings.json").write_text('{"env":{"HTTPS_PROXY":"http://policy:80"}}')
+    assert service.get_config("claude")["display_mode"] is None
+    assert "proxy_conflict" in service.get_config("claude")["conflicts"]
+    monkeypatch.setenv("HTTPS_PROXY", "http://inherited:80")
+    assert service.get_config("cursor")["display_mode"] is None
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Mac management API")
@@ -338,3 +389,117 @@ def test_installer_uses_registered_url_and_argv_without_interpolation(monkeypatc
     assert coding_agent_install._run_install("agy", proxy, phase=phases.append, quiet=True) == 0
     assert phases == ["downloading", "executing"]
     assert calls == ["https://antigravity.google/cli/install.sh"]
+
+
+def test_claude_proxy_edits_preserve_source_bytes(settings):
+    initial = (
+        ' {\r\n\t"permissions" : {"allow":["工具", "\\u0061"],"env":{"HTTP_PROXY":"nested"}},\r\n'
+        '\t"e\\u006ev": { "HTTPS_PROXY" : "http:\\/\\/old:80", "OTHER" : "\\u00e9",'
+        ' "FLOPS_CODING_AGENT_PROXY_MODE" : "local", "HTTP_PROXY":"http://old:80" },\r\n'
+        '\t"model": "\\u6a21型"\r\n}\r\n'
+    ).encode()
+    path = seed(settings, "claude", "")
+    path.write_bytes(initial)
+
+    def save(mode, url=None):
+        settings.save("claude", mode, url, settings.read("claude").revision, replace_existing=True)
+        return path.read_bytes()
+
+    local = save("local", "http://new:80")
+    assert local == initial.replace(b'http:\\/\\/old:80', b"http://new:80").replace(b"http://old:80", b"http://new:80")
+    bridge = save("member")
+    bridge_url = b"http://127.0.0.1:17891"
+    assert bridge == local.replace(b"http://new:80", bridge_url).replace(
+        b'"local"', b'"member"'
+    ).replace(
+        b'"HTTP_PROXY":"' + bridge_url + b'"',
+        b'"HTTP_PROXY":"' + bridge_url + b'", "http_proxy": "' + bridge_url
+        + b'", "https_proxy": "' + bridge_url + b'"',
+    )
+    direct = save("direct")
+    assert direct == bridge.replace(b'"member"', b'"direct"').replace(
+        b'"HTTPS_PROXY" : "' + bridge_url + b'",', b""
+    ).replace(
+        b',"HTTP_PROXY"', b', "HTTP_PROXY"'
+    ).replace(
+        b'", "HTTP_PROXY":"' + bridge_url + b'", "http_proxy": "' + bridge_url
+        + b'", "https_proxy": "' + bridge_url + b'"',
+        b'"   ',
+    )
+    assert json.loads(direct)["env"] == {"OTHER": "é", MARKER: "direct"}
+
+
+@pytest.mark.parametrize("initial, expected", [
+    ('{"hooks":{"env":{"HTTP_PROXY":"nested"}}}',
+     '{"hooks":{"env":{"HTTP_PROXY":"nested"}}, "env": {"FLOPS_CODING_AGENT_PROXY_MODE": "direct"}}'),
+    ('{ "env": {\r\n\t} }', '{ "env": { "FLOPS_CODING_AGENT_PROXY_MODE": "direct"\r\n\t} }'),
+])
+def test_claude_missing_or_empty_env_keeps_surrounding_source(settings, initial, expected):
+    path = seed(settings, "claude", "")
+    path.write_bytes(initial.encode())
+    settings.save("claude", "direct", None, settings.read("claude").revision)
+    assert path.read_bytes() == expected.encode()
+
+
+@pytest.mark.parametrize("agent, initial", [
+    ("claude", '{"env": {}, // comments are invalid\n "model": "x"}'),
+    ("claude", '{"env": {"HTTP_PROXY":"x", "HTTP_\\u0050ROXY":"y"}}'),
+    ("claude", '{"permissions":{"x":1,"x":2}}'),
+    ("claude", '{"env":{},}'),
+    ("claude", '{"env":null}'),
+    ("claude", '{"unknown":NaN}'),
+    ("agy", '{"version":2,"mode":"direct","future":{}}'),
+    ("cursor", '{"version":1,"mode":"local","proxy":[]}'),
+    ("codex", "HTTP_PROXY=a\nHTTP_PROXY=b\n"),
+    ("codex", "UNRELATED='multiple\nHTTP_PROXY=a\nlines'\n"),
+    ("codex", "UNRELATED=continued\\\nHTTP_PROXY=a\n"),
+])
+def test_unsafe_proxy_edit_refuses_without_touching_file(settings, agent, initial):
+    path = seed(settings, agent, initial)
+    original = path.read_bytes()
+    with pytest.raises(AgentConfigError) as err:
+        settings.save(agent, "direct", None, "0" * 64)
+    assert err.value.code == "config_unreadable"
+    assert path.read_bytes() == original
+
+
+def test_codex_preserves_export_spacing_and_inline_comments(settings):
+    initial = (
+        "# 标题\r\n  export HTTP_PROXY = 'http://old:80'  # 保留\r\n"
+        'OTHER="字" # original\r\nHTTPS_PROXY=http://old:80\r\n'
+        '# FLOPS_CODING_AGENT_PROXY_MODE=  local  \r\nFINAL=yes'
+    ).encode()
+    path = seed(settings, "codex", "")
+    path.write_bytes(initial)
+    settings.save("codex", "local", "http://new:80", settings.read("codex").revision, replace_existing=True)
+    assert path.read_bytes() == initial.replace(b"http://old:80", b"http://new:80")
+    settings.save("codex", "direct", None, settings.read("codex").revision, replace_existing=True)
+    assert path.read_bytes() == (
+        '# 标题\r\n    # 保留\r\nOTHER="字" # original\r\n'
+        '# FLOPS_CODING_AGENT_PROXY_MODE=  direct  \r\nFINAL=yes'
+    ).encode()
+
+
+@pytest.mark.parametrize("agent", ["agy", "cursor"])
+def test_flops_json_keeps_future_fields_and_native_file_bytes(settings, agent):
+    extension = '"future" : {"mode":"opaque", "proxy":"\\u6a21型", "data":[1e+03,{}]}'
+    initial = ('{\r\n  "version" : 1, "mode":"local", "proxy":"http://old:80",\r\n  ' + extension + '\r\n}').encode()
+    path = seed(settings, agent, "")
+    path.write_bytes(initial)
+    native = path.with_name("settings.json" if agent == "agy" else "cli-config.json")
+    native.write_bytes(b'{"fixture":true}\r\n')
+    settings.save(agent, "local", "http://new:80", settings.read(agent).revision, replace_existing=True)
+    assert path.read_bytes() == initial.replace(b"http://old:80", b"http://new:80")
+    settings.save(agent, "direct", None, settings.read(agent).revision, replace_existing=True)
+    assert path.read_bytes() == initial.replace(b'"local"', b'"direct"').replace(b'"proxy":"http://old:80",', b"")
+    assert native.read_bytes() == b'{"fixture":true}\r\n'
+
+
+def test_malformed_claude_proxy_value_is_not_repaired_by_any_writer(settings):
+    initial = '{"env":{"HTTP_PROXY":{"future":"shape"},"UNRELATED":"keep"}}'
+    path = seed(settings, "claude", initial)
+    with pytest.raises(AgentConfigError, match="must be strings"):
+        settings.save("claude", "direct", None, settings.read("claude").revision, replace_existing=True)
+    with pytest.raises(AgentConfigError, match="must be strings"):
+        settings.legacy_setup("claude", "http://new:80")
+    assert path.read_bytes() == initial.encode()

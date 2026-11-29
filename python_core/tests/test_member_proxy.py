@@ -1,5 +1,6 @@
 ﻿import json
 import socket
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -330,3 +331,86 @@ def test_account_switch_refreshes_status():
         assert "second" in seen
     finally:
         proxy.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Claude bridge")
+def test_claude_saved_bridge_routes_synthetic_client_and_blocks_after_revocation(relay, monkeypatch, tmp_path):
+    import subprocess
+    from python_core.executor import coding_agents, coding_agent_proxy
+
+    upstream, seen = relay
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    monkeypatch.setattr(coding_agents, "CLAUDE_BRIDGE_PORT", port)
+    monkeypatch.setattr(coding_agent_proxy, "CLAUDE_BRIDGE_URL", url)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
+    session = SimpleNamespace(user_id="fixture", access_token="fake", device_id="fixture",
+                              server_base_url=f"http://127.0.0.1:{upstream.socket.getsockname()[1]}")
+    eligible = [True]
+    monkeypatch.setattr(coding_agents, "member_status", lambda _: (eligible[0], True))
+
+    def core():
+        service = coding_agents.CodingAgents(lambda: [], lambda: session)
+        service.settings = coding_agent_proxy.AgentProxySettings(tmp_path, managed_claude_dir=tmp_path / "managed")
+        monkeypatch.setattr(service, "_bridge_supported", lambda _: True)
+        return service
+
+    service = core()
+    path = service.settings.read("claude").path
+    path.parent.mkdir()
+    original = '{"env":{"https_proxy":"http://old.invalid:1234","OTHER":"keep"},"theme":"dark"}'
+    path.write_text(original)
+    req = {"agent_id": "claude", "mode": "member", "expected_revision": service.settings.read("claude").revision}
+    try:
+        with pytest.raises(coding_agent_proxy.AgentConfigError, match="Confirm replacement"):
+            service.update_config(req)
+        assert path.read_text() == original
+        assert not service._proxies
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", port))
+            occupied.listen()
+            with pytest.raises(coding_agent_proxy.AgentConfigError, match="port unavailable"):
+                service.update_config({**req, "accept_replace_http_proxy_keys": True})
+            assert path.read_text() == original
+        service.update_config({**req, "accept_replace_http_proxy_keys": True})
+        saved = json.loads(path.read_text())
+        assert all(saved["env"][key] == url for key in coding_agent_proxy.HTTP_KEYS)
+        assert saved["env"]["OTHER"] == "keep" and saved["theme"] == "dark"
+    finally:
+        service.close()
+
+    service = core()
+    try:
+        service.prepare_claude_bridge()
+        script = """
+import http.client, json, pathlib, os, urllib.parse
+env = json.loads((pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']) / 'settings.json').read_text())['env']
+url = urllib.parse.urlsplit(next(env[k] for k in ('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY') if k in env))
+c = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+c.request('CONNECT', 'fixture.invalid:443', headers={'Host':'fixture.invalid:443'})
+print(c.getresponse().status)
+c.close()
+"""
+        def run_fixture():
+            return subprocess.check_output([sys.executable, "-c", script], text=True, timeout=10).strip()
+        assert run_fixture() == "200"
+        assert seen[-1]["host"] == "fixture.invalid"
+        eligible[0] = False
+        assert run_fixture() == "403"
+        with pytest.raises(coding_agent_proxy.AgentConfigError) as error:
+            service.settings.launch("claude", tmp_path, service.bridge)
+        assert error.value.code == "membership_required"
+        assert json.loads(path.read_text()) == saved
+        state = service.update_config({"agent_id": "claude", "mode": "direct",
+                                       "expected_revision": service.settings.read("claude").revision})
+        assert state["effective_mode"] == "direct"
+        assert not any(k in json.loads(path.read_text())["env"] for k in coding_agent_proxy.HTTP_KEYS)
+        service.update_config({"agent_id": "claude", "mode": "local", "proxy_url": "http://test.invalid:8080",
+                               "expected_revision": state["revision"]})
+        env = json.loads(path.read_text())["env"]
+        assert env["HTTP_PROXY"] == env["HTTPS_PROXY"] == "http://test.invalid:8080"
+        assert env["OTHER"] == "keep"
+    finally:
+        service.close()

@@ -23,8 +23,10 @@ function loadPanel() {
 
 const reply = result => ({ ok: true, result });
 
-test("agent settings preserve disabled member choice, confirm replacement and show install progress", async () => {
+test("four independent agent rows cover eligibility, saving and installation", async () => {
   const dom = new JSDOM("<div id='root'></div>", { url: "http://localhost:4000" });
+  dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
   global.window = dom.window;
   global.document = dom.window.document;
   global.IS_REACT_ACT_ENVIRONMENT = true;
@@ -33,27 +35,34 @@ test("agent settings preserve disabled member choice, confirm replacement and sh
   const root = createRoot(document.getElementById("root"));
   const Panel = loadPanel();
   const writes = [];
-  let installed = false;
-  let installJob;
+  const reads = [];
+  let completeInstall;
+  let completeSave;
+  const settings = {
+    codex: { configured_mode: "legacy", display_mode: "direct", effective_mode: "unknown",
+      eligibility: "eligible", bridge_supported: true, bridge_state: "configured",
+      supported_modes: ["member", "local", "direct"] },
+    claude: { eligibility: "unknown", configured_mode: "member", effective_mode: "blocked" },
+    cursor: { eligibility: "eligible", bridge_supported: false, bridge_unsupported_reason: "cli_build",
+      configured_mode: "local", has_http_proxy: true, proxy_url: "http://proxy:8080" },
+    agy: { configured_mode: "legacy", display_mode: "direct", effective_mode: "unknown", eligibility: "ineligible" },
+  };
   const api = {
-    list: async () => reply({ agents: [
-      { agent_id: "agy", label: "Antigravity CLI", available: installed, install_supported: true },
-      { agent_id: "cursor", label: "Cursor CLI", available: true, install_supported: true },
-    ] }),
-    getConfig: async agent_id => reply({
-      agent_id, revision: "r1", configured_mode: agent_id === "agy" ? "member" : "local",
-      supported_modes: ["local", "direct"], has_http_proxy: agent_id === "cursor",
-      proxy_url: agent_id === "cursor" ? "http://proxy:8080" : null, conflicts: [],
-      eligibility: agent_id === "agy" ? "unknown" : "ineligible",
-      effective_mode: agent_id === "agy" ? "blocked" : "local",
-    }),
-    updateConfig: async (agent, data) => {
-      writes.push([agent, data]);
-      return reply({
-        agent_id: agent, revision: "r2", configured_mode: data.mode, supported_modes: ["local", "direct"],
-        conflicts: [], eligibility: "ineligible", effective_mode: "direct",
-      });
+    list: async () => reply({ agents: Object.keys(settings).reverse().map(agent_id => ({
+      agent_id, available: agent_id !== "agy", install_supported: true,
+    })) }),
+    getConfig: async agent_id => {
+      reads.push(agent_id);
+      return reply({ agent_id, revision: agent_id, configured_mode: "direct", effective_mode: "direct",
+        supported_modes: ["local", "direct"], conflicts: [], ...settings[agent_id] });
     },
+    updateConfig: (agent, data) => new Promise(resolve => {
+      writes.push([agent, data]);
+      completeSave = () => resolve(writes.length === 1 ? { ok: false, error: "revision_conflict" } : reply({
+        agent_id: agent, revision: "saved", configured_mode: data.mode, effective_mode: data.mode,
+        supported_modes: ["local", "direct"], conflicts: [], eligibility: "ineligible",
+      }));
+    }),
     startInstall: async (agent, data) => {
       assert.equal(agent, "agy");
       assert.match(data.idempotency_key, /^[a-f0-9-]{36}$/);
@@ -61,45 +70,80 @@ test("agent settings preserve disabled member choice, confirm replacement and sh
     },
     installStatus: job => new Promise(resolve => {
       assert.equal(job, "job");
-      installJob = () => { installed = true; resolve(reply({ job_id: job, state: "succeeded", phase: "complete" })); };
+      completeInstall = () => resolve(reply({ job_id: job, state: "succeeded" }));
     }),
   };
 
-  const select = (element, value) => {
-    element.value = value;
-    element.dispatchEvent(new window.Event("change", { bubbles: true }));
-  };
-  const click = element => element.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
-  const selectMode = () => document.querySelectorAll("select")[1];
+  const row = id => document.querySelector(`[data-agent="${id}"]`);
+  const button = (id, label) => [...row(id).querySelectorAll("button")].find(node => node.textContent === label);
+  const segment = (id, label) => [...row(id).querySelectorAll(".coding-agent-segment")]
+    .find(node => node.textContent === label)?.querySelector('input[type="radio"]');
+  const address = id => row(id).querySelector(".coding-agent-address input");
+  const choose = async (id, label) => act(async () => segment(id, label).click());
+  const click = async (id, label) => act(async () => button(id, label).click());
 
   try {
     await act(async () => root.render(React.createElement(Panel, { api })));
-    assert.equal(selectMode().value, "member");
-    assert.equal(selectMode().selectedOptions[0].disabled, true);
-    assert.match(document.body.textContent, /无法确认/);
-    assert.equal(document.querySelector("input"), null);
-    await act(async () => click([...document.querySelectorAll("button")].find(button => button.textContent.startsWith("安装 "))));
-    assert.match(document.querySelector('[role="status"]').textContent, /下载/);
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)); installJob(); });
-    assert.match(document.body.textContent, /安装完成/);
-    assert.doesNotMatch(document.querySelector("select").selectedOptions[0].textContent, /未安装/);
+    assert.deepEqual([...document.querySelectorAll(".coding-agent-heading h3")].map(node => node.textContent),
+      ["Codex", "Claude", "Cursor", "AGY"]);
+    assert.equal(document.querySelector("select"), null);
+    assert.equal(segment("codex", "会员桥接").disabled, false);
+    assert.equal(segment("claude", "会员桥接"), undefined);
+    assert.match(row("claude").textContent, /会员桥接（不可用）.*无法确认/);
+    assert.equal(segment("cursor", "会员桥接").disabled, true);
+    assert.match(row("cursor").textContent, /此 CLI 版本尚未验证/);
+    assert.match(row("agy").textContent, /未安装/);
+    assert.deepEqual(reads, ["codex", "claude", "cursor"]);
 
-    await act(async () => select(document.querySelector("select"), "cursor"));
-    assert.equal(selectMode().options.length, 2);
-    const proxyInput = document.querySelector('input:not([type="checkbox"])');
-    assert.equal(proxyInput.value, "http://proxy:8080");
-    await act(async () => select(selectMode(), "direct"));
-    assert.equal(document.querySelector('input:not([type="checkbox"])'), null);
-    assert.equal(document.querySelector('button[type="submit"]').disabled, true);
-    await act(async () => document.querySelector('input[type="checkbox"]').click());
-    assert.equal(document.querySelector('button[type="submit"]').disabled, false);
-    await act(async () => {
-      document.querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
-    });
-    assert.deepEqual(writes, [["cursor", {
-      mode: "direct", proxy_url: undefined, expected_revision: "r1", accept_replace_http_proxy_keys: true,
-    }]]);
-    assert.match(document.body.textContent, /已保存/);
+    await act(async () => row("codex").querySelector('[aria-label="配置 Codex"]').click());
+    assert.equal(row("codex").querySelector("dialog").open, true);
+    assert.equal(segment("codex", "无配置").checked, true);
+    assert.equal(button("codex", "保存").disabled, true);
+    assert.equal(writes.length, 0);
+    await choose("codex", "本机配置");
+    await act(async () => row("codex").querySelector('[aria-label="关闭 Codex 设置"]').click());
+    assert.equal(row("codex").querySelector("dialog").open, false);
+    assert.ok(address("codex"));
+    assert.equal(address("cursor").value, "http://proxy:8080");
+    await act(async () => row("cursor").querySelector('[aria-label="配置 Cursor"]').click());
+    await choose("cursor", "无配置");
+    assert.equal(segment("cursor", "无配置").checked, true);
+    assert.equal(segment("cursor", "无配置").labels[0].textContent, "无配置");
+    assert.equal(address("cursor"), null);
+    assert.equal(button("cursor", "保存").disabled, false);
+    assert.equal(row("cursor").querySelector('input[type="checkbox"]'), null);
+    await act(async () => row("cursor").querySelector("form").dispatchEvent(
+      new window.Event("submit", { bubbles: true, cancelable: true })));
+    assert.equal(button("cursor", "保存中…").disabled, true);
+    assert.equal(segment("codex", "本机配置").disabled, false);
+    await act(async () => completeSave());
+    assert.match(row("cursor").querySelector('[role="alert"]').textContent, /配置在别处已更新/);
+    assert.equal(row("codex").querySelector('[role="alert"]'), null);
+    assert.match(row("cursor").textContent, /当前代理 · 本机配置/);
+    await act(async () => row("cursor").querySelector("form").dispatchEvent(
+      new window.Event("submit", { bubbles: true, cancelable: true })));
+    await act(async () => completeSave());
+    const expected = ["cursor", {
+      mode: "direct", proxy_url: undefined, expected_revision: "cursor", accept_replace_http_proxy_keys: true,
+    }];
+    assert.deepEqual(writes, [expected, expected]);
+    assert.match(row("cursor").textContent, /当前代理 · 无配置.*已保存/);
+
+    await act(async () => row("cursor").querySelector('[aria-label="关闭 Cursor 设置"]').click());
+    await click("agy", "开始设置");
+    assert.match(row("agy").querySelector("dialog").textContent, /第 1 步/);
+    await click("agy", "安装");
+    assert.match(row("agy").textContent, /正在下载/);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 550)); completeInstall(); });
+    assert.match(row("agy").textContent, /已安装.*安装完成/);
+    assert.match(row("agy").querySelector("dialog").textContent, /第 2 步.*Core 无法确认/);
+    await click("agy", "继续配置代理");
+    assert.match(row("agy").querySelector("dialog").textContent, /第 3 步/);
+    assert.equal(segment("agy", "会员桥接"), undefined);
+    assert.equal(segment("agy", "无配置").checked, true);
+    assert.equal(address("codex").placeholder, "http://127.0.0.1:7890");
+    assert.equal(segment("codex", "本机配置").checked, true);
+    assert.equal(reads.filter(agent => agent === "codex").length, 1);
   } finally {
     await act(async () => root.unmount());
     dom.window.close();
@@ -107,6 +151,71 @@ test("agent settings preserve disabled member choice, confirm replacement and sh
     delete global.document;
     delete global.IS_REACT_ACT_ENVIRONMENT;
   }
+});
+
+test("configuration reads distinguish loading, failure, unknown, and legacy local", async () => {
+  const dom = new JSDOM('<div id="root"></div>');
+  dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  global.window = dom.window;
+  global.document = dom.window.document;
+  global.IS_REACT_ACT_ENVIRONMENT = true;
+  const { act } = React;
+  const root = require("react-dom/client").createRoot(document.getElementById("root"));
+  const Panel = loadPanel();
+  let completeRead;
+  const config = { configured_mode: "legacy", effective_mode: "unknown", revision: "fixture",
+    supported_modes: ["member", "local", "direct"], eligibility: "eligible",
+    bridge_supported: true, bridge_state: "configured" };
+  const api = {
+    list: async () => reply({ agents: [{ agent_id: "claude", available: true }] }),
+    getConfig: () => new Promise(resolve => { completeRead = resolve; }),
+    updateConfig: () => assert.fail("reads must not write configuration"),
+  };
+  const modal = () => document.querySelector("dialog[open]");
+  const refresh = () => [...modal().querySelectorAll("button")].find(node => node.textContent === "刷新配置");
+  try {
+    await act(async () => root.render(React.createElement(Panel, { api })));
+    await act(async () => document.querySelector('[aria-label="配置 Claude"]').click());
+    assert.match(modal().querySelector('[role="status"]').textContent, /正在读取/);
+    assert.equal(modal().querySelector('[role="radiogroup"]'), null);
+    await act(async () => completeRead({ ok: false, error: "control_unavailable" }));
+    assert.match(modal().querySelector('[role="alert"]').textContent, /不支持 Coding Agent 管理/);
+    assert.equal(modal().querySelector('[role="radiogroup"]'), null);
+    await act(async () => refresh().click());
+    await act(async () => completeRead(reply({ ...config, display_mode: null, conflicts: ["native_all_proxy"] })));
+    assert.equal(modal().querySelector('input:checked'), null);
+    assert.match(modal().textContent, /无法确定当前代理档位.*ALL_PROXY/);
+    await act(async () => refresh().click());
+    await act(async () => completeRead(reply({ ...config, display_mode: "local", proxy_url: "http://fixture:80" })));
+    assert.equal(modal().querySelector('input:checked').value, "local");
+    assert.equal(modal().querySelector(".coding-agent-address input").value, "http://fixture:80");
+    assert.equal(modal().querySelector('button[type="submit"]').disabled, true);
+  } finally {
+    await act(async () => root.unmount());
+    dom.window.close();
+    delete global.window;
+    delete global.document;
+    delete global.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
+
+test("bridge options distinguish unsupported platform, unconfigured service and non-membership", async () => {
+  const { modeOptions, configRequest } = await import("../src/lib/codingAgentPresentation.mjs");
+  const config = { supported_modes: ["local", "direct"], eligibility: "eligible",
+    bridge_supported: false, bridge_unsupported_reason: "platform", revision: "local-revision" };
+  assert.deepEqual(modeOptions(config)[0], {
+    value: "member", label: "会员桥接", disabled: true, reason: "当前平台尚未开放会员桥接。",
+  });
+  const unconfigured = { ...config, bridge_supported: true, bridge_state: "unconfigured",
+    supported_modes: ["member", "local", "direct"] };
+  assert.equal(modeOptions(unconfigured)[0].reason, "会员桥接服务尚未配置。");
+  for (const eligibility of ["ineligible", "signed_out", "unknown"]) {
+    assert.deepEqual(modeOptions({ ...unconfigured, eligibility }).map(option => option.value), ["local", "direct"]);
+  }
+  assert.deepEqual(configRequest(config, "local", " http://127.0.0.1:7890 ", false), {
+    mode: "local", proxy_url: "http://127.0.0.1:7890", expected_revision: "local-revision",
+    accept_replace_http_proxy_keys: false,
+  });
 });
 
 test("Windows coding-agent IPC uses the authenticated Core helper", async () => {

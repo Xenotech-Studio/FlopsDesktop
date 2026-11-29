@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { configRequest, modeOptions } from "../lib/codingAgentPresentation.mjs";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Settings, X } from "lucide-react";
+import { configRequest, currentProxyMode, modeLabels, modeOptions } from "../lib/codingAgentPresentation.mjs";
 
 const errorLabels = {
   control_unavailable: "当前 Core 不支持 Coding Agent 管理。更新并重启 Core 后可用。",
@@ -29,96 +30,97 @@ function failure(reply) {
   return [errorLabels[reply?.error], reply?.message].filter(Boolean).join(" ") || "操作失败";
 }
 
-export default function CodingAgentsSection({ api }) {
-  const [items, setItems] = useState([]);
-  const [selected, setSelected] = useState("");
+const agentNames = new Map([
+  ["codex", "Codex"],
+  ["claude", "Claude"],
+  ["cursor", "Cursor"],
+  ["agy", "AGY"],
+]);
+
+const loginCommands = { codex: "codex login", claude: "claude", cursor: "cursor-agent login", agy: "agy" };
+
+function CodingAgentRow({ api, item }) {
+  const id = useId();
+  const dialog = useRef(null);
+  const installKey = useRef(null);
+  const [loginStep, setLoginStep] = useState(false);
+  const agent = item.agent_id;
+  const name = agentNames.get(agent);
+  const [availableAfterInstall, setAvailableAfterInstall] = useState(false);
+  const installed = item.available || availableAfterInstall;
   const [config, setConfig] = useState(null);
   const [mode, setMode] = useState("");
   const [input, setInput] = useState("");
-  const [acceptReplacement, setAcceptReplacement] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(installed);
+  const [readError, setReadError] = useState("");
   const [saving, setSaving] = useState(false);
   const [starting, setStarting] = useState(false);
   const [job, setJob] = useState(null);
+  const [pollError, setPollError] = useState("");
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
-  const item = items.find(entry => entry.agent_id === selected);
-
-  const loadItems = useCallback(async () => {
-    const reply = await api.list();
-    if (!reply?.ok) throw new Error(failure(reply));
-    setItems(reply.result.agents);
-    setSelected(previous => previous || reply.result.agents[0]?.agent_id || "");
-  }, [api]);
 
   const adopt = useCallback(next => {
     setConfig(next);
-    setMode(next.configured_mode);
+    setMode(currentProxyMode(next));
     setInput(next.proxy_url || "");
-    setAcceptReplacement(false);
   }, []);
 
   useEffect(() => {
-    if (!api) return;
-    let current = true;
-    loadItems().catch(err => { if (current) setError(err.message); });
-    return () => { current = false; };
-  }, [api, loadItems, refresh]);
-
-  useEffect(() => {
-    if (!api || !selected) return;
-    let current = true;
+    if (!installed) return;
+    let active = true;
     setLoading(true);
+    setReadError("");
     setError("");
-    api.getConfig(selected).then(reply => {
-      if (!current) return;
+    api.getConfig(agent).then(reply => {
       if (!reply?.ok) throw new Error(failure(reply));
-      adopt(reply.result);
-    }).catch(err => { if (current) setError(err.message); }).finally(() => { if (current) setLoading(false); });
-    return () => { current = false; };
-  }, [api, selected, refresh, adopt]);
+      if (active) adopt(reply.result);
+    }).catch(err => {
+      if (active) {
+        setConfig(null);
+        setReadError(err.message);
+      }
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, [api, agent, installed, refresh, adopt]);
 
   useEffect(() => {
-    if (!api || job?.state !== "running") return;
-    let current = true;
-    let timer;
-    const poll = async () => {
+    if (job?.state !== "running" || pollError) return;
+    let active = true;
+    const timer = setTimeout(async () => {
       try {
         const reply = await api.installStatus(job.job_id);
-        if (!current) return;
         if (!reply?.ok) throw new Error(failure(reply));
+        if (!active) return;
         const next = reply.result;
         setJob(next);
-        if (next.state === "running") {
-          timer = setTimeout(poll, 750);
-        } else if (next.state === "succeeded") {
+        if (next.state === "succeeded") {
+          setAvailableAfterInstall(true);
+          setLoginStep(true);
           setStatus(next.skipped ? "CLI 已安装" : "安装完成");
-          await loadItems();
-        } else {
+        } else if (next.state === "failed") {
+          installKey.current = null;
           setError(failure(next));
         }
       } catch (err) {
-        if (current) {
-          setError(err.message);
-          setJob(null);
-        }
+        if (active) setPollError(err.message);
       }
-    };
-    timer = setTimeout(poll, 450);
-    return () => { current = false; clearTimeout(timer); };
-  }, [api, job?.job_id, job?.state, loadItems]);
+    }, 500);
+    return () => { active = false; clearTimeout(timer); };
+  }, [api, job, pollError]);
 
-  if (!api) return null;
-  if (!item && !error) return null;
-  if (!item && error.includes("unsupported_platform")) return null;
-  const currentConfig = config?.agent_id === selected ? config : null;
-  const options = modeOptions(currentConfig);
+  const options = modeOptions(config);
+  const currentMode = currentProxyMode(config);
   const modeAllowed = options.some(option => option.value === mode && !option.disabled);
-  const needsReplacement = Boolean(currentConfig?.has_http_proxy &&
-    (mode !== "local" || !currentConfig.proxy_url || input.trim() !== currentConfig.proxy_url));
-  const canSave = Boolean(!loading && !saving && modeAllowed && (mode !== "local" || input.trim()) &&
-    (!needsReplacement || acceptReplacement));
+  const dirty = Boolean(config && (mode !== currentMode || (mode === "member" && config.member_config_pending) ||
+    (mode === "local" && input.trim() !== (config.proxy_url || ""))));
+  const needsReplacement = Boolean(config?.has_http_proxy && dirty &&
+    (mode !== "local" || !config.proxy_url || input.trim() !== config.proxy_url));
+  const canSave = Boolean(dirty && !loading && !saving && modeAllowed &&
+    (mode !== "local" || input.trim()));
 
   const save = async event => {
     event.preventDefault();
@@ -127,10 +129,10 @@ export default function CodingAgentsSection({ api }) {
     setError("");
     setStatus("");
     try {
-      const reply = await api.updateConfig(selected, configRequest(currentConfig, mode, input, acceptReplacement));
+      const reply = await api.updateConfig(agent, configRequest(config, mode, input, needsReplacement));
       if (!reply?.ok) throw new Error(failure(reply));
       adopt(reply.result);
-      setStatus("已保存。新启动的进程将应用此配置。");
+      setStatus("已保存，新进程将应用此配置。");
     } catch (err) {
       setError(err.message);
     } finally {
@@ -143,7 +145,8 @@ export default function CodingAgentsSection({ api }) {
     setError("");
     setStatus("");
     try {
-      const reply = await api.startInstall(selected, { idempotency_key: crypto.randomUUID() });
+      installKey.current ||= crypto.randomUUID();
+      const reply = await api.startInstall(agent, { idempotency_key: installKey.current });
       if (!reply?.ok) throw new Error(failure(reply));
       setJob(reply.result);
     } catch (err) {
@@ -153,77 +156,153 @@ export default function CodingAgentsSection({ api }) {
     }
   };
 
+  const running = starting || job?.state === "running";
+  const bridgeReason = options.find(option => option.reason)?.reason;
   return (
-    <section className="executor-tab-section" aria-labelledby="executor-coding-agents">
-      <div id="executor-coding-agents" className="executor-inline-heading">Coding Agent</div>
-      {item && (
-        <form onSubmit={save}>
-          <label className="executor-field">
-            <span className="executor-field-label">Agent</span>
-            <select className="executor-config-input" value={selected} disabled={saving}
-              onChange={event => { setStatus(""); setSelected(event.target.value); }}>
-              {items.map(entry => (
-                <option key={entry.agent_id} value={entry.agent_id}>
-                  {entry.label}{entry.available ? "" : " · 未安装"}
-                </option>
-              ))}
-            </select>
-          </label>
-          {item.install_supported && !item.available && (
-            <button type="button" className="executor-config-input"
-              disabled={starting || job?.state === "running"} onClick={() => void install()}>安装 {item.label}</button>
-          )}
-          {!loading && currentConfig && (
+    <article className="coding-agent-row" aria-labelledby={id} data-agent={agent}>
+      <div className="coding-agent-heading">
+        <h3 id={id}>{name}</h3>
+        <span className="coding-agent-badge" data-installed={installed}>{installed ? "已安装" : "未安装"}</span>
+        {installed && (
+          <span className="coding-agent-current">
+            当前代理 · <strong>{loading ? "读取中…" : readError ? "读取失败" : modeLabels[currentMode] || "未能确定"}</strong>
+            {config?.effective_mode === "blocked" && "（不可用）"}
+          </span>
+        )}
+      </div>
+      <button type="button" className="coding-agent-button coding-agent-open"
+        aria-label={installed ? `配置 ${name}` : `设置 ${name}`} onClick={() => dialog.current.showModal()}>
+        {installed ? <Settings size={15} aria-hidden="true" /> : running ? "查看安装进度" : "开始设置"}
+      </button>
+      <dialog ref={dialog} className="coding-agent-dialog" aria-labelledby={`${id}-dialog`}>
+        <header className="coding-agent-dialog-header">
+          <h3 id={`${id}-dialog`}>{installed && !loginStep ? `配置 ${name}` : `设置 ${name}`}</h3>
+          <button type="button" className="coding-agent-button coding-agent-icon-button" aria-label={`关闭 ${name} 设置`}
+            onClick={() => dialog.current.close()}><X size={16} aria-hidden="true" /></button>
+        </header>
+        {loginStep ? (
+          <div className="coding-agent-flow">
+            <p className="coding-agent-step">第 2 步 · 登录供应商</p>
+            <p>CLI 已可用。请在终端运行 <code>{loginCommands[agent]}</code>，按提示登录或确认已有会话。Core 无法确认供应商登录状态。</p>
+            <button type="button" className="coding-agent-button coding-agent-primary" onClick={() => setLoginStep(false)}>继续配置代理</button>
+          </div>
+        ) : installed ? (
+        <form className="coding-agent-settings" onSubmit={save}>
+          {availableAfterInstall && <p className="coding-agent-step">第 3 步 · 配置代理</p>}
+          {loading && <p role="status" className="executor-hint-line">正在读取代理配置…</p>}
+          {readError && <p role="alert" className="executor-hint-line executor-hint-line--warn coding-agent-feedback">{readError}</p>}
+          {config && !loading && (
             <>
-              <label className="executor-field">
-                <span className="executor-field-label">代理模式</span>
-                <select className="executor-config-input" value={mode} disabled={saving}
-                  onChange={event => { setMode(event.target.value); setAcceptReplacement(false); }}>
-                  {options.map(option => (
-                    <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>
-                  ))}
-                </select>
-              </label>
+              <div className="coding-agent-modes" role="radiogroup" aria-label={`${name} 代理模式`}>
+                {options.map(option => (
+                  <label key={option.value} className="coding-agent-segment">
+                    <input type="radio" name={`${id}-mode`} value={option.value}
+                      checked={mode === option.value} disabled={loading || saving || option.disabled}
+                      aria-describedby={option.reason ? `${id}-bridge` : undefined}
+                      onChange={() => { setMode(option.value); setStatus(""); }} />
+                    <span>{option.label}</span>
+                  </label>
+                ))}
+              </div>
+              {!currentMode && <p className="executor-hint-line executor-hint-line--warn">
+                {config.configured_mode === "legacy" && !Object.hasOwn(config, "display_mode")
+                  ? "当前 Core 无法识别旧配置的实际档位。"
+                  : "无法确定当前代理档位。现有配置会保留，直到你选择档位并保存。"}
+              </p>}
+              {currentMode && config.configured_mode === "legacy" && (
+                <p className="executor-hint-line">来自现有配置。此档位尚未由 Flops 保存，启动时仍沿用原有规则。</p>
+              )}
+              {config.effective_mode === "blocked" && (
+                <p className="executor-hint-line executor-hint-line--warn">已保存的代理档位当前不可用。</p>
+              )}
+              {agent === "claude" && mode === "member" && (
+                <p className="executor-hint-line">保存后，Claude 的代理配置会指向 Flops 本机会员桥。代理请求需要 Core 在运行。</p>
+              )}
+              {bridgeReason && <p id={`${id}-bridge`} className="executor-hint-line">{bridgeReason}</p>}
+              {config.eligibility === "unknown" && (
+                <p className="executor-hint-line executor-hint-line--warn">会员资格暂时无法确认，已保存的档位会保留。</p>
+              )}
               {mode === "local" && (
-                <label className="executor-field">
-                  <span className="executor-field-label">HTTP / HTTPS 代理</span>
+                <label className="coding-agent-address">
+                  <span>HTTP / HTTPS 代理</span>
                   <input className="executor-config-input" value={input} placeholder="http://127.0.0.1:7890"
-                    disabled={saving} maxLength={1024} onChange={event => {
+                    disabled={loading || saving} maxLength={1024} onChange={event => {
                       setInput(event.target.value);
-                      setAcceptReplacement(false);
+                      setStatus("");
                     }} />
                 </label>
               )}
-              {needsReplacement && mode !== "legacy" && (
-                <label className="executor-hint-line">
-                  <input type="checkbox" checked={acceptReplacement} disabled={saving}
-                    onChange={event => setAcceptReplacement(event.target.checked)} />
-                  确认替换已有 HTTP / HTTPS 代理项
-                </label>
-              )}
-              {currentConfig.conflicts.includes("existing_http_proxy_values") &&
+              {config.conflicts?.includes("existing_http_proxy_values") &&
                 <p className="executor-hint-line executor-hint-line--warn">已有代理值不同或含需手动检查的内容。</p>}
-              {currentConfig.conflicts.includes("native_all_proxy") &&
+              {config.conflicts?.includes("native_all_proxy") &&
                 <p className="executor-hint-line executor-hint-line--warn">原生配置中的 ALL_PROXY 可能与所选档位冲突。</p>}
-              {currentConfig.conflicts.includes("native_no_proxy") &&
-                <p className="executor-hint-line">原生配置有 NO_PROXY 绕过项。会员桥接需要先解决冲突。</p>}
-              {currentConfig.eligibility === "unknown" &&
-                <p className="executor-hint-line executor-hint-line--warn">会员资格暂时无法确认，已保存的档位会保留。</p>}
-              {currentConfig.eligibility === "eligible" && !currentConfig.bridge_supported &&
-                <p className="executor-hint-line">{currentConfig.bridge_unsupported_reason === "platform"
-                  ? "当前平台尚未开放会员桥接。" : "此 CLI 版本尚未验证会员桥接。"}</p>}
-              {currentConfig.effective_mode === "blocked" &&
-                <p className="executor-hint-line executor-hint-line--warn">当前档位不可用。新进程会等待配置或资格恢复。</p>}
-              <button type="submit" className="executor-config-input" disabled={!canSave}>{saving ? "保存中…" : "保存"}</button>
+              {config.conflicts?.includes("native_no_proxy") && config.eligibility === "eligible" &&
+                <p className="executor-hint-line">原生配置有 NO_PROXY 绕过项，会员桥接需要先解决冲突。</p>}
             </>
           )}
-          <button type="button" className="executor-config-input" disabled={saving}
-            onClick={() => setRefresh(value => value + 1)}>刷新配置</button>
+          <div className="coding-agent-actions">
+            {config && <button type="submit" className="coding-agent-button" disabled={!canSave}>
+              {saving ? "保存中…" : "保存"}
+            </button>}
+            <button type="button" className="coding-agent-button coding-agent-secondary" disabled={loading || saving}
+              onClick={() => { setStatus(""); setRefresh(value => value + 1); }}>刷新配置</button>
+          </div>
         </form>
+      ) : (
+        <div className="coding-agent-flow">
+          <p className="coding-agent-step">第 1 步 · 安装 CLI</p>
+          <p>Core 尚未发现 {name} CLI。安装后会检测 CLI 是否可用。</p>
+          <div className="coding-agent-actions">
+          {item.install_supported ? (
+            <button type="button" className="coding-agent-button coding-agent-primary" disabled={running}
+              aria-label={`安装 ${name}`} onClick={() => void install()}>{running ? "安装中…" : "安装"}</button>
+          ) : <span className="executor-hint-line">当前设备不支持自动安装。</span>}
+          {running && !pollError && <span role="status" className="executor-hint-line">
+            {phaseLabels[job?.phase] || "正在提交安装"}
+          </span>}
+          {pollError && <button type="button" className="coding-agent-button"
+            onClick={() => setPollError("")}>重试查询进度</button>}
+          </div>
+        </div>
       )}
-      {job?.state === "running" && <p role="status" className="executor-hint-line">{phaseLabels[job.phase] || "正在安装"}</p>}
-      {status && <p role="status" className="executor-hint-line">{status}</p>}
-      {error && <p role="alert" className="executor-hint-line executor-hint-line--warn">{error}</p>}
+      {status && <p role="status" className="executor-hint-line coding-agent-feedback">{status}</p>}
+      {(error || pollError) && <p role="alert" className="executor-hint-line executor-hint-line--warn coding-agent-feedback">{error || pollError}</p>}
+      </dialog>
+    </article>
+  );
+}
+
+export default function CodingAgentsSection({ api }) {
+  const [items, setItems] = useState(null);
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    if (!api) return;
+    let active = true;
+    setError("");
+    api.list().then(reply => {
+      if (!reply?.ok) throw new Error(failure(reply));
+      if (active) setItems(reply.result.agents);
+    }).catch(err => { if (active) setError(err.message); });
+    return () => { active = false; };
+  }, [api, refresh]);
+
+  if (!api) return null;
+  return (
+    <section className="executor-tab-section coding-agent-section" aria-labelledby="executor-coding-agents">
+      <div id="executor-coding-agents" className="executor-inline-heading">Coding Agent</div>
+      {error && <div className="coding-agent-actions">
+        <span role="alert" className="executor-hint-line executor-hint-line--warn">{error}</span>
+        <button type="button" className="coding-agent-button" onClick={() => setRefresh(value => value + 1)}>重试</button>
+      </div>}
+      {!items && !error && <p role="status" className="executor-hint-line">正在读取 Agent 安装状态…</p>}
+      {items && <div className="coding-agent-list">
+        {[...agentNames.keys()].map(agent => {
+          const item = items.find(entry => entry.agent_id === agent);
+          return item && <CodingAgentRow key={agent} api={api} item={item} />;
+        })}
+      </div>}
     </section>
   );
 }

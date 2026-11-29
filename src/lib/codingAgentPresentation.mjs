@@ -1,15 +1,30 @@
 export const modeLabels = {
   member: "会员桥接",
   local: "本机配置",
-  direct: "直连",
+  direct: "无配置",
   legacy: "现有配置（兼容模式）",
 };
 
+export function currentProxyMode(config) {
+  const mode = config?.configured_mode === "legacy" ? config.display_mode : config?.configured_mode;
+  return mode === "member" || mode === "local" || mode === "direct" ? mode : "";
+}
+
 export function modeOptions(config) {
   if (!config) return [];
-  const options = config.supported_modes.map(value => ({ value, label: modeLabels[value], disabled: false }));
-  if (!options.some(item => item.value === config.configured_mode)) {
-    options.unshift({ value: config.configured_mode, label: modeLabels[config.configured_mode], disabled: true });
+  const options = config.supported_modes
+    .filter(value => value === "local" || value === "direct")
+    .map(value => ({ value, label: modeLabels[value] }));
+
+  if (config.eligibility === "eligible") {
+    let reason;
+    if (!config.bridge_supported || !config.supported_modes.includes("member")) {
+      reason = config.bridge_unsupported_reason === "platform"
+        ? "当前平台尚未开放会员桥接。" : "此 CLI 版本尚未验证会员桥接。";
+    } else if (config.bridge_state === "unconfigured") {
+      reason = "会员桥接服务尚未配置。";
+    }
+    options.unshift({ value: "member", label: modeLabels.member, disabled: Boolean(reason), reason });
   }
   return options;
 }
