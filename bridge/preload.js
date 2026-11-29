@@ -21,6 +21,8 @@ if (ipcRenderer.sendSync('scroll-perf:available') === true) {
     finish: report => ipcRenderer.invoke('scroll-perf:finish', report),
   });
 }
+const cobrowserPresentationDiagnosticsAvailable =
+  ipcRenderer.sendSync('browser:presentation-diagnostics-available') === true;
 
 let replayWelcomeEntrancePending = false;
 const replayWelcomeEntranceListeners = new Set();
@@ -152,6 +154,9 @@ contextBridge.exposeInMainWorld("flopsCore", {
     },
     command: (command, args, conversationId) =>
       ipcRenderer.invoke("browser:command", { command, args, conversationId }),
+    ...(cobrowserPresentationDiagnosticsAvailable ? {
+      reportPresentationState: payload => ipcRenderer.send('browser:presentation-ui-state', payload),
+    } : {}),
     onBookmarksChanged: (cb) => {
       const listener = (_event, payload) => cb(payload);
       ipcRenderer.on("browser:bookmarks-changed", listener);

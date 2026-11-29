@@ -375,7 +375,8 @@ const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
 const { rankedFavicons } = require("./tabFavicons");
 const { iconAsset, rememberVariants, invalidatePageIcons } = require('./siteIconAssets');
 const videoCodec = require("./cobrowserCodec");
-const { logView } = require("./cobrowserViewLog");
+const viewLog = require("./cobrowserViewLog");
+const { logView } = viewLog;
 const { DEFER_PLAYBACK_JS, RELEASE_PLAYBACK_JS } = require("./cobrowserPlayback");
 const COBROWSER_ISOLATED_WORLD = 1001;
 const { installDialogs, registerDialogPreload, FLAG: DIALOG_FLAG } = require('./cobrowserDialogs');
@@ -1088,6 +1089,47 @@ function getConv(gkey) {
 function touchConv(gkey) {
   const c = convs.get(gkey);
   if (c) c.lastActivity = nowMs();
+}
+
+// Opt-in, bounded local diagnostics. Never inspect page contents, URL/title,
+// cookies, storage or credentials; the logger replaces every identity with a
+// session-local short id before writing.
+const uiPresentationState = new Map();
+const presentationSignatures = new Map();
+function recordPresentation(gkey, event, extra = {}) {
+  if (!viewLog.enabled()) return;
+  const key = groupKeyOf(gkey);
+  const conv = convs.get(key);
+  const host = getMainWindow();
+  const ui = uiPresentationState.get(key) || {};
+  const childViews = [];
+  try {
+    const pageByView = new Map([...windows.values()].map(win => [win.view, win.id]));
+    for (const view of host?.contentView?.children || []) {
+      childViews.push({
+        kind: pageByView.has(view) ? 'page' : 'aux',
+        wid: pageByView.get(view) || null,
+        visible: typeof view.getVisible === 'function' ? view.getVisible() : false,
+        bounds: typeof view.getBounds === 'function' ? view.getBounds() : null,
+      });
+    }
+  } catch (_) {}
+  const fields = {
+    conversationId: key,
+    activeWindowId: conv?.activeWindowId || null,
+    agentWindowId: conv?.agentWindowId || null,
+    sharedId: conv?._sharedSelection?.shared_tab_id || null,
+    uiActiveWindowId: ui.activeWindowId || null,
+    uiSharedId: ui.sharedId || null,
+    followAgent: !!conv?.followAgent,
+    childViews,
+    ...extra,
+  };
+  const signature = JSON.stringify(fields);
+  const signatureKey = `${key}:${event}`;
+  if (event === 'layout-state' && presentationSignatures.get(signatureKey) === signature) return;
+  presentationSignatures.set(signatureKey, signature);
+  logView(event, fields);
 }
 
 /** 「这一步的 window.open 是 agent 弄出来的吗」—— 站点自发的弹窗没有 origin，只能按时序归因。
@@ -3842,6 +3884,9 @@ function applyBounds() {
   htmlFullscreen.raise(); // Native-fullscreen shell: page covers every auxiliary view.
   embeddedPrivateBrowser?.reconcile();
   require('./cobrowserExternalAppSurface').syncExternalAppSurface(getMainWindow());
+  for (const [gkey, conv] of convs) {
+    if (conv.visible || conv.paneVisible) recordPresentation(gkey, 'layout-state');
+  }
 }
 
 // ── 广播 ─────────────────────────────────────────────────────────────────────
@@ -3962,6 +4007,7 @@ function broadcastConvState(gkey) {
       followAgent: !!conv.followAgent,
       ...convWindowsPayload(conv),
     });
+    recordPresentation(gkey, 'state-broadcast');
   } catch (_e) {}
 }
 
@@ -4839,6 +4885,16 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
         // human nor an agent Cmd/middle-click may advance the presented or
         // agent pointer and later be pulled foreground by follow mode.
         const origin = background || physicalGesture ? "user" : agentJustActed(convs.get(ownerKey)) ? "agent" : "user";
+        recordPresentation(ownerKey, 'popup-request', {
+          wid: win.id,
+          disposition: details.disposition || 'default',
+          background,
+          physicalGesture,
+          origin,
+          metaDown: !!win._humanMetaDown,
+          controlDown: !!win._humanControlDown,
+          pointerDown: !!win._humanPointerDown,
+        });
         const openerDocument = win.navigation.identity();
         const inheritExternalInput = externalApps.popupInput();
         return {
@@ -4859,6 +4915,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 navigationOptions: popupNavigationOptions(details),
                 recordHistory: win.recordHistory !== false,
                 suppressLegacySync: true,
+              });
+              recordPresentation(ownerKey, 'popup-native-created', {
+                wid: win.id,
+                childId: child.id,
+                disposition: details.disposition || 'default',
+                background,
+                physicalGesture,
+                origin,
               });
               child._historySource = origin;
               child._popupOrigin = origin;
@@ -4886,6 +4950,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 for (const event of ["did-start-loading", "dom-ready", "did-finish-load"]) child.view.webContents.on(event, enforceHidden);
                 enforceHidden();
               }
+              recordPresentation(ownerKey, 'popup-attached', {
+                wid: win.id,
+                childId: child.id,
+                disposition: details.disposition || 'default',
+                background,
+                physicalGesture,
+                origin,
+              });
               broadcastConvState(ownerKey);
               inheritExternalInput(child.view.webContents);
               if (background) claimBackgroundPopupAfterGesture(child, win);
@@ -4967,6 +5039,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const key = String(input?.key || '');
     if (type === 'keyDown' && key === 'Meta') win._humanMetaDown = true;
     if (type === 'keyUp' && key === 'Meta') win._humanMetaDown = false;
+    if (type === 'keyDown' && key === 'Control') win._humanControlDown = true;
+    if (type === 'keyUp' && key === 'Control') win._humanControlDown = false;
     if (type === 'mouseDown') win._humanPointerDown = true;
     if (type === 'mouseUp') win._humanPointerDown = false;
     if (type === 'mouseDown' || (type === 'keyDown' && (key === 'Enter' || key === 'Meta'))) {
@@ -4977,6 +5051,18 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       win._humanPopupGestureAt = nowMs();
       win._sharedGestureBudget = true;
       win._sharedGestureAt = nowMs();
+    }
+    if (['mouseDown', 'mouseUp'].includes(type) ||
+        (['keyDown', 'keyUp'].includes(type) && ['Meta', 'Control', 'Enter'].includes(key))) {
+      const modifiers = Array.isArray(input?.modifiers) ? input.modifiers.map(String) : [];
+      recordPresentation(groupKeyOf(win.ownerConversationId), 'input', {
+        wid: win.id,
+        inputType: type,
+        key: ['Meta', 'Control', 'Enter'].includes(key) ? key : 'other',
+        metaDown: !!win._humanMetaDown || modifiers.includes('meta'),
+        controlDown: !!win._humanControlDown || modifiers.includes('control'),
+        pointerDown: !!win._humanPointerDown,
+      });
     }
   };
   wc.on('before-input-event', humanInput);
@@ -5855,6 +5941,8 @@ function destroyConversationResources(cid) {
     if (!convsReferencingWindow(wid).length) destroyWindow(wid);
   }
   convs.delete(gkey);
+  uiPresentationState.delete(gkey);
+  for (const key of presentationSignatures.keys()) if (key.startsWith(`${gkey}:`)) presentationSignatures.delete(key);
   applyBounds();
   return true;
 }
@@ -9637,11 +9725,32 @@ function destroyAll() {
   destroyScreenOverlays();
   for (const wid of Array.from(windows.keys())) destroyWindow(wid);
   convs.clear();
+  uiPresentationState.clear();
+  presentationSignatures.clear();
   stopBridgeServer();
+  void viewLog.stop('browser-destroy');
 }
 
 // ── 渲染层 IPC ───────────────────────────────────────────────────────────────
 function registerIpcHandlers(ipcMain) {
+  ipcMain.on('browser:presentation-diagnostics-available', event => {
+    event.returnValue = viewLog.enabled();
+  });
+  ipcMain.on('browser:presentation-ui-state', (event, payload) => {
+    if (!viewLog.enabled() || event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+    const clean = value => typeof value === 'string' && value.length <= 256 ? value : null;
+    const conversationId = clean(payload?.conversationId);
+    if (!conversationId) return;
+    const gkey = groupKeyOf(conversationId);
+    const state = {
+      activeWindowId: clean(payload?.activeWindowId),
+      sharedId: clean(payload?.sharedId),
+    };
+    const previous = uiPresentationState.get(gkey);
+    if (previous?.activeWindowId === state.activeWindowId && previous?.sharedId === state.sharedId) return;
+    uiPresentationState.set(gkey, state);
+    recordPresentation(gkey, 'ui-state');
+  });
   embeddedPrivateBrowser = require('./cobrowserPrivateEmbedded').createEmbeddedPrivateBrowser({
     electron: require('electron'), getHost: getMainWindow,
     enhanced: () => settings.getAppliedDevtoolsEnhanced() === true || app.commandLine.hasSwitch('remote-debugging-port') || app.commandLine.hasSwitch('remote-debugging-pipe'),

@@ -2633,6 +2633,17 @@ function OrdinaryCobrowserPane({
     return off;
   }, [browser, myGroupKey, isCross, conversationId, targetDeviceId]);
 
+  // Opt-in local diagnostics only. The preload omits this capability unless
+  // the main process was explicitly started with the diagnostics switch.
+  useEffect(() => {
+    if (!browser?.reportPresentationState || isCross) return;
+    browser.reportPresentationState({
+      conversationId,
+      activeWindowId: activeId || null,
+      sharedId: sharedSelection.shared_tab_id || null,
+    });
+  }, [browser, isCross, conversationId, activeId, sharedSelection.shared_tab_id]);
+
   // 查看目标（哪台执行端）变化时：先丢弃上一台的标签，**紧接着按新目标重新读一次**。
   //
   // 两件事必须在同一个 effect 里，否则就有时序坑：targetDeviceId 依赖 devices / serverWindows /

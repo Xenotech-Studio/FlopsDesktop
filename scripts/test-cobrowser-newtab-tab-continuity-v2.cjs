@@ -230,8 +230,10 @@ server.listen(0, '127.0.0.1', async () => {
     const profile = path.join(require('node:os').tmpdir(), `flops-probe-${device}-${randomUUID()}`);
     fs.mkdirSync(profile);
     const electron = path.join(root, 'node_modules/.bin', process.platform === 'win32' ? 'electron.cmd' : 'electron');
+    const args = [path.join(__dirname, 'test-cobrowser-newtab-tab-continuity.js'), `--user-data-dir=${profile}`];
+    if (device === 'v2-a') args.push('--cobrowser-presentation-diagnostics');
     const child = spawn(electron,
-      [path.join(__dirname, 'test-cobrowser-newtab-tab-continuity.js'), `--user-data-dir=${profile}`], {
+      args, {
         cwd: root, shell: process.platform === 'win32',
         env: { ...process.env, PROBE_V2_CLIENT: device, PROBE_V2_BASE: base }, stdio: ['ignore', 'pipe', 'pipe'],
       });

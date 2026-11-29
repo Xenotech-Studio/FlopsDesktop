@@ -41,6 +41,7 @@ const browserSource = closeBaseline ? baselineSource('main/browserView.js', 'bc4
   : fs.readFileSync(moduleFile, 'utf8');
 probeModule._compile(browserSource + restoreDelay + '\nmodule.exports.probeWindows = windows;', moduleFile);
 const browser = probeModule.exports;
+const presentationDiagnostics = require('../main/cobrowserViewLog');
 const cid = 'bookmark-ui-probe', executorId = process.env.PROBE_V2_CLIENT || cid;
 const ctx = { origin: 'user', conversationId: cid };
 const cmd = (command, args = {}) => browser.execCommand(command, args, ctx);
@@ -62,6 +63,49 @@ let shell, server, base, serial = 0;
 let rejectNextOpen = false, legacyNextOpen = false;
 let rejectNextClose = false;
 const records = new Map(), events = [];
+async function verifyPresentationDiagnostics(expectEnabled) {
+  const file = presentationDiagnostics.filePath();
+  await presentationDiagnostics.flush();
+  if (!expectEnabled) {
+    assert.equal(fs.existsSync(file), false, 'default-off diagnostics create no output');
+    return;
+  }
+  assert.equal(fs.existsSync(file), true, 'explicit diagnostics switch creates output');
+  const text = fs.readFileSync(file, 'utf8');
+  const rows = text.trim().split('\n').map(JSON.parse);
+  const topLevel = new Set([
+    'at', 'seq', 'event', 'wid', 'openerId', 'childId', 'activeWindowId', 'agentWindowId',
+    'uiActiveWindowId', 'host', 'conversationId', 'sharedId', 'uiSharedId', 'visible',
+    'followAgent', 'background', 'physicalGesture', 'metaDown', 'controlDown',
+    'pointerDown', 'disposition', 'inputType', 'key', 'origin',
+    'bounds', 'before', 'childViews',
+  ]);
+  const childLevel = new Set(['order', 'kind', 'id', 'visible', 'bounds']);
+  for (const row of rows) {
+    assert.ok(Object.keys(row).every(key => topLevel.has(key)), `diagnostic field whitelist: ${Object.keys(row)}`);
+    assert.match(row.at, /^\d{4}-\d\d-\d\dT/);
+    assert.equal(typeof row.seq, 'number');
+    for (const child of row.childViews || []) {
+      assert.ok(Object.keys(child).every(key => childLevel.has(key)), `child field whitelist: ${Object.keys(child)}`);
+      assert.equal(typeof child.order, 'number');
+    }
+  }
+  for (const forbidden of [
+    'https://', 'http://', 'browser-test', 'target.html', 'Destination', 'SECRET_OAUTH_CODE',
+    'title', 'url', 'content', 'credential', 'cookie', 'error',
+  ]) assert.equal(text.includes(forbidden), false, `diagnostic excludes ${forbidden}`);
+  const backgroundRequests = rows.filter(row => row.event === 'popup-request' && row.background === true);
+  assert.ok(backgroundRequests.length >= 2, 'both follow-mode background gestures are recorded');
+  assert.ok(backgroundRequests.every(row => row.disposition === 'background-tab' && row.controlDown === true),
+    'Windows background disposition and Control timing are recorded');
+  assert.ok(rows.some(row => row.event === 'popup-request' && row.background === false),
+    'ordinary foreground popup is recorded');
+  assert.ok(rows.some(row => row.event === 'input' && row.inputType === 'mouseDown'), 'mouse timing is recorded');
+  assert.ok(rows.some(row => row.event === 'input' && row.key === 'Control'), 'Control key timing is recorded');
+  assert.ok(rows.some(row => row.event === 'ui-state' && row.uiActiveWindowId), 'renderer active state is recorded');
+  assert.ok(rows.some(row => row.childViews?.some(child => child.kind === 'page' && child.bounds && typeof child.visible === 'boolean')),
+    'native child order, bounds and visibility are recorded');
+}
 app.whenReady().then(async () => {
   if (process.env.PROBE_V2_BASE) {
     base = process.env.PROBE_V2_BASE;
@@ -149,7 +193,7 @@ app.whenReady().then(async () => {
   const ghostId = cid + ':win-eeeeeeeeeeeeeeee';
   if (process.env.PROBE_RESTORE) records.set(ghostId, { window_id:ghostId,executor_id:cid,owner_conversation_id:cid,url:base+'/with-icon-restored',title:'Saved site title' });
   await shell.loadFile(path.join(profile, 'pane.html'), process.env.PROBE_V2_CLIENT ? { query: { v2Client: executorId } } : undefined);
-  if (!process.env.PROBE_V2_CLIENT) shell.showInactive();
+  if (!process.env.PROBE_V2_CLIENT && process.env.PROBE_PUBLIC_CMDCLICK !== '1') shell.showInactive();
   const js = code => shell.webContents.executeJavaScript(code);
   if (!process.env.PROBE_V2_CLIENT) await until(() => js("document.querySelector('[data-cobrowser-tab].is-active') !== null"));
   if (process.env.PROBE_V2_CLIENT) {
@@ -565,7 +609,14 @@ app.whenReady().then(async () => {
     await report('final', sharedTabId, { url: base + '/destination?after-close=1', tabs: finalState.tabs.length });
     console.log(JSON.stringify({ v2: true, device: executorId, sharedTabId,
       url: base + '/destination?after-close=1', tabs: finalState.tabs.length }));
-    browser.destroyAll(); shell.destroy(); await wait(100); app.exit(0); return;
+    browser.destroyAll();
+    await presentationDiagnostics.flush();
+    await verifyPresentationDiagnostics(executorId === 'v2-a');
+    const diagnosticStatus = presentationDiagnostics.status();
+    assert.deepEqual({ enabled: diagnosticStatus.enabled, pending: diagnosticStatus.pending,
+      timer: diagnosticStatus.timer, expiry: diagnosticStatus.expiry },
+    { enabled: false, pending: 0, timer: false, expiry: false }, 'diagnostics stop without live resources');
+    shell.destroy(); await wait(100); app.exit(0); return;
   }
   if (process.env.PROBE_RESTORE) {
     await until(()=>js(`!!document.querySelector('[data-cobrowser-tab="${ghostId}"]')`));
@@ -818,7 +869,9 @@ app.whenReady().then(async () => {
   assert.equal(state.tabs[0].url, base + '/destination');
   assert.equal(state.activeId, state.tabs[0].id);
   fs.writeFileSync(path.join(profile, 'continuity.json'), JSON.stringify({ events, samples, gaps }, null, 2));
-  fs.writeFileSync(path.join(profile, 'tabs.png'), (await shell.webContents.capturePage()).toPNG());
+  if (process.env.PROBE_PUBLIC_CMDCLICK !== '1') {
+    fs.writeFileSync(path.join(profile, 'tabs.png'), (await shell.webContents.capturePage()).toPNG());
+  }
   console.log(JSON.stringify({ oldPublication: process.env.PROBE_OLD_PUBLICATION === '1', samples: samples.length,
     gaps: gaps.length, firstGap: gaps[0], lastGap: gaps.at(-1), tabs: state.tabs.length, profile, events }));
   if (process.env.PROBE_OLD_PUBLICATION === '1') assert.ok(gaps.length, 'reproduces original race');
@@ -826,13 +879,15 @@ app.whenReady().then(async () => {
   const page = webContents.getAllWebContents().find(w => w.getURL() === base + '/destination');
   if (process.env.PROBE_PUBLIC_CMDCLICK === '1') {
     const sourceUrl = 'https://flops.xenotech.studio/_dev/browser-test#navigation';
-    const targetPrefix = 'https://flops.xenotech.studio/_dev/browser-test/target.html?visit=background';
+    const backgroundUrl = 'https://flops.xenotech.studio/_dev/browser-test/target.html?visit=background';
+    const foregroundUrl = 'https://flops.xenotech.studio/_dev/browser-test/target.html?visit=foreground';
     const modifierKey = process.platform === 'darwin' ? 'Meta' : 'Control';
     const modifiers = [process.platform === 'darwin' ? 'meta' : 'control'];
     await page.loadURL(sourceUrl);
     await until(() => page.executeJavaScript("!!document.querySelector('#background-tab-link')"));
     const before = await cmd('get_state');
     const sourceId = before.activeId;
+    await cmd('control.setFollow', { follow: true });
     const point = await page.executeJavaScript(`(()=>{const a=document.querySelector('#background-tab-link');a.scrollIntoView({block:'center'});const r=a.getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
     page.sendInputEvent({ type: 'keyDown', keyCode: modifierKey, modifiers });
     await wait(80);
@@ -863,6 +918,44 @@ app.whenReady().then(async () => {
     assert.equal(observed.address, sourceUrl);
     assert.equal(observed.sourceMarker, true);
     assert.equal(observed.targetMarker, true);
+    await cmd('control.setFollow', { follow: false });
+    const known = new Set(after.tabs.map(tab => tab.id));
+    const secondPoint = await page.executeJavaScript(`(()=>{const a=document.querySelector('#background-tab-link');a.scrollIntoView({block:'center'});const r=a.getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
+    page.sendInputEvent({ type: 'keyDown', keyCode: modifierKey, modifiers });
+    await wait(80);
+    page.sendInputEvent({ type: 'mouseDown', ...secondPoint, button: 'left', clickCount: 1, modifiers });
+    page.sendInputEvent({ type: 'mouseUp', ...secondPoint, button: 'left', clickCount: 1, modifiers });
+    await wait(80);
+    page.sendInputEvent({ type: 'keyUp', keyCode: modifierKey });
+    let secondBackground;
+    await until(async () => {
+      const current = await cmd('get_state');
+      const row = current.tabs.find(tab => !known.has(tab.id) && tab.url === backgroundUrl);
+      secondBackground = row && browser.probeWindows.get(row.id);
+      return !!secondBackground && secondBackground.view.webContents.getURL() === backgroundUrl;
+    });
+    const afterSecond = await cmd('get_state');
+    assert.equal(afterSecond.activeId, sourceId, 'background click preserves active id with follow disabled');
+    assert.equal(source.view.getVisible(), true);
+    assert.equal(secondBackground.view.getVisible(), false);
+    assert.equal(await js("document.querySelector('.browser-address-input')?.value || ''"), sourceUrl);
+
+    await cmd('control.setFollow', { follow: true });
+    const beforeForeground = new Set(afterSecond.tabs.map(tab => tab.id));
+    const foregroundPoint = await page.executeJavaScript(`(()=>{const a=document.querySelector('#foreground-tab-link');a.scrollIntoView({block:'center'});const r=a.getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
+    page.sendInputEvent({ type: 'mouseDown', ...foregroundPoint, button: 'left', clickCount: 1 });
+    page.sendInputEvent({ type: 'mouseUp', ...foregroundPoint, button: 'left', clickCount: 1 });
+    let foreground;
+    await until(async () => {
+      const current = await cmd('get_state');
+      const row = current.tabs.find(tab => !beforeForeground.has(tab.id) && tab.url === foregroundUrl);
+      foreground = row && browser.probeWindows.get(row.id);
+      return !!foreground && current.activeId === row.id && foreground.view.webContents.getURL() === foregroundUrl;
+    });
+    assert.equal(source.view.webContents.getURL(), sourceUrl);
+    assert.equal(source.view.getVisible(), false);
+    assert.equal(foreground.view.getVisible(), true);
+    assert.equal(await js("document.querySelector('.browser-address-input')?.value || ''"), foregroundUrl);
     if (process.env.PROBE_NATIVE_CAPTURE === '1') {
       const stack = shell.contentView.children.map((view, index) => {
         const row = [...browser.probeWindows.values()].find(win => win.view === view);
@@ -879,7 +972,15 @@ app.whenReady().then(async () => {
       console.log('PUBLIC_CMDCLICK_CAPTURE_READY', JSON.stringify({ title: shell.getTitle(), bounds: shell.getBounds() }));
       await wait(30000);
     }
-    browser.destroyAll(); shell.destroy(); server.close(); await wait(300); app.exit(0); return;
+    browser.destroyAll();
+    await presentationDiagnostics.flush();
+    await verifyPresentationDiagnostics(app.commandLine.hasSwitch('cobrowser-presentation-diagnostics'));
+    const diagnosticStatus = presentationDiagnostics.status();
+    assert.deepEqual({ enabled: diagnosticStatus.enabled, pending: diagnosticStatus.pending,
+      timer: diagnosticStatus.timer, expiry: diagnosticStatus.expiry },
+    { enabled: false, pending: 0, timer: false, expiry: false }, 'diagnostics stop without live resources');
+    console.log('PASS public normal/background presentation diagnostics', JSON.stringify({ platform: process.platform, modifierKey }));
+    shell.destroy(); server.close(); await wait(300); app.exit(0); return;
   }
   const point = await page.executeJavaScript(`(()=>{const a=document.createElement('a');a.href='/cmd-click';a.textContent='Open';document.body.prepend(a);const r=a.getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
   page.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount: 1, modifiers: ['meta'] });
