@@ -7,6 +7,7 @@ const failures = {
   login_busy: "已有 AGY 登录会话正在运行。",
   control_unavailable: "当前 Core 无法启动 AGY 登录。",
   unknown_op: "当前 Core 版本尚未支持 AGY 登录。",
+  login_terminal_unavailable: "无法启动 AGY 终端，请检查 CLI 安装和系统终端支持。",
   login_proxy_unavailable: "当前 AGY 代理不可用，请检查已保存的配置。",
   proxy_conflict: "已保存的代理与现有 CLI 配置冲突。",
   bridge_unsupported: "当前 AGY 版本尚未通过会员代理验证。",

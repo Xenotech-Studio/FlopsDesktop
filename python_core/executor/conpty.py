@@ -205,6 +205,12 @@ _k32.ReadFile.argtypes = [
 ]
 _k32.ReadFile.restype = wintypes.BOOL
 
+_k32.PeekNamedPipe.argtypes = [
+    wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+    ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+]
+_k32.PeekNamedPipe.restype = wintypes.BOOL
+
 _k32.WriteFile.argtypes = [
     wintypes.HANDLE,
     ctypes.c_void_p,
@@ -389,6 +395,8 @@ class ConPTY:
         env: Dict[str, str],
         cols: int,
         rows: int,
+        *,
+        require_job: bool = False,
     ) -> "ConPTY":
         cols = max(1, int(cols))
         rows = max(1, int(rows))
@@ -452,12 +460,18 @@ class ConPTY:
         # Job 对象（KILL_ON_JOB_CLOSE）：先挂起创建 conhost、进 job、再 resume，
         # 保证 conhost 拉起的 shell 也落在同一 job 里，close/kill 时能级联清干净。
         hjob = _k32.CreateJobObjectW(None, None)
+        if require_job and not hjob:
+            _cleanup_and_raise(_win_error("CreateJobObjectW"))
         if hjob:
             info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
             info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            _k32.SetInformationJobObject(
+            configured = _k32.SetInformationJobObject(
                 hjob, _JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
             )
+            if require_job and not configured:
+                err = _win_error("SetInformationJobObject")
+                _k32.CloseHandle(hjob)
+                _cleanup_and_raise(err)
 
         ok = _k32.CreateProcessW(
             None,
@@ -478,8 +492,20 @@ class ConPTY:
             _cleanup_and_raise(err)
 
         if hjob:
-            _k32.AssignProcessToJobObject(hjob, pi.hProcess)
-        _k32.ResumeThread(pi.hThread)
+            assigned = _k32.AssignProcessToJobObject(hjob, pi.hProcess)
+            if require_job and not assigned:
+                err = _win_error("AssignProcessToJobObject")
+                _k32.TerminateProcess(pi.hProcess, 1)
+                for handle in (hjob, pi.hProcess, pi.hThread):
+                    _k32.CloseHandle(handle)
+                _cleanup_and_raise(err)
+        resumed = _k32.ResumeThread(pi.hThread)
+        if require_job and ctypes.c_uint32(resumed).value == 0xFFFFFFFF:
+            err = _win_error("ResumeThread")
+            _k32.TerminateJobObject(hjob, 1)
+            for handle in (hjob, pi.hProcess, pi.hThread):
+                _k32.CloseHandle(handle)
+            _cleanup_and_raise(err)
 
         # 子进程侧的三个句柄（conhost 已继承）在父进程这边关掉。
         _k32.CloseHandle(in_read)
@@ -511,6 +537,15 @@ class ConPTY:
         if nread.value == 0:
             raise EOFError
         return buf.raw[: nread.value]
+
+    def read_available(self, size: int) -> bytes:
+        """Read without waiting for output. Use with a single reader."""
+        available = wintypes.DWORD()
+        if not _k32.PeekNamedPipe(self._hout, None, 0, None, ctypes.byref(available), None):
+            if ctypes.get_last_error() in (_ERROR_BROKEN_PIPE, _ERROR_HANDLE_EOF, _ERROR_INVALID_HANDLE):
+                raise EOFError
+            raise _win_error("PeekNamedPipe")
+        return self.read(min(size, available.value)) if available.value else b""
 
     def write(self, data: bytes) -> None:
         if not data:

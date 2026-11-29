@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import base64
+import ntpath
 import os
+import queue
+import re
 import signal
 import tempfile
 import threading
+import sys
 import time
 from contextlib import suppress
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 LEASE_SECONDS = 12
 LOGIN_SECONDS = 600
@@ -29,10 +34,66 @@ exit 1
 """
 
 
+# AGY repeats an OSC 8 link for each rendered line of the authorization URL.
+# Conhost can also emit the URL as plain text when the line fits.
+_AUTH_PREFIX = rb"https://accounts\.google\.com/o/oauth2/(?:v2/)?auth\?"
+_URL_PART = rb"[A-Za-z0-9%._~:/?&=+,!()*-]"
+_OSC_AUTH = re.compile(rb"\x1b\]8;[^;\x00-\x1f]{0,256};(" + _AUTH_PREFIX + _URL_PART
+                       + rb"{1,4000})(?:\x07|\x1b\\)")
+_VT = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_TEXT_AUTH = re.compile(rb"(?:^|[\r\n])[ ]*(" + _AUTH_PREFIX + _URL_PART
+                        + rb"{1,4000}(?:\r?\n +" + _URL_PART + rb"{1,500}){0,50})\r?\n(?=\r?\n|[^ ])")
+
+def _windows_child_env(env, *, is_file=os.path.isfile):
+    """Make the vendor's PATH lookup for rundll32 fail in this child only."""
+    env = {key.upper(): value for key, value in env.items()}
+    # AGY 1.5.20 uses Go exec.Command("rundll32", ...) on Windows. The
+    # executable is already resolved, and ConPTY launches conhost by full path.
+    entries = env.get("PATH", "").split(";")
+    extensions = {"." + ext.lstrip(".") for ext in
+                  (env.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").lower().split(";") if ext}
+    extensions.add(".exe")
+    env["PATH"] = ";".join(entry for entry in entries if entry and not any(
+        is_file(ntpath.join(entry.strip('"'), "rundll32" + ext)) for ext in extensions
+    ))
+    env["NODEFAULTCURRENTDIRECTORYINEXEPATH"] = "1"
+    env["FORCE_HYPERLINK"] = "1"
+    return env
+
+
+class TerminalAuthorization:
+    """Read the CLI's advertised OAuth URL without executing a terminal hyperlink."""
+
+    def __init__(self):
+        self._tail = b""
+        self._seen = None
+
+    def feed(self, data):
+        block = self._tail + data
+        self._tail = block[-8192:]
+        # Prefer the full OSC 8 target. When ConPTY omits OSC 8, AGY prints the
+        # same URL as an indented block, with a blank line after the last row.
+        match = list(_OSC_AUTH.finditer(block))
+        if match:
+            raw = match[-1][1]
+        else:
+            match = list(_TEXT_AUTH.finditer(_VT.sub(b"", block)))
+            if not match:
+                return None
+            raw = b"".join(match[-1][1].split())
+        if len(raw) > 4095:
+            return None
+        url = raw.decode("ascii")
+        query = parse_qs(urlsplit(url).query)
+        if self._seen == url or not all(query.get(key) for key in
+                                       ("state", "code_challenge", "redirect_uri", "response_type")):
+            return None
+        self._seen = url
+        return url
+
+
 class AgyLogin:
     def __init__(self, executable, env, prefix, login_id):
-        import pty
-
         self.id = login_id
         self._lock = threading.Lock()
         self._output = bytearray()
@@ -42,35 +103,55 @@ class AgyLogin:
         self._stop = False
         self._deadline = time.monotonic() + LOGIN_SECONDS
         self._lease = time.monotonic() + LEASE_SECONDS
-        self._dir = tempfile.TemporaryDirectory(prefix="flops-agy-login-")
+        self._dir = tempfile.TemporaryDirectory(prefix="flops-agy-login-", ignore_cleanup_errors=True)
         root = Path(self._dir.name)
         self._browser = None
+        self._windows = sys.platform == "win32"
+        self.proxy = next((value for key, value in env.items() if key.upper() == "HTTPS_PROXY"), "")
+        env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor",
+               "AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
+        argv = [*prefix, executable, "--log-file", os.devnull]
         try:
-            opener = root / "open"
-            opener.write_text(_OPEN, encoding="utf-8")
-            opener.chmod(0o700)
-            os.mkfifo(root / "browser", 0o600)
-            self._browser = os.open(root / "browser", os.O_RDWR | os.O_NONBLOCK)
-            self.proxy = env.get("HTTPS_PROXY", "")
-            env = {**env, "PATH": f"{root}:{env.get('PATH', os.defpath)}",
-                   "BROWSER": str(opener), "TERM": "xterm-256color", "COLORTERM": "truecolor"}
-            argv = [*prefix, executable, "--log-file", os.devnull]
-            self._pid, self._pty = pty.fork()
-            if self._pid == 0:
-                try:
-                    os.chdir(root)
-                    os.execve(argv[0], argv, env)
-                finally:
-                    os._exit(127)
+            if self._windows:
+                from .conpty import ConPTY
+
+                self._auth_links = TerminalAuthorization()
+                self._writes = queue.Queue(maxsize=2)
+                self._writer_stop = threading.Event()
+                self._size = (80, 24)
+                self._proc = ConPTY.spawn(argv, cwd=str(root), env=_windows_child_env(env), cols=80, rows=24, require_job=True)
+                self._writer = threading.Thread(target=self._write_windows, name="agy-login-input", daemon=True)
+                self._writer.start()
+                pump = self._pump_windows
+            else:
+                self._spawn_posix(root, argv, env)
+                pump = self._pump_posix
         except BaseException:
             if self._browser is not None:
                 os.close(self._browser)
             self._dir.cleanup()
             raise
+        self._worker = threading.Thread(target=pump, name="agy-login", daemon=True)
+        self._worker.start()
+
+    def _spawn_posix(self, root, argv, env):
+        import pty
+
+        opener = root / "open"
+        opener.write_text(_OPEN, encoding="utf-8")
+        opener.chmod(0o700)
+        os.mkfifo(root / "browser", 0o600)
+        self._browser = os.open(root / "browser", os.O_RDWR | os.O_NONBLOCK)
+        env = {**env, "PATH": f"{root}:{env.get('PATH', os.defpath)}", "BROWSER": str(opener)}
+        self._pid, self._pty = pty.fork()
+        if self._pid == 0:
+            try:
+                os.chdir(root)
+                os.execve(argv[0], argv, env)
+            finally:
+                os._exit(127)
         os.set_blocking(self._pty, False)
         self._resize(80, 24)
-        self._worker = threading.Thread(target=self._pump, name="agy-login", daemon=True)
-        self._worker.start()
 
     def _resize(self, cols, rows):
         import fcntl
@@ -91,7 +172,7 @@ class AgyLogin:
             if len(self._browser_buf) > 4095:
                 self._browser_buf.clear()
 
-    def _pump(self):
+    def _pump_posix(self):
         import select
 
         status = None
@@ -112,9 +193,7 @@ class AgyLogin:
                             data = b""
                         if not data:
                             break
-                        self._output.extend(data)
-                        if len(self._output) > OUTPUT_LIMIT:
-                            del self._output[:-OUTPUT_LIMIT]
+                        self._append_output(data)
         finally:
             with self._lock:
                 os.close(self._pty)
@@ -133,12 +212,69 @@ class AgyLogin:
                         with suppress(ProcessLookupError):
                             os.kill(self._pid, signal.SIGKILL)
                         _, status = os.waitpid(self._pid, 0)
-                self._dir.cleanup()
-                self._exit = os.waitstatus_to_exitcode(status)
-                if self._stop or time.monotonic() >= min(self._lease, self._deadline):
-                    self._output.clear()
-                    self._browser_buf.clear()
-                    self._url = None
+                self._finish(os.waitstatus_to_exitcode(status))
+
+    def _append_output(self, data):
+        self._output.extend(data)
+        if len(self._output) > OUTPUT_LIMIT:
+            del self._output[:-OUTPUT_LIMIT]
+
+    def _finish(self, status):
+        self._dir.cleanup()
+        self._exit = status
+        if self._stop or time.monotonic() >= min(self._lease, self._deadline):
+            self._output.clear()
+            self._browser_buf.clear()
+            self._url = None
+
+    def _write_windows(self):
+        while not self._writer_stop.is_set():
+            try:
+                data, size = self._writes.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                if size:
+                    self._proc.resize(*size)
+                self._proc.write(data)
+            except OSError:
+                self._writer_stop.set()
+                return
+
+    def _pump_windows(self):
+        natural = False
+        try:
+            while True:
+                with self._lock:
+                    if self._stop or self._writer_stop.is_set() or time.monotonic() >= min(self._lease, self._deadline):
+                        break
+                try:
+                    data = self._proc.read_available(8192)
+                except EOFError:
+                    natural = True
+                    break
+                if not data:
+                    time.sleep(0.025)
+                    continue
+                with self._lock:
+                    self._append_output(data)
+                    self._url = self._auth_links.feed(data) or self._url
+        except OSError:
+            pass
+        finally:
+            # Job termination releases any writer blocked in WriteFile. No
+            # process lookup or signalling outside this specific ConPTY job.
+            self._writer_stop.set()
+            self._proc.close(force=not natural)
+            self._writer.join(timeout=2)
+            with self._lock:
+                self._auth_links = None
+                while not self._writes.empty():
+                    with suppress(queue.Empty):
+                        self._writes.get_nowait()
+                status = self._proc.exitstatus
+                self._finish((status if status is not None else -1) if natural else -1)
+
 
     def running(self):
         with self._lock:
@@ -149,11 +285,20 @@ class AgyLogin:
             self._lease = time.monotonic() + LEASE_SECONDS
             written = 0
             if self._exit is None and not self._stop:
-                if cols is not None and rows is not None:
-                    self._resize(cols, rows)
-                if data:
-                    with suppress(BlockingIOError, OSError):
-                        written = os.write(self._pty, data)
+                size = (cols, rows) if cols is not None and rows is not None else None
+                if self._windows:
+                    resize = size if size != self._size else None
+                    if (resize or data) and not self._writer_stop.is_set():
+                        with suppress(queue.Full):
+                            self._writes.put_nowait((data, resize))
+                            self._size = resize or self._size
+                            written = len(data)
+                else:
+                    if size:
+                        self._resize(*size)
+                    if data:
+                        with suppress(BlockingIOError, OSError):
+                            written = os.write(self._pty, data)
             reply = {"output": base64.b64encode(self._output).decode("ascii"),
                      "exit_code": self._exit, "written": written, "authorization_url": self._url}
             self._output.clear()

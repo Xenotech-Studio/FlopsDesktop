@@ -235,8 +235,18 @@ test("Windows coding-agent IPC uses the authenticated Core helper", async () => 
   const modulePath = require.resolve("../main/portForwardControl");
   const calls = [];
   childProcess.execFile = (exe, args, options, done) => {
-    calls.push({ exe, args, options });
-    done(null, JSON.stringify(reply({ agents: [] })));
+    const invocation = { exe, args, options };
+    calls.push(invocation);
+    if (!args.includes("--coding-agent-control-stdin")) {
+      done(null, JSON.stringify(reply({ agents: [] })));
+    }
+    return { stdin: {
+      on() {},
+      end(body) {
+        invocation.stdin = JSON.parse(body);
+        done(null, JSON.stringify(reply({ written: 12 })));
+      },
+    } };
   };
   Object.defineProperty(process, "platform", { ...platform, value: "win32" });
   delete require.cache[modulePath];
@@ -248,6 +258,11 @@ test("Windows coding-agent IPC uses the authenticated Core helper", async () => 
     assert.equal(calls.length, 1);
     assert.equal(calls[0].exe, target.command);
     assert.deepEqual(calls[0].args, ["--coding-agent-control", '{"op":"coding_agents.list"}']);
+    const login = { op: "coding_agents.login_exchange", login_id: "test-id", cols: 80, rows: 25,
+      text: Buffer.from("fixture-code").toString("base64") };
+    assert.equal((await requestCodingAgent(login, 2000, target)).result.written, 12);
+    assert.deepEqual(calls[1].args, ["--coding-agent-control-stdin"]);
+    assert.deepEqual(calls[1].stdin, login);
   } finally {
     childProcess.execFile = originalExec;
     Object.defineProperty(process, "platform", platform);

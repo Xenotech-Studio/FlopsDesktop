@@ -66,7 +66,7 @@ class CodingAgents:
             {"agent_id": agent, "label": item["label"], "available": f"executor.{agent}.agent" in labels,
              "capability_tags": [tag for tag in labels if tag.startswith(f"executor.{agent}.")],
              "install_supported": sys.platform in MANAGED_PLATFORMS,
-             "login_supported": agent == "agy" and sys.platform == "darwin"}
+             "login_supported": agent == "agy" and sys.platform in MANAGED_PLATFORMS}
             for agent, item in AGENTS.items()
         ]}
 
@@ -364,7 +364,7 @@ class CodingAgents:
 
     def _login(self, op, req):
         login_id = req.get("login_id")
-        if sys.platform != "darwin" or not isinstance(login_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", login_id):
+        if sys.platform not in MANAGED_PLATFORMS or not isinstance(login_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", login_id):
             raise AgentConfigError("login_unavailable", "AGY login is unavailable.")
         with self._login_lock:
             login = self._agy_login
@@ -393,7 +393,10 @@ class CodingAgents:
                 else:
                     env = policy.environment(os.environ)
                     prefix = [] if policy.sandbox_port is None else member_sandbox(policy.sandbox_port)
-                self._agy_login = AgyLogin(executable, env, prefix, login_id)
+                try:
+                    self._agy_login = AgyLogin(executable, env, prefix, login_id)
+                except OSError:
+                    raise AgentConfigError("login_terminal_unavailable", "Cannot start the AGY login terminal.") from None
                 return {"proxy": self._agy_login.proxy}
             if login is None or login.id != login_id:
                 raise AgentConfigError("login_unavailable", "AGY login session has ended.")

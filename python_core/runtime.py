@@ -23,13 +23,22 @@ if __name__ == "__main__":
     # Trusted desktop one-shot client.  It reuses python_cli's verified Unix
     # peer-owner / Windows SID + server-process-SID checks and never starts the
     # HTTP runtime or a second Core.
-    if sys.argv[1:2] in (["--port-control"], ["--coding-agent-control"]):
+    if sys.argv[1:2] in (["--port-control"], ["--coding-agent-control"], ["--coding-agent-control-stdin"]):
         import json
-        from python_cli.ports_cli import ControlError, call
+        from python_cli.ports_cli import MAX_MESSAGE, ControlError, call
         try:
-            request = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+            private_input = sys.argv[1] == "--coding-agent-control-stdin"
+            if private_input:
+                raw = sys.stdin.buffer.read(MAX_MESSAGE + 1)
+                if len(raw) > MAX_MESSAGE:
+                    raise ControlError("bad_request", "oversized control request")
+                request = json.loads(raw)
+            else:
+                request = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
             op = str(request.pop("op", ""))
-            namespace = "coding-agents" if sys.argv[1] == "--coding-agent-control" else "portfwd"
+            if private_input != op.startswith("coding_agents.login_"):
+                raise ControlError("bad_request", "invalid control request transport")
+            namespace = "portfwd" if sys.argv[1] == "--port-control" else "coding-agents"
             result = call(op, control_namespace=namespace, **request)
             print(json.dumps({"ok": True, "result": result}, separators=(",", ":")))
         except ControlError as exc:

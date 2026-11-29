@@ -38,13 +38,22 @@ function requestWindows(raw, launchTarget, timeoutMs, codingAgent = false) {
   let cleaned;
   try { cleaned = codingAgent ? raw : cleanRequest(raw); } catch (error) { return Promise.resolve({ ok: false, error: error.message }); }
   return new Promise(resolve => {
-    execFile(launchTarget.command, [...launchTarget.args, codingAgent ? "--coding-agent-control" : "--port-control", JSON.stringify(cleaned)], {
+    const privateInput = codingAgent && cleaned.op.startsWith("coding_agents.login_");
+    const command = codingAgent ? "--coding-agent-control" : "--port-control";
+    const body = JSON.stringify(cleaned);
+    if (Buffer.byteLength(body, "utf8") > MAX_MESSAGE) return resolve({ ok: false, error: "bad_request" });
+    const args = privateInput ? [`${command}-stdin`] : [command, body];
+    const child = execFile(launchTarget.command, [...launchTarget.args, ...args], {
       cwd: launchTarget.cwd, windowsHide: true, timeout: timeoutMs, maxBuffer: MAX_MESSAGE,
     }, (error, stdout) => {
       if (error && !stdout) return resolve({ ok: false, error: "control_unavailable", message: "Core 控制客户端不可用" });
       try { resolve(JSON.parse(String(stdout || "").trim())); }
       catch { resolve({ ok: false, error: "bad_response", message: "Core 控制客户端返回无效响应" }); }
     });
+    if (privateInput) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(body, "utf8");
+    }
   });
 }
 
