@@ -199,11 +199,26 @@ def parse_cursor_models(text: str) -> tuple[list[dict[str, Any]], bool]:
     return rows[:MAX_MODELS], len(rows) > MAX_MODELS
 
 
+def parse_agy_models(text: str) -> tuple[list[dict[str, Any]], bool]:
+    rows = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        model_id, separator, name = line.partition("\t")
+        if (not separator or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", model_id)
+                or not name.strip() or not name.isprintable()):
+            raise DiscoveryError("agy_catalog_format_unsupported")
+        rows.append(model_row(model_id, name))
+    if not rows:
+        raise DiscoveryError("agy_catalog_format_unsupported")
+    return rows[:MAX_MODELS], len(rows) > MAX_MODELS
+
+
 def discover_cli_models(agent_type: str, cwd: str, refresh: bool = False,
                         *, timeout: float = TIMEOUT, executable: str | None = None) -> dict[str, Any]:
     observed_at = dt.datetime.now(dt.timezone.utc).isoformat()
     sources = {"codex": "codex app-server model/list", "claude": "claude SDK initialize.models",
-               "cursor": "agent models"}
+               "cursor": "agent models", "agy": "agy models"}
     result: dict[str, Any] = {
         "agent_type": agent_type, "cwd": cwd, "models": [], "status": "error",
         "source": {"kind": sources.get(agent_type, "unsupported"), "observed_at": observed_at,
@@ -214,7 +229,7 @@ def discover_cli_models(agent_type: str, cwd: str, refresh: bool = False,
     settings_dir = None
     try:
         executable = executable or (shutil.which("cursor-agent") or shutil.which("agent") if agent_type == "cursor"
-                                    else shutil.which({"codex": "codex", "claude": "claude"}[agent_type]))
+                                    else shutil.which({"codex": "codex", "claude": "claude", "agy": "agy"}[agent_type]))
         if not executable:
             raise DiscoveryError("cli_not_installed")
         env = dict(os.environ)
@@ -235,6 +250,9 @@ def discover_cli_models(agent_type: str, cwd: str, refresh: bool = False,
         else:
             argv = [executable, "models"]
         session = Session(argv, cwd, env, timeout)
+        if agent_type == "agy":
+            # A catalog lookup cannot answer an interactive login prompt.
+            session.proc.stdin.close()
         if agent_type == "codex":
             models, truncated = codex_models(session)
         elif agent_type == "claude":
@@ -248,8 +266,11 @@ def discover_cli_models(agent_type: str, cwd: str, refresh: bool = False,
                 lines.append(line)
             session.proc.wait(timeout=max(0.01, session.deadline - time.monotonic()))
             if session.proc.returncode:
+                if agent_type == "agy":
+                    raise DiscoveryError("agy_models_failed")
                 raise DiscoveryError("cursor_models_failed")
-            models, truncated = parse_cursor_models("".join(lines))
+            parse_models = parse_agy_models if agent_type == "agy" else parse_cursor_models
+            models, truncated = parse_models("".join(lines))
         result.update(status="partial" if truncated else "ok", models=models, truncated=truncated)
     except DiscoveryError as exc:
         result["discovery_error"] = str(exc)
@@ -272,7 +293,7 @@ def helper_argv(agent_type: str, cwd: str, executable: str) -> list[str]:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--agent-type", required=True, choices=("codex", "claude", "cursor"))
+    parser.add_argument("--agent-type", required=True, choices=("codex", "claude", "cursor", "agy"))
     parser.add_argument("--cwd", required=True)
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--executable")
