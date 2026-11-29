@@ -1,6 +1,6 @@
 // Coordinator for the real two-process v2 branch of
 // test-cobrowser-newtab-tab-continuity.js.  All state is synthetic and lives in
-// this process; each client has an isolated /tmp profile and hidden window.
+// this process; each client has an isolated system-temporary profile and hidden window.
 const http = require('node:http');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -227,11 +227,13 @@ server.listen(0, '127.0.0.1', async () => {
   const children = [];
   const spawned = [];
   const start = device => {
-    const profile = path.join('/tmp', `flops-probe-v2-${device}-${randomUUID()}`);
+    const profile = path.join(require('node:os').tmpdir(), `flops-probe-${device}-${randomUUID()}`);
     fs.mkdirSync(profile);
-    const child = spawn(path.join(root, 'node_modules/.bin/electron'),
+    const electron = path.join(root, 'node_modules/.bin', process.platform === 'win32' ? 'electron.cmd' : 'electron');
+    const child = spawn(electron,
       [path.join(__dirname, 'test-cobrowser-newtab-tab-continuity.js'), `--user-data-dir=${profile}`], {
-        cwd: root, env: { ...process.env, PROBE_V2_CLIENT: device, PROBE_V2_BASE: base }, stdio: ['ignore', 'pipe', 'pipe'],
+        cwd: root, shell: process.platform === 'win32',
+        env: { ...process.env, PROBE_V2_CLIENT: device, PROBE_V2_BASE: base }, stdio: ['ignore', 'pipe', 'pipe'],
       });
     spawned.push(child);
     child.stdout.on('data', chunk => process.stdout.write(`[${device}] ${chunk}`));

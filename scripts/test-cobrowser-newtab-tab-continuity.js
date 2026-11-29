@@ -1,11 +1,12 @@
 // Real React pane/native views; isolated HTTP meta with deliberately delayed ACK.
-// electron scripts/test-cobrowser-newtab-tab-continuity.js --user-data-dir=/tmp/flops-probe-<uuid>
+// electron scripts/test-cobrowser-newtab-tab-continuity.js --user-data-dir=<system-temp>/flops-probe-<uuid>
 // PROBE_ICONS=1 exercises tab favicons/spinners; PROBE_REAL_SITES=1 also visits Bilibili/GitHub.
 const { app, BrowserWindow, ipcMain, webContents, nativeTheme } = require('electron');
-const fs = require('node:fs'), path = require('node:path'), http = require('node:http');
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), http = require('node:http');
 const assert = require('node:assert/strict');
 const profile = app.commandLine.getSwitchValue('user-data-dir');
-assert.ok(/^\/(?:private\/)?tmp\/flops-probe-/.test(profile));
+assert.ok(profile && path.resolve(profile).startsWith(path.join(os.tmpdir(), 'flops-probe-')),
+  'isolated --user-data-dir under the system temporary directory is required');
 app.setPath('userData', profile); app.setPath('sessionData', profile);
 Object.defineProperty(app, 'isPackaged', { value: true });
 const root = path.resolve(__dirname, '..');
@@ -126,7 +127,12 @@ app.whenReady().then(async () => {
     entry: path.join(__dirname, 'fixtures/bookmark-pane.jsx'), plugins: [], output: { path: profile, filename: 'pane.js' },
   }, (err, stats) => err || stats.hasErrors() ? reject(err || Error(stats.toString())) : resolve()));
   fs.writeFileSync(path.join(profile, 'pane.html'), `<meta charset="utf-8"><div id="root"></div><script>window.__gapBase=${JSON.stringify(base)}</script><script src="pane.js"></script>`);
-  shell = new BrowserWindow({ show: false, width: 1100, height: 650, webPreferences: {
+  shell = new BrowserWindow({
+    show: false,
+    width: 1100,
+    height: 650,
+    ...(process.env.PROBE_NATIVE_CAPTURE === '1' ? { x: -10000, y: 0, title: 'Flops CoBrowser Native Capture Probe' } : {}),
+    webPreferences: {
     preload: path.join(root, 'bridge/preload.js'), sandbox: true, contextIsolation: true, backgroundThrottling: false } });
   if (process.env.PROBE_V2_CLIENT) shell.webContents.on('console-message', event => console.log('[renderer]', event.message));
   browser.configure({ getMainWindow: () => shell, app, appRoot: root }); browser.registerIpcHandlers(ipcMain);
@@ -314,13 +320,15 @@ app.whenReady().then(async () => {
     await report('synced_spa2', sharedTabId, { url: base + '/article/2/view' });
     await until(async () => (await reports())['v2-a:synced_spa2'] && (await reports())['v2-b:synced_spa2']);
 
-    // Phase 5b: a real physical Cmd-click remains in the background even when
+    // Phase 5b: a real physical platform modifier-click remains in the background even when
     // an agent command is in flight. It creates one shared identity, but must
     // not change the local active view/address/highlight or cloud selection.
     if (executorId === 'v2-a') {
       const source = await sharedWindow(sharedTabId);
       const publicSource = 'https://flops.xenotech.studio/_dev/browser-test#navigation';
       const publicTarget = 'https://flops.xenotech.studio/_dev/browser-test/target.html?visit=background';
+      const modifierKey = process.platform === 'darwin' ? 'Meta' : 'Control';
+      const modifiers = [process.platform === 'darwin' ? 'meta' : 'control'];
       await source.win.view.webContents.loadURL(publicSource);
       await until(() => source.win.view.webContents.executeJavaScript("!!document.querySelector('#background-tab-link')"));
       const backgroundIds = [];
@@ -340,11 +348,11 @@ app.whenReady().then(async () => {
         } })();
         const agentWait = browser.execCommand('wait', { ms: 700 }, { origin: 'agent', conversationId: cid });
         await wait(50);
-        source.win.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Meta', modifiers: ['meta'] });
+        source.win.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: modifierKey, modifiers });
         await wait(80);
-        await clickInPage(source.win.view.webContents, '#background-tab-link', ['meta']);
+        await clickInPage(source.win.view.webContents, '#background-tab-link', modifiers);
         await wait(80);
-        source.win.view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Meta' });
+        source.win.view.webContents.sendInputEvent({ type: 'keyUp', keyCode: modifierKey });
         await report(`background_gesture_released_${backgroundIds.length + 1}`, sharedTabId);
         let background;
         await until(async () => {
@@ -357,7 +365,7 @@ app.whenReady().then(async () => {
         await agentWait; await wait(100); sampling = false; await sampler;
         const badFrames = frames.filter(frame => frame.activeId !== source.tab.id || !frame.sourceVisible || !frame.sourceAttached || (frame.targetVisible && frame.targetAttached) || frame.address !== publicSource || !frame.selected);
         if (badFrames.length) console.error('PUBLIC_V2_CMDCLICK_BAD_FRAMES', JSON.stringify({ follow, count: frames.length, badFrames: badFrames.slice(0, 12) }));
-        assert.ok(frames.length > 5 && badFrames.length === 0, `Cmd-click remains background in every sampled frame (follow=${follow})`);
+        assert.ok(frames.length > 5 && badFrames.length === 0, `modifier-click remains background in every sampled frame (follow=${follow})`);
         assert.equal(await background.win.view.webContents.executeJavaScript("document.querySelector('h1')?.textContent"), '跳转目标页');
         backgroundIds.push(background.tab.sharedTabId);
       };
@@ -819,17 +827,19 @@ app.whenReady().then(async () => {
   if (process.env.PROBE_PUBLIC_CMDCLICK === '1') {
     const sourceUrl = 'https://flops.xenotech.studio/_dev/browser-test#navigation';
     const targetPrefix = 'https://flops.xenotech.studio/_dev/browser-test/target.html?visit=background';
+    const modifierKey = process.platform === 'darwin' ? 'Meta' : 'Control';
+    const modifiers = [process.platform === 'darwin' ? 'meta' : 'control'];
     await page.loadURL(sourceUrl);
     await until(() => page.executeJavaScript("!!document.querySelector('#background-tab-link')"));
     const before = await cmd('get_state');
     const sourceId = before.activeId;
     const point = await page.executeJavaScript(`(()=>{const a=document.querySelector('#background-tab-link');a.scrollIntoView({block:'center'});const r=a.getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
-    page.sendInputEvent({ type: 'keyDown', keyCode: 'Meta', modifiers: ['meta'] });
+    page.sendInputEvent({ type: 'keyDown', keyCode: modifierKey, modifiers });
     await wait(80);
-    page.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount: 1, modifiers: ['meta'] });
-    page.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount: 1, modifiers: ['meta'] });
+    page.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount: 1, modifiers });
+    page.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount: 1, modifiers });
     await wait(80);
-    page.sendInputEvent({ type: 'keyUp', keyCode: 'Meta' });
+    page.sendInputEvent({ type: 'keyUp', keyCode: modifierKey });
     await wait(3000);
     const after = await cmd('get_state');
     const target = after.tabs.find(t => t.id !== sourceId);
@@ -846,13 +856,29 @@ app.whenReady().then(async () => {
       sourceMarker: await source.view.webContents.executeJavaScript("!!document.querySelector('#background-tab-link')"),
       targetMarker: await background.view.webContents.executeJavaScript("!!document.querySelector('h1') && document.querySelector('h1').textContent.includes('跳转目标页')"),
     };
-    console.log('PUBLIC_CMDCLICK', JSON.stringify(observed));
+    console.log('PUBLIC_CMDCLICK', JSON.stringify({ platform: process.platform, modifierKey, ...observed }));
     assert.equal(observed.activeId, sourceId);
     assert.equal(observed.sourceVisible, true);
     assert.equal(observed.targetVisible, false);
     assert.equal(observed.address, sourceUrl);
     assert.equal(observed.sourceMarker, true);
     assert.equal(observed.targetMarker, true);
+    if (process.env.PROBE_NATIVE_CAPTURE === '1') {
+      const stack = shell.contentView.children.map((view, index) => {
+        const row = [...browser.probeWindows.values()].find(win => win.view === view);
+        return {
+          index,
+          kind: row ? 'page' : 'chrome-or-shell',
+          id: row?.id || '',
+          url: row?.view.webContents.getURL() || view.webContents?.getURL?.() || '',
+          visible: view.getVisible?.(),
+          bounds: view.getBounds?.(),
+        };
+      });
+      console.log('PUBLIC_CMDCLICK_NATIVE_STACK', JSON.stringify(stack));
+      console.log('PUBLIC_CMDCLICK_CAPTURE_READY', JSON.stringify({ title: shell.getTitle(), bounds: shell.getBounds() }));
+      await wait(30000);
+    }
     browser.destroyAll(); shell.destroy(); server.close(); await wait(300); app.exit(0); return;
   }
   const point = await page.executeJavaScript(`(()=>{const a=document.createElement('a');a.href='/cmd-click';a.textContent='Open';document.body.prepend(a);const r=a.getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
