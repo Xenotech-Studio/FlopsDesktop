@@ -21,8 +21,17 @@
 //    Accessibility permissions or modifying system shortcut settings.
 namespace {
 
+// Use a distinctive EventHotKeyID AND target GetEventDispatcherTarget() rather
+// than GetApplicationEventTarget(). Electron/Chromium's GlobalShortcutListenerMac
+// installs its kEventHotKeyPressed handler on GetApplicationEventTarget() (often
+// AFTER this addon starts, placing it ahead of us in Carbon's LIFO chain),
+// dispatches solely by EventHotKeyID.id (0, 1, ...) without validating signature,
+// and CHECK-crashes on unknown IDs. Targeting GetEventDispatcherTarget() handles
+// {'FLWK', 0x464C5701} upstream of GetApplicationEventTarget() regardless of
+// globalShortcut registration/re-registration order while forwarding all other
+// Carbon hotkeys untouched via eventNotHandledErr.
 constexpr OSType kCmdEscHotKeySignature = 'FLWK';
-constexpr UInt32 kCmdEscHotKeyId = 1;
+constexpr UInt32 kCmdEscHotKeyId = 0x464C5701;
 
 struct KeyPayload {
   std::string type;
@@ -82,7 +91,7 @@ static void TryRegisterCommandEscapeHotKey(bool allowRetry) {
       kVK_Escape,
       cmdKey,
       hkID,
-      GetApplicationEventTarget(),
+      GetEventDispatcherTarget(),
       kEventHotKeyExclusive,
       &ref);
   if (status == noErr && ref != nullptr) {
@@ -383,11 +392,12 @@ static napi_value Start(napi_env env, napi_callback_info info) {
   napi_unref_threadsafe_function(env, g_tsfn);
 
   EventTypeSpec hotKeySpec = { kEventClassKeyboard, kEventHotKeyPressed };
-  if (InstallApplicationEventHandler(NewEventHandlerUPP(HandleCommandEscapeHotKey),
-                                     1,
-                                     &hotKeySpec,
-                                     nullptr,
-                                     &g_hotKeyHandler) != noErr) {
+  if (InstallEventHandler(GetEventDispatcherTarget(),
+                          NewEventHandlerUPP(HandleCommandEscapeHotKey),
+                          1,
+                          &hotKeySpec,
+                          nullptr,
+                          &g_hotKeyHandler) != noErr) {
     g_hotKeyHandler = nullptr;
   }
 

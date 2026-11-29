@@ -73,8 +73,9 @@ static CGEventRef SafetyTapCallback(CGEventTapProxy, CGEventType type, CGEventRe
     CGEventFlags flags = CGEventGetFlags(event);
     bool hasCmd = (flags & kCGEventFlagMaskCommand) != 0;
     if (kc == 53 && hasCmd) return NULL; // Never leak synthetic Cmd+Esc to any user app
-    if (kc == 42 && (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) ==
-                    (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) {
+    if ((kc == 42 || kc == 41 || kc == 39) &&
+        (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) ==
+        (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) {
       return NULL;
     }
   }
@@ -156,9 +157,29 @@ static napi_value PostHidKey(napi_env env, napi_callback_info info) {
 
 static napi_value ProbeCmdEscExclusive(napi_env env, napi_callback_info) {
   EventHotKeyRef ref = nullptr;
-  OSStatus err = RegisterEventHotKey(kVK_Escape, cmdKey, EventHotKeyID{'PRBE', 99},
-                                     GetApplicationEventTarget(), kEventHotKeyExclusive, &ref);
+  OSStatus err = RegisterEventHotKey(kVK_Escape, cmdKey, EventHotKeyID{'PRBE', 0x50524201},
+                                     GetEventDispatcherTarget(), kEventHotKeyExclusive, &ref);
   if (err == noErr && ref) UnregisterEventHotKey(ref);
+  napi_value r; napi_create_int32(env, (int32_t)err, &r); return r;
+}
+
+static napi_value SendSyntheticHotKey(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value argv[2];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  uint32_t sig = 0, id = 0;
+  napi_get_value_uint32(env, argv[0], &sig);
+  napi_get_value_uint32(env, argv[1], &id);
+  EventRef ev = nullptr;
+  OSStatus err = CreateEvent(nullptr, kEventClassKeyboard, kEventHotKeyPressed,
+                             GetCurrentEventTime(), kEventAttributeNone, &ev);
+  if (err == noErr && ev != nullptr) {
+    EventHotKeyID hk = { (OSType)sig, (UInt32)id };
+    err = SetEventParameter(ev, kEventParamDirectObject, typeEventHotKeyID, sizeof(hk), &hk);
+    if (err == noErr) {
+      err = SendEventToEventTarget(ev, GetEventDispatcherTarget());
+    }
+    ReleaseEvent(ev);
+  }
   napi_value r; napi_create_int32(env, (int32_t)err, &r); return r;
 }
 
@@ -227,6 +248,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     { "postHidKey", 0, PostHidKey, 0, 0, 0, napi_default, 0 },
     { "postFlags", 0, PostFlags, 0, 0, 0, napi_default, 0 },
     { "probeCmdEscExclusive", 0, ProbeCmdEscExclusive, 0, 0, 0, napi_default, 0 },
+    { "sendSyntheticHotKey", 0, SendSyntheticHotKey, 0, 0, 0, napi_default, 0 },
     { "resetAndGetSymHK", 0, ResetAndGetSymHK, 0, 0, 0, napi_default, 0 },
   };
   napi_define_properties(env, exports, sizeof(p)/sizeof(p[0]), p);
@@ -520,13 +542,24 @@ app.whenReady().then(async () => {
     //     If another live app (e.g. the user's active FlopsDesktop window) already holds Cmd+Esc
     //     exclusively, skip posting HID Cmd+Esc so we never interact with the user's window.
     const nativeAddon = require(path.join(__dirname, '../native/mac-workspace-keys/bin', process.arch, 'workspace_key_monitor.node'));
+    const FLWK_SIG = 0x464C574B; // 'FLWK'
+    const FLWK_CMD_ESC_ID = 0x464C5701;
     let cmdEscHidVerified = false;
     let externalCmdEscExclusiveHolder = false;
-    let gsBeforeFired = 0;
+    let gsPrimaryFired = 0;
+    let gsSecondaryFired = 0;
     let gsAfterFired = 0;
+    const gsPrimaryAccel = 'Command+Control+Option+Shift+;';
+    const gsSecondaryAccel = "Command+Control+Option+Shift+'";
     const gsCtrlAccel = 'Command+Control+Option+Shift+\\';
     const safetyTapOk = driver.installSafetyTap();
     try {
+      // Register TWO Electron globalShortcuts AFTER registerNativeWorkspaceKeys() — exact main.js order
+      // (quickOpenGlobal registers primary -> Carbon id 0 and secondary -> Carbon id 1 AFTER nativeWorkspaceKeys).
+      // Regression guard: Cmd+Esc MUST NOT trigger gsPrimary/gsSecondary (which starts voice input) or crash Electron.
+      assert.equal(globalShortcut.register(gsPrimaryAccel, () => { gsPrimaryFired++; }), true);
+      assert.equal(globalShortcut.register(gsSecondaryAccel, () => { gsSecondaryFired++; }), true);
+
       // Inactive app -> our process MUST NOT hold Cmd+Esc hotkey.
       driver.setFakeAppActive(false);
       await wait(40);
@@ -541,28 +574,58 @@ app.whenReady().then(async () => {
           await wait(160);
           st = await getState();
           assert.equal(st.executorOpens, 0, 'Cmd+Esc while app inactive must NOT trigger Executor');
+          assert.equal(gsPrimaryFired, 0, 'Cmd+Esc while inactive must NOT trigger Electron globalShortcut #0');
+          assert.equal(gsSecondaryFired, 0, 'Cmd+Esc while inactive must NOT trigger Electron globalShortcut #1');
         }
 
         // Active app + visible key mainWin -> exclusive Cmd+Esc IS held.
         mainWin.showInactive();
-        driver.setKeyWindow(mainWin.getNativeWindowHandle());
         driver.setFakeAppActive(true);
+        driver.setKeyWindow(mainWin.getNativeWindowHandle());
         await wait(60);
         assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), true, 'active key mainWin must hold Cmd+Esc hotkey');
         assert.equal(driver.probeCmdEscExclusive(), -9878, 'active key mainWin must hold Cmd+Esc exclusive hotkey');
 
         if (safetyTapOk) {
-          // Real HID Cmd+Esc goes through WindowServer -> Carbon handler -> browser:navigation-key -> settings.executor.open (once!).
+          // Real HID Cmd+Esc goes through WindowServer -> GetEventDispatcherTarget -> browser:navigation-key -> settings.executor.open (once!),
+          // and MUST NEVER reach Chromium's GlobalShortcutListenerMac on GetApplicationEventTarget.
           driver.postHidKey(53, CMD);
           await wait(180);
           st = await getState();
           assert.equal(st.executorOpens, 1, 'Cmd+Esc while active+key must open Executor exactly once via WindowServer');
+          assert.equal(gsPrimaryFired, 0, 'Cmd+Esc must NOT fire Electron globalShortcut #0 (voice quick-open)');
+          assert.equal(gsSecondaryFired, 0, 'Cmd+Esc must NOT fire Electron globalShortcut #1 (voice quick-open)');
+
+          // Both Electron globalShortcuts MUST still work while Cmd+Esc is active.
+          driver.postHidKey(41, CMD | CTRL | ALT | SHIFT);
+          await wait(120);
+          driver.postHidKey(39, CMD | CTRL | ALT | SHIFT);
+          await wait(160);
+          assert.equal(gsPrimaryFired, 1, 'Electron globalShortcut #0 must fire normally alongside Cmd+Esc');
+          assert.equal(gsSecondaryFired, 1, 'Electron globalShortcut #1 must fire normally alongside Cmd+Esc');
+          st = await getState();
+          assert.equal(st.executorOpens, 1, 'Electron globalShortcuts must NOT trigger Executor');
+
+          // Re-register globalShortcuts (simulates reregisterGlobalQuickOpenShortcut in settings):
+          // Cmd+Esc must STILL stay isolated from Chromium's newly-installed application handler.
+          globalShortcut.unregisterAll();
+          gsPrimaryFired = 0;
+          gsSecondaryFired = 0;
+          assert.equal(globalShortcut.register(gsPrimaryAccel, () => { gsPrimaryFired++; }), true);
+          assert.equal(globalShortcut.register(gsSecondaryAccel, () => { gsSecondaryFired++; }), true);
+          await wait(40);
+          driver.postHidKey(53, CMD);
+          await wait(180);
+          st = await getState();
+          assert.equal(st.executorOpens, 2, 'Cmd+Esc must still open Executor after globalShortcut re-registration');
+          assert.equal(gsPrimaryFired, 0, 'Cmd+Esc must NOT fire globalShortcut #0 after re-registration');
+          assert.equal(gsSecondaryFired, 0, 'Cmd+Esc must NOT fire globalShortcut #1 after re-registration');
 
           // Non-matching modifiers (Cmd+Shift+Esc) must NOT trigger Cmd+Esc handler.
           driver.postHidKey(53, CMD | SHIFT);
           await wait(140);
           st = await getState();
-          assert.equal(st.executorOpens, 1, 'Cmd+Shift+Esc must NOT trigger settings.executor.open');
+          assert.equal(st.executorOpens, 2, 'Cmd+Shift+Esc must NOT trigger settings.executor.open');
 
           // Switching key window to otherWin immediately releases Cmd+Esc exclusive hotkey.
           driver.setKeyWindow(otherWin.getNativeWindowHandle());
@@ -572,7 +635,7 @@ app.whenReady().then(async () => {
           driver.postHidKey(53, CMD);
           await wait(160);
           st = await getState();
-          assert.equal(st.executorOpens, 1, 'Cmd+Esc while another window is key must NOT open Executor');
+          assert.equal(st.executorOpens, 2, 'Cmd+Esc while another window is key must NOT open Executor');
 
           // Returning focus to mainWin re-acquires Cmd+Esc cleanly.
           driver.setKeyWindow(mainWin.getNativeWindowHandle());
@@ -582,7 +645,7 @@ app.whenReady().then(async () => {
           driver.postHidKey(53, CMD);
           await wait(180);
           st = await getState();
-          assert.equal(st.executorOpens, 2, 'Cmd+Esc after returning to mainWin must open Executor again');
+          assert.equal(st.executorOpens, 3, 'Cmd+Esc after returning to mainWin must open Executor again');
 
           // Hiding mainWin (e.g. close-to-tray) immediately releases Cmd+Esc.
           mainWin.hide();
@@ -592,7 +655,7 @@ app.whenReady().then(async () => {
           driver.postHidKey(53, CMD);
           await wait(160);
           st = await getState();
-          assert.equal(st.executorOpens, 2, 'Cmd+Esc while mainWin hidden must NOT open Executor');
+          assert.equal(st.executorOpens, 3, 'Cmd+Esc while mainWin hidden must NOT open Executor');
 
           // Showing again + resignActive immediately releases Cmd+Esc.
           mainWin.showInactive();
@@ -606,7 +669,7 @@ app.whenReady().then(async () => {
           driver.postHidKey(53, CMD);
           await wait(160);
           st = await getState();
-          assert.equal(st.executorOpens, 2, 'Cmd+Esc after resignActive must NOT open Executor');
+          assert.equal(st.executorOpens, 3, 'Cmd+Esc after resignActive must NOT open Executor');
           cmdEscHidVerified = true;
         } else {
           driver.setFakeAppActive(false);
@@ -615,29 +678,57 @@ app.whenReady().then(async () => {
           assert.equal(driver.probeCmdEscExclusive(), 0, 'resignActive must immediately release Cmd+Esc hotkey');
         }
       } else {
-        // Another live app holds Cmd+Esc exclusively: verify we degrade gracefully without throwing,
-        // and verify CGEventPostToPid delivery of Cmd+Esc still opens Executor cleanly.
+        // Another live app holds Cmd+Esc exclusively: verify graceful degradation without throwing,
+        // AND exercise the real addon's GetEventDispatcherTarget Carbon handler via in-process Carbon
+        // dispatch (never touches WindowServer or the user's app) alongside live globalShortcuts.
         mainWin.showInactive();
-        driver.setKeyWindow(mainWin.getNativeWindowHandle());
         driver.setFakeAppActive(true);
+        driver.setKeyWindow(mainWin.getNativeWindowHandle());
         await wait(80);
         assert.equal(nativeAddon.isCommandEscapeHotKeyActive(), false, 'must not claim ownership when external exclusive holder exists');
-        driver.postKey(true, 53, CMD);
-        driver.postKey(false, 53, CMD);
+
+        gsPrimaryFired = 0;
+        gsSecondaryFired = 0;
+        assert.equal(driver.sendSyntheticHotKey(FLWK_SIG, FLWK_CMD_ESC_ID), 0, 'GetEventDispatcherTarget handler must consume FLWK Cmd+Esc');
         await wait(140);
         st = await getState();
-        assert.equal(st.executorOpens, 1, 'Cmd+Esc delivered to process must open Executor');
+        assert.equal(st.executorOpens, 1, 'Carbon FLWK Cmd+Esc must open Executor');
+        assert.equal(gsPrimaryFired, 0, 'Carbon FLWK Cmd+Esc must NOT fire Electron globalShortcut #0');
+        assert.equal(gsSecondaryFired, 0, 'Carbon FLWK Cmd+Esc must NOT fire Electron globalShortcut #1');
+
+        // Re-register globalShortcuts and verify isolation still holds.
+        globalShortcut.unregisterAll();
+        assert.equal(globalShortcut.register(gsPrimaryAccel, () => { gsPrimaryFired++; }), true);
+        assert.equal(globalShortcut.register(gsSecondaryAccel, () => { gsSecondaryFired++; }), true);
+        await wait(40);
+        assert.equal(driver.sendSyntheticHotKey(FLWK_SIG, FLWK_CMD_ESC_ID), 0, 'GetEventDispatcherTarget handler must stay upstream after globalShortcut re-register');
+        await wait(140);
+        st = await getState();
+        assert.equal(st.executorOpens, 2, 'Carbon FLWK Cmd+Esc must still open Executor after globalShortcut re-register');
+        assert.equal(gsPrimaryFired, 0, 'Carbon FLWK Cmd+Esc must NOT fire globalShortcut #0 after re-register');
+        assert.equal(gsSecondaryFired, 0, 'Carbon FLWK Cmd+Esc must NOT fire globalShortcut #1 after re-register');
+
+        // Inactive app: stray FLWK Carbon event must be swallowed safely without crashing or firing globalShortcut.
         driver.setFakeAppActive(false);
+        await wait(40);
+        assert.equal(driver.sendSyntheticHotKey(FLWK_SIG, FLWK_CMD_ESC_ID), 0, 'stray FLWK Cmd+Esc while inactive must still be swallowed safely');
+        await wait(100);
+        st = await getState();
+        assert.equal(st.executorOpens, 2, 'stray FLWK Cmd+Esc while inactive must NOT open Executor');
+        assert.equal(gsPrimaryFired, 0);
+        assert.equal(gsSecondaryFired, 0);
       }
 
-      // Electron globalShortcut coexistence (always verified on unused kc=42 chord).
+      // Electron globalShortcut coexistence (always verified via real WindowServer on unused kc=41/39).
       if (safetyTapOk) {
-        assert.equal(globalShortcut.register(gsCtrlAccel, () => { gsBeforeFired++; }), true);
-        await wait(40);
-        driver.postHidKey(42, CMD | CTRL | ALT | SHIFT);
-        await wait(180);
-        assert.equal(gsBeforeFired, 1, 'Electron globalShortcut must keep firing alongside native Cmd+Esc handler');
-        globalShortcut.unregister(gsCtrlAccel);
+        gsPrimaryFired = 0;
+        gsSecondaryFired = 0;
+        driver.postHidKey(41, CMD | CTRL | ALT | SHIFT);
+        await wait(120);
+        driver.postHidKey(39, CMD | CTRL | ALT | SHIFT);
+        await wait(160);
+        assert.equal(gsPrimaryFired, 1, 'Electron globalShortcut #0 must keep firing alongside native Cmd+Esc handler');
+        assert.equal(gsSecondaryFired, 1, 'Electron globalShortcut #1 must keep firing alongside native Cmd+Esc handler');
       }
     } finally {
       globalShortcut.unregisterAll();
@@ -683,7 +774,7 @@ app.whenReady().then(async () => {
               'cmd+escape-focus-scoped-windowserver-hotkey',
               'cmd+escape-release-on-resign-hide-inactive-stop',
             ]
-          : ['cmd+escape-external-exclusive-graceful-degrade']),
+          : ['cmd+escape-external-exclusive-graceful-degrade', 'cmd+escape-dispatcher-target-isolation']),
         'global-shortcut-coexistence',
       ],
     }, null, 2));
