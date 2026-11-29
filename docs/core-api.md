@@ -143,7 +143,7 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 响应为 `{ok:true,result:…}` 或 `{ok:false,error:code,message:…}`。Agent ID 为 `codex`、`claude`、`cursor`、`agy`。安装任务与能力状态以正在运行的 Core 为准，同一时刻只接受一个安装任务。任务状态保留在 Core 内存中。CLI 的安装命令可使用同一安装器独立运行。已有私有 socket 的首次连接被拒绝时，CLI 仅在确认没有本机 Core 且 socket 未被替换后独立安装。Windows 也仅在管道不存在且确认无本机 Core 时独立安装。请求发出后遇到断连或结果未知时，不会重投。
 
-AGY 的 `coding_agents.get_config` 同时返回 `login_status`。Core 复用已请求的 `agy models` 查询结果，在同一代理配置和 Core 账号下保留 60 秒。只有退出码 1 且输出明确要求登录时记为 `logged_out`。AGY 在代理失败时也可能返回后备模型列表，因此成功列表和其余情况均返回 `unknown`。读取状态不会另起 CLI、读取凭据或尝试授权。未知时也可由用户主动打开 AGY 终端。
+AGY 使用独立的 `coding_agents.check_agy_login` 查询（无参数），返回 `state` 和可选的 `reason`。打开设置、保存代理、安装完成或退出登录终端时自动查询。macOS Core 在系统沙盒内运行限时 ACP 子进程。沙盒只允许写入临时目录，并禁止外部连接及已配置的本机代理端口，保留 AGY 内部需要的回环连接。当前代理设置及用户启动的 AGY 进程照常工作。探测只握手并查询临时工作目录的会话列表。仅 ACP 明确返回 `-32000 Authentication required` 且没有网络失败迹象时返回 `logged_out`。成功列表、超时、网络异常、CLI 启动失败及缺少系统写入隔离均返回 `unknown`。未知时可手动打开 AGY 终端。
 
 显式安装代理接受 `host:port`（HTTP）或 HTTP(S) URL。固定安装脚本使用 curl 禁用绕过并经该代理下载，执行阶段只对子进程移除 `NO_PROXY`、`ALL_PROXY` 及其大小写变体，并设置同一 HTTP(S) 代理。Windows PowerShell 同时设置进程内的 .NET 默认代理。显式代理失败或 curl 不可用时安装失败。使用显式代理时，安装脚本还会继承一个临时 `CURL_HOME`。其中的最小配置替代 curl 自动加载的用户配置，原文件和用户 HOME 保持原样。此约束适用于遵循 curl 默认配置查找和代理环境的调用。脚本主动传入 `--noproxy` 或 `--config`、改写环境、使用其他网络客户端或直接打开 socket，均超出该约束。未指定代理时沿用当前环境和 curl 配置。
 

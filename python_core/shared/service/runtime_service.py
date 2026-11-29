@@ -5467,7 +5467,6 @@ class RuntimeService:
         proc = None
         reader = None
         try:
-            ticket = self.coding_agents.begin_agy_catalog_check() if kind == "agy" else None
             policy, managed_command = self._coding_command(kind, str(cwd_path), command)
             env = _claude_agent_env() if kind == "claude" else dict(os.environ)
             if kind == "agy" and policy is None:
@@ -5490,9 +5489,6 @@ class RuntimeService:
             for line in reversed("".join(output).splitlines()):
                 if cli_models.SENTINEL in line:
                     result = json.loads(line.split(cli_models.SENTINEL, 1)[1])
-                    evidence = result.pop("login_evidence", None)
-                    if ticket is not None and proc.poll() == 0:
-                        self.coding_agents.finish_agy_catalog_check(ticket, evidence)
                     return {**result, "device_id": base["device_id"], "cwd": str(cwd_path)}
             return {**base, "discovery_error": "catalog_helper_failed"}
         except Exception:

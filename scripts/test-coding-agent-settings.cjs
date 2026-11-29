@@ -232,27 +232,33 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     supported_modes: ["direct", "local"], eligibility: "ineligible" };
   const api = {
     list: async () => reply({ agents: [{ agent_id: "agy", available: true, login_supported: true }] }),
-    getConfig: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
+    getConfig: async () => reply(config),
+    checkAgyLogin: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
     login: () => assert.fail("fixture should not start a login process"),
   };
   const modal = () => document.querySelector("dialog");
   const button = label => [...modal().querySelectorAll("button")].find(node => node.textContent === label);
-  const resolve = login_status => act(async () => requests.shift().resolve(reply({ ...config, login_status })));
+  const resolve = status => act(async () => requests.shift().resolve(reply(status)));
   const check = () => act(async () => button("重查登录状态").click());
   try {
     await act(async () => root.render(React.createElement(Panel, { api })));
     await act(async () => document.querySelector('[aria-label="配置 AGY"]').click());
     assert.match(modal().textContent, /正在检查 AGY 登录状态/);
     assert.equal(button("登录 AGY"), undefined);
-    await resolve({ state: "unknown", reason: "read_only_check_unavailable" });
-    assert.match(modal().textContent, /无法确认 AGY 登录状态.*模型查询/);
+    await resolve({ state: "unknown" });
+    assert.match(modal().textContent, /无法确认 AGY 登录状态/);
     assert.equal(button("登录 AGY"), undefined);
     assert.equal(button("打开 AGY 终端").disabled, false);
 
     await check();
+    await resolve({ state: "error", reason: "network" });
+    assert.match(modal().textContent, /无法确认 AGY 登录状态/);
+    assert.equal(button("登录 AGY"), undefined);
+
+    await check();
     assert.match(modal().textContent, /正在检查/);
     await act(async () => requests.shift().reject(new Error("private-network-detail")));
-    assert.match(modal().textContent, /检查失败/);
+    assert.match(modal().textContent, /无法确认 AGY 登录状态/);
     assert.doesNotMatch(modal().textContent, /private-network-detail|AGY 未登录/);
     assert.equal(button("登录 AGY"), undefined);
 
@@ -264,10 +270,7 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     await act(async () => modal().querySelector("[data-login-finish]").click());
     assert.equal(requests.length, 1);
     await resolve({ state: "logged_in" });
-    await act(async () => modal().querySelector("header button").click());
-    assert.equal(button("登录 AGY"), undefined);
-    await resolve({ state: "logged_in" });
-    assert.match(modal().textContent, /AGY 已登录/);
+    assert.match(modal().textContent, /无法确认 AGY 登录状态/);
     assert.equal(button("登录 AGY"), undefined);
   } finally {
     await act(async () => root.unmount());

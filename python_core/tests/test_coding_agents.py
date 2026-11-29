@@ -555,43 +555,33 @@ def test_agy_member_bridge_does_not_probe_or_gate_version(settings, monkeypatch)
     assert service.get_config("agy")["bridge_unsupported_reason"] == "transport"
 
 
-@pytest.mark.parametrize("platform", ["darwin", "win32"])
-def test_agy_login_status_is_unknown_without_a_read_only_probe(settings, monkeypatch, platform):
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS write sandbox")
+def test_agy_login_status_uses_saved_route_and_rechecks(settings, monkeypatch):
     service = coding_agents.CodingAgents(lambda: [], lambda: None)
     service.settings = settings
-    monkeypatch.setattr(sys, "platform", platform)
-    monkeypatch.setattr(coding_agents, "websocket", object())
     monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: sys.executable))
-    monkeypatch.setattr(coding_agents.subprocess, "run", lambda *a, **k: pytest.fail("status must not launch AGY"))
-    path = settings.read("agy").path
-    path.parent.mkdir(parents=True)
-    credentials = path.parent / "oauth_creds.json"
+    snapshot = settings.read("agy")
+    settings.save("agy", "local", "http://127.0.0.1:8642", snapshot.revision, replace_existing=True)
+    credentials = snapshot.path.parent / "oauth_creds.json"
     credentials.write_text('{"access_token":"fixture-secret"}')
-    before = credentials.read_bytes()
-    reply = service.handle({"op": "coding_agents.get_config", "agent_id": "agy"})
-    assert reply["login_status"] == {"state": "unknown", "reason": "read_only_check_unavailable"}
-    assert "fixture-secret" not in repr(reply)
+    before, data = credentials.read_bytes(), snapshot.path.read_bytes()
+    states = iter(("logged_out", "unknown"))
+
+    def check(executable, env, cancelled):
+        assert not cancelled.is_set()
+        assert executable == sys.executable
+        assert env["HTTPS_PROXY"] == "http://127.0.0.1:8642"
+        return {"state": next(states)}
+
+    monkeypatch.setattr(coding_agents, "check_agy_auth", check)
+    for state in ("logged_out", "unknown"):
+        assert service.handle({"op": "coding_agents.check_agy_login"}) == {"state": state}
     assert credentials.read_bytes() == before
-    assert not path.exists()
+    assert snapshot.path.read_bytes() == data
 
-
-def test_agy_catalog_evidence_is_short_lived_and_scoped(settings, monkeypatch):
-    identity = SimpleNamespace(user_id="fixture-a", server_base_url="https://fixture.invalid", access_token="dummy")
-    service = coding_agents.CodingAgents(lambda: [], lambda: identity)
+def test_agy_login_status_without_write_confinement_does_not_start_cli(settings, monkeypatch):
+    service = coding_agents.CodingAgents(lambda: [], lambda: None)
     service.settings = settings
-    revision = settings.read("agy").revision
-    now = [10]
-    monkeypatch.setattr(coding_agents.time, "monotonic", lambda: now[0])
-
-    superseded = service.begin_agy_catalog_check()
-    current = service.begin_agy_catalog_check()
-    service.finish_agy_catalog_check(superseded, "logged_out")
-    assert service._agy_login_status(revision)["state"] == "unknown"
-    service.finish_agy_catalog_check(current, "logged_out")
-    assert service._agy_login_status(revision) == {"state": "logged_out"}
-    assert service._agy_login_status("different-configuration")["state"] == "unknown"
-    identity.user_id = "fixture-b"
-    assert service._agy_login_status(revision)["state"] == "unknown"
-    identity.user_id = "fixture-a"
-    now[0] = 70
-    assert service._agy_login_status(revision)["state"] == "unknown"
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: pytest.fail("unexpected launch")))
+    assert service.handle({"op": "coding_agents.check_agy_login"})["state"] == "unknown"

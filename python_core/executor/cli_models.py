@@ -24,16 +24,6 @@ MAX_BYTES = 1024 * 1024
 MAX_MODELS = 128
 TIMEOUT = 8.0
 SENTINEL = "FLOPS_MODEL_CATALOG="
-_AGY_PROGRESS = b"Fetching available models..."
-_AGY_SIGN_IN = b"Please sign in to view available models"
-_AGY_SIGN_IN_GUIDANCE = b". Launch the CLI without arguments to sign in."
-
-
-def _agy_diagnostic_line(raw: bytes) -> str:
-    line = raw.strip().removeprefix(b"Error: ")
-    if line in (_AGY_SIGN_IN, _AGY_SIGN_IN + b".", _AGY_SIGN_IN + _AGY_SIGN_IN_GUIDANCE):
-        return "sign_in_required"
-    return "clean" if not line or line == _AGY_PROGRESS else "unknown"
 
 
 class DiscoveryError(Exception):
@@ -44,10 +34,11 @@ class Session:
     """Bound both time and bytes on pipes (including Windows); reap only our child."""
 
     def __init__(self, argv: list[str], cwd: str, env: dict[str, str], timeout: float,
-                 *, agy_diagnostics: bool = False):
+                 *, cancelled: threading.Event | None = None):
+        self.cancelled = cancelled
         self.deadline = time.monotonic() + timeout
         self.script_path: str | None = None
-        stderr = subprocess.PIPE if agy_diagnostics else subprocess.DEVNULL
+        stderr = subprocess.DEVNULL
         if os.name == "nt" and argv[0].lower().endswith((".cmd", ".bat")):
             from .shell_runner import popen_windows_cli_pipes
             self.proc, self.script_path = popen_windows_cli_pipes(argv, cwd, env, stderr=stderr)
@@ -60,39 +51,6 @@ class Session:
         self.stop = threading.Event()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
-        self._agy_diagnostic = "unknown"
-        self._diagnostic_reader = None
-        if agy_diagnostics and self.proc.stderr is not None:
-            self._diagnostic_reader = threading.Thread(target=self._read_agy_diagnostic, daemon=True)
-            self._diagnostic_reader.start()
-
-    def _read_agy_diagnostic(self) -> None:
-        sign_in = False
-        unexpected = False
-        total = 0
-        try:
-            with self.proc.stderr as pipe:
-                for raw in iter(lambda: pipe.readline(MAX_BYTES + 1), b""):
-                    total += len(raw)
-                    if total > MAX_BYTES or self.stop.is_set():
-                        return
-                    diagnostic = _agy_diagnostic_line(raw)
-                    sign_in |= diagnostic == "sign_in_required"
-                    unexpected |= diagnostic == "unknown"
-        except OSError:
-            return
-        if not unexpected:
-            self._agy_diagnostic = "sign_in_required" if sign_in else "clean"
-
-    def agy_login_evidence(self, stdout: str) -> str:
-        if self._diagnostic_reader is None or self.proc.returncode != 1:
-            return "unknown"
-        self._diagnostic_reader.join(timeout=max(0.0, min(0.2, self.deadline - time.monotonic())))
-        if self._diagnostic_reader.is_alive() or self._agy_diagnostic == "unknown":
-            return "unknown"
-        observations = {_agy_diagnostic_line(line) for line in stdout.encode("utf-8").splitlines()}
-        observations.add(self._agy_diagnostic)
-        return "logged_out" if "sign_in_required" in observations and "unknown" not in observations else "unknown"
 
     def _read(self) -> None:
         total = 0
@@ -112,13 +70,17 @@ class Session:
                 return
 
     def line(self) -> str | None:
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise DiscoveryError("timeout")
-        try:
-            value = self.q.get(timeout=remaining)
-        except queue.Empty:
-            raise DiscoveryError("timeout") from None
+        while True:
+            if self.cancelled is not None and self.cancelled.is_set():
+                raise DiscoveryError("cancelled")
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise DiscoveryError("timeout")
+            try:
+                value = self.q.get(timeout=remaining if self.cancelled is None else min(remaining, 0.1))
+                break
+            except queue.Empty:
+                continue
         if isinstance(value, Exception):
             raise value
         return value
@@ -128,6 +90,11 @@ class Session:
         self.proc.stdin.flush()
 
     def response(self, request_id: Any, *, claude: bool = False) -> dict[str, Any]:
+        if not claude:
+            reply = self.rpc_reply(request_id)
+            if "error" in reply:
+                raise DiscoveryError("rpc_rejected_or_unsupported")
+            return reply.get("result") or {}
         while True:
             line = self.line()
             if line is None:
@@ -138,20 +105,27 @@ class Session:
                 continue
             if not isinstance(obj, dict):
                 continue
-            if claude:
-                if obj.get("type") != "control_response":
-                    continue
-                response = obj.get("response") or {}
-                if response.get("request_id") != request_id:
-                    continue
-                if response.get("subtype") == "error":
-                    # Do not echo arbitrary provider errors, which may contain credentials.
-                    raise DiscoveryError("initialize_rejected")
-                return response.get("response") or {}
-            if obj.get("id") == request_id:
-                if "error" in obj:
-                    raise DiscoveryError("rpc_rejected_or_unsupported")
-                return obj.get("result") or {}
+            if obj.get("type") != "control_response":
+                continue
+            response = obj.get("response") or {}
+            if response.get("request_id") != request_id:
+                continue
+            if response.get("subtype") == "error":
+                # Do not echo arbitrary provider errors, which may contain credentials.
+                raise DiscoveryError("initialize_rejected")
+            return response.get("response") or {}
+
+    def rpc_reply(self, request_id: Any) -> dict[str, Any]:
+        while True:
+            line = self.line()
+            if line is None:
+                raise DiscoveryError("cli_closed_without_catalog")
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and obj.get("id") == request_id and "method" not in obj:
+                return obj
 
     def close(self) -> None:
         self.stop.set()
@@ -271,10 +245,6 @@ def discover_cli_models(agent_type: str, cwd: str, refresh: bool = False,
                    "freshness": "provider_managed", "refresh_requested": refresh,
                    "refresh_guaranteed": False, "entitlement_verified": False},
     }
-    if agent_type == "agy":
-        # AGY can emit a successful fallback catalog even when its proxy
-        # rejects every request. A catalog alone never proves authentication.
-        result["login_evidence"] = "unknown"
     session = None
     settings_dir = None
     try:
@@ -299,7 +269,7 @@ def discover_cli_models(agent_type: str, cwd: str, refresh: bool = False,
             argv = [executable, "app-server"]
         else:
             argv = [executable, "models"]
-        session = Session(argv, cwd, env, timeout, agy_diagnostics=agent_type == "agy")
+        session = Session(argv, cwd, env, timeout)
         if agent_type == "agy":
             # A catalog lookup cannot answer an interactive login prompt.
             session.proc.stdin.close()
@@ -318,7 +288,6 @@ def discover_cli_models(agent_type: str, cwd: str, refresh: bool = False,
             stdout = "".join(lines)
             if session.proc.returncode:
                 if agent_type == "agy":
-                    result["login_evidence"] = session.agy_login_evidence(stdout)
                     raise DiscoveryError("agy_models_failed")
                 raise DiscoveryError("cursor_models_failed")
             parse_models = parse_agy_models if agent_type == "agy" else parse_cursor_models

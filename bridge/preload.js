@@ -72,6 +72,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   codingAgents: {
     login: (action, payload) => ipcRenderer.invoke("core:coding-agents:login", action, payload),
     list: () => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.list" }),
+    checkAgyLogin: () => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.check_agy_login" }),
     getConfig: agent_id => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.get_config", agent_id }),
     updateConfig: (agent_id, fields) => ipcRenderer.invoke("core:coding-agents:control", {
       ...fields, agent_id, op: "coding_agents.update_config",

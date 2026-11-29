@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 from . import agy_cli, claude_cli, codex_cli, cursor_cli
+from .agy_auth_status import check_agy_auth
 from .agy_login import AgyLogin
 from .agy_proxy import AgyProxyConfigError, child_env as agy_child_env
 from .coding_agent_install import AGENTS, _run_install
@@ -53,8 +54,7 @@ class CodingAgents:
         self.settings = AgentProxySettings()
         self._agy_member_proxy = agy_member_proxy
         self._agy_login = None
-        self._agy_catalog_check = None
-        self._agy_catalog_evidence = None
+        self._agy_probe = None
         self._login_lock = threading.Lock()
         self._lock = threading.RLock()
         self._jobs = {}
@@ -193,6 +193,8 @@ class CodingAgents:
 
     def close(self):
         with self._login_lock:
+            if self._agy_probe is not None:
+                self._agy_probe.set()
             if self._agy_login is not None:
                 self._agy_login.close()
                 self._agy_login = None
@@ -233,34 +235,42 @@ class CodingAgents:
             return None
         return mode
 
-    def begin_agy_catalog_check(self):
-        """Observe an already requested catalog lookup without starting another CLI."""
+    def _agy_launch(self):
+        policy = self.settings.launch("agy", None, self.bridge)
+        if policy is None:
+            try:
+                return agy_child_env(os.environ, member_proxy=self._agy_member_proxy), []
+            except AgyProxyConfigError:
+                raise AgentConfigError("login_proxy_unavailable", "AGY proxy is unavailable.") from None
+        prefix = [] if policy.sandbox_port is None else member_sandbox(policy.sandbox_port)
+        return policy.environment(os.environ), prefix
+
+    def _check_agy_login(self):
+        # Without write confinement, ACP startup can modify the real AGY profile.
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+            return {"state": "unknown", "reason": "sandbox_unavailable"}
+        with self._login_lock:
+            if (self._closed or self._agy_probe is not None
+                    or (self._agy_login is not None and self._agy_login.running())):
+                return {"state": "unknown", "reason": "login_busy"}
+            cancelled = self._agy_probe = threading.Event()
         try:
-            ticket = (self.settings.read("agy").revision, _identity(self.session_loader()))
+            executable = PROBES["agy"][1]()
+            if not executable:
+                return {"state": "unknown", "reason": "cli_missing"}
+            revision = self.settings.read("agy").revision
+            identity = _identity(self.session_loader())
+            env, _ = self._agy_launch()
+            status = check_agy_auth(executable, env, cancelled)
+            if (cancelled.is_set() or revision != self.settings.read("agy").revision
+                    or identity != _identity(self.session_loader())):
+                return {"state": "unknown", "reason": "configuration_changed"}
+            return status
         except (AgentConfigError, OSError):
-            # Observing the result must not interfere with catalog discovery.
-            return None
-        with self._lock:
-            self._agy_catalog_check = ticket
-            self._agy_catalog_evidence = None
-        return ticket
-
-    def finish_agy_catalog_check(self, ticket, state):
-        with self._lock:
-            if ticket is self._agy_catalog_check and state == "logged_out":
-                self._agy_catalog_evidence = (state, time.monotonic())
-
-    def _invalidate_agy_catalog_check(self):
-        with self._lock:
-            self._agy_catalog_check = self._agy_catalog_evidence = None
-
-    def _agy_login_status(self, revision):
-        identity = _identity(self.session_loader())
-        with self._lock:
-            ticket, evidence = self._agy_catalog_check, self._agy_catalog_evidence
-            if ticket and evidence and ticket == (revision, identity) and time.monotonic() - evidence[1] < 60:
-                return {"state": evidence[0]}
-        return {"state": "unknown", "reason": "read_only_check_unavailable"}
+            return {"state": "unknown", "reason": "proxy_unavailable"}
+        finally:
+            with self._login_lock:
+                self._agy_probe = None
 
     def get_config(self, agent):
         snapshot = self.settings.read(agent)
@@ -318,8 +328,7 @@ class CodingAgents:
                 if supports_member else None,
                 "bridge_state": ("unknown" if eligibility in ("unknown", "signed_out") else
                                  "configured" if configured else "unconfigured"),
-                "applies_to": "new_processes",
-                **({"login_status": self._agy_login_status(snapshot.revision)} if agent == "agy" else {})}
+                "applies_to": "new_processes"}
 
     def update_config(self, req):
         agent, mode = req["agent_id"], req.get("mode")
@@ -418,7 +427,6 @@ class CodingAgents:
                 if login is not None and login.id == login_id:
                     login.close()
                     self._agy_login = None
-                    self._invalidate_agy_catalog_check()
                 return {}
             if op == "coding_agents.login_start":
                 if self._closed:
@@ -430,19 +438,11 @@ class CodingAgents:
                 executable = PROBES["agy"][1]()
                 if not executable:
                     raise AgentConfigError("login_unavailable", "Core could not find AGY.")
-                policy = self.settings.launch("agy", None, self.bridge)
-                if policy is None:
-                    try:
-                        env = agy_child_env(os.environ, member_proxy=self._agy_member_proxy)
-                    except AgyProxyConfigError:
-                        raise AgentConfigError("login_proxy_unavailable", "AGY proxy is unavailable.") from None
-                    prefix = []
-                else:
-                    env = policy.environment(os.environ)
-                    prefix = [] if policy.sandbox_port is None else member_sandbox(policy.sandbox_port)
+                if self._agy_probe is not None:
+                    self._agy_probe.set()
+                env, prefix = self._agy_launch()
                 try:
                     self._agy_login = AgyLogin(executable, env, prefix, login_id)
-                    self._invalidate_agy_catalog_check()
                 except OSError:
                     raise AgentConfigError("login_terminal_unavailable", "Cannot start the AGY login terminal.") from None
                 return {"proxy": self._agy_login.proxy}
@@ -464,6 +464,8 @@ class CodingAgents:
         op = req.get("op")
         if op in ("coding_agents.login_start", "coding_agents.login_exchange", "coding_agents.login_close"):
             return self._login(op, req)
+        if op == "coding_agents.check_agy_login":
+            return self._check_agy_login()
         if op == "coding_agents.list":
             return self.list()
         if op == "coding_agents.install_status":
