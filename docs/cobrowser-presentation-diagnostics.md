@@ -5,20 +5,29 @@ tab and the native `WebContentsView` that is actually presented. It is off by
 default and does not enable remote debugging, take screenshots, or change tab
 selection, navigation, visibility, or view ordering.
 
-## Enable for one reproduction
+## Enable for one `yarn dev` reproduction
 
 1. Fully quit FlopsDesktop.
-2. In Terminal, start a separate normal launch with the explicit switch:
+2. From the `FlopsDesktop` checkout on macOS, start development with the
+   one-command, process-local environment variable:
 
    ```sh
-   open -na "FlopsDesktop" --args --cobrowser-presentation-diagnostics
+   FLOPS_COBROWSER_PRESENTATION_DIAGNOSTICS=1 yarn dev
    ```
 
-3. Reproduce the issue once, note the local clock time, then quit the app.
+   On Windows PowerShell, the equivalent is:
+
+   ```powershell
+   $env:FLOPS_COBROWSER_PRESENTATION_DIAGNOSTICS='1'; try { yarn dev } finally { Remove-Item Env:FLOPS_COBROWSER_PRESENTATION_DIAGNOSTICS -ErrorAction SilentlyContinue }
+   ```
+
+3. Reproduce the issue once, note the local clock time, quit the development
+   app, and stop `yarn dev` with Ctrl+C.
 
 The trace automatically stops after the first of 15 minutes, 4,000 events, or
-1 MiB. Starting FlopsDesktop normally leaves it disabled. Quitting also stops
-it, so disabling requires no persistent setting change.
+1 MiB. A normal `yarn dev` leaves it disabled. The macOS command-prefix variable
+exists only for that command; the PowerShell example removes it on exit.
+Quitting also stops the logger, so no global or persistent setting is changed.
 
 ## Output and privacy boundary
 

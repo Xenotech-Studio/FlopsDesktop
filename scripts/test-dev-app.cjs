@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { bundleInfo, assertNoSharedRuntime } = require('./dev-app.cjs');
+const { bundleInfo, assertNoSharedRuntime, developmentSwitches, PRESENTATION_DIAGNOSTICS_ENV } = require('./dev-app.cjs');
 const idlePort = () => ({ status: 1, stdout: '', stderr: '' });
 const pkg = require('../package.json');
 test('development identity and icon follow release configuration', () => {
@@ -26,6 +26,16 @@ test('normal and force development commands never invoke process cleanup', () =>
   assert(!pkg.scripts.predev.includes('kill'));
   assert(!pkg.scripts.dev.includes('electron .'));
   assert.equal(pkg.scripts['dev:force'], 'yarn dev');
+});
+
+test('development diagnostics forwards only the explicit allowlisted switch', () => {
+  assert.deepEqual(developmentSwitches({}), ['--flops-development-instance']);
+  assert.deepEqual(developmentSwitches({ [PRESENTATION_DIAGNOSTICS_ENV]: '1' }), [
+    '--flops-development-instance', '--cobrowser-presentation-diagnostics',
+  ]);
+  for (const value of ['0', 'true', 'yes', '--remote-debugging-port=9222']) {
+    assert.deepEqual(developmentSwitches({ [PRESENTATION_DIAGNOSTICS_ENV]: value }), ['--flops-development-instance']);
+  }
 });
 
 test('occupied or uncertain runtime port refuses startup', () => {

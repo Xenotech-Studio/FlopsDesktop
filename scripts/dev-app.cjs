@@ -4,6 +4,7 @@ const path = require('node:path');
 const { spawnSync, spawn } = require('node:child_process');
 const { enable } = require('./fuse-dev.cjs');
 const root = path.resolve(__dirname, '..');
+const PRESENTATION_DIAGNOSTICS_ENV = 'FLOPS_COBROWSER_PRESENTATION_DIAGNOSTICS';
 function run(command, args) {
   const result = spawnSync(command, args, { encoding: 'utf8' });
   if (result.error || result.status !== 0) throw Error(`${command}: ${result.stderr || result.error || result.status}`);
@@ -47,6 +48,12 @@ function assertNoSharedRuntime(runCommand = run, inspect = spawnSync) {
   if (listener.stdout?.trim()) conflicts.push(`runtime port ${port}: PID ${listener.stdout.trim()}`);
   if (conflicts.length) throw Error(`Existing Desktop/core may share persistent data. Exit it yourself before yarn dev; nothing was stopped.\n${conflicts.join('\n')}`);
 }
+function developmentSwitches(env = process.env) {
+  return [
+    '--flops-development-instance',
+    ...(env[PRESENTATION_DIAGNOSTICS_ENV] === '1' ? ['--cobrowser-presentation-diagnostics'] : []),
+  ];
+}
 async function main() {
   if (process.argv.includes('--prepare-only')) { console.log(await prepare()); return; }
   if (process.platform === 'darwin') assertNoSharedRuntime();
@@ -54,9 +61,13 @@ async function main() {
   if (process.platform === 'darwin') assertNoSharedRuntime();
   console.log(`[dev] executable: ${executable}`);
   console.log('[dev] --flops-development-instance; normal FlopsDesktop data; ad-hoc signature on macOS');
-  const child = spawn(executable, [root, '--flops-development-instance'], { cwd: root, stdio: 'inherit' });
+  const switches = developmentSwitches();
+  if (switches.includes('--cobrowser-presentation-diagnostics')) {
+    console.log(`[dev] CoBrowser presentation diagnostics enabled by ${PRESENTATION_DIAGNOSTICS_ENV}=1`);
+  }
+  const child = spawn(executable, [root, ...switches], { cwd: root, stdio: 'inherit' });
   child.on('error', error => { console.error(error); process.exitCode = 1; });
   child.on('exit', code => { process.exitCode = code ?? 1; });
 }
-module.exports = { prepare, bundleInfo, assertNoSharedRuntime };
+module.exports = { prepare, bundleInfo, assertNoSharedRuntime, developmentSwitches, PRESENTATION_DIAGNOSTICS_ENV };
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
