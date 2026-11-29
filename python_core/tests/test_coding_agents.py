@@ -579,9 +579,67 @@ def test_agy_login_status_uses_saved_route_and_rechecks(settings, monkeypatch):
     assert credentials.read_bytes() == before
     assert snapshot.path.read_bytes() == data
 
-def test_agy_login_status_without_write_confinement_does_not_start_cli(settings, monkeypatch):
+def test_windows_agy_login_status_uses_saved_route_and_limits_probes(settings, monkeypatch):
+    service = coding_agents.CodingAgents(lambda: [], lambda: None)
+    service.settings = settings
+    snapshot = settings.read("agy")
+    settings.save("agy", "local", "http://127.0.0.1:8642", snapshot.revision, replace_existing=True)
+    proxy_file = snapshot.path.read_bytes()
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: sys.executable))
+    calls = []
+
+    def check(executable, env, cancelled):
+        calls.append(executable)
+        assert not cancelled.is_set()
+        assert env["HTTPS_PROXY"] == "http://127.0.0.1:8642"
+        assert service._check_agy_login()["reason"] == "login_busy"
+        return {"state": "logged_out"}
+
+    monkeypatch.setattr(coding_agents, "check_agy_auth", check)
+    assert service._check_agy_login() == {"state": "logged_out"}
+    assert service._check_agy_login() == {"state": "unknown", "reason": "probe_cooldown"}
+    assert calls == [sys.executable]
+    assert snapshot.path.read_bytes() == proxy_file
+
+
+def test_agy_login_status_on_unsupported_platform_does_not_start_cli(settings, monkeypatch):
+    service = coding_agents.CodingAgents(lambda: [], lambda: None)
+    service.settings = settings
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: pytest.fail("unexpected launch")))
+    assert service.handle({"op": "coding_agents.check_agy_login"})["state"] == "unknown"
+
+
+def test_windows_agy_login_waits_for_probe_cleanup(settings, monkeypatch):
     service = coding_agents.CodingAgents(lambda: [], lambda: None)
     service.settings = settings
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: pytest.fail("unexpected launch")))
-    assert service.handle({"op": "coding_agents.check_agy_login"})["state"] == "unknown"
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: sys.executable))
+    monkeypatch.setattr(service, "_agy_launch", lambda: ({}, []))
+    started = threading.Event()
+    cleaned = threading.Event()
+
+    def probe(_executable, _env, cancelled):
+        started.set()
+        assert cancelled.wait(2)
+        cleaned.set()
+        return {"state": "logged_out"}
+
+    def login(_executable, _env, _prefix, _login_id):
+        assert cleaned.is_set()
+        return SimpleNamespace(proxy="direct")
+
+    monkeypatch.setattr(coding_agents, "check_agy_auth", probe)
+    monkeypatch.setattr(coding_agents, "AgyLogin", login)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(service._check_agy_login()))
+    thread.start()
+    try:
+        assert started.wait(2)
+        assert service._login("coding_agents.login_start", {
+            "login_id": "00000000-0000-0000-0000-000000000000",
+        }) == {"proxy": "direct"}
+    finally:
+        thread.join(timeout=3)
+    assert results == [{"state": "unknown", "reason": "configuration_changed"}]

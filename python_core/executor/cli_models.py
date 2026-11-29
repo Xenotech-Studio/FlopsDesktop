@@ -34,7 +34,7 @@ class Session:
     """Bound both time and bytes on pipes (including Windows); reap only our child."""
 
     def __init__(self, argv: list[str], cwd: str, env: dict[str, str], timeout: float,
-                 *, cancelled: threading.Event | None = None):
+                 *, cancelled: threading.Event | None = None, launcher=None):
         self.cancelled = cancelled
         self.deadline = time.monotonic() + timeout
         self.script_path: str | None = None
@@ -43,10 +43,10 @@ class Session:
             from .shell_runner import popen_windows_cli_pipes
             self.proc, self.script_path = popen_windows_cli_pipes(argv, cwd, env, stderr=stderr)
         else:
-            self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE,
-                                        stderr=stderr,
-                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.proc = (launcher or subprocess.Popen)(
+                argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=stderr, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
         self.q: queue.Queue[Any] = queue.Queue(maxsize=128)
         self.stop = threading.Event()
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -149,6 +149,9 @@ class Session:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=0.5)
+        self._close_output()
+
+    def _close_output(self) -> None:
         self.reader.join(timeout=0.3)
         self.proc.stdout.close()
         if self.script_path:

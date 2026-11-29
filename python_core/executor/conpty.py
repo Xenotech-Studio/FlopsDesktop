@@ -296,6 +296,30 @@ _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 _k32.OpenProcess.restype = wintypes.HANDLE
 
 
+def create_process_job():
+    """Create a private job that reaps its entire tree when closed."""
+    job = _k32.CreateJobObjectW(None, None)
+    if not job:
+        raise _win_error("CreateJobObjectW")
+    info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not _k32.SetInformationJobObject(
+            job, _JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)):
+        error = _win_error("SetInformationJobObject")
+        _k32.CloseHandle(job)
+        raise error
+    return job
+
+
+def assign_process_job(job, process_handle):
+    if not _k32.AssignProcessToJobObject(job, process_handle):
+        raise _win_error("AssignProcessToJobObject")
+
+
+def close_process_job(job):
+    _k32.CloseHandle(job)
+
+
 def _win_error(fn: str) -> OSError:
     err = ctypes.get_last_error()
     return OSError(f"{fn} failed (GetLastError={err}): {ctypes.FormatError(err)}")

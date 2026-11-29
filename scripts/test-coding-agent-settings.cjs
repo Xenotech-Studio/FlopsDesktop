@@ -251,6 +251,9 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     assert.equal(button("打开 AGY 终端").disabled, false);
 
     await check();
+    await resolve({ state: "unknown", reason: "probe_cooldown" });
+    assert.match(modal().textContent, /请稍后重查/);
+    await check();
     await resolve({ state: "error", reason: "network" });
     assert.match(modal().textContent, /无法确认 AGY 登录状态/);
     assert.equal(button("登录 AGY"), undefined);

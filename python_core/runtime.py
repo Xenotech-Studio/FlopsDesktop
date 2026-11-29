@@ -20,6 +20,9 @@ if __name__ == "__main__":
         from python_core.executor.cli_models import main as catalog_main
         catalog_main(sys.argv[2:])
         raise SystemExit(0)
+    if sys.argv[1:2] == ["--agy-auth-probe-gate"]:
+        from python_core.executor.agy_auth_status import run_windows_gate
+        raise SystemExit(run_windows_gate(sys.argv[2:]))
     # Trusted desktop one-shot client.  It reuses python_cli's verified Unix
     # peer-owner / Windows SID + server-process-SID checks and never starts the
     # HTTP runtime or a second Core.

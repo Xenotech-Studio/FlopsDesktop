@@ -143,7 +143,9 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 响应为 `{ok:true,result:…}` 或 `{ok:false,error:code,message:…}`。Agent ID 为 `codex`、`claude`、`cursor`、`agy`。安装任务与能力状态以正在运行的 Core 为准，同一时刻只接受一个安装任务。任务状态保留在 Core 内存中。CLI 的安装命令可使用同一安装器独立运行。已有私有 socket 的首次连接被拒绝时，CLI 仅在确认没有本机 Core 且 socket 未被替换后独立安装。Windows 也仅在管道不存在且确认无本机 Core 时独立安装。请求发出后遇到断连或结果未知时，不会重投。
 
-AGY 使用独立的 `coding_agents.check_agy_login` 查询（无参数），返回 `state` 和可选的 `reason`。打开设置、保存代理、安装完成或退出登录终端时自动查询。macOS Core 在系统沙盒内运行限时 ACP 子进程。沙盒只允许写入临时目录，并禁止外部连接及已配置的本机代理端口，保留 AGY 内部需要的回环连接。当前代理设置及用户启动的 AGY 进程照常工作。探测只握手并查询临时工作目录的会话列表。仅 ACP 明确返回 `-32000 Authentication required` 且没有网络失败迹象时返回 `logged_out`。成功列表、超时、网络异常、CLI 启动失败及缺少系统写入隔离均返回 `unknown`。未知时可手动打开 AGY 终端。
+AGY 使用独立的 `coding_agents.check_agy_login` 查询（无参数），返回 `state` 和可选的 `reason`。打开设置、保存代理、安装完成或退出登录终端时自动查询。macOS Core 在系统沙盒内运行限时 ACP 子进程。沙盒只允许写入临时目录，并禁止外部连接及已配置的本机代理端口，保留 AGY 内部需要的回环连接。当前代理设置及用户启动的 AGY 进程照常工作。探测只握手并查询临时工作目录的会话列表。仅 ACP 明确返回 `-32000 Authentication required` 且没有网络失败迹象时返回 `logged_out`。成功列表、超时、网络异常和 CLI 启动失败均返回 `unknown`。未知时可手动打开 AGY 终端。
+
+Windows Core 使用当前用户权限和已保存的代理档位运行同样的 ACP 查询。查询复用专用空目录，不打开用户项目。AGY 可能按正常启动流程初始化配置、更新日志或缓存。Core 只读取临时诊断日志中的网络故障信号，不读取凭据文件或发送提示。查询在单独的 Windows Job 中运行，超时或取消时仅清理本次启动的进程。Core 一次只运行一个探测，通常至少间隔 30 秒，主动登录结束后可立即复查。
 
 显式安装代理接受 `host:port`（HTTP）或 HTTP(S) URL。固定安装脚本使用 curl 禁用绕过并经该代理下载，执行阶段只对子进程移除 `NO_PROXY`、`ALL_PROXY` 及其大小写变体，并设置同一 HTTP(S) 代理。Windows PowerShell 同时设置进程内的 .NET 默认代理。显式代理失败或 curl 不可用时安装失败。使用显式代理时，安装脚本还会继承一个临时 `CURL_HOME`。其中的最小配置替代 curl 自动加载的用户配置，原文件和用户 HOME 保持原样。此约束适用于遵循 curl 默认配置查找和代理环境的调用。脚本主动传入 `--noproxy` 或 `--config`、改写环境、使用其他网络客户端或直接打开 socket，均超出该约束。未指定代理时沿用当前环境和 curl 配置。
 
@@ -158,7 +160,7 @@ Windows 的 AGY 支持显式会员桥接、本机配置和直连。会员桥通�
 Windows 部署前在 **FlopsDesktop 仓库根目录**用现有 Python 环境执行以下隔离验收。用例使用临时用户目录、独立管道及端口，覆盖真实管道启动、关闭和重开、跨客户端访问取舍、写文件及 DACL 保留。安装作业用固定夹具替代供应商安装，便于在验收机上重复。测试会自行启动和关闭它创建的 Core 实例。
 
 ```powershell
-python -m pytest python_core/tests/test_coding_agents_windows.py python_core/tests/test_portfwd_control_windows.py python_core/tests/test_coding_agent_install_routing.py -q
+python -m pytest python_core/tests/test_agy_auth_status.py python_core/tests/test_coding_agents_windows.py python_core/tests/test_portfwd_control_windows.py python_core/tests/test_coding_agent_install_routing.py -q
 ```
 
 Windows PowerShell 安装阶段为进程配置 .NET 默认代理。验收曾观察到 `Invoke-WebRequest` 对 localhost 仍直连，应将它作为单独的回环用例。测试公网等价路径时使用受控、非回环名称的 HTTPS 目标和受控代理分别观察 CONNECT 与直连连接；localhost 的结果不能用来判断公网路径。无 OS 级出站隔离可约束任意第三方安装脚本。

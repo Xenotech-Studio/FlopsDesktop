@@ -49,6 +49,7 @@ const loginStatusLabels = {
 
 function readLoginStatus(value) {
   if (value?.state === "logged_out") return { state: "logged_out" };
+  if (value?.reason === "probe_cooldown") return { state: "unknown", cooldown: true };
   return { state: "unknown" };
 }
 
@@ -243,6 +244,7 @@ function CodingAgentRow({ api, item }) {
           {availableAfterInstall && !isAgy && <p className="coding-agent-step">第 3 步 · 配置代理</p>}
           {isAgy && <p role="status" className="executor-hint-line">
             {loginStatusLabels[loginStatus.state]}
+            {loginStatus.cooldown && " 请稍后重查。"}
           </p>}
           {loading && <p role="status" className="executor-hint-line">正在读取代理配置…</p>}
           {readError && <p role="alert" className="executor-hint-line executor-hint-line--warn coding-agent-feedback">{readError}</p>}
