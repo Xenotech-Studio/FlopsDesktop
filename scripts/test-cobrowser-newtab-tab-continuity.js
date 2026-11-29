@@ -243,6 +243,22 @@ app.whenReady().then(async () => {
       const before = await cmd('get_state');
       assert.equal(before.activeId, source.tab.id);
       assert.equal(before.agentActiveId, source.tab.id);
+      await js(`(()=>{
+        const track = document.querySelector('.cobrowser-tabs-track');
+        const nodeIds = new WeakMap(); let nextNodeId = 1;
+        window.__backgroundClaimRail = [];
+        const sample = () => window.__backgroundClaimRail.push({
+          at: performance.now(),
+          tabs: [...track.querySelectorAll('[data-cobrowser-tab]')].map((node) => ({
+            id: node.dataset.cobrowserTab,
+            node: nodeIds.get(node) || (nodeIds.set(node, nextNodeId), nextNodeId++),
+            active: node.classList.contains('is-active'),
+          })),
+        });
+        new MutationObserver(sample).observe(track, { childList: true, subtree: true, attributes: true,
+          attributeFilter: ['data-cobrowser-tab', 'class'] });
+        sample();
+      })()`);
       const modifierKey = process.platform === 'darwin' ? 'Meta' : 'Control';
       const modifiers = [process.platform === 'darwin' ? 'meta' : 'control'];
       source.win.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: modifierKey, modifiers });
@@ -266,6 +282,17 @@ app.whenReady().then(async () => {
         return diagnosticRows.some(row => row.event === 'shared-open' && row.background === true &&
           row.requestedActivation === true && row.activationSuppressed === true);
       });
+      const railSnapshots = await js('window.__backgroundClaimRail');
+      const firstPair = railSnapshots.findIndex((row) => row.tabs.length >= 2);
+      assert.ok(firstPair >= 0, 'background entity appears in the rail before its claim settles');
+      assert.equal(railSnapshots.slice(firstPair).some((row) => row.tabs.length < 2), false,
+        `background claim never removes its tab while the shared list catches up: ${JSON.stringify(railSnapshots)}`);
+      const claimedNode = railSnapshots[firstPair].tabs.find((tab) => !tab.active)?.node;
+      assert.ok(claimedNode && railSnapshots.at(-1).tabs.some((tab) => tab.node === claimedNode),
+        `background claim preserves the same tab DOM node across identity adoption: ${JSON.stringify(railSnapshots)}`);
+      const firstPairNodes = railSnapshots[firstPair].tabs.map((tab) => tab.node);
+      assert.deepEqual(railSnapshots.at(-1).tabs.map((tab) => tab.node), firstPairNodes,
+        `background claim preserves the presented tab order: ${JSON.stringify(railSnapshots)}`);
       const after = await cmd('get_state');
       assert.equal(after.activeId, source.tab.id, 'legacy claim relay does not change the presented tab');
       assert.equal(after.agentActiveId, source.tab.id, 'legacy claim relay does not change the agent target');

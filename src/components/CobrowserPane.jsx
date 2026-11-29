@@ -27,7 +27,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, useViewportSurfacePresence, probeAnchor, probeSurfaceVisible } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
+import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, presentationSharedTabs, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, stablePresentationKeys, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
 import { CocoderPortIndicator, openPortForwardDialog } from "./CocoderPorts.jsx";
 
 let relayTimingSequence = 0;
@@ -1495,6 +1495,11 @@ function OrdinaryCobrowserPane({
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
 
+  const presentedSharedTabs = useMemo(
+    () => presentationSharedTabs(sharedTabs, tabs, localDeviceId),
+    [sharedTabs, tabs, localDeviceId],
+  );
+
   const allTabs = useMemo(() => {
     const liveByGlobalId = new Map(tabs.map((t) => [(t.globalId || `${targetDeviceId}:${t.id}`), t]));
     const seen = new Set();
@@ -1645,13 +1650,21 @@ function OrdinaryCobrowserPane({
 
   // 镜像同步：拖拽回调经 allTabsRef 读当前列表（见上面的声明注释）。
   allTabsRef.current = allTabs;
+  const previousRailKeysRef = useRef([]);
+  const baseRailKeys = useMemo(() => [
+    ...presentedSharedTabs.map((shared) => String(shared.presentationKey || shared.shared_tab_id || "")),
+    ...allTabs.map((tab) => String(tab.key || tab.globalId || "")),
+  ], [presentedSharedTabs, allTabs]);
+  const presentedRailKeys = stablePresentationKeys(baseRailKeys, previousRailKeysRef.current);
+  useLayoutEffect(() => { previousRailKeysRef.current = presentedRailKeys; }, [presentedRailKeys]);
+  const railOrder = new Map(presentedRailKeys.map((key, index) => [key, index]));
   // Keep the decision order identical to the rendered rail: v2 shared chips
-  // precede legacy chips today.  The entries are presentation only; only an
-  // explicit shared selection can mutate the collaborative selection state.
-  const visibleRail = useMemo(() => [
-    ...sharedTabs.map((shared) => ({ globalId: `shared:${shared.shared_tab_id}`, sharedTabId: shared.shared_tab_id, shared })),
-    ...allTabs,
-  ], [sharedTabs, allTabs]);
+  // and legacy chips share one stable key order. The entries are presentation
+  // only; only an explicit shared selection mutates collaborative selection.
+  const visibleRail = [
+    ...presentedSharedTabs.map((shared) => ({ presentationKey: String(shared.presentationKey || shared.shared_tab_id || ""), globalId: `shared:${shared.shared_tab_id}`, sharedTabId: shared.shared_tab_id, shared })),
+    ...allTabs.map((tab) => ({ ...tab, presentationKey: String(tab.key || tab.globalId || "") })),
+  ].sort((a, b) => (railOrder.get(a.presentationKey) ?? Number.MAX_SAFE_INTEGER) - (railOrder.get(b.presentationKey) ?? Number.MAX_SAFE_INTEGER));
   const presentedTabOrder = JSON.stringify(allTabs.map(t => t.globalId));
   useEffect(() => {
     if (!browser || !localCanHostBrowser || targetDeviceId !== localDeviceId) return;
@@ -3721,7 +3734,7 @@ function OrdinaryCobrowserPane({
               {/* v2 shared identities are one chip regardless of how many device
                   instances exist. They intentionally do not enter the v1
                   window-id list below during the migration. */}
-              {sharedTabs.map((shared) => {
+              {[...presentedSharedTabs.map((shared) => {
                 const local = (shared.instances || []).find((row) => row?.device_id === localDeviceId);
                 // The server owns the durable shared title; the live local
                 // instance is fresher during its initial navigation/title
@@ -3733,7 +3746,7 @@ function OrdinaryCobrowserPane({
                 // Mac, not of the shared cloud identity. A peer may own and
                 // play the same identity without making this machine audible.
                 const localAudioTab = targetDeviceId === localDeviceId ? localTab : null;
-                return <div key={shared.shared_tab_id} className={`browser-tab browser-tab--shared${!activePendingSharedClaim && tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
+                return <div key={shared.presentationKey || shared.shared_tab_id} className={`browser-tab browser-tab--shared${!activePendingSharedClaim && tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
                   onClick={() => selectSharedTab(shared)}
                   onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setTabMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
@@ -3752,8 +3765,8 @@ function OrdinaryCobrowserPane({
                   <button type="button" className="browser-tab-close" onClick={(e) => { e.stopPropagation(); void deleteSharedTabs([shared], { presentProgress: false }); }}
                     title="删除共享标签" aria-label="删除共享标签"><X size={12} /></button>
                 </div>;
-              })}
-              {/* **tab 就是 tab**：这个对话的全部标签页排成一行，都是同一种东西、彼此平级。
+              }),
+              /* **tab 就是 tab**：这个对话的全部标签页排成一行，都是同一种东西、彼此平级。
                   没有「本地浏览器的标签」和「远程浏览器的标签」两个物种之分 —— 系统本身也不区分
                   远程/本地，只区分「恰好落在同一个执行端上，于是能走近路直连」这一条通路差异。
                   所以这里没有分行、没有设备徽标、没有二等公民样式，点哪个就打开哪个。
@@ -3763,8 +3776,8 @@ function OrdinaryCobrowserPane({
                       远端暂保留显示器图标，不把缺失的实时状态猜成加载完成。
                     · **虚线 + 降透明 = 还没加载**。＝我们确知它此刻没有活 session（只有当前正在
                       驱动的那台执行端能给出这个事实），点一下按原 URL 加载回来，与浏览器丢弃
-                      休眠标签后重新加载同理。 */}
-              {allTabs.map((t, tabIndex) => {
+                      休眠标签后重新加载同理。 */
+              ...allTabs.map((t, tabIndex) => {
                 // ⌘⇧ 按住时的快捷键角标（⌘⇧+N 直达）。cobrowser 排在工作区扁平列表最后，
                 // 基数由宿主给，这里只按本地顺序续号 —— 与 ⌘⇧←→ 走的步数天然一致。
                 // **选中不要求 live**：回落目标可能是影子标签（记录在、实体还没建出来），
@@ -3859,7 +3872,7 @@ function OrdinaryCobrowserPane({
                     </button>
                   </div>
                 );
-              })}
+              })].sort((a, b) => (railOrder.get(String(a.key)) ?? Number.MAX_SAFE_INTEGER) - (railOrder.get(String(b.key)) ?? Number.MAX_SAFE_INTEGER))}
             </div>
           </div>
               <button

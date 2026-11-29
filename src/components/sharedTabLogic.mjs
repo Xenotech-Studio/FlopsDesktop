@@ -15,6 +15,61 @@ export function sharedTabSelection(shared, localDeviceId, tabs) {
   return local ? { kind: "restore" } : { kind: "choose" };
 }
 
+/** Keep a freshly-claimed local tab represented while the authoritative
+ * shared-tabs GET catches up with the claim response.  The optimistic row is
+ * presentation-only: callers continue to use `sharedTabs` for mutations and
+ * cross-device decisions.  `presentationKey` deliberately follows the live
+ * local row so React preserves the chip node across local -> shared identity
+ * adoption instead of briefly removing and remounting it. */
+export function presentationSharedTabs(sharedTabs, tabs, localDeviceId) {
+  const rows = Array.isArray(sharedTabs) ? sharedTabs : [];
+  const live = Array.isArray(tabs) ? tabs : [];
+  const localBySharedId = new Map(live.filter((tab) => tab?.sharedTabId)
+    .map((tab) => [String(tab.sharedTabId), tab]));
+  const presented = rows.map((shared) => {
+    const local = localBySharedId.get(String(shared?.shared_tab_id || ""));
+    return { ...shared, presentationKey: local?.globalId || shared?.shared_tab_id || "" };
+  });
+  const known = new Set(rows.map((shared) => String(shared?.shared_tab_id || "")));
+  for (const tab of live) {
+    const sharedTabId = String(tab?.sharedTabId || "");
+    if (!sharedTabId || known.has(sharedTabId)) continue;
+    presented.push({
+      shared_tab_id: sharedTabId,
+      generation: Number(tab.sharedGeneration || 0),
+      canonical_url: tab.url || tab.requested_url || "",
+      title: tab.title || "",
+      instances: localDeviceId ? [{ device_id: localDeviceId, instance_id: tab.instanceId || "" }] : [],
+      presentationKey: tab.globalId || tab.id || sharedTabId,
+      optimistic: true,
+    });
+  }
+  return presented;
+}
+
+/** Reconcile a newly computed rail order with what is already on screen.
+ * Existing keys keep their relative positions (notably while a local tab is
+ * adopted as shared); genuinely new keys are inserted at their base-order
+ * neighbour so server ordering still applies to newly arriving identities. */
+export function stablePresentationKeys(baseKeys, previousKeys) {
+  const base = [...new Set((baseKeys || []).filter(Boolean).map(String))];
+  const current = new Set(base);
+  const next = [...new Set((previousKeys || []).filter((key) => current.has(String(key))).map(String))];
+  for (let baseIndex = 0; baseIndex < base.length; baseIndex += 1) {
+    const key = base[baseIndex];
+    if (next.includes(key)) continue;
+    let insertAt = -1;
+    const predecessorPositions = base.slice(0, baseIndex).map((candidate) => next.indexOf(candidate)).filter((index) => index >= 0);
+    if (predecessorPositions.length) insertAt = Math.max(...predecessorPositions) + 1;
+    if (insertAt < 0) {
+      const successorPositions = base.slice(baseIndex + 1).map((candidate) => next.indexOf(candidate)).filter((index) => index >= 0);
+      if (successorPositions.length) insertAt = Math.min(...successorPositions);
+    }
+    next.splice(insertAt < 0 ? next.length : insertAt, 0, key);
+  }
+  return next;
+}
+
 export function needsSharedDeleteConfirmation(shared) {
   return (shared?.instances || []).length > 1;
 }

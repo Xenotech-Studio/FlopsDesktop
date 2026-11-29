@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   acceptSharedTabSelection, adoptLegacySharedInstance, canvasPointToPage, consumeSharedNavigationBudget, createSharedOpenGate,
   containedFrameRect, hasSharedTabV2Capability, mayEnterSharedPath,
-  needsSharedDeleteConfirmation, sharedTabSelection,
+  needsSharedDeleteConfirmation, presentationSharedTabs, sharedTabSelection, stablePresentationKeys,
   sharedCloseTargets, sharedDeleteBatches,
   tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs,
 } from '../src/components/sharedTabLogic.mjs';
@@ -29,6 +29,26 @@ test('new/local selection never substitutes a remote entity', () => {
 test('device-neutral newtab renders locally without creating a website instance', () => {
   assert.deepEqual(sharedTabSelection({ shared_tab_id: 'n', canonical_url: 'flops://newtab', instances: [] }, 'mac', []), { kind: 'default' });
   assert.deepEqual(sharedTabSelection({ shared_tab_id: 'n', canonical_url: 'flops://newtab', instances: [] }, 'win', []), { kind: 'default' });
+});
+test('a claimed local tab keeps one stable presentation until the shared list catches up', () => {
+  const local = { id: 'window-2', globalId: 'mac:window-2', sharedTabId: 'shared-2', sharedGeneration: 3,
+    instanceId: 'instance-2', title: 'Background', url: 'https://example.test/background' };
+  const optimistic = presentationSharedTabs([], [local], 'mac');
+  assert.equal(optimistic.length, 1);
+  assert.equal(optimistic[0].shared_tab_id, 'shared-2');
+  assert.equal(optimistic[0].presentationKey, 'mac:window-2');
+  assert.equal(optimistic[0].optimistic, true);
+  const authoritative = presentationSharedTabs([{ shared_tab_id: 'shared-2', generation: 3,
+    canonical_url: 'https://example.test/background', instances: [{ device_id: 'mac', instance_id: 'instance-2' }] }], [local], 'mac');
+  assert.equal(authoritative.length, 1);
+  assert.equal(authoritative[0].presentationKey, 'mac:window-2');
+  assert.equal(authoritative[0].optimistic, undefined);
+});
+test('shared adoption keeps the already-presented chip order', () => {
+  const before = ['mac:source', 'mac:background'];
+  const sharedFirstBase = ['mac:background', 'mac:source'];
+  assert.deepEqual(stablePresentationKeys(sharedFirstBase, before), before);
+  assert.deepEqual(stablePresentationKeys(['remote:new', ...sharedFirstBase], before), ['remote:new', ...before]);
 });
 test('same lifecycle request is single-flight while distinct explicit new actions remain possible', async () => {
   const gate = createSharedOpenGate();
