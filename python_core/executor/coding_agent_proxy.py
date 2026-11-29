@@ -357,8 +357,14 @@ class LaunchPolicy:
         return prefix
 
     def environment(self, base):
-        return {**{key: value for key, value in base.items() if key.lower() not in self.removed_keys},
-                **self.values, **dict([self.config_root] if self.config_root else [])}
+        env = {key: value for key, value in base.items() if key.lower() not in self.removed_keys}
+        settings = {**self.values, **dict([self.config_root] if self.config_root else [])}
+        if sys.platform == "win32":
+            # Win32 environment names are case-insensitive. Do not supply two
+            # spellings of a proxy key to CreateProcess.
+            settings = {key.upper(): value for key, value in settings.items()}
+            env = {key: value for key, value in env.items() if key.upper() not in settings}
+        return {**env, **settings}
 
 
 def member_sandbox(port):
@@ -447,4 +453,5 @@ class AgentProxySettings:
             if agent == "cursor":
                 values["NODE_USE_ENV_PROXY"] = "1"
         key, root = self._root(agent)
-        return LaunchPolicy(mode, values, (key, str(root)) if key else None, port)
+        return LaunchPolicy(mode, values, (key, str(root)) if key else None,
+                            port if sys.platform == "darwin" else None)

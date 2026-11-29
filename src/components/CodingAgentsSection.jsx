@@ -50,6 +50,7 @@ function CodingAgentRow({ api, item }) {
   const installed = item.available || availableAfterInstall;
   const [config, setConfig] = useState(null);
   const [mode, setMode] = useState("");
+  const [explicitMode, setExplicitMode] = useState(false);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(installed);
   const [readError, setReadError] = useState("");
@@ -64,6 +65,7 @@ function CodingAgentRow({ api, item }) {
   const adopt = useCallback(next => {
     setConfig(next);
     setMode(currentProxyMode(next));
+    setExplicitMode(false);
     setInput(next.proxy_url || "");
   }, []);
 
@@ -115,7 +117,7 @@ function CodingAgentRow({ api, item }) {
   const options = modeOptions(config);
   const currentMode = currentProxyMode(config);
   const modeAllowed = options.some(option => option.value === mode && !option.disabled);
-  const dirty = Boolean(config && (mode !== currentMode || (mode === "member" && config.member_config_pending) ||
+  const dirty = Boolean(config && (mode !== currentMode || (config.configured_mode === "legacy" && explicitMode) || (mode === "member" && config.member_config_pending) ||
     (mode === "local" && input.trim() !== (config.proxy_url || ""))));
   const needsReplacement = Boolean(config?.has_http_proxy && dirty &&
     (mode !== "local" || !config.proxy_url || input.trim() !== config.proxy_url));
@@ -199,7 +201,8 @@ function CodingAgentRow({ api, item }) {
                     <input type="radio" name={`${id}-mode`} value={option.value}
                       checked={mode === option.value} disabled={loading || saving || option.disabled}
                       aria-describedby={option.reason ? `${id}-bridge` : undefined}
-                      onChange={() => { setMode(option.value); setStatus(""); }} />
+                      onClick={() => setExplicitMode(true)}
+                      onChange={() => { setMode(option.value); setExplicitMode(true); setStatus(""); }} />
                     <span>{option.label}</span>
                   </label>
                 ))}
@@ -217,6 +220,9 @@ function CodingAgentRow({ api, item }) {
               )}
               {agent === "claude" && mode === "member" && (
                 <p className="executor-hint-line">保存后，Claude 的代理配置会指向 Flops 本机会员桥。代理请求需要 Core 在运行。</p>
+              )}
+              {mode === "member" && config.bridge_enforcement === "process_proxy" && (
+                <p className="executor-hint-line">Flops 会为受管进程设置会员代理。CLI 自行发起的直连不受系统级拦截。</p>
               )}
               {bridgeReason && <p id={`${id}-bridge`} className="executor-hint-line">{bridgeReason}</p>}
               {config.eligibility === "unknown" && (

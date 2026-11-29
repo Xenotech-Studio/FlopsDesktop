@@ -127,9 +127,14 @@ class MemberProxy:
             self._socket.close()
             raise ProxyError("member proxy port unavailable") from None
         self.port = self._socket.getsockname()[1]
-        threading.Thread(target=self._accept, daemon=True, name="member-proxy-listener").start()
+        self._listener = threading.Thread(target=self._accept, daemon=True, name="member-proxy-listener")
+        self._listener.start()
         if self._status_loader is not None:
             threading.Thread(target=self._watch_accounts, daemon=True, name="member-proxy-account-watch").start()
+
+    @property
+    def listening(self):
+        return not self._stop.is_set() and self._socket.fileno() != -1 and self._listener.is_alive()
 
     def _watch_accounts(self):
         previous = None

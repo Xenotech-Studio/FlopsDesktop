@@ -38,6 +38,10 @@ def _identity(session):
     return (session.user_id, session.server_base_url) if session and session.access_token else None
 
 
+def _bridge_key(agent, identity):
+    return ("claude", identity) if agent == "claude" else identity
+
+
 class CodingAgents:
     def __init__(self, capabilities, session_loader):
         self.capabilities = capabilities
@@ -72,6 +76,10 @@ class CodingAgents:
         return ("eligible" if eligible else "ineligible"), configured
 
     def _bridge_supported(self, agent):
+        if sys.platform == "win32":
+            # AGY's existing Windows launcher already uses the loopback CONNECT
+            # gateway through its child environment. This does not sandbox AGY.
+            return agent == "agy" and websocket is not None and bool(PROBES[agent][1]())
         if (sys.platform != "darwin" or agent not in VERIFIED_BRIDGE_VERSIONS or websocket is None
                 or not Path("/usr/bin/sandbox-exec").is_file()):
             return False
@@ -93,9 +101,20 @@ class CodingAgents:
             self._version_cache[agent] = (key, supported)
         return supported
 
+    @staticmethod
+    def _bridge_unsupported_reason(agent):
+        if sys.platform == "win32" and agent == "agy":
+            return "transport" if websocket is None else "cli_missing"
+        return "cli_build" if sys.platform == "darwin" else "platform"
+
     def _require_member(self, agent):
         if not self._bridge_supported(agent):
-            raise AgentConfigError("bridge_unsupported", "Member bridge is not verified for this CLI build and platform.")
+            reason = self._bridge_unsupported_reason(agent)
+            detail = {
+                "transport": "The member bridge WebSocket transport is unavailable.",
+                "cli_missing": "Core could not find an AGY executable on PATH.",
+            }.get(reason, "Member bridge is not verified for this CLI build and platform.")
+            raise AgentConfigError("bridge_unsupported", detail)
         state, configured = self._eligibility()
         if state != "eligible":
             code = "eligibility_unknown" if state == "unknown" else "membership_required"
@@ -112,7 +131,7 @@ class CodingAgents:
             current = self.session_loader()
             if self._closed or identity is None or _identity(current) != identity or current.access_token != session.access_token:
                 raise AgentConfigError("bridge_unavailable", "The Core account or bridge changed.")
-            key = ("claude", identity) if agent == "claude" else identity
+            key = _bridge_key(agent, identity)
             if key not in self._proxies:
                 if len(self._proxies) >= 8:
                     raise AgentConfigError("bridge_unavailable", "Restart Core to release old account bridge listeners.")
@@ -128,7 +147,16 @@ class CodingAgents:
                     )
                 except ProxyError as exc:
                     raise AgentConfigError("bridge_unavailable", str(exc)) from None
-            return self._proxies[key].port
+            listener = self._proxies[key]
+            if not listener.listening:
+                raise AgentConfigError("bridge_unavailable", "The local member bridge listener is unavailable.")
+            return listener.port
+
+    def _listener_unavailable(self, agent):
+        identity = _identity(self.session_loader())
+        with self._lock:
+            listener = self._proxies.get(_bridge_key(agent, identity))
+            return self._closed or identity is None or (listener is not None and not listener.listening)
 
     def prepare_claude_bridge(self):
         """Restore the on-disk Claude bridge before Core exposes its services."""
@@ -212,6 +240,9 @@ class CodingAgents:
             display_mode = self._legacy_display_mode(snapshot, eligibility, configured, url, conflicts)
         elif effective == "member" and (eligibility != "eligible" or not configured or not supports_member):
             effective = "blocked"
+        elif effective == "member" and self._listener_unavailable(agent):
+            conflicts.append("bridge_unavailable")
+            effective = "blocked"
         else:
             try:
                 # Assess local configuration only. A read never starts a listener.
@@ -225,8 +256,9 @@ class CodingAgents:
                 "member_config_pending": agent == "claude" and snapshot.mode == "member"
                 and not snapshot.claude_bridge_written,
                 "eligibility": eligibility, "bridge_supported": supports_member,
-                "bridge_unsupported_reason": ("platform" if sys.platform != "darwin" else "cli_build")
-                if not supports_member else None,
+                "bridge_unsupported_reason": self._bridge_unsupported_reason(agent) if not supports_member else None,
+                "bridge_enforcement": ("process_proxy" if sys.platform == "win32" else "sandbox")
+                if supports_member else None,
                 "bridge_state": ("unknown" if eligibility in ("unknown", "signed_out") else
                                  "configured" if configured else "unconfigured"),
                 "applies_to": "new_processes"}
@@ -246,7 +278,10 @@ class CodingAgents:
             raise AgentConfigError("bad_request", "Only local mode takes a proxy address.")
         prepare = None
         if mode == "member":
-            prepare = lambda: self.bridge(agent) if agent == "claude" else self._require_member(agent)
+            if agent == "claude" or (sys.platform == "win32" and agent == "agy"):
+                prepare = lambda: self.bridge(agent)
+            else:
+                prepare = lambda: self._require_member(agent)
         changed = self.settings.save(agent, mode, url, revision, replace_existing=accept, prepare=prepare)
         return {**self.get_config(agent), "changed": changed}
 

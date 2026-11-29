@@ -414,3 +414,170 @@ c.close()
         assert env["OTHER"] == "keep"
     finally:
         service.close()
+
+
+def test_windows_agy_member_bridge_synthetic_relay(relay, monkeypatch, tmp_path):
+    """Can run on Windows without using its real HOME, account or CLI."""
+    import os
+    import shutil
+    import subprocess
+
+    from python_core.executor import agy_acp, coding_agents, coding_agent_proxy
+    from python_core.executor.codex_app_server import ProtocolError
+    from python_core.shared.service.runtime_service import RuntimeService
+
+    real_windows = sys.platform == "win32"
+    upstream, seen = relay
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (pytest.fail, lambda: sys.executable))
+    if not real_windows:
+        from python_core.executor import agy_settings
+        monkeypatch.setattr(agy_settings, "_copy_windows_dacl", lambda *_: None)
+    accounts = [None]
+    status = [(True, True)]
+
+    def check(session):
+        assert session is accounts[0]
+        if status[0] is None:
+            raise ProxyError("fixture status unavailable")
+        return status[0]
+
+    monkeypatch.setattr(coding_agents, "member_status", check)
+    service = coding_agents.CodingAgents(lambda: [], lambda: accounts[0])
+    service.settings = coding_agent_proxy.AgentProxySettings(tmp_path, managed_claude_dir=tmp_path / "managed")
+    runtime = SimpleNamespace(coding_agents=service)
+    runtime._coding_launch = lambda agent, cwd: RuntimeService._coding_launch(runtime, agent, cwd)
+    path = service.settings.read("agy").path
+    path.parent.mkdir(parents=True)
+    original = b'{"version":1,"mode":"local","proxy":"http://old.invalid:8080","future":{"keep":true}}'
+    path.write_bytes(original)
+    native = path.with_name("settings.json")
+    native.write_bytes(b'{"unrelated":true}')
+    req = {"agent_id": "agy", "mode": "member", "expected_revision": service.settings.read("agy").revision,
+           "accept_replace_http_proxy_keys": True}
+
+    def rejected(call, code):
+        with pytest.raises((coding_agent_proxy.AgentConfigError, ProtocolError)) as caught:
+            call()
+        assert caught.value.code == code
+
+    def session(name):
+        return SimpleNamespace(user_id=name, access_token="fake-" + name, device_id="fixture",
+                               server_base_url=f"http://127.0.0.1:{upstream.socket.getsockname()[1]}")
+
+    try:
+        assert service.get_config("agy")["eligibility"] == "signed_out"
+        rejected(lambda: service.update_config(req), "membership_required")
+        assert path.read_bytes() == original
+
+        accounts[0] = session("first")
+        for state, code in ((None, "eligibility_unknown"), ((False, True), "membership_required"),
+                            ((True, False), "bridge_unavailable")):
+            status[0] = state
+            rejected(lambda: service.update_config(req), code)
+            assert path.read_bytes() == original
+        status[0] = (True, True)
+        assert service.get_config("agy")["effective_mode"] == "local"
+
+        listener_type = coding_agents.MemberProxy
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            reserved_port = occupied.getsockname()[1]
+            with monkeypatch.context() as blocked:
+                def bind_occupied(loader, *, port, **kwargs):
+                    assert port == 0
+                    return listener_type(loader, port=reserved_port, **kwargs)
+                blocked.setattr(coding_agents, "MemberProxy", bind_occupied)
+                rejected(lambda: service.update_config(req), "bridge_unavailable")
+            assert path.read_bytes() == original
+
+        saved = service.update_config(req)
+        assert saved["effective_mode"] == "member"
+        assert json.loads(path.read_bytes()) == {"version": 1, "mode": "member", "future": {"keep": True}}
+        assert native.read_bytes() == b'{"unrelated":true}'
+        policy = runtime._coding_launch("agy", str(tmp_path))
+        assert policy.sandbox_port is None
+        ambient = {k: v for k, v in os.environ.items() if k.lower() not in coding_agent_proxy.PROXY_KEYS}
+        ambient.update({"hTTp_PrOxy": "http://wrong.invalid", "All_Proxy": "http://wrong.invalid",
+                        "No_Proxy": "*", "FLOPS_FIXTURE": "keep"})
+        child = tmp_path / "proxy_fixture.py"
+        child.write_text("""
+import http.client, json, os, sys
+from urllib.parse import urlsplit
+assert os.environ['FLOPS_FIXTURE'] == 'keep'
+assert not any(key.lower() in ('no_proxy', 'all_proxy') for key in os.environ)
+url = urlsplit(os.environ['HTTPS_PROXY'])
+assert url.hostname == '127.0.0.1' and os.environ['HTTP_PROXY'] == os.environ['HTTPS_PROXY']
+def probe():
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+    conn.request('CONNECT', 'fixture.invalid:443', headers={'Host': 'fixture.invalid:443'})
+    try:
+        return conn.getresponse().status
+    finally:
+        conn.close()
+if '--stdio' in sys.argv:
+    for line in sys.stdin:
+        request = json.loads(line)
+        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result':
+                          {'status': probe()} if request['method'] == 'fixture/probe' else {}}), flush=True)
+else:
+    print(probe())
+""", encoding="utf-8")
+        env = policy.environment(ambient)
+        assert "hTTp_PrOxy" not in env and "https_proxy" not in env
+        assert subprocess.check_output([sys.executable, "-B", str(child)], env=env, text=True, timeout=10).strip() == "200"
+        if real_windows:
+            powershell = shutil.which("powershell.exe")
+            assert powershell, "Windows PowerShell is required for the managed shell smoke test"
+            command = "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in (sys.executable, "-B", str(child)))
+            output = subprocess.check_output([powershell, "-NoProfile", "-NonInteractive", "-Command",
+                                              policy.command(command)], env=ambient, text=True, timeout=15)
+            assert output.strip() == "200"
+
+        monkeypatch.setattr(agy_acp, "acp_argv", lambda exe: [exe, "-B", str(child), "--stdio"])
+        owner = agy_acp.Acp(sys.executable, str(tmp_path), lambda *_: None, env=ambient, launch_policy=policy)
+        try:
+            assert owner.call("fixture/probe", {})[0]["status"] == 200
+            status[0] = (False, True)
+            assert owner.call("fixture/probe", {})[0]["status"] == 403
+            rejected(lambda: runtime._coding_launch("agy", str(tmp_path)), "membership_required")
+            assert service.get_config("agy")["effective_mode"] == "blocked"
+            assert owner.proc.poll() is None
+
+            accounts[0] = session("second")
+            status[0] = (True, True)
+            assert owner.call("fixture/probe", {})[0]["status"] == 502
+            rejected(lambda: RuntimeService._coding_owner_guard(runtime, "agy", str(tmp_path), owner),
+                     "agent_proxy_restart_required")
+            new_policy = runtime._coding_launch("agy", str(tmp_path))
+            assert new_policy != policy and owner.proc.poll() is None
+            new_owner = agy_acp.Acp(sys.executable, str(tmp_path), lambda *_: None, env=ambient, launch_policy=new_policy)
+            try:
+                assert new_owner.call("fixture/probe", {})[0]["status"] == 200
+                assert seen[-1]["access_token"] == "fake-second"
+            finally:
+                new_owner.proc.stdin.close()
+                new_owner.proc.wait(timeout=10)
+
+            service._proxies[coding_agents._identity(accounts[0])].close()
+            rejected(lambda: runtime._coding_launch("agy", str(tmp_path)), "bridge_unavailable")
+            state = service.get_config("agy")
+            assert state["configured_mode"] == "member" and state["effective_mode"] == "blocked"
+            assert "bridge_unavailable" in state["conflicts"]
+        finally:
+            owner.proc.stdin.close()
+            owner.proc.wait(timeout=10)
+
+        status[0] = None
+        direct = service.update_config({"agent_id": "agy", "mode": "direct", "expected_revision": saved["revision"]})
+        assert direct["effective_mode"] == "direct"
+        local = service.update_config({"agent_id": "agy", "mode": "local", "proxy_url": "http://old.invalid:8080",
+                                       "expected_revision": direct["revision"]})
+        assert local["effective_mode"] == "local"
+        assert runtime._coding_launch("agy", str(tmp_path)).environment(ambient)["HTTPS_PROXY"] == "http://old.invalid:8080"
+        assert native.read_bytes() == b'{"unrelated":true}'
+    finally:
+        service.close()

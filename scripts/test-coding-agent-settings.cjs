@@ -190,6 +190,8 @@ test("configuration reads distinguish loading, failure, unknown, and legacy loca
     assert.equal(modal().querySelector('input:checked').value, "local");
     assert.equal(modal().querySelector(".coding-agent-address input").value, "http://fixture:80");
     assert.equal(modal().querySelector('button[type="submit"]').disabled, true);
+    await act(async () => modal().querySelector('input:checked').click());
+    assert.equal(modal().querySelector('button[type="submit"]').disabled, false);
   } finally {
     await act(async () => root.unmount());
     dom.window.close();
@@ -204,11 +206,13 @@ test("bridge options distinguish unsupported platform, unconfigured service and 
   const config = { supported_modes: ["local", "direct"], eligibility: "eligible",
     bridge_supported: false, bridge_unsupported_reason: "platform", revision: "local-revision" };
   assert.deepEqual(modeOptions(config)[0], {
-    value: "member", label: "会员桥接", disabled: true, reason: "当前平台尚未开放会员桥接。",
+    value: "member", label: "会员桥接", disabled: true, reason: "此 Agent 在当前平台尚未开放会员桥接。",
   });
   const unconfigured = { ...config, bridge_supported: true, bridge_state: "unconfigured",
     supported_modes: ["member", "local", "direct"] };
   assert.equal(modeOptions(unconfigured)[0].reason, "会员桥接服务尚未配置。");
+  assert.equal(modeOptions({ ...config, bridge_unsupported_reason: "cli_missing" })[0].reason, "Core 未找到可用的 AGY CLI。");
+  assert.equal(modeOptions({ ...unconfigured, bridge_state: "configured", bridge_enforcement: "process_proxy" })[0].disabled, false);
   for (const eligibility of ["ineligible", "signed_out", "unknown"]) {
     assert.deepEqual(modeOptions({ ...unconfigured, eligibility }).map(option => option.value), ["local", "direct"]);
   }

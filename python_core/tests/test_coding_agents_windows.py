@@ -29,6 +29,7 @@ def isolated(tmp_path, monkeypatch):
     settings = AgentProxySettings(home, managed_claude_dir=home / "managed")
     service = coding_agents.CodingAgents(lambda: ["executor.codex.agent"], lambda: None)
     service.settings = settings
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (pytest.fail, lambda: None))
     return service, home
 
 
@@ -96,24 +97,31 @@ def test_claude_fixture_does_not_read_ancestor_config(isolated, monkeypatch):
     assert service.settings.launch("claude", cwd, pytest.fail).mode == "direct"
 
 
-def test_windows_preserves_legacy_agy_and_blocks_explicit_unsupported_bridge(isolated, monkeypatch):
+def test_windows_agy_capability_and_other_agents(isolated, monkeypatch):
     service, home = isolated
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(coding_agents, "websocket", object())
     monkeypatch.setattr(service, "_eligibility", lambda: ("eligible", True))
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (pytest.fail, lambda: sys.executable))
     path = service.settings.read("agy").path
     path.parent.mkdir(parents=True)
     path.write_text('{"proxy":"http://fixture.invalid"}')
     assert service.settings.launch("agy", home, pytest.fail) is None
-    path.write_text('{"version":1,"mode":"member"}')
     config = service.get_config("agy")
-    assert config["configured_mode"] == "member"
-    assert config["effective_mode"] == "blocked"
-    assert config["supported_modes"] == ["local", "direct"]
-    for eligibility in ("eligible", "unknown", "ineligible"):
-        monkeypatch.setattr(service, "_eligibility", lambda: (eligibility, True))
+    assert config["supported_modes"] == ["member", "local", "direct"]
+    assert config["bridge_enforcement"] == "process_proxy"
+    assert config["proxy_url"] == "http://fixture.invalid"
+    for agent in ("codex", "claude", "cursor"):
+        config = service.get_config(agent)
+        assert config["supported_modes"] == ["local", "direct"]
+        assert config["bridge_unsupported_reason"] == "platform"
         with pytest.raises(AgentConfigError, match="not verified"):
-            service.settings.launch("agy", home, service.bridge)
-        assert json.loads(path.read_bytes())["mode"] == "member"
+            service._require_member(agent)
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (pytest.fail, lambda: None))
+    assert service.get_config("agy")["bridge_unsupported_reason"] == "cli_missing"
+    monkeypatch.setattr(coding_agents, "websocket", None)
+    assert service.get_config("agy")["bridge_unsupported_reason"] == "transport"
+
 
 
 def test_windows_core_starts_independent_control_and_runs_shared_installer(isolated, monkeypatch):

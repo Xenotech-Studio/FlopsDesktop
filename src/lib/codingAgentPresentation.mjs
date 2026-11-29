@@ -19,8 +19,11 @@ export function modeOptions(config) {
   if (config.eligibility === "eligible") {
     let reason;
     if (!config.bridge_supported || !config.supported_modes.includes("member")) {
-      reason = config.bridge_unsupported_reason === "platform"
-        ? "当前平台尚未开放会员桥接。" : "此 CLI 版本尚未验证会员桥接。";
+      reason = {
+        platform: "此 Agent 在当前平台尚未开放会员桥接。",
+        transport: "当前 Core 缺少会员桥接所需的传输支持。",
+        cli_missing: "Core 未找到可用的 AGY CLI。",
+      }[config.bridge_unsupported_reason] || "此 CLI 版本尚未验证会员桥接。";
     } else if (config.bridge_state === "unconfigured") {
       reason = "会员桥接服务尚未配置。";
     }

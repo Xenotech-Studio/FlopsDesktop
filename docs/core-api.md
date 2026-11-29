@@ -136,7 +136,7 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 | `op` | 请求字段 | `result` |
 |---|---|---|
 | `coding_agents.list` | 无 | `agents[]`，含 `agent_id`、`label`、`available`、`capability_tags`、`install_supported` |
-| `coding_agents.get_config` | `agent_id` | `configured_mode`、`effective_mode`、`display_mode`（只读界面档位，无法确定时为 null，不会迁移旧配置）、`revision`、`config_file`、`proxy_url`（仅无口令的单一值，否则 null）、`has_http_proxy`、`conflicts[]`、`supported_modes[]`、`eligibility`、`bridge_supported`、`bridge_unsupported_reason`、`bridge_state`、`applies_to` |
+| `coding_agents.get_config` | `agent_id` | `configured_mode`、`effective_mode`、`display_mode`（只读界面档位，无法确定时为 null，不会迁移旧配置）、`revision`、`config_file`、`proxy_url`（仅无口令的单一值，否则 null）、`has_http_proxy`、`conflicts[]`、`supported_modes[]`、`eligibility`、`bridge_supported`、`bridge_unsupported_reason`、`bridge_enforcement`、`bridge_state`、`applies_to` |
 | `coding_agents.update_config` | `agent_id`、`mode`、`expected_revision`，仅 local 传 `proxy_url`，替换已有不同 HTTP/HTTPS 项时传 `accept_replace_http_proxy_keys: true` | 最新配置及 `changed` |
 | `coding_agents.start_install` | `agent_id`、`idempotency_key`、可选 `force`、可选 `download_route: inherit \| local_proxy`，仅 local_proxy 传 `download_proxy_url` | `job_id`、`agent_id`、`state`、`phase` |
 | `coding_agents.install_status` | `job_id` | 安装快照，结束时可有 `exit_code`、`available_after`、`skipped`、`error` |
@@ -151,7 +151,7 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 在受支持的 Mac Claude CLI 上保存会员桥接时，Core 先绑定 `127.0.0.1:17891`，再把 Claude 用户 `settings.json` 的四个大小写 HTTP/HTTPS 代理键写为同一地址。Core 启动时会尝试恢复此监听，受管启动会再次验证资格和监听。同一 Core 进程内，该监听绑定创建时的账号身份。端口冲突或资格失效会阻断受管启动。单独运行的 Claude 若采用该配置，其代理请求在 Core 停止时会连接失败。外部启动的 Claude 仍可能受到自身环境变量、项目或组织策略覆盖。
 
-Windows 支持显式本机配置和直连。没有已验证的 Windows 会员桥出站约束，因此选项不可用，已有显式桥接档保持保存状态且启动失败。旧版未明确选档的 AGY 保持原有解析和路由。Claude 的项目冲突检查使用启动工作目录的 `.claude`，无需向父目录查找。Windows 在写入临时文件内容前，核对所有者、顺序一致的 ACE 和 DACL 保护状态。未受保护的 DACL 由 Win32 根据父目录处理继承，要求读回的继承位和 ACE 都一致。已受保护的 DACL 禁止从父目录传播 ACE，允许 Win32 对 `SE_DACL_AUTO_INHERITED` 作规范化，例如将 `D:PAI` 写回为 `D:P`。这种情况仍须保留所有者、保护位和每条 ACE，Core 不手工补写 AI。无法保留这些权限语义时原文件保持原样。新文件继承目录 ACL。
+Windows 的 AGY 支持显式会员桥接、本机配置和直连。会员桥通过 Core 的本机 CONNECT 监听与进程级 HTTP/HTTPS 环境变量接入，`bridge_enforcement` 为 `process_proxy`。新启动的前后台任务和 ACP owner 都使用该档位。Flops 遇到未登录、失权、资格未知或桥不可用会报错，CLI 自行发出的连接不受操作系统级拦截。Codex、Claude 和 Cursor 的 Windows 桥接还没有对应的 CLI 请求路径验证，界面显示不可用。macOS 已验证 CLI 的受管桥接继续使用原有 `sandbox` 策略。旧版未明确选档的 AGY 保持原有解析和路由。Claude 的项目冲突检查使用启动工作目录的 `.claude`，无需向父目录查找。Windows 在写入临时文件内容前，核对所有者、顺序一致的 ACE 和 DACL 保护状态。未受保护的 DACL 由 Win32 根据父目录处理继承，要求读回的继承位和 ACE 都一致。已受保护的 DACL 禁止从父目录传播 ACE，允许 Win32 对 `SE_DACL_AUTO_INHERITED` 作规范化，例如将 `D:PAI` 写回为 `D:P`。这种情况仍须保留所有者、保护位和每条 ACE，Core 不手工补写 AI。无法保留这些权限语义时原文件保持原样。新文件继承目录 ACL。
 
 Windows 部署前在 **FlopsDesktop 仓库根目录**用现有 Python 环境执行以下隔离验收。用例使用临时用户目录、独立管道及端口，覆盖真实管道启动、关闭和重开、跨客户端访问取舍、写文件及 DACL 保留。安装作业用固定夹具替代供应商安装，便于在验收机上重复。测试会自行启动和关闭它创建的 Core 实例。
 
