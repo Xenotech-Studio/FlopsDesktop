@@ -147,11 +147,11 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 配置保留在对应工具已有的配置位置。Codex 和 Claude 使用实际配置根的 `.env` 与 `settings.json`，HTTP/HTTPS 值由原生 CLI 读取。Codex 用一条 dotenv 注释、Claude 用 `env.FLOPS_CODING_AGENT_PROXY_MODE` 标记用户明确的档位。AGY 在原有 `flops-agy-use-settings.json` 加入版本以区分过去的资格优先语义。Cursor 仅为 Flops 注入在 Cursor 配置根创建 `flops-cursor-use-settings.json`，保留原生 CLI 设置。回退旧 Core 前需先评估新格式，尤其是 AGY 的显式档位。
 
-没有新标记的配置继续使用原逻辑。配置更新影响之后开启的进程，仍在使用旧配置的 owner 不接受新提交，已有工作自然收尾。直连在目标进程去掉 HTTP/HTTPS/ALL_PROXY，保留磁盘上的 NO_PROXY 及无关设置。会重新导入代理的原生配置需先解决冲突。桥接按当前账号验证，使用账号绑定的回环入口和 Mac 子进程出站约束，桥不可用、权限未知或失效时阻断。当前桥接验证范围为 Mac Codex 0.172.0、Claude Code 2.1.267、AGY 1.5.14。Cursor 的供应商传输尚未验证，仅开放本机配置和直连。服务端状态 `configured` 表示出口已配置，实际目标连接仍由桥逐条授权。
+没有新标记的配置继续使用原逻辑。配置更新影响之后开启的进程，仍在使用旧配置的 owner 不接受新提交，已有工作自然收尾。直连在目标进程去掉 HTTP/HTTPS/ALL_PROXY，保留磁盘上的 NO_PROXY 及无关设置。会重新导入代理的原生配置需先解决冲突。桥接按当前账号验证，使用账号绑定的回环入口和 Mac 子进程出站约束，桥不可用、权限未知或失效时阻断。Mac Codex 0.172.0 和 Claude Code 2.1.267 按构建放行。AGY 1.5.14 曾完成隔离 CONNECT 探测。AGY 会员桥接按平台能力和账号权益开放，CLI 版本不作为准入条件。Cursor 的供应商传输尚未验证，仅开放本机配置和直连。服务端状态 `configured` 表示出口已配置，实际目标连接仍由桥逐条授权。
 
 在受支持的 Mac Claude CLI 上保存会员桥接时，Core 先绑定 `127.0.0.1:17891`，再把 Claude 用户 `settings.json` 的四个大小写 HTTP/HTTPS 代理键写为同一地址。Core 启动时会尝试恢复此监听，受管启动会再次验证资格和监听。同一 Core 进程内，该监听绑定创建时的账号身份。端口冲突或资格失效会阻断受管启动。单独运行的 Claude 若采用该配置，其代理请求在 Core 停止时会连接失败。外部启动的 Claude 仍可能受到自身环境变量、项目或组织策略覆盖。
 
-Windows 的 AGY 支持显式会员桥接、本机配置和直连。会员桥通过 Core 的本机 CONNECT 监听与进程级 HTTP/HTTPS 环境变量接入，`bridge_enforcement` 为 `process_proxy`。新启动的前后台任务和 ACP owner 都使用该档位。Flops 遇到未登录、失权、资格未知或桥不可用会报错，CLI 自行发出的连接不受操作系统级拦截。Codex、Claude 和 Cursor 的 Windows 桥接还没有对应的 CLI 请求路径验证，界面显示不可用。macOS 已验证 CLI 的受管桥接继续使用原有 `sandbox` 策略。旧版未明确选档的 AGY 保持原有解析和路由。Claude 的项目冲突检查使用启动工作目录的 `.claude`，无需向父目录查找。Windows 在写入临时文件内容前，核对所有者、顺序一致的 ACE 和 DACL 保护状态。未受保护的 DACL 由 Win32 根据父目录处理继承，要求读回的继承位和 ACE 都一致。已受保护的 DACL 禁止从父目录传播 ACE，允许 Win32 对 `SE_DACL_AUTO_INHERITED` 作规范化，例如将 `D:PAI` 写回为 `D:P`。这种情况仍须保留所有者、保护位和每条 ACE，Core 不手工补写 AI。无法保留这些权限语义时原文件保持原样。新文件继承目录 ACL。
+Windows 的 AGY 支持显式会员桥接、本机配置和直连。会员桥通过 Core 的本机 CONNECT 监听与进程级 HTTP/HTTPS 环境变量接入，`bridge_enforcement` 为 `process_proxy`。新启动的前后台任务和 ACP owner 都使用该档位。Flops 遇到未登录、失权、资格未知或桥不可用会报错，CLI 自行发出的连接不受操作系统级拦截。Codex、Claude 和 Cursor 的 Windows 桥接还没有对应的 CLI 请求路径验证，界面显示不可用。macOS 受管桥接继续使用原有 `sandbox` 策略。旧版未明确选档的 AGY 保持原有解析和路由。Claude 的项目冲突检查使用启动工作目录的 `.claude`，无需向父目录查找。Windows 在写入临时文件内容前，核对所有者、顺序一致的 ACE 和 DACL 保护状态。未受保护的 DACL 由 Win32 根据父目录处理继承，要求读回的继承位和 ACE 都一致。已受保护的 DACL 禁止从父目录传播 ACE，允许 Win32 对 `SE_DACL_AUTO_INHERITED` 作规范化，例如将 `D:PAI` 写回为 `D:P`。这种情况仍须保留所有者、保护位和每条 ACE，Core 不手工补写 AI。无法保留这些权限语义时原文件保持原样。新文件继承目录 ACL。
 
 Windows 部署前在 **FlopsDesktop 仓库根目录**用现有 Python 环境执行以下隔离验收。用例使用临时用户目录、独立管道及端口，覆盖真实管道启动、关闭和重开、跨客户端访问取舍、写文件及 DACL 保留。安装作业用固定夹具替代供应商安装，便于在验收机上重复。测试会自行启动和关闭它创建的 Core 实例。
 

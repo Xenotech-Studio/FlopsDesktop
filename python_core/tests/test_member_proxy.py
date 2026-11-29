@@ -354,7 +354,7 @@ def test_claude_saved_bridge_routes_synthetic_client_and_blocks_after_revocation
     def core():
         service = coding_agents.CodingAgents(lambda: [], lambda: session)
         service.settings = coding_agent_proxy.AgentProxySettings(tmp_path, managed_claude_dir=tmp_path / "managed")
-        monkeypatch.setattr(service, "_bridge_supported", lambda _: True)
+        monkeypatch.setattr(service, "_bridge_support", lambda _: (None, None))
         return service
 
     service = core()

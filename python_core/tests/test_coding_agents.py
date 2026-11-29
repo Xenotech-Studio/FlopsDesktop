@@ -188,7 +188,7 @@ def test_legacy_display_mode_is_read_only(settings, monkeypatch, agent, content,
     service = coding_agents.CodingAgents(lambda: [], lambda: None)
     service.settings = settings
     monkeypatch.setattr(service, "_eligibility", lambda: (eligibility, True))
-    monkeypatch.setattr(service, "_bridge_supported", lambda _agent: False)
+    monkeypatch.setattr(service, "_bridge_support", lambda _agent: ("platform", None))
     monkeypatch.setattr(service, "bridge", lambda _agent: pytest.fail("read must not start a bridge"))
 
     result = service.get_config(agent)
@@ -208,7 +208,7 @@ def test_legacy_display_does_not_hide_external_override(settings, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     service = coding_agents.CodingAgents(lambda: [], lambda: None)
     service.settings = settings
-    monkeypatch.setattr(service, "_bridge_supported", lambda _agent: False)
+    monkeypatch.setattr(service, "_bridge_support", lambda _agent: ("platform", None))
     managed = settings.managed_claude_dir
     managed.mkdir()
     (managed / "managed-settings.json").write_text('{"env":{"HTTPS_PROXY":"http://policy:80"}}')
@@ -223,7 +223,7 @@ def test_membership_is_checked_only_for_member_launch(settings, monkeypatch):
     session = SimpleNamespace(user_id="fixture-user", server_base_url="https://fixture.invalid", access_token="dummy")
     service = coding_agents.CodingAgents(lambda: ["executor.agy.agent"], lambda: session)
     service.settings = settings
-    monkeypatch.setattr(service, "_bridge_supported", lambda agent: agent == "agy")
+    monkeypatch.setattr(service, "_bridge_support", lambda agent: (None if agent == "agy" else "platform", None))
     eligibility = [(True, True)]
     calls = []
 
@@ -503,3 +503,53 @@ def test_malformed_claude_proxy_value_is_not_repaired_by_any_writer(settings):
     with pytest.raises(AgentConfigError, match="must be strings"):
         settings.legacy_setup("claude", "http://new:80")
     assert path.read_bytes() == initial.encode()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandboxed version gate")
+@pytest.mark.parametrize(("stdout", "returncode", "reason", "version"), [
+    ("codex-cli 0.172.0\n", 0, None, "0.172.0"),
+    ("codex-cli 0.172.1\n", 0, "cli_build", "0.172.1"),
+    ("warning: /private/test/config\n0.172.1\n", 0, "cli_build", None),
+    ("codex-cli 0.172.1\n", 1, "cli_version_unavailable", None),
+    ("", 0, "cli_version_unavailable", None),
+])
+def test_codex_bridge_config_reports_safe_version_and_keeps_gate(settings, monkeypatch, stdout, returncode, reason, version):
+    service = coding_agents.CodingAgents(lambda: [], lambda: None)
+    service.settings = settings
+    monkeypatch.setattr(service, "_eligibility", lambda: ("eligible", True))
+    monkeypatch.setattr(coding_agents, "websocket", object())
+    monkeypatch.setitem(coding_agents.PROBES, "codex", (None, lambda: sys.executable))
+    def version_probe(argv, **kwargs):
+        assert argv[-2:] == [sys.executable, "--version"]
+        return SimpleNamespace(stdout=stdout, returncode=returncode)
+
+    monkeypatch.setattr(coding_agents.subprocess, "run", version_probe)
+    config = service.get_config("codex")
+    assert config["bridge_unsupported_reason"] == reason
+    assert config["cli_version"] == version
+    assert config["bridge_supported"] == ("member" in config["supported_modes"]) == (reason is None)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS AGY sandbox")
+def test_agy_member_bridge_does_not_probe_or_gate_version(settings, monkeypatch):
+    service = coding_agents.CodingAgents(lambda: [], lambda: None)
+    service.settings = settings
+    monkeypatch.setattr(coding_agents, "websocket", object())
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: sys.executable))
+    monkeypatch.setattr(coding_agents.subprocess, "run", lambda *a, **k: pytest.fail("AGY must not probe its version"))
+    monkeypatch.setattr(service, "_eligibility", lambda: ("eligible", True))
+
+    config = service.get_config("agy")
+    assert config["bridge_supported"] and "member" in config["supported_modes"]
+    assert config["cli_version"] is None and config["bridge_unsupported_reason"] is None
+    service._require_member("agy")
+    policy = settings.save("agy", "member", None, settings.read("agy").revision)
+    assert policy
+    assert settings.launch("agy", None, lambda _: 19854).sandbox_port == 19854
+
+    monkeypatch.setattr(service, "_eligibility", lambda: ("eligible", False))
+    with pytest.raises(AgentConfigError) as error:
+        service._require_member("agy")
+    assert error.value.code == "bridge_unavailable"
+    monkeypatch.setattr(coding_agents, "websocket", None)
+    assert service.get_config("agy")["bridge_unsupported_reason"] == "transport"

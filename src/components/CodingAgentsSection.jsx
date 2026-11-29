@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import AgyLogin from "./AgyLogin";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry";
 import { Settings, X } from "lucide-react";
-import { configRequest, currentProxyMode, modeLabels, modeOptions } from "../lib/codingAgentPresentation.mjs";
+import { bridgeEligibilityHint, configRequest, currentProxyMode, modeLabels, modeOptions } from "../lib/codingAgentPresentation.mjs";
 
 const errorLabels = {
   control_unavailable: "当前 Core 不支持 Coding Agent 管理。更新并重启 Core 后可用。",
@@ -14,7 +14,7 @@ const errorLabels = {
   membership_required: "当前账号没有会员桥接权限。",
   eligibility_unknown: "暂时无法确认会员资格。",
   bridge_unavailable: "会员桥接暂不可用。",
-  bridge_unsupported: "当前平台或 CLI 版本尚未通过会员桥接验证。",
+  bridge_unsupported: "当前环境无法启用会员桥接，请刷新配置查看原因。",
   install_busy: "已有 Coding Agent 正在安装。",
   install_failed: "安装失败，请检查网络及安装权限。",
   installed_not_discoverable: "安装脚本已完成，但 Core 尚未在 PATH 中找到可用的 CLI。",
@@ -119,7 +119,7 @@ function CodingAgentRow({ api, item }) {
     return () => { active = false; clearTimeout(timer); };
   }, [api, job, pollError, supportsLogin]);
 
-  const options = modeOptions(config);
+  const options = modeOptions(config, item.label || name);
   const currentMode = currentProxyMode(config);
   const modeAllowed = options.some(option => option.value === mode && !option.disabled);
   const dirty = Boolean(config && (mode !== currentMode || (config.configured_mode === "legacy" && explicitMode) || (mode === "member" && config.member_config_pending) ||
@@ -231,8 +231,11 @@ function CodingAgentRow({ api, item }) {
                 <p className="executor-hint-line">Flops 会为受管进程设置会员代理。CLI 自行发起的直连不受系统级拦截。</p>
               )}
               {bridgeReason && <p id={`${id}-bridge`} className="executor-hint-line">{bridgeReason}</p>}
-              {config.eligibility === "unknown" && (
-                <p className="executor-hint-line executor-hint-line--warn">会员资格暂时无法确认，已保存的档位会保留。</p>
+              {bridgeEligibilityHint(config.eligibility) && (
+                <p className="executor-hint-line">{bridgeEligibilityHint(config.eligibility)}</p>
+              )}
+              {config.conflicts?.includes("bridge_unavailable") && (
+                <p className="executor-hint-line executor-hint-line--warn">本机会员桥接当前不可用，请刷新配置后重试。</p>
               )}
               {mode === "local" && (
                 <label className="coding-agent-address">

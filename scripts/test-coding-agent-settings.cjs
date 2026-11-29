@@ -49,13 +49,15 @@ test("four independent agent rows cover eligibility, saving and installation", a
       eligibility: "eligible", bridge_supported: true, bridge_state: "configured",
       supported_modes: ["member", "local", "direct"] },
     claude: { eligibility: "unknown", configured_mode: "member", effective_mode: "blocked" },
-    cursor: { eligibility: "eligible", bridge_supported: false, bridge_unsupported_reason: "cli_build",
+    cursor: { eligibility: "eligible", bridge_supported: false, bridge_unsupported_reason: "agent_unsupported",
       configured_mode: "local", has_http_proxy: true, proxy_url: "http://proxy:8080" },
-    agy: { configured_mode: "legacy", display_mode: "direct", effective_mode: "unknown", eligibility: "ineligible" },
+    agy: { configured_mode: "legacy", display_mode: "direct", effective_mode: "unknown", eligibility: "eligible",
+      bridge_supported: true, bridge_state: "configured", bridge_enforcement: "sandbox",
+      cli_version: null, supported_modes: ["member", "local", "direct"] },
   };
   const api = {
     list: async () => reply({ agents: Object.keys(settings).reverse().map(agent_id => ({
-      agent_id, available: agent_id !== "agy", install_supported: true,
+      agent_id, label: agent_id === "agy" ? "Antigravity CLI" : undefined, available: agent_id !== "agy", install_supported: true,
     })) }),
     getConfig: async agent_id => {
       reads.push(agent_id);
@@ -97,7 +99,7 @@ test("four independent agent rows cover eligibility, saving and installation", a
     assert.equal(segment("claude", "会员桥接"), undefined);
     assert.match(row("claude").textContent, /会员桥接（不可用）.*无法确认/);
     assert.equal(segment("cursor", "会员桥接").disabled, true);
-    assert.match(row("cursor").textContent, /此 CLI 版本尚未验证/);
+    assert.match(row("cursor").textContent, /Cursor 在当前平台尚无通过会员桥接验证/);
     assert.match(row("agy").textContent, /未安装/);
     assert.deepEqual(reads, ["codex", "claude", "cursor"]);
 
@@ -145,7 +147,10 @@ test("four independent agent rows cover eligibility, saving and installation", a
     assert.match(row("agy").querySelector("dialog").textContent, /第 2 步.*Core 无法确认/);
     await click("agy", "继续配置代理");
     assert.match(row("agy").querySelector("dialog").textContent, /第 3 步/);
-    assert.equal(segment("agy", "会员桥接"), undefined);
+    const member = segment("agy", "会员桥接");
+    assert.equal(member.disabled, false);
+    assert.equal(member.hasAttribute("aria-describedby"), false);
+    assert.doesNotMatch(row("agy").querySelector("dialog").textContent, /版本|已通过会员桥接验证/);
     assert.equal(segment("agy", "无配置").checked, true);
     assert.equal(address("codex").placeholder, "http://127.0.0.1:7890");
     assert.equal(segment("codex", "本机配置").checked, true);
@@ -208,16 +213,35 @@ test("configuration reads distinguish loading, failure, unknown, and legacy loca
 });
 
 test("bridge options distinguish unsupported platform, unconfigured service and non-membership", async () => {
-  const { modeOptions, configRequest } = await import("../src/lib/codingAgentPresentation.mjs");
+  const { modeOptions, configRequest, bridgeEligibilityHint } = await import("../src/lib/codingAgentPresentation.mjs");
   const config = { supported_modes: ["local", "direct"], eligibility: "eligible",
     bridge_supported: false, bridge_unsupported_reason: "platform", revision: "local-revision" };
   assert.deepEqual(modeOptions(config)[0], {
-    value: "member", label: "会员桥接", disabled: true, reason: "此 Agent 在当前平台尚未开放会员桥接。",
+    value: "member", label: "会员桥接", disabled: true, reason: "此 CLI 在当前平台尚未开放会员桥接，可选择本机配置或无配置。",
   });
   const unconfigured = { ...config, bridge_supported: true, bridge_state: "unconfigured",
     supported_modes: ["member", "local", "direct"] };
-  assert.equal(modeOptions(unconfigured)[0].reason, "会员桥接服务尚未配置。");
-  assert.equal(modeOptions({ ...config, bridge_unsupported_reason: "cli_missing" })[0].reason, "Core 未找到可用的 AGY CLI。");
+  assert.match(modeOptions(unconfigured)[0].reason, /服务尚未配置/);
+  for (const [bridge_unsupported_reason, message] of [
+    ["cli_missing", /未找到 Antigravity CLI.*安装及 Core 的 PATH/],
+    ["transport", /缺少.*传输支持/],
+    ["sandbox_unavailable", /缺少.*系统沙箱/],
+    ["cli_version_unavailable", /未能读取 Antigravity CLI 版本/],
+    ["agent_unsupported", /尚无通过会员桥接验证的构建/],
+    ["unknown-to-this-desktop", /未报告具体/],
+  ]) {
+    assert.match(modeOptions({ ...config, bridge_unsupported_reason }, "Antigravity CLI")[0].reason, message);
+  }
+  const versionGate = { ...config, bridge_unsupported_reason: "cli_build" };
+  assert.equal(modeOptions({ ...versionGate, cli_version: "0.172.1" }, "Codex CLI")[0].reason,
+    "Codex CLI 0.172.1 尚未经过会员桥接验证，暂不可选。");
+  for (const cli_version of [undefined, "/private/user/path"]) {
+    const option = modeOptions({ ...versionGate, cli_version }, "Codex CLI")[0];
+    assert.equal(option.reason, "当前 Codex CLI 构建尚未经过会员桥接验证，暂不可选。");
+  }
+  assert.match(bridgeEligibilityHint("signed_out"), /先登录 Flops/);
+  assert.match(bridgeEligibilityHint("ineligible"), /没有会员桥接资格/);
+  assert.match(bridgeEligibilityHint("unknown"), /联网后刷新/);
   assert.equal(modeOptions({ ...unconfigured, bridge_state: "configured", bridge_enforcement: "process_proxy" })[0].disabled, false);
   for (const eligibility of ["ineligible", "signed_out", "unknown"]) {
     assert.deepEqual(modeOptions({ ...unconfigured, eligibility }).map(option => option.value), ["local", "direct"]);

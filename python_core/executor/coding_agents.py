@@ -32,7 +32,6 @@ PROBES = {
 # These Mac builds were observed making vendor CONNECT requests with an
 # isolated HOME and a rejecting local proxy. Cursor only reached auth/bootstrap.
 VERIFIED_BRIDGE_VERSIONS = {
-    "agy": "1.5.14",
     "claude": "2.1.267 (Claude Code)",
     "codex": "codex-cli 0.172.0",
 }
@@ -83,44 +82,57 @@ class CodingAgents:
             return "unknown", False
         return ("eligible" if eligible else "ineligible"), configured
 
-    def _bridge_supported(self, agent):
-        if sys.platform == "win32":
-            # AGY's existing Windows launcher already uses the loopback CONNECT
-            # gateway through its child environment. This does not sandbox AGY.
-            return agent == "agy" and websocket is not None and bool(PROBES[agent][1]())
-        if (sys.platform != "darwin" or agent not in VERIFIED_BRIDGE_VERSIONS or websocket is None
-                or not Path("/usr/bin/sandbox-exec").is_file()):
-            return False
+    def _bridge_support(self, agent):
+        """Return the support reason and a display-safe version from the existing probe."""
+        if sys.platform == "win32" and agent == "agy":
+            if websocket is None:
+                return "transport", None
+            return (None if PROBES[agent][1]() else "cli_missing"), None
+        if sys.platform != "darwin":
+            return "platform", None
+        if agent != "agy" and agent not in VERIFIED_BRIDGE_VERSIONS:
+            return "agent_unsupported", None
+        if websocket is None:
+            return "transport", None
+        if not Path("/usr/bin/sandbox-exec").is_file():
+            return "sandbox_unavailable", None
         exe = PROBES[agent][1]()
         if not exe:
-            return False
+            return "cli_missing", None
+        # AGY admission depends on the launch capabilities above, not its
+        # version. Managed launches still enforce the same proxy sandbox.
+        if agent == "agy":
+            return None, None
         try:
             info = Path(exe).stat()
             key = (exe, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
             with self._lock:
-                if agent in self._version_cache and self._version_cache[agent][0] == key:
-                    return self._version_cache[agent][1]
+                cached = self._version_cache.get(agent)
+                if cached is not None and cached[0] == key:
+                    return cached[1]
             check = subprocess.run([*member_sandbox(1), exe, "--version"], stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, timeout=5)
-            supported = check.returncode == 0 and check.stdout.strip() == VERIFIED_BRIDGE_VERSIONS[agent]
+            output = check.stdout.strip()
         except (OSError, UnicodeError, subprocess.TimeoutExpired):
-            return False
+            return "cli_version_unavailable", None
+        result = ("cli_version_unavailable", None)
+        if check.returncode == 0 and output:
+            # Keep the full version comparison, but never return raw CLI output.
+            match = re.fullmatch(r"(?:codex-cli )?([0-9]{1,6}(?:\.[0-9]{1,6}){2})(?: \(Claude Code\))?", output)
+            result = (None if output == VERIFIED_BRIDGE_VERSIONS[agent] else "cli_build",
+                      match[1] if match else None)
         with self._lock:
-            self._version_cache[agent] = (key, supported)
-        return supported
-
-    @staticmethod
-    def _bridge_unsupported_reason(agent):
-        if sys.platform == "win32" and agent == "agy":
-            return "transport" if websocket is None else "cli_missing"
-        return "cli_build" if sys.platform == "darwin" else "platform"
+            self._version_cache[agent] = (key, result)
+        return result
 
     def _require_member(self, agent):
-        if not self._bridge_supported(agent):
-            reason = self._bridge_unsupported_reason(agent)
+        reason, _ = self._bridge_support(agent)
+        if reason is not None:
             detail = {
                 "transport": "The member bridge WebSocket transport is unavailable.",
-                "cli_missing": "Core could not find an AGY executable on PATH.",
+                "cli_missing": f"Core could not find {AGENTS[agent]['label']} on PATH.",
+                "sandbox_unavailable": "The required macOS network sandbox is unavailable.",
+                "cli_version_unavailable": f"Core could not read the version of {AGENTS[agent]['label']}.",
             }.get(reason, "Member bridge is not verified for this CLI build and platform.")
             raise AgentConfigError("bridge_unsupported", detail)
         state, configured = self._eligibility()
@@ -239,7 +251,8 @@ class CodingAgents:
             conflicts.append("native_all_proxy")
         if any(snapshot.values.get(key) for key in BYPASS_KEYS):
             conflicts.append("native_no_proxy")
-        supports_member = self._bridge_supported(agent)
+        unsupported_reason, cli_version = self._bridge_support(agent)
+        supports_member = unsupported_reason is None
         modes = ["local", "direct"] if sys.platform in MANAGED_PLATFORMS else []
         if eligibility == "eligible" and supports_member:
             modes.insert(0, "member")
@@ -268,7 +281,7 @@ class CodingAgents:
                 "member_config_pending": agent == "claude" and snapshot.mode == "member"
                 and not snapshot.claude_bridge_written,
                 "eligibility": eligibility, "bridge_supported": supports_member,
-                "bridge_unsupported_reason": self._bridge_unsupported_reason(agent) if not supports_member else None,
+                "bridge_unsupported_reason": unsupported_reason, "cli_version": cli_version,
                 "bridge_enforcement": ("process_proxy" if sys.platform == "win32" else "sandbox")
                 if supports_member else None,
                 "bridge_state": ("unknown" if eligibility in ("unknown", "signed_out") else
