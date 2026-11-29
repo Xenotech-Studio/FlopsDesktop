@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -52,6 +53,8 @@ class CodingAgents:
         self.settings = AgentProxySettings()
         self._agy_member_proxy = agy_member_proxy
         self._agy_login = None
+        self._agy_catalog_check = None
+        self._agy_catalog_evidence = None
         self._login_lock = threading.Lock()
         self._lock = threading.RLock()
         self._jobs = {}
@@ -230,6 +233,35 @@ class CodingAgents:
             return None
         return mode
 
+    def begin_agy_catalog_check(self):
+        """Observe an already requested catalog lookup without starting another CLI."""
+        try:
+            ticket = (self.settings.read("agy").revision, _identity(self.session_loader()))
+        except (AgentConfigError, OSError):
+            # Observing the result must not interfere with catalog discovery.
+            return None
+        with self._lock:
+            self._agy_catalog_check = ticket
+            self._agy_catalog_evidence = None
+        return ticket
+
+    def finish_agy_catalog_check(self, ticket, state):
+        with self._lock:
+            if ticket is self._agy_catalog_check and state == "logged_out":
+                self._agy_catalog_evidence = (state, time.monotonic())
+
+    def _invalidate_agy_catalog_check(self):
+        with self._lock:
+            self._agy_catalog_check = self._agy_catalog_evidence = None
+
+    def _agy_login_status(self, revision):
+        identity = _identity(self.session_loader())
+        with self._lock:
+            ticket, evidence = self._agy_catalog_check, self._agy_catalog_evidence
+            if ticket and evidence and ticket == (revision, identity) and time.monotonic() - evidence[1] < 60:
+                return {"state": evidence[0]}
+        return {"state": "unknown", "reason": "read_only_check_unavailable"}
+
     def get_config(self, agent):
         snapshot = self.settings.read(agent)
         eligibility, configured = self._eligibility()
@@ -275,8 +307,6 @@ class CodingAgents:
             except AgentConfigError as exc:
                 conflicts.append(exc.code)
                 effective = "blocked"
-        # AGY's ACP startup writes application data. A credentials file, an
-        # ACP handshake, and a CLI exit code cannot establish login status.
         return {"agent_id": agent, "configured_mode": snapshot.mode, "effective_mode": effective,
                 "display_mode": display_mode, "config_file": str(snapshot.path), "revision": snapshot.revision, "proxy_url": url,
                 "has_http_proxy": bool(values), "conflicts": conflicts, "supported_modes": modes,
@@ -289,8 +319,7 @@ class CodingAgents:
                 "bridge_state": ("unknown" if eligibility in ("unknown", "signed_out") else
                                  "configured" if configured else "unconfigured"),
                 "applies_to": "new_processes",
-                **({"login_status": {"state": "unknown", "reason": "read_only_check_unavailable"}}
-                   if agent == "agy" else {})}
+                **({"login_status": self._agy_login_status(snapshot.revision)} if agent == "agy" else {})}
 
     def update_config(self, req):
         agent, mode = req["agent_id"], req.get("mode")
@@ -389,6 +418,7 @@ class CodingAgents:
                 if login is not None and login.id == login_id:
                     login.close()
                     self._agy_login = None
+                    self._invalidate_agy_catalog_check()
                 return {}
             if op == "coding_agents.login_start":
                 if self._closed:
@@ -412,6 +442,7 @@ class CodingAgents:
                     prefix = [] if policy.sandbox_port is None else member_sandbox(policy.sandbox_port)
                 try:
                     self._agy_login = AgyLogin(executable, env, prefix, login_id)
+                    self._invalidate_agy_catalog_check()
                 except OSError:
                     raise AgentConfigError("login_terminal_unavailable", "Cannot start the AGY login terminal.") from None
                 return {"proxy": self._agy_login.proxy}

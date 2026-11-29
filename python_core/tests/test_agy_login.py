@@ -118,7 +118,7 @@ def test_windows_env_is_scoped_and_keeps_the_selected_proxy():
 
 def test_capture_split_osc_and_indented_url_without_executing_it():
     url = (b"https://accounts.google.com/o/oauth2/auth?state=synthetic&code_challenge=synthetic"
-           b"&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code")
+           b"&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&client_id=fixture&scope=openid")
     parser = agy_login.TerminalAuthorization()
     assert parser.feed(b"\x1b]8;id=test;" + url[:50]) is None
     assert parser.feed(url[50:] + b"\x1b\\") == url.decode()
@@ -127,6 +127,29 @@ def test_capture_split_osc_and_indented_url_without_executing_it():
     assert parser.feed(b"\r\n " + url[:75] + b"\r\n " + url[75:] + b"\r\n") is None
     assert parser.feed(b"\r\n") == url.decode()
     assert parser.feed(b"\x1b]8;;https://accounts.google.com.example/o/oauth2/auth?code=secret\x07") is None
+
+
+@pytest.mark.parametrize("boundary", [b"\x1b[7;1H", b"\x1b[7;1f", b"\x1b[1E"])
+def test_capture_conpty_cursor_boundary_after_visible_url(boundary):
+    url = (b"https://accounts.google.com/o/oauth2/v2/auth?response_type=code&code_challenge=test&client_id=fixture&scope=openid"
+           b"&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=synthetic")
+    parser = agy_login.TerminalAuthorization()
+    assert parser.feed(b"\x1b[3;1H" + url[:45] + b"\x1b[") is None
+    assert parser.feed(b"32m" + url[45:] + b"\x1b]0;synthetic-title") is None
+    assert parser.feed(b"\x07" + boundary[:-1]) is None
+    assert parser.feed(boundary[-1:] + b"fixture-complete") == url.decode()
+    assert parser.feed(b"\x1b[8;1Hmore output") is None
+
+
+def test_capture_rejects_partial_and_untrusted_oauth_urls():
+    prefix = b"https://accounts.google.com/o/oauth2/auth?state=test&code_challenge=test&response_type=code&client_id=fixture&scope=openid"
+    parser = agy_login.TerminalAuthorization()
+    assert parser.feed(prefix + b"\x1b[4;1Hfixture-complete") is None
+    for target in (b"https%3A%2F%2Fexample.invalid%2Foauth-callback",
+                   b"http%3A%2F%2Flocalhost%3A7890%2Fdifferent",
+                   b"http%3A%2F%2Flocalhost%3A99999%2Fauth%2Fcallback"):
+        osc = b"\x1b]8;;" + prefix + b"&redirect_uri=" + target + b"\x07"
+        assert parser.feed(osc) is None
 
 
 def test_windows_pump_close_releases_a_blocked_writer(monkeypatch):
@@ -180,6 +203,7 @@ def test_windows_login_named_pipe_conpty_and_close(tmp_path, monkeypatch):
     import subprocess
     from pathlib import Path
 
+    from python_core.executor.terminal_text import decode_scrollback
     from python_core.portfwd.control import ControlServer
 
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -187,15 +211,14 @@ def test_windows_login_named_pipe_conpty_and_close(tmp_path, monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://ambient.invalid:9876")
     fixture = tmp_path / "fake_agy.py"
     url = ("https://accounts.google.com/o/oauth2/auth?state=synthetic&code_challenge=synthetic"
-           "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code")
+           "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&client_id=fixture&scope=openid")
     fixture.write_text(
         "import os\n"
         "print('fixture-ready', os.environ['FLOPS_TEST_AGY_ENV'], os.environ['HTTPS_PROXY'], flush=True)\n"
         "assert input() == 'synthetic-input'\n"
         f"url = {url!r}\n"
-        "print(url, flush=True)\n"
-        "print(flush=True)\n"
-        "print('fixture-complete', flush=True)\n"
+        "print(url, end='', flush=True)\n"
+        "print('\\x1b[12;1Hfixture-complete', flush=True)\n"
         "input()\n", encoding="utf-8")
     spawn = agy_login.AgyLogin
     monkeypatch.setattr(coding_agents, "AgyLogin",
@@ -230,19 +253,21 @@ def test_windows_login_named_pipe_conpty_and_close(tmp_path, monkeypatch):
         for _ in range(30):
             result = call("login_exchange")
             output.extend(base64.b64decode(result["output"]))
-            if b"fixture-ready" in output:
+            text = "\n".join(decode_scrollback(bytes(output)))
+            if all(marker in text for marker in ("fixture-ready", "inherited", proxy)):
                 break
-        assert b"fixture-ready inherited http://127.0.0.1:19854" in output
+        assert all(marker in text for marker in ("fixture-ready", "inherited", proxy))
         result = call("login_exchange", text=base64.b64encode(b"synthetic-input\r").decode())
         assert result["written"] == len(b"synthetic-input\r")
         for _ in range(30):
             result = call("login_exchange")
             output.extend(base64.b64decode(result["output"]))
             captured = result["authorization_url"] or captured
-            if captured and b"fixture-complete" in output:
+            text = "\n".join(decode_scrollback(bytes(output)))
+            if captured and "fixture-complete" in text:
                 break
         assert captured == url
-        assert b"fixture-complete" in output
+        assert "fixture-complete" in text
         call("login_close")
         assert not login.running() and not login._writer.is_alive()
         assert login._proc.exitstatus is not None

@@ -63,7 +63,8 @@ def test_agy_env_uses_only_device_local_proxy_file(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("proxy_mode", ["legacy_local", "legacy_member", "managed", "unavailable"])
-def test_agy_catalog_uses_executor_proxy_policy(monkeypatch, tmp_path, proxy_mode):
+@pytest.mark.parametrize("login_evidence", ["unknown", "logged_out"])
+def test_agy_catalog_uses_executor_proxy_policy(monkeypatch, tmp_path, proxy_mode, login_evidence):
     from types import SimpleNamespace
 
     from python_core.executor import agy_proxy, cli_models
@@ -90,7 +91,11 @@ def test_agy_catalog_uses_executor_proxy_policy(monkeypatch, tmp_path, proxy_mod
 
     def shell(command, _cwd, **kwargs):
         calls.append((command, kwargs["env"], kwargs["log_command"]))
-        response = cli_models.SENTINEL + '{"status":"ok","models":[{"id":"fixture-id"}]}\n'
+        response = cli_models.SENTINEL + json.dumps({
+            "status": "error" if login_evidence == "logged_out" else "ok",
+            "models": [] if login_evidence == "logged_out" else [{"id": "fixture-id"}],
+            "login_evidence": login_evidence,
+        }) + "\n"
         reader = SimpleNamespace(start=lambda: kwargs["stream_sender"](response),
                                  join=lambda **_: None, is_alive=lambda: False)
         return SimpleNamespace(poll=lambda: 0), reader, {}
@@ -102,7 +107,10 @@ def test_agy_catalog_uses_executor_proxy_policy(monkeypatch, tmp_path, proxy_mod
         assert result["models"] == [] and not calls
         assert "private-error-marker" not in json.dumps(result)
         return
-    assert result["models"] == [{"id": "fixture-id"}]
+    expected_models = [] if login_evidence == "logged_out" else [{"id": "fixture-id"}]
+    assert result["models"] == expected_models
+    assert "login_evidence" not in result
+    assert service.coding_agents.get_config("agy")["login_status"]["state"] == login_evidence
     [(command, env, log_command)] = calls
     assert "--refresh" in log_command
     if proxy_mode == "managed":

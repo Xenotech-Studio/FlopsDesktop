@@ -133,3 +133,19 @@ for line in sys.stdin:
     result = cli_models.discover_cli_models("codex", str(tmp_path), executable=str(wrapper))
     assert result["status"] == "ok"
     assert result["models"] == [{"id": "literal-id"}]
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("print('test-model\\tExample Model')\nprint('Fetching available models...', file=sys.stderr)\n", "unknown"),
+    ("print('Error: Please sign in to view available models. Launch the CLI without arguments to sign in.',"
+     " file=sys.stderr)\nsys.exit(1)\n", "logged_out"),
+    ("print('Please sign in to view available models')\nsys.exit(1)\n", "logged_out"),
+    ("print('proxy timeout: private-marker', file=sys.stderr)\n"
+     "print('Please sign in to view available models', file=sys.stderr)\nsys.exit(1)\n", "unknown"),
+    ("print('test-model\\tExample Model')\nprint('network error', file=sys.stderr)\n", "unknown"),
+    ("print('Please sign in to view available models', file=sys.stderr)\nsys.exit(2)\n", "unknown"),
+])
+def test_agy_catalog_login_evidence_requires_unambiguous_cli_result(tmp_path, agy_cli, body, expected):
+    result = cli_models.discover_cli_models("agy", str(tmp_path), executable=agy_cli(body))
+    assert result["login_evidence"] == expected
+    assert "private-marker" not in json.dumps(result)

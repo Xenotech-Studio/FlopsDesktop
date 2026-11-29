@@ -231,7 +231,7 @@ function CodingAgentRow({ api, item }) {
           setInteractiveLogin(false);
         }} aria-labelledby={`${id}-dialog`}>
         <header className="coding-agent-dialog-header">
-          <h3 id={`${id}-dialog`}>{interactiveLogin ? "登录 AGY" : installed && !loginStep ? `配置 ${name}` : `设置 ${name}`}</h3>
+          <h3 id={`${id}-dialog`}>{interactiveLogin ? "AGY 终端" : installed && !loginStep ? `配置 ${name}` : `设置 ${name}`}</h3>
           <button type="button" className="coding-agent-button coding-agent-icon-button" aria-label={`关闭 ${name} 设置`}
             onClick={() => dialog.current.close()}><X size={16} aria-hidden="true" /></button>
         </header>
@@ -246,7 +246,7 @@ function CodingAgentRow({ api, item }) {
           {availableAfterInstall && !isAgy && <p className="coding-agent-step">第 3 步 · 配置代理</p>}
           {isAgy && <p role="status" className="executor-hint-line">
             {loginStatusLabels[loginStatus.state]}
-            {loginStatus.unavailable && " 当前 AGY 没有可安全调用的只读状态检查。"}
+            {loginStatus.unavailable && " 尚无近期模型查询可用于确认。也可打开终端，按 AGY 提示继续。"}
           </p>}
           {loading && <p role="status" className="executor-hint-line">正在读取代理配置…</p>}
           {readError && <p role="alert" className="executor-hint-line executor-hint-line--warn coding-agent-feedback">{readError}</p>}
@@ -315,10 +315,12 @@ function CodingAgentRow({ api, item }) {
             {isAgy && ["unknown", "error"].includes(loginStatus.state) &&
               <button type="button" className="coding-agent-button coding-agent-secondary"
                 disabled={saving} onClick={() => void checkLogin()}>重查登录状态</button>}
-            {supportsLogin && loginStatus.state === "logged_out" &&
+            {supportsLogin && ["logged_out", "unknown", "error"].includes(loginStatus.state) &&
               <button type="button" className="coding-agent-button coding-agent-primary"
               disabled={!config || loading || dirty || saving || config.effective_mode === "blocked"}
-              onClick={() => { setStatus(""); setError(""); setInteractiveLogin(true); }}>登录 AGY</button>}
+              onClick={() => { setStatus(""); setError(""); setInteractiveLogin(true); }}>
+                {loginStatus.state === "logged_out" ? "登录 AGY" : "打开 AGY 终端"}
+              </button>}
           </div>
           {supportsLogin && loginStatus.state === "logged_out" && dirty && <p className="executor-hint-line">保存所选代理后即可登录。</p>}
         </form>

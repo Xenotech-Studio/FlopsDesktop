@@ -251,7 +251,8 @@ def _windows_powershell_script(command: str, *, load_profile: bool = True) -> Tu
         raise
 
 
-def popen_windows_cli_pipes(argv: List[str], cwd: str, env: Dict[str, str], *, launch_policy=None) -> Tuple[subprocess.Popen, str]:
+def popen_windows_cli_pipes(argv: List[str], cwd: str, env: Dict[str, str], *, launch_policy=None,
+                           stderr=subprocess.DEVNULL) -> Tuple[subprocess.Popen, str]:
     """Native .cmd/.bat wrappers with inherited duplex stdin, no PS pipeline.
 
     The caller owns the process and must remove the returned temporary script.
@@ -265,7 +266,7 @@ def popen_windows_cli_pipes(argv: List[str], cwd: str, env: Dict[str, str], *, l
     shell_argv, path = _windows_powershell_script(command + "\nexit $LASTEXITCODE\n", **options)
     try:
         return subprocess.Popen(shell_argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=stderr,
                                 **windows_subprocess_kwargs()), path
     except Exception:
         os.unlink(path)

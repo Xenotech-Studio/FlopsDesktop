@@ -245,8 +245,9 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     assert.match(modal().textContent, /正在检查 AGY 登录状态/);
     assert.equal(button("登录 AGY"), undefined);
     await resolve({ state: "unknown", reason: "read_only_check_unavailable" });
-    assert.match(modal().textContent, /无法确认 AGY 登录状态.*只读/);
+    assert.match(modal().textContent, /无法确认 AGY 登录状态.*模型查询/);
     assert.equal(button("登录 AGY"), undefined);
+    assert.equal(button("打开 AGY 终端").disabled, false);
 
     await check();
     assert.match(modal().textContent, /正在检查/);

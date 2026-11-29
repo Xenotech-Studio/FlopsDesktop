@@ -573,3 +573,25 @@ def test_agy_login_status_is_unknown_without_a_read_only_probe(settings, monkeyp
     assert "fixture-secret" not in repr(reply)
     assert credentials.read_bytes() == before
     assert not path.exists()
+
+
+def test_agy_catalog_evidence_is_short_lived_and_scoped(settings, monkeypatch):
+    identity = SimpleNamespace(user_id="fixture-a", server_base_url="https://fixture.invalid", access_token="dummy")
+    service = coding_agents.CodingAgents(lambda: [], lambda: identity)
+    service.settings = settings
+    revision = settings.read("agy").revision
+    now = [10]
+    monkeypatch.setattr(coding_agents.time, "monotonic", lambda: now[0])
+
+    superseded = service.begin_agy_catalog_check()
+    current = service.begin_agy_catalog_check()
+    service.finish_agy_catalog_check(superseded, "logged_out")
+    assert service._agy_login_status(revision)["state"] == "unknown"
+    service.finish_agy_catalog_check(current, "logged_out")
+    assert service._agy_login_status(revision) == {"state": "logged_out"}
+    assert service._agy_login_status("different-configuration")["state"] == "unknown"
+    identity.user_id = "fixture-b"
+    assert service._agy_login_status(revision)["state"] == "unknown"
+    identity.user_id = "fixture-a"
+    now[0] = 70
+    assert service._agy_login_status(revision)["state"] == "unknown"

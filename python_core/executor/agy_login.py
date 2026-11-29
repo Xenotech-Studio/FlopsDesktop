@@ -40,9 +40,36 @@ _AUTH_PREFIX = rb"https://accounts\.google\.com/o/oauth2/(?:v2/)?auth\?"
 _URL_PART = rb"[A-Za-z0-9%._~:/?&=+,!()*-]"
 _OSC_AUTH = re.compile(rb"\x1b\]8;[^;\x00-\x1f]{0,256};(" + _AUTH_PREFIX + _URL_PART
                        + rb"{1,4000})(?:\x07|\x1b\\)")
-_VT = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_VT = re.compile(
+    rb"(?P<cursor>\x1b\[[0-?]*[ -/]*[ABCDEFGHadef`])"
+    rb"|\x1b\[[0-?]*[ -/]*(?:[@-~]|$)"
+    rb"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)"
+)
 _TEXT_AUTH = re.compile(rb"(?:^|[\r\n])[ ]*(" + _AUTH_PREFIX + _URL_PART
                         + rb"{1,4000}(?:\r?\n +" + _URL_PART + rb"{1,500}){0,50})\r?\n(?=\r?\n|[^ ])")
+
+def _valid_oauth_target(url):
+    # The terminal may end a URL with cursor movement. Require the complete
+    # protocol fields and an existing AGY callback route before publishing it.
+    try:
+        query = parse_qs(urlsplit(url).query, keep_blank_values=True)
+        if query.get("response_type") != ["code"] or any(
+            len(query.get(key, [])) != 1 or not query[key][0]
+            for key in ("client_id", "scope", "state", "code_challenge", "redirect_uri")
+        ):
+            return False
+        if any(not re.fullmatch(r"[A-Za-z0-9._~-]+", query[key][0]) for key in ("state", "code_challenge")):
+            return False
+        callback = urlsplit(query["redirect_uri"][0])
+        if callback.username is not None or callback.password is not None or callback.query or callback.fragment:
+            return False
+        if callback.scheme == "https":
+            return callback.netloc == "antigravity.google" and callback.path == "/oauth-callback"
+        return (callback.scheme == "http" and callback.hostname in ("localhost", "127.0.0.1", "::1")
+                and bool(callback.port) and callback.path == "/auth/callback")
+    except ValueError:
+        return False
+
 
 def _windows_child_env(env, *, is_file=os.path.isfile):
     """Make the vendor's PATH lookup for rundll32 fail in this child only."""
@@ -71,25 +98,23 @@ class TerminalAuthorization:
     def feed(self, data):
         block = self._tail + data
         self._tail = block[-8192:]
-        # Prefer the full OSC 8 target. When ConPTY omits OSC 8, AGY prints the
-        # same URL as an indented block, with a blank line after the last row.
-        match = list(_OSC_AUTH.finditer(block))
-        if match:
-            raw = match[-1][1]
-        else:
-            match = list(_TEXT_AUTH.finditer(_VT.sub(b"", block)))
-            if not match:
-                return None
-            raw = b"".join(match[-1][1].split())
-        if len(raw) > 4095:
-            return None
-        url = raw.decode("ascii")
-        query = parse_qs(urlsplit(url).query)
-        if self._seen == url or not all(query.get(key) for key in
-                                       ("state", "code_challenge", "redirect_uri", "response_type")):
-            return None
-        self._seen = url
-        return url
+        # Prefer a complete OSC 8 target. ConPTY may position the cursor
+        # immediately after visible text rather than emitting CRLF. Treat that
+        # as a hard boundary, so adjacent rows cannot become part of the URL.
+        text = _VT.sub(lambda match: b"\n\n" if match["cursor"] else b"", block)
+        for candidates in (_OSC_AUTH.finditer(block), _TEXT_AUTH.finditer(text)):
+            for match in reversed(list(candidates)):
+                raw = b"".join(match[1].split())
+                if len(raw) > 4095:
+                    continue
+                url = raw.decode("ascii")
+                if not _valid_oauth_target(url):
+                    continue
+                if self._seen == url:
+                    break
+                self._seen = url
+                return url
+        return None
 
 
 class AgyLogin:
