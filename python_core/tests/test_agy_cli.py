@@ -62,6 +62,57 @@ def test_agy_env_uses_only_device_local_proxy_file(monkeypatch, tmp_path):
     assert "NO_PROXY" not in env and "ALL_PROXY" not in env
 
 
+@pytest.mark.parametrize("proxy_mode", ["legacy_local", "legacy_member", "managed", "unavailable"])
+def test_agy_catalog_uses_executor_proxy_policy(monkeypatch, tmp_path, proxy_mode):
+    from types import SimpleNamespace
+
+    from python_core.executor import agy_proxy, cli_models
+
+    service = RuntimeService(SessionStore(tmp_path / "session.json"), AppConfigStore(tmp_path / "config.json"))
+    monkeypatch.setattr(service, "_resolve_subagent_cwd", lambda _cwd: tmp_path)
+    monkeypatch.setattr(agy_cli, "resolve_agy_cli", lambda: "agy")
+    monkeypatch.setenv("HTTPS_PROXY", "http://inherited.invalid")
+    proxy_file = agy_proxy.settings_path()
+    proxy_file.parent.mkdir(parents=True, exist_ok=True)
+    proxy_file.write_text('{"proxy":"http://local.invalid:7890"}', encoding="utf-8")
+
+    def member_proxy(required=False):
+        if proxy_mode == "unavailable":
+            raise agy_proxy.AgyProxyConfigError("private-error-marker")
+        return "http://127.0.0.1:17890" if proxy_mode == "legacy_member" else ""
+
+    monkeypatch.setattr(service, "_ensure_member_proxy", member_proxy)
+    if proxy_mode == "managed":
+        monkeypatch.setattr(service, "_coding_command", lambda *_: (object(), "managed command"))
+        monkeypatch.setattr(runtime_service, "_agy_agent_env", lambda *_: pytest.fail("legacy policy used"))
+
+    calls = []
+
+    def shell(command, _cwd, **kwargs):
+        calls.append((command, kwargs["env"], kwargs["log_command"]))
+        response = cli_models.SENTINEL + '{"status":"ok","models":[{"id":"fixture-id"}]}\n'
+        reader = SimpleNamespace(start=lambda: kwargs["stream_sender"](response),
+                                 join=lambda **_: None, is_alive=lambda: False)
+        return SimpleNamespace(poll=lambda: 0), reader, {}
+
+    monkeypatch.setattr(runtime_service, "run_via_user_shell", shell)
+    result = service.list_subagent_models({"agent_type": "agy", "refresh": True})
+    if proxy_mode == "unavailable":
+        assert result["discovery_error"] == "agy_proxy_unavailable"
+        assert result["models"] == [] and not calls
+        assert "private-error-marker" not in json.dumps(result)
+        return
+    assert result["models"] == [{"id": "fixture-id"}]
+    [(command, env, log_command)] = calls
+    assert "--refresh" in log_command
+    if proxy_mode == "managed":
+        assert command == "managed command"
+    else:
+        expected = "http://127.0.0.1:17890" if proxy_mode == "legacy_member" else "http://local.invalid:7890"
+        assert env["HTTPS_PROXY"] == expected
+        assert expected not in command and expected not in log_command
+
+
 def _run_agy_with_events(monkeypatch, tmp_path, events):
     service = RuntimeService(
         SessionStore(tmp_path / "session.json"), AppConfigStore(tmp_path / "config.json"),
