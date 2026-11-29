@@ -16,7 +16,7 @@ const ID_FIELDS = new Map([
 ]);
 const BOOLEAN_FIELDS = new Set([
   'visible', 'followAgent', 'background', 'physicalGesture', 'metaDown',
-  'controlDown', 'pointerDown',
+  'controlDown', 'pointerDown', 'requestedActivation', 'activationSuppressed',
 ]);
 const ENUM_FIELDS = new Map([
   ['disposition', new Set(['default', 'foreground-tab', 'background-tab', 'new-window', 'other'])],

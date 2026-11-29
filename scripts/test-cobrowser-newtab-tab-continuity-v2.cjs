@@ -9,6 +9,7 @@ const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 
 const root = path.resolve(__dirname, '..');
+const backgroundClaimOnly = process.argv.includes('--background-claim-only');
 const conversationId = 'bookmark-ui-probe';
 const destination = () => `${base}/destination`;
 let base = '';
@@ -120,16 +121,27 @@ const server = http.createServer(async (req, res) => {
         canonical_url: body.url, canonical_revision: 1, instances: [instance(body.device_id)] };
       backgroundTabs.push(backgroundTab);
       opened = backgroundTab;
-      // Force the production race observed on macOS: the independent relay is
-      // handled before the `/open` response labels the native popup.
       const row = opened.instances.find(item => item.device_id === body.device_id);
-      commands.get(body.device_id).push({ command: 'sharedtab.open', args: {
-        sharedTabId: opened.shared_tab_id, generation: opened.generation,
-        instanceId: row.instance_id, ownerConversationId: conversationId,
-        url: opened.canonical_url, activate: false,
-        claimMutationId: body.mutation_id,
-      } });
-      await new Promise(resolve => setTimeout(resolve, 250));
+      if (backgroundTabs.length === 1) {
+        // Reproduce the current macOS field order: the claim response labels
+        // the native popup, then a legacy relay with no activation metadata
+        // arrives and finds that same entity.
+        setTimeout(() => commands.get(body.device_id).push({ command: 'sharedtab.open', args: {
+          sharedTabId: opened.shared_tab_id, generation: opened.generation,
+          instanceId: row.instance_id, ownerConversationId: conversationId,
+          url: opened.canonical_url,
+        } }), 200);
+      } else {
+        // Also retain the opposite race covered by the previous regression:
+        // the new-protocol relay arrives before the claim response.
+        commands.get(body.device_id).push({ command: 'sharedtab.open', args: {
+          sharedTabId: opened.shared_tab_id, generation: opened.generation,
+          instanceId: row.instance_id, ownerConversationId: conversationId,
+          url: opened.canonical_url, activate: false,
+          claimMutationId: body.mutation_id,
+        } });
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
     } else {
       assert.equal(body.url, `${base}/popup-blue`, 'popup claim preserves the actual target URL');
       if (rejectFirstPopupClaim) {
@@ -235,6 +247,13 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(0, '127.0.0.1', async () => {
   base = `http://127.0.0.1:${server.address().port}`;
+  if (backgroundClaimOnly) {
+    tab = { shared_tab_id: randomUUID(), conversation_id: conversationId, generation: 1,
+      canonical_url: 'https://flops.xenotech.studio/_dev/browser-test#navigation', canonical_revision: 1,
+      instances: [instance('v2-a')] };
+    selection = { shared_tab_id: tab.shared_tab_id, revision: 1 };
+    pushOpen('v2-a', { activate: true });
+  }
   const children = [];
   const spawned = [];
   const start = device => {
@@ -246,16 +265,24 @@ server.listen(0, '127.0.0.1', async () => {
     const child = spawn(electron,
       args, {
         cwd: root, shell: process.platform === 'win32',
-        env: { ...process.env, PROBE_V2_CLIENT: device, PROBE_V2_BASE: base }, stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, PROBE_V2_CLIENT: device, PROBE_V2_BASE: base,
+          PROBE_BACKGROUND_CLAIM_ONLY: backgroundClaimOnly ? '1' : '' }, stdio: ['ignore', 'pipe', 'pipe'],
       });
     spawned.push(child);
     child.stdout.on('data', chunk => process.stdout.write(`[${device}] ${chunk}`));
     child.stderr.on('data', chunk => process.stderr.write(`[${device}] ${chunk}`));
     children.push(new Promise((resolve, reject) => child.on('exit', code => code === 0 ? resolve() : reject(Error(`${device} exited ${code}`)))));
   };
-  start('v2-b'); start('v2-a');
+  if (!backgroundClaimOnly) start('v2-b');
+  start('v2-a');
   try {
     await Promise.all(children);
+    if (backgroundClaimOnly) {
+      const final = reports.get('v2-a:background_claim_only');
+      assert.ok(final && final.tabs === 2, 'one source and one adopted background entity remain');
+      console.log(JSON.stringify({ pass: true, backgroundClaimOnly: true, tabs: final.tabs }));
+      return server.close(() => process.exit(0));
+    }
     const final = ['v2-a:final', 'v2-b:final'].map(key => reports.get(key));
     assert.ok(final.every(Boolean));
     assert.equal(new Set(final.map(row => row.shared_tab_id)).size, 1);

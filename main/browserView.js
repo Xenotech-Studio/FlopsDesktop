@@ -8351,6 +8351,20 @@ async function runCommand(command, a, gkey, ctx) {
       }
       if (existing) {
         if (Number(existing.sharedGeneration || 0) !== generation) return { ok: false, error: "stale shared-tab generation" };
+        // A native background-tab disposition is stronger evidence than a
+        // missing/legacy relay field. In particular, when the claim response
+        // labels this exact popup before an older server's sharedtab.open
+        // arrives, compatibility `activate:true` must not turn it into a user
+        // activation and then let follow mode present it.
+        const backgroundClaim = !!existing._backgroundPopup;
+        const shouldActivate = activate && !backgroundClaim;
+        recordPresentation(gkey, 'shared-open', {
+          wid: existing.id,
+          background: backgroundClaim,
+          requestedActivation: activate,
+          activationSuppressed: activate && backgroundClaim,
+          origin: ctx.origin,
+        });
         // Canonical fanout is programmatic: it deliberately has no gesture
         // budget, so receiving a revision can never echo it back to the server.
         const targetUrl = String(a.url || "");
@@ -8365,7 +8379,7 @@ async function runCommand(command, a, gkey, ctx) {
           clearSharedGestureBudget(existing);
           void requestNavigation(existing, targetUrl);
         }
-        attachWindowToConv(gkey, existing.id, { active: activate, origin: ctx.origin });
+        attachWindowToConv(gkey, existing.id, { active: shouldActivate, origin: ctx.origin });
         broadcastConvState(gkey);
         return { ok: true, id: existing.id, ...convWindowsPayload(conv) };
       }

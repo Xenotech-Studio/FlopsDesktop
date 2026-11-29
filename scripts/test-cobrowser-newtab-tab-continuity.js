@@ -77,7 +77,8 @@ async function verifyPresentationDiagnostics(expectEnabled) {
     'at', 'seq', 'event', 'wid', 'openerId', 'childId', 'activeWindowId', 'agentWindowId',
     'uiActiveWindowId', 'host', 'conversationId', 'sharedId', 'uiSharedId', 'visible',
     'followAgent', 'background', 'physicalGesture', 'metaDown', 'controlDown',
-    'pointerDown', 'disposition', 'inputType', 'key', 'origin',
+    'pointerDown', 'requestedActivation', 'activationSuppressed',
+    'disposition', 'inputType', 'key', 'origin',
     'bounds', 'before', 'childViews',
   ]);
   const childLevel = new Set(['order', 'kind', 'id', 'sharedId', 'visible', 'bounds']);
@@ -227,6 +228,54 @@ app.whenReady().then(async () => {
     const reports = async () => (await statusJson()).reports;
     const report = (phase, sharedTabId, extra = {}) => fetch(base + '/probe/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ device_id: executorId, phase, shared_tab_id: sharedTabId, ...extra }) });
+
+    if (process.env.PROBE_BACKGROUND_CLAIM_ONLY === '1') {
+      const source = await (async () => {
+        let current;
+        await until(async () => {
+          current = await sharedWindow();
+          return current?.win?.view.webContents.getURL() === 'https://flops.xenotech.studio/_dev/browser-test#navigation';
+        });
+        return current;
+      })();
+      await until(() => source.win.view.webContents.executeJavaScript("!!document.querySelector('#background-tab-link')"));
+      await cmd('control.setFollow', { follow: true });
+      const before = await cmd('get_state');
+      assert.equal(before.activeId, source.tab.id);
+      assert.equal(before.agentActiveId, source.tab.id);
+      const modifierKey = process.platform === 'darwin' ? 'Meta' : 'Control';
+      const modifiers = [process.platform === 'darwin' ? 'meta' : 'control'];
+      source.win.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: modifierKey, modifiers });
+      await wait(80);
+      await clickInPage(source.win.view.webContents, '#background-tab-link', modifiers);
+      await wait(80);
+      source.win.view.webContents.sendInputEvent({ type: 'keyUp', keyCode: modifierKey });
+      await report('background_gesture_released_1', source.tab.sharedTabId);
+      let background;
+      await until(async () => {
+        const state = await cmd('get_state');
+        const row = state.tabs.find(item => item.id !== source.tab.id && item.url === 'https://flops.xenotech.studio/_dev/browser-test/target.html?visit=background');
+        if (!row) return false;
+        background = browser.probeWindows.get(row.id);
+        return background?.view.webContents.getURL() === row.url;
+      });
+      let diagnosticRows = [];
+      await until(async () => {
+        await presentationDiagnostics.flush();
+        diagnosticRows = fs.readFileSync(presentationDiagnostics.filePath(), 'utf8').trim().split('\n').map(JSON.parse);
+        return diagnosticRows.some(row => row.event === 'shared-open' && row.background === true &&
+          row.requestedActivation === true && row.activationSuppressed === true);
+      });
+      const after = await cmd('get_state');
+      assert.equal(after.activeId, source.tab.id, 'legacy claim relay does not change the presented tab');
+      assert.equal(after.agentActiveId, source.tab.id, 'legacy claim relay does not change the agent target');
+      assert.equal(source.win.view.getVisible(), true);
+      assert.equal(shell.contentView.children.includes(source.win.view), true);
+      assert.equal(background.view.getVisible() && shell.contentView.children.includes(background.view), false);
+      assert.equal(await background.view.webContents.executeJavaScript("document.querySelector('h1')?.textContent"), '\u8df3\u8f6c\u76ee\u6807\u9875');
+      await report('background_claim_only', source.tab.sharedTabId, { tabs: after.tabs.length });
+      browser.destroyAll(); await presentationDiagnostics.flush(); shell.destroy(); app.exit(0); return;
+    }
 
     // Phase 1: Click '+' on A -> device-neutral flops://newtab renders locally on both A and B.
     if (executorId === 'v2-a') {
