@@ -4056,6 +4056,29 @@ function clearSharedGestureBudget(win) {
   win._sharedGestureAt = 0;
 }
 
+function scheduleSharedTitlePublish(win) {
+  if (!win?.sharedTabId || !syncEnabled()) return;
+  clearTimeout(win._sharedTitleTimer);
+  win._sharedTitleTimer = setTimeout(async () => {
+    win._sharedTitleTimer = null;
+    try {
+      const wc = win.view?.webContents;
+      if (!wc || wc.isDestroyed?.()) return;
+      const url = publicPageUrl(wc.getURL() || "");
+      const title = String(wc.getTitle() || "").trim();
+      const revision = Number(win.sharedCanonicalRevision || 0);
+      if (!revision || !url || !title || title === "about:blank") return;
+      const base = serverSync.baseUrl.replace(/\/+$/, "");
+      await businessFetch(`${base}/api/cobrowser/shared_tabs/title`, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
+        body: JSON.stringify({ shared_tab_id: win.sharedTabId, generation: win.sharedGeneration,
+          canonical_revision: revision, url, title }), signal: AbortSignal.timeout(4000),
+      });
+    } catch (_e) { /* title display falls back locally while offline */ }
+  }, 180);
+  win._sharedTitleTimer.unref?.();
+}
+
 function promoteSharedDefaultWindow(win, instanceId = "") {
   if (!win?.sharedTabId) return;
   if (win.special === "newtab") {
@@ -4097,7 +4120,10 @@ async function publishSharedCanonicalFromGesture(win, url) {
       else {
         const body = await published.json().catch(() => null);
         const revision = Number(body?.shared_tab?.canonical_revision || 0);
-        if (revision) win.sharedCanonicalRevision = Math.max(Number(win.sharedCanonicalRevision || 0), revision);
+        if (revision) {
+          win.sharedCanonicalRevision = Math.max(Number(win.sharedCanonicalRevision || 0), revision);
+          scheduleSharedTitlePublish(win);
+        }
       }
     } catch (_e) { /* navigation is local even if publication races/fails */ }
   };
@@ -5080,7 +5106,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   bindHistory(wc, { store: browserHistory, tab: win.id, source: () => win._historySource,
     allowed: () => win.recordHistory !== false && !isDefaultPageWindow(win) && win.navigation.historyAllowed() });
-  wc.on("page-title-updated", onNav);
+  wc.on("page-title-updated", (_event) => { onNav(); scheduleSharedTitlePublish(win); });
   wc.on("did-navigate", onNav);
   // 顶层换了文档：发起 showDocument 的那个页面已经不在了，挂着的请求按中止放行（查看端的卡也随之消失）。
   // 只挂 did-navigate（新文档），同文档的 hash 导航不算。
@@ -5134,7 +5160,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     onNav();
   });
   wc.on("did-stop-loading", () => { if (!wc.isLoadingMainFrame()) win._waitNavigating = false; win.documentLoading = !!win.navigation.snapshot().loading; onNav(); });
-  wc.on("did-finish-load", () => { win.documentLoading = !!win.navigation.snapshot().loading; onNav(); });
+  wc.on("did-finish-load", () => { win.documentLoading = !!win.navigation.snapshot().loading; onNav(); scheduleSharedTitlePublish(win); });
   wc.on("dom-ready", () => releasePresentedPlayback(win));
   wc.on("did-frame-finish-load", () => releasePresentedPlayback(win));
 
@@ -5780,6 +5806,7 @@ function destroyWindow(wid, { forget = false } = {}) {
     clearTimeout(win._mountRetryTimer);
     clearTimeout(win._repaintTimer);
     clearTimeout(win._sharedClaimTimer);
+    clearTimeout(win._sharedTitleTimer);
     for (const host of BrowserWindow.getAllWindows()) detachPage(host, win, "destroy");
     castHosted.delete(wid);
     win._castHosted = false;

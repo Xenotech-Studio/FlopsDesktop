@@ -11,6 +11,7 @@ const { randomUUID } = require('node:crypto');
 const root = path.resolve(__dirname, '..');
 const backgroundClaimOnly = process.argv.includes('--background-claim-only');
 const historySyncOnly = process.argv.includes('--history-sync-only');
+const sharedOrderOnly = process.argv.includes('--shared-order-only');
 const conversationId = 'bookmark-ui-probe';
 const destination = () => `${base}/destination`;
 let base = '';
@@ -28,6 +29,12 @@ const pageRequests = [];
 let staleA = null;
 let rejectFirstPopupClaim = true;
 let laggedPopupSelection = null;
+let orderRevision = 0;
+let orderIds = ['order-a', 'order-b', 'order-c'];
+let orderCanonical = false;
+const orderTabs = orderIds.map((shared_tab_id, index) => ({ shared_tab_id, conversation_id: conversationId,
+  generation: 1, canonical_url: `https://fixture.invalid/${index + 1}`, canonical_revision: 1,
+  title: `Shared ${index + 1}`, created_at: index + 1, instances: [] }));
 const bodyOf = async req => { let raw = ''; for await (const chunk of req) raw += chunk; return raw ? JSON.parse(raw) : {}; };
 const notify = event => { for (const queue of inbox.values()) queue.push(event); };
 const instance = device => ({ device_id: device, instance_id: `${device}-${(++instanceSeq).toString(16).padStart(24, '0')}` });
@@ -108,7 +115,11 @@ const server = http.createServer(async (req, res) => {
     data.windows = [];
   } else if (url.pathname === '/api/cobrowser/shared_tabs' && req.method === 'GET') {
     const device = req.headers['x-probe-device'];
-    if (device === 'v2-a' && staleA) { data = { shared_tabs: [staleA, ...backgroundTabs, popupTab].filter(Boolean), shared_selection: selection }; staleA = null; }
+    if (sharedOrderOnly) {
+      const ids = !orderCanonical && device === 'v2-b' ? [...orderIds].reverse() : orderIds;
+      data = { shared_tabs: ids.map(id => orderTabs.find(row => row.shared_tab_id === id)),
+        shared_selection: selection, shared_order_revision: orderRevision };
+    } else if (device === 'v2-a' && staleA) { data = { shared_tabs: [staleA, ...backgroundTabs, popupTab].filter(Boolean), shared_selection: selection }; staleA = null; }
     else data = { shared_tabs: [tab, ...backgroundTabs, popupTab].filter(Boolean), shared_selection: laggedPopupSelection || selection };
   } else if (url.pathname === '/api/cobrowser/shared_tabs/open') {
     const body = await bodyOf(req);
@@ -171,6 +182,16 @@ const server = http.createServer(async (req, res) => {
     else notify({ type: 'cobrowser_shared_selection', conversation_id: conversationId, selection });
     notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
     if (backgroundTabs.includes(opened)) notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+  } else if (url.pathname === '/api/cobrowser/shared_tabs/reorder' && sharedOrderOnly) {
+    const body = await bodyOf(req);
+    if (Number(body.base_revision) !== orderRevision || new Set(body.order || []).size !== orderIds.length ||
+        !(body.order || []).every(id => orderIds.includes(id))) {
+      res.statusCode = 409; data = { detail: { error: 'order_conflict', shared_order: { order: orderIds, revision: orderRevision } } };
+    } else {
+      orderIds = [...body.order]; orderRevision += 1;
+      data = { ok: true, shared_order: { order: orderIds, revision: orderRevision } };
+      notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+    }
   } else if (url.pathname === '/api/cobrowser/shared_tabs/select') {
     const body = await bodyOf(req);
     if (Number(body.base_revision) !== Number(selection.revision)) {
@@ -205,6 +226,17 @@ const server = http.createServer(async (req, res) => {
       } }), 50);
     }
     notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+  } else if (url.pathname === '/api/cobrowser/shared_tabs/title') {
+    const body = await bodyOf(req);
+    if (body.shared_tab_id !== tab.shared_tab_id || Number(body.generation) !== Number(tab.generation) ||
+        Number(body.canonical_revision) !== Number(tab.canonical_revision) || body.url !== tab.canonical_url) {
+      res.statusCode = 409; data = { detail: 'stale_document' };
+    } else {
+      const changed = tab.title !== String(body.title || '');
+      tab = { ...tab, title: String(body.title || '') };
+      data = { ok: true, changed, shared_tab: tab };
+      if (changed) notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+    }
   } else if (url.pathname === '/api/cobrowser/shared_tabs/instances/open') {
     const body = await bodyOf(req);
     instanceOpens.push({ device_id: body.device_id, canonical_url: tab?.canonical_url, had_b_manual: reports.has('v2-b:b_spa1_addr') });
@@ -239,6 +271,10 @@ const server = http.createServer(async (req, res) => {
     data = { inbox: inbox.get(device).splice(0), commands: commands.get(device).splice(0) };
   } else if (url.pathname === '/probe/report') {
     const body = await bodyOf(req); reports.set(`${body.device_id}:${body.phase || 'final'}`, body); data = { ok: true };
+    if (sharedOrderOnly && reports.has('v2-a:order_initial') && reports.has('v2-b:order_initial') && !orderCanonical) {
+      orderCanonical = true;
+      notify({ type: 'cobrowser_shared_tabs_changed', conversation_id: conversationId });
+    }
     if (body.phase === 'popup_response_consistent' && laggedPopupSelection) {
       laggedPopupSelection = null;
       notify({ type: 'cobrowser_shared_selection', conversation_id: conversationId, selection });
@@ -283,7 +319,8 @@ server.listen(0, '127.0.0.1', async () => {
         cwd: root, shell: process.platform === 'win32',
         env: { ...process.env, PROBE_V2_CLIENT: device, PROBE_V2_BASE: base,
           PROBE_BACKGROUND_CLAIM_ONLY: backgroundClaimOnly ? '1' : '',
-          PROBE_HISTORY_SYNC_ONLY: historySyncOnly ? '1' : '' }, stdio: ['ignore', 'pipe', 'pipe'],
+          PROBE_HISTORY_SYNC_ONLY: historySyncOnly ? '1' : '',
+          PROBE_SHARED_ORDER_ONLY: sharedOrderOnly ? '1' : '' }, stdio: ['ignore', 'pipe', 'pipe'],
       });
     spawned.push(child);
     child.stdout.on('data', chunk => process.stdout.write(`[${device}] ${chunk}`));
@@ -294,6 +331,15 @@ server.listen(0, '127.0.0.1', async () => {
   start('v2-a');
   try {
     await Promise.all(children);
+    if (sharedOrderOnly) {
+      for (const device of ['v2-a', 'v2-b']) {
+        assert.deepEqual(reports.get(`${device}:order_converged`)?.order, ['order-a', 'order-b', 'order-c']);
+        assert.deepEqual(reports.get(`${device}:order_reordered`)?.order, ['order-c', 'order-a', 'order-b']);
+        assert.deepEqual(reports.get(`${device}:order_stale_rejected`)?.order, ['order-c', 'order-a', 'order-b']);
+      }
+      assert.equal(orderRevision, 1);
+      return server.close(() => process.exit(0));
+    }
     if (historySyncOnly) {
       for (const device of ['v2-a', 'v2-b']) {
         assert.equal(reports.get(`${device}:history_target`)?.url, `${base}/history-target`);

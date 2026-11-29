@@ -27,7 +27,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, useViewportSurfacePresence, probeAnchor, probeSurfaceVisible } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, presentationSharedTabs, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, stablePresentationKeys, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
+import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, orderedSharedTabs, presentationSharedTabs, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
 import { CocoderPortIndicator, openPortForwardDialog } from "./CocoderPorts.jsx";
 
 let relayTimingSequence = 0;
@@ -283,6 +283,9 @@ function OrdinaryCobrowserPane({
   // A shared tab can exist with zero local WebContentsViews, so it must not be
   // inferred from `tabs` or from a remote device's current selection.
   const [sharedTabs, setSharedTabs] = useState([]);
+  const [sharedOrderRevision, setSharedOrderRevision] = useState(0);
+  const sharedOrderRevisionRef = useRef(0);
+  const [pendingSharedOrder, setPendingSharedOrder] = useState(null);
   // An empty array before the first successful shared-list response is unknown,
   // not evidence that this workspace has no v2 identities.
   const [sharedTabsFetchedFor, setSharedTabsFetchedFor] = useState("");
@@ -313,7 +316,8 @@ function OrdinaryCobrowserPane({
     appliedSharedSelectionRef.current = "";
     locallyClosedSharedTabsRef.current.clear();
     if (sharedDeleteJobRef.current) sharedDeleteJobRef.current.cancelled = true;
-    setSharedTabs([]); setSharedTabsFetchedFor(""); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedDeleteJob(null); setSharedPreview("");
+    sharedOrderRevisionRef.current = 0;
+    setSharedTabs([]); setSharedOrderRevision(0); setPendingSharedOrder(null); setSharedTabsFetchedFor(""); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedDeleteJob(null); setSharedPreview("");
   }, [conversationId]);
   const fetchSharedTabs = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
@@ -325,7 +329,12 @@ function OrdinaryCobrowserPane({
       if (!res.ok) return [];
       const data = await res.json();
       const rows = Array.isArray(data?.shared_tabs) ? data.shared_tabs : [];
-      setSharedTabs(rows);
+      const orderRevision = Number(data?.shared_order_revision || 0);
+      if (orderRevision >= sharedOrderRevisionRef.current) {
+        sharedOrderRevisionRef.current = orderRevision;
+        setSharedTabs(rows);
+        setSharedOrderRevision(orderRevision);
+      }
       setSharedTabsFetchedFor(cid);
       if (data?.shared_selection && typeof data.shared_selection === "object") {
         setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
@@ -956,11 +965,31 @@ function OrdinaryCobrowserPane({
     [session?.server_base_url, session?.access_token, conversationId, fetchServerWindows],
   );
 
+  const persistSharedOrder = useCallback(async (ids) => {
+    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+    const tok = String(session?.access_token || "").trim();
+    const cid = String(conversationId || "").trim();
+    setPendingSharedOrder(ids);
+    if (!base || !tok || !cid) { setPendingSharedOrder(null); return; }
+    try {
+      const res = await fetch(`${base}/api/cobrowser/shared_tabs/reorder`, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ conversation_id: cid, order: ids, base_revision: sharedOrderRevision }),
+      });
+      if (!res.ok) setCmdError("共享标签顺序已被另一台设备更新，已采用服务器上的最新顺序。");
+    } catch {
+      setCmdError("共享标签顺序没能保存（网络不通），已恢复服务器顺序。");
+    }
+    await fetchSharedTabs();
+    setPendingSharedOrder(null);
+  }, [session?.server_base_url, session?.access_token, conversationId, sharedOrderRevision, fetchSharedTabs]);
+
   const tabsTrackRef = useRef(null);
   /** allTabs 的镜像。拖拽回调声明在 allTabs 之前（它们要被 allTabs 之后的 JSX 用到，而 allTabs
    *  又要用到 pendingOrder），直接把 allTabs 写进依赖数组会撞 TDZ —— 依赖数组在渲染期就求值。
    *  用 ref 读取最新值，回调本身不必因列表变化而重建。 */
   const allTabsRef = useRef([]);
+  const sharedTabsRef = useRef([]);
   const initialPageHandledRef = useRef(false);
   const openingPageRef = useRef(false);
   const [stateReadyFor, setStateReadyFor] = useState("");
@@ -1054,9 +1083,14 @@ function OrdinaryCobrowserPane({
       e.preventDefault();
       e.stopPropagation();
       const target = dropTargetFromEvent(e);
-      const fromIdx = allTabsRef.current.findIndex((t) => t.globalId === dragTabId);
+      const sharedId = dragTabId?.startsWith("shared:") ? dragTabId.slice(7) : "";
+      const source = sharedId ? sharedTabsRef.current : allTabsRef.current;
+      const fromIdx = source.findIndex((t) => sharedId ? t.shared_tab_id === sharedId : t.globalId === dragTabId);
+      const targetIndex = sharedId
+        ? Math.min(target?.index ?? 0, sharedTabsRef.current.length)
+        : Math.max(0, (target?.index ?? 0) - sharedTabsRef.current.length);
       // 插回原位（自身左缝/右缝）不画线，drop 侧同样忽略 —— 免得"拖了但没动"还闪一条指示线。
-      const noop = !target || (fromIdx >= 0 && (target.index === fromIdx || target.index === fromIdx + 1));
+      const noop = !target || (fromIdx >= 0 && (targetIndex === fromIdx || targetIndex === fromIdx + 1));
       setDropLeft(noop ? null : target.left);
     },
     [dragTabId, dropTargetFromEvent],
@@ -1075,9 +1109,27 @@ function OrdinaryCobrowserPane({
       if (!gid) return;
       e.preventDefault();
       e.stopPropagation();
-      const list = allTabsRef.current;
+      const sharedId = gid.startsWith("shared:") ? gid.slice(7) : "";
+      const list = sharedId ? sharedTabsRef.current : allTabsRef.current;
+      if (sharedId) {
+        const fromIdx = list.findIndex((row) => row.shared_tab_id === sharedId);
+        const sharedEls = Array.from(tabsTrackRef.current?.querySelectorAll(".browser-tab--shared") || []);
+        let toIdx = sharedEls.length;
+        for (let index = 0; index < sharedEls.length; index += 1) {
+          const rect = sharedEls[index].getBoundingClientRect();
+          if (e.clientX < rect.left + rect.width / 2) { toIdx = index; break; }
+        }
+        clearDrag();
+        if (fromIdx < 0 || toIdx === fromIdx || toIdx === fromIdx + 1) return;
+        const next = list.map((row) => row.shared_tab_id);
+        next.splice(fromIdx, 1);
+        next.splice(toIdx > fromIdx ? toIdx - 1 : toIdx, 0, sharedId);
+        void persistSharedOrder(next);
+        return;
+      }
       const fromIdx = list.findIndex((t) => t.globalId === gid);
-      const toIdx = dropTargetFromEvent(e)?.index ?? null;
+      const rawToIdx = dropTargetFromEvent(e)?.index ?? null;
+      const toIdx = rawToIdx == null ? null : Math.max(0, rawToIdx - sharedTabsRef.current.length);
       clearDrag();
       if (fromIdx < 0 || toIdx === null) return;
       if (toIdx === fromIdx || toIdx === fromIdx + 1) return;
@@ -1087,7 +1139,7 @@ function OrdinaryCobrowserPane({
       next.splice(toIdx > fromIdx ? toIdx - 1 : toIdx, 0, gid);
       void persistOrder(next);
     },
-    [dragTabId, dropTargetFromEvent, clearDrag, persistOrder],
+    [dragTabId, dropTargetFromEvent, clearDrag, persistOrder, persistSharedOrder],
   );
 
   // ── 标签右键菜单 ────────────────────────────────────────────────────────────
@@ -1495,9 +1547,13 @@ function OrdinaryCobrowserPane({
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
 
+  const orderedAuthoritativeSharedTabs = useMemo(
+    () => orderedSharedTabs(sharedTabs, pendingSharedOrder),
+    [sharedTabs, pendingSharedOrder],
+  );
   const presentedSharedTabs = useMemo(
-    () => presentationSharedTabs(sharedTabs, tabs, localDeviceId),
-    [sharedTabs, tabs, localDeviceId],
+    () => presentationSharedTabs(orderedAuthoritativeSharedTabs, tabs, localDeviceId),
+    [orderedAuthoritativeSharedTabs, tabs, localDeviceId],
   );
 
   const allTabs = useMemo(() => {
@@ -1650,14 +1706,13 @@ function OrdinaryCobrowserPane({
 
   // 镜像同步：拖拽回调经 allTabsRef 读当前列表（见上面的声明注释）。
   allTabsRef.current = allTabs;
-  const previousRailKeysRef = useRef([]);
   const baseRailKeys = useMemo(() => [
     ...presentedSharedTabs.map((shared) => String(shared.presentationKey || shared.shared_tab_id || "")),
     ...allTabs.map((tab) => String(tab.key || tab.globalId || "")),
   ], [presentedSharedTabs, allTabs]);
-  const presentedRailKeys = stablePresentationKeys(baseRailKeys, previousRailKeysRef.current);
-  useLayoutEffect(() => { previousRailKeysRef.current = presentedRailKeys; }, [presentedRailKeys]);
+  const presentedRailKeys = baseRailKeys;
   const railOrder = new Map(presentedRailKeys.map((key, index) => [key, index]));
+  sharedTabsRef.current = presentedSharedTabs.filter((row) => !row.optimistic);
   // Keep the decision order identical to the rendered rail: v2 shared chips
   // and legacy chips share one stable key order. The entries are presentation
   // only; only an explicit shared selection mutates collaborative selection.
@@ -3746,12 +3801,21 @@ function OrdinaryCobrowserPane({
                 // Mac, not of the shared cloud identity. A peer may own and
                 // play the same identity without making this machine audible.
                 const localAudioTab = targetDeviceId === localDeviceId ? localTab : null;
-                return <div key={shared.presentationKey || shared.shared_tab_id} className={`browser-tab browser-tab--shared${!activePendingSharedClaim && tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
+                return <div key={shared.presentationKey || shared.shared_tab_id} className={`browser-tab browser-tab--shared${dragTabId === `shared:${shared.shared_tab_id}` ? " browser-tab--dragging" : ""}${!activePendingSharedClaim && tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
+                  draggable={!shared.optimistic}
+                  onDragStart={(e) => {
+                    const id = `shared:${shared.shared_tab_id}`;
+                    e.dataTransfer.setData(TAB_DRAG_MIME, id);
+                    e.dataTransfer.effectAllowed = "move";
+                    setDragTabId(id);
+                  }}
+                  onDragEnd={clearDrag}
                   onClick={() => selectSharedTab(shared)}
                   onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setTabMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
                   title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
-                  <Globe size={14} aria-hidden />
+                  {localTab ? <CobrowserTabIcon local newtab={localTab.special === "newtab"} loading={localTab.loading}
+                    urls={localTab.faviconUrls || []} pageUrl={localTab.url || shared.canonical_url} /> : <Globe size={14} aria-hidden />}
                   <span className="browser-tab-label">{sharedLabel}</span>
                   {localAudioTab?.special !== "newtab" && localAudioTab?.dictationMuted ? (
                     <span className="browser-tab-audible" role="img" aria-label="听写期间暂时静音" title="听写期间暂时静音，结束后恢复声音">

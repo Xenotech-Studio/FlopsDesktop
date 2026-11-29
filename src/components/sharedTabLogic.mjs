@@ -47,27 +47,19 @@ export function presentationSharedTabs(sharedTabs, tabs, localDeviceId) {
   return presented;
 }
 
-/** Reconcile a newly computed rail order with what is already on screen.
- * Existing keys keep their relative positions (notably while a local tab is
- * adopted as shared); genuinely new keys are inserted at their base-order
- * neighbour so server ordering still applies to newly arriving identities. */
-export function stablePresentationKeys(baseKeys, previousKeys) {
-  const base = [...new Set((baseKeys || []).filter(Boolean).map(String))];
-  const current = new Set(base);
-  const next = [...new Set((previousKeys || []).filter((key) => current.has(String(key))).map(String))];
-  for (let baseIndex = 0; baseIndex < base.length; baseIndex += 1) {
-    const key = base[baseIndex];
-    if (next.includes(key)) continue;
-    let insertAt = -1;
-    const predecessorPositions = base.slice(0, baseIndex).map((candidate) => next.indexOf(candidate)).filter((index) => index >= 0);
-    if (predecessorPositions.length) insertAt = Math.max(...predecessorPositions) + 1;
-    if (insertAt < 0) {
-      const successorPositions = base.slice(baseIndex + 1).map((candidate) => next.indexOf(candidate)).filter((index) => index >= 0);
-      if (successorPositions.length) insertAt = Math.min(...successorPositions);
-    }
-    next.splice(insertAt < 0 ? next.length : insertAt, 0, key);
-  }
-  return next;
+/** Apply an optimistic complete shared order without inventing membership.
+ * Missing/new identities follow the server order at the end. */
+export function orderedSharedTabs(sharedTabs, order) {
+  const rows = Array.isArray(sharedTabs) ? sharedTabs : [];
+  const positions = new Map((Array.isArray(order) ? order : []).map((id, index) => [String(id), index]));
+  return rows.map((row, index) => ({ row, index })).sort((a, b) => {
+    const ap = positions.get(String(a.row?.shared_tab_id || ""));
+    const bp = positions.get(String(b.row?.shared_tab_id || ""));
+    if (ap != null && bp != null) return ap - bp;
+    if (ap != null) return -1;
+    if (bp != null) return 1;
+    return a.index - b.index;
+  }).map(({ row }) => row);
 }
 
 export function needsSharedDeleteConfirmation(shared) {

@@ -42,6 +42,14 @@ test('a v2 local entity is only rendered by the shared rail, with its live title
   assert.match(pane, /const localAudioTab = targetDeviceId === localDeviceId \? localTab : null/);
   assert.match(pane, /localAudioTab\?\.audible/);
   assert.match(pane, /localAudioTab\?\.dictationMuted/);
+  assert.match(pane, /localTab \? <CobrowserTabIcon local/);
+});
+
+test('shared drag order is server-authoritative and not device-history ordering', () => {
+  assert.match(pane, /api\/cobrowser\/shared_tabs\/reorder/);
+  assert.match(pane, /base_revision: sharedOrderRevision/);
+  assert.match(pane, /draggable=\{!shared\.optimistic\}/);
+  assert.doesNotMatch(pane, /previousRailKeysRef|stablePresentationKeys/);
 });
 
 test('a durable local instance lost on restart is restored, while a remote-only selected identity shows preview-choice without auto-opening', () => {
@@ -129,6 +137,12 @@ test('cross-document history publishes before clearing its gesture and rejects s
   assert.ok(commit.indexOf('publishSharedCanonicalFromGesture(win, navUrl)') < commit.indexOf('clearSharedGestureBudget(win)'));
   assert.match(main, /canonicalRevision && canonicalRevision < Number\(existing\.sharedCanonicalRevision \|\| 0\)/);
   assert.match(main, /win\.sharedCanonicalRevision = Math\.max\(Number\(win\.sharedCanonicalRevision \|\| 0\), revision\)/);
+});
+
+test('shared titles publish with canonical document identity without opening remote pages', () => {
+  assert.match(main, /api\/cobrowser\/shared_tabs\/title/);
+  assert.match(main, /canonical_revision: revision, url, title/);
+  assert.match(main, /scheduleSharedTitlePublish\(win\)/);
 });
 
 test('local-only close guards both renderer and main against late pre-close events', () => {

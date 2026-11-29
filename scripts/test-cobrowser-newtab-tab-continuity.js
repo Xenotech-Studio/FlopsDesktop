@@ -229,6 +229,37 @@ app.whenReady().then(async () => {
     const report = (phase, sharedTabId, extra = {}) => fetch(base + '/probe/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ device_id: executorId, phase, shared_tab_id: sharedTabId, ...extra }) });
 
+    if (process.env.PROBE_SHARED_ORDER_ONLY === '1') {
+      const railOrder = () => js("[...document.querySelectorAll('.browser-tab--shared')].map(el=>el.dataset.cobrowserTab)");
+      const initialExpected = executorId === 'v2-b' ? ['order-c', 'order-b', 'order-a'] : ['order-a', 'order-b', 'order-c'];
+      await until(async () => JSON.stringify(await railOrder()) === JSON.stringify(initialExpected));
+      await report('order_initial', '', { order: await railOrder() });
+      await until(async () => (await reports())['v2-a:order_initial'] && (await reports())['v2-b:order_initial']);
+      await js("window.dispatchEvent(new Event('flopsInboxReconnected'))");
+      const canonical = ['order-a', 'order-b', 'order-c'];
+      await until(async () => JSON.stringify(await railOrder()) === JSON.stringify(canonical));
+      await report('order_converged', '', { order: await railOrder() });
+      await until(async () => (await reports())['v2-a:order_converged'] && (await reports())['v2-b:order_converged']);
+      if (executorId === 'v2-a') {
+        await js(`(()=>{const source=document.querySelector('[data-cobrowser-tab="order-c"]');const target=document.querySelector('[data-cobrowser-tab="order-a"]');const track=document.querySelector('.cobrowser-tabs-track');const dt=new DataTransfer();source.dispatchEvent(new DragEvent('dragstart',{bubbles:true,dataTransfer:dt}));const x=target.getBoundingClientRect().left+1;track.dispatchEvent(new DragEvent('dragover',{bubbles:true,cancelable:true,dataTransfer:dt,clientX:x}));track.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:dt,clientX:x}));source.dispatchEvent(new DragEvent('dragend',{bubbles:true,dataTransfer:dt}));return true})()`);
+      }
+      const reordered = ['order-c', 'order-a', 'order-b'];
+      await until(async () => JSON.stringify(await railOrder()) === JSON.stringify(reordered));
+      await report('order_reordered', '', { order: await railOrder() });
+      await until(async () => (await reports())['v2-a:order_reordered'] && (await reports())['v2-b:order_reordered']);
+      if (executorId === 'v2-b') {
+        const rejected = await fetch(base + '/api/cobrowser/shared_tabs/reorder', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ conversation_id: 'bookmark-ui-probe', order: canonical, base_revision: 0 }) });
+        assert.equal(rejected.status, 409, 'stale cross-device reorder is rejected');
+      }
+      await js("window.dispatchEvent(new Event('flopsInboxReconnected'))");
+      await wait(250);
+      assert.deepEqual(await railOrder(), reordered);
+      await report('order_stale_rejected', '', { order: await railOrder() });
+      await until(async () => (await reports())['v2-a:order_stale_rejected'] && (await reports())['v2-b:order_stale_rejected']);
+      browser.destroyAll(); shell.destroy(); app.exit(0); return;
+    }
+
     if (process.env.PROBE_BACKGROUND_CLAIM_ONLY === '1') {
       const source = await (async () => {
         let current;
@@ -352,6 +383,7 @@ app.whenReady().then(async () => {
     } else {
       await until(async () => (await reports())['v2-a:bookmark']);
       await until(async () => (await addressBar()) === base + '/destination');
+      await until(() => js("[...document.querySelectorAll('.browser-tab--shared .browser-tab-label')].some(el=>el.textContent==='Destination')"));
       await until(() => js("!!document.querySelector('.cobrowser-shared-choice') && [...document.querySelectorAll('.cobrowser-shared-choice__actions button')].map(b=>b.textContent.trim()).join('|') === '本机打开|远程查看'"));
       await until(async () => !(await cmd('get_state')).tabs.some(t => t.sharedTabId === sharedTabId));
       await wait(400);

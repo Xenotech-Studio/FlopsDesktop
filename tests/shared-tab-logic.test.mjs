@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   acceptSharedTabSelection, adoptLegacySharedInstance, canvasPointToPage, consumeSharedNavigationBudget, createSharedOpenGate,
   containedFrameRect, hasSharedTabV2Capability, mayEnterSharedPath,
-  needsSharedDeleteConfirmation, presentationSharedTabs, sharedTabSelection, stablePresentationKeys,
+  needsSharedDeleteConfirmation, orderedSharedTabs, presentationSharedTabs, sharedTabSelection,
   sharedCloseTargets, sharedDeleteBatches,
   tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs,
 } from '../src/components/sharedTabLogic.mjs';
@@ -44,11 +44,10 @@ test('a claimed local tab keeps one stable presentation until the shared list ca
   assert.equal(authoritative[0].presentationKey, 'mac:window-2');
   assert.equal(authoritative[0].optimistic, undefined);
 });
-test('shared adoption keeps the already-presented chip order', () => {
-  const before = ['mac:source', 'mac:background'];
-  const sharedFirstBase = ['mac:background', 'mac:source'];
-  assert.deepEqual(stablePresentationKeys(sharedFirstBase, before), before);
-  assert.deepEqual(stablePresentationKeys(['remote:new', ...sharedFirstBase], before), ['remote:new', ...before]);
+test('shared presentation follows one authoritative order on every device', () => {
+  const rows = ['a', 'b', 'c'].map(shared_tab_id => ({ shared_tab_id }));
+  assert.deepEqual(orderedSharedTabs(rows, ['c', 'a', 'b']).map(row => row.shared_tab_id), ['c', 'a', 'b']);
+  assert.deepEqual(orderedSharedTabs(rows, null).map(row => row.shared_tab_id), ['a', 'b', 'c']);
 });
 test('same lifecycle request is single-flight while distinct explicit new actions remain possible', async () => {
   const gate = createSharedOpenGate();

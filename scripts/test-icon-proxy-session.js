@@ -11,6 +11,10 @@ app.whenReady().then(async()=>{
   requests.push(req.url);
   const u=new URL(req.url);
   if(u.pathname==='/redirect'){res.writeHead(302,{location:'http://icon-assets.invalid/black.svg'});res.end();return;}
+  if(u.pathname==='/bad-redirect'){res.writeHead(302,{location:'file:///tmp/not-an-icon'});res.end();return;}
+  if(u.pathname==='/loop'){res.writeHead(302,{location:'http://icon-assets.invalid/loop'});res.end();return;}
+  if(u.pathname==='/oversize'){res.setHeader('Content-Type','image/png');res.end(Buffer.alloc(1024*1024+1));return;}
+  if(u.pathname==='/wrong-mime'){res.setHeader('Content-Type','application/octet-stream');res.end('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32"/></svg>');return;}
   if(u.pathname==='/broken'){res.writeHead(500);res.end('internal diagnostic must not render');return;}
   if(u.pathname.endsWith('.svg')){
    res.setHeader('Content-Type','image/svg+xml');
@@ -35,8 +39,16 @@ app.whenReady().then(async()=>{
  assert.equal(comparison[0].status,200);assert.ok(comparison[1].error);assert.ok(comparison[2].error);
  const {iconAsset,rememberVariants,clearAssetCache}=require('../main/siteIconAssets');
  assert.ok((await iconAsset({url,purpose:'tab'})).candidates[0].data);
- // Electron currently rejects manual redirects; preserve bounded silent fallback.
- assert.equal((await iconAsset({url:'http://icon-assets.invalid/redirect'})).candidates[0].data,null);
+ assert.ok((await iconAsset({url:'http://icon-assets.invalid/redirect'})).candidates[0].data,'bounded redirect follows in the page session');
+ assert.equal((await iconAsset({url:'http://icon-assets.invalid/bad-redirect'})).candidates[0].data,null);
+ assert.equal((await iconAsset({url:'http://icon-assets.invalid/loop'})).candidates[0].data,null);
+ assert.equal((await iconAsset({url:'http://icon-assets.invalid/oversize'})).candidates[0].data,null);
+ assert.ok((await iconAsset({url:'http://icon-assets.invalid/wrong-mime'})).candidates[0].data,'trusted image signature survives a wrong MIME');
+ const inlineSvg='data:image/svg+xml;base64,'+Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10"/></svg>').toString('base64');
+ assert.equal((await iconAsset({url:inlineSvg,purpose:'tab'})).candidates[0].data,inlineSvg);
+ assert.deepEqual(await require('../main/tabFavicons').rankedFavicons(page.webContents,[inlineSvg]),[inlineSvg]);
+ assert.equal(await iconAsset({url:'data:text/html;base64,PGgxPm5vPC9oMT4='}),null);
+ assert.equal(await iconAsset({url:'data:image/svg+xml,<svg/>'}),null);
  rememberVariants('http://icon-page.invalid/',[url],['http://icon-assets.invalid/white.svg'],'dark');
  const variant=await iconAsset({url,pageUrl:'http://icon-page.invalid/',dark:true});
  assert.equal(variant.candidates[0].url,'http://icon-assets.invalid/white.svg');assert.ok(variant.candidates.every(x=>x.data));
