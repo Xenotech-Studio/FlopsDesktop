@@ -343,6 +343,18 @@ def _quota_envelope(**overrides):
         "Model A — weekly window: 82% remaining\nModel A — 5 hours | 14% remaining\n"
         "Model B (weekly) 100% remaining\nModel B (5-hour) 0% remaining"
     )), "", "usage_succeeded", "authenticated"),
+    # Windows reported two weekly and two spelled-out hourly rows with no heading.
+    # Labels, values and punctuation below are fixture data.
+    (0, _quota_envelope(response=(
+        "Model A (Weekly) 82% remaining\nModel A (Five-hour) 14% remaining\n"
+        "Model B (Weekly) 100% remaining\nModel B (Five hour) 0% remaining"
+    )), "", "usage_succeeded", "authenticated"),
+    (0, _quota_envelope(response="Model A (Five-hour) 101% remaining"),
+     "", "invalid_reply", "unknown"),
+    (0, _quota_envelope(response="Model A (Five-hour) 25%"),
+     "", "invalid_reply", "unknown"),
+    (0, _quota_envelope(response="Model A (Twenty-five-hour) 25% remaining"),
+     "", "invalid_reply", "unknown"),
     (0, _quota_envelope(response="Model A (weekly) 25% remaining\nModel B (5-hour) 101% remaining"),
      "", "invalid_reply", "unknown"),
 ])

@@ -43,7 +43,10 @@ _QUOTA_HEADING = re.compile(
 _PERCENT = r"(?<![\w.+-])(?:100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*%"
 _QUOTA_VALUE = re.compile(_PERCENT)
 _QUOTA_FIELD = re.compile(r"(?i)\b(?:quota(?: remaining)?|5[ -]?(?:h|hours?)|weekly)\s*[:=]\s*" + _PERCENT)
-_QUOTA_WINDOW = re.compile(r"(?i)\b(?:weekly|[0-9]+[ -]?(?:h|hours?))\b")
+_QUOTA_WINDOW = re.compile(
+    r"(?i)\b(?:weekly|[0-9]+[ -]?(?:h|hours?))\b"
+    r"|(?<![\w\-\u2010\u2011])five[ \t\u2010\u2011-]hours?\b",
+)
 _REMAINING = re.compile(_PERCENT + r"\s+remaining\b|\bremaining\s*[:=]?\s*" + _PERCENT, re.I)
 _QUOTA_FAILURE = re.compile(
     rb"\b(?:failed to (?:fetch|refresh|retrieve)|error (?:fetching|refreshing|retrieving))"
