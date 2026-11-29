@@ -54,7 +54,7 @@ async function runAll() {
  * 在受控沙箱里加载一个主进程模块，把 `electron` 换成桩。
  * main/runtime.js 顶层 require("electron")，测试环境里没有。
  */
-function loadMainModule(relPath, electronStub) {
+function loadMainModule(relPath, electronStub, overrides = {}) {
   const abs = path.join(ROOT, relPath);
   const src = fs.readFileSync(abs, "utf8");
   const m = new Module(abs, null);
@@ -65,6 +65,7 @@ function loadMainModule(relPath, electronStub) {
     if (request === "electron") {
       return electronStub;
     }
+    if (parent === m && Object.hasOwn(overrides, request)) return overrides[request];
     return originalLoad.call(this, request, parent, isMain);
   };
   try {
@@ -170,7 +171,12 @@ function freePort() {
   });
 }
 
-const coreProcess = require(path.join(ROOT, "main/coreProcess.js"));
+const fixtureHome = fs.mkdtempSync(path.join(os.tmpdir(), "flops-core-process-"));
+process.on("exit", () => fs.rmSync(fixtureHome, { recursive: true, force: true }));
+const coreProcess = loadMainModule("main/coreProcess.js", {}, {
+  os: { ...os, homedir: () => fixtureHome },
+});
+const runtimeStubs = { "./coreProcess": coreProcess, "./browserView": { getBridgeInfo: () => null } };
 
 // ── 定位 ──────────────────────────────────────────────────────────────────
 test("findListenerPidsOnPort：能按端口找到监听进程（与进程名无关）", async () => {
@@ -340,7 +346,7 @@ function loadRuntimeOnPort(port) {
     return loadMainModule("main/runtime.js", {
       app: { isPackaged: false, getPath: () => os.tmpdir() },
       BrowserWindow: { getAllWindows: () => [] },
-    });
+    }, runtimeStubs);
   } finally {
     if (prev === undefined) {
       delete process.env.FLOPS_RUNTIME_URL;
@@ -363,6 +369,8 @@ test("stopCoreServiceFromUi：core 配合时走协作式，不强杀", async () 
     // 定位必须发生在关停之前，否则事后无从知道关掉的是谁
     assert.ok(result.targets.length > 0, "必须报出关掉的是哪个实例");
     assert.match(result.targets[0], /命令行/, "应翻出 launcher（假 core 自报 cli）");
+    assert.strictEqual(await waitForChildExit(child), true);
+    assert.strictEqual((await runtime.requestRuntimeStatusOnly()).details_state, "offline");
   } finally {
     if (pidAliveRaw(child.pid)) child.kill("SIGKILL");
   }
@@ -428,11 +436,59 @@ test("stopCoreServiceFromUi：停止后自动重启被闸门挡住，显式启�
   }
 });
 
+test("runtime status distinguishes slow details, unresponsive health and a stopped listener", async () => {
+  let details = "slow";
+  let health = true;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/health") {
+      if (health) res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    assert.strictEqual(req.url, "/core/runtime/info?capabilities=background");
+    if (details === "slow") return;
+    if (details === "failed") {
+      res.writeHead(503);
+      res.end("{}");
+      return;
+    }
+    res.end(JSON.stringify({ ok: true, runtime_up: true, executor: { connection_state: details } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const runtime = loadRuntimeOnPort(port);
+  try {
+    assert.deepStrictEqual(await runtime.requestRuntimeStatusOnly(),
+      { ok: false, runtime_up: true, details_state: "retrying" });
+    details = "connected";
+    assert.strictEqual((await runtime.requestRuntimeStatusOnly()).details_state, "current");
+    details = "reconnecting";
+    const reconnecting = await runtime.requestRuntimeStatusOnly();
+    assert.strictEqual(reconnecting.runtime_up, true);
+    assert.strictEqual(reconnecting.executor.connection_state, "reconnecting");
+    details = "failed";
+    health = false;
+    assert.deepStrictEqual(await runtime.requestRuntimeStatusOnly(),
+      { ok: false, runtime_up: null, details_state: "unknown" });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  fs.mkdirSync(path.dirname(coreProcess.RUNTIME_LOCK_FILE), { recursive: true });
+  fs.writeFileSync(coreProcess.RUNTIME_LOCK_FILE, JSON.stringify({ pid: process.pid, port }));
+  try {
+    assert.deepStrictEqual(await runtime.requestRuntimeStatusOnly(),
+      { ok: false, runtime_up: null, details_state: "unknown" });
+  } finally {
+    fs.unlinkSync(coreProcess.RUNTIME_LOCK_FILE);
+  }
+  assert.deepStrictEqual(await runtime.requestRuntimeStatusOnly(),
+    { ok: false, runtime_up: false, details_state: "offline" });
+});
+
 test("runtime.js：getRuntimePort 从 base url 解析端口", () => {
   const runtime = loadMainModule("main/runtime.js", {
     app: { isPackaged: false, getPath: () => os.tmpdir() },
     BrowserWindow: { getAllWindows: () => [] },
-  });
+  }, runtimeStubs);
   assert.strictEqual(runtime.getRuntimePort(), 18300);
 });
 

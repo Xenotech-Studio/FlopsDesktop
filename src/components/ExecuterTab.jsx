@@ -24,6 +24,7 @@ function executorRegistrationIsFatal(err) {
 function deriveExecutorCardState(p) {
   const {
     runtimeUp,
+    detailsState,
     runtimeCtlLoading,
     execReg,
     executorLastError,
@@ -33,7 +34,9 @@ function deriveExecutorCardState(p) {
   const lastErr = String(executorLastError ?? "").trim();
 
   if (runtimeCtlLoading) return "waiting";
+  if (detailsState === "offline") return "offline";
   if (ctrlErr) return "error";
+  if (detailsState === "retrying" || detailsState === "unknown") return "waiting";
   if (!runtimeUp) return "offline";
   if (execReg) return "ready";
   if (lastErr && executorRegistrationIsFatal(lastErr)) return "error";
@@ -147,7 +150,14 @@ export default function ExecuterTab({
 
   const deviceId = runtimeInfo?.device?.device_id ? String(runtimeInfo.device.device_id) : "";
   const coreVer = runtimeInfo?.core_version ? String(runtimeInfo.core_version) : "";
-  const execReg = Boolean(runtimeInfo?.executor?.registered);
+  const detailsState = runtimeInfo?.details_state ?? (runtimeInfo ? "current" : "unknown");
+  const detailsPending = detailsState === "retrying" || detailsState === "unknown";
+  const connectionState = runtimeInfo?.executor?.connection_state;
+  const execReg = Boolean(runtimeInfo?.executor?.registered) && (!connectionState || connectionState === "connected");
+  const coreStatusText = detailsState === "retrying" ? "运行中（详情重试中）"
+    : detailsState === "unknown" ? "状态未知（等待重试）"
+    : runtimeUp ? "运行中" : "未运行";
+  const capabilitiesCheckedAt = runtimeInfo?.executor_capabilities_checked_at;
   const executorLastError = runtimeInfo?.executor?.last_error ?? null;
   const caps = Array.isArray(runtimeInfo?.executor_capabilities) ? runtimeInfo.executor_capabilities : [];
   const hasCursor = caps.includes("executor.cursor.agent");
@@ -164,15 +174,17 @@ export default function ExecuterTab({
     () =>
       deriveExecutorCardState({
         runtimeUp,
+        detailsState,
         runtimeCtlLoading,
         execReg,
         executorLastError,
         runtimeControlError,
       }),
-    [runtimeUp, runtimeCtlLoading, execReg, executorLastError, runtimeControlError],
+    [runtimeUp, detailsState, runtimeCtlLoading, execReg, executorLastError, runtimeControlError],
   );
 
   const executorTooltipValue = useMemo(() => {
+    if (detailsPending) return "等待刷新，连接状态待确认";
     if (!runtimeUp) return "—（Core 未运行时不上报）";
     if (execReg) return "Core ↔ 服务器已连接（已注册）";
     if (executorLastError && executorRegistrationIsFatal(executorLastError)) {
@@ -181,7 +193,7 @@ export default function ExecuterTab({
     if (runtimeInfo?.executor?.connection_state === "reconnecting") return `Core ↔ 服务器已断开（重连中，${runtimeInfo.executor.retry_in_seconds || 1}s 后重试）`;
     if (executorLastError) return `Core ↔ 服务器未连接 · ${String(executorLastError)}`;
     return "待注册（连接中…）";
-  }, [runtimeUp, execReg, executorLastError, runtimeInfo?.executor?.connection_state, runtimeInfo?.executor?.retry_in_seconds]);
+  }, [detailsPending, runtimeUp, execReg, executorLastError, runtimeInfo?.executor?.connection_state, runtimeInfo?.executor?.retry_in_seconds]);
 
   const dash = "--";
 
@@ -189,11 +201,12 @@ export default function ExecuterTab({
 
   const dotAriaLabel = useMemo(() => {
     const suffix = "点击可立即刷新 Core 状态";
+    if (detailsPending) return `${coreStatusText}；${suffix}`;
     if (cardState === "ready") return `就绪：Core 已运行且 Executor 已注册；${suffix}`;
     if (cardState === "waiting") return `请稍候：Core 启动中或 Executor 就绪中；${suffix}`;
     if (cardState === "error") return `异常：无法继续，请查看悬停详情；${suffix}`;
     return `Core 未运行；${suffix}`;
-  }, [cardState]);
+  }, [cardState, coreStatusText, detailsPending]);
 
   const [deviceIdCopyTip, setDeviceIdCopyTip] = useState(null);
   const deviceIdCopyTimerRef = useRef(null);
@@ -414,7 +427,7 @@ export default function ExecuterTab({
                 {coreVer ? (
                   <div className="executor-core-version-row" aria-label="Flops Core 版本">
                     <span className="executor-core-version-label">Flops Core</span>
-                    <span className="executor-core-version-value">{coreVer}</span>
+                    <span className="executor-core-version-value">{coreVer}{detailsPending ? "（上次）" : ""}</span>
                   </div>
                 ) : null}
                 <div className="executor-core-card-meta">
@@ -462,7 +475,7 @@ export default function ExecuterTab({
                   <div className="executor-core-status-tooltip-grid">
                     <span className="executor-core-status-tooltip-k">Core</span>
                     <span className="executor-core-status-tooltip-v executor-core-status-tooltip-v--short-status">
-                      {runtimeInfoRefreshing ? dash : runtimeUp ? "运行中" : "未运行"}
+                      {runtimeInfoRefreshing ? dash : coreStatusText}
                     </span>
                     <span className="executor-core-status-tooltip-k">Executor</span>
                     <span className="executor-core-status-tooltip-v">
@@ -472,7 +485,7 @@ export default function ExecuterTab({
                       <>
                         <span className="executor-core-status-tooltip-k">版本</span>
                         <span className="executor-core-status-tooltip-v executor-core-status-tooltip-v--mono executor-core-status-tooltip-v--version-slot">
-                          {runtimeInfoRefreshing ? dash : coreVer}
+                          {runtimeInfoRefreshing ? dash : coreVer + (detailsPending ? "（上次）" : "")}
                         </span>
                       </>
                     )}
@@ -499,7 +512,7 @@ export default function ExecuterTab({
                 className="executor-icon-btn"
                 title="启动 Core"
                 aria-label="启动 Core"
-                disabled={runtimeCtlLoading || runtimeUp}
+                disabled={runtimeCtlLoading || runtimeUp || detailsState === "unknown"}
                 onClick={() => void onRuntimeStart?.()}
               >
                 <Play size={16} strokeWidth={2} />
@@ -509,7 +522,7 @@ export default function ExecuterTab({
                 className="executor-icon-btn"
                 title="重启 Core"
                 aria-label="重启 Core"
-                disabled={runtimeCtlLoading || !runtimeUp}
+                disabled={runtimeCtlLoading || (!runtimeUp && detailsState !== "unknown")}
                 onClick={() => void onRuntimeRestart?.()}
               >
                 <RotateCw size={16} strokeWidth={2} />
@@ -519,7 +532,7 @@ export default function ExecuterTab({
                 className="executor-icon-btn"
                 title="停止 Core"
                 aria-label="停止 Core"
-                disabled={runtimeCtlLoading || !runtimeUp}
+                disabled={runtimeCtlLoading || (!runtimeUp && detailsState !== "unknown")}
                 onClick={() => void onRuntimeStop?.()}
               >
                 <Square size={16} strokeWidth={2} />
@@ -539,8 +552,13 @@ export default function ExecuterTab({
               </span>
             ))}
           </div>
+          {capabilitiesCheckedAt ? (
+            <p className="executor-hint-line">上次能力检测：{new Date(capabilitiesCheckedAt * 1000).toLocaleTimeString()}</p>
+          ) : detailsPending ? (
+            <p className="executor-hint-line">上次检测到的能力</p>
+          ) : null}
           <p className={`executor-hint-line${hasCursor ? "" : " executor-hint-line--warn"}`}>
-            Cursor Agent：{hasCursor ? "可用「技能中使用 Cursor CLI」类路径" : "未检测到 Cursor CLI"}
+            Cursor Agent：{hasCursor ? "检测到 Cursor CLI" : "未检测到 Cursor CLI"}
           </p>
         </section>
       ) : runtimeUp ? (

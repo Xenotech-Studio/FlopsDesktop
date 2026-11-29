@@ -1277,6 +1277,10 @@ class RuntimeService:
         self._claude_sessions = None
         self._claude_sessions_lock = threading.RLock()
         self._executor_lock = threading.Lock()
+        self._status_capabilities_lock = threading.Lock()
+        self._status_capabilities_pending = False
+        self._status_capabilities_snapshot: Dict[str, Any] = {}
+        self._status_capabilities_refresh_after = 0.0
         self._stop_event = threading.Event()
         self._executor_thread: Optional[threading.Thread] = None
         self._active_process_lock = threading.Lock()
@@ -3131,12 +3135,42 @@ class RuntimeService:
 
         return run_python_probe()
 
-    def runtime_info(self) -> Dict[str, Any]:
+    def _refresh_status_capabilities(self) -> None:
+        try:
+            capabilities = self._base_executor_capabilities()
+            with self._status_capabilities_lock:
+                self._status_capabilities_snapshot = {
+                    "executor_capabilities": capabilities,
+                    "executor_capabilities_checked_at": time.time(),
+                }
+        except Exception:
+            pass
+        finally:
+            with self._status_capabilities_lock:
+                self._status_capabilities_refresh_after = time.monotonic() + 8
+                self._status_capabilities_pending = False
+
+    def _status_capabilities(self) -> Dict[str, Any]:
+        with self._status_capabilities_lock:
+            if not self._status_capabilities_pending and time.monotonic() >= self._status_capabilities_refresh_after:
+                self._status_capabilities_pending = True
+                try:
+                    threading.Thread(target=self._refresh_status_capabilities, daemon=True).start()
+                except RuntimeError:
+                    self._status_capabilities_pending = False
+            return dict(self._status_capabilities_snapshot)
+
+    def runtime_info(self, *, background_capabilities: bool = False) -> Dict[str, Any]:
         device = self._device_info()
         with self._executor_lock:
             state = dict(self._executor_state)
         session = self.store.load()
-        capabilities = self._base_executor_capabilities()
+        # Capability detection may start subprocesses (WSL or Claude) and probe Electron.
+        # Desktop polling needs a fresh connection snapshot even while one of these probes is slow.
+        capabilities = (
+            self._status_capabilities() if background_capabilities
+            else {"executor_capabilities": self._base_executor_capabilities()}
+        )
         # 给 CLI 自动 restart core 用:本机正在跑的 executor 后台任务数。
         # CLI 检测到 cli 自带 expected_core_version != 当前 core_version 时,只在这个
         # 数为 0 才自动 restart;否则警告等用户先停任务,避免误杀长跑进程。
@@ -3153,7 +3187,7 @@ class RuntimeService:
             "device": device,
             "has_session": session is not None,
             "executor": state,
-            "executor_capabilities": capabilities,
+            **capabilities,
             "executor_running_tasks_count": executor_running_tasks_count,
         }
         # 仅读 python_core/version.txt（忽略启动方注入的环境变量）

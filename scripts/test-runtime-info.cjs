@@ -48,3 +48,41 @@ for (const [registered, error, expected] of [[true, null, 'ready'], [false, 'ser
 }
 assert.ok(settingsSource.includes('Core ↔ 服务器已断开（重连中'));
 console.log('executor settings: local core up does not hide upstream disconnect; retry state propagated');
+
+async function testStatusRefresh() {
+  const store = createStore();
+  const ready = { ok: true, runtime_up: true, details_state: 'current', executor: { registered: true } };
+  const retry = { ok: false, runtime_up: true, details_state: 'retrying' };
+  const offline = { ok: false, runtime_up: false, details_state: 'offline' };
+  await store.refresh(() => ready);
+  await store.refresh(() => retry);
+  const retrying = store.getSnapshot();
+  assert.equal(retrying.executor.registered, true);
+  assert.equal(cardState({ runtimeUp: true, detailsState: retrying.details_state, execReg: true }), 'waiting');
+  await store.refresh(() => ({ runtime_up: null, details_state: 'unknown' }));
+  assert.equal(store.getSummary().runtime_up, null);
+  assert.equal(cardState({ runtimeUp: null, detailsState: 'unknown' }), 'waiting');
+  await store.refresh(() => ready);
+  assert.equal(cardState({ runtimeUp: true, detailsState: store.getSnapshot().details_state, execReg: true }), 'ready');
+
+  let complete;
+  const old = store.refresh(() => new Promise(resolve => { complete = resolve; }));
+  await store.refresh(() => offline);
+  complete(ready);
+  await old;
+  assert.equal(store.getSnapshot(), offline);
+  assert.equal(cardState({ runtimeUp: false, detailsState: 'offline', runtimeControlError: 'previous error' }), 'offline');
+  await store.refresh(() => retry);
+  assert.equal(store.getSnapshot().executor, undefined);
+
+  const oldFailure = store.refresh(() => new Promise(resolve => { complete = resolve; }));
+  await store.refresh(() => ready);
+  complete(retry);
+  await oldFailure;
+  assert.equal(store.getSnapshot(), ready);
+}
+
+testStatusRefresh().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

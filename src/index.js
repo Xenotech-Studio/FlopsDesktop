@@ -233,7 +233,6 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [runtimeInfoStore] = useState(createRuntimeInfoStore);
   const runtimeInfo = useSyncExternalStore(runtimeInfoStore.subscribe, runtimeInfoStore.getSummary);
-  const setRuntimeInfo = runtimeInfoStore.setSnapshot;
   /** 手动拉取 runtimeInfo（如 Executor 点击状态圆点时）期间的 UI 占位与 loading */
   const [runtimeInfoRefreshing, setRuntimeInfoRefreshing] = useState(false);
   const [runtimeCtlLoading, setRuntimeCtlLoading] = useState(false);
@@ -596,19 +595,7 @@ function App() {
     return effectiveSelectedModel || fallbackModelName;
   }, [effectiveModelOptions, effectiveSelectedModel, fallbackModelName]);
 
-  const runtimeUp = useMemo(() => {
-    if (!runtimeInfo) {
-      return false;
-    }
-    if (typeof runtimeInfo.runtime_up === "boolean") {
-      return runtimeInfo.runtime_up;
-    }
-    // Backward compatibility: older runtime info payloads may only expose `ok`.
-    if (typeof runtimeInfo.ok === "boolean") {
-      return runtimeInfo.ok;
-    }
-    return false;
-  }, [runtimeInfo]);
+  const runtimeUp = runtimeInfo ? runtimeInfo.runtime_up : false;
 
   const changelogByVersion = useMemo(() => {
     const map = {};
@@ -1658,12 +1645,10 @@ function App() {
       .catch((e) => setError(e.message || String(e)));
 
     if (typeof coreApi.runtimeInfo === "function") {
-      coreApi
-        .runtimeInfo()
-        .then((res) => setRuntimeInfo(res))
+      runtimeInfoStore.refresh(() => coreApi.runtimeInfo())
         .catch((e) => setError(e.message || String(e)));
       const timer = setInterval(() => {
-        coreApi.runtimeInfo().then((res) => setRuntimeInfo(res)).catch(() => {});
+        runtimeInfoStore.refresh(() => coreApi.runtimeInfo()).catch(() => {});
       }, RUNTIME_INFO_POLL_INTERVAL_MS);
       return () => clearInterval(timer);
     }
@@ -1943,10 +1928,7 @@ function App() {
       } catch {}
       setPassword("");
       setConversationId("");
-      if (typeof coreApi.runtimeInfo === "function") {
-        const info = await coreApi.runtimeInfo();
-        setRuntimeInfo(info);
-      }
+      await refreshRuntimeInfo();
     } catch (e) {
       setError(loginErrorMessage(e));
     } finally {
@@ -2100,8 +2082,7 @@ function App() {
     }
     if (trackLoading) setRuntimeInfoRefreshing(true);
     try {
-      const info = await coreApi.runtimeInfo();
-      setRuntimeInfo(info);
+      await runtimeInfoStore.refresh(() => coreApi.runtimeInfo());
     } finally {
       if (trackLoading) setRuntimeInfoRefreshing(false);
     }
@@ -2126,10 +2107,7 @@ function App() {
         allow_paths_outside_workspace: allowOutside,
       });
       setExecutorConfigState(res);
-      if (typeof coreApi.runtimeInfo === "function") {
-        const info = await coreApi.runtimeInfo();
-        setRuntimeInfo(info);
-      }
+      await refreshRuntimeInfo();
     } catch (e) {
       setExecutorConfigSaveError(e?.message || String(e));
     } finally {
@@ -2161,10 +2139,7 @@ function App() {
     try {
       const res = await coreApi.setExecutorConfig({ device_name: next });
       setExecutorConfigState(res);
-      if (typeof coreApi.runtimeInfo === "function") {
-        const info = await coreApi.runtimeInfo();
-        setRuntimeInfo(info);
-      }
+      await refreshRuntimeInfo();
     } catch (e) {
       setExecutorConfigSaveError(e?.message || String(e));
       throw e;

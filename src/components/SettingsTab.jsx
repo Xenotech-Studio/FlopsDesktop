@@ -2130,7 +2130,7 @@ export default function SettingsTab({
                       ) : null}
                       {runtimeInfo?.core_version ? (
                         <p className="conversation-meta version-core-meta">
-                          当前运行 Core：v{runtimeInfo.core_version}
+                          {["retrying", "unknown"].includes(runtimeInfo.details_state) ? "上次读取的 Core 版本" : "当前运行 Core"}：v{runtimeInfo.core_version}
                         </p>
                       ) : null}
                       {bundledManifest?.core_changelog_entry?.changes?.length ? (

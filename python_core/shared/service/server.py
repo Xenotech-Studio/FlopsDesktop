@@ -182,7 +182,9 @@ def build_handler(
                     _json_response(self, 200, service.get_model_config())
                     return
                 if path == "/core/runtime/info":
-                    _json_response(self, 200, service.runtime_info())
+                    background = urllib.parse.parse_qs(parsed_url.query).get("capabilities") == ["background"]
+                    info = service.runtime_info(background_capabilities=True) if background else service.runtime_info()
+                    _json_response(self, 200, info)
                     return
                 if path == "/core/drive/ls":
                     qs = urllib.parse.parse_qs(parsed_url.query or "")

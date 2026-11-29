@@ -8,7 +8,7 @@ function summarize(info) {
   ].find((value) => typeof value === "string" && value.trim());
   return {
     model: model?.trim() || "current-backend-model",
-    runtime_up: typeof info.runtime_up === "boolean" ? info.runtime_up : info.ok === true,
+    runtime_up: info.runtime_up === undefined ? info.ok === true : info.runtime_up,
     device: { workspace_root: info.device?.workspace_root },
   };
 }
@@ -17,24 +17,42 @@ export function createRuntimeInfoStore() {
   let snapshot = null;
   let summary = null;
   const listeners = new Set();
+  let requested = 0;
+  let applied = 0;
+  let lastDetails = null;
   return {
+    async refresh(load) {
+      const request = ++requested;
+      const next = await load();
+      if (request < applied) return;
+      applied = request;
+      if (next.details_state === "current") lastDetails = next;
+      if (next.details_state === "offline") lastDetails = null;
+      setSnapshot(
+        next.details_state === "retrying" || next.details_state === "unknown"
+          ? { ...lastDetails, ...next }
+          : next,
+      );
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
     getSnapshot: () => snapshot,
     getSummary: () => summary,
-    setSnapshot(next) {
-      if (Object.is(snapshot, next)) return;
-      snapshot = next;
-      const candidate = summarize(next);
-      if (
-        (summary === null) !== (candidate === null) ||
-        summary?.model !== candidate?.model ||
-        summary?.runtime_up !== candidate?.runtime_up ||
-        summary?.device.workspace_root !== candidate?.device.workspace_root
-      ) summary = candidate;
-      for (const listener of listeners) listener();
-    },
+    setSnapshot,
   };
+
+  function setSnapshot(next) {
+    if (Object.is(snapshot, next)) return;
+    snapshot = next;
+    const candidate = summarize(next);
+    if (
+      (summary === null) !== (candidate === null) ||
+      summary?.model !== candidate?.model ||
+      summary?.runtime_up !== candidate?.runtime_up ||
+      summary?.device.workspace_root !== candidate?.device.workspace_root
+    ) summary = candidate;
+    for (const listener of listeners) listener();
+  }
 }

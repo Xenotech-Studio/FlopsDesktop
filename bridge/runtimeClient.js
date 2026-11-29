@@ -108,17 +108,18 @@ async function requestRuntime(path, options = {}) {
  * 停止方据此认出"端口上这个 core 是谁起的"；旧版只回 {ok:true}。
  * 不通返回 null（不抛）。
  */
-async function fetchRuntimeHealth(timeoutMs = HEALTH_TIMEOUT_MS) {
+async function probeRuntimeHealth(timeoutMs = HEALTH_TIMEOUT_MS) {
   try {
     const response = await fetchWithTimeout(`${RUNTIME_BASE_URL}/health`, {}, timeoutMs);
-    if (!response.ok) {
-      return null;
-    }
-    const payload = await response.json().catch(() => ({}));
-    return payload && typeof payload === "object" ? payload : { ok: true };
-  } catch (_error) {
-    return null;
+    const health = response.ok ? await response.json() : null;
+    return { health: health?.ok === true ? health : null, refused: false };
+  } catch (error) {
+    return { health: null, refused: error?.code === "ECONNREFUSED" };
   }
+}
+
+async function fetchRuntimeHealth(timeoutMs = HEALTH_TIMEOUT_MS) {
+  return (await probeRuntimeHealth(timeoutMs)).health;
 }
 
 async function waitForRuntimeReady(maxRetries = 20, delayMs = 200) {
@@ -137,5 +138,6 @@ module.exports = {
   HEALTH_TIMEOUT_MS,
   requestRuntime,
   fetchRuntimeHealth,
+  probeRuntimeHealth,
   waitForRuntimeReady,
 };

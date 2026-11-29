@@ -6,6 +6,7 @@ const {
   RUNTIME_BASE_URL,
   requestRuntime,
   fetchRuntimeHealth,
+  probeRuntimeHealth,
   waitForRuntimeReady,
 } = require("../bridge/runtimeClient");
 const coreProcess = require("./coreProcess");
@@ -562,21 +563,31 @@ async function requestRuntimeWithAutoStart(pathname, init) {
 
 async function requestRuntimeStatusOnly() {
   try {
-    // 状态轮询每 2s 一次，必须快速失败：默认超时会让整条指示灯链路卡在一个死 core 上
-    return await requestRuntime("/core/runtime/info", { timeoutMs: 5000 });
-  } catch (_error) {
-    return {
-      ok: false,
-      runtime_up: false,
-      has_session: false,
-      executor: {
-        registered: false,
-        last_success_at: null,
-        last_attempt_at: null,
-        last_error: "runtime_unreachable",
-      },
-    };
+    const info = await requestRuntime("/core/runtime/info?capabilities=background", { timeoutMs: 5000 });
+    if (info.ok === true && info.runtime_up !== false) {
+      return { ...info, runtime_up: true, details_state: "current" };
+    }
+  } catch {
+    // A failed detail request says nothing about the local Core process.
   }
+  const { health, refused } = await probeRuntimeHealth();
+  if (health) {
+    return { ok: false, runtime_up: true, details_state: "retrying" };
+  }
+  if (refused) {
+    const lock = coreProcess.readCoreLockFile();
+    if (!lock || (lock.port != null && lock.port !== getRuntimePort())) {
+      return { ok: false, runtime_up: false, details_state: "offline" };
+    }
+    try {
+      process.kill(lock.pid, 0);
+    } catch (error) {
+      if (error?.code === "ESRCH") {
+        return { ok: false, runtime_up: false, details_state: "offline" };
+      }
+    }
+  }
+  return { ok: false, runtime_up: null, details_state: "unknown" };
 }
 
 async function stopRuntimeGracefully() {
