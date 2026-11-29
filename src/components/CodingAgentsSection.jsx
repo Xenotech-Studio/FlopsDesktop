@@ -43,7 +43,8 @@ const loginCommands = { codex: "codex login", claude: "claude", cursor: "cursor-
 
 const loginStatusLabels = {
   checking: "正在检查 AGY 登录状态…",
-  logged_out: "AGY 未登录。",
+  logged_out: "AGY 需要登录。",
+  authenticated: "AGY 当前认证可用（额度查询成功）。",
   session_available: "AGY 可访问会话，登录有效性未验证。",
   unknown: "无法确认 AGY 登录状态。",
 };
@@ -59,6 +60,9 @@ const loginReasonLabels = {
   transport_error: "与 AGY 检查进程通信失败。",
   rpc_error: "AGY 返回了协议错误。",
   invalid_reply: "AGY 返回了无法识别的结果。",
+  usage_error: "AGY 额度查询失败，无法确认认证状态。",
+  usage_build_unsupported: "当前 AGY 版本尚未验证额度检查。",
+  unexpected_model_activity: "AGY 结果包含会话或模型用量，无法用于认证检查。",
   output_limit: "AGY 响应超过检查大小限制。",
   diagnostics_unavailable: "无法核实 AGY 的认证提示。",
   unsupported_executable: "当前 AGY 启动方式不支持后台检查。",
@@ -73,6 +77,8 @@ const loginReasonLabels = {
 
 const loginStageLabels = {
   launch: "启动",
+  version: "检查版本",
+  usage: "查询额度",
   initialize: "握手",
   session_list: "查询会话列表",
 };
@@ -80,6 +86,7 @@ const loginStageLabels = {
 function readLoginStatus(value) {
   let state = "unknown";
   if (value?.state === "logged_out") state = "logged_out";
+  if (value?.state === "authenticated" && value.reason === "usage_succeeded") state = "authenticated";
   if (value?.state === "unknown" && value.reason === "session_list_succeeded") state = "session_available";
   let reason = state === "unknown" && Object.hasOwn(loginReasonLabels, value?.reason)
     ? loginReasonLabels[value.reason]
@@ -358,7 +365,7 @@ function CodingAgentRow({ api, item }) {
             </button>}
             <button type="button" className="coding-agent-button coding-agent-secondary" disabled={loading || saving}
               onClick={() => { setStatus(""); setRefresh(value => value + 1); }}>刷新配置</button>
-            {isAgy && ["unknown", "session_available"].includes(loginStatus.state) &&
+            {isAgy && ["unknown", "session_available", "authenticated"].includes(loginStatus.state) &&
               <button type="button" className="coding-agent-button coding-agent-secondary"
                 disabled={saving} onClick={() => void checkLogin()}>重查登录状态</button>}
             {supportsLogin && loginStatus.state !== "checking" &&

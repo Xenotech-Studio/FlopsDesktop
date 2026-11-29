@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 
 from . import agy_cli, claude_cli, codex_cli, cursor_cli
-from .agy_auth_status import check_agy_auth
+from .agy_auth_status import check_agy_auth, check_agy_usage
 from .agy_login import AgyLogin
 from .agy_proxy import AgyProxyConfigError, child_env as agy_child_env
 from .coding_agent_install import AGENTS, _run_install
@@ -281,7 +281,8 @@ class CodingAgents:
             revision = self.settings.read("agy").revision
             identity = _identity(self.session_loader())
             env, _ = self._agy_launch()
-            status = check_agy_auth(executable, env, cancelled)
+            probe = check_agy_usage if windows else check_agy_auth
+            status = probe(executable, env, cancelled)
             if cancelled.is_set():
                 return {**status, "state": "unknown", "reason": "cancelled"}
             if (revision != self.settings.read("agy").revision

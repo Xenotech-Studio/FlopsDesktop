@@ -579,28 +579,53 @@ def test_agy_login_status_uses_saved_route_and_rechecks(settings, monkeypatch):
     assert credentials.read_bytes() == before
     assert snapshot.path.read_bytes() == data
 
-def test_windows_agy_login_status_uses_saved_route_and_limits_probes(settings, monkeypatch):
+@pytest.mark.parametrize("mode, expected_url", [
+    ("direct", None), ("local", "http://127.0.0.1:8642"), ("member", "http://127.0.0.1:18042"),
+])
+def test_windows_agy_login_status_uses_saved_route_and_limits_probes(settings, monkeypatch, mode, expected_url):
     service = coding_agents.CodingAgents(lambda: [], lambda: None)
     service.settings = settings
     snapshot = settings.read("agy")
-    settings.save("agy", "local", "http://127.0.0.1:8642", snapshot.revision, replace_existing=True)
+    settings.save("agy", mode, expected_url if mode == "local" else None, snapshot.revision)
     proxy_file = snapshot.path.read_bytes()
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("HTTPS_PROXY", "http://ambient.invalid")
     monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: sys.executable))
+
+    def bridge(agent):
+        assert mode == "member" and agent == "agy"
+        return 18042
+
+    monkeypatch.setattr(service, "bridge", bridge)
     calls = []
 
     def check(executable, env, cancelled):
         calls.append(executable)
         assert not cancelled.is_set()
-        assert env["HTTPS_PROXY"] == "http://127.0.0.1:8642"
+        assert env.get("HTTPS_PROXY") == expected_url
         assert service._check_agy_login()["reason"] == "login_busy"
-        return {"state": "logged_out"}
+        return {"state": "authenticated", "reason": "usage_succeeded"}
 
-    monkeypatch.setattr(coding_agents, "check_agy_auth", check)
-    assert service._check_agy_login() == {"state": "logged_out"}
+    monkeypatch.setattr(coding_agents, "check_agy_usage", check)
+    assert service._check_agy_login() == {"state": "authenticated", "reason": "usage_succeeded"}
     assert service._check_agy_login() == {"state": "unknown", "reason": "probe_cooldown"}
     assert calls == [sys.executable]
     assert snapshot.path.read_bytes() == proxy_file
+
+
+def test_windows_agy_status_blocks_before_cli_when_selected_bridge_is_unavailable(settings, monkeypatch):
+    service = coding_agents.CodingAgents(lambda: [], lambda: None)
+    service.settings = settings
+    settings.save("agy", "member", None, settings.read("agy").revision)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: sys.executable))
+    monkeypatch.setattr(coding_agents, "check_agy_usage", pytest.fail)
+
+    def bridge(_agent):
+        raise AgentConfigError("bridge_unavailable", "test")
+
+    monkeypatch.setattr(service, "bridge", bridge)
+    assert service._check_agy_login() == {"state": "unknown", "reason": "proxy_unavailable"}
 
 
 def test_agy_login_status_on_unsupported_platform_does_not_start_cli(settings, monkeypatch):
@@ -630,7 +655,7 @@ def test_windows_agy_login_waits_for_probe_cleanup(settings, monkeypatch):
         assert cleaned.is_set()
         return SimpleNamespace(proxy="direct")
 
-    monkeypatch.setattr(coding_agents, "check_agy_auth", probe)
+    monkeypatch.setattr(coding_agents, "check_agy_usage", probe)
     monkeypatch.setattr(coding_agents, "AgyLogin", login)
     results = []
     thread = threading.Thread(target=lambda: results.append(service._check_agy_login()))

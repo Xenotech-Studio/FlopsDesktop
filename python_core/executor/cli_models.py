@@ -34,11 +34,10 @@ class Session:
     """Bound both time and bytes on pipes (including Windows); reap only our child."""
 
     def __init__(self, argv: list[str], cwd: str, env: dict[str, str], timeout: float,
-                 *, cancelled: threading.Event | None = None, launcher=None, windows_no_profile: bool = False):
+                 *, cancelled: threading.Event | None = None, launcher=None, windows_no_profile: bool = False, stderr=subprocess.DEVNULL):
         self.cancelled = cancelled
         self.deadline = time.monotonic() + timeout
         self.script_path: str | None = None
-        stderr = subprocess.DEVNULL
         if os.name == "nt" and argv[0].lower().endswith((".cmd", ".bat")):
             from .shell_runner import popen_windows_cli_pipes
             self.proc, self.script_path = popen_windows_cli_pipes(argv, cwd, env, stderr=stderr,

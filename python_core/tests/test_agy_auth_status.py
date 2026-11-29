@@ -308,3 +308,121 @@ def test_reports_failed_acp_phase(tmp_path, monkeypatch, phase, reply, outcome):
     assert ("session_list" in details) == (phase == "session_list")
     assert details["process"] == "nonzero_exit"
     assert "private-value" not in str(result)
+
+
+def _quota_envelope(**overrides):
+    import json
+
+    return json.dumps({
+        "status": "SUCCESS",
+        "response": "Model quotas:\nGemini Pro · 5h: 25% remaining\n",
+        "usage": {"total_tokens": 0, "input_tokens": 0, "output_tokens": 0},
+        **overrides,
+    })
+
+
+@pytest.mark.parametrize(("code", "output", "diagnostic", "reason", "state"), [
+    (0, _quota_envelope(), "", "usage_succeeded", "authenticated"),
+    (0, _quota_envelope(response="Gemini Pro — Weekly: 25%"), "", "usage_succeeded", "authenticated"),
+    (0, _quota_envelope(response="Usage unavailable."), "", "invalid_reply", "unknown"),
+    (0, _quota_envelope(usage={}), "", "invalid_reply", "unknown"),
+    (0, _quota_envelope(usage={"total_tokens": 1}), "", "unexpected_model_activity", "unknown"),
+    (0, _quota_envelope(conversation_id="private-session"), "", "unexpected_model_activity", "unknown"),
+    (0, _quota_envelope() + "\n" + _quota_envelope(), "", "invalid_reply", "unknown"),
+    (1, "invalid", "", "process_failed", "unknown"),
+    (1, _quota_envelope(status="ERROR", error="API key private-key invalid"), "", "usage_error", "unknown"),
+    (1, _quota_envelope(status="ERROR", error="proxyconnect: connection refused private-url"), "",
+     "network_failure", "unknown"),
+    (0, _quota_envelope(), "failed to refresh OAuth private-value", "network_failure", "unknown"),
+])
+def test_windows_quota_status(tmp_path, monkeypatch, code, output, diagnostic, reason, state):
+    exe = str(tmp_path / "agy.exe")
+    calls = []
+
+    def command(argv, cwd, env, deadline, cancelled):
+        calls.append(argv)
+        assert Path(cwd).parent == Path(env["TEMP"]) == Path(env["TMP"])
+        assert not list(Path(cwd).iterdir())
+        assert env["USERPROFILE"] == str(tmp_path) and env["HTTPS_PROXY"] == "http://fixture:1234"
+        assert "No_Proxy" not in env
+        assert deadline > 0 and not cancelled.is_set()
+        if argv[1:] == ["--version"]:
+            return 0, "1.5.20\n"
+        assert argv[:-1] == [exe, "-p", "/usage", "--output-format", "json", "--log-file"]
+        Path(argv[-1]).write_text(diagnostic)
+        return code, output
+
+    monkeypatch.setattr(agy_auth_status, "_windows_command", command)
+    monkeypatch.setattr(agy_auth_status, "check_agy_auth", lambda *_, **__: {
+        "state": "unknown", "reason": "session_list_succeeded",
+    })
+    result = agy_auth_status.check_agy_usage(exe, {
+        "USERPROFILE": str(tmp_path), "HTTPS_PROXY": "http://fixture:1234", "No_Proxy": "*",
+    }, Event())
+    assert (result["reason"], result["state"]) == (reason, state)
+    assert result["diagnostics"]["stage"] == "usage"
+    assert "private-" not in str(result) and "25%" not in str(result)
+    assert len(calls) == 2 and not Path(calls[-1][-1]).parent.exists()
+
+
+@pytest.mark.parametrize("reason", ["timeout", "cancelled", "output_limit"])
+def test_windows_quota_transport_failure_never_retries(tmp_path, monkeypatch, reason):
+    commands = iter([(0, "1.5.20")])
+    monkeypatch.setattr(agy_auth_status, "check_agy_auth", pytest.fail)
+
+    def command(*_):
+        try:
+            return next(commands)
+        except StopIteration:
+            raise agy_auth_status.DiscoveryError(reason) from None
+
+    monkeypatch.setattr(agy_auth_status, "_windows_command", command)
+    result = agy_auth_status.check_agy_usage(str(tmp_path / "agy.exe"), {}, Event())
+    assert (result["state"], result["reason"]) == ("unknown", reason)
+
+
+def test_windows_quota_explicit_acp_auth_required(tmp_path, monkeypatch):
+    commands = iter([(0, "1.5.20"), (1, _quota_envelope(status="ERROR", error="no credentials"))])
+    monkeypatch.setattr(agy_auth_status, "_windows_command", lambda *_: next(commands))
+    calls = []
+
+    def acp(exe, env, cancelled, *, timeout):
+        calls.append(exe)
+        assert 0 < timeout <= 5 and not cancelled.is_set()
+        assert env == {"HTTPS_PROXY": "http://fixture:1234"}
+        return {"state": "logged_out", "reason": "auth_required"}
+
+    monkeypatch.setattr(agy_auth_status, "check_agy_auth", acp)
+    exe = str(tmp_path / "agy.exe")
+    result = agy_auth_status.check_agy_usage(exe, {"HTTPS_PROXY": "http://fixture:1234"}, Event())
+    assert (result["state"], result["reason"]) == ("logged_out", "auth_required")
+    assert calls == [exe]
+
+
+def test_windows_unknown_build_does_not_receive_usage_prompt(tmp_path, monkeypatch):
+    def command(argv, *_):
+        assert argv[1:] == ["--version"]
+        return 0, "1.5.19"
+
+    monkeypatch.setattr(agy_auth_status, "_windows_command", command)
+    monkeypatch.setattr(agy_auth_status, "check_agy_auth", pytest.fail)
+    result = agy_auth_status.check_agy_usage(str(tmp_path / "agy.exe"), {}, Event())
+    assert (result["state"], result["reason"]) == ("unknown", "usage_build_unsupported")
+
+
+@windows_job
+def test_windows_quota_job_captures_output_and_closes_input(tmp_path):
+    import time
+
+    source = (
+        "import subprocess, sys; "
+        "assert sys.stdin.buffer.read() == b''; "
+        "assert subprocess.run([sys.executable, '-c', 'print(123)'], stdout=subprocess.PIPE).stdout.strip() == b'123'; "
+        "print('test diagnostic', file=sys.stderr, flush=True); "
+        f"print({_quota_envelope()!r}, flush=True)"
+    )
+    rc, output = agy_auth_status._windows_command(
+        [sys.executable, "-I", "-c", source], str(tmp_path), dict(os.environ), time.monotonic() + 5, Event(),
+    )
+    assert rc == 0 and "test diagnostic" in output
+    assert agy_auth_status._usage_result(output) == ("usage_succeeded", None)

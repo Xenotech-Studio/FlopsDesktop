@@ -262,12 +262,12 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     assert.match(modal().textContent, /正在检查/);
     await act(async () => requests.shift().reject(new Error("private-network-detail")));
     assert.match(modal().textContent, /无法确认 AGY 登录状态/);
-    assert.doesNotMatch(modal().textContent, /private-network-detail|AGY 未登录/);
+    assert.doesNotMatch(modal().textContent, /private-network-detail|AGY 需要登录/);
     assert.equal(button("登录 AGY"), undefined);
 
     await check();
     await resolve({ state: "logged_out", account: "private-account" });
-    assert.match(modal().textContent, /AGY 未登录/);
+    assert.match(modal().textContent, /AGY 需要登录/);
     assert.doesNotMatch(modal().textContent, /private-account/);
     await act(async () => button("登录 AGY").click());
     await act(async () => modal().querySelector("[data-login-finish]").click());
@@ -286,6 +286,14 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     await check();
     await resolve({ state: "unknown", reason: "network_failure" });
     assert.match(modal().textContent, /网络连接错误/);
+    await check();
+    await resolve({ state: "authenticated", reason: "usage_succeeded",
+      diagnostics: { stage: "usage", elapsed_ms: 34, response: "private-quota" } });
+    assert.match(modal().textContent, /AGY 当前认证可用（额度查询成功）/);
+    assert.match(modal().textContent, /查询额度阶段 · 总耗时 34 毫秒/);
+    assert.doesNotMatch(modal().textContent, /private-quota|Google OAuth/);
+    assert.equal(button("登录 AGY"), undefined);
+
     await check();
     await resolve({ state: "unknown", reason: "timeout",
       diagnostics: { stage: "initialize", elapsed_ms: 5000 } });

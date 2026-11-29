@@ -1,4 +1,4 @@
-"""Check the documented ACP authentication error without creating a conversation."""
+"""Bounded AGY quota and ACP authentication checks without model prompts."""
 from __future__ import annotations
 
 import json
@@ -17,7 +17,10 @@ from urllib.parse import urlsplit
 from .cli_models import DiscoveryError, MAX_BYTES, Session
 
 
-_PROXY_FAILURE = re.compile(rb"proxyconnect|proxy authentication required", re.I)
+_PROXY_FAILURE = re.compile(
+    rb"proxyconnect|proxy authentication required|proxy error|proxy server refused|"
+    rb"unable to (?:connect to|tunnel through) (?:the )?proxy", re.I,
+)
 _NETWORK_FAILURE = re.compile(
     rb"connection (?:refused|reset)|"
     rb"no such host|temporary failure in name resolution|network is unreachable|"
@@ -28,6 +31,15 @@ _AUTH_DIAGNOSTIC_FAILURE = re.compile(
     rb"(?:failed|error)[^\r\n]*(?:oauth|token refresh|loadCodeAssist)", re.I,
 )
 _GATE = b"G"
+_WINDOWS_USAGE_VERSION = "1.5.20"
+_WINDOWS_STATUS_TIMEOUT = 12
+_QUOTA_HEADING = re.compile(
+    r"(?im)^[^\w\n]*(?:your )?(?:models? (?:& |and )?)?(?:quotas?|usage)"
+    r"(?: (?:summary|status|usage|report))?[ \t:#*\r]*$"
+)
+_QUOTA_VALUE = re.compile(r"(?im)^.*(?<![0-9.])(?:100|[0-9]{1,2})(?:\.[0-9]+)?\s*%.*$")
+_QUOTA_FIELD = re.compile(r"(?i)\b(?:quota(?: remaining)?|5[ -]?(?:h|hours?)|weekly)\s*[:=]")
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def run_windows_gate(argv: list[str]) -> int:
@@ -65,13 +77,13 @@ def _launch_in_job(job, argv, **kwargs):
 
 
 class _WindowsProbeSession(Session):
-    def __init__(self, argv, cwd, env, timeout, *, cancelled):
+    def __init__(self, argv, cwd, env, timeout, *, cancelled, stderr=subprocess.DEVNULL):
         from .conpty import close_process_job, create_process_job
 
         self.job = create_process_job()
         try:
             super().__init__(argv, cwd, env, timeout, cancelled=cancelled,
-                             launcher=partial(_launch_in_job, self.job))
+                             launcher=partial(_launch_in_job, self.job), stderr=stderr)
         except BaseException:
             close_process_job(self.job)
             raise
@@ -172,16 +184,29 @@ def _network_status(log):
             data = stream.read(MAX_BYTES + 1)
     except OSError:
         return "unavailable", None
-    if _PROXY_FAILURE.search(data):
-        return "failure_detected", "proxy"
-    if _NETWORK_FAILURE.search(data):
-        return "failure_detected", None
-    if _AUTH_DIAGNOSTIC_FAILURE.search(data):
-        return "failure_detected", "auth_service"
+    cause = _network_cause(data)
+    if cause:
+        return "failure_detected", None if cause == "network" else cause
     return ("no_failure_detected" if data and len(data) <= MAX_BYTES else "unavailable"), None
 
 
-def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event):
+def _network_cause(data):
+    if _PROXY_FAILURE.search(data):
+        return "proxy"
+    if _NETWORK_FAILURE.search(data):
+        return "network"
+    if _AUTH_DIAGNOSTIC_FAILURE.search(data):
+        return "auth_service"
+    return None
+
+
+def _windows_probe_env(env, scratch):
+    child_env = {key: value for key, value in env.items() if key.upper() not in {"TEMP", "TMP", "NO_PROXY"}}
+    child_env.update(TEMP=scratch, TMP=scratch)
+    return child_env
+
+
+def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event, *, timeout=5):
     started = time.monotonic()
     details: dict[str, str | _RequestStatus] = {
         "stage": "launch", "process": "not_started", "network": "not_checked",
@@ -202,8 +227,7 @@ def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event):
             log = Path(scratch) / "acp.log"
             if windows:
                 cwd, prefix, session_type = _windows_workspace(), [], _WindowsProbeSession
-                child_env = {key: value for key, value in env.items() if key.upper() not in {"TEMP", "TMP"}}
-                child_env.update(TEMP=scratch, TMP=scratch)
+                child_env = _windows_probe_env(env, scratch)
             else:
                 cwd, prefix, session_type = scratch, _mac_sandbox(scratch, env), Session
                 child_env = {**env, "TMPDIR": scratch}
@@ -211,7 +235,7 @@ def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event):
                     "--disable-telemetry", "--log-file", str(log)]
             if cancelled.is_set():
                 return finish("cancelled")
-            session = session_type(argv, cwd, child_env, 5, cancelled=cancelled)
+            session = session_type(argv, cwd, child_env, timeout, cancelled=cancelled)
             try:
                 details["stage"] = "initialize"
                 initialize = _request_status(
@@ -257,3 +281,136 @@ def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event):
     except (OSError, ValueError, subprocess.SubprocessError):
         reason = "launch_failed" if details["stage"] == "launch" else "cleanup_failed"
     return finish(reason)
+
+
+def _windows_command(argv, cwd, env, deadline, cancelled):
+    remaining = deadline - time.monotonic()
+    if cancelled.is_set():
+        raise DiscoveryError("cancelled")
+    if remaining <= 0:
+        raise DiscoveryError("timeout")
+    session = _WindowsProbeSession(argv, cwd, env, remaining, cancelled=cancelled, stderr=subprocess.STDOUT)
+    chunks = []
+    try:
+        # The gate has already consumed its release byte. No prompt or input
+        # can be read from this pipe, even when the CLI asks for authentication.
+        session.proc.stdin.close()
+        while (line := session.line()) is not None:
+            chunks.append(line)
+    finally:
+        try:
+            session.close()
+        except (OSError, subprocess.SubprocessError):
+            raise DiscoveryError("cleanup_failed") from None
+    if time.monotonic() >= deadline:
+        raise DiscoveryError("timeout")
+    return session.proc.returncode, "".join(chunks)
+
+
+def _usage_result(output):
+    envelopes = []
+    for line in output.splitlines():
+        if line.lstrip().startswith("{"):
+            try:
+                envelopes.append(json.loads(line))
+            except (ValueError, RecursionError):
+                return "invalid_reply", None
+    if len(envelopes) != 1 or not isinstance(envelopes[0], dict):
+        return "invalid_reply", None
+    result = envelopes[0]
+    if result.get("status") == "ERROR":
+        return "usage_error", result.get("error")
+    if result.get("status") != "SUCCESS" or result.get("error"):
+        return "invalid_reply", None
+    usage = result.get("usage")
+    if not isinstance(usage, dict) or type(usage.get("total_tokens")) is not int:
+        return "invalid_reply", None
+    tokens = [value for key, value in usage.items() if key.endswith("_tokens")]
+    if any(type(value) is not int or value < 0 for value in tokens):
+        return "invalid_reply", None
+    if any(result.get(key) for key in ("conversation_id", "session_id")) or any(tokens):
+        return "unexpected_model_activity", None
+    response = result.get("response")
+    if isinstance(response, str):
+        report = _ANSI_SGR.sub("", response)
+        heading = _QUOTA_HEADING.search(report)
+        if heading and _QUOTA_VALUE.search(report, heading.end()):
+            return "usage_succeeded", None
+        if any(_QUOTA_FIELD.search(row) and _QUOTA_VALUE.search(row) for row in report.splitlines()):
+            return "usage_succeeded", None
+    return "invalid_reply", None
+
+
+def check_agy_usage(executable: str, env: dict[str, str], cancelled: Event):
+    """Run the Windows build known to handle /usage locally as a CLI command."""
+    started = time.monotonic()
+    deadline = started + _WINDOWS_STATUS_TIMEOUT
+    details = {"stage": "launch", "process": "not_started", "network": "not_checked"}
+
+    def finish(reason, *, logged_out=False):
+        if cancelled.is_set():
+            reason, logged_out = "cancelled", False
+        state = "logged_out" if logged_out else "authenticated" if reason == "usage_succeeded" else "unknown"
+        return {"state": state, "reason": reason, "diagnostics": {**details, "elapsed_ms": _elapsed_ms(started)}}
+
+    if cancelled.is_set():
+        return finish("cancelled")
+    if not Path(executable).is_absolute() or not executable.lower().endswith(".exe"):
+        return finish("unsupported_executable")
+    try:
+        with tempfile.TemporaryDirectory(prefix="flops-agy-usage-") as directory:
+            scratch = Path(directory).resolve()
+            cwd = scratch / "workspace"
+            cwd.mkdir()
+            child_env = _windows_probe_env(env, str(scratch))
+            details["stage"] = "version"
+            code, version = _windows_command([executable, "--version"], str(cwd), child_env,
+                                             min(deadline, time.monotonic() + 3), cancelled)
+            details["process"] = "clean_exit" if code == 0 else "nonzero_exit"
+            if code != 0:
+                return finish("process_failed")
+            if version.strip() != _WINDOWS_USAGE_VERSION:
+                return finish("usage_build_unsupported")
+
+            details.update(stage="usage", process="not_started")
+            log = scratch / "agy.log"
+            code, output = _windows_command([executable, "-p", "/usage", "--output-format", "json",
+                                            "--log-file", str(log)], str(cwd), child_env, deadline, cancelled)
+            details["process"] = "clean_exit" if code == 0 else "nonzero_exit"
+            reason, error = _usage_result(output)
+            details["network"], log_cause = _network_status(log)
+            cause = _network_cause(output.encode("utf-8"))
+            if isinstance(error, str):
+                cause = cause or _network_cause(error.encode("utf-8"))
+            if cause or details["network"] == "failure_detected":
+                details["network"] = "failure_detected"
+                category = cause or log_cause
+                if category and category != "network":
+                    details["network_cause"] = category
+                return finish("network_failure")
+
+            if code != 0 and reason != "usage_error":
+                reason = "process_failed"
+            remaining = deadline - time.monotonic()
+            if reason in ("usage_error", "process_failed") and remaining > 0 and not cancelled.is_set():
+                # A quota failure alone does not identify an auth method or
+                # prove sign-out. Consult only the existing explicit ACP signal.
+                acp = check_agy_auth(executable, env, cancelled, timeout=min(5, remaining))
+                if time.monotonic() >= deadline:
+                    return finish("timeout")
+                if acp["state"] == "logged_out":
+                    return finish("auth_required", logged_out=True)
+                if acp["reason"] == "network_failure":
+                    details["network"] = "failure_detected"
+                    cause = acp["diagnostics"].get("network_cause")
+                    if cause:
+                        details["network_cause"] = cause
+                    return finish("network_failure")
+                if acp["reason"] == "cleanup_failed":
+                    return finish("cleanup_failed")
+            return finish(reason)
+    except DiscoveryError as exc:
+        return finish("cleanup_failed" if str(exc) == "cleanup_failed"
+                      else _TRANSPORT_FAILURES.get(str(exc), "transport_error"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return finish("cleanup_failed" if details["process"] != "not_started" else "launch_failed")
