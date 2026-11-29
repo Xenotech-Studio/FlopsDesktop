@@ -3,11 +3,13 @@ import os
 import sys
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
 from python_core.executor import agy_auth_status
 
+windows_job = pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object")
 mac_sandbox = pytest.mark.skipif(not Path("/usr/bin/sandbox-exec").is_file(), reason="macOS write sandbox")
 
 _AUTH_REQUIRED = {"error": {"code": -32000, "message": "Authentication required"}}
@@ -86,8 +88,6 @@ assert sys.stdin.read() == ""
     ({"result": {"sessions": []}}, "list success", 0, _UNKNOWN),
 ])
 def test_windows_agy_status_protocol(tmp_path, monkeypatch, reply, diagnostic, exit_code, expected):
-    from types import SimpleNamespace
-
     monkeypatch.setattr(agy_auth_status.sys, "platform", "win32")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     cwd = tmp_path / ".flops" / "agy-auth-probe"
@@ -128,37 +128,124 @@ def test_windows_agy_status_protocol(tmp_path, monkeypatch, reply, diagnostic, e
     assert list(cwd.iterdir()) == []
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object")
-def test_windows_probe_job_reaps_descendant(tmp_path):
-    import ctypes
-    import json
+def test_windows_gate_passes_all_standard_streams(monkeypatch):
+    stdin, stdout, stderr = object(), object(), object()
+    monkeypatch.setattr(agy_auth_status, "sys", SimpleNamespace(
+        platform="win32", stdin=SimpleNamespace(buffer=stdin),
+        stdout=SimpleNamespace(buffer=stdout), stderr=SimpleNamespace(buffer=stderr),
+    ))
+    def read(fd, count):
+        assert (fd, count) == (0, 1)
+        return b"G"
 
+    monkeypatch.setattr(agy_auth_status, "os", SimpleNamespace(read=read))
+    create_no_window = 0x08000000
+
+    def call(argv, **kwargs):
+        assert argv == ["agy.exe", "acp"]
+        assert kwargs == dict(stdin=stdin, stdout=stdout, stderr=stderr,
+                              creationflags=create_no_window)
+        return 7
+
+    monkeypatch.setattr(agy_auth_status, "subprocess",
+                        SimpleNamespace(call=call, CREATE_NO_WINDOW=create_no_window))
+    assert agy_auth_status.run_windows_gate(["agy.exe", "acp"]) == 7
+
+
+_WINDOWS_ACP_CHILD = r"""
+import ctypes
+import json
+import sys
+from ctypes import wintypes
+
+# Validate the handles the Win32 child sees, independent of Python's pipe I/O.
+kernel = ctypes.WinDLL("kernel32")
+kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+kernel.GetStdHandle.restype = wintypes.HANDLE
+kernel.GetFileType.argtypes = [wintypes.HANDLE]
+kernel.GetFileType.restype = wintypes.DWORD
+assert kernel.GetFileType(kernel.GetStdHandle(-10)) == 3  # STD_INPUT_HANDLE, FILE_TYPE_PIPE
+assert kernel.GetFileType(kernel.GetStdHandle(-11)) == 3  # STD_OUTPUT_HANDLE
+assert kernel.GetFileType(kernel.GetStdHandle(-12)) != 0  # STD_ERROR_HANDLE
+sys.stderr.buffer.write(b"synthetic ACP diagnostic\n")
+sys.stderr.buffer.flush()
+
+for method, result in [("initialize", {"protocolVersion": 1}), ("session/list", {"sessions": []})]:
+    request = json.loads(sys.stdin.buffer.readline())
+    assert request["method"] == method
+    reply = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+    sys.stdout.buffer.write(json.dumps(reply).encode() + b"\n")
+    sys.stdout.buffer.flush()
+assert sys.stdin.buffer.read() == b""
+"""
+
+
+@windows_job
+@pytest.mark.parametrize("entry", ["source", "packaged"])
+def test_windows_probe_gate_round_trips_acp(tmp_path, monkeypatch, entry):
+    if entry == "packaged":
+        packaged_core = os.environ.get("FLOPS_TEST_PACKAGED_CORE")
+        if not packaged_core:
+            pytest.skip("set FLOPS_TEST_PACKAGED_CORE to the built flops-core.exe")
+        core = Path(packaged_core).resolve(strict=True)
+        assert core.is_file() and core.name.lower() == "flops-core.exe"
+        # Exercise the real frozen entry with redirected handles. The ACP
+        # stand-in still uses the test interpreter, not the packaged executable.
+        monkeypatch.setattr(agy_auth_status, "sys",
+                            SimpleNamespace(frozen=True, executable=str(core), platform=sys.platform))
+
+    session = agy_auth_status._WindowsProbeSession(
+        [sys.executable, "-I", "-c", _WINDOWS_ACP_CHILD],
+        str(tmp_path), dict(os.environ), 5, cancelled=Event(),
+    )
+    try:
+        session.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                      "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+        assert session.rpc_reply(1)["result"] == {"protocolVersion": 1}
+        session.send({"jsonrpc": "2.0", "id": 2, "method": "session/list",
+                      "params": {"cwd": str(tmp_path)}})
+        assert session.rpc_reply(2)["result"] == {"sessions": []}
+    finally:
+        session.close()
+    assert session.proc.returncode == 0
+
+
+@windows_job
+@pytest.mark.parametrize("failure", ["timeout", "cancelled"])
+def test_windows_probe_job_reaps_descendant(tmp_path, failure):
     from python_core.executor import conpty
 
     script = """
-import json, subprocess, sys, time
+import json, os, subprocess, sys, time
+assert json.loads(sys.stdin.buffer.readline())["method"] == "initialize"
 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
-assert sys.stdin.readline() == 'gate test\\n'
-print(json.dumps({'id': 1, 'pid': child.pid}), flush=True)
+print(json.dumps({'id': 1, 'pid': os.getpid(), 'child_pid': child.pid}), flush=True)
 time.sleep(30)
 """
     cancelled = Event()
     session = agy_auth_status._WindowsProbeSession(
-        [sys.executable, "-c", script], str(tmp_path), dict(os.environ), 5, cancelled=cancelled,
+        [sys.executable, "-I", "-c", script], str(tmp_path), dict(os.environ), 5, cancelled=cancelled,
     )
-    handle = None
+    handles = []
     try:
-        session.proc.stdin.write(b"gate test\n")
-        session.proc.stdin.flush()
-        pid = session.rpc_reply(1)["pid"]
-        handle = conpty._k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-        assert handle
+        session.send({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        reply = session.rpc_reply(1)
+        for key in ("pid", "child_pid"):
+            handle = conpty._k32.OpenProcess(0x00100000, False, reply[key])  # SYNCHRONIZE
+            assert handle
+            handles.append(handle)
+            assert conpty._k32.WaitForSingleObject(handle, 0) == 258  # WAIT_TIMEOUT
+        session.send({"jsonrpc": "2.0", "id": 2, "method": "session/list"})
+        if failure == "cancelled":
+            cancelled.set()
+        with pytest.raises(agy_auth_status.DiscoveryError, match=f"^{failure}$"):
+            session.rpc_reply(2)
     finally:
-        cancelled.set()
         try:
             session.close()
-            if handle:
+            assert session.proc.poll() is not None
+            for handle in handles:
                 assert conpty._k32.WaitForSingleObject(handle, 1000) == 0
         finally:
-            if handle:
+            for handle in handles:
                 conpty._k32.CloseHandle(handle)

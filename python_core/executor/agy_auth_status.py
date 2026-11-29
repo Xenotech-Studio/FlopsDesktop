@@ -30,7 +30,12 @@ def run_windows_gate(argv: list[str]) -> int:
     # Read exactly the release byte without buffering any ACP input.
     if sys.platform != "win32" or os.read(0, 1) != _GATE:
         return 2
-    return subprocess.call(argv, creationflags=subprocess.CREATE_NO_WINDOW)
+    # Give CreateProcess the redirected handles explicitly, including in a
+    # frozen gate. Default stdio can leave the ACP child disconnected.
+    return subprocess.call(
+        argv, stdin=sys.stdin.buffer, stdout=sys.stdout.buffer, stderr=sys.stderr.buffer,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
 
 
 def _launch_in_job(job, argv, **kwargs):
