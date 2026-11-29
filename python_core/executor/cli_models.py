@@ -34,14 +34,15 @@ class Session:
     """Bound both time and bytes on pipes (including Windows); reap only our child."""
 
     def __init__(self, argv: list[str], cwd: str, env: dict[str, str], timeout: float,
-                 *, cancelled: threading.Event | None = None, launcher=None):
+                 *, cancelled: threading.Event | None = None, launcher=None, windows_no_profile: bool = False):
         self.cancelled = cancelled
         self.deadline = time.monotonic() + timeout
         self.script_path: str | None = None
         stderr = subprocess.DEVNULL
         if os.name == "nt" and argv[0].lower().endswith((".cmd", ".bat")):
             from .shell_runner import popen_windows_cli_pipes
-            self.proc, self.script_path = popen_windows_cli_pipes(argv, cwd, env, stderr=stderr)
+            self.proc, self.script_path = popen_windows_cli_pipes(argv, cwd, env, stderr=stderr,
+                                                                  windows_no_profile=windows_no_profile)
         else:
             self.proc = (launcher or subprocess.Popen)(
                 argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -238,7 +239,7 @@ def parse_agy_models(text: str) -> tuple[list[dict[str, Any]], bool]:
 
 
 def discover_cli_models(agent_type: str, cwd: str, refresh: bool = False,
-                        *, timeout: float = TIMEOUT, executable: str | None = None) -> dict[str, Any]:
+                        *, timeout: float = TIMEOUT, executable: str | None = None, windows_no_profile: bool = False) -> dict[str, Any]:
     observed_at = dt.datetime.now(dt.timezone.utc).isoformat()
     sources = {"codex": "codex app-server model/list", "claude": "claude SDK initialize.models",
                "cursor": "agent models", "agy": "agy models"}
@@ -270,9 +271,12 @@ def discover_cli_models(agent_type: str, cwd: str, refresh: bool = False,
                     "--strict-mcp-config", "--mcp-config", str(mcp)]
         elif agent_type == "codex":
             argv = [executable, "app-server"]
+            if windows_no_profile:
+                from .coding_agent_proxy import WINDOWS_CODEX_PROXY_OPTIONS
+                argv[1:1] = WINDOWS_CODEX_PROXY_OPTIONS
         else:
             argv = [executable, "models"]
-        session = Session(argv, cwd, env, timeout)
+        session = Session(argv, cwd, env, timeout, **({"windows_no_profile": True} if windows_no_profile else {}))
         if agent_type == "agy":
             # A catalog lookup cannot answer an interactive login prompt.
             session.proc.stdin.close()
@@ -322,8 +326,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--cwd", required=True)
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--executable")
+    parser.add_argument("--windows-member-proxy", action="store_true")
     args = parser.parse_args(argv)
-    print(SENTINEL + json.dumps(discover_cli_models(args.agent_type, args.cwd, args.refresh, executable=args.executable), ensure_ascii=False))
+    print(SENTINEL + json.dumps(discover_cli_models(args.agent_type, args.cwd, args.refresh, executable=args.executable,
+                                                   windows_no_profile=args.windows_member_proxy), ensure_ascii=False))
 
 
 if __name__ == "__main__":

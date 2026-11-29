@@ -22,6 +22,7 @@ from .coding_agent_proxy import (
     _native_conflicts, member_sandbox, proxy_url,
 )
 from .member_proxy import MemberProxy, ProxyError, member_status, websocket
+from ..shared.subprocess_stream import windows_subprocess_kwargs
 
 MANAGED_PLATFORMS = ("darwin", "win32")
 _WINDOWS_AGY_PROBE_INTERVAL = 30
@@ -39,13 +40,20 @@ VERIFIED_BRIDGE_VERSIONS = {
     "codex": "codex-cli 0.172.0",
 }
 
+WINDOWS_BRIDGE_VERSIONS = {
+    "claude": "2.1.285 (Claude Code)",
+    "codex": "codex-cli 0.169.0",
+}
+
 
 def _identity(session):
     return (session.user_id, session.server_base_url) if session and session.access_token else None
 
 
 def _bridge_key(agent, identity):
-    return ("claude", identity) if agent == "claude" else identity
+    if agent == "claude" or (agent == "codex" and sys.platform == "win32"):
+        return agent, identity
+    return identity
 
 
 class CodingAgents:
@@ -93,13 +101,15 @@ class CodingAgents:
             if websocket is None:
                 return "transport", None
             return (None if PROBES[agent][1]() else "cli_missing"), None
-        if sys.platform != "darwin":
+        windows = sys.platform == "win32"
+        versions = WINDOWS_BRIDGE_VERSIONS if windows else VERIFIED_BRIDGE_VERSIONS
+        if sys.platform not in MANAGED_PLATFORMS or (windows and agent not in versions):
             return "platform", None
-        if agent != "agy" and agent not in VERIFIED_BRIDGE_VERSIONS:
+        if agent != "agy" and agent not in versions:
             return "agent_unsupported", None
         if websocket is None:
             return "transport", None
-        if not Path("/usr/bin/sandbox-exec").is_file():
+        if not windows and not Path("/usr/bin/sandbox-exec").is_file():
             return "sandbox_unavailable", None
         exe = PROBES[agent][1]()
         if not exe:
@@ -110,13 +120,14 @@ class CodingAgents:
             return None, None
         try:
             info = Path(exe).stat()
-            key = (exe, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+            key = (sys.platform, exe, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
             with self._lock:
                 cached = self._version_cache.get(agent)
                 if cached is not None and cached[0] == key:
                     return cached[1]
-            check = subprocess.run([*member_sandbox(1), exe, "--version"], stdin=subprocess.DEVNULL,
-                                   capture_output=True, text=True, timeout=5)
+            argv = [exe, "--version"] if windows else [*member_sandbox(1), exe, "--version"]
+            check = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+                                   **windows_subprocess_kwargs())
             output = check.stdout.strip()
         except (OSError, UnicodeError, subprocess.TimeoutExpired):
             return "cli_version_unavailable", None
@@ -124,7 +135,7 @@ class CodingAgents:
         if check.returncode == 0 and output:
             # Keep the full version comparison, but never return raw CLI output.
             match = re.fullmatch(r"(?:codex-cli )?([0-9]{1,6}(?:\.[0-9]{1,6}){2})(?: \(Claude Code\))?", output)
-            result = (None if output == VERIFIED_BRIDGE_VERSIONS[agent] else "cli_build",
+            result = (None if output == versions[agent] else "cli_build",
                       match[1] if match else None)
         with self._lock:
             self._version_cache[agent] = (key, result)
@@ -167,7 +178,7 @@ class CodingAgents:
 
                 try:
                     self._proxies[key] = MemberProxy(
-                        pinned_session, port=CLAUDE_BRIDGE_PORT if agent == "claude" else 0,
+                        pinned_session, port=CLAUDE_BRIDGE_PORT if agent == "claude" and sys.platform == "darwin" else 0,
                         status_loader=member_status, direct_relay=True,
                     )
                 except ProxyError as exc:
@@ -184,7 +195,9 @@ class CodingAgents:
             return self._closed or identity is None or (listener is not None and not listener.listening)
 
     def prepare_claude_bridge(self):
-        """Restore the on-disk Claude bridge before Core exposes its services."""
+        """Restore the macOS on-disk Claude bridge before Core exposes its services."""
+        if sys.platform != "darwin":
+            return
         try:
             if self.settings.read("claude").claude_bridge_written:
                 self.settings.launch("claude", None, self.bridge)
@@ -221,7 +234,7 @@ class CodingAgents:
 
         if conflicts:
             return None
-        native_values = [snapshot.values[key] for key in HTTP_KEYS if key in snapshot.values]
+        native_values = snapshot.proxy_values(HTTP_KEYS)
         if native_values and url and any(value != native_values[0] for value in native_values):
             conflicts.append("existing_http_proxy_values")
             return None
@@ -285,9 +298,8 @@ class CodingAgents:
     def get_config(self, agent):
         snapshot = self.settings.read(agent)
         eligibility, configured = self._eligibility()
-        values = [snapshot.values[key] for key in HTTP_KEYS
-                  if key in snapshot.values and snapshot.values[key] != ""
-                  and (snapshot.agent != "agy" or snapshot.values[key] is not None)]
+        values = [value for value in snapshot.proxy_values(HTTP_KEYS)
+                  if value != "" and (snapshot.agent != "agy" or value is not None)]
         if snapshot.claude_bridge_written:
             values = []
         url = None
@@ -299,9 +311,9 @@ class CodingAgents:
                 url = proxy_url(values[0])
             except (ValueError, TypeError, AgentConfigError):
                 conflicts.append("existing_http_proxy_values")
-        if any(snapshot.values.get(key) for key in ALL_KEYS):
+        if any(snapshot.proxy_values(ALL_KEYS)):
             conflicts.append("native_all_proxy")
-        if any(snapshot.values.get(key) for key in BYPASS_KEYS):
+        if any(snapshot.proxy_values(BYPASS_KEYS)):
             conflicts.append("native_no_proxy")
         unsupported_reason, cli_version = self._bridge_support(agent)
         supports_member = unsupported_reason is None
@@ -331,7 +343,7 @@ class CodingAgents:
                 "display_mode": display_mode, "config_file": str(snapshot.path), "revision": snapshot.revision, "proxy_url": url,
                 "has_http_proxy": bool(values), "conflicts": conflicts, "supported_modes": modes,
                 "member_config_pending": agent == "claude" and snapshot.mode == "member"
-                and not snapshot.claude_bridge_written,
+                and snapshot.claude_bridge_written != (sys.platform != "win32"),
                 "eligibility": eligibility, "bridge_supported": supports_member,
                 "bridge_unsupported_reason": unsupported_reason, "cli_version": cli_version,
                 "bridge_enforcement": ("process_proxy" if sys.platform == "win32" else "sandbox")
@@ -355,7 +367,7 @@ class CodingAgents:
             raise AgentConfigError("bad_request", "Only local mode takes a proxy address.")
         prepare = None
         if mode == "member":
-            if agent == "claude" or (sys.platform == "win32" and agent == "agy"):
+            if agent == "claude" or sys.platform == "win32":
                 prepare = lambda: self.bridge(agent)
             else:
                 prepare = lambda: self._require_member(agent)

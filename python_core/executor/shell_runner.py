@@ -193,6 +193,7 @@ def run_via_user_shell(
     retain_output: bool = True,
     background: bool = False,
     log_command: Optional[str] = None,
+    windows_no_profile: bool = False,
 ) -> Tuple[Union[subprocess.Popen, _PtyJob], threading.Thread, Dict[str, str]]:
     """启动命令；返回 (proc_or_pty_job, reader_thread, result_holder)。
 
@@ -225,7 +226,7 @@ def run_via_user_shell(
             return proc, reader_thread, result_holder
         proc, reader_thread = _start_windows_powershell(
             command, cwd, child_env, stream_sender, stop_event, result_holder, pipe_encoding,
-            background=background, retain_output=retain_output,
+            background=background, retain_output=retain_output, load_profile=not windows_no_profile,
         )
         return proc, reader_thread, result_holder
 
@@ -252,7 +253,7 @@ def _windows_powershell_script(command: str, *, load_profile: bool = True) -> Tu
 
 
 def popen_windows_cli_pipes(argv: List[str], cwd: str, env: Dict[str, str], *, launch_policy=None,
-                           stderr=subprocess.DEVNULL) -> Tuple[subprocess.Popen, str]:
+                           stderr=subprocess.DEVNULL, windows_no_profile: bool = False) -> Tuple[subprocess.Popen, str]:
     """Native .cmd/.bat wrappers with inherited duplex stdin, no PS pipeline.
 
     The caller owns the process and must remove the returned temporary script.
@@ -262,7 +263,7 @@ def popen_windows_cli_pipes(argv: List[str], cwd: str, env: Dict[str, str], *, l
     command = "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in argv)
     if launch_policy is not None:
         command = launch_policy.command(command)
-    options = {"load_profile": False} if launch_policy is not None else {}
+    options = {"load_profile": False} if launch_policy is not None or windows_no_profile else {}
     shell_argv, path = _windows_powershell_script(command + "\nexit $LASTEXITCODE\n", **options)
     try:
         return subprocess.Popen(shell_argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
@@ -283,13 +284,14 @@ def _start_windows_powershell(
     pipe_encoding: Optional[str] = None,
     background: bool = False,
     retain_output: bool = True,
+    load_profile: bool = True,
 ) -> Tuple[subprocess.Popen, threading.Thread]:
-    argv, path = _windows_powershell_script(command)
+    argv, path = _windows_powershell_script(command, load_profile=load_profile)
     try:
         # background=True（后台任务）：在 CREATE_NO_WINDOW 之上叠加 CREATE_NEW_PROCESS_GROUP。这是 Unix
         # 后台 setsid() 的 Windows 等价——让子进程自成进程组，Ctrl+C / 控制台关闭事件不再串到 core，
-        # core 不随承载窗口关闭被带走（保住 0.1.9 修复的语义），同时**不加载 -NoProfile / 不用 DETACHED_PROCESS**：
-        # 前后台走同一条 pwsh -Login -File launcher，profile 照常加载（conda/PATH 可用），且保留隐藏 console。
+        # core 不随承载窗口关闭被带走，且保留隐藏 console。前后台共用启动器。
+        # 常规命令加载 profile，Windows 受管会员桥显式关闭 profile。
         win_kwargs = dict(windows_subprocess_kwargs())
         if background:
             cnpg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)

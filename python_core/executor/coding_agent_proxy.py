@@ -23,6 +23,8 @@ MARKER = "FLOPS_CODING_AGENT_PROXY_MODE"
 DOTENV_MARKER = "# " + MARKER + "="
 CLAUDE_BRIDGE_PORT = 17891
 CLAUDE_BRIDGE_URL = f"http://127.0.0.1:{CLAUDE_BRIDGE_PORT}"
+WINDOWS_CODEX_PROXY_OPTIONS = ("-c", "features.respect_system_proxy=false",
+                               "-c", "features.system_proxy_fallback=false")
 MODES = ("direct", "local", "member")
 ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z_0-9]*)\s*=")
 
@@ -49,6 +51,11 @@ def proxy_url(value):
     except ValueError:
         raise AgentConfigError("invalid_proxy_url", "Enter an HTTP(S) proxy address without credentials.") from None
     return f"{parts.scheme}://{parts.netloc}"
+
+
+def _proxy_key(key):
+    upper = key.upper()
+    return upper if sys.platform == "win32" and upper in PROXY_KEYS else key
 
 
 def _safe_config_file(info):
@@ -98,24 +105,27 @@ class Snapshot:
         return (self.agent == "claude" and self.mode == "member"
                 and all(self.values.get(key) == CLAUDE_BRIDGE_URL for key in HTTP_KEYS))
 
+    def proxy_values(self, keys):
+        return [value for key, value in self.values.items() if _proxy_key(key) in keys]
+
     def _local_values(self, url):
         # Keep existing lowercase aliases while continuing to emit the
         # uppercase entries expected by the established native setup.
-        return dict.fromkeys(HTTP_KEYS[:2] + tuple(key for key in HTTP_KEYS[2:] if key in self.values), url)
+        return dict.fromkeys(HTTP_KEYS[:2] + tuple(key for key in self.values if _proxy_key(key) in HTTP_KEYS), url)
 
     def render(self, mode, url, *, legacy=False):
         if self.agent == "codex":
             return self._render_dotenv(mode, url, legacy)
         text = self.raw.decode("utf-8") if self.raw is not None else "{}\n"
         if self.agent == "claude":
-            if any(not isinstance(self.values[key], str) for key in HTTP_KEYS if key in self.values):
+            if any(not isinstance(self.values[key], str) for key in self.values if _proxy_key(key) in HTTP_KEYS):
                 raise AgentConfigError("config_unreadable", "Claude HTTP/HTTPS proxy entries must be strings.")
             updates = {} if legacy else {MARKER: mode}
             if mode == "local":
                 updates.update(self._local_values(url))
-            elif mode == "member":
+            elif mode == "member" and sys.platform != "win32":
                 updates.update(dict.fromkeys(HTTP_KEYS, CLAUDE_BRIDGE_URL))
-            removals = set(HTTP_KEYS) - updates.keys()
+            removals = {key for key in self.values if _proxy_key(key) in HTTP_KEYS} - updates.keys()
             return patch_object(text, self.data, updates, removals, parent="env").encode()
 
         updates = {"version": 1, "mode": mode}
@@ -183,7 +193,7 @@ def _load(path, agent, *, allow_legacy_invalid=False):
                         raise ValueError("unrecognized dotenv line")
                     continue
                 key, value = match[1], line[match.end():].strip()
-                if key not in PROXY_KEYS:
+                if _proxy_key(key) not in PROXY_KEYS:
                     if value.endswith("\\"):
                         raise ValueError("ambiguous dotenv continuation")
                     # A multiline quoted value may contain apparent proxy
@@ -199,7 +209,7 @@ def _load(path, agent, *, allow_legacy_invalid=False):
                 if len(tokens) > 1 or "$" in value or "\\" in value:
                     raise ValueError("ambiguous dotenv proxy")
                 values[key] = tokens[0] if tokens else ""
-                if key in HTTP_KEYS:
+                if _proxy_key(key) in HTTP_KEYS:
                     assignment = line[match.end():].rstrip("\r\n")
                     # Isolate one quoted or bare value and leave comments untouched.
                     token = re.fullmatch(r"""([ \t]*)("[^"]*"|'[^']*'|[^ \t#'"]*)([ \t]*(?:#.*)?)""", assignment)
@@ -214,7 +224,7 @@ def _load(path, agent, *, allow_legacy_invalid=False):
                 if not isinstance(env, dict):
                     raise ValueError("invalid env")
                 mode = env.get(MARKER, "legacy")
-                values = {key: env[key] for key in PROXY_KEYS if key in env}
+                values = {key: value for key, value in env.items() if _proxy_key(key) in PROXY_KEYS}
             else:
                 if "version" in data:
                     if type(data["version"]) is not int or data["version"] != 1 or data.get("mode") not in MODES:
@@ -298,9 +308,11 @@ def _write(snapshot, content):
 
 def _native_conflicts(snapshot, cwd, mode, url, managed_claude_dir):
     if snapshot.agent == "codex" and mode in ("direct", "member") and any(
-        snapshot.values.get(key) for key in ALL_KEYS + (BYPASS_KEYS if mode == "member" else ())
+        snapshot.proxy_values(ALL_KEYS + (BYPASS_KEYS if mode == "member" else ()))
     ):
         raise AgentConfigError("proxy_conflict", "Codex reloads ALL_PROXY or NO_PROXY from its .env.")
+    if mode == "member" and sys.platform == "win32" and snapshot.agent == "codex":
+        _windows_codex_requirements()
     if snapshot.agent != "claude":
         return
     managed = managed_claude_dir or {
@@ -313,14 +325,63 @@ def _native_conflicts(snapshot, cwd, mode, url, managed_claude_dir):
         if project.resolve() != project:
             raise AgentConfigError("proxy_conflict", "Claude project settings directory is redirected.")
         files.extend((project / "settings.json", project / "settings.local.json"))
+    if mode == "member" and sys.platform == "win32":
+        for source, data in _windows_registry_values(r"SOFTWARE\Policies\ClaudeCode", "Settings"):
+            try:
+                env = read_object(data).get("env", {})
+                if not isinstance(env, dict):
+                    raise ValueError("invalid env")
+            except (TypeError, ValueError, RecursionError):
+                raise AgentConfigError("proxy_conflict", f"Cannot check Claude proxy policy in {source}.") from None
+            if any(_proxy_key(key) in PROXY_KEYS for key in env):
+                raise AgentConfigError("proxy_conflict", f"Claude has proxy entries in {source}.")
     for path in files:
         if path == snapshot.path or (not path.exists() and not path.is_symlink()):
             continue
-        env = _load(path, "claude").values
-        if any(env.get(key) and (mode != "local" or env[key] != url) for key in HTTP_KEYS + ALL_KEYS):
+        settings = _load(path, "claude")
+        if mode == "member" and sys.platform == "win32" and settings.values:
+            raise AgentConfigError("proxy_conflict", f"Claude has proxy entries in {path}.")
+        if any(value and (mode != "local" or value != url) for value in settings.proxy_values(HTTP_KEYS + ALL_KEYS)):
             raise AgentConfigError("proxy_conflict", f"Claude has an overriding proxy in {path}.")
-        if mode == "member" and any(env.get(key) for key in BYPASS_KEYS):
+        if mode == "member" and any(settings.proxy_values(BYPASS_KEYS)):
             raise AgentConfigError("proxy_conflict", f"Claude has an overriding bypass list in {path}.")
+
+
+def _windows_registry_values(path, name, *, machine_only=False):
+    if os.name != "nt":
+        return
+    import winreg
+
+    hives = [("HKLM", winreg.HKEY_LOCAL_MACHINE)]
+    if not machine_only:
+        hives.append(("HKCU", winreg.HKEY_CURRENT_USER))
+    for label, hive in hives:
+        source = f"{label}\\{path}"
+        try:
+            with winreg.OpenKey(hive, path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                value, _ = winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise AgentConfigError("proxy_conflict", f"Cannot read proxy policy in {source}.") from None
+        yield source, value
+
+
+def _windows_codex_requirements():
+    # Requirements can override command-line feature settings. Treat a local
+    # enterprise policy as a conflict until its network rules can be verified.
+    if os.name != "nt":
+        return
+    program_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+    path = program_data / "OpenAI" / "Codex" / "requirements.toml"
+    for _, configured_path in _windows_registry_values(
+        r"SOFTWARE\Policies\OpenAI\Codex", "RequirementsPath", machine_only=True,
+    ):
+        if not isinstance(configured_path, str) or not Path(configured_path).is_absolute():
+            raise AgentConfigError("proxy_conflict", "Cannot resolve Codex enterprise requirements.")
+        path = Path(configured_path)
+    if _read(path)[0] is not None:
+        raise AgentConfigError("proxy_conflict", f"Codex enterprise requirements may override proxy settings in {path}.")
 
 
 @dataclass(frozen=True)
@@ -329,6 +390,11 @@ class LaunchPolicy:
     values: dict
     config_root: tuple[str, str] | None = None
     sandbox_port: int | None = None
+    codex_options: tuple[str, ...] = ()
+    windows_no_profile: bool = False
+
+    def shell_options(self):
+        return {"windows_no_profile": True} if self.windows_no_profile else {}
 
     def command(self, command):
         if sys.platform == "win32":
@@ -357,7 +423,7 @@ class LaunchPolicy:
         return prefix
 
     def environment(self, base):
-        env = {key: value for key, value in base.items() if key.lower() not in self.removed_keys}
+        env = {key: value for key, value in base.items() if key.upper() not in self.removed_keys}
         settings = {**self.values, **dict([self.config_root] if self.config_root else [])}
         if sys.platform == "win32":
             # Win32 environment names are case-insensitive. Do not supply two
@@ -398,17 +464,17 @@ class AgentProxySettings:
             snapshot = self.read(agent)
             if snapshot.revision != expected_revision:
                 raise AgentConfigError("revision_conflict", "Proxy settings changed. Reload and retry.")
-            values = [snapshot.values[key] for key in HTTP_KEYS if snapshot.values.get(key)]
+            values = [value for value in snapshot.proxy_values(HTTP_KEYS) if value]
             desired = [url] if mode == "local" else []
-            if agent == "claude" and mode == "member":
+            if agent == "claude" and mode == "member" and sys.platform != "win32":
                 desired = [CLAUDE_BRIDGE_URL]
             if snapshot.claude_bridge_written:
                 values = []
             if values and any(value not in desired for value in values) and not replace_existing:
                 raise AgentConfigError("proxy_conflict", "Confirm replacement of existing HTTP/HTTPS proxy entries.")
-            if mode == "member" and any(snapshot.values.get(key) for key in BYPASS_KEYS):
+            if mode == "member" and any(snapshot.proxy_values(BYPASS_KEYS)):
                 raise AgentConfigError("proxy_conflict", "An existing native NO_PROXY can bypass the member bridge.")
-            if snapshot.agent in ("claude", "codex") and any(snapshot.values.get(key) for key in ALL_KEYS):
+            if snapshot.agent in ("claude", "codex") and any(snapshot.proxy_values(ALL_KEYS)):
                 raise AgentConfigError("proxy_conflict", "The CLI can reload ALL_PROXY from its native settings.")
             _native_conflicts(snapshot, cwd, mode, url, self.managed_claude_dir)
             content = snapshot.render(mode, url)
@@ -429,22 +495,26 @@ class AgentProxySettings:
         mode = snapshot.mode
         if mode == "legacy":
             return None
-        raw_values = [snapshot.values[key] for key in HTTP_KEYS if key in snapshot.values]
+        raw_values = snapshot.proxy_values(HTTP_KEYS)
+        windows_member = sys.platform == "win32" and mode == "member" and agent in ("claude", "codex")
         if mode == "local":
             if not raw_values or any(value != raw_values[0] for value in raw_values):
                 raise AgentConfigError("proxy_conflict", "HTTP and HTTPS proxy entries differ or are missing.")
             url = proxy_url(raw_values[0])
         else:
-            if any(raw_values) and not snapshot.claude_bridge_written:
+            # A native empty HTTP key can also override an injected value.
+            native_conflict = (bool(raw_values) if windows_member
+                               else any(raw_values) and not snapshot.claude_bridge_written)
+            if native_conflict:
                 raise AgentConfigError("proxy_conflict", "Native HTTP/HTTPS entries conflict with the selected mode.")
             url = ""
         _native_conflicts(snapshot, cwd, mode, url, self.managed_claude_dir)
-        if snapshot.values.get("ALL_PROXY") or snapshot.values.get("all_proxy"):
+        if any(snapshot.proxy_values(ALL_KEYS)):
             raise AgentConfigError("proxy_conflict", "The CLI can reload ALL_PROXY from native settings.")
         values = {}
         port = None
         if mode == "member":
-            if any(snapshot.values.get(key) for key in BYPASS_KEYS):
+            if any(snapshot.proxy_values(BYPASS_KEYS)):
                 raise AgentConfigError("proxy_conflict", "An existing native NO_PROXY can bypass the member bridge.")
             port = bridge(agent)
             url = f"http://127.0.0.1:{port}"
@@ -454,4 +524,6 @@ class AgentProxySettings:
                 values["NODE_USE_ENV_PROXY"] = "1"
         key, root = self._root(agent)
         return LaunchPolicy(mode, values, (key, str(root)) if key else None,
-                            port if sys.platform == "darwin" else None)
+                            port if sys.platform == "darwin" else None,
+                            WINDOWS_CODEX_PROXY_OPTIONS if windows_member and agent == "codex" else (),
+                            windows_member)

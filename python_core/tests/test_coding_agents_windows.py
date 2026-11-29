@@ -13,7 +13,7 @@ import pytest
 
 from python_cli import install_agents, ports_cli
 from python_core import portfwd
-from python_core.executor import agy_settings, coding_agents, shell_runner
+from python_core.executor import agy_settings, coding_agent_proxy, coding_agents, shell_runner
 from python_core.executor.coding_agent_proxy import AgentProxySettings, AgentConfigError, LaunchPolicy
 from python_core.shared.service import server
 
@@ -29,7 +29,8 @@ def isolated(tmp_path, monkeypatch):
     settings = AgentProxySettings(home, managed_claude_dir=home / "managed")
     service = coding_agents.CodingAgents(lambda: ["executor.codex.agent"], lambda: None)
     service.settings = settings
-    monkeypatch.setitem(coding_agents.PROBES, "agy", (pytest.fail, lambda: None))
+    for agent in ("agy", "claude", "codex"):
+        monkeypatch.setitem(coding_agents.PROBES, agent, (pytest.fail, lambda: None))
     return service, home
 
 
@@ -111,17 +112,162 @@ def test_windows_agy_capability_and_other_agents(isolated, monkeypatch):
     assert config["supported_modes"] == ["member", "local", "direct"]
     assert config["bridge_enforcement"] == "process_proxy"
     assert config["proxy_url"] == "http://fixture.invalid"
-    for agent in ("codex", "claude", "cursor"):
+    for agent, reason in (("codex", "cli_missing"), ("claude", "cli_missing"), ("cursor", "platform")):
+        monkeypatch.setitem(coding_agents.PROBES, agent, (pytest.fail, lambda: None))
         config = service.get_config(agent)
         assert config["supported_modes"] == ["local", "direct"]
-        assert config["bridge_unsupported_reason"] == "platform"
-        with pytest.raises(AgentConfigError, match="not verified"):
-            service._require_member(agent)
+        assert config["bridge_unsupported_reason"] == reason
     monkeypatch.setitem(coding_agents.PROBES, "agy", (pytest.fail, lambda: None))
     assert service.get_config("agy")["bridge_unsupported_reason"] == "cli_missing"
     monkeypatch.setattr(coding_agents, "websocket", None)
     assert service.get_config("agy")["bridge_unsupported_reason"] == "transport"
 
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_windows_member_policy_is_bound_to_selected_route_and_account(isolated, monkeypatch, agent):
+    service, home = isolated
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(coding_agents, "websocket", object())
+    monkeypatch.setattr(agy_settings, "_copy_windows_dacl", lambda *_: None)
+    monkeypatch.setattr(coding_agent_proxy, "_windows_registry_values", lambda *_, **__: ())
+    monkeypatch.setattr(coding_agent_proxy, "_windows_codex_requirements", lambda: None)
+    exe = home / f"{agent}.exe"
+    exe.touch()
+    monkeypatch.setitem(coding_agents.PROBES, agent, (pytest.fail, lambda: str(exe)))
+
+    def version(argv, **kwargs):
+        assert argv == [str(exe), "--version"] and kwargs["stdin"] == subprocess.DEVNULL
+        outputs = {"claude": "2.1.285 (Claude Code)", "codex": "codex-cli 0.169.0"}
+        return SimpleNamespace(stdout=outputs[agent], returncode=0)
+
+    monkeypatch.setattr(coding_agents.subprocess, "run", version)
+    account = SimpleNamespace(user_id="fixture", access_token="test", server_base_url="https://fixture.invalid")
+    service.session_loader = lambda: account
+    eligible = True
+    monkeypatch.setattr(coding_agents, "member_status", lambda _: (eligible, True))
+    listeners = []
+
+    def proxy(load, *, port, status_loader, direct_relay):
+        assert port == 0 and direct_relay and status_loader(load()) == (True, True)
+        listener = SimpleNamespace(port=18000 + len(listeners), listening=True, load=load)
+        listeners.append(listener)
+        return listener
+
+    monkeypatch.setattr(coding_agents, "MemberProxy", proxy)
+    snapshot = service.settings.read(agent)
+    snapshot.path.parent.mkdir()
+    original = (b'{\r\n  "env": {"ANTHROPIC_MODEL": "keep"},\r\n  "permissions": {}\r\n}\r\n' if agent == "claude"
+                else b'# keep\r\nOPENAI_MODEL="keep" # inline\r\n')
+    snapshot.path.write_bytes(original)
+    config = service.get_config(agent)
+    assert config["supported_modes"] == ["member", "local", "direct"]
+    assert config["bridge_enforcement"] == "process_proxy"
+    assert not listeners
+
+    req = {"agent_id": agent, "mode": "member", "expected_revision": config["revision"]}
+
+    def unavailable(*_, **__):
+        raise coding_agents.ProxyError("fixture bridge unavailable")
+
+    monkeypatch.setattr(coding_agents, "MemberProxy", unavailable)
+    with pytest.raises(AgentConfigError, match="fixture bridge unavailable"):
+        service.update_config(req)
+    assert snapshot.path.read_bytes() == original
+
+    monkeypatch.setattr(coding_agents, "MemberProxy", proxy)
+    saved = service.update_config(req)
+    assert saved["effective_mode"] == "member" and not saved["member_config_pending"]
+    saved_bytes = snapshot.path.read_bytes()
+    assert b"HTTP_PROXY" not in saved_bytes and b"127.0.0.1" not in saved_bytes
+    if agent == "claude":
+        assert saved_bytes.replace(b', "FLOPS_CODING_AGENT_PROXY_MODE": "member"', b'') == original
+    else:
+        assert saved_bytes.startswith(original) and saved_bytes.endswith(b"=member\r\n")
+
+    def launch():
+        return service.settings.launch(agent, home, service.bridge)
+
+    policy = launch()
+    assert policy.sandbox_port is None and policy.windows_no_profile
+    assert bool(policy.codex_options) == (agent == "codex")
+    env = policy.environment({"hTtPs_PrOxY": "ambient", "nO_pRoXy": "*", "ALL_PROXY": "ambient", "AUTH": "keep"})
+    assert env["AUTH"] == "keep" and env["HTTPS_PROXY"] == "http://127.0.0.1:18000"
+    assert not {"hTtPs_PrOxY", "nO_pRoXy", "ALL_PROXY"} & env.keys()
+    assert "Remove-Item Env:NO_PROXY" in policy.command("& cli")
+    assert "sandbox-exec" not in policy.command("& cli")
+
+    listeners[0].listening = False
+    with pytest.raises(AgentConfigError, match="listener is unavailable"):
+        launch()
+    assert service.get_config(agent)["effective_mode"] == "blocked"
+    eligible = False
+    with pytest.raises(AgentConfigError) as denied:
+        launch()
+    assert denied.value.code == "membership_required"
+    eligible = True
+    account = SimpleNamespace(user_id="fixture-other", access_token="other", server_base_url=account.server_base_url)
+    assert listeners[0].load() is None and launch().values["HTTPS_PROXY"] == "http://127.0.0.1:18001"
+    assert snapshot.path.read_bytes() == saved_bytes
+
+
+@pytest.mark.parametrize("agent, native_override", [
+    ("codex", 'hTtPs_PrOxY=""'),
+    ("codex", 'No_PrOxY="*"'),
+    ("claude", '{"env":{"Https_Proxy":""}}'),
+])
+def test_windows_member_detects_native_override_before_bridge(isolated, monkeypatch, agent, native_override):
+    service, home = isolated
+    monkeypatch.setattr(sys, "platform", "win32")
+    path = service.settings.read(agent).path
+    path.parent.mkdir()
+    if agent == "claude":
+        path.write_text('{"env":{"FLOPS_CODING_AGENT_PROXY_MODE":"member"}}')
+        path = home / ".claude" / "settings.local.json"
+    else:
+        native_override = "# FLOPS_CODING_AGENT_PROXY_MODE=member\n" + native_override
+    path.write_text(native_override)
+    with pytest.raises(AgentConfigError) as blocked:
+        service.settings.launch(agent, home, pytest.fail)
+    assert blocked.value.code == "proxy_conflict"
+    assert path.read_text() == native_override
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("background", [False, True])
+def test_windows_member_route_reaches_agent_launcher(isolated, monkeypatch, agent, background):
+    from python_core.shared.service import runtime_service
+    from python_core.shared.storage import AppConfigStore, SessionStore
+
+    service, home = isolated
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(coding_agent_proxy, "_windows_registry_values", lambda *_, **__: ())
+    monkeypatch.setattr(coding_agent_proxy, "_windows_codex_requirements", lambda: None)
+    runtime = runtime_service.RuntimeService(SessionStore(home / "session.json"), AppConfigStore(home / "config.json"))
+    runtime.coding_agents = service
+    monkeypatch.setattr(runtime, "_resolve_subagent_cwd", lambda _: home)
+    monkeypatch.setattr(service, "bridge", lambda selected: 18042 if selected == agent else pytest.fail(selected))
+    service.settings.save(agent, "member", None, service.settings.read(agent).revision)
+    exe = str(home / f"{agent}.exe")
+    monkeypatch.setattr(runtime_service.claude_cli, "resolve_claude_cli", lambda: exe)
+    monkeypatch.setattr(runtime_service.codex_cli, "resolve_codex_cli", lambda: (exe, ["exec"]))
+
+    class ReachedLauncher(BaseException):
+        pass
+
+    def inspect(command, **options):
+        assert options["windows_no_profile"]
+        assert "$env:HTTPS_PROXY = 'http://127.0.0.1:18042'" in command
+        assert "127.0.0.1:18042" not in options["log_command"]
+        if agent == "codex":
+            assert command.index("respect_system_proxy=false") < command.index("'exec'")
+            assert command.index("system_proxy_fallback=false") < command.index("'exec'")
+        raise ReachedLauncher
+
+    monkeypatch.setattr(runtime, "_run_agent_background", lambda shell_cmd, **kw: inspect(shell_cmd, **kw))
+    monkeypatch.setattr(runtime_service, "run_via_user_shell", lambda cmd, _cwd, **kw: inspect(cmd, **kw))
+    with pytest.raises(ReachedLauncher):
+        getattr(runtime, f"run_{agent}_agent")({"prompt": "fixture", "background": background})
 
 
 def test_windows_core_starts_independent_control_and_runs_shared_installer(isolated, monkeypatch):

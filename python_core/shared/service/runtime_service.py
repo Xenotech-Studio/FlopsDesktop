@@ -5469,6 +5469,8 @@ class RuntimeService:
         try:
             policy, managed_command = self._coding_command(kind, str(cwd_path), command)
             env = _claude_agent_env() if kind == "claude" else dict(os.environ)
+            if policy and policy.windows_no_profile:
+                managed_command += " '--windows-member-proxy'"
             if kind == "agy" and policy is None:
                 try:
                     env = _agy_agent_env({}, self._ensure_member_proxy)
@@ -5478,6 +5480,7 @@ class RuntimeService:
                 managed_command, str(cwd_path), env=env,
                 log_command=command,
                 stream_sender=sink, stop_event=stop, retain_output=False, pipe_encoding="utf-8",
+                **(policy.shell_options() if policy else {}),
             )
             reader.start()
             deadline = time.monotonic() + 10.0
@@ -5513,6 +5516,7 @@ class RuntimeService:
         env: Dict[str, str],
         resume_session_id: Optional[str],
         log_command: Optional[str] = None,
+        windows_no_profile: bool = False,
         task_context: Optional[Dict[str, Any]] = None,
         task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -5691,6 +5695,7 @@ class RuntimeService:
                 pipe_encoding="utf-8",
                 background=True,
                 log_command=log_command,
+                **({"windows_no_profile": True} if windows_no_profile else {}),
             )
             reader_thread.start()
         except Exception as e:
@@ -6308,12 +6313,15 @@ class RuntimeService:
             raise ProtocolError("agent_proxy_restart_required",
                                 "This session still uses its previous proxy settings. Wait for its process to exit.")
 
-    def _coding_command(self, agent, cwd, command):
+    def _coding_policy(self, agent, cwd):
         from ...executor.codex_app_server import ProtocolError
         try:
-            policy = self._coding_launch(agent, cwd)
+            return self._coding_launch(agent, cwd)
         except ProtocolError as exc:
             raise RuntimeErrorResponse(409, str(exc), {"code": exc.code}) from None
+
+    def _coding_command(self, agent, cwd, command):
+        policy = self._coding_policy(agent, cwd)
         return policy, policy.command(command) if policy else command
 
     def _codex_controller(self, executable, *, recover_only=False):
@@ -6771,16 +6779,19 @@ class RuntimeService:
 
         resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
         model = str(payload.get("model") or "").strip()
+        policy = self._coding_policy("codex", str(cwd_path))
+        options = policy.codex_options if policy else ()
         shell_cmd = _build_codex_agent_shell_command(
             exe=exe,
-            sub=sub,
+            sub=[*options, *sub],
             model=model,
             resume_session_id=resume_session_id,
             prompt=prompt,
             cwd=str(cwd_path),
         )
         log_command = shell_cmd
-        _, shell_cmd = self._coding_command("codex", str(cwd_path), shell_cmd)
+        if policy:
+            shell_cmd = policy.command(shell_cmd)
         if resume_session_id:
             self._mark_agent_session_running("codex", resume_session_id)
         # 异步档（服务端 track=notify/none → background=true）：交给 bg_task_registry 托管，立即返回
@@ -6791,6 +6802,7 @@ class RuntimeService:
                 payload=payload,
                 shell_cmd=shell_cmd,
                 log_command=log_command,
+                **(policy.shell_options() if policy else {}),
                 cwd_path=cwd_path,
                 cwd_input=cwd_input,
                 prompt=prompt,
@@ -6914,6 +6926,7 @@ class RuntimeService:
                 stop_event=stop_reader,
                 # Codex NDJSON 为 UTF-8；中文 Windows 上 preferred_pipe_decode_encoding 常为 GBK，会乱码
                 pipe_encoding="utf-8",
+                **(policy.shell_options() if policy else {}),
             )
             with self._active_process_lock:
                 if task_id:
@@ -7138,6 +7151,7 @@ class RuntimeService:
                 payload=payload,
                 shell_cmd=shell_cmd,
                 log_command=log_command,
+                **(policy.shell_options() if policy else {}),
                 cwd_path=cwd_path,
                 cwd_input=cwd_input,
                 prompt=prompt,
@@ -7295,6 +7309,7 @@ class RuntimeService:
                 log_command=log_command,
                 stop_event=stop_reader,
                 pipe_encoding="utf-8",
+                **(policy.shell_options() if policy else {}),
             )
             # Generic cancellation sets the flag. This loop owns process-tree
             # termination so the launcher cannot be stopped independently.

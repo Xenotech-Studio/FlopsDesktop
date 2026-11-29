@@ -157,7 +157,11 @@ Windows Core 使用当前用户权限和已保存的代理档位运行同样的 
 
 在受支持的 Mac Claude CLI 上保存会员桥接时，Core 先绑定 `127.0.0.1:17891`，再把 Claude 用户 `settings.json` 的四个大小写 HTTP/HTTPS 代理键写为同一地址。Core 启动时会尝试恢复此监听，受管启动会再次验证资格和监听。同一 Core 进程内，该监听绑定创建时的账号身份。端口冲突或资格失效会阻断受管启动。单独运行的 Claude 若采用该配置，其代理请求在 Core 停止时会连接失败。外部启动的 Claude 仍可能受到自身环境变量、项目或组织策略覆盖。
 
-Windows 的 AGY 支持显式会员桥接、本机配置和直连。会员桥通过 Core 的本机 CONNECT 监听与进程级 HTTP/HTTPS 环境变量接入，`bridge_enforcement` 为 `process_proxy`。新启动的前后台任务和 ACP owner 都使用该档位。Flops 遇到未登录、失权、资格未知或桥不可用会报错，CLI 自行发出的连接不受操作系统级拦截。Codex、Claude 和 Cursor 的 Windows 桥接还没有对应的 CLI 请求路径验证，界面显示不可用。macOS 受管桥接继续使用原有 `sandbox` 策略。旧版未明确选档的 AGY 保持原有解析和路由。Claude 的项目冲突检查使用启动工作目录的 `.claude`，无需向父目录查找。Windows 在写入临时文件内容前，核对所有者、顺序一致的 ACE 和 DACL 保护状态。未受保护的 DACL 由 Win32 根据父目录处理继承，要求读回的继承位和 ACE 都一致。已受保护的 DACL 禁止从父目录传播 ACE，允许 Win32 对 `SE_DACL_AUTO_INHERITED` 作规范化，例如将 `D:PAI` 写回为 `D:P`。这种情况仍须保留所有者、保护位和每条 ACE，Core 不手工补写 AI。无法保留这些权限语义时原文件保持原样。新文件继承目录 ACL。
+Windows 的 AGY 支持显式会员桥接、本机配置和直连。会员桥通过 Core 的本机 CONNECT 监听与进程级 HTTP/HTTPS 环境变量接入，`bridge_enforcement` 为 `process_proxy`。新启动的前后台任务和 ACP owner 都使用该档位。Flops 遇到未登录、失权、资格未知或桥不可用会报错，CLI 自行发出的连接不受操作系统级拦截。Cursor 的 Windows 桥接仍不可选。macOS 受管桥接继续使用原有 `sandbox` 策略。旧版未明确选档的 AGY 保持原有解析和路由。Claude 的项目冲突检查使用启动工作目录的 `.claude`，无需向父目录查找。Windows 在写入临时文件内容前，核对所有者、顺序一致的 ACE 和 DACL 保护状态。未受保护的 DACL 由 Win32 根据父目录处理继承，要求读回的继承位和 ACE 都一致。已受保护的 DACL 禁止从父目录传播 ACE，允许 Win32 对 `SE_DACL_AUTO_INHERITED` 作规范化，例如将 `D:PAI` 写回为 `D:P`。这种情况仍须保留所有者、保护位和每条 ACE，Core 不手工补写 AI。无法保留这些权限语义时原文件保持原样。新文件继承目录 ACL。
+
+Windows 的 Claude Code 2.1.285 和 Codex 0.169.0 可试用进程级会员桥。Flops 启动的前后台任务、流式会话和模型目录查询使用账号绑定的回环 CONNECT 监听。两款 CLI 都继承原有认证和配置目录。Claude 只在用户 `settings.json` 的 `env` 里保存档位和按需移除经确认替换的代理键，Codex 则在 `.env` 保存档位注释和按需移除对应键。代理地址只传给新进程。已知的 Claude 项目及本机受管代理配置冲突会阻断，Codex 本机企业要求文件也会阻断。Codex 启动参数关闭 `respect_system_proxy` 和 `system_proxy_fallback`，使正常的 HTTPS 和 WSS 路径使用进程代理。Windows 上的进程代理没有系统级网络隔离。
+
+生产验收需在 Windows 上以独立用户目录、工作目录、Core 实例和端口验证。逐一观察 Claude HTTPS 和 Codex HTTPS/WSS 的 CONNECT，覆盖前台、后台、新建及续接、流式 owner 和模型目录。用拒绝 CONNECT 的测试桥、失权账号、配置冲突和 Windows 系统代理检查失败路径。企业云策略、OAuth 浏览器、插件和工具子进程另行验证。实际授权由用户在官方流程中完成。
 
 Windows 部署前在 **FlopsDesktop 仓库根目录**用现有 Python 环境执行以下隔离验收。用例使用临时用户目录、独立管道及端口，覆盖真实管道启动、关闭和重开、跨客户端访问取舍、写文件及 DACL 保留。安装作业用固定夹具替代供应商安装，便于在验收机上重复。测试会自行启动和关闭它创建的 Core 实例。
 

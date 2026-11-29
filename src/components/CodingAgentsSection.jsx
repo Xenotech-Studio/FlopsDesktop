@@ -317,11 +317,15 @@ function CodingAgentRow({ api, item }) {
               {config.effective_mode === "blocked" && (
                 <p className="executor-hint-line executor-hint-line--warn">已保存的代理档位当前不可用。</p>
               )}
-              {agent === "claude" && mode === "member" && (
+              {agent === "claude" && mode === "member" && config.bridge_enforcement === "sandbox" && (
                 <p className="executor-hint-line">保存后，Claude 的代理配置会指向 Flops 本机会员桥。代理请求需要 Core 在运行。</p>
               )}
               {mode === "member" && config.bridge_enforcement === "process_proxy" && (
                 <p className="executor-hint-line">Flops 会为受管进程设置会员代理。CLI 自行发起的直连不受系统级拦截。</p>
+              )}
+              {mode === "member" && config.bridge_enforcement === "process_proxy" &&
+                (agent === "claude" || agent === "codex") && (
+                  <p className="executor-hint-line">Windows 试用功能，仅适用于 Flops 发起的新进程。请使用现有 CLI 账号授权。</p>
               )}
               {bridgeReason && <p id={`${id}-bridge`} className="executor-hint-line">{bridgeReason}</p>}
               {bridgeEligibilityHint(config.eligibility) && (

@@ -99,7 +99,9 @@ class AppServer:
         self.on_event, self.timeout = on_event, timeout
         self.launch_policy = launch_policy
         kwargs = {"launch_policy": launch_policy} if launch_policy is not None else {}
-        self.proc, self.script = launch_pipes([executable, "app-server"], cwd, env or dict(os.environ), **kwargs)
+        options = launch_policy.codex_options if launch_policy is not None else ()
+        self.proc, self.script = launch_pipes([executable, *options, "app-server"], cwd,
+                                              env or dict(os.environ), **kwargs)
         self.lock = threading.RLock()
         self.pending: dict[int, Future] = {}
         self.counter = 0
