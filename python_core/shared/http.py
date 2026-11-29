@@ -151,6 +151,29 @@ def request_json(
     if extra_headers:
         headers.update(extra_headers)
     headers = origin_headers(headers)
+    attempts = 2 if method.upper() == "GET" and data is None else 1
+    for attempt in range(attempts):
+        try:
+            return _request_json_once(
+                method=method, url=url, data=data, headers=headers, timeout=timeout,
+                response_headers=response_headers,
+            )
+        except http.client.IncompleteRead as exc:
+            if attempt + 1 == attempts:
+                raise RuntimeErrorResponse(
+                    502, f"Remote server response ended early: {exc}",
+                ) from exc
+
+
+def _request_json_once(
+    *,
+    method: str,
+    url: str,
+    data: Optional[bytes],
+    headers: Dict[str, str],
+    timeout: int,
+    response_headers: Optional[tuple[str, ...]],
+) -> Any:
     if _http_timing_enabled():
         # 诊断路径：拆 connect/send/ttfb/body 打 stderr。仅当触发文件 /tmp/flops-http-timing 存在时。
         return _request_json_timed(method=method, url=url, data=data, headers=headers, timeout=timeout)
