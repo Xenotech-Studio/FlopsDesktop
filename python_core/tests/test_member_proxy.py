@@ -411,6 +411,7 @@ def test_diagnostics_distinguish_account_read_failure_from_probe_and_business_re
         rows = journal.summary()
         assert [row["code"] for row in rows[:2]] == ["account_status_failed", "connect_ready"]
         assert rows[0]["trace_id"] != rows[1]["trace_id"]
+        assert seen[0]["attempt_id"] == rows[1]["trace_id"]
         assert "synthetic" not in json.dumps(rows)
     finally:
         proxy.close()

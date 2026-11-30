@@ -530,8 +530,10 @@ class MemberProxy:
                     raise ProxyError("relay frame too large")
             frame_buffer.recv_header = bounded_header
             frame_buffer.recv_length = bounded_length
-            ws.send(json.dumps({"type": "hello", "version": 1, "access_token": session.access_token,
-                                "host": host, "port": 443}, separators=(",", ":")))
+            hello = {"type": "hello", "version": 1, "access_token": session.access_token, "host": host, "port": 443}
+            if trace is not None:
+                hello["attempt_id"] = trace.trace_id
+            ws.send(json.dumps(hello, separators=(",", ":")))
             message = _wait_relay_ready(client, ws)
             if message is None:
                 return

@@ -68,7 +68,7 @@ class TerminalDiagnostics:
     access to terminal bytes, proxy addresses, process arguments or environment.
     """
 
-    def __init__(self, publish=None) -> None:
+    def __init__(self, publish=None, *, trace_id=None) -> None:
         self._lock = threading.Lock()
         self._started = time.monotonic_ns()
         self._sequence = 0
@@ -76,6 +76,7 @@ class TerminalDiagnostics:
         self._tunnel: deque[DiagnosticEvent] = deque(maxlen=32)
         self._exit: deque[DiagnosticEvent] = deque(maxlen=4)
         self._publish = publish
+        self.trace_id = trace_id
 
     def record(self, event: TerminalEvent, *, exit_code: int | None = None) -> None:
         if type(event) is not TerminalEvent:
@@ -120,8 +121,8 @@ class DiagnosticJournal:
             raise ValueError("invalid diagnostic scope")
         if kind not in ("terminal", "tunnel"):
             raise ValueError("invalid diagnostic scope")
-        trace_id = secrets.token_hex(8)
-        return TerminalDiagnostics(lambda event: self._append(kind, agent, trace_id, event))
+        trace_id = secrets.token_hex(16 if kind == "tunnel" else 8)
+        return TerminalDiagnostics(lambda event: self._append(kind, agent, trace_id, event), trace_id=trace_id)
 
     def _append(self, kind, agent, trace_id, event):
         try:
@@ -154,8 +155,9 @@ class DiagnosticJournal:
             return []
         results = []
         for kind, agent, trace_id, stamp, elapsed, sequence, stage, code, exit_code in rows:
+            id_pattern = r"[0-9a-f]{32}" if kind == "tunnel" else r"[0-9a-f]{16}"
             if ((kind, agent) not in {("terminal", name) for name in _AGENTS} | {("tunnel", None)}
-                    or not isinstance(trace_id, str) or not re.fullmatch(r"[0-9a-f]{16}", trace_id)
+                    or not isinstance(trace_id, str) or not re.fullmatch(id_pattern, trace_id)
                     or (stage, code) not in _CODES or (kind == "tunnel") != (stage == "tunnel")
                     or any(type(value) is not int or value < 0 for value in (stamp, elapsed, sequence))
                     or (exit_code is not None and (code != "process_exit" or type(exit_code) is not int
