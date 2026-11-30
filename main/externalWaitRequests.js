@@ -54,7 +54,8 @@ function pageReason(result) {
   return { reason: 'unavailable' };
 }
 
-function createExternalWaitRequests({ notify, isCurrent, isDocumentCurrent = isCurrent, authorize, update, revoke = async () => {}, timeoutMs = 180000 }) {
+function createExternalWaitRequests({ notify, isCurrent, authorize, update, revoke = async () => {},
+  cancelAuthorization = async () => {}, timeoutMs = 180000 }) {
   const pending = new Map();
   const frontend = new Map();
   const history = new Map();
@@ -104,17 +105,23 @@ function createExternalWaitRequests({ notify, isCurrent, isDocumentCurrent = isC
   async function approve(e) {
     e.approving = true;
     let result;
-    try { result = await authorize(e.context, { ...e.parsed, requestId: e.serverRequestId }); }
-    catch (_) { result = { ok: false }; }
+    try {
+      result = await authorize(e.context, { ...e.parsed, requestId: e.serverRequestId },
+        () => pending.has(e.public.id) && isCurrent(e.context));
+    } catch (_) {
+      if (e.parsed.mode === 'frontend') {
+        void Promise.resolve(cancelAuthorization(e.context, e.serverRequestId)).catch(() => {});
+      }
+      result = { ok: false };
+    }
     if (!pending.has(e.public.id)) {
       // Aborted (navigation / tab closed) while the server call was in flight: never hand the code to anyone.
-      if (e.parsed.mode === 'backend' && result && result.ok && result.waitId) void Promise.resolve(revoke(result.waitId, e.context)).catch(() => {});
+      if (result?.ok && result.waitId) void Promise.resolve(revoke(result.waitId, e.context)).catch(() => {});
       return;
     }
     if (!result || !result.ok) { finish(e, { success: false, ...pageReason(result) }); return; }
-    const responseTargetCurrent = e.parsed.mode === 'frontend' ? isDocumentCurrent : isCurrent;
-    if (!responseTargetCurrent(e.context)) {
-      if (e.parsed.mode === 'backend') void Promise.resolve(revoke(result.waitId, e.context)).catch(() => {});
+    if (!isCurrent(e.context)) {
+      void Promise.resolve(revoke(result.waitId, e.context)).catch(() => {});
       finish(e, { success: false, reason: 'cancelled' });
       return;
     }
@@ -131,7 +138,7 @@ function createExternalWaitRequests({ notify, isCurrent, isDocumentCurrent = isC
     const e = pending.get(p && p.id);
     if (!e || p.conversationId !== e.context.conversationId) return { success: false, reason: 'cancelled' };
     if (p.action === 'cancel') {
-      if (e.approving) return { success: false, reason: 'busy' };
+      if (e.approving && p.reason === 'declined') return { success: false, reason: 'busy' };
       // Only the user's own click/Esc is a decline; withdrawal (tab/conversation switch) is a cancel.
       finish(e, { success: false, reason: p.reason === 'declined' ? 'declined' : 'cancelled' });
       return { success: true };
@@ -179,7 +186,12 @@ function createExternalWaitRequests({ notify, isCurrent, isDocumentCurrent = isC
     for (const [id, binding] of frontend) if (binding.context.windowId === windowId) frontend.delete(id);
     if (forget) rates.delete(windowId);
   }
-  return { request, action, list, abort, report };
+  function cancelUnpresented() {
+    for (const e of pending.values()) {
+      if (!isCurrent(e.context)) finish(e, { success: false, reason: 'cancelled' });
+    }
+  }
+  return { request, action, list, abort, report, cancelUnpresented };
 }
 
 module.exports = { createExternalWaitRequests, parseWaitRequest };

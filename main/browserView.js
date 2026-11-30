@@ -314,9 +314,9 @@ function isWaitDocumentCurrent(context) {
   return current?.documentId === context.documentId && current.origin === context.origin &&
     current.session === context.session;
 }
-async function postWait(path, payload) {
-  const base = serverBase();
-  const token = serverSync.token;
+function waitTransport() { return { base: serverBase(), token: serverSync.token }; }
+const waitTransports = new WeakMap();
+async function postWait(path, payload, { base, token } = waitTransport()) {
   if (!base || !token) return { ok: false };
   const res = await businessFetch(`${base}/api/cobrowser/waits${path}`, {
     method: 'POST', redirect: 'error',
@@ -324,32 +324,53 @@ async function postWait(path, payload) {
     body: JSON.stringify(payload), signal: AbortSignal.timeout(8000),
   });
   if (res.ok) return { ok: true, body: await res.json(), base };
+  if (path === '/authorize' && res.status >= 500) throw new Error('ambiguous wait authorization');
   const body = await res.json().catch(() => ({}));
   return { ok: false, error: body?.error, field: body?.field, retryAfterMs: Number(body?.retry_after) * 1000 || undefined };
+}
+async function cleanupWait(path, payload, context) {
+  const original = waitTransports.get(context);
+  if (!original) return;
+  for (const delay of [0, 500, 2000]) {
+    if (delay) await waitMs(delay);
+    const auth = context.session === waitSession ? waitTransport() : original;
+    try {
+      if ((await postWait(path, payload, auth)).ok) return;
+    } catch (_) {}
+  }
 }
 const externalWaits = createExternalWaitRequests({
   notify: (requests) => {
     const wc = getMainWindow()?.webContents;
     try { if (wc && !wc.isDestroyed()) wc.send("browser:externalWaits", requests); } catch (_) {}
   },
-  isCurrent: context => isWaitDocumentCurrent(context) &&
-    presentingConvKeyForWindow(context.windowId) === context.conversationId,
-  isDocumentCurrent: isWaitDocumentCurrent,
-  authorize: async (context, parsed) => {
+  isCurrent: context => {
+    if (!isWaitDocumentCurrent(context) || embeddedPrivateBrowser?.blocksOrdinary()) return false;
+    const conv = convs.get(context.conversationId);
+    const presented = presentingConvKeyForWindow(context.windowId);
+    // The consent card covers the same selected viewport while its native view yields.
+    return !!conv && conv.activeWindowId === context.windowId && !conv._closingIds?.has(context.windowId) &&
+      hasArea(conv.bounds) && (presented === context.conversationId ||
+        (presented == null && conv.paneVisible && conv.waitCardYieldWindowId === context.windowId));
+  },
+  authorize: async (context, parsed, stillPending) => {
+    const auth = waitTransport();
+    waitTransports.set(context, auth);
     const payload = { mode: parsed.mode, conversation_id: context.conversationId, origin: context.origin,
       request_id: parsed.requestId, title: '网站任务',
       lease_seconds: parsed.leaseSeconds, max_duration_seconds: parsed.maxDurationSeconds };
     let reply;
-    try { reply = await postWait('/authorize', payload); }
+    try { reply = await postWait('/authorize', payload, auth); }
     catch (error) {
-      if (parsed.mode !== 'frontend' || !isWaitDocumentCurrent(context)) throw error;
-      reply = await postWait('/authorize', payload);
+      if (!stillPending()) throw error;
+      reply = await postWait('/authorize', payload, auth);
+      if (!reply.ok && parsed.mode === 'frontend') throw error;
     }
     if (!reply.ok) return reply;
     const { body, base } = reply;
     if (parsed.mode === 'frontend') {
       if (body?.mode !== 'frontend' || body.state !== 'active' || !body.wait_id ||
-          !body.lease_expires_at || !Number.isFinite(body.heartbeat_interval_ms)) return { ok: false };
+          !body.lease_expires_at || !Number.isFinite(body.heartbeat_interval_ms)) throw new Error('invalid wait receipt');
       return { ok: true, waitId: body.wait_id, leaseExpiresAt: body.lease_expires_at,
         heartbeatIntervalMs: body.heartbeat_interval_ms };
     }
@@ -364,9 +385,10 @@ const externalWaits = createExternalWaitRequests({
     return { ok: true, leaseExpiresAt: body.lease_expires_at, state: body.state,
       resultBody: body.result_body, idempotent: body.idempotent };
   },
-  revoke: async (waitId, context) => {
-    if (context.session === waitSession) await postWait(`/${encodeURIComponent(waitId)}/revoke`);
-  },
+  revoke: (waitId, context) => cleanupWait(`/${encodeURIComponent(waitId)}/revoke`, undefined, context),
+  cancelAuthorization: (context, requestId) => cleanupWait('/cancel-authorization', {
+    conversation_id: context.conversationId, origin: context.origin, request_id: requestId,
+  }, context),
 });
 const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption");
 const cobrowserProxy = require("./cobrowserProxy");
@@ -3694,6 +3716,7 @@ function observePresentationWindow() {
 
 function applyBounds() {
   observePresentationWindow();
+  externalWaits.cancelUnpresented();
   const privatePresented = embeddedPrivateBrowser?.blocksOrdinary() === true;
   if (privatePresented) {
     for (const win of windows.values()) htmlFullscreen.exit(win, { relayout: false, restoreFocus: false });
@@ -8215,6 +8238,11 @@ async function runCommand(command, a, gkey, ctx) {
     case "view.setVisible": {
       // owner 缺省归到 "default"，老调用方（不传 owner）行为不变。
       const owner = String(a.owner || "default");
+      if (owner === "pane") {
+        conv.waitCardYieldWindowId = !a.visible && a.reason === "yield:external-wait" &&
+          externalWaits.list().some(r => r.conversationId === gkey && r.windowId === conv.activeWindowId)
+          ? conv.activeWindowId : null;
+      }
       if (!conv.visibleOwners) conv.visibleOwners = new Set();
       if (a.visible) conv.visibleOwners.add(owner);
       else conv.visibleOwners.delete(owner);

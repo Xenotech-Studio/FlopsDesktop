@@ -54,13 +54,24 @@ document.getElementById('go').onclick = () => {
 app.whenReady().then(async () => {
   let base = process.env.FLOPS_PROBE_SERVER || '';
   const stubCalls = [];
+  let dropCommittedReply;
+  let stubFrontendActive = false;
   if (!base) {
     stubServer = http.createServer((req, res) => {
       let body = ''; req.on('data', c => { body += c; }); req.on('end', () => {
         stubCalls.push({ url: req.url, auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
         res.setHeader('Content-Type', 'application/json');
+        if (req.url === '/api/cobrowser/waits/cancel-authorization') {
+          stubFrontendActive = false;
+          return res.end('{"ok":true}');
+        }
         if (req.url.startsWith('/api/cobrowser/waits/') && req.url.endsWith('/revoke')) return res.end('{"state":"void"}');
         if (req.url !== '/api/cobrowser/waits/authorize') { res.statusCode = 404; return res.end('{"detail":"Not Found"}'); }
+        if (JSON.parse(body).mode === 'frontend') {
+          stubFrontendActive = true;
+          dropCommittedReply = () => res.destroy();
+          return;
+        }
         res.end(JSON.stringify({ wait_id: 'xw_stub', state: 'authorized', claim_code: 'fxc_stub', claim_expires_at: 'later' }));
       });
     });
@@ -189,6 +200,12 @@ app.whenReady().then(async () => {
   }
 
   await press({ requestId: 'click-1' }); await card();
+  if (stubServer) {
+    await cmd('view.setPanePresence', { visible: true, bounds: { x: 0, y: 0, width: 600, height: 500 } });
+    await cmd('view.setVisible', { visible: true, owner: 'pane' });
+    await cmd('view.setVisible', { visible: false, owner: 'default' });
+    await cmd('view.setVisible', { visible: false, owner: 'pane', reason: 'yield:external-wait' });
+  }
   await click('允许等待');
   const got = await answer();
   assert.equal(got.success, true, JSON.stringify(got));
@@ -202,7 +219,28 @@ app.whenReady().then(async () => {
     assert.equal(call.auth, `Bearer ${accessToken}`);
   }
   console.log('PASS approval → server authorize bound to presenting conversation + top-level origin → page receipt');
-  console.log('CLAIM ' + JSON.stringify({ ...got, origin }));
+  if (stubServer) {
+    await cmd('view.setVisible', { visible: true, owner: 'pane' });
+    await press({ mode: 'frontend', requestId: 'lost-response' }); await card();
+    await cmd('view.setVisible', { visible: false, owner: 'pane', reason: 'yield:external-wait' });
+    await click('允许等待');
+    await until(() => stubFrontendActive, 'server committed before its response');
+    // Leave and come straight back while registration is in flight.
+    await cmd('view.setPanePresence', { visible: false });
+    await cmd('view.setVisible', { visible: false, owner: 'pane', reason: 'presence' });
+    assert.equal((await answer()).reason, 'cancelled');
+    await cmd('view.setPanePresence', { visible: true });
+    await cmd('view.setVisible', { visible: true, owner: 'pane' });
+    dropCommittedReply();
+    await until(() => !stubFrontendActive, 'cleanup of an unreceived registration');
+    const frontendCalls = stubCalls.filter(c => c.body?.mode === 'frontend');
+    assert.equal(frontendCalls.length, 1, 'leaving cancels retries even after returning');
+    const cleanup = stubCalls.find(c => c.url.endsWith('/cancel-authorization'));
+    assert.deepEqual(cleanup.body, { conversation_id: conv, origin, request_id: frontendCalls[0].body.request_id });
+    console.log('PASS actual pane departure cancels; lost frontend response is cleaned up by request key');
+  } else {
+    console.log('CLAIM ' + JSON.stringify({ ...got, origin }));
+  }
   app.exit(0);
 }).catch(e => { console.error(e); app.exit(1); });
 app.on('will-quit', () => { pageServer?.close(); stubServer?.close(); try { fs.rmSync(temp, { recursive: true, force: true }); } catch (_) {} });

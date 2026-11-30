@@ -2837,8 +2837,9 @@ function OrdinaryCobrowserPane({
     // 而 ChatTab 是 display:none 隐藏、不卸载 —— 切到设置页时 paneActive 依然为真，原生视图
     // 就那么浮在设置页上面。改判「锚点此刻真的画在屏幕上吗」，设置页/项目工作区/docs/
     // 面板收起 全部一次覆盖，将来新增的顶层界面也不用回来补判断。
-    const wantVisible = !!paneActive && !isCross && presence.onScreen && !yieldViewport && !showingSharedChoice;
-    browser.setVisible(wantVisible, conversationId, "pane", yieldViewport ? `yield:${stillReason}` : showingSharedChoice ? "shared-choice" : "presence");
+    const presenting = !!paneActive && !isCross && presence.onScreen && !showingSharedChoice;
+    const wantVisible = presenting && !yieldViewport;
+    browser.setVisible(wantVisible, conversationId, "pane", presenting && yieldViewport ? `yield:${stillReason}` : "presence");
     let frame = 0;
     if (wantVisible) {
       frame = requestAnimationFrame(() => {
@@ -2846,15 +2847,14 @@ function OrdinaryCobrowserPane({
         refreshState();
       });
     }
-    return () => {
-      cancelAnimationFrame(frame);
-      try {
-        browser.setVisible(false, conversationId, "pane", "effect-cleanup");
-      } catch (_e) {}
-    };
+    return () => cancelAnimationFrame(frame);
     // Selection is applied by the main process before its broadcast. Renewing
     // this lease on activeId would hide that freshly selected page for a frame.
   }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, showingSharedChoice, sendBounds, refreshState]);
+
+  useEffect(() => () => {
+    if (browser) void browser.setVisible(false, conversationId, "pane", "effect-cleanup").catch(() => {});
+  }, [browser, conversationId]);
 
   // 分栏自身在屏态与视口矩形（与网页视图让位解耦）：chrome 菜单（代理/⋮/收藏）只看分栏本身是否在屏。
   useEffect(() => {
