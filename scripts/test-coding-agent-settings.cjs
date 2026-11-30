@@ -14,13 +14,13 @@ function loadPanel() {
   component.paths = module.paths;
   const originalRequire = component.require.bind(component);
   component.require = name => {
-    if (name === "./AgyLogin") return function FixtureTerminal({ api, onBridgeStatus }) {
+    if (name === "./AgyLogin") return function FixtureTerminal({ api, agent, name, onBridgeStatus }) {
       React.useEffect(() => {
         api.observeBridge?.(onBridgeStatus);
-        api.login("start");
+        api.login("start", agent ? { agent_id: agent } : undefined);
         return () => { api.login("close"); };
-      }, [api, onBridgeStatus]);
-      return React.createElement("div", { "aria-label": "AGY 交互终端" });
+      }, [api, agent, onBridgeStatus]);
+      return React.createElement("div", { "aria-label": `${name} 交互终端` });
     };
     if (name === "../lib/browserOcclusionRegistry") return { useBrowserOcclusionClaim: () => {} };
     return originalRequire(name);
@@ -39,7 +39,10 @@ const reply = result => ({ ok: true, result });
 test("four independent agent rows cover eligibility, saving and installation", async () => {
   const dom = new JSDOM("<div id='root'></div>", { url: "http://localhost:4000" });
   dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
-  dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  dom.window.HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+    this.dispatchEvent(new dom.window.Event("close"));
+  };
   global.window = dom.window;
   global.document = dom.window.document;
   global.IS_REACT_ACT_ENVIRONMENT = true;
@@ -49,6 +52,7 @@ test("four independent agent rows cover eligibility, saving and installation", a
   const Panel = loadPanel();
   const writes = [];
   const reads = [];
+  const terminals = [];
   let completeInstall;
   let completeSave;
   const settings = {
@@ -64,8 +68,10 @@ test("four independent agent rows cover eligibility, saving and installation", a
   };
   const api = {
     list: async () => reply({ agents: Object.keys(settings).reverse().map(agent_id => ({
-      agent_id, label: agent_id === "agy" ? "Antigravity CLI" : undefined, available: agent_id !== "agy", install_supported: true,
+      agent_id, label: agent_id === "agy" ? "Antigravity CLI" : undefined,
+      available: agent_id !== "agy", install_supported: true, terminal_supported: true,
     })) }),
+    login: (action, payload) => terminals.push([action, payload]),
     getConfig: async agent_id => {
       reads.push(agent_id);
       return reply({ agent_id, revision: agent_id, configured_mode: "direct", effective_mode: "direct",
@@ -96,12 +102,19 @@ test("four independent agent rows cover eligibility, saving and installation", a
   const address = id => row(id).querySelector(".coding-agent-address input");
   const choose = async (id, label) => act(async () => segment(id, label).click());
   const click = async (id, label) => act(async () => button(id, label).click());
+  const terminal = id => row(id).querySelector(".coding-agent-dialog-title button");
 
   try {
     await act(async () => root.render(React.createElement(Panel, { api })));
     assert.deepEqual([...document.querySelectorAll(".coding-agent-heading h3")].map(node => node.textContent),
       ["Codex", "Claude", "Cursor", "AGY"]);
     assert.equal(document.querySelector("select"), null);
+    for (const id of Object.keys(settings)) {
+      assert.equal(row(id).querySelector("header h3").nextElementSibling, terminal(id));
+    }
+    assert.equal(terminal("agy").disabled, true);
+    assert.match(terminal("agy").title, /安装 CLI/);
+    assert.deepEqual(terminals, []);
     assert.equal(segment("codex", "会员桥接").disabled, false);
     assert.equal(segment("claude", "会员桥接"), undefined);
     assert.match(row("claude").textContent, /会员桥接（不可用）.*无法确认/);
@@ -115,9 +128,16 @@ test("four independent agent rows cover eligibility, saving and installation", a
     assert.equal(segment("codex", "无配置").checked, true);
     assert.equal(button("codex", "保存").disabled, true);
     assert.equal(writes.length, 0);
+    await act(async () => terminal("codex").click());
+    assert.equal(row("codex").querySelector("header h3").textContent, "Codex 终端");
+    assert.deepEqual(terminals, [["start", { agent_id: "codex" }]]);
+    await act(async () => row("codex").querySelector('[aria-label="关闭 Codex 设置"]').click());
+    assert.deepEqual(terminals, [["start", { agent_id: "codex" }], ["close", undefined]]);
+    await act(async () => row("codex").querySelector('[aria-label="配置 Codex"]').click());
     await choose("codex", "本机配置");
     await act(async () => row("codex").querySelector('[aria-label="关闭 Codex 设置"]').click());
     assert.equal(row("codex").querySelector("dialog").open, false);
+    assert.equal(terminal("codex").disabled, true);
     assert.ok(address("codex"));
     assert.equal(address("cursor").value, "http://proxy:8080");
     await act(async () => row("cursor").querySelector('[aria-label="配置 Cursor"]').click());
@@ -143,6 +163,9 @@ test("four independent agent rows cover eligibility, saving and installation", a
     }];
     assert.deepEqual(writes, [expected, expected]);
     assert.match(row("cursor").textContent, /当前代理 · 无配置.*已保存/);
+    await act(async () => terminal("cursor").click());
+    assert.equal(row("cursor").querySelector("header h3").textContent, "Cursor 终端");
+    assert.deepEqual(terminals.at(-1), ["start", { agent_id: "cursor" }]);
 
     await act(async () => row("cursor").querySelector('[aria-label="关闭 Cursor 设置"]').click());
     await click("agy", "开始设置");
@@ -186,6 +209,7 @@ test("configuration reads distinguish loading, failure, unknown, and legacy loca
     list: async () => reply({ agents: [{ agent_id: "claude", available: true }] }),
     getConfig: () => new Promise(resolve => { completeRead = resolve; }),
     updateConfig: () => assert.fail("reads must not write configuration"),
+    login: () => assert.fail("a legacy Core must not start Claude"),
   };
   const modal = () => document.querySelector("dialog[open]");
   const refresh = () => [...modal().querySelectorAll("button")].find(node => node.textContent === "刷新配置");
@@ -205,6 +229,9 @@ test("configuration reads distinguish loading, failure, unknown, and legacy loca
     await act(async () => completeRead(reply({ ...config, display_mode: "local", proxy_url: "http://fixture:80" })));
     assert.equal(modal().querySelector('input:checked').value, "local");
     assert.equal(modal().querySelector(".coding-agent-address input").value, "http://fixture:80");
+    const terminal = modal().querySelector('[aria-label="打开 Claude 终端"]');
+    assert.equal(terminal.disabled, true);
+    assert.match(terminal.title, /当前 Core 不支持/);
     assert.equal(modal().querySelector('button[type="submit"]').disabled, true);
     await act(async () => modal().querySelector('input:checked').click());
     assert.equal(modal().querySelector('button[type="submit"]').disabled, false);
@@ -249,13 +276,15 @@ test("AGY settings only mount the native terminal after an explicit click", asyn
     observeBridge: callback => { observeBridge = callback; },
   };
   const modal = () => document.querySelector("dialog");
-  const button = label => [...modal().querySelectorAll("button")].find(node => node.textContent === label);
+  const button = label => [...modal().querySelectorAll("button")].find(node =>
+    node.textContent === label || node.getAttribute("aria-label") === label);
   const openSettings = () => act(async () => document.querySelector('[aria-label="配置 AGY"]').click());
   try {
     await act(async () => root.render(React.createElement(Panel, { api })));
     await openSettings();
     assert.doesNotMatch(modal().textContent, /登录状态|重新登录/);
     assert.equal(button("打开 AGY 终端").disabled, false);
+    assert.equal(modal().querySelector("header h3").nextElementSibling, button("打开 AGY 终端"));
     assert.deepEqual(calls, []);
     await act(async () => button("刷新配置").click());
     await act(async () => modal().querySelector('input[value="direct"]').click());
@@ -375,6 +404,10 @@ test("Windows coding-agent IPC uses the authenticated Core helper", async () => 
     const verify = { op: "coding_agents.verify_egress", agent_id: "agy", fresh: true };
     assert.equal((await requestCodingAgent({ ...verify, host: "ignored.example" }, 10000, target)).ok, true);
     assert.deepEqual(calls[2].args, ["--coding-agent-control", JSON.stringify(verify)]);
+    const start = { op: "coding_agents.login_start_agent", login_id: "test-id", agent_id: "claude" };
+    assert.equal((await requestCodingAgent({ ...start, executable: "ignored" }, 2000, target)).ok, true);
+    assert.deepEqual(calls[3].args, ["--coding-agent-control-stdin"]);
+    assert.deepEqual(calls[3].stdin, start);
   } finally {
     childProcess.execFile = originalExec;
     Object.defineProperty(process, "platform", platform);

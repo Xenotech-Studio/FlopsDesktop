@@ -4,16 +4,17 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 
 const failures = {
-  login_busy: "已有 AGY 终端正在运行。",
-  control_unavailable: "当前 Core 无法启动 AGY 终端。",
-  unknown_agent: "当前 Core 版本尚未支持 AGY 终端。",
-  unknown_op: "当前 Core 版本尚未支持 AGY 终端。",
-  login_terminal_unavailable: "无法启动 AGY 终端，请检查 CLI 安装和系统终端支持。",
-  login_proxy_unavailable: "当前 AGY 代理不可用，请检查已保存的配置。",
+  cli_missing: "Core 找不到 CLI，请检查安装和 PATH。",
+  login_busy: "已有 Coding Agent 终端正在运行。",
+  control_unavailable: "当前 Core 无法启动内置终端。",
+  unknown_agent: "当前 Core 版本尚未支持此内置终端，请更新并重启 Core。",
+  unknown_op: "当前 Core 版本尚未支持此内置终端，请更新并重启 Core。",
+  login_terminal_unavailable: "无法启动内置终端，请检查 CLI 安装和系统终端支持。",
+  login_proxy_unavailable: "当前代理不可用，请检查已保存的配置。",
   proxy_conflict: "已保存的代理与现有 CLI 配置冲突。",
-  bridge_unsupported: "当前 AGY 版本尚未通过会员代理验证。",
+  bridge_unsupported: "此 Agent 或 CLI 版本尚未通过会员代理验证。",
   bridge_unavailable: "当前会员代理不可用。",
-  bridge_probe_failed: "会员桥接检查失败，AGY 未启动。",
+  bridge_probe_failed: "会员桥接检查失败，CLI 未启动。",
   membership_required: "当前账号没有会员代理权限。",
   eligibility_unknown: "暂时无法确认会员资格。",
 };
@@ -22,9 +23,9 @@ function bytesToBase64(bytes) {
   return btoa(String.fromCharCode(...bytes));
 }
 
-export default function AgyLogin({ api, onBridgeStatus }) {
+export default function AgentTerminal({ api, agent, name, onBridgeStatus }) {
   const terminal = useRef(null);
-  const [status, setStatus] = useState("正在启动 AGY…");
+  const [status, setStatus] = useState(`正在启动 ${name}…`);
 
   useEffect(() => {
     let active = true;
@@ -58,7 +59,7 @@ export default function AgyLogin({ api, onBridgeStatus }) {
 
     const fail = (error, bridge) => {
       if (!active) return;
-      setStatus(failures[error] || "AGY 终端已断开。请关闭后重试。");
+      setStatus(failures[error] || `${name} 终端已断开。请关闭后重试。`);
       const precheckFailed = ["membership_required", "eligibility_unknown", "bridge_unavailable",
         "bridge_unsupported", "proxy_conflict", "login_proxy_unavailable"].includes(error);
       onBridgeStatus?.(bridge || {
@@ -79,13 +80,13 @@ export default function AgyLogin({ api, onBridgeStatus }) {
       input = input.slice(reply.written);
       if (reply.output) term.write(Uint8Array.from(atob(reply.output), char => char.charCodeAt(0)));
       if (reply.exitCode !== null) {
-        setStatus(reply.exitCode === 0 ? "AGY 已退出。" : `AGY 已退出（退出码 ${reply.exitCode}）。`);
+        setStatus(reply.exitCode === 0 ? `${name} 已退出。` : `${name} 已退出（退出码 ${reply.exitCode}）。`);
         return;
       }
       timer = setTimeout(() => exchange().catch(() => fail()), 100);
     }
 
-    api.login("start").then(reply => {
+    api.login("start", agent ? { agent_id: agent } : undefined).then(reply => {
       if (!reply?.ok) return fail(reply?.error, reply?.bridge);
       id = reply.id;
       if (!active) {
@@ -93,7 +94,7 @@ export default function AgyLogin({ api, onBridgeStatus }) {
         return;
       }
       onBridgeStatus?.(reply.bridge || { state: "unverified", reason: "not_checked" });
-      setStatus("按终端中的 AGY 提示操作。");
+      setStatus(`按终端中的 ${name} 提示操作。`);
       return exchange();
     }).catch(() => fail());
 
@@ -106,10 +107,10 @@ export default function AgyLogin({ api, onBridgeStatus }) {
       input = new Uint8Array(0);
       if (id) void api.login("close", { id }).catch(() => {});
     };
-  }, [api, onBridgeStatus]);
+  }, [api, agent, name, onBridgeStatus]);
 
-  return <section className="agy-login" aria-label="AGY 终端">
+  return <section className="agy-login" aria-label={`${name} 终端`}>
     <p role="status" className="executor-hint-line">{status}</p>
-    <div ref={terminal} className="agy-login-terminal" aria-label="AGY 交互终端" />
+    <div ref={terminal} className="agy-login-terminal" aria-label={`${name} 交互终端`} />
   </section>;
 }

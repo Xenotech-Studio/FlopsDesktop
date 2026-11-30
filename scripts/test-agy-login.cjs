@@ -88,3 +88,19 @@ test("member bridge preflight failures and in-flight observations reach the term
   assert.deepEqual(reply.bridge, interrupted);
   await terminal("close", { id: started.id });
 });
+
+
+test("agent-aware start uses a separate operation and never falls back to AGY", async () => {
+  const calls = [];
+  const { terminal } = fixture(async request => {
+    calls.push(request);
+    return request.op === "coding_agents.login_start_agent"
+      ? { ok: false, error: "unknown_op" }
+      : { ok: true, result: {} };
+  });
+  assert.deepEqual(await terminal("start", { agent_id: "../shell" }), { ok: false, error: "unknown_agent" });
+  assert.deepEqual(await terminal("start", { agent_id: "codex" }), { ok: false, error: "unknown_op" });
+  assert.equal(calls[0].agent_id, "codex");
+  assert.deepEqual(calls.map(request => request.op), ["coding_agents.login_start_agent", "coding_agents.login_close"]);
+  assert.equal(calls[0].login_id, calls[1].login_id);
+});

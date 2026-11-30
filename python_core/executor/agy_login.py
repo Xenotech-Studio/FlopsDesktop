@@ -1,4 +1,4 @@
-"""Interactive AGY PTY scoped to the settings dialog."""
+"""Interactive coding agent PTY scoped to the settings dialog."""
 from __future__ import annotations
 
 import base64
@@ -16,30 +16,35 @@ LEASE_SECONDS = 12
 OUTPUT_LIMIT = 32768
 
 
-class AgyLogin:
-    def __init__(self, executable, env, prefix, login_id):
+class AgentTerminal:
+    def __init__(self, argv, env, login_id):
         self.id = login_id
         self._lock = threading.Lock()
         self._output = bytearray()
         self._exit = None
         self._stop = False
         self._lease = time.monotonic() + LEASE_SECONDS
-        self._dir = tempfile.TemporaryDirectory(prefix="flops-agy-login-", ignore_cleanup_errors=True)
+        self._dir = tempfile.TemporaryDirectory(prefix="flops-agent-terminal-", ignore_cleanup_errors=True)
         root = Path(self._dir.name)
         self._windows = sys.platform == "win32"
-        env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor",
-               "AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
-        argv = [*prefix, executable, "--log-file", os.devnull]
+        env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
         try:
             if self._windows:
                 from .conpty import ConPTY
 
+                if argv[0].lower().endswith((".cmd", ".bat", ".ps1")):
+                    from .shell_runner import _windows_powershell_script
+
+                    command = "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in argv)
+                    argv, _ = _windows_powershell_script(
+                        command + "\nexit $LASTEXITCODE", load_profile=False, directory=root,
+                    )
                 self._writes = queue.Queue(maxsize=2)
                 self._writer_stop = threading.Event()
                 self._size = (80, 24)
                 windows_env = {key.upper(): value for key, value in env.items()}
                 self._proc = ConPTY.spawn(argv, cwd=str(root), env=windows_env, cols=80, rows=24, require_job=True)
-                self._writer = threading.Thread(target=self._write_windows, name="agy-login-input", daemon=True)
+                self._writer = threading.Thread(target=self._write_windows, name="agent-terminal-input", daemon=True)
                 self._writer.start()
                 pump = self._pump_windows
             else:
@@ -48,7 +53,7 @@ class AgyLogin:
         except BaseException:
             self._dir.cleanup()
             raise
-        self._worker = threading.Thread(target=pump, name="agy-login", daemon=True)
+        self._worker = threading.Thread(target=pump, name="agent-terminal", daemon=True)
         self._worker.start()
 
     def _spawn_posix(self, root, argv, env):
@@ -95,6 +100,10 @@ class AgyLogin:
         finally:
             with self._lock:
                 os.close(self._pty)
+                if self._stop or time.monotonic() >= self._lease:
+                    # The PTY child leads its own process group.
+                    with suppress(ProcessLookupError, PermissionError):
+                        os.killpg(self._pid, signal.SIGTERM)
                 pid, status = os.waitpid(self._pid, os.WNOHANG)
                 if not pid:
                     # Closing the PTY hangs up its foreground group. Reap our child.
@@ -202,3 +211,9 @@ class AgyLogin:
         self._worker.join()
         with self._lock:
             self._output.clear()
+
+
+class AgyLogin(AgentTerminal):
+    def __init__(self, executable, env, prefix, login_id):
+        super().__init__([*prefix, executable, "--log-file", os.devnull],
+                         {**env, "AGY_CLI_DISABLE_AUTO_UPDATE": "1"}, login_id)

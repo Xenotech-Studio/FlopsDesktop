@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import AgyLogin from "./AgyLogin";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry";
-import { Settings, X } from "lucide-react";
+import { Settings, Terminal, X } from "lucide-react";
 import { bridgeEligibilityHint, configRequest, currentProxyMode, modeLabels, modeOptions } from "../lib/codingAgentPresentation.mjs";
 
 const bridgeLabels = { checking: "检查中", available: "可用", unavailable: "不可用", unverified: "未验证" };
@@ -32,7 +32,7 @@ const bridgeReasons = {
   protocol_error: "观察到会员桥协议错误。",
 };
 
-function BridgeStatus({ status }) {
+function BridgeStatus({ status, name }) {
   const checkedAt = Number.isFinite(status.checked_at) ? new Date(status.checked_at * 1000).toLocaleString() : null;
   return <details className="agy-bridge-status">
     <summary aria-live="polite">会员桥接 · {bridgeLabels[status.state] || bridgeLabels.unverified}</summary>
@@ -40,7 +40,7 @@ function BridgeStatus({ status }) {
       <p>{bridgeReasons[status.reason] || (status.state === "checking" ? "正在验证出口。" : "当前无法确认出口状态。")}</p>
       <p>检查或观测时间 {checkedAt || "—"}</p>
       {status.target && <p>最近观测目标 {status.target}</p>}
-      <p>检查 AGY 的 Google Cloud Code 入口。TLS 可达性不代表 AGY 已授权或模型可用。</p>
+      <p>检查 {name === "AGY" ? "AGY 的 Google Cloud Code 入口" : `${name} 的业务入口`}。TLS 可达性不代表 {name} 已授权或模型可用。</p>
     </div>
   </details>;
 }
@@ -89,9 +89,10 @@ function CodingAgentRow({ api, item }) {
   const [loginStep, setLoginStep] = useState(false);
   const [interactiveLogin, setInteractiveLogin] = useState(false);
   useBrowserOcclusionClaim(interactiveLogin);
-  const supportsLogin = item.login_supported && typeof api.login === "function";
   const agent = item.agent_id;
   const isAgy = agent === "agy";
+  const supportsAgentTerminal = item.terminal_supported === true;
+  const supportsLogin = typeof api.login === "function" && (supportsAgentTerminal || (isAgy && item.login_supported));
   const name = agentNames.get(agent);
   const [availableAfterInstall, setAvailableAfterInstall] = useState(false);
   const installed = item.available || availableAfterInstall;
@@ -215,6 +216,13 @@ function CodingAgentRow({ api, item }) {
 
   const running = starting || job?.state === "running";
   const bridgeReason = options.find(option => option.reason)?.reason;
+  const terminalDisabledReason = !installed ? "安装 CLI 后即可打开终端。"
+    : !supportsLogin ? "当前 Core 不支持此内置终端，请更新并重启 Core。"
+    : loading || saving ? "正在处理代理配置，请稍候。"
+    : !config ? "无法读取代理配置，请刷新配置。"
+    : dirty ? "保存所选代理后即可打开终端。"
+    : config.effective_mode === "blocked" && !showBridgeStatus ? "已保存的代理档位当前不可用，请检查配置。"
+    : "";
   return (
     <article className="coding-agent-row" aria-labelledby={id} data-agent={agent}>
       <div className="coding-agent-heading">
@@ -234,12 +242,27 @@ function CodingAgentRow({ api, item }) {
       <dialog ref={dialog} className={`coding-agent-dialog${interactiveLogin ? " coding-agent-login-dialog" : ""}`}
         onClose={() => setInteractiveLogin(false)} aria-labelledby={`${id}-dialog`}>
         <header className="coding-agent-dialog-header">
-          <h3 id={`${id}-dialog`}>{interactiveLogin ? "AGY 终端" : installed && !loginStep ? `配置 ${name}` : `设置 ${name}`}</h3>
-          {interactiveLogin && showBridgeStatus && <BridgeStatus status={bridgeStatus} />}
+          <div className="coding-agent-dialog-title">
+            <h3 id={`${id}-dialog`}>{interactiveLogin ? `${name} 终端` : installed && !loginStep ? `配置 ${name}` : `设置 ${name}`}</h3>
+            {!interactiveLogin && (
+              <button type="button" className="coding-agent-button coding-agent-icon-button"
+                aria-label={`打开 ${name} 终端`} title={terminalDisabledReason || `打开 ${name} 终端`}
+                disabled={Boolean(terminalDisabledReason)}
+                aria-describedby={terminalDisabledReason && installed && !loading ? `${id}-terminal-status` : undefined}
+                onClick={() => { setStatus(""); setError(""); setBridgeStatus({ state: "checking" }); setInteractiveLogin(true); }}>
+                <Terminal size={16} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          {interactiveLogin && showBridgeStatus && <BridgeStatus status={bridgeStatus} name={name} />}
           <button type="button" className="coding-agent-button coding-agent-icon-button" aria-label={`关闭 ${name} 设置`}
             onClick={() => dialog.current.close()}><X size={16} aria-hidden="true" /></button>
         </header>
-        {interactiveLogin ? <AgyLogin api={api} onBridgeStatus={showBridgeStatus ? updateBridgeStatus : undefined} /> : loginStep ? (
+        {!interactiveLogin && terminalDisabledReason && installed && !loading && (
+          <p id={`${id}-terminal-status`} className="executor-hint-line">{terminalDisabledReason}</p>
+        )}
+        {interactiveLogin ? <AgyLogin api={api} agent={supportsAgentTerminal ? agent : undefined} name={name}
+          onBridgeStatus={showBridgeStatus ? updateBridgeStatus : undefined} /> : loginStep ? (
           <div className="coding-agent-flow">
             <p className="coding-agent-step">第 2 步 · 登录供应商</p>
             <p>CLI 已可用。请在终端运行 <code>{loginCommands[agent]}</code>，按提示登录或确认已有会话。Core 无法确认供应商登录状态。</p>
@@ -316,13 +339,7 @@ function CodingAgentRow({ api, item }) {
             </button>}
             <button type="button" className="coding-agent-button coding-agent-secondary" disabled={loading || saving}
               onClick={() => { setStatus(""); setRefresh(value => value + 1); }}>刷新配置</button>
-            {supportsLogin && <button type="button" className="coding-agent-button coding-agent-primary"
-              disabled={!config || loading || dirty || saving || (config.effective_mode === "blocked" && !showBridgeStatus)}
-              onClick={() => { setStatus(""); setError(""); setBridgeStatus({ state: "checking" }); setInteractiveLogin(true); }}>
-              打开 AGY 终端
-            </button>}
           </div>
-          {supportsLogin && dirty && <p className="executor-hint-line">保存所选代理后即可打开 AGY 终端。</p>}
         </form>
       ) : (
         <div className="coding-agent-flow">

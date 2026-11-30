@@ -5558,6 +5558,12 @@ html[data-theme="dark"] .coding-agent-section {
   margin-bottom: 16px;
 }
 
+.coding-agent-dialog-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .coding-agent-dialog-header h3 { margin: 0; font-size: 17px; font-weight: 650; }
 .agy-bridge-status {
   position: relative;

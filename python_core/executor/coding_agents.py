@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 
 from . import agy_cli, claude_cli, codex_cli, cursor_cli
-from .agy_login import AgyLogin
+from .agy_login import AgentTerminal, AgyLogin
 from .agy_proxy import AgyProxyConfigError, child_env as agy_child_env
 from .coding_agent_install import AGENTS, _run_install
 from .coding_agent_proxy import (
@@ -52,6 +52,7 @@ _VERIFY_STAGES = {
 
 
 MANAGED_PLATFORMS = ("darwin", "win32")
+TERMINAL_START_OPS = ("coding_agents.login_start_native", "coding_agents.login_start_agent")
 
 PROBES = {
     "agy": (agy_cli.agy_cli_available, agy_cli.resolve_agy_cli),
@@ -90,6 +91,7 @@ class CodingAgents:
         self._agy_member_proxy = agy_member_proxy
         self._agy_login = None
         self._agy_login_bridge = None
+        self._terminal_agent = None
         self._agy_bridge_snapshot = {}
         self._agy_bridge_next_read = 0.0
         self._login_lock = threading.Lock()
@@ -106,6 +108,7 @@ class CodingAgents:
             {"agent_id": agent, "label": item["label"], "available": f"executor.{agent}.agent" in labels,
              "capability_tags": [tag for tag in labels if tag.startswith(f"executor.{agent}.")],
              "install_supported": sys.platform in MANAGED_PLATFORMS,
+             "terminal_supported": sys.platform in MANAGED_PLATFORMS,
              "login_supported": agent == "agy" and sys.platform in MANAGED_PLATFORMS}
             for agent, item in AGENTS.items()
         ]}
@@ -321,6 +324,7 @@ class CodingAgents:
                 self._agy_login.close()
                 self._agy_login = None
                 self._agy_login_bridge = None
+                self._terminal_agent = None
             with self._lock:
                 self._closed = True
                 for bridge in self._proxies.values():
@@ -368,6 +372,24 @@ class CodingAgents:
         prefix = [] if policy.sandbox_port is None else member_sandbox(policy.sandbox_port)
         listener = self.verify_launch("agy", policy)
         return policy.environment(os.environ), prefix, listener
+
+    def _agent_terminal(self, agent, executable, login_id):
+        if agent == "agy":
+            env, prefix, listener = self._agy_launch()
+            return AgyLogin(executable, env, prefix, login_id), listener
+        policy = self.settings.launch(agent, None, self.bridge)
+        listener = self.verify_launch(agent, policy)
+        env = dict(os.environ)
+        if agent == "claude":
+            env.pop("CLAUDECODE", None)
+        argv = [executable]
+        if policy is not None:
+            env = policy.environment(env)
+            if agent == "codex":
+                argv.extend(policy.codex_options)
+            if policy.sandbox_port is not None:
+                argv = [*member_sandbox(policy.sandbox_port), *argv]
+        return AgentTerminal(argv, env, login_id), listener
 
     def get_config(self, agent):
         snapshot = self.settings.read(agent)
@@ -516,7 +538,7 @@ class CodingAgents:
     def _login(self, op, req):
         login_id = req.get("login_id")
         if sys.platform not in MANAGED_PLATFORMS or not isinstance(login_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", login_id):
-            raise AgentConfigError("login_unavailable", "AGY login is unavailable.")
+            raise AgentConfigError("login_unavailable", "Coding agent terminal is unavailable.")
         with self._login_lock:
             login = self._agy_login
             if op == "coding_agents.login_close":
@@ -524,30 +546,33 @@ class CodingAgents:
                     login.close()
                     self._agy_login = None
                     self._agy_login_bridge = None
+                    self._terminal_agent = None
                 return {}
-            if op == "coding_agents.login_start_native":
+            if op in TERMINAL_START_OPS:
+                agent = "agy" if op == "coding_agents.login_start_native" else req.get("agent_id")
+                if not isinstance(agent, str) or agent not in PROBES:
+                    raise AgentConfigError("unknown_agent", "Unknown coding agent.")
                 if self._closed:
-                    raise AgentConfigError("login_unavailable", "AGY login is unavailable.")
-                if login is not None and login.id != login_id and login.running():
-                    raise AgentConfigError("login_busy", "AGY login is already running.")
-                if login is not None and login.id == login_id:
+                    raise AgentConfigError("login_unavailable", "Coding agent terminal is unavailable.")
+                if login is not None and (login.id != login_id or self._terminal_agent != agent) and login.running():
+                    raise AgentConfigError("login_busy", "A coding agent terminal is already running.")
+                if login is not None and login.id == login_id and self._terminal_agent == agent:
                     return self._login_bridge_status()
-                executable = PROBES["agy"][1]()
+                executable = PROBES[agent][1]()
                 if not executable:
-                    raise AgentConfigError("login_unavailable", "Core could not find AGY.")
+                    raise AgentConfigError("cli_missing", "Core could not find the coding agent CLI.")
                 try:
-                    env, prefix, listener = self._agy_launch()
+                    self._agy_login, listener = self._agent_terminal(agent, executable, login_id)
                 except BridgeProbeError as exc:
                     return {"error": exc.code, "bridge": exc.status}
-                try:
-                    self._agy_login = AgyLogin(executable, env, prefix, login_id)
                 except OSError:
-                    raise AgentConfigError("login_terminal_unavailable", "Cannot start the AGY login terminal.") from None
+                    raise AgentConfigError("login_terminal_unavailable", "Cannot start the coding agent terminal.") from None
+                self._terminal_agent = agent
                 self._agy_login_bridge = listener
                 self._agy_bridge_next_read = 0.0
                 return self._login_bridge_status()
             if login is None or login.id != login_id:
-                raise AgentConfigError("login_unavailable", "AGY login session has ended.")
+                raise AgentConfigError("login_unavailable", "Coding agent terminal session has ended.")
             text = req.get("text", "")
             cols, rows = req.get("cols"), req.get("rows")
             if (not isinstance(text, str) or len(text) > 10924
@@ -566,13 +591,13 @@ class CodingAgents:
             return {}
         now = time.monotonic()
         if now >= self._agy_bridge_next_read:
-            self._agy_bridge_snapshot = {"bridge": listener.probe_status("agy")}
+            self._agy_bridge_snapshot = {"bridge": listener.probe_status(self._terminal_agent)}
             self._agy_bridge_next_read = now + 1
         return self._agy_bridge_snapshot
 
     def handle(self, req):
         op = req.get("op")
-        if op in ("coding_agents.login_start_native", "coding_agents.login_exchange", "coding_agents.login_close"):
+        if op in (*TERMINAL_START_OPS, "coding_agents.login_exchange", "coding_agents.login_close"):
             return self._login(op, req)
         if op == "coding_agents.list":
             return self.list()

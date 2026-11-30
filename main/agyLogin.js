@@ -16,12 +16,18 @@ function createAgyLogin({ request, getHost }) {
 
   return async (action, payload) => {
     if (action === "start") {
+      const agent = payload?.agent_id;
+      if (agent !== undefined && !["agy", "claude", "codex", "cursor"].includes(agent)) {
+        return { ok: false, error: "unknown_agent" };
+      }
       if (active) return { ok: false, error: "login_busy" };
       const host = getHost();
       if (!host || host.isDestroyed() || !host.isVisible()) return { ok: false, error: "login_unavailable" };
       const terminal = { id: randomUUID(), host, closing: null };
       terminal.start = Promise.resolve().then(() =>
-        request({ op: "coding_agents.login_start_native", login_id: terminal.id }));
+        request(agent === undefined
+          ? { op: "coding_agents.login_start_native", login_id: terminal.id }
+          : { op: "coding_agents.login_start_agent", login_id: terminal.id, agent_id: agent }));
       active = terminal;
       const stop = () => { void close(terminal); };
       const navigated = (event, _url, inPlace, mainFrame) => {

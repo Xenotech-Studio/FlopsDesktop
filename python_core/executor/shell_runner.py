@@ -236,9 +236,9 @@ def run_via_user_shell(
     return proc, reader_thread, result_holder
 
 
-def _windows_powershell_script(command: str, *, load_profile: bool = True) -> Tuple[List[str], str]:
+def _windows_powershell_script(command: str, *, load_profile: bool = True, directory=None) -> Tuple[List[str], str]:
     """Shared script launcher for regular commands and duplex CLI catalogs."""
-    fd, path = tempfile.mkstemp(suffix=".ps1", prefix="flops-exec-")
+    fd, path = tempfile.mkstemp(suffix=".ps1", prefix="flops-exec-", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8-sig", newline="\n") as f:
             f.write(command + ("" if command.endswith("\n") else "\n"))

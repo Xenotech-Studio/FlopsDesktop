@@ -72,6 +72,7 @@ function requestCodingAgent(raw, timeoutMs = 26000, launchTarget = null) {
     "coding_agents.start_install": ["agent_id", "force", "download_route", "download_proxy_url", "idempotency_key"],
     "coding_agents.install_status": ["job_id"],
     "coding_agents.login_start_native": ["login_id"],
+    "coding_agents.login_start_agent": ["login_id", "agent_id"],
     "coding_agents.login_exchange": ["login_id", "text", "cols", "rows"],
     "coding_agents.login_close": ["login_id"],
   };

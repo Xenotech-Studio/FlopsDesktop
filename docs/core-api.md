@@ -135,7 +135,7 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 | `op` | 请求字段 | `result` |
 |---|---|---|
-| `coding_agents.list` | 无 | `agents[]`，含 `agent_id`、`label`、`available`、`capability_tags`、`install_supported` |
+| `coding_agents.list` | 无 | `agents[]`，含 `agent_id`、`label`、`available`、`capability_tags`、`install_supported`、`terminal_supported`、`login_supported` |
 | `coding_agents.get_config` | `agent_id` | `configured_mode`、`effective_mode`、`display_mode`（只读界面档位，无法确定时为 null，不会迁移旧配置）、`revision`、`config_file`、`proxy_url`（仅无口令的单一值，否则 null）、`has_http_proxy`、`conflicts[]`、`supported_modes[]`、`eligibility`、`bridge_supported`、`bridge_unsupported_reason`、`bridge_enforcement`、`bridge_state`、`applies_to` |
 | `coding_agents.verify_egress` | `agent_id`，可选布尔值 `fresh`，默认 false | `available`、`stage`、`error`（安全固定码或 null）、`elapsed_ms`、`checked_at`（Unix 秒） |
 | `coding_agents.update_config` | `agent_id`、`mode`、`expected_revision`，仅 local 传 `proxy_url`，替换已有不同 HTTP/HTTPS 项时传 `accept_replace_http_proxy_keys: true` | 最新配置及 `changed` |
@@ -144,9 +144,9 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 响应为 `{ok:true,result:…}` 或 `{ok:false,error:code,message:…}`。Agent ID 为 `codex`、`claude`、`cursor`、`agy`。安装任务与能力状态以正在运行的 Core 为准，同一时刻只接受一个安装任务。任务状态保留在 Core 内存中。CLI 的安装命令可使用同一安装器独立运行。已有私有 socket 的首次连接被拒绝时，CLI 仅在确认没有本机 Core 且 socket 未被替换后独立安装。Windows 也仅在管道不存在且确认无本机 Core 时独立安装。请求发出后遇到断连或结果未知时，不会重投。
 
-AGY 设置显示「打开 AGY 终端」。点击后通过 `coding_agents.login_start_native` 启动 AGY，在 macOS PTY 或 Windows ConPTY 内运行，并沿用已保存的代理档位。后续通过 `coding_agents.login_exchange` 转发终端输入、输出和尺寸。授权由原生 AGY CLI 处理。关闭弹窗或退出终端时，`coding_agents.login_close` 回收本次终端。设置页仅读取安装和代理配置状态。
+各 Agent 配置弹窗的标题旁有终端图标。新 Core 通过 `terminal_supported` 声明能力，使用 `coding_agents.login_start_agent` 接收 `agent_id` 和 `login_id`。旧 `coding_agents.login_start_native` 和 `login_supported` 继续服务 AGY。Core 在临时目录用 macOS PTY 或 Windows ConPTY 启动对应的原生交互 CLI，沿用已保存的代理档位。同一 Core 一次只运行一个这类终端。后续通过 `coding_agents.login_exchange` 转发终端输入、输出和尺寸。授权由各原生 CLI 处理。关闭弹窗或退出终端时，`coding_agents.login_close` 回收本次终端。Windows 的客户端使用 `--coding-agent-control-stdin` 传终端请求。
 
-启动使用会员桥的新 AGY 终端及 AGY、Claude、Codex subagent 进程时，Core 在资格、配置和监听检查后，经同一回环代理做固定业务入口的 TLS 握手。AGY 检查 `daily-cloudcode-pa.googleapis.com`、`cloudcode-pa.googleapis.com`，Claude 检查 `api.anthropic.com`，Codex 检查 ChatGPT 入口 `chatgpt.com` 和 API 入口 `api.openai.com`。同一 agent 的任一内置入口验证通过即放行，状态注明实际通过的目标。Core 不读取供应商凭据来推断登录方式，也不探测用户自定义端点。验证失败会阻断该 agent 的新进程。目标故障只影响该目标，共享的会员资格、配额和服务错误会影响同一账号下的监听。没有直连回退。
+启动使用会员桥的新 AGY、Claude、Codex 终端或 subagent 进程时，Core 在资格、配置和监听检查后，经同一回环代理做固定业务入口的 TLS 握手。AGY 检查 `daily-cloudcode-pa.googleapis.com`、`cloudcode-pa.googleapis.com`，Claude 检查 `api.anthropic.com`，Codex 检查 ChatGPT 入口 `chatgpt.com` 和 API 入口 `api.openai.com`。同一 agent 的任一内置入口验证通过即放行，状态注明实际通过的目标。Core 不读取供应商凭据来推断登录方式，也不探测用户自定义端点。验证失败会阻断该 agent 的新进程。目标故障只影响该目标，共享的会员资格、配额和服务错误会影响同一账号下的监听。没有直连回退。
 
 探测校验证书链和目标主机名，成功只证明对应目标经会员桥的 TLS 可达性。HTTP 服务行为、当前 CLI 的实际入口、API、模型和 OAuth 独立验收。探测不发送 HTTP 请求、供应商凭据、账号和设备标识或任务数据；目标可见 Flops 出口 IP 和 TLS 握手时间。Flops token 仍只通过已有的 Flops HTTPS/WSS 认证传递，握手流量使用会员桥额度。
 
