@@ -48,6 +48,10 @@ import {
   writeCoplannerFocusWatermark,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
+import ProtectedReplyThread from "./ProtectedReplyThread.jsx";
+import ReplyRecommendations from "./ReplyRecommendations.jsx";
+import { loadReplyRecommendations } from "../lib/loadReplyRecommendations.js";
+import { useReplyRecommendations } from "../lib/useReplyRecommendations.js";
 import { marketIdOf, modelSupportsVision } from "../utils/models.js";
 import ChatSkeleton from "./ChatSkeleton.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
@@ -1214,6 +1218,10 @@ function ChatConversationPanel({
   const draftWriteTimerRef = useRef(null);
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
+  const protectedRecommendationDraftRef = useRef(false);
+  const linkedRecommendationRef = useRef(null);
+  const dismissedRecommendationRef = useRef(null);
+  const [selectedRecommendation, setSelectedRecommendation] = useState(null);
 
   /** 防抖结束、切对话或卸载时，再整理并写入最新的编辑器内容。 */
   const flushComposerDraft = useCallback((empty = false) => {
@@ -1221,7 +1229,7 @@ function ChatConversationPanel({
       window.clearTimeout(draftWriteTimerRef.current);
       draftWriteTimerRef.current = null;
     }
-    if (!panelId || !draftPersistEnabledRef.current) return;
+    if (!panelId || !draftPersistEnabledRef.current || protectedRecommendationDraftRef.current) return;
     const draft = empty ? null : createComposerDraft({
       document: latestComposerDocumentRef.current,
       refs: Array.from(refDataByKeyRef.current.values()),
@@ -1249,6 +1257,13 @@ function ChatConversationPanel({
   const handleComposerChange = useCallback(
     (snap) => {
       latestComposerDocumentRef.current = snap.document;
+      const linked = linkedRecommendationRef.current;
+      if (linked && (snap.text !== linked.text || snap.pendingRefCount || snap.refKeys?.length || snap.skillSlug)) {
+        dismissedRecommendationRef.current = linked.key;
+        linkedRecommendationRef.current = null;
+        setSelectedRecommendation(null);
+      }
+      if (snap.isEmpty) protectedRecommendationDraftRef.current = false;
       scheduleComposerDraft();
       const { isEmpty } = snap;
       const hasPendingRefs = snap.pendingRefCount > 0;
@@ -6117,12 +6132,85 @@ function ChatConversationPanel({
     [insertRefIntoComposer],
   );
 
+  const [recommendationRefresh, setRecommendationRefresh] = useState(0);
+  const [protectedReplyEditing, setProtectedReplyEditing] = useState(false);
+  const [protectedComposerHost, setProtectedComposerHost] = useState(null);
+  const protectedReplyControl = useRef(null);
+  const focusOrdinaryComposer = useCallback(() => composerRef.current?.focus(), []);
+  useEffect(() => {
+    if (!isActive || !panelId) return undefined;
+    const refresh = () => setRecommendationRefresh(count => count + 1);
+    const unsubscribe = subscribeAppForeground(refresh);
+    window.addEventListener("flopsInboxReconnected", refresh);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("flopsInboxReconnected", refresh);
+    };
+  }, [isActive, panelId]);
+
+  const recommendationTail = inputPresentation.messages.at(-1);
+  const recommendationMessageId = recommendationTail?.role === "assistant" ? recommendationTail._msg_id : null;
+  const recommendationRefreshKey = useMemo(
+    () => ({ rawServerMessages, recommendationRefresh }),
+    [rawServerMessages, recommendationRefresh],
+  );
+  const loadRecommendations = useCallback((conversationId, signal) => loadReplyRecommendations({
+    serverBase: getServerBaseUrl(), conversationId, headers: getAuthHeaders(), signal, coreApi,
+  }), [coreApi, getAuthHeaders, getServerBaseUrl]);
+  const replyRecommendations = useReplyRecommendations({
+    conversationId: panelId,
+    assistantMessageId: recommendationMessageId,
+    runId: recommendationTail?.role === "assistant" ? recommendationTail.run_id : null,
+    enabled: Boolean(session && getServerBaseUrl() && isActive && !bootLoading && !loading &&
+      !conversationDeleted && !v2ResumeRunId && !pendingSafetyReview && !directInputs.length &&
+      inputPresentation.queue.length === 0),
+    load: loadRecommendations,
+    refreshKey: recommendationRefreshKey,
+  });
+  const canUseReplyRecommendations = !composerStatus.hasPendingRefs &&
+    !pendingAttachments.length && editingUserAfterIndex == null;
+  const canOfferReplyRecommendations = composerStatus.isEmpty && canUseReplyRecommendations;
+  const recommendationKey = replyRecommendations && JSON.stringify([
+    panelId, replyRecommendations.run_id, replyRecommendations.assistant_msg_id, replyRecommendations.message_version,
+  ]);
+  const selectedOption = selectedRecommendation?.key === recommendationKey ? selectedRecommendation?.text : null;
+  const ordinaryOptions = !protectedReplyEditing && !loading && recommendationKey &&
+    dismissedRecommendationRef.current !== recommendationKey &&
+    canUseReplyRecommendations && (composerStatus.isEmpty || selectedOption) ? replyRecommendations.options : null;
+  const applyReplyRecommendation = useCallback((option, sendNow) => {
+    const composer = composerRef.current;
+    const linked = linkedRecommendationRef.current;
+    if (!ordinaryOptions?.includes(option) || dismissedRecommendationRef.current === recommendationKey ||
+      replyRecommendations.expires_at * 1000 <= Date.now() ||
+      !draftPersistEnabledRef.current || !isActiveRef.current || loadingRef.current ||
+      bootLoadingRef.current || panelIdRef.current !== replyRecommendations.conversation_id ||
+      agentSwitchBusyRef.current || scrollComposingRef.current || !composer || composer.hasPendingRefs() ||
+      pendingAttachmentsForDraftRef.current.length ||
+      (!composer.isEmpty() && !(linked?.key === recommendationKey && composer.getText() === linked.text))) return false;
+    if (sendNow) {
+      dismissedRecommendationRef.current = recommendationKey;
+      linkedRecommendationRef.current = null;
+      setSelectedRecommendation(null);
+      if (linked) composer.clear();
+      composer.focus();
+      void handleSendMessageRef.current?.(undefined, { overrideText: option });
+      return true;
+    }
+    if (replyRecommendations.encrypted) protectedRecommendationDraftRef.current = true;
+    const selection = { key: recommendationKey, text: option };
+    linkedRecommendationRef.current = selection;
+    setSelectedRecommendation(selection);
+    composer.setPlainText(option);
+    composer.focus();
+    return true;
+  }, [ordinaryOptions, recommendationKey, replyRecommendations]);
+
   const canSend = useMemo(() => {
-    if (!session || loading || composerStatus.hasPendingRefs) return false;
+    if (!session || loading || protectedReplyEditing || composerStatus.hasPendingRefs) return false;
     const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
     if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
     return Boolean(!composerStatus.isEmpty || hasReady);
-  }, [session, loading, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs]);
+  }, [session, loading, protectedReplyEditing, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs]);
 
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -8078,6 +8166,15 @@ function ChatConversationPanel({
    *  仅拦截 Windows Alt+Enter / macOS Command+Enter（Linux 保持原 Mod+Enter）；其余按键交回 composer。 */
   const handleComposerKeyDown = useCallback(
     (e) => {
+      if (e.key === "Tab" && !e.defaultPrevented && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey &&
+          !e.nativeEvent?.isComposing && !loading) {
+        const next = ordinaryOptions?.[(ordinaryOptions.indexOf(selectedOption) + 1) % ordinaryOptions.length];
+        if ((next && applyReplyRecommendation(next, false)) ||
+            (canOfferReplyRecommendations && protectedReplyControl.current?.selectNext())) {
+          e.preventDefault();
+          return;
+        }
+      }
       if (loading && String(panelId || "").trim()) {
         const action = composerInterjectionKeyAction(e);
         if (!action) return;
@@ -8085,7 +8182,7 @@ function ChatConversationPanel({
         if (action === "trigger") void enqueueAndInject();
       }
     },
-    [loading, panelId, enqueueAndInject],
+    [loading, panelId, enqueueAndInject, ordinaryOptions, selectedOption, applyReplyRecommendation, canOfferReplyRecommendations],
   );
   // Clients only notify the server consumer; queue ownership never moves to a UI.
   const claimSendQueueHead = useCallback(
@@ -9636,6 +9733,10 @@ function ChatConversationPanel({
               onOpenConversation={onOpenConversation}
             />
             </ModelVisionContext.Provider>
+            <ProtectedReplyThread conversationId={panelId} enabled={Boolean(isActive && panelId && session && !bootLoading)}
+              canChoose={canOfferReplyRecommendations && !loading} nativeReply={coreApi?.protectedReply}
+              onEditing={setProtectedReplyEditing} composerHost={protectedComposerHost}
+              controlRef={protectedReplyControl} focusComposer={focusOrdinaryComposer} />
             {reloadPending ? (
               <div className="chat-reload-pending-banner" aria-live="polite">
                 <span className="chat-reload-pending-banner__dot" />
@@ -9760,8 +9861,12 @@ function ChatConversationPanel({
                   items={pendingAttachments}
                   onRemove={handleRemoveAttachment}
                 />
+                <ReplyRecommendations options={ordinaryOptions} selected={selectedOption}
+                  onSelect={option => applyReplyRecommendation(option, true)} />
+                <div className="reply-recommendations-dock" ref={setProtectedComposerHost} />
                 <DesktopChatComposerPill
                   composerRef={composerRef}
+                  hidden={protectedReplyEditing}
                   onComposerChange={handleComposerChange}
                   onSubmit={stableSendForComposer}
                   onComposerKeyDown={handleComposerKeyDown}

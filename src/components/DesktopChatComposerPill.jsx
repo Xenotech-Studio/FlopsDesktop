@@ -24,6 +24,7 @@ const EMPTY_COMPOSER_UI = { isEmpty: true, isMultiline: false, hasPendingRefs: f
  */
 function DesktopChatComposerPill({
   composerRef,
+  hidden = false,
   onComposerChange,
   onSubmit,
   onComposerKeyDown,
@@ -560,7 +561,8 @@ function DesktopChatComposerPill({
   useEffect(() => () => clearMicLongPressTimer(), [clearMicLongPressTimer]);
 
   return (
-    <form ref={formRef} onSubmit={onSubmit} className={className || "chat-composer-inline-form"}>
+    <form ref={formRef} onSubmit={onSubmit} className={className || "chat-composer-inline-form"}
+      style={hidden ? { display: "none" } : undefined}>
       <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
         <input
           ref={attachmentInputRef}

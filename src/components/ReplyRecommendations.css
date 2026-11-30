@@ -1,0 +1,72 @@
+.reply-recommendations {
+  display: flex;
+  overflow-x: auto;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  padding-inline: 8px;
+}
+
+.reply-recommendations-dock:empty {
+  display: none;
+}
+
+.chat-input-container > .reply-recommendations,
+.reply-recommendations-dock > .reply-recommendations:last-child {
+  margin-block-end: -4px;
+}
+
+.reply-recommendations + .protected-reply-composer {
+  margin-block-start: 4px;
+}
+
+.reply-recommendations__option {
+  --reply-option-bg: var(--dt-raised, var(--color-bg, #fff));
+  --reply-option-text: var(--dt-text-dim, var(--color-text-muted, #525252));
+
+  padding: 4px 10px;
+  color: var(--reply-option-text);
+  font: inherit;
+  font-size: 0.85em;
+  text-align: start;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  background: var(--reply-option-bg);
+  border: 0;
+  box-shadow: none;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.reply-recommendations__option:hover {
+  background: color-mix(in srgb, var(--reply-option-bg), var(--reply-option-text) 8%);
+}
+
+.reply-recommendations__option[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--reply-option-bg), var(--reply-option-text) 14%);
+  color: var(--dt-text, var(--color-text-body, #262626));
+}
+
+.reply-recommendations__option:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: -2px;
+}
+
+.protected-reply-composer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.protected-reply-composer textarea {
+  box-sizing: border-box;
+  flex: 1 1 12rem;
+  min-block-size: 2.5rem;
+  padding: 0.55rem 0.7rem;
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 0.7rem;
+}

@@ -1,0 +1,173 @@
+import React, { useEffect, useImperativeHandle, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import ReplyRecommendations from "./ReplyRecommendations.jsx";
+
+export default function ProtectedReplyThread({
+  conversationId, enabled, canChoose, nativeReply, onEditing, composerHost, controlRef, focusComposer,
+}) {
+  const [state, setState] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState(false);
+  const [linked, setLinked] = useState(false);
+  const current = useRef(null);
+  const attempt = useRef(null);
+  const selected = useRef(null);
+  const input = useRef(null);
+  const composing = useRef(false);
+  const submitting = useRef(false);
+  const offerIdentity = offer => JSON.stringify([offer?.options_id, offer?.scope]);
+
+  async function request(operation, data, signal) {
+    if (signal.aborted) return {};
+    const result = await nativeReply({ conversation_id: conversationId, operation, ...data });
+    return signal.aborted ? {} : result || {};
+  }
+
+  useEffect(() => {
+    const load = new AbortController();
+    const scope = { conversationId, load };
+    current.current = scope;
+    attempt.current = null;
+    selected.current = null;
+    submitting.current = false;
+    setState(null);
+    setDraft(null);
+    setSending(false);
+    setError(false);
+    setLinked(false);
+    if (!enabled || !nativeReply) return () => load.abort();
+    let sequence = 0;
+    let timer;
+    const refresh = async () => {
+      const id = ++sequence;
+      try {
+        const [offer, history] = await Promise.all([
+          request("options", {}, load.signal), request("history", {}, load.signal),
+        ]);
+        if (current.current !== scope || id !== sequence || load.signal.aborted) return;
+        setState({ conversationId, offer, messages: history.messages || [] });
+        if (!offer.options?.length || selected.current !== offerIdentity(offer)) {
+          selected.current = null;
+          attempt.current = null;
+          setDraft(null);
+          setLinked(false);
+        }
+      } catch {
+        if (current.current === scope && !load.signal.aborted) setState(null);
+      }
+    };
+    const poll = () => { void refresh(); timer = setTimeout(poll, 2000); };
+    poll();
+    window.addEventListener("online", refresh);
+    window.addEventListener("flopsInboxReconnected", refresh);
+    return () => {
+      clearTimeout(timer);
+      load.abort();
+      window.removeEventListener("online", refresh);
+      window.removeEventListener("flopsInboxReconnected", refresh);
+    };
+  }, [conversationId, nativeReply, enabled]);
+
+  const editing = enabled && state?.conversationId === conversationId && draft !== null;
+  useEffect(() => {
+    onEditing(editing);
+    return () => onEditing(false);
+  }, [editing, onEditing]);
+  useEffect(() => {
+    if (editing) input.current?.focus();
+  }, [editing]);
+
+  function closeDraft() {
+    setDraft(null);
+    setLinked(false);
+    if (draft !== null) requestAnimationFrame(() => focusComposer?.());
+  }
+
+  async function submit(text) {
+    if (submitting.current || !text?.trim() || !state?.offer?.scope ||
+        selected.current !== offerIdentity(state.offer)) return;
+    const scope = current.current;
+    submitting.current = true;
+    setSending(true);
+    setLinked(false);
+    setError(false);
+    attempt.current ??= { scope: state.offer.scope, options_id: state.offer.options_id, turn_id: crypto.randomUUID(), text };
+    setDraft(text);
+    try {
+      const receipt = await request("submit", attempt.current, scope.load.signal);
+      if (current.current !== scope || scope.load.signal.aborted) return;
+      if (receipt.state === "accepted") {
+        attempt.current = null;
+        closeDraft();
+        const history = await request("history", {}, scope.load.signal);
+        if (current.current === scope && !scope.load.signal.aborted) {
+          setState(value => value && { ...value, messages: history.messages || [] });
+        }
+      } else if (receipt.state === "revoked") {
+        attempt.current = null;
+        closeDraft();
+        setState(null);
+      } else setError(true);
+    } catch {
+      if (current.current === scope && !scope.load.signal.aborted) setError(true);
+    } finally {
+      if (current.current === scope && !scope.load.signal.aborted) {
+        submitting.current = false;
+        setSending(false);
+      }
+    }
+  }
+
+  const options = enabled && state?.conversationId === conversationId && canChoose &&
+    !attempt.current && !sending && (!editing || linked) ? state?.offer?.options : null;
+  function selectNext() {
+    if (!options?.length) return false;
+    selected.current = offerIdentity(state.offer);
+    setDraft(options[(options.indexOf(draft) + 1) % options.length]);
+    setLinked(true);
+    return true;
+  }
+  useImperativeHandle(controlRef, () => ({ selectNext }));
+
+  if (!enabled || state?.conversationId !== conversationId) return null;
+
+  const controls = <>
+    <ReplyRecommendations options={options} onSelect={option => {
+      selected.current = offerIdentity(state.offer);
+      void submit(option);
+    }} selected={linked ? draft : null} />
+    {editing && (
+      <form className="protected-reply-composer" onSubmit={event => {
+        event.preventDefault();
+        event.stopPropagation();
+        void submit(draft);
+      }}>
+        <textarea ref={input} aria-label="受保护的回复" value={draft} readOnly={sending || !!attempt.current}
+          onChange={event => { setDraft(event.target.value); setLinked(false); }}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={() => { composing.current = false; }}
+          onKeyDown={event => {
+            if (event.defaultPrevented || composing.current || event.nativeEvent.isComposing ||
+                event.nativeEvent.keyCode === 229 || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
+            if (event.key === "Tab" && selectNext()) event.preventDefault();
+            if (event.key === "Enter") {
+              event.preventDefault();
+              if (!event.repeat) void submit(draft);
+            }
+          }}
+          autoComplete="off" spellCheck={false} maxLength={4096} />
+        <button disabled={sending || !draft.trim()} type="submit">发送</button>
+        <button disabled={sending || !!attempt.current} type="button" onClick={closeDraft}>取消</button>
+        {error && <span role="status">发送未确认，可重试。</span>}
+      </form>
+    )}
+  </>;
+
+  return (
+    <section aria-label="受保护的对话内容">
+      {state.messages.map(message => <p key={message.turn_id + message.role}>{message.text}</p>)}
+      {composerHost ? createPortal(controls, composerHost) : controls}
+    </section>
+  );
+}
