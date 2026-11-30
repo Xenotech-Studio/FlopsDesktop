@@ -101,6 +101,7 @@ function ChatConversationMessagesInner({
   liveInjections,
   streamStatus,
   rawServerMessages,
+  receiptAccess,
   usageByAssistantIdx,
   completedAtByAssistantIdx,
   contextCompressPlacement,
@@ -172,7 +173,11 @@ function ChatConversationMessagesInner({
     messages.length > 0 &&
     messages[messages.length - 1]?.role === "assistant";
 
-  const conversation = useMemo(() => ({ messages: rawServerMessages }), [rawServerMessages]);
+  const conversation = useMemo(() => ({
+    messages: rawServerMessages,
+    bound_agent_id: receiptAccess?.agentId,
+    locked_reason: !receiptAccess || receiptAccess.locked ? "unavailable" : null,
+  }), [rawServerMessages, receiptAccess]);
 
   const modelConfigSnapshot = useMemo(
     () => ({

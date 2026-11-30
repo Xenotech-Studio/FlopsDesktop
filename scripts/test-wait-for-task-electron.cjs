@@ -155,7 +155,23 @@ app.whenReady().then(async () => {
   });
   // Capability probes in bridge/preload.js are synchronous; answer them so no window can stall.
   for (const ch of ['native-scroll:available', 'scroll-perf:available']) ipcMain.on(ch, event => { event.returnValue = false; });
-  await main.loadFile(path.join(temp, 'index.html'), { query: { conv } });
+  if (AGENT_RECEIPT && REAL_CORE) {
+    const { requestRuntime } = require('../bridge/runtimeClient');
+    ipcMain.handle('core:chat:getConversation', (event, payload) => {
+      assert.equal(event.sender, main.webContents);
+      assert.equal(payload.conversationId, conv);
+      const params = new URLSearchParams({ mark_read: 'false' });
+      if (payload.messagesLimit != null) params.set('messages_limit', payload.messagesLimit);
+      return requestRuntime('/core/chat/conversations/' + encodeURIComponent(conv) + '?' + params);
+    });
+    ipcMain.handle('core:chat:getConversationMeta', (event, payload) => {
+      assert.equal(event.sender, main.webContents);
+      assert.equal(payload.conversationId, conv);
+      return requestRuntime('/core/chat/conversations/' + encodeURIComponent(conv) + '/meta');
+    });
+  }
+  const query = AGENT_RECEIPT && REAL_CORE ? { conv, realPanel: '1' } : { conv };
+  await main.loadFile(path.join(temp, 'index.html'), { query });
   const host = async code => main.webContents.executeJavaScript(code);
   await until(() => host('!!window.__fixture'), 'fixture ready'); stage('fixture ready');
   pageServer = http.createServer((_req, res) => { stage('page hit ' + _req.url); res.setHeader('Content-Type', 'text/html'); res.end(PAGE); });
@@ -238,16 +254,19 @@ app.whenReady().then(async () => {
   console.log('PASS navigation and conversation switch withdraw the request');
 
   if (AGENT_RECEIPT) {
+    if (REAL_CORE) await until(() => host('window.__fixture.inboxReady'), 'real Core inbox connected');
     const registration = 'synthetic-electron-agent-registration';
     const completion = 'synthetic-electron-agent-completion';
     await press({ mode: 'frontend', requestId: 'protected', notification: { title: registration, agentText: registration } });
     await card();
     await click('允许等待并写回执');
     const receipt = await answer();
+    const registeredAt = Date.now();
     assert.equal(receipt.success, true);
     assert.deepEqual(Object.keys(receipt).sort(), ['heartbeatIntervalMs', 'leaseExpiresAt', 'mode', 'requestId', 'success', 'waitId']);
     for (const [phase, title] of [['registered', registration], ['terminal', completion]]) {
       if (phase === 'terminal') {
+        if (REAL_CORE) assert.ok(Date.now() - registeredAt < 20000, 'registration reply precedes the 20-second completion');
         const result = await wc.executeJavaScript(`window.flops.finishTask(${JSON.stringify(receipt.waitId)}, {
           completionId: 'done', outcome: 'succeeded', notification: { title: ${JSON.stringify(completion)}, agentText: ${JSON.stringify(completion)} }
         })`);
@@ -270,37 +289,23 @@ app.whenReady().then(async () => {
       }, phase + ' server receipt');
       assert.equal(event.notification_agent_id, agentId);
       assert.ok(event.notification_agent_ciphertext);
+      if (REAL_CORE) {
+        await until(() => host(`[...document.querySelectorAll('.task-event-head[aria-expanded=false]')].some(
+          card => card.textContent.includes(${JSON.stringify(title)}))`), phase + ' visible in the open conversation');
+        await until(() => fs.existsSync(path.join(temp, phase + '.started')), phase + ' reached the model');
+        await until(() => host(`document.querySelector('[data-protected-wait-reply="${phase}"]')?.textContent.includes(
+          ${JSON.stringify('synthetic-reply-' + title)})`), phase + ' protected assistant bubble');
+        continue;
+      }
       const project = (boundAgentId, locked) => host(`window.__fixture.setReceipt(${JSON.stringify({
         event, conversationId: conv, boundAgentId, locked,
       })}); 1`);
       const shown = () => host(`document.body.textContent.includes(${JSON.stringify(title)})`);
-      const summaryShown = () => host(`document.body.textContent.includes(${JSON.stringify('synthetic-summary-' + title)})`);
-      if (REAL_CORE) {
-        const url = `${base}/api/conversations/${conv}/protected-wait/${receipt.waitId}/${phase}`;
-        const headers = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
-        const body = { origin: event.origin, agent_id: agentId, binding_id: event.notification_binding_id };
-        const post = payload => fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
-        assert.equal((await post({ ...body, origin: 'https://other.example.test' })).status, 404);
-        assert.equal((await (await post(body)).json()).state, 'waiting_for_key');
-        await project(agentId, true);
-        assert.equal(await shown(), false);
-      }
-      if (REAL_CORE) {
-        await until(() => fs.existsSync(path.join(temp, phase + '.started')), phase + ' ran before card mount');
-      }
       await project(agentId, false);
       await until(() => host(`[...document.querySelectorAll('.task-event-head[aria-expanded=false]')].some(
         card => card.textContent.includes(${JSON.stringify(title)}))`), 'protected title displayed on collapsed card');
-      if (REAL_CORE) {
-        await host("document.querySelector('.task-event-head[aria-expanded=false]')?.click(); 1");
-        await until(summaryShown, 'protected summary displayed');
-      }
       await project(agentId, true);
-      await until(async () => !(await shown()) && !(await summaryShown()), 'protected receipt hidden');
-      if (REAL_CORE) {
-        await project(agentId, false);
-        await until(summaryShown, 'protected summary displayed again');
-      }
+      await until(async () => !(await shown()), 'protected receipt hidden');
       await project('rebound-agent', false);
       assert.equal(await shown(), false);
       await host('window.__fixture.setReceipt(null); 1');

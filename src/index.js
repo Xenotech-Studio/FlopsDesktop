@@ -28,7 +28,7 @@ import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
 import QuickOpenVoiceHost from "./lib/QuickOpenVoiceHost.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
-import { runInboxStreamLoop } from "./lib/streamInbox.js";
+import { dispatchInboxHistoryEvent, runInboxStreamLoop } from "./lib/streamInbox.js";
 import { fetchRuntimeCoreOrV1 } from "./lib/runtimeCoreOrV1Fetch.js";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
@@ -1289,7 +1289,7 @@ function App() {
     if (!session || !coreApi || !coreApi.runtimeBaseUrl) return undefined;
     const onInbox = (ev) => {
       if (!ev || typeof ev !== "object") return;
-      if (ev.type === "inbox_snapshot") window.dispatchEvent(new Event("flopsInboxReconnected"));
+      dispatchInboxHistoryEvent(ev);
       if (ev.type === "inbox_snapshot" && ev.running && typeof ev.running === "object") {
         void runStateRef.current.inbox(ev);
         if (ev.unread && typeof ev.unread === "object") {

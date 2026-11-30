@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from python_core.client.srp_client import _aes_gcm_encrypt
+from python_core.shared.config.errors import RuntimeErrorResponse
 from python_core.shared.service.runtime_service import RuntimeService
 
 
@@ -42,6 +43,12 @@ def test_protected_wait_notification_uses_current_bound_agent(phase):
     assert len(submitted["receipt_key"]) == 32
     assert service.protected_wait_notification({**request, "id": "other"}, seal=False) == {}
     assert service.protected_wait_notification({**request, "origin": "https://other.test"}, seal=False) == {}
+    for status in (429, 500):
+        service.client_remote.advance_protected_wait.side_effect = RuntimeErrorResponse(status, "synthetic")
+        assert service.protected_wait_notification(request, seal=False) == {
+            "notification": {"title": notification["title"]}, "summaryPending": True,
+        }
+    service.client_remote.advance_protected_wait.side_effect = None
     meta["bound_agent_id"] = "replacement"
     assert service.protected_wait_notification(request, seal=False) == {}
     meta["bound_agent_id"] = "agent"

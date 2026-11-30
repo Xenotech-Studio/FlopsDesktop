@@ -1,6 +1,15 @@
 import { fetchRuntimeCoreOrV1 } from "./runtimeCoreOrV1Fetch.js";
 import { subscribeAppForeground } from "./appForeground.js";
 
+export function dispatchInboxHistoryEvent(event) {
+  if (event.type === "inbox_snapshot") window.dispatchEvent(new Event("flopsInboxReconnected"));
+  if (event.type === "conversation_history_changed" && event.conversation_id != null) {
+    window.dispatchEvent(new CustomEvent("flopsInboxConversationHistoryChanged", {
+      detail: { conversationId: String(event.conversation_id).trim() },
+    }));
+  }
+}
+
 /**
  * 常驻 inbox SSE：POST 本地 Core `/core/chat/inbox/stream`（无 body），由 Core 代理到服务器
  * `/api/conversations/inbox/stream`。推送 inbox_snapshot(running/unread) + conversation_run /

@@ -3664,16 +3664,18 @@ class RuntimeService:
                 sealed = response.get("ciphertext")
                 if response.get("state") == "ready" and isinstance(sealed, str) and len(sealed) <= 14_000:
                     opened = json.loads(_aes_gcm_decrypt(base64.b64decode(sealed, validate=True), key))
-                    if (isinstance(opened, dict) and opened.get("purpose") == "protected-wait-result/v1"
-                            and all(opened.get(field) == value for field, value in binding.items())
-                            and isinstance(opened.get("summary"), str)):
-                        result["summary"] = opened["summary"][:1500]
+                    if isinstance(opened, dict) and all(opened.get(field) == value for field, value in binding.items()):
+                        if opened.get("purpose") == "protected-wait-reply/v1" and isinstance(opened.get("reply"), str):
+                            result["assistantReply"] = opened["reply"][:4096]
+                        elif opened.get("purpose") == "protected-wait-result/v1" and isinstance(opened.get("summary"), str):
+                            result["summary"] = opened["summary"][:1500]
                 elif scoped and response.get("state") in ("waiting_for_key", "pending"):
                     result["summaryPending"] = True
             except RuntimeErrorResponse as exc:
                 if exc.status_code != 409:
                     if scoped and (exc.status_code == 429 or exc.status_code >= 500):
-                        return {"summaryPending": True}
+                        result["summaryPending"] = True
+                        return result
                     return {}
                 result["summaryPending"] = scoped
             return result

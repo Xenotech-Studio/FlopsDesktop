@@ -176,6 +176,7 @@ export default function TaskEventCard({
       setOpened({
         sealed, conversationId, agentId, origin, phase, id, value: waitNotificationDisplay(result.notification),
         summary: typeof result.summary === 'string' ? result.summary : '',
+        assistantReply: typeof result.assistantReply === 'string' ? result.assistantReply : '',
       });
     };
     if (agentId) {
@@ -197,6 +198,12 @@ export default function TaskEventCard({
   const decrypted = sealed && opened?.sealed === sealed && opened.conversationId === conversationId && opened.agentId === agentId &&
     opened.origin === ev.origin && opened.phase === ev.phase && opened.id === ev.notification_binding_id ? opened.value : null;
   const protectedSummary = decrypted && opened?.summary;
+  const protectedReply = decrypted && opened?.assistantReply;
+  const replyBubble = protectedReply && (
+    <div className="bubble assistant-bubble protected-wait-reply" data-protected-wait-reply={ev.phase}>
+      {protectedReply}
+    </div>
+  );
   const notification = (ev.notification_ciphertext || ev.notification_agent_ciphertext) ? decrypted :
     isExternalWait && ev.notification && typeof ev.notification === 'object' ? ev.notification : null;
   const notificationTitle = typeof notification?.title === 'string' ? notification.title : '';
@@ -576,6 +583,7 @@ export default function TaskEventCard({
   if (variant === 'trigger') {
     const timeStr = ev.ended_at ? formatMessageTime(ev.ended_at) : '';
     return (
+      <>
       <div className="user-bubble-wrap task-event-trigger-wrap">
         {timeStr ? <div className="user-message-time">{timeStr}</div> : null}
         <div
@@ -613,15 +621,20 @@ export default function TaskEventCard({
           ) : null}
         </div>
       </div>
+      {replyBubble}
+      </>
     );
   }
 
   // 穿插：保持灰色全宽 inline
   return (
+    <>
     <div className={failed ? 'task-event-row task-event-row--failed' : 'task-event-row'}>
       {headBlock}
       {notification && <div className="task-event-hint">Flops · {xwTitle} · 来源 {ev.origin}</div>}
       {body}
     </div>
+    {replyBubble}
+    </>
   );
 }

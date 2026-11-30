@@ -1021,6 +1021,7 @@ function ChatConversationPanel({
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
   const [bootLoading, setBootLoading] = useState(false);
   const [conversationDeleted, setConversationDeleted] = useState(false);
+  const [receiptAccess, setReceiptAccess] = useState(null);
   /** inbox 实时触发重载：别端发消息/后台任务在本会话起 run 时 bump，让 boot 加载 effect 重跑(重拉新消息+订阅) */
   const [inboxReloadNonce, setInboxReloadNonce] = useState(0);
   /** 服务端仍有进行中的 chat_v2 run 时，由 getConversation 填入，用于 subscribe_only 恢复 */
@@ -5069,6 +5070,7 @@ function ChatConversationPanel({
         }
         const conv = res?.conversation;
         if (!conv) return false;
+        setReceiptAccess({ conversationId: cid, agentId: conv?.bound_agent_id, locked: Boolean(conv?.locked_reason) });
         contextUsage.acceptGet(cid, conv);
         captureConversationBoundProject(conv);
         const raw = conv.messages && Array.isArray(conv.messages) ? conv.messages : [];
@@ -6270,6 +6272,7 @@ function ChatConversationPanel({
               return;
             }
             const conv = res?.conversation;
+            setReceiptAccess({ conversationId: panelId, agentId: conv?.bound_agent_id, locked: Boolean(conv?.locked_reason) });
             captureConversationBoundProject(conv);
             applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
             setConversationAttachments(Array.isArray(conv?.attachments) ? conv.attachments : []);
@@ -6800,6 +6803,31 @@ function ChatConversationPanel({
     [panelId, coreApi],
   );
   reconcileFromServerRef.current = reconcileFromServer;
+
+  const [pendingInboxHistory, setPendingInboxHistory] = useState(null);
+  useEffect(() => {
+    if (!isActive || !panelId) return undefined;
+    const onHistoryChanged = (event) => {
+      if (event.detail?.conversationId === panelId) setPendingInboxHistory({ panelId });
+    };
+    const onReconnect = () => setPendingInboxHistory({ panelId });
+    window.addEventListener("flopsInboxConversationHistoryChanged", onHistoryChanged);
+    window.addEventListener("flopsInboxReconnected", onReconnect);
+    return () => {
+      window.removeEventListener("flopsInboxConversationHistoryChanged", onHistoryChanged);
+      window.removeEventListener("flopsInboxReconnected", onReconnect);
+    };
+  }, [isActive, panelId]);
+
+  useEffect(() => {
+    if (!isActive || conversationDeleted || pendingInboxHistory?.panelId !== panelId ||
+        !loadedRef.current || bootLoading || loading || v2ResumeRunId ||
+        v2ResumeInFlightRef.current || decisionResumePendingRef.current) return;
+    setPendingInboxHistory((current) => current === pendingInboxHistory ? null : current);
+    void hydrateFromServerConversation({ truncateForActiveV2: false, markRead: false }).catch(() => {});
+  }, [isActive, conversationDeleted, panelId, pendingInboxHistory, bootLoading, loading,
+    v2ResumeRunId, hydrateFromServerConversation]);
+
 
   /**
    * 回到前台 / 系统唤醒后的会话重对齐。
@@ -9572,6 +9600,7 @@ function ChatConversationPanel({
               streamBlocksForUi={streamBlocksForUi}
               streamStatus={streamStatus}
               rawServerMessages={rawServerMessages}
+              receiptAccess={receiptAccess?.conversationId === panelId ? receiptAccess : null}
               usageByAssistantIdx={usageByAssistantIdx}
               completedAtByAssistantIdx={completedAtByAssistantIdx}
               contextCompressPlacement={contextCompressPlacement}

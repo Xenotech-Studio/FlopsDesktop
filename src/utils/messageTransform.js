@@ -61,7 +61,8 @@ function taskEventToBlock(msg) {
 
 /** 穿插判定：arrival==='injection' 的 task_event 要并入当前 assistant turn 渲染 */
 function rawTaskEventIsInjection(msg) {
-  return rawUserMessageIsTaskEvent(msg) && msg.arrival === "injection";
+  return rawUserMessageIsTaskEvent(msg) && msg.arrival === "injection"
+    && !msg.task_event?.notification_agent_ciphertext;
 }
 
 /** P2 真实用户消息的「立刻穿插」：role=user、arrival=injection、非 task_event、非纯 meta */
