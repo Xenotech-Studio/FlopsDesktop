@@ -4,6 +4,8 @@ import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry";
 import { Settings, Terminal, X } from "lucide-react";
 import { bridgeEligibilityHint, configRequest, currentProxyMode, modeLabels, modeOptions } from "../lib/codingAgentPresentation.mjs";
 
+const DEFAULT_LOCAL_PROXY_URL = "http://127.0.0.1:7890";
+
 const bridgeLabels = { checking: "检查中", available: "可用", unavailable: "不可用", unverified: "未验证" };
 const bridgeReasons = {
   probe_passed: "经会员桥完成了业务入口的 TLS 握手和证书校验。",
@@ -99,7 +101,8 @@ function CodingAgentRow({ api, item }) {
   const [config, setConfig] = useState(null);
   const [mode, setMode] = useState("");
   const [explicitMode, setExplicitMode] = useState(false);
-  const [input, setInput] = useState("");
+  const [localDraft, setLocalDraft] = useState(null);
+  const input = localDraft ?? "";
   const [loading, setLoading] = useState(installed);
   const [readError, setReadError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -120,7 +123,7 @@ function CodingAgentRow({ api, item }) {
     setConfig(next);
     setMode(currentProxyMode(next));
     setExplicitMode(false);
-    setInput(next.proxy_url || "");
+    setLocalDraft(next.proxy_url || null);
   }, []);
 
   useEffect(() => {
@@ -282,7 +285,14 @@ function CodingAgentRow({ api, item }) {
                       checked={mode === option.value} disabled={loading || saving || option.disabled}
                       aria-describedby={option.reason ? `${id}-bridge` : undefined}
                       onClick={() => setExplicitMode(true)}
-                      onChange={() => { setMode(option.value); setExplicitMode(true); setStatus(""); }} />
+                      onChange={() => {
+                        setMode(option.value);
+                        setExplicitMode(true);
+                        setStatus("");
+                        if (option.value === "local") {
+                          setLocalDraft(previous => previous ?? DEFAULT_LOCAL_PROXY_URL);
+                        }
+                      }} />
                     <span>{option.label}</span>
                   </label>
                 ))}
@@ -318,12 +328,19 @@ function CodingAgentRow({ api, item }) {
               {mode === "local" && (
                 <label className="coding-agent-address">
                   <span>HTTP / HTTPS 代理</span>
-                  <input className="executor-config-input" value={input} placeholder="http://127.0.0.1:7890"
+                  <input className="executor-config-input" value={input} placeholder={DEFAULT_LOCAL_PROXY_URL}
+                    aria-invalid={!input.trim()} aria-describedby={!input.trim() ? `${id}-proxy-required` : undefined}
                     disabled={loading || saving} maxLength={1024} onChange={event => {
-                      setInput(event.target.value);
+                      setLocalDraft(event.target.value);
                       setStatus("");
                     }} />
+                  {!input.trim() && <span id={`${id}-proxy-required`} className="executor-hint-line executor-hint-line--warn">
+                    {errorLabels.invalid_proxy_url}
+                  </span>}
                 </label>
+              )}
+              {mode === "local" && needsReplacement && (
+                <p className="executor-hint-line executor-hint-line--warn">保存将替换此 CLI 已有的 HTTP / HTTPS 代理值。</p>
               )}
               {config.conflicts?.includes("existing_http_proxy_values") &&
                 <p className="executor-hint-line executor-hint-line--warn">已有代理值不同或含需手动检查的内容。</p>}

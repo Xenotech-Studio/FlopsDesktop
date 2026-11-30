@@ -36,6 +36,112 @@ function loadPanel() {
 
 const reply = result => ({ ok: true, result });
 
+test("local mode prefills a savable address and preserves existing values and edits", async () => {
+  const dom = new JSDOM('<div id="root"></div>');
+  dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  global.window = dom.window;
+  global.document = dom.window.document;
+  global.IS_REACT_ACT_ENVIRONMENT = true;
+  const { act } = React;
+  const root = require("react-dom/client").createRoot(document.getElementById("root"));
+  const Panel = loadPanel();
+  const defaultUrl = "http://127.0.0.1:7890";
+  const configuredUrl = "https://existing.test:8443";
+  const configs = new Map([
+    ["codex", { configured_mode: "member" }],
+    ["claude", { configured_mode: "member", proxy_url: configuredUrl, has_http_proxy: true }],
+    ["cursor", { configured_mode: "direct" }],
+    ["agy", { configured_mode: "legacy", display_mode: null, has_http_proxy: true,
+      conflicts: ["existing_http_proxy_values"] }],
+  ].map(([agent, config]) => [agent, {
+    revision: agent, eligibility: "eligible", bridge_supported: true, bridge_state: "configured",
+    supported_modes: ["member", "local", "direct"], conflicts: [], ...config,
+  }]));
+  const writes = [];
+  const api = {
+    list: async () => reply({ agents: [...configs.keys()].map(agent_id => ({ agent_id, available: true })) }),
+    getConfig: async agent => reply(configs.get(agent)),
+    updateConfig: async (agent, data) => {
+      writes.push([agent, data]);
+      if (data.proxy_url === "socks5://invalid.test") return { ok: false, error: "invalid_proxy_url" };
+      if (agent === "agy") return { ok: false, error: "proxy_conflict" };
+      return reply({ ...configs.get(agent), configured_mode: data.mode, proxy_url: data.proxy_url,
+        revision: `${agent}-saved`, has_http_proxy: true });
+    },
+  };
+  const row = agent => document.querySelector(`[data-agent="${agent}"]`);
+  const choose = (agent, mode) => act(async () => row(agent).querySelector(`input[value="${mode}"]`).click());
+  const field = agent => row(agent).querySelector(".coding-agent-address input");
+  const save = agent => row(agent).querySelector('button[type="submit"]');
+  const edit = (agent, value) => act(async () => {
+    const input = field(agent);
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+    setter.call(input, value);
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  const request = (agent, proxy_url, accept_replace_http_proxy_keys = false) => [agent, {
+    mode: "local", proxy_url, expected_revision: agent, accept_replace_http_proxy_keys,
+  }];
+
+  try {
+    await act(async () => root.render(React.createElement(Panel, { api })));
+    for (const agent of configs.keys()) {
+      await act(async () => row(agent).querySelector('button[aria-label^="配置"]').click());
+      assert.equal(field(agent), null);
+      assert.equal(save(agent).disabled, true);
+      await choose(agent, "local");
+      assert.equal(field(agent).value, agent === "claude" ? configuredUrl : defaultUrl);
+      assert.equal(save(agent).disabled, false);
+    }
+    await choose("codex", "member");
+    assert.equal(field("codex"), null);
+    assert.equal(save("codex").disabled, true);
+    await choose("codex", "local");
+    await choose("cursor", "direct");
+    assert.equal(field("cursor"), null);
+    assert.equal(save("cursor").disabled, true);
+    await choose("cursor", "local");
+    assert.deepEqual(writes, []);
+
+    await act(async () => save("codex").click());
+    assert.deepEqual(writes, [request("codex", defaultUrl)]);
+    assert.equal(field("codex").value, defaultUrl);
+    assert.equal(save("codex").disabled, true);
+    await act(async () => save("claude").click());
+    assert.deepEqual(writes.at(-1), request("claude", configuredUrl));
+
+    await edit("cursor", " ");
+    await choose("cursor", "direct");
+    await choose("cursor", "local");
+    assert.equal(field("cursor").value, " ");
+    assert.equal(field("cursor").getAttribute("aria-invalid"), "true");
+    assert.equal(save("cursor").disabled, true);
+    await act(async () => save("cursor").click());
+    assert.equal(writes.length, 2);
+
+    await edit("cursor", "socks5://invalid.test");
+    await act(async () => save("cursor").click());
+    assert.match(row("cursor").querySelector('[role="alert"]').textContent, /HTTP 或 HTTPS/);
+    await edit("cursor", "  http://edited.test:8080  ");
+    await choose("cursor", "direct");
+    await choose("cursor", "local");
+    assert.equal(field("cursor").value, "  http://edited.test:8080  ");
+    await act(async () => save("cursor").click());
+    assert.deepEqual(writes.at(-1), request("cursor", "http://edited.test:8080"));
+
+    assert.match(row("agy").textContent, /保存将替换此 CLI 已有的 HTTP \/ HTTPS 代理值/);
+    await act(async () => save("agy").click());
+    assert.deepEqual(writes.at(-1), request("agy", defaultUrl, true));
+    assert.match(row("agy").querySelector('[role="alert"]').textContent, /已有代理配置与所选档位冲突/);
+  } finally {
+    await act(async () => root.unmount());
+    dom.window.close();
+    delete global.window;
+    delete global.document;
+    delete global.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
+
 test("four independent agent rows cover eligibility, saving and installation", async () => {
   const dom = new JSDOM("<div id='root'></div>", { url: "http://localhost:4000" });
   dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
