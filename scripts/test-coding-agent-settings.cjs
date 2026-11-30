@@ -372,6 +372,9 @@ test("Windows coding-agent IPC uses the authenticated Core helper", async () => 
     assert.equal((await requestCodingAgent(login, 2000, target)).result.written, 12);
     assert.deepEqual(calls[1].args, ["--coding-agent-control-stdin"]);
     assert.deepEqual(calls[1].stdin, login);
+    const verify = { op: "coding_agents.verify_egress", agent_id: "agy", fresh: true };
+    assert.equal((await requestCodingAgent({ ...verify, host: "ignored.example" }, 10000, target)).ok, true);
+    assert.deepEqual(calls[2].args, ["--coding-agent-control", JSON.stringify(verify)]);
   } finally {
     childProcess.execFile = originalExec;
     Object.defineProperty(process, "platform", platform);

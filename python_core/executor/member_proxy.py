@@ -8,6 +8,7 @@ import ipaddress
 import http.client
 import json
 import re
+import secrets
 import select
 import socket
 import ssl
@@ -70,14 +71,15 @@ def _probe_header(conn, deadline):
     return bytes(header)
 
 
-def _probe_tls(port, host, deadline):
+def _probe_tls(port, host, deadline, *, verify_tls=True, probe_key=None):
     """Authenticate a fixed provider hostname through the normal CONNECT path."""
     authority = f"{host}:443"
     stage = "connect_failed"
     try:
         with socket.create_connection(("127.0.0.1", port), _remaining(deadline)) as conn:
             conn.settimeout(_remaining(deadline))
-            conn.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii"))
+            probe_header = f"X-Flops-Probe: {probe_key}\r\n" if probe_key is not None else ""
+            conn.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{probe_header}\r\n".encode("ascii"))
             header = _probe_header(conn, deadline)
             if not re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", header.split(b"\r\n", 1)[0]):
                 for line in header.split(b"\r\n")[1:]:
@@ -87,6 +89,8 @@ def _probe_tls(port, host, deadline):
                         if code in TUNNEL_ERRORS:
                             return code
                 return stage
+            if not verify_tls:
+                return None
             stage = "tls_failed"
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.load_default_certs()
@@ -101,7 +105,10 @@ def _probe_tls(port, host, deadline):
 
 
 def _client_gone(client):
-    return bool(select.select([client], [], [], 0)[0]) and not client.recv(1, socket.MSG_PEEK)
+    try:
+        return bool(select.select([client], [], [], 0)[0]) and not client.recv(1, socket.MSG_PEEK)
+    except (OSError, ValueError):
+        return True
 
 
 def _wait_relay_ready(client, ws):
@@ -195,12 +202,14 @@ def _target(header: bytes) -> str:
 
 
 class MemberProxy:
-    def __init__(self, session_loader, port=PORT, status_loader=None, *, direct_relay=False):
+    def __init__(self, session_loader, port=PORT, status_loader=None, *, direct_relay=False, probe_agent=None):
         if websocket is None:
             raise ProxyError("member proxy transport unavailable")
         self._session_loader = session_loader
         self._status_loader = status_loader
         self._direct_relay = direct_relay
+        self._probe_targets = None if probe_agent is None else PROBE_TARGETS[probe_agent]
+        self._probe_key = None if probe_agent is None else secrets.token_hex(32)
         self._lock = threading.RLock()
         self._probe_lock = threading.Lock()
         self._observed_identity = None
@@ -221,7 +230,7 @@ class MemberProxy:
         self.port = self._socket.getsockname()[1]
         self._listener = threading.Thread(target=self._accept, daemon=True, name="member-proxy-listener")
         self._listener.start()
-        if self._status_loader is not None:
+        if self._status_loader is not None and self._probe_targets is None:
             threading.Thread(target=self._watch_accounts, daemon=True, name="member-proxy-account-watch").start()
 
     @property
@@ -284,10 +293,11 @@ class MemberProxy:
                 return self._status("unavailable", "session_changed")
             return self._observed_status(PROBE_TARGETS[agent], identity) or self._status("unverified", "not_checked")
 
-    def verify_egress(self, agent):
-        deadline = time.monotonic() + PROBE_TIMEOUT
+    def verify_egress(self, agent, *, deadline=None, fresh=False, authorize_cached=False, expected_identity=None):
+        if deadline is None:
+            deadline = time.monotonic() + PROBE_TIMEOUT
         identity = _session_key(self._session_loader())
-        if identity is None:
+        if identity is None or (expected_identity is not None and identity != expected_identity):
             return self._status("unavailable", "session_changed", time.time())
         if not self._probe_lock.acquire(timeout=max(0, deadline - time.monotonic())):
             return self._status("unavailable", "probe_timeout", time.time())
@@ -298,7 +308,21 @@ class MemberProxy:
                 return self._status("unavailable", "session_changed", time.time())
             targets = PROBE_TARGETS[agent]
             with self._lock:
-                cached = self._observed_status(targets, identity, reuse_only=True)
+                cached = None if fresh else self._observed_status(targets, identity, reuse_only=True)
+            if cached is not None and authorize_cached:
+                if cached["state"] == "available":
+                    host = cached["target"]
+                    reason = _probe_tls(self.port, host, deadline, verify_tls=False)
+                    if identity != _session_key(self._session_loader()):
+                        return self._status("unavailable", "session_changed", time.time())
+                    if reason is None:
+                        _remaining(deadline)
+                        # A real flow may have invalidated the proof during authorization.
+                        latest = self.probe_status(agent)
+                        return latest if latest == cached else self._status("unverified", "probe_changed", time.time())
+                    self._observe(identity, "probe", reason, host)
+                    return self._status("unavailable", reason, time.time())
+                cached = None
             if cached is not None:
                 _remaining(deadline)
                 return cached
@@ -306,7 +330,8 @@ class MemberProxy:
                 # Give the remaining routes an opportunity within the original budget.
                 remaining = _remaining(deadline)
                 attempt_deadline = min(deadline, time.monotonic() + remaining / (len(targets) - index))
-                reason = _probe_tls(self.port, host, attempt_deadline)
+                options = {"probe_key": self._probe_key} if self._probe_key is not None else {}
+                reason = _probe_tls(self.port, host, attempt_deadline, **options)
                 if identity != _session_key(self._session_loader()):
                     return self._status("unavailable", "session_changed", time.time())
                 self._observe(identity, "probe", reason, host)
@@ -356,6 +381,10 @@ class MemberProxy:
                 client.close()
                 continue
             with self._lock:
+                if self._stop.is_set():
+                    client.close()
+                    self._limit.release()
+                    break
                 self._clients.add(client)
             threading.Thread(target=self._handle, args=(client,), daemon=True, name="member-proxy-client").start()
 
@@ -412,6 +441,13 @@ class MemberProxy:
             except ProxyError:
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                 return
+            if self._probe_targets is not None:
+                keys = [line.partition(b":")[2].strip() for line in header.split(b"\r\n")[1:]
+                        if line.partition(b":")[0].lower() == b"x-flops-probe"]
+                if (host not in self._probe_targets or len(keys) != 1
+                        or not secrets.compare_digest(keys[0], self._probe_key.encode("ascii"))):
+                    client.sendall(b"HTTP/1.1 403 Proxy Error\r\nX-Flops-Proxy-Error: target_denied\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    return
             session = self._session_loader()
             if session is None or not session.access_token:
                 raise ProxyError("not logged in")
@@ -555,7 +591,7 @@ class MemberProxy:
                     break
         except Exception:
             if not success:
-                if identity is not None and not self._stop.is_set():
+                if identity is not None and not self._stop.is_set() and not _client_gone(client):
                     self._observe(identity, "tunnel", "connect_failed", host)
                 try:
                     client.sendall(b"HTTP/1.1 502 Proxy Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")

@@ -301,6 +301,7 @@ def test_owner_guard_uses_original_policy_without_stopping_owner(settings, tmp_p
 @pytest.mark.skipif(os.name == "nt", reason="Unix socket")
 def test_private_control_permissions_and_unknown_operation(monkeypatch):
     import struct
+    from python_cli import ports_cli
     from python_core.portfwd import control
 
     with tempfile.TemporaryDirectory(prefix="flops-ca-") as folder:
@@ -318,15 +319,114 @@ def test_private_control_permissions_and_unknown_operation(monkeypatch):
                 size = struct.unpack(">I", _recv_exact(client, 4))[0]
                 assert json.loads(_recv_exact(client, size))["ok"]
             assert server.handle({"op": "coding_agents.get_config", "agent_id": "../codex"})["error"] == "unknown_agent"
+            if sys.platform == "darwin":
+                monkeypatch.setattr(ports_cli, "control_endpoint", lambda **_: server.endpoint)
+                verification = ports_cli.call("coding_agents.verify_egress", control_namespace="coding-agents",
+                                              agent_id="agy", fresh=True)
+                assert verification["error"] == "membership_required"
             monkeypatch.setattr(control, "_peer_uid", lambda _client: os.getuid() + 1)
             with socket.socket(socket.AF_UNIX) as client:
                 client.settimeout(2)
                 client.connect(server.endpoint)
                 with pytest.raises(OSError):
-                    client.sendall(_encode({"op": "coding_agents.list"}))
+                    client.sendall(_encode({"op": "coding_agents.verify_egress", "agent_id": "agy", "fresh": True}))
                     _recv_exact(client, 4)
         finally:
             server.stop()
+
+
+@pytest.mark.skipif(sys.platform not in ("darwin", "win32"), reason="managed Core")
+def test_verify_egress_checks_dispatch_and_leases_temporary_listener(settings, monkeypatch):
+    from python_core.executor import member_proxy
+
+    fixture = SimpleNamespace(user_id="synthetic-user", access_token="synthetic-token", device_id="device",
+                              server_base_url="https://fixture.invalid")
+    active = [None]
+    service = coding_agents.CodingAgents(lambda: [], lambda: active[0])
+    service.settings = settings
+    agent = "agy"
+    req = {"op": "coding_agents.verify_egress", "agent_id": agent, "fresh": True}
+    def set_mode(mode):
+        snapshot = settings.read(agent)
+        settings.save(agent, mode, "http://local.invalid:7890" if mode == "local" else None,
+                      snapshot.revision, replace_existing=True)
+        return snapshot.path
+
+    def check(stage, error=None, **changes):
+        reply = service.handle({**req, **changes})
+        assert set(reply) == {"available", "stage", "error", "elapsed_ms", "checked_at"}
+        assert (reply["available"], reply["stage"], reply["error"]) == (error is None, stage, error)
+        assert reply["elapsed_ms"] >= 0 and reply["checked_at"] > 0
+        return reply
+
+    monkeypatch.setitem(coding_agents.PROBES, agent, (pytest.fail, pytest.fail))
+    monkeypatch.setattr(coding_agents, "AgyLogin", pytest.fail)
+    check("request", "invalid_request", fresh=1)
+    check("request", "invalid_request", host="private.example")
+    check("authorization", "membership_required")
+    active[0] = fixture
+    check("configuration", "member_mode_required")
+    for mode in ("direct", "local"):
+        set_mode(mode)
+        check("configuration", "member_mode_required")
+    path = set_mode("member")
+    before = path.read_bytes()
+    calls, temp_proxies = [], []
+    outcome = [None]
+
+    def create(*args, **kwargs):
+        proxy = member_proxy.MemberProxy(*args, **kwargs)
+        assert kwargs["probe_agent"] == agent
+        temp_proxies.append(proxy)
+        return proxy
+
+    def probe(port, host, deadline, *, probe_key):
+        assert port == temp_proxies[-1].port and probe_key
+        assert host in member_proxy.PROBE_TARGETS[agent] and deadline > time.monotonic()
+        check("queue", "verification_busy")
+        calls.append(host)
+        if outcome[0] == "session_changed":
+            active[0] = SimpleNamespace(**{**vars(fixture), "access_token": "replacement"})
+            return None
+        if outcome[0] == "configuration_changed":
+            set_mode("direct")
+            return None
+        return outcome[0]
+
+    monkeypatch.setattr(coding_agents, "MemberProxy", create)
+    monkeypatch.setattr(member_proxy, "_probe_tls", probe)
+    check("tls")
+    assert len(calls) == 1
+    for reason, stage in (("membership_required", "authorization"), ("tunnel_disconnected", "relay"),
+                          ("probe_timeout", "deadline"), ("session_changed", "authorization")):
+        outcome[0] = reason
+        check(stage, reason)
+    assert all(not proxy.listening for proxy in temp_proxies)
+    assert not service._proxies and path.read_bytes() == before
+    active[0] = fixture
+    outcome[0] = "configuration_changed"
+    check("configuration", "configuration_changed")
+    assert not temp_proxies[-1].listening
+    service.close()
+
+
+@pytest.mark.skipif(sys.platform not in ("darwin", "win32"), reason="managed Core")
+def test_verify_egress_does_not_close_existing_listener(settings, monkeypatch):
+    fixture = SimpleNamespace(user_id="synthetic-user", access_token="synthetic-token", device_id="device",
+                              server_base_url="https://fixture.invalid")
+    service = coding_agents.CodingAgents(lambda: [], lambda: fixture)
+    service.settings = settings
+    settings.save("agy", "member", None, settings.read("agy").revision)
+    def verify(agent, **kwargs):
+        assert agent == "agy" and kwargs["fresh"] is True and kwargs["authorize_cached"] is True
+        assert kwargs["expected_identity"][1] == fixture.access_token
+        return {"state": "available"}
+    listener = SimpleNamespace(verify_egress=verify, close=pytest.fail)
+    service._proxies[coding_agents._identity(fixture)] = listener
+    monkeypatch.setattr(coding_agents, "MemberProxy", pytest.fail)
+    reply = service.handle({"op": "coding_agents.verify_egress", "agent_id": "agy", "fresh": True})
+    assert reply["available"] is True
+    assert listener in service._proxies.values()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Mac Core installer")

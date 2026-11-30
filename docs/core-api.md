@@ -137,6 +137,7 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 |---|---|---|
 | `coding_agents.list` | 无 | `agents[]`，含 `agent_id`、`label`、`available`、`capability_tags`、`install_supported` |
 | `coding_agents.get_config` | `agent_id` | `configured_mode`、`effective_mode`、`display_mode`（只读界面档位，无法确定时为 null，不会迁移旧配置）、`revision`、`config_file`、`proxy_url`（仅无口令的单一值，否则 null）、`has_http_proxy`、`conflicts[]`、`supported_modes[]`、`eligibility`、`bridge_supported`、`bridge_unsupported_reason`、`bridge_enforcement`、`bridge_state`、`applies_to` |
+| `coding_agents.verify_egress` | `agent_id`，可选布尔值 `fresh`，默认 false | `available`、`stage`、`error`（安全固定码或 null）、`elapsed_ms`、`checked_at`（Unix 秒） |
 | `coding_agents.update_config` | `agent_id`、`mode`、`expected_revision`，仅 local 传 `proxy_url`，替换已有不同 HTTP/HTTPS 项时传 `accept_replace_http_proxy_keys: true` | 最新配置及 `changed` |
 | `coding_agents.start_install` | `agent_id`、`idempotency_key`、可选 `force`、可选 `download_route: inherit \| local_proxy`，仅 local_proxy 传 `download_proxy_url` | `job_id`、`agent_id`、`state`、`phase` |
 | `coding_agents.install_status` | `job_id` | 安装快照，结束时可有 `exit_code`、`available_after`、`skipped`、`error` |
@@ -150,6 +151,10 @@ AGY 设置显示「打开 AGY 终端」。点击后通过 `coding_agents.login_s
 探测校验证书链和目标主机名，成功只证明对应目标经会员桥的 TLS 可达性。HTTP 服务行为、当前 CLI 的实际入口、API、模型和 OAuth 独立验收。探测不发送 HTTP 请求、供应商凭据、账号和设备标识或任务数据；目标可见 Flops 出口 IP 和 TLS 握手时间。Flops token 仍只通过已有的 Flops HTTPS/WSS 认证传递，握手流量使用会员桥额度。
 
 等待探测锁、连接、CONNECT 与 TLS 使用同一个 8 秒单调截止时间。备用入口使用剩余预算，超时关闭探测 socket；已经发出 WSS hello 的本地转发在探测端取消后及时关闭。未到这一阶段的账号查询和 WSS 建连继续受桥自身超时约束。Core 按监听、登录上下文和目标保存结果，10 秒内可复用。不同供应商的故障不会污染已验证入口。120 秒前的成功显示「未验证」。终端交换只读状态，打开设置或模型目录、复用运行中的 owner 均不发起 TLS 探测。显式会员档位在关闭按钮旁显示状态，Core 响应可含 `bridge: {state, reason, checked_at, target}`，其中目标从内置列表取值，原因是固定码。异常仅结束对应隧道，桥不重连或重放请求。
+
+独立预检示例为 `{"op":"coding_agents.verify_egress","agent_id":"agy","fresh":true}`。Windows 用已有的 `--coding-agent-control` 客户端调用现役 Core。macOS 使用同一私有 Unix 控制协议。受信任的 Desktop 页面也可调用 `window.flopsCore.codingAgents.verifyEgress("agy", true)`。此操作需要运行支持该操作的 Core；要使用 Desktop API 还需配套的 Desktop 构建。旧 Core 会返回 `unknown_op`。
+
+独立预检只接受已明确选择会员桥的内置 agent。它校验基础配置和当前 Core 身份，不启动 CLI 或检查 CLI 版本，不改配置，也不接收目标地址或登录凭据。它通过原有 WSS 握手重新验证会员权限。缺少受管监听时，仅在本次调用期间启动限制目标、受一次性本机随机凭证保护的回环监听，结束时关闭。已有监听及在途流保留。并发独立调用返回 `verification_busy`。默认只有现有监听近期成功时才可复用 TLS 证明，复用前仍须建立同目标的已授权 CONNECT；`fresh:true` 要求重新做 TLS 握手。调用期间会话或配置改变时废弃结果。返回的 `checked_at` 是本次检查完成时间，`stage` 表示通过或失败的阶段。结果不包含域名、账号、token 或上游响应。
 
 生产验收需使用隔离账号验证各自目标的 TLS 可达性、Google 与 Anthropic/OpenAI 互不阻断、并发超时、撤权和断线观测，并分别检查实际业务和授权链路。Windows 进程代理的网络边界仍见下文。
 

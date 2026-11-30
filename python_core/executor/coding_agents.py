@@ -20,7 +20,7 @@ from .coding_agent_proxy import (
     ALL_KEYS, BYPASS_KEYS, CLAUDE_BRIDGE_PORT, HTTP_KEYS, MODES, AgentConfigError, AgentProxySettings,
     _native_conflicts, member_sandbox, proxy_url,
 )
-from .member_proxy import MemberProxy, ProxyError, member_status, websocket
+from .member_proxy import MemberProxy, PROBE_TARGETS, PROBE_TIMEOUT, ProxyError, _session_key, member_status, websocket
 from ..shared.subprocess_stream import windows_subprocess_kwargs
 
 
@@ -28,6 +28,27 @@ class BridgeProbeError(AgentConfigError):
     def __init__(self, status):
         super().__init__("bridge_probe_failed", f"Member bridge check failed ({status['reason']}).")
         self.status = status
+
+
+_VERIFY_STAGES = {
+    "session_changed": "authorization",
+    "membership_required": "authorization",
+    "invalid_token": "authorization",
+    "revoked": "authorization",
+    "listener_unavailable": "listener",
+    "probe_timeout": "deadline",
+    "tls_failed": "tls",
+    "target_denied": "egress",
+    "upstream_unavailable": "egress",
+    "quota_exceeded": "relay",
+    "busy": "relay",
+    "service_unavailable": "relay",
+    "protocol_error": "relay",
+    "tunnel_disconnected": "relay",
+    "connect_failed": "connect",
+    "probe_changed": "egress",
+    "alternate_unverified": "egress",
+}
 
 
 MANAGED_PLATFORMS = ("darwin", "win32")
@@ -75,6 +96,7 @@ class CodingAgents:
         self._lock = threading.RLock()
         self._jobs = {}
         self._proxies = {}
+        self._diagnostic_lock = threading.Lock()
         self._version_cache = {}
         self._closed = False
 
@@ -212,6 +234,74 @@ class CodingAgents:
         if status["state"] != "available":
             raise BridgeProbeError(status)
         return listener
+
+    def verify_egress(self, agent, req):
+        started = time.monotonic()
+        deadline = started + PROBE_TIMEOUT
+
+        def result(stage, error=None):
+            return {"available": error is None, "stage": stage, "error": error,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000), "checked_at": time.time()}
+
+        fresh = req.get("fresh", False)
+        version = req.get("v", 1)
+        if (type(fresh) is not bool or type(version) is not int or version != 1
+                or req.keys() - {"v", "op", "agent_id", "fresh"}):
+            return result("request", "invalid_request")
+        if agent not in PROBE_TARGETS or sys.platform not in MANAGED_PLATFORMS or websocket is None:
+            return result("configuration", "bridge_unsupported")
+        if not self._diagnostic_lock.acquire(False):
+            return result("queue", "verification_busy")
+        temporary = None
+        try:
+            session = self.session_loader()
+            identity = _session_key(session)
+            if identity is None:
+                return result("authorization", "membership_required")
+            if not self.settings.lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                return result("deadline", "probe_timeout")
+            try:
+                snapshot = self.settings.read(agent)
+                if snapshot.mode != "member":
+                    return result("configuration", "member_mode_required")
+                # Check static conflicts without resolving or running a vendor CLI.
+                self.settings.launch(agent, None, lambda _agent: 1)
+            finally:
+                self.settings.lock.release()
+            if not self._lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                return result("deadline", "probe_timeout")
+            try:
+                if self._closed or identity != _session_key(self.session_loader()):
+                    return result("authorization", "session_changed")
+                listener = self._proxies.get(_bridge_key(agent, _identity(session)))
+            finally:
+                self._lock.release()
+            if time.monotonic() >= deadline:
+                return result("deadline", "probe_timeout")
+            if listener is None:
+                def pinned_session():
+                    active = self.session_loader()
+                    return active if not self._closed and _session_key(active) == identity else None
+
+                temporary = listener = MemberProxy(pinned_session, port=0, direct_relay=True, probe_agent=agent)
+            status = listener.verify_egress(agent, deadline=deadline, fresh=fresh,
+                                            authorize_cached=True, expected_identity=identity)
+            if self._closed or identity != _session_key(self.session_loader()):
+                return result("authorization", "session_changed")
+            if snapshot.revision != self.settings.read(agent).revision:
+                return result("configuration", "configuration_changed")
+            if status["state"] == "available":
+                return result("tls", None) if time.monotonic() <= deadline else result("deadline", "probe_timeout")
+            reason = status["reason"]
+            return result(_VERIFY_STAGES[reason], reason) if reason in _VERIFY_STAGES else result("egress", "unverified")
+        except AgentConfigError:
+            return result("configuration", "configuration_invalid")
+        except (OSError, ProxyError):
+            return result("listener", "listener_unavailable")
+        finally:
+            if temporary is not None:
+                temporary.close()
+            self._diagnostic_lock.release()
 
     def prepare_claude_bridge(self):
         """Restore the macOS on-disk Claude bridge before Core exposes its services."""
@@ -493,6 +583,8 @@ class CodingAgents:
             raise AgentConfigError("unknown_agent", "Unknown coding agent.")
         if op == "coding_agents.get_config":
             return self.get_config(agent)
+        if op == "coding_agents.verify_egress":
+            return self.verify_egress(agent, req)
         if op == "coding_agents.update_config":
             return self.update_config(req)
         if op == "coding_agents.start_install":

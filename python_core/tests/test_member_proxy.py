@@ -86,6 +86,11 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
             assert proxy.verify_egress("agy") == proof
             assert connects == [host]
             assert not requests
+            assert proxy.verify_egress("agy", authorize_cached=True) == proof
+            fresh = proxy.verify_egress("agy", fresh=True)
+            assert fresh["state"] == "available" and fresh["checked_at"] > proof["checked_at"]
+            assert connects == [host, host, host]
+            assert not requests
 
             sock, response = connect(proxy.port, "business.example")
             with sock:
@@ -93,7 +98,7 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
                 sock.sendall(b"non-idempotent fixture")
                 assert sock.recv(1) == b""
             assert uploads == [b"non-idempotent fixture"]
-            assert connects == [host, "business.example"]
+            assert connects == [host, host, host, "business.example"]
             assert proxy.probe_status("agy")["reason"] == "revoked"
 
             session.access_token = "synthetic-rotated"
@@ -244,6 +249,28 @@ def test_fake_relay_multiple_connections_and_denial(relay):
         a.close(); b.close(); denied.close()
     finally:
         proxy.close()
+
+
+def test_temporary_verification_listener_requires_private_capability_and_relay_entitlement(relay, monkeypatch):
+    from python_core.executor import member_proxy
+
+    server, seen = relay
+    host = "denied.example"
+    monkeypatch.setitem(member_proxy.PROBE_TARGETS, "agy", (host,))
+    session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
+                              server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
+    proxy = MemberProxy(lambda: session, port=0, direct_relay=True, probe_agent="agy")
+    try:
+        sock, response = connect(proxy.port, host)
+        sock.close()
+        assert b" 403 " in response and seen == []
+        status = proxy.verify_egress("agy", fresh=True, authorize_cached=True)
+        assert status["reason"] == "membership_required"
+        assert len(seen) == 1 and seen[0]["host"] == host
+        assert set(seen[0]) == {"type", "version", "access_token", "host", "port"}
+    finally:
+        proxy.close()
+    assert not proxy.listening
 
 
 def test_validation_and_port_ownership():
