@@ -8,12 +8,11 @@ import re
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from pathlib import Path
 
 from . import agy_cli, claude_cli, codex_cli, cursor_cli
-from .agy_auth_status import check_agy_auth, check_agy_usage
+from .agy_auth_status import check_agy_auth, probe_blocked
 from .agy_login import AgyLogin
 from .agy_proxy import AgyProxyConfigError, child_env as agy_child_env
 from .coding_agent_install import AGENTS, _run_install
@@ -25,7 +24,6 @@ from .member_proxy import MemberProxy, ProxyError, member_status, websocket
 from ..shared.subprocess_stream import windows_subprocess_kwargs
 
 MANAGED_PLATFORMS = ("darwin", "win32")
-_WINDOWS_AGY_PROBE_INTERVAL = 30
 
 PROBES = {
     "agy": (agy_cli.agy_cli_available, agy_cli.resolve_agy_cli),
@@ -64,7 +62,7 @@ class CodingAgents:
         self._agy_member_proxy = agy_member_proxy
         self._agy_login = None
         self._agy_probe = None
-        self._agy_probe_next = 0.0
+        self._agy_login_pending = False
         self._login_lock = threading.Condition()
         self._lock = threading.RLock()
         self._jobs = {}
@@ -261,18 +259,14 @@ class CodingAgents:
         return policy.environment(os.environ), prefix
 
     def _check_agy_login(self):
-        windows = sys.platform == "win32"
-        if not windows and (sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file()):
-            return {"state": "unknown", "reason": "sandbox_unavailable"}
         with self._login_lock:
-            if (self._closed or self._agy_probe is not None
-                    or (self._agy_login is not None and self._agy_login.running())):
+            if (self._closed or self._agy_login_pending or self._agy_probe is not None
+                    or self._agy_login is not None):
                 return {"state": "unknown", "reason": "login_busy"}
-            if windows:
-                now = time.monotonic()
-                if now < self._agy_probe_next:
-                    return {"state": "unknown", "reason": "probe_cooldown"}
-                self._agy_probe_next = now + _WINDOWS_AGY_PROBE_INTERVAL
+            if sys.platform == "win32":
+                return probe_blocked("browser_isolation_unavailable")
+            if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+                return probe_blocked("sandbox_unavailable")
             cancelled = self._agy_probe = threading.Event()
         try:
             executable = PROBES["agy"][1]()
@@ -281,8 +275,7 @@ class CodingAgents:
             revision = self.settings.read("agy").revision
             identity = _identity(self.session_loader())
             env, _ = self._agy_launch()
-            probe = check_agy_usage if windows else check_agy_auth
-            status = probe(executable, env, cancelled)
+            status = check_agy_auth(executable, env, cancelled)
             if cancelled.is_set():
                 return {**status, "state": "unknown", "reason": "cancelled"}
             if (revision != self.settings.read("agy").revision
@@ -290,7 +283,7 @@ class CodingAgents:
                 return {**status, "state": "unknown", "reason": "configuration_changed"}
             return status
         except (AgentConfigError, OSError):
-            return {"state": "unknown", "reason": "proxy_unavailable"}
+            return probe_blocked("proxy_unavailable", network_cause="proxy")
         finally:
             with self._login_lock:
                 self._agy_probe = None
@@ -445,10 +438,17 @@ class CodingAgents:
         if sys.platform not in MANAGED_PLATFORMS or not isinstance(login_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", login_id):
             raise AgentConfigError("login_unavailable", "AGY login is unavailable.")
         with self._login_lock:
-            if op == "coding_agents.login_start" and sys.platform == "win32" and self._agy_probe is not None:
-                self._agy_probe.set()
-                if not self._login_lock.wait_for(lambda: self._agy_probe is None, timeout=3):
-                    raise AgentConfigError("login_busy", "The AGY status check is still closing.")
+            if op == "coding_agents.login_start":
+                if self._agy_login_pending:
+                    raise AgentConfigError("login_busy", "AGY login is already starting.")
+                if self._agy_probe is not None:
+                    self._agy_login_pending = True
+                    try:
+                        self._agy_probe.set()
+                        if not self._login_lock.wait_for(lambda: self._agy_probe is None, timeout=3):
+                            raise AgentConfigError("login_busy", "The AGY status check is still closing.")
+                    finally:
+                        self._agy_login_pending = False
             login = self._agy_login
             if op == "coding_agents.login_close":
                 if login is not None and login.id == login_id:
@@ -465,14 +465,11 @@ class CodingAgents:
                 executable = PROBES["agy"][1]()
                 if not executable:
                     raise AgentConfigError("login_unavailable", "Core could not find AGY.")
-                if self._agy_probe is not None:
-                    self._agy_probe.set()
                 env, prefix = self._agy_launch()
                 try:
                     self._agy_login = AgyLogin(executable, env, prefix, login_id)
                 except OSError:
                     raise AgentConfigError("login_terminal_unavailable", "Cannot start the AGY login terminal.") from None
-                self._agy_probe_next = 0.0
                 return {"proxy": self._agy_login.proxy}
             if login is None or login.id != login_id:
                 raise AgentConfigError("login_unavailable", "AGY login session has ended.")

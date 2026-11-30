@@ -254,6 +254,12 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
     await resolve({ state: "unknown", reason: "probe_cooldown" });
     assert.match(modal().textContent, /请稍后重查/);
     await check();
+    await resolve({ state: "unknown", reason: "browser_isolation_unavailable",
+      diagnostics: { stage: "launch", process: "not_started", elapsed_ms: 0 } });
+    assert.match(modal().textContent, /已跳过自动检查/);
+    assert.doesNotMatch(modal().textContent, /启动阶段|AGY 需要登录/);
+    assert.equal(button("登录或切换 AGY 账号").disabled, false);
+    await check();
     await resolve({ state: "error", reason: "network" });
     assert.match(modal().textContent, /无法确认 AGY 登录状态/);
     assert.equal(button("登录 AGY"), undefined);
@@ -302,8 +308,9 @@ test("AGY login UI requires a confirmed signed-out result and checks again after
 
     await check();
     await resolve({ state: "unknown", reason: "timeout",
-      diagnostics: { stage: "initialize", elapsed_ms: 5000 } });
-    assert.match(modal().textContent, /响应超时.*握手阶段/);
+      diagnostics: { stage: "acp", elapsed_ms: 5000, acp: { stage: "initialize", detail: "private-acp" } } });
+    assert.match(modal().textContent, /响应超时.*ACP 握手阶段 · 总耗时 5000 毫秒/);
+    assert.doesNotMatch(modal().textContent, /private-acp/);
     await check();
     await resolve({ state: "logged_in", reason: "private-response",
       diagnostics: { stage: "private-stage", elapsed_ms: "private-duration" } });

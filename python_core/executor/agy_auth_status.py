@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,6 @@ from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import TypedDict
-from urllib.parse import urlsplit
 
 from .cli_models import DiscoveryError, MAX_BYTES, Session
 from .proxy_json import read_object
@@ -120,23 +120,24 @@ class _WindowsProbeSession(Session):
         self._close_output()
 
 
-def _mac_sandbox(cwd: str, env: dict[str, str]) -> list[str]:
-    # AGY needs loopback to talk to its own language server. Block external
-    # connections and configured proxy ports, even on loopback.
-    profile = (
-        "(version 1) (allow default) (deny network-outbound)"
-        ' (allow network-outbound (remote ip "localhost:*"))'
-        f" (deny file-write*) (allow file-write* (subpath {json.dumps(cwd)})"
+def _mac_sandbox(cwd: str, executable: str) -> list[str]:
+    # Deny by default. A browser can be opened through a helper, LaunchServices
+    # IPC, or a local listener, so blocking only a PATH entry is insufficient.
+    # A native AGY executable gets stdio and scratch storage. Builds that need
+    # extra processes or IPC cannot establish status through this probe.
+    return ["/usr/bin/sandbox-exec", "-p", (
+        "(version 1) (deny default) (allow file-read*) (allow sysctl-read)"
+        f" (allow process-exec (literal {json.dumps(executable, ensure_ascii=False)}))"
+        f" (allow file-write* (subpath {json.dumps(cwd, ensure_ascii=False)})"
         ' (literal "/dev/null"))'
-    )
-    proxy_ports = set()
-    for key, value in env.items():
-        if key.lower() in {"http_proxy", "https_proxy", "all_proxy"} and value:
-            proxy = urlsplit(value if "://" in value else f"http://{value}")
-            proxy_ports.add(proxy.port or (443 if proxy.scheme == "https" else 80))
-    for port in sorted(proxy_ports):
-        profile += f' (deny network-outbound (remote ip "localhost:{port}"))'
-    return ["/usr/bin/sandbox-exec", "-p", profile]
+    )]
+
+
+def probe_blocked(reason, *, network_cause=None):
+    details = {"stage": "launch", "process": "not_started", "network": "not_checked", "elapsed_ms": 0}
+    if network_cause:
+        details["network_cause"] = network_cause
+    return {"state": "unknown", "reason": reason, "diagnostics": details}
 
 
 def _windows_workspace() -> str:
@@ -158,6 +159,7 @@ _TRANSPORT_FAILURES = {
     "timeout": "timeout",
     "cli_closed_without_catalog": "process_closed",
     "output_limit": "output_limit",
+    "cleanup_failed": "cleanup_failed",
 }
 
 
@@ -181,6 +183,8 @@ def _request_status(session, request_id, method, params, valid_result) -> _Reque
             outcome = "invalid_reply"
     except DiscoveryError as exc:
         outcome = _TRANSPORT_FAILURES.get(str(exc), "transport_error")
+    except RecursionError:
+        outcome = "invalid_reply"
     except (OSError, subprocess.SubprocessError):
         outcome = "transport_error"
     return {"outcome": outcome, "elapsed_ms": _elapsed_ms(started)}
@@ -190,13 +194,21 @@ def _elapsed_ms(started):
     return round((time.monotonic() - started) * 1000)
 
 
-def _network_status(log):
-    # Inspect only the temporary log, and report the category, never the source.
+def _read_probe_log(log):
+    # A failed CLI may leave a non-regular entry. Never block on a pipe
+    # or follow a log link outside the temporary workspace.
     try:
-        with log.open("rb") as stream:
-            data = stream.read(MAX_BYTES + 1)
+        if not stat.S_ISREG(log.lstat().st_mode):
+            return b""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(log, flags), "rb") as stream:
+            return stream.read(MAX_BYTES + 1) if stat.S_ISREG(os.fstat(stream.fileno()).st_mode) else b""
     except OSError:
-        return "unavailable", None
+        return b""
+
+
+def _network_status(log):
+    data = _read_probe_log(log)
     cause = _network_cause(data)
     if cause:
         return "failure_detected", None if cause == "network" else cause
@@ -220,6 +232,12 @@ def _windows_probe_env(env, scratch):
 
 
 def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event, *, timeout=5):
+    if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+        return probe_blocked("browser_isolation_unavailable")
+    return _check_agy_acp(executable, env, cancelled, timeout=timeout)
+
+
+def _check_agy_acp(executable: str, env: dict[str, str], cancelled: Event, *, timeout=5):
     started = time.monotonic()
     details: dict[str, str | _RequestStatus] = {
         "stage": "launch", "process": "not_started", "network": "not_checked",
@@ -244,8 +262,10 @@ def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event, *, ti
                 cwd, prefix, session_type = _windows_workspace(), [], _WindowsProbeSession
                 child_env = _windows_probe_env(env, scratch)
             else:
-                cwd, prefix, session_type = scratch, _mac_sandbox(scratch, env), Session
-                child_env = {**env, "TMPDIR": scratch}
+                executable = str(Path(executable).resolve(strict=True))
+                cwd, prefix, session_type = scratch, _mac_sandbox(scratch, executable), Session
+                child_env = {key: value for key, value in env.items() if not key.startswith(("DYLD_", "LD_"))}
+                child_env.update(TMPDIR=scratch, AGY_CLI_DISABLE_AUTO_UPDATE="1")
             argv = [*prefix, executable, "acp", "--stdio", "--include-default-customizations=false",
                     "--disable-telemetry", "--log-file", str(log)]
             if cancelled.is_set():
@@ -278,6 +298,8 @@ def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event, *, ti
                 details["network_cause"] = network_cause
             if cancelled.is_set() or outcome == "cancelled":
                 reason = "cancelled"
+            elif outcome == "timeout":
+                reason = "timeout"
             elif details["process"] == "cleanup_failed":
                 reason = "cleanup_failed"
             elif details["network"] == "failure_detected":
@@ -285,7 +307,7 @@ def check_agy_auth(executable: str, env: dict[str, str], cancelled: Event, *, ti
             elif outcome == "success":
                 reason = ("session_list_succeeded" if details["process"] == "clean_exit" else "process_failed")
             elif outcome == "auth_required":
-                if windows and details["process"] != "clean_exit":
+                if details["process"] != "clean_exit":
                     reason = "process_failed"
                 else:
                     reason = "auth_required" if details["network"] == "no_failure_detected" else "diagnostics_unavailable"
@@ -363,11 +385,7 @@ def _usage_network_cause(log, output, error, *, nonzero_exit):
     diagnostic = [line.encode("utf-8") for line in output.splitlines() if not line.lstrip().startswith("{")]
     if nonzero_exit and (cause := _network_cause(b"\n".join(diagnostic))):
         return cause
-    try:
-        with log.open("rb") as stream:
-            diagnostic.extend(stream.read(MAX_BYTES).splitlines())
-    except OSError:
-        pass
+    diagnostic.extend(_read_probe_log(log)[:MAX_BYTES].splitlines())
     # A log failure must name the quota operation to override the result.
     return next((cause for line in diagnostic if _QUOTA_FAILURE.search(line)
                  and (cause := _network_cause(line))), None)
@@ -411,8 +429,12 @@ def _usage_result(output):
     return "usage_succeeded", None
 
 
-def check_agy_usage(executable: str, env: dict[str, str], cancelled: Event):
-    """Run the Windows build known to handle /usage locally as a CLI command."""
+def _check_agy_usage(executable: str, env: dict[str, str], cancelled: Event, *, command, acp_probe):
+    """Validate Windows quota results using explicitly supplied transports.
+
+    The ordinary Windows Job transport only handles cleanup. No automatic
+    caller may supply it until browser activation is isolated independently.
+    """
     started = time.monotonic()
     deadline = started + _WINDOWS_STATUS_TIMEOUT
     details = {"stage": "launch", "process": "not_started", "network": "not_checked"}
@@ -424,6 +446,25 @@ def check_agy_usage(executable: str, env: dict[str, str], cancelled: Event):
         details["elapsed_ms"] = _elapsed_ms(started)
         return {"state": state, "reason": reason, "diagnostics": details}
 
+    def run_stage(stage, argv, stage_deadline):
+        details.update(stage=stage, process="not_started")
+        stage_started = time.monotonic()
+        outcome = "transport_error"
+        try:
+            code, output = command(argv, str(cwd), child_env, stage_deadline, cancelled, details)
+        except DiscoveryError as exc:
+            outcome = _TRANSPORT_FAILURES.get(str(exc), "transport_error")
+            raise
+        except (OSError, ValueError, subprocess.SubprocessError):
+            outcome = "launch_failed"
+            raise
+        else:
+            outcome = "success" if code == 0 else "nonzero_exit"
+            details["process"] = "clean_exit" if code == 0 else "nonzero_exit"
+            return code, output
+        finally:
+            details[stage] = {"outcome": outcome, "elapsed_ms": _elapsed_ms(stage_started)}
+
     if cancelled.is_set():
         return finish("cancelled")
     if not Path(executable).is_absolute() or not executable.lower().endswith(".exe"):
@@ -433,20 +474,21 @@ def check_agy_usage(executable: str, env: dict[str, str], cancelled: Event):
             cwd = scratch / "workspace"
             cwd.mkdir()
             child_env = _windows_probe_env(env, str(scratch))
-            details["stage"] = "version"
-            code, version = _windows_command([executable, "--version"], str(cwd), child_env,
-                                             min(deadline, time.monotonic() + 3), cancelled, details)
-            details["process"] = "clean_exit" if code == 0 else "nonzero_exit"
+            code, version = run_stage("version", [executable, "--version"], min(deadline, time.monotonic() + 3))
             if code != 0:
                 return finish("process_failed")
             if version.strip() != _WINDOWS_USAGE_VERSION:
                 return finish("usage_build_unsupported")
 
-            details.update(stage="usage", process="not_started")
             log = scratch / "agy.log"
-            code, output = _windows_command([executable, "-p", "/usage", "--output-format", "json",
-                                            "--log-file", str(log)], str(cwd), child_env, deadline, cancelled, details)
-            details["process"] = "clean_exit" if code == 0 else "nonzero_exit"
+            try:
+                code, output = run_stage("usage", [executable, "-p", "/usage", "--output-format", "json",
+                                                   "--log-file", str(log)], deadline)
+            except (DiscoveryError, OSError, subprocess.SubprocessError):
+                details["network"], cause = _network_status(log)
+                if cause:
+                    details["network_cause"] = cause
+                raise
             reason, error = _usage_result(output)
             cause = _usage_network_cause(log, output, error, nonzero_exit=code != 0)
             details["network"] = "failure_detected" if cause else "no_failure_detected"
@@ -461,26 +503,25 @@ def check_agy_usage(executable: str, env: dict[str, str], cancelled: Event):
             if reason in ("usage_error", "process_failed") and remaining > 0 and not cancelled.is_set():
                 # A quota failure alone does not identify an auth method or
                 # prove sign-out. Consult only the existing explicit ACP signal.
-                acp = check_agy_auth(executable, env, cancelled, timeout=min(5, remaining))
+                details["stage"] = "acp"
+                acp = acp_probe(executable, env, cancelled, timeout=min(5, remaining))
                 acp_details = acp.get("diagnostics", {})
-                if acp_details.get("workspace_cleanup") == "failed":
-                    details["workspace_cleanup"] = "failed"
+                details["acp"] = acp_details
+                for key in ("workspace_cleanup", "process_cleanup"):
+                    if acp_details.get(key) == "failed":
+                        details[key] = "failed"
+                details["network"] = acp_details.get("network", "unavailable")
+                if cause := acp_details.get("network_cause"):
+                    details["network_cause"] = cause
                 if time.monotonic() >= deadline:
                     return finish("timeout")
-                if acp["state"] == "logged_out":
-                    return finish("auth_required", logged_out=True)
-                if acp["reason"] == "network_failure":
-                    details["network"] = "failure_detected"
-                    cause = acp_details.get("network_cause")
-                    if cause:
-                        details["network_cause"] = cause
-                    return finish("network_failure")
-                if acp["reason"] == "cleanup_failed":
-                    return finish("cleanup_failed")
+                if acp["reason"] != "session_list_succeeded":
+                    return finish(acp["reason"], logged_out=acp["state"] == "logged_out")
+            if remaining <= 0:
+                return finish("timeout")
             return finish(reason)
     except DiscoveryError as exc:
-        return finish("cleanup_failed" if str(exc) == "cleanup_failed"
-                      else _TRANSPORT_FAILURES.get(str(exc), "transport_error"))
+        return finish(_TRANSPORT_FAILURES.get(str(exc), "transport_error"))
     except (OSError, ValueError, subprocess.SubprocessError):
         return finish("cleanup_failed" if details["process"] != "not_started" else "launch_failed")
     finally:

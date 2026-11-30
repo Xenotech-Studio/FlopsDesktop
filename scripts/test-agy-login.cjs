@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { authorization, navigationAllowed, proxyConfig } = require("../main/agyLogin");
+const { EventEmitter } = require("node:events");
+const { authorization, navigationAllowed, proxyConfig, createAgyLogin } = require("../main/agyLogin");
 
 function request(redirect = "https://antigravity.google/oauth-callback") {
   return "https://accounts.google.com/o/oauth2/auth?" + new URLSearchParams({
@@ -44,4 +45,39 @@ test("the ephemeral browser applies only an HTTP(S) proxy origin and bypasses it
   for (const url of ["socks5://localhost:19999", "https://u:p@localhost:19999", "https://localhost/proxy"]) {
     assert.equal(proxyConfig(url), null);
   }
+});
+
+test("AGY opens the system browser only for an explicit action in the active login", async () => {
+  const host = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    webContents: new EventEmitter(),
+  });
+  const opened = [];
+  const ops = [];
+  const authUrl = request();
+  const login = createAgyLogin({
+    electron: {},
+    getHost: () => host,
+    shell: { openExternal: async url => opened.push(url) },
+    request: async value => {
+      ops.push(value.op);
+      // Force the synthetic login to use the system-button fallback.
+      if (value.op === "coding_agents.login_start") return { ok: true, result: { proxy: "fixture" } };
+      return { ok: true, result: { authorization_url: authUrl, exit_code: null } };
+    },
+  });
+  assert.equal((await login("system", { id: "inactive" })).ok, false);
+  const { id } = await login("start");
+  assert.deepEqual(await login("start"), { ok: false, error: "login_busy" });
+  assert.equal((await login("system", { id })).ok, false);
+  const exchange = await login("exchange", { id, text: "", cols: 80, rows: 24 });
+  assert.equal(exchange.hasBrowser, true);
+  assert.deepEqual(opened, []);
+  assert.equal((await login("system", { id: "wrong" })).ok, false);
+  assert.equal((await login("system", { id })).ok, true);
+  assert.deepEqual(opened, [authUrl]);
+  await login("close", { id });
+  assert.equal((await login("system", { id })).ok, false);
+  assert.deepEqual(ops, ["coding_agents.login_start", "coding_agents.login_exchange", "coding_agents.login_close"]);
 });

@@ -1,5 +1,8 @@
 """Drive the real status transport against a disposable AGY ACP stand-in."""
+import json
 import os
+import socket
+import subprocess
 import sys
 from pathlib import Path
 from threading import Event
@@ -15,58 +18,103 @@ mac_sandbox = pytest.mark.skipif(not Path("/usr/bin/sandbox-exec").is_file(), re
 _AUTH_REQUIRED = {"error": {"code": -32000, "message": "Authentication required"}}
 
 
+def _compile_mac_agy(tmp_path, source):
+    script = tmp_path / "agy.c"
+    executable = tmp_path / "agy"
+    script.write_text(source)
+    build = subprocess.run(["/usr/bin/clang", str(script), "-o", str(executable)],
+                           capture_output=True, text=True, timeout=20)
+    assert build.returncode == 0, build.stderr
+    return executable
+
+
 @mac_sandbox
 @pytest.mark.parametrize(("response", "diagnostic", "expected"), [
     (_AUTH_REQUIRED, "credential unavailable", "auth_required"),
     ({"result": {"sessions": []}}, "credential available", "session_list_succeeded"),
     (_AUTH_REQUIRED, "proxyconnect: connection refused private-details", "network_failure"),
+    (_AUTH_REQUIRED, "dial tcp: no such host private-details", "network_failure"),
     (_AUTH_REQUIRED, "", "diagnostics_unavailable"),
     ({"error": {"code": -32000, "message": "private-details", "data": "private-account"}}, "unknown", "rpc_error"),
 ])
 def test_agy_acp_status(tmp_path, response, diagnostic, expected):
-    script = tmp_path / "fake_agy.py"
-    script.write_text(f"""#!{sys.executable}
-import json
-from pathlib import Path
-import sys
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        script = _compile_mac_agy(tmp_path, f"""
+#include <arpa/inet.h>
+#include <assert.h>
+#include <servers/bootstrap.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 
-assert sys.argv[1:6] == ['acp', '--stdio', '--include-default-customizations=false', '--disable-telemetry', '--log-file']
-try:
-    Path({str(tmp_path / "forbidden")!r}).touch()
-except PermissionError:
-    pass
-else:
-    raise AssertionError("write outside scratch succeeded")
-request = json.loads(sys.stdin.readline())
-assert request['method'] == 'initialize'
-print(json.dumps({{'id': request['id'], 'result': {{'protocolVersion': 1}}}}), flush=True)
-request = json.loads(sys.stdin.readline())
-assert request['method'] == 'session/list'
-assert Path(request['params']['cwd']).resolve() == Path.cwd().resolve()
-Path(sys.argv[6]).write_text({diagnostic!r})
-print(json.dumps(dict({response!r}, id=request['id'])), flush=True)
-assert list(sys.stdin) == []
+int main(int argc, char **argv) {{
+    assert(argc == 7 && strcmp(argv[1], "acp") == 0);
+    assert(strcmp(argv[5], "--log-file") == 0);
+    assert(fopen({json.dumps(str(tmp_path / "forbidden"))}, "w") == NULL);
+    mach_port_t service;
+    assert(bootstrap_look_up(bootstrap_port, "com.apple.coreservices.launchservicesd", &service) != KERN_SUCCESS);
+    assert(fork() == -1);
+    char *const args[] = {{"/usr/bin/true", NULL}};
+    assert(execv(args[0], args) == -1);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {{
+        struct sockaddr_in endpoint = {{.sin_family = AF_INET, .sin_port = htons({port}),
+                                       .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}};
+        assert(connect(fd, (struct sockaddr *)&endpoint, sizeof(endpoint)) == -1);
+        close(fd);
+    }}
+    char request[4096];
+    assert(fgets(request, sizeof(request), stdin) && strstr(request, "initialize"));
+    puts({json.dumps(json.dumps({"id": 1, "result": {"protocolVersion": 1}}))});
+    fflush(stdout);
+    assert(fgets(request, sizeof(request), stdin) && strstr(request, "session/list"));
+    FILE *log = fopen(argv[6], "w");
+    assert(log);
+    fputs({json.dumps(diagnostic)}, log);
+    fclose(log);
+    puts({json.dumps(json.dumps(dict(response, id=2)))});
+    fflush(stdout);
+    assert(fgets(request, sizeof(request), stdin) == NULL);
+}}
 """)
-    script.chmod(0o700)
-    status = agy_auth_status.check_agy_auth(str(script), dict(os.environ), Event())
+        status = agy_auth_status.check_agy_auth(str(script), {}, Event())
+        listener.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            listener.accept()
     assert status["reason"] == expected
     assert status["state"] == ("logged_out" if expected == "auth_required" else "unknown")
     assert status["diagnostics"]["stage"] == "session_list"
+    assert status["diagnostics"].get("network_cause") == ("proxy" if diagnostic.startswith("proxyconnect") else None)
     assert "private-" not in str(status)
     assert not (tmp_path / "forbidden").exists()
 
 
 @mac_sandbox
-def test_agy_cancel_reaps_its_child(tmp_path, monkeypatch):
+def test_probe_log_ignores_links_and_pipes(tmp_path):
+    unrelated = tmp_path / "private"
+    unrelated.write_text("proxyconnect: credential")
+    log = tmp_path / "agy.log"
+    log.symlink_to(unrelated)
+    assert agy_auth_status._network_status(log) == ("unavailable", None)
+    log.unlink()
+    os.mkfifo(log)
+    assert agy_auth_status._network_status(log) == ("unavailable", None)
+
+
+@mac_sandbox
+@pytest.mark.parametrize("reason", ["cancelled", "timeout"])
+def test_agy_reaps_its_child(tmp_path, monkeypatch, reason):
     import time
 
-    script = tmp_path / "fake_agy.py"
-    script.write_text(f"""#!{sys.executable}
-import sys
-assert sys.stdin.readline()
-assert sys.stdin.read() == ""
+    script = _compile_mac_agy(tmp_path, """
+#include <unistd.h>
+int main(void) {
+    while (1) pause();
+}
 """)
-    script.chmod(0o700)
     cancelled = Event()
     original = agy_auth_status.Session
     children = []
@@ -74,14 +122,15 @@ assert sys.stdin.read() == ""
     def start(*args, **kwargs):
         session = original(*args, **kwargs)
         children.append(session.proc)
-        cancelled.set()
+        if reason == "cancelled":
+            cancelled.set()
         return session
 
     monkeypatch.setattr(agy_auth_status, "Session", start)
     started = time.monotonic()
-    status = agy_auth_status.check_agy_auth(str(script), {}, cancelled)
-    assert status["state"] == "unknown" and status["reason"] == "cancelled"
-    assert status["diagnostics"]["initialize"]["outcome"] == "cancelled"
+    status = agy_auth_status.check_agy_auth(str(script), {}, cancelled, timeout=0.2)
+    assert status["state"] == "unknown" and status["reason"] == reason
+    assert status["diagnostics"]["initialize"]["outcome"] == reason
     assert "session_list" not in status["diagnostics"]
     assert time.monotonic() - started < 3
     assert len(children) == 1 and children[0].poll() is not None
@@ -129,7 +178,7 @@ def test_windows_agy_status_protocol(tmp_path, monkeypatch, reply, diagnostic, e
 
     monkeypatch.setattr(agy_auth_status, "_WindowsProbeSession", FakeSession)
     for _ in range(2):
-        status = agy_auth_status.check_agy_auth(exe, {"HTTPS_PROXY": "http://localhost:1234"}, Event())
+        status = agy_auth_status._check_agy_acp(exe, {"HTTPS_PROXY": "http://localhost:1234"}, Event())
         assert status["reason"] == expected
         assert status["state"] == ("logged_out" if expected == "auth_required" else "unknown")
         details = status["diagnostics"]
@@ -301,7 +350,7 @@ def test_reports_failed_acp_phase(tmp_path, monkeypatch, phase, reply, outcome):
             assert self.requests == expected
 
     monkeypatch.setattr(agy_auth_status, "_WindowsProbeSession", FakeSession)
-    result = agy_auth_status.check_agy_auth(str(tmp_path / "agy.exe"), {}, Event())
+    result = agy_auth_status._check_agy_acp(str(tmp_path / "agy.exe"), {}, Event())
     assert result["state"] == "unknown" and result["reason"] == outcome
     details = result["diagnostics"]
     assert details["stage"] == phase and details[phase]["outcome"] == outcome
@@ -319,6 +368,12 @@ def _quota_envelope(**overrides):
         "usage": {"total_tokens": 0, "input_tokens": 0, "output_tokens": 0},
         **overrides,
     })
+
+
+def _fixture_quota(*args):
+    return agy_auth_status._check_agy_usage(
+        *args, command=agy_auth_status._windows_command, acp_probe=agy_auth_status._check_agy_acp,
+    )
 
 
 @pytest.mark.parametrize(("code", "output", "diagnostic", "reason", "state"), [
@@ -376,14 +431,14 @@ def test_windows_quota_status(tmp_path, monkeypatch, code, output, diagnostic, r
         return code, output
 
     monkeypatch.setattr(agy_auth_status, "_windows_command", command)
-    monkeypatch.setattr(agy_auth_status, "check_agy_auth", lambda *_, **__: {
+    monkeypatch.setattr(agy_auth_status, "_check_agy_acp", lambda *_, **__: {
         "state": "unknown", "reason": "session_list_succeeded",
     })
-    result = agy_auth_status.check_agy_usage(exe, {
+    result = _fixture_quota(exe, {
         "USERPROFILE": str(tmp_path), "HTTPS_PROXY": "http://fixture:1234", "No_Proxy": "*",
     }, Event())
     assert (result["reason"], result["state"]) == (reason, state)
-    assert result["diagnostics"]["stage"] == "usage"
+    assert result["diagnostics"]["stage"] == ("acp" if reason in {"usage_error", "process_failed"} else "usage")
     assert "private-" not in str(result) and "25%" not in str(result)
     assert len(calls) == 2 and not Path(calls[-1][-1]).parent.exists()
 
@@ -391,7 +446,7 @@ def test_windows_quota_status(tmp_path, monkeypatch, code, output, diagnostic, r
 @pytest.mark.parametrize("reason", ["timeout", "cancelled", "output_limit"])
 def test_windows_quota_transport_failure_never_retries(tmp_path, monkeypatch, reason):
     commands = iter([(0, "1.5.20")])
-    monkeypatch.setattr(agy_auth_status, "check_agy_auth", pytest.fail)
+    monkeypatch.setattr(agy_auth_status, "_check_agy_acp", pytest.fail)
 
     def command(*_):
         try:
@@ -400,7 +455,7 @@ def test_windows_quota_transport_failure_never_retries(tmp_path, monkeypatch, re
             raise agy_auth_status.DiscoveryError(reason) from None
 
     monkeypatch.setattr(agy_auth_status, "_windows_command", command)
-    result = agy_auth_status.check_agy_usage(str(tmp_path / "agy.exe"), {}, Event())
+    result = _fixture_quota(str(tmp_path / "agy.exe"), {}, Event())
     assert (result["state"], result["reason"]) == ("unknown", reason)
 
 
@@ -415,11 +470,41 @@ def test_windows_quota_explicit_acp_auth_required(tmp_path, monkeypatch):
         assert env == {"HTTPS_PROXY": "http://fixture:1234"}
         return {"state": "logged_out", "reason": "auth_required"}
 
-    monkeypatch.setattr(agy_auth_status, "check_agy_auth", acp)
+    monkeypatch.setattr(agy_auth_status, "_check_agy_acp", acp)
     exe = str(tmp_path / "agy.exe")
-    result = agy_auth_status.check_agy_usage(exe, {"HTTPS_PROXY": "http://fixture:1234"}, Event())
+    result = _fixture_quota(exe, {"HTTPS_PROXY": "http://fixture:1234"}, Event())
     assert (result["state"], result["reason"]) == ("logged_out", "auth_required")
     assert calls == [exe]
+
+
+@pytest.mark.parametrize(("reason", "cause"), [
+    ("timeout", None),
+    ("network_failure", "proxy"),
+    ("network_failure", "auth_service"),
+    ("process_closed", None),
+])
+def test_windows_quota_reports_acp_fallback_stage(tmp_path, reason, cause):
+    commands = iter([(0, "1.5.20"), (1, _quota_envelope(status="ERROR", error="synthetic failure"))])
+    diagnostics = {
+        "stage": "session_list", "elapsed_ms": 31, "process": "nonzero_exit",
+        "initialize": {"outcome": "success", "elapsed_ms": 2},
+        "session_list": {"outcome": reason, "elapsed_ms": 26},
+        "network": "failure_detected" if cause else "no_failure_detected",
+    }
+    if cause:
+        diagnostics["network_cause"] = cause
+    result = agy_auth_status._check_agy_usage(
+        str(tmp_path / "agy.exe"), {}, Event(),
+        command=lambda *_: next(commands),
+        acp_probe=lambda *_, **__: {"state": "unknown", "reason": reason, "diagnostics": diagnostics},
+    )
+    assert (result["state"], result["reason"]) == ("unknown", reason)
+    assert result["diagnostics"]["stage"] == "acp"
+    assert result["diagnostics"]["acp"] == diagnostics
+    assert result["diagnostics"]["version"]["outcome"] == "success"
+    assert result["diagnostics"]["usage"]["outcome"] == "nonzero_exit"
+    assert result["diagnostics"].get("network_cause") == cause
+    assert "synthetic failure" not in str(result)
 
 
 def test_windows_unknown_build_does_not_receive_usage_prompt(tmp_path, monkeypatch):
@@ -428,8 +513,8 @@ def test_windows_unknown_build_does_not_receive_usage_prompt(tmp_path, monkeypat
         return 0, "1.5.19"
 
     monkeypatch.setattr(agy_auth_status, "_windows_command", command)
-    monkeypatch.setattr(agy_auth_status, "check_agy_auth", pytest.fail)
-    result = agy_auth_status.check_agy_usage(str(tmp_path / "agy.exe"), {}, Event())
+    monkeypatch.setattr(agy_auth_status, "_check_agy_acp", pytest.fail)
+    result = _fixture_quota(str(tmp_path / "agy.exe"), {}, Event())
     assert (result["state"], result["reason"]) == ("unknown", "usage_build_unsupported")
 
 
@@ -489,9 +574,9 @@ def test_usage_preserves_primary_error_during_cleanup(tmp_path, monkeypatch, rea
     monkeypatch.setattr(agy_auth_status, "_WindowsProbeSession", Session)
     monkeypatch.setattr(agy_auth_status.shutil, "rmtree", remove)
     monkeypatch.setattr(agy_auth_status.time, "sleep", delays.append)
-    monkeypatch.setattr(agy_auth_status, "check_agy_auth", pytest.fail)
+    monkeypatch.setattr(agy_auth_status, "_check_agy_acp", pytest.fail)
     try:
-        result = agy_auth_status.check_agy_usage(str(tmp_path / "agy.exe"), {}, cancelled)
+        result = _fixture_quota(str(tmp_path / "agy.exe"), {}, cancelled)
         assert result["reason"] == reason and result["state"] == "unknown"
         assert result["diagnostics"]["process"] == "nonzero_exit"
         assert result["diagnostics"].get("process_cleanup") == ("failed" if close_fails else None)

@@ -143,15 +143,13 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 响应为 `{ok:true,result:…}` 或 `{ok:false,error:code,message:…}`。Agent ID 为 `codex`、`claude`、`cursor`、`agy`。安装任务与能力状态以正在运行的 Core 为准，同一时刻只接受一个安装任务。任务状态保留在 Core 内存中。CLI 的安装命令可使用同一安装器独立运行。已有私有 socket 的首次连接被拒绝时，CLI 仅在确认没有本机 Core 且 socket 未被替换后独立安装。Windows 也仅在管道不存在且确认无本机 Core 时独立安装。请求发出后遇到断连或结果未知时，不会重投。
 
-AGY 使用独立的 `coding_agents.check_agy_login` 查询（无参数），返回 `state`、`reason` 和探测执行时的 `diagnostics`。打开设置、保存代理、安装完成或退出登录终端时自动查询。macOS Core 在系统沙盒内运行限时 ACP 子进程。沙盒只允许写入临时目录，并禁止外部连接及已配置的本机代理端口，保留 AGY 内部需要的回环连接。当前代理设置及用户启动的 AGY 进程照常工作。探测只握手并查询临时工作目录的会话列表。仅 ACP 明确返回 `-32000 Authentication required` 且没有网络失败迹象时返回 `logged_out`。成功列表、超时、网络异常和 CLI 启动失败均返回 `unknown`。未知时可手动打开 AGY 终端。
+AGY 使用独立的 `coding_agents.check_agy_login`（无参数）返回 `state`、`reason` 和脱敏的 `diagnostics`。打开设置、保存代理、安装完成或退出登录终端时自动查询。AGY 安装发现只查找可执行文件。Windows 在建立浏览器隔离能力之前返回 `unknown / browser_isolation_unavailable`，跳过版本、额度和 ACP 命令。Windows Job 只负责本次进程树的清理。用户可通过独立的登录入口授权。登录启动会取消正在进行的探测，并等其完成进程清理。
 
-`diagnostics` 只包含固定枚举和毫秒整数。 `stage` 指最后进入的阶段（`launch`、`initialize` 或 `session_list`），`elapsed_ms` 是整次探测耗时。已执行的 `initialize` 和 `session_list` 各带 `outcome` 与 `elapsed_ms`。 `process` 表示子进程退出情况，`network` 表示临时诊断日志中是否发现失败迹象。Core 不对外返回 ACP 响应正文、会话、日志原文、账号或凭据。诊断可附带 `network_cause: proxy` 或 `network_cause: auth_service`，分别表示明确的代理错误及认证服务异常迹象，顶层原因仍为 `network_failure`。例如 `reason: session_list_succeeded` 表示 AGY 可访问会话，`state` 仍为 `unknown`，因为列表成功无法验证账号登录。桌面设置在这种情况下单独显示会话可访问，并提供登录或切换账号的入口。
+macOS 只在默认拒绝的系统沙盒中运行限时 ACP 探测。沙盒仅放行指定可执行文件、文件读取、`sysctl` 读取和临时目录写入，禁止其他程序执行、进程派生、Mach 服务查找和网络连接（含回环）。探测只握手并查询临时工作目录的会话列表。仅 ACP 明确返回 `-32000 Authentication required`、进程正常退出且临时日志可用且没有网络失败迹象时，返回 `logged_out`。会话列表成功只表示可访问会话，返回 `unknown / session_list_succeeded`。需要子进程或网络的 CLI 构建可能无法完成此探测。超时、网络异常和进程异常返回 `unknown`。
 
-Windows Core 对 AGY 1.5.20 运行官方 `agy -p /usage --output-format json`，复用受管任务解析的代理档位和当前登录环境，直接启动 CLI，在空的临时工作目录运行。单次运行去掉继承的 `NO_PROXY`，防止系统环境绕开已选代理。版本检查、额度查询和必要的 ACP 检查共享 12 秒执行预算，管道每个子进程限制 1 MiB。独立的 Windows Job 在超时或取消时只清理本次进程。Core 同一时刻只运行一个检查，通常至少间隔 30 秒，交互登录结束后可立即复查。
+`diagnostics` 包含固定状态及毫秒整数。探测记录最后进入的阶段 `launch`、`initialize` 或 `session_list`，已执行的 ACP 请求各有 `outcome` 和 `elapsed_ms`。另记录进程退出和日志分类。代理连接或认证错误标记 `network_cause: proxy`，认证服务异常标记 `network_cause: auth_service`。超时或取消保留主原因。响应不包含原始日志、额度、会话、账号或凭据。
 
-只有进程正常退出、JSON 返回 `SUCCESS`、包含明确的额度报告、零模型 token 且无会话 ID，才返回 `state: authenticated` 和 `reason: usage_succeeded`。它表示当前 CLI 认证可以完成额度查询。认证方式和缓存贡献未知。额度失败本身不会产生需要登录的提示，只有后续 ACP 返回明确的认证要求才显示该状态。未知版本不会收到 `/usage`，返回 `usage_build_unsupported`。网络、代理、进程、超时、输出上限及未识别格式使用固定原因。Windows 诊断另有 `version` 和 `usage` 阶段。临时目录遇到 Windows 共享冲突会限次重试，最终失败用 `workspace_cleanup` 记录，进程清理故障用 `process_cleanup` 记录。超时或取消仍保留主原因。额度报告与通用后台网络日志独立判读，只有关联额度请求的故障可推翻成功报告。原始输出、额度、账号和凭据均不返回。CLI 仍可按自身启动流程更新用户日志或缓存。
-
-Windows 1.5.20 的终端代理实测返回额度、零模型 token、无会话 ID。不可达代理及阻断 Google 后端均失败。生产验收需用隔离的 Core 在本机代理、会员桥和直连下分别观察已选路由。使用真正无 Windows Credential Manager 凭据的测试账号验证 ACP 认证提示，并分别验证有效 API key/ADC、已撤销或过期的凭据、代理和桥故障、取消和退出清理。终端代理结果仅覆盖终端链路。
+Windows 额度验证逻辑保留在隔离测试覆盖中，自动检查不调用。已验证的 1.5.20 格式须进程正常退出、JSON 返回 `SUCCESS`、包含明确额度、零模型 token 且无会话 ID，才产生 `authenticated / usage_succeeded`。版本、额度及 ACP 回退共享 12 秒执行预算，ACP 回退保留自己的阶段、请求结果、耗时及清理和网络分类。额度失败本身无法判断是否登录。
 
 显式安装代理接受 `host:port`（HTTP）或 HTTP(S) URL。固定安装脚本使用 curl 禁用绕过并经该代理下载，执行阶段只对子进程移除 `NO_PROXY`、`ALL_PROXY` 及其大小写变体，并设置同一 HTTP(S) 代理。Windows PowerShell 同时设置进程内的 .NET 默认代理。显式代理失败或 curl 不可用时安装失败。使用显式代理时，安装脚本还会继承一个临时 `CURL_HOME`。其中的最小配置替代 curl 自动加载的用户配置，原文件和用户 HOME 保持原样。此约束适用于遵循 curl 默认配置查找和代理环境的调用。脚本主动传入 `--noproxy` 或 `--config`、改写环境、使用其他网络客户端或直接打开 socket，均超出该约束。未指定代理时沿用当前环境和 curl 配置。
 

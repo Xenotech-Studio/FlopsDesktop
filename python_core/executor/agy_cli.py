@@ -10,14 +10,10 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..shared.subprocess_stream import windows_subprocess_kwargs
-
-_CACHE: Optional[Tuple[bool, float]] = None
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,200}")
 _TRANSCRIPT_TAIL_BYTES = 1048576
 AGY_MAX_RESULT_TEXT_CHARS = 4000
@@ -52,19 +48,9 @@ def resolve_agy_cli() -> Optional[str]:
     return shutil.which("agy")
 
 def agy_cli_available(force_refresh: bool = False) -> bool:
-    global _CACHE
-    now = time.monotonic()
-    if _CACHE and not force_refresh and now - _CACHE[1] < 300:
-        return _CACHE[0]
-    exe = resolve_agy_cli()
-    if not exe:
-        _CACHE = (False, now); return False
-    try:
-        kw = {"capture_output": True, "text": True, "timeout": 10}; kw.update(windows_subprocess_kwargs())
-        _CACHE = (subprocess.run([exe, "--version"], **kw).returncode == 0, now)
-    except (OSError, subprocess.TimeoutExpired):
-        _CACHE = (False, now)
-    return _CACHE[0]
+    # Availability is also checked automatically by capability discovery.
+    # Executing even --version can enter CLI bootstrap or authentication.
+    return resolve_agy_cli() is not None
 
 def agy_agent_blocks_init() -> Dict[str, Any]:
     return {"blocks": [], "text": ""}

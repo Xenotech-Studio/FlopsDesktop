@@ -65,7 +65,8 @@ function createAgyLogin({ electron, request, shell, getHost }) {
     retireBrowser(login);
     login.auth = null;
     // Start may still be resolving proxy policy. Close again after its reply.
-    void login.start.finally(() => request({ op: "coding_agents.login_close", login_id: login.id }));
+    return login.start.catch(() => {}).then(() =>
+      request({ op: "coding_agents.login_close", login_id: login.id })).catch(() => {});
   }
 
   function position(login) {
@@ -191,7 +192,7 @@ function createAgyLogin({ electron, request, shell, getHost }) {
       return { ok: false, error: "login_unavailable" };
     }
     if (action === "close") {
-      close(login);
+      await close(login);
       return { ok: true };
     }
     if (action === "system") {
@@ -223,7 +224,7 @@ function createAgyLogin({ electron, request, shell, getHost }) {
       });
     }
     const result = { ok: true, output, written, exitCode, hasBrowser: Boolean(login.auth), browserFailed: login.browserFailed };
-    if (exitCode !== null) close(login);
+    if (exitCode !== null) await close(login);
     return result;
   };
 }

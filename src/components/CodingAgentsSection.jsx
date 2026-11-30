@@ -68,6 +68,7 @@ const loginReasonLabels = {
   unsupported_executable: "当前 AGY 启动方式不支持后台检查。",
   workspace_unavailable: "AGY 检查目录不可用。",
   sandbox_unavailable: "当前环境无法启动 AGY 检查。",
+  browser_isolation_unavailable: "当前平台无法隔离 AGY 的浏览器启动，已跳过自动检查。可手动打开登录终端。",
   cli_missing: "找不到 AGY 命令。",
   proxy_unavailable: "无法使用已选代理进行检查。",
   login_busy: "已有 AGY 检查或登录正在进行。",
@@ -79,6 +80,7 @@ const loginStageLabels = {
   launch: "启动",
   version: "检查版本",
   usage: "查询额度",
+  acp: "ACP 检查",
   initialize: "握手",
   session_list: "查询会话列表",
 };
@@ -95,13 +97,19 @@ function readLoginStatus(value) {
     if (value.diagnostics?.network_cause === "proxy") reason = "AGY 检查遇到代理连接或认证错误。";
     if (value.diagnostics?.network_cause === "auth_service") reason = "AGY 报告认证服务异常。";
   }
-  const { stage, elapsed_ms: elapsed } = value?.diagnostics ?? {};
-  const timing = Object.hasOwn(loginStageLabels, stage)
+  const details = value?.diagnostics;
+  const { stage, elapsed_ms: elapsed } = details ?? {};
+  const acpStage = details?.acp?.stage;
+  const stageLabel = stage === "acp" && Object.hasOwn(loginStageLabels, acpStage)
+    ? `ACP ${loginStageLabels[acpStage]}`
+    : Object.hasOwn(loginStageLabels, stage) ? loginStageLabels[stage] : "";
+  const timing = stageLabel && value?.reason !== "browser_isolation_unavailable"
     && Number.isSafeInteger(elapsed) && elapsed >= 0
-    ? `${loginStageLabels[stage]}阶段 · 总耗时 ${elapsed} 毫秒`
+    ? `${stageLabel}阶段 · 总耗时 ${elapsed} 毫秒`
     : "";
   const cleanupWarning = value?.diagnostics?.workspace_cleanup === "failed"
-    || value?.diagnostics?.process_cleanup === "failed";
+    || value?.diagnostics?.process_cleanup === "failed"
+    || value?.diagnostics?.process === "cleanup_failed";
   return { state, reason, timing, cleanupWarning };
 }
 
