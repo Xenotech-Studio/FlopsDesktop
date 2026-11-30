@@ -152,7 +152,8 @@ export default function TaskEventCard({
   // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。
   const isExternalWait = kind === 'external_wait';
   const agentId = ev.notification_agent_id;
-  const sealed = isExternalWait && !conversationLocked && conversationId &&
+  const receiptRevoked = revokeState === 'revoked' || revokeState === 'ended';
+  const sealed = isExternalWait && !conversationLocked && !(agentId && receiptRevoked) && conversationId &&
     ev.notification_conversation_id === conversationId &&
     (agentId ? boundAgentId === agentId && ev.notification_agent_ciphertext : ev.notification_ciphertext);
   const [opened, setOpened] = useState(null);
@@ -161,10 +162,27 @@ export default function TaskEventCard({
     if (!sealed) return undefined;
     let current = true;
     const { origin, phase, notification_binding_id: id } = ev;
-    const open = agentId
-      ? window.flopsCore?.openAgentWaitNotification?.({ conversationId, agentId, origin, phase, id, ciphertext: sealed })
-          .then(result => result?.notification && waitNotificationDisplay(result.notification))
-      : window.flopsCore?.getConversationKConv?.({ conversation_id: conversationId }).then(result => {
+    let timer;
+    const openAgent = async () => {
+      const result = await window.flopsCore?.openAgentWaitNotification?.({
+        conversationId, agentId, origin, phase, id, ciphertext: sealed, waitId: ev.wait_id,
+      });
+      if (!current) return;
+      if (!result?.notification) {
+        setOpened(null);
+        return;
+      }
+      setOpened({
+        sealed, conversationId, agentId, origin, phase, id, value: waitNotificationDisplay(result.notification),
+        summary: typeof result.summary === 'string' ? result.summary : '',
+      });
+      if (result.summaryPending) timer = setTimeout(() => void openAgent().catch(() => {}), 1800);
+    };
+    if (agentId) {
+      void openAgent().catch(() => {});
+      return () => { current = false; clearTimeout(timer); };
+    }
+    const open = window.flopsCore?.getConversationKConv?.({ conversation_id: conversationId }).then(result => {
         if (!current || result?.conversation_id !== conversationId || !result.k_conv_b64) return;
         const key = base64ToBytes(result.k_conv_b64);
         try {
@@ -175,9 +193,10 @@ export default function TaskEventCard({
       if (current && value) setOpened({ sealed, conversationId, agentId, origin, phase, id, value });
     }).catch(() => {});
     return () => { current = false; };
-  }, [sealed, conversationId, agentId, ev.origin, ev.phase, ev.notification_binding_id]);
+  }, [sealed, conversationId, agentId, ev.origin, ev.phase, ev.notification_binding_id, ev.wait_id]);
   const decrypted = sealed && opened?.sealed === sealed && opened.conversationId === conversationId && opened.agentId === agentId &&
     opened.origin === ev.origin && opened.phase === ev.phase && opened.id === ev.notification_binding_id ? opened.value : null;
+  const protectedSummary = decrypted && opened?.summary;
   const notification = (ev.notification_ciphertext || ev.notification_agent_ciphertext) ? decrypted :
     isExternalWait && ev.notification && typeof ev.notification === 'object' ? ev.notification : null;
   const notificationTitle = typeof notification?.title === 'string' ? notification.title : '';
@@ -518,6 +537,7 @@ export default function TaskEventCard({
       ) : (
         <>
           {bodyFields}
+          {protectedSummary && <div className="task-event-detail">{protectedSummary}</div>}
           {notificationLink && (
             <button type="button" onClick={() => { void window.flopsCore?.openExternal(notificationLink); }}>
               打开站点结果页

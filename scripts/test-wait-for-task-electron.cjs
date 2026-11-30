@@ -33,7 +33,7 @@ function sealFixtureAgentReceipt(payload) {
   const cipher = createCipheriv('aes-256-gcm', agentKey, nonce);
   return Buffer.concat([nonce, cipher.update(JSON.stringify(payload), 'utf8'), cipher.final(), cipher.getAuthTag()]).toString('base64');
 }
-function openFixtureAgentReceipt({ ciphertext, ...binding }) {
+function openFixtureAgentReceipt({ ciphertext, waitId: _waitId, ...binding }) {
   const bytes = Buffer.from(ciphertext, 'base64');
   const decipher = createDecipheriv('aes-256-gcm', agentKey, bytes.subarray(0, 12));
   decipher.setAuthTag(bytes.subarray(-16));
@@ -145,9 +145,12 @@ app.whenReady().then(async () => {
       return { conversation_id: conv, k_conv_b64: probeKey };
     });
   }
-  if (stubServer || (AGENT_RECEIPT && !REAL_CORE)) ipcMain.handle('core:chat:openAgentWaitNotification', (event, payload) => {
+  if (stubServer || AGENT_RECEIPT) ipcMain.handle('core:chat:openAgentWaitNotification', (event, payload) => {
     assert.equal(event.sender, main.webContents);
-    return openFixtureAgentReceipt(payload);
+    if (!REAL_CORE) return openFixtureAgentReceipt(payload);
+    return require('../bridge/runtimeClient').requestRuntime('/core/chat/wait_notification/open', {
+      method: 'POST', body: JSON.stringify(payload),
+    });
   });
   // Capability probes in bridge/preload.js are synchronous; answer them so no window can stall.
   for (const ch of ['native-scroll:available', 'scroll-perf:available']) ipcMain.on(ch, event => { event.returnValue = false; });
@@ -242,35 +245,57 @@ app.whenReady().then(async () => {
     const receipt = await answer();
     assert.equal(receipt.success, true);
     assert.deepEqual(Object.keys(receipt).sort(), ['heartbeatIntervalMs', 'leaseExpiresAt', 'mode', 'requestId', 'success', 'waitId']);
-    const result = await wc.executeJavaScript(`window.flops.finishTask(${JSON.stringify(receipt.waitId)}, {
-      completionId: 'done', outcome: 'succeeded', notification: { title: ${JSON.stringify(completion)}, agentText: ${JSON.stringify(completion)} }
-    })`);
-    assert.equal(result.success, true);
-    const events = await until(async () => {
-      const response = await fetch(`${base}/api/conversations/${encodeURIComponent(conv)}`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      if (!response.ok) throw new Error('isolated conversation history HTTP ' + response.status);
-      const history = await response.json();
-      assert.equal(history.id, conv);
-      assert.equal(history.encrypted, false);
-      assert.equal(JSON.stringify(history).includes(registration), false);
-      assert.equal(JSON.stringify(history).includes(completion), false);
-      const receipts = history.messages.map(message => message.task_event).filter(event => event?.wait_id === receipt.waitId);
-      return receipts.length === 2 ? receipts : null;
-    }, 'both server receipts');
     for (const [phase, title] of [['registered', registration], ['terminal', completion]]) {
-      const event = events.find(candidate => candidate.phase === phase);
+      if (phase === 'terminal') {
+        const result = await wc.executeJavaScript(`window.flops.finishTask(${JSON.stringify(receipt.waitId)}, {
+          completionId: 'done', outcome: 'succeeded', notification: { title: ${JSON.stringify(completion)}, agentText: ${JSON.stringify(completion)} }
+        })`);
+        assert.equal(result.success, true);
+      }
+      const event = await until(async () => {
+        const response = await fetch(`${base}/api/conversations/${encodeURIComponent(conv)}`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (!response.ok) throw new Error('isolated conversation history HTTP ' + response.status);
+        const history = await response.json();
+        assert.equal(history.id, conv);
+        assert.equal(history.encrypted, false);
+        assert.equal(JSON.stringify(history).includes(registration), false);
+        assert.equal(JSON.stringify(history).includes(completion), false);
+        const matching = history.messages.map(message => message.task_event)
+          .filter(candidate => candidate?.wait_id === receipt.waitId && candidate.phase === phase);
+        assert.ok(matching.length <= 1);
+        return matching[0];
+      }, phase + ' server receipt');
       assert.equal(event.notification_agent_id, agentId);
       assert.ok(event.notification_agent_ciphertext);
       const project = (boundAgentId, locked) => host(`window.__fixture.setReceipt(${JSON.stringify({
         event, conversationId: conv, boundAgentId, locked,
       })}); 1`);
       const shown = () => host(`document.body.textContent.includes(${JSON.stringify(title)})`);
+      const summaryShown = () => host(`document.body.textContent.includes(${JSON.stringify('synthetic-summary-' + title)})`);
+      if (REAL_CORE) {
+        const url = `${base}/api/conversations/${conv}/protected-wait/${receipt.waitId}/${phase}`;
+        const headers = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
+        const body = { origin: event.origin, agent_id: agentId, binding_id: event.notification_binding_id };
+        const post = payload => fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
+        assert.equal((await post({ ...body, origin: 'https://other.example.test' })).status, 404);
+        assert.equal((await (await post(body)).json()).state, 'waiting_for_key');
+        await project(agentId, true);
+        assert.equal(await shown(), false);
+      }
       await project(agentId, false);
       await until(shown, 'protected receipt displayed');
+      if (REAL_CORE) {
+        await host("document.querySelector('.task-event-head[aria-expanded=false]')?.click(); 1");
+        await until(summaryShown, 'protected summary displayed');
+      }
       await project(agentId, true);
-      await until(async () => !(await shown()), 'protected receipt hidden');
+      await until(async () => !(await shown()) && !(await summaryShown()), 'protected receipt hidden');
+      if (REAL_CORE) {
+        await project(agentId, false);
+        await until(summaryShown, 'protected summary displayed again');
+      }
       await project('rebound-agent', false);
       assert.equal(await shown(), false);
     }
@@ -421,7 +446,12 @@ app.whenReady().then(async () => {
           const shown = () => host(`document.body.textContent.includes(${JSON.stringify(title)})`);
           await project(agentId, false);
           await until(shown, 'agent receipt displayed in the original conversation');
-          await project(agentId, true);
+          if (process.env.FLOPS_PROBE_TRANSPORT_PUBLIC_KEY) {
+        await host("document.querySelector('.task-event-head[aria-expanded=false]')?.click(); 1");
+        await until(() => host(`document.body.textContent.includes(${JSON.stringify('synthetic-summary-' + title)})`),
+          'protected summary displayed');
+      }
+      await project(agentId, true);
           await until(async () => !(await shown()), 'agent receipt hidden while locked');
           await project('rebound-agent', false);
           assert.equal(await shown(), false);

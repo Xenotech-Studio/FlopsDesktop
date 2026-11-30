@@ -89,7 +89,7 @@ export default function ExternalWaitCard({ browser, conversationId, windowId, ac
           {req.notificationPolicy === 'encrypted' && <p>{req.mode === 'backend'
             ? '当前对话已加密，支持加密登记文案。网站后端完成时仅显示通用回执。'
             : '当前对话已加密，支持加密登记和完成文案。'}</p>}
-          {protectedAgent && req.notification.agentText && <p>此回执的 Agent 摘要处理尚未启用。</p>}
+          {protectedAgent && req.notification.agentText && <p>解锁后可查看 Agent 对网站资料的摘要。</p>}
           {protectedAgent && <p>{req.mode === 'backend'
             ? '当前对话绑定了加密 Agent。登记文案将在回执卡内解锁显示。'
             : '当前对话绑定了加密 Agent。登记和完成文案将在回执卡内解锁显示。'}</p>}

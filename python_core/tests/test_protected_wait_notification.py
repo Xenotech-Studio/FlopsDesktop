@@ -16,8 +16,9 @@ def test_protected_wait_notification_uses_current_bound_agent(phase):
         server_base_url="https://example.test", access_token="synthetic", device_id="device",
         k_user_base64=base64.b64encode(user_key).decode("ascii"),
     )
+    wait_id = "xw_synthetic"
     binding = {"conversationId": "conv", "agentId": "agent", "origin": "https://shop.example.test",
-               "phase": phase, "id": "receipt"}
+               "phase": phase, "id": wait_id if phase == "terminal" else "request"}
     meta = {
         "id": "conv", "bound_agent_id": "agent", "encrypted": False,
         "agent_profile": {
@@ -29,11 +30,16 @@ def test_protected_wait_notification_uses_current_bound_agent(phase):
     service._load_session_or_raise = Mock(return_value=session)
     service.client_remote = Mock()
     service.client_remote.get_conversation_meta.return_value = meta
+    service.client_remote.advance_protected_wait.return_value = {"state": "empty"}
     notification = {"title": "synthetic receipt", "agentText": "synthetic model input"}
     sealed = service.protected_wait_notification({**binding, "notification": notification}, seal=True)
     assert set(sealed) == {"ciphertext"}
-    request = {**binding, **sealed}
+    request = {**binding, **sealed, "waitId": wait_id}
     assert service.protected_wait_notification(request, seal=False) == {"notification": {"title": notification["title"]}}
+    submitted = service.client_remote.advance_protected_wait.call_args.kwargs
+    assert submitted["wait_id"] == wait_id
+    assert submitted["receipt_key"] != agent_key
+    assert len(submitted["receipt_key"]) == 32
     assert service.protected_wait_notification({**request, "id": "other"}, seal=False) == {}
     assert service.protected_wait_notification({**request, "origin": "https://other.test"}, seal=False) == {}
     meta["bound_agent_id"] = "replacement"

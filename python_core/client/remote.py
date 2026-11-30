@@ -223,6 +223,25 @@ class ClientRemote:
             token=access_token, payload=body, extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def advance_protected_wait(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str,
+        wait_id: str, phase: str, agent_id: str, origin: str, binding_id: str, receipt_key: Optional[bytes],
+    ) -> Dict[str, Any]:
+        from .srp_client import fetch_transport_pubkey, wrap_kagent_for_wire
+
+        payload = {"origin": origin, "agent_id": agent_id, "binding_id": binding_id}
+        if receipt_key is not None:
+            pem = fetch_transport_pubkey(base_url, device_id)
+            payload["receipt_key_wire"] = wrap_kagent_for_wire(receipt_key, pem)
+        cid = urllib.parse.quote(conversation_id, safe="")
+        wid = urllib.parse.quote(wait_id, safe="")
+        return request_json(
+            method="POST", base_url=base_url,
+            path=f"/api/conversations/{cid}/protected-wait/{wid}/{phase}",
+            token=access_token, extra_headers={"X-Flops-Device-Id": device_id},
+            payload=payload,
+        )
+
     def get_agent_profile_remote(
         self, *, base_url: str, access_token: str, device_id: str, agent_id: str
     ) -> Dict[str, Any]:

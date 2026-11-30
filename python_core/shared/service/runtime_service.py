@@ -3522,8 +3522,10 @@ class RuntimeService:
             if not isinstance(blob, str) or not blob:
                 return {}
             agent_key = derive_kagent_from_blob(blob, base64.b64decode(session.k_user_base64))
-            key = hmac.digest(agent_key, b"flops:external-wait:agent-notification:v1", "sha256")
+            legacy_key = hmac.digest(agent_key, b"flops:external-wait:agent-notification:v1", "sha256")
             binding = {"conversationId": cid, "agentId": aid, "origin": origin, "phase": phase, "id": binding_id}
+            scope = json.dumps(list(binding.values()), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            key = hmac.digest(legacy_key, scope, "sha256")
             if seal:
                 notification = payload.get("notification")
                 if not isinstance(notification, dict):
@@ -3533,14 +3535,47 @@ class RuntimeService:
             ciphertext = payload.get("ciphertext")
             if not isinstance(ciphertext, str) or len(ciphertext) > 14_000:
                 return {}
-            envelope = json.loads(_aes_gcm_decrypt(base64.b64decode(ciphertext, validate=True), key))
+            raw_ciphertext = base64.b64decode(ciphertext, validate=True)
+            scoped = True
+            try:
+                envelope = json.loads(_aes_gcm_decrypt(raw_ciphertext, key))
+            except RuntimeErrorResponse:
+                scoped = False
+                envelope = json.loads(_aes_gcm_decrypt(raw_ciphertext, legacy_key))
             if not isinstance(envelope, dict) or any(envelope.get(field) != value for field, value in binding.items()):
                 return {}
             notification = envelope.get("notification")
             if not isinstance(notification, dict):
                 return {}
-            return {"notification": {field: notification[field] for field in ("title", "subtitle", "url")
-                                     if isinstance(notification.get(field), str)}}
+            result: Dict[str, Any] = {
+                "notification": {field: notification[field] for field in ("title", "subtitle", "url")
+                                 if isinstance(notification.get(field), str)}
+            }
+            wait_id = payload.get("waitId")
+            if not isinstance(wait_id, str) or not wait_id.startswith("xw_"):
+                return {}
+            if phase == "terminal" and wait_id != binding_id:
+                return {}
+            try:
+                response = self.client_remote.advance_protected_wait(
+                    base_url=session.server_base_url, access_token=session.access_token, device_id=session.device_id,
+                    conversation_id=cid, wait_id=wait_id, phase=phase, agent_id=aid, origin=origin,
+                    binding_id=binding_id, receipt_key=key if scoped else None,
+                )
+                sealed = response.get("ciphertext")
+                if response.get("state") == "ready" and isinstance(sealed, str) and len(sealed) <= 14_000:
+                    opened = json.loads(_aes_gcm_decrypt(base64.b64decode(sealed, validate=True), key))
+                    if (isinstance(opened, dict) and opened.get("purpose") == "protected-wait-result/v1"
+                            and all(opened.get(field) == value for field, value in binding.items())
+                            and isinstance(opened.get("summary"), str)):
+                        result["summary"] = opened["summary"][:1500]
+                elif scoped and response.get("state") in ("waiting_for_key", "pending"):
+                    result["summaryPending"] = True
+            except RuntimeErrorResponse as exc:
+                if exc.status_code != 409:
+                    return {}
+                result["summaryPending"] = scoped
+            return result
         except Exception:
             return {}
 
