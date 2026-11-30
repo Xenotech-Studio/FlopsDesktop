@@ -125,6 +125,7 @@ import {
   cocoderStatFile,
 } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { registerActiveUrlOpener } from "../lib/externalUrlRouter.js";
+import { conversationLinkOpenRequest } from "./sharedTabLogic.mjs";
 import {
   isTerminalKey,
   parseTerminalKey,
@@ -3946,8 +3947,8 @@ function ChatConversationPanel({
 
   /** 聊天里点普通 http(s) 链接 → 在**本对话**的内建浏览器里开（主进程接住 window.open 后经
    *  externalUrlRouter 交到这里；见 main/externalUrlGuard.js）。
-   *    · 走 meta-first：POST /api/cobrowser/windows/open（服务端写记录、推 tab.new 给执行端建实体），
-   *      与「＋」新建标签同一条路，落点固定**本机**执行端——链接是纯 URL、没有设备信息，人就在这台前面；
+   *    · v2 走与「＋」相同的 /shared_tabs/open：服务端原子创建共享身份并更新共享选中态，再推实体；
+   *      旧执行端才回退 /windows/open。落点固定**本机**执行端——链接是纯 URL、没有设备信息，人就在这台前面；
    *    · 已经在浏览器模式：只多一个标签（它会成为前台标签），不动布局；不在 → 切过去（没开过就先开）；
    *    · 本机没有在线的浏览器执行端 / 服务器没接受 → 返回 false，路由层退回系统浏览器，这里飘一句说明。
    *  返回 Promise<boolean>：true = 已在内建浏览器里开。 */
@@ -3975,10 +3976,19 @@ function ChatConversationPanel({
         return false;
       }
       try {
-        const res = await fetch(`${base}/api/cobrowser/windows/open`, {
+        const request = conversationLinkOpenRequest(
+          local,
+          cid,
+          localId,
+          url,
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random()}`,
+        );
+        const res = await fetch(`${base}${request.endpoint}`, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({ conversation_id: cid, device_id: localId, url }),
+          body: JSON.stringify(request.body),
         });
         if (!res.ok) {
           toast("内建浏览器没接受这个链接，已用系统浏览器打开");

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  conversationLinkOpenRequest,
   acceptSharedTabSelection, adoptLegacySharedInstance, canvasPointToPage, consumeSharedNavigationBudget, createSharedOpenGate,
   containedFrameRect, hasSharedTabV2Capability, mayEnterSharedPath,
   needsSharedDeleteConfirmation, orderedSharedTabs, presentationSharedTabs, sharedTabSelection,
@@ -15,6 +16,40 @@ test('v2 gate requires online browser and exact protocol capability', () => {
   assert.equal(hasSharedTabV2Capability(v2), true);
   assert.equal(hasSharedTabV2Capability({ online: true, capabilities: ['executor.browser'] }), false);
   assert.equal(hasSharedTabV2Capability({ ...v2, online: false }), false);
+});
+test('conversation links use the foreground shared authority path on v2 executors', () => {
+  const request = conversationLinkOpenRequest(v2, 'conversation-a', 'mac', 'https://fixture.invalid/target', 'mutation-a');
+  assert.deepEqual(request, {
+    endpoint: '/api/cobrowser/shared_tabs/open',
+    body: {
+      conversation_id: 'conversation-a',
+      device_id: 'mac',
+      url: 'https://fixture.invalid/target',
+      mutation_id: 'mutation-a',
+      select: true,
+    },
+  });
+  // The returned CAS selection replaces an already-selected opener.  The
+  // native active view and the rendered shared chip therefore name the same
+  // identity instead of leaving the old chip highlighted.
+  const selection = acceptSharedTabSelection(
+    { shared_tab_id: 'opener', revision: 7 },
+    { shared_tab_id: 'target', revision: 8 },
+  );
+  assert.equal(tabIsSelected({ sharedSelectionId: selection.shared_tab_id, sharedTabId: 'target' }), true);
+  assert.equal(tabIsSelected({ sharedSelectionId: selection.shared_tab_id, sharedTabId: 'opener' }), false);
+});
+test('conversation links retain the legacy endpoint only for non-v2 executors', () => {
+  assert.deepEqual(
+    conversationLinkOpenRequest(
+      { online: true, capabilities: ['executor.browser'] },
+      'conversation-a', 'old-mac', 'https://fixture.invalid/target', 'unused',
+    ),
+    {
+      endpoint: '/api/cobrowser/windows/open',
+      body: { conversation_id: 'conversation-a', device_id: 'old-mac', url: 'https://fixture.invalid/target' },
+    },
+  );
 });
 test('new/local selection never substitutes a remote entity', () => {
   const shared = { shared_tab_id: 's', canonical_url: 'https://example.com', instances: [{ device_id: 'mac' }, { device_id: 'win' }] };

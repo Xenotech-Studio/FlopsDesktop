@@ -4,6 +4,29 @@ export function hasSharedTabV2Capability(device) {
   return !!device?.online && caps.includes("executor.browser") && caps.includes("executor.browser.shared_tabs.v2");
 }
 
+/** Keep conversation-link opens on the same authority path as the shared-tab
+ * "+" button.  A v2 foreground open must create the identity and move the
+ * workspace selection in one server mutation; the legacy path can only move
+ * a device-local active window and is retained solely for older executors. */
+export function conversationLinkOpenRequest(device, conversationId, deviceId, url, mutationId) {
+  if (hasSharedTabV2Capability(device)) {
+    return {
+      endpoint: "/api/cobrowser/shared_tabs/open",
+      body: {
+        conversation_id: conversationId,
+        device_id: deviceId,
+        url,
+        mutation_id: mutationId,
+        select: true,
+      },
+    };
+  }
+  return {
+    endpoint: "/api/cobrowser/windows/open",
+    body: { conversation_id: conversationId, device_id: deviceId, url },
+  };
+}
+
 export function sharedTabSelection(shared, localDeviceId, tabs) {
   if (String(shared?.canonical_url || '').replace(/\/$/, '') === 'flops://newtab') return { kind: "default" };
   const local = (shared?.instances || []).some((row) => row?.device_id === localDeviceId);

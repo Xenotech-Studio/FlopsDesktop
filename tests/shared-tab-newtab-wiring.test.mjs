@@ -6,6 +6,17 @@ const root = new URL('..', import.meta.url);
 const source = (name) => readFileSync(new URL(name, root), 'utf8');
 const main = source('main/browserView.js');
 const pane = source('src/components/CobrowserPane.jsx');
+const chat = source('src/components/ChatConversationPanel.jsx');
+
+test('conversation links enter the shared foreground-open contract instead of the legacy migration path', () => {
+  const begin = chat.indexOf('const openUrlInCobrowser = useCallback(');
+  const end = chat.indexOf('// 只有活跃的那个面板接外链', begin);
+  const open = chat.slice(begin, end);
+  assert.ok(begin >= 0 && end > begin);
+  assert.match(open, /conversationLinkOpenRequest\(/);
+  assert.match(open, /fetch\(`\$\{base\}\$\{request\.endpoint\}`/);
+  assert.doesNotMatch(open, /fetch\(`\$\{base\}\/api\/cobrowser\/windows\/open`/);
+});
 
 test('a v2 shared home page navigates its existing entity instead of minting a legacy replacement', () => {
   const begin = main.indexOf('function openFromNewtab(');
