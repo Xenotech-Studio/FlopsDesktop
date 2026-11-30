@@ -51,7 +51,11 @@ def test_protected_wait_notification_uses_current_bound_agent(phase):
     service.client_remote.advance_protected_wait.side_effect = None
     meta["bound_agent_id"] = "replacement"
     assert service.protected_wait_notification(request, seal=False) == {}
+    assert service.protected_wait_notification({**binding, "notification": notification}, seal=True) == {}
     meta["bound_agent_id"] = "agent"
+    meta["locked_reason"] = "fixture"
+    assert service.protected_wait_notification({**binding, "notification": notification}, seal=True) == {}
+    del meta["locked_reason"]
     session.k_user_base64 = None
     assert service.protected_wait_notification(request, seal=False) == {"summaryPending": True}
     assert service.protected_wait_notification({**binding, "notification": notification}, seal=True) == {}

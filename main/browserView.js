@@ -422,7 +422,11 @@ const externalWaits = createExternalWaitRequests({
       lease_seconds: parsed.leaseSeconds, max_duration_seconds: parsed.maxDurationSeconds };
     let notificationPolicy;
     if (parsed.notification !== undefined) {
-      const currentPolicy = await waitNotificationPolicy(context, auth);
+      // Agent sealing checks the current binding, lock state, and key in Core.
+      // Keep the main-process check for policies that don't use that seal.
+      const currentPolicy = previewPolicy?.startsWith('protected-agent:')
+        ? previewPolicy
+        : await waitNotificationPolicy(context, auth);
       if (!stillPending()) return { ok: false };
       const fields = currentPolicy === previewPolicy
         ? await prepareWaitNotification(context, 'registered', parsed.requestId, parsed.notification, currentPolicy)
