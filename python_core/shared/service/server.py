@@ -44,6 +44,10 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Dict[s
     _set_cors_headers(handler)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(data)))
+    if _normalize_api_path(urllib.parse.urlparse(handler.path).path) in (
+        "/core/chat/protected_reply", "/v1/chat/protected_reply",
+    ):
+        handler.send_header("Cache-Control", "no-store")
     if isinstance(response_headers, dict):
         for name in ("X-Flops-Compaction-Modes", "X-Flops-Compaction-Request-Status"):
             value = str(response_headers.get(name) or "").strip()
@@ -603,6 +607,12 @@ def build_handler(
                     return
                 if path == "/core/chat/kconv":
                     _json_response(self, 200, service.get_conversation_kconv(payload))
+                    return
+                if path == "/core/chat/protected_reply":
+                    if self.headers.get("Origin") is not None:
+                        _json_response(self, 403, {"ok": False, "error": "native_client_required"})
+                        return
+                    _json_response(self, 200, service.protected_reply(payload))
                     return
                 if path == "/core/chat/wait_notification/seal":
                     _json_response(self, 200, service.protected_wait_notification(payload, seal=True))

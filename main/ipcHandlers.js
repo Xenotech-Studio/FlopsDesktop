@@ -779,6 +779,13 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     });
   });
+  ipcMain.handle("core:chat:protectedReply", async (event, payload) => {
+    if (!trustedAppPage(event)) return {};
+    return requestRuntimeWithAutoStart("/core/chat/protected_reply", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  });
   ipcMain.handle("core:chat:getConversationKConv", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/chat/kconv", {
       method: "POST",

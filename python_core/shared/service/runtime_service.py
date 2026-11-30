@@ -3490,6 +3490,105 @@ class RuntimeService:
             "k_conv_b64": k_conv_b64,
         }
 
+    def protected_reply(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Open or submit a protected reply using the current Core-owned Agent key."""
+        import hmac
+        import urllib.parse
+
+        from ..http import request_json
+        from ...client.srp_client import (
+            _aes_gcm_decrypt, _aes_gcm_encrypt, derive_kagent_from_blob,
+            fetch_transport_pubkey, wrap_kagent_for_wire,
+        )
+
+        cid, operation = payload.get("conversation_id"), payload.get("operation")
+        if not isinstance(cid, str) or not cid or operation not in ("options", "history", "submit"):
+            return {}
+        session = self._load_session_or_raise()
+        if not session.k_user_base64:
+            return {}
+        request_args = {
+            "base_url": session.server_base_url,
+            "token": session.access_token,
+            "extra_headers": {"X-Flops-Device-Id": session.device_id},
+        }
+        route = "/api/conversations/" + urllib.parse.quote(cid, safe="") + "/protected-replies"
+
+        def current():
+            return self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url, access_token=session.access_token,
+                device_id=session.device_id, conversation_id=cid,
+            )
+
+        def canonical(value):
+            return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True).encode()
+
+        def scope_key(scope, purpose, meta):
+            profile = meta.get("agent_profile") or {}
+            if (
+                not isinstance(scope, dict) or scope.get("account_id") != session.user_id
+                or scope.get("conversation_id") != cid or meta.get("id") != cid
+                or meta.get("encrypted") or meta.get("locked_reason")
+                or not profile.get("encrypted") or profile.get("agent_id") != scope.get("agent_id")
+                or meta.get("bound_agent_id") != scope.get("agent_id")
+                or str(meta.get("agent_binding_revision") or "initial") != scope.get("binding_revision")
+                or not profile.get("k_agent_blob")
+            ):
+                return None
+            key = derive_kagent_from_blob(profile["k_agent_blob"], base64.b64decode(session.k_user_base64))
+            derived = hmac.digest(key, b"flops:protected-reply:v1\0" + canonical([scope, purpose]), "sha256")
+            return key, derived
+
+        def opened(entry, purpose, identifier, meta):
+            scope = entry.get("scope")
+            keys = scope_key(scope, purpose, meta)
+            if keys is None:
+                return None
+            result = json.loads(_aes_gcm_decrypt(base64.b64decode(entry["ciphertext"], validate=True), keys[1]))
+            if result.get("scope") != scope or result.get("purpose") != purpose or result.get("turn_id") != identifier:
+                return None
+            return result.get("payload")
+
+        try:
+            meta = current()
+            if operation == "history":
+                entries = request_json(method="GET", path=route, **request_args)
+                messages = []
+                for entry in entries if isinstance(entries, list) else []:
+                    purpose = entry.get("purpose")
+                    if purpose not in ("edited-input", "assistant-result"):
+                        continue
+                    item = opened(entry, purpose, entry["turn_id"], meta)
+                    if isinstance(item, dict) and isinstance(item.get("text"), str):
+                        messages.append({"turn_id": entry["turn_id"], "role": "user" if purpose == "edited-input" else "assistant",
+                                         "text": item["text"]})
+                return {"messages": messages} if current() == meta else {}
+            offer = request_json(method="GET", path="/api/chat/v2/reply-recommendations",
+                                 query={"conversation_id": cid}, **request_args)
+            if not isinstance(offer, dict) or not offer.get("scope"):
+                return {}
+            if operation == "options":
+                options = opened(offer, "options", offer["options_id"], meta)
+                return {"scope": offer["scope"], "options_id": offer["options_id"], "options": options} if options and current() == meta else {}
+            scope = payload.get("scope")
+            if scope != offer["scope"] or payload.get("options_id") != offer["options_id"]:
+                return {"state": "revoked"}
+            text, turn_id = payload.get("text"), payload.get("turn_id")
+            if not isinstance(text, str) or not text.strip() or len(text) > 4096 or not isinstance(turn_id, str) or not turn_id:
+                return {}
+            keys = scope_key(scope, "edited-input", meta)
+            if keys is None or current() != meta:
+                return {"state": "revoked"}
+            body = {"scope": scope, "purpose": "edited-input", "turn_id": turn_id,
+                    "payload": {"text": text, "options_id": offer["options_id"]}}
+            ciphertext = base64.b64encode(_aes_gcm_encrypt(canonical(body), keys[1])).decode("ascii")
+            return request_json(method="POST", path=route, payload={
+                "scope": scope, "options_id": offer["options_id"], "turn_id": turn_id, "ciphertext": ciphertext,
+                "key_wire": wrap_kagent_for_wire(keys[0], fetch_transport_pubkey(session.server_base_url, session.device_id)),
+            }, timeout=15, **request_args)
+        except Exception:
+            return {}
+
     def protected_wait_notification(self, payload: Dict[str, Any], *, seal: bool) -> Dict[str, Any]:
         """Seal or open a receipt using the current bound Agent key inside Core."""
         import hmac
