@@ -74,7 +74,7 @@ function registerIpcHandlers(opts) {
   };
   const codingAgentRequest = payload => portForwardControl.requestCodingAgent(payload, 26000, runtime.getRuntimeLaunchTarget());
   const agyLogin = require("./agyLogin").createAgyLogin({
-    electron: require("electron"), request: codingAgentRequest, shell, getHost: getMainWindow,
+    request: codingAgentRequest, getHost: getMainWindow,
   });
   ipcMain.handle("core:coding-agents:control", (event, payload) => {
     if (!trustedCodingAgentPage(event) || payload?.op?.startsWith?.("coding_agents.login_")) {

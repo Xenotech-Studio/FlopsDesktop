@@ -143,13 +143,7 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 响应为 `{ok:true,result:…}` 或 `{ok:false,error:code,message:…}`。Agent ID 为 `codex`、`claude`、`cursor`、`agy`。安装任务与能力状态以正在运行的 Core 为准，同一时刻只接受一个安装任务。任务状态保留在 Core 内存中。CLI 的安装命令可使用同一安装器独立运行。已有私有 socket 的首次连接被拒绝时，CLI 仅在确认没有本机 Core 且 socket 未被替换后独立安装。Windows 也仅在管道不存在且确认无本机 Core 时独立安装。请求发出后遇到断连或结果未知时，不会重投。
 
-AGY 使用独立的 `coding_agents.check_agy_login`（无参数）返回 `state`、`reason` 和脱敏的 `diagnostics`。打开设置、保存代理、安装完成或退出登录终端时自动查询。AGY 安装发现只查找可执行文件。Windows 在建立浏览器隔离能力之前返回 `unknown / browser_isolation_unavailable`，跳过版本、额度和 ACP 命令。Windows Job 只负责本次进程树的清理。用户可通过独立的登录入口授权。登录启动会取消正在进行的探测，并等其完成进程清理。
-
-macOS 只在默认拒绝的系统沙盒中运行限时 ACP 探测。沙盒仅放行指定可执行文件、文件读取、`sysctl` 读取和临时目录写入，禁止其他程序执行、进程派生、Mach 服务查找和网络连接（含回环）。探测只握手并查询临时工作目录的会话列表。仅 ACP 明确返回 `-32000 Authentication required`、进程正常退出且临时日志可用且没有网络失败迹象时，返回 `logged_out`。会话列表成功只表示可访问会话，返回 `unknown / session_list_succeeded`。需要子进程或网络的 CLI 构建可能无法完成此探测。超时、网络异常和进程异常返回 `unknown`。
-
-`diagnostics` 包含固定状态及毫秒整数。探测记录最后进入的阶段 `launch`、`initialize` 或 `session_list`，已执行的 ACP 请求各有 `outcome` 和 `elapsed_ms`。另记录进程退出和日志分类。代理连接或认证错误标记 `network_cause: proxy`，认证服务异常标记 `network_cause: auth_service`。超时或取消保留主原因。响应不包含原始日志、额度、会话、账号或凭据。
-
-Windows 额度验证逻辑保留在隔离测试覆盖中，自动检查不调用。已验证的 1.5.20 格式须进程正常退出、JSON 返回 `SUCCESS`、包含明确额度、零模型 token 且无会话 ID，才产生 `authenticated / usage_succeeded`。版本、额度及 ACP 回退共享 12 秒执行预算，ACP 回退保留自己的阶段、请求结果、耗时及清理和网络分类。额度失败本身无法判断是否登录。
+AGY 设置显示「打开 AGY 终端」。点击后通过 `coding_agents.login_start_native` 启动 AGY，在 macOS PTY 或 Windows ConPTY 内运行，并沿用已保存的代理档位。后续通过 `coding_agents.login_exchange` 转发终端输入、输出和尺寸。授权由原生 AGY CLI 处理。关闭弹窗或退出终端时，`coding_agents.login_close` 回收本次终端。设置页仅读取安装和代理配置状态。
 
 显式安装代理接受 `host:port`（HTTP）或 HTTP(S) URL。固定安装脚本使用 curl 禁用绕过并经该代理下载，执行阶段只对子进程移除 `NO_PROXY`、`ALL_PROXY` 及其大小写变体，并设置同一 HTTP(S) 代理。Windows PowerShell 同时设置进程内的 .NET 默认代理。显式代理失败或 curl 不可用时安装失败。使用显式代理时，安装脚本还会继承一个临时 `CURL_HOME`。其中的最小配置替代 curl 自动加载的用户配置，原文件和用户 HOME 保持原样。此约束适用于遵循 curl 默认配置查找和代理环境的调用。脚本主动传入 `--noproxy` 或 `--config`、改写环境、使用其他网络客户端或直接打开 socket，均超出该约束。未指定代理时沿用当前环境和 curl 配置。
 

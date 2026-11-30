@@ -5529,14 +5529,8 @@ html[data-theme="dark"] .coding-agent-section {
   gap: 8px;
 }
 
-.agy-login-browser {
-  height: clamp(130px, 39vh, 440px);
-  background: #fff;
-  border-radius: 6px;
-}
-
 .agy-login-terminal {
-  height: clamp(100px, 24vh, 240px);
+  height: clamp(160px, 55vh, 520px);
   min-width: 0;
   padding: 8px;
   border-radius: 6px;

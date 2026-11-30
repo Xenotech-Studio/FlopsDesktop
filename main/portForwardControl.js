@@ -66,12 +66,11 @@ function request(raw, timeoutMs = 5000, launchTarget = null) {
 function requestCodingAgent(raw, timeoutMs = 26000, launchTarget = null) {
   const allowed = {
     "coding_agents.list": [],
-    "coding_agents.check_agy_login": [],
     "coding_agents.get_config": ["agent_id"],
     "coding_agents.update_config": ["agent_id", "mode", "proxy_url", "expected_revision", "accept_replace_http_proxy_keys"],
     "coding_agents.start_install": ["agent_id", "force", "download_route", "download_proxy_url", "idempotency_key"],
     "coding_agents.install_status": ["job_id"],
-    "coding_agents.login_start": ["login_id"],
+    "coding_agents.login_start_native": ["login_id"],
     "coding_agents.login_exchange": ["login_id", "text", "cols", "rows"],
     "coding_agents.login_close": ["login_id"],
   };

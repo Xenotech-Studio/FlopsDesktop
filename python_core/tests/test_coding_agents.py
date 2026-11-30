@@ -555,65 +555,19 @@ def test_agy_member_bridge_does_not_probe_or_gate_version(settings, monkeypatch)
     assert service.get_config("agy")["bridge_unsupported_reason"] == "transport"
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS write sandbox")
-def test_agy_login_status_uses_saved_route_and_rechecks(settings, monkeypatch):
-    service = coding_agents.CodingAgents(lambda: [], lambda: None)
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_agy_settings_and_retired_status_do_not_start_terminal(settings, monkeypatch, platform):
+    service = coding_agents.CodingAgents(lambda: ["executor.agy.agent"], lambda: None)
     service.settings = settings
-    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: sys.executable))
-    snapshot = settings.read("agy")
-    settings.save("agy", "local", "http://127.0.0.1:8642", snapshot.revision, replace_existing=True)
-    credentials = snapshot.path.parent / "oauth_creds.json"
-    credentials.write_text('{"access_token":"fixture-secret"}')
-    before, data = credentials.read_bytes(), snapshot.path.read_bytes()
-    states = iter(("logged_out", "unknown"))
-
-    def check(executable, env, cancelled):
-        assert not cancelled.is_set()
-        assert executable == sys.executable
-        assert env["HTTPS_PROXY"] == "http://127.0.0.1:8642"
-        return {"state": next(states)}
-
-    monkeypatch.setattr(coding_agents, "check_agy_auth", check)
-    for state in ("logged_out", "unknown"):
-        assert service.handle({"op": "coding_agents.check_agy_login"}) == {"state": state}
-    assert credentials.read_bytes() == before
-    assert snapshot.path.read_bytes() == data
-
-def test_windows_agy_auto_status_never_resolves_or_starts_cli(monkeypatch):
-    service = coding_agents.CodingAgents(lambda: [], lambda: None)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setitem(coding_agents.PROBES, "agy", (pytest.fail, pytest.fail))
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (pytest.fail, lambda: "fixture-agy"))
     monkeypatch.setattr(service, "_agy_launch", pytest.fail)
-    monkeypatch.setattr(coding_agents, "check_agy_auth", pytest.fail)
-    for _ in range(2):
-        result = service.handle({"op": "coding_agents.check_agy_login"})
-        assert result["state"] == "unknown"
-        assert result["reason"] == "browser_isolation_unavailable"
-        assert result["diagnostics"]["process"] == "not_started"
-
-
-def test_windows_agy_manual_login_is_independent_of_fail_closed_probe(monkeypatch):
-    service = coding_agents.CodingAgents(lambda: [], lambda: None)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setitem(coding_agents.PROBES, "agy", (pytest.fail, lambda: "fixture-agy.exe"))
-    monkeypatch.setattr(service, "_agy_launch", lambda: ({"fixture": "env"}, []))
-    started = []
-    closed = []
-    login_id = "00000000-0000-0000-0000-000000000000"
-
-    def login(executable, env, prefix, session_id):
-        started.append((executable, env, prefix, session_id))
-        return SimpleNamespace(id=session_id, proxy="", close=lambda: closed.append(session_id))
-
-    monkeypatch.setattr(coding_agents, "AgyLogin", login)
-    assert service._check_agy_login()["reason"] == "browser_isolation_unavailable"
-    assert not started
-    assert service._login("coding_agents.login_start", {"login_id": login_id}) == {"proxy": ""}
-    assert started == [("fixture-agy.exe", {"fixture": "env"}, [], login_id)]
-    assert service._check_agy_login()["reason"] == "login_busy"
-    assert service._login("coding_agents.login_close", {"login_id": login_id}) == {}
-    assert closed == [login_id]
-    assert service._check_agy_login()["reason"] == "browser_isolation_unavailable"
+    monkeypatch.setattr(coding_agents, "AgyLogin", pytest.fail)
+    assert any(agent["available"] for agent in service.list()["agents"] if agent["agent_id"] == "agy")
+    assert service.get_config("agy")
+    for op in ("check_agy_login", "login_start"):
+        with pytest.raises(AgentConfigError):
+            service.handle({"op": f"coding_agents.{op}", "login_id": "00000000-0000-0000-0000-000000000000"})
 
 
 def test_agy_availability_is_lookup_only(monkeypatch):
@@ -621,46 +575,3 @@ def test_agy_availability_is_lookup_only(monkeypatch):
     monkeypatch.setattr(coding_agents.subprocess, "run", pytest.fail)
     assert coding_agents.agy_cli.agy_cli_available()
     assert coding_agents.agy_cli.agy_cli_available(force_refresh=True)
-
-
-def test_agy_login_status_on_unsupported_platform_does_not_start_cli(settings, monkeypatch):
-    service = coding_agents.CodingAgents(lambda: [], lambda: None)
-    service.settings = settings
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: pytest.fail("unexpected launch")))
-    assert service.handle({"op": "coding_agents.check_agy_login"})["state"] == "unknown"
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox path")
-def test_agy_login_waits_for_probe_cleanup(settings, monkeypatch):
-    service = coding_agents.CodingAgents(lambda: [], lambda: None)
-    service.settings = settings
-    monkeypatch.setitem(coding_agents.PROBES, "agy", (None, lambda: sys.executable))
-    monkeypatch.setattr(service, "_agy_launch", lambda: ({}, []))
-    started = threading.Event()
-    cleaned = threading.Event()
-
-    def probe(_executable, _env, cancelled):
-        started.set()
-        assert cancelled.wait(2)
-        assert service._check_agy_login()["reason"] == "login_busy"
-        cleaned.set()
-        return {"state": "logged_out"}
-
-    def login(_executable, _env, _prefix, _login_id):
-        assert cleaned.is_set()
-        return SimpleNamespace(proxy="direct")
-
-    monkeypatch.setattr(coding_agents, "check_agy_auth", probe)
-    monkeypatch.setattr(coding_agents, "AgyLogin", login)
-    results = []
-    thread = threading.Thread(target=lambda: results.append(service._check_agy_login()))
-    thread.start()
-    try:
-        assert started.wait(2)
-        assert service._login("coding_agents.login_start", {
-            "login_id": "00000000-0000-0000-0000-000000000000",
-        }) == {"proxy": "direct"}
-    finally:
-        thread.join(timeout=3)
-    assert results == [{"state": "unknown", "reason": "cancelled"}]
