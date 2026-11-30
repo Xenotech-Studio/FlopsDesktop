@@ -148,9 +148,9 @@ app.whenReady().then(async () => {
 
   if (FRONTEND) {
     async function registerFrontend(requestId) {
-      await press({ mode: 'frontend', requestId });
+      await press({ mode: 'frontend', requestId, notification: { title: '前端登记预览', agentText: '前端登记上下文' } });
       await card();
-      await click('允许等待');
+      await click('允许等待并写回执');
       const receipt = await answer();
       assert.deepEqual(Object.keys(receipt).sort(),
         ['heartbeatIntervalMs', 'leaseExpiresAt', 'mode', 'requestId', 'success', 'waitId']);
@@ -161,7 +161,7 @@ app.whenReady().then(async () => {
     const active = await registerFrontend('frontend-complete');
     const waitId = JSON.stringify(active.waitId);
     const heartbeat = `window.flops.heartbeatTask(${waitId}, {progress: {percent: 42}})`;
-    const finish = `window.flops.finishTask(${waitId}, {completionId: 'done', outcome: 'succeeded', summary: 'synthetic-private-frontend-body', result: { ref: 'front-order-42' }})`;
+    const finish = `window.flops.finishTask(${waitId}, {completionId: 'done', outcome: 'succeeded', summary: 'synthetic-private-frontend-body', result: { ref: 'front-order-42' }, notification: { title: '前端完成', agentText: '前端完成上下文' }})`;
     const foreignUrl = origin.replace('127.0.0.1', 'localhost') + '/other';
     for (const url of [origin + '/other', foreignUrl]) {
       await cmd('navigate', { new_tab: true, url });
@@ -199,14 +199,15 @@ app.whenReady().then(async () => {
     return;
   }
 
-  await press({ requestId: 'click-1' }); await card();
+  await press({ requestId: 'click-1', notification: { title: '后端登记预览', agentText: '后端登记上下文', url: origin + '/orders' } }); await card();
+  assert.equal(await host('document.body.textContent.includes("后端登记预览")'), true);
   if (stubServer) {
     await cmd('view.setPanePresence', { visible: true, bounds: { x: 0, y: 0, width: 600, height: 500 } });
     await cmd('view.setVisible', { visible: true, owner: 'pane' });
     await cmd('view.setVisible', { visible: false, owner: 'default' });
     await cmd('view.setVisible', { visible: false, owner: 'pane', reason: 'yield:external-wait' });
   }
-  await click('允许等待');
+  await click('允许等待并写回执');
   const got = await answer();
   assert.equal(got.success, true, JSON.stringify(got));
   assert.deepEqual(Object.keys(got).sort(), ['claimCode', 'claimExpiresAt', 'endpoint', 'requestId', 'success', 'waitId']);
@@ -216,6 +217,8 @@ app.whenReady().then(async () => {
     const call = stubCalls.find(c => c.url === '/api/cobrowser/waits/authorize');
     assert.equal(call.body.conversation_id, conv);
     assert.equal(call.body.origin, origin);
+    assert.equal(call.body.notification_consent, true);
+    assert.equal(call.body.notification.title, '后端登记预览');
     assert.equal(call.auth, `Bearer ${accessToken}`);
   }
   console.log('PASS approval → server authorize bound to presenting conversation + top-level origin → page receipt');

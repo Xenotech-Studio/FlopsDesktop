@@ -82,6 +82,18 @@ function TaskEventField({ label, value, mono }) {
   );
 }
 
+function externalWaitLink(raw, origin) {
+  if (typeof raw !== 'string' || raw.length > 2048 || /[^\x21-\x7e]|\\/.test(raw)) return '';
+  try {
+    const url = new URL(raw);
+    if (url.origin !== origin || url.username || url.password || !/^https?:\/\/[^/@]+(?:[/?#]|$)/i.test(raw)) return '';
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) return '';
+    return url.href;
+  } catch (_) {
+    return '';
+  }
+}
+
 /**
  * 执行端异步事件卡片（后台命令完成 / 浏览器下载 …）。
  *
@@ -114,8 +126,12 @@ export default function TaskEventCard({
   const isSubagentDone = kind === 'subagent_done';
   /** 资源节点微信监听：来了新消息触发唤醒。不是"任务完成"，直接把消息内容显示出来。 */
   const isWechat = kind === 'wechat_message';
-  // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。站点文本不进卡片标题。
+  // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。
   const isExternalWait = kind === 'external_wait';
+  const notification = isExternalWait && ev.notification && typeof ev.notification === 'object' ? ev.notification : null;
+  const notificationTitle = typeof notification?.title === 'string' ? notification.title : '';
+  const notificationSubtitle = typeof notification?.subtitle === 'string' ? notification.subtitle : '';
+  const notificationLink = externalWaitLink(notification?.url, ev.origin);
   const xwState = String(ev.state || '').trim();
   const xwTitle = String(ev.phase || '') === 'registered'
     ? '网站任务等待已登记'
@@ -185,7 +201,7 @@ export default function TaskEventCard({
           ? `子 agent 回执未知 · ${saLabel}`
           : `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
         : isExternalWait
-          ? xwTitle
+          ? (notificationTitle || xwTitle)
           : '后台任务完成';
 
   // 中间那行「desc」槽位：后台命令用它显示 description，下载事件显示文件名，
@@ -197,7 +213,7 @@ export default function TaskEventCard({
       : isSubagentDone
         ? saSubject
         : isExternalWait
-          ? String(ev.origin || '') + (ev.title ? ' · ' + String(ev.title) : '')
+          ? (notificationSubtitle || String(ev.origin || '') + (ev.title ? ' · ' + String(ev.title) : ''))
         : typeof ev.description === 'string'
           ? ev.description.trim()
           : '';
@@ -451,6 +467,11 @@ export default function TaskEventCard({
       ) : (
         <>
           {bodyFields}
+          {notificationLink && (
+            <button type="button" onClick={() => { void window.flopsCore?.openExternal(notificationLink); }}>
+              打开站点结果页
+            </button>
+          )}
           {isWechat && (wxText || wxPreview) ? (
             <div className="task-event-tailwrap">
               <span className="task-event-key">{wxBodyState === 'ready' && wxText ? '正文' : '会话摘要'}</span>
@@ -494,6 +515,7 @@ export default function TaskEventCard({
           }
         >
           {headBlock}
+          {notification && <div className="task-event-hint">Flops · {xwTitle} · 来源 {ev.origin}</div>}
           {body}
         </div>
         <div className="user-bubble-toolbar" aria-label="后台任务操作">
@@ -527,6 +549,7 @@ export default function TaskEventCard({
   return (
     <div className={failed ? 'task-event-row task-event-row--failed' : 'task-event-row'}>
       {headBlock}
+      {notification && <div className="task-event-hint">Flops · {xwTitle} · 来源 {ev.origin}</div>}
       {body}
     </div>
   );

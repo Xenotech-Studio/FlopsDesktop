@@ -358,7 +358,8 @@ const externalWaits = createExternalWaitRequests({
     waitTransports.set(context, auth);
     const payload = { mode: parsed.mode, conversation_id: context.conversationId, origin: context.origin,
       request_id: parsed.requestId, title: '网站任务',
-      lease_seconds: parsed.leaseSeconds, max_duration_seconds: parsed.maxDurationSeconds };
+      lease_seconds: parsed.leaseSeconds, max_duration_seconds: parsed.maxDurationSeconds,
+      ...(parsed.notification === undefined ? {} : { notification: parsed.notification, notification_consent: true }) };
     let reply;
     try { reply = await postWait('/authorize', payload, auth); }
     catch (error) {
@@ -6272,7 +6273,7 @@ const WEB_API_JS = (nonce) => `(function () {
       return window.__flopsReferenceBridge[method](waitId, options).catch(function () { return { success: false, reason: 'unavailable' }; });
     } catch (e) { return Promise.resolve({ success: false, reason: 'invalid_params' }); }
   }
-  var api = Object.freeze({ version: 1, showDocument: showDocument, insertReference: insertReference, waitForTask: waitForTask,
+  var api = Object.freeze({ version: 1, waitNotificationVersion: 1, showDocument: showDocument, insertReference: insertReference, waitForTask: waitForTask,
     heartbeatTask: function (waitId, options) { return reportTask('heartbeatTask', waitId, options); },
     finishTask: function (waitId, options) { return reportTask('finishTask', waitId, options); } });
   try { Object.defineProperty(window, 'flops', { value: api, writable: false, configurable: false, enumerable: false }); }

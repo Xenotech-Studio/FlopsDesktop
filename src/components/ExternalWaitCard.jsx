@@ -74,9 +74,19 @@ export default function ExternalWaitCard({ browser, conversationId, windowId, ac
           : '同意后，网站后端会收到本次等待的短时认领凭据。关闭页面或 Desktop 后仍可回报。'}
         网站回报的内容会作为不可信信息交给 Flops。你可以随时撤销等待。
       </p>
+      {req.notification && (
+        <div className="cobrowser-jsdialog-hint" style={{ overflowWrap: 'anywhere' }}>
+          <p>允许后，此站点可以在登记和完成时向聊天气泡及 Agent 写短文案，并附上同源链接。</p>
+          {Object.keys(req.notification).length > 0 && <p>登记回执预览</p>}
+          {req.notification.title && <strong>{req.notification.title}</strong>}
+          {req.notification.subtitle && <div>{req.notification.subtitle}</div>}
+          {req.notification.agentText && <div>给 Agent：{req.notification.agentText}</div>}
+          {req.notification.url && <div>站点链接：{req.notification.url}</div>}
+        </div>
+      )}
       <div className="cobrowser-jsdialog-actions">
         <button type="button" className="cobrowser-jsdialog-btn" disabled={working} onClick={() => void act(req, 'cancel', { reason: 'declined' })}>取消</button>
-        <button type="button" className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary" disabled={working} onClick={() => void approve()}>{working ? '正在登记…' : '允许等待'}</button>
+        <button type="button" className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary" disabled={working} onClick={() => void approve()}>{working ? '正在登记…' : req.notification ? '允许等待并写回执' : '允许等待'}</button>
       </div>
     </div>
   </div>;

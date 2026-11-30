@@ -17,18 +17,41 @@ function cleanText(value, field, max, { required = false, multiline = false } = 
   return text;
 }
 
+function notificationFields(value, origin) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid('notification');
+  const fields = { title: 120, subtitle: 240, agentText: 600, url: 2048 };
+  const result = {};
+  for (const [key, raw] of Object.entries(value)) {
+    const field = `notification.${key}`;
+    if (!Object.hasOwn(fields, key) || typeof raw !== 'string') throw invalid(field);
+    if (key === 'url') {
+      try {
+        const url = new URL(raw);
+        if (raw.length > fields.url || !/^https?:\/\/[^/@]+(?:[/?#]|$)/i.test(raw) ||
+            /[^\x21-\x7e]|\\/.test(raw) || url.username || url.password || (origin && url.origin !== origin) ||
+            (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) throw invalid(field);
+        result.url = raw;
+      } catch (_) { throw invalid(field); }
+    } else {
+      const text = cleanText(raw, field, fields[key]);
+      if (text) result[key] = text;
+    }
+  }
+  return result;
+}
+
 function optionalInt(value, field) {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) throw invalid(field);
   return value;
 }
 
-function parseWaitRequest(raw) {
+function parseWaitRequest(raw, origin) {
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > MAX_RAW_BYTES) { const e = new Error('payload_too_large'); e.reason = 'payload_too_large'; throw e; }
   let p;
   try { p = JSON.parse(raw); } catch (_) { throw invalid(); }
   if (!p || typeof p !== 'object' || Array.isArray(p) || Object.getPrototypeOf(p) !== Object.prototype) throw invalid();
-  const allowed = new Set(['schemaVersion', 'mode', 'requestId', 'title', 'description', 'leaseSeconds', 'maxDurationSeconds']);
+  const allowed = new Set(['schemaVersion', 'mode', 'requestId', 'title', 'description', 'leaseSeconds', 'maxDurationSeconds', 'notification']);
   for (const k of Object.keys(p)) if (!allowed.has(k)) throw invalid();
   if (p.schemaVersion !== 1) throw invalid('schemaVersion');
   if (p.mode !== 'backend' && p.mode !== 'frontend') throw invalid('mode');
@@ -40,6 +63,7 @@ function parseWaitRequest(raw) {
     description: cleanText(p.description, 'description', 1000, { multiline: true }),
     leaseSeconds: optionalInt(p.leaseSeconds, 'leaseSeconds'),
     maxDurationSeconds: optionalInt(p.maxDurationSeconds, 'maxDurationSeconds'),
+    ...(p.notification === undefined ? {} : { notification: notificationFields(p.notification, origin) }),
   };
 }
 
@@ -71,13 +95,13 @@ function createExternalWaitRequests({ notify, isCurrent, authorize, update, revo
   }
   function request(raw, context) {
     let parsed;
-    try { parsed = parseWaitRequest(raw); }
+    try { parsed = parseWaitRequest(raw, context?.origin); }
     catch (e) { return Promise.resolve({ success: false, reason: e.reason || 'invalid_params', ...(e.field ? { field: e.field } : {}) }); }
     const fail = reason => Promise.resolve({ success: false, reason, ...(parsed.requestId ? { requestId: parsed.requestId } : {}) });
     if (!context || !/^https?:\/\//.test(context.origin || '')) return fail('unavailable');
     if (!context.conversationId) return fail('no_conversation');
     const docKey = `${context.windowId}:${context.documentId}`;
-    const fingerprint = JSON.stringify([parsed.mode, parsed.title, parsed.description, parsed.leaseSeconds, parsed.maxDurationSeconds]);
+    const fingerprint = JSON.stringify([parsed.mode, parsed.title, parsed.description, parsed.leaseSeconds, parsed.maxDurationSeconds, parsed.notification]);
     if (parsed.requestId) {
       const old = history.get(`${docKey}:${parsed.requestId}`);
       if (old) return old.fingerprint === fingerprint && old.context.conversationId === context.conversationId ? old.promise : fail('request_conflict');
@@ -94,6 +118,7 @@ function createExternalWaitRequests({ notify, isCurrent, authorize, update, revo
     const e = { context: { ...context }, parsed, serverRequestId, fingerprint, approving: false,
       public: { id, windowId: context.windowId, conversationId: context.conversationId, origin: context.origin, mode: parsed.mode,
         title: parsed.title, description: parsed.description,
+        ...(parsed.notification === undefined ? {} : { notification: parsed.notification }),
         leaseSeconds: parsed.leaseSeconds || null, maxDurationSeconds: parsed.maxDurationSeconds || null } };
     e.promise = new Promise(resolve => { e.resolve = resolve; });
     history.set(`${docKey}:${parsed.requestId || id}`, e);
@@ -126,7 +151,7 @@ function createExternalWaitRequests({ notify, isCurrent, authorize, update, revo
       return;
     }
     if (e.parsed.mode === 'frontend') {
-      frontend.set(result.waitId, { context: e.context, busy: false });
+      frontend.set(result.waitId, { context: e.context, busy: false, notificationAllowed: e.parsed.notification !== undefined });
       finish(e, { success: true, mode: 'frontend', waitId: result.waitId, leaseExpiresAt: result.leaseExpiresAt,
         heartbeatIntervalMs: result.heartbeatIntervalMs });
       return;
@@ -166,14 +191,20 @@ function createExternalWaitRequests({ notify, isCurrent, authorize, update, revo
         original.origin !== context.origin || original.session !== context.session) {
       return { success: false, reason: 'forbidden' };
     }
-    const allowed = operation === 'heartbeat' ? ['progress'] : ['completionId', 'outcome', 'summary', 'result'];
+    const allowed = operation === 'heartbeat' ? ['progress'] : ['completionId', 'outcome', 'summary', 'result', 'notification'];
     if (Object.keys(p.options).some(key => !allowed.includes(key))) return { success: false, reason: 'invalid_params' };
     if (binding.busy) return { success: false, reason: 'busy' };
     binding.busy = true;
     try {
       const { progress, completionId, outcome, summary, result } = p.options;
+      let notification;
+      if (p.options.notification !== undefined) {
+        if (!binding.notificationAllowed) return { success: false, reason: 'forbidden' };
+        try { notification = notificationFields(p.options.notification, original.origin); }
+        catch (error) { return { success: false, reason: 'invalid_params', field: error.field }; }
+      }
       const reply = await update(p.waitId, operation, operation === 'heartbeat'
-        ? { progress } : { completion_id: completionId, outcome, summary, result });
+        ? { progress } : { completion_id: completionId, outcome, summary, result, ...(notification === undefined ? {} : { notification }) });
       if (!reply.ok) return { success: false, ...pageReason(reply) };
       if (operation === 'heartbeat') return { success: true, waitId: p.waitId, leaseExpiresAt: reply.leaseExpiresAt };
       return { success: true, waitId: p.waitId, state: reply.state, resultBody: reply.resultBody, idempotent: reply.idempotent };

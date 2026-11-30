@@ -238,8 +238,14 @@ if (process.isMainFrame) {
         const plain = {};
         for (const k of Object.keys(params)) {
           const v = params[k];
-          if (v !== undefined && v !== null && !['string', 'number', 'boolean'].includes(typeof v)) return { success: false, reason: 'invalid_params' };
-          plain[k] = v;
+          if (k === 'notification' && v && typeof v === 'object' && !Array.isArray(v)) {
+            const entries = Object.entries(v);
+            if (entries.some(([, field]) => typeof field !== 'string')) return { success: false, reason: 'invalid_params' };
+            plain[k] = Object.fromEntries(entries);
+          } else {
+            if (v !== undefined && v !== null && !['string', 'number', 'boolean'].includes(typeof v)) return { success: false, reason: 'invalid_params' };
+            plain[k] = v;
+          }
         }
         raw = JSON.stringify(plain);
         if (new TextEncoder().encode(raw).length > 16 * 1024) return { success: false, reason: 'payload_too_large' };
