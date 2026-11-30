@@ -339,7 +339,7 @@ async function cleanupWait(path, payload, context) {
     } catch (_) {}
   }
 }
-const { sealWaitNotification } = require('./externalWaitNotificationCrypto');
+const { canSealWaitNotification, sealWaitNotification } = require('./externalWaitNotificationCrypto');
 async function waitNotificationPolicy(context, auth) {
   if (!auth.base || !auth.token) return undefined;
   try {
@@ -348,19 +348,46 @@ async function waitNotificationPolicy(context, auth) {
       signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) return undefined;
-    const { encrypted } = await response.json();
-    return encrypted === true ? 'encrypted' : encrypted === false || encrypted == null ? 'plain' : undefined;
+    const meta = await response.json();
+    const { encrypted, bound_agent_id: bound, agent_profile: agent } = meta;
+    if (encrypted === true) return 'encrypted';
+    if (encrypted !== false) {
+      // A fresh legacy conversation can omit encrypted. Accept only the verified,
+      // unbound shape with no encryption envelope markers.
+      return encrypted == null && meta.id === context.conversationId &&
+        (bound == null || bound === '') && !agent?.agent_id && agent?.encrypted !== true &&
+        !['k_conv_blob', 'title_ciphertext', 'k_conv_source', 'k_conv_parent'].some(field => Object.hasOwn(meta, field))
+        ? 'plain' : undefined;
+    }
+    if (bound == null || bound === '') return 'plain';
+    if (agent?.agent_id !== bound) return undefined;
+    if (agent.encrypted === true) return 'protected-agent';
+    // A missing record and an unencrypted profile both omit encrypted.
+    if (agent.encrypted === false ||
+        (agent.encrypted === undefined && (agent.display_name || agent.call_name))) return 'plain';
+    return undefined;
   } catch (_) { return undefined; }
 }
 async function prepareWaitNotification(context, phase, id, notification, mode) {
   if (mode === 'plain') return { notification };
   if (mode !== 'encrypted' || context.session !== waitSession) return {};
-  let ciphertext;
-  try { ciphertext = await sealWaitNotification(context.conversationId, context.origin, phase, id, notification); }
-  catch (_) {}
-  return { notification_encrypted: true, ...(ciphertext ? { notification_ciphertext: ciphertext } : {}) };
+  try {
+    if (!Object.keys(notification).length) {
+      return await canSealWaitNotification(context.conversationId) ? { notification_encrypted: true } : {};
+    }
+    const ciphertext = await sealWaitNotification(context.conversationId, context.origin, phase, id, notification);
+    return ciphertext ? { notification_encrypted: true, notification_ciphertext: ciphertext } : {};
+  } catch (_) { return {}; }
 }
 const externalWaits = createExternalWaitRequests({
+  previewNotification: async context => {
+    const policy = await waitNotificationPolicy(context, waitTransport());
+    if (policy !== 'encrypted') return policy;
+    try {
+      if (context.session === waitSession && await canSealWaitNotification(context.conversationId)) return policy;
+    } catch (_) {}
+    return 'encrypted-unavailable';
+  },
   notify: (requests) => {
     const wc = getMainWindow()?.webContents;
     try { if (wc && !wc.isDestroyed()) wc.send("browser:externalWaits", requests); } catch (_) {}
@@ -374,7 +401,7 @@ const externalWaits = createExternalWaitRequests({
       hasArea(conv.bounds) && (presented === context.conversationId ||
         (presented == null && conv.paneVisible && conv.waitCardYieldWindowId === context.windowId));
   },
-  authorize: async (context, parsed, stillPending) => {
+  authorize: async (context, parsed, stillPending, previewPolicy) => {
     const auth = waitTransport();
     waitTransports.set(context, auth);
     const payload = { mode: parsed.mode, conversation_id: context.conversationId, origin: context.origin,
@@ -382,14 +409,22 @@ const externalWaits = createExternalWaitRequests({
       lease_seconds: parsed.leaseSeconds, max_duration_seconds: parsed.maxDurationSeconds };
     let notificationPolicy;
     if (parsed.notification !== undefined) {
-      notificationPolicy = await waitNotificationPolicy(context, auth);
-      const fields = await prepareWaitNotification(context, 'registered', parsed.requestId, parsed.notification, notificationPolicy);
+      const currentPolicy = await waitNotificationPolicy(context, auth);
       if (!stillPending()) return { ok: false };
-      if (Object.keys(fields).length) Object.assign(payload, fields, { notification_consent: true });
+      const fields = currentPolicy === previewPolicy
+        ? await prepareWaitNotification(context, 'registered', parsed.requestId, parsed.notification, currentPolicy)
+        : {};
+      if (!stillPending()) return { ok: false };
+      if (Object.keys(fields).length) {
+        notificationPolicy = currentPolicy;
+        Object.assign(payload, fields, { notification_consent: true });
+      }
     }
     let reply;
     try { reply = await postWait('/authorize', payload, auth); }
     catch (error) {
+      if (!stillPending()) throw error;
+      if (notificationPolicy && await waitNotificationPolicy(context, auth) !== notificationPolicy) throw error;
       if (!stillPending()) throw error;
       reply = await postWait('/authorize', payload, auth);
       if (!reply.ok && parsed.mode === 'frontend') throw error;
@@ -409,7 +444,9 @@ const externalWaits = createExternalWaitRequests({
     const auth = waitTransport();
     const context = binding.context;
     const { notification, ...bodyPayload } = payload;
-    if (notification !== undefined) {
+    if (notification !== undefined && binding.notificationPolicy &&
+        await waitNotificationPolicy(context, auth) === binding.notificationPolicy) {
+      if (!isWaitDocumentCurrent(context)) return { ok: false, error: 'cancelled' };
       // Reuse the exact ciphertext for a lost-response retry. Keep only a digest and ciphertext.
       const normalized = JSON.stringify(Object.entries(notification).sort());
       const fingerprint = crypto.createHash('sha256').update(JSON.stringify([payload.completion_id, payload.outcome, normalized])).digest('hex');

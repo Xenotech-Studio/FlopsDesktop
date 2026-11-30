@@ -22,12 +22,13 @@ if (!REAL_CORE) {
   require('../main/cobrowserProxy').setAuth = async () => ({ ok: true });
 }
 const probeKey = process.env.FLOPS_PROBE_SYNTHETIC_WAIT_KEY;
-if (probeKey && !REAL_CORE) {
+let fixtureKeyAvailable = false;
+if (!REAL_CORE && (probeKey || !process.env.FLOPS_PROBE_SERVER)) {
   require('../bridge/runtimeClient').requestRuntime = async (route, options) => {
     assert.equal(route, '/core/chat/kconv');
     const { conversation_id } = JSON.parse(options.body);
-    assert.equal(conversation_id, process.env.FLOPS_PROBE_CONVERSATION);
-    return { conversation_id, k_conv_b64: probeKey };
+    assert.equal(conversation_id, process.env.FLOPS_PROBE_CONVERSATION || 'wait-probe-conv');
+    return { conversation_id, k_conv_b64: probeKey || (fixtureKeyAvailable ? Buffer.alloc(32, 5).toString('base64') : null) };
   };
 }
 const browser = require('../main/browserView');
@@ -65,18 +66,31 @@ app.whenReady().then(async () => {
   const stubCalls = [];
   let dropCommittedReply;
   let stubFrontendActive = false;
+  let stubMeta = { encrypted: false };
+  let policyWait;
+  let policyCase;
+  const protectedMeta = { encrypted: false, bound_agent_id: 'fixture-agent',
+    agent_profile: { agent_id: 'fixture-agent', encrypted: true } };
   if (!base) {
     stubServer = http.createServer((req, res) => {
       let body = ''; req.on('data', c => { body += c; }); req.on('end', () => {
         stubCalls.push({ url: req.url, auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
         res.setHeader('Content-Type', 'application/json');
-        if (req.method === 'GET' && req.url.endsWith('/meta')) return res.end('{"encrypted":false}');
+        if (req.method === 'GET' && req.url.endsWith('/meta')) return res.end(JSON.stringify(stubMeta));
+        if (req.url === `/api/cobrowser/waits/${policyWait}/complete`) {
+          return res.end(JSON.stringify({ wait_id: policyWait, state: 'succeeded' }));
+        }
         if (req.url === '/api/cobrowser/waits/cancel-authorization') {
           stubFrontendActive = false;
           return res.end('{"ok":true}');
         }
         if (req.url.startsWith('/api/cobrowser/waits/') && req.url.endsWith('/revoke')) return res.end('{"state":"void"}');
         if (req.url !== '/api/cobrowser/waits/authorize') { res.statusCode = 404; return res.end('{"detail":"Not Found"}'); }
+        if (policyCase) {
+          policyWait = 'xw_' + policyCase;
+          return res.end(JSON.stringify({ wait_id: policyWait, state: 'active', mode: 'frontend',
+            lease_expires_at: new Date(Date.now() + 60000).toISOString(), heartbeat_interval_ms: 15000 }));
+        }
         if (JSON.parse(body).mode === 'frontend') {
           stubFrontendActive = true;
           dropCommittedReply = () => res.destroy();
@@ -154,7 +168,7 @@ app.whenReady().then(async () => {
   await cmd('view.setBounds', { x: 0, y: 0, width: 600, height: 500 });
   await cmd('view.setVisible', { visible: true });
   stage('navigate'); const nav = await cmd('navigate', { new_tab: true, url: origin + '/orders' });
-  const wc = await until(() => webContents.getAllWebContents().find(w => w.getURL() === origin + '/orders' && !w.isLoading()), 'page loaded');
+  let wc = await until(() => webContents.getAllWebContents().find(w => w.getURL() === origin + '/orders' && !w.isLoading()), 'page loaded');
   const state = await cmd('get_state');
   const wid = state.id || state.window_id || nav.window_id || nav.id;
   assert.ok(wid);
@@ -166,7 +180,11 @@ app.whenReady().then(async () => {
   const press = async (extra = {}) => { await wc.executeJavaScript(`window.extra=${JSON.stringify(extra)}; document.getElementById('go').click(); 1`); };
   const answer = () => until(() => wc.executeJavaScript('window.answer'), 'webpage response');
   const card = () => until(() => host('!!document.querySelector("[role=alertdialog]")'), 'confirmation card');
-  const click = label => host(`[...document.querySelectorAll('button')].find(b=>b.textContent===${JSON.stringify(label)}).click(); 1`);
+  const click = async label => {
+    const find = `[...document.querySelectorAll('button')].find(b=>b.textContent===${JSON.stringify(label)})`;
+    await until(() => host(`Boolean(${find} && !(${find}).disabled)`), 'enabled button ' + label);
+    return host(`${find}.click(); 1`);
+  };
 
   await press({ conversationId: 'other' });
   assert.equal((await answer()).reason, 'invalid_params');
@@ -241,7 +259,7 @@ app.whenReady().then(async () => {
   }
 
   await press({ requestId: 'click-1', notification: { title: '后端登记预览', agentText: '后端登记上下文', url: origin + '/orders' } }); await card();
-  assert.equal(await host('document.body.textContent.includes("后端登记预览")'), true);
+  await until(() => host('document.body.textContent.includes("后端登记预览")'), 'trusted registration preview');
   if (stubServer) {
     await cmd('view.setPanePresence', { visible: true, bounds: { x: 0, y: 0, width: 600, height: 500 } });
     await cmd('view.setVisible', { visible: true, owner: 'pane' });
@@ -265,6 +283,57 @@ app.whenReady().then(async () => {
   console.log('PASS approval → server authorize bound to presenting conversation + top-level origin → page receipt');
   if (stubServer) {
     await cmd('view.setVisible', { visible: true, owner: 'pane' });
+    const originalPage = wc;
+    const policyNav = await cmd('navigate', { new_tab: true, url: origin + '/policy' });
+    wc = await until(() => webContents.getAllWebContents().find(w => w.getURL() === origin + '/policy' && !w.isLoading()), 'policy fixture page');
+    const policyState = await cmd('get_state');
+    const policyTab = policyState.id || policyState.window_id || policyNav.window_id || policyNav.id;
+    assert.ok(policyTab && policyTab !== wid);
+    await host(`window.__fixture.setTarget({id:${JSON.stringify(policyTab)},active:true})`);
+    const plain = { encrypted: false };
+    const encrypted = { encrypted: true };
+    const capableLabel = '允许等待并写回执';
+    for (const [name, initial, afterPreview, beforeFinish, keyReady, text, registration, completion] of [
+      ['plain', plain, plain, plain, false, '支持网站的自定义', 'clear', 'clear'],
+      ['legacy-plain', { id: conv }, { id: conv }, { id: conv }, false, '支持网站的自定义', 'clear', 'clear'],
+      ['encrypted', encrypted, encrypted, encrypted, true, '支持加密登记和完成', 'sealed', 'sealed'],
+      ['agent-only', protectedMeta, protectedMeta, protectedMeta, false, '绑定了加密 Agent', 'none', 'none'],
+      ['key-missing', encrypted, encrypted, encrypted, false, '暂无法安全封装', 'none', 'none'],
+      ['changes-before-approval', plain, protectedMeta, protectedMeta, false, '支持网站的自定义', 'none', 'none'],
+      ['changes-before-finish', plain, plain, protectedMeta, false, '支持网站的自定义', 'clear', 'none'],
+    ]) {
+      policyCase = name;
+      stubMeta = initial;
+      fixtureKeyAvailable = keyReady;
+      await press({ mode: 'frontend', requestId: name, notification: { title: '测试登记文案' } });
+      await card();
+      await until(() => host(`document.body.textContent.includes(${JSON.stringify(text)})`), 'receipt capability ' + name);
+      const capable = !['agent-only', 'key-missing'].includes(name);
+      const beforeApproval = stubCalls.length;
+      stubMeta = afterPreview;
+      await click(capable ? capableLabel : '允许等待');
+      const receipt = await answer();
+      assert.equal(receipt.success, true);
+      assert.deepEqual(Object.keys(receipt).sort(), ['heartbeatIntervalMs', 'leaseExpiresAt', 'mode', 'requestId', 'success', 'waitId']);
+      const auth = stubCalls.slice(beforeApproval).find(call => call.url.endsWith('/authorize')).body;
+      const fields = body => [Object.hasOwn(body, 'notification'), Object.hasOwn(body, 'notification_ciphertext')];
+      const expected = mode => [mode === 'clear', mode === 'sealed'];
+      assert.deepEqual(fields(auth), expected(registration));
+      assert.equal(auth.notification_consent === true, registration !== 'none');
+      stubMeta = beforeFinish;
+      assert.equal((await wc.executeJavaScript(`window.flops.finishTask(${JSON.stringify(receipt.waitId)}, {
+        completionId: 'done', outcome: 'succeeded', notification: { title: '测试完成文案' }
+      })`)).success, true);
+      assert.deepEqual(fields(stubCalls.at(-1).body), expected(completion));
+    }
+    policyCase = null;
+    stubMeta = plain;
+    await cmd('tab.close', { id: policyTab });
+    await cmd('tab.activate', { id: wid });
+    wc = originalPage;
+    await host(`window.__fixture.setTarget({id:${JSON.stringify(wid)},active:true})`);
+    console.log('PASS trusted card distinguishes plain, encrypted, encrypted Agent and missing key; submissions recheck protection');
+    const beforeLostResponse = stubCalls.length;
     await press({ mode: 'frontend', requestId: 'lost-response' }); await card();
     await cmd('view.setVisible', { visible: false, owner: 'pane', reason: 'yield:external-wait' });
     await click('允许等待');
@@ -277,7 +346,7 @@ app.whenReady().then(async () => {
     await cmd('view.setVisible', { visible: true, owner: 'pane' });
     dropCommittedReply();
     await until(() => !stubFrontendActive, 'cleanup of an unreceived registration');
-    const frontendCalls = stubCalls.filter(c => c.body?.mode === 'frontend');
+    const frontendCalls = stubCalls.slice(beforeLostResponse).filter(c => c.body?.mode === 'frontend');
     assert.equal(frontendCalls.length, 1, 'leaving cancels retries even after returning');
     const cleanup = stubCalls.find(c => c.url.endsWith('/cancel-authorization'));
     assert.deepEqual(cleanup.body, { conversation_id: conv, origin, request_id: frontendCalls[0].body.request_id });

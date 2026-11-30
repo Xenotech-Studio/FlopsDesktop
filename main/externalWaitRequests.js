@@ -78,7 +78,7 @@ function pageReason(result) {
   return { reason: 'unavailable' };
 }
 
-function createExternalWaitRequests({ notify, isCurrent, authorize, update, revoke = async () => {},
+function createExternalWaitRequests({ notify, isCurrent, authorize, update, previewNotification, revoke = async () => {},
   cancelAuthorization = async () => {}, timeoutMs = 180000 }) {
   const pending = new Map();
   const frontend = new Map();
@@ -119,12 +119,21 @@ function createExternalWaitRequests({ notify, isCurrent, authorize, update, revo
       public: { id, windowId: context.windowId, conversationId: context.conversationId, origin: context.origin, mode: parsed.mode,
         title: parsed.title, description: parsed.description,
         ...(parsed.notification === undefined ? {} : { notification: parsed.notification }),
+        ...(parsed.notification !== undefined && previewNotification ? { notificationPolicy: 'checking' } : {}),
         leaseSeconds: parsed.leaseSeconds || null, maxDurationSeconds: parsed.maxDurationSeconds || null } };
     e.promise = new Promise(resolve => { e.resolve = resolve; });
     history.set(`${docKey}:${parsed.requestId || id}`, e);
     pending.set(id, e);
     e.timer = setTimeout(() => finish(e, { success: false, reason: 'timeout' }), timeoutMs);
     notify(list());
+    if (e.public.notificationPolicy === 'checking') {
+      const settlePreview = policy => {
+        if (!pending.has(id)) return;
+        e.public = { ...e.public, notificationPolicy: policy || 'unavailable' };
+        notify(list());
+      };
+      void Promise.resolve().then(() => previewNotification(e.context)).then(settlePreview, () => settlePreview());
+    }
     return e.promise;
   }
   async function approve(e) {
@@ -132,7 +141,7 @@ function createExternalWaitRequests({ notify, isCurrent, authorize, update, revo
     let result;
     try {
       result = await authorize(e.context, { ...e.parsed, requestId: e.serverRequestId },
-        () => pending.has(e.public.id) && isCurrent(e.context));
+        () => pending.has(e.public.id) && isCurrent(e.context), e.public.notificationPolicy);
     } catch (_) {
       if (e.parsed.mode === 'frontend') {
         void Promise.resolve(cancelAuthorization(e.context, e.serverRequestId)).catch(() => {});
@@ -169,6 +178,7 @@ function createExternalWaitRequests({ notify, isCurrent, authorize, update, revo
       return { success: true };
     }
     if (p.action === 'approve') {
+      if (e.public.notificationPolicy === 'checking') return { success: false, reason: 'busy' };
       if (e.approving) return { success: false, reason: 'busy' };
       // Re-check in main, not only in the renderer: same tab, same document, same origin,
       // and the same conversation is still presenting it.

@@ -43,6 +43,10 @@ export default function ExternalWaitCard({ browser, conversationId, windowId, ac
   }, [requests, conversationId, windowId, active]);
   useEffect(() => { onBusy(!!req); return () => onBusy(false); }, [!!req, onBusy]);
   useEffect(() => { setWorking(false); cardRef.current?.focus(); }, [req?.id]);
+  const checking = req?.notificationPolicy === 'checking';
+  // A dev renderer may hot-reload before its main process supports this decision.
+  const mainNeedsReload = Boolean(req?.notification && !req.notificationPolicy);
+  const custom = req?.notificationPolicy === 'plain' || req?.notificationPolicy === 'encrypted';
   const visible = !!req && !blocked;
   useEscClaim(visible);
   useEffect(() => {
@@ -53,9 +57,11 @@ export default function ExternalWaitCard({ browser, conversationId, windowId, ac
   }, [visible, req, working]);
   if (!visible) return null;
   const approve = async () => {
-    if (working) return;
+    if (working || checking || mainNeedsReload) return;
     setWorking(true);
-    try { await act(req, 'approve'); } catch (_) { setWorking(false); }
+    try {
+      if (!(await act(req, 'approve'))?.success) setWorking(false);
+    } catch (_) { setWorking(false); }
   };
   return <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true" aria-label="让 Flops 等待网站任务">
     <div className="cobrowser-jsdialog-card cobrowser-external-wait-card" ref={cardRef} tabIndex={-1} style={{ maxHeight: '90%', overflowY: 'auto' }}>
@@ -74,20 +80,30 @@ export default function ExternalWaitCard({ browser, conversationId, windowId, ac
           : '同意后，网站后端会收到本次等待的短时认领凭据。关闭页面或 Desktop 后仍可回报。'}
         网站回报的内容会作为不可信信息交给 Flops。你可以随时撤销等待。
       </p>
-      {req.notification && (
+      {req.notification ? (
         <div className="cobrowser-jsdialog-hint" style={{ overflowWrap: 'anywhere' }}>
-          <p>允许后，此站点可以在登记和完成时向聊天气泡及 Agent 写短文案，并附上同源链接。</p>
-          {req.mode === 'backend' && <p>加密对话中的后端完成只会显示最小回执。</p>}
-          {Object.keys(req.notification).length > 0 && <p>登记回执预览</p>}
-          {req.notification.title && <strong>{req.notification.title}</strong>}
-          {req.notification.subtitle && <div>{req.notification.subtitle}</div>}
-          {req.notification.agentText && <div>给 Agent：{req.notification.agentText}</div>}
-          {req.notification.url && <div>站点链接：{req.notification.url}</div>}
+          {checking && <p role="status">正在检查当前对话的回执能力…</p>}
+          {mainNeedsReload && <p role="status">当前 Desktop 主进程尚未加载回执核验。请重新打开 Desktop 后再试。</p>}
+          {req.notificationPolicy === 'plain' && <p>当前对话支持网站的自定义登记和完成回执。</p>}
+          {req.notificationPolicy === 'encrypted' && <p>{req.mode === 'backend'
+            ? '当前对话已加密，支持加密登记文案。网站后端完成时仅显示通用回执。'
+            : '当前对话已加密，支持加密登记和完成文案。'}</p>}
+          {req.notificationPolicy === 'protected-agent' && <p>当前对话自身未加密，但绑定了加密 Agent。本次仅显示通用回执。</p>}
+          {req.notificationPolicy === 'encrypted-unavailable' && <p>当前对话已加密，暂无法安全封装网站文案。本次仅显示通用回执。</p>}
+          {req.notificationPolicy === 'unavailable' && <p>暂无法确认当前对话的保护状态。本次仅显示通用回执。</p>}
+          {custom && <>
+            <p>提交时将重新核验回执能力。</p>
+            {Object.keys(req.notification).length > 0 && <p>登记回执预览</p>}
+            {req.notification.title && <strong>{req.notification.title}</strong>}
+            {req.notification.subtitle && <div>{req.notification.subtitle}</div>}
+            {req.notification.agentText && <div>给 Agent：{req.notification.agentText}</div>}
+            {req.notification.url && <div>站点链接：{req.notification.url}</div>}
+          </>}
         </div>
-      )}
+      ) : <p className="cobrowser-jsdialog-hint">本网站只请求通用回执。</p>}
       <div className="cobrowser-jsdialog-actions">
         <button type="button" className="cobrowser-jsdialog-btn" disabled={working} onClick={() => void act(req, 'cancel', { reason: 'declined' })}>取消</button>
-        <button type="button" className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary" disabled={working} onClick={() => void approve()}>{working ? '正在登记…' : req.notification ? '允许等待并写回执' : '允许等待'}</button>
+        <button type="button" className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary" disabled={working || checking || mainNeedsReload} onClick={() => void approve()}>{working ? '正在登记…' : custom ? '允许等待并写回执' : '允许等待'}</button>
       </div>
     </div>
   </div>;

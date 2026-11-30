@@ -1,16 +1,28 @@
 const { createCipheriv, randomBytes } = require('node:crypto');
 const { requestRuntime } = require('../bridge/runtimeClient');
 
-async function sealWaitNotification(conversationId, origin, phase, id, notification) {
-  if (!Object.keys(notification).length) return undefined;
+async function getWaitNotificationKey(conversationId) {
   const result = await requestRuntime('/core/chat/kconv', {
     method: 'POST', timeoutMs: 5000,
     body: JSON.stringify({ conversation_id: conversationId }),
   });
   if (result?.conversation_id !== conversationId || typeof result.k_conv_b64 !== 'string') return undefined;
   const key = Buffer.from(result.k_conv_b64, 'base64');
+  if (key.length === 32) return key;
+  key.fill(0);
+  return undefined;
+}
+
+async function canSealWaitNotification(conversationId) {
+  const key = await getWaitNotificationKey(conversationId);
+  key?.fill(0);
+  return Boolean(key);
+}
+
+async function sealWaitNotification(conversationId, origin, phase, id, notification) {
+  const key = await getWaitNotificationKey(conversationId);
+  if (!key) return undefined;
   try {
-    if (key.length !== 32) return undefined;
     // The existing conversation field envelope: 12-byte nonce, ciphertext, 16-byte GCM tag.
     const nonce = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', key, nonce);
@@ -21,4 +33,4 @@ async function sealWaitNotification(conversationId, origin, phase, id, notificat
   }
 }
 
-module.exports = { sealWaitNotification };
+module.exports = { canSealWaitNotification, sealWaitNotification };
