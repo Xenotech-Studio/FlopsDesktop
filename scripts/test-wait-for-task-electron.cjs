@@ -26,7 +26,7 @@ if (!REAL_CORE) {
 const probeKey = process.env.FLOPS_PROBE_SYNTHETIC_WAIT_KEY;
 let fixtureKeyAvailable = false;
 let policyRunning = false;
-const agentId = 'fixture-agent';
+const agentId = AGENT_RECEIPT && REAL_CORE ? 'default' : 'fixture-agent';
 const agentKey = Buffer.alloc(32, 9);
 function sealFixtureAgentReceipt(payload) {
   const nonce = randomBytes(12);
@@ -48,6 +48,7 @@ if (!REAL_CORE && (AGENT_RECEIPT || probeKey || !process.env.FLOPS_PROBE_SERVER)
       assert.equal(payload.agentId, agentId);
       return AGENT_RECEIPT || fixtureKeyAvailable ? { ciphertext: sealFixtureAgentReceipt(payload) } : {};
     }
+    if (route === '/core/chat/wait_notification/open') return {};
     assert.equal(route, '/core/chat/kconv');
     const { conversation_id } = JSON.parse(options.body);
     assert.equal(conversation_id, process.env.FLOPS_PROBE_CONVERSATION || 'wait-probe-conv');
@@ -284,8 +285,12 @@ app.whenReady().then(async () => {
         await project(agentId, true);
         assert.equal(await shown(), false);
       }
+      if (REAL_CORE) {
+        await until(() => fs.existsSync(path.join(temp, phase + '.started')), phase + ' ran before card mount');
+      }
       await project(agentId, false);
-      await until(shown, 'protected receipt displayed');
+      await until(() => host(`[...document.querySelectorAll('.task-event-head[aria-expanded=false]')].some(
+        card => card.textContent.includes(${JSON.stringify(title)}))`), 'protected title displayed on collapsed card');
       if (REAL_CORE) {
         await host("document.querySelector('.task-event-head[aria-expanded=false]')?.click(); 1");
         await until(summaryShown, 'protected summary displayed');
@@ -298,6 +303,7 @@ app.whenReady().then(async () => {
       }
       await project('rebound-agent', false);
       assert.equal(await shown(), false);
+      await host('window.__fixture.setReceipt(null); 1');
     }
     console.log('PASS real Electron displayed protected registration and completion from isolated server history');
     app.quit();

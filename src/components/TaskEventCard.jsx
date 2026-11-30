@@ -168,6 +168,7 @@ export default function TaskEventCard({
         conversationId, agentId, origin, phase, id, ciphertext: sealed, waitId: ev.wait_id,
       });
       if (!current) return;
+      if (result?.summaryPending) timer = setTimeout(() => void openAgent().catch(() => {}), 1800);
       if (!result?.notification) {
         setOpened(null);
         return;
@@ -176,7 +177,6 @@ export default function TaskEventCard({
         sealed, conversationId, agentId, origin, phase, id, value: waitNotificationDisplay(result.notification),
         summary: typeof result.summary === 'string' ? result.summary : '',
       });
-      if (result.summaryPending) timer = setTimeout(() => void openAgent().catch(() => {}), 1800);
     };
     if (agentId) {
       void openAgent().catch(() => {});

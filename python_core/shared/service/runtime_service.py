@@ -3507,7 +3507,7 @@ class RuntimeService:
             return {}
         session = self._load_session_or_raise()
         if not session.k_user_base64:
-            return {}
+            return {} if seal else {"summaryPending": True}
         try:
             meta = self.client_remote.get_conversation_meta(
                 base_url=session.server_base_url, access_token=session.access_token,
@@ -3573,6 +3573,8 @@ class RuntimeService:
                     result["summaryPending"] = True
             except RuntimeErrorResponse as exc:
                 if exc.status_code != 409:
+                    if scoped and (exc.status_code == 429 or exc.status_code >= 500):
+                        return {"summaryPending": True}
                     return {}
                 result["summaryPending"] = scoped
             return result

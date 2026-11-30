@@ -46,5 +46,5 @@ def test_protected_wait_notification_uses_current_bound_agent(phase):
     assert service.protected_wait_notification(request, seal=False) == {}
     meta["bound_agent_id"] = "agent"
     session.k_user_base64 = None
-    assert service.protected_wait_notification(request, seal=False) == {}
+    assert service.protected_wait_notification(request, seal=False) == {"summaryPending": True}
     assert service.protected_wait_notification({**binding, "notification": notification}, seal=True) == {}

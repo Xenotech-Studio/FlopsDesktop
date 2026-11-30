@@ -339,7 +339,7 @@ async function cleanupWait(path, payload, context) {
     } catch (_) {}
   }
 }
-const { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification } = require('./externalWaitNotificationCrypto');
+const { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification, wakeAgentWaitNotification } = require('./externalWaitNotificationCrypto');
 async function waitNotificationPolicy(context, auth) {
   if (!auth.base || !auth.token) return undefined;
   try {
@@ -447,6 +447,7 @@ const externalWaits = createExternalWaitRequests({
     if (parsed.mode === 'frontend') {
       if (body?.mode !== 'frontend' || body.state !== 'active' || !body.wait_id ||
           !body.lease_expires_at || !Number.isFinite(body.heartbeat_interval_ms)) throw new Error('invalid wait receipt');
+      wakeAgentWaitNotification(context, body.wait_id, 'registered', parsed.requestId, payload);
       return { ok: true, waitId: body.wait_id, leaseExpiresAt: body.lease_expires_at,
         heartbeatIntervalMs: body.heartbeat_interval_ms, notificationPolicy };
     }
@@ -474,6 +475,7 @@ const externalWaits = createExternalWaitRequests({
     if (!reply.ok) return reply;
     const body = reply.body;
     if (body?.wait_id !== waitId) return { ok: false };
+    if (operation === 'complete') wakeAgentWaitNotification(context, waitId, 'terminal', waitId, bodyPayload);
     return { ok: true, leaseExpiresAt: body.lease_expires_at, state: body.state,
       resultBody: body.result_body, idempotent: body.idempotent };
   },

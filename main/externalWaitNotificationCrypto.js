@@ -41,4 +41,34 @@ async function sealAgentWaitNotification(conversationId, agentId, origin, phase,
   return typeof reply?.ciphertext === 'string' ? reply.ciphertext : undefined;
 }
 
-module.exports = { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification };
+const pendingAgentReceipts = new Set();
+
+function wakeAgentWaitNotification(context, waitId, phase, id, fields) {
+  const agentId = fields.notification_agent_id;
+  const ciphertext = fields.notification_agent_ciphertext;
+  if (!agentId || !ciphertext) return;
+  const job = JSON.stringify([context.conversationId, waitId, phase]);
+  if (pendingAgentReceipts.has(job)) return;
+  pendingAgentReceipts.add(job);
+  const body = JSON.stringify({
+    conversationId: context.conversationId, agentId, origin: context.origin,
+    phase, id, ciphertext, waitId,
+  });
+  const advance = async () => {
+    try {
+      const reply = await requestRuntime('/core/chat/wait_notification/open', {
+        method: 'POST', timeoutMs: 20000, body,
+      });
+      if (reply?.summaryPending) {
+        setTimeout(advance, 1800).unref();
+        return;
+      }
+    } catch (_) {
+      // A later card mount can resume the durable job after Core reconnects.
+    }
+    pendingAgentReceipts.delete(job);
+  };
+  void advance();
+}
+
+module.exports = { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification, wakeAgentWaitNotification };
