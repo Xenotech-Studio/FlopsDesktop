@@ -148,6 +148,51 @@ def test_provider_outages_do_not_poison_other_agents(monkeypatch, google_availab
         proxy.close()
 
 
+@pytest.mark.parametrize("observations, expected", [
+    ([(0, 0, None)], ("unverified", "probe_stale", 0, 0)),
+    ([(0, 120, None)], ("available", "probe_passed", 120, 0)),
+    ([(0, 0, "tls_failed")], ("unverified", "alternate_unverified", 0, 0)),
+    ([(0, 0, None), (1, 120, None)], ("available", "probe_passed", 120, 1)),
+    ([(1, 0, None), (0, 120, "tls_failed")], ("unverified", "probe_stale", 0, 1)),
+    ([(1, 1, "tls_failed"), (0, 120, "connect_failed")], ("unavailable", "connect_failed", 120, 0)),
+])
+def test_agy_status_aggregates_current_session_observations(monkeypatch, observations, expected):
+    from python_core.executor import member_proxy
+
+    class Clock:
+        now = 0
+
+        @classmethod
+        def monotonic(cls):
+            return cls.now
+
+        @classmethod
+        def time(cls):
+            return 1000 + cls.now
+
+    monkeypatch.setattr(member_proxy, "time", Clock)
+    targets = member_proxy.PROBE_TARGETS["agy"]
+    session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
+                              server_base_url="https://relay.example")
+    proxy = MemberProxy(lambda: session, port=0)
+    try:
+        old_identity = member_proxy._session_key(session)
+        session.access_token = "synthetic-rotated"
+        identity = member_proxy._session_key(session)
+        for index, observed, reason in observations:
+            Clock.now = observed
+            proxy._observe(identity, "probe", reason, targets[index])
+        Clock.now = 121
+        # A delayed write from the old session cannot replace current observations.
+        proxy._observe(old_identity, "tunnel", "revoked", targets[0])
+        state, reason, checked_at, index = expected
+        assert proxy.probe_status("agy") == {
+            "state": state, "reason": reason, "checked_at": 1000 + checked_at, "target": targets[index],
+        }
+    finally:
+        proxy.close()
+
+
 def test_lock_wait_and_network_share_deadline_and_release_pending_connect(monkeypatch):
     from websockets.exceptions import ConnectionClosed
     from python_core.executor import member_proxy

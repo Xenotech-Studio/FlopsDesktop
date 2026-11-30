@@ -281,6 +281,8 @@ class MemberProxy:
             return max(failures, key=lambda status: (status["state"] == "unverified", status["checked_at"]))
         if not reuse_only and failures:
             latest = max(failures, key=lambda status: status["checked_at"])
+            if all(status["reason"] == "probe_stale" for status in failures):
+                return latest
             return self._status("unverified", "alternate_unverified", latest["checked_at"], latest["target"])
         return None
 
