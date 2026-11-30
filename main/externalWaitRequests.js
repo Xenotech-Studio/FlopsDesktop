@@ -73,7 +73,7 @@ function pageReason(result) {
   if (result && result.error === 'unsupported_mode') return { reason: 'unsupported_mode' };
   if (result && result.error === 'invalid_params') return { reason: 'invalid_params', ...(result.field ? { field: String(result.field) } : {}) };
   if (result && result.error === 'request_conflict') return { reason: 'request_conflict' };
-  if (result && ['not_active', 'already_terminal', 'not_found'].includes(result.error)) return { reason: result.error };
+  if (result && ['not_active', 'already_terminal', 'not_found', 'cancelled'].includes(result.error)) return { reason: result.error };
   if (result && result.error === 'too_frequent') return { reason: 'too_frequent', retryAfterMs: result.retryAfterMs };
   return { reason: 'unavailable' };
 }
@@ -151,7 +151,7 @@ function createExternalWaitRequests({ notify, isCurrent, authorize, update, revo
       return;
     }
     if (e.parsed.mode === 'frontend') {
-      frontend.set(result.waitId, { context: e.context, busy: false, notificationAllowed: e.parsed.notification !== undefined });
+      frontend.set(result.waitId, { context: e.context, busy: false, notificationAllowed: e.parsed.notification !== undefined, notificationPolicy: result.notificationPolicy });
       finish(e, { success: true, mode: 'frontend', waitId: result.waitId, leaseExpiresAt: result.leaseExpiresAt,
         heartbeatIntervalMs: result.heartbeatIntervalMs });
       return;
@@ -204,7 +204,7 @@ function createExternalWaitRequests({ notify, isCurrent, authorize, update, revo
         catch (error) { return { success: false, reason: 'invalid_params', field: error.field }; }
       }
       const reply = await update(p.waitId, operation, operation === 'heartbeat'
-        ? { progress } : { completion_id: completionId, outcome, summary, result, ...(notification === undefined ? {} : { notification }) });
+        ? { progress } : { completion_id: completionId, outcome, summary, result, ...(notification === undefined ? {} : { notification }) }, binding);
       if (!reply.ok) return { success: false, ...pageReason(reply) };
       if (operation === 'heartbeat') return { success: true, waitId: p.waitId, leaseExpiresAt: reply.leaseExpiresAt };
       return { success: true, waitId: p.waitId, state: reply.state, resultBody: reply.resultBody, idempotent: reply.idempotent };

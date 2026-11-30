@@ -21,6 +21,15 @@ if (!REAL_CORE) {
   require('../main/businessNetwork').businessFetch = (url, options) => fetch(url, options);
   require('../main/cobrowserProxy').setAuth = async () => ({ ok: true });
 }
+const probeKey = process.env.FLOPS_PROBE_SYNTHETIC_WAIT_KEY;
+if (probeKey && !REAL_CORE) {
+  require('../bridge/runtimeClient').requestRuntime = async (route, options) => {
+    assert.equal(route, '/core/chat/kconv');
+    const { conversation_id } = JSON.parse(options.body);
+    assert.equal(conversation_id, process.env.FLOPS_PROBE_CONVERSATION);
+    return { conversation_id, k_conv_b64: probeKey };
+  };
+}
 const browser = require('../main/browserView');
 const stage = label => { if (process.env.FLOPS_PROBE_VERBOSE) console.log('STAGE ' + label); };
 const delay = ms => new Promise(r => setTimeout(r, ms));
@@ -61,6 +70,7 @@ app.whenReady().then(async () => {
       let body = ''; req.on('data', c => { body += c; }); req.on('end', () => {
         stubCalls.push({ url: req.url, auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
         res.setHeader('Content-Type', 'application/json');
+        if (req.method === 'GET' && req.url.endsWith('/meta')) return res.end('{"encrypted":false}');
         if (req.url === '/api/cobrowser/waits/cancel-authorization') {
           stubFrontendActive = false;
           return res.end('{"ok":true}');
@@ -90,6 +100,13 @@ app.whenReady().then(async () => {
   browser.configure({ getMainWindow: () => main, app, appRoot: root });
   browser.registerIpcHandlers(ipcMain);
   ipcMain.on('localSettings:hydrate', event => { event.returnValue = {}; });
+  if (probeKey) {
+    ipcMain.handle('core:chat:getConversationKConv', (event, payload) => {
+      assert.equal(event.sender, main.webContents);
+      assert.equal(payload.conversation_id, conv);
+      return { conversation_id: conv, k_conv_b64: probeKey };
+    });
+  }
   // Capability probes in bridge/preload.js are synchronous; answer them so no window can stall.
   for (const ch of ['native-scroll:available', 'scroll-perf:available']) ipcMain.on(ch, event => { event.returnValue = false; });
   await main.loadFile(path.join(temp, 'index.html'), { query: { conv } });
@@ -98,6 +115,30 @@ app.whenReady().then(async () => {
   pageServer = http.createServer((_req, res) => { stage('page hit ' + _req.url); res.setHeader('Content-Type', 'text/html'); res.end(PAGE); });
   await new Promise(r => pageServer.listen(0, '127.0.0.1', r));
   const origin = `http://127.0.0.1:${pageServer.address().port}`;
+
+  if (probeKey) {
+    const { sealWaitNotification } = require('../main/externalWaitNotificationCrypto');
+    for (const phase of ['registered', 'terminal']) {
+      const title = '演示加密气泡 ' + phase;
+      const id = 'sealed-' + phase;
+      const ciphertext = await sealWaitNotification(conv, origin, phase, id, { title });
+      const event = { kind: 'external_wait', phase, status: phase === 'registered' ? 'running' : 'succeeded',
+        state: phase === 'registered' ? 'active' : 'succeeded', origin, notification_ciphertext: ciphertext,
+        notification_conversation_id: conv, notification_binding_id: id };
+      const project = async (conversationId, locked) => {
+        await host(`window.__fixture.setReceipt(${JSON.stringify({ event, conversationId, locked })}); 1`);
+      };
+      const shown = () => host(`document.body.textContent.includes(${JSON.stringify(title)})`);
+      await project(conv, false);
+      await until(shown, 'decrypted receipt is visible');
+      await project(conv, true);
+      await until(async () => !(await shown()), 'locked receipt hides the site text');
+      await project('unrelated-conversation', false);
+      assert.equal(await shown(), false);
+    }
+    await host('window.__fixture.setReceipt(null); 1');
+    console.log('PASS encrypted receipt cards show both phases only in the unlocked original conversation');
+  }
 
   const impostor = new BrowserWindow({ show: false, webPreferences: { preload: path.join(root, 'bridge/preload.js'), sandbox: true, contextIsolation: true } });
   for (const ev of ['dom-ready', 'did-finish-load', 'did-fail-load', 'did-stop-loading']) impostor.webContents.on(ev, (...a) => stage('impostor ' + ev + ' ' + JSON.stringify(a.slice(1, 3))));

@@ -151,7 +151,8 @@ test('frontend updates bind to the approved tab, origin, document and session', 
   }
   assert.equal(calls.length, 0);
   assert.equal((await heartbeat(ctx({ conversationId: 'conv-b' }))).success, true);
-  assert.deepEqual(calls[0], ['xw_front', 'heartbeat', { progress: { percent: 42 } }]);
+  assert.deepEqual(calls[0].slice(0, 3), ['xw_front', 'heartbeat', { progress: { percent: 42 } }]);
+  assert.equal(calls[0][3].context.conversationId, 'conv-a');
   f.broker.abort('w1');
   assert.equal((await heartbeat(ctx())).reason, 'forbidden');
 });

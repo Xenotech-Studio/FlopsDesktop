@@ -339,6 +339,27 @@ async function cleanupWait(path, payload, context) {
     } catch (_) {}
   }
 }
+const { sealWaitNotification } = require('./externalWaitNotificationCrypto');
+async function waitNotificationPolicy(context, auth) {
+  if (!auth.base || !auth.token) return undefined;
+  try {
+    const response = await businessFetch(`${auth.base}/api/conversations/${encodeURIComponent(context.conversationId)}/meta`, {
+      headers: { Authorization: `Bearer ${auth.token}` }, redirect: 'error', cache: 'no-store',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return undefined;
+    const { encrypted } = await response.json();
+    return encrypted === true ? 'encrypted' : encrypted === false || encrypted == null ? 'plain' : undefined;
+  } catch (_) { return undefined; }
+}
+async function prepareWaitNotification(context, phase, id, notification, mode) {
+  if (mode === 'plain') return { notification };
+  if (mode !== 'encrypted' || context.session !== waitSession) return {};
+  let ciphertext;
+  try { ciphertext = await sealWaitNotification(context.conversationId, context.origin, phase, id, notification); }
+  catch (_) {}
+  return { notification_encrypted: true, ...(ciphertext ? { notification_ciphertext: ciphertext } : {}) };
+}
 const externalWaits = createExternalWaitRequests({
   notify: (requests) => {
     const wc = getMainWindow()?.webContents;
@@ -358,8 +379,14 @@ const externalWaits = createExternalWaitRequests({
     waitTransports.set(context, auth);
     const payload = { mode: parsed.mode, conversation_id: context.conversationId, origin: context.origin,
       request_id: parsed.requestId, title: '网站任务',
-      lease_seconds: parsed.leaseSeconds, max_duration_seconds: parsed.maxDurationSeconds,
-      ...(parsed.notification === undefined ? {} : { notification: parsed.notification, notification_consent: true }) };
+      lease_seconds: parsed.leaseSeconds, max_duration_seconds: parsed.maxDurationSeconds };
+    let notificationPolicy;
+    if (parsed.notification !== undefined) {
+      notificationPolicy = await waitNotificationPolicy(context, auth);
+      const fields = await prepareWaitNotification(context, 'registered', parsed.requestId, parsed.notification, notificationPolicy);
+      if (!stillPending()) return { ok: false };
+      if (Object.keys(fields).length) Object.assign(payload, fields, { notification_consent: true });
+    }
     let reply;
     try { reply = await postWait('/authorize', payload, auth); }
     catch (error) {
@@ -373,13 +400,27 @@ const externalWaits = createExternalWaitRequests({
       if (body?.mode !== 'frontend' || body.state !== 'active' || !body.wait_id ||
           !body.lease_expires_at || !Number.isFinite(body.heartbeat_interval_ms)) throw new Error('invalid wait receipt');
       return { ok: true, waitId: body.wait_id, leaseExpiresAt: body.lease_expires_at,
-        heartbeatIntervalMs: body.heartbeat_interval_ms };
+        heartbeatIntervalMs: body.heartbeat_interval_ms, notificationPolicy };
     }
     return { ok: true, waitId: body.wait_id, claimCode: body.claim_code, claimExpiresAt: body.claim_expires_at,
       endpoint: `${base}/api/external-waits` };
   },
-  update: async (waitId, operation, payload) => {
-    const reply = await postWait(`/${encodeURIComponent(waitId)}/${operation}`, payload);
+  update: async (waitId, operation, payload, binding) => {
+    const auth = waitTransport();
+    const context = binding.context;
+    const { notification, ...bodyPayload } = payload;
+    if (notification !== undefined) {
+      // Reuse the exact ciphertext for a lost-response retry. Keep only a digest and ciphertext.
+      const normalized = JSON.stringify(Object.entries(notification).sort());
+      const fingerprint = crypto.createHash('sha256').update(JSON.stringify([payload.completion_id, payload.outcome, normalized])).digest('hex');
+      if (binding.notificationRetry?.fingerprint !== fingerprint) {
+        const fields = await prepareWaitNotification(context, 'terminal', waitId, notification, binding.notificationPolicy);
+        if (!Object.hasOwn(fields, 'notification')) binding.notificationRetry = { fingerprint, fields };
+        Object.assign(bodyPayload, fields);
+      } else Object.assign(bodyPayload, binding.notificationRetry.fields);
+    }
+    if (!isWaitDocumentCurrent(context)) return { ok: false, error: 'cancelled' };
+    const reply = await postWait(`/${encodeURIComponent(waitId)}/${operation}`, bodyPayload, auth);
     if (!reply.ok) return reply;
     const body = reply.body;
     if (body?.wait_id !== waitId) return { ok: false };
@@ -6273,7 +6314,7 @@ const WEB_API_JS = (nonce) => `(function () {
       return window.__flopsReferenceBridge[method](waitId, options).catch(function () { return { success: false, reason: 'unavailable' }; });
     } catch (e) { return Promise.resolve({ success: false, reason: 'invalid_params' }); }
   }
-  var api = Object.freeze({ version: 1, waitNotificationVersion: 1, showDocument: showDocument, insertReference: insertReference, waitForTask: waitForTask,
+  var api = Object.freeze({ version: 1, waitNotificationVersion: 1, waitEncryptedNotificationVersion: 1, showDocument: showDocument, insertReference: insertReference, waitForTask: waitForTask,
     heartbeatTask: function (waitId, options) { return reportTask('heartbeatTask', waitId, options); },
     finishTask: function (waitId, options) { return reportTask('finishTask', waitId, options); } });
   try { Object.defineProperty(window, 'flops', { value: api, writable: false, configurable: false, enumerable: false }); }

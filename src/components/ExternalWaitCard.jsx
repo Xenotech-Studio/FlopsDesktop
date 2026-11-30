@@ -77,6 +77,7 @@ export default function ExternalWaitCard({ browser, conversationId, windowId, ac
       {req.notification && (
         <div className="cobrowser-jsdialog-hint" style={{ overflowWrap: 'anywhere' }}>
           <p>允许后，此站点可以在登记和完成时向聊天气泡及 Agent 写短文案，并附上同源链接。</p>
+          {req.mode === 'backend' && <p>加密对话中的后端完成只会显示最小回执。</p>}
           {Object.keys(req.notification).length > 0 && <p>登记回执预览</p>}
           {req.notification.title && <strong>{req.notification.title}</strong>}
           {req.notification.subtitle && <div>{req.notification.subtitle}</div>}
