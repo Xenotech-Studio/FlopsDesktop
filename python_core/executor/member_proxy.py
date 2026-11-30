@@ -74,14 +74,25 @@ def _probe_header(conn, deadline):
     return bytes(header)
 
 
-def _probe_tls(port, host, deadline, *, verify_tls=True, probe_key=None):
+def _probe_tls(port, host, deadline, *, verify_tls=True, probe_key=None, record=None):
     """Authenticate a fixed provider hostname through the normal CONNECT path."""
     authority = f"{host}:443"
     stage = "connect_failed"
+    attempt_id = secrets.token_hex(16)
+    phase_started = time.monotonic()
+
+    def finish(reason):
+        if record is not None:
+            phase = "target_tls" if stage == "tls_failed" else "relay_ready"
+            result = reason or ("passed" if phase == "target_tls" else "ready")
+            record(attempt_id, phase, result, int((time.monotonic() - phase_started) * 1000))
+        return reason
+
     try:
         with socket.create_connection(("127.0.0.1", port), _remaining(deadline)) as conn:
             conn.settimeout(_remaining(deadline))
-            probe_header = f"X-Flops-Probe: {probe_key}\r\n" if probe_key is not None else ""
+            probe_header = (f"X-Flops-Probe: {probe_key}\r\nX-Flops-Probe-Attempt-ID: {attempt_id}\r\n"
+                            if probe_key is not None else "")
             conn.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{probe_header}\r\n".encode("ascii"))
             header = _probe_header(conn, deadline)
             if not re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", header.split(b"\r\n", 1)[0]):
@@ -90,21 +101,23 @@ def _probe_tls(port, host, deadline, *, verify_tls=True, probe_key=None):
                     if name.lower() == b"x-flops-proxy-error":
                         code = value.strip().decode("ascii", errors="replace")
                         if code in TUNNEL_ERRORS or code in LOCAL_CONNECT_ERRORS:
-                            return code
-                return stage
+                            return finish(code)
+                return finish(stage)
+            finish(None)
             if not verify_tls:
                 return None
             stage = "tls_failed"
+            phase_started = time.monotonic()
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.load_default_certs()
             conn.settimeout(_remaining(deadline))
             with context.wrap_socket(conn, server_hostname=host):
                 _remaining(deadline)
-                return None
+                return finish(None)
     except TimeoutError:
-        return "probe_timeout"
+        return finish("probe_timeout")
     except OSError:
-        return stage
+        return finish(stage)
 
 
 def _client_gone(client):
@@ -332,6 +345,14 @@ class MemberProxy:
             return self._status("unavailable", "session_changed", time.time())
         if not self._probe_lock.acquire(timeout=max(0, deadline - time.monotonic())):
             return self._status("unavailable", "probe_timeout", time.time(), source="probe")
+        probe_events = []
+
+        def candidate(host, index, until, **options):
+            if self._diagnostics is not None:
+                options["record"] = lambda attempt, phase, result, elapsed: probe_events.append(
+                    (attempt, index, phase, result, elapsed))
+            return _probe_tls(self.port, host, until, probe_key=self._probe_key, **options)
+
         try:
             if not self.listening:
                 return self._status("unavailable", "listener_unavailable", time.time())
@@ -343,7 +364,7 @@ class MemberProxy:
             if cached is not None and authorize_cached:
                 if cached["state"] == "available":
                     host = cached["target"]
-                    reason = _probe_tls(self.port, host, deadline, verify_tls=False, probe_key=self._probe_key)
+                    reason = candidate(host, targets.index(host) + 1, deadline, verify_tls=False)
                     if identity != _session_key(self._session_loader()):
                         return self._status("unavailable", "session_changed", time.time())
                     if reason is None:
@@ -361,7 +382,7 @@ class MemberProxy:
                 # Give the remaining routes an opportunity within the original budget.
                 remaining = _remaining(deadline)
                 attempt_deadline = min(deadline, time.monotonic() + remaining / (len(targets) - index))
-                reason = _probe_tls(self.port, host, attempt_deadline, probe_key=self._probe_key)
+                reason = candidate(host, index + 1, attempt_deadline)
                 if identity != _session_key(self._session_loader()):
                     return self._status("unavailable", "session_changed", time.time())
                 self._observe(identity, "probe", reason, host)
@@ -372,6 +393,8 @@ class MemberProxy:
             return self._status("unavailable", "probe_timeout", time.time(), source="probe")
         finally:
             self._probe_lock.release()
+            if probe_events:
+                self._diagnostics.submit_probe_events(probe_events)
 
     def _watch_accounts(self):
         previous = None
@@ -533,6 +556,11 @@ class MemberProxy:
             hello = {"type": "hello", "version": 1, "access_token": session.access_token, "host": host, "port": 443}
             if trace is not None:
                 hello["attempt_id"] = trace.trace_id
+            elif internal_probe:
+                attempts = [line.partition(b":")[2].strip() for line in header.split(b"\r\n")[1:]
+                            if line.partition(b":")[0].lower() == b"x-flops-probe-attempt-id"]
+                if len(attempts) == 1 and re.fullmatch(rb"[0-9a-f]{32}", attempts[0]):
+                    hello["attempt_id"] = attempts[0].decode("ascii")
             ws.send(json.dumps(hello, separators=(",", ":")))
             message = _wait_relay_ready(client, ws)
             if message is None:

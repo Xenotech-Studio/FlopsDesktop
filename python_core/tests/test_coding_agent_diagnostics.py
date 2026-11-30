@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import json
 import sqlite3
+import threading
 from contextlib import closing
 
 import pytest
@@ -87,6 +88,49 @@ def test_summary_drops_non_schema_values(tmp_path):
                    ("terminal", "codex", "0123456789abcdef", 1, 1, 1, "launch", marker, None))
     report = journal.summary()
     assert len(report) == 1 and marker not in json.dumps(report)
+
+
+def test_probe_journal_rejects_raw_details_and_keeps_phase_order(tmp_path):
+    journal = DiagnosticJournal(tmp_path / "diagnostics")
+    attempt = "0123456789abcdef" * 2
+    marker = "https://fixture.invalid/?token=synthetic"
+    journal.record_probe_events([
+        (attempt, 1, "relay_ready", "ready", 42),
+        (attempt, 1, "target_tls", marker, 27),
+        (attempt, 1, "target_tls", "tls_failed", 28),
+        (marker, 2, "relay_ready", "upstream_unavailable", 4),
+    ])
+    rows = journal.probe_summary()
+    assert [(row["stage"], row["result"], row["elapsed_ms"]) for row in rows] == [
+        ("relay_ready", "ready", 42), ("target_tls", "tls_failed", 28),
+    ]
+    assert marker not in json.dumps(rows) and journal.summary() == []
+
+
+def test_probe_batches_do_not_wait_for_disk_and_preserve_phase_order(tmp_path, monkeypatch):
+    journal = DiagnosticJournal(tmp_path / "diagnostics")
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    recorded = []
+
+    def store(batch):
+        entered.set()
+        assert release.wait(2)
+        recorded.extend(batch)
+        if len(recorded) == 3:
+            done.set()
+
+    monkeypatch.setattr(journal, "record_probe_events", store)
+    one, two = "1" * 32, "2" * 32
+    first = [(one, 1, "relay_ready", "ready", 10), (one, 1, "target_tls", "tls_failed", 20)]
+    second = [(two, 2, "relay_ready", "upstream_unavailable", 30)]
+    try:
+        journal.submit_probe_events(first)
+        assert entered.wait(1)
+        journal.submit_probe_events(second)
+        assert not recorded
+    finally:
+        release.set()
+    assert done.wait(2) and recorded == first + second
 
 
 def test_private_summary_does_not_touch_active_terminal_or_account(tmp_path):

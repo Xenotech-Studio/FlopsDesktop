@@ -154,7 +154,7 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 显式会员档位在终端关闭按钮旁显示状态。现有终端交换携带脱敏 `bridge` 元数据，可含 `state`、`reason`、`checked_at`、`target`、`source`、`observed_reason` 与单调递增的 `sequence`。目标仅从内置列表取值，原因是固定码。状态更新仅读本地观察，不分析终端内容，也不额外发起 TLS 探测。独立探测、启动预检、终端输入输出仍各走已有入口。
 
-`{"op":"coding_agents.diagnostic_summary"}` 通过同一本机权限边界返回脱敏事件，不交换终端数据、不续租或发起网络请求。Core 在数据目录的 `coding-agent-diagnostics` 保留有界本机记录，分别记录终端启动、预检、退出，以及各业务隧道的授权、CONNECT 和关闭结果。记录仅含固定分类、时间、序列、可用时的退出码和随机短编号。终端用 16 位十六进制编号，业务隧道用 32 位随机 `attempt_id`，随已有 WSS 握手发给支持关联的后端。共享监听的隧道没有终端归属，Core TLS 探针不进入业务隧道记录。`account_status_failed` 指 Flops 会员资格或服务状态读取失败，不能据此判断 Codex 客户端的 `account/read` 调用。读取最多返回 64 条终端事件和 128 条隧道事件，磁盘记录有各自的条数上限。新 Core 只能记录启用后的事件。
+`{"op":"coding_agents.diagnostic_summary"}` 通过同一本机权限边界返回脱敏事件，不交换终端数据、不续租或发起网络请求。Core 在数据目录的 `coding-agent-diagnostics` 保留有界本机记录，分别记录终端启动、预检、退出，以及各业务隧道的授权、CONNECT 和关闭结果。记录仅含固定分类、时间、序列、可用时的退出码和随机短编号。终端用 16 位十六进制编号，业务隧道用 32 位随机 `attempt_id`，随已有 WSS 握手发给支持关联的后端。共享监听的隧道没有终端归属，Core TLS 探针不进入业务隧道记录。每次内部 CONNECT 为该候选生成独立的 32 位十六进制 `attempt_id`，沿用 WSS v1 的可选字段。探针诊断在预检后异步落盘，摘要的 `probe_events` 最多返回 48 条，仅含关联号、候选序号（从 1 起算）、阶段（`relay_ready` 或 `target_tls`）、固定结果和阶段耗时。CONNECT 失败时没有 TLS 阶段。本地与服务端证据以关联号配对，采集先后不作为关联依据。支持关联字段的服务端才可跨端查该编号，旧服务端仍可转发。`account_status_failed` 指 Flops 会员资格或服务状态读取失败，不能据此判断 Codex 客户端的 `account/read` 调用。读取最多返回 64 条终端事件和 128 条隧道事件，磁盘记录有各自的条数上限。新 Core 只能记录启用后的事件。
 
 独立预检示例为 `{"op":"coding_agents.verify_egress","agent_id":"agy","fresh":true}`。Windows 用已有的 `--coding-agent-control` 客户端调用现役 Core。macOS 使用同一私有 Unix 控制协议。受信任的 Desktop 页面也可调用 `window.flopsCore.codingAgents.verifyEgress("agy", true)`。此操作需要运行支持该操作的 Core；要使用 Desktop API 还需配套的 Desktop 构建。旧 Core 会返回 `unknown_op`。
 

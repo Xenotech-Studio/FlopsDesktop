@@ -45,6 +45,8 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
 
     def handler(ws):
         hello = json.loads(ws.recv(timeout=3))
+        # Old v1 relays only consume the original fields.
+        hello.pop("attempt_id", None)
         connects.append(hello["host"])
         ws.send(json.dumps({"type": "ready", "window": WINDOW}))
         if hello["host"] == "business.example":
@@ -375,7 +377,8 @@ def test_temporary_verification_listener_requires_private_capability_and_relay_e
         status = proxy.verify_egress("agy", fresh=True, authorize_cached=True)
         assert status["reason"] == "membership_required"
         assert len(seen) == 1 and seen[0]["host"] == host
-        assert set(seen[0]) == {"type", "version", "access_token", "host", "port"}
+        assert set(seen[0]) == {"type", "version", "access_token", "host", "port", "attempt_id"}
+        assert len(seen[0]["attempt_id"]) == 32
     finally:
         proxy.close()
     assert not proxy.listening
@@ -402,6 +405,7 @@ def test_diagnostics_distinguish_account_read_failure_from_probe_and_business_re
         assert [row["code"] for row in journal.summary()] == ["account_status_failed"]
         assert proxy.verify_egress("claude", fresh=True)["reason"] == "account_status_failed"
         assert len(journal.summary()) == 1 and not seen
+        assert [event["result"] for event in await_probe_rows(journal, 1)] == ["account_status_failed"]
         failed[0] = False
         sock, reply = connect(proxy.port)
         with sock:
@@ -415,6 +419,77 @@ def test_diagnostics_distinguish_account_read_failure_from_probe_and_business_re
         assert "synthetic" not in json.dumps(rows)
     finally:
         proxy.close()
+
+
+def await_probe_rows(journal, count):
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        rows = journal.probe_summary()
+        if len(rows) >= count:
+            return rows
+        time.sleep(0.01)
+    pytest.fail("probe diagnostic batch was not persisted")
+
+
+@pytest.mark.skipif(sys.platform not in ("darwin", "win32"), reason="managed Core")
+def test_codex_precheck_correlates_tls_failure_and_missing_tracker_without_starting_cli(tmp_path, monkeypatch):
+    from python_core.executor import coding_agents, member_proxy
+    from python_core.executor.coding_agent_proxy import AgentProxySettings
+
+    targets = member_proxy.PROBE_TARGETS["codex"]
+    server_evidence = []
+
+    def handler(ws):
+        hello = json.loads(ws.recv(timeout=2))
+        attempt = hello["attempt_id"]
+        if hello["host"] == targets[0]:
+            server_evidence.append((attempt, "tracker_passed"))
+            ws.send(json.dumps({"type": "ready", "window": WINDOW}))
+            assert isinstance(ws.recv(timeout=2), bytes)
+            ws.send(b"\x01\x00\x00\x00\x01not a TLS record")
+        else:
+            assert hello["host"] == targets[1]
+            server_evidence.append((attempt, "tracker_missing"))
+            ws.send(json.dumps({"type": "error", "code": "upstream_unavailable",
+                                "detail": "https://private.example/192.0.2.1?token=synthetic"}))
+
+    with serve(handler, "127.0.0.1", 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        session = SimpleNamespace(user_id="synthetic-user", access_token="synthetic-token", device_id="fixture",
+                                  server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+        monkeypatch.setattr(coding_agents.CodingAgents, "_bridge_support", lambda *_: (None, None))
+        monkeypatch.setattr(coding_agents, "member_status", lambda _: (True, True))
+        monkeypatch.setitem(coding_agents.PROBES, "codex", (pytest.fail, lambda: "fixture-executable"))
+        monkeypatch.setattr(coding_agents, "AgentTerminal", pytest.fail)
+        service = coding_agents.CodingAgents(lambda: [], lambda: session, diagnostics_dir=tmp_path / "diagnostics")
+        service.settings = AgentProxySettings(tmp_path)
+        settings = service.settings
+        settings.save("codex", "member", None, settings.read("codex").revision)
+        req = {"op": "coding_agents.login_start_agent", "agent_id": "codex",
+               "login_id": "00000000-0000-4000-8000-000000000000"}
+        try:
+            assert service.handle(req)["error"] == "bridge_probe_failed"
+            assert service._agy_login is None
+            await_probe_rows(service.diagnostics, 3)
+            summary = service.handle({"op": "coding_agents.diagnostic_summary"})
+            rows = summary["probe_events"]
+            assert [(r["candidate"], r["stage"], r["result"]) for r in rows] == [
+                (1, "relay_ready", "ready"), (1, "target_tls", "tls_failed"),
+                (2, "relay_ready", "upstream_unavailable"),
+            ]
+            assert rows[0]["attempt_id"] == rows[1]["attempt_id"] != rows[2]["attempt_id"]
+            # Collector order is independent of the observed candidate and phase order.
+            remote = dict(reversed(server_evidence))
+            assert [remote[row["attempt_id"]] for row in (rows[1], rows[2])] == ["tracker_passed", "tracker_missing"]
+            assert {row["kind"] for row in summary["events"]} == {"terminal"}
+            assert all(set(row) == {"attempt_id", "candidate", "stage", "result", "elapsed_ms"} for row in rows)
+            assert not any(marker in json.dumps(summary) for marker in (*targets, "192.0.2.1", "synthetic"))
+        finally:
+            service.close()
+            server.shutdown()
+            thread.join(timeout=2)
 
 
 def test_validation_and_port_ownership():

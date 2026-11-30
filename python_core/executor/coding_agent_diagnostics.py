@@ -107,6 +107,18 @@ class TerminalDiagnostics:
 
 _CODES = frozenset(event.value for event in TerminalEvent)
 _AGENTS = frozenset(("agy", "claude", "codex", "cursor"))
+_RELAY_PROBE_RESULTS = frozenset(code for stage, code in _CODES if stage == "tunnel") - {
+    "connect_ready", "closed",
+} | {"ready", "probe_timeout"}
+
+
+def _valid_probe_event(row):
+    attempt, candidate, phase, result, elapsed = row
+    return (isinstance(attempt, str) and re.fullmatch(r"[0-9a-f]{32}", attempt)
+            and type(candidate) is int and candidate in (1, 2)
+            and (phase == "relay_ready" and result in _RELAY_PROBE_RESULTS
+                 or phase == "target_tls" and result in ("passed", "tls_failed", "probe_timeout"))
+            and type(elapsed) is int and elapsed >= 0)
 
 
 class DiagnosticJournal:
@@ -115,6 +127,9 @@ class DiagnosticJournal:
     def __init__(self, directory):
         self._directory = directory
         self._file = directory / "events.sqlite3"
+        self._probe_lock = threading.Lock()
+        self._probe_batches = deque()
+        self._probe_writer_running = False
 
     def trace(self, kind, agent=None):
         if (kind == "terminal" and agent not in _AGENTS) or (kind == "tunnel" and agent is not None):
@@ -139,6 +154,56 @@ class DiagnosticJournal:
         except (OSError, sqlite3.Error):
             # Local diagnostics must not prevent launch, transport, or cleanup.
             pass
+
+    def submit_probe_events(self, events):
+        """Keep disk waits outside the caller's preflight deadline."""
+        with self._probe_lock:
+            if len(self._probe_batches) >= 16:
+                return
+            self._probe_batches.append(events)
+            if not self._probe_writer_running:
+                self._probe_writer_running = True
+                try:
+                    threading.Thread(target=self._flush_probe_events, daemon=True, name="member-probe-journal").start()
+                except RuntimeError:
+                    self._probe_writer_running = False
+                    self._probe_batches.clear()
+
+    def _flush_probe_events(self):
+        while True:
+            with self._probe_lock:
+                if not self._probe_batches:
+                    self._probe_writer_running = False
+                    return
+                batch = self._probe_batches.popleft()
+            self.record_probe_events(batch)
+
+    def record_probe_events(self, events):
+        rows = [row for row in events if _valid_probe_event(row)]
+        if not rows:
+            return
+        try:
+            self._directory.mkdir(mode=0o700, exist_ok=True)
+            with closing(sqlite3.connect(self._file, timeout=0.05)) as db, db:
+                db.execute("""CREATE TABLE IF NOT EXISTS probe_events (
+                    attempt_id TEXT, candidate INTEGER, stage TEXT, result TEXT, elapsed_ms INTEGER)""")
+                db.executemany("INSERT INTO probe_events VALUES (?, ?, ?, ?, ?)", rows)
+                db.execute("""DELETE FROM probe_events WHERE rowid < COALESCE(
+                    (SELECT rowid FROM probe_events ORDER BY rowid DESC LIMIT 1 OFFSET 127), 0)""")
+        except (OSError, sqlite3.Error):
+            pass
+
+    def probe_summary(self):
+        if not self._file.is_file():
+            return []
+        try:
+            with closing(sqlite3.connect(self._file.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
+                rows = db.execute("""SELECT attempt_id, candidate, stage, result, elapsed_ms
+                    FROM probe_events ORDER BY rowid DESC LIMIT 48""").fetchall()
+        except (OSError, sqlite3.Error):
+            return []
+        fields = ("attempt_id", "candidate", "stage", "result", "elapsed_ms")
+        return [dict(zip(fields, row)) for row in reversed(rows) if _valid_probe_event(row)]
 
     def summary(self):
         if not self._file.is_file():

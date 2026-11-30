@@ -292,7 +292,9 @@ class CodingAgents:
                     active = self.session_loader()
                     return active if not self._closed and _session_key(active) == identity else None
 
-                temporary = listener = MemberProxy(pinned_session, port=0, direct_relay=True, probe_agent=agent)
+                options = {"diagnostics": self.diagnostics} if self.diagnostics is not None else {}
+                temporary = listener = MemberProxy(pinned_session, port=0, direct_relay=True, probe_agent=agent,
+                                                   **options)
             status = listener.verify_egress(agent, deadline=deadline, fresh=fresh,
                                             authorize_cached=True, expected_identity=identity)
             if self._closed or identity != _session_key(self.session_loader()):
@@ -648,7 +650,13 @@ class CodingAgents:
         if op == "coding_agents.diagnostic_summary":
             if req.keys() - {"op", "v"}:
                 raise AgentConfigError("bad_request", "Unexpected diagnostic request field.")
-            return {"events": self.diagnostics.summary() if self.diagnostics is not None else []}
+            if self.diagnostics is None:
+                return {"events": []}
+            result = {"events": self.diagnostics.summary()}
+            probe_events = self.diagnostics.probe_summary()
+            if probe_events:
+                result["probe_events"] = probe_events
+            return result
         agent = req.get("agent_id")
         if not isinstance(agent, str) or agent not in AGENTS:
             raise AgentConfigError("unknown_agent", "Unknown coding agent.")
