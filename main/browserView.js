@@ -339,7 +339,7 @@ async function cleanupWait(path, payload, context) {
     } catch (_) {}
   }
 }
-const { canSealWaitNotification, sealWaitNotification } = require('./externalWaitNotificationCrypto');
+const { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification } = require('./externalWaitNotificationCrypto');
 async function waitNotificationPolicy(context, auth) {
   if (!auth.base || !auth.token) return undefined;
   try {
@@ -361,7 +361,7 @@ async function waitNotificationPolicy(context, auth) {
     }
     if (bound == null || bound === '') return 'plain';
     if (agent?.agent_id !== bound) return undefined;
-    if (agent.encrypted === true) return 'protected-agent';
+    if (agent.encrypted === true && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(bound)) return 'protected-agent:' + bound;
     // A missing record and an unencrypted profile both omit encrypted.
     if (agent.encrypted === false ||
         (agent.encrypted === undefined && (agent.display_name || agent.call_name))) return 'plain';
@@ -370,8 +370,17 @@ async function waitNotificationPolicy(context, auth) {
 }
 async function prepareWaitNotification(context, phase, id, notification, mode) {
   if (mode === 'plain') return { notification };
-  if (mode !== 'encrypted' || context.session !== waitSession) return {};
+  if (context.session !== waitSession) return {};
   try {
+    if (mode?.startsWith('protected-agent:')) {
+      const agentId = mode.slice('protected-agent:'.length);
+      const ciphertext = await sealAgentWaitNotification(context.conversationId, agentId, context.origin, phase, id, notification);
+      if (!ciphertext) return {};
+      return Object.keys(notification).length
+        ? { notification_agent_id: agentId, notification_agent_ciphertext: ciphertext }
+        : { notification_agent_id: agentId };
+    }
+    if (mode !== 'encrypted') return {};
     if (!Object.keys(notification).length) {
       return await canSealWaitNotification(context.conversationId) ? { notification_encrypted: true } : {};
     }
@@ -382,6 +391,10 @@ async function prepareWaitNotification(context, phase, id, notification, mode) {
 const externalWaits = createExternalWaitRequests({
   previewNotification: async context => {
     const policy = await waitNotificationPolicy(context, waitTransport());
+    if (policy?.startsWith('protected-agent:')) {
+      const fields = await prepareWaitNotification(context, 'registered', 'probe', {}, policy);
+      return fields.notification_agent_id ? policy : 'protected-agent-unavailable';
+    }
     if (policy !== 'encrypted') return policy;
     try {
       if (context.session === waitSession && await canSealWaitNotification(context.conversationId)) return policy;

@@ -3490,6 +3490,60 @@ class RuntimeService:
             "k_conv_b64": k_conv_b64,
         }
 
+    def protected_wait_notification(self, payload: Dict[str, Any], *, seal: bool) -> Dict[str, Any]:
+        """Seal or open a receipt using the current bound Agent key inside Core."""
+        import hmac
+
+        from ...client.srp_client import _aes_gcm_decrypt, _aes_gcm_encrypt, derive_kagent_from_blob
+
+        cid = payload.get("conversationId")
+        aid = payload.get("agentId")
+        origin = payload.get("origin")
+        phase = payload.get("phase")
+        binding_id = payload.get("id")
+        if not all(isinstance(value, str) and value for value in (cid, aid, origin, binding_id)):
+            return {}
+        if phase not in ("registered", "terminal"):
+            return {}
+        session = self._load_session_or_raise()
+        if not session.k_user_base64:
+            return {}
+        try:
+            meta = self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url, access_token=session.access_token,
+                device_id=session.device_id, conversation_id=cid,
+            )
+            profile = meta.get("agent_profile")
+            if (meta.get("id") != cid or meta.get("encrypted") is not False or meta.get("locked_reason")
+                    or meta.get("bound_agent_id") != aid or not isinstance(profile, dict)
+                    or profile.get("agent_id") != aid or profile.get("encrypted") is not True):
+                return {}
+            blob = profile.get("k_agent_blob")
+            if not isinstance(blob, str) or not blob:
+                return {}
+            agent_key = derive_kagent_from_blob(blob, base64.b64decode(session.k_user_base64))
+            key = hmac.digest(agent_key, b"flops:external-wait:agent-notification:v1", "sha256")
+            binding = {"conversationId": cid, "agentId": aid, "origin": origin, "phase": phase, "id": binding_id}
+            if seal:
+                notification = payload.get("notification")
+                if not isinstance(notification, dict):
+                    return {}
+                raw = json.dumps({**binding, "notification": notification}, ensure_ascii=False).encode("utf-8")
+                return {"ciphertext": base64.b64encode(_aes_gcm_encrypt(raw, key)).decode("ascii")}
+            ciphertext = payload.get("ciphertext")
+            if not isinstance(ciphertext, str) or len(ciphertext) > 14_000:
+                return {}
+            envelope = json.loads(_aes_gcm_decrypt(base64.b64decode(ciphertext, validate=True), key))
+            if not isinstance(envelope, dict) or any(envelope.get(field) != value for field, value in binding.items()):
+                return {}
+            notification = envelope.get("notification")
+            if not isinstance(notification, dict):
+                return {}
+            return {"notification": {field: notification[field] for field in ("title", "subtitle", "url")
+                                     if isinstance(notification.get(field), str)}}
+        except Exception:
+            return {}
+
     def get_executor_config(self) -> Dict[str, Any]:
         config = self.config_store.load()
         return {"ok": True, "config": config}

@@ -33,4 +33,12 @@ async function sealWaitNotification(conversationId, origin, phase, id, notificat
   }
 }
 
-module.exports = { canSealWaitNotification, sealWaitNotification };
+async function sealAgentWaitNotification(conversationId, agentId, origin, phase, id, notification) {
+  const reply = await requestRuntime('/core/chat/wait_notification/seal', {
+    method: 'POST', timeoutMs: 5000,
+    body: JSON.stringify({ conversationId, agentId, origin, phase, id, notification }),
+  });
+  return typeof reply?.ciphertext === 'string' ? reply.ciphertext : undefined;
+}
+
+module.exports = { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification };

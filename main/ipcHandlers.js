@@ -60,7 +60,7 @@ function registerIpcHandlers(opts) {
     const win = getMainWindow();
     return Boolean(win && event.sender === win.webContents && event.senderFrame === event.sender.mainFrame);
   };
-  const trustedCodingAgentPage = event => {
+  const trustedAppPage = event => {
     if (!trustedMainFrame(event)) return false;
     try {
       const sender = new URL(event.senderFrame.url);
@@ -77,13 +77,13 @@ function registerIpcHandlers(opts) {
     request: codingAgentRequest, getHost: getMainWindow,
   });
   ipcMain.handle("core:coding-agents:control", (event, payload) => {
-    if (!trustedCodingAgentPage(event) || payload?.op?.startsWith?.("coding_agents.login_")) {
+    if (!trustedAppPage(event) || payload?.op?.startsWith?.("coding_agents.login_")) {
       return { ok: false, error: "forbidden" };
     }
     return codingAgentRequest(payload);
   });
   ipcMain.handle("core:coding-agents:login", (event, action, payload) =>
-    trustedCodingAgentPage(event) ? agyLogin(action, payload) : { ok: false, error: "forbidden" });
+    trustedAppPage(event) ? agyLogin(action, payload) : { ok: false, error: "forbidden" });
 
   ipcMain.handle("core:ports:control", (event, payload) => {
     if (!trustedMainFrame(event)) return { ok: false, error: "forbidden" };
@@ -772,6 +772,13 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     }),
   );
+  ipcMain.handle("core:chat:openAgentWaitNotification", async (event, payload) => {
+    if (!trustedAppPage(event)) return {};
+    return requestRuntimeWithAutoStart("/core/chat/wait_notification/open", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  });
   ipcMain.handle("core:chat:getConversationKConv", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/chat/kconv", {
       method: "POST",

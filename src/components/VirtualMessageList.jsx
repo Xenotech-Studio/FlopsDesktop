@@ -854,11 +854,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         if (!tmsg || tmsg.role !== 'task_event') return null;
         const messageId = tmsg._msg_id;
         const onReprocess =
-          messageId && typeof requestReprocess === 'function' ? () => requestReprocess(messageId) : undefined;
+          !tmsg.task_event?.notification_agent_ciphertext && messageId && typeof requestReprocess === 'function' ? () => requestReprocess(messageId) : undefined;
         return (
           <TaskEventCard
             conversationId={conversationId}
             conversationLocked={Boolean(conversation?.locked_reason || conversation?.lockedReason)}
+            boundAgentId={conversation?.bound_agent_id}
             taskEvent={tmsg.task_event}
             content={tmsg.content}
             variant="trigger"

@@ -83,6 +83,12 @@ function TaskEventField({ label, value, mono }) {
   );
 }
 
+function waitNotificationDisplay({ title, subtitle, url }) {
+  const text = (value, limit) => typeof value === 'string'
+    ? [...value.replace(/[\p{Cc}\p{Cf}]/gu, '').trim()].slice(0, limit).join('') : '';
+  return { title: text(title, 120), subtitle: text(subtitle, 240), url };
+}
+
 function openWaitNotification(ciphertext, conversationId, origin, phase, id, key) {
   if (!key || typeof ciphertext !== 'string' || ciphertext.length > 14_000) return null;
   try {
@@ -90,10 +96,7 @@ function openWaitNotification(ciphertext, conversationId, origin, phase, id, key
     const envelope = JSON.parse(new TextDecoder().decode(plain));
     if (envelope.conversationId !== conversationId || envelope.origin !== origin ||
         envelope.phase !== phase || envelope.id !== id || !envelope.notification) return null;
-    const { title, subtitle, url } = envelope.notification;
-    const text = (value, limit) => typeof value === 'string'
-      ? [...value.replace(/[\p{Cc}\p{Cf}]/gu, '').trim()].slice(0, limit).join('') : '';
-    return { title: text(title, 120), subtitle: text(subtitle, 240), url };
+    return waitNotificationDisplay(envelope.notification);
   } catch (_) {
     return null;
   }
@@ -125,6 +128,7 @@ export default function TaskEventCard({
   taskEvent,
   conversationId,
   conversationLocked = false,
+  boundAgentId,
   content,
   onReprocess,
   reprocessDisabled,
@@ -147,26 +151,34 @@ export default function TaskEventCard({
   const isWechat = kind === 'wechat_message';
   // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。
   const isExternalWait = kind === 'external_wait';
+  const agentId = ev.notification_agent_id;
   const sealed = isExternalWait && !conversationLocked && conversationId &&
-    ev.notification_conversation_id === conversationId && ev.notification_ciphertext;
+    ev.notification_conversation_id === conversationId &&
+    (agentId ? boundAgentId === agentId && ev.notification_agent_ciphertext : ev.notification_ciphertext);
   const [opened, setOpened] = useState(null);
   useEffect(() => {
     setOpened(null);
     if (!sealed) return undefined;
     let current = true;
-    void window.flopsCore?.getConversationKConv?.({ conversation_id: conversationId }).then(result => {
-      if (!current || result?.conversation_id !== conversationId || !result.k_conv_b64) return;
-      const key = base64ToBytes(result.k_conv_b64);
-      try {
-        const value = openWaitNotification(sealed, conversationId, ev.origin, ev.phase, ev.notification_binding_id, key);
-        if (value) setOpened({ sealed, conversationId, origin: ev.origin, phase: ev.phase, id: ev.notification_binding_id, value });
-      } finally { key.fill(0); }
+    const { origin, phase, notification_binding_id: id } = ev;
+    const open = agentId
+      ? window.flopsCore?.openAgentWaitNotification?.({ conversationId, agentId, origin, phase, id, ciphertext: sealed })
+          .then(result => result?.notification && waitNotificationDisplay(result.notification))
+      : window.flopsCore?.getConversationKConv?.({ conversation_id: conversationId }).then(result => {
+        if (!current || result?.conversation_id !== conversationId || !result.k_conv_b64) return;
+        const key = base64ToBytes(result.k_conv_b64);
+        try {
+          return openWaitNotification(sealed, conversationId, origin, phase, id, key);
+        } finally { key.fill(0); }
+      });
+    void open?.then(value => {
+      if (current && value) setOpened({ sealed, conversationId, agentId, origin, phase, id, value });
     }).catch(() => {});
     return () => { current = false; };
-  }, [sealed, conversationId, ev.origin, ev.phase, ev.notification_binding_id]);
-  const decrypted = sealed && opened?.sealed === sealed && opened.conversationId === conversationId &&
+  }, [sealed, conversationId, agentId, ev.origin, ev.phase, ev.notification_binding_id]);
+  const decrypted = sealed && opened?.sealed === sealed && opened.conversationId === conversationId && opened.agentId === agentId &&
     opened.origin === ev.origin && opened.phase === ev.phase && opened.id === ev.notification_binding_id ? opened.value : null;
-  const notification = ev.notification_ciphertext ? decrypted :
+  const notification = (ev.notification_ciphertext || ev.notification_agent_ciphertext) ? decrypted :
     isExternalWait && ev.notification && typeof ev.notification === 'object' ? ev.notification : null;
   const notificationTitle = typeof notification?.title === 'string' ? notification.title : '';
   const notificationSubtitle = typeof notification?.subtitle === 'string' ? notification.subtitle : '';

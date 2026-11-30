@@ -46,7 +46,8 @@ export default function ExternalWaitCard({ browser, conversationId, windowId, ac
   const checking = req?.notificationPolicy === 'checking';
   // A dev renderer may hot-reload before its main process supports this decision.
   const mainNeedsReload = Boolean(req?.notification && !req.notificationPolicy);
-  const custom = req?.notificationPolicy === 'plain' || req?.notificationPolicy === 'encrypted';
+  const protectedAgent = req?.notificationPolicy?.startsWith('protected-agent:');
+  const custom = protectedAgent || req?.notificationPolicy === 'plain' || req?.notificationPolicy === 'encrypted';
   const visible = !!req && !blocked;
   useEscClaim(visible);
   useEffect(() => {
@@ -88,7 +89,11 @@ export default function ExternalWaitCard({ browser, conversationId, windowId, ac
           {req.notificationPolicy === 'encrypted' && <p>{req.mode === 'backend'
             ? '当前对话已加密，支持加密登记文案。网站后端完成时仅显示通用回执。'
             : '当前对话已加密，支持加密登记和完成文案。'}</p>}
-          {req.notificationPolicy === 'protected-agent' && <p>当前对话自身未加密，但绑定了加密 Agent。本次仅显示通用回执。</p>}
+          {protectedAgent && req.notification.agentText && <p>此回执的 Agent 摘要处理尚未启用。</p>}
+          {protectedAgent && <p>{req.mode === 'backend'
+            ? '当前对话绑定了加密 Agent。登记文案将在回执卡内解锁显示。'
+            : '当前对话绑定了加密 Agent。登记和完成文案将在回执卡内解锁显示。'}</p>}
+          {req.notificationPolicy === 'protected-agent-unavailable' && <p>当前对话绑定了加密 Agent，暂无法安全封装网站文案。本次仅显示通用回执。</p>}
           {req.notificationPolicy === 'encrypted-unavailable' && <p>当前对话已加密，暂无法安全封装网站文案。本次仅显示通用回执。</p>}
           {req.notificationPolicy === 'unavailable' && <p>暂无法确认当前对话的保护状态。本次仅显示通用回执。</p>}
           {custom && <>
@@ -96,7 +101,7 @@ export default function ExternalWaitCard({ browser, conversationId, windowId, ac
             {Object.keys(req.notification).length > 0 && <p>登记回执预览</p>}
             {req.notification.title && <strong>{req.notification.title}</strong>}
             {req.notification.subtitle && <div>{req.notification.subtitle}</div>}
-            {req.notification.agentText && <div>给 Agent：{req.notification.agentText}</div>}
+            {!protectedAgent && req.notification.agentText && <div>给 Agent：{req.notification.agentText}</div>}
             {req.notification.url && <div>站点链接：{req.notification.url}</div>}
           </>}
         </div>

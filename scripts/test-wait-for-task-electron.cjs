@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const { createCipheriv, createDecipheriv, randomBytes } = require('node:crypto');
 const { app, BrowserWindow, webContents, ipcMain } = require('electron');
 const root = path.resolve(__dirname, '..');
 const temp = app.commandLine.getSwitchValue('user-data-dir');
@@ -16,6 +17,7 @@ app.setPath('sessionData', temp);
 // requests and proxy auth go through the real businessNetwork / cobrowserProxy code paths.
 // Otherwise there is no Core: business requests go straight to the test server.
 const FRONTEND = process.env.FLOPS_PROBE_MODE === 'frontend';
+const AGENT_RECEIPT = process.env.FLOPS_PROBE_MODE === 'agent-receipt';
 const REAL_CORE = process.env.FLOPS_PROBE_REAL_CORE === '1';
 if (!REAL_CORE) {
   require('../main/businessNetwork').businessFetch = (url, options) => fetch(url, options);
@@ -23,12 +25,34 @@ if (!REAL_CORE) {
 }
 const probeKey = process.env.FLOPS_PROBE_SYNTHETIC_WAIT_KEY;
 let fixtureKeyAvailable = false;
-if (!REAL_CORE && (probeKey || !process.env.FLOPS_PROBE_SERVER)) {
+let policyRunning = false;
+const agentId = 'fixture-agent';
+const agentKey = Buffer.alloc(32, 9);
+function sealFixtureAgentReceipt(payload) {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', agentKey, nonce);
+  return Buffer.concat([nonce, cipher.update(JSON.stringify(payload), 'utf8'), cipher.final(), cipher.getAuthTag()]).toString('base64');
+}
+function openFixtureAgentReceipt({ ciphertext, ...binding }) {
+  const bytes = Buffer.from(ciphertext, 'base64');
+  const decipher = createDecipheriv('aes-256-gcm', agentKey, bytes.subarray(0, 12));
+  decipher.setAuthTag(bytes.subarray(-16));
+  const envelope = JSON.parse(Buffer.concat([decipher.update(bytes.subarray(12, -16)), decipher.final()]).toString());
+  return Object.entries(binding).every(([field, value]) => envelope[field] === value)
+    ? { notification: envelope.notification } : {};
+}
+if (!REAL_CORE && (AGENT_RECEIPT || probeKey || !process.env.FLOPS_PROBE_SERVER)) {
   require('../bridge/runtimeClient').requestRuntime = async (route, options) => {
+    if (route === '/core/chat/wait_notification/seal') {
+      const payload = JSON.parse(options.body);
+      assert.equal(payload.agentId, agentId);
+      return AGENT_RECEIPT || fixtureKeyAvailable ? { ciphertext: sealFixtureAgentReceipt(payload) } : {};
+    }
     assert.equal(route, '/core/chat/kconv');
     const { conversation_id } = JSON.parse(options.body);
     assert.equal(conversation_id, process.env.FLOPS_PROBE_CONVERSATION || 'wait-probe-conv');
-    return { conversation_id, k_conv_b64: probeKey || (fixtureKeyAvailable ? Buffer.alloc(32, 5).toString('base64') : null) };
+    return { conversation_id, k_conv_b64: fixtureKeyAvailable || (!policyRunning && probeKey)
+      ? probeKey || Buffer.alloc(32, 5).toString('base64') : null };
   };
 }
 const browser = require('../main/browserView');
@@ -69,8 +93,8 @@ app.whenReady().then(async () => {
   let stubMeta = { encrypted: false };
   let policyWait;
   let policyCase;
-  const protectedMeta = { encrypted: false, bound_agent_id: 'fixture-agent',
-    agent_profile: { agent_id: 'fixture-agent', encrypted: true } };
+  const protectedMeta = { encrypted: false, bound_agent_id: agentId,
+    agent_profile: { agent_id: agentId, encrypted: true } };
   if (!base) {
     stubServer = http.createServer((req, res) => {
       let body = ''; req.on('data', c => { body += c; }); req.on('end', () => {
@@ -121,6 +145,10 @@ app.whenReady().then(async () => {
       return { conversation_id: conv, k_conv_b64: probeKey };
     });
   }
+  if (stubServer || (AGENT_RECEIPT && !REAL_CORE)) ipcMain.handle('core:chat:openAgentWaitNotification', (event, payload) => {
+    assert.equal(event.sender, main.webContents);
+    return openFixtureAgentReceipt(payload);
+  });
   // Capability probes in bridge/preload.js are synchronous; answer them so no window can stall.
   for (const ch of ['native-scroll:available', 'scroll-perf:available']) ipcMain.on(ch, event => { event.returnValue = false; });
   await main.loadFile(path.join(temp, 'index.html'), { query: { conv } });
@@ -204,6 +232,52 @@ app.whenReady().then(async () => {
   assert.equal((await answer()).reason, 'cancelled');
   await host(`window.__fixture.setTarget({id:${JSON.stringify(wid)},active:true})`);
   console.log('PASS navigation and conversation switch withdraw the request');
+
+  if (AGENT_RECEIPT) {
+    const registration = 'synthetic-electron-agent-registration';
+    const completion = 'synthetic-electron-agent-completion';
+    await press({ mode: 'frontend', requestId: 'protected', notification: { title: registration, agentText: registration } });
+    await card();
+    await click('允许等待并写回执');
+    const receipt = await answer();
+    assert.equal(receipt.success, true);
+    assert.deepEqual(Object.keys(receipt).sort(), ['heartbeatIntervalMs', 'leaseExpiresAt', 'mode', 'requestId', 'success', 'waitId']);
+    const result = await wc.executeJavaScript(`window.flops.finishTask(${JSON.stringify(receipt.waitId)}, {
+      completionId: 'done', outcome: 'succeeded', notification: { title: ${JSON.stringify(completion)}, agentText: ${JSON.stringify(completion)} }
+    })`);
+    assert.equal(result.success, true);
+    const events = await until(async () => {
+      const response = await fetch(`${base}/api/conversations/${encodeURIComponent(conv)}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!response.ok) throw new Error('isolated conversation history HTTP ' + response.status);
+      const history = await response.json();
+      assert.equal(history.id, conv);
+      assert.equal(history.encrypted, false);
+      assert.equal(JSON.stringify(history).includes(registration), false);
+      assert.equal(JSON.stringify(history).includes(completion), false);
+      const receipts = history.messages.map(message => message.task_event).filter(event => event?.wait_id === receipt.waitId);
+      return receipts.length === 2 ? receipts : null;
+    }, 'both server receipts');
+    for (const [phase, title] of [['registered', registration], ['terminal', completion]]) {
+      const event = events.find(candidate => candidate.phase === phase);
+      assert.equal(event.notification_agent_id, agentId);
+      assert.ok(event.notification_agent_ciphertext);
+      const project = (boundAgentId, locked) => host(`window.__fixture.setReceipt(${JSON.stringify({
+        event, conversationId: conv, boundAgentId, locked,
+      })}); 1`);
+      const shown = () => host(`document.body.textContent.includes(${JSON.stringify(title)})`);
+      await project(agentId, false);
+      await until(shown, 'protected receipt displayed');
+      await project(agentId, true);
+      await until(async () => !(await shown()), 'protected receipt hidden');
+      await project('rebound-agent', false);
+      assert.equal(await shown(), false);
+    }
+    console.log('PASS real Electron displayed protected registration and completion from isolated server history');
+    app.quit();
+    return;
+  }
 
   if (FRONTEND) {
     async function registerFrontend(requestId) {
@@ -293,11 +367,13 @@ app.whenReady().then(async () => {
     const plain = { encrypted: false };
     const encrypted = { encrypted: true };
     const capableLabel = '允许等待并写回执';
+    policyRunning = true;
     for (const [name, initial, afterPreview, beforeFinish, keyReady, text, registration, completion] of [
       ['plain', plain, plain, plain, false, '支持网站的自定义', 'clear', 'clear'],
       ['legacy-plain', { id: conv }, { id: conv }, { id: conv }, false, '支持网站的自定义', 'clear', 'clear'],
       ['encrypted', encrypted, encrypted, encrypted, true, '支持加密登记和完成', 'sealed', 'sealed'],
-      ['agent-only', protectedMeta, protectedMeta, protectedMeta, false, '绑定了加密 Agent', 'none', 'none'],
+      ['agent-only', protectedMeta, protectedMeta, protectedMeta, true, '绑定了加密 Agent', 'agent', 'agent'],
+      ['agent-key-missing', protectedMeta, protectedMeta, protectedMeta, false, '暂无法安全封装', 'none', 'none'],
       ['key-missing', encrypted, encrypted, encrypted, false, '暂无法安全封装', 'none', 'none'],
       ['changes-before-approval', plain, protectedMeta, protectedMeta, false, '支持网站的自定义', 'none', 'none'],
       ['changes-before-finish', plain, plain, protectedMeta, false, '支持网站的自定义', 'clear', 'none'],
@@ -308,7 +384,7 @@ app.whenReady().then(async () => {
       await press({ mode: 'frontend', requestId: name, notification: { title: '测试登记文案' } });
       await card();
       await until(() => host(`document.body.textContent.includes(${JSON.stringify(text)})`), 'receipt capability ' + name);
-      const capable = !['agent-only', 'key-missing'].includes(name);
+      const capable = !['agent-key-missing', 'key-missing'].includes(name);
       const beforeApproval = stubCalls.length;
       stubMeta = afterPreview;
       await click(capable ? capableLabel : '允许等待');
@@ -316,17 +392,45 @@ app.whenReady().then(async () => {
       assert.equal(receipt.success, true);
       assert.deepEqual(Object.keys(receipt).sort(), ['heartbeatIntervalMs', 'leaseExpiresAt', 'mode', 'requestId', 'success', 'waitId']);
       const auth = stubCalls.slice(beforeApproval).find(call => call.url.endsWith('/authorize')).body;
-      const fields = body => [Object.hasOwn(body, 'notification'), Object.hasOwn(body, 'notification_ciphertext')];
-      const expected = mode => [mode === 'clear', mode === 'sealed'];
+      const fields = body => ['notification', 'notification_ciphertext', 'notification_agent_ciphertext']
+        .map(field => Object.hasOwn(body, field));
+      const expected = mode => [mode === 'clear', mode === 'sealed', mode === 'agent'];
       assert.deepEqual(fields(auth), expected(registration));
       assert.equal(auth.notification_consent === true, registration !== 'none');
       stubMeta = beforeFinish;
       assert.equal((await wc.executeJavaScript(`window.flops.finishTask(${JSON.stringify(receipt.waitId)}, {
         completionId: 'done', outcome: 'succeeded', notification: { title: '测试完成文案' }
       })`)).success, true);
-      assert.deepEqual(fields(stubCalls.at(-1).body), expected(completion));
+      const completed = stubCalls.at(-1).body;
+      assert.deepEqual(fields(completed), expected(completion));
+      if (name === 'agent-only') {
+        for (const [body, phase, id, title] of [
+          [auth, 'registered', auth.request_id, '测试登记文案'],
+          [completed, 'terminal', receipt.waitId, '测试完成文案'],
+        ]) {
+          assert.equal(body.notification_agent_id, agentId);
+          assert.equal(JSON.stringify(body).includes(title), false);
+          const event = {
+            kind: 'external_wait', origin, phase, state: phase === 'registered' ? 'active' : 'succeeded',
+            notification_agent_id: agentId, notification_agent_ciphertext: body.notification_agent_ciphertext,
+            notification_conversation_id: conv, notification_binding_id: id,
+          };
+          const project = (boundAgentId, locked) => host(`window.__fixture.setReceipt(${JSON.stringify({
+            event, conversationId: conv, boundAgentId, locked,
+          })}); 1`);
+          const shown = () => host(`document.body.textContent.includes(${JSON.stringify(title)})`);
+          await project(agentId, false);
+          await until(shown, 'agent receipt displayed in the original conversation');
+          await project(agentId, true);
+          await until(async () => !(await shown()), 'agent receipt hidden while locked');
+          await project('rebound-agent', false);
+          assert.equal(await shown(), false);
+        }
+        await host('window.__fixture.setReceipt(null); 1');
+      }
     }
     policyCase = null;
+    policyRunning = false;
     stubMeta = plain;
     await cmd('tab.close', { id: policyTab });
     await cmd('tab.activate', { id: wid });

@@ -604,6 +604,12 @@ def build_handler(
                 if path == "/core/chat/kconv":
                     _json_response(self, 200, service.get_conversation_kconv(payload))
                     return
+                if path == "/core/chat/wait_notification/seal":
+                    _json_response(self, 200, service.protected_wait_notification(payload, seal=True))
+                    return
+                if path == "/core/chat/wait_notification/open":
+                    _json_response(self, 200, service.protected_wait_notification(payload, seal=False))
+                    return
                 if path == "/core/chat/subagent_view":
                     _json_response(self, 200, service.get_subagent_view(payload))
                     return

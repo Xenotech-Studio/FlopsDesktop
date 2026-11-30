@@ -13,7 +13,7 @@ function Fixture() {
     <ExternalWaitCard browser={window.flopsCore.browser} conversationId={conversationId} windowId={target.id}
       active={target.active} blocked={false} onBusy={setBusy} />
     {receipt && <TaskEventCard taskEvent={receipt.event} conversationId={receipt.conversationId}
-      conversationLocked={receipt.locked} variant="trigger" />}
+      conversationLocked={receipt.locked} boundAgentId={receipt.boundAgentId} variant="trigger" />}
   </>;
 }
 createRoot(document.getElementById('root')).render(<Fixture />);

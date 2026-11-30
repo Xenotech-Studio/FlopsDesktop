@@ -252,6 +252,7 @@ function ChatConversationMessagesInner({
             <TaskEventCard
               conversationId={panelId}
               conversationLocked={Boolean(conversation?.locked_reason || conversation?.lockedReason)}
+              boundAgentId={conversation?.bound_agent_id}
               taskEvent={block.task_event}
               content={block.content}
               variant="injection"
