@@ -11,6 +11,7 @@ import inspect
 import json
 import math
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
@@ -25,6 +26,42 @@ from .codex_quota import (
 )
 from . import codex_cli
 from .session_metadata import validate_title_payload, save_explicit_title, read_explicit_title
+
+NATIVE_TERMINAL_STATUSES = {"completed", "failed", "interrupted"}
+
+
+def native_terminal_result(sub):
+    evidence = sub.get("native_terminal")
+    if not isinstance(evidence, dict) or evidence.get("version") != 1:
+        return None
+    result = evidence.get("result") or sub.get("completed_result") or {}
+    if (sub.get("status") != "accepted" or sub.get("delivery", {}).get("status") != "accepted"
+            or evidence.get("client_user_message_id") != sub.get("client_user_message_id")
+            or not sub.get("client_user_message_id")
+            or result.get("execution_status") not in NATIVE_TERMINAL_STATUSES
+            or result["execution_status"] != evidence.get("status")
+            or any(not sub.get(field) or result.get(field) != sub[field]
+                   for field in ("session_id", "turn_id", "message_id", "task_id"))):
+        return None
+    return result
+
+
+def confirmed_terminal(sub):
+    if "native_terminal" in sub:
+        return native_terminal_result(sub) is not None
+    result = sub.get("completed_result") or {}
+    # Older controllers also wrote a failure on EOF. It is not native evidence.
+    return bool(result) and not (
+        sub.get("outcome_unconfirmed")
+        or (result.get("terminal_error") or {}).get("message") == "Codex controller connection closed"
+    )
+
+
+def log_terminal(stage, sub):
+    print("[codex_terminal] " + json.dumps({
+        "stage": stage, "session_id": sub.get("session_id"), "turn_id": sub.get("turn_id"),
+        "receipt": sub.get("key"), "task_id": sub.get("task_id"),
+    }), file=sys.stderr)
 
 
 def fingerprint(value: Any) -> str:
@@ -233,7 +270,7 @@ class Owner:
                 self.active = ""
                 return
             tid = str(params.get("turnId") or (params.get("turn") or {}).get("id") or "")
-            if not tid:
+            if not tid or (params.get("threadId") and params["threadId"] != self.sid):
                 return
             turn = self.turn(tid)
             turn["last_output"] = time.monotonic()
@@ -242,11 +279,11 @@ class Owner:
                     self.active = tid
             if method in ("item/started", "item/completed"):
                 item = params.get("item") or {}
-                if item.get("type") == "userMessage" and item.get("clientId"):
+                if params.get("threadId") == self.sid and item.get("type") == "userMessage" and item.get("clientId"):
                     mid = str(item["clientId"])
                     self.items[mid] = {"turn_id": tid, "native_item_id": str(item.get("id") or "")}
                     for sub in list(self.subscribers.values()):
-                        if sub["client_user_message_id"] != mid:
+                        if sub["client_user_message_id"] != mid or sub.get("turn_id") not in (None, tid):
                             continue
                         sub["delivery"]["native_item_id"] = item["id"]
                         if sub["status"] in ("sent", "unknown"):
@@ -263,10 +300,13 @@ class Owner:
                     if sub.get("turn_id") == tid:
                         self.progress(sub, converted, turn)
             if method == "turn/completed":
-                if turn["ended"]:
+                native = params.get("turn") or {}
+                if (turn["ended"] or params.get("threadId") != self.sid
+                        or native.get("id") != tid or native.get("status") not in NATIVE_TERMINAL_STATUSES):
                     return
+                turn.update(status=native["status"], error=native.get("error"), native_terminal=True)
+                self.persist_native_terminal(turn)
                 turn["ended"] = True
-                turn.update(status=params["turn"]["status"], error=params["turn"].get("error"))
                 if self.active == tid:
                     self.active = ""
                 if self.supports_rate_limits_read and not self.closed:
@@ -300,6 +340,29 @@ class Owner:
                 turn["event"].set()
                 self.finish(turn)
 
+    def terminal_evidence(self, sub, turn):
+        return {"version": 1, "client_user_message_id": sub["client_user_message_id"],
+                "status": turn["status"],
+                "result": self.result(sub, turn, native_snapshot=True)}
+
+    def persist_native_terminal(self, turn):
+        subscriptions = [sub for sub in self.subscribers.values()
+                         if sub.get("turn_id") == turn["id"] and sub["status"] == "accepted"]
+        records = {sub["key"]: {**sub, "native_terminal": self.terminal_evidence(sub, turn)}
+                   for sub in subscriptions}
+        if not records:
+            return
+        try:
+            self.manager.ledger.put_many(records)
+        except Exception:
+            turn.pop("native_terminal", None)
+            for sub in subscriptions:
+                log_terminal("native_write_failed", sub)
+            raise
+        for sub in subscriptions:
+            sub["native_terminal"] = records[sub["key"]]["native_terminal"]
+            log_terminal("native_committed", sub)
+
     def progress(self, sub, converted, turn):
         callbacks = self.manager.callbacks.get(sub["task_id"], {})
         text = codex_cli.codex_stream_line_to_chunk(converted, {})
@@ -321,8 +384,12 @@ class Owner:
     def complete_subscription(self, sub, turn):
         if sub.get("completion_persisted"):
             return
-        result = self.result(sub, turn)
+        result = sub.get("completed_result") or self.result(sub, turn)
         sub["completed_result"] = result
+        if "native_terminal" in sub:
+            sub["native_terminal"].pop("result", None)
+        else:
+            sub["outcome_unconfirmed"] = True
         self.manager.ledger.put(sub["key"], sub)
         if sub["background"]:
             sub["completion_persisted"] = self.manager.registry.complete_managed(sub["task_id"], {
@@ -330,9 +397,11 @@ class Owner:
                 "message_ids": list(turn["message_ids"]),
             }, result["exit_code"])
             self.manager.ledger.put(sub["key"], sub)
+            if sub["completion_persisted"]:
+                log_terminal("outbox_committed", sub)
 
-    def result(self, sub, turn):
-        done = turn["event"].is_set()
+    def result(self, sub, turn, *, native_snapshot=False):
+        done = native_snapshot or turn["event"].is_set()
         status = turn["status"] if done else "running"
         result = {"ok": not done or status == "completed", "agent_type": "codex", "codex_control": True,
             "task_id": sub["task_id"], "session_id": self.sid, "turn_id": turn["id"],
@@ -341,7 +410,7 @@ class Owner:
             "background": sub["background"], "cwd": self.cwd, "model": self.model,
             "pid": self.rpc.pid, "executor_via_user_shell": True,
             "note": "消息已送达。" if not done else "本轮执行已结束。"}
-        result.update(read_explicit_title("codex", self.sid))
+        result.update(sub["title_fields"] if native_snapshot else read_explicit_title("codex", self.sid))
         if sub.get("title_fields", {}).get("title_update"):
             result["title_update"] = sub["title_fields"]["title_update"]
         if sub.get("warning"):
@@ -379,11 +448,25 @@ class CodexSessions:
         for sub in self.ledger.all("message:"):
             if recovery_user_id is not None and sub.get("context", {}).get("user_id") != recovery_user_id:
                 continue
+            if not confirmed_terminal(sub):
+                continue
             result = sub.get("completed_result")
+            if not result:
+                result = copy.deepcopy(native_terminal_result(sub))
+                result["delivery"] = dict(sub["delivery"])
+                result["subscription_quota"] = RateLimitTracker().snapshot_after_failure(
+                    error_code="rate_limits_connection_closed",
+                    reason="Codex controller restarted before quota was recorded",
+                    queried_at=now_iso_utc(),
+                )
+                sub["completed_result"] = result
+                sub["native_terminal"].pop("result", None)
+                self.ledger.put(sub["key"], sub)
+                log_terminal("native_recovered", sub)
             if not result or not sub.get("background") or sub.get("completion_persisted"):
                 continue
             context = sub["context"]
-            self.registry.register_managed(task_id=sub["task_id"], pid=0, cancel=lambda: None,
+            self.registry.register_managed(task_id=sub["task_id"], pid=0, cancel=lambda: None, emit_started=False,
                 cwd=result["cwd"], conversation_id=context.get("conversation_id", ""),
                 user_id=context.get("user_id", ""), device_id=context.get("device_id", ""),
                 k_conv_blob=sub["payload"].get("_k_conv_blob") or "",
@@ -394,6 +477,8 @@ class CodexSessions:
             self.ledger.put(sub["key"], sub)
             if not sub["completion_persisted"]:
                 self.recoveries[sub["key"]] = sub
+            else:
+                log_terminal("outbox_recovered", sub)
         self.monitor.start()
 
     def accept(self, owner, sub, tid, evidence):
@@ -404,13 +489,18 @@ class CodexSessions:
             delivery={**sub["delivery"], **evidence, "status": "accepted"})
         if sub.get("completed_result"):
             sub["completed_result"]["delivery"] = dict(sub["delivery"])
-        self.ledger.put(sub["key"], sub)
         if not first:
+            self.ledger.put(sub["key"], sub)
             return turn
         if not turn["ended"]:
             owner.active = tid
         if sub["message_id"] not in turn["message_ids"]:
             turn["message_ids"].append(sub["message_id"])
+        if turn.get("native_terminal"):
+            sub["native_terminal"] = owner.terminal_evidence(sub, turn)
+        self.ledger.put(sub["key"], sub)
+        if sub.get("native_terminal"):
+            log_terminal("native_committed", sub)
         if sub["background"]:
             context, payload = sub["context"], sub["payload"]
             self.registry.register_managed(task_id=sub["task_id"], pid=owner.rpc.pid,
@@ -487,11 +577,11 @@ class CodexSessions:
                         previous.get("status") in ("preparing", "not_delivered")):
                     previous = {}
                 if previous:
-                    if previous.get("completed_result"):
+                    owner = self.owners.get(previous.get("session_id", ""))
+                    if previous.get("completed_result") and (owner is not None or confirmed_terminal(previous)):
                         return {**previous["completed_result"], "deduplicated": True}
                     if previous.get("status") == "rejected":
                         return {**previous["error_result"], "deduplicated": True}
-                    owner = self.owners.get(previous.get("session_id", ""))
                     if previous.get("status") != "accepted" or owner is None:
                         return {**failure(ProtocolError("codex_delivery_unknown",
                             "Prior submission has no confirmed completion; do not resend it", sent=True), mid),
@@ -520,10 +610,13 @@ class CodexSessions:
                         saved = self.ledger.get("session:" + sid)
                         writer_pid = int(saved.get("writer_pid") or 0)
                         if writer_pid and _pid_alive(writer_pid):
+                            log_terminal("writer_refused", {"session_id": sid})
                             raise ProtocolError("codex_owner_unreachable", "Previous writer may still be alive; refusing a second writer")
                         unresolved = [s for s in self.ledger.all("message:") if s.get("session_id") == sid
-                                      and s.get("status") in ("sent", "unknown", "accepted") and not s.get("completed_result")]
+                                      and s.get("status") in ("sent", "unknown", "accepted") and not confirmed_terminal(s)]
                         if unresolved:
+                            for receipt in unresolved:
+                                log_terminal("takeover_refused", receipt)
                             raise ProtocolError("codex_session_outcome_unknown", "Prior session work has no confirmed outcome; refusing automatic takeover")
                     # Preparation cannot submit input. Persist a versioned phase;
                     # the separate sent receipt below is the no-replay boundary.
@@ -677,6 +770,7 @@ class CodexSessions:
                     if sub["completion_persisted"]:
                         self.ledger.put(key, sub)
                         self.recoveries.pop(key)
+                        log_terminal("outbox_recovered", sub)
                 for sid, owner in list(self.owners.items()):
                     with owner.lock:
                         for sub in list(owner.subscribers.values()):

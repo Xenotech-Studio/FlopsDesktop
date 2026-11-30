@@ -42,6 +42,13 @@ class Ledger:
         with self.lock:
             self.db.execute("INSERT OR REPLACE INTO records VALUES (?,?)", (key, json.dumps(value, ensure_ascii=False)))
 
+    def put_many(self, records: dict[str, dict[str, Any]]) -> None:
+        rows = [(key, json.dumps(value, ensure_ascii=False)) for key, value in records.items()]
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            with self.db:
+                self.db.executemany("INSERT OR REPLACE INTO records VALUES (?,?)", rows)
+
     def delete(self, key: str) -> None:
         with self.lock:
             self.db.execute("DELETE FROM records WHERE key=?", (key,))

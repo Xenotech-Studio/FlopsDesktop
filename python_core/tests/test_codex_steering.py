@@ -604,3 +604,141 @@ def test_versioned_preparing_can_recover_after_controller_restart(setup):
         restored.close_idle()
     # Fixture owns the original manager; its ledger has already been closed.
     manager.close_idle = lambda: None
+
+
+# Run the writer in a separate process so SQLite must recover from an abrupt
+# exit with open handles, without close_idle or Python finalizers.
+_CRASH_WRITER = """
+import os
+from pathlib import Path
+import sys
+import threading
+
+from python_core.executor import result_outbox
+from python_core.executor.bg_task_registry import BgTaskRegistry
+from python_core.executor.codex_app_server import ProtocolError
+from python_core.executor.codex_sessions import CodexSessions
+from python_core.tests.test_codex_steering import FakeRPC
+
+root, boundary = Path(sys.argv[1]), sys.argv[2]
+outbox = result_outbox.ResultOutbox(root / 'outbox.sqlite')
+result_outbox.get_outbox = lambda: outbox
+quota_entered = threading.Event()
+
+class RPC(FakeRPC):
+    def call(self, method, params, timeout=None):
+        if method == 'account/rateLimits/read':
+            if boundary == 'before_outbox':
+                raise ProtocolError('codex_delivery_unknown', 'Synthetic quota timeout', is_timeout=True)
+            quota_entered.set()
+            threading.Event().wait()
+        return super().call(method, params)
+
+manager = CodexSessions('fake', BgTaskRegistry(), root / 'state', factory=RPC,
+                        probe=lambda _: {'account_rate_limits_read': boundary != 'before_native_commit'})
+context = {'user_id': 'test-user', 'conversation_id': 'test-parent'}
+first = manager.run({'prompt': 'synthetic', 'message_id': 'first', 'background': True},
+                    context, task_id='task-first', cwd=str(root))
+second = manager.run({'prompt': 'synthetic', 'message_id': 'steered', 'background': True,
+                      'resume_session_id': first['session_id']}, context,
+                     task_id='task-steered', cwd=str(root))
+assert first['turn_id'] == second['turn_id'] and second['delivery']['status'] == 'accepted'
+if boundary == 'before_native_commit':
+    manager.ledger.db.set_trace_callback(lambda sql: os._exit(79) if sql == 'COMMIT' else None)
+elif boundary == 'before_outbox':
+    original_put = outbox.put
+    def put(key, payload):
+        if key.endswith('|finished'):
+            os._exit(79)
+        return original_put(key, payload)
+    outbox.put = put
+RPC.instances[-1].finish()
+if boundary == 'quota':
+    assert quota_entered.wait(3)
+    os._exit(79)
+if boundary == 'before_outbox':
+    threading.Event().wait(3)
+raise AssertionError('fault was not reached')
+"""
+
+
+@pytest.mark.parametrize('boundary', ['before_native_commit', 'quota', 'before_outbox'])
+def test_native_terminal_crash_boundaries(tmp_path, monkeypatch, boundary):
+    import os
+    import subprocess
+    import sys
+
+    from python_core.executor import result_outbox
+    from python_core.executor.bg_task_registry import BgTaskRegistry
+
+    repo = Path(__file__).resolve().parents[2]
+    env = {**os.environ, 'CODEX_HOME': str(tmp_path / 'codex')}
+    child = subprocess.run([sys.executable, '-c', _CRASH_WRITER, str(tmp_path), boundary],
+                           cwd=repo, env=env, capture_output=True, text=True, timeout=15)
+    assert child.returncode == 79, child.stderr
+
+    outbox = result_outbox.ResultOutbox(tmp_path / 'outbox.sqlite')
+    monkeypatch.setattr(result_outbox, 'get_outbox', lambda: outbox)
+    for key, _ in outbox.iter_pending():
+        assert not key.endswith('|finished')
+    registry = BgTaskRegistry()
+
+    def unexpected_writer(*args):
+        pytest.fail('restart or duplicate attempted to open a native writer')
+
+    restored = CodexSessions('fake', registry, tmp_path / 'state', factory=unexpected_writer,
+                             probe=lambda _: {})
+    try:
+        context = {'user_id': 'test-user', 'conversation_id': 'test-parent'}
+        duplicate = restored.run({'prompt': 'synthetic', 'message_id': 'first', 'background': True},
+                                 context, task_id='duplicate', cwd=str(tmp_path))
+        finished = {key: event for key, event in outbox.iter_pending() if key.endswith('|finished')}
+        if boundary == 'before_native_commit':
+            assert duplicate['error_code'] == 'codex_delivery_unknown'
+            assert not finished
+            for sub in restored.ledger.all('message:'):
+                assert 'native_terminal' not in sub
+                assert 'completed_result' not in sub
+            continued = restored.run({'prompt': 'next', 'message_id': 'new',
+                                      'resume_session_id': 'thread-test'}, context,
+                                     task_id='new-task', cwd=str(tmp_path))
+            assert continued['error_code'] == 'codex_session_outcome_unknown'
+        else:
+            assert duplicate['deduplicated'] and duplicate['stdout'] == 'saw appended message'
+            assert duplicate['execution_status'] == 'completed'
+            assert set(finished) == {'task-first|finished', 'task-steered|finished'}
+            for key, event in finished.items():
+                assert event['session_id'] == 'thread-test' and event['turn_id'] == 'turn-1'
+                assert set(event['message_ids']) == {'first', 'steered'}
+                assert event['execution_status'] == 'completed'
+                if boundary == 'quota':
+                    assert event['subscription_quota']['status'] == 'unknown'
+                elif key == 'task-first|finished':
+                    assert event['subscription_quota']['error_code'] == 'rate_limits_read_timeout'
+    finally:
+        restored.close_idle()
+        registry.shutdown()
+        outbox.close()
+
+
+def test_foreign_terminal_and_eof_cannot_authorize_takeover(setup):
+    manager, registry, run = setup
+    first = run('first')
+    rpc = FakeRPC.instances[0]
+    rpc.event('turn/completed', {'threadId': 'foreign', 'turn': {'id': first['turn_id'], 'status': 'completed'}})
+    rpc.event('connection/closed', {})
+    rpc.active = ''
+    assert registry.rows['task-first']['execution_status'] == 'failed'
+    manager.close_idle()
+    manager.close_idle = lambda: None
+    recovered_registry = Registry()
+    restored = CodexSessions('fake', recovered_registry, manager.root, factory=FakeRPC, probe=lambda _: {})
+    try:
+        result = restored.run({'prompt': 'new', 'message_id': 'after-eof',
+                               'resume_session_id': first['session_id']},
+                              {'user_id': 'test-user', 'conversation_id': 'test-parent'},
+                              task_id='after-eof', cwd=str(manager.root.parent))
+        assert result['error_code'] == 'codex_session_outcome_unknown'
+        assert not recovered_registry.events and len(FakeRPC.instances) == 1
+    finally:
+        restored.close_idle()
