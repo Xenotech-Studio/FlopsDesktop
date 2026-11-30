@@ -21,6 +21,7 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
     from cryptography.x509.oid import NameOID
 
     from python_core.executor import member_proxy
+    from python_core.executor.coding_agent_diagnostics import DiagnosticJournal
 
     host = "probe.example"
     monkeypatch.setitem(member_proxy.PROBE_TARGETS, "agy", (host,))
@@ -80,7 +81,8 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
         thread.start()
         session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
                                   server_base_url=f"https://localhost:{server.socket.getsockname()[1]}")
-        proxy = MemberProxy(lambda: session, port=0)
+        journal = DiagnosticJournal(tmp_path / "diagnostics")
+        proxy = MemberProxy(lambda: session, port=0, diagnostics=journal)
         try:
             assert proxy.probe_status("agy")["state"] == "unverified"
             proof = proxy.verify_egress("agy")
@@ -107,10 +109,50 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
             assert proxy.probe_status("agy")["state"] == "unverified"
             monkeypatch.setitem(member_proxy.PROBE_TARGETS, "agy", ("wrong-name.example",))
             assert proxy.verify_egress("agy")["reason"] == "tls_failed"
+            rows = await_probe_rows(journal, 7)
+            assert [(row["stage"], row["result"]) for row in rows[-2:]] == [
+                ("relay_ready", "ready"), ("target_tls", "tls_certificate_failed"),
+            ]
+            assert rows[-1]["attempt_id"] == rows[-2]["attempt_id"]
+            assert "wrong-name.example" not in json.dumps(rows)
         finally:
             proxy.close()
             server.shutdown()
             thread.join(timeout=3)
+
+
+@pytest.mark.parametrize(("error_type", "expected", "reason"), [
+    (ssl.SSLCertVerificationError, "tls_certificate_failed", "tls_failed"),
+    (ssl.SSLEOFError, "tls_eof", "tls_failed"),
+    (ssl.SSLZeroReturnError, "tls_eof", "tls_failed"),
+    (TimeoutError, "tls_timeout", "probe_timeout"),
+    (ConnectionResetError, "tls_io_failed", "tls_failed"),
+    (ssl.SSLError, "tls_io_failed", "tls_failed"),
+])
+def test_probe_tls_diagnostic_classifies_only_fixed_codes(monkeypatch, error_type, expected, reason):
+    from contextlib import nullcontext
+    from python_core.executor import member_proxy
+
+    marker = "https://private.example/192.0.2.1?token=fixture"
+    connect_header = []
+    events = []
+    conn = SimpleNamespace(settimeout=lambda _: None, sendall=connect_header.append)
+    monkeypatch.setattr(member_proxy.socket, "create_connection", lambda *_: nullcontext(conn))
+    monkeypatch.setattr(member_proxy, "_probe_header", lambda *_: b"HTTP/1.1 200 Connection Established\r\n\r\n")
+
+    def wrap(_conn, **_kwargs):
+        raise error_type(marker)
+
+    monkeypatch.setattr(member_proxy.ssl, "SSLContext",
+                        lambda _: SimpleNamespace(load_default_certs=lambda: None, wrap_socket=wrap))
+    assert member_proxy._probe_tls(1, "private.example", time.monotonic() + 1, probe_key="fixture-key",
+                                   record=lambda *row: events.append(row)) == reason
+    ready, tls = events
+    assert ready[1:3] == ("relay_ready", "ready")
+    assert tls[1:3] == ("target_tls", expected)
+    assert ready[0] == tls[0]
+    assert f"X-Flops-Probe-Attempt-ID: {tls[0]}".encode() in connect_header[0]
+    assert "private.example" not in json.dumps(events) and "fixture" not in json.dumps(events)
 
 
 @pytest.mark.parametrize("google_available", [False, True])
@@ -476,7 +518,7 @@ def test_codex_precheck_correlates_tls_failure_and_missing_tracker_without_start
             summary = service.handle({"op": "coding_agents.diagnostic_summary"})
             rows = summary["probe_events"]
             assert [(r["candidate"], r["stage"], r["result"]) for r in rows] == [
-                (1, "relay_ready", "ready"), (1, "target_tls", "tls_failed"),
+                (1, "relay_ready", "ready"), (1, "target_tls", "tls_io_failed"),
                 (2, "relay_ready", "upstream_unavailable"),
             ]
             assert rows[0]["attempt_id"] == rows[1]["attempt_id"] != rows[2]["attempt_id"]

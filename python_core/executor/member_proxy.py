@@ -81,10 +81,10 @@ def _probe_tls(port, host, deadline, *, verify_tls=True, probe_key=None, record=
     attempt_id = secrets.token_hex(16)
     phase_started = time.monotonic()
 
-    def finish(reason):
+    def finish(reason, tls_result=None):
         if record is not None:
             phase = "target_tls" if stage == "tls_failed" else "relay_ready"
-            result = reason or ("passed" if phase == "target_tls" else "ready")
+            result = tls_result or reason or ("passed" if phase == "target_tls" else "ready")
             record(attempt_id, phase, result, int((time.monotonic() - phase_started) * 1000))
         return reason
 
@@ -115,9 +115,15 @@ def _probe_tls(port, host, deadline, *, verify_tls=True, probe_key=None, record=
                 _remaining(deadline)
                 return finish(None)
     except TimeoutError:
-        return finish("probe_timeout")
-    except OSError:
-        return finish(stage)
+        return finish("probe_timeout", "tls_timeout" if stage == "tls_failed" else None)
+    except OSError as exc:
+        if stage != "tls_failed":
+            return finish(stage)
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return finish(stage, "tls_certificate_failed")
+        if isinstance(exc, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+            return finish(stage, "tls_eof")
+        return finish(stage, "tls_io_failed")
 
 
 def _client_gone(client):

@@ -110,6 +110,11 @@ _AGENTS = frozenset(("agy", "claude", "codex", "cursor"))
 _RELAY_PROBE_RESULTS = frozenset(code for stage, code in _CODES if stage == "tunnel") - {
     "connect_ready", "closed",
 } | {"ready", "probe_timeout"}
+_TLS_PROBE_RESULTS = frozenset({
+    "passed", "tls_certificate_failed", "tls_eof", "tls_timeout", "tls_io_failed",
+    # Keep already persisted rows readable.
+    "tls_failed", "probe_timeout",
+})
 
 
 def _valid_probe_event(row):
@@ -117,7 +122,7 @@ def _valid_probe_event(row):
     return (isinstance(attempt, str) and re.fullmatch(r"[0-9a-f]{32}", attempt)
             and type(candidate) is int and candidate in (1, 2)
             and (phase == "relay_ready" and result in _RELAY_PROBE_RESULTS
-                 or phase == "target_tls" and result in ("passed", "tls_failed", "probe_timeout"))
+                 or phase == "target_tls" and result in _TLS_PROBE_RESULTS)
             and type(elapsed) is int and elapsed >= 0)
 
 
