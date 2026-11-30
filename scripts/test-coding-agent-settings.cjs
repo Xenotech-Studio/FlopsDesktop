@@ -281,7 +281,7 @@ test("AGY settings only mount the native terminal after an explicit click", asyn
     assert.equal(status.nextElementSibling.getAttribute("aria-label"), "关闭 AGY 设置");
     await act(async () => observeBridge({ state: "available", reason: "probe_passed", checked_at: 1700000000 }));
     assert.match(status.querySelector("summary").textContent, /可用/);
-    assert.match(status.textContent, /HTTP 204/);
+    assert.match(status.textContent, /TLS 握手/);
     assert.match(status.textContent, /2023/);
     await act(async () => observeBridge({ state: "unavailable", reason: "tunnel_disconnected", checked_at: 1700000001 }));
     assert.match(status.querySelector("summary").textContent, /不可用/);

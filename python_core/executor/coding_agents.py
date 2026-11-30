@@ -208,7 +208,7 @@ class CodingAgents:
             listener = self._proxies.get(_bridge_key(agent, identity))
             if listener is None or policy.values["HTTPS_PROXY"] != f"http://127.0.0.1:{listener.port}":
                 raise AgentConfigError("bridge_unavailable", "The Core account or bridge changed.")
-        status = listener.verify_egress()
+        status = listener.verify_egress(agent)
         if status["state"] != "available":
             raise BridgeProbeError(status)
         return listener
@@ -476,7 +476,7 @@ class CodingAgents:
             return {}
         now = time.monotonic()
         if now >= self._agy_bridge_next_read:
-            self._agy_bridge_snapshot = {"bridge": listener.probe_status()}
+            self._agy_bridge_snapshot = {"bridge": listener.probe_status("agy")}
             self._agy_bridge_next_read = now + 1
         return self._agy_bridge_snapshot
 

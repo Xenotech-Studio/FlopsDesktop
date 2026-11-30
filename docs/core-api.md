@@ -145,11 +145,13 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 AGY 设置显示「打开 AGY 终端」。点击后通过 `coding_agents.login_start_native` 启动 AGY，在 macOS PTY 或 Windows ConPTY 内运行，并沿用已保存的代理档位。后续通过 `coding_agents.login_exchange` 转发终端输入、输出和尺寸。授权由原生 AGY CLI 处理。关闭弹窗或退出终端时，`coding_agents.login_close` 回收本次终端。设置页仅读取安装和代理配置状态。
 
-启动使用会员桥的新 AGY 终端、AGY/Claude/Codex subagent 进程时，Core 在原有资格、配置和监听检查后，用同一回环代理向 `https://www.google.com/generate_204` 发起固定 GET。发起 TLS 时按目标主机名和本机信任库验证证书，仅接受 HTTP 204。请求无 Cookie、账号、设备、任务或 CLI 数据，无跳转或直连回退。正常的 Flops 认证仅在 Flops HTTPS/WSS 链路使用。探测服务可看到 Flops 出口 IP 及请求时间，探测流量使用现有会员桥额度。固定目标健康只验证当次经桥出网的路径，其他域名、供应商 API、模型和 OAuth 各自验收。
+启动使用会员桥的新 AGY 终端及 AGY、Claude、Codex subagent 进程时，Core 在资格、配置和监听检查后，经同一回环代理做固定业务入口的 TLS 握手。AGY 检查 `daily-cloudcode-pa.googleapis.com`、`cloudcode-pa.googleapis.com`，Claude 检查 `api.anthropic.com`，Codex 检查 ChatGPT 入口 `chatgpt.com` 和 API 入口 `api.openai.com`。同一 agent 的任一内置入口验证通过即放行，状态注明实际通过的目标。Core 不读取供应商凭据来推断登录方式，也不探测用户自定义端点。验证失败会阻断该 agent 的新进程。目标故障只影响该目标，共享的会员资格、配额和服务错误会影响同一账号下的监听。没有直连回退。
 
-该探测的连接、握手和读写共用 8 秒网络期限。同一监听和登录上下文的并发检查串行合并，10 秒内复用最近一次探测结果。异常隧道事件使缓存失效，120 秒前的成功在界面显示为「未验证」。进入设置和模型目录、复用运行中的 owner 与终端交换均不发起出网探测。终端为显式会员档位时，在关闭按钮旁显示状态。Core 的启动或交换结果可带 `bridge: {state, reason, checked_at}`，原因是固定码，时间为 Unix 秒；探测阻断启动时，启动结果带 `error: "bridge_probe_failed"`。结论和异常观测都只保留在 Core 内存。正常关闭不会把最后一次证明改成失败。异常关闭会结束该隧道，已有进程和其他流继续运行，桥不重连或重放在途数据。
+探测校验证书链和目标主机名，成功只证明对应目标经会员桥的 TLS 可达性。HTTP 服务行为、当前 CLI 的实际入口、API、模型和 OAuth 独立验收。探测不发送 HTTP 请求、供应商凭据、账号和设备标识或任务数据；目标可见 Flops 出口 IP 和 TLS 握手时间。Flops token 仍只通过已有的 Flops HTTPS/WSS 认证传递，握手流量使用会员桥额度。
 
-上线前需确认生产会员出口的目标策略允许该固定探测域名，验证主机名、TLS、HTTP 204 与探测时限，并用合成账号和隔离进程演练拒绝、失权、活跃隧道中断和下次启动恢复。再用独立验收覆盖实际业务域名和授权链路。Windows 进程代理的网络边界仍见下文。
+等待探测锁、连接、CONNECT 与 TLS 使用同一个 8 秒单调截止时间。备用入口使用剩余预算，超时关闭探测 socket；已经发出 WSS hello 的本地转发在探测端取消后及时关闭。未到这一阶段的账号查询和 WSS 建连继续受桥自身超时约束。Core 按监听、登录上下文和目标保存结果，10 秒内可复用。不同供应商的故障不会污染已验证入口。120 秒前的成功显示「未验证」。终端交换只读状态，打开设置或模型目录、复用运行中的 owner 均不发起 TLS 探测。显式会员档位在关闭按钮旁显示状态，Core 响应可含 `bridge: {state, reason, checked_at, target}`，其中目标从内置列表取值，原因是固定码。异常仅结束对应隧道，桥不重连或重放请求。
+
+生产验收需使用隔离账号验证各自目标的 TLS 可达性、Google 与 Anthropic/OpenAI 互不阻断、并发超时、撤权和断线观测，并分别检查实际业务和授权链路。Windows 进程代理的网络边界仍见下文。
 
 显式安装代理接受 `host:port`（HTTP）或 HTTP(S) URL。固定安装脚本使用 curl 禁用绕过并经该代理下载，执行阶段只对子进程移除 `NO_PROXY`、`ALL_PROXY` 及其大小写变体，并设置同一 HTTP(S) 代理。Windows PowerShell 同时设置进程内的 .NET 默认代理。显式代理失败或 curl 不可用时安装失败。使用显式代理时，安装脚本还会继承一个临时 `CURL_HOME`。其中的最小配置替代 curl 自动加载的用户配置，原文件和用户 HOME 保持原样。此约束适用于遵循 curl 默认配置查找和代理环境的调用。脚本主动传入 `--noproxy` 或 `--config`、改写环境、使用其他网络客户端或直接打开 socket，均超出该约束。未指定代理时沿用当前环境和 curl 配置。
 

@@ -6481,7 +6481,7 @@ class RuntimeService:
             except ProxyError as exc:
                 raise AgyProxyConfigError(str(exc)) from exc
         if verify:
-            status = listener.verify_egress()
+            status = listener.verify_egress("agy")
             if status["state"] != "available":
                 raise AgyProxyConfigError(f"Member bridge check failed ({status['reason']}).")
         return "http://127.0.0.1:17890"

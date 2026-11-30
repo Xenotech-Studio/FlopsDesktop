@@ -56,7 +56,7 @@ def test_login_launch_policy_and_interaction(tmp_path, monkeypatch, mode):
     bridge_status = {"state": "available", "reason": "probe_passed", "checked_at": 123}
     if mode == "member":
         denied = {"state": "unavailable", "reason": "probe_timeout", "checked_at": 122}
-        listener = SimpleNamespace(probe_status=lambda: bridge_status)
+        listener = SimpleNamespace(probe_status=lambda _agent: bridge_status)
 
         def verify(_agent, policy):
             assert policy.mode == "member"

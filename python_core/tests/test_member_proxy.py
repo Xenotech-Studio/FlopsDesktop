@@ -3,6 +3,7 @@ import socket
 import ssl
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +23,7 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
     from python_core.executor import member_proxy
 
     host = "probe.example"
-    monkeypatch.setattr(member_proxy, "PROBE_HOST", host)
+    monkeypatch.setitem(member_proxy.PROBE_TARGETS, "agy", (host,))
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
     now = datetime.now(timezone.utc)
@@ -41,7 +42,6 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
     context.load_cert_chain(cert_path, key_path)
     connects, requests, uploads = [], [], []
     prefix = b"\x01\x00\x00\x00\x01"
-    response_status = [204]
 
     def handler(ws):
         hello = json.loads(ws.recv(timeout=3))
@@ -54,27 +54,24 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
             return
         incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         tls = context.wrap_bio(incoming, outgoing, server_side=True)
-        request = bytearray()
-        while True:
-            frame = ws.recv(timeout=3)
-            if not isinstance(frame, bytes):
-                continue
-            incoming.write(frame[5:])
-            try:
-                request.extend(tls.read())
-            except ssl.SSLWantReadError:
-                pass
-            except ssl.SSLError:
-                return
-            complete = request.endswith(b"\r\n\r\n")
-            if complete:
-                requests.append(bytes(request))
-                tls.write(f"HTTP/1.1 {response_status[0]} Fixture\r\nContent-Length: 0\r\n\r\n".encode("ascii"))
-            ws.send(json.dumps({"type": "credit", "bytes": len(frame) - 5}))
-            if outgoing.pending:
-                ws.send(prefix + outgoing.read())
-            if complete:
-                return
+        from websockets.exceptions import ConnectionClosed
+        try:
+            while True:
+                frame = ws.recv(timeout=3)
+                if not isinstance(frame, bytes):
+                    continue
+                incoming.write(frame[5:])
+                try:
+                    requests.append(tls.read())
+                except ssl.SSLWantReadError:
+                    pass
+                except ssl.SSLError:
+                    return
+                ws.send(json.dumps({"type": "credit", "bytes": len(frame) - 5}))
+                if outgoing.pending:
+                    ws.send(prefix + outgoing.read())
+        except ConnectionClosed:
+            pass
 
     with serve(handler, "127.0.0.1", 0, ssl=context) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -83,12 +80,12 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
                                   server_base_url=f"https://localhost:{server.socket.getsockname()[1]}")
         proxy = MemberProxy(lambda: session, port=0)
         try:
-            assert proxy.probe_status()["state"] == "unverified"
-            proof = proxy.verify_egress()
+            assert proxy.probe_status("agy")["state"] == "unverified"
+            proof = proxy.verify_egress("agy")
             assert proof["state"] == "available" and proof["checked_at"] > 0
-            assert proxy.verify_egress() == proof
+            assert proxy.verify_egress("agy") == proof
             assert connects == [host]
-            assert requests == [b"GET /generate_204 HTTP/1.1\r\nHost: probe.example\r\nConnection: close\r\n\r\n"]
+            assert not requests
 
             sock, response = connect(proxy.port, "business.example")
             with sock:
@@ -97,19 +94,98 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
                 assert sock.recv(1) == b""
             assert uploads == [b"non-idempotent fixture"]
             assert connects == [host, "business.example"]
-            assert proxy.probe_status()["reason"] == "revoked"
+            assert proxy.probe_status("agy")["reason"] == "revoked"
 
-            response_status[0] = 302
-            assert proxy.verify_egress()["reason"] == "probe_http_failed"
-            assert connects == [host, "business.example", host]
             session.access_token = "synthetic-rotated"
-            assert proxy.probe_status()["state"] == "unverified"
-            monkeypatch.setattr(member_proxy, "PROBE_HOST", "wrong-name.example")
-            assert proxy.verify_egress()["reason"] == "tls_failed"
+            assert proxy.probe_status("agy")["state"] == "unverified"
+            monkeypatch.setitem(member_proxy.PROBE_TARGETS, "agy", ("wrong-name.example",))
+            assert proxy.verify_egress("agy")["reason"] == "tls_failed"
         finally:
             proxy.close()
             server.shutdown()
             thread.join(timeout=3)
+
+
+@pytest.mark.parametrize("google_available", [False, True])
+def test_provider_outages_do_not_poison_other_agents(monkeypatch, google_available):
+    from python_core.executor import member_proxy
+
+    calls = []
+    def probe(_port, host, _deadline):
+        calls.append(host)
+        is_google = host in member_proxy.PROBE_TARGETS["agy"]
+        if host == "chatgpt.com":
+            return "upstream_unavailable"  # Codex can still reach its API-key entrance.
+        return None if is_google == google_available else "upstream_unavailable"
+
+    monkeypatch.setattr(member_proxy, "_probe_tls", probe)
+    session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
+                              server_base_url="https://relay.example")
+    proxy = MemberProxy(lambda: session, port=0)
+    try:
+        assert proxy.verify_egress("agy")["state"] == ("available" if google_available else "unavailable")
+        assert proxy.probe_status("claude")["state"] == "unverified"
+        assert proxy.verify_egress("claude")["state"] == ("unavailable" if google_available else "available")
+        codex = proxy.verify_egress("codex")
+        assert codex["state"] == ("unavailable" if google_available else "available")
+        if not google_available:
+            assert codex["target"] == "api.openai.com"
+            proxy._observe(member_proxy._session_key(session), "tunnel", "tunnel_disconnected", "api.anthropic.com")
+            assert proxy.probe_status("codex") == codex
+        else:
+            proxy._observe(member_proxy._session_key(session), "tunnel", "tunnel_disconnected",
+                           member_proxy.PROBE_TARGETS["agy"][0])
+            assert proxy.probe_status("agy")["state"] == "unverified"
+        assert all(host != "www.google.com" for host in calls)
+        if not google_available:
+            assert proxy.probe_status("agy")["state"] == "unavailable"
+    finally:
+        proxy.close()
+
+
+def test_lock_wait_and_network_share_deadline_and_release_pending_connect(monkeypatch):
+    from websockets.exceptions import ConnectionClosed
+    from python_core.executor import member_proxy
+
+    hello_received = threading.Event()
+    relay_closed = threading.Event()
+
+    def handler(ws):
+        ws.recv(timeout=2)
+        hello_received.set()
+        try:
+            ws.recv(timeout=2)
+        except ConnectionClosed:
+            relay_closed.set()
+
+    monkeypatch.setattr(member_proxy, "PROBE_TIMEOUT", 0.6)
+    with serve(handler, "127.0.0.1", 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
+                                  server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
+        proxy = MemberProxy(lambda: session, port=0)
+        try:
+            assert proxy._probe_lock.acquire(False)
+            releaser = threading.Timer(0.35, proxy._probe_lock.release)
+            releaser.start()
+            start = time.monotonic()
+            result = proxy.verify_egress("claude")
+            assert result["reason"] == "probe_timeout"
+            assert time.monotonic() - start < 0.78
+            releaser.join(timeout=1)
+            assert hello_received.is_set()
+            assert relay_closed.wait(1)
+            cleanup_deadline = time.monotonic() + 1
+            while proxy._clients and time.monotonic() < cleanup_deadline:
+                time.sleep(0.01)
+            assert not proxy._clients
+            assert proxy._probe_lock.acquire(False)
+            proxy._probe_lock.release()
+        finally:
+            proxy.close()
+            server.shutdown()
+            thread.join(timeout=2)
 
 
 @pytest.fixture
@@ -399,7 +475,7 @@ def test_runtime_auto_policy_never_treats_unknown_as_nonmember(monkeypatch):
     service._member_proxy_lock = threading.Lock()
     service._member_proxy = None
     starts = []
-    listener = SimpleNamespace(listening=True, verify_egress=lambda: {"state": "available"})
+    listener = SimpleNamespace(listening=True, verify_egress=lambda _agent: {"state": "available"})
     monkeypatch.setattr(member_proxy, "MemberProxy", lambda *a, **kw: starts.append(True) or listener)
     monkeypatch.setattr(member_proxy, "member_status", lambda _: (False, True))
     assert service._ensure_member_proxy(False) == ""
@@ -551,7 +627,7 @@ def test_windows_agy_member_bridge_synthetic_relay(relay, monkeypatch, tmp_path)
         return status[0]
 
     monkeypatch.setattr(coding_agents, "member_status", check)
-    monkeypatch.setattr(MemberProxy, "verify_egress", lambda self: {"state": "available"})
+    monkeypatch.setattr(MemberProxy, "verify_egress", lambda self, _agent: {"state": "available"})
     service = coding_agents.CodingAgents(lambda: [], lambda: accounts[0])
     service.settings = coding_agent_proxy.AgentProxySettings(tmp_path, managed_claude_dir=tmp_path / "managed")
     runtime = SimpleNamespace(coding_agents=service)
@@ -607,7 +683,7 @@ def test_windows_agy_member_bridge_synthetic_relay(relay, monkeypatch, tmp_path)
         assert native.read_bytes() == b'{"unrelated":true}'
         with monkeypatch.context() as blocked:
             blocked.setattr(MemberProxy, "verify_egress",
-                            lambda self: {"state": "unavailable", "reason": "tls_failed"})
+                            lambda self, _agent: {"state": "unavailable", "reason": "tls_failed"})
             rejected(lambda: runtime._coding_launch("agy", str(tmp_path)), "bridge_probe_failed")
         policy = runtime._coding_launch("agy", str(tmp_path))
         assert policy.sandbox_port is None

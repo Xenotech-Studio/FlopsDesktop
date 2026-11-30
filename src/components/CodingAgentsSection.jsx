@@ -6,13 +6,13 @@ import { bridgeEligibilityHint, configRequest, currentProxyMode, modeLabels, mod
 
 const bridgeLabels = { checking: "检查中", available: "可用", unavailable: "不可用", unverified: "未验证" };
 const bridgeReasons = {
-  probe_passed: "经会员桥完成探测目标的 TLS 验证，并收到 HTTP 204。",
+  probe_passed: "经会员桥完成了业务入口的 TLS 握手和证书校验。",
   probe_stale: "上次验证已超过两分钟。",
   not_checked: "当前没有出口验证结果。",
   probe_timeout: "出口探测超时。",
   connect_failed: "最近一次代理连接未能建立。",
   tls_failed: "探测目标的 TLS 握手或证书验证失败。",
-  probe_http_failed: "探测目标未返回预期的 HTTP 204。",
+  alternate_unverified: "一个已检查的业务入口不可用，其他入口待确认。",
   listener_unavailable: "Core 的本地会员桥监听不可用。",
   session_changed: "Core 登录已失效或账号已切换。",
   tunnel_disconnected: "观察到会员桥隧道异常中断。",
@@ -39,7 +39,8 @@ function BridgeStatus({ status }) {
     <div className="agy-bridge-details">
       <p>{bridgeReasons[status.reason] || (status.state === "checking" ? "正在验证出口。" : "当前无法确认出口状态。")}</p>
       <p>检查或观测时间 {checkedAt || "—"}</p>
-      <p>探测目标为 www.google.com/generate_204。结果仅覆盖该目标，业务 API 和 AGY 授权另行建立连接。</p>
+      {status.target && <p>最近观测目标 {status.target}</p>}
+      <p>检查 AGY 的 Google Cloud Code 入口。TLS 可达性不代表 AGY 已授权或模型可用。</p>
     </div>
   </details>;
 }
@@ -110,6 +111,7 @@ function CodingAgentRow({ api, item }) {
   const [bridgeStatus, setBridgeStatus] = useState({ state: "checking" });
   const updateBridgeStatus = useCallback(next => setBridgeStatus(previous =>
     previous.state === next.state && previous.reason === next.reason && previous.checked_at === next.checked_at
+      && previous.target === next.target
       ? previous : next), []);
   const showBridgeStatus = config?.configured_mode === "member";
 
