@@ -11,17 +11,19 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
+from .coding_agent_diagnostics import TerminalEvent
 
 LEASE_SECONDS = 12
 OUTPUT_LIMIT = 32768
 
 
 class AgentTerminal:
-    def __init__(self, argv, env, login_id):
+    def __init__(self, argv, env, login_id, *, diagnostics=None):
         self.id = login_id
         self._lock = threading.Lock()
         self._output = bytearray()
         self._exit = None
+        self._diagnostics = diagnostics
         self._stop = False
         self._lease = time.monotonic() + LEASE_SECONDS
         self._dir = tempfile.TemporaryDirectory(prefix="flops-agent-terminal-", ignore_cleanup_errors=True)
@@ -54,6 +56,8 @@ class AgentTerminal:
             self._dir.cleanup()
             raise
         self._worker = threading.Thread(target=pump, name="agent-terminal", daemon=True)
+        if diagnostics is not None:
+            diagnostics.record(TerminalEvent.SPAWNED)
         self._worker.start()
 
     def _spawn_posix(self, root, argv, env):
@@ -128,6 +132,10 @@ class AgentTerminal:
     def _finish(self, status):
         self._dir.cleanup()
         self._exit = status
+        if self._diagnostics is not None:
+            if not self._stop and time.monotonic() >= self._lease:
+                self._diagnostics.record(TerminalEvent.LEASE_EXPIRED)
+            self._diagnostics.record(TerminalEvent.EXITED, exit_code=status)
         if self._stop or time.monotonic() >= self._lease:
             self._output.clear()
 
@@ -147,6 +155,7 @@ class AgentTerminal:
 
     def _pump_windows(self):
         natural = False
+        failed = False
         try:
             while True:
                 with self._lock:
@@ -163,8 +172,10 @@ class AgentTerminal:
                 with self._lock:
                     self._append_output(data)
         except OSError:
-            pass
+            failed = True
         finally:
+            if self._diagnostics is not None and (failed or self._writer_stop.is_set()):
+                self._diagnostics.record(TerminalEvent.PTY_FAILED)
             # Job termination releases any writer blocked in WriteFile. No
             # process lookup or signalling outside this specific ConPTY job.
             self._writer_stop.set()
@@ -207,6 +218,8 @@ class AgentTerminal:
 
     def close(self):
         with self._lock:
+            if self._diagnostics is not None and not self._stop and self._exit is None:
+                self._diagnostics.record(TerminalEvent.CLOSE_REQUESTED)
             self._stop = True
         self._worker.join()
         with self._lock:
@@ -214,6 +227,6 @@ class AgentTerminal:
 
 
 class AgyLogin(AgentTerminal):
-    def __init__(self, executable, env, prefix, login_id):
+    def __init__(self, executable, env, prefix, login_id, **options):
         super().__init__([*prefix, executable, "--log-file", os.devnull],
-                         {**env, "AGY_CLI_DISABLE_AUTO_UPDATE": "1"}, login_id)
+                         {**env, "AGY_CLI_DISABLE_AUTO_UPDATE": "1"}, login_id, **options)

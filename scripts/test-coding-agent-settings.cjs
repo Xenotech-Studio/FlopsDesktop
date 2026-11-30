@@ -414,15 +414,25 @@ test("AGY settings only mount the native terminal after an explicit click", asyn
     const status = modal().querySelector(".agy-bridge-status");
     assert.match(status.querySelector("summary").textContent, /检查中/);
     assert.equal(status.nextElementSibling.getAttribute("aria-label"), "关闭 AGY 设置");
-    await act(async () => observeBridge({ state: "available", reason: "probe_passed", checked_at: 1700000000 }));
+    await act(async () => observeBridge({ state: "available", reason: "probe_passed", source: "probe",
+      checked_at: 1700000000, sequence: 2 }));
     assert.match(status.querySelector("summary").textContent, /可用/);
     assert.match(status.textContent, /TLS 握手/);
     assert.match(status.textContent, /2023/);
-    await act(async () => observeBridge({ state: "unavailable", reason: "tunnel_disconnected", checked_at: 1700000001 }));
-    assert.match(status.querySelector("summary").textContent, /不可用/);
+    await act(async () => observeBridge({ state: "unavailable", reason: "tunnel_disconnected", source: "tunnel",
+      checked_at: 1700000001, sequence: 1 }));
+    assert.match(status.querySelector("summary").textContent, /可用/);
+    await act(async () => observeBridge({ state: "unavailable", reason: "tunnel_disconnected", source: "tunnel",
+      checked_at: 1700000001, sequence: 3 }));
+    assert.match(status.querySelector("summary").textContent, /近期连接失败/);
     assert.match(status.textContent, /隧道异常中断/);
-    await act(async () => observeBridge({ state: "unverified", reason: "probe_stale" }));
+    await act(async () => observeBridge({ state: "unverified", reason: "failure_stale", observed_reason: "tunnel_disconnected",
+      source: "tunnel", checked_at: 1700000001, sequence: 4 }));
     assert.match(status.querySelector("summary").textContent, /未验证/);
+    assert.match(status.textContent, /上次观察.*隧道异常中断/);
+    await act(async () => observeBridge({ state: "unverified", reason: "relay_ready", source: "relay_ready",
+      target: "cloudcode-pa.googleapis.com", sequence: 5 }));
+    assert.match(status.textContent, /目标 TLS 尚未重新验证/);
   } finally {
     await act(async () => root.unmount());
     dom.window.close();
@@ -510,6 +520,9 @@ test("Windows coding-agent IPC uses the authenticated Core helper", async () => 
     const verify = { op: "coding_agents.verify_egress", agent_id: "agy", fresh: true };
     assert.equal((await requestCodingAgent({ ...verify, host: "ignored.example" }, 10000, target)).ok, true);
     assert.deepEqual(calls[2].args, ["--coding-agent-control", JSON.stringify(verify)]);
+    const summary = { op: "coding_agents.diagnostic_summary" };
+    assert.equal((await requestCodingAgent(summary, 10000, target)).ok, true);
+    assert.deepEqual(calls[3].args, ["--coding-agent-control", JSON.stringify(summary)]);
     const start = { op: "coding_agents.login_start_agent", login_id: "test-id", agent_id: "claude" };
     assert.equal((await requestCodingAgent({ ...start, executable: "ignored" }, 2000, target)).ok, true);
     assert.deepEqual(calls[3].args, ["--coding-agent-control-stdin"]);

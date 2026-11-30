@@ -16,6 +16,7 @@ from . import agy_cli, claude_cli, codex_cli, cursor_cli
 from .agy_login import AgentTerminal, AgyLogin
 from .agy_proxy import AgyProxyConfigError, child_env as agy_child_env
 from .coding_agent_install import AGENTS, _run_install
+from .coding_agent_diagnostics import DiagnosticJournal, TerminalEvent
 from .coding_agent_proxy import (
     ALL_KEYS, BYPASS_KEYS, CLAUDE_BRIDGE_PORT, HTTP_KEYS, MODES, AgentConfigError, AgentProxySettings,
     _native_conflicts, member_sandbox, proxy_url,
@@ -46,6 +47,8 @@ _VERIFY_STAGES = {
     "protocol_error": "relay",
     "tunnel_disconnected": "relay",
     "connect_failed": "connect",
+    "account_status_failed": "authorization",
+    "relay_connect_failed": "relay",
     "probe_changed": "egress",
     "alternate_unverified": "egress",
 }
@@ -84,7 +87,7 @@ def _bridge_key(agent, identity):
 
 
 class CodingAgents:
-    def __init__(self, capabilities, session_loader, agy_member_proxy=None):
+    def __init__(self, capabilities, session_loader, agy_member_proxy=None, *, diagnostics_dir=None):
         self.capabilities = capabilities
         self.session_loader = session_loader
         self.settings = AgentProxySettings()
@@ -93,11 +96,13 @@ class CodingAgents:
         self._agy_login_bridge = None
         self._terminal_agent = None
         self._agy_bridge_snapshot = {}
+        self._agy_bridge_sequence = 0
         self._agy_bridge_next_read = 0.0
         self._login_lock = threading.Lock()
         self._lock = threading.RLock()
         self._jobs = {}
         self._proxies = {}
+        self.diagnostics = DiagnosticJournal(diagnostics_dir) if diagnostics_dir is not None else None
         self._diagnostic_lock = threading.Lock()
         self._version_cache = {}
         self._closed = False
@@ -208,9 +213,10 @@ class CodingAgents:
                     return active if _identity(active) == identity else None
 
                 try:
+                    options = {"diagnostics": self.diagnostics} if self.diagnostics is not None else {}
                     self._proxies[key] = MemberProxy(
                         pinned_session, port=CLAUDE_BRIDGE_PORT if agent == "claude" and sys.platform == "darwin" else 0,
-                        status_loader=member_status, direct_relay=True,
+                        status_loader=member_status, direct_relay=True, **options,
                     )
                 except ProxyError as exc:
                     raise AgentConfigError("bridge_unavailable", str(exc)) from None
@@ -373,10 +379,15 @@ class CodingAgents:
         listener = self.verify_launch("agy", policy)
         return policy.environment(os.environ), prefix, listener
 
-    def _agent_terminal(self, agent, executable, login_id):
+    def _agent_terminal(self, agent, executable, login_id, trace=None):
+        options = {"diagnostics": trace} if trace is not None else {}
+        def prechecked(listener):
+            if trace is not None:
+                trace.record(TerminalEvent.PRECHECK_PASSED if listener is not None else TerminalEvent.PRECHECK_SKIPPED)
         if agent == "agy":
             env, prefix, listener = self._agy_launch()
-            return AgyLogin(executable, env, prefix, login_id), listener
+            prechecked(listener)
+            return AgyLogin(executable, env, prefix, login_id, **options), listener
         policy = self.settings.launch(agent, None, self.bridge)
         listener = self.verify_launch(agent, policy)
         env = dict(os.environ)
@@ -389,7 +400,8 @@ class CodingAgents:
                 argv.extend(policy.codex_options)
             if policy.sandbox_port is not None:
                 argv = [*member_sandbox(policy.sandbox_port), *argv]
-        return AgentTerminal(argv, env, login_id), listener
+        prechecked(listener)
+        return AgentTerminal(argv, env, login_id, **options), listener
 
     def get_config(self, agent):
         snapshot = self.settings.read(agent)
@@ -558,14 +570,42 @@ class CodingAgents:
                     raise AgentConfigError("login_busy", "A coding agent terminal is already running.")
                 if login is not None and login.id == login_id and self._terminal_agent == agent:
                     return self._login_bridge_status()
+                trace = self.diagnostics.trace("terminal", agent) if self.diagnostics is not None else None
+                if trace is not None:
+                    trace.record(TerminalEvent.START)
                 executable = PROBES[agent][1]()
                 if not executable:
+                    if trace is not None:
+                        trace.record(TerminalEvent.CLI_MISSING)
                     raise AgentConfigError("cli_missing", "Core could not find the coding agent CLI.")
                 try:
-                    self._agy_login, listener = self._agent_terminal(agent, executable, login_id)
+                    if trace is not None:
+                        trace.record(TerminalEvent.PRECHECK_STARTED)
+                    args = (agent, executable, login_id)
+                    self._agy_login, listener = (self._agent_terminal(*args) if trace is None
+                                                else self._agent_terminal(*args, trace=trace))
                 except BridgeProbeError as exc:
+                    if trace is not None:
+                        trace.record({
+                            "probe_timeout": TerminalEvent.PRECHECK_TIMEOUT,
+                            "connect_failed": TerminalEvent.PRECHECK_CONNECT_FAILED,
+                            "tls_failed": TerminalEvent.PRECHECK_TLS_FAILED,
+                            "account_status_failed": TerminalEvent.PRECHECK_ACCOUNT_UNAVAILABLE,
+                            "relay_connect_failed": TerminalEvent.PRECHECK_CONNECT_FAILED,
+                        }.get(exc.status.get("observed_reason") or exc.status["reason"], TerminalEvent.PRECHECK_REJECTED))
                     return {"error": exc.code, "bridge": exc.status}
+                except AgentConfigError as exc:
+                    if trace is not None:
+                        trace.record({
+                            "proxy_conflict": TerminalEvent.PROXY_CONFLICT,
+                            "bridge_unsupported": TerminalEvent.BRIDGE_UNSUPPORTED,
+                            "bridge_unavailable": TerminalEvent.BRIDGE_UNAVAILABLE,
+                            "eligibility_unknown": TerminalEvent.PRECHECK_ACCOUNT_UNAVAILABLE,
+                        }.get(exc.code, TerminalEvent.PRECHECK_REJECTED))
+                    raise
                 except OSError:
+                    if trace is not None:
+                        trace.record(TerminalEvent.SPAWN_FAILED)
                     raise AgentConfigError("login_terminal_unavailable", "Cannot start the coding agent terminal.") from None
                 self._terminal_agent = agent
                 self._agy_login_bridge = listener
@@ -591,7 +631,9 @@ class CodingAgents:
             return {}
         now = time.monotonic()
         if now >= self._agy_bridge_next_read:
-            self._agy_bridge_snapshot = {"bridge": listener.probe_status(self._terminal_agent)}
+            self._agy_bridge_sequence += 1
+            self._agy_bridge_snapshot = {"bridge": {**listener.probe_status(self._terminal_agent),
+                                                    "sequence": self._agy_bridge_sequence}}
             self._agy_bridge_next_read = now + 1
         return self._agy_bridge_snapshot
 
@@ -603,6 +645,10 @@ class CodingAgents:
             return self.list()
         if op == "coding_agents.install_status":
             return self.install_status(req)
+        if op == "coding_agents.diagnostic_summary":
+            if req.keys() - {"op", "v"}:
+                raise AgentConfigError("bad_request", "Unexpected diagnostic request field.")
+            return {"events": self.diagnostics.summary() if self.diagnostics is not None else []}
         agent = req.get("agent_id")
         if not isinstance(agent, str) or agent not in AGENTS:
             raise AgentConfigError("unknown_agent", "Unknown coding agent.")

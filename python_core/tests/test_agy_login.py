@@ -85,7 +85,7 @@ def test_login_launch_policy_and_interaction(tmp_path, monkeypatch, mode):
                 }
                 assert service._agy_login is None
         start = service.handle({**req, "op": "coding_agents.login_start_native"})
-        assert start == ({"bridge": bridge_status} if mode == "member" else {})
+        assert start == ({"bridge": {**bridge_status, "sequence": 1}} if mode == "member" else {})
         login = service._agy_login
         assert login is not None
         output = _poll(service, req, lambda output: b"inherited" in output)
@@ -173,7 +173,7 @@ def test_managed_agent_terminal_pty(tmp_path, monkeypatch, short_control_home, a
         capability = next(item for item in service.list()["agents"] if item["agent_id"] == agent)
         assert capability["terminal_supported"]
         response = call(start["op"], control_namespace="coding-agents", login_id=req["login_id"], agent_id=agent)
-        assert response == ({"bridge": {"state": "available"}} if mode == "member" else {})
+        assert response == ({"bridge": {"state": "available", "sequence": 1}} if mode == "member" else {})
         output = _poll(service, exchange, lambda data: b"ready" in data)
         assert b"ready flops-agent-terminal-" in output
         cli_args = 2 if agent == "agy" else 0
@@ -281,9 +281,11 @@ def test_login_lease_and_natural_exit(tmp_path, monkeypatch):
         login.close()
 
 
-def test_windows_pump_close_releases_a_blocked_writer(monkeypatch):
+@pytest.mark.parametrize("agent", ["agy", "codex"])
+def test_windows_pump_close_releases_a_blocked_writer(monkeypatch, agent):
     import threading
     from types import SimpleNamespace
+    from python_core.executor.coding_agent_diagnostics import TerminalDiagnostics
 
     class FakeConPTY:
         exitstatus = 1
@@ -313,13 +315,15 @@ def test_windows_pump_close_releases_a_blocked_writer(monkeypatch):
         assert require_job and env["HTTPS_PROXY"] == "http://127.0.0.1:19854"
         assert env["PATH"] == r"C:\Windows\System32;C:\Tooling"
         assert "BROWSER" not in env and "NODEFAULTCURRENTDIRECTORYINEXEPATH" not in env
-        assert argv[0] == "fake-agy.exe"
+        assert argv[0] == f"fake-{agent}.exe"
         return pty
 
     monkeypatch.setattr(agy_login.sys, "platform", "win32")
     monkeypatch.setitem(sys.modules, "python_core.executor.conpty", SimpleNamespace(ConPTY=SimpleNamespace(spawn=spawn)))
     env = {"https_proxy": "http://127.0.0.1:19854", "Path": r"C:\Windows\System32;C:\Tooling"}
-    login = agy_login.AgyLogin("fake-agy.exe", env, [], "synthetic")
+    trace = TerminalDiagnostics()
+    login = (agy_login.AgyLogin("fake-agy.exe", env, [], "synthetic", diagnostics=trace) if agent == "agy"
+             else agy_login.AgentTerminal(["fake-codex.exe"], env, "synthetic", diagnostics=trace))
     try:
         assert login.exchange(b"test", 94, 32)["written"] == 4
         assert pty.writing.wait(2)
@@ -328,6 +332,7 @@ def test_windows_pump_close_releases_a_blocked_writer(monkeypatch):
         login.close()
     assert not login._writer.is_alive()
     assert not login.running()
+    assert [event.code for event in trace.snapshot()] == ["spawned", "close_requested", "process_exit"]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires real Windows ConPTY and named pipes")

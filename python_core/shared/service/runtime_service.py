@@ -1254,7 +1254,8 @@ class RuntimeService:
         self._member_proxy = None
         from ...executor.coding_agents import CodingAgents
         self.coding_agents = CodingAgents(self._base_executor_capabilities, lambda: self.store.load(),
-                                          self._ensure_member_proxy)
+                                          self._ensure_member_proxy,
+                                          diagnostics_dir=store._file.parent / "coding-agent-diagnostics")
         self.config_store = config_store
         self.client_remote = ClientRemote()
         from .oauth_loopback import OAuthLoopback
@@ -6666,7 +6667,9 @@ class RuntimeService:
                 if not configured:
                     raise ProxyError("member proxy service unavailable")
                 if self._member_proxy is None:
-                    self._member_proxy = MemberProxy(self.store.load, status_loader=member_status)
+                    diagnostics = getattr(getattr(self, "coding_agents", None), "diagnostics", None)
+                    self._member_proxy = MemberProxy(self.store.load, status_loader=member_status,
+                                                    diagnostics=diagnostics)
                 listener = self._member_proxy
                 if not listener.listening:
                     raise ProxyError("member proxy listener unavailable")

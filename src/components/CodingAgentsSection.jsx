@@ -6,13 +6,18 @@ import { bridgeEligibilityHint, configRequest, currentProxyMode, modeLabels, mod
 
 const DEFAULT_LOCAL_PROXY_URL = "http://127.0.0.1:7890";
 
-const bridgeLabels = { checking: "检查中", available: "可用", unavailable: "不可用", unverified: "未验证" };
+const bridgeLabels = { checking: "检查中", available: "TLS 可用", unavailable: "不可用", unverified: "未验证" };
 const bridgeReasons = {
   probe_passed: "经会员桥完成了业务入口的 TLS 握手和证书校验。",
   probe_stale: "上次验证已超过两分钟。",
+  failure_stale: "上次失败已超过三分钟，当前出口尚未验证。",
+  relay_ready: "该入口已通过桥接授权并建立 CONNECT，目标 TLS 尚未重新验证。",
+  relay_stale: "上次 CONNECT 观测已超过两分钟，当前出口尚未验证。",
   not_checked: "当前没有出口验证结果。",
   probe_timeout: "出口探测超时。",
   connect_failed: "最近一次代理连接未能建立。",
+  account_status_failed: "Core 未能读取 Flops 会员资格或服务状态。",
+  relay_connect_failed: "Core 未能建立 Flops 桥接中继连接。",
   tls_failed: "探测目标的 TLS 握手或证书验证失败。",
   alternate_unverified: "一个已检查的业务入口不可用，其他入口待确认。",
   listener_unavailable: "Core 的本地会员桥监听不可用。",
@@ -32,14 +37,22 @@ const bridgeReasons = {
   upstream_unavailable: "最近一次连接的服务端出口未能打开。",
   service_unavailable: "会员桥服务暂不可用。",
   protocol_error: "观察到会员桥协议错误。",
+  control_unavailable: "Core 控制连接不可用，无法读取桥接观测。",
+  control_timeout: "读取 Core 状态超时，当前出口未验证。",
+  login_unavailable: "当前终端会话不可用，无法读取桥接观测。",
 };
 
 function BridgeStatus({ status, name }) {
   const checkedAt = Number.isFinite(status.checked_at) ? new Date(status.checked_at * 1000).toLocaleString() : null;
+  const source = { probe: "TLS 预检", tunnel: "Core 隧道观测", relay_ready: "桥接 CONNECT", local: "Core 本机检查" }[status.source];
+  const label = status.state === "unavailable" && ["probe", "tunnel"].includes(status.source)
+    ? "近期连接失败" : bridgeLabels[status.state] || bridgeLabels.unverified;
   return <details className="agy-bridge-status">
-    <summary aria-live="polite">会员桥接 · {bridgeLabels[status.state] || bridgeLabels.unverified}</summary>
+    <summary aria-live="polite">会员桥接 · {label}</summary>
     <div className="agy-bridge-details">
       <p>{bridgeReasons[status.reason] || (status.state === "checking" ? "正在验证出口。" : "当前无法确认出口状态。")}</p>
+      {status.observed_reason && bridgeReasons[status.observed_reason] && <p>上次观察 · {bridgeReasons[status.observed_reason]}</p>}
+      {source && <p>来源 · {source}</p>}
       <p>检查或观测时间 {checkedAt || "—"}</p>
       {status.target && <p>最近观测目标 {status.target}</p>}
       <p>检查 {name === "AGY" ? "AGY 的 Google Cloud Code 入口" : `${name} 的业务入口`}。TLS 可达性不代表 {name} 已授权或模型可用。</p>
@@ -113,10 +126,13 @@ function CodingAgentRow({ api, item }) {
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [bridgeStatus, setBridgeStatus] = useState({ state: "checking" });
-  const updateBridgeStatus = useCallback(next => setBridgeStatus(previous =>
-    previous.state === next.state && previous.reason === next.reason && previous.checked_at === next.checked_at
-      && previous.target === next.target
-      ? previous : next), []);
+  const updateBridgeStatus = useCallback(next => setBridgeStatus(previous => {
+    if (Number.isSafeInteger(previous.sequence)) {
+      if (!Number.isSafeInteger(next.sequence)) return { ...next, sequence: previous.sequence };
+      if (next.sequence <= previous.sequence) return previous;
+    }
+    return next;
+  }), []);
   const showBridgeStatus = config?.configured_mode === "member";
 
   const adopt = useCallback(next => {

@@ -68,6 +68,7 @@ function requestCodingAgent(raw, timeoutMs = 26000, launchTarget = null) {
     "coding_agents.list": [],
     "coding_agents.get_config": ["agent_id"],
     "coding_agents.verify_egress": ["agent_id", "fresh"],
+    "coding_agents.diagnostic_summary": [],
     "coding_agents.update_config": ["agent_id", "mode", "proxy_url", "expected_revision", "accept_replace_http_proxy_keys"],
     "coding_agents.start_install": ["agent_id", "force", "download_route", "download_proxy_url", "idempotency_key"],
     "coding_agents.install_status": ["job_id"],

@@ -150,7 +150,11 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 探测校验证书链和目标主机名，成功只证明对应目标经会员桥的 TLS 可达性。HTTP 服务行为、当前 CLI 的实际入口、API、模型和 OAuth 独立验收。探测不发送 HTTP 请求、供应商凭据、账号和设备标识或任务数据；目标可见 Flops 出口 IP 和 TLS 握手时间。Flops token 仍只通过已有的 Flops HTTPS/WSS 认证传递，握手流量使用会员桥额度。
 
-等待探测锁、连接、CONNECT 与 TLS 使用同一个 8 秒单调截止时间。备用入口使用剩余预算，超时关闭探测 socket；已经发出 WSS hello 的本地转发在探测端取消后及时关闭。未到这一阶段的账号查询和 WSS 建连继续受桥自身超时约束。Core 按监听、登录上下文和目标保存结果，10 秒内可复用。不同供应商的故障不会污染已验证入口。120 秒前的成功显示「未验证」。终端交换只读状态，打开设置或模型目录、复用运行中的 owner 均不发起 TLS 探测。显式会员档位在关闭按钮旁显示状态，Core 响应可含 `bridge: {state, reason, checked_at, target}`，其中目标从内置列表取值，原因是固定码。异常仅结束对应隧道，桥不重连或重放请求。
+等待探测锁、连接、CONNECT 与 TLS 使用同一个 8 秒单调截止时间。备用入口使用剩余预算，超时关闭探测 socket；已经发出 WSS hello 的本地转发在探测端取消后及时关闭。未到这一阶段的账号查询和 WSS 建连继续受桥自身超时约束。Core 按监听、登录上下文和目标保存结果，10 秒内可复用。不同目标的结果分别记录。成功超过 120 秒、失败超过 180 秒后回到「未验证」，历史原因和时间仍可查看。已授权的 CONNECT 可更新对应目标的恢复观测，但不会生成或续期 TLS 证明。旧连接迟到的结果不会盖过同一目标的新观测。异常仅结束对应隧道，桥不重连或重放请求。
+
+显式会员档位在终端关闭按钮旁显示状态。现有终端交换携带脱敏 `bridge` 元数据，可含 `state`、`reason`、`checked_at`、`target`、`source`、`observed_reason` 与单调递增的 `sequence`。目标仅从内置列表取值，原因是固定码。状态更新仅读本地观察，不分析终端内容，也不额外发起 TLS 探测。独立探测、启动预检、终端输入输出仍各走已有入口。
+
+`{"op":"coding_agents.diagnostic_summary"}` 通过同一本机权限边界返回脱敏事件，不交换终端数据、不续租或发起网络请求。Core 在数据目录的 `coding-agent-diagnostics` 保留有界本机记录，分别记录终端启动、预检、退出，以及各业务隧道的授权、CONNECT 和关闭结果。记录仅含固定分类、时间、序列、可用时的退出码和随机短编号。终端和隧道各自编号，共享监听的隧道没有终端归属，Core TLS 探针不进入业务隧道记录。`account_status_failed` 指 Flops 会员资格或服务状态读取失败，不能据此判断 Codex 客户端的 `account/read` 调用。读取最多返回 64 条终端事件和 128 条隧道事件，磁盘记录有各自的条数上限。新 Core 只能记录启用后的事件。
 
 独立预检示例为 `{"op":"coding_agents.verify_egress","agent_id":"agy","fresh":true}`。Windows 用已有的 `--coding-agent-control` 客户端调用现役 Core。macOS 使用同一私有 Unix 控制协议。受信任的 Desktop 页面也可调用 `window.flopsCore.codingAgents.verifyEgress("agy", true)`。此操作需要运行支持该操作的 Core；要使用 Desktop API 还需配套的 Desktop 构建。旧 Core 会返回 `unknown_op`。
 

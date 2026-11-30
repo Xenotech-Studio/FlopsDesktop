@@ -15,6 +15,7 @@ import ssl
 import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
+from .coding_agent_diagnostics import TerminalEvent
 
 try:
     import websocket
@@ -36,11 +37,13 @@ BRIDGE_ERRORS = frozenset({
 PROBE_TIMEOUT = 8.0
 PROBE_REUSE = 10.0
 PROBE_FRESHNESS = 120.0
+FAILURE_FRESHNESS = 180.0
 TUNNEL_ERRORS = frozenset({
     "membership_required", "invalid_token", "revoked", "target_denied", "busy",
     "quota_exceeded", "upstream_unavailable", "service_unavailable", "session_expired",
     "protocol_error",
 })
+LOCAL_CONNECT_ERRORS = frozenset({"account_status_failed", "relay_connect_failed"})
 
 
 class ProxyError(Exception):
@@ -86,7 +89,7 @@ def _probe_tls(port, host, deadline, *, verify_tls=True, probe_key=None):
                     name, _, value = line.partition(b":")
                     if name.lower() == b"x-flops-proxy-error":
                         code = value.strip().decode("ascii", errors="replace")
-                        if code in TUNNEL_ERRORS:
+                        if code in TUNNEL_ERRORS or code in LOCAL_CONNECT_ERRORS:
                             return code
                 return stage
             if not verify_tls:
@@ -202,14 +205,16 @@ def _target(header: bytes) -> str:
 
 
 class MemberProxy:
-    def __init__(self, session_loader, port=PORT, status_loader=None, *, direct_relay=False, probe_agent=None):
+    def __init__(self, session_loader, port=PORT, status_loader=None, *, direct_relay=False, probe_agent=None,
+                 diagnostics=None):
         if websocket is None:
             raise ProxyError("member proxy transport unavailable")
         self._session_loader = session_loader
         self._status_loader = status_loader
         self._direct_relay = direct_relay
+        self._diagnostics = diagnostics
         self._probe_targets = None if probe_agent is None else PROBE_TARGETS[probe_agent]
-        self._probe_key = None if probe_agent is None else secrets.token_hex(32)
+        self._probe_key = secrets.token_hex(32)
         self._lock = threading.RLock()
         self._probe_lock = threading.Lock()
         self._observed_identity = None
@@ -238,10 +243,11 @@ class MemberProxy:
         return not self._stop.is_set() and self._socket.fileno() != -1 and self._listener.is_alive()
 
     @staticmethod
-    def _status(state, reason, checked_at=None, target=None):
-        return {"state": state, "reason": reason, "checked_at": checked_at, "target": target}
+    def _status(state, reason, checked_at=None, target=None, source="local", observed_reason=None):
+        return {"state": state, "reason": reason, "checked_at": checked_at, "target": target,
+                "source": source, "observed_reason": observed_reason}
 
-    def _observe(self, identity, source, reason, host):
+    def _observe(self, identity, source, reason, host, route_started=None):
         if reason in BRIDGE_ERRORS:
             host = None
         elif not any(host in targets for targets in PROBE_TARGETS.values()):
@@ -252,38 +258,61 @@ class MemberProxy:
             if identity != self._observed_identity:
                 self._observed_identity = identity
                 self._observations.clear()
-            self._observations[host] = source, reason, time.monotonic(), time.time()
+            now = time.monotonic()
+            # A late close describes the route of that tunnel, not a more recent connection.
+            order = now if route_started is None else route_started
+            previous = self._observations.get(host)
+            if previous and previous[4] > order:
+                return
+            if (source == "relay_ready" and previous and previous[0] == "probe" and previous[1] is None
+                    and now - previous[2] <= PROBE_FRESHNESS):
+                # A new CONNECT is evidence of relay recovery, but does not renew TLS proof.
+                self._observations[host] = (*previous[:4], order)
+                return
+            self._observations[host] = source, reason, now, time.time(), order
 
     def _observed_status(self, targets, identity, *, reuse_only=False):
         if identity != self._observed_identity:
             return None
         shared = self._observations.get(None)
-        failures = []
+        findings = []
+        proofs = []
         now = time.monotonic()
         for host in targets:
             local = self._observations.get(host)
-            if shared and (not local or shared[2] >= local[2]):
+            if shared and (not local or shared[4] >= local[4]):
                 local, target = shared, None
             else:
                 target = host
             if local is None:
                 continue
-            source, reason, observed, checked_at = local
+            source, reason, observed, checked_at, _ = local
             if reuse_only and (source != "probe" or now - observed >= PROBE_REUSE):
                 continue
-            if reason:
-                failures.append(self._status("unavailable", reason, checked_at, target))
-            elif now - observed <= PROBE_FRESHNESS:
-                return self._status("available", "probe_passed", checked_at, host)
+            freshness = FAILURE_FRESHNESS if reason else PROBE_FRESHNESS
+            if now - observed > freshness:
+                stale = "relay_stale" if source == "relay_ready" else ("failure_stale" if reason else "probe_stale")
+                findings.append((observed, self._status("unverified", stale, checked_at, target, source, reason)))
+            elif source == "relay_ready":
+                findings.append((observed, self._status("unverified", "relay_ready", checked_at, host, source)))
+            elif reason:
+                findings.append((observed, self._status("unavailable", reason, checked_at, target, source)))
             else:
-                failures.append(self._status("unverified", "probe_stale", checked_at, host))
-        if len(failures) == len(targets):
-            return max(failures, key=lambda status: (status["state"] == "unverified", status["checked_at"]))
-        if not reuse_only and failures:
-            latest = max(failures, key=lambda status: status["checked_at"])
-            if all(status["reason"] == "probe_stale" for status in failures):
+                proofs.append((observed, self._status("available", "probe_passed", checked_at, host, source)))
+        if proofs:
+            return max(proofs, key=lambda item: item[0])[1]
+        if findings:
+            complete = len(findings) == len(targets)
+            stale_proofs = [item for item in findings if item[1]["reason"] == "probe_stale"]
+            if stale_proofs:
+                return max(stale_proofs, key=lambda item: item[0])[1]
+            _, latest = max(findings, key=lambda item: item[0])
+            if latest["state"] == "unverified" or (complete and all(
+                    status["state"] == "unavailable" for _, status in findings)):
                 return latest
-            return self._status("unverified", "alternate_unverified", latest["checked_at"], latest["target"])
+            if not reuse_only:
+                return self._status("unverified", "alternate_unverified", latest["checked_at"], latest["target"],
+                                    latest["source"], latest["reason"])
         return None
 
     def probe_status(self, agent):
@@ -302,7 +331,7 @@ class MemberProxy:
         if identity is None or (expected_identity is not None and identity != expected_identity):
             return self._status("unavailable", "session_changed", time.time())
         if not self._probe_lock.acquire(timeout=max(0, deadline - time.monotonic())):
-            return self._status("unavailable", "probe_timeout", time.time())
+            return self._status("unavailable", "probe_timeout", time.time(), source="probe")
         try:
             if not self.listening:
                 return self._status("unavailable", "listener_unavailable", time.time())
@@ -314,7 +343,7 @@ class MemberProxy:
             if cached is not None and authorize_cached:
                 if cached["state"] == "available":
                     host = cached["target"]
-                    reason = _probe_tls(self.port, host, deadline, verify_tls=False)
+                    reason = _probe_tls(self.port, host, deadline, verify_tls=False, probe_key=self._probe_key)
                     if identity != _session_key(self._session_loader()):
                         return self._status("unavailable", "session_changed", time.time())
                     if reason is None:
@@ -332,8 +361,7 @@ class MemberProxy:
                 # Give the remaining routes an opportunity within the original budget.
                 remaining = _remaining(deadline)
                 attempt_deadline = min(deadline, time.monotonic() + remaining / (len(targets) - index))
-                options = {"probe_key": self._probe_key} if self._probe_key is not None else {}
-                reason = _probe_tls(self.port, host, attempt_deadline, **options)
+                reason = _probe_tls(self.port, host, attempt_deadline, probe_key=self._probe_key)
                 if identity != _session_key(self._session_loader()):
                     return self._status("unavailable", "session_changed", time.time())
                 self._observe(identity, "probe", reason, host)
@@ -341,7 +369,7 @@ class MemberProxy:
                     break
             return self.probe_status(agent)
         except TimeoutError:
-            return self._status("unavailable", "probe_timeout", time.time())
+            return self._status("unavailable", "probe_timeout", time.time(), source="probe")
         finally:
             self._probe_lock.release()
 
@@ -400,6 +428,10 @@ class MemberProxy:
         received_credit = [WINDOW]
         success = False
         identity = None
+        internal_probe = False
+        trace = None
+        connect_failure = TerminalEvent.TUNNEL_CONNECT_FAILED
+        route_started = time.monotonic()
         host = None
         def send_json(value):
             with send_lock:
@@ -423,6 +455,12 @@ class MemberProxy:
                     ws.close(timeout=0.2)
                 except Exception:
                     pass
+        def observe_tunnel(reason, observed_host):
+            if not internal_probe:
+                self._observe(identity, "tunnel", reason, observed_host, route_started)
+                if trace is not None:
+                    trace.record(TerminalEvent.__members__.get("TUNNEL_" + reason.upper(), connect_failure))
+
         try:
             client.settimeout(10)
             header = bytearray()
@@ -443,13 +481,15 @@ class MemberProxy:
             except ProxyError:
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                 return
-            if self._probe_targets is not None:
-                keys = [line.partition(b":")[2].strip() for line in header.split(b"\r\n")[1:]
-                        if line.partition(b":")[0].lower() == b"x-flops-probe"]
-                if (host not in self._probe_targets or len(keys) != 1
-                        or not secrets.compare_digest(keys[0], self._probe_key.encode("ascii"))):
-                    client.sendall(b"HTTP/1.1 403 Proxy Error\r\nX-Flops-Proxy-Error: target_denied\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                    return
+            keys = [line.partition(b":")[2].strip() for line in header.split(b"\r\n")[1:]
+                    if line.partition(b":")[0].lower() == b"x-flops-probe"]
+            internal_probe = len(keys) == 1 and secrets.compare_digest(keys[0], self._probe_key.encode("ascii"))
+            if self._probe_targets is not None and (host not in self._probe_targets or not internal_probe):
+                client.sendall(b"HTTP/1.1 403 Proxy Error\r\nX-Flops-Proxy-Error: target_denied\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                return
+            if not internal_probe and self._diagnostics is not None:
+                trace = self._diagnostics.trace("tunnel")
+            connect_failure = TerminalEvent.TUNNEL_ACCOUNT_UNAVAILABLE
             session = self._session_loader()
             if session is None or not session.access_token:
                 raise ProxyError("not logged in")
@@ -457,13 +497,14 @@ class MemberProxy:
             if self._status_loader is not None:
                 eligible, configured = self._status_loader(session)
                 if not eligible:
-                    self._observe(identity, "tunnel", "membership_required", host)
+                    observe_tunnel("membership_required", host)
                     client.sendall(b"HTTP/1.1 403 Proxy Error\r\nX-Flops-Proxy-Error: membership_required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                     return
                 if not configured:
                     raise ProxyError("member proxy status unavailable")
             if _client_gone(client):
                 return
+            connect_failure = TerminalEvent.TUNNEL_RELAY_UNAVAILABLE
             url = _relay_url(session.server_base_url)
             parsed_url = urlsplit(url)
             options = {"timeout": 10, "suppress_origin": True, "enable_multithread": True, "redirect_limit": 0}
@@ -502,7 +543,10 @@ class MemberProxy:
                             "busy": 429, "quota_exceeded": 429}
                 safe_code = code if isinstance(code, str) and (code in TUNNEL_ERRORS or code in statuses) else "upstream_unavailable"
                 if safe_code not in ("target_denied", "bad_hello"):
-                    self._observe(identity, "tunnel", safe_code, host)
+                    observe_tunnel(safe_code, host)
+                elif trace is not None:
+                    trace.record(TerminalEvent.TUNNEL_TARGET_DENIED if safe_code == "target_denied"
+                                 else TerminalEvent.TUNNEL_PROTOCOL_ERROR)
                 status = statuses.get(safe_code, 502)
                 client.sendall(f"HTTP/1.1 {status} Proxy Error\r\nX-Flops-Proxy-Error: {safe_code}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".encode())
                 return
@@ -511,6 +555,10 @@ class MemberProxy:
                 raise ProxyError("login changed")
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             success = True
+            if not internal_probe:
+                self._observe(identity, "relay_ready", None, host, route_started)
+                if trace is not None:
+                    trace.record(TerminalEvent.TUNNEL_READY)
             client.settimeout(None)
             ws.settimeout(None)
             def upstream():
@@ -531,7 +579,7 @@ class MemberProxy:
                                     ws.send_binary(b"\x01\x00\x00\x00\x01" + data)
                                 except (OSError, websocket.WebSocketException):
                                     if not done.is_set():
-                                        self._observe(identity, "tunnel", "tunnel_disconnected", host)
+                                        observe_tunnel("tunnel_disconnected", host)
                                     break
                             credit[0] -= len(data)
                             outstanding[0] += len(data)
@@ -555,11 +603,11 @@ class MemberProxy:
                     opcode, frame = ws.recv_data()
                 except Exception:
                     if not done.is_set():
-                        self._observe(identity, "tunnel", "tunnel_disconnected", host)
+                        observe_tunnel("tunnel_disconnected", host)
                     break
                 if opcode == websocket.ABNF.OPCODE_CLOSE:
                     if not done.is_set() and frame[:2] != b"\x03\xe8":
-                        self._observe(identity, "tunnel", "tunnel_disconnected", host)
+                        observe_tunnel("tunnel_disconnected", host)
                     break
                 if opcode == websocket.ABNF.OPCODE_TEXT:
                     frame = frame.decode("utf-8")
@@ -577,8 +625,8 @@ class MemberProxy:
                     msg = json.loads(frame)
                     if isinstance(msg, dict) and msg.get("type") == "error":
                         code = msg.get("code")
-                        self._observe(identity, "tunnel",
-                                      code if isinstance(code, str) and code in TUNNEL_ERRORS else "tunnel_disconnected", host)
+                        reason = code if isinstance(code, str) and code in TUNNEL_ERRORS else "tunnel_disconnected"
+                        observe_tunnel(reason, host)
                         break
                     if not isinstance(msg, dict) or msg.get("type") != "credit":
                         break
@@ -594,9 +642,12 @@ class MemberProxy:
         except Exception:
             if not success:
                 if identity is not None and not self._stop.is_set() and not _client_gone(client):
-                    self._observe(identity, "tunnel", "connect_failed", host)
+                    observe_tunnel(connect_failure.value[1], host)
+                elif trace is not None and identity is None:
+                    trace.record(connect_failure)
                 try:
-                    client.sendall(b"HTTP/1.1 502 Proxy Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    code = connect_failure.value[1]
+                    client.sendall(f"HTTP/1.1 502 Proxy Error\r\nX-Flops-Proxy-Error: {code}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".encode("ascii"))
                 except OSError:
                     pass
         finally:
@@ -605,3 +656,5 @@ class MemberProxy:
             with self._lock:
                 self._clients.discard(client)
             self._limit.release()
+            if trace is not None and success:
+                trace.record(TerminalEvent.TUNNEL_CLOSED)

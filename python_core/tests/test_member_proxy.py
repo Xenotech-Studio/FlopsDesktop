@@ -116,7 +116,7 @@ def test_provider_outages_do_not_poison_other_agents(monkeypatch, google_availab
     from python_core.executor import member_proxy
 
     calls = []
-    def probe(_port, host, _deadline):
+    def probe(_port, host, _deadline, *, probe_key):
         calls.append(host)
         is_google = host in member_proxy.PROBE_TARGETS["agy"]
         if host == "chatgpt.com":
@@ -146,6 +146,68 @@ def test_provider_outages_do_not_poison_other_agents(monkeypatch, google_availab
             assert proxy.probe_status("agy")["state"] == "unavailable"
     finally:
         proxy.close()
+
+
+def test_route_observations_expire_and_recover_without_inferring_tls_from_payload(monkeypatch):
+    from python_core.executor import member_proxy
+
+    host, alternate = "primary.example", "alternate.example"
+    monkeypatch.setitem(member_proxy.PROBE_TARGETS, "agy", (host, alternate))
+    disconnect = threading.Event()
+
+    def handler(ws):
+        hello = json.loads(ws.recv(timeout=2))
+        if hello["host"] == alternate:
+            ws.send(json.dumps({"type": "error", "code": "upstream_unavailable"}))
+            return
+        ws.send(json.dumps({"type": "ready", "window": WINDOW}))
+        frame = ws.recv(timeout=2)
+        ws.send(frame)
+        assert disconnect.wait(2)
+        ws.close(code=1011)
+
+    with serve(handler, "127.0.0.1", 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
+                                  server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
+        proxy = MemberProxy(lambda: session, port=0)
+        identity = member_proxy._session_key(session)
+        try:
+            proxy._observe(identity, "probe", "tls_failed", host)
+            sock, response = connect(proxy.port, alternate)
+            sock.close()
+            assert b" 502 " in response
+            assert proxy.probe_status("agy")["state"] == "unavailable"
+            with monkeypatch.context() as expired:
+                expired.setattr(member_proxy, "FAILURE_FRESHNESS", -1)
+                history = proxy.probe_status("agy")
+                assert (history["state"], history["reason"], history["observed_reason"]) == (
+                    "unverified", "failure_stale", "upstream_unavailable")
+
+            sock, response = connect(proxy.port, host)
+            with sock:
+                assert b" 200 " in response
+                sock.sendall(b"synthetic")
+                assert sock.recv(9) == b"synthetic"
+                recovery = proxy.probe_status("agy")
+                assert (recovery["state"], recovery["source"], recovery["target"]) == (
+                    "unverified", "relay_ready", host)
+                # A newer proof must survive the older tunnel's late close.
+                proxy._observe(identity, "probe", None, host)
+                recovered = proxy.probe_status("agy")
+                assert recovered["state"] == "available"
+                disconnect.set()
+                assert sock.recv(1) == b""
+                assert proxy.probe_status("agy") == recovered
+            with monkeypatch.context() as expired:
+                expired.setattr(member_proxy, "PROBE_FRESHNESS", -1)
+                assert proxy.probe_status("agy")["state"] == "unverified"
+        finally:
+            disconnect.set()
+            proxy.close()
+            server.shutdown()
+            thread.join(timeout=2)
 
 
 @pytest.mark.parametrize("observations, expected", [
@@ -186,7 +248,8 @@ def test_agy_status_aggregates_current_session_observations(monkeypatch, observa
         # A delayed write from the old session cannot replace current observations.
         proxy._observe(old_identity, "tunnel", "revoked", targets[0])
         state, reason, checked_at, index = expected
-        assert proxy.probe_status("agy") == {
+        status = proxy.probe_status("agy")
+        assert {key: status[key] for key in ("state", "reason", "checked_at", "target")} == {
             "state": state, "reason": reason, "checked_at": 1000 + checked_at, "target": targets[index],
         }
     finally:
@@ -316,6 +379,41 @@ def test_temporary_verification_listener_requires_private_capability_and_relay_e
     finally:
         proxy.close()
     assert not proxy.listening
+
+
+def test_diagnostics_distinguish_account_read_failure_from_probe_and_business_relay(tmp_path, relay):
+    from python_core.executor.coding_agent_diagnostics import DiagnosticJournal
+
+    server, seen = relay
+    journal = DiagnosticJournal(tmp_path / "diagnostics")
+    session = SimpleNamespace(user_id="synthetic-user", access_token="synthetic-token", device_id="synthetic-device",
+                              server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
+    failed = [True]
+    def account_status(_session):
+        if failed[0]:
+            raise ProxyError("synthetic account read details")
+        return True, True
+
+    proxy = MemberProxy(lambda: session, port=0, status_loader=account_status, diagnostics=journal)
+    try:
+        sock, reply = connect(proxy.port)
+        sock.close()
+        assert b"502" in reply and b"account_status_failed" in reply
+        assert [row["code"] for row in journal.summary()] == ["account_status_failed"]
+        assert proxy.verify_egress("claude", fresh=True)["reason"] == "account_status_failed"
+        assert len(journal.summary()) == 1 and not seen
+        failed[0] = False
+        sock, reply = connect(proxy.port)
+        with sock:
+            assert b"200" in reply
+            sock.sendall(b"synthetic terminal bytes")
+            assert sock.recv(64) == b"synthetic terminal bytes"
+        rows = journal.summary()
+        assert [row["code"] for row in rows[:2]] == ["account_status_failed", "connect_ready"]
+        assert rows[0]["trace_id"] != rows[1]["trace_id"]
+        assert "synthetic" not in json.dumps(rows)
+    finally:
+        proxy.close()
 
 
 def test_validation_and_port_ownership():
