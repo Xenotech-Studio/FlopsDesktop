@@ -76,14 +76,16 @@ def test_agy_catalog_uses_executor_proxy_policy(monkeypatch, tmp_path, proxy_mod
     proxy_file.parent.mkdir(parents=True, exist_ok=True)
     proxy_file.write_text('{"proxy":"http://local.invalid:7890"}', encoding="utf-8")
 
-    def member_proxy(required=False):
+    def member_proxy(required=False, *, verify=True):
+        assert not verify
         if proxy_mode == "unavailable":
             raise agy_proxy.AgyProxyConfigError("private-error-marker")
         return "http://127.0.0.1:17890" if proxy_mode == "legacy_member" else ""
 
     monkeypatch.setattr(service, "_ensure_member_proxy", member_proxy)
     if proxy_mode == "managed":
-        monkeypatch.setattr(service, "_coding_command", lambda *_: (object(), "managed command"))
+        policy = SimpleNamespace(windows_no_profile=False, shell_options=lambda: {})
+        monkeypatch.setattr(service, "_coding_command", lambda *_, **_kw: (policy, "managed command"))
         monkeypatch.setattr(runtime_service, "_agy_agent_env", lambda *_: pytest.fail("legacy policy used"))
 
     calls = []

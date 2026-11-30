@@ -2,6 +2,7 @@ import base64
 import os
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -52,6 +53,16 @@ def test_login_launch_policy_and_interaction(tmp_path, monkeypatch, mode):
     service = coding_agents.CodingAgents(lambda: [], lambda: None)
     service.settings = AgentProxySettings(tmp_path)
     monkeypatch.setattr(service, "bridge", lambda _agent: 19854)
+    bridge_status = {"state": "available", "reason": "probe_passed", "checked_at": 123}
+    if mode == "member":
+        denied = {"state": "unavailable", "reason": "probe_timeout", "checked_at": 122}
+        listener = SimpleNamespace(probe_status=lambda: bridge_status)
+
+        def verify(_agent, policy):
+            assert policy.mode == "member"
+            return listener
+
+        monkeypatch.setattr(service, "verify_launch", verify)
     proxy = "http://127.0.0.1:19854" if mode in ("local", "member") else None
     initial = service.settings.read("agy")
     service.settings.save("agy", mode, proxy if mode == "local" else None, initial.revision)
@@ -60,8 +71,18 @@ def test_login_launch_policy_and_interaction(tmp_path, monkeypatch, mode):
     login_id = "00000000-0000-4000-8000-000000000000"
     req = {"op": "coding_agents.login_exchange", "login_id": login_id, "cols": 97, "rows": 31}
     try:
+        if mode == "member":
+            with monkeypatch.context() as blocked:
+                def failed(*_):
+                    raise coding_agents.BridgeProbeError(denied)
+
+                blocked.setattr(service, "verify_launch", failed)
+                assert service.handle({**req, "op": "coding_agents.login_start_native"}) == {
+                    "error": "bridge_probe_failed", "bridge": denied,
+                }
+                assert service._agy_login is None
         start = service.handle({**req, "op": "coding_agents.login_start_native"})
-        assert start == {}
+        assert start == ({"bridge": bridge_status} if mode == "member" else {})
         login = service._agy_login
         assert login is not None
         output = _poll(service, req, lambda output: b"inherited" in output)

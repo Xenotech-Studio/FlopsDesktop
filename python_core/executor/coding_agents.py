@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -21,6 +22,13 @@ from .coding_agent_proxy import (
 )
 from .member_proxy import MemberProxy, ProxyError, member_status, websocket
 from ..shared.subprocess_stream import windows_subprocess_kwargs
+
+
+class BridgeProbeError(AgentConfigError):
+    def __init__(self, status):
+        super().__init__("bridge_probe_failed", f"Member bridge check failed ({status['reason']}).")
+        self.status = status
+
 
 MANAGED_PLATFORMS = ("darwin", "win32")
 
@@ -60,6 +68,9 @@ class CodingAgents:
         self.settings = AgentProxySettings()
         self._agy_member_proxy = agy_member_proxy
         self._agy_login = None
+        self._agy_login_bridge = None
+        self._agy_bridge_snapshot = {}
+        self._agy_bridge_next_read = 0.0
         self._login_lock = threading.Lock()
         self._lock = threading.RLock()
         self._jobs = {}
@@ -189,6 +200,19 @@ class CodingAgents:
             listener = self._proxies.get(_bridge_key(agent, identity))
             return self._closed or identity is None or (listener is not None and not listener.listening)
 
+    def verify_launch(self, agent, policy):
+        if policy is None or policy.mode != "member":
+            return None
+        identity = _identity(self.session_loader())
+        with self._lock:
+            listener = self._proxies.get(_bridge_key(agent, identity))
+            if listener is None or policy.values["HTTPS_PROXY"] != f"http://127.0.0.1:{listener.port}":
+                raise AgentConfigError("bridge_unavailable", "The Core account or bridge changed.")
+        status = listener.verify_egress()
+        if status["state"] != "available":
+            raise BridgeProbeError(status)
+        return listener
+
     def prepare_claude_bridge(self):
         """Restore the macOS on-disk Claude bridge before Core exposes its services."""
         if sys.platform != "darwin":
@@ -206,6 +230,7 @@ class CodingAgents:
             if self._agy_login is not None:
                 self._agy_login.close()
                 self._agy_login = None
+                self._agy_login_bridge = None
             with self._lock:
                 self._closed = True
                 for bridge in self._proxies.values():
@@ -247,11 +272,12 @@ class CodingAgents:
         policy = self.settings.launch("agy", None, self.bridge)
         if policy is None:
             try:
-                return agy_child_env(os.environ, member_proxy=self._agy_member_proxy), []
+                return agy_child_env(os.environ, member_proxy=self._agy_member_proxy), [], None
             except AgyProxyConfigError:
                 raise AgentConfigError("login_proxy_unavailable", "AGY proxy is unavailable.") from None
         prefix = [] if policy.sandbox_port is None else member_sandbox(policy.sandbox_port)
-        return policy.environment(os.environ), prefix
+        listener = self.verify_launch("agy", policy)
+        return policy.environment(os.environ), prefix, listener
 
     def get_config(self, agent):
         snapshot = self.settings.read(agent)
@@ -407,6 +433,7 @@ class CodingAgents:
                 if login is not None and login.id == login_id:
                     login.close()
                     self._agy_login = None
+                    self._agy_login_bridge = None
                 return {}
             if op == "coding_agents.login_start_native":
                 if self._closed:
@@ -414,16 +441,21 @@ class CodingAgents:
                 if login is not None and login.id != login_id and login.running():
                     raise AgentConfigError("login_busy", "AGY login is already running.")
                 if login is not None and login.id == login_id:
-                    return {}
+                    return self._login_bridge_status()
                 executable = PROBES["agy"][1]()
                 if not executable:
                     raise AgentConfigError("login_unavailable", "Core could not find AGY.")
-                env, prefix = self._agy_launch()
+                try:
+                    env, prefix, listener = self._agy_launch()
+                except BridgeProbeError as exc:
+                    return {"error": exc.code, "bridge": exc.status}
                 try:
                     self._agy_login = AgyLogin(executable, env, prefix, login_id)
                 except OSError:
                     raise AgentConfigError("login_terminal_unavailable", "Cannot start the AGY login terminal.") from None
-                return {}
+                self._agy_login_bridge = listener
+                self._agy_bridge_next_read = 0.0
+                return self._login_bridge_status()
             if login is None or login.id != login_id:
                 raise AgentConfigError("login_unavailable", "AGY login session has ended.")
             text = req.get("text", "")
@@ -436,7 +468,17 @@ class CodingAgents:
                 data = base64.b64decode(text, validate=True)
             except (ValueError, binascii.Error):
                 raise AgentConfigError("login_invalid_input", "Invalid terminal input.") from None
-            return login.exchange(data, cols, rows)
+            return {**login.exchange(data, cols, rows), **self._login_bridge_status()}
+
+    def _login_bridge_status(self):
+        listener = self._agy_login_bridge
+        if listener is None:
+            return {}
+        now = time.monotonic()
+        if now >= self._agy_bridge_next_read:
+            self._agy_bridge_snapshot = {"bridge": listener.probe_status()}
+            self._agy_bridge_next_read = now + 1
+        return self._agy_bridge_snapshot
 
     def handle(self, req):
         op = req.get("op")

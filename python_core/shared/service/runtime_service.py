@@ -5467,13 +5467,13 @@ class RuntimeService:
         proc = None
         reader = None
         try:
-            policy, managed_command = self._coding_command(kind, str(cwd_path), command)
+            policy, managed_command = self._coding_command(kind, str(cwd_path), command, verify=False)
             env = _claude_agent_env() if kind == "claude" else dict(os.environ)
             if policy and policy.windows_no_profile:
                 managed_command += " '--windows-member-proxy'"
             if kind == "agy" and policy is None:
                 try:
-                    env = _agy_agent_env({}, self._ensure_member_proxy)
+                    env = _agy_agent_env({}, lambda required: self._ensure_member_proxy(required, verify=False))
                 except RuntimeErrorResponse:
                     return {**base, "discovery_error": "agy_proxy_unavailable"}
             proc, reader, _holder = run_via_user_shell(
@@ -6298,30 +6298,33 @@ class RuntimeService:
         sessions = sessions[-limit:][::-1]
         return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
 
-    def _coding_launch(self, agent, cwd):
+    def _coding_launch(self, agent, cwd, *, verify=True):
         from ...executor.coding_agent_proxy import AgentConfigError
         from ...executor.codex_app_server import ProtocolError
         try:
-            return self.coding_agents.settings.launch(agent, cwd, self.coding_agents.bridge)
+            policy = self.coding_agents.settings.launch(agent, cwd, self.coding_agents.bridge)
+            if verify:
+                self.coding_agents.verify_launch(agent, policy)
+            return policy
         except AgentConfigError as exc:
             raise ProtocolError(exc.code, str(exc)) from None
 
     def _coding_owner_guard(self, agent, cwd, transport):
         from ...executor.codex_app_server import ProtocolError
-        policy = self._coding_launch(agent, cwd)
+        policy = self._coding_launch(agent, cwd, verify=False)
         if policy != getattr(transport, "launch_policy", None):
             raise ProtocolError("agent_proxy_restart_required",
                                 "This session still uses its previous proxy settings. Wait for its process to exit.")
 
-    def _coding_policy(self, agent, cwd):
+    def _coding_policy(self, agent, cwd, *, verify=True):
         from ...executor.codex_app_server import ProtocolError
         try:
-            return self._coding_launch(agent, cwd)
+            return self._coding_launch(agent, cwd, verify=verify)
         except ProtocolError as exc:
             raise RuntimeErrorResponse(409, str(exc), {"code": exc.code}) from None
 
-    def _coding_command(self, agent, cwd, command):
-        policy = self._coding_policy(agent, cwd)
+    def _coding_command(self, agent, cwd, command, *, verify=True):
+        policy = self._coding_policy(agent, cwd, verify=verify)
         return policy, policy.command(command) if policy else command
 
     def _codex_controller(self, executable, *, recover_only=False):
@@ -6452,7 +6455,7 @@ class RuntimeService:
         except ProtocolError as exc:
             return failure(exc, mid)
 
-    def _ensure_member_proxy(self, required=False):
+    def _ensure_member_proxy(self, required=False, *, verify=True):
         from ...executor.agy_proxy import AgyProxyConfigError
         from ...executor.member_proxy import MemberProxy, ProxyError, member_status
         with self._member_proxy_lock:
@@ -6472,9 +6475,16 @@ class RuntimeService:
                     raise ProxyError("member proxy service unavailable")
                 if self._member_proxy is None:
                     self._member_proxy = MemberProxy(self.store.load, status_loader=member_status)
+                listener = self._member_proxy
+                if not listener.listening:
+                    raise ProxyError("member proxy listener unavailable")
             except ProxyError as exc:
                 raise AgyProxyConfigError(str(exc)) from exc
-            return "http://127.0.0.1:17890"
+        if verify:
+            status = listener.verify_egress()
+            if status["state"] != "available":
+                raise AgyProxyConfigError(f"Member bridge check failed ({status['reason']}).")
+        return "http://127.0.0.1:17890"
 
     def _agy_controller(self, executable, payload=None, *, recover_only: bool = False):
         from ...executor.agy_sessions import AgySessions

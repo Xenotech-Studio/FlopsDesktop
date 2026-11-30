@@ -247,6 +247,8 @@ def test_windows_member_route_reaches_agent_launcher(isolated, monkeypatch, agen
     runtime.coding_agents = service
     monkeypatch.setattr(runtime, "_resolve_subagent_cwd", lambda _: home)
     monkeypatch.setattr(service, "bridge", lambda selected: 18042 if selected == agent else pytest.fail(selected))
+    checks = []
+    monkeypatch.setattr(service, "verify_launch", lambda selected, policy: checks.append((selected, policy.mode)))
     service.settings.save(agent, "member", None, service.settings.read(agent).revision)
     exe = str(home / f"{agent}.exe")
     monkeypatch.setattr(runtime_service.claude_cli, "resolve_claude_cli", lambda: exe)
@@ -256,6 +258,7 @@ def test_windows_member_route_reaches_agent_launcher(isolated, monkeypatch, agen
         pass
 
     def inspect(command, **options):
+        assert checks == [(agent, "member")]
         assert options["windows_no_profile"]
         assert "$env:HTTPS_PROXY = 'http://127.0.0.1:18042'" in command
         assert "127.0.0.1:18042" not in options["log_command"]

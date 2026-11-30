@@ -1,5 +1,6 @@
 ﻿import json
 import socket
+import ssl
 import sys
 import threading
 from types import SimpleNamespace
@@ -8,6 +9,107 @@ import pytest
 from websockets.sync.server import serve
 
 from python_core.executor.member_proxy import MemberProxy, ProxyError, WINDOW, _relay_url, _target
+
+
+def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from python_core.executor import member_proxy
+
+    host = "probe.example"
+    monkeypatch.setattr(member_proxy, "PROBE_HOST", host)
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
+    now = datetime.now(timezone.utc)
+    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                   .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                   .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(minutes=10))
+                   .add_extension(x509.SubjectAlternativeName([x509.DNSName(host), x509.DNSName("localhost")]),
+                                  critical=False)
+                   .sign(key, hashes.SHA256()))
+    cert_path, key_path = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert_path))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert_path, key_path)
+    connects, requests, uploads = [], [], []
+    prefix = b"\x01\x00\x00\x00\x01"
+    response_status = [204]
+
+    def handler(ws):
+        hello = json.loads(ws.recv(timeout=3))
+        connects.append(hello["host"])
+        ws.send(json.dumps({"type": "ready", "window": WINDOW}))
+        if hello["host"] == "business.example":
+            uploads.append(ws.recv(timeout=3)[5:])
+            ws.send(json.dumps({"type": "error", "code": "revoked"}))
+            ws.close(code=1008)
+            return
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        tls = context.wrap_bio(incoming, outgoing, server_side=True)
+        request = bytearray()
+        while True:
+            frame = ws.recv(timeout=3)
+            if not isinstance(frame, bytes):
+                continue
+            incoming.write(frame[5:])
+            try:
+                request.extend(tls.read())
+            except ssl.SSLWantReadError:
+                pass
+            except ssl.SSLError:
+                return
+            complete = request.endswith(b"\r\n\r\n")
+            if complete:
+                requests.append(bytes(request))
+                tls.write(f"HTTP/1.1 {response_status[0]} Fixture\r\nContent-Length: 0\r\n\r\n".encode("ascii"))
+            ws.send(json.dumps({"type": "credit", "bytes": len(frame) - 5}))
+            if outgoing.pending:
+                ws.send(prefix + outgoing.read())
+            if complete:
+                return
+
+    with serve(handler, "127.0.0.1", 0, ssl=context) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
+                                  server_base_url=f"https://localhost:{server.socket.getsockname()[1]}")
+        proxy = MemberProxy(lambda: session, port=0)
+        try:
+            assert proxy.probe_status()["state"] == "unverified"
+            proof = proxy.verify_egress()
+            assert proof["state"] == "available" and proof["checked_at"] > 0
+            assert proxy.verify_egress() == proof
+            assert connects == [host]
+            assert requests == [b"GET /generate_204 HTTP/1.1\r\nHost: probe.example\r\nConnection: close\r\n\r\n"]
+
+            sock, response = connect(proxy.port, "business.example")
+            with sock:
+                assert b" 200 " in response
+                sock.sendall(b"non-idempotent fixture")
+                assert sock.recv(1) == b""
+            assert uploads == [b"non-idempotent fixture"]
+            assert connects == [host, "business.example"]
+            assert proxy.probe_status()["reason"] == "revoked"
+
+            response_status[0] = 302
+            assert proxy.verify_egress()["reason"] == "probe_http_failed"
+            assert connects == [host, "business.example", host]
+            session.access_token = "synthetic-rotated"
+            assert proxy.probe_status()["state"] == "unverified"
+            monkeypatch.setattr(member_proxy, "PROBE_HOST", "wrong-name.example")
+            assert proxy.verify_egress()["reason"] == "tls_failed"
+        finally:
+            proxy.close()
+            server.shutdown()
+            thread.join(timeout=3)
 
 
 @pytest.fixture
@@ -297,7 +399,8 @@ def test_runtime_auto_policy_never_treats_unknown_as_nonmember(monkeypatch):
     service._member_proxy_lock = threading.Lock()
     service._member_proxy = None
     starts = []
-    monkeypatch.setattr(member_proxy, "MemberProxy", lambda *a, **kw: starts.append(True) or object())
+    listener = SimpleNamespace(listening=True, verify_egress=lambda: {"state": "available"})
+    monkeypatch.setattr(member_proxy, "MemberProxy", lambda *a, **kw: starts.append(True) or listener)
     monkeypatch.setattr(member_proxy, "member_status", lambda _: (False, True))
     assert service._ensure_member_proxy(False) == ""
     with pytest.raises(AgyProxyConfigError): service._ensure_member_proxy(True)
@@ -309,6 +412,9 @@ def test_runtime_auto_policy_never_treats_unknown_as_nonmember(monkeypatch):
     monkeypatch.setattr(member_proxy, "member_status", lambda _: (True, True))
     assert service._ensure_member_proxy(False) == "http://127.0.0.1:17890"
     assert starts == [True]
+    listener.listening = False
+    with pytest.raises(AgyProxyConfigError, match="listener unavailable"):
+        service._ensure_member_proxy(False)
     service.store = SimpleNamespace(load=lambda: None)
     with pytest.raises(AgyProxyConfigError, match="requires login"):
         service._ensure_member_proxy(False)
@@ -445,10 +551,11 @@ def test_windows_agy_member_bridge_synthetic_relay(relay, monkeypatch, tmp_path)
         return status[0]
 
     monkeypatch.setattr(coding_agents, "member_status", check)
+    monkeypatch.setattr(MemberProxy, "verify_egress", lambda self: {"state": "available"})
     service = coding_agents.CodingAgents(lambda: [], lambda: accounts[0])
     service.settings = coding_agent_proxy.AgentProxySettings(tmp_path, managed_claude_dir=tmp_path / "managed")
     runtime = SimpleNamespace(coding_agents=service)
-    runtime._coding_launch = lambda agent, cwd: RuntimeService._coding_launch(runtime, agent, cwd)
+    runtime._coding_launch = lambda agent, cwd, **kw: RuntimeService._coding_launch(runtime, agent, cwd, **kw)
     path = service.settings.read("agy").path
     path.parent.mkdir(parents=True)
     original = b'{"version":1,"mode":"local","proxy":"http://old.invalid:8080","future":{"keep":true}}'
@@ -498,6 +605,10 @@ def test_windows_agy_member_bridge_synthetic_relay(relay, monkeypatch, tmp_path)
         assert saved["effective_mode"] == "member"
         assert json.loads(path.read_bytes()) == {"version": 1, "mode": "member", "future": {"keep": True}}
         assert native.read_bytes() == b'{"unrelated":true}'
+        with monkeypatch.context() as blocked:
+            blocked.setattr(MemberProxy, "verify_egress",
+                            lambda self: {"state": "unavailable", "reason": "tls_failed"})
+            rejected(lambda: runtime._coding_launch("agy", str(tmp_path)), "bridge_probe_failed")
         policy = runtime._coding_launch("agy", str(tmp_path))
         assert policy.sandbox_port is None
         ambient = {k: v for k, v in os.environ.items() if k.lower() not in coding_agent_proxy.PROXY_KEYS}

@@ -4,6 +4,46 @@ import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry";
 import { Settings, X } from "lucide-react";
 import { bridgeEligibilityHint, configRequest, currentProxyMode, modeLabels, modeOptions } from "../lib/codingAgentPresentation.mjs";
 
+const bridgeLabels = { checking: "检查中", available: "可用", unavailable: "不可用", unverified: "未验证" };
+const bridgeReasons = {
+  probe_passed: "经会员桥完成探测目标的 TLS 验证，并收到 HTTP 204。",
+  probe_stale: "上次验证已超过两分钟。",
+  not_checked: "当前没有出口验证结果。",
+  probe_timeout: "出口探测超时。",
+  connect_failed: "最近一次代理连接未能建立。",
+  tls_failed: "探测目标的 TLS 握手或证书验证失败。",
+  probe_http_failed: "探测目标未返回预期的 HTTP 204。",
+  listener_unavailable: "Core 的本地会员桥监听不可用。",
+  session_changed: "Core 登录已失效或账号已切换。",
+  tunnel_disconnected: "观察到会员桥隧道异常中断。",
+  session_expired: "会员桥隧道已达到使用时限。",
+  revoked: "服务端撤销了隧道授权，或未能复核授权。",
+  invalid_token: "Flops 登录已失效。",
+  membership_required: "当前账号没有会员桥权限。",
+  eligibility_unknown: "暂时无法确认会员资格。",
+  bridge_unavailable: "服务配置或 Core 本地监听不可用。",
+  bridge_unsupported: "当前 Core 或 CLI 不支持此会员桥配置。",
+  proxy_conflict: "现有 CLI 代理配置有冲突。",
+  target_denied: "服务端策略拒绝了探测目标。",
+  quota_exceeded: "已达到会员桥流量限额。",
+  busy: "会员桥连接数已达到上限。",
+  upstream_unavailable: "最近一次连接的服务端出口未能打开。",
+  service_unavailable: "会员桥服务暂不可用。",
+  protocol_error: "观察到会员桥协议错误。",
+};
+
+function BridgeStatus({ status }) {
+  const checkedAt = Number.isFinite(status.checked_at) ? new Date(status.checked_at * 1000).toLocaleString() : null;
+  return <details className="agy-bridge-status">
+    <summary aria-live="polite">会员桥接 · {bridgeLabels[status.state] || bridgeLabels.unverified}</summary>
+    <div className="agy-bridge-details">
+      <p>{bridgeReasons[status.reason] || (status.state === "checking" ? "正在验证出口。" : "当前无法确认出口状态。")}</p>
+      <p>检查或观测时间 {checkedAt || "—"}</p>
+      <p>探测目标为 www.google.com/generate_204。结果仅覆盖该目标，业务 API 和 AGY 授权另行建立连接。</p>
+    </div>
+  </details>;
+}
+
 const errorLabels = {
   control_unavailable: "当前 Core 不支持 Coding Agent 管理。更新并重启 Core 后可用。",
   control_untrusted: "Core 本机控制通道权限异常。",
@@ -67,6 +107,11 @@ function CodingAgentRow({ api, item }) {
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
+  const [bridgeStatus, setBridgeStatus] = useState({ state: "checking" });
+  const updateBridgeStatus = useCallback(next => setBridgeStatus(previous =>
+    previous.state === next.state && previous.reason === next.reason && previous.checked_at === next.checked_at
+      ? previous : next), []);
+  const showBridgeStatus = config?.configured_mode === "member";
 
   const adopt = useCallback(next => {
     setConfig(next);
@@ -188,10 +233,11 @@ function CodingAgentRow({ api, item }) {
         onClose={() => setInteractiveLogin(false)} aria-labelledby={`${id}-dialog`}>
         <header className="coding-agent-dialog-header">
           <h3 id={`${id}-dialog`}>{interactiveLogin ? "AGY 终端" : installed && !loginStep ? `配置 ${name}` : `设置 ${name}`}</h3>
+          {interactiveLogin && showBridgeStatus && <BridgeStatus status={bridgeStatus} />}
           <button type="button" className="coding-agent-button coding-agent-icon-button" aria-label={`关闭 ${name} 设置`}
             onClick={() => dialog.current.close()}><X size={16} aria-hidden="true" /></button>
         </header>
-        {interactiveLogin ? <AgyLogin api={api} /> : loginStep ? (
+        {interactiveLogin ? <AgyLogin api={api} onBridgeStatus={showBridgeStatus ? updateBridgeStatus : undefined} /> : loginStep ? (
           <div className="coding-agent-flow">
             <p className="coding-agent-step">第 2 步 · 登录供应商</p>
             <p>CLI 已可用。请在终端运行 <code>{loginCommands[agent]}</code>，按提示登录或确认已有会话。Core 无法确认供应商登录状态。</p>
@@ -269,8 +315,8 @@ function CodingAgentRow({ api, item }) {
             <button type="button" className="coding-agent-button coding-agent-secondary" disabled={loading || saving}
               onClick={() => { setStatus(""); setRefresh(value => value + 1); }}>刷新配置</button>
             {supportsLogin && <button type="button" className="coding-agent-button coding-agent-primary"
-              disabled={!config || loading || dirty || saving || config.effective_mode === "blocked"}
-              onClick={() => { setStatus(""); setError(""); setInteractiveLogin(true); }}>
+              disabled={!config || loading || dirty || saving || (config.effective_mode === "blocked" && !showBridgeStatus)}
+              onClick={() => { setStatus(""); setError(""); setBridgeStatus({ state: "checking" }); setInteractiveLogin(true); }}>
               打开 AGY 终端
             </button>}
           </div>

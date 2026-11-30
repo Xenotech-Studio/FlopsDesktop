@@ -13,6 +13,7 @@ const failures = {
   proxy_conflict: "已保存的代理与现有 CLI 配置冲突。",
   bridge_unsupported: "当前 AGY 版本尚未通过会员代理验证。",
   bridge_unavailable: "当前会员代理不可用。",
+  bridge_probe_failed: "会员桥接检查失败，AGY 未启动。",
   membership_required: "当前账号没有会员代理权限。",
   eligibility_unknown: "暂时无法确认会员资格。",
 };
@@ -21,7 +22,7 @@ function bytesToBase64(bytes) {
   return btoa(String.fromCharCode(...bytes));
 }
 
-export default function AgyLogin({ api }) {
+export default function AgyLogin({ api, onBridgeStatus }) {
   const terminal = useRef(null);
   const [status, setStatus] = useState("正在启动 AGY…");
 
@@ -55,9 +56,16 @@ export default function AgyLogin({ api }) {
       input = queued;
     });
 
-    const fail = error => {
+    const fail = (error, bridge) => {
       if (!active) return;
       setStatus(failures[error] || "AGY 终端已断开。请关闭后重试。");
+      const precheckFailed = ["membership_required", "eligibility_unknown", "bridge_unavailable",
+        "bridge_unsupported", "proxy_conflict", "login_proxy_unavailable"].includes(error);
+      onBridgeStatus?.(bridge || {
+        state: precheckFailed ? "unavailable" : "unverified",
+        reason: error || "control_unavailable",
+        checked_at: precheckFailed ? Date.now() / 1000 : null,
+      });
       if (id) void api.login("close", { id }).catch(() => {});
     };
     async function exchange() {
@@ -67,6 +75,7 @@ export default function AgyLogin({ api }) {
       });
       if (!active) return;
       if (!reply?.ok) return fail(reply?.error);
+      onBridgeStatus?.(reply.bridge || { state: "unverified", reason: "not_checked" });
       input = input.slice(reply.written);
       if (reply.output) term.write(Uint8Array.from(atob(reply.output), char => char.charCodeAt(0)));
       if (reply.exitCode !== null) {
@@ -77,12 +86,13 @@ export default function AgyLogin({ api }) {
     }
 
     api.login("start").then(reply => {
-      if (!reply?.ok) return fail(reply?.error);
+      if (!reply?.ok) return fail(reply?.error, reply?.bridge);
       id = reply.id;
       if (!active) {
         void api.login("close", { id }).catch(() => {});
         return;
       }
+      onBridgeStatus?.(reply.bridge || { state: "unverified", reason: "not_checked" });
       setStatus("按终端中的 AGY 提示操作。");
       return exchange();
     }).catch(() => fail());
@@ -96,7 +106,7 @@ export default function AgyLogin({ api }) {
       input = new Uint8Array(0);
       if (id) void api.login("close", { id }).catch(() => {});
     };
-  }, [api]);
+  }, [api, onBridgeStatus]);
 
   return <section className="agy-login" aria-label="AGY 终端">
     <p role="status" className="executor-hint-line">{status}</p>

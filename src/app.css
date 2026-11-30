@@ -5548,6 +5548,25 @@ html[data-theme="dark"] .coding-agent-section {
 }
 
 .coding-agent-dialog-header h3 { margin: 0; font-size: 17px; font-weight: 650; }
+.agy-bridge-status {
+  position: relative;
+  margin-left: auto;
+  font-size: 12px;
+}
+.agy-bridge-status summary { cursor: pointer; white-space: nowrap; }
+.agy-bridge-details {
+  position: absolute;
+  z-index: 2;
+  right: 0;
+  min-width: 220px;
+  max-width: 65vw;
+  padding: 8px 12px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+}
+.agy-bridge-details p { margin: 4px 0; }
 .coding-agent-step { margin: 0 0 10px; color: var(--agent-muted); font-size: 12px; font-weight: 600; }
 
 .coding-agent-heading,

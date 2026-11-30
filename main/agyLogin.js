@@ -41,11 +41,12 @@ function createAgyLogin({ request, getHost }) {
       };
       const reply = await terminal.start.catch(() => ({ ok: false, error: "control_unavailable" }));
       if (terminal.closing) return { ok: false, error: "login_unavailable" };
-      if (!reply.ok) {
+      if (!reply.ok || reply.result?.error) {
         await close(terminal);
-        return { ok: false, error: reply.error };
+        return { ok: false, error: reply.error || reply.result?.error || "login_unavailable",
+          ...(reply.result?.bridge ? { bridge: reply.result.bridge } : {}) };
       }
-      return { ok: true, id: terminal.id };
+      return { ok: true, id: terminal.id, ...(reply.result?.bridge ? { bridge: reply.result.bridge } : {}) };
     }
     const terminal = active;
     if (!terminal || terminal.id !== payload?.id || terminal.closing) {
@@ -65,9 +66,9 @@ function createAgyLogin({ request, getHost }) {
     if (active !== terminal || terminal.closing || !reply.ok) {
       return { ok: false, error: reply.error || "login_unavailable" };
     }
-    const { output, written, exit_code: exitCode } = reply.result;
+    const { output, written, exit_code: exitCode, bridge } = reply.result;
     if (exitCode !== null) await close(terminal);
-    return { ok: true, output, written, exitCode };
+    return { ok: true, output, written, exitCode, ...(bridge ? { bridge } : {}) };
   };
 }
 

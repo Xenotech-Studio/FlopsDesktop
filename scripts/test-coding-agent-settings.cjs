@@ -14,11 +14,12 @@ function loadPanel() {
   component.paths = module.paths;
   const originalRequire = component.require.bind(component);
   component.require = name => {
-    if (name === "./AgyLogin") return function FixtureTerminal({ api }) {
+    if (name === "./AgyLogin") return function FixtureTerminal({ api, onBridgeStatus }) {
       React.useEffect(() => {
+        api.observeBridge?.(onBridgeStatus);
         api.login("start");
         return () => { api.login("close"); };
-      }, [api]);
+      }, [api, onBridgeStatus]);
       return React.createElement("div", { "aria-label": "AGY 交互终端" });
     };
     if (name === "../lib/browserOcclusionRegistry") return { useBrowserOcclusionClaim: () => {} };
@@ -234,6 +235,7 @@ test("AGY settings only mount the native terminal after an explicit click", asyn
   let config = { agent_id: "agy", configured_mode: "local", effective_mode: "local",
     proxy_url: "http://fixture.invalid:8080", has_http_proxy: true, revision: "fixture",
     supported_modes: ["direct", "local"], eligibility: "ineligible" };
+  let observeBridge;
   const api = {
     list: async () => reply({ agents: [{ agent_id: "agy", available: true, login_supported: true }] }),
     getConfig: async () => reply(config),
@@ -244,6 +246,7 @@ test("AGY settings only mount the native terminal after an explicit click", asyn
     },
     checkAgyLogin: () => assert.fail("settings must not check AGY login"),
     login: action => calls.push(action),
+    observeBridge: callback => { observeBridge = callback; },
   };
   const modal = () => document.querySelector("dialog");
   const button = label => [...modal().querySelectorAll("button")].find(node => node.textContent === label);
@@ -262,12 +265,29 @@ test("AGY settings only mount the native terminal after an explicit click", asyn
     assert.deepEqual(calls, []);
     await act(async () => button("打开 AGY 终端").click());
     assert.ok(document.querySelector('[aria-label="AGY 交互终端"]'));
+    assert.equal(modal().querySelector(".agy-bridge-status"), null);
     assert.deepEqual(calls, ["start"]);
     await act(async () => document.querySelector('[aria-label="关闭 AGY 设置"]').click());
     assert.equal(document.querySelector('[aria-label="AGY 交互终端"]'), null);
     assert.deepEqual(calls, ["start", "close"]);
     await openSettings();
     assert.deepEqual(calls, ["start", "close"]);
+    config = { ...config, configured_mode: "member", effective_mode: "member",
+      eligibility: "eligible", bridge_supported: true, supported_modes: ["member", "local", "direct"] };
+    await act(async () => button("刷新配置").click());
+    await act(async () => button("打开 AGY 终端").click());
+    const status = modal().querySelector(".agy-bridge-status");
+    assert.match(status.querySelector("summary").textContent, /检查中/);
+    assert.equal(status.nextElementSibling.getAttribute("aria-label"), "关闭 AGY 设置");
+    await act(async () => observeBridge({ state: "available", reason: "probe_passed", checked_at: 1700000000 }));
+    assert.match(status.querySelector("summary").textContent, /可用/);
+    assert.match(status.textContent, /HTTP 204/);
+    assert.match(status.textContent, /2023/);
+    await act(async () => observeBridge({ state: "unavailable", reason: "tunnel_disconnected", checked_at: 1700000001 }));
+    assert.match(status.querySelector("summary").textContent, /不可用/);
+    assert.match(status.textContent, /隧道异常中断/);
+    await act(async () => observeBridge({ state: "unverified", reason: "probe_stale" }));
+    assert.match(status.querySelector("summary").textContent, /未验证/);
   } finally {
     await act(async () => root.unmount());
     dom.window.close();

@@ -147,7 +147,7 @@ def test_background_origin_survives_watcher_thread_and_task_context_exit(tmp_pat
 def test_real_nested_agent_handler_passes_source_to_spawn_environment(tmp_path, monkeypatch):
     from python_core.shared.service import runtime_service as module
     service = RuntimeService.__new__(RuntimeService)
-    monkeypatch.setattr(service, "_coding_launch", lambda _agent, _cwd: None)
+    monkeypatch.setattr(service, "_coding_launch", lambda _agent, _cwd, **_kw: None)
     service.store = SimpleNamespace(load=lambda: SimpleNamespace(user_id='test-user'))
     service._device_info = lambda: {'device_id': 'executor-B'}
     service._resolve_subagent_cwd = lambda _: tmp_path

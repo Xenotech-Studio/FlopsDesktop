@@ -69,3 +69,22 @@ test("natural exit returns the last output and closes the terminal", async () =>
   });
   assert.deepEqual(calls, ["coding_agents.login_start_native", "coding_agents.login_exchange", "coding_agents.login_close"]);
 });
+
+test("member bridge preflight failures and in-flight observations reach the terminal", async () => {
+  const failed = { state: "unavailable", reason: "probe_timeout", checked_at: 123 };
+  const available = { state: "available", reason: "probe_passed", checked_at: 124 };
+  const interrupted = { state: "unavailable", reason: "tunnel_disconnected", checked_at: 125 };
+  let startResult = { error: "bridge_probe_failed", bridge: failed };
+  const { terminal } = fixture(async ({ op }) => ({
+    ok: true,
+    result: op === "coding_agents.login_start_native" ? startResult
+      : { output: "", written: 0, exit_code: null, bridge: interrupted },
+  }));
+  assert.deepEqual(await terminal("start"), { ok: false, error: "bridge_probe_failed", bridge: failed });
+  startResult = { bridge: available };
+  const started = await terminal("start");
+  assert.deepEqual(started.bridge, available);
+  const reply = await terminal("exchange", { id: started.id, text: "", cols: 80, rows: 24 });
+  assert.deepEqual(reply.bridge, interrupted);
+  await terminal("close", { id: started.id });
+});
