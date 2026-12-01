@@ -64,7 +64,7 @@ import AgentPicker from "./AgentPicker.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import { hasConversationAgentMessages } from "../utils/conversationAgentSwitch.js";
-import { classifyActiveRun, isRunAlreadyActiveError } from "../utils/activeRunFollow.js";
+import { chatStreamRunId, classifyActiveRun, isRunAlreadyActiveError } from "../utils/activeRunFollow.js";
 import ModelPicker from "./ModelPicker.jsx";
 import ThinkingStrengthPicker from "./ThinkingStrengthPicker.jsx";
 import { useThinkingStrength } from "../hooks/useThinkingStrength.js";
@@ -5105,9 +5105,8 @@ function ChatConversationPanel({
         // 存进响应式 state：即使这次 setMessages(local) 之后又有别的路径覆盖 messages，下面的 effect
         // 也会据此把敏感确认卡重新标出来（对齐 web：conversation 存 state + useEffect 响应 psr 变化）。
         setPendingSafetyReview(conv?.pending_safety_review || null);
-        const arid = conv?.active_chat_v2_run_id;
-        serverActiveChatV2RunIdRef.current =
-          typeof arid === "string" && arid.trim() ? arid.trim() : null;
+        const activeRunId = chatStreamRunId(conv?.active_chat_v2_run_id);
+        serverActiveChatV2RunIdRef.current = activeRunId || null;
         // 对账：这次 GET 是服务端真值。它说有活跃 run 而本面板没在跟（典型：上一轮 done 后服务端紧接着
         // 自起了待发队列 / 后台触发的新 run，其 inbox 信号恰落在本端收尾窗口里被忽略）→ 就地续订。
         // 以前这里只刷镜像不订阅，镜像一非空反而把后续 inbox 信号也吞掉，面板从此接不回去。
@@ -5133,13 +5132,9 @@ function ChatConversationPanel({
         );
         setContextSummaries(Array.isArray(conv.context_summaries) ? conv.context_summaries : []);
         let local = rawMessagesToLocal(raw);
-        if (
-          options.truncateForActiveV2 &&
-          typeof conv.active_chat_v2_run_id === "string" &&
-          conv.active_chat_v2_run_id.trim()
-        ) {
+        if (options.truncateForActiveV2 && activeRunId) {
           // 按 run 边界截断：只砍 active(续起) run 的 partial 让 SSE replay 重填，保留挂起轮 A 的已落库内容。
-          local = truncateMessagesAfterLastUser(local, conv.active_chat_v2_run_id.trim());
+          local = truncateMessagesAfterLastUser(local, activeRunId);
         }
         // 挂起/恢复（刷新/重启续恢复）：awaiting 态只活在 SSE 内存里、没落库，历史消息会把"待确认"的
         // 敏感 tool_call 渲染成普通"成功"卡且丢确认按钮。server GET 附带 pending_safety_review，据此把
@@ -6367,9 +6362,8 @@ function ChatConversationPanel({
             setConversationMentionedDevices(Array.isArray(conv?.mentioned_devices) ? conv.mentioned_devices : []);
             setConversationDefaultDeviceId(readConvDefaultDeviceId(conv));
             setConversationExecutorDeviceNames(readConvExecutorDeviceNames(conv));
-            const aridBoot = conv?.active_chat_v2_run_id;
-            serverActiveChatV2RunIdRef.current =
-              typeof aridBoot === "string" && aridBoot.trim() ? aridBoot.trim() : null;
+            const activeRidStr = chatStreamRunId(conv?.active_chat_v2_run_id) || null;
+            serverActiveChatV2RunIdRef.current = activeRidStr;
             const rawMessages = conv?.messages && Array.isArray(conv.messages) ? conv.messages : [];
             setRawServerMessages(rawMessages);
             setUsageStats(conv?.usage_stats ?? null);
@@ -6385,13 +6379,9 @@ function ChatConversationPanel({
             // inbox 实时重载:run 是全新一轮,内容靠订阅回放追加,持久化里没有它的部分,
             // 且此刻 task_event 可能未落库 → 不截断,否则会按 last user 误删已完成的 run1。
             // 开机打开/刷新续接同一轮(非 inbox)才截断,去掉旧的局部 assistant 让回放重建。
-            if (
-              !isInboxReload &&
-              typeof conv?.active_chat_v2_run_id === "string" &&
-              conv.active_chat_v2_run_id.trim()
-            ) {
+            if (!isInboxReload && activeRidStr) {
               // 按 run 边界截断：只砍 active run 的 partial（SSE replay 重填），保留挂起轮 A 等其它 run 内容。
-              localMessages = truncateMessagesAfterLastUser(localMessages, conv.active_chat_v2_run_id.trim());
+              localMessages = truncateMessagesAfterLastUser(localMessages, activeRidStr);
             }
             // 冷开 boot 路径同样接线挂起确认卡（对齐 hydrateFromServerConversation:4101/4141）：
             // 存进响应式 state 供 effect 兜底，并在建好的 localMessages 上按 tool_call_id 就地把待确认的
@@ -6430,8 +6420,6 @@ function ChatConversationPanel({
               agent_profile: conv?.agent_profile || {},
               model: typeof conv?.model === "string" ? conv.model : "",
             });
-            const activeRid = conv?.active_chat_v2_run_id;
-            const activeRidStr = activeRid && String(activeRid).trim() ? String(activeRid).trim() : null;
             bootActiveRid = activeRidStr;
             // 兜底（与 inbox 退避双保险）：若 boot 重拉到的 active run 正是已 parked 在「等用户」态的那个 run，
             // 不要再 setV2ResumeRunId 触发重订阅（否则又订阅→又挂起→inbox→死循环）。等用户答复时清空 parked 标志。
@@ -6879,8 +6867,7 @@ function ChatConversationPanel({
             : await coreApi.getConversation(cid, { messagesLimit: 1, markRead: false });
         if (!res || res.notFound === true) return;
         onStreamingChange?.(cid, false, { type: 'snapshot', ticket: activityTicket, conversation: res.conversation });
-        const arid = res?.conversation?.active_chat_v2_run_id;
-        const runId = typeof arid === "string" && arid.trim() ? arid.trim() : "";
+        const runId = chatStreamRunId(res?.conversation?.active_chat_v2_run_id);
         // 镜像随真值走：没有活跃 run 时也要归零，否则 prev_run_id 之类的读者拿到陈旧值。
         serverActiveChatV2RunIdRef.current = runId || null;
         reconcileActiveRunRef.current?.(runId, source);
@@ -6946,8 +6933,7 @@ function ChatConversationPanel({
       return; // 网络还没缓过来：下一次前台/唤醒信号再试，不打扰用户
     }
     if (!conv) return;
-    const arid = conv.active_chat_v2_run_id;
-    const runId = typeof arid === "string" && arid.trim() ? arid.trim() : "";
+    const runId = chatStreamRunId(conv.active_chat_v2_run_id);
 
     // 已 parked 在「等用户」态的 run：服务端照旧把它报成 running，但重订它只会再挂起一次（死循环），
     // 与 inbox / boot 的同款退避保持一致。
@@ -7062,8 +7048,7 @@ function ChatConversationPanel({
               ? await coreApi.getConversationMeta(id)
               : await coreApi.getConversation(id, { messagesLimit: 1, markRead: false });
           const conv = res?.conversation;
-          const arid = conv?.active_chat_v2_run_id;
-          rid = typeof arid === "string" && arid.trim() ? arid.trim() : "";
+          rid = chatStreamRunId(conv?.active_chat_v2_run_id);
         } catch {
           /* ignore，继续轮询 */
         }

@@ -10,6 +10,12 @@ test("no run id → none", () => {
   assert.equal(classifyActiveRun("  ", idle), "none");
 });
 
+test("website receipt runs use their card rather than a chat stream", () => {
+  assert.equal(classifyActiveRun("protected-wait-fixture", idle), "none");
+  assert.equal(classifyActiveRun("protected-wait-fixture", { ...idle, streamActive: true }), "none");
+  assert.equal(classifyActiveRun("protected-reply-fixture", idle), "follow");
+});
+
 test("idle panel + server active run → follow", () => {
   assert.equal(classifyActiveRun("run-Y", idle), "follow");
 });

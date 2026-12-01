@@ -1,3 +1,4 @@
+import MarkdownContent from '../flops-chat-ui/MarkdownContent.jsx';
 import { useState, useCallback, useEffect } from 'react';
 import { ChevronDown, ExternalLink, Maximize2, Cloud } from 'lucide-react';
 import { fetchDesktopApi } from '../lib/clientCompat';
@@ -163,24 +164,33 @@ export default function TaskEventCard({
     let current = true;
     const { origin, phase, notification_binding_id: id } = ev;
     let timer;
-    const openAgent = async () => {
-      const result = await window.flopsCore?.openAgentWaitNotification?.({
-        conversationId, agentId, origin, phase, id, ciphertext: sealed, waitId: ev.wait_id,
-      });
-      if (!current) return;
-      if (result?.summaryPending) timer = setTimeout(() => void openAgent().catch(() => {}), 1800);
-      if (!result?.notification) {
-        setOpened(null);
-        return;
-      }
-      setOpened({
-        sealed, conversationId, agentId, origin, phase, id, value: waitNotificationDisplay(result.notification),
-        summary: typeof result.summary === 'string' ? result.summary : '',
-        assistantReply: typeof result.assistantReply === 'string' ? result.assistantReply : '',
-      });
-    };
     if (agentId) {
-      void openAgent().catch(() => {});
+      const payload = { conversationId, agentId, origin, phase, id, ciphertext: sealed, waitId: ev.wait_id };
+      let advanced = false;
+      const display = result => {
+        if (!current) return;
+        setOpened(result?.notification ? {
+          sealed, conversationId, agentId, origin, phase, id, value: waitNotificationDisplay(result.notification),
+          summary: typeof result.summary === 'string' ? result.summary : '',
+          assistantReply: typeof result.assistantReply === 'string' ? result.assistantReply : '',
+        } : null);
+      };
+      const openAgent = async () => {
+        try {
+          const result = await window.flopsCore?.openAgentWaitNotification?.(payload);
+          if (!current) return;
+          advanced = true;
+          display(result);
+          if (result?.summaryPending) timer = setTimeout(openAgent, 1800);
+        } catch (_) {
+          if (current) timer = setTimeout(openAgent, 1800);
+        }
+      };
+      // Opening the website title has its own authorization check in Core.
+      // It can finish while the independent protected turn is still being admitted.
+      void window.flopsCore?.openAgentWaitNotification?.({ ...payload, notificationOnly: true })
+        ?.then(result => { if (!advanced) display(result); }).catch(() => {});
+      void openAgent();
       return () => { current = false; clearTimeout(timer); };
     }
     const open = window.flopsCore?.getConversationKConv?.({ conversation_id: conversationId }).then(result => {
@@ -202,6 +212,7 @@ export default function TaskEventCard({
   const replyBubble = protectedReply && (
     <div className="bubble assistant-bubble protected-wait-reply" data-protected-wait-reply={ev.phase}>
       {protectedReply}
+      <MarkdownContent text="" copyTextOverride={protectedReply} showCopyButton />
     </div>
   );
   const notification = (ev.notification_ciphertext || ev.notification_agent_ciphertext) ? decrypted :

@@ -226,10 +226,13 @@ class ClientRemote:
     def advance_protected_wait(
         self, *, base_url: str, access_token: str, device_id: str, conversation_id: str,
         wait_id: str, phase: str, agent_id: str, origin: str, binding_id: str, receipt_key: Optional[bytes],
+        notification_digest: Optional[str] = None,
     ) -> Dict[str, Any]:
         from .srp_client import fetch_transport_pubkey, wrap_kagent_for_wire
 
-        payload = {"origin": origin, "agent_id": agent_id, "binding_id": binding_id}
+        payload: Dict[str, Any] = {"origin": origin, "agent_id": agent_id, "binding_id": binding_id}
+        if notification_digest is not None:
+            payload["notification_digest"] = notification_digest
         if receipt_key is not None:
             pem = fetch_transport_pubkey(base_url, device_id)
             payload["receipt_key_wire"] = wrap_kagent_for_wire(receipt_key, pem)

@@ -3592,6 +3592,7 @@ class RuntimeService:
 
     def protected_wait_notification(self, payload: Dict[str, Any], *, seal: bool) -> Dict[str, Any]:
         """Seal or open a receipt using the current bound Agent key inside Core."""
+        import hashlib
         import hmac
 
         from ...client.srp_client import _aes_gcm_decrypt, _aes_gcm_encrypt, derive_kagent_from_blob
@@ -3656,12 +3657,16 @@ class RuntimeService:
                 return {}
             if phase == "terminal" and wait_id != binding_id:
                 return {}
+            notification_only = payload.get("notificationOnly") is True
             try:
                 response = self.client_remote.advance_protected_wait(
                     base_url=session.server_base_url, access_token=session.access_token, device_id=session.device_id,
                     conversation_id=cid, wait_id=wait_id, phase=phase, agent_id=aid, origin=origin,
-                    binding_id=binding_id, receipt_key=key if scoped else None,
+                    binding_id=binding_id, receipt_key=key if scoped and not notification_only else None,
+                    notification_digest=hashlib.sha256(ciphertext.encode("ascii")).hexdigest() if notification_only else None,
                 )
+                if notification_only:
+                    return result if response.get("state") == "available" and self.store.load() == session else {}
                 sealed = response.get("ciphertext")
                 if response.get("state") == "ready" and isinstance(sealed, str) and len(sealed) <= 14_000:
                     opened = json.loads(_aes_gcm_decrypt(base64.b64decode(sealed, validate=True), key))
@@ -3673,13 +3678,12 @@ class RuntimeService:
                 elif scoped and response.get("state") in ("waiting_for_key", "pending"):
                     result["summaryPending"] = True
             except RuntimeErrorResponse as exc:
-                if exc.status_code != 409:
-                    if scoped and (exc.status_code == 429 or exc.status_code >= 500):
-                        result["summaryPending"] = True
-                        return result
+                if notification_only:
+                    return {}
+                if exc.status_code != 409 and not (scoped and (exc.status_code == 429 or exc.status_code >= 500)):
                     return {}
                 result["summaryPending"] = scoped
-            return result
+            return result if self.store.load() == session else {}
         except Exception:
             return {}
 

@@ -3,6 +3,7 @@
 // FLOPS_PROBE_SERVER (an isolated test instance); without it, a stub server answers.
 // Prints "CLAIM <json>" with what the webpage received, then exits (= Desktop closed).
 const assert = require('node:assert/strict');
+const { once } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
@@ -33,7 +34,7 @@ function sealFixtureAgentReceipt(payload) {
   const cipher = createCipheriv('aes-256-gcm', agentKey, nonce);
   return Buffer.concat([nonce, cipher.update(JSON.stringify(payload), 'utf8'), cipher.final(), cipher.getAuthTag()]).toString('base64');
 }
-function openFixtureAgentReceipt({ ciphertext, waitId: _waitId, ...binding }) {
+function openFixtureAgentReceipt({ ciphertext, waitId: _waitId, notificationOnly: _notificationOnly, ...binding }) {
   const bytes = Buffer.from(ciphertext, 'base64');
   const decipher = createDecipheriv('aes-256-gcm', agentKey, bytes.subarray(0, 12));
   decipher.setAuthTag(bytes.subarray(-16));
@@ -259,6 +260,28 @@ app.whenReady().then(async () => {
     const completion = 'synthetic-electron-agent-completion';
     await press({ mode: 'frontend', requestId: 'protected', notification: { title: registration, agentText: registration } });
     await card();
+    if (REAL_CORE) {
+      await host(`(() => {
+        const trace = window.__waitTrace = { origin: performance.timeOrigin };
+        const marker = ${JSON.stringify(registration)};
+        document.addEventListener('click', event => {
+          trace.click = event.timeStamp;
+          trace.handler = performance.now();
+        }, { capture: true, once: true });
+        const observer = new MutationObserver(() => {
+          const cards = [...document.querySelectorAll('.task-event-head')];
+          if (!trace.dom && cards.length) {
+            trace.dom = performance.now();
+            requestAnimationFrame(() => { trace.frame = performance.now(); });
+          }
+          if (!trace.title && cards.some(card => card.textContent.includes(marker))) {
+            trace.title = performance.now();
+            observer.disconnect();
+          }
+        });
+        observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+      })()`);
+    }
     await click('允许等待并写回执');
     const receipt = await answer();
     const registeredAt = Date.now();
@@ -292,9 +315,21 @@ app.whenReady().then(async () => {
       if (REAL_CORE) {
         await until(() => host(`[...document.querySelectorAll('.task-event-head[aria-expanded=false]')].some(
           card => card.textContent.includes(${JSON.stringify(title)}))`), phase + ' visible in the open conversation');
+        fs.writeFileSync(path.join(temp, phase + '.title-shown'), '');
         await until(() => fs.existsSync(path.join(temp, phase + '.started')), phase + ' reached the model');
-        await until(() => host(`document.querySelector('[data-protected-wait-reply="${phase}"]')?.textContent.includes(
+        await until(() => host(`window.__fixture.inboxTrace.some(event =>
+          event.type === 'conversation_run' && event.runId.startsWith('protected-wait-') && event.running)`), 'protected run start received');
+        const reply = `[data-protected-wait-reply="${phase}"]`;
+        await until(() => host(`document.querySelector('${reply}')?.textContent.includes(
           ${JSON.stringify('synthetic-reply-' + title)})`), phase + ' protected assistant bubble');
+        assert.equal(await host(`document.querySelectorAll('${reply}').length`), 1);
+        assert.equal(await host(`!!document.querySelector('${reply} .markdown-copy-btn')`), true, 'completed reply has copy action');
+        assert.equal(await host(`[...document.querySelectorAll('.bubble-role')].some(role => role.textContent.includes('(thinking)'))`), false);
+        if (phase === 'registered') {
+          const timing = await host(`({ ...window.__waitTrace, inbox: window.__fixture.inboxTrace[0]?.time })`);
+          for (const key of ['click', 'handler', 'inbox', 'dom', 'frame', 'title']) assert.ok(Number.isFinite(timing[key]), key);
+          console.log('WAIT TIMING ' + JSON.stringify({ requestId: receipt.requestId, waitId: receipt.waitId, ...timing }));
+        }
         continue;
       }
       const project = (boundAgentId, locked) => host(`window.__fixture.setReceipt(${JSON.stringify({
@@ -309,6 +344,38 @@ app.whenReady().then(async () => {
       await project('rebound-agent', false);
       assert.equal(await shown(), false);
       await host('window.__fixture.setReceipt(null); 1');
+    }
+    if (REAL_CORE) {
+      const replies = 'document.querySelectorAll("[data-protected-wait-reply]")';
+      const finished = await host(`window.__fixture.inboxTrace.filter(event =>
+        event.type === 'conversation_run' && event.runId.startsWith('protected-wait-') && !event.running).length`);
+      assert.equal(finished, 2, 'both protected runs delivered their real terminal events');
+      await host('window.__fixture.reconnectInbox(); 1');
+      await until(() => host('window.__fixture.inboxReady'), 'inbox reconnected');
+      assert.equal(await host(replies + '.length'), 2);
+      const fixtureSession = process.env.FLOPS_PROBE_SESSION_FILE;
+      assert.ok(path.isAbsolute(fixtureSession));
+      const session = fs.readFileSync(fixtureSession, 'utf8');
+      const writeSession = json => {
+        fs.writeFileSync(fixtureSession + '.probe', json, { mode: 0o600 });
+        fs.renameSync(fixtureSession + '.probe', fixtureSession);
+      };
+      writeSession(JSON.stringify({ ...JSON.parse(session), k_user_base64: '' }));
+      try {
+        const loaded = once(main.webContents, 'did-finish-load');
+        main.webContents.reload();
+        await loaded;
+        await until(() => host('document.querySelectorAll(".task-event-head").length === 2'), 'keyless history restored');
+        assert.equal(await host(replies + '.length'), 0);
+        assert.equal(await host(`document.body.textContent.includes(${JSON.stringify(registration)})`), false);
+        assert.equal(await host(`document.body.textContent.includes(${JSON.stringify(completion)})`), false);
+      } finally {
+        writeSession(session);
+      }
+      await until(() => host(replies + '.length === 2'), 'unlock restores both replies once');
+      assert.equal(await host(replies + '[0].querySelectorAll(".markdown-copy-btn").length'), 1);
+      assert.equal(await host(replies + '[1].querySelectorAll(".markdown-copy-btn").length'), 1);
+      assert.equal(await host('document.querySelectorAll(".task-event-head").length'), 2);
     }
     console.log('PASS real Electron displayed protected registration and completion from isolated server history');
     app.quit();

@@ -1,3 +1,9 @@
+// Website receipt turns publish their sealed reply through the receipt card.
+export function chatStreamRunId(runId) {
+  const id = typeof runId === "string" ? runId.trim() : "";
+  return id.startsWith("protected-wait-") ? "" : id;
+}
+
 /**
  * 「服务端说某会话有活跃 run=runId，本面板要不要去订阅它」的统一判定。
  *
@@ -22,7 +28,7 @@
  *   - follow：没人在跟，去订阅
  */
 export function classifyActiveRun(runId, state) {
-  const rid = String(runId || "").trim();
+  const rid = chatStreamRunId(runId);
   if (!rid) return "none";
   const s = state || {};
   const parked = String(s.parkedRunId || "").trim();
