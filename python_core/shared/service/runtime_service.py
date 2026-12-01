@@ -3670,7 +3670,7 @@ class RuntimeService:
             try:
                 snapshot = request_json(method="GET", path=route + "/snapshot",
                                         query={"include_history": "true" if include_history else "false"},
-                                        timeout=5, **request_args)
+                                        **request_args)
             except RuntimeErrorResponse as exc:
                 if exc.status_code != 404:
                     raise
@@ -3680,8 +3680,8 @@ class RuntimeService:
                 if not profile.get("encrypted") or meta.get("encrypted") or meta.get("locked_reason"):
                     return {"legacy": True, "eligible": False} if operation == "snapshot" else {}
                 offer = request_json(method="GET", path="/api/chat/v2/reply-recommendations",
-                                     query={"conversation_id": cid}, timeout=5, **request_args)
-                entries = request_json(method="GET", path=route, timeout=5, **request_args) if include_history else []
+                                     query={"conversation_id": cid}, **request_args)
+                entries = request_json(method="GET", path=route, **request_args) if include_history else []
                 if current() != meta:
                     return {"legacy": True} if operation == "snapshot" else {"state": "revoked"}
                 snapshot = {"binding": meta, "offer": offer, "history": entries}
