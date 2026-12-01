@@ -23,6 +23,14 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--agy-auth-probe-gate"]:
         from python_core.executor.agy_auth_status import run_windows_gate
         raise SystemExit(run_windows_gate(sys.argv[2:]))
+    if sys.argv[1:2] == ["--coding-console-attest"]:
+        if sys.platform != "win32":
+            raise SystemExit(1)
+        from python_core.executor.standard_conpty import attest_console
+        try:
+            raise SystemExit(attest_console(int(sys.argv[2]), sys.argv[3]))
+        except (IndexError, ValueError):
+            raise SystemExit(1)
     # Trusted desktop one-shot client.  It reuses python_cli's verified Unix
     # peer-owner / Windows SID + server-process-SID checks and never starts the
     # HTTP runtime or a second Core.

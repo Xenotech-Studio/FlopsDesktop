@@ -312,3 +312,58 @@ def test_headless_and_unsupported_core(core, monkeypatch, capsys):
     monkeypatch.setattr(coding_cli.ports_cli, "call", old_core)
     assert cli("list", "claude", "--json") == 1
     assert json.loads(capsys.readouterr().out)["error"] == "unsupported_core"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows processed console input")
+def test_processed_ctrl_c_cancels_turn_without_closing_private_terminal(core, monkeypatch):
+    from python_core.executor.conpty import ConPTY
+
+    service, _, home = core
+    project = home / "project"
+    project.mkdir()
+    script = home / "processed.py"
+    script.write_text(
+        "import ctypes,msvcrt,time\n"
+        "from ctypes import wintypes\n"
+        "k=ctypes.WinDLL('kernel32');k.GetStdHandle.restype=wintypes.HANDLE\n"
+        "k.SetConsoleCtrlHandler(None,False)\n"
+        "h=k.GetStdHandle(-10);m=wintypes.DWORD();assert k.GetConsoleMode(h,ctypes.byref(m))\n"
+        "k.SetConsoleMode(h,m.value|1)\n"
+        "print('TURN_READY',flush=True)\n"
+        "try:\n"
+        " while True:time.sleep(.05)\n"
+        "except KeyboardInterrupt:print('TURN_CANCELLED',flush=True)\n"
+        "k.SetConsoleMode(h,m.value&~1)\n"
+        "print('NEXT_READY',flush=True)\n"
+        "print('NEXT:'+msvcrt.getwch(),flush=True)\n"
+        "time.sleep(20)\n", encoding="utf-8",
+    )
+    executable = home / "agent.cmd"
+    executable.write_text(f'@echo off\r\n"{sys.executable}" "{script}"\r\n', encoding="utf-8")
+    monkeypatch.setitem(coding_agents.PROBES, "codex", (lambda: True, lambda: str(executable)))
+    cfg = service.settings.read("codex")
+    service.settings.save("codex", "local", "http://127.0.0.1:9012", cfg.revision)
+    driver = home / "driver.py"
+    driver.write_text("from python_cli.flops_cli import main\nraise SystemExit(main())\n", encoding="utf-8")
+    console = ConPTY.spawn([sys.executable, str(driver), "coding", "run", "codex", "--cwd", str(project)],
+                           str(Path.cwd()), {**os.environ, "PYTHONPATH": str(Path.cwd())}, 83, 27, require_job=True)
+    output = bytearray()
+
+    def read():
+        time.sleep(0.02)
+        try:
+            return console.read_available(8192)
+        except EOFError:
+            return None
+
+    try:
+        _collect(read, output, b"TURN_READY")
+        console.write(b"\x03")
+        _collect(read, output, b"TURN_CANCELLED")
+        _collect(read, output, b"NEXT_READY")
+        assert len(coding_cli.call("list_running_cli", agent_id="codex")["sessions"]) == 1
+        console.write(b"x")
+        _collect(read, output, b"NEXT:x")
+    finally:
+        # Both the outer test console and the Core-owned terminal are private.
+        console.close(force=True)

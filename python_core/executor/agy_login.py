@@ -32,23 +32,18 @@ class AgentTerminal:
         self._lossless = cwd is not None
         private_dir = Path(self._dir.name) if self._dir is not None else None
         root = cwd if cwd is not None else private_dir
-        self._exit_file = None
         env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
         try:
             if self._windows:
-                from .conpty import ConPTY
+                if self._lossless:
+                    from .standard_conpty import StandardConPTY as ConPTY
+                else:
+                    from .conpty import ConPTY
 
-                if self._lossless or argv[0].lower().endswith((".cmd", ".bat", ".ps1")):
+                if argv[0].lower().endswith((".cmd", ".bat", ".ps1")):
                     from .shell_runner import _windows_powershell_script
 
                     command = "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in argv)
-                    if self._lossless:
-                        # Headless conhost does not report its child's exit code.
-                        # The no-profile wrapper writes it outside the project.
-                        self._exit_file = private_dir / "exit-code"
-                        command = ("$ErrorActionPreference = 'Stop'\n$LASTEXITCODE = 0\n"
-                                   + command + "\n[IO.File]::WriteAllText("
-                                   + "(Join-Path $PSScriptRoot 'exit-code'), [string]$LASTEXITCODE)")
                     argv, _ = _windows_powershell_script(
                         command + "\nexit $LASTEXITCODE", load_profile=False, directory=private_dir,
                     )
@@ -214,13 +209,8 @@ class AgentTerminal:
                     with suppress(queue.Empty):
                         self._writes.get_nowait()
                 status = self._proc.exitstatus
-                if self._exit_file is not None:
-                    try:
-                        status = int(self._exit_file.read_text(encoding="ascii"))
-                        if status == -1073741510 or status == 0xC000013A:
-                            status = 130  # STATUS_CONTROL_C_EXIT
-                    except (OSError, ValueError):
-                        status = None
+                if self._lossless and status == 0xC000013A:
+                    status = 130  # STATUS_CONTROL_C_EXIT
                 self._finish((status if status is not None else -1) if natural else -1)
 
     def running(self):
@@ -248,7 +238,7 @@ class AgentTerminal:
                             written = os.write(self._pty, data)
             reply = {"output": base64.b64encode(self._output).decode("ascii"),
                      "exit_code": self._exit, "written": written}
-            if self._exit_file is not None and self._exit == -1:
+            if self._windows and self._lossless and self._exit == -1:
                 reply["exit_unknown"] = True
             self._output.clear()
             return reply
