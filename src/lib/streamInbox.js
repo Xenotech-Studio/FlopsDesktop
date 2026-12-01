@@ -1,8 +1,24 @@
 import { fetchRuntimeCoreOrV1 } from "./runtimeCoreOrV1Fetch.js";
 import { subscribeAppForeground } from "./appForeground.js";
 
+let replyUpdateEvents = false;
+export const hasReplyUpdateEvents = () => replyUpdateEvents;
+
 export function dispatchInboxHistoryEvent(event) {
-  if (event.type === "inbox_snapshot") window.dispatchEvent(new Event("flopsInboxReconnected"));
+  if (event.type === "inbox_snapshot") {
+    replyUpdateEvents = event.reply_update_events === true;
+    window.dispatchEvent(new Event("flopsInboxReconnected"));
+  }
+  if (event.type === "reply_recommendations_changed" && event.conversation_id != null) {
+    window.dispatchEvent(new CustomEvent(
+      event.authorization_changed ? "flopsReplyAuthorizationChanged" : "flopsReplyUpdate",
+      { detail: { conversationId: String(event.conversation_id).trim(), protected: event.protected } },
+    ));
+  }
+  if (event.type === "sidebar_refresh" && (event.reason === "agent_keys" ||
+    (event.reason === "conversation_agent" && !replyUpdateEvents))) {
+    window.dispatchEvent(new Event("flopsReplyAuthorizationChanged"));
+  }
   if (event.type === "conversation_history_changed" && event.conversation_id != null) {
     window.dispatchEvent(new CustomEvent("flopsInboxConversationHistoryChanged", {
       detail: { conversationId: String(event.conversation_id).trim() },
@@ -152,6 +168,7 @@ export function runInboxStreamLoop(runtimeBaseUrl, onEvent) {
       }
       if (attemptAbort === ac) attemptAbort = null;
       if (stopped) break;
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("flopsInboxDisconnected"));
       await new Promise((resolve) => {
         const timer = setTimeout(() => {
           wakeSleep = null;

@@ -1,9 +1,10 @@
 import React, { useEffect, useImperativeHandle, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import ReplyRecommendations from "./ReplyRecommendations.jsx";
+import { watchProtectedReplies } from "../lib/watchProtectedReplies.js";
 
 export default function ProtectedReplyThread({
-  conversationId, enabled, canChoose, nativeReply, onEditing, composerHost, controlRef, focusComposer,
+  conversationId, enabled, canChoose, nativeReply, onEditing, composerHost, controlRef, focusComposer, accountId,
 }) {
   const [state, setState] = useState(null);
   const [draft, setDraft] = useState(null);
@@ -37,39 +38,46 @@ export default function ProtectedReplyThread({
     setError(false);
     setLinked(false);
     if (!enabled || !nativeReply) return () => load.abort();
-    let sequence = 0;
-    let timer;
-    const refresh = async () => {
-      const id = ++sequence;
-      try {
-        const [offer, history] = await Promise.all([
-          request("options", {}, load.signal), request("history", {}, load.signal),
-        ]);
-        if (current.current !== scope || id !== sequence || load.signal.aborted) return;
-        setState({ conversationId, offer, messages: history.messages || [] });
-        if (!offer.options?.length || selected.current !== offerIdentity(offer)) {
-          selected.current = null;
-          attempt.current = null;
-          setDraft(null);
-          setLinked(false);
-        }
-      } catch {
-        if (current.current === scope && !load.signal.aborted) setState(null);
-      }
+    const resetSelection = () => {
+      selected.current = null;
+      attempt.current = null;
+      setDraft(null);
+      setLinked(false);
     };
-    const poll = () => { void refresh(); timer = setTimeout(poll, 2000); };
-    poll();
-    window.addEventListener("online", refresh);
-    window.addEventListener("flopsInboxReconnected", refresh);
+    const watcher = watchProtectedReplies({
+      conversationId,
+      load: () => request("snapshot", {}, load.signal),
+      update: ({ offer, messages }) => {
+        setState({ conversationId, accountId, offer, messages: messages || [] });
+        if (selected.current !== offerIdentity(offer)) resetSelection();
+      },
+      invalidate: offerOnly => {
+        setState(value => offerOnly && value ? { ...value, offer: null } : null);
+        if (!offerOnly || !submitting.current) resetSelection();
+      },
+    });
+    scope.refresh = watcher.refresh;
     return () => {
-      clearTimeout(timer);
+      watcher.stop();
       load.abort();
-      window.removeEventListener("online", refresh);
-      window.removeEventListener("flopsInboxReconnected", refresh);
     };
-  }, [conversationId, nativeReply, enabled]);
+  }, [conversationId, nativeReply, enabled, accountId]);
 
-  const editing = enabled && state?.conversationId === conversationId && draft !== null;
+  const currentState = enabled && state?.conversationId === conversationId && state.accountId === accountId;
+  const validOffer = currentState && state.offer &&
+    (!state.offer.expires_at || state.offer.expires_at * 1000 > Date.now());
+  const editing = validOffer && draft !== null;
+  useEffect(() => {
+    if (!state?.offer?.expires_at) return undefined;
+    const expire = setTimeout(() => {
+      setState(value => value?.offer === state.offer ? { ...value, offer: null } : value);
+      selected.current = null;
+      attempt.current = null;
+      setDraft(null);
+      setLinked(false);
+    }, Math.max(0, state.offer.expires_at * 1000 - Date.now()));
+    return () => clearTimeout(expire);
+  }, [state?.offer]);
   useEffect(() => {
     onEditing(editing);
     return () => onEditing(false);
@@ -85,7 +93,7 @@ export default function ProtectedReplyThread({
   }
 
   async function submit(text) {
-    if (submitting.current || !text?.trim() || !state?.offer?.scope ||
+    if (submitting.current || !validOffer || !text?.trim() || !state?.offer?.scope ||
         selected.current !== offerIdentity(state.offer)) return;
     const scope = current.current;
     submitting.current = true;
@@ -100,10 +108,7 @@ export default function ProtectedReplyThread({
       if (receipt.state === "accepted") {
         attempt.current = null;
         closeDraft();
-        const history = await request("history", {}, scope.load.signal);
-        if (current.current === scope && !scope.load.signal.aborted) {
-          setState(value => value && { ...value, messages: history.messages || [] });
-        }
+        scope.refresh?.();
       } else if (receipt.state === "revoked") {
         attempt.current = null;
         closeDraft();
@@ -119,7 +124,7 @@ export default function ProtectedReplyThread({
     }
   }
 
-  const options = enabled && state?.conversationId === conversationId && canChoose &&
+  const options = validOffer && canChoose &&
     !attempt.current && !sending && (!editing || linked) ? state?.offer?.options : null;
   function selectNext() {
     if (!options?.length) return false;
@@ -130,7 +135,7 @@ export default function ProtectedReplyThread({
   }
   useImperativeHandle(controlRef, () => ({ selectNext }));
 
-  if (!enabled || state?.conversationId !== conversationId) return null;
+  if (!currentState) return null;
 
   const controls = <>
     <ReplyRecommendations options={options} onSelect={option => {

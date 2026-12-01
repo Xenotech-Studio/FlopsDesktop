@@ -6,9 +6,10 @@ export async function loadReplyRecommendations({ serverBase, conversationId, hea
   const response = await fetch(`${serverBase}/api/chat/v2/reply-recommendations?${query}`, {
     headers, signal, cache: "no-store",
   });
+  if (response.status >= 500) throw new Error("Recommendation request unavailable");
   if (!response.ok) return null;
   const payload = await response.json();
-  if (!payload || signal.aborted || payload.conversation_id !== conversationId) return null;
+  if (!payload || payload.scope || signal.aborted || payload.conversation_id !== conversationId) return null;
   const metadata = await coreApi?.getConversationMeta?.(conversationId);
   const conversation = metadata?.conversation;
   if (!conversation || signal.aborted ||

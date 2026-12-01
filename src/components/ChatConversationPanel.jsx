@@ -6136,10 +6136,8 @@ function ChatConversationPanel({
     if (!isActive || !panelId) return undefined;
     const refresh = () => setRecommendationRefresh(count => count + 1);
     const unsubscribe = subscribeAppForeground(refresh);
-    window.addEventListener("flopsInboxReconnected", refresh);
     return () => {
       unsubscribe();
-      window.removeEventListener("flopsInboxReconnected", refresh);
     };
   }, [isActive, panelId]);
 
@@ -9718,7 +9716,8 @@ function ChatConversationPanel({
               onOpenConversation={onOpenConversation}
             />
             </ModelVisionContext.Provider>
-            <ProtectedReplyThread conversationId={panelId} enabled={Boolean(isActive && panelId && session && !bootLoading)}
+            <ProtectedReplyThread conversationId={panelId} accountId={`${session?.server_base_url || ""}:${session?.user_id || ""}`}
+              enabled={Boolean(isActive && panelId && session && !bootLoading && !conversationDeleted)}
               canChoose={canOfferReplyRecommendations && !loading} nativeReply={coreApi?.protectedReply}
               onEditing={setProtectedReplyEditing} composerHost={protectedComposerHost}
               controlRef={protectedReplyControl} focusComposer={focusOrdinaryComposer} />

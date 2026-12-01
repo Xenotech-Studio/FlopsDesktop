@@ -3616,7 +3616,7 @@ class RuntimeService:
         )
 
         cid, operation = payload.get("conversation_id"), payload.get("operation")
-        if not isinstance(cid, str) or not cid or operation not in ("options", "history", "submit"):
+        if not isinstance(cid, str) or not cid or operation not in ("snapshot", "options", "history", "submit"):
             return {}
         session = self._load_session_or_raise()
         if not session.k_user_base64:
@@ -3646,6 +3646,7 @@ class RuntimeService:
                 or not profile.get("encrypted") or profile.get("agent_id") != scope.get("agent_id")
                 or meta.get("bound_agent_id") != scope.get("agent_id")
                 or str(meta.get("agent_binding_revision") or "initial") != scope.get("binding_revision")
+                or (profile.get("key_revision") is not None and profile["key_revision"] != scope.get("agent_key_revision"))
                 or not profile.get("k_agent_blob")
             ):
                 return None
@@ -3664,9 +3665,37 @@ class RuntimeService:
             return result.get("payload")
 
         try:
-            meta = current()
-            if operation == "history":
-                entries = request_json(method="GET", path=route, **request_args)
+            include_history = operation in ("snapshot", "history")
+            legacy = False
+            try:
+                snapshot = request_json(method="GET", path=route + "/snapshot",
+                                        query={"include_history": "true" if include_history else "false"},
+                                        timeout=5, **request_args)
+            except RuntimeErrorResponse as exc:
+                if exc.status_code != 404:
+                    raise
+                legacy = True
+                meta = current()
+                profile = meta.get("agent_profile") or {}
+                if not profile.get("encrypted") or meta.get("encrypted") or meta.get("locked_reason"):
+                    return {"legacy": True, "eligible": False} if operation == "snapshot" else {}
+                offer = request_json(method="GET", path="/api/chat/v2/reply-recommendations",
+                                     query={"conversation_id": cid}, timeout=5, **request_args)
+                entries = request_json(method="GET", path=route, timeout=5, **request_args) if include_history else []
+                if current() != meta:
+                    return {"legacy": True} if operation == "snapshot" else {"state": "revoked"}
+                snapshot = {"binding": meta, "offer": offer, "history": entries}
+            latest = self._load_session_or_raise()
+            if (latest.user_id, latest.server_base_url, latest.access_token, latest.k_user_base64) != (
+                session.user_id, session.server_base_url, session.access_token, session.k_user_base64,
+            ):
+                return {"state": "revoked"}
+            meta = snapshot.get("binding")
+            if not isinstance(meta, dict):
+                return {"legacy": legacy, "eligible": False} if operation == "snapshot" else {"state": "revoked"}
+            offer = snapshot.get("offer")
+            if include_history:
+                entries = snapshot.get("history")
                 messages = []
                 for entry in entries if isinstance(entries, list) else []:
                     purpose = entry.get("purpose")
@@ -3676,14 +3705,17 @@ class RuntimeService:
                     if isinstance(item, dict) and isinstance(item.get("text"), str):
                         messages.append({"turn_id": entry["turn_id"], "role": "user" if purpose == "edited-input" else "assistant",
                                          "text": item["text"]})
-                return {"messages": messages} if current() == meta else {}
-            offer = request_json(method="GET", path="/api/chat/v2/reply-recommendations",
-                                 query={"conversation_id": cid}, **request_args)
+                if operation == "history":
+                    return {"messages": messages}
+                options = opened(offer, "options", offer["options_id"], meta) if isinstance(offer, dict) and offer.get("scope") else None
+                return {"legacy": legacy, "messages": messages,
+                        "offer": {"scope": offer["scope"], "options_id": offer["options_id"],
+                                  "expires_at": offer.get("expires_at"), "options": options} if options else None}
             if not isinstance(offer, dict) or not offer.get("scope"):
-                return {}
+                return {"state": "revoked"} if operation == "submit" else {}
             if operation == "options":
                 options = opened(offer, "options", offer["options_id"], meta)
-                return {"scope": offer["scope"], "options_id": offer["options_id"], "options": options} if options and current() == meta else {}
+                return {"scope": offer["scope"], "options_id": offer["options_id"], "options": options} if options else {}
             scope = payload.get("scope")
             if scope != offer["scope"] or payload.get("options_id") != offer["options_id"]:
                 return {"state": "revoked"}
@@ -3691,7 +3723,7 @@ class RuntimeService:
             if not isinstance(text, str) or not text.strip() or len(text) > 4096 or not isinstance(turn_id, str) or not turn_id:
                 return {}
             keys = scope_key(scope, "edited-input", meta)
-            if keys is None or current() != meta:
+            if keys is None:
                 return {"state": "revoked"}
             body = {"scope": scope, "purpose": "edited-input", "turn_id": turn_id,
                     "payload": {"text": text, "options_id": offer["options_id"]}}
@@ -3701,7 +3733,7 @@ class RuntimeService:
                 "key_wire": wrap_kagent_for_wire(keys[0], fetch_transport_pubkey(session.server_base_url, session.device_id)),
             }, timeout=15, **request_args)
         except Exception:
-            return {}
+            return {"retry": True} if operation == "snapshot" else {}
 
     def protected_wait_notification(self, payload: Dict[str, Any], *, seal: bool) -> Dict[str, Any]:
         """Seal or open a receipt using the current bound Agent key inside Core."""

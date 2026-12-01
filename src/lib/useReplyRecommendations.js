@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
+import { hasReplyUpdateEvents } from './streamInbox.js';
 
-const pollDelays = [0, 400, 800, 1400, 1800, 1800];
+const pollDelays = [40, 700, 1800, 3000];
 const readTimeout = 1800;
 
 function matchesReply(result, conversationId, assistantMessageId, runId) {
@@ -23,6 +24,7 @@ export function useReplyRecommendations({
     let controller;
     let timer;
     let generation = 0;
+    let disconnected = false;
     const reset = () => {
       generation += 1;
       controller?.abort();
@@ -31,6 +33,7 @@ export function useReplyRecommendations({
     const refresh = () => {
       reset();
       setEntry(null);
+      if (disconnected || document.visibilityState === 'hidden' || navigator.onLine === false) return;
       const sequence = generation;
       let attempt = 0;
       const schedule = () => {
@@ -42,16 +45,17 @@ export function useReplyRecommendations({
         const current = controller;
         const timeout = setTimeout(() => current.abort(), readTimeout);
         let result;
+        let failed = false;
         try {
           result = await load(conversationId, current.signal);
         } catch {
-          // A failed request can be retried within this short polling window.
+          failed = true;
         } finally {
           clearTimeout(timeout);
         }
         if (sequence !== generation) return;
         if (current.signal.aborted || !matchesReply(result, conversationId, assistantMessageId, runId)) {
-          schedule();
+          if (failed || current.signal.aborted || !hasReplyUpdateEvents()) schedule();
           return;
         }
         setEntry({ result, refreshKey });
@@ -60,15 +64,30 @@ export function useReplyRecommendations({
       schedule();
     };
     refresh();
-    const refreshWhenVisible = () => {
-      if (document.visibilityState === 'visible') refresh();
+    const onScopedUpdate = event => {
+      if (event.detail?.conversationId === conversationId && event.detail.protected !== true) refresh();
     };
+    const onAuthorization = event => {
+      if (!event.detail?.conversationId || event.detail.conversationId === conversationId) refresh();
+    };
+    const onDisconnect = () => { disconnected = true; refresh(); };
+    const onReconnect = () => { disconnected = false; refresh(); };
     window.addEventListener('online', refresh);
-    document.addEventListener('visibilitychange', refreshWhenVisible);
+    window.addEventListener('offline', onDisconnect);
+    window.addEventListener('flopsInboxDisconnected', onDisconnect);
+    window.addEventListener('flopsInboxReconnected', onReconnect);
+    window.addEventListener('flopsReplyUpdate', onScopedUpdate);
+    window.addEventListener('flopsReplyAuthorizationChanged', onAuthorization);
+    document.addEventListener('visibilitychange', refresh);
     return () => {
       reset();
       window.removeEventListener('online', refresh);
-      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      window.removeEventListener('offline', onDisconnect);
+      window.removeEventListener('flopsInboxDisconnected', onDisconnect);
+      window.removeEventListener('flopsInboxReconnected', onReconnect);
+      window.removeEventListener('flopsReplyUpdate', onScopedUpdate);
+      window.removeEventListener('flopsReplyAuthorizationChanged', onAuthorization);
+      document.removeEventListener('visibilitychange', refresh);
     };
   }, [assistantMessageId, conversationId, enabled, load, refreshKey, runId]);
 
