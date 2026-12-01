@@ -114,13 +114,15 @@ test('real modal portal and transform: precise cache ratios, unknown tokens, per
 });
 
 test('reply suggestion is a separate whole-run card and a rule has no LLM metrics', async () => {
-  const dom = new JSDOM('<main id="root"></main>', { url: 'http://localhost/' });
+  const dom = new JSDOM('<main id="root"></main>', { url: 'http://localhost/', pretendToBeVisual: true });
   const previous = { window: global.window, document: global.document, act: global.IS_REACT_ACT_ENVIRONMENT };
   global.window = dom.window; global.document = dom.window.document; global.IS_REACT_ACT_ENVIRONMENT = true;
   const requests = [];
+  let available = false;
   const load = loader({ 'src/lib/replyRecommendationHistory.js': {
     async readReplyRecommendationHistory(conversationId, { run_id }) {
       requests.push([conversationId, run_id]);
+      if (run_id === 'model' && !available) return { records: [] };
       return { records: [{ run_id, outcome: 'ready', option_count: 1,
         call: run_id === 'rule' ? null : call({ prompt_tokens: 42 }) }] };
     },
@@ -140,11 +142,24 @@ test('reply suggestion is a separate whole-run card and a rule has no LLM metric
     assert.deepEqual(requests, []);
     await act(() => document.querySelector('.message-details-view-toggle').click());
     assert.deepEqual(requests, [['conversation', 'model']]);
+    assert.doesNotMatch(document.body.textContent, /回复建议/);
+    available = true;
+    await act(() => window.dispatchEvent(new window.CustomEvent('flopsReplyUpdate', {
+      detail: { conversationId: 'other' },
+    })));
+    assert.equal(requests.length, 1);
+    await act(() => window.dispatchEvent(new window.CustomEvent('flopsReplyUpdate', {
+      detail: { conversationId: 'conversation' },
+    })));
+    assert.equal(requests.length, 2);
     const cards = document.querySelectorAll('.message-details-call');
     const recommendation = cards[cards.length - 1];
     assert.match(recommendation.textContent, /回复建议/);
     assert.equal(value(recommendation, '输入 tokens'), '42');
     assert.equal(value(document.querySelector('.message-details-call--agg'), '输入 tokens'), '2,000');
+    available = false;
+    await act(() => window.dispatchEvent(new window.Event('flopsInboxReconnected')));
+    assert.doesNotMatch(document.body.textContent, /回复建议/);
     await show('rule');
     assert.doesNotMatch(document.body.textContent, /回复建议/);
     await act(() => document.querySelector('.message-details-view-toggle').click());

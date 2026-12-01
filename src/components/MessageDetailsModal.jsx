@@ -173,23 +173,41 @@ export default function MessageDetailsModal({ open, onClose, message, conversati
   useEffect(() => { setViewMode('single'); }, [open, message]);
   useEffect(() => {
     if (!open || single || !conversationId || !runId) return undefined;
-    const controller = new AbortController();
-    let timer;
-    const load = async remaining => {
+    let controller;
+    const load = async () => {
+      controller?.abort();
+      if (document.visibilityState === 'hidden') return;
+      const current = new AbortController();
+      controller = current;
       try {
-        const page = await readReplyRecommendationHistory(conversationId, { run_id: runId }, controller.signal);
-        if (controller.signal.aborted) return;
+        const page = await readReplyRecommendationHistory(conversationId, { run_id: runId }, current.signal);
+        if (current.signal.aborted) return;
         const record = page.records.find(item => item.run_id === runId);
-        if (record) setRecommendation({ conversationId, runId, record });
-        else if (remaining > 0) timer = setTimeout(() => load(remaining - 1), 1000);
+        setRecommendation(record ? { conversationId, runId, record } : null);
       } catch {
-        if (!controller.signal.aborted && remaining > 0) timer = setTimeout(() => load(remaining - 1), 1000);
+        // An inbox reconnect or a new recommendation event can refresh the card.
       }
     };
-    load(6);
+    const onUpdate = event => {
+      if (event.detail?.conversationId === conversationId) load();
+    };
+    const onAuthorization = event => {
+      if (!event.detail?.conversationId || event.detail.conversationId === conversationId) {
+        setRecommendation(null);
+        load();
+      }
+    };
+    window.addEventListener('flopsReplyUpdate', onUpdate);
+    window.addEventListener('flopsReplyAuthorizationChanged', onAuthorization);
+    window.addEventListener('flopsInboxReconnected', onAuthorization);
+    document.addEventListener('visibilitychange', onAuthorization);
+    load();
     return () => {
-      controller.abort();
-      clearTimeout(timer);
+      controller?.abort();
+      window.removeEventListener('flopsReplyUpdate', onUpdate);
+      window.removeEventListener('flopsReplyAuthorizationChanged', onAuthorization);
+      window.removeEventListener('flopsInboxReconnected', onAuthorization);
+      document.removeEventListener('visibilitychange', onAuthorization);
       setRecommendation(null);
     };
   }, [open, single, conversationId, runId, message, loading]);

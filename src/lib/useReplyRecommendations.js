@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { hasReplyUpdateEvents } from './streamInbox.js';
 
 const pollDelays = [40, 700, 1800, 3000];
-const readTimeout = 1800;
 
 function matchesReply(result, conversationId, assistantMessageId, runId) {
   return Boolean(result && result.conversation_id === conversationId &&
@@ -43,15 +42,12 @@ export function useReplyRecommendations({
       const read = async () => {
         controller = new AbortController();
         const current = controller;
-        const timeout = setTimeout(() => current.abort(), readTimeout);
         let result;
         let failed = false;
         try {
           result = await load(conversationId, current.signal);
         } catch {
           failed = true;
-        } finally {
-          clearTimeout(timeout);
         }
         if (sequence !== generation) return;
         if (current.signal.aborted || !matchesReply(result, conversationId, assistantMessageId, runId)) {
