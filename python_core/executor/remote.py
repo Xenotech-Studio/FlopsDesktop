@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..shared.device_attribution import bind_origin_device_id
+from .running_agent_sessions import dispatch_scope
 
 import json
 import socket
@@ -259,6 +260,7 @@ class ExecutorRemote:
                     args: Dict[str, Any],
                     conversation_id: str = "",
                     origin_device_id: str = "",
+                    owner_dispatched: bool = False,
                 ) -> None:
                     def _send_chunk(chunk: str) -> None:
                         try:
@@ -290,7 +292,11 @@ class ExecutorRemote:
                         if stale:
                             args = {**args, "_git_superseded": True}
                         with bind_origin_device_id(origin_device_id):
-                            result = on_run_tool(_send_chunk, tid, tname, args, _send_meta, conversation_id)
+                            scope = dispatch_scope.set((base_url.rstrip("/"), user_id) if owner_dispatched else None)
+                            try:
+                                result = on_run_tool(_send_chunk, tid, tname, args, _send_meta, conversation_id)
+                            finally:
+                                dispatch_scope.reset(scope)
                         with git_latest_lock:
                             if query_key and git_latest.get(query_key) == tid:
                                 git_latest.pop(query_key, None)
@@ -487,7 +493,7 @@ class ExecutorRemote:
                                 on_cancel_tool(previous)
                     target_pool = git_pool if tool_name == "local_git_query" else pool
                     target_pool.submit(_run_one_tool, task_id, tool_name, arguments, conv_id,
-                                       data.get("origin_device_id", ""))
+                                       data.get("origin_device_id", ""), data.get("owner_dispatched") is True)
             except Exception as e:
                 print(f"[executor] Disconnected: {e}", file=sys.stderr)
                 disconnect_reason = str(e)

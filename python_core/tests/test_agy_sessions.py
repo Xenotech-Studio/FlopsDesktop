@@ -915,3 +915,45 @@ def test_core_restart_recovery_preserves_turn_sequence_and_monotonic_next_round(
     assert r3["ok"] is True
     assert r3["turn_sequence"] == 3
     recovered.ledger.close()
+
+
+def test_startup_cancel_during_acp_session_creation_never_sends_prompt(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from python_core.executor.running_agent_sessions import RunningAgentSessions
+
+    manager = _manager(tmp_path)
+    tracker = RunningAgentSessions()
+    scope = ("https://example.invalid", "fixture-owner")
+    entered, release = Event(), Event()
+    owners = []
+
+    class BlockedAcp(FakeAcp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            owners.append(self)
+            self.closed = False
+
+        def call(self, method, params, **kwargs):
+            assert method == "session/new"
+            entered.set()
+            assert release.wait(5)
+            return super().call(method, params, **kwargs)
+
+        def close_idle(self):
+            self.closed = True
+
+    manager.factory = BlockedAcp
+    with ThreadPoolExecutor() as pool:
+        result = pool.submit(tracker.run, manager.registry, scope, "agy", "fixture-start", False,
+                             lambda: manager.run({"prompt": "fixture"}, {}, task_id="fixture-start", cwd=str(tmp_path)),
+                             lambda: {"cancelled": True})
+        try:
+            assert entered.wait(5)
+            [row] = tracker.snapshot(manager.registry, scope, "agy")
+            tracker.interrupt(manager.registry, scope, "agy", row["id"], lambda: True)
+        finally:
+            release.set()
+        assert result.result(5) == {"cancelled": True}
+    [rpc] = owners
+    assert rpc.closed and rpc.pending == {} and manager.owners == {}

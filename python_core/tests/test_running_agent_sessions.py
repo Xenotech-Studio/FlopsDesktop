@@ -1,0 +1,453 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Lock
+from types import SimpleNamespace
+
+import pytest
+
+from python_core.executor import bg_task_registry
+from python_core.executor.bg_task_registry import BgTaskRegistry
+from python_core.executor.coding_agent_proxy import AgentConfigError
+from python_core.executor.coding_agents import CodingAgents
+from python_core.executor.running_agent_sessions import current_launch, dispatch_scope
+from python_core.shared.service import runtime_service
+
+
+@pytest.fixture
+def fixture(monkeypatch):
+    registry = BgTaskRegistry()
+    monkeypatch.setattr(bg_task_registry, "get_registry", lambda: registry)
+    monkeypatch.setattr(runtime_service, "get_bg_task_registry", lambda: registry)
+    session = SimpleNamespace(user_id="fixture-owner", server_base_url="https://example.invalid")
+    state = [session]
+    service = runtime_service.RuntimeService.__new__(runtime_service.RuntimeService)
+    service.store = SimpleNamespace(load=lambda: state[0])
+    service._active_process_lock = Lock()
+    service._cancelled_tool_task_ids = set()
+    service._device_info = lambda: {"device_id": "fixture-device"}
+    service.coding_agents = CodingAgents(lambda: [], service.store.load)
+    try:
+        yield service, registry, state
+    finally:
+        registry.shutdown()
+
+
+def dispatch(service, agent, tid, *, scope, background=False):
+    token = dispatch_scope.set(scope)
+    try:
+        return service._handle_ws_run_tool(None, tid, f"local_{agent}_agent", {"background": background})
+    finally:
+        dispatch_scope.reset(token)
+
+
+def snapshot(service, agent):
+    return service.coding_agents.handle({"op": "coding_agents.list_running", "agent_id": agent})["sessions"]
+
+
+@pytest.mark.parametrize("agent", ("codex", "claude", "cursor", "agy"))
+def test_dispatch_lifecycle_and_deduplication(fixture, agent):
+    service, registry, state = fixture
+    owner = state[0]
+    scope = (owner.server_base_url, owner.user_id)
+    entered, identified, reveal, finish = Event(), Event(), Event(), Event()
+
+    def launch(args, *, task_id, **_):
+        tracked = current_launch()
+        if args["background"]:
+            registry.register_managed(task_id=task_id, pid=0, cancel=lambda: None,
+                                      display_launch_id=tracked.id,
+                                      extra={"subagent_kind": agent, "session_id": "private-native-id"})
+        else:
+            entered.set()
+            assert reveal.wait(5)
+            tracked.running("private-native-id")
+            identified.set()
+            assert finish.wait(5)
+        return {"ok": True}
+
+    setattr(service, f"run_{agent}_agent", launch)
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(dispatch, service, agent, "fg", scope=scope)
+        try:
+            assert entered.wait(5)
+            assert [r["state"] for r in snapshot(service, agent)] == ["starting"]
+            reveal.set()
+            assert identified.wait(5)
+            assert dispatch(service, agent, "bg", scope=scope, background=True)["ok"]
+            [row] = snapshot(service, agent)
+            assert row["foreground"] and row["background"] and row["state"] == "running"
+            assert set(row) == {"id", "source", "state", "started_at", "foreground", "background", "can_interrupt", "interrupt_reason"}
+            assert not row["can_interrupt"] and row["interrupt_reason"] == "multiple_tasks"
+            state[0] = SimpleNamespace(user_id="different-account", server_base_url=owner.server_base_url)
+            assert snapshot(service, agent) == []
+            state[0] = SimpleNamespace(user_id=owner.user_id, server_base_url="https://other.invalid")
+            assert snapshot(service, agent) == []
+            state[0] = owner
+        finally:
+            reveal.set()
+            finish.set()
+        assert future.result(5)["ok"]
+    assert not snapshot(service, agent)[0]["foreground"]
+    registry.complete_managed("bg", {}, 0)
+    assert snapshot(service, agent) == []
+
+
+def test_unknown_shared_and_previous_registrations_are_hidden(fixture):
+    service, registry, state = fixture
+    assertions = []
+    service.run_codex_agent = lambda *args, **kw: assertions.append(current_launch()) or {"ok": True}
+    for scope in [None, (state[0].server_base_url, "different-account")]:
+        dispatch(service, "codex", "untrusted", scope=scope, background=True)
+    assert assertions == [None, None]
+    registry.register_managed(task_id="reuse", pid=0, cancel=lambda: None,
+                              extra={"subagent_kind": "codex", "session_id": "previous"})
+    owner = state[0]
+    dispatch(service, "codex", "reuse", scope=(owner.server_base_url, owner.user_id), background=True)
+    assert snapshot(service, "codex") == []
+    registry.complete_managed("reuse", {}, 0)
+
+
+def test_terminal_is_separate_and_account_scoped(fixture):
+    service, _, state = fixture
+    owner = state[0]
+    controller = service.coding_agents
+    controller._terminal_scope = (owner.server_base_url, owner.user_id)
+    controller._terminal_agent = "agy"
+    controller._terminal_display = {"id": "display-only", "source": "terminal", "state": "open", "started_at": 1}
+    controller._agy_login = SimpleNamespace(running=lambda: True)
+    assert snapshot(service, "agy") == [controller._terminal_display]
+    assert snapshot(service, "codex") == []
+    controller._agy_login.running = lambda: False
+    assert snapshot(service, "agy") == []
+    state[0] = None
+    with pytest.raises(AgentConfigError, match="Sign in"):
+        snapshot(service, "agy")
+
+
+def test_cursor_real_runner_with_isolated_process_boundary(fixture, monkeypatch, tmp_path):
+    from threading import Thread
+    from python_core.executor import cursor_cli
+
+    service, _, state = fixture
+    owner = state[0]
+    scope = (owner.server_base_url, owner.user_id)
+    service._resolve_subagent_cwd = lambda _: tmp_path
+    service._active_processes = {}
+    service._running_agent_sessions = {}
+    service._coding_command = lambda _, cwd, command: (None, command)
+    monkeypatch.setattr(cursor_cli, "resolve_cursor_agent_cli", lambda: ("fixture-cli", ""))
+    marker = Event()
+    ended = Event()
+
+    class Process:
+        def poll(self):
+            return self.returncode
+
+        @property
+        def returncode(self):
+            return 0 if ended.is_set() else None
+
+    def spawn(*args, stream_sender, **kwargs):
+        line = '{"type":"system","subtype":"init","session_id":"isolated-cursor"}\n'
+
+        def read():
+            stream_sender(line)
+            marker.set()
+
+        return Process(), Thread(target=read), {"stdout": line, "stderr": ""}
+
+    monkeypatch.setattr(runtime_service, "run_via_user_shell", spawn)
+    def run():
+        token = dispatch_scope.set(scope)
+        try:
+            return service._handle_ws_run_tool(lambda _: None, "cursor-run", "local_cursor_agent",
+                                               {"prompt": "fixture-only"})
+        finally:
+            dispatch_scope.reset(token)
+
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(run)
+        try:
+            assert marker.wait(4)
+            assert [r["state"] for r in snapshot(service, "cursor")] == ["running"]
+        finally:
+            ended.set()
+        assert future.result(5)["session_id"] == "isolated-cursor"
+    assert snapshot(service, "cursor") == []
+
+
+def interrupt(service, agent, display_id, **extra):
+    return service.coding_agents.handle({
+        "op": "coding_agents.interrupt", "agent_id": agent, "display_id": display_id, **extra,
+    })
+
+
+def test_owned_background_interrupt_uses_real_exit_and_outbox(fixture, monkeypatch, tmp_path):
+    import subprocess
+    import sys
+
+    from python_core.executor import result_outbox
+
+    service, registry, state = fixture
+    owner = state[0]
+    scope = (owner.server_base_url, owner.user_id)
+    outbox = result_outbox.ResultOutbox(tmp_path / "outbox.db")
+    monkeypatch.setattr(result_outbox, "get_outbox", lambda: outbox)
+    got_finished = Event()
+    got_unrelated = Event()
+    receipts = []
+
+    def send(event):
+        if event["type"] == "task_finished":
+            receipts.append(event)
+            (got_finished if event["task_id"] == "first" else got_unrelated).set()
+
+    registry.set_async_event_sender(send)
+    processes = []
+
+    def run(args, *, task_id, **kw):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True,
+            cwd=tmp_path,
+        )
+        processes.append(proc)
+        assert proc.stdout.readline() == b"ready\n"
+        registry.register(task_id=task_id, proc=proc, log_path="", kind="subagent",
+                          user_id=owner.user_id, device_id="fixture-device", conversation_id="fixture-parent",
+                          display_launch_id=current_launch().id,
+                          extra={"subagent_kind": "cursor", "subagent_track": "notify", "session_id": task_id})
+        return {"ok": True}
+
+    service.run_cursor_agent = run
+    try:
+        dispatch(service, "cursor", "first", scope=scope, background=True)
+        [first] = snapshot(service, "cursor")
+        dispatch(service, "cursor", "unrelated", scope=scope, background=True)
+        assert first["can_interrupt"]
+        state[0] = SimpleNamespace(user_id="other", server_base_url=owner.server_base_url)
+        with pytest.raises(AgentConfigError) as wrong_account:
+            interrupt(service, "cursor", first["id"])
+        assert wrong_account.value.code == "session_not_running"
+        state[0] = owner
+        with pytest.raises(AgentConfigError) as raw_id:
+            interrupt(service, "cursor", first["id"], task_id="unrelated")
+        assert raw_id.value.code == "bad_request"
+        assert interrupt(service, "cursor", first["id"])["status"] == "interrupt_requested"
+        assert got_finished.wait(5)
+        [receipt] = receipts
+        assert receipt["conversation_id"] == "fixture-parent"
+        assert receipt["task_id"] == "first" and receipt["exit_code"] != 0
+        assert receipt["status"] == "killed" and receipt["agent_ok"] is False
+        assert receipt["terminal_error"]["code"] == "user_interrupted"
+        assert receipt["execution_status"] == "interrupted"
+        assert any(payload["task_id"] == "first" and payload["type"] == "task_finished"
+                   for _, payload in outbox.iter_pending())
+        assert processes[1].poll() is None
+        with pytest.raises(AgentConfigError) as stale:
+            interrupt(service, "cursor", first["id"])
+        assert stale.value.code == "session_not_running"
+    finally:
+        for proc in processes:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+        if len(processes) > 1:
+            assert got_unrelated.wait(5)
+
+
+def test_interrupt_is_idempotent_in_flight_and_rechecks_account(fixture):
+    from python_core.executor.running_agent_sessions import InterruptError
+
+    service, _, state = fixture
+    owner = state[0]
+    scope = (owner.server_base_url, owner.user_id)
+    running, entered, release, done = Event(), Event(), Event(), Event()
+    calls = []
+
+    def stop(authorized):
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        if not authorized():
+            raise InterruptError("session_changed")
+
+    def run(*args, **kwargs):
+        current_launch().running(stop=stop)
+        running.set()
+        assert done.wait(5)
+        return {"ok": True}
+
+    service.run_codex_agent = run
+    with ThreadPoolExecutor() as pool:
+        live = pool.submit(dispatch, service, "codex", "fg", scope=scope)
+        try:
+            assert running.wait(5)
+            [row] = snapshot(service, "codex")
+            stopping = pool.submit(interrupt, service, "codex", row["id"])
+            assert entered.wait(5)
+            assert interrupt(service, "codex", row["id"])["status"] == "interrupt_requested"
+            state[0] = SimpleNamespace(user_id="other", server_base_url=owner.server_base_url)
+            release.set()
+            with pytest.raises(AgentConfigError) as switched:
+                stopping.result(5)
+            assert switched.value.code == "session_changed" and len(calls) == 1
+        finally:
+            done.set()
+            release.set()
+        assert live.result(5)["ok"]
+
+
+@pytest.mark.parametrize("stage", ["before_spawn", "preflight_error", "creating", "natural_exit"])
+def test_startup_interrupt_real_background_dispatch_offline(fixture, monkeypatch, tmp_path, stage):
+    import subprocess
+    import sys
+    from threading import Thread
+
+    from python_core.executor import cursor_cli, result_outbox
+
+    service, registry, state = fixture
+    owner = state[0]
+    scope = (owner.server_base_url, owner.user_id)
+    service._resolve_subagent_cwd = lambda _: tmp_path
+    service._active_processes = {}
+    service._running_agent_sessions = {}
+    service._SUBAGENT_SESSION_ID_WAIT_SEC = 0
+    persisted = Event()
+
+    class FixtureOutbox(result_outbox.ResultOutbox):
+        def put(self, key, payload):
+            super().put(key, payload)
+            if payload.get("type") == "task_finished" and payload.get("task_id") == "startup-task":
+                persisted.set()
+
+    outbox = FixtureOutbox(tmp_path / "outbox.db")
+    monkeypatch.setattr(result_outbox, "get_outbox", lambda: outbox)
+    monkeypatch.setattr(runtime_service, "default_task_log_dir", lambda: tmp_path)
+    monkeypatch.setattr(cursor_cli, "resolve_cursor_agent_cli", lambda: ("fixture-cli", ""))
+    entered, release = Event(), Event()
+    processes = []
+
+    def coding_command(_, cwd, command):
+        if stage in {"before_spawn", "preflight_error"}:
+            entered.set()
+            assert release.wait(5)
+            if stage == "preflight_error":
+                raise RuntimeError("isolated preflight failure")
+        return None, command
+
+    def spawn(*args, **kwargs):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True, cwd=tmp_path,
+        )
+        processes.append(proc)
+        assert proc.stdout.readline() == b"ready\n"
+        entered.set()
+        assert release.wait(5)
+        return proc, Thread(target=lambda: None), {}
+
+    service._coding_command = coding_command
+    monkeypatch.setattr(runtime_service, "run_via_user_shell", spawn)
+
+    def run():
+        token = dispatch_scope.set(scope)
+        try:
+            return service._handle_ws_run_tool(None, "startup-task", "local_cursor_agent",
+                                              {"prompt": "fixture-only", "background": True, "_subagent_track": "notify"},
+                                              conversation_id="fixture-parent")
+        finally:
+            dispatch_scope.reset(token)
+
+    try:
+        with ThreadPoolExecutor() as pool:
+            result = pool.submit(run)
+            try:
+                assert entered.wait(5)
+                [row] = snapshot(service, "cursor")
+                assert row["state"] == "starting" and row["can_interrupt"]
+                state[0] = SimpleNamespace(user_id="another-account", server_base_url=owner.server_base_url)
+                with pytest.raises(AgentConfigError, match="could not"):
+                    interrupt(service, "cursor", row["id"])
+                state[0] = owner
+                assert interrupt(service, "cursor", row["id"])["status"] == "interrupt_requested"
+                assert interrupt(service, "cursor", row["id"])["status"] == "interrupt_requested"
+                if stage == "natural_exit":
+                    processes[0].stdin.close()
+                    assert processes[0].wait(5) == 0
+            finally:
+                release.set()
+            outcome = result.result(5)
+        registry.wait_task("startup-task", timeout_seconds=5)
+        if stage in {"before_spawn", "preflight_error"}:
+            assert processes == []
+            assert not (tmp_path / "startup-task.log").exists()
+            assert outcome["ok"] is False and outcome["delivery"]["status"] == "not_delivered"
+        elif stage == "natural_exit":
+            assert registry.get_task("startup-task")["exit_code"] == 0
+            assert not registry.get_task("startup-task").get("terminal_error")
+        else:
+            assert processes[0].poll() not in (0, None)
+        assert snapshot(service, "cursor") == []
+        if stage != "natural_exit":
+            assert persisted.wait(5)
+            [receipt] = [value for _, value in outbox.iter_pending()
+                         if value["type"] == "task_finished" and value["task_id"] == "startup-task"]
+            assert receipt["task_id"] == "startup-task" and receipt["conversation_id"] == "fixture-parent"
+            assert receipt["execution_status"] == "interrupted" and receipt["agent_ok"] is False
+            assert receipt["terminal_error"]["code"] == "user_interrupted"
+            if stage in {"before_spawn", "preflight_error"}:
+                assert receipt["delivery"] == {"status": "not_delivered", "phase": "startup"}
+                assert not receipt.get("session_id")
+            sent = []
+            registry.set_async_event_sender(sent.append)
+            assert [event for event in sent if event["type"] == "task_finished"
+                    and event["task_id"] == "startup-task"] == [receipt]
+    finally:
+        for proc in processes:
+            if not proc.stdin.closed:
+                proc.stdin.close()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+
+
+def test_windows_spawn_window_uses_only_owned_tree(monkeypatch):
+    from python_core.executor.running_agent_sessions import Launch
+
+    windows_calls = []
+    monkeypatch.setattr(bg_task_registry, "_IS_WINDOWS", True)
+    monkeypatch.setattr(bg_task_registry.subprocess, "run",
+                        lambda argv, **kw: windows_calls.append(argv) or SimpleNamespace(returncode=0))
+    launch = Launch(("https://example.invalid", "owner"), "cursor", "task", True)
+    launch.startup_cancelled = True
+    proc = SimpleNamespace(pid=4321, poll=lambda: None)
+    launch.publish_process(lambda authorized: bg_task_registry.interrupt_agent_process(proc, authorized))
+    assert windows_calls == [["taskkill", "/F", "/T", "/PID", "4321"]]
+
+
+def test_native_submission_without_confirmed_turn_does_not_offer_unsafe_stop(fixture):
+    from python_core.executor.running_agent_sessions import startup_checkpoint
+
+    service, _, state = fixture
+    owner = state[0]
+    scope = (owner.server_base_url, owner.user_id)
+    submitted, release = Event(), Event()
+
+    def run(*args, **kwargs):
+        startup_checkpoint(current_launch(), seal=True)
+        submitted.set()
+        assert release.wait(5)
+        return {"ok": False, "delivery": {"status": "unknown"}}
+
+    service.run_agy_agent = run
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(dispatch, service, "agy", "pending-ack", scope=scope)
+        try:
+            assert submitted.wait(5)
+            [row] = snapshot(service, "agy")
+            assert not row["can_interrupt"] and row["interrupt_reason"] == "interrupt_unconfirmed"
+            with pytest.raises(AgentConfigError) as rejected:
+                interrupt(service, "agy", row["id"])
+            assert rejected.value.code == "interrupt_unconfirmed"
+        finally:
+            release.set()
+        assert future.result(5)["delivery"]["status"] == "unknown"

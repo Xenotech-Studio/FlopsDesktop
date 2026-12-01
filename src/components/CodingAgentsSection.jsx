@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import AgyLogin from "./AgyLogin";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry";
-import { Settings, Terminal, X } from "lucide-react";
+import { List, Settings, SquareTerminal, X } from "lucide-react";
 import { bridgeEligibilityHint, configRequest, currentProxyMode, modeLabels, modeOptions } from "../lib/codingAgentPresentation.mjs";
 
 const DEFAULT_LOCAL_PROXY_URL = "http://127.0.0.1:7890";
@@ -108,13 +108,138 @@ const agentNames = new Map([
 
 const loginCommands = { codex: "codex login", claude: "claude", cursor: "cursor-agent login" };
 
-function CodingAgentRow({ api, item }) {
+const interruptReasons = {
+  interrupt_unconfirmed: "输入已发送，等收到可定位的轮次后才能安全打断。",
+  multiple_tasks: "此会话关联多个任务，暂不能安全地单独打断。",
+  interrupt_unsupported: "当前执行方式无法安全地单独打断。",
+  session_not_running: "任务已经结束或发生变化，请查看最新列表。",
+  session_changed: "账号已切换，未发送打断。",
+  interrupt_uncertain: "打断送达情况未确认，请等待任务状态更新。",
+  interrupt_failed: "打断请求失败，任务可能仍在运行。",
+  not_logged_in: "请登录 Flops 后再打断任务。",
+};
+
+function RunningSessionsDialog({ api, agent, name, dialog, id, onClose }) {
+  const [snapshot, setSnapshot] = useState(null);
+  const [error, setError] = useState("");
+  const requests = useRef(new Map());
+  const readEpoch = useRef(0);
+  const [actions, setActions] = useState({});
+  const [notice, setNotice] = useState("");
+  const interrupt = async session => {
+    if (!session.can_interrupt || requests.current.has(session.id)) return;
+    requests.current.set(session.id, "sending");
+    readEpoch.current += 1;
+    setActions(previous => ({ ...previous, [session.id]: "sending" }));
+    setNotice("");
+    try {
+      const reply = await api.interrupt(agent, session.id);
+      if (!reply?.ok) {
+        if (reply?.error === "interrupt_uncertain") {
+          requests.current.set(session.id, "requested");
+          setActions(previous => ({ ...previous, [session.id]: "requested" }));
+          setNotice(interruptReasons.interrupt_uncertain);
+          return;
+        }
+        throw new Error(interruptReasons[reply?.error] || interruptReasons.interrupt_failed);
+      }
+      requests.current.set(session.id, "requested");
+      setActions(previous => ({ ...previous, [session.id]: "requested" }));
+    } catch (err) {
+      requests.current.delete(session.id);
+      setActions(previous => ({ ...previous, [session.id]: undefined }));
+      setNotice(err.message);
+    } finally {
+      readEpoch.current += 1;
+    }
+  };
+  useEffect(() => {
+    let active = true;
+    let timer;
+    async function refresh() {
+      const epoch = readEpoch.current;
+      try {
+        const reply = await api.listRunning?.(agent);
+        if (!reply?.ok) {
+          const code = reply?.error;
+          throw new Error(!reply || code === "unknown_op" || code === "unsupported_operation"
+            ? "当前 Core 不支持运行会话列表，请更新 Core。"
+            : code === "not_logged_in" ? "请登录 Flops 后查看运行会话。"
+            : "暂时无法读取运行会话。");
+        }
+        if (active && epoch === readEpoch.current) {
+          const sessions = reply.result.sessions;
+          setSnapshot(sessions);
+          for (const session of sessions) {
+            if (session.interrupt_error && requests.current.get(session.id) !== "sending") {
+              requests.current.delete(session.id);
+              setActions(previous => ({ ...previous, [session.id]: undefined }));
+              setNotice(interruptReasons[session.interrupt_error] || interruptReasons.interrupt_failed);
+            }
+          }
+          setError("");
+        }
+      } catch (err) {
+        if (active && epoch === readEpoch.current) {
+          setSnapshot(null);
+          setError(err.message);
+        }
+      } finally {
+        if (active) timer = setTimeout(refresh, 3000);
+      }
+    }
+    dialog.current.showModal();
+    void refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [api, agent, dialog]);
+
+  return <dialog ref={dialog} className="coding-agent-dialog" aria-labelledby={id} onClose={onClose}>
+    <header className="coding-agent-dialog-header">
+      <h3 id={id}>{name} 运行会话</h3>
+      <button type="button" className="coding-agent-button coding-agent-icon-button"
+        aria-label="关闭运行会话" onClick={() => dialog.current.close()}><X size={16} aria-hidden="true" /></button>
+    </header>
+    <p className="executor-hint-line">当前设备 · 当前 Flops 账号 · 仅显示归属可确认的活动</p>
+    {notice && <p role="alert" className="executor-hint-line">{notice}</p>}
+    {error ? <p role="alert" className="executor-hint-line">{error}</p>
+      : !snapshot ? <p role="status" className="executor-hint-line">正在读取…</p>
+      : !snapshot.length ? <p role="status" className="executor-hint-line">当前没有运行会话或已打开的终端。</p>
+      : <ul className="coding-agent-running-list">
+        {snapshot.map(session => {
+          const terminal = session.source === "terminal";
+          const type = terminal ? "交互终端" : session.foreground && session.background ? "前台与后台子代理"
+            : session.background ? "后台子代理" : "前台子代理";
+          const action = actions[session.id];
+          const requested = action === "requested" || session.interrupt_reason === "interrupt_pending";
+          const state = terminal ? "终端已打开" : requested ? "等待结束"
+            : session.interrupt_reason === "interrupt_unconfirmed" ? "等待轮次"
+            : session.state === "starting" ? "启动中" : "执行中";
+          const reason = requested ? "已请求打断，等待执行端报告终态。"
+            : interruptReasons[session.interrupt_reason] || "打断此子代理任务";
+          const started = new Date(session.started_at * 1000);
+          return <li key={session.id} className="coding-agent-row">
+            <strong>{type}</strong><span>{state}</span>
+            <time dateTime={started.toISOString()} title={started.toLocaleString()}>
+              {started.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+            </time>
+            {!terminal && <button type="button" className="coding-agent-button coding-agent-interrupt"
+              disabled={!api.interrupt || !session.can_interrupt || Boolean(action)} title={reason}
+              onClick={() => void interrupt(session)}>{action === "sending" ? "发送中…" : "打断"}</button>}
+          </li>;
+        })}
+      </ul>}
+  </dialog>;
+}
+
+function CodingAgentRow({ api, item, accountKey }) {
   const id = useId();
   const dialog = useRef(null);
+  const runningDialog = useRef(null);
+  const [showRunning, setShowRunning] = useState(false);
   const installKey = useRef(null);
   const [loginStep, setLoginStep] = useState(false);
   const [interactiveLogin, setInteractiveLogin] = useState(false);
-  useBrowserOcclusionClaim(interactiveLogin);
+  useBrowserOcclusionClaim(interactiveLogin || showRunning);
   const agent = item.agent_id;
   const isAgy = agent === "agy";
   const supportsAgentTerminal = item.terminal_supported === true;
@@ -253,6 +378,21 @@ function CodingAgentRow({ api, item }) {
     : dirty ? "保存所选代理后即可打开终端。"
     : config.effective_mode === "blocked" && !showBridgeStatus ? "已保存的代理档位当前不可用，请检查配置。"
     : "";
+  const openTerminal = () => {
+    if (terminalDisabledReason) return;
+    if (!dialog.current.open) dialog.current.showModal();
+    setStatus("");
+    setError("");
+    setBridgeStatus({ state: "checking" });
+    setInteractiveLogin(true);
+  };
+  const terminalButton = (descriptionId) => (
+    <button type="button" className="coding-agent-button coding-agent-icon-button"
+      aria-label={`打开 ${name} 终端`} title={terminalDisabledReason || `打开 ${name} 终端`}
+      disabled={Boolean(terminalDisabledReason)} aria-describedby={descriptionId} onClick={openTerminal}>
+      <SquareTerminal size={16} aria-hidden="true" />
+    </button>
+  );
   return (
     <article className="coding-agent-row" aria-labelledby={id} data-agent={agent}>
       <div className="coding-agent-heading">
@@ -265,23 +405,33 @@ function CodingAgentRow({ api, item }) {
           </span>
         )}
       </div>
-      <button type="button" className="coding-agent-button coding-agent-open"
-        aria-label={installed ? `配置 ${name}` : `设置 ${name}`} onClick={() => dialog.current.showModal()}>
-        {installed ? <Settings size={15} aria-hidden="true" /> : running ? "查看安装进度" : "开始设置"}
-      </button>
+      <div className="coding-agent-card-actions">
+        <button type="button" className="coding-agent-button coding-agent-icon-button"
+          aria-label={`查看 ${name} 运行会话`} title={`查看 ${name} 运行会话`} aria-haspopup="dialog"
+          onClick={() => setShowRunning(true)}>
+          <List size={16} aria-hidden="true" />
+        </button>
+        {installed && (supportsAgentTerminal || (isAgy && item.login_supported)) && terminalButton()}
+        {installed && <button type="button" className="coding-agent-button coding-agent-icon-button"
+          aria-label={`配置 ${name}`} onClick={() => dialog.current.showModal()}>
+          <Settings size={15} aria-hidden="true" />
+        </button>}
+      </div>
+      {!installed && (
+        <button type="button" className="coding-agent-button coding-agent-open"
+          aria-label={`设置 ${name}`} onClick={() => dialog.current.showModal()}>
+          {running ? "查看安装进度" : "开始设置"}
+        </button>
+      )}
+      {showRunning && <RunningSessionsDialog key={accountKey} api={api} agent={agent} name={name} dialog={runningDialog}
+        id={`${id}-running`} onClose={() => setShowRunning(false)} />}
       <dialog ref={dialog} className={`coding-agent-dialog${interactiveLogin ? " coding-agent-login-dialog" : ""}`}
         onClose={() => setInteractiveLogin(false)} aria-labelledby={`${id}-dialog`}>
         <header className="coding-agent-dialog-header">
           <div className="coding-agent-dialog-title">
             <h3 id={`${id}-dialog`}>{interactiveLogin ? `${name} 终端` : installed && !loginStep ? `配置 ${name}` : `设置 ${name}`}</h3>
-            {!interactiveLogin && (
-              <button type="button" className="coding-agent-button coding-agent-icon-button"
-                aria-label={`打开 ${name} 终端`} title={terminalDisabledReason || `打开 ${name} 终端`}
-                disabled={Boolean(terminalDisabledReason)}
-                aria-describedby={terminalDisabledReason && installed && !loading ? `${id}-terminal-status` : undefined}
-                onClick={() => { setStatus(""); setError(""); setBridgeStatus({ state: "checking" }); setInteractiveLogin(true); }}>
-                <Terminal size={16} aria-hidden="true" />
-              </button>
+            {!interactiveLogin && terminalButton(
+              terminalDisabledReason && installed && !loading ? `${id}-terminal-status` : undefined
             )}
           </div>
           {interactiveLogin && showBridgeStatus && <BridgeStatus status={bridgeStatus} name={name} />}
@@ -412,7 +562,7 @@ function CodingAgentRow({ api, item }) {
   );
 }
 
-export default function CodingAgentsSection({ api }) {
+export default function CodingAgentsSection({ api, accountKey }) {
   const [items, setItems] = useState(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -440,7 +590,7 @@ export default function CodingAgentsSection({ api }) {
       {items && <div className="coding-agent-list">
         {[...agentNames.keys()].map(agent => {
           const item = items.find(entry => entry.agent_id === agent);
-          return item && <CodingAgentRow key={agent} api={api} item={item} />;
+          return item && <CodingAgentRow key={agent} api={api} item={item} accountKey={accountKey} />;
         })}
       </div>}
     </section>

@@ -66,6 +66,8 @@ function request(raw, timeoutMs = 5000, launchTarget = null) {
 function requestCodingAgent(raw, timeoutMs = 26000, launchTarget = null) {
   const allowed = {
     "coding_agents.list": [],
+    "coding_agents.interrupt": ["agent_id", "display_id"],
+    "coding_agents.list_running": ["agent_id"],
     "coding_agents.get_config": ["agent_id"],
     "coding_agents.verify_egress": ["agent_id", "fresh"],
     "coding_agents.diagnostic_summary": [],

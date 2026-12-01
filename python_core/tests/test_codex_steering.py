@@ -38,7 +38,7 @@ class FakeRPC:
         self.proc = SimpleNamespace(poll=lambda: self.exit)
         self.instances.append(self)
 
-    def call(self, method, params):
+    def call(self, method, params, *, timeout=None):
         self.calls.append((method, dict(params)))
         rid = len(self.calls)
         if method.startswith('thread/'):
@@ -742,3 +742,58 @@ def test_foreign_terminal_and_eof_cannot_authorize_takeover(setup):
         assert not recovered_registry.events and len(FakeRPC.instances) == 1
     finally:
         restored.close_idle()
+
+
+def test_display_interrupt_guards_native_turn_and_keeps_real_receipt(setup):
+    from python_core.executor.running_agent_sessions import InterruptError
+
+    manager, registry, run = setup
+    accepted = run("single")
+    owner = manager.owners[accepted["session_id"]]
+    sub = owner.subscribers["task-single"]
+    turn = owner.turn(sub["turn_id"])
+    manager._interrupt_display_turn(owner, sub, turn, lambda: True)
+    assert registry.rows["task-single"]["execution_status"] == "interrupted"
+    assert registry.rows["task-single"]["terminal_error"]["code"] == "user_interrupted"
+    with pytest.raises(InterruptError, match="session_not_running"):
+        manager._interrupt_display_turn(owner, sub, turn, lambda: True)
+
+    accepted = run("first-next", accepted["session_id"])
+    run("second-next", accepted["session_id"])
+    sub = owner.subscribers["task-first-next"]
+    turn = owner.turn(sub["turn_id"])
+    with pytest.raises(InterruptError, match="multiple_tasks"):
+        manager._interrupt_display_turn(owner, sub, turn, lambda: True)
+    assert len([1 for method, _ in owner.rpc.calls if method == "turn/interrupt"]) == 1
+
+
+def test_startup_cancel_during_thread_handshake_never_sends_turn(setup, monkeypatch):
+    from python_core.executor.running_agent_sessions import RunningAgentSessions
+
+    manager, registry, run = setup
+    tracker = RunningAgentSessions()
+    scope = ("https://example.invalid", "fixture-owner")
+    entered, release = threading.Event(), threading.Event()
+    original_call = FakeRPC.call
+
+    def blocked(self, method, params, **kwargs):
+        if method == "thread/start":
+            entered.set()
+            assert release.wait(5)
+        return original_call(self, method, params, **kwargs)
+
+    monkeypatch.setattr(FakeRPC, "call", blocked)
+    with ThreadPoolExecutor() as pool:
+        result = pool.submit(tracker.run, registry, scope, "codex", "task-startup", False,
+                             lambda: run("startup", background=False), lambda: {"cancelled": True})
+        try:
+            assert entered.wait(5)
+            [row] = tracker.snapshot(registry, scope, "codex")
+            assert row["can_interrupt"]
+            tracker.interrupt(registry, scope, "codex", row["id"], lambda: True)
+        finally:
+            release.set()
+        assert result.result(5) == {"cancelled": True}
+    [rpc] = FakeRPC.instances
+    assert [method for method, _ in rpc.calls] == ["thread/start"]
+    assert rpc.exit == 0 and manager.owners == {}

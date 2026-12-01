@@ -237,6 +237,50 @@ def _signal_task_group(pid: int, sig: int) -> None:
     else:
         os.killpg(pgid, sig)
 
+def interrupt_agent_process(proc, authorized, on_signal=None) -> None:
+    """Signal the owned process tree. Its actual exit settles the task."""
+    from .running_agent_sessions import InterruptError
+
+    if not authorized():
+        raise InterruptError("session_changed")
+    if proc.poll() is not None:
+        raise InterruptError("session_not_running")
+    try:
+        if _IS_WINDOWS:
+            result = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True, timeout=4,
+            )
+            if result.returncode:
+                if proc.poll() is not None:
+                    raise InterruptError("session_not_running")
+                raise InterruptError("interrupt_failed")
+            if on_signal is not None:
+                on_signal()
+        else:
+            _signal_task_group(proc.pid, signal.SIGTERM)
+            if on_signal is not None:
+                on_signal()
+            deadline = time.monotonic() + 1.5
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if proc.poll() is None:
+                if not authorized():
+                    raise InterruptError("interrupt_uncertain")
+                try:
+                    _signal_task_group(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    raise InterruptError("interrupt_uncertain") from None
+    except ProcessLookupError:
+        raise InterruptError("session_not_running") from None
+    except subprocess.TimeoutExpired:
+        raise InterruptError("interrupt_uncertain") from None
+    except OSError:
+        raise InterruptError("interrupt_failed") from None
+
+
 class BgTaskRegistry:
     """进程内后台任务表。线程安全；不持久化。"""
 
@@ -403,13 +447,18 @@ class BgTaskRegistry:
         返回是否真的成功送出（不含异步：sender 抛错算失败）。"""
         with self._lock:
             rec = self._tasks.get(task_id)
-            if rec is None:
+            if rec is None or rec.get("status") == "finishing":
+                return False
+            done = rec.get("_finished_event")
+            if rec.get("_display_interrupt") and done is not None and not done.is_set():
                 return False
             sender = self._async_event_sender
         # Controller-managed turns have no child process whose watcher can retry
         # the event.  Keep their terminal receipt in the durable outbox even
         # while WS is down; a later reconnect will replay it idempotently.
-        turn_receipt = bool(rec.get("codex_control") or rec.get("claude_control") or rec.get("agy_control"))
+        error = rec.get("terminal_error")
+        turn_receipt = bool(rec.get("codex_control") or rec.get("claude_control") or rec.get("agy_control")
+                            or (isinstance(error, dict) and error.get("code") == "user_interrupted"))
         if sender is None and not turn_receipt:
             return False
         payload = self._build_finished_payload(task_id)
@@ -452,7 +501,7 @@ class BgTaskRegistry:
             candidates = [
                 tid
                 for tid, r in self._tasks.items()
-                if r.get("status") != "running" and not r.get("_finished_emitted")
+                if r.get("status") not in ("running", "finishing") and not r.get("_finished_emitted")
             ]
         if not candidates:
             return
@@ -815,6 +864,9 @@ class BgTaskRegistry:
         managed_pid: int = 0,
         emit_started: bool = True,
         k_conv_escrow: str = "",
+        display_launch_id: str = "",
+        only_if_absent: bool = False,
+        pending_terminal: bool = False,
     ) -> Dict[str, Any]:
         """Adopt 一个已经由调用方（runtime_service 走 run_via_user_shell）起好的进程/PTY job。
 
@@ -843,7 +895,7 @@ class BgTaskRegistry:
             "log_path": str(log_path),
             "started_at": started_at,
             "started_at_ts": started_at_ts,
-            "status": "running",
+            "status": "finishing" if pending_terminal else "running",
             "exit_code": None,
             "ended_at": None,
             "ended_at_ts": None,
@@ -873,9 +925,12 @@ class BgTaskRegistry:
                     continue
                 record[ks] = v
         with self._lock:
+            if only_if_absent and tid in self._tasks:
+                return {}
             pending = self._pending_conv_keys.pop(tid, None)
             if pending is not None and pending[0] > time.monotonic():
                 record["_k_conv_escrow"] = pending[1]
+            record["_display_launch_id"] = display_launch_id
             self._tasks[tid] = record
 
         if managed_cancel is None:
@@ -906,6 +961,19 @@ class BgTaskRegistry:
         """A native Codex turn has logical completion independent of process exit."""
         return self.register(task_id=task_id, proc=None, log_path="", kind="subagent",
                              managed_cancel=cancel, managed_pid=pid, **kwargs)
+
+    def complete_unstarted_agent(self, task_id, agent, context, payload, result):
+        """Persist a logical terminal receipt for a dispatch cancelled before agent input."""
+        registered = self.register_managed(
+            task_id=task_id, pid=0, cancel=lambda: False, emit_started=False,
+            only_if_absent=True, pending_terminal=True,
+            user_id=str(context.get("user_id") or ""), device_id=str(context.get("device_id") or ""),
+            conversation_id=str(context.get("conversation_id") or ""),
+            k_conv_blob=str(payload.get("_k_conv_blob") or ""), k_agent_blob=str(payload.get("_k_agent_blob") or ""),
+            extra={"subagent_kind": agent, "subagent_track": payload.get("_subagent_track") or "none"},
+        )
+        if registered:
+            self.complete_managed(task_id, result, result["exit_code"])
 
     def complete_managed(self, task_id: str, fields: Dict[str, Any], exit_code: int) -> bool:
         """Finalize a logical turn; return whether its completion is durable."""
@@ -1005,12 +1073,24 @@ class BgTaskRegistry:
         ended_at = _now_iso()
         ended_at_ts = time.time()
         with self._lock:
+            record = self._tasks.get(task_id)
+            attempt = record.get("_display_interrupt") if record is not None else None
+        if attempt is not None and exit_code not in (None, 0):
+            attempt[0].wait(5)
+        with self._lock:
             r = self._tasks.get(task_id)
-            if r is None or r.get("_finalized"):
+            if r is None or r is not record or r.get("_finalized"):
                 return False
             r["_finalized"] = True
             prev_status = r.get("status")
-            r["status"] = "killed" if prev_status in ("killing", "killed") else "exited"
+            display_interrupted = bool(
+                attempt is not None and attempt[1].is_set() and (
+                    exit_code not in (None, 0) if _IS_WINDOWS else exit_code in (
+                        -signal.SIGTERM, 128 + signal.SIGTERM, -signal.SIGKILL, 128 + signal.SIGKILL,
+                    )
+                )
+            )
+            r["status"] = "killed" if display_interrupted or prev_status in ("killing", "killed") else "exited"
             r["exit_code"] = int(exit_code) if exit_code is not None else None
             r["ended_at"] = ended_at
             r["ended_at_ts"] = ended_at_ts
@@ -1034,6 +1114,13 @@ class BgTaskRegistry:
         # 收尾钩子先跑（子 agent 在这里解析 session_id / 结论摘要 / 待答问题），保证这些字段赶得上
         # 同一条 task_finished；再置 finished_event，让 wait_task 拿到的也是定稿快照。
         self._run_finalize_hook(task_id)
+        if display_interrupted:
+            self.update_task_fields(task_id, {
+                "agent_ok": False, "partial": False, "interrupted_for_question": False,
+                "execution_status": "interrupted",
+                "terminal_error": {"code": "user_interrupted", "message": "Subagent interrupted by user.",
+                                   "source": "executor"},
+            })
         if ev is not None:
             ev.set()
         # 尝试发送；发送失败时记录留在表里（_finished_emitted 未置），下次重连 _reemit_pending_finished 重发。
@@ -1142,6 +1229,53 @@ class BgTaskRegistry:
                 print(f"[bg_task_registry] WATCHDOG stop failed {tid}: {e}", file=sys.stderr)
 
     # ── 查询 ────────────────────────────────────────────────────────────
+    def interrupt_agent_process(self, task_id, launch_id, authorized):
+        from .running_agent_sessions import InterruptError
+
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if (rec is None or rec.get("_display_launch_id") != launch_id
+                    or rec.get("status") != "running" or rec.get("_proc") is None
+                    or rec.get("_managed_cancel") is not None):
+                raise InterruptError("session_not_running")
+            proc = rec["_proc"]
+            settled, signaled = threading.Event(), threading.Event()
+            rec["_display_interrupt"] = (settled, signaled)
+
+        def on_signal():
+            signaled.set()
+            settled.set()
+
+        def still_authorized():
+            if not authorized():
+                return False
+            with self._lock:
+                return self._tasks.get(task_id) is rec and rec.get("status") == "running"
+
+        try:
+            interrupt_agent_process(proc, still_authorized, on_signal)
+        finally:
+            settled.set()
+
+    def running_agent_task(self, task_id: str):
+        """Small internal snapshot for the running-session view."""
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is None or rec.get("kind") != "subagent":
+                return None
+            launch_id = rec.get("_display_launch_id")
+            if not launch_id or rec.get("status") != "running":
+                return None
+            proc = rec.get("_proc")
+            agent, sid = rec.get("subagent_kind"), rec.get("session_id")
+        if proc is not None:
+            try:
+                if proc.poll() is not None:
+                    return None
+            except OSError:
+                return None
+        return launch_id, agent, sid, proc is not None
+
     def list_tasks(self, *, include_running_only: bool = False) -> List[Dict[str, Any]]:
         with self._lock:
             recs = list(self._tasks.values())

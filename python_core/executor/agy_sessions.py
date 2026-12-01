@@ -14,6 +14,7 @@ import errno, hashlib, json, os, subprocess, threading, time
 from pathlib import Path
 from typing import Any
 
+from .running_agent_sessions import StartupInterrupted, close_unused_writer, current_launch, discard_unused_owner, startup_checkpoint
 from . import agy_cli
 from .agy_acp import Acp
 from .codex_app_server import ProtocolError
@@ -89,9 +90,13 @@ class _Owner:
         params: dict[str, Any] = {"cwd": cwd, "mcpServers": []}
         if model: params["model"] = model
         if sid: params["sessionId"] = sid
-        result, _ = self.rpc.call("session/resume" if sid else "session/new", params)
-        self.sid = str(result.get("sessionId") or result.get("session", {}).get("id") or sid)
-        if not self.sid: raise ProtocolError("agy_session_missing", "ACP did not return a session ID")
+        try:
+            result, _ = self.rpc.call("session/resume" if sid else "session/new", params)
+            self.sid = str(result.get("sessionId") or result.get("session", {}).get("id") or sid)
+            if not self.sid: raise ProtocolError("agy_session_missing", "ACP did not return a session ID")
+        except Exception:
+            startup_checkpoint(current_launch(), cleanup=lambda: close_unused_writer(self.rpc))
+            raise
         models = result.get("models") or {}
         self.model = str(models.get("currentModelId") or result.get("model") or model)
         prev_session = manager.ledger.get("session:" + self.sid)
@@ -583,8 +588,10 @@ class AgySessions:
         if not prompt.strip(): return failure(ProtocolError("invalid_prompt", "prompt is required"), mid)
         key = "message:" + _fp([context.get("user_id"), context.get("conversation_id"), sid, mid])
         fingerprint = _fp({"prompt":prompt,"cwd":cwd,"model":payload.get("model") or "","track":payload.get("_subagent_track")})
+        launch = current_launch()
         try:
             with self.lock:
+                startup_checkpoint(launch)
                 previous = self.ledger.get(key)
                 if previous:
                     if previous.get("fingerprint") != fingerprint: raise ProtocolError("message_id_conflict", "message_id was already used with different input")
@@ -610,7 +617,9 @@ class AgySessions:
                         writer_state = _probe_writer(int(saved.get("writer_pid") or 0), saved.get("writer_identity"), self.writer_probe)
                         if writer_state != "dead":
                             raise ProtocolError("agy_writer_unobservable", "Prior ACP writer may still own this session; no second writer was started")
-                if not owner:
+                spawned = owner is None
+                startup_checkpoint(launch)
+                if spawned:
                     # Only start creates a new session and receives the
                     # persistent settings update. Continue preserves a user's
                     # later change, even if it needs a new ACP process.
@@ -619,12 +628,15 @@ class AgySessions:
                         except Exception as exc:
                             raise ProtocolError("agy_settings_update_failed", str(exc)) from exc
                     owner = _Owner(self, cwd, sid, str(payload.get("model") or "")); self.owners[owner.sid] = owner
+                    startup_checkpoint(launch, cleanup=lambda: discard_unused_owner(self, owner, owner.rpc))
                     if new_session:
                         try:
                             agy_cli.persist_agy_session(Path(cwd), str(payload.get("cwd") or "."), owner.sid, prompt, model=owner.model)
                         except OSError:
                             pass
                 track = payload.get("_subagent_track") or ("none" if payload.get("background") else "sync")
+                startup_checkpoint(launch, seal=True,
+                                   cleanup=(lambda: discard_unused_owner(self, owner, owner.rpc)) if spawned else None)
                 with owner.lock:
                     if owner.closed or bool(getattr(owner.rpc, "closed", False)):
                         raise ProtocolError("agy_controller_offline", "Antigravity ACP connection is closed")
@@ -679,6 +691,8 @@ class AgySessions:
                     owner.subs[task_id] = sub
                     self.callbacks[task_id] = {"stream": stream, "meta": meta}
                     owner.active_subs.add(task_id)
+                    if launch is not None:
+                        launch.running(owner.sid, is_active=lambda: not owner.closed and task_id in owner.active_subs)
                     sub.update(status="accepted", delivery={"status":"accepted","rpc_request_id":rid,"method":"session/prompt",
                         "submission_mode":submission_mode,"transport":"written","upstream_confirmation":"unknown",
                         "append_requested":was_busy,
@@ -687,6 +701,7 @@ class AgySessions:
                     self.ledger.put(key, sub)
                     if sub["background"]:
                         self.registry.register_managed(task_id=task_id, pid=owner.rpc.pid, cancel=lambda: False, cwd=cwd,
+                            display_launch_id=launch.id if launch is not None else "",
                             conversation_id=str(context.get("conversation_id") or ""), user_id=str(context.get("user_id") or ""),
                             device_id=str(context.get("device_id") or ""), k_conv_blob=str(payload.get("_k_conv_blob") or ""),
                             k_agent_blob=str(payload.get("_k_agent_blob") or ""), description="Antigravity ACP",
@@ -713,5 +728,6 @@ class AgySessions:
                     raise ProtocolError("agy_delivery_unknown", "ACP prompt timed out; delivery outcome is unknown", sent=True, rpc_id=rid) from exc
                 self._settle(owner, sub, rpc_reply=rpc_reply); result = sub["completed_result"]
             return result
+        except StartupInterrupted: raise
         except ProtocolError as exc: return failure(exc, mid)
         except Exception as exc: return failure(ProtocolError("agy_controller_error", type(exc).__name__), mid)

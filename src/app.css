@@ -5506,15 +5506,51 @@ html[data-theme="dark"] .coding-agent-section {
   align-items: center;
 }
 
-.coding-agent-open:has(> svg) {
+.coding-agent-card-actions {
   position: absolute;
   inset-block-start: 12px;
   inset-inline-end: 12px;
-  margin-top: 0;
+  display: flex;
+  gap: 0;
 }
 
-.coding-agent-row:has(> .coding-agent-open > svg) > .coding-agent-heading {
-  padding-inline-end: 44px;
+.coding-agent-row:has(> .coding-agent-card-actions) > .coding-agent-heading {
+  padding-inline-end: 40px;
+}
+
+.coding-agent-row:has(> .coding-agent-card-actions > button + button) > .coding-agent-heading {
+  padding-inline-end: 68px;
+}
+
+.coding-agent-row:has(> .coding-agent-card-actions > button:nth-child(3)) > .coding-agent-heading {
+  padding-inline-end: 96px;
+}
+
+.coding-agent-running-list {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  padding: 0;
+  margin: 12px 0 0;
+}
+
+.coding-agent-running-list > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+.coding-agent-running-list time {
+  margin-inline-start: auto;
+  color: var(--agent-muted);
+}
+
+.coding-agent-running-list .coding-agent-interrupt {
+  min-height: 26px;
+  padding: 2px 8px;
 }
 
 .coding-agent-dialog {
@@ -5758,14 +5794,12 @@ html[data-theme="dark"] .coding-agent-section {
 }
 
 .coding-agent-button.coding-agent-secondary,
-.coding-agent-button.coding-agent-icon-button,
-.coding-agent-button.coding-agent-open:has(> svg) {
+.coding-agent-button.coding-agent-icon-button {
   border-color: transparent;
   color: var(--agent-muted);
 }
 
-.coding-agent-icon-button,
-.coding-agent-button.coding-agent-open:has(> svg) {
+.coding-agent-icon-button {
   display: inline-grid;
   place-items: center;
   min-width: 32px;
@@ -5773,10 +5807,19 @@ html[data-theme="dark"] .coding-agent-section {
   padding: 0;
 }
 
+.coding-agent-card-actions > .coding-agent-icon-button {
+  min-width: 28px;
+  min-height: 28px;
+}
+
 .coding-agent-button:focus-visible,
 .coding-agent-address input:focus-visible {
   outline: 2px solid var(--agent-muted);
   outline-offset: 2px;
+}
+
+.coding-agent-card-actions > .coding-agent-icon-button:focus-visible {
+  outline-offset: -2px;
 }
 
 .coding-agent-button:disabled {

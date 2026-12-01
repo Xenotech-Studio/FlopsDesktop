@@ -40,6 +40,7 @@ import time
 import uuid
 from typing import Any, Callable
 
+from .running_agent_sessions import InterruptError, StartupInterrupted, current_launch, discard_unused_owner, startup_checkpoint
 from . import claude_cli
 from .codex_app_server import ProtocolError, launch_pipes
 from .codex_ledger import Ledger
@@ -77,6 +78,7 @@ class ClaudeStream:
         self.on_event = on_event
         self.launch_policy = launch_policy
         kwargs = {"launch_policy": launch_policy} if launch_policy is not None else {}
+        startup_checkpoint(current_launch())
         self.proc, self.script = launch_pipes(argv, cwd, env, **kwargs)
         self.lock = threading.Lock()
         self.stdin_closed = False
@@ -300,13 +302,13 @@ class _Owner:
         turn = self.turn
         if turn is None or turn.get("interrupt_requested_at"):
             return False
-        turn.update(interrupt_requested_at=time.monotonic(), interrupt_reason=reason)
         try:
             submit = getattr(self.stream, "submit", self.stream.write)
             submit({"type": "control_request", "request_id": "flops-interrupt-" + uuid.uuid4().hex,
                                "request": {"subtype": "interrupt"}})
         except ProtocolError:
             return False  # the process is gone; the close handler settles the turn
+        turn.update(interrupt_requested_at=time.monotonic(), interrupt_reason=reason)
         return True
 
     # -- stream events (reader thread) --------------------------------------
@@ -392,8 +394,10 @@ class _Owner:
         success = obj.get("subtype") == "success" and not obj.get("is_error")
         if reason == "ask_user_question":
             status = "completed"
-        elif reason == "cancel":
+        elif reason == "cancel" or (reason == "display_cancel" and not success):
             status = "interrupted"
+            if reason == "display_cancel":
+                turn["error"] = {"code": "user_interrupted", "message": "Claude returned a failure after the interrupt request."}
         elif reason == "timeout":
             status = "failed"
             turn["error"] = {"code": "claude_turn_timeout", "message": "Claude turn exceeded the caller's time limit"}
@@ -624,6 +628,7 @@ class ClaudeSessions:
         sub["registered"] = True
         self.registry.register_managed(
             task_id=sub["task_id"], pid=pid, cancel=cancel or (lambda: False), cwd=cwd,
+            display_launch_id=sub.get("display_launch_id", ""),
             conversation_id=str(context.get("conversation_id") or ""), user_id=str(context.get("user_id") or ""),
             device_id=str(context.get("device_id") or ""), description="claude 子 agent：" + sub["prompt"][:60],
             k_conv_blob=str(payload.get("_k_conv_blob") or ""), k_agent_blob=str(payload.get("_k_agent_blob") or ""),
@@ -655,6 +660,21 @@ class ClaudeSessions:
                 # its turn is interrupted as soon as the CLI echoes it.
                 return True
         return False
+
+    def _interrupt_display_turn(self, owner, sub, authorized):
+        with self.submission, owner.lock:
+            if not authorized():
+                raise InterruptError("session_changed")
+            turn = owner.turn
+            if (self.owners.get(owner.sid) is not owner or owner.subs.get(sub["task_id"]) is not sub
+                    or not turn or sub.get("completed_result") or sub.get("turn_id") != turn["id"]):
+                raise InterruptError("session_not_running")
+            if (owner.pending or owner.bg_tasks or any(
+                    other is not sub and other.get("turn_id") == turn["id"]
+                    and not other.get("completed_result") for other in owner.subs.values())):
+                raise InterruptError("multiple_tasks")
+            if not owner.interrupt("display_cancel"):
+                raise InterruptError("interrupt_failed")
 
     def is_live(self, sid: str) -> bool:
         owner = self.owners.get(sid)
@@ -706,8 +726,10 @@ class ClaudeSessions:
                           **{k: payload[k] for k in ("title", "update_title") if k in payload}})
         sub: dict[str, Any] | None = None
         owner: _Owner | None = None
+        launch = current_launch()
         try:
             with self.submission:
+                startup_checkpoint(launch)
                 previous = self.ledger.get(key)
                 if previous and previous.get("fingerprint") != fp:
                     raise ProtocolError("message_id_conflict", "message_id was already used with different input or options")
@@ -716,6 +738,8 @@ class ClaudeSessions:
                 if previous:
                     return self._duplicate(previous, mid)
                 owner, spawned = self._writer_for(sid, cwd, model, payload)
+                cleanup = (lambda: discard_unused_owner(self, owner, owner.stream)) if spawned else None
+                startup_checkpoint(launch, cleanup=cleanup)
                 sid = owner.sid
                 message_uuid = str(uuid.uuid4())
                 sub = {"key": key, "fingerprint": fp, "message_id": mid, "task_id": task_id, "session_id": sid,
@@ -736,7 +760,10 @@ class ClaudeSessions:
                     except Exception as exc:
                         sub["title_update"] = {"status": "failed"}
                         sub["warning"] = f"Title not persisted: {type(exc).__name__}"
+                startup_checkpoint(launch, seal=True, cleanup=cleanup)
                 with owner.lock:
+                    if owner.turn and owner.turn.get("interrupt_reason") == "display_cancel":
+                        raise ProtocolError("claude_interrupt_pending", "Wait for the current interrupt to settle before continuing.")
                     if owner.exited.is_set() or owner.stdin_closed:
                         raise ProtocolError("claude_writer_closed", "Claude process stopped accepting input; nothing was written")
                     sub["provisional_sequence"] = owner.predicted_sequence()
@@ -789,9 +816,18 @@ class ClaudeSessions:
                                                           "written_at": time.time()})
                     sub["written_monotonic"] = time.monotonic()
                     self.ledger.put(key, sub)
+                if launch is not None:
+                    launch.running(
+                        owner.sid,
+                        is_active=lambda: not owner.exited.is_set() and not sub.get("completed_result"),
+                        awaiting_start=lambda: not sub.get("turn_id"),
+                        stop=lambda authorized: self._interrupt_display_turn(owner, sub, authorized),
+                    )
                 turn = owner.turns.get(sub.get("turn_id", ""))
                 result = owner.result(sub, turn)
                 if background and not (write_error and sub.get("completed_result")):
+                    if launch is not None:
+                        sub["display_launch_id"] = launch.id
                     self._register(sub, pid=owner.stream.pid, cwd=owner.cwd, extra=result,
                                    cancel=lambda: self.cancel(task_id))
                     if sub.get("completed_result"):
@@ -817,6 +853,8 @@ class ClaudeSessions:
             elif owner is not None:
                 out["session_id"] = owner.sid
             return out
+        except StartupInterrupted:
+            raise
         except Exception as exc:
             sent = bool(sub and sub.get("status") in ("queued", "accepted"))
             out = failure(ProtocolError("claude_controller_error", f"{type(exc).__name__}: {exc}", sent=sent), mid)
@@ -912,7 +950,8 @@ class ClaudeSessions:
                         total = float(limits.get("timeout_seconds") or 0)
                         idle = float(limits.get("stream_idle_timeout_seconds") or 86400)
                         if turn.get("interrupt_requested_at"):
-                            if now - turn["interrupt_requested_at"] > self.interrupt_grace_seconds:
+                            if (turn.get("interrupt_reason") != "display_cancel"
+                                    and now - turn["interrupt_requested_at"] > self.interrupt_grace_seconds):
                                 stop = getattr(owner.stream, "request_stop", owner.stream.terminate)
                                 stop()  # explicit stop that did not settle
                         elif (total > 0 and now - turn["started"] > total) or now - turn["last_output"] > idle:

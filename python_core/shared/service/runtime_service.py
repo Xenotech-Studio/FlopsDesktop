@@ -5896,6 +5896,10 @@ class RuntimeService:
             payload.get("session_id_wait_seconds"), self._SUBAGENT_SESSION_ID_WAIT_SEC
         )
 
+        from ...executor.running_agent_sessions import StartupInterrupted, current_launch, startup_checkpoint
+
+        launch = current_launch()
+        startup_checkpoint(launch)
         tid = (task_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
         log_path = default_task_log_dir() / f"{tid}.log"
         try:
@@ -6042,6 +6046,7 @@ class RuntimeService:
 
         stop_reader = threading.Event()
         try:
+            startup_checkpoint(launch, creating_process=True)
             proc, reader_thread, _ = run_via_user_shell(
                 shell_cmd,
                 str(cwd_path),
@@ -6055,6 +6060,10 @@ class RuntimeService:
                 **({"windows_no_profile": True} if windows_no_profile else {}),
             )
             reader_thread.start()
+        except StartupInterrupted:
+            log_fp.close()
+            self._unmark_agent_session_running(agent_kind, resume_session_id)
+            raise
         except Exception as e:
             try:
                 log_fp.close()
@@ -6283,6 +6292,7 @@ class RuntimeService:
                 k_conv_blob=str(payload.get("_k_conv_blob") or "").strip(),
                 k_agent_blob=str(payload.get("_k_agent_blob") or "").strip(),
                 kind="subagent",
+                display_launch_id=launch.id if launch is not None else "",
                 extra={
                     "subagent_kind": agent_kind,
                     "subagent_track": payload.get("_subagent_track"),
@@ -6302,6 +6312,12 @@ class RuntimeService:
                 "error": f"register background {agent_kind} agent failed: {e}",
                 "cwd": str(cwd_path),
             }
+
+        if launch is not None:
+            launch.publish_process(
+                lambda authorized: registry.interrupt_agent_process(tid, launch.id, authorized),
+                session_id=str(state.get("session_id") or resume_session_id or ""),
+            )
 
         threading.Thread(
             target=_bg_watchdog, name=f"bg-subagent-watch-{tid[:8]}", daemon=True
@@ -6384,6 +6400,10 @@ class RuntimeService:
         当 meta_sender 可用时周期性 send_meta({"agent_blocks": <快照>})，前端按主 agent 同款结构化渲染；
         定稿落 result["agent_blocks"]。（Cursor 工具输出字段形态待执行端实测，无输出时仅入参块。）
         """
+        from ...executor.bg_task_registry import interrupt_agent_process
+        from ...executor.running_agent_sessions import current_launch, startup_checkpoint
+
+        launch = current_launch()
         exe, sub = cursor_cli.resolve_cursor_agent_cli()
         # sub 现在恒为空（裸命令，无子命令），只判 exe。
         if not exe:
@@ -6497,6 +6517,8 @@ class RuntimeService:
                         if isinstance(sid, str) and sid:
                             stream_shared["session_id"] = sid
                             self._mark_agent_session_running("cursor", sid)
+                            if launch is not None:
+                                launch.running(sid)
                     if cursor_cli.cursor_feed_agent_blocks(obj, blocks_state):
                         _cursor_send_blocks_snapshot()
                     to_send = cursor_cli.cursor_stream_line_to_chunk(obj, stream_shared)
@@ -6518,6 +6540,7 @@ class RuntimeService:
 
         try:
             # 与 exec_workspace_command 一致：run_via_user_shell（登录 shell / PTY + merge_noninteractive_exec_env）
+            startup_checkpoint(launch, creating_process=True)
             proc, reader_thread, result_holder = run_via_user_shell(
                 shell_cmd,
                 str(cwd_path),
@@ -6529,6 +6552,9 @@ class RuntimeService:
                 pipe_encoding="utf-8",
                 **shell_options,
             )
+            if launch is not None:
+                launch.publish_process(lambda authorized: interrupt_agent_process(proc, authorized),
+                                       is_active=lambda: proc.poll() is None, session_id=resume_session_id or "")
             with self._active_process_lock:
                 if task_id:
                     self._active_processes[task_id] = proc
@@ -6913,6 +6939,10 @@ class RuntimeService:
     def run_agy_agent(self, payload: Dict[str, Any], task_context: Optional[Dict[str, Any]] = None,
                       stream_sender: Optional[Any] = None, task_id: Optional[str] = None,
                       meta_sender: Optional[Any] = None) -> Dict[str, Any]:
+        from ...executor.bg_task_registry import interrupt_agent_process
+        from ...executor.running_agent_sessions import current_launch, startup_checkpoint
+
+        launch = current_launch()
         """Run official Antigravity CLI headless mode with scoped config.py proxy env."""
         if payload.get("_agy_acp_control_v1"):
             return self._run_agy_control(payload, task_context, stream_sender, task_id, meta_sender)
@@ -6994,6 +7024,8 @@ class RuntimeService:
             if event_session_id:
                 shared["session_id"] = event_session_id
                 self._mark_agent_session_running("agy", event_session_id)
+                if launch is not None:
+                    launch.running(event_session_id)
             stream_model = agy_cli.extract_agy_stream_model(event)
             model_seeded = False
             if stream_model and not model_value[0]:
@@ -7015,6 +7047,7 @@ class RuntimeService:
                 _consume_sync_agy_line(line)
         proc = reader = None; holder: Dict[str, str] = {}
         try:
+            startup_checkpoint(launch, creating_process=True)
             proc, reader, holder = run_via_user_shell(
                 cmd, str(cwd_path), env=origin_environment(env), stream_sender=sink,
                 stop_event=stop, pipe_encoding="utf-8",
@@ -7022,6 +7055,9 @@ class RuntimeService:
                     exe=exe, model=str(payload.get("model") or "").strip(), resume_session_id=sid,
                 ),
             )
+            if launch is not None:
+                launch.publish_process(lambda authorized: interrupt_agent_process(proc, authorized),
+                                       is_active=lambda: proc.poll() is None, session_id=sid or "")
             reader.start()
             idle = _executor_timeout_seconds(payload.get("stream_idle_timeout_seconds")); total = _cursor_agent_total_cap_seconds(payload.get("timeout_seconds"))
             while proc.poll() is None:
@@ -7121,6 +7157,10 @@ class RuntimeService:
         当 meta_sender 可用时周期性 send_meta({"agent_blocks": <快照>})，前端按主 agent 同款结构化渲染；
         定稿落 result["agent_blocks"]。
         """
+        from ...executor.bg_task_registry import interrupt_agent_process
+        from ...executor.running_agent_sessions import current_launch, startup_checkpoint
+
+        launch = current_launch()
         if payload.get("_codex_control_v1"):
             return self._run_codex_control(payload, task_context, stream_sender, task_id, meta_sender)
         # An older/direct caller must not open an exec writer beside an owner
@@ -7267,6 +7307,8 @@ class RuntimeService:
                         if isinstance(sid, str) and sid:
                             stream_shared["session_id"] = sid
                             self._mark_agent_session_running("codex", sid)
+                            if launch is not None:
+                                launch.running(sid)
                             _codex_send_blocks_snapshot(force=True)
                     if codex_cli.codex_feed_agent_blocks(obj, blocks_state):
                         _codex_send_blocks_snapshot()
@@ -7289,6 +7331,7 @@ class RuntimeService:
 
         try:
             # 与 exec_workspace_command 一致：run_via_user_shell（登录 shell / PTY + merge_noninteractive_exec_env）
+            startup_checkpoint(launch, creating_process=True)
             proc, reader_thread, result_holder = run_via_user_shell(
                 shell_cmd,
                 str(cwd_path),
@@ -7300,6 +7343,9 @@ class RuntimeService:
                 pipe_encoding="utf-8",
                 **(policy.shell_options() if policy else {}),
             )
+            if launch is not None:
+                launch.publish_process(lambda authorized: interrupt_agent_process(proc, authorized),
+                                       is_active=lambda: proc.poll() is None, session_id=resume_session_id or "")
             with self._active_process_lock:
                 if task_id:
                     self._active_processes[task_id] = proc
@@ -7461,6 +7507,10 @@ class RuntimeService:
         当 meta_sender 可用时，会周期性 send_meta({"agent_blocks": <快照>})，让前端把子 agent 的
         工具调用按主 agent 同款的结构化 block 实时渲染；定稿时 result["agent_blocks"] 落最终数组。
         """
+        from ...executor.bg_task_registry import interrupt_agent_process
+        from ...executor.running_agent_sessions import current_launch, startup_checkpoint
+
+        launch = current_launch()
         if payload.get("_claude_control_v1"):
             return self._run_claude_control(payload, task_context, stream_sender, task_id, meta_sender)
         exe = claude_cli.resolve_claude_cli()
@@ -7597,6 +7647,8 @@ class RuntimeService:
                                 stream_shared["session_id"] = sid
                                 if not stream_shared.get("tracking_closed"):
                                     self._running_agent_sessions.setdefault("claude", set()).add(sid)
+                                    if launch is not None:
+                                        launch.running(sid)
                     # system/init 第一行就带 model：立即经 meta 旁路推给前端，徽章开跑即点亮（不等收尾）
                     if not stream_shared.get("model_sent") and meta_sender:
                         _m = obj.get("model") if obj.get("type") == "system" else None
@@ -7673,6 +7725,7 @@ class RuntimeService:
 
         try:
             _claude_env = _claude_agent_env()
+            startup_checkpoint(launch, creating_process=True)
             proc, reader_thread, result_holder = run_via_user_shell(
                 shell_cmd if policy or sys.platform == "win32" else "exec " + shell_cmd,
                 str(cwd_path),
@@ -7683,6 +7736,9 @@ class RuntimeService:
                 pipe_encoding="utf-8",
                 **(policy.shell_options() if policy else {}),
             )
+            if launch is not None:
+                launch.publish_process(lambda authorized: interrupt_agent_process(proc, authorized),
+                                       is_active=lambda: proc.poll() is None, session_id=resume_session_id or "")
             # Generic cancellation sets the flag. This loop owns process-tree
             # termination so the launcher cannot be stopped independently.
             reader_thread.start()
@@ -9353,37 +9409,49 @@ class RuntimeService:
             return self.list_subagent_models(arguments)
         if tool_name == "local_flowdrive_download":
             return self.flowdrive_download(arguments)
-        if tool_name in (
-            "local_claude_agent",
-            "local_cursor_agent",
-            "local_codex_agent",
-            "local_agy_agent",
-        ) and isinstance(arguments, dict) and bool(
-            arguments.get("background")
-        ):
-            # 异步子 agent：task_finished 要按 conversation_id 定向回 spawner 对话，经私字段透传
-            # （与 local_exec_command 后台分支同策）。
-            arguments = dict(arguments)
-            arguments["_conversation_id"] = (
-                (task or {}).get("conversation_id") if isinstance(task, dict) else ""
-            ) or ""
-        if tool_name == "local_cursor_agent":
-            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
-            return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid, meta_sender=meta_sender)
+        agent = tool_name.removeprefix("local_").removesuffix("_agent")
+        if tool_name == f"local_{agent}_agent" and agent in {"codex", "claude", "cursor", "agy"}:
+            from ...executor.running_agent_sessions import account_scope, dispatch_scope
+
+            context = task or {}
+            tid = context.get("task_id")
+            if isinstance(arguments, dict) and arguments.get("background"):
+                arguments = {**arguments, "_conversation_id": context.get("conversation_id") or ""}
+            run = getattr(self, f"run_{agent}_agent")
+
+            def invoke():
+                return run(arguments, task_context=task, stream_sender=stream_sender, task_id=tid, meta_sender=meta_sender)
+
+            scope = dispatch_scope.get()
+            if scope is None or scope != account_scope(self.store.load()) or not tid:
+                return invoke()
+            registry = get_bg_task_registry()
+            background = isinstance(arguments, dict) and bool(arguments.get("background"))
+
+            def complete_cancelled_start():
+                result = {
+                    "ok": False, "success": False, "agent_ok": False, "exit_code": 130,
+                    "agent_type": agent, "task_id": tid, "background": background,
+                    "execution_status": "interrupted",
+                    "delivery": {"status": "not_delivered", "phase": "startup"},
+                    "terminal_error": {"code": "user_interrupted", "message": "Subagent startup interrupted by user.",
+                                       "source": "executor"},
+                }
+                if background:
+                    registry.complete_unstarted_agent(tid, agent, context, arguments, result)
+                return result
+
+            return self.coding_agents.running_sessions.run(
+                registry, scope, agent, tid, background, invoke, complete_cancelled_start,
+            )
         if tool_name == "local_cursor_agent_list_sessions":
             return self.list_cursor_agent_sessions(arguments)
         if tool_name == "local_cursor_agent_get_session":
             return self.get_cursor_agent_session(arguments)
-        if tool_name == "local_claude_agent":
-            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
-            return self.run_claude_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid, meta_sender=meta_sender)
         if tool_name == "local_claude_agent_list_sessions":
             return self.list_claude_agent_sessions(arguments)
         if tool_name == "local_claude_agent_get_session":
             return self.get_claude_agent_session(arguments)
-        if tool_name == "local_codex_agent":
-            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
-            return self.run_codex_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid, meta_sender=meta_sender)
         if tool_name == "local_codex_agent_list_sessions":
             return self.list_codex_agent_sessions(arguments)
         if tool_name == "local_codex_agent_get_session":
@@ -9392,9 +9460,6 @@ class RuntimeService:
             return self.list_agy_agent_sessions(arguments)
         if tool_name == "local_agy_agent_get_session":
             return self.get_agy_agent_session(arguments)
-        if tool_name == "local_agy_agent":
-            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
-            return self.run_agy_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid, meta_sender=meta_sender)
         if tool_name == "_flops_install_skill_extract":
             return self.install_skill_from_flops_artifact(arguments)
         if tool_name == "_flops_uninstall_skill":

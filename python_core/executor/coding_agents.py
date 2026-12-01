@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 from . import agy_cli, claude_cli, codex_cli, cursor_cli
+from .running_agent_sessions import InterruptError, RunningAgentSessions, account_scope
 from .agy_login import AgentTerminal, AgyLogin
 from .agy_proxy import AgyProxyConfigError, child_env as agy_child_env
 from .coding_agent_install import AGENTS, _run_install
@@ -96,9 +97,12 @@ class CodingAgents:
         self.capabilities = capabilities
         self.session_loader = session_loader
         self.settings = AgentProxySettings()
+        self.running_sessions = RunningAgentSessions()
         self._agy_member_proxy = agy_member_proxy
         self._agy_login = None
         self._agy_login_bridge = None
+        self._terminal_scope = None
+        self._terminal_display = None
         self._terminal_agent = None
         self._agy_bridge_snapshot = {}
         self._agy_bridge_sequence = 0
@@ -579,6 +583,7 @@ class CodingAgents:
                     raise AgentConfigError("login_busy", "A coding agent terminal is already running.")
                 if login is not None and login.id == login_id and self._terminal_agent == agent:
                     return self._login_bridge_status()
+                terminal_scope = account_scope(self.session_loader())
                 trace = self.diagnostics.trace("terminal", agent) if self.diagnostics is not None else None
                 if trace is not None:
                     trace.record(TerminalEvent.START)
@@ -617,6 +622,9 @@ class CodingAgents:
                         trace.record(TerminalEvent.SPAWN_FAILED)
                     raise AgentConfigError("login_terminal_unavailable", "Cannot start the coding agent terminal.") from None
                 self._terminal_agent = agent
+                self._terminal_scope = terminal_scope if account_scope(self.session_loader()) == terminal_scope else None
+                self._terminal_display = {"id": uuid.uuid4().hex, "source": "terminal",
+                                          "state": "open", "started_at": time.time()}
                 self._agy_login_bridge = listener
                 self._agy_bridge_next_read = 0.0
                 return self._login_bridge_status()
@@ -646,6 +654,45 @@ class CodingAgents:
             self._agy_bridge_next_read = now + 1
         return self._agy_bridge_snapshot
 
+    def _list_running(self, agent, req):
+        from .bg_task_registry import get_registry
+
+        if req.keys() - {"op", "agent_id", "v"}:
+            raise AgentConfigError("bad_request", "Unexpected running-session request field.")
+        scope = account_scope(self.session_loader())
+        if scope is None:
+            raise AgentConfigError("not_logged_in", "Sign in to view running sessions.")
+        with self._login_lock:
+            terminal = (dict(self._terminal_display)
+                        if self._terminal_scope == scope and self._terminal_agent == agent
+                        and self._agy_login is not None and self._agy_login.running() else None)
+        rows = self.running_sessions.snapshot(get_registry(), scope, agent)
+        if terminal is not None:
+            rows.insert(0, terminal)
+        if account_scope(self.session_loader()) != scope:
+            raise AgentConfigError("session_changed", "Core account changed during the read.")
+        return {"sessions": rows, "checked_at": time.time()}
+
+    def _interrupt(self, agent, req):
+        from .bg_task_registry import get_registry
+
+        display_id = req.get("display_id")
+        if (req.keys() - {"op", "agent_id", "display_id", "v"}
+                or not isinstance(display_id, str) or not re.fullmatch(r"[0-9a-f]{32}", display_id)):
+            raise AgentConfigError("bad_request", "Invalid interrupt request.")
+        scope = account_scope(self.session_loader())
+        if scope is None:
+            raise AgentConfigError("not_logged_in", "Sign in to interrupt a task.")
+
+        def authorized():
+            return account_scope(self.session_loader()) == scope
+
+        try:
+            self.running_sessions.interrupt(get_registry(), scope, agent, display_id, authorized)
+        except InterruptError as exc:
+            raise AgentConfigError(str(exc), "The task could not be interrupted safely.") from None
+        return {"status": "interrupt_requested"}
+
     def handle(self, req):
         op = req.get("op")
         if op in (*TERMINAL_START_OPS, "coding_agents.login_exchange", "coding_agents.login_close"):
@@ -667,6 +714,10 @@ class CodingAgents:
         agent = req.get("agent_id")
         if not isinstance(agent, str) or agent not in AGENTS:
             raise AgentConfigError("unknown_agent", "Unknown coding agent.")
+        if op == "coding_agents.interrupt":
+            return self._interrupt(agent, req)
+        if op == "coding_agents.list_running":
+            return self._list_running(agent, req)
         if op == "coding_agents.get_config":
             return self.get_config(agent)
         if op == "coding_agents.verify_egress":

@@ -73,6 +73,10 @@ contextBridge.exposeInMainWorld("flopsCore", {
     diagnosticSummary: () => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.diagnostic_summary" }),
     login: (action, payload) => ipcRenderer.invoke("core:coding-agents:login", action, payload),
     list: () => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.list" }),
+    interrupt: (agent_id, display_id) => ipcRenderer.invoke("core:coding-agents:control", {
+      op: "coding_agents.interrupt", agent_id, display_id,
+    }),
+    listRunning: agent_id => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.list_running", agent_id }),
     getConfig: agent_id => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.get_config", agent_id }),
     verifyEgress: (agent_id, fresh = false) => ipcRenderer.invoke("core:coding-agents:control", {
       op: "coding_agents.verify_egress", agent_id, fresh,

@@ -100,6 +100,10 @@ class AppServer:
         self.launch_policy = launch_policy
         kwargs = {"launch_policy": launch_policy} if launch_policy is not None else {}
         options = launch_policy.codex_options if launch_policy is not None else ()
+        from .running_agent_sessions import close_unused_writer, current_launch, startup_checkpoint
+
+        launch = current_launch()
+        startup_checkpoint(launch)
         self.proc, self.script = launch_pipes([executable, *options, "app-server"], cwd,
                                               env or dict(os.environ), **kwargs)
         self.lock = threading.RLock()
@@ -113,7 +117,9 @@ class AppServer:
         try:
             self.call("initialize", {"clientInfo": {"name": "flops", "title": "Flops", "version": "1"}})
             self._write({"method": "initialized"})
+            startup_checkpoint(launch)
         except Exception:
+            startup_checkpoint(launch, cleanup=lambda: close_unused_writer(self))
             self.close_idle()
             raise
 

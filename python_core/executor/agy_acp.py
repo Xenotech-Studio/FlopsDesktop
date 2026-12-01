@@ -36,6 +36,10 @@ class Acp:
             if launch_policy.sandbox_port is not None:
                 from .coding_agent_proxy import member_sandbox
                 argv = member_sandbox(launch_policy.sandbox_port) + argv
+        from .running_agent_sessions import close_unused_writer, current_launch, startup_checkpoint
+
+        launch = current_launch()
+        startup_checkpoint(launch)
         self.proc = subprocess.Popen(argv, cwd=cwd, env=env,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      start_new_session=True, close_fds=True)
@@ -47,8 +51,13 @@ class Acp:
         self.stderr_reader = threading.Thread(target=self._drain_stderr, daemon=True, name="agy-acp-stderr-drain")
         self.reader.start()
         self.stderr_reader.start()
-        self.call("initialize", {"protocolVersion": 1, "clientInfo": {"name": "Flops", "version": "1"},
-                                 "clientCapabilities": {}}, timeout=20)
+        try:
+            self.call("initialize", {"protocolVersion": 1, "clientInfo": {"name": "Flops", "version": "1"},
+                                     "clientCapabilities": {}}, timeout=20)
+            startup_checkpoint(launch)
+        except Exception:
+            startup_checkpoint(launch, cleanup=lambda: close_unused_writer(self))
+            raise
 
     @property
     def pid(self) -> int: return int(self.proc.pid)

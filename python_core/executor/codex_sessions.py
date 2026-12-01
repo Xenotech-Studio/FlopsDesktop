@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any
 
+from .running_agent_sessions import InterruptError, StartupInterrupted, close_unused_writer, current_launch, discard_unused_owner, startup_checkpoint
 from .codex_app_server import AppServer, ProtocolError, Rejected, probe_protocol
 from .codex_ledger import Ledger
 from .codex_quota import (
@@ -141,6 +142,7 @@ class Owner:
                 if turn.get("status") == "inProgress":
                     raise ProtocolError("codex_session_busy_unowned", "Resumed thread reports an unowned active turn; no input was sent")
         except Exception:
+            startup_checkpoint(current_launch(), cleanup=lambda: close_unused_writer(self.rpc))
             self.rpc.close_idle()
             raise
 
@@ -421,7 +423,10 @@ class Owner:
                 stdout="\n".join(b.get("content", "") for b in turn["blocks"]["blocks"] if b["type"] == "text"))
             if isinstance(turn.get("subscription_quota"), dict):
                 result["subscription_quota"] = copy.deepcopy(turn["subscription_quota"])
-            if turn.get("error"):
+            if status == "interrupted" and turn.get("display_interrupt_pending"):
+                result.update(terminal_error={"code": "user_interrupted", "message": "Codex turn was interrupted.",
+                                              "source": "codex_app_server"}, error="Codex turn was interrupted.")
+            elif turn.get("error"):
                 result["terminal_error"] = {"code": str(turn["error"].get("codexErrorInfo") or "codex_turn_failed"),
                     "message": str(turn["error"].get("message") or "Codex turn failed"), "source": "codex_app_server"}
                 result["error"] = result["terminal_error"]["message"]
@@ -504,6 +509,7 @@ class CodexSessions:
         if sub["background"]:
             context, payload = sub["context"], sub["payload"]
             self.registry.register_managed(task_id=sub["task_id"], pid=owner.rpc.pid,
+                display_launch_id=sub.get("display_launch_id", ""),
                 conversation_id=str(context.get("conversation_id") or ""),
                 user_id=str(context.get("user_id") or ""), device_id=str(context.get("device_id") or ""),
                 cwd=owner.cwd, description="codex 子 agent：" + sub["prompt_preview"][:60],
@@ -527,6 +533,29 @@ class CodexSessions:
             owner.rpc.call("turn/interrupt", {"threadId": owner.sid, "turnId": tid})
             return True
         return False
+
+    def _interrupt_display_turn(self, owner, sub, turn, authorized):
+        # Exclude concurrent steering across the validation/write boundary.
+        with self.submission:
+            with owner.lock:
+                if not authorized():
+                    raise InterruptError("session_changed")
+                if (self.owners.get(owner.sid) is not owner or owner.active != turn["id"] or turn["ended"]
+                        or owner.subscribers.get(sub["task_id"]) is not sub):
+                    raise InterruptError("session_not_running")
+                if any(other is not sub and other["status"] in ("sent", "accepted", "unknown")
+                       and not other.get("completed_result")
+                       for other in owner.subscribers.values()):
+                    raise InterruptError("multiple_tasks")
+                turn["display_interrupt_pending"] = True
+            try:
+                owner.rpc.call("turn/interrupt", {"threadId": owner.sid, "turnId": turn["id"]}, timeout=5)
+            except ProtocolError as exc:
+                if exc.sent:
+                    raise InterruptError("interrupt_uncertain") from None
+                with owner.lock:
+                    turn.pop("display_interrupt_pending", None)
+                raise InterruptError("interrupt_failed") from None
 
     def run(self, payload: dict[str, Any], context: dict[str, Any], *, task_id: str,
             cwd: str, stream=None, meta=None) -> dict[str, Any]:
@@ -555,6 +584,7 @@ class CodexSessions:
             # Idle zero retains the existing executor fallback, independently
             # of total zero, which disables only the total deadline.
             timeout_settings[name] = min(value, 86400) if value else default
+        launch = current_launch()
         sid = str(payload.get("resume_session_id") or "")
         # The caller identity is part of idempotency scope; one conversation
         # cannot acquire another conversation's response by guessing an ID.
@@ -568,6 +598,7 @@ class CodexSessions:
         sub = None
         try:
             with self.submission:
+                startup_checkpoint(launch)
                 previous = self.ledger.get(key)
                 if previous and previous["fingerprint"] != fp:
                     raise ProtocolError("message_id_conflict", "message_id was already used with different input or options")
@@ -622,7 +653,9 @@ class CodexSessions:
                     # the separate sent receipt below is the no-replay boundary.
                     self.ledger.put(key, {"fingerprint": fp, "status": "preparing", "phase": "preparation", "message_id": mid,
                         "session_id": sid, "delivery": {"status": "not_delivered", "phase": "preparation"}})
-                    if not owner:
+                    spawned = owner is None
+                    startup_checkpoint(launch)
+                    if spawned:
                         owner = Owner(
                             self,
                             cwd,
@@ -631,8 +664,12 @@ class CodexSessions:
                             supports_rate_limits_read=bool(protocol.get("account_rate_limits_read")),
                         )
                         self.owners[owner.sid] = owner
+                    cleanup = (lambda: discard_unused_owner(self, owner, owner.rpc)) if spawned else None
+                    startup_checkpoint(launch, cleanup=cleanup)
                     with owner.lock:
                         active = owner.active
+                        if active and owner.turn(active).get("display_interrupt_pending"):
+                            raise ProtocolError("codex_interrupt_pending", "Wait for the current interrupt to settle before continuing.")
                         if active and (owner.cwd != cwd or (payload.get("model") and payload["model"] != owner.model)):
                             raise ProtocolError("codex_steer_overrides_unsupported", "Cannot change cwd/model while steering an active turn")
                     title_fields = read_explicit_title("codex", owner.sid)
@@ -652,7 +689,9 @@ class CodexSessions:
                             # retry a rename on duplicate IDs or create another thread.
                             self.ledger.put(key, {"fingerprint": fp, "status": "rejected", "error_result": result})
                             return result
+                    startup_checkpoint(launch, seal=True, cleanup=cleanup)
                     sub = {"key": key, "fingerprint": fp, "message_id": mid, "task_id": task_id,
+                        "display_launch_id": launch.id if launch is not None else "",
                         "session_id": owner.sid, "title_fields": title_fields, "status": "sent", "background": bool(payload.get("background")),
                         "context": context, "track": payload.get("_subagent_track") or ("none" if payload.get("background") else "sync"),
                         "prompt_preview": str(payload["prompt"])[:120], "requested_model": payload.get("model"),
@@ -726,12 +765,20 @@ class CodexSessions:
                         # Delivery has already occurred. A local index failure
                         # must never be reported as not_delivered or resent.
                         sub["warning"] = "Native session accepted; local session index could not be written"
+            if launch is not None and not turn["event"].is_set():
+                launch.running(
+                    owner.sid,
+                    is_active=lambda: not turn["event"].is_set(),
+                    stop=None if previous else lambda authorized: self._interrupt_display_turn(owner, sub, turn, authorized),
+                )
             if not sub["background"]:
                 # Do not hold submission lock while inference runs. A second
                 # tool thread can immediately steer this synchronous invocation.
                 turn["event"].wait()
             with owner.lock:
                 return {**owner.result(sub, turn), **({"deduplicated": True} if previous else {})}
+        except StartupInterrupted:
+            raise
         except ProtocolError as exc:
             # sent describes the RPC, not necessarily user input: initialize and
             # thread/resume cannot submit the prompt. Preserve the transport cause.

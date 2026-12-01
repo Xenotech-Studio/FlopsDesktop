@@ -628,3 +628,62 @@ def test_cold_resume_reports_idle_before_confirmation(env):
     assert result['delivery']['submission_mode'] == 'idle'
     stream.echo()
     assert registry.rows['task-cold']['delivery']['mode'] == 'turn_start'
+
+
+def test_display_interrupt_preserves_natural_success_and_blocks_queue(env):
+    from python_core.executor.running_agent_sessions import InterruptError
+
+    manager, registry, run, *_ = env
+    accepted = run("first")
+    owner = manager.owners[accepted["session_id"]]
+    stream = FakeStream.instances[0]
+    stream.echo()
+    manager._interrupt_display_turn(owner, owner.subs["task-first"], lambda: True)
+    assert stream.controls()[0]["request"]["subtype"] == "interrupt"
+    stream.result("success", "done before interrupt")
+    assert registry.finished("task-first")[0]["execution_status"] == "completed"
+
+    run("solo", accepted["session_id"])
+    stream.echo()
+    manager._interrupt_display_turn(owner, owner.subs["task-solo"], lambda: True)
+    stream.result("error_during_execution", None)
+    assert registry.finished("task-solo")[0]["terminal_error"]["code"] == "user_interrupted"
+
+    run("with-queue", accepted["session_id"])
+    stream.echo()
+    run("unrelated", accepted["session_id"])
+    with pytest.raises(InterruptError, match="multiple_tasks"):
+        manager._interrupt_display_turn(owner, owner.subs["task-with-queue"], lambda: True)
+    assert len(stream.controls()) == 2
+
+
+def test_startup_cancel_during_writer_creation_never_writes_user_frame(env, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from python_core.executor.running_agent_sessions import RunningAgentSessions
+
+    manager, registry, run, *_ = env
+    tracker = RunningAgentSessions()
+    scope = ("https://example.invalid", "fixture-owner")
+    entered, release = Event(), Event()
+    original_factory = manager.factory
+
+    def blocked(*args, **kwargs):
+        writer = original_factory(*args, **kwargs)
+        entered.set()
+        assert release.wait(5)
+        return writer
+
+    monkeypatch.setattr(manager, "factory", blocked)
+    with ThreadPoolExecutor() as pool:
+        result = pool.submit(tracker.run, registry, scope, "claude", "task-startup", False,
+                             lambda: run("startup", background=False), lambda: {"cancelled": True})
+        try:
+            assert entered.wait(5)
+            [row] = tracker.snapshot(registry, scope, "claude")
+            tracker.interrupt(registry, scope, "claude", row["id"], lambda: True)
+        finally:
+            release.set()
+        assert result.result(5) == {"cancelled": True}
+    [writer] = FakeStream.instances
+    assert writer.stdin_closed and writer.writes == [] and manager.owners == {}
