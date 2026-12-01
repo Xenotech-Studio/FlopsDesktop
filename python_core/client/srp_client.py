@@ -508,6 +508,56 @@ def decrypt_message_local(msg: Dict[str, Any], k_conv: bytes | None) -> Dict[str
     return out
 
 
+def derive_agent_run_key(
+    agent_key: bytes, *, user_id: str, conversation_id: str,
+    binding: tuple[str, str, str], run_id: str, purpose: str,
+) -> bytes:
+    scope = json.dumps(
+        [purpose, user_id, conversation_id, *binding, run_id], ensure_ascii=False, separators=(",", ":"),
+    ).encode()
+    return hmac.digest(agent_key, b"flops:protected-agent-run:v1\0" + scope, "sha256")
+
+
+def decrypt_agent_run_message_local(
+    message: Dict[str, Any], *, user_id: str, conversation_id: str,
+    binding: tuple[str, str, str], agent_key: bytes,
+) -> Dict[str, Any]:
+    """Open a mixed-history message only for the currently authorized binding."""
+    metadata = message.get("metadata")
+    if not isinstance(metadata, dict):
+        return message
+    marker = metadata.get("protected_agent_run")
+    if not isinstance(marker, dict) or marker.get("v") != 1:
+        return message
+    if (marker.get("agent_id"), marker.get("binding_revision"), marker.get("agent_key_revision")) != binding:
+        return message
+    run_id = message.get("run_id")
+    if (not isinstance(run_id, str) or marker.get("run_id") != run_id
+            or message.get("user_id", user_id) != user_id
+            or message.get("conversation_id", conversation_id) != conversation_id):
+        return message
+    key = derive_agent_run_key(
+        agent_key, user_id=user_id, conversation_id=conversation_id, binding=binding, run_id=run_id, purpose="message",
+    )
+    sidecar = "protected_agent_run_metadata_ciphertext"
+    try:
+        opened_meta = metadata
+        if sidecar in metadata:
+            opened = json.loads(_aes_gcm_decrypt(base64.b64decode(metadata[sidecar], validate=True), key))
+            if not isinstance(opened, dict):
+                return message
+            opened_meta = {**opened, **{name: value for name, value in metadata.items() if name != sidecar}}
+        # Validate all ciphertext before exposing any part of the message.
+        out = {**message, "metadata": opened_meta}
+        for plain, cipher in _ENCRYPTED_MSG_FIELDS:
+            if message.get(cipher):
+                out[plain] = json.loads(_aes_gcm_decrypt(base64.b64decode(message[cipher], validate=True), key))
+                out.pop(cipher, None)
+        return decrypt_message_local(out, key)
+    except (ValueError, TypeError, RuntimeErrorResponse):
+        return message
+
+
 def decrypt_sse_event_local(event: Dict[str, Any], k_conv: bytes) -> Optional[Dict[str, Any]]:
     """SSE 事件如果是 encrypted_chunk wrapper，解出 inner JSON 返回；否则原样返回。
     解不开返回 None（调用方应跳过此 chunk）。"""
@@ -524,6 +574,46 @@ def decrypt_sse_event_local(event: Dict[str, Any], k_conv: bytes) -> Optional[Di
         return json.loads(pt.decode("utf-8"))
     except Exception:
         return None
+
+
+def decrypt_agent_run_interaction_local(
+    record: Dict[str, Any], purpose: str, *, user_id: str, conversation_id: str,
+    binding: tuple[str, str, str], agent_key: bytes,
+) -> Optional[Dict[str, Any]]:
+    marker = record.get("protected_agent_run")
+    if (not isinstance(marker, dict) or marker.get("v") != 1
+            or (marker.get("agent_id"), marker.get("binding_revision"), marker.get("agent_key_revision")) != binding
+            or not isinstance(marker.get("run_id"), str)):
+        return None
+    key = derive_agent_run_key(
+        agent_key, user_id=user_id, conversation_id=conversation_id, binding=binding,
+        run_id=marker["run_id"], purpose="interaction:" + purpose,
+    )
+    raw = _aes_gcm_decrypt(base64.b64decode(record["protected_interaction_ciphertext"], validate=True), key)
+    content = json.loads(raw)
+    return content if isinstance(content, dict) else None
+
+
+def decrypt_agent_run_event_local(
+    event: Dict[str, Any], *, user_id: str, conversation_id: str,
+    binding: tuple[str, str, str], agent_key: bytes,
+) -> Optional[Dict[str, Any]]:
+    marker = event.get("protected_agent_run")
+    if (not isinstance(marker, dict) or marker.get("v") != 1
+            or (marker.get("agent_id"), marker.get("binding_revision"), marker.get("agent_key_revision")) != binding
+            or not isinstance(marker.get("run_id"), str)):
+        return None
+    key = derive_agent_run_key(
+        agent_key, user_id=user_id, conversation_id=conversation_id, binding=binding,
+        run_id=marker["run_id"], purpose="stream",
+    )
+    opened = decrypt_sse_event_local(event, key)
+    if not isinstance(opened, dict) or event.get("type") != "encrypted_chunk":
+        return None
+    cursor = event.get("_replay_from")
+    if isinstance(cursor, int):
+        opened["_replay_from"] = cursor
+    return opened
 
 
 # 在 srp_login() 头部 import json 已隐式（用过 json.dumps 的话）。补一个 import json 在

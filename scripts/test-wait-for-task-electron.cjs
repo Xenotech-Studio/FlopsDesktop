@@ -318,12 +318,15 @@ app.whenReady().then(async () => {
         fs.writeFileSync(path.join(temp, phase + '.title-shown'), '');
         await until(() => fs.existsSync(path.join(temp, phase + '.started')), phase + ' reached the model');
         await until(() => host(`window.__fixture.inboxTrace.some(event =>
-          event.type === 'conversation_run' && event.runId.startsWith('protected-wait-') && event.running)`), 'protected run start received');
-        const reply = `[data-protected-wait-reply="${phase}"]`;
-        await until(() => host(`document.querySelector('${reply}')?.textContent.includes(
-          ${JSON.stringify('synthetic-reply-' + title)})`), phase + ' protected assistant bubble');
-        assert.equal(await host(`document.querySelectorAll('${reply}').length`), 1);
-        assert.equal(await host(`!!document.querySelector('${reply} .markdown-copy-btn')`), true, 'completed reply has copy action');
+          event.type === 'conversation_run' && /^[a-f0-9]{32}$/.test(event.runId) && event.running)`), 'protected run start received');
+        const reply = `[...document.querySelectorAll('.assistant-bubble')].filter(bubble =>
+          bubble.textContent.includes(${JSON.stringify('synthetic-reply-' + title)}))`;
+        await until(() => host(`(${reply}).length === 1`), phase + ' standard assistant bubble');
+        assert.equal(await host('document.querySelectorAll("[data-protected-wait-reply]").length'), 0);
+        await until(() => host(`!!(${reply})[0]?.querySelector('.markdown-content-toolbar .markdown-copy-btn')`),
+          phase + ' standard copy action');
+        await until(() => host(`!!(${reply})[0]?.querySelector('.markdown-content-toolbar .markdown-regenerate-btn')`),
+          phase + ' standard regenerate action');
         assert.equal(await host(`[...document.querySelectorAll('.bubble-role')].some(role => role.textContent.includes('(thinking)'))`), false);
         if (phase === 'registered') {
           const timing = await host(`({ ...window.__waitTrace, inbox: window.__fixture.inboxTrace[0]?.time })`);
@@ -346,10 +349,10 @@ app.whenReady().then(async () => {
       await host('window.__fixture.setReceipt(null); 1');
     }
     if (REAL_CORE) {
-      const replies = 'document.querySelectorAll("[data-protected-wait-reply]")';
-      const finished = await host(`window.__fixture.inboxTrace.filter(event =>
-        event.type === 'conversation_run' && event.runId.startsWith('protected-wait-') && !event.running).length`);
-      assert.equal(finished, 2, 'both protected runs delivered their real terminal events');
+      const replies = '[...document.querySelectorAll(".assistant-bubble")].filter(b => b.textContent.includes("synthetic-reply-synthetic-electron-agent"))';
+      await until(() => host(`new Set(window.__fixture.inboxTrace.filter(event =>
+        event.type === 'conversation_run' && /^[a-f0-9]{32}$/.test(event.runId) && !event.running)
+        .map(event => event.runId)).size === 2`), 'both standard runs delivered terminal events');
       await host('window.__fixture.reconnectInbox(); 1');
       await until(() => host('window.__fixture.inboxReady'), 'inbox reconnected');
       assert.equal(await host(replies + '.length'), 2);
@@ -372,10 +375,38 @@ app.whenReady().then(async () => {
       } finally {
         writeSession(session);
       }
-      await until(() => host(replies + '.length === 2'), 'unlock restores both replies once');
+      const unlocked = once(main.webContents, 'did-finish-load');
+      main.webContents.reload();
+      await unlocked;
+      await until(() => host(replies + '.length === 2'), 'unlocked reload restores both replies once');
       assert.equal(await host(replies + '[0].querySelectorAll(".markdown-copy-btn").length'), 1);
       assert.equal(await host(replies + '[1].querySelectorAll(".markdown-copy-btn").length'), 1);
       assert.equal(await host('document.querySelectorAll(".task-event-head").length'), 2);
+      const terminalReply = `(${replies}).find(b => b.textContent.includes(${JSON.stringify(completion)}))`;
+      await host(`Object.defineProperty(navigator, 'clipboard', { configurable: true,
+        value: { writeText: async text => { window.__copiedProtectedReply = text; } } }); 1`);
+      await host(`${terminalReply}.querySelector('.markdown-copy-btn').click(); 1`);
+      await until(() => host(`window.__copiedProtectedReply?.includes(${JSON.stringify(completion)})`),
+        'standard copy copied the protected reply');
+      const getTerminalReply = async () => {
+        const response = await fetch(`${base}/api/conversations/${encodeURIComponent(conv)}`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        assert.equal(response.status, 200);
+        const history = await response.json();
+        const anchor = `task-event-xwait:${receipt.waitId}:terminal`;
+        assert.equal(history.messages.filter(message => message._msg_id === anchor).length, 1);
+        return history.messages.find(message => message.role === 'assistant' &&
+          message.metadata?.background_event_anchor === anchor);
+      };
+      const before = await getTerminalReply();
+      assert.ok(before._msg_id && before.content_ciphertext && !before.content);
+      await host(`${terminalReply}.querySelector('.markdown-regenerate-btn').click(); 1`);
+      const after = await until(async () => {
+        const reply = await getTerminalReply();
+        return reply && reply._msg_id !== before._msg_id && reply.content_ciphertext ? reply : null;
+      }, 'standard regenerate persisted a new protected reply for the same canonical receipt');
+      assert.notEqual(after.run_id, before.run_id);
     }
     console.log('PASS real Electron displayed protected registration and completion from isolated server history');
     app.quit();

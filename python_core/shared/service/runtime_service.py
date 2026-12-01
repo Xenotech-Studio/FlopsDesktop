@@ -1991,6 +1991,115 @@ class RuntimeService:
             except Exception:
                 pass  # Older/offline servers or missing keys preserve unknown.
 
+    def _agent_run_credentials(
+        self, session: Session, conversation_id: str, meta: Dict[str, Any],
+    ) -> Optional[tuple[tuple[str, str, str], bytes]]:
+        from ...client.srp_client import derive_kagent_from_blob
+
+        profile = meta.get("agent_profile")
+        aid = meta.get("bound_agent_id")
+        if (not session.k_user_base64 or meta.get("id") != conversation_id or meta.get("encrypted")
+                or meta.get("locked_reason") or not isinstance(aid, str) or not isinstance(profile, dict)
+                or profile.get("agent_id") != aid or profile.get("encrypted") is not True):
+            return None
+        revision = meta.get("agent_binding_revision") or "initial"
+        key_revision = profile.get("key_revision")
+        blob = profile.get("k_agent_blob")
+        if not all(isinstance(value, str) and value for value in (revision, key_revision, blob)):
+            return None
+        # The fresh wrapper is part of authorization. Cached keys can outlive rotation.
+        agent_key = derive_kagent_from_blob(blob, base64.b64decode(session.k_user_base64))
+        return (aid, revision, key_revision), agent_key
+
+    def _open_agent_run_history(
+        self, session: Session, conversation_id: str, payload: Dict[str, Any],
+        *, meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        messages = payload.get("messages")
+        if not session.k_user_base64 or not isinstance(messages, list) or not any(
+            isinstance(message, dict) and isinstance(message.get("metadata"), dict)
+            and isinstance(message["metadata"].get("protected_agent_run"), dict)
+            for message in messages
+        ):
+            return
+        from ...client.srp_client import decrypt_agent_run_message_local
+
+        try:
+            if meta is None:
+                meta = self.client_remote.get_conversation_meta(
+                    base_url=session.server_base_url, access_token=session.access_token,
+                    device_id=session.device_id, conversation_id=conversation_id,
+                )
+            credentials = self._agent_run_credentials(session, conversation_id, meta)
+            if credentials is None:
+                return
+            binding, agent_key = credentials
+            opened = [
+                decrypt_agent_run_message_local(
+                    message, user_id=session.user_id, conversation_id=conversation_id,
+                    binding=binding, agent_key=agent_key,
+                ) if isinstance(message, dict) else message
+                for message in messages
+            ]
+            if self.store.load() == session:
+                payload["messages"] = opened
+                pending = payload.pop("protected_pending_interaction", None)
+                if isinstance(pending, dict):
+                    from ...client.srp_client import decrypt_agent_run_interaction_local
+
+                    details = decrypt_agent_run_interaction_local(
+                        pending["record"], pending["purpose"], user_id=session.user_id,
+                        conversation_id=conversation_id, binding=binding, agent_key=agent_key,
+                    )
+                    if details is not None:
+                        target = {"tool_call_id": pending.get("tool_call_id"), "tool_name": pending.get("tool_name")}
+                        if pending.get("kind") == "ask_user_question":
+                            payload["pending_ask_user_question"] = {**target, "questions": details.get("questions")}
+                        elif pending.get("kind") == "sensitive_review":
+                            payload["pending_safety_review"] = {**target,
+                                "review_id": pending["record"].get("review_id"),
+                                "command": details.get("command"), "cwd": details.get("cwd"),
+                                "review": {name: details.get(name) for name in ("decision", "reason", "advice", "matched_rules")},
+                            }
+        except Exception:
+            return
+
+    def _open_agent_run_events(
+        self, session: Session, conversation_id: str, upstream: Generator[Dict[str, Any], None, None],
+    ) -> Generator[Dict[str, Any], None, None]:
+        credentials = None
+        try:
+            for event in upstream:
+                if "protected_agent_run" not in event:
+                    yield event
+                    continue
+                if self.store.load() != session:
+                    return
+                if credentials is None:
+                    if not session.k_user_base64:
+                        return
+                    meta = self.client_remote.get_conversation_meta(
+                        base_url=session.server_base_url, access_token=session.access_token,
+                        device_id=session.device_id, conversation_id=conversation_id,
+                    )
+                    credentials = self._agent_run_credentials(session, conversation_id, meta)
+                    if credentials is None:
+                        return
+                from ...client.srp_client import decrypt_agent_run_event_local
+
+                binding, agent_key = credentials
+                opened = decrypt_agent_run_event_local(
+                    event, user_id=session.user_id, conversation_id=conversation_id,
+                    binding=binding, agent_key=agent_key,
+                )
+                if opened is None or self.store.load() != session:
+                    return
+                yield opened
+        finally:
+            close = getattr(upstream, "close", None)
+            if close is not None:
+                close()
+
     def get_conversation(
         self, conversation_id: str, messages_limit: Optional[int] = None, mark_read: bool = True
     ) -> Dict[str, Any]:
@@ -2080,6 +2189,8 @@ class RuntimeService:
                 decrypt_message_local(m, None) if isinstance(m, dict) else m
                 for m in conversation["messages"]
             ]
+        if isinstance(conversation, dict) and not conversation.get("encrypted"):
+            self._open_agent_run_history(session, conversation_id, conversation, meta=conversation)
         # [getconv-perf] 临时埋点：decrypt 段含 _prime_conv_crypto_caches + 逐条 decrypt_message_local + title。
         # http=远端往返(含远端 GET handler 自报的 ~0.1s)，decrypt=Core 本机解密。诊断完即删，勿 commit。
         _perf_dec_ms = (time.perf_counter() - _perf_dec0) * 1000.0
@@ -2373,6 +2484,8 @@ class RuntimeService:
                     decrypt_message_local(m, kconv) if isinstance(m, dict) else m
                     for m in result["messages"]
                 ]
+                if kconv is None:
+                    self._open_agent_run_history(session, conversation_id, result)
             except Exception:
                 pass
         return result
@@ -3631,7 +3744,10 @@ class RuntimeService:
                 notification = payload.get("notification")
                 if not isinstance(notification, dict):
                     return {}
-                raw = json.dumps({**binding, "notification": notification}, ensure_ascii=False).encode("utf-8")
+                raw = json.dumps({**binding, "notification": notification,
+                    "agentBindingRevision": meta.get("agent_binding_revision") or "initial",
+                    "agentKeyRevision": profile.get("key_revision"),
+                }, ensure_ascii=False).encode("utf-8")
                 return {"ciphertext": base64.b64encode(_aes_gcm_encrypt(raw, key)).decode("ascii")}
             ciphertext = payload.get("ciphertext")
             if not isinstance(ciphertext, str) or len(ciphertext) > 14_000:
@@ -3664,6 +3780,7 @@ class RuntimeService:
                     conversation_id=cid, wait_id=wait_id, phase=phase, agent_id=aid, origin=origin,
                     binding_id=binding_id, receipt_key=key if scoped and not notification_only else None,
                     notification_digest=hashlib.sha256(ciphertext.encode("ascii")).hexdigest() if notification_only else None,
+                    agent_key=agent_key if scoped and not notification_only else None,
                 )
                 if notification_only:
                     return result if response.get("state") == "available" and self.store.load() == session else {}
@@ -8578,7 +8695,7 @@ class RuntimeService:
                 k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
                 k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
             )
-            return session, conversation_id, event_iter
+            return session, conversation_id, RuntimeService._open_agent_run_events(self, session, conversation_id, event_iter)
 
         if (
             not regenerate
@@ -8658,7 +8775,7 @@ class RuntimeService:
                         durable_outbox.acknowledge(durable_scope, durable_id, event)
                     yield event
             event_iter = acknowledged_events()
-        return session, conversation_id, event_iter
+        return session, conversation_id, RuntimeService._open_agent_run_events(self, session, conversation_id, event_iter)
 
     def upload_flowdoc_snapshot(self, doc_id: str, snapshot_bytes: bytes) -> Dict[str, Any]:
         """上传 FlowDoc 文档快照到 Flops 服务器（经代理转发到 FlowDoc）。"""

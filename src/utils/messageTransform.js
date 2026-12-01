@@ -227,17 +227,24 @@ export function coalesceAssistantTurn(messages) {
   }
   if (blocks.length === 0) return null;
   const mergedBlocks = mergeDocumentBlocks(blocks);
+  const canonicalReply = [...messages].reverse().find(m => m.role === 'assistant' && m._msg_id);
+  const eventAnchor = canonicalReply?.metadata?.background_event_anchor;
   return {
     role: "assistant",
     content: fullContent || "(empty)",
     blocks: mergedBlocks,
     callSourceBlocks: blocks,
-    _msg_id: [...messages].reverse().find(m => m.role === 'assistant' && m._msg_id)?._msg_id ?? null,
+    _msg_id: canonicalReply?._msg_id ?? null,
     run_id: groupRunId,
     reasoning_content: reasoningRaw || null,
     reasoning_seconds: reasoningSeconds,
     ...(hasLlmMetadata ? { llmCalls } : null),
-    ...(groupAudio ? { metadata: { audio: groupAudio } } : null),
+    ...(groupAudio || eventAnchor ? {
+      metadata: {
+        ...(groupAudio ? { audio: groupAudio } : null),
+        ...(eventAnchor ? { background_event_anchor: eventAnchor } : null),
+      },
+    } : null),
   };
 }
 
