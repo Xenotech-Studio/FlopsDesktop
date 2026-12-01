@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { useEscClaim } from '../lib/escClaimRegistry.js';
 import { backdropDismiss } from '../utils/backdropDismiss.js';
 import { formatUserDateTime } from '../utils/userTime.js';
+import { readReplyRecommendationHistory } from '../lib/replyRecommendationHistory.js';
 import './MessageDetailsModal.css';
 
 /** 消息文本：assistant 用 content 字符串；user content 可能是多模态数组（取 text 部分 + 标注图片数）。 */
@@ -52,17 +53,24 @@ export function formatReportedCost(usage) {
   return `${usage.cost_status === 'final' ? '实际费用' : '已知部分费用'} $${cost.toFixed(6)}${usage.cost_status === 'partial' ? '（最终费用未确认）' : ''}`;
 }
 
-export function CallCard({ call, index, total, reasoningSeconds }) {
+export function CallCard({ call, index, total, reasoningSeconds, title, summary }) {
+  if (!call) return (
+    <div className="message-details-call">
+      <div className="message-details-call-head"><span className="message-details-call-title">{title}</span></div>
+      <p className="message-details-empty">{summary}</p>
+    </div>
+  );
   const hasRequestParams = call.api_base || call.temperature != null || call.max_tokens != null || call.thinking || call.tools_count != null || call.extra_headers != null;
   return (
     <div className="message-details-call">
       <div className="message-details-call-head">
         <span className="message-details-call-title">
-          {call.usage_scope || (total > 1 ? `第 ${call.step ?? index + 1} 次调用` : 'LLM 调用')}
+          {title || call.usage_scope || (total > 1 ? `第 ${call.step ?? index + 1} 次调用` : 'LLM 调用')}
         </span>
         {call.model ? <span className="message-details-model">{call.model}</span> : null}
       </div>
       <dl className="message-details-kv">
+        {summary ? <div><dt>结果</dt><dd>{summary}</dd></div> : null}
         {call.usage_scope && <>
           <div><dt>费用</dt><dd>{formatReportedCost(call)}</dd></div>
           {[['x_search_calls','搜索调用'],['x_posts_fetched','帖子'],['x_users_fetched','用户资料']].map(([key,label]) => <div key={key}><dt>{label}</dt><dd>{fmtInt(call[key])}</dd></div>)}
@@ -78,6 +86,9 @@ export function CallCard({ call, index, total, reasoningSeconds }) {
         ) : null}
         {typeof call.time_to_first_token_ms === 'number' ? (
           <div><dt>首 token 延迟</dt><dd>{call.time_to_first_token_ms} ms</dd></div>
+        ) : null}
+        {title && typeof call.duration_ms === 'number' ? (
+          <div><dt>调用耗时</dt><dd>{call.duration_ms} ms</dd></div>
         ) : null}
         {(() => {
           const thinkMs = typeof call.thinking_time_ms === 'number' ? call.thinking_time_ms
@@ -145,10 +156,43 @@ export function CallCard({ call, index, total, reasoningSeconds }) {
  * @param {() => void} props.onClose
  * @param {object | null} props.message — 本地合并后的消息 { role, content, blocks?, llmCalls?, metadata? }
  */
-export default function MessageDetailsModal({ open, onClose, message }) {
+const RECOMMENDATION_OUTCOMES = {
+  obsolete: '结果已失效', timeout: '超时', invalid_output: '输出未通过校验',
+  cancelled: '已取消', request_failed: '请求失败', key_unavailable: '密钥不可用',
+};
+
+export default function MessageDetailsModal({ open, onClose, message, conversationId, loading }) {
   const [viewMode, setViewMode] = useState('single'); // 'single' | 'all'
+  const [recommendation, setRecommendation] = useState(null);
+  const hasSelection = message?._llmCallId != null || message?._llmIndex != null;
+  const single = viewMode === 'single' && hasSelection;
+  const runId = message?.role === 'assistant'
+    ? message.run_id ?? callBlocks(message).find(block => block.llm_meta?.run_id)?.llm_meta.run_id
+    : null;
 
   useEffect(() => { setViewMode('single'); }, [open, message]);
+  useEffect(() => {
+    if (!open || single || !conversationId || !runId) return undefined;
+    const controller = new AbortController();
+    let timer;
+    const load = async remaining => {
+      try {
+        const page = await readReplyRecommendationHistory(conversationId, { run_id: runId }, controller.signal);
+        if (controller.signal.aborted) return;
+        const record = page.records.find(item => item.run_id === runId);
+        if (record) setRecommendation({ conversationId, runId, record });
+        else if (remaining > 0) timer = setTimeout(() => load(remaining - 1), 1000);
+      } catch {
+        if (!controller.signal.aborted && remaining > 0) timer = setTimeout(() => load(remaining - 1), 1000);
+      }
+    };
+    load(6);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      setRecommendation(null);
+    };
+  }, [open, single, conversationId, runId, message, loading]);
 
   useEscClaim(open);
   useEffect(() => {
@@ -163,8 +207,6 @@ export default function MessageDetailsModal({ open, onClose, message }) {
   if (!open || !message) return null;
 
   const role = message.role === 'assistant' ? '助手' : message.role === 'user' ? '用户' : message.role;
-  const hasSelection = message._llmCallId != null || message._llmIndex != null;
-  const single = viewMode === 'single' && hasSelection;
   const details = selectedCallDetails(single ? message : { ...message, _llmCallId: null, _llmIndex: null });
   const text = callBlocks(message).length ? details.text : single ? '' : extractDisplayText(message.content);
   const reasoning = callBlocks(message).length ? details.reasoning : single ? '' : message.reasoning_content;
@@ -172,6 +214,8 @@ export default function MessageDetailsModal({ open, onClose, message }) {
   const calls = callBlocks(message).length ? details.calls : single ? [] : (message.llmCalls || []);
   const agg = !single && calls.length > 1 ? aggregate(calls) : null;
   const meta = message.metadata && typeof message.metadata === 'object' ? message.metadata : null;
+  const record = !single && recommendation && recommendation.conversationId === conversationId && recommendation.runId === runId
+    ? recommendation.record : null;
 
   const modal = (
     <div className="message-details-modal-backdrop" role="presentation" {...backdropDismiss(onClose)}>
@@ -281,6 +325,13 @@ export default function MessageDetailsModal({ open, onClose, message }) {
                 ) : null}
               </dl>
             </section>
+          ) : null}
+          {record ? (
+            <CallCard title="回复建议" call={record.call} summary={
+              record.outcome === 'ready'
+                ? `${record.option_count} 项建议${record.call ? '' : ' · 规则直出，未调用模型'}`
+                : `${RECOMMENDATION_OUTCOMES[record.outcome] || '未生成建议'}${record.call ? '' : ' · 未调用模型'}`
+            } />
           ) : null}
         </div>
       </div>

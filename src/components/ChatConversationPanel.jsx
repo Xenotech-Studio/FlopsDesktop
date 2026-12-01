@@ -844,8 +844,8 @@ function ChatConversationPanel({
   // 消息详情弹窗：null 关闭；右键「显示消息详情」时置为该本地消息对象（含 llmCalls）
   const [messageDetailsTarget, setMessageDetailsTarget] = useState(null);
   const handleShowMessageDetails = useCallback((msg) => {
-    if (msg) setMessageDetailsTarget(msg);
-  }, []);
+    if (msg) setMessageDetailsTarget({ message: msg, conversationId: panelId });
+  }, [panelId]);
   // 查看 flops 型子对话内容弹窗：工具卡「点开查看子对话」触发，Core 经父对话解出子 K_conv
   const [subagentViewOpen, setSubagentViewOpen] = useState(false);
   const [subagentViewTarget, setSubagentViewTarget] = useState("");
@@ -10042,9 +10042,11 @@ function ChatConversationPanel({
       onConfirm={() => switchConversationAgent(pendingAgentId, true)}
     />
     <MessageDetailsModal
-      open={Boolean(messageDetailsTarget)}
+      open={Boolean(messageDetailsTarget && messageDetailsTarget.conversationId === panelId)}
       onClose={() => setMessageDetailsTarget(null)}
-      message={messageDetailsTarget}
+      message={messageDetailsTarget?.message}
+      conversationId={panelId}
+      loading={loading}
     />
     <SubagentViewModal
       isOpen={subagentViewOpen}

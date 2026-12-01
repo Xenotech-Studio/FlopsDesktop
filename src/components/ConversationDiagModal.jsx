@@ -9,13 +9,14 @@ import {
   setCachedKAgent,
 } from "../flops-chat-ui";
 import { encodeDiagBlob } from "../utils/diagBlob.js";
+import { exportReplyRecommendationHistory } from "../lib/replyRecommendationHistory.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
 import "./ConversationDiagModal.css";
 
 /** 桌面端 K_user localStorage 键（与 index.js / EncryptionReloginOverlay 一致）。 */
 const K_USER_STORAGE_KEY = "flowuser_kUser";
 
-function _buildDiagBlob({ convId, userId, boundAgentId, kConvBytes, kAgentBytes }) {
+function _buildDiagBlob({ convId, userId, boundAgentId, kConvBytes, kAgentBytes, recommendations }) {
   const payload = {
     schema_version: 1,
     conv_id: convId,
@@ -25,6 +26,7 @@ function _buildDiagBlob({ convId, userId, boundAgentId, kConvBytes, kAgentBytes 
   };
   if (kConvBytes) payload.k_conv_b64 = bytesToBase64(kConvBytes);
   if (kAgentBytes) payload.k_agent_b64 = bytesToBase64(kAgentBytes);
+  if (recommendations) payload.reply_recommendations = recommendations;
   return encodeDiagBlob(payload);
 }
 
@@ -61,7 +63,7 @@ async function _fetchKConvBytes(coreApi, convId) {
   try {
     const res = await coreApi.getConversationKConv({ conversation_id: convId });
     const b64 = res?.k_conv_b64;
-    if (!b64) return null;
+    if (res?.conversation_id !== convId || !b64) return null;
     return base64ToBytes(b64);
   } catch (e) {
     console.error("[diag] getConversationKConv failed:", e);
@@ -83,9 +85,11 @@ async function _fetchKConvBytes(coreApi, convId) {
 export default function ConversationDiagModal({ open, onClose, conversation, userId, coreApi }) {
   useEscClaim(open);
   const [includeAgent, setIncludeAgent] = useState(false);
+  const [includeRecommendations, setIncludeRecommendations] = useState(false);
+  const [copying, setCopying] = useState(false);
   const [flash, setFlash] = useState("");
   // K_conv 原始字节（经 Core IPC 取回）。null=尚未取到/非加密；打开时异步拉一次填 UI 判定。
-  const [kConvBytes, setKConvBytes] = useState(null);
+  const [convKey, setConvKey] = useState(null);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -99,12 +103,20 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
   useEffect(() => {
     if (!open) {
       setIncludeAgent(false);
+      setIncludeRecommendations(false);
       setFlash("");
-      setKConvBytes(null);
+      setConvKey(null);
     }
   }, [open]);
 
+  useEffect(() => {
+    if (!flash) return undefined;
+    const timer = setTimeout(() => setFlash(""), 3000);
+    return () => clearTimeout(timer);
+  }, [flash]);
+
   const convId = String(conversation?.id || "").trim();
+  const kConvBytes = convKey?.convId === convId ? convKey.bytes : null;
 
   // 桌面端 K_conv 只在 Core 缓存，renderer 里没有——打开弹框时经 coreApi IPC 向 Core 取回一次，
   // 用于「是否加密」的 UI 判定（不依赖 conversation.encrypted：inbox_snapshot → conversationList
@@ -113,7 +125,7 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
     if (!open || !convId) return undefined;
     let cancelled = false;
     _fetchKConvBytes(coreApi, convId).then((bytes) => {
-      if (!cancelled) setKConvBytes(bytes);
+      if (!cancelled) setConvKey({ convId, bytes });
     });
     return () => {
       cancelled = true;
@@ -132,7 +144,17 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
   );
   const canIncludeAgent = Boolean(kAgent);
 
+  const [exportController, setExportController] = useState(null);
+  useEffect(() => {
+    if (!open || !convId) return undefined;
+    const controller = new AbortController();
+    setExportController(controller);
+    return () => controller.abort();
+  }, [open, convId, userId]);
+
   const handleCopy = useCallback(async () => {
+    if (copying || !exportController || exportController.signal.aborted) return;
+    setCopying(true);
     try {
       if (!convId) throw new Error("对话 ID 未就绪");
       // 取 K_conv：优先用打开时已拉回的字节；若 effect 还没落地（点得快）则现取一次。
@@ -142,22 +164,28 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
       if (isEncrypted && !kConv) {
         throw new Error("K_conv 未就绪，请先在本对话里发送或拉一次消息");
       }
+      const recommendations = includeRecommendations
+        ? await exportReplyRecommendationHistory(convId, exportController.signal)
+        : undefined;
+      if (exportController.signal.aborted) return;
       const blob = _buildDiagBlob({
         convId,
         userId,
         boundAgentId,
         kConvBytes: kConv || undefined,
         kAgentBytes: includeAgent && kAgent ? kAgent : undefined,
+        recommendations,
       });
       await navigator.clipboard.writeText(blob);
-      setFlash("已复制到剪贴板");
-      setTimeout(() => setFlash(""), 2200);
+      if (!exportController.signal.aborted) setFlash("已复制到剪贴板");
     } catch (e) {
-      console.error("[diag] copy failed:", e);
+      if (exportController.signal.aborted) return;
       setFlash(`复制失败：${e?.message || e}`);
-      setTimeout(() => setFlash(""), 3500);
+    } finally {
+      setCopying(false);
     }
-  }, [convId, kConvBytes, coreApi, isEncrypted, boundAgentId, includeAgent, kAgent, userId]);
+  }, [convId, kConvBytes, coreApi, isEncrypted, boundAgentId, includeAgent, kAgent, userId,
+    includeRecommendations, copying, exportController]);
 
   if (!open) return null;
 
@@ -214,9 +242,16 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
             </label>
           ) : null}
 
+          <label className="conv-diag-modal-checkbox">
+            <input type="checkbox" checked={includeRecommendations} disabled={copying}
+              onChange={(e) => setIncludeRecommendations(e.target.checked)} />
+            <span>也包含逐轮回复建议记录
+              <small>含最终选项，可能涉及隐私；加密 Agent 的选项需对应 Agent 钥匙。</small>
+            </span>
+          </label>
           <div className="conv-diag-modal-actions">
-            <button type="button" className="conv-diag-modal-copy-btn" onClick={handleCopy}>
-              复制诊断资料
+            <button type="button" className="conv-diag-modal-copy-btn" onClick={handleCopy} disabled={copying || !exportController}>
+              {copying ? "正在整理…" : "复制诊断资料"}
             </button>
             {flash ? <span className="conv-diag-modal-flash">{flash}</span> : null}
           </div>

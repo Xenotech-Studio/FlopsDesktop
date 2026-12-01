@@ -9,15 +9,19 @@ const { act } = React;
 const { createRoot } = require('react-dom/client');
 const { JSDOM } = require('jsdom');
 const base = path.resolve(__dirname, '..');
-function loader() {
+function loader(replacements = {}) {
   const cache = new Map();
   function load(file) {
+    if (Object.hasOwn(replacements, path.relative(base, file).replaceAll(path.sep, '/'))) {
+      return replacements[path.relative(base, file).replaceAll(path.sep, '/')];
+    }
     if (file.endsWith('.css')) return {};
     if (cache.has(file)) return cache.get(file).exports;
     const module = { exports: {} }; cache.set(file, module);
     const code = babel.transformSync(fs.readFileSync(file, 'utf8'), { filename: file, babelrc: false, configFile: false,
       presets: [['@babel/preset-env', { targets: { node: 'current' } }], ['@babel/preset-react', { runtime: 'automatic' }]] }).code;
-    vm.runInNewContext(code, { module, exports: module.exports, window, document, console, setTimeout, clearTimeout,
+    vm.runInNewContext(code, { module, exports: module.exports, window, document, navigator: window.navigator,
+      console, setTimeout, clearTimeout, AbortController, TextEncoder,
       require: name => name.startsWith('.') ? load(path.resolve(path.dirname(file), name)) : require(name) }, { filename: file });
     return module.exports;
   }
@@ -103,6 +107,87 @@ test('real modal portal and transform: precise cache ratios, unknown tokens, per
     assert.equal(withTools.blocks.filter(b => b.type === 'user_injection').length, 1);
     assert.equal(withTools.blocks.find(b => b.type === 'tool').result.ok, true);
     assert.equal(rawMessagesToLocal([assistant('legacy', undefined)])[0].llmCalls, undefined);
+  } finally {
+    await act(() => root.unmount()); dom.window.close();
+    global.window = previous.window; global.document = previous.document; global.IS_REACT_ACT_ENVIRONMENT = previous.act;
+  }
+});
+
+test('reply suggestion is a separate whole-run card and a rule has no LLM metrics', async () => {
+  const dom = new JSDOM('<main id="root"></main>', { url: 'http://localhost/' });
+  const previous = { window: global.window, document: global.document, act: global.IS_REACT_ACT_ENVIRONMENT };
+  global.window = dom.window; global.document = dom.window.document; global.IS_REACT_ACT_ENVIRONMENT = true;
+  const requests = [];
+  const load = loader({ 'src/lib/replyRecommendationHistory.js': {
+    async readReplyRecommendationHistory(conversationId, { run_id }) {
+      requests.push([conversationId, run_id]);
+      return { records: [{ run_id, outcome: 'ready', option_count: 1,
+        call: run_id === 'rule' ? null : call({ prompt_tokens: 42 }) }] };
+    },
+  } });
+  const Modal = load('src/components/MessageDetailsModal.jsx').default;
+  const { rawMessagesToLocal } = load('src/utils/messageTransform.js');
+  const root = createRoot(document.getElementById('root'));
+  const show = async run_id => {
+    const message = rawMessagesToLocal([assistant('first', call({step: 1}), {run_id}),
+      assistant('second', call({step: 2}), {run_id})])[0];
+    await act(() => root.render(React.createElement(Modal, {
+      conversationId: 'conversation', open: true, onClose() {}, message: {...message, _llmIndex: 0},
+    })));
+  };
+  try {
+    await show('model');
+    assert.deepEqual(requests, []);
+    await act(() => document.querySelector('.message-details-view-toggle').click());
+    assert.deepEqual(requests, [['conversation', 'model']]);
+    const cards = document.querySelectorAll('.message-details-call');
+    const recommendation = cards[cards.length - 1];
+    assert.match(recommendation.textContent, /回复建议/);
+    assert.equal(value(recommendation, '输入 tokens'), '42');
+    assert.equal(value(document.querySelector('.message-details-call--agg'), '输入 tokens'), '2,000');
+    await show('rule');
+    assert.doesNotMatch(document.body.textContent, /回复建议/);
+    await act(() => document.querySelector('.message-details-view-toggle').click());
+    const rule = [...document.querySelectorAll('.message-details-call')].at(-1);
+    assert.match(rule.textContent, /规则直出，未调用模型/);
+    assert.equal(value(rule, '输入 tokens'), undefined);
+  } finally {
+    await act(() => root.unmount()); dom.window.close();
+    global.window = previous.window; global.document = previous.document; global.IS_REACT_ACT_ENVIRONMENT = previous.act;
+  }
+});
+
+test('diagnostic clipboard includes per-run records only with explicit opt-in', async () => {
+  const dom = new JSDOM('<main id="root"></main>', { url: 'http://localhost/' });
+  const previous = { window: global.window, document: global.document, act: global.IS_REACT_ACT_ENVIRONMENT };
+  global.window = dom.window; global.document = dom.window.document; global.IS_REACT_ACT_ENVIRONMENT = true;
+  const copied = [];
+  Object.defineProperty(window.navigator, 'clipboard', { value: { async writeText(blob) {
+    copied.push(JSON.parse(Buffer.from(blob.split(':').at(-1), 'base64').toString('utf8')));
+  } } });
+  const record = { run_id: 'fixture-run', outcome: 'ready', call: null, option_count: 1, options: ['Continue'] };
+  const load = loader({
+    'src/flops-chat-ui': { bytesToBase64: bytes => Buffer.from(bytes).toString('base64') },
+    'src/lib/replyRecommendationHistory.js': {
+      async exportReplyRecommendationHistory(id, signal) {
+        assert.equal(id, 'fixture');
+        assert.equal(signal.aborted, false);
+        return [record];
+      },
+    },
+  });
+  const Modal = load('src/components/ConversationDiagModal.jsx').default;
+  const root = createRoot(document.getElementById('root'));
+  try {
+    await act(async () => root.render(React.createElement(Modal, {
+      open: true, onClose() {}, conversation: { id: 'fixture' }, userId: 'owner',
+    })));
+    const copy = () => act(async () => document.querySelector('.conv-diag-modal-copy-btn').click());
+    await copy();
+    assert.equal(Object.hasOwn(copied[0], 'reply_recommendations'), false);
+    await act(() => document.querySelector('input[type=checkbox]').click());
+    await copy();
+    assert.deepEqual(copied[1].reply_recommendations, [record]);
   } finally {
     await act(() => root.unmount()); dom.window.close();
     global.window = previous.window; global.document = previous.document; global.IS_REACT_ACT_ENVIRONMENT = previous.act;
