@@ -211,7 +211,7 @@ def test_owned_background_interrupt_uses_real_exit_and_outbox(fixture, monkeypat
             cwd=tmp_path,
         )
         processes.append(proc)
-        assert proc.stdout.readline() == b"ready\n"
+        assert proc.stdout.readline() in (b"ready\n", b"ready\r\n")
         registry.register(task_id=task_id, proc=proc, log_path="", kind="subagent",
                           user_id=owner.user_id, device_id="fixture-device", conversation_id="fixture-parent",
                           display_launch_id=current_launch().id,
@@ -341,7 +341,7 @@ def test_startup_interrupt_real_background_dispatch_offline(fixture, monkeypatch
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True, cwd=tmp_path,
         )
         processes.append(proc)
-        assert proc.stdout.readline() == b"ready\n"
+        assert proc.stdout.readline() in (b"ready\n", b"ready\r\n")
         entered.set()
         assert release.wait(5)
         return proc, Thread(target=lambda: None), {}

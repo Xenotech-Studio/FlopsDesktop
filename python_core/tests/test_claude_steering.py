@@ -269,6 +269,7 @@ def test_idle_writer_closes_gracefully_and_is_never_replaced_while_alive(env):
     stream = FakeStream.instances[0]
     stream.echo()
     stream.result()
+    time.sleep(0.02)  # Windows monotonic clock may not advance between calls.
     manager.tick()
     assert stream.stdin_closed and not stream.terminated
     refused = run('late', first['session_id'])
@@ -289,6 +290,7 @@ def test_old_writer_exit_during_wait_hands_over_without_overlap(env):
     stream = FakeStream.instances[0]
     stream.echo()
     stream.result()
+    time.sleep(0.02)
     manager.tick()
     timer = threading.Timer(0.2, stream.exit)
     timer.start()
@@ -312,6 +314,7 @@ def test_background_shell_tasks_keep_writer_open(env):
     stream.say('background task finished')
     stream.result()
     assert len(registry.finished('task-first')) == 1
+    time.sleep(0.02)
     manager.tick()
     assert stream.stdin_closed
 
@@ -402,6 +405,7 @@ def test_timeout_interrupts_then_stops_unresponsive_writer(env):
     time.sleep(0.02)
     manager.tick()
     assert stream.controls() and not stream.terminated
+    time.sleep(0.02)
     manager.tick()
     assert stream.terminated
     done = registry.finished('task-first')[0]
