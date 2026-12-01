@@ -634,7 +634,7 @@ class CodingAgents:
         now = time.monotonic()
         if now >= self._agy_bridge_next_read:
             self._agy_bridge_sequence += 1
-            self._agy_bridge_snapshot = {"bridge": {**listener.probe_status(self._terminal_agent),
+            self._agy_bridge_snapshot = {"bridge": {**listener.terminal_status(self._terminal_agent),
                                                     "sequence": self._agy_bridge_sequence}}
             self._agy_bridge_next_read = now + 1
         return self._agy_bridge_snapshot

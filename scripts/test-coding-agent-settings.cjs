@@ -433,6 +433,17 @@ test("AGY settings only mount the native terminal after an explicit click", asyn
     await act(async () => observeBridge({ state: "unverified", reason: "relay_ready", source: "relay_ready",
       target: "cloudcode-pa.googleapis.com", sequence: 5 }));
     assert.match(status.textContent, /目标 TLS 尚未重新验证/);
+    await act(async () => observeBridge({ state: "unverified", reason: "probe_stale", source: "probe",
+      open_target_tunnels: 1, open_other_tunnels: 2, sequence: 6 }));
+    assert.match(status.querySelector("summary").textContent, /有已建立隧道/);
+    assert.match(status.textContent, /预检目标 1 条 · 其他目标 2 条/);
+    assert.match(status.textContent, /无法确认属于此终端/);
+    await act(async () => observeBridge({ state: "unverified", reason: "probe_stale", source: "probe",
+      open_target_tunnels: 0, open_other_tunnels: 2, sequence: 7 }));
+    assert.match(status.querySelector("summary").textContent, /其他目标有隧道/);
+    await act(async () => observeBridge({ state: "unverified", reason: "probe_stale", source: "probe",
+      open_target_tunnels: 0, open_other_tunnels: 0, sequence: 8 }));
+    assert.match(status.querySelector("summary").textContent, /未验证/);
   } finally {
     await act(async () => root.unmount());
     dom.window.close();

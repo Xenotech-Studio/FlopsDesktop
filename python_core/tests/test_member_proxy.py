@@ -241,9 +241,25 @@ def test_route_observations_expire_and_recover_without_inferring_tls_from_payloa
                 proxy._observe(identity, "probe", None, host)
                 recovered = proxy.probe_status("agy")
                 assert recovered["state"] == "available"
+                with monkeypatch.context() as expired:
+                    expired.setattr(member_proxy, "PROBE_FRESHNESS", -1)
+                    live = proxy.terminal_status("agy")
+                    assert (live["state"], live["reason"], live["open_target_tunnels"]) == (
+                        "unverified", "probe_stale", 1)
+                    other_agent = proxy.terminal_status("codex")
+                    assert (other_agent["open_target_tunnels"], other_agent["open_other_tunnels"]) == (0, 1)
+                    separate = MemberProxy(lambda: session, port=0)
+                    try:
+                        assert separate.terminal_status("agy")["open_target_tunnels"] == 0
+                    finally:
+                        separate.close()
                 disconnect.set()
                 assert sock.recv(1) == b""
                 assert proxy.probe_status("agy") == recovered
+                deadline = time.monotonic() + 1
+                while proxy.terminal_status("agy")["open_target_tunnels"] and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert proxy.terminal_status("agy")["open_target_tunnels"] == 0
             with monkeypatch.context() as expired:
                 expired.setattr(member_proxy, "PROBE_FRESHNESS", -1)
                 assert proxy.probe_status("agy")["state"] == "unverified"

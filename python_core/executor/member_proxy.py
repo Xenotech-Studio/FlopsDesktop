@@ -239,6 +239,7 @@ class MemberProxy:
         self._observed_identity = None
         self._observations = {}
         self._clients = set()
+        self._open_business_tunnels = {}
         self._limit = threading.BoundedSemaphore(32)
         self._stop = threading.Event()
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -337,11 +338,30 @@ class MemberProxy:
     def probe_status(self, agent):
         identity = _session_key(self._session_loader())
         with self._lock:
-            if not self.listening:
-                return self._status("unavailable", "listener_unavailable")
-            if identity is None:
-                return self._status("unavailable", "session_changed")
-            return self._observed_status(PROBE_TARGETS[agent], identity) or self._status("unverified", "not_checked")
+            return self._status_for_identity(agent, identity)
+
+    def _status_for_identity(self, agent, identity):
+        if not self.listening:
+            return self._status("unavailable", "listener_unavailable")
+        if identity is None:
+            return self._status("unavailable", "session_changed")
+        return self._observed_status(PROBE_TARGETS[agent], identity) or self._status("unverified", "not_checked")
+
+    def terminal_status(self, agent):
+        identity = _session_key(self._session_loader())
+        with self._lock:
+            status = self._status_for_identity(agent, identity)
+            if identity is None or status["reason"] in ("listener_unavailable", "session_changed"):
+                return status
+            known = other = 0
+            for tunnel_identity, host in self._open_business_tunnels.values():
+                if tunnel_identity != identity:
+                    continue
+                if host in PROBE_TARGETS[agent]:
+                    known += 1
+                else:
+                    other += 1
+            return {**status, "open_target_tunnels": known, "open_other_tunnels": other}
 
     def verify_egress(self, agent, *, deadline=None, fresh=False, authorize_cached=False, expected_identity=None):
         if deadline is None:
@@ -592,6 +612,9 @@ class MemberProxy:
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             success = True
             if not internal_probe:
+                with self._lock:
+                    if not self._stop.is_set():
+                        self._open_business_tunnels[client] = (identity, host.lower())
                 self._observe(identity, "relay_ready", None, host, route_started)
                 if trace is not None:
                     trace.record(TerminalEvent.TUNNEL_READY)
@@ -691,6 +714,7 @@ class MemberProxy:
             client.close()
             with self._lock:
                 self._clients.discard(client)
+                self._open_business_tunnels.pop(client, None)
             self._limit.release()
             if trace is not None and success:
                 trace.record(TerminalEvent.TUNNEL_CLOSED)

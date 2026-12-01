@@ -59,7 +59,7 @@ def test_login_launch_policy_and_interaction(tmp_path, monkeypatch, mode):
     bridge_status = {"state": "available", "reason": "probe_passed", "checked_at": 123}
     if mode == "member":
         denied = {"state": "unavailable", "reason": "probe_timeout", "checked_at": 122}
-        listener = SimpleNamespace(probe_status=lambda _agent: bridge_status)
+        listener = SimpleNamespace(terminal_status=lambda _agent: bridge_status)
 
         def verify(_agent, policy):
             assert policy.mode == "member"
@@ -154,7 +154,7 @@ def test_managed_agent_terminal_pty(tmp_path, monkeypatch, short_control_home, a
             bridge_calls.append(key)
             return {"state": "available"}
 
-        monkeypatch.setattr(service, "verify_launch", lambda *_: SimpleNamespace(probe_status=probe))
+        monkeypatch.setattr(service, "verify_launch", lambda *_: SimpleNamespace(terminal_status=probe))
     proxy = "http://127.0.0.1:19854"
     config = service.settings.read(agent)
     if mode != "legacy":

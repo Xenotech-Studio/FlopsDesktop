@@ -45,8 +45,13 @@ const bridgeReasons = {
 function BridgeStatus({ status, name }) {
   const checkedAt = Number.isFinite(status.checked_at) ? new Date(status.checked_at * 1000).toLocaleString() : null;
   const source = { probe: "TLS 预检", tunnel: "Core 隧道观测", relay_ready: "桥接 CONNECT", local: "Core 本机检查" }[status.source];
+  const hasTargetTunnel = status.open_target_tunnels > 0;
+  const hasOtherTunnel = status.open_other_tunnels > 0;
   const label = status.state === "unavailable" && ["probe", "tunnel"].includes(status.source)
-    ? "近期连接失败" : bridgeLabels[status.state] || bridgeLabels.unverified;
+    ? "近期连接失败"
+    : status.state === "unverified" && hasTargetTunnel ? "有已建立隧道"
+    : status.state === "unverified" && hasOtherTunnel ? "其他目标有隧道"
+    : bridgeLabels[status.state] || bridgeLabels.unverified;
   return <details className="agy-bridge-status">
     <summary aria-live="polite">会员桥接 · {label}</summary>
     <div className="agy-bridge-details">
@@ -55,6 +60,12 @@ function BridgeStatus({ status, name }) {
       {source && <p>来源 · {source}</p>}
       <p>检查或观测时间 {checkedAt || "—"}</p>
       {status.target && <p>最近观测目标 {status.target}</p>}
+      {Number.isInteger(status.open_target_tunnels) && <p>
+        此监听已建立隧道 · 预检目标 {status.open_target_tunnels} 条 · 其他目标 {status.open_other_tunnels} 条
+      </p>}
+      {(hasTargetTunnel || hasOtherTunnel) && <p>
+        隧道数是 Core 监听观测，无法确认属于此终端、仍在传输或目标 TLS 仍可达。
+      </p>}
       <p>检查 {name === "AGY" ? "AGY 的 Google Cloud Code 入口" : `${name} 的业务入口`}。TLS 可达性不代表 {name} 已授权或模型可用。</p>
     </div>
   </details>;

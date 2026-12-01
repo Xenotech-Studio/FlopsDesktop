@@ -152,7 +152,7 @@ macOS 通过 `~/.flops-desktop/coding-agents/control.sock` 提供同 OS 用户�
 
 等待探测锁、连接、CONNECT 与 TLS 使用同一个 8 秒单调截止时间。备用入口使用剩余预算，超时关闭探测 socket；已经发出 WSS hello 的本地转发在探测端取消后及时关闭。未到这一阶段的账号查询和 WSS 建连继续受桥自身超时约束。Core 按监听、登录上下文和目标保存结果，10 秒内可复用。不同目标的结果分别记录。成功超过 120 秒、失败超过 180 秒后回到「未验证」，历史原因和时间仍可查看。已授权的 CONNECT 可更新对应目标的恢复观测，但不会生成或续期 TLS 证明。旧连接迟到的结果不会盖过同一目标的新观测。异常仅结束对应隧道，桥不重连或重放请求。
 
-显式会员档位在终端关闭按钮旁显示状态。现有终端交换携带脱敏 `bridge` 元数据，可含 `state`、`reason`、`checked_at`、`target`、`source`、`observed_reason` 与单调递增的 `sequence`。目标仅从内置列表取值，原因是固定码。状态更新仅读本地观察，不分析终端内容，也不额外发起 TLS 探测。独立探测、启动预检、终端输入输出仍各走已有入口。
+显式会员档位在终端关闭按钮旁显示状态。现有终端交换携带脱敏 `bridge` 元数据，可含 `state`、`reason`、`checked_at`、`target`、`source`、`observed_reason` 与单调递增的 `sequence`。目标仅从内置列表取值，原因是固定码。状态更新仅读本地观察，不分析终端内容，也不额外发起 TLS 探测。`open_target_tunnels` 与 `open_other_tunnels` 按当前登录身份和终端所用监听统计已建立且尚未关闭的业务 CONNECT，以前者匹配该 agent 的预检目标。探针不计入，其他监听不计入。若 TLS 证据已过期，界面仍可显示隧道观测，但不把它当成目标 TLS、当前传输或终端归属的证明。独立探测、启动预检、终端输入输出仍各走已有入口。
 
 `{"op":"coding_agents.diagnostic_summary"}` 通过同一本机权限边界返回脱敏事件，不交换终端数据、不续租或发起网络请求。Core 在数据目录的 `coding-agent-diagnostics` 保留有界本机记录，分别记录终端启动、预检、退出，以及各业务隧道的授权、CONNECT 和关闭结果。记录仅含固定分类、时间、序列、可用时的退出码和随机短编号。终端用 16 位十六进制编号，业务隧道用 32 位随机 `attempt_id`，随已有 WSS 握手发给支持关联的后端。共享监听的隧道没有终端归属，Core TLS 探针不进入业务隧道记录。每次内部 CONNECT 为该候选生成独立的 32 位十六进制 `attempt_id`，沿用 WSS v1 的可选字段。探针诊断在预检后异步落盘，摘要的 `probe_events` 最多返回 48 条，仅含关联号、候选序号（从 1 起算）、阶段（`relay_ready` 或 `target_tls`）、固定结果和阶段耗时。CONNECT 失败时没有 TLS 阶段。目标 TLS 失败固定分类为 `tls_certificate_failed`（证书校验）、`tls_eof`（TLS 提前关闭）、`tls_timeout`（超时）和 `tls_io_failed`（其他 TLS 或 I/O 错误）。诊断不记录异常文本，既有预检判定规则保持不变。本地与服务端证据以关联号配对，采集先后不作为关联依据。支持关联字段的服务端才可跨端查该编号，旧服务端仍可转发。`account_status_failed` 指 Flops 会员资格或服务状态读取失败，不能据此判断 Codex 客户端的 `account/read` 调用。读取最多返回 64 条终端事件和 128 条隧道事件，磁盘记录有各自的条数上限。新 Core 只能记录启用后的事件。
 
