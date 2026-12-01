@@ -152,13 +152,16 @@ export default function TaskEventCard({
   // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。
   const isExternalWait = kind === 'external_wait';
   const agentId = ev.notification_agent_id;
-  const receiptRevoked = revokeState === 'revoked' || revokeState === 'ended';
+  const receiptRevoked = revokeState === 'revoked' || revokeState === 'ended' ||
+    ev.protected_run_status === 'authorization_failed';
   const sealed = isExternalWait && !conversationLocked && !(agentId && receiptRevoked) && conversationId &&
     ev.notification_conversation_id === conversationId &&
     (agentId ? boundAgentId === agentId && ev.notification_agent_ciphertext : ev.notification_ciphertext);
   const [opened, setOpened] = useState(null);
+  const [runFeedback, setRunFeedback] = useState(null);
   useEffect(() => {
     setOpened(null);
+    setRunFeedback(null);
     if (!sealed) return undefined;
     let current = true;
     const { origin, phase, notification_binding_id: id } = ev;
@@ -178,8 +181,9 @@ export default function TaskEventCard({
           const result = await window.flopsCore?.openAgentWaitNotification?.(payload);
           if (!current) return;
           advanced = true;
+          setRunFeedback({ sealed, state: result?.runState });
           display(result);
-          if (result?.summaryPending) timer = setTimeout(openAgent, 1800);
+          if (result?.summaryPending || result?.runState === 'running') timer = setTimeout(openAgent, 1800);
         } catch (_) {
           if (current) timer = setTimeout(openAgent, 1800);
         }
@@ -206,6 +210,16 @@ export default function TaskEventCard({
   const decrypted = sealed && opened?.sealed === sealed && opened.conversationId === conversationId && opened.agentId === agentId &&
     opened.origin === ev.origin && opened.phase === ev.phase && opened.id === ev.notification_binding_id ? opened.value : null;
   const protectedSummary = decrypted && opened?.summary;
+  const protectedReceipt = isExternalWait && agentId && ev.notification_agent_ciphertext;
+  const runState = protectedReceipt && (conversationLocked ? 'needs_unlock'
+    : receiptRevoked || (boundAgentId != null && boundAgentId !== agentId) ? 'authorization_failed'
+    : (sealed && runFeedback?.sealed === sealed && runFeedback.state) || ev.protected_run_status);
+  const runStatus = {
+    needs_unlock: '解锁后可运行 Agent',
+    authorization_failed: 'Agent 授权已失效，请重新授权',
+    execution_failed: 'Agent 执行失败',
+    stopped: 'Agent 已停止',
+  }[runState];
   const notification = (ev.notification_ciphertext || ev.notification_agent_ciphertext) ? decrypted :
     isExternalWait && ev.notification && typeof ev.notification === 'object' ? ev.notification : null;
   const notificationTitle = typeof notification?.title === 'string' ? notification.title : '';
@@ -430,6 +444,7 @@ export default function TaskEventCard({
       {isCloudAgent && <span className="tool-card-cloud-agent" style={{display:"inline-flex",alignItems:"center",gap:4,whiteSpace:"nowrap"}}><Cloud size={12} aria-hidden="true" />云端 Agent</span>}
       <span className="task-event-desc">{desc}</span>
       <span className="task-event-status">{summary}</span>
+      {runStatus && <span className="task-event-status" role="status">{runStatus}</span>}
       {hasHeadButtons ? null : headCaret}
     </button>
   );

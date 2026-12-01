@@ -29,6 +29,8 @@ def test_protected_wait_notification_uses_current_bound_agent(phase):
     }
     service = RuntimeService.__new__(RuntimeService)
     service._load_session_or_raise = Mock(return_value=session)
+    service.store = Mock()
+    service.store.load.return_value = session
     service.client_remote = Mock()
     service.client_remote.get_conversation_meta.return_value = meta
     service.client_remote.advance_protected_wait.return_value = {"state": "empty"}
@@ -41,14 +43,18 @@ def test_protected_wait_notification_uses_current_bound_agent(phase):
     assert submitted["wait_id"] == wait_id
     assert submitted["receipt_key"] != agent_key
     assert len(submitted["receipt_key"]) == 32
-    assert service.protected_wait_notification({**request, "id": "other"}, seal=False) == {}
-    assert service.protected_wait_notification({**request, "origin": "https://other.test"}, seal=False) == {}
+    assert service.protected_wait_notification({**request, "id": "other"}, seal=False) == {"runState": "authorization_failed"}
+    assert service.protected_wait_notification({**request, "origin": "https://other.test"}, seal=False) == {"runState": "authorization_failed"}
     for status in (429, 500):
         service.client_remote.advance_protected_wait.side_effect = RuntimeErrorResponse(status, "synthetic")
         assert service.protected_wait_notification(request, seal=False) == {
             "notification": {"title": notification["title"]}, "summaryPending": True,
         }
+    service.client_remote.advance_protected_wait.side_effect = RuntimeErrorResponse(404, "synthetic")
+    assert service.protected_wait_notification(request, seal=False) == {"runState": "authorization_failed"}
     service.client_remote.advance_protected_wait.side_effect = None
+    service.client_remote.advance_protected_wait.return_value = {"state": "execution_failed"}
+    assert service.protected_wait_notification(request, seal=False)["runState"] == "execution_failed"
     meta["bound_agent_id"] = "replacement"
     assert service.protected_wait_notification(request, seal=False) == {}
     assert service.protected_wait_notification({**binding, "notification": notification}, seal=True) == {}
@@ -57,5 +63,5 @@ def test_protected_wait_notification_uses_current_bound_agent(phase):
     assert service.protected_wait_notification({**binding, "notification": notification}, seal=True) == {}
     del meta["locked_reason"]
     session.k_user_base64 = None
-    assert service.protected_wait_notification(request, seal=False) == {"summaryPending": True}
+    assert service.protected_wait_notification(request, seal=False) == {"summaryPending": True, "runState": "needs_unlock"}
     assert service.protected_wait_notification({**binding, "notification": notification}, seal=True) == {}

@@ -135,7 +135,7 @@ app.whenReady().then(async () => {
   }
   stage('bundle'); await bundle(); stage('bundled');
   fs.writeFileSync(path.join(temp, 'index.html'), '<meta charset="utf-8"><div id="root"></div><script src="fixture.js"></script>');
-  main = new BrowserWindow({ show: false, width: 1000, height: 800, webPreferences: { preload: path.join(root, 'bridge/preload.js'), sandbox: true, contextIsolation: true } });
+  main = new BrowserWindow({ show: true, width: 1000, height: 800, webPreferences: { preload: path.join(root, 'bridge/preload.js'), sandbox: true, contextIsolation: true } });
   main.webContents.on('console-message', event => { if (event.level === 'error') console.error('RENDERER', event.message); });
   browser.configure({ getMainWindow: () => main, app, appRoot: root });
   browser.registerIpcHandlers(ipcMain);
@@ -317,6 +317,11 @@ app.whenReady().then(async () => {
           card => card.textContent.includes(${JSON.stringify(title)}))`), phase + ' visible in the open conversation');
         fs.writeFileSync(path.join(temp, phase + '.title-shown'), '');
         await until(() => fs.existsSync(path.join(temp, phase + '.started')), phase + ' reached the model');
+        await until(() => host('!!document.querySelector("button.send-button.is-stop:not([disabled])")'),
+          phase + ' interrupt control while streaming');
+        await until(() => host(`[...document.querySelectorAll('.bubble-role')].some(role =>
+          role.textContent.includes('(thinking)'))`), phase + ' reasoning stream visible');
+        fs.writeFileSync(path.join(temp, phase + '.allow-reply'), '');
         await until(() => host(`window.__fixture.inboxTrace.some(event =>
           event.type === 'conversation_run' && /^[a-f0-9]{32}$/.test(event.runId) && event.running)`), 'protected run start received');
         const reply = `[...document.querySelectorAll('.assistant-bubble')].filter(bubble =>
@@ -329,7 +334,10 @@ app.whenReady().then(async () => {
           phase + ' standard regenerate action');
         assert.equal(await host(`[...document.querySelectorAll('.bubble-role')].some(role => role.textContent.includes('(thinking)'))`), false);
         if (phase === 'registered') {
-          const timing = await host(`({ ...window.__waitTrace, inbox: window.__fixture.inboxTrace[0]?.time })`);
+          const timing = await until(() => host(`(() => {
+            const t = { ...window.__waitTrace, inbox: window.__fixture.inboxTrace[0]?.time };
+            return ['click', 'handler', 'inbox', 'dom', 'frame', 'title'].every(key => Number.isFinite(t[key])) ? t : null;
+          })()`), 'registration first-frame timing');
           for (const key of ['click', 'handler', 'inbox', 'dom', 'frame', 'title']) assert.ok(Number.isFinite(timing[key]), key);
           console.log('WAIT TIMING ' + JSON.stringify({ requestId: receipt.requestId, waitId: receipt.waitId, ...timing }));
         }
@@ -369,6 +377,7 @@ app.whenReady().then(async () => {
         main.webContents.reload();
         await loaded;
         await until(() => host('document.querySelectorAll(".task-event-head").length === 2'), 'keyless history restored');
+        await until(() => host('document.body.textContent.includes("解锁后可运行 Agent")'), 'keyless receipt explains how to proceed');
         assert.equal(await host(replies + '.length'), 0);
         assert.equal(await host(`document.body.textContent.includes(${JSON.stringify(registration)})`), false);
         assert.equal(await host(`document.body.textContent.includes(${JSON.stringify(completion)})`), false);
@@ -407,6 +416,29 @@ app.whenReady().then(async () => {
         return reply && reply._msg_id !== before._msg_id && reply.content_ciphertext ? reply : null;
       }, 'standard regenerate persisted a new protected reply for the same canonical receipt');
       assert.notEqual(after.run_id, before.run_id);
+
+      await host(`window.__fixture.setTarget({id:${JSON.stringify(wid)},active:true}); 1`);
+      await press({ mode: 'frontend', requestId: 'failed-projection',
+        notification: { title: 'synthetic-failed-receipt', agentText: 'synthetic-failed-receipt' } });
+      await card();
+      await click('允许等待并写回执');
+      const failed = await answer();
+      assert.equal(failed.success, true);
+      await until(() => host('document.body.textContent.includes("Agent 执行失败")'), 'projection failure visible in receipt');
+      await until(async () => {
+        const meta = await fetch(`${base}/api/conversations/${encodeURIComponent(conv)}/meta`,
+          { headers: { Authorization: `Bearer ${accessToken}` } }).then(r => r.json());
+        return !meta.active_chat_v2_run_id;
+      }, 'failed projection released active pointer');
+      const revoke = await fetch(`${base}/api/cobrowser/waits/${failed.waitId}/revoke`, {
+        method: 'POST', headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      assert.equal(revoke.status, 200);
+      await until(() => host('document.body.textContent.includes("Agent 授权已失效，请重新授权")'),
+        'revoked receipt shows authorization failure');
+
+
+
     }
     console.log('PASS real Electron displayed protected registration and completion from isolated server history');
     app.quit();

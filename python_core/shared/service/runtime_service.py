@@ -3721,7 +3721,7 @@ class RuntimeService:
             return {}
         session = self._load_session_or_raise()
         if not session.k_user_base64:
-            return {} if seal else {"summaryPending": True}
+            return {} if seal else {"summaryPending": True, "runState": "needs_unlock"}
         try:
             meta = self.client_remote.get_conversation_meta(
                 base_url=session.server_base_url, access_token=session.access_token,
@@ -3758,7 +3758,10 @@ class RuntimeService:
                 envelope = json.loads(_aes_gcm_decrypt(raw_ciphertext, key))
             except RuntimeErrorResponse:
                 scoped = False
-                envelope = json.loads(_aes_gcm_decrypt(raw_ciphertext, legacy_key))
+                try:
+                    envelope = json.loads(_aes_gcm_decrypt(raw_ciphertext, legacy_key))
+                except RuntimeErrorResponse:
+                    return {"runState": "authorization_failed"} if self.store.load() == session else {}
             if not isinstance(envelope, dict) or any(envelope.get(field) != value for field, value in binding.items()):
                 return {}
             notification = envelope.get("notification")
@@ -3794,9 +3797,17 @@ class RuntimeService:
                             result["summary"] = opened["summary"][:1500]
                 elif scoped and response.get("state") in ("waiting_for_key", "pending"):
                     result["summaryPending"] = True
+                    if response.get("state") == "waiting_for_key":
+                        result["runState"] = "needs_unlock"
+                elif response.get("state") in ("execution_failed", "stopped"):
+                    result["runState"] = response["state"]
+                elif response.get("state") == "accepted" and response.get("run_status") == "running":
+                    result["runState"] = "running"
             except RuntimeErrorResponse as exc:
                 if notification_only:
                     return {}
+                if exc.status_code in (403, 404):
+                    return {"runState": "authorization_failed"} if self.store.load() == session else {}
                 if exc.status_code != 409 and not (scoped and (exc.status_code == 429 or exc.status_code >= 500)):
                     return {}
                 result["summaryPending"] = scoped
