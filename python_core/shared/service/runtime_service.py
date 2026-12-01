@@ -5792,7 +5792,7 @@ class RuntimeService:
         proc = None
         reader = None
         try:
-            policy, managed_command = self._coding_command(kind, str(cwd_path), command, verify=False)
+            policy, managed_command = self._coding_command(kind, str(cwd_path), command, verify=kind == "cursor")
             env = _claude_agent_env() if kind == "claude" else dict(os.environ)
             if policy and policy.windows_no_profile:
                 managed_command += " '--windows-member-proxy'"
@@ -6379,7 +6379,8 @@ class RuntimeService:
             prompt=prompt,
         )
         log_command = shell_cmd
-        _, shell_cmd = self._coding_command("cursor", str(cwd_path), shell_cmd)
+        policy, shell_cmd = self._coding_command("cursor", str(cwd_path), shell_cmd)
+        shell_options = policy.shell_options() if policy else {}
         if resume_session_id:
             self._mark_agent_session_running("cursor", resume_session_id)
         # 异步档（服务端 track=notify/none → background=true）：交给 bg_task_registry 托管，立即返回
@@ -6397,6 +6398,7 @@ class RuntimeService:
                 resume_session_id=resume_session_id,
                 task_context=task_context,
                 task_id=task_id,
+                **shell_options,
             )
         proc: Optional[Any] = None
         result_holder: Dict[str, str] = {}
@@ -6493,6 +6495,7 @@ class RuntimeService:
                 stop_event=stop_reader,
                 # Cursor stream-json 为 UTF-8；中文 Windows 上 preferred_pipe_decode_encoding 常为 GBK，会乱码
                 pipe_encoding="utf-8",
+                **shell_options,
             )
             with self._active_process_lock:
                 if task_id:

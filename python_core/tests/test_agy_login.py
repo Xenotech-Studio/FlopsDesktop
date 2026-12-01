@@ -118,7 +118,7 @@ def short_control_home(monkeypatch):
 @macos_only
 @pytest.mark.parametrize(("agent", "mode"), [
     ("codex", "legacy"), ("codex", "member"), ("claude", "direct"),
-    ("claude", "member"), ("cursor", "local"), ("agy", "local"),
+    ("claude", "member"), ("cursor", "local"), ("cursor", "member"), ("agy", "local"),
 ])
 def test_managed_agent_terminal_pty(tmp_path, monkeypatch, short_control_home, agent, mode):
     from python_cli.ports_cli import call

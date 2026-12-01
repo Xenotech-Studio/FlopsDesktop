@@ -29,7 +29,7 @@ def isolated(tmp_path, monkeypatch):
     settings = AgentProxySettings(home, managed_claude_dir=home / "managed")
     service = coding_agents.CodingAgents(lambda: ["executor.codex.agent"], lambda: None)
     service.settings = settings
-    for agent in ("agy", "claude", "codex"):
+    for agent in ("agy", "claude", "codex", "cursor"):
         monkeypatch.setitem(coding_agents.PROBES, agent, (pytest.fail, lambda: None))
     return service, home
 
@@ -112,7 +112,7 @@ def test_windows_agy_capability_and_other_agents(isolated, monkeypatch):
     assert config["supported_modes"] == ["member", "local", "direct"]
     assert config["bridge_enforcement"] == "process_proxy"
     assert config["proxy_url"] == "http://fixture.invalid"
-    for agent, reason in (("codex", "cli_missing"), ("claude", "cli_missing"), ("cursor", "platform")):
+    for agent, reason in (("codex", "cli_missing"), ("claude", "cli_missing"), ("cursor", "cli_missing")):
         monkeypatch.setitem(coding_agents.PROBES, agent, (pytest.fail, lambda: None))
         config = service.get_config(agent)
         assert config["supported_modes"] == ["local", "direct"]
@@ -124,7 +124,7 @@ def test_windows_agy_capability_and_other_agents(isolated, monkeypatch):
 
 
 
-@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("agent", ["claude", "codex", "cursor"])
 def test_windows_member_policy_is_bound_to_selected_route_and_account(isolated, monkeypatch, agent):
     service, home = isolated
     monkeypatch.setattr(sys, "platform", "win32")
@@ -138,7 +138,7 @@ def test_windows_member_policy_is_bound_to_selected_route_and_account(isolated, 
 
     def version(argv, **kwargs):
         assert argv == [str(exe), "--version"] and kwargs["stdin"] == subprocess.DEVNULL
-        outputs = {"claude": "2.1.285 (Claude Code)", "codex": "codex-cli 0.169.0"}
+        outputs = {"claude": "2.1.285 (Claude Code)", "codex": "codex-cli 0.169.0", "cursor": "2026.10.01-e373342"}
         return SimpleNamespace(stdout=outputs[agent], returncode=0)
 
     monkeypatch.setattr(coding_agents.subprocess, "run", version)
@@ -157,8 +157,11 @@ def test_windows_member_policy_is_bound_to_selected_route_and_account(isolated, 
     monkeypatch.setattr(coding_agents, "MemberProxy", proxy)
     snapshot = service.settings.read(agent)
     snapshot.path.parent.mkdir()
-    original = (b'{\r\n  "env": {"ANTHROPIC_MODEL": "keep"},\r\n  "permissions": {}\r\n}\r\n' if agent == "claude"
-                else b'# keep\r\nOPENAI_MODEL="keep" # inline\r\n')
+    original = {
+        "claude": b'{\r\n  "env": {"ANTHROPIC_MODEL": "keep"},\r\n  "permissions": {}\r\n}\r\n',
+        "codex": b'# keep\r\nOPENAI_MODEL="keep" # inline\r\n',
+        "cursor": b'{"future":{"keep":true}}\r\n',
+    }[agent]
     snapshot.path.write_bytes(original)
     config = service.get_config(agent)
     assert config["supported_modes"] == ["member", "local", "direct"]
@@ -182,8 +185,10 @@ def test_windows_member_policy_is_bound_to_selected_route_and_account(isolated, 
     assert b"HTTP_PROXY" not in saved_bytes and b"127.0.0.1" not in saved_bytes
     if agent == "claude":
         assert saved_bytes.replace(b', "FLOPS_CODING_AGENT_PROXY_MODE": "member"', b'') == original
-    else:
+    elif agent == "codex":
         assert saved_bytes.startswith(original) and saved_bytes.endswith(b"=member\r\n")
+    else:
+        assert json.loads(saved_bytes) == {"version": 1, "mode": "member", "future": {"keep": True}}
 
     def launch():
         return service.settings.launch(agent, home, service.bridge)
@@ -196,6 +201,8 @@ def test_windows_member_policy_is_bound_to_selected_route_and_account(isolated, 
     assert not {"hTtPs_PrOxY", "nO_pRoXy", "ALL_PROXY"} & env.keys()
     assert "Remove-Item Env:NO_PROXY" in policy.command("& cli")
     assert "sandbox-exec" not in policy.command("& cli")
+    if agent == "cursor":
+        assert env["NODE_USE_ENV_PROXY"] == "1"
 
     listeners[0].listening = False
     with pytest.raises(AgentConfigError, match="listener is unavailable"):
@@ -233,7 +240,7 @@ def test_windows_member_detects_native_override_before_bridge(isolated, monkeypa
     assert path.read_text() == native_override
 
 
-@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("agent", ["claude", "codex", "cursor"])
 @pytest.mark.parametrize("background", [False, True])
 def test_windows_member_route_reaches_agent_launcher(isolated, monkeypatch, agent, background):
     from python_core.shared.service import runtime_service
@@ -253,6 +260,7 @@ def test_windows_member_route_reaches_agent_launcher(isolated, monkeypatch, agen
     exe = str(home / f"{agent}.exe")
     monkeypatch.setattr(runtime_service.claude_cli, "resolve_claude_cli", lambda: exe)
     monkeypatch.setattr(runtime_service.codex_cli, "resolve_codex_cli", lambda: (exe, ["exec"]))
+    monkeypatch.setattr(runtime_service.cursor_cli, "resolve_cursor_agent_cli", lambda: (exe, []))
 
     class ReachedLauncher(BaseException):
         pass
@@ -265,12 +273,57 @@ def test_windows_member_route_reaches_agent_launcher(isolated, monkeypatch, agen
         if agent == "codex":
             assert command.index("respect_system_proxy=false") < command.index("'exec'")
             assert command.index("system_proxy_fallback=false") < command.index("'exec'")
+        if agent == "cursor":
+            assert "$env:NODE_USE_ENV_PROXY = '1'" in command
+            assert "'--resume'" in command and "'cursor-fixture-session'" in command
         raise ReachedLauncher
 
     monkeypatch.setattr(runtime, "_run_agent_background", lambda shell_cmd, **kw: inspect(shell_cmd, **kw))
     monkeypatch.setattr(runtime_service, "run_via_user_shell", lambda cmd, _cwd, **kw: inspect(cmd, **kw))
+    payload = {"prompt": "fixture", "background": background}
+    if agent == "cursor":
+        payload["resume_session_id"] = "cursor-fixture-session"
     with pytest.raises(ReachedLauncher):
-        getattr(runtime, f"run_{agent}_agent")({"prompt": "fixture", "background": background})
+        getattr(runtime, f"run_{agent}_agent")(payload)
+
+
+def test_cursor_catalog_checks_bridge_and_passes_no_profile_to_vendor_helper(isolated, monkeypatch):
+    import json
+    from python_core.executor import cli_models
+    from python_core.shared.service import runtime_service
+    from python_core.shared.storage import AppConfigStore, SessionStore
+
+    service, home = isolated
+    monkeypatch.setattr(sys, "platform", "win32")
+    runtime = runtime_service.RuntimeService(SessionStore(home / "session.json"), AppConfigStore(home / "config.json"))
+    runtime.coding_agents = service
+    monkeypatch.setattr(runtime, "_resolve_subagent_cwd", lambda _: home)
+    monkeypatch.setattr(runtime_service.cursor_cli, "resolve_cursor_agent_cli", lambda: ("cursor-agent.cmd", []))
+    monkeypatch.setattr(service, "bridge", lambda _: 18042)
+    service.settings.save("cursor", "member", None, service.settings.read("cursor").revision)
+    checks = []
+    monkeypatch.setattr(service, "verify_launch", lambda agent, policy: checks.append((agent, policy.mode)))
+
+    def shell(command, _cwd, **options):
+        assert checks == [("cursor", "member")]
+        assert options["windows_no_profile"]
+        assert command.endswith("'--windows-member-proxy'")
+        assert "$env:HTTPS_PROXY = 'http://127.0.0.1:18042'" in command
+        assert "$env:NODE_USE_ENV_PROXY = '1'" in command
+        output = cli_models.SENTINEL + json.dumps({"status": "ok", "models": [{"id": "fixture"}]})
+        reader = SimpleNamespace(start=lambda: options["stream_sender"](output), join=lambda **_: None,
+                                 is_alive=lambda: False)
+        return SimpleNamespace(poll=lambda: 0), reader, {}
+
+    monkeypatch.setattr(runtime_service, "run_via_user_shell", shell)
+    assert runtime.list_subagent_models({"agent_type": "cursor"})["models"] == [{"id": "fixture"}]
+
+    def denied(*_):
+        raise AgentConfigError("bridge_probe_failed", "fixture")
+
+    monkeypatch.setattr(service, "verify_launch", denied)
+    monkeypatch.setattr(runtime_service, "run_via_user_shell", pytest.fail)
+    assert runtime.list_subagent_models({"agent_type": "cursor"})["status"] == "error"
 
 
 def test_windows_core_starts_independent_control_and_runs_shared_installer(isolated, monkeypatch):

@@ -30,6 +30,7 @@ PROBE_TARGETS = {
     "agy": ("daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"),
     "claude": ("api.anthropic.com",),
     "codex": ("chatgpt.com", "api.openai.com"),
+    "cursor": ("api2.cursor.sh", "api5.cursor.sh"),
 }
 BRIDGE_ERRORS = frozenset({
     "membership_required", "invalid_token", "revoked", "quota_exceeded", "service_unavailable", "busy",

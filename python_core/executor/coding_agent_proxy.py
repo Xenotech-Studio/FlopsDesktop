@@ -496,7 +496,7 @@ class AgentProxySettings:
         if mode == "legacy":
             return None
         raw_values = snapshot.proxy_values(HTTP_KEYS)
-        windows_member = sys.platform == "win32" and mode == "member" and agent in ("claude", "codex")
+        windows_member = sys.platform == "win32" and mode == "member" and agent in ("claude", "codex", "cursor")
         if mode == "local":
             if not raw_values or any(value != raw_values[0] for value in raw_values):
                 raise AgentConfigError("proxy_conflict", "HTTP and HTTPS proxy entries differ or are missing.")

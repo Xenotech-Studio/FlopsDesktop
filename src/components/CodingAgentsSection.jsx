@@ -345,6 +345,9 @@ function CodingAgentRow({ api, item }) {
                 (agent === "claude" || agent === "codex") && (
                   <p className="executor-hint-line">Windows 试用功能，仅适用于 Flops 发起的新进程。请使用现有 CLI 账号授权。</p>
               )}
+              {agent === "cursor" && mode === "member" && (
+                <p className="executor-hint-line">Cursor 会员桥接试用，适用于 Flops 新启动的 CLI。浏览器登录使用浏览器自己的网络设置。</p>
+              )}
               {bridgeReason && <p id={`${id}-bridge`} className="executor-hint-line">{bridgeReason}</p>}
               {bridgeEligibilityHint(config.eligibility) && (
                 <p className="executor-hint-line">{bridgeEligibilityHint(config.eligibility)}</p>

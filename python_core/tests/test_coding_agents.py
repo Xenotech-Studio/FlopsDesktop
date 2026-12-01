@@ -630,6 +630,34 @@ def test_codex_bridge_config_reports_safe_version_and_keeps_gate(settings, monke
     assert config["bridge_supported"] == ("member" in config["supported_modes"]) == (reason is None)
 
 
+@pytest.mark.parametrize("platform", ["darwin", "win32", "linux"])
+@pytest.mark.parametrize("version", ["2026.10.01-e373342", "arbitrary-cli 1.2.3"])
+def test_cursor_preview_requires_vendor_build_format_and_supported_platform(settings, monkeypatch, platform, version):
+    if platform == "darwin" and not Path("/usr/bin/sandbox-exec").is_file():
+        pytest.skip("requires macOS sandbox executable")
+    service = coding_agents.CodingAgents(lambda: [], lambda: None)
+    service.settings = settings
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(service, "_eligibility", lambda: ("eligible", True))
+    monkeypatch.setattr(coding_agents, "websocket", object())
+    monkeypatch.setitem(coding_agents.PROBES, "cursor", (pytest.fail, lambda: sys.executable))
+    calls = []
+    def probe(argv, **_):
+        calls.append(argv)
+        return SimpleNamespace(stdout=version + "\n", returncode=0)
+
+    monkeypatch.setattr(coding_agents.subprocess, "run", probe)
+    config = service.get_config("cursor")
+    if platform == "linux":
+        assert not calls and config["bridge_unsupported_reason"] == "platform"
+    elif version.startswith("2026"):
+        assert config["bridge_supported"] and "member" in config["supported_modes"]
+        assert config["cli_version"] == version
+        assert calls[0][-2:] == [sys.executable, "--version"]
+    else:
+        assert config["bridge_unsupported_reason"] == "cli_build" and config["cli_version"] is None
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS AGY sandbox")
 def test_agy_member_bridge_does_not_probe_or_gate_version(settings, monkeypatch):
     service = coding_agents.CodingAgents(lambda: [], lambda: None)

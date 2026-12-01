@@ -64,7 +64,7 @@ PROBES = {
     "cursor": (cursor_cli.cursor_cli_available, lambda: cursor_cli.resolve_cursor_agent_cli()[0]),
 }
 # These Mac builds were observed making vendor CONNECT requests with an
-# isolated HOME and a rejecting local proxy. Cursor only reached auth/bootstrap.
+# isolated HOME and a rejecting local proxy.
 VERIFIED_BRIDGE_VERSIONS = {
     "claude": "2.1.267 (Claude Code)",
     "codex": "codex-cli 0.172.0",
@@ -74,6 +74,11 @@ WINDOWS_BRIDGE_VERSIONS = {
     "claude": "2.1.285 (Claude Code)",
     "codex": "codex-cli 0.169.0",
 }
+
+# Cursor's phased rollout admits dated CLI release builds. The isolated Mac
+# check used 2026.10.01-e373342 with an empty HOME and observed API CONNECTs
+# before authorization. Windows and authenticated model traffic need separate validation.
+CURSOR_PREVIEW_BUILD = re.compile(r"20[0-9]{2}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7,40}")
 
 
 def _identity(session):
@@ -139,9 +144,9 @@ class CodingAgents:
             return (None if PROBES[agent][1]() else "cli_missing"), None
         windows = sys.platform == "win32"
         versions = WINDOWS_BRIDGE_VERSIONS if windows else VERIFIED_BRIDGE_VERSIONS
-        if sys.platform not in MANAGED_PLATFORMS or (windows and agent not in versions):
+        if sys.platform not in MANAGED_PLATFORMS or (windows and agent != "cursor" and agent not in versions):
             return "platform", None
-        if agent != "agy" and agent not in versions:
+        if agent not in ("agy", "cursor") and agent not in versions:
             return "agent_unsupported", None
         if websocket is None:
             return "transport", None
@@ -168,7 +173,9 @@ class CodingAgents:
         except (OSError, UnicodeError, subprocess.TimeoutExpired):
             return "cli_version_unavailable", None
         result = ("cli_version_unavailable", None)
-        if check.returncode == 0 and output:
+        if check.returncode == 0 and output and agent == "cursor":
+            result = (None, output) if CURSOR_PREVIEW_BUILD.fullmatch(output) else ("cli_build", None)
+        elif check.returncode == 0 and output:
             # Keep the full version comparison, but never return raw CLI output.
             match = re.fullmatch(r"(?:codex-cli )?([0-9]{1,6}(?:\.[0-9]{1,6}){2})(?: \(Claude Code\))?", output)
             result = (None if output == versions[agent] else "cli_build",
