@@ -1,0 +1,314 @@
+"""Exercise the public CLI over the real, isolated Core control transport."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from python_cli import coding_cli, flops_cli
+from python_cli.ports_cli import ControlError
+from python_core.executor import bg_task_registry, coding_agents
+from python_core.executor.coding_agent_proxy import AgentProxySettings
+from python_core.executor.running_agent_sessions import current_launch
+from python_core.shared.service.server import _start_coding_agent_control
+
+AGENTS = ("claude", "codex", "cursor", "agy")
+pytestmark = pytest.mark.skipif(sys.platform not in ("darwin", "win32"), reason="Managed coding control platform")
+CLI = [sys.executable, "-m", "python_cli.flops_cli", "coding"]
+
+
+@pytest.fixture
+def core(monkeypatch):
+    # macOS Unix sockets have a short sockaddr_un path limit.
+    with tempfile.TemporaryDirectory(prefix="flc-", dir="/tmp" if sys.platform == "darwin" else None) as folder:
+        home = Path(folder).resolve()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / "claude"))
+        monkeypatch.setenv("CODEX_HOME", str(home / "codex"))
+        monkeypatch.setenv("CURSOR_CONFIG_DIR", str(home / "cursor"))
+        monkeypatch.setattr("python_core.shared.service.server.SESSION_FILE", home / ".flops-desktop" / "session.json")
+        session = SimpleNamespace(user_id="fixture-user", access_token="fixture-token",
+                                  device_id="fixture-device", server_base_url="https://example.invalid")
+        state = [session]
+        monkeypatch.setattr(coding_agents, "member_status", lambda _: (False, True))
+        service = coding_agents.CodingAgents(lambda: [], lambda: state[0])
+        service.settings = AgentProxySettings(home, managed_claude_dir=home / "managed")
+        server = _start_coding_agent_control(SimpleNamespace(coding_agents=service))
+        assert server is not None
+        try:
+            yield service, state, home
+        finally:
+            service.close()
+            server.stop()
+
+
+def cli(*args):
+    return flops_cli.dispatch(flops_cli.build_parser().parse_args(["coding", *args]))
+
+
+def test_proxy_saved_config_round_trip_and_racing_revision(core, capsys):
+    service, _, home = core
+    config = home / "claude" / "settings.json"
+    config.parent.mkdir()
+    config.write_text('{"permissions":{"allow":["fixture"]},"env":{"KEEP":"untouched",'
+                      '"HTTPS_PROXY":"http://private:credential@proxy.invalid"}}', encoding="utf-8")
+    assert cli("proxy", "get", "claude", "--json") == 0
+    serialized = capsys.readouterr().out
+    assert "credential" not in serialized
+    original = json.loads(serialized)["revision"]
+    assert cli("proxy", "set", "claude", "local", "--url", "127.0.0.1:9010", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "proxy_conflict"
+
+    def save(port):
+        try:
+            return coding_cli.call("update_config", agent_id="claude", mode="local", proxy_url=f"127.0.0.1:{port}",
+                                   expected_revision=original, accept_replace_http_proxy_keys=True)["changed"]
+        except ControlError as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(2) as pool:
+        assert set(pool.map(save, (9010, 9011))) == {True, "revision_conflict"}
+    assert cli("proxy", "set", "claude", "direct", "--if-revision", original, "--json") == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "revision_conflict"
+    assert cli("proxy", "set", "claude", "direct", "--replace-http-proxy", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["effective_mode"] == "direct"
+    assert json.loads(config.read_text(encoding="utf-8")) == {
+        "permissions": {"allow": ["fixture"]},
+        "env": {"KEEP": "untouched", "FLOPS_CODING_AGENT_PROXY_MODE": "direct"},
+    }
+    assert service.settings.read("claude").mode == "direct"
+
+
+def test_cli_launch_checks_project_proxy_and_rejects_extra_arguments(core, monkeypatch):
+    service, _, home = core
+    project_config = home / ".claude"
+    project_config.mkdir()
+    (project_config / "settings.json").write_text('{"env":{"HTTPS_PROXY":"http://other.invalid"}}', encoding="utf-8")
+    service.settings.save("claude", "direct", None, service.settings.read("claude").revision)
+    monkeypatch.setitem(coding_agents.PROBES, "claude", (lambda: True, lambda: str(home / "must-not-launch")))
+    monkeypatch.setattr(coding_agents, "AgentTerminal", lambda *_args, **_kwargs: pytest.fail("attempted to launch"))
+    request = {"agent_id": "claude", "login_id": "22222222-2222-2222-2222-222222222222",
+               "cwd": str(home), "cols": 80, "rows": 24}
+    with pytest.raises(ControlError, match="Unexpected terminal request"):
+        coding_cli.call("login_start_cli", **request, argv=["--config=elsewhere"])
+    with pytest.raises(ControlError) as denied:
+        coding_cli.call("login_start_cli", **request)
+    assert denied.value.code == "proxy_conflict"
+
+
+def test_member_revoked_before_spawn(core, monkeypatch, capsys):
+    service, state, home = core
+    eligible = [True]
+    monkeypatch.setattr(coding_agents, "member_status", lambda _: (eligible[0], True))
+    monkeypatch.setattr(service, "_bridge_support", lambda _agent: (None, None))
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda: True, lambda: str(home / "must-not-launch")))
+    monkeypatch.setattr(coding_agents, "AgyLogin", lambda *_args, **_kwargs: pytest.fail("attempted to launch"))
+    monkeypatch.setattr(service, "bridge", lambda agent: (service._require_member(agent), 6789)[1])
+    assert cli("proxy", "check", "agy", "--fresh", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "member_mode_required"
+    assert cli("proxy", "set", "agy", "member", "--json") == 0
+    capsys.readouterr()
+    eligible[0] = False
+    assert cli("proxy", "get", "agy", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["effective_mode"] == "blocked"
+    with pytest.raises(ControlError) as error:
+        coding_cli.call("login_start_cli", agent_id="agy", cwd=str(home), cols=80, rows=24,
+                        login_id="22222222-2222-2222-2222-222222222222")
+    assert error.value.code == "membership_required"
+    assert service.settings.read("agy").mode == "member"
+    state[0] = None
+    assert cli("list", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "not_logged_in"
+
+
+def test_active_scope_interrupt_request_and_terminal_state(core, monkeypatch, capsys):
+    service, state, _ = core
+    registry = bg_task_registry.BgTaskRegistry()
+    monkeypatch.setattr(bg_task_registry, "get_registry", lambda: registry)
+    entered, requested, finish = Event(), Event(), Event()
+    scope = (state[0].server_base_url, state[0].user_id)
+
+    def launch():
+        active = current_launch()
+        active.publish_process(lambda authorized: (authorized() and requested.set()))
+        entered.set()
+        assert finish.wait(10)
+        return {"ok": True}
+
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(service.running_sessions.run, registry, scope, "codex", "fixture-task", False, launch)
+        try:
+            assert entered.wait(5)
+            assert cli("list", "--background", "--json") == 0
+            assert json.loads(capsys.readouterr().out)["sessions"] == []
+            assert cli("list", "--json") == 0
+            row, = json.loads(capsys.readouterr().out)["sessions"]
+            assert row["agent_id"] == "codex" and row["foreground"]
+            assert cli("interrupt", "codex", row["id"], "--json") == 0
+            assert json.loads(capsys.readouterr().out)["status"] == "interrupt_requested"
+            assert requested.is_set()
+            assert coding_cli.call("list_running_cli", agent_id=None)["sessions"]
+        finally:
+            finish.set()
+        assert task.result(5)["ok"]
+    assert coding_cli.call("list_running_cli", agent_id=None)["sessions"] == []
+    with pytest.raises(ControlError) as error:
+        coding_cli.call("interrupt", agent_id="codex", display_id=row["id"])
+    assert error.value.code == "session_not_running"
+    registry.shutdown()
+
+
+def _fake_agent(home, monkeypatch, agent):
+    script = home / "fake_agent.py"
+    script.write_text(
+        "import os, sys, time\n"
+        "print('READY:' + str(os.get_terminal_size().columns) + ':' + os.getcwd(), flush=True)\n"
+        "print('ROUTE:' + os.environ.get('HTTPS_PROXY', ''), flush=True)\n"
+        "try:\n"
+        "    value = input()\n"
+        "    print('INPUT:' + value + ':' + str(os.get_terminal_size().columns), flush=True)\n"
+        "    if value == 'wait':\n"
+        "        time.sleep(20)\n"
+        "except KeyboardInterrupt:\n"
+        "    sys.exit(42)\n"
+        "sys.exit(37)\n", encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        executable = home / "fake-agent.cmd"
+        executable.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\nexit /b %errorlevel%\r\n',
+                              encoding="utf-8")
+    else:
+        script.write_text(f"#!{sys.executable}\n" + script.read_text(encoding="utf-8"), encoding="utf-8")
+        script.chmod(0o700)
+        executable = script
+    monkeypatch.setitem(coding_agents.PROBES, agent, (lambda: True, lambda: str(executable)))
+
+
+def _collect(read, output, expected):
+    deadline = time.monotonic() + 12
+    while expected not in output and time.monotonic() < deadline:
+        chunk = read()
+        if chunk is None:
+            break
+        output.extend(chunk)
+    assert expected in output, output
+
+
+@pytest.mark.parametrize("agent", AGENTS)
+@pytest.mark.parametrize("scenario", ("exit", "switch", pytest.param("ctrl-c", marks=pytest.mark.skipif(
+    sys.platform == "win32", reason="Processed Ctrl-C is a known headless conhost limitation"))))
+def test_native_terminal_through_private_control(core, monkeypatch, agent, scenario):
+    service, state, home = core
+    project = home / "project with spaces"
+    project.mkdir()
+    _fake_agent(home, monkeypatch, agent)
+    cfg = service.settings.read(agent)
+    service.settings.save(agent, "local", "http://127.0.0.1:9012", cfg.revision)
+    argv = [*CLI, "run", agent, "--cwd", str(project)]
+    output = bytearray()
+
+    def interact(read, write, resize):
+        _collect(read, output, b"ROUTE:http://127.0.0.1:9012")
+        assert f"READY:83:{project.resolve()}".encode() in output
+        row, = coding_cli.call("list_running_cli", agent_id=None)["sessions"]
+        assert row["source"] == "terminal" and row["agent_id"] == agent
+        assert not row.get("can_interrupt")
+        if scenario == "switch":
+            state[0] = SimpleNamespace(**{**vars(state[0]), "access_token": "changed"})
+            _collect(read, output, b"session_changed")
+            return
+        resize(91, 31)
+        time.sleep(0.25)
+        if scenario == "ctrl-c":
+            write(b"wait\r")
+            _collect(read, output, b"INPUT:wait:91")
+            write(b"\x03")
+        else:
+            write(b"fixture input\r")
+            _collect(read, output, b"INPUT:fixture input:91")
+
+    expected = {"switch": 1, "ctrl-c": 42, "exit": 37}[scenario]
+    if sys.platform == "win32":
+        from python_core.executor.conpty import ConPTY
+
+        # Launch the real CLI in an outer ConPTY. Its host exit code belongs to
+        # conhost, so capture the CLI exit via a test-only Python driver.
+        receipt = home / "cli-status"
+        driver = home / "driver.py"
+        driver.write_text(
+            "import pathlib, sys\nfrom python_cli.flops_cli import main\n"
+            f"pathlib.Path({str(receipt)!r}).write_text(str(main()))\n", encoding="utf-8",
+        )
+        env = {**os.environ, "PYTHONPATH": str(Path.cwd())}
+        console = ConPTY.spawn([sys.executable, str(driver), *argv[3:]], str(Path.cwd()), env, 83, 27,
+                               require_job=True)
+        try:
+            def read():
+                time.sleep(0.02)
+                try:
+                    return console.read_available(8192)
+                except EOFError:
+                    return None
+
+            interact(read, console.write, console.resize)
+            deadline = time.monotonic() + 8
+            while not receipt.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert int(receipt.read_text()) == expected
+        finally:
+            console.close(force=not receipt.exists())
+    else:
+        import fcntl
+        import pty
+        import select
+        import struct
+        import termios
+
+        master, slave = pty.openpty()
+        before = termios.tcgetattr(slave)
+
+        def resize(cols, rows):
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+        def read():
+            return os.read(master, 8192) if select.select([master], [], [], 0.1)[0] else b""
+
+        resize(83, 27)
+        proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave)
+        try:
+            interact(read, lambda data: os.write(master, data), resize)
+            assert proc.wait(8) == expected
+            after = termios.tcgetattr(slave)
+            # Darwin may set PENDIN in the line discipline on restore.
+            after[3] &= ~termios.PENDIN
+            before[3] &= ~termios.PENDIN
+            assert after == before
+        finally:
+            os.close(master)
+            os.close(slave)
+            if proc.poll() is None:
+                proc.wait(15)
+
+    assert coding_cli.call("list_running_cli", agent_id=None)["sessions"] == []
+
+
+def test_headless_and_unsupported_core(core, monkeypatch, capsys):
+    assert cli("run", "claude") == 1
+    assert "tty_required" in capsys.readouterr().err
+
+    def old_core(*_args, **_kwargs):
+        raise ControlError("unknown_op", "Unknown operation")
+
+    monkeypatch.setattr(coding_cli.ports_cli, "call", old_core)
+    assert cli("list", "claude", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "unsupported_core"

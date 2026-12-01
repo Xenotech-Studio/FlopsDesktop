@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import socket
+import stat
 import struct
 import sys
 import time
@@ -190,6 +191,15 @@ def call(op: str, *, control_namespace: str = "portfwd", **params: Any) -> Any:
         raise ControlError("bad_request", "oversized control request")
     payload = struct.pack(">I", len(body)) + body
     endpoint = control_endpoint(namespace=control_namespace)
+    if sys.platform != "win32" and control_namespace == "coding-agents":
+        path = Path(endpoint)
+        try:
+            directory, socket_info = path.parent.lstat(), path.lstat()
+        except FileNotFoundError:
+            raise ControlEndpointMissing("core_not_running", "Coding control socket does not exist") from None
+        if (not stat.S_ISDIR(directory.st_mode) or not stat.S_ISSOCK(socket_info.st_mode)
+                or any(info.st_uid != os.getuid() or info.st_mode & 0o077 for info in (directory, socket_info))):
+            raise ControlError("control_untrusted", "Coding control socket is not private")
     raw = _win_roundtrip(endpoint, payload) if sys.platform == "win32" else _unix_roundtrip(endpoint, payload)
     reply: Any = json.loads(raw.decode("utf-8"))
     if not isinstance(reply, dict):

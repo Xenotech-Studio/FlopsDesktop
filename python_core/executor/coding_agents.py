@@ -56,7 +56,15 @@ _VERIFY_STAGES = {
 
 
 MANAGED_PLATFORMS = ("darwin", "win32")
-TERMINAL_START_OPS = ("coding_agents.login_start_native", "coding_agents.login_start_agent")
+CLI_TERMINAL_START = "coding_agents.login_start_cli"
+CLI_TERMINAL_EXCHANGE = "coding_agents.login_exchange_cli"
+CLI_TERMINAL_CLOSE = "coding_agents.login_close_cli"
+TERMINAL_START_OPS = ("coding_agents.login_start_native", "coding_agents.login_start_agent", CLI_TERMINAL_START)
+CLI_TERMINAL_FIELDS = {
+    CLI_TERMINAL_START: {"agent_id", "cwd", "cols", "rows"},
+    CLI_TERMINAL_EXCHANGE: {"text", "cols", "rows"},
+    CLI_TERMINAL_CLOSE: set(),
+}
 
 PROBES = {
     "agy": (agy_cli.agy_cli_available, agy_cli.resolve_agy_cli),
@@ -82,6 +90,13 @@ WINDOWS_BRIDGE_VERSIONS = {
 CURSOR_PREVIEW_BUILD = re.compile(r"20[0-9]{2}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7,40}")
 
 
+def _terminal_size(req):
+    cols, rows = req.get("cols"), req.get("rows")
+    if type(cols) is not int or not 2 <= cols <= 500 or type(rows) is not int or not 2 <= rows <= 300:
+        raise AgentConfigError("login_invalid_input", "Invalid terminal size.")
+    return cols, rows
+
+
 def _identity(session):
     return (session.user_id, session.server_base_url) if session and session.access_token else None
 
@@ -102,6 +117,7 @@ class CodingAgents:
         self._agy_login = None
         self._agy_login_bridge = None
         self._terminal_scope = None
+        self._cli_terminal_identity = None
         self._terminal_display = None
         self._terminal_agent = None
         self._agy_bridge_snapshot = {}
@@ -381,8 +397,8 @@ class CodingAgents:
             return None
         return mode
 
-    def _agy_launch(self):
-        policy = self.settings.launch("agy", None, self.bridge)
+    def _agy_launch(self, cwd=None):
+        policy = self.settings.launch("agy", cwd, self.bridge)
         if policy is None:
             try:
                 return agy_child_env(os.environ, member_proxy=self._agy_member_proxy), [], None
@@ -392,16 +408,21 @@ class CodingAgents:
         listener = self.verify_launch("agy", policy)
         return policy.environment(os.environ), prefix, listener
 
-    def _agent_terminal(self, agent, executable, login_id, trace=None):
+    def _agent_terminal(self, agent, executable, login_id, trace=None, *, cwd=None, size=None, authorize=None):
         options = {"diagnostics": trace} if trace is not None else {}
+        if cwd is not None:
+            options.update(cwd=cwd, size=size)
+
         def prechecked(listener):
+            if authorize is not None:
+                authorize()
             if trace is not None:
                 trace.record(TerminalEvent.PRECHECK_PASSED if listener is not None else TerminalEvent.PRECHECK_SKIPPED)
         if agent == "agy":
-            env, prefix, listener = self._agy_launch()
+            env, prefix, listener = self._agy_launch() if cwd is None else self._agy_launch(cwd)
             prechecked(listener)
             return AgyLogin(executable, env, prefix, login_id, **options), listener
-        policy = self.settings.launch(agent, None, self.bridge)
+        policy = self.settings.launch(agent, cwd, self.bridge)
         listener = self.verify_launch(agent, policy)
         env = dict(os.environ)
         if agent == "claude":
@@ -564,14 +585,20 @@ class CodingAgents:
         login_id = req.get("login_id")
         if sys.platform not in MANAGED_PLATFORMS or not isinstance(login_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", login_id):
             raise AgentConfigError("login_unavailable", "Coding agent terminal is unavailable.")
+        cli = op in CLI_TERMINAL_FIELDS
+        if cli and (req.keys() - {"v", "op", "login_id"} - CLI_TERMINAL_FIELDS[op]):
+            raise AgentConfigError("bad_request", "Unexpected terminal request field.")
         with self._login_lock:
             login = self._agy_login
-            if op == "coding_agents.login_close":
-                if login is not None and login.id == login_id:
+            same_terminal = (login is not None and login.id == login_id
+                             and cli == (self._cli_terminal_identity is not None))
+            if op in ("coding_agents.login_close", CLI_TERMINAL_CLOSE):
+                if same_terminal:
                     login.close()
                     self._agy_login = None
                     self._agy_login_bridge = None
                     self._terminal_agent = None
+                    self._cli_terminal_identity = None
                 return {}
             if op in TERMINAL_START_OPS:
                 agent = "agy" if op == "coding_agents.login_start_native" else req.get("agent_id")
@@ -579,11 +606,30 @@ class CodingAgents:
                     raise AgentConfigError("unknown_agent", "Unknown coding agent.")
                 if self._closed:
                     raise AgentConfigError("login_unavailable", "Coding agent terminal is unavailable.")
-                if login is not None and (login.id != login_id or self._terminal_agent != agent) and login.running():
+                if login is not None and (not same_terminal or self._terminal_agent != agent) and login.running():
                     raise AgentConfigError("login_busy", "A coding agent terminal is already running.")
-                if login is not None and login.id == login_id and self._terminal_agent == agent:
+                if same_terminal and self._terminal_agent == agent:
+                    if cli:
+                        self._authorize_cli_terminal(self._cli_terminal_identity)
                     return self._login_bridge_status()
-                terminal_scope = account_scope(self.session_loader())
+                session = self.session_loader()
+                terminal_scope = account_scope(session)
+                identity = _session_key(session) if cli else None
+                options = {}
+                if cli:
+                    if identity is None or terminal_scope is None:
+                        raise AgentConfigError("not_logged_in", "Sign in to start a coding agent terminal.")
+                    cwd = req.get("cwd")
+                    try:
+                        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+                            raise ValueError
+                        cwd = Path(cwd).resolve(strict=True)
+                        if not cwd.is_dir():
+                            raise ValueError
+                    except (OSError, ValueError, RuntimeError):
+                        raise AgentConfigError("invalid_cwd", "The working directory must be accessible to Core.") from None
+                    options.update(cwd=cwd, size=_terminal_size(req),
+                                   authorize=lambda: self._authorize_cli_terminal(identity))
                 trace = self.diagnostics.trace("terminal", agent) if self.diagnostics is not None else None
                 if trace is not None:
                     trace.record(TerminalEvent.START)
@@ -596,8 +642,16 @@ class CodingAgents:
                     if trace is not None:
                         trace.record(TerminalEvent.PRECHECK_STARTED)
                     args = (agent, executable, login_id)
-                    self._agy_login, listener = (self._agent_terminal(*args) if trace is None
-                                                else self._agent_terminal(*args, trace=trace))
+                    if trace is not None:
+                        options["trace"] = trace
+                    terminal, listener = self._agent_terminal(*args, **options)
+                    if cli:
+                        try:
+                            self._authorize_cli_terminal(identity)
+                        except AgentConfigError:
+                            terminal.close()
+                            raise
+                    self._agy_login = terminal
                 except BridgeProbeError as exc:
                     if trace is not None:
                         trace.record({
@@ -622,25 +676,46 @@ class CodingAgents:
                         trace.record(TerminalEvent.SPAWN_FAILED)
                     raise AgentConfigError("login_terminal_unavailable", "Cannot start the coding agent terminal.") from None
                 self._terminal_agent = agent
+                self._cli_terminal_identity = identity
                 self._terminal_scope = terminal_scope if account_scope(self.session_loader()) == terminal_scope else None
                 self._terminal_display = {"id": uuid.uuid4().hex, "source": "terminal",
                                           "state": "open", "started_at": time.time()}
                 self._agy_login_bridge = listener
                 self._agy_bridge_next_read = 0.0
                 return self._login_bridge_status()
-            if login is None or login.id != login_id:
+            if not same_terminal:
                 raise AgentConfigError("login_unavailable", "Coding agent terminal session has ended.")
+            if cli:
+                try:
+                    self._authorize_cli_terminal(self._cli_terminal_identity)
+                except AgentConfigError:
+                    login.close()
+                    raise
             text = req.get("text", "")
-            cols, rows = req.get("cols"), req.get("rows")
-            if (not isinstance(text, str) or len(text) > 10924
-                    or type(cols) is not int or not 2 <= cols <= 500
-                    or type(rows) is not int or not 2 <= rows <= 300):
-                raise AgentConfigError("login_invalid_input", "Invalid terminal input or size.")
+            cols, rows = _terminal_size(req)
+            if not isinstance(text, str) or len(text) > 10924:
+                raise AgentConfigError("login_invalid_input", "Invalid terminal input.")
             try:
                 data = base64.b64decode(text, validate=True)
             except (ValueError, binascii.Error):
                 raise AgentConfigError("login_invalid_input", "Invalid terminal input.") from None
-            return {**login.exchange(data, cols, rows), **self._login_bridge_status()}
+            reply = login.exchange(data, cols, rows)
+            if cli:
+                try:
+                    self._authorize_cli_terminal(self._cli_terminal_identity)
+                except AgentConfigError:
+                    login.close()
+                    raise
+                status = self._login_bridge_status().get("bridge", {})
+                denial = status.get("observed_reason") or status.get("reason")
+                if denial in ("revoked", "membership_required", "invalid_token", "session_expired"):
+                    reply["member_denial"] = denial
+                return reply
+            return {**reply, **self._login_bridge_status()}
+
+    def _authorize_cli_terminal(self, identity):
+        if identity is None or identity != _session_key(self.session_loader()):
+            raise AgentConfigError("session_changed", "Core login changed during the terminal session.")
 
     def _login_bridge_status(self):
         listener = self._agy_login_bridge
@@ -654,22 +729,39 @@ class CodingAgents:
             self._agy_bridge_next_read = now + 1
         return self._agy_bridge_snapshot
 
-    def _list_running(self, agent, req):
+    def _list_running(self, agents, req, *, include_agent=False):
         from .bg_task_registry import get_registry
 
         if req.keys() - {"op", "agent_id", "v"}:
             raise AgentConfigError("bad_request", "Unexpected running-session request field.")
-        scope = account_scope(self.session_loader())
-        if scope is None:
+        session = self.session_loader()
+        scope = account_scope(session)
+        if scope is None or (include_agent and _session_key(session) is None):
             raise AgentConfigError("not_logged_in", "Sign in to view running sessions.")
         with self._login_lock:
+            terminal_agent = self._terminal_agent
             terminal = (dict(self._terminal_display)
-                        if self._terminal_scope == scope and self._terminal_agent == agent
-                        and self._agy_login is not None and self._agy_login.running() else None)
-        rows = self.running_sessions.snapshot(get_registry(), scope, agent)
-        if terminal is not None:
-            rows.insert(0, terminal)
-        if account_scope(self.session_loader()) != scope:
+                        if self._terminal_scope == scope and terminal_agent in agents
+                        and self._agy_login is not None and self._agy_login.running()
+                        and (self._cli_terminal_identity is None
+                             or self._cli_terminal_identity == _session_key(session)) else None)
+        registry = get_registry()
+        rows = []
+        for agent in agents:
+            sessions = self.running_sessions.snapshot(registry, scope, agent)
+            if terminal is not None and terminal_agent == agent:
+                if include_agent:
+                    terminal.update(foreground=True, background=False, can_interrupt=False)
+                sessions.insert(0, terminal)
+            if include_agent:
+                rows.extend(dict(row, agent_id=agent) for row in sessions)
+            else:
+                rows.extend(sessions)
+        if include_agent:
+            if _session_key(self.session_loader()) != _session_key(session):
+                raise AgentConfigError("session_changed", "Core account changed during the read.")
+            rows.sort(key=lambda row: row["started_at"], reverse=True)
+        elif account_scope(self.session_loader()) != scope:
             raise AgentConfigError("session_changed", "Core account changed during the read.")
         return {"sessions": rows, "checked_at": time.time()}
 
@@ -695,7 +787,7 @@ class CodingAgents:
 
     def handle(self, req):
         op = req.get("op")
-        if op in (*TERMINAL_START_OPS, "coding_agents.login_exchange", "coding_agents.login_close"):
+        if op in (*TERMINAL_START_OPS, *CLI_TERMINAL_FIELDS, "coding_agents.login_exchange", "coding_agents.login_close"):
             return self._login(op, req)
         if op == "coding_agents.list":
             return self.list()
@@ -712,12 +804,16 @@ class CodingAgents:
                 result["probe_events"] = probe_events
             return result
         agent = req.get("agent_id")
+        if op == "coding_agents.list_running_cli":
+            if agent is not None and (not isinstance(agent, str) or agent not in AGENTS):
+                raise AgentConfigError("unknown_agent", "Unknown coding agent.")
+            return self._list_running((agent,) if agent else AGENTS, req, include_agent=True)
         if not isinstance(agent, str) or agent not in AGENTS:
             raise AgentConfigError("unknown_agent", "Unknown coding agent.")
         if op == "coding_agents.interrupt":
             return self._interrupt(agent, req)
         if op == "coding_agents.list_running":
-            return self._list_running(agent, req)
+            return self._list_running((agent,), req)
         if op == "coding_agents.get_config":
             return self.get_config(agent)
         if op == "coding_agents.verify_egress":

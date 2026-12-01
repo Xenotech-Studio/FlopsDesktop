@@ -256,3 +256,21 @@ flops ports revoke im_XXXXXXXX          # 导入方：import id 或本地端口�
 | `docs/core-api.md` | Core HTTP API 说明 |
 | `python_cli/ports_cli.py` | `flops ports`：经本机私有控制通道驱动端口转发 |
 | `python_core/portfwd/` | Core 侧端口转发（中继会话、导出 / 导入、流控、控制通道） |
+
+## 本机 coding agent 管理
+
+`flops coding` 用当前 OS 用户的私有控制通道连接已启动的 Core。支持 macOS 和 Windows。请先启动支持此命令的 Core。配置和启动使用 Core 识别的用户目录、供应商 CLI 和启动策略。Agent ID 为 `claude`、`codex`、`cursor`、`agy`。
+
+```text
+flops coding proxy get AGENT [--json]
+flops coding proxy set AGENT direct|member|local [--url ADDRESS] [--if-revision REV] [--replace-http-proxy] [--json]
+flops coding proxy check AGENT [--fresh] [--json]
+flops coding run AGENT [--cwd DIR]
+flops coding list [AGENT] [--background] [--json]
+flops coding interrupt AGENT DISPLAY_ID [--json]
+```
+
+- `local` 必须给 `--url`，支持无凭据的 HTTP(S) 地址，也可写成 `HOST:PORT`。保存影响之后启动的进程。`--if-revision` 使用 `proxy get` 输出的修订号，可防止覆盖并发更新。`--replace-http-proxy` 仅确认替换已有 HTTP(S) 代理键。
+- `proxy check` 验证已配置的会员线路，`--fresh` 要求新探测。会员启动由 Core 复核权限与线路，失败时保留原配置并报告错误。旧配置仍按既有策略解释。
+- `run` 使用当前真实终端并要求 Core 已登录。默认目录为调用目录，`--cwd` 可选择本机目录。Core 仍检查该目录中的代理覆盖。进入后按供应商自己的方式交互与退出。Windows 转发 Ctrl-C 按键给原生应用，现有 headless ConPTY 对要求原生控制事件的子程序有限制。
+- `list` 显示当前账号在本机 Core 下的活动会话，包括前台终端，`--background` 仅显示有后台任务的会话。`interrupt` 使用完整 `DISPLAY_ID` 向可打断的任务发出请求，执行终态可随后通过 `list` 查看。前台交互终端由其附着客户端控制。

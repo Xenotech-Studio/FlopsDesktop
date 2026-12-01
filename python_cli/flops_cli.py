@@ -36,7 +36,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if not getattr(sys, "frozen", False) and str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from python_cli import install_agents, ports_cli
+from python_cli import coding_cli, install_agents, ports_cli
 
 try:
     import readline  # noqa: F401 — 交互模式下启用行编辑与历史（若系统提供）
@@ -3212,10 +3212,13 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
     d_dl.add_argument("--json", action="store_true")
 
     install_agents.add_install_subparser(sub)
+    coding_cli.add_parser(sub)
     return parser
 
 
 def dispatch(args: argparse.Namespace) -> int:
+    if args.command == "coding":
+        return coding_cli.dispatch(args)
     if args.command == "ports":
         return ports_cli.run_ports(args)
     if args.command == "network":
@@ -3465,7 +3468,7 @@ def _configure_stdio_utf8() -> None:
 
 def main() -> int:
     _configure_stdio_utf8()
-    if sys.argv[1:2] in (["network"], ["ports"]):
+    if sys.argv[1:2] in (["network"], ["ports"], ["coding"]):
         return dispatch(build_parser().parse_args())
     _print_cli_version_hint_if_outdated()
     # Pillar 3 (0.1.0):server 上有更高 stable 版本时 banner 提示,交互模式 prompt 一键升级。

@@ -1,0 +1,163 @@
+"""Public coding-agent controls. All state and launch policy belong to Core."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import ports_cli
+from .coding_terminal import run_terminal
+from .ports_cli import ControlError
+
+AGENTS = ("claude", "codex", "cursor", "agy")
+
+
+def add_parser(sub):
+    coding = sub.add_parser("coding", help="Manage coding agents on this machine")
+    commands = coding.add_subparsers(dest="coding_command", required=True)
+
+    proxy = commands.add_parser("proxy", help="Manage the saved proxy policy")
+    proxy_commands = proxy.add_subparsers(dest="proxy_command", required=True)
+    get = proxy_commands.add_parser("get", help="Show saved and effective proxy settings")
+    set_config = proxy_commands.add_parser("set", help="Apply a proxy policy to new processes")
+    check = proxy_commands.add_parser("check", help="Check configured member egress")
+    for command in (get, set_config, check):
+        command.add_argument("agent", choices=AGENTS)
+        command.add_argument("--json", action="store_true")
+    set_config.add_argument("mode", choices=("direct", "member", "local"))
+    set_config.add_argument("--url", metavar="ADDRESS", help="HTTP(S) proxy origin, required for local")
+    set_config.add_argument("--if-revision", metavar="REV", help="Only write if this revision still matches")
+    set_config.add_argument("--replace-http-proxy", action="store_true", help="Allow replacement of existing HTTP(S) keys")
+    check.add_argument("--fresh", action="store_true", help="Require a new member egress probe")
+
+    run = commands.add_parser("run", help="Attach this terminal to a managed native CLI")
+    run.add_argument("agent", choices=AGENTS)
+    run.add_argument("--cwd", metavar="DIR", help="Working directory (defaults to the current directory)")
+
+    listing = commands.add_parser("list", help="Show running coding-agent sessions on this Core")
+    listing.add_argument("agent", choices=AGENTS, nargs="?")
+    listing.add_argument("--background", action="store_true", help="Only show sessions with background work")
+    listing.add_argument("--json", action="store_true")
+
+    interrupt = commands.add_parser("interrupt", help="Request interruption of one running session")
+    interrupt.add_argument("agent", choices=AGENTS)
+    interrupt.add_argument("display_id", metavar="DISPLAY_ID")
+    interrupt.add_argument("--json", action="store_true")
+
+
+def call(operation, **params):
+    try:
+        result = ports_cli.call(f"coding_agents.{operation}", control_namespace="coding-agents", **params)
+    except ControlError as exc:
+        if exc.code == "unknown_op" or (operation == "list_running_cli" and exc.code == "unknown_agent"):
+            raise ControlError("unsupported_core", "This Core does not support the command. Upgrade Core.") from None
+        if exc.code == "core_not_running":
+            raise ControlError("control_unavailable", "Coding control is absent. Start Core or upgrade an older Core.") from None
+        raise
+    if not isinstance(result, dict):
+        raise ControlError("bad_response", "Core returned an invalid coding control response.")
+    return result
+
+
+def _emit(result, as_json, message):
+    if as_json:
+        print(json.dumps(result, ensure_ascii=True))
+    else:
+        print(message)
+
+
+def _proxy(args):
+    agent = args.agent
+    if args.proxy_command == "check":
+        result = call("verify_egress", agent_id=agent, fresh=args.fresh)
+        _emit(result, args.json, f"{agent}: {result['stage']} · {result['error'] or 'available'}")
+        return 0 if result["available"] else 1
+
+    if args.proxy_command == "get":
+        result = call("get_config", agent_id=agent)
+    else:
+        revision = args.if_revision
+        if revision is None:
+            revision = call("get_config", agent_id=agent)["revision"]
+        result = call("update_config", agent_id=agent, mode=args.mode, proxy_url=args.url,
+                      expected_revision=revision, accept_replace_http_proxy_keys=args.replace_http_proxy)
+
+    details = [f"{agent}: {result['configured_mode']} (effective: {result['effective_mode']})"]
+    if result["proxy_url"]:
+        details.append(f"Proxy: {result['proxy_url']}")
+    details.append(f"Revision: {result['revision']}")
+    if result["configured_mode"] == "member":
+        reason = result["bridge_unsupported_reason"]
+        summary = f"{result['eligibility']}, {result['bridge_state']}"
+        details.append(f"Member bridge: {summary}" + (f" ({reason})" if reason else ""))
+    if result["conflicts"]:
+        details.append("Conflicts: " + ", ".join(result["conflicts"]))
+    if "changed" in result:
+        details.append("Saved for new processes." if result["changed"] else "Already configured.")
+    _emit(result, args.json, "\n".join(details))
+    return 0
+
+
+def _list(args):
+    result = call("list_running_cli", agent_id=args.agent)
+    if args.background:
+        result["sessions"] = [row for row in result["sessions"] if row.get("background")]
+    rows = result["sessions"]
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True))
+    elif not rows:
+        print("No running coding-agent sessions.")
+    else:
+        ports_cli._print_table([
+            [row["agent_id"], row["id"], row["source"], row["state"],
+             datetime.fromtimestamp(row["started_at"], timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
+             "/".join(kind for kind in ("foreground", "background") if row.get(kind)) or "foreground",
+             row.get("interrupt_error") or row.get("interrupt_reason") or ("yes" if row.get("can_interrupt") else "no")]
+            for row in rows
+        ], ["AGENT", "DISPLAY_ID", "SOURCE", "STATE", "STARTED (UTC)", "WORK", "INTERRUPT"])
+    return 0
+
+
+def _request_error(args):
+    if args.coding_command == "proxy" and args.proxy_command == "set":
+        if (args.mode == "local") != (args.url is not None):
+            return "Only local mode requires --url."
+        if args.if_revision is not None and not re.fullmatch(r"[a-f0-9]{64}", args.if_revision):
+            return "--if-revision must be the 64-digit revision from proxy get."
+    if args.coding_command == "interrupt" and not re.fullmatch(r"[a-f0-9]{32}", args.display_id):
+        return "Pass the complete DISPLAY_ID from coding list."
+    return None
+
+
+def dispatch(args):
+    as_json = getattr(args, "json", False)
+    exit_code = 1
+    try:
+        if error := _request_error(args):
+            exit_code = 2
+            raise ControlError("bad_request", error)
+        if sys.platform not in ("darwin", "win32"):
+            raise ControlError("unsupported_platform", "Coding agent control requires macOS or Windows.")
+        if args.coding_command == "proxy":
+            return _proxy(args)
+        if args.coding_command == "list":
+            return _list(args)
+        if args.coding_command == "run":
+            cwd = os.path.abspath(os.path.expanduser(args.cwd or os.curdir))
+            return run_terminal(call, args.agent, Path(cwd))
+        result = call("interrupt", agent_id=args.agent, display_id=args.display_id)
+        _emit(result, as_json, "Interrupt requested. Check coding list to see whether it has ended.")
+        return 0
+    except ControlError as exc:
+        code, message = exc.code, exc.message
+    except (OSError, ValueError, KeyError, TypeError):
+        code, message = "control_unavailable", "Coding control could not complete the operation."
+    if as_json:
+        print(json.dumps({"ok": False, "error": code, "message": message}, ensure_ascii=True))
+    else:
+        print(f"[coding] {code}: {message}", file=sys.stderr)
+    return exit_code
