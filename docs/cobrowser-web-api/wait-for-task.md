@@ -180,7 +180,7 @@ document.getElementById('wait').onclick = async () => {
 
 前端完成时调用 `finishTask(waitId, { completionId, outcome, notification })`。后端完成时向 `POST /api/external-waits/{wait_id}/complete` 发送 `{ completion_id, outcome, notification }`。两者的完成文案独立于登记文案。后端 `register` 只兑换凭据，登记文案已在浏览器确认时绑定。重试保持原幂等键及文案。旧的 `summary`、`result.url` 和 `result.data` 仍按旧契约丢弃。
 
-隔离测试页位于 `/_dev/browser-test/wait-notification.html`。它在登记与 20 秒后的完成分别演示不同的气泡和 Agent 文案。
+在测试对话中打开 `/_dev/browser-test/#wait-test`，找到「等待任务自动测试器」。保留默认的 100 秒或填写更短的时长，点击「开始测试」并确认登记。页面自动续租，倒计时结束或点击「提前结束」后发送完成回执。登记和完成分别演示不同的气泡和 Agent 文案。
 
 ### 加密对话
 
