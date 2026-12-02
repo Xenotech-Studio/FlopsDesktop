@@ -335,7 +335,7 @@ def test_private_control_permissions_and_unknown_operation(monkeypatch):
             server.stop()
 
 
-@pytest.mark.skipif(sys.platform not in ("darwin", "win32"), reason="managed Core")
+@pytest.mark.skipif(sys.platform not in coding_agents.MANAGED_PLATFORMS, reason="managed Core")
 def test_verify_egress_checks_dispatch_and_leases_temporary_listener(settings, monkeypatch):
     from python_core.executor import member_proxy
 
@@ -410,7 +410,7 @@ def test_verify_egress_checks_dispatch_and_leases_temporary_listener(settings, m
     service.close()
 
 
-@pytest.mark.skipif(sys.platform not in ("darwin", "win32"), reason="managed Core")
+@pytest.mark.skipif(sys.platform not in coding_agents.MANAGED_PLATFORMS, reason="managed Core")
 def test_verify_egress_does_not_close_existing_listener(settings, monkeypatch):
     fixture = SimpleNamespace(user_id="synthetic-user", access_token="synthetic-token", device_id="device",
                               server_base_url="https://fixture.invalid")
@@ -508,24 +508,31 @@ def test_claude_proxy_edits_preserve_source_bytes(settings):
     local = save("local", "http://new:80")
     assert local == initial.replace(b'http:\\/\\/old:80', b"http://new:80").replace(b"http://old:80", b"http://new:80")
     bridge = save("member")
-    bridge_url = b"http://127.0.0.1:17891"
-    assert bridge == local.replace(b"http://new:80", bridge_url).replace(
-        b'"local"', b'"member"'
-    ).replace(
-        b'"HTTP_PROXY":"' + bridge_url + b'"',
-        b'"HTTP_PROXY":"' + bridge_url + b'", "http_proxy": "' + bridge_url
-        + b'", "https_proxy": "' + bridge_url + b'"',
-    )
-    direct = save("direct")
-    assert direct == bridge.replace(b'"member"', b'"direct"').replace(
-        b'"HTTPS_PROXY" : "' + bridge_url + b'",', b""
-    ).replace(
-        b',"HTTP_PROXY"', b', "HTTP_PROXY"'
-    ).replace(
-        b'", "HTTP_PROXY":"' + bridge_url + b'", "http_proxy": "' + bridge_url
-        + b'", "https_proxy": "' + bridge_url + b'"',
-        b'"   ',
-    )
+    if sys.platform == "darwin":
+        bridge_url = b"http://127.0.0.1:17891"
+        assert bridge == local.replace(b"http://new:80", bridge_url).replace(
+            b'"local"', b'"member"'
+        ).replace(
+            b'"HTTP_PROXY":"' + bridge_url + b'"',
+            b'"HTTP_PROXY":"' + bridge_url + b'", "http_proxy": "' + bridge_url
+            + b'", "https_proxy": "' + bridge_url + b'"',
+        )
+        direct = save("direct")
+        assert direct == bridge.replace(b'"member"', b'"direct"').replace(
+            b'"HTTPS_PROXY" : "' + bridge_url + b'",', b""
+        ).replace(
+            b',"HTTP_PROXY"', b', "HTTP_PROXY"'
+        ).replace(
+            b'", "HTTP_PROXY":"' + bridge_url + b'", "http_proxy": "' + bridge_url
+            + b'", "https_proxy": "' + bridge_url + b'"',
+            b'"   ',
+        )
+    else:
+        assert bridge == local.replace(b'"HTTPS_PROXY" : "http://new:80",', b"").replace(
+            b', "HTTP_PROXY":"http://new:80"', b" "
+        ).replace(b'"local"', b'"member"')
+        direct = save("direct")
+        assert direct == bridge.replace(b'"member"', b'"direct"')
     assert json.loads(direct)["env"] == {"OTHER": "é", MARKER: "direct"}
 
 
@@ -649,7 +656,8 @@ def test_cursor_preview_requires_vendor_build_format_and_supported_platform(sett
     monkeypatch.setattr(coding_agents.subprocess, "run", probe)
     config = service.get_config("cursor")
     if platform == "linux":
-        assert not calls and config["bridge_unsupported_reason"] == "platform"
+        assert not calls and config["bridge_supported"] and "member" in config["supported_modes"]
+        assert config["cli_version"] is None and config["bridge_enforcement"] == "process_proxy"
     elif version.startswith("2026"):
         assert config["bridge_supported"] and "member" in config["supported_modes"]
         assert config["cli_version"] == version
