@@ -4236,6 +4236,16 @@ function canonicalIconNavUrl(rawUrl) {
   }
 }
 
+function exactNavUrl(rawUrl) {
+  const normalized = normalizeUrl(rawUrl);
+  if (!normalized) return '';
+  try {
+    return new URL(normalized).href;
+  } catch {
+    return normalized;
+  }
+}
+
 function clearIconNavGrants(win) {
   if (!win) return;
   win._iconProductNavGrant = null;
@@ -4282,7 +4292,9 @@ function getActiveRedirectAlias(win, liveUrl) {
   if (!alias || alias.navSeq !== win._navSeq) return null;
   const cleanLive = publicPageUrl(liveUrl || "");
   if (!cleanLive || isSensitiveCallbackUrl(cleanLive)) return null;
-  if (canonicalIconNavUrl(cleanLive) !== canonicalIconNavUrl(alias.landingUrl)) return null;
+  // Preserve fragment/hash: even a hash-only pushState on a 302 landing page
+  // must invalidate the redirect alias so new route titles/icons never overwrite apex.
+  if (exactNavUrl(cleanLive) !== exactNavUrl(alias.landingUrl)) return null;
   return alias;
 }
 
@@ -4291,14 +4303,14 @@ function resolveSharedTitlePublishUrl(win, liveUrl) {
   if (!cleanLive || isSensitiveCallbackUrl(cleanLive)) return "";
   const canonicalUrl = publicPageUrl(win?.sharedCanonicalUrl || "");
   if (!canonicalUrl) return cleanLive;
-  if (cleanLive === canonicalUrl || canonicalIconNavUrl(cleanLive) === canonicalIconNavUrl(canonicalUrl)) {
+  if (cleanLive === canonicalUrl || exactNavUrl(cleanLive) === exactNavUrl(canonicalUrl)) {
     return canonicalUrl;
   }
   // Only while the exact committed redirect landing document from canonicalUrl is
-  // still active (cleared on any subsequent navigation or pushState route change)
+  // still active (cleared on any subsequent navigation or path/hash pushState)
   // publish the title under canonicalUrl so the server's canonical_url check accepts it.
   const alias = getActiveRedirectAlias(win, cleanLive);
-  if (alias && canonicalIconNavUrl(alias.fromUrl) === canonicalIconNavUrl(canonicalUrl)) {
+  if (alias && exactNavUrl(alias.fromUrl) === exactNavUrl(canonicalUrl)) {
     return canonicalUrl;
   }
   return cleanLive;
@@ -4310,6 +4322,9 @@ function scheduleSharedTitlePublish(win) {
   win._sharedTitleTimer = setTimeout(async () => {
     win._sharedTitleTimer = null;
     try {
+      // Wait for any in-flight explicit shared navigation publish to settle first so
+      // path/hash pushState title updates use the newly committed canonical revision.
+      if (win._sharedPublishChain) await win._sharedPublishChain.catch(() => {});
       const wc = win.view?.webContents;
       if (!wc || wc.isDestroyed?.()) return;
       const liveUrl = publicPageUrl(wc.getURL() || "");
@@ -4318,11 +4333,37 @@ function scheduleSharedTitlePublish(win) {
       const revision = Number(win.sharedCanonicalRevision || 0);
       if (!revision || !url || !title || title === "about:blank") return;
       const base = serverSync.baseUrl.replace(/\/+$/, "");
-      await businessFetch(`${base}/api/cobrowser/shared_tabs/title`, {
-        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
+      const headers = { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` };
+      const postTitle = (rev, targetUrl) => businessFetch(`${base}/api/cobrowser/shared_tabs/title`, {
+        method: "POST", headers,
         body: JSON.stringify({ shared_tab_id: win.sharedTabId, generation: win.sharedGeneration,
-          canonical_revision: revision, url, title }), signal: AbortSignal.timeout(4000),
+          canonical_revision: rev, url: targetUrl, title }), signal: AbortSignal.timeout(4000),
       });
+      const res = await postTitle(revision, url);
+      if (res && res.status === 409) {
+        // Reconcile once against authoritative server state in case another path
+        // (address bar or peer) already advanced canonical_revision/canonical_url.
+        // Never overwrite an older canonical_url with an unpublished local route's title.
+        const reconcileKey = `${revision}:${liveUrl}`;
+        if (win._sharedTitleReconcileKey === reconcileKey) return;
+        win._sharedTitleReconcileKey = reconcileKey;
+        const listed = await businessFetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, {
+          headers: { Authorization: `Bearer ${serverSync.token}` }, signal: AbortSignal.timeout(4000),
+        });
+        const list = listed?.ok ? await listed.json().catch(() => null) : null;
+        const tab = Array.isArray(list?.shared_tabs) ? list.shared_tabs.find((x) => x?.shared_tab_id === win.sharedTabId) : null;
+        if (!tab || Number(tab.generation || 0) !== Number(win.sharedGeneration || 0)) return;
+        const serverRev = Number(tab.canonical_revision || 0);
+        const serverUrl = publicPageUrl(tab.canonical_url || "");
+        if (serverRev >= revision && serverUrl) {
+          win.sharedCanonicalRevision = serverRev;
+          win.sharedCanonicalUrl = serverUrl;
+          const retryUrl = resolveSharedTitlePublishUrl(win, liveUrl);
+          if (retryUrl === serverUrl && (serverRev !== revision || retryUrl !== url)) {
+            await postTitle(serverRev, retryUrl);
+          }
+        }
+      }
     } catch (_e) { /* title display falls back locally while offline */ }
   }, 180);
   win._sharedTitleTimer.unref?.();
@@ -4356,7 +4397,15 @@ async function publishSharedCanonicalFromGesture(win, url) {
       const list = listed.ok ? await listed.json() : null;
       const tab = Array.isArray(list?.shared_tabs) ? list.shared_tabs.find((x) => x?.shared_tab_id === win.sharedTabId) : null;
       if (!tab || Number(tab.generation || 0) !== Number(win.sharedGeneration || 0)) return;
-      if (publicPageUrl(tab.canonical_url || '') === cleanUrl) return;
+      if (publicPageUrl(tab.canonical_url || '') === cleanUrl) {
+        const serverRev = Number(tab.canonical_revision || 0);
+        if (serverRev) {
+          win.sharedCanonicalRevision = Math.max(Number(win.sharedCanonicalRevision || 0), serverRev);
+          win.sharedCanonicalUrl = String(tab.canonical_url || cleanUrl);
+          scheduleSharedTitlePublish(win);
+        }
+        return;
+      }
       const published = await businessFetch(`${base}/api/cobrowser/shared_tabs/navigate`, {
         method: 'POST', headers,
         body: JSON.stringify({ shared_tab_id: win.sharedTabId, generation: tab.generation,
@@ -5530,7 +5579,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.on("did-navigate-in-page", (_e, navUrl, isMainFrame) => {
     if (isMainFrame) {
-      if (win._redirectAlias && canonicalIconNavUrl(navUrl) !== canonicalIconNavUrl(win._redirectAlias.landingUrl)) {
+      if (win._redirectAlias && exactNavUrl(navUrl) !== exactNavUrl(win._redirectAlias.landingUrl)) {
         win._redirectAlias = null;
       }
       if (win._iconProductNavGrant && (
@@ -5540,10 +5589,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       )) {
         win._iconProductNavGrant = null;
       }
-      const prevId = pageIdentity(win._faviconPageUrl || win.url);
-      const nextId = pageIdentity(navUrl);
-      if (nextId && (!prevId || prevId.pageHash !== nextId.pageHash)) {
-        // Same-document route change (e.g. history.pushState): bump icon doc
+      const prevExact = exactNavUrl(win._faviconPageUrl || win.url);
+      const nextExact = exactNavUrl(navUrl);
+      if (nextExact && nextExact !== prevExact) {
+        // Same-document route change (path OR hash pushState): bump icon doc
         // generation so stale previous-route IPC requests cannot commit, while
         // keeping current candidates alive for SPAs that keep the same favicon.
         win._iconDocGen = (win._iconDocGen || 0) + 1;
@@ -8796,8 +8845,8 @@ async function runCommand(command, a, gkey, ctx) {
         const activeRedirect = getActiveRedirectAlias(existing, currentUrl);
         const alreadyLoadedSame = targetUrl && (
           currentUrl === publicPageUrl(targetUrl)
-          || canonicalIconNavUrl(currentUrl) === canonicalIconNavUrl(targetUrl)
-          || (activeRedirect && canonicalIconNavUrl(activeRedirect.fromUrl) === canonicalIconNavUrl(targetUrl))
+          || exactNavUrl(currentUrl) === exactNavUrl(targetUrl)
+          || (activeRedirect && exactNavUrl(activeRedirect.fromUrl) === exactNavUrl(targetUrl))
         );
         if (targetUrl && !alreadyLoadedSame && !inFlightSame) {
           clearSharedGestureBudget(existing);
@@ -10318,7 +10367,7 @@ function registerIpcHandlers(ipcMain) {
       if (activeRedirect) {
         aliasPageUrls.push(activeRedirect.fromUrl);
         const sharedCanonical = publicPageUrl(liveWin.sharedCanonicalUrl || '');
-        if (sharedCanonical && canonicalIconNavUrl(sharedCanonical) === canonicalIconNavUrl(activeRedirect.fromUrl)) {
+        if (sharedCanonical && exactNavUrl(sharedCanonical) === exactNavUrl(activeRedirect.fromUrl)) {
           aliasPageUrls.push(sharedCanonical);
         }
       }

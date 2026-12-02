@@ -13,7 +13,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 const FIXTURE_BASE = 'http://icon-fixture.test';
@@ -51,6 +51,82 @@ async function worker() {
   let goodThenBadMode = 'good';
   const metrics = { phase, pageHits: 0, iconHits: 0, syncPayloads: [], sharedTitlePublishes: [] };
 
+  // Live in-memory backend cobrowser_store.py bridge (isolated FakeRedis, zero real DB/network)
+  // so Electron browserView.js exercises the EXACT real server /shared_tabs, /navigate, and /title contract!
+  const backendTestPath = path.resolve(root, '..', 'backend', 'tests', 'test_cobrowser_store.py');
+  let backendProc = null;
+  let backendSeq = 0;
+  const backendWaiters = new Map();
+  let backendBuf = '';
+  const startBackendBridge = () => {
+    if (backendProc || !fs.existsSync(backendTestPath)) return;
+    const pyCode = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("t_cs", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+S = mod.S
+r = mod.FakeRedis()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req["id"]
+    op = req["op"]
+    a = req.get("args") or {}
+    try:
+        if op == "seed":
+            tab = S.open_shared_tab(r, a["userId"], a["convId"], a["deviceId"], a["url"])
+            cur = tab
+            while int(cur["canonical_revision"]) < int(a.get("revision") or 1):
+                res = S.navigate_shared_tab(r, a["userId"], cur["shared_tab_id"], cur["generation"], cur["canonical_revision"], a["url"], "explicit")
+                assert res["ok"], res
+                cur = res["shared_tab"]
+            out = {"ok": True, "status": 200, "body": {"ok": True, "shared_tab": cur}}
+        elif op == "list":
+            rows = S.list_shared_tabs(r, a["userId"], a["convId"])
+            out = {"ok": True, "status": 200, "body": {"ok": True, "shared_tabs": rows}}
+        elif op == "navigate":
+            res = S.navigate_shared_tab(r, a["userId"], a["shared_tab_id"], int(a["generation"]), int(a["base_revision"]), a["url"], a["source"])
+            out = {"ok": bool(res.get("ok")), "status": 200 if res.get("ok") else 409, "body": res}
+        elif op == "title":
+            res = S.update_shared_title(r, a["userId"], a["shared_tab_id"], int(a["generation"]), int(a["canonical_revision"]), a["url"], a["title"])
+            out = {"ok": bool(res.get("ok")), "status": 200 if res.get("ok") else 409, "body": res}
+        else:
+            out = {"ok": False, "status": 400, "body": {"error": "unknown"}}
+    except Exception as e:
+        out = {"ok": False, "status": 500, "body": {"error": str(e)}}
+    sys.stdout.write(json.dumps({"id": rid, **out}) + "\\n")
+    sys.stdout.flush()
+`;
+    backendProc = spawn('python3', ['-u', '-c', pyCode, backendTestPath], { stdio: ['pipe', 'pipe', 'inherit'] });
+    backendProc.stdout.on('data', (chunk) => {
+      backendBuf += chunk.toString('utf8');
+      let idx;
+      while ((idx = backendBuf.indexOf('\n')) >= 0) {
+        const line = backendBuf.slice(0, idx).trim();
+        backendBuf = backendBuf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const w = backendWaiters.get(msg.id);
+        if (w) { backendWaiters.delete(msg.id); w(msg); }
+      }
+    });
+  };
+  const callBackendStore = (op, args) => new Promise((resolve, reject) => {
+    startBackendBridge();
+    if (!backendProc) { resolve({ ok: true, status: 200, body: { ok: true, shared_tabs: [] } }); return; }
+    const id = ++backendSeq;
+    backendWaiters.set(id, resolve);
+    backendProc.stdin.write(JSON.stringify({ id, op, args }) + '\n', (err) => { if (err) reject(err); });
+  });
+  const stopBackendBridge = () => {
+    try { backendProc?.stdin?.end(); } catch {}
+    backendProc = null;
+  };
+  let activeBackendUserId = 'acct-a';
+
   const businessNetPath = require.resolve(path.join(root, 'main/businessNetwork.js'));
   require.cache[businessNetPath] = {
     id: businessNetPath,
@@ -63,9 +139,24 @@ async function worker() {
       save: async () => ({ version: 1, core_effective: false, saved: false, gui_effective: false }),
       requireReady() {},
       businessFetch: async (url, options = {}) => {
-        if (String(url).includes('/sync') && options.body) metrics.syncPayloads.push(String(options.body));
-        if (String(url).includes('/api/cobrowser/shared_tabs/title') && options.body) {
-          try { metrics.sharedTitlePublishes.push(JSON.parse(String(options.body))); } catch {}
+        const uStr = String(url);
+        if (uStr.includes('/sync') && options.body) metrics.syncPayloads.push(String(options.body));
+        if (uStr.includes('/api/cobrowser/shared_tabs/title') && options.body) {
+          const payload = JSON.parse(String(options.body));
+          const res = await callBackendStore('title', { userId: activeBackendUserId, ...payload });
+          metrics.sharedTitlePublishes.push({ ...payload, status: res.status, error: res.body?.error || null });
+          return { ok: res.ok, status: res.status, json: async () => res.body };
+        }
+        if (uStr.includes('/api/cobrowser/shared_tabs/navigate') && options.body) {
+          const payload = JSON.parse(String(options.body));
+          const res = await callBackendStore('navigate', { userId: activeBackendUserId, ...payload });
+          return { ok: res.ok, status: res.status, json: async () => res.body };
+        }
+        if (uStr.includes('/api/cobrowser/shared_tabs?') && (!options.method || options.method === 'GET')) {
+          const parsedUrl = new URL(uStr);
+          const convId = parsedUrl.searchParams.get('conversation_id') || '';
+          const res = await callBackendStore('list', { userId: activeBackendUserId, convId });
+          return { ok: res.ok, status: res.status, json: async () => res.body };
         }
         return {
           ok: true,
@@ -602,26 +693,35 @@ async function worker() {
       assets.clearPersistentIconCache({ scopeId: assets.getIconAccountScope() });
       await cmd('window.reap', { windowId: reusedTab.id });
 
-      // 6b2c. CORE SAME-ACCOUNT REGRESSION: Redirected shared tab title publish + icon redirect alias!
-      // Opening a v2 shared tab at http://redirect-fixture.test (apex, no trailing slash, HTTP 302 ->
-      // http://www.redirect-fixture.test/explore) MUST:
-      //   1. Publish title "Redirected Real Title" under canonical_url "http://redirect-fixture.test"
-      //      (matching backend cobrowser_store.update_shared_title instead of 409 stale_document).
-      //   2. Re-publish title when sharedtab.open bumps canonical_revision on the already-loaded tab.
-      //   3. Persist the decoded icon aliased under "http://redirect-fixture.test" so offline restart
-      //      restores BOTH the real title AND the icon with ZERO network requests.
+      // 6b2c. CORE SAME-ACCOUNT REGRESSION (live against REAL backend cobrowser_store.py):
+      //   1. 302 redirect (http://redirect-fixture.test -> http://www.redirect-fixture.test/explore)
+      //      publishes title under canonical apex URL -> 200 OK, and aliases red icon under apex.
+      //   2. Hash-only pushState('#hash-only') WITHOUT shared navigation invalidates redirect alias:
+      //      title is rejected with 409 stale_document (NOT written to apex), and apex keeps red icon.
+      //   3. Path pushState('/section-2') WITHOUT shared navigation is also rejected with 409 (apex unpolluted).
+      //   4. Explicit user-gesture path pushState('/section-3') AND hash pushState('#hash-final')
+      //      advance canonical_url + canonical_revision via /shared_tabs/navigate and converge title (200 OK).
+      //   5. External canonical_revision bump triggers 409 reconcile ONCE and converges final title (200 OK).
+      //   6. Backend list_shared_tabs read-back records are written to disk and mounted in Phase 2 offline restore!
       await cmd('env.identify', {
         executorId: 'mac-probe',
         serverBaseUrl: FIXTURE_BASE,
         accessToken: 'tok-acct-a',
         userId: 'acct-a',
       });
+      activeBackendUserId = 'acct-a';
       metrics.sharedTitlePublishes.length = 0;
+
+      const seededApex = (await callBackendStore('seed', {
+        userId: 'acct-a', convId: cid, deviceId: 'mac-probe', url: REDIRECT_APEX, revision: 2,
+      })).body.shared_tab;
+      const apexTabId = seededApex.shared_tab_id;
+
       const sharedRedirectRes = await cmd('sharedtab.open', {
-        sharedTabId: 'shared-redirect-1',
+        sharedTabId: apexTabId,
         instanceId: 'win-shredir11111111',
-        generation: 1,
-        canonicalRevision: 2,
+        generation: seededApex.generation,
+        canonicalRevision: seededApex.canonical_revision,
         ownerConversationId: cid,
         url: REDIRECT_APEX,
         activate: true,
@@ -636,28 +736,9 @@ async function worker() {
         return false;
       });
       await until(() => metrics.sharedTitlePublishes.some(
-        (p) => p.shared_tab_id === 'shared-redirect-1'
-          && p.canonical_revision === 2
-          && p.url === REDIRECT_APEX
-          && p.title === 'Redirected Real Title',
+        (p) => p.shared_tab_id === apexTabId && p.status === 200 && p.url === REDIRECT_APEX && p.title === 'Redirected Real Title',
       ));
-      // Simulate sharedtab.open bumping canonical_revision to 3 on the already-loaded tab (address-bar revision race):
-      await cmd('sharedtab.open', {
-        sharedTabId: 'shared-redirect-1',
-        instanceId: 'win-shredir11111111',
-        generation: 1,
-        canonicalRevision: 3,
-        ownerConversationId: cid,
-        url: REDIRECT_APEX,
-        activate: false,
-      });
-      await until(() => metrics.sharedTitlePublishes.some(
-        (p) => p.shared_tab_id === 'shared-redirect-1'
-          && p.canonical_revision === 3
-          && p.url === REDIRECT_APEX
-          && p.title === 'Redirected Real Title',
-      ));
-      // Render & commit the redirected tab's icon via real browser:iconAsset IPC (so aliasPageUrls runs!):
+      // Commit red icon for landing page via real browser:iconAsset IPC (populates apex alias!):
       await js(`window.probeSetRows(${JSON.stringify([
         { id: 'shared-redir', pageUrl: `${REDIRECT_WWW}/explore`, urls: sharedRedirectState.faviconUrls, cacheOnly: false, scopeEpoch: sharedRedirectState.iconScopeEpoch, windowId: sharedRedirectRes.id, docSeq: sharedRedirectState.iconDocSeq },
       ])}); void 0`);
@@ -666,57 +747,170 @@ async function worker() {
         return r['shared-redir']?.state === 'favicon' && r['shared-redir']?.backing === 'false';
       });
       const apexCachedBeforePush = await assets.iconAsset({ pageUrl: REDIRECT_APEX, dark: true, purpose: 'tab', cacheOnly: true });
-      assert.equal(apexCachedBeforePush.candidates.length, 1, 'redirected tab icon must also be aliased under its canonical start URL for restart restore');
+      assert.equal(apexCachedBeforePush.candidates.length, 1);
       const apexIconDataBeforePush = apexCachedBeforePush.candidates[0].data;
 
-      // Now pushState to /section-2 on the redirect landing page WITHOUT updating canonical_revision!
-      // The redirect alias MUST be invalidated so:
-      //   - "Section 2 Title" is NEVER published under REDIRECT_APEX (only under .../section-2, which backend rejects).
-      //   - /section-2's blue icon is cached ONLY under .../section-2 and NEVER overwrites REDIRECT_APEX's red icon.
+      // (2) Hash-only pushState('#hash-only') WITHOUT gesture on 302 landing page:
+      //     MUST invalidate redirect alias so neither title nor blue icon pollutes REDIRECT_APEX!
       const redirWc = webContents.getAllWebContents().find((w) => w.getURL() === `${REDIRECT_WWW}/explore`);
-      assert.ok(redirWc, 'redirect landing WebContents must be live');
-      const publishesBeforePush = metrics.sharedTitlePublishes.length;
+      assert.ok(redirWc);
+      const pubBeforeHash = metrics.sharedTitlePublishes.length;
       await redirWc.executeJavaScript(`(() => {
-        history.pushState({}, '', '/section-2');
-        document.title = 'Section 2 Title';
+        history.pushState({}, '', '#hash-only');
+        document.title = 'Hash Only Title';
         document.getElementById('redir-icon').href = 'http://icon-fixture.test/race-fast-blue.svg';
       })()`);
-      let section2State = null;
+      let hashOnlyState = null;
       await until(async () => {
         const t = (await cmd('get_state')).tabs.find((x) => x.id === sharedRedirectRes.id);
-        if (t && t.url === `${REDIRECT_WWW}/section-2` && t.title === 'Section 2 Title'
+        if (t && t.url === `${REDIRECT_WWW}/explore#hash-only` && t.title === 'Hash Only Title'
             && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'))
             && t.iconDocSeq > sharedRedirectState.iconDocSeq) {
-          section2State = t;
+          hashOnlyState = t;
           return true;
         }
         return false;
       });
-      await until(() => metrics.sharedTitlePublishes.slice(publishesBeforePush).some(
-        (p) => p.shared_tab_id === 'shared-redirect-1' && p.title === 'Section 2 Title',
+      await until(() => metrics.sharedTitlePublishes.slice(pubBeforeHash).some(
+        (p) => p.shared_tab_id === apexTabId && p.title === 'Hash Only Title' && p.status === 409 && p.error === 'stale_document',
       ));
-      const postPushPublishes = metrics.sharedTitlePublishes.slice(publishesBeforePush).filter(
-        (p) => p.shared_tab_id === 'shared-redirect-1' && p.title === 'Section 2 Title',
-      );
-      assert.ok(postPushPublishes.length > 0);
       assert.ok(
-        postPushPublishes.every((p) => p.url === `${REDIRECT_WWW}/section-2`),
-        `post-pushState title must never be published under original apex URL, got: ${JSON.stringify(postPushPublishes)}`,
+        metrics.sharedTitlePublishes.slice(pubBeforeHash).filter((p) => p.title === 'Hash Only Title')
+          .every((p) => p.url === `${REDIRECT_WWW}/explore#hash-only`),
+        'hash-only pushState title must NEVER be published under original apex URL',
       );
-      // Render & commit /section-2's blue icon via real browser:iconAsset IPC:
       await js(`window.probeSetRows(${JSON.stringify([
-        { id: 'shared-redir-sec2', pageUrl: `${REDIRECT_WWW}/section-2`, urls: section2State.faviconUrls, cacheOnly: false, scopeEpoch: section2State.iconScopeEpoch, windowId: sharedRedirectRes.id, docSeq: section2State.iconDocSeq },
+        { id: 'shared-redir-hash', pageUrl: `${REDIRECT_WWW}/explore#hash-only`, urls: hashOnlyState.faviconUrls, cacheOnly: false, scopeEpoch: hashOnlyState.iconScopeEpoch, windowId: sharedRedirectRes.id, docSeq: hashOnlyState.iconDocSeq },
       ])}); void 0`);
       await until(async () => {
         const r = await readRows();
-        return r['shared-redir-sec2']?.state === 'favicon' && r['shared-redir-sec2']?.pixel?.[2] === 255;
+        return r['shared-redir-hash']?.state === 'favicon' && r['shared-redir-hash']?.pixel?.[2] === 255;
       });
-      // REDIRECT_APEX MUST still keep the original red landing icon, NOT /section-2's blue icon!
-      const apexCachedAfterPush = await assets.iconAsset({ pageUrl: REDIRECT_APEX, dark: true, purpose: 'tab', cacheOnly: true });
-      assert.equal(apexCachedAfterPush.candidates.length, 1);
-      assert.equal(apexCachedAfterPush.candidates[0].data, apexIconDataBeforePush, 'post-pushState section icon must NOT overwrite original apex redirect icon');
-      assert.equal((await assets.iconAsset({ pageUrl: `${REDIRECT_WWW}/section-2`, dark: true, purpose: 'tab', cacheOnly: true })).candidates.length, 1);
+      assert.equal(
+        (await assets.iconAsset({ pageUrl: REDIRECT_APEX, dark: true, purpose: 'tab', cacheOnly: true })).candidates[0]?.data,
+        apexIconDataBeforePush,
+        'hash-only pushState icon must NOT overwrite original apex redirect icon',
+      );
+
+      // (3) Path pushState('/section-2') WITHOUT gesture: also rejected with 409, apex stays unpolluted!
+      const pubBeforePath = metrics.sharedTitlePublishes.length;
+      await redirWc.executeJavaScript(`(() => {
+        history.pushState({}, '', '/section-2');
+        document.title = 'Unpublished Section Title';
+      })()`);
+      await until(() => metrics.sharedTitlePublishes.slice(pubBeforePath).some(
+        (p) => p.shared_tab_id === apexTabId && p.title === 'Unpublished Section Title' && p.status === 409 && p.error === 'stale_document',
+      ));
+      const backendApexReadback = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === apexTabId);
+      assert.equal(backendApexReadback.canonical_url, REDIRECT_APEX);
+      assert.equal(backendApexReadback.title, 'Redirected Real Title', 'real backend store must preserve original apex title');
+      assert.equal(
+        (await assets.iconAsset({ pageUrl: REDIRECT_APEX, dark: true, purpose: 'tab', cacheOnly: true })).candidates[0]?.data,
+        apexIconDataBeforePush,
+      );
       await cmd('window.reap', { windowId: sharedRedirectRes.id });
+
+      // (4) Explicit user-gesture path pushState('/section-3') AND hash pushState('#hash-final')
+      //     converge through /shared_tabs/navigate -> new canonical_revision -> /shared_tabs/title (200 OK)!
+      const seededSpaNav = (await callBackendStore('seed', {
+        userId: 'acct-a', convId: cid, deviceId: 'mac-probe', url: REDIRECT_APEX, revision: 1,
+      })).body.shared_tab;
+      const spaNavTabId = seededSpaNav.shared_tab_id;
+      const spaNavRes = await cmd('sharedtab.open', {
+        sharedTabId: spaNavTabId,
+        instanceId: 'win-shspanav1111111',
+        generation: seededSpaNav.generation,
+        canonicalRevision: seededSpaNav.canonical_revision,
+        ownerConversationId: cid,
+        url: REDIRECT_APEX,
+        activate: true,
+      });
+      await until(async () => {
+        const t = (await cmd('get_state')).tabs.find((x) => x.id === spaNavRes.id);
+        return t && t.url === `${REDIRECT_WWW}/explore` && t.title === 'Redirected Real Title';
+      });
+      await until(() => metrics.sharedTitlePublishes.some(
+        (p) => p.shared_tab_id === spaNavTabId && p.status === 200 && p.title === 'Redirected Real Title',
+      ));
+      const spaNavWc = webContents.getAllWebContents().find((w) => w.getURL() === `${REDIRECT_WWW}/explore`);
+      assert.ok(spaNavWc);
+
+      // (4a) User physical click -> path pushState('/section-3') -> converges canonical_url + title + blue icon!
+      spaNavWc.sendInputEvent({ type: 'mouseDown', x: 20, y: 20, button: 'left', clickCount: 1 });
+      spaNavWc.sendInputEvent({ type: 'mouseUp', x: 20, y: 20, button: 'left', clickCount: 1 });
+      await spaNavWc.executeJavaScript(`(() => {
+        history.pushState({}, '', '/section-3');
+        document.title = 'Converged Path Title';
+        document.getElementById('redir-icon').href = 'http://icon-fixture.test/race-fast-blue.svg';
+      })()`);
+      let spaNavSec3State = null;
+      await until(async () => {
+        const t = (await cmd('get_state')).tabs.find((x) => x.id === spaNavRes.id);
+        if (t && t.url === `${REDIRECT_WWW}/section-3` && t.title === 'Converged Path Title' && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'))) {
+          spaNavSec3State = t;
+          return true;
+        }
+        return false;
+      });
+      await until(async () => {
+        const row = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
+        return row && row.canonical_url === `${REDIRECT_WWW}/section-3` && row.title === 'Converged Path Title';
+      });
+      await js(`window.probeSetRows(${JSON.stringify([
+        { id: 'shared-spanav-sec3', pageUrl: `${REDIRECT_WWW}/section-3`, urls: spaNavSec3State.faviconUrls, cacheOnly: false, scopeEpoch: spaNavSec3State.iconScopeEpoch, windowId: spaNavRes.id, docSeq: spaNavSec3State.iconDocSeq },
+      ])}); void 0`);
+      await until(async () => {
+        const r = await readRows();
+        return r['shared-spanav-sec3']?.state === 'favicon' && r['shared-spanav-sec3']?.pixel?.[2] === 255;
+      });
+      assert.equal(
+        (await assets.iconAsset({ pageUrl: REDIRECT_APEX, dark: true, purpose: 'tab', cacheOnly: true })).candidates[0]?.data,
+        apexIconDataBeforePush,
+        'path pushState icon must NOT overwrite old apex cache entry',
+      );
+
+      // (4b) User physical click -> hash pushState('#hash-final') -> converges canonical_url + title (200 OK)!
+      spaNavWc.sendInputEvent({ type: 'mouseDown', x: 20, y: 20, button: 'left', clickCount: 1 });
+      spaNavWc.sendInputEvent({ type: 'mouseUp', x: 20, y: 20, button: 'left', clickCount: 1 });
+      await spaNavWc.executeJavaScript(`(() => {
+        history.pushState({}, '', '#hash-final');
+        document.title = 'Converged Hash Title';
+      })()`);
+      await until(async () => {
+        const row = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
+        return row && row.canonical_url === `${REDIRECT_WWW}/section-3#hash-final` && row.title === 'Converged Hash Title';
+      });
+
+      // (4c) External canonical_revision advance (simulating address-bar/peer race before sharedtab.open arrives):
+      //      scheduleSharedTitlePublish hits 409, reconciles ONCE against real /shared_tabs, and converges!
+      const preExtRow = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
+      const extNav = await callBackendStore('navigate', {
+        userId: 'acct-a',
+        shared_tab_id: spaNavTabId,
+        generation: preExtRow.generation,
+        base_revision: preExtRow.canonical_revision,
+        url: `${REDIRECT_WWW}/section-3#hash-final`,
+        source: 'explicit',
+      });
+      assert.equal(extNav.ok, true);
+      await spaNavWc.executeJavaScript(`document.title = 'Reconciled Final Title'; void 0`);
+      await until(async () => {
+        const row = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
+        return row && row.canonical_revision === extNav.body.shared_tab.canonical_revision && row.title === 'Reconciled Final Title';
+      });
+      const backendSpaNavReadback = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
+      const backendReadbackOut = process.env.ICON_PROBE_BACKEND_TAB || '';
+      if (backendReadbackOut) {
+        fs.writeFileSync(backendReadbackOut, JSON.stringify({
+          apexTab: backendApexReadback,
+          spaNavTab: backendSpaNavReadback,
+        }));
+      }
+      console.log('PASS backend-store-live-roundtrip', JSON.stringify({
+        apex: { url: backendApexReadback.canonical_url, rev: backendApexReadback.canonical_revision, title: backendApexReadback.title },
+        spaNav: { url: backendSpaNavReadback.canonical_url, rev: backendSpaNavReadback.canonical_revision, title: backendSpaNavReadback.title },
+      }));
+      await cmd('window.reap', { windowId: spaNavRes.id });
 
       // 6b3. CRITICAL REGRESSION: Same-document history.pushState route + candidate change!
       // Old route URL + old candidate IPC must be rejected (both with old docSeq AND with new docSeq),
@@ -904,9 +1098,11 @@ async function worker() {
       await shell.loadFile(path.join(bundleDir, 'restore.html'), { search: '?mode=pane' });
       await setTheme('dark');
       const backendReadbackFile = process.env.ICON_PROBE_BACKEND_TAB || '';
-      const backendRedirectTab = backendReadbackFile && fs.existsSync(backendReadbackFile)
+      const backendReadback = backendReadbackFile && fs.existsSync(backendReadbackFile)
         ? JSON.parse(fs.readFileSync(backendReadbackFile, 'utf8'))
-        : { shared_tab_id: 'shared-redirect-1', generation: 1, canonical_revision: 3, canonical_url: REDIRECT_APEX, title: 'Redirected Real Title', instances: [] };
+        : null;
+      const backendApexTab = backendReadback?.apexTab || { shared_tab_id: 'shared-redirect-1', generation: 1, canonical_revision: 2, canonical_url: REDIRECT_APEX, title: 'Redirected Real Title', instances: [] };
+      const backendSpaNavTab = backendReadback?.spaNavTab || { shared_tab_id: 'shared-spanav-1', generation: 1, canonical_revision: 4, canonical_url: `${REDIRECT_WWW}/section-3#hash-final`, title: 'Reconciled Final Title', instances: [] };
       await js(`window.probeMountPane(${JSON.stringify({
         session: {
           device_id: 'mac-probe',
@@ -927,7 +1123,8 @@ async function worker() {
           { shared_tab_id: 'shared-themed-1', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/themed`, title: 'Themed', instances: [] },
           { shared_tab_id: 'shared-themed-race', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/themed-race`, title: 'ThemedRace', instances: [] },
           { shared_tab_id: 'shared-spa-c', generation: 1, canonical_revision: 1, canonical_url: `${SPA_BASE}/spa-c`, title: 'SpaC', instances: [] },
-          { ...backendRedirectTab, shared_tab_id: 'shared-redirect-1', instances: [] },
+          { ...backendApexTab, shared_tab_id: 'shared-redirect-1', instances: [] },
+          { ...backendSpaNavTab, shared_tab_id: 'shared-spanav-1', instances: [] },
           { shared_tab_id: 'shared-peer-only', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/peer-unloaded`, title: 'PeerShared', instances: [{ device_id: 'remote-pc' }] },
         ],
       })}); void 0`);
@@ -975,6 +1172,7 @@ async function worker() {
         'shared-themed-race',
         'shared-spa-c',
         'shared-redirect-1',
+        'shared-spanav-1',
       ];
       await until(async () => {
         const snap = await readPaneTabs();
@@ -1006,7 +1204,10 @@ async function worker() {
       assert.equal(darkPane['shared-redirect-1'].label, 'Redirected Real Title', 'shared tab restores published title read back from backend store immediately on restart');
       assert.equal(darkPane['shared-redirect-1'].state, 'favicon', 'redirected shared tab restores cached icon via canonical URL alias');
       assert.equal(darkPane['shared-redirect-1'].backing, 'false', 'redirected vivid red icon stays unbacked in dark mode');
-      assert.ok(darkPane['shared-redirect-1'].edgePixel?.[0] > 230 && darkPane['shared-redirect-1'].edgePixel?.[2] < 100, `redirected apex tab must keep red landing icon, not /section-2 blue: ${JSON.stringify(darkPane['shared-redirect-1'].edgePixel)}`);
+      assert.ok(darkPane['shared-redirect-1'].edgePixel?.[0] > 230 && darkPane['shared-redirect-1'].edgePixel?.[2] < 100, `redirected apex tab must keep red landing icon, not hash/section blue: ${JSON.stringify(darkPane['shared-redirect-1'].edgePixel)}`);
+      assert.equal(darkPane['shared-spanav-1'].shared, true);
+      assert.equal(darkPane['shared-spanav-1'].label, 'Reconciled Final Title', 'converged path+hash shared tab restores final title from backend store');
+      assert.deepEqual(darkPane['shared-spanav-1'].pixel, [0, 0, 255, 255], 'converged path+hash shared tab restores its own blue icon');
       assert.equal(darkPane['mac-probe:win-xhs1111111111111'].label, 'XHS', 'v1 sleeping tab restores authoritative title immediately on restart');
 
       // Switch theme dark -> light inside real CobrowserPane with ZERO network requests.
@@ -1059,11 +1260,13 @@ async function worker() {
       }));
     }
 
+    stopBackendBridge();
     fs.writeFileSync(metricsFile, JSON.stringify(metrics, null, 2));
     browser.destroyAll();
     shell.destroy();
     app.exit(0);
   } catch (err) {
+    stopBackendBridge();
     console.error('WORKER FAIL', phase, err);
     try { fs.writeFileSync(metricsFile, JSON.stringify({ ...metrics, error: String(err) }, null, 2)); } catch {}
     try { browser.destroyAll(); } catch {}
@@ -1129,65 +1332,7 @@ async function controller() {
       assert.equal(raw.includes('favicon'), false, 'sync payload must never contain favicon fields');
       assert.equal(raw.includes('data:image'), false, 'sync payload must never contain icon data');
     }
-
-    // Real backend cobrowser_store.py persistence + read-back verification (isolated in-memory FakeRedis):
-    // Replay the EXACT /api/cobrowser/shared_tabs/title payloads emitted by Electron browserView.js!
-    const backendStorePath = path.resolve(root, '..', 'backend', 'agent', 'tools', 'cobrowser_store.py');
-    const backendTestPath = path.resolve(root, '..', 'backend', 'tests', 'test_cobrowser_store.py');
-    if (fs.existsSync(backendStorePath) && fs.existsSync(backendTestPath)) {
-      const pyScript = `
-import importlib.util, json, sys
-store_path, test_path, apex_url, payloads_json = sys.argv[1:5]
-payloads = json.loads(payloads_json)
-spec_t = importlib.util.spec_from_file_location("t_cs", test_path)
-mod_t = importlib.util.module_from_spec(spec_t)
-spec_t.loader.exec_module(mod_t)
-S = mod_t.S
-r = mod_t.FakeRedis()
-tab = S.open_shared_tab(r, "acct-a", "icon-restore-probe", "mac-probe", apex_url)
-assert tab and tab["canonical_revision"] == 1
-n2 = S.navigate_shared_tab(r, "acct-a", tab["shared_tab_id"], tab["generation"], 1, apex_url, "explicit")
-assert n2["ok"] and n2["shared_tab"]["canonical_revision"] == 2
-n3 = S.navigate_shared_tab(r, "acct-a", tab["shared_tab_id"], tab["generation"], 2, apex_url, "explicit")
-assert n3["ok"] and n3["shared_tab"]["canonical_revision"] == 3
-accepted = []
-rejected = []
-for p in payloads:
-    if p.get("shared_tab_id") != "shared-redirect-1":
-        continue
-    if int(p.get("canonical_revision") or 0) != 3:
-        continue
-    res = S.update_shared_title(r, "acct-a", tab["shared_tab_id"], tab["generation"], 3, p["url"], p["title"])
-    if res.get("ok"):
-        accepted.append(p)
-    else:
-        rejected.append({"payload": p, "error": res.get("error")})
-rows = S.list_shared_tabs(r, "acct-a", "icon-restore-probe")
-assert len(rows) == 1
-stored = rows[0]
-assert stored["canonical_url"] == apex_url, stored
-assert stored["title"] == "Redirected Real Title", stored
-assert any(p["title"] == "Redirected Real Title" for p in accepted), accepted
-assert any(x["payload"]["title"] == "Section 2 Title" and x["error"] == "stale_document" for x in rejected), rejected
-print(json.dumps({"stored": stored, "acceptedCount": len(accepted), "rejectedCount": len(rejected)}))
-`;
-      const out = execFileSync('python3', [
-        '-c',
-        pyScript,
-        backendStorePath,
-        backendTestPath,
-        REDIRECT_APEX,
-        JSON.stringify(m1.sharedTitlePublishes || []),
-      ], { encoding: 'utf8' }).trim();
-      const parsed = JSON.parse(out);
-      fs.writeFileSync(backendTabFile, JSON.stringify(parsed.stored));
-      console.log('PASS backend-store-readback', JSON.stringify({
-        canonicalUrl: parsed.stored.canonical_url,
-        title: parsed.stored.title,
-        acceptedCount: parsed.acceptedCount,
-        rejectedCount: parsed.rejectedCount,
-      }));
-    }
+    assert.ok(fs.existsSync(backendTabFile), 'live backend cobrowser_store read-back file must have been written');
 
     const m2 = await runPhase('real-pane-offline-restore');
     assert.equal(m2.pageHits, 0, 'real CobrowserPane offline restore must NOT load background pages');
