@@ -120,6 +120,7 @@ app.whenReady().then(async () => {
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
     if (req.method === 'OPTIONS') { res.end(); return; }
     if ((process.env.PROBE_ICONS || process.env.PROBE_RESTORE) && !req.url.startsWith('/api/')) {
+      if (req.url.startsWith('/icon-broken')) { res.writeHead(500); res.end('broken'); return; }
       if (req.url.startsWith('/icon-')) {
         const size = req.url.includes('large') ? 128 : 16;
         res.setHeader('Content-Type', 'image/svg+xml');
@@ -127,9 +128,11 @@ app.whenReady().then(async () => {
       }
       if (req.url.startsWith('/slow')) { await wait(2200); res.end('slow'); return; }
       if (req.url === '/favicon.ico') { res.writeHead(404); res.end(); return; }
+      const fallback = req.url.includes('with-fallback');
+      const dataIcon = req.url.includes('with-data-icon');
       const icons = req.url.includes('with-icon');
       res.setHeader('Content-Type', 'text/html');
-      res.end(`<title>${icons ? 'Favicon site' : 'No favicon'}</title>${icons ? '<link rel="icon" sizes="16x16" href="/icon-small.svg"><link rel="icon" sizes="128x128" href="/icon-large.svg">' : ''}<h1>Icon fixture</h1><img src="/slow-image">`); return;
+      res.end(`<title>${icons || fallback || dataIcon ? 'Favicon site' : 'No favicon'}</title>${icons ? '<link rel="icon" sizes="16x16" href="/icon-small.svg"><link rel="icon" sizes="128x128" href="/icon-large.svg">' : fallback ? '<link rel="icon" href="/icon-broken.svg"><link rel="apple-touch-icon" sizes="128x128" href="/icon-large.svg?touch">' : dataIcon ? '<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 width=%2232%22 height=%2232%22%3E%3Crect width=%2232%22 height=%2232%22 fill=%22purple%22%2F%3E%3C%2Fsvg%3E">' : ''}<h1>Icon fixture</h1><img src="/slow-image">`); return;
     }
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : {};
@@ -814,6 +817,17 @@ app.whenReady().then(async () => {
     assert.ok(tab.faviconUrls[0].includes('large'), 'largest decoded favicon first');
     const iconState = () => js("document.querySelector('[data-cobrowser-tab].is-active [data-icon-state]')?.dataset.iconState");
     const shot = async name => { await wait(80); fs.writeFileSync(path.join(out,name+'.png'), (await shell.webContents.capturePage()).toPNG()); };
+    await page.loadURL(base+'/with-fallback');
+    await until(async()=>{
+      const urls=(await cmd('get_state')).tabs.find(t=>t.id===tab.id).faviconUrls;
+      return urls.some(u=>u.includes('icon-broken'))&&urls.some(u=>u.includes('icon-large'));
+    });
+    await until(()=>js("document.querySelector('.is-active .cobrowser-tab-site-image img')?.dataset.iconUrl.includes('icon-large')"));
+    await page.loadURL(base+'/with-data-icon');
+    await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id).faviconUrls.some(u=>u.startsWith('data:image/svg+xml,')));
+    await until(async()=>await iconState()==='favicon');
+    await page.loadURL(base+'/with-icon');
+    await until(async()=>await iconState()==='favicon');
     for (const theme of ['light','dark']) {
       nativeTheme.themeSource=theme;
       await js(`document.documentElement.setAttribute('data-theme','${theme}')`);
@@ -846,7 +860,10 @@ app.whenReady().then(async () => {
     // Chromium may report only its preferred URL. Exercise the multi-candidate
     // event contract explicitly, with the smaller URL first to test ranking too.
     page.emit('page-favicon-updated', {}, [base+'/icon-small.svg?shell-failure=1',base+'/icon-large.svg?shell-failure=1']);
-    await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id).faviconUrls.length===2);
+    await until(async()=> {
+      const urls=(await cmd('get_state')).tabs.find(t=>t.id===tab.id).faviconUrls;
+      return urls.length>=2&&urls.slice(0,2).every(url=>url.includes('shell-failure'));
+    });
     try { await until(()=>js("document.querySelector('.is-active .cobrowser-tab-site-image img')?.dataset.iconUrl.includes('icon-small')")); }
     catch(e){console.log('fallback-debug', {blockedIcons,tab:(await cmd('get_state')).tabs.find(t=>t.id===tab.id),ui:await js("document.querySelector('[data-cobrowser-tab].is-active').outerHTML")});throw e;}
     assert.equal(await js("/Not Found|internal error/.test(document.body.innerText)"),false);

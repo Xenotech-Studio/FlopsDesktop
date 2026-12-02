@@ -47,8 +47,12 @@ app.whenReady().then(async()=>{
  const inlineSvg='data:image/svg+xml;base64,'+Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10"/></svg>').toString('base64');
  assert.equal((await iconAsset({url:inlineSvg,purpose:'tab'})).candidates[0].data,inlineSvg);
  assert.deepEqual(await require('../main/tabFavicons').rankedFavicons(page.webContents,[inlineSvg]),[inlineSvg]);
+ const textSvg='data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 width=%2224%22 height=%2224%22%3E%3Ccircle cx=%2212%22 cy=%2212%22 r=%2210%22%2F%3E%3C%2Fsvg%3E';
+ const textResult=(await iconAsset({url:textSvg,purpose:'tab'})).candidates[0].data;
+ assert.ok(textResult.startsWith('data:image/svg+xml;base64,'));
+ assert.deepEqual(await require('../main/tabFavicons').rankedFavicons(page.webContents,[textSvg]),[textSvg]);
  assert.equal(await iconAsset({url:'data:text/html;base64,PGgxPm5vPC9oMT4='}),null);
- assert.equal(await iconAsset({url:'data:image/svg+xml,<svg/>'}),null);
+ assert.equal(await iconAsset({url:'data:image/svg+xml,%3Cscript%3Eno%3C%2Fscript%3E'}),null);
  rememberVariants('http://icon-page.invalid/',[url],['http://icon-assets.invalid/white.svg'],'dark');
  const variant=await iconAsset({url,pageUrl:'http://icon-page.invalid/',dark:true});
  assert.equal(variant.candidates[0].url,'http://icon-assets.invalid/white.svg');assert.ok(variant.candidates.every(x=>x.data));

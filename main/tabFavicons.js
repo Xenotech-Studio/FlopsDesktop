@@ -1,8 +1,10 @@
+const { canonicalDataIcon } = require('./iconDataUrl');
+
 // Electron supplies URLs, not dimensions. Decode using the page's session,
 // in an isolated world so website JS cannot replace Image or Promise.
 async function rankedFavicons(wc, urls) {
   const candidates = [...new Set(urls.filter(url => {
-    if (/^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml|x-icon|vnd\.microsoft\.icon);base64,/i.test(url) && url.length <= 350000) return true;
+    if (canonicalDataIcon(url)) return true;
     try { return ['https:', 'http:'].includes(new URL(url).protocol); } catch { return false; }
   }))].slice(0, 12);
   return wc.executeJavaScriptInIsolatedWorld(998, [{ code: `

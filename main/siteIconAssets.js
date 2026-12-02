@@ -4,26 +4,16 @@ const { getBrowserSession } = require('./cobrowserSession');
 const fs = require('node:fs');
 const path = require('node:path');
 const { safeIconUrl } = require('./cobrowserBookmarks');
+const { canonicalDataIcon } = require('./iconDataUrl');
 let sessionAssets = new WeakMap();
 const ASSET_TTL = 5 * 60 * 1000;
 const VARIANT_TTL = 24 * 60 * 60 * 1000;
 const MAX_ICON_BYTES = 1024 * 1024;
-const MAX_DATA_ICON_BYTES = 256 * 1024;
 const IMAGE_TYPES = /^image\/(png|jpeg|gif|webp|avif|svg\+xml|x-icon|vnd\.microsoft\.icon)$/;
 let variants;
 function remoteIconUrl(value) {
   if (typeof value !== 'string' || value.length > 4096) return '';
   try { const url = new URL(value); return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.href : ''; } catch { return ''; }
-}
-function dataIcon(value) {
-  if (typeof value !== 'string' || value.length > Math.ceil(MAX_DATA_ICON_BYTES * 4 / 3) + 128) return null;
-  const match = /^data:(image\/(?:png|jpeg|gif|webp|avif|svg\+xml|x-icon|vnd\.microsoft\.icon));base64,([a-z0-9+/=]+)$/i.exec(value);
-  if (!match) return null;
-  try {
-    const bytes = Buffer.from(match[2], 'base64');
-    if (!bytes.length || bytes.length > MAX_DATA_ICON_BYTES) return null;
-    return `data:${match[1].toLowerCase()};base64,${bytes.toString('base64')}`;
-  } catch { return null; }
 }
 function detectedType(bytes, header) {
   const declared = String(header || '').split(';')[0].trim().toLowerCase();
@@ -73,7 +63,7 @@ async function fetchAsset(url, networkSession) {
   const cached = assets.get(url);
   if (cached && cached.expiresAt > Date.now()) return cached.task;
   const task = (async () => {
-    const inline = dataIcon(url);
+    const inline = canonicalDataIcon(url);
     if (inline) return inline;
     const target = remoteIconUrl(url);
     if (!target) return null;
@@ -113,7 +103,7 @@ async function fetchAsset(url, networkSession) {
   return result;
 }
 async function iconAsset({ url, pageUrl, dark, purpose } = {}) {
-  url = dataIcon(url) || remoteIconUrl(url); if (!url) return null;
+  url = canonicalDataIcon(url) || remoteIconUrl(url); if (!url) return null;
   const entry = registry()[safeIconUrl(pageUrl)] || registry()[url];
   // Bookmark metadata must never rewrite authoritative tab event candidates.
   const scheme = dark ? 'dark' : 'light';

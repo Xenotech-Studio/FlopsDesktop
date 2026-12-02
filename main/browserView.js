@@ -494,6 +494,7 @@ const { failureDomain } = require("./cobrowserProxyFailures");
 const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
 const { rankedFavicons } = require("./tabFavicons");
 const { iconAsset, rememberVariants, invalidatePageIcons } = require('./siteIconAssets');
+const { mergeTabIconCandidates } = require('./tabIconCandidates');
 const videoCodec = require("./cobrowserCodec");
 const viewLog = require("./cobrowserViewLog");
 const { logView } = viewLog;
@@ -4746,6 +4747,13 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     requestedUrl: String(url || ""),
     _restoreTarget: usableRestoreUrl(url) ? publicPageUrl(normalizeUrl(url)) : null,
     title: "",
+    // One current-document presentation list is derived from Chromium's
+    // favicon event plus the preload's theme/manifest/touch-icon discovery.
+    faviconUrls: [],
+    _faviconEventUrls: [],
+    iconCandidates: [],
+    iconThemeCandidates: [],
+    iconScheme: '',
     passive: !!passive,
     _awaitingSharedClaim: !!suppressLegacySync,
     _localOnly: !!localOnly,
@@ -4873,6 +4881,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       if (target && !target.isDestroyed()) target.send('browser:iconVariants');
     }
   };
+  const reconcileTabIconCandidates = () => {
+    const themeUrls = win.iconScheme === (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
+      ? win.iconThemeCandidates : [];
+    win.faviconUrls = mergeTabIconCandidates(win._faviconEventUrls, themeUrls, win.iconCandidates);
+    return win.faviconUrls;
+  };
   win.documentLoading = wc.isLoadingMainFrame(); // adopted window.open guests may already be navigating
   // Playback events also fire for silent media. Chromium's audible transition
   // event covers actual sound (including Web Audio), without polling each tab.
@@ -4941,11 +4955,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       if (wc.isDestroyed() || request !== win._faviconRequest || theme !== currentIconThemeEpoch()) return;
       const ranked = await rankedFavicons(wc, urls);
       if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest || theme !== currentIconThemeEpoch()) return;
-      win.faviconUrls = ranked;
+      win._faviconEventUrls = ranked;
+      reconcileTabIconCandidates();
       win._faviconPageUrl = pageUrl;
-      rememberRestoreInfo(win.id, { url: publicPageUrl(pageUrl), title: win.title, faviconUrls: ranked, ownerConvId: win.ownerConversationId });
+      rememberRestoreInfo(win.id, { url: publicPageUrl(pageUrl), title: win.title, faviconUrls: win.faviconUrls, ownerConvId: win.ownerConversationId });
       broadcastWindowConvs(id);
-      refreshIconBytes(pageUrl, ranked);
+      refreshIconBytes(pageUrl, win.faviconUrls);
     } catch { /* navigation/destruction or unavailable icons: silent fallback */ }
   });
   // Local home document only; neither websites nor subframes can read the collection.
@@ -4973,6 +4988,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     win.iconCandidates = urls;
     win.iconThemeCandidates = themeUrls;
     win.iconScheme = scheme;
+    reconcileTabIconCandidates();
     if (refreshVariants) for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
       ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
       if (target && !target.isDestroyed()) target.send('browser:iconVariants');
@@ -5246,11 +5262,15 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     refreshIconBytes(win._faviconPageUrl || win.url, [...(win.faviconUrls || []), ...(win.iconCandidates || [])]);
     // Retain a known icon on reload, not on another document (even same origin).
     try {
-      if (!(!win._bootstrapDone && d.url === 'about:blank') && (new URL(d.url).href !== win._faviconPageUrl || !/^https?:/.test(d.url))) win.faviconUrls = [];
-    } catch { win.faviconUrls = []; }
+      if (!(!win._bootstrapDone && d.url === 'about:blank') && (new URL(d.url).href !== win._faviconPageUrl || !/^https?:/.test(d.url))) {
+        win._faviconEventUrls = [];
+      }
+    } catch { win._faviconEventUrls = []; }
     win.documentLoading = true;
     win.iconCandidates = [];
     win.iconThemeCandidates = [];
+    win.iconScheme = '';
+    reconcileTabIconCandidates();
     externalRequests.abort(win.id);
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
@@ -5783,7 +5803,7 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title =
     if (alive) { repairBlankSession(alive, info); return alive; }
     const win = createWindow({ ownerConvId: info.ownerConvId, url: info.url, passive, id: objId,
       sharedTabId, sharedGeneration, sharedCanonicalRevision, instanceId });
-    win.title = info.title; win.faviconUrls = info.faviconUrls || []; win._restoreEligible = true;
+    win.title = info.title; win._faviconEventUrls = info.faviconUrls || []; win.faviconUrls = info.faviconUrls || []; win._restoreEligible = true;
     win._faviconPageUrl = info.url;
     return win;
   }
