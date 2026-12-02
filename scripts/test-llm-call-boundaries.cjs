@@ -114,6 +114,11 @@ test('live consecutive text calls never concatenate; tool indices are scoped; re
   assert.equal(h.blocks().at(-1).llm_call.id,h.blocks().at(-2).llm_call.id);
   h.session.cancelPendingSync(); const before=plain(h.blocks()); h.emit({content:'ignored'});
   assert.deepEqual(plain(h.blocks()),before);
+  const live = harness();
+  live.emit({ type: 'llm_call_start', llm_call: { run_id: 'live-run', request_id: 'live-call', step: 1, attempt: 1 } });
+  live.emit({ content: 'in progress' });
+  assert.equal(live.blocks()[0].llm_call.run_id, 'live-run');
+  assert.equal(live.blocks()[0].llm_meta, undefined);
 });
 
 test('queue continuation and provider tool output indices never borrow the previous call identity', () => {

@@ -319,7 +319,7 @@ export function createAssistantChatStreamSession({
         closeOpenThinking();
         stepStartBlocksIdx = localAssistantBlocks.length;
         wireMeta = null;
-        wireCall = { id, step: identity.step, attempt: identity.attempt, confirmed: true, streaming: true };
+        wireCall = { id, run_id: identity.run_id, step: identity.step, attempt: identity.attempt, confirmed: true, streaming: true };
       }
     }
     if (eventPayload.type === 'llm_call_start') return;

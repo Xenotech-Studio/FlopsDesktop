@@ -166,8 +166,13 @@ export default function MessageDetailsModal({ open, onClose, message, conversati
   const [recommendation, setRecommendation] = useState(null);
   const hasSelection = message?._llmCallId != null || message?._llmIndex != null;
   const single = viewMode === 'single' && hasSelection;
+  const sources = callBlocks(message);
+  const selectedSource = sources.find(block => message?._llmCallId != null
+    ? block.llm_call?.id === message._llmCallId
+    : message?._llmIndex != null && block.llm_index === message._llmIndex);
+  const selectedRun = selectedSource?.llm_call?.run_id ?? selectedSource?.llm_meta?.run_id;
   const runId = message?.role === 'assistant'
-    ? message.run_id ?? callBlocks(message).find(block => block.llm_meta?.run_id)?.llm_meta.run_id
+    ? message.run_id ?? selectedRun ?? sources.find(block => block.llm_meta?.run_id)?.llm_meta.run_id
     : null;
 
   useEffect(() => { setViewMode('single'); }, [open, message]);
@@ -183,9 +188,9 @@ export default function MessageDetailsModal({ open, onClose, message, conversati
         const page = await readReplyRecommendationHistory(conversationId, { run_id: runId }, current.signal);
         if (current.signal.aborted) return;
         const record = page.records.find(item => item.run_id === runId);
-        setRecommendation(record ? { conversationId, runId, record } : null);
+        setRecommendation({ conversationId, runId, record });
       } catch {
-        // An inbox reconnect or a new recommendation event can refresh the card.
+        if (!current.signal.aborted) setRecommendation({ conversationId, runId, unavailable: true });
       }
     };
     const onUpdate = event => {
@@ -198,6 +203,7 @@ export default function MessageDetailsModal({ open, onClose, message, conversati
       }
     };
     window.addEventListener('flopsReplyUpdate', onUpdate);
+    window.addEventListener('flopsInboxConversationHistoryChanged', onUpdate);
     window.addEventListener('flopsReplyAuthorizationChanged', onAuthorization);
     window.addEventListener('flopsInboxReconnected', onAuthorization);
     document.addEventListener('visibilitychange', onAuthorization);
@@ -205,6 +211,7 @@ export default function MessageDetailsModal({ open, onClose, message, conversati
     return () => {
       controller?.abort();
       window.removeEventListener('flopsReplyUpdate', onUpdate);
+      window.removeEventListener('flopsInboxConversationHistoryChanged', onUpdate);
       window.removeEventListener('flopsReplyAuthorizationChanged', onAuthorization);
       window.removeEventListener('flopsInboxReconnected', onAuthorization);
       document.removeEventListener('visibilitychange', onAuthorization);
@@ -232,8 +239,9 @@ export default function MessageDetailsModal({ open, onClose, message, conversati
   const calls = callBlocks(message).length ? details.calls : single ? [] : (message.llmCalls || []);
   const agg = !single && calls.length > 1 ? aggregate(calls) : null;
   const meta = message.metadata && typeof message.metadata === 'object' ? message.metadata : null;
-  const record = !single && recommendation && recommendation.conversationId === conversationId && recommendation.runId === runId
-    ? recommendation.record : null;
+  const history = !single && recommendation?.conversationId === conversationId && recommendation?.runId === runId
+    ? recommendation : null;
+  const record = history?.record;
 
   const modal = (
     <div className="message-details-modal-backdrop" role="presentation" {...backdropDismiss(onClose)}>
@@ -350,6 +358,8 @@ export default function MessageDetailsModal({ open, onClose, message, conversati
                 ? `${record.option_count} 项建议${record.call ? '' : ' · 规则直出，未调用模型'}`
                 : `${RECOMMENDATION_OUTCOMES[record.outcome] || '未生成建议'}${record.call ? '' : ' · 未调用模型'}`
             } />
+          ) : history ? (
+            <p className="message-details-empty">{history.unavailable ? '暂时无法读取回复建议记录' : '暂无回复建议记录'}</p>
           ) : null}
         </div>
       </div>

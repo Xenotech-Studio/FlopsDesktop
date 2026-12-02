@@ -123,6 +123,7 @@ test('reply suggestion is a separate whole-run card and a rule has no LLM metric
     async readReplyRecommendationHistory(conversationId, { run_id }) {
       requests.push([conversationId, run_id]);
       if (run_id === 'model' && !available) return { records: [] };
+      if (run_id === 'unavailable') throw new Error('fixture network failure');
       return { records: [{ run_id, outcome: 'ready', option_count: 1,
         call: run_id === 'rule' ? null : call({ prompt_tokens: 42 }) }] };
     },
@@ -142,7 +143,7 @@ test('reply suggestion is a separate whole-run card and a rule has no LLM metric
     assert.deepEqual(requests, []);
     await act(() => document.querySelector('.message-details-view-toggle').click());
     assert.deepEqual(requests, [['conversation', 'model']]);
-    assert.doesNotMatch(document.body.textContent, /回复建议/);
+    assert.match(document.body.textContent, /暂无回复建议记录/);
     available = true;
     await act(() => window.dispatchEvent(new window.CustomEvent('flopsReplyUpdate', {
       detail: { conversationId: 'other' },
@@ -158,14 +159,30 @@ test('reply suggestion is a separate whole-run card and a rule has no LLM metric
     assert.equal(value(recommendation, '输入 tokens'), '42');
     assert.equal(value(document.querySelector('.message-details-call--agg'), '输入 tokens'), '2,000');
     available = false;
-    await act(() => window.dispatchEvent(new window.Event('flopsInboxReconnected')));
-    assert.doesNotMatch(document.body.textContent, /回复建议/);
+    await act(() => window.dispatchEvent(new window.CustomEvent('flopsInboxConversationHistoryChanged', {
+      detail: { conversationId: 'conversation' },
+    })));
+    assert.match(document.body.textContent, /暂无回复建议记录/);
+    assert.ok(![...document.querySelectorAll('.message-details-call')].some(card => /回复建议/.test(card.textContent)));
+    await show('unavailable');
+    await act(() => document.querySelector('.message-details-view-toggle').click());
+    assert.match(document.body.textContent, /暂时无法读取回复建议记录/);
     await show('rule');
     assert.doesNotMatch(document.body.textContent, /回复建议/);
     await act(() => document.querySelector('.message-details-view-toggle').click());
     const rule = [...document.querySelectorAll('.message-details-call')].at(-1);
     assert.match(rule.textContent, /规则直出，未调用模型/);
     assert.equal(value(rule, '输入 tokens'), undefined);
+    await act(() => root.render(React.createElement(Modal, {
+      conversationId: 'conversation', open: true, onClose() {},
+      message: { role: 'assistant', _llmCallId: 'live-call', blocks: [
+        { type: 'text', content: 'previous step', llm_meta: { run_id: 'other-run' } },
+        { type: 'text', content: 'still streaming', llm_call: { id: 'live-call', run_id: 'live-run' } },
+      ] },
+    })));
+    await act(() => document.querySelector('.message-details-view-toggle').click());
+    assert.deepEqual(requests.at(-1), ['conversation', 'live-run']);
+    assert.match([...document.querySelectorAll('.message-details-call')].at(-1).textContent, /回复建议/);
   } finally {
     await act(() => root.unmount()); dom.window.close();
     global.window = previous.window; global.document = previous.document; global.IS_REACT_ACT_ENVIRONMENT = previous.act;
