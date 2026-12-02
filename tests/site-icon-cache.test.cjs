@@ -276,6 +276,100 @@ test('global clearAllScopes clears all account scopes and legacy global file; or
   assert.deepEqual(fs.readdirSync(path.join(dir, 'site-icon-cache')), []);
 }));
 
+test('upgrade migration scrubs unvisited historical account directories safely without touching symlinks or corrupting valid data', () => withTempDir((dir) => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-unvisited-outside-'));
+  try {
+    const cacheRoot = path.join(dir, 'site-icon-cache');
+    const oldDir = path.join(cacheRoot, 'unvisited_acct_a');
+    const oldBlobs = path.join(oldDir, 'blobs');
+    fs.mkdirSync(oldBlobs, { recursive: true, mode: 0o700 });
+
+    // Write a valid blob + legacy v1 index.json (with plaintext iconLabel) + legacy v2 variants.json (with URLs)
+    // inside an account directory that will NEVER be signed into during this process.
+    const crypto = require('node:crypto');
+    const blobHash = crypto.createHash('sha256').update(validPngBytes).digest('hex').slice(0, 32);
+    fs.writeFileSync(path.join(oldBlobs, `${blobHash}.bin`), validPngBytes, { mode: 0o600 });
+    const id = pageIdentity('https://old-unvisited.test/secret');
+    const vKey = variantKeyHash('https://old-unvisited.test/secret');
+    fs.writeFileSync(path.join(oldDir, 'index.json'), JSON.stringify({
+      version: 1,
+      blobs: { [blobHash]: { mime: 'image/png', size: validPngBytes.length, createdAt: Date.now(), lastUsedAt: Date.now() } },
+      pages: {
+        [id.pageHash]: {
+          originHash: id.originHash,
+          themeScoped: false,
+          byScheme: { dark: { blobHash, iconLabel: 'https://old-unvisited.test/leaked.png', updatedAt: Date.now() } },
+          lastUsedAt: Date.now(),
+        },
+      },
+      origins: {
+        [id.originHash]: {
+          sourcePageHash: id.pageHash,
+          themeScoped: false,
+          byScheme: { dark: { blobHash, iconLabel: 'https://old-unvisited.test/leaked.png', updatedAt: Date.now() } },
+          lastUsedAt: Date.now(),
+        },
+      },
+    }), { mode: 0o644 });
+    fs.writeFileSync(path.join(oldDir, 'variants.json'), JSON.stringify({
+      version: 2,
+      records: {
+        [vKey]: {
+          originHash: id.originHash,
+          dark: ['https://old-unvisited.test/dark.svg?token=OLD_SECRET'],
+          updatedAt: { dark: Date.now() },
+          lastUsedAt: Date.now(),
+        },
+      },
+    }), { mode: 0o644 });
+    // Also place a symlinked scope dir next to it — migration must ignore it without touching outside target.
+    fs.symlinkSync(outside, path.join(cacheRoot, 'symlink_other'));
+    fs.writeFileSync(path.join(outside, 'index.json'), JSON.stringify({ untouched: true }));
+
+    // Open cache ONLY under a completely different account ('active_acct_b').
+    const cache = createSiteIconCache({ getRootDir: () => dir });
+    cache.setAccountScope('active_acct_b');
+
+    // Unvisited account's plaintext fields must ALREADY be scrubbed, mode tightened to 0600, and valid record preserved!
+    const scrubbedIdx = fs.readFileSync(path.join(oldDir, 'index.json'), 'utf8');
+    const scrubbedVar = fs.readFileSync(path.join(oldDir, 'variants.json'), 'utf8');
+    assert.equal(JSON.parse(scrubbedIdx).version, 2);
+    assert.equal(scrubbedIdx.includes('iconLabel'), false);
+    assert.equal(scrubbedIdx.includes('old-unvisited.test'), false);
+    assert.equal(JSON.parse(scrubbedVar).version, 3);
+    assert.equal(scrubbedVar.includes('OLD_SECRET'), false);
+    assert.equal(scrubbedVar.includes('old-unvisited.test'), false);
+    assert.equal(fs.lstatSync(path.join(oldDir, 'index.json')).mode & 0o777, 0o600);
+    assert.equal(fs.lstatSync(path.join(oldDir, 'variants.json')).mode & 0o777, 0o600);
+    // Symlink target must be completely untouched.
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(outside, 'index.json'), 'utf8')), { untouched: true });
+    // Unvisited account's valid cached icon is still intact when that user later signs in.
+    assert.equal(cache.lookupTabIcon({ pageUrl: 'https://old-unvisited.test/secret', scheme: 'dark', scopeId: 'unvisited_acct_a' })?.data, validPngData);
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+}));
+
+test('strict clearScope and clearAllScopes refuse and throw when a symlink is nested inside blobs/ (never silently unlinking)', () => withTempDir((dir) => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-nested-symlink-'));
+  try {
+    const secretFile = path.join(outside, 'keep-me.txt');
+    fs.writeFileSync(secretFile, 'do not delete');
+
+    const cache = createSiteIconCache({ getRootDir: () => dir });
+    assert.equal(cache.recordTabIcon({ pageUrl: 'https://nested.test/a', iconUrl: 'https://nested.test/a.png', dataUrl: validPngData, scheme: 'dark', scopeId: 'scope_a' }), true);
+    const nestedLink = path.join(dir, 'site-icon-cache', 'scope_a', 'blobs', 'evil.bin');
+    fs.symlinkSync(secretFile, nestedLink);
+
+    assert.throws(() => cache.clearScope('scope_a', { strict: true }), /containing symlink/);
+    assert.throws(() => cache.clearAllScopes({ strict: true }), /containing symlink/);
+    assert.equal(fs.existsSync(nestedLink), true, 'strict clear must fail instead of silently unlinking nested symlink');
+    assert.equal(fs.readFileSync(secretFile, 'utf8'), 'do not delete');
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+}));
+
 test('cobrowserData captures scope at prepare, rejects cross-account commit, isolates async account switches, and propagates cleanup errors', async () => {
   let activeScope = 'scope_a';
   const events = [];

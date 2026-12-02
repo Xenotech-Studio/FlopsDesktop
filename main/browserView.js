@@ -513,6 +513,7 @@ const {
   invalidateOriginIcons,
   clearAllPersistentIconCaches,
 } = require('./siteIconAssets');
+const { pageIdentity } = require('./siteIconCache');
 function broadcastIconVariants(reason = 'variants', extra = {}) {
   const payload = { reason, epoch: getIconAccountScopeEpoch(), ...extra };
   for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
@@ -4082,10 +4083,10 @@ function windowSummary(win, conv) {
     sharedGeneration: Number(win.sharedGeneration || 0),
     instanceId: win.instanceId || "",
     awaitingSharedClaim: !!win._awaitingSharedClaim,
-    iconCandidates: win._iconScopeEpoch === getIconAccountScopeEpoch() ? (win.iconCandidates || []) : [],
-    faviconUrls: win._iconScopeEpoch === getIconAccountScopeEpoch() ? (win.faviconUrls || []) : [],
-    iconScopeEpoch: win._iconScopeEpoch === getIconAccountScopeEpoch() ? win._iconScopeEpoch : 0,
-    iconDocSeq: win._navSeq || 0,
+    iconCandidates: !win._iconScopeRevoked && win._ownerIconScopeEpoch === getIconAccountScopeEpoch() && win._iconScopeEpoch === getIconAccountScopeEpoch() ? (win.iconCandidates || []) : [],
+    faviconUrls: !win._iconScopeRevoked && win._ownerIconScopeEpoch === getIconAccountScopeEpoch() && win._iconScopeEpoch === getIconAccountScopeEpoch() ? (win.faviconUrls || []) : [],
+    iconScopeEpoch: !win._iconScopeRevoked && win._ownerIconScopeEpoch === getIconAccountScopeEpoch() && win._iconScopeEpoch === getIconAccountScopeEpoch() ? win._iconScopeEpoch : 0,
+    iconDocSeq: win._iconDocGen || 0,
     audible: !!win.audible,
     dictationMuted: !!win.dictationMuted,
     needsRestore: !!win._restoreEligible && isBlankPage(win.view.webContents.getURL()) && !usableRestoreUrl(win.requestedUrl),
@@ -4783,6 +4784,13 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     iconCandidates: [],
     iconThemeCandidates: [],
     iconScheme: '',
+    // Immutable owner scope epoch bound when this WebContents was created:
+    // after account switch/logout, an old WebContents can never re-acquire
+    // icon eligibility for the new account even if it emits late favicon events.
+    _ownerIconScopeEpoch: getIconAccountScope() === 'signed-out' ? 0 : getIconAccountScopeEpoch(),
+    _iconScopeEpoch: 0,
+    _iconScopeRevoked: getIconAccountScope() === 'signed-out',
+    _iconDocGen: 0,
     passive: !!passive,
     _awaitingSharedClaim: !!suppressLegacySync,
     _localOnly: !!localOnly,
@@ -4976,17 +4984,22 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const request = win._faviconRequest = (win._faviconRequest || 0) + 1;
     const theme = currentIconThemeEpoch();
     const scopeEpoch = getIconAccountScopeEpoch();
-    if (getIconAccountScope() === 'signed-out') return;
+    if (getIconAccountScope() === 'signed-out' || win._iconScopeRevoked || win._ownerIconScopeEpoch !== scopeEpoch) return;
     try {
       // Coalesce JS replacing multiple links; invalidate old work at event arrival.
       await new Promise(resolve => setTimeout(resolve, 40));
-      if (wc.isDestroyed() || request !== win._faviconRequest || theme !== currentIconThemeEpoch() || scopeEpoch !== getIconAccountScopeEpoch()) return;
+      if (wc.isDestroyed() || request !== win._faviconRequest || theme !== currentIconThemeEpoch()
+          || win._iconScopeRevoked || win._ownerIconScopeEpoch !== scopeEpoch || scopeEpoch !== getIconAccountScopeEpoch()) return;
       const ranked = await rankedFavicons(wc, urls);
-      if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest || theme !== currentIconThemeEpoch() || scopeEpoch !== getIconAccountScopeEpoch()) return;
+      if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest
+          || theme !== currentIconThemeEpoch() || win._iconScopeRevoked
+          || win._ownerIconScopeEpoch !== scopeEpoch || scopeEpoch !== getIconAccountScopeEpoch()) return;
+      const prevKey = JSON.stringify([win._faviconPageUrl || '', win.faviconUrls || []]);
       win._iconScopeEpoch = scopeEpoch;
       win._faviconEventUrls = ranked;
       reconcileTabIconCandidates();
       win._faviconPageUrl = pageUrl;
+      if (JSON.stringify([pageUrl, win.faviconUrls || []]) !== prevKey) win._iconDocGen = (win._iconDocGen || 0) + 1;
       rememberRestoreInfo(win.id, { url: publicPageUrl(pageUrl), title: win.title, faviconUrls: win.faviconUrls, ownerConvId: win.ownerConversationId });
       broadcastWindowConvs(id);
       refreshIconBytes(pageUrl, win.faviconUrls);
@@ -5007,21 +5020,25 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.ipc.on("browser:pageIcons", (event, data) => {
     if (event.senderFrame !== wc.mainFrame || data?.pageUrl !== wc.getURL() || !Array.isArray(data.urls)) return;
-    if (getIconAccountScope() === 'signed-out') return;
     const scopeEpoch = getIconAccountScopeEpoch();
+    if (getIconAccountScope() === 'signed-out' || win._iconScopeRevoked || win._ownerIconScopeEpoch !== scopeEpoch) return;
     const urls = [...new Set(data.urls.slice(0, 12).map(safeIconUrl).filter(Boolean))];
     const themeUrls = [...new Set((Array.isArray(data.themeUrls) ? data.themeUrls : []).slice(0, 12).map(safeIconUrl).filter(Boolean))];
     const scheme = data.scheme === 'dark' ? 'dark' : 'light';
     if (scheme !== (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')) return;
     rememberVariants(data.pageUrl, urls, themeUrls, scheme, scopeEpoch);
     if (win._iconScopeEpoch === scopeEpoch
+        && win._faviconPageUrl === data.pageUrl
         && JSON.stringify([urls, themeUrls, scheme]) === JSON.stringify([win.iconCandidates || [], win.iconThemeCandidates || [], win.iconScheme])) return;
+    const prevKey = JSON.stringify([win._faviconPageUrl || '', win.faviconUrls || []]);
     const refreshVariants = themeUrls.length > 0 || win.iconThemeCandidates?.length > 0;
     win._iconScopeEpoch = scopeEpoch;
+    win._faviconPageUrl = data.pageUrl;
     win.iconCandidates = urls;
     win.iconThemeCandidates = themeUrls;
     win.iconScheme = scheme;
     reconcileTabIconCandidates();
+    if (JSON.stringify([data.pageUrl, win.faviconUrls || []]) !== prevKey) win._iconDocGen = (win._iconDocGen || 0) + 1;
     if (refreshVariants) broadcastIconVariants('variants');
     broadcastWindowConvs(id);
     markWindowDirty(id);
@@ -5304,6 +5321,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     externalRequests.abort(win.id);
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
+    win._iconDocGen = (win._iconDocGen || 0) + 1;
     broadcastWindowConvs(id);
   });
   wc.on("did-navigate", (_e, navUrl) => {
@@ -5322,6 +5340,17 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     void injectNewDocumentScriptsLate(win, u);
   });
   wc.on("did-navigate-in-page", (_e, navUrl, isMainFrame) => {
+    if (isMainFrame) {
+      const prevId = pageIdentity(win._faviconPageUrl || win.url);
+      const nextId = pageIdentity(navUrl);
+      if (nextId && (!prevId || prevId.pageHash !== nextId.pageHash)) {
+        // Same-document route change (e.g. history.pushState): bump icon doc
+        // generation so stale previous-route IPC requests cannot commit, while
+        // keeping current candidates alive for SPAs that keep the same favicon.
+        win._iconDocGen = (win._iconDocGen || 0) + 1;
+        win._faviconPageUrl = String(navUrl || '');
+      }
+    }
     onNav();
     if (isMainFrame) void publishSharedCanonicalFromGesture(win, navUrl);
   });
@@ -9595,10 +9624,13 @@ async function runCommand(command, a, gkey, ctx) {
         authenticated: !tokenCleared,
       });
       if (iconScope.changed) {
-        // Destroy all previous-account tab icon candidates and in-memory restoreInfo
-        // so stale candidates can never be re-fetched or persisted under the new scope.
+        // Permanently revoke icon eligibility on all existing windows from the
+        // previous scope so an un-navigated old WebContents can never re-report
+        // favicons under the new account epoch.
         restoreInfo.clear();
         for (const [, w] of windows) {
+          w._iconScopeRevoked = true;
+          w._ownerIconScopeEpoch = 0;
           w._iconScopeEpoch = 0;
           w._faviconEventUrls = [];
           w.iconCandidates = [];
@@ -9606,6 +9638,7 @@ async function runCommand(command, a, gkey, ctx) {
           w.iconScheme = '';
           w.faviconUrls = [];
           w._faviconRequest = (w._faviconRequest || 0) + 1;
+          w._iconDocGen = (w._iconDocGen || 0) + 1;
         }
         broadcastIconVariants('scope', { epoch: iconScope.epoch });
       }
@@ -10017,10 +10050,22 @@ function registerIpcHandlers(ipcMain) {
     if (payload && typeof payload === 'object' && payload.windowId && payload.docSeq != null && !payload.cacheOnly && payload.action !== 'commit') {
       const targetId = normalizeObjectId(payload.windowId);
       const expectedDocSeq = Number(payload.docSeq);
+      const requestedPageId = pageIdentity(payload.pageUrl);
+      const requestedUrl = String(payload.url || '');
       const validateDoc = (expectedEpoch) => {
         const w = getWindow(targetId);
         if (!w || w.view?.webContents?.isDestroyed?.()) return false;
-        return (w._navSeq || 0) === expectedDocSeq && w._iconScopeEpoch === expectedEpoch;
+        if (w._iconScopeRevoked || w._ownerIconScopeEpoch !== expectedEpoch || w._iconScopeEpoch !== expectedEpoch) return false;
+        if ((w._iconDocGen || 0) !== expectedDocSeq) return false;
+        if (requestedPageId) {
+          const livePageId = pageIdentity(w.view.webContents.getURL() || w._faviconPageUrl || w.url);
+          if (!livePageId || livePageId.pageHash !== requestedPageId.pageHash) return false;
+        }
+        if (requestedUrl) {
+          const allowed = new Set([...(w.faviconUrls || []), ...(w.iconCandidates || [])]);
+          if (!allowed.has(requestedUrl)) return false;
+        }
+        return true;
       };
       return iconAsset({ ...payload, validateDoc });
     }

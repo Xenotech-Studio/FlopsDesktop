@@ -17,6 +17,7 @@ const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 const FIXTURE_BASE = 'http://icon-fixture.test';
+const SPA_BASE = 'http://spa-fixture.test';
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function until(predicate, timeoutMs = 15000) {
@@ -75,7 +76,7 @@ async function worker() {
   const ses = getBrowserSession();
   ses.protocol.handle('http', async (request) => {
     const u = new URL(request.url);
-    if (u.hostname !== 'icon-fixture.test') {
+    if (u.hostname !== 'icon-fixture.test' && u.hostname !== 'spa-fixture.test') {
       metrics.iconHits += 1;
       return new Response('unexpected host', { status: 404 });
     }
@@ -129,6 +130,9 @@ async function worker() {
     const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' };
     if (u.pathname === '/themed') {
       return new Response('<title>Themed</title><link rel="icon" media="(prefers-color-scheme: light)" href="/light-theme.svg"><link rel="icon" media="(prefers-color-scheme: dark)" href="/dark-theme.svg">', { status: 200, headers });
+    }
+    if (u.pathname === '/spa-a') {
+      return new Response('<title>SPA A</title><link id="spa-icon" rel="icon" href="/race-slow-red.svg">', { status: 200, headers });
     }
     const name = u.pathname.slice(1) || 'index';
     return new Response(`<title>${name}</title><link rel="icon" href="/${name}.svg">`, { status: 200, headers });
@@ -400,6 +404,134 @@ async function worker() {
       const liveAfterSwitch = await cmd('get_state');
       assert.ok(liveAfterSwitch.tabs.every((t) => (t.faviconUrls || []).length === 0 && t.iconScopeEpoch === 0), 'main must purge old-account faviconUrls on scope switch');
 
+      // 6b2. CRITICAL REGRESSION: Un-navigated Account A WebContents re-reports favicon
+      // AFTER switching to Account B! Old WebContents MUST NOT re-acquire Account B's
+      // scope epoch, MUST NOT publish candidates under B, and MUST NOT write B's cache!
+      const oldWinWc = webContents.getAllWebContents().find((w) => w.getURL() === `${FIXTURE_BASE}/xhs-red`);
+      assert.ok(oldWinWc, 'old Account A WebContents is still alive and un-navigated');
+      const hitsBeforeOldEmit = metrics.iconHits;
+      await oldWinWc.executeJavaScript(`(() => {
+        const l = document.querySelector('link[rel="icon"]');
+        if (l) l.href = '/race-slow-red.svg?old-wc-after-switch=1';
+      })()`);
+      oldWinWc.emit('page-favicon-updated', {}, [`${FIXTURE_BASE}/race-slow-red.svg?old-wc-emit=1`]);
+      await wait(300);
+      const stateAfterOldEmit = await cmd('get_state');
+      assert.ok(
+        stateAfterOldEmit.tabs.every((t) => (t.faviconUrls || []).length === 0 && t.iconScopeEpoch === 0),
+        'un-navigated old Account A WebContents must never regain icon eligibility under Account B',
+      );
+      assert.equal(metrics.iconHits, hitsBeforeOldEmit, 'revoked old WebContents must trigger zero icon fetches under Account B');
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/xhs-red`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, [], 'Account B cache must stay empty after old WebContents emits');
+
+      // 6b3. CRITICAL REGRESSION: Same-document history.pushState route + candidate change!
+      // Old route URL + old candidate IPC must be rejected (both with old docSeq AND with new docSeq),
+      // while the legitimate new pushState route + new candidate succeeds and persists.
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-a',
+        userId: 'acct-a',
+      });
+      const spaTab = await cmd('tab.new', { url: `${SPA_BASE}/spa-a` });
+      let spaStateA = null;
+      await until(async () => {
+        const st = await cmd('get_state');
+        const t = st.tabs.find((x) => x.id === spaTab.id);
+        if (t && t.faviconUrls?.some((u) => u.endsWith('/race-slow-red.svg')) && t.iconScopeEpoch > 0) {
+          spaStateA = t;
+          return true;
+        }
+        return false;
+      });
+      const spaWc = webContents.getAllWebContents().find((w) => w.getURL() === `${SPA_BASE}/spa-a`);
+      assert.ok(spaWc);
+      // Perform REAL history.pushState('/spa-b') AND swap <link rel="icon"> to /race-fast-blue.svg!
+      await spaWc.executeJavaScript(`(() => {
+        history.pushState({}, '', '/spa-b');
+        document.getElementById('spa-icon').href = '/race-fast-blue.svg';
+      })()`);
+      let spaStateB = null;
+      await until(async () => {
+        const st = await cmd('get_state');
+        const t = st.tabs.find((x) => x.id === spaTab.id);
+        if (t && t.url === `${SPA_BASE}/spa-b`
+            && t.faviconUrls?.some((u) => u.endsWith('/race-fast-blue.svg'))
+            && t.iconDocSeq > spaStateA.iconDocSeq) {
+          spaStateB = t;
+          return true;
+        }
+        return false;
+      });
+      // Stale IPC 1: old docSeq + old URL /spa-a + old icon /race-slow-red.svg -> MUST be rejected!
+      const stalePush1 = await js(`window.flopsCore.browser.iconAsset(${JSON.stringify({
+        url: `${SPA_BASE}/race-slow-red.svg`,
+        pageUrl: `${SPA_BASE}/spa-a`,
+        dark: true,
+        purpose: 'tab',
+        scopeEpoch: spaStateA.iconScopeEpoch,
+        windowId: spaTab.id,
+        docSeq: spaStateA.iconDocSeq,
+      })})`);
+      assert.equal(stalePush1.stale, true, 'stale pushState old-docSeq IPC must be rejected');
+      assert.deepEqual(stalePush1.candidates, []);
+      // Stale IPC 2: forged NEW docSeq + old URL /spa-a + old icon /race-slow-red.svg -> MUST ALSO be rejected!
+      const stalePush2 = await js(`window.flopsCore.browser.iconAsset(${JSON.stringify({
+        url: `${SPA_BASE}/race-slow-red.svg`,
+        pageUrl: `${SPA_BASE}/spa-a`,
+        dark: true,
+        purpose: 'tab',
+        scopeEpoch: spaStateB.iconScopeEpoch,
+        windowId: spaTab.id,
+        docSeq: spaStateB.iconDocSeq,
+      })})`);
+      assert.equal(stalePush2.stale, true, 'stale pushState old-pageUrl/old-candidate IPC must be rejected even with current docSeq');
+      assert.deepEqual(stalePush2.candidates, []);
+      // Verify /spa-a was NOT written by those rejected stale IPCs, while legitimate /spa-b succeeds!
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${SPA_BASE}/spa-a`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, []);
+      await js(`window.probeSetRows(${JSON.stringify([
+        { id: 'spa-b', pageUrl: `${SPA_BASE}/spa-b`, urls: spaStateB.faviconUrls, cacheOnly: false, scopeEpoch: spaStateB.iconScopeEpoch, windowId: spaTab.id, docSeq: spaStateB.iconDocSeq },
+      ])}); void 0`);
+      await until(async () => {
+        const r = await readRows();
+        return r['spa-b']?.state === 'favicon' && r['spa-b']?.pixel?.[2] === 255;
+      });
+      // Same-document pushState('/spa-c') that keeps the SAME <link rel="icon"> still works cleanly!
+      await spaWc.executeJavaScript(`history.pushState({}, '', '/spa-c'); void 0`);
+      let spaStateC = null;
+      await until(async () => {
+        const st = await cmd('get_state');
+        const t = st.tabs.find((x) => x.id === spaTab.id);
+        if (t && t.url === `${SPA_BASE}/spa-c` && t.iconDocSeq > spaStateB.iconDocSeq && t.faviconUrls?.some((u) => u.endsWith('/race-fast-blue.svg'))) {
+          spaStateC = t;
+          return true;
+        }
+        return false;
+      });
+      await js(`window.probeSetRows(${JSON.stringify([
+        { id: 'spa-c', pageUrl: `${SPA_BASE}/spa-c`, urls: spaStateC.faviconUrls, cacheOnly: false, scopeEpoch: spaStateC.iconScopeEpoch, windowId: spaTab.id, docSeq: spaStateC.iconDocSeq },
+      ])}); void 0`);
+      await until(async () => {
+        const r = await readRows();
+        return r['spa-c']?.state === 'favicon' && r['spa-c']?.pixel?.[2] === 255;
+      });
+
+      // 6b4. Theme-scoped race regression: iconAsset starts BEFORE rememberVariants arrives BEFORE commit!
+      const raceThemedPage = `${FIXTURE_BASE}/themed-race`;
+      const pendingThemed = await assets.iconAsset({
+        url: `${FIXTURE_BASE}/dark-theme.svg`,
+        pageUrl: raceThemedPage,
+        dark: true,
+        purpose: 'tab',
+      });
+      assert.ok(pendingThemed?.candidates?.[0]?.commitToken);
+      // Variants arrive AFTER iconAsset started, BEFORE commit runs:
+      assets.rememberVariants(raceThemedPage, [`${FIXTURE_BASE}/dark-theme.svg`], [`${FIXTURE_BASE}/dark-theme.svg`], 'dark');
+      assert.equal((await assets.iconAsset({ action: 'commit', commitToken: pendingThemed.candidates[0].commitToken })).committed, true);
+      // In dark mode: cached white icon is returned. In light mode: MUST return empty (placeholder), NEVER white!
+      assert.equal((await assets.iconAsset({ pageUrl: raceThemedPage, dark: true, purpose: 'tab', cacheOnly: true })).candidates.length, 1);
+      assert.deepEqual((await assets.iconAsset({ pageUrl: raceThemedPage, dark: false, purpose: 'tab', cacheOnly: true })).candidates, [], 'dark-only themed icon must NOT leak into light mode');
+
       // 6c. Renderer-side slow fetch started under Account A + switch to Account B mid-flight
       // (WITHOUT clearing the mounted row's urls prop!):
       await cmd('env.identify', {
@@ -494,6 +626,8 @@ async function worker() {
         sharedTabs: [
           { shared_tab_id: 'shared-adaptive-1', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/adaptive`, title: 'Adaptive', instances: [] },
           { shared_tab_id: 'shared-themed-1', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/themed`, title: 'Themed', instances: [] },
+          { shared_tab_id: 'shared-themed-race', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/themed-race`, title: 'ThemedRace', instances: [] },
+          { shared_tab_id: 'shared-spa-c', generation: 1, canonical_revision: 1, canonical_url: `${SPA_BASE}/spa-c`, title: 'SpaC', instances: [] },
           { shared_tab_id: 'shared-peer-only', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/peer-unloaded`, title: 'PeerShared', instances: [{ device_id: 'remote-pc' }] },
         ],
       })}); void 0`);
@@ -533,6 +667,8 @@ async function worker() {
         'mac-probe:win-gd44444444444444',
         'shared-adaptive-1',
         'shared-themed-1',
+        'shared-themed-race',
+        'shared-spa-c',
       ];
       await until(async () => {
         const snap = await readPaneTabs();
@@ -567,7 +703,11 @@ async function worker() {
         await until(async () => {
           const s = await readPaneTabs();
           return s['shared-themed-1']?.state === 'default'
+            && s['shared-themed-1']?.pixel === null
+            && s['shared-themed-race']?.state === 'default'
+            && s['shared-themed-race']?.pixel === null
             && s['shared-adaptive-1']?.pixel?.[0] === 0 && s['shared-adaptive-1']?.pixel?.[2] === 0
+            && s['shared-spa-c']?.pixel?.[2] === 255
             && s['mac-probe:win-mon2222222222222']?.backing === 'false';
         }, 5000);
       } catch (e) {

@@ -230,12 +230,18 @@ function commitDecodedIcon(commitToken) {
   if (!entry || entry.expiresAt <= Date.now() || !isLeaseValid(entry.lease, entry.validateDoc)) {
     return { committed: false, stale: true };
   }
+  const latestVariants = diskCache.lookupVariants({
+    pageUrl: entry.pageUrl,
+    iconUrl: entry.iconUrl,
+    scheme: entry.scheme,
+    scopeId: entry.lease.scopeId,
+  });
   const ok = diskCache.recordTabIcon({
     pageUrl: entry.pageUrl,
     iconUrl: entry.iconUrl,
     dataUrl: entry.dataUrl,
     scheme: entry.scheme,
-    themeScoped: entry.themeScoped,
+    themeScoped: Boolean(entry.themeScoped || latestVariants.hasAny),
     scopeId: entry.lease.scopeId,
   });
   return { committed: ok, stale: false };
@@ -263,7 +269,9 @@ async function iconAsset({
       return { candidates: [], cacheOnly: true, epoch: lease.scopeEpoch };
     }
     const variantInfo = diskCache.lookupVariants({ pageUrl: safePage, scheme, scopeId: lease.scopeId });
-    const requireSchemeMatch = Boolean(variantInfo.hasDiskVariantForScheme || (variantInfo.fresh && variantInfo.urls.length > 0));
+    // Any fresh theme variant (dark OR light) marks this page as theme-scoped:
+    // never substitute the opposite scheme's cached icon (e.g. dark white icon in light mode).
+    const requireSchemeMatch = Boolean(variantInfo.hasAny);
     const hit = diskCache.lookupTabIcon({
       pageUrl: safePage,
       scheme,

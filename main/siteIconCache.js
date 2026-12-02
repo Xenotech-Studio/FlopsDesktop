@@ -226,6 +226,25 @@ function assertSafeExistingFile(filePath) {
   return stat;
 }
 
+function assertNoSymlinksRecursive(dirPath) {
+  const stat = fs.lstatSync(dirPath);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Refused to clear unsafe directory: ${path.basename(dirPath)}`);
+  }
+  for (const name of fs.readdirSync(dirPath)) {
+    const child = path.join(dirPath, name);
+    const cstat = fs.lstatSync(child);
+    if (cstat.isSymbolicLink()) {
+      throw new Error(`Refused to clear directory containing symlink: ${name}`);
+    }
+    if (cstat.isDirectory()) {
+      assertNoSymlinksRecursive(child);
+    } else if (!cstat.isFile()) {
+      throw new Error(`Refused to clear non-regular entry inside cache: ${name}`);
+    }
+  }
+}
+
 function enforcePrivateFileMode(filePath, stat) {
   if (process.platform === 'win32') return true;
   if ((stat.mode & 0o077) === 0) return true;
@@ -409,6 +428,7 @@ function createSiteIconCache({
   const variantDiskCache = new Map();  // `${root}\n${scopeId}` -> persisted v3 variants metadata (no URLs)
   const variantMemCache = new Map();   // `${root}\n${scopeId}` -> Map(keyHash -> { originHash, dark, light, updatedAt })
   const cleanedLegacyRoots = new Set();
+  const migratedRoots = new Set();
 
   function usableScope(requested) {
     const id = requested == null ? scope : String(requested).trim();
@@ -435,6 +455,44 @@ function createSiteIconCache({
     }
   }
 
+  // One-time safe upgrade sweep across all existing scope directories under
+  // site-icon-cache so unvisited historical accounts also get legacy plaintext
+  // fields (v1 iconLabel, v2 variant URL arrays) scrubbed without mixing scopes,
+  // following symlinks, or deleting valid cached entries.
+  function migrateAllScopesOnce() {
+    const base = getRootDir();
+    if (!base || migratedRoots.has(base)) return;
+    migratedRoots.add(base);
+    cleanupLegacyGlobalVariants({ strict: false });
+    const cacheRoot = verifyDirChain(base, ['site-icon-cache'], { create: false });
+    if (!cacheRoot) return;
+    let names;
+    try { names = fs.readdirSync(cacheRoot); } catch { return; }
+    for (const name of names) {
+      if (!SCOPE_RE.test(name)) continue;
+      const scopeDir = verifyDirChain(base, ['site-icon-cache', name], { create: false });
+      if (!scopeDir) continue;
+      const idxPath = path.join(scopeDir, 'index.json');
+      try {
+        const st = fs.lstatSync(idxPath);
+        if (st.isFile() && !st.isSymbolicLink() && st.size <= 4 * 1024 * 1024 && enforcePrivateFileMode(idxPath, st)) {
+          const parsed = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
+          const sanitized = sanitizeLoadedIndex(parsed);
+          if (sanitized.migrated) atomicWriteFile(idxPath, JSON.stringify(sanitized.index));
+        }
+      } catch {}
+      const varPath = path.join(scopeDir, 'variants.json');
+      try {
+        const st = fs.lstatSync(varPath);
+        if (st.isFile() && !st.isSymbolicLink() && st.size <= 4 * 1024 * 1024 && enforcePrivateFileMode(varPath, st)) {
+          const parsed = JSON.parse(fs.readFileSync(varPath, 'utf8'));
+          const sanitized = sanitizeLoadedVariants(parsed);
+          if (sanitized.migrated) atomicWriteFile(varPath, JSON.stringify(sanitized.variants));
+        }
+      } catch {}
+    }
+  }
+
   function cacheKey(scopeId) {
     return `${getRootDir()}\n${scopeId}`;
   }
@@ -442,14 +500,14 @@ function createSiteIconCache({
   function resolveScopeDir(scopeId, { create = false } = {}) {
     const id = usableScope(scopeId);
     if (!id) return null;
-    cleanupLegacyGlobalVariants();
+    migrateAllScopesOnce();
     return verifyDirChain(getRootDir(), ['site-icon-cache', id], { create });
   }
 
   function resolveBlobsDir(scopeId, { create = false } = {}) {
     const id = usableScope(scopeId);
     if (!id) return null;
-    cleanupLegacyGlobalVariants();
+    migrateAllScopesOnce();
     return verifyDirChain(getRootDir(), ['site-icon-cache', id, 'blobs'], { create });
   }
 
@@ -667,7 +725,7 @@ function createSiteIconCache({
     const next = typeof identity === 'string'
       ? (identity.trim() || 'local')
       : accountScopeId(identity || {});
-    cleanupLegacyGlobalVariants();
+    migrateAllScopesOnce();
     if (next === scope) return scope;
     scope = next;
     return scope;
@@ -931,10 +989,13 @@ function createSiteIconCache({
     variantMemCache.delete(key);
     const target = assertStrictScopeSafety(id);
     if (!target) return;
+    if (strict) assertNoSymlinksRecursive(target);
     fs.rmSync(target, { recursive: true, force: false });
   }
 
   // Global machine-wide icon cache clear matching `httpCache`'s all-tabs semantics.
+  // Pre-flights the entire subtree for symlinks before removing anything so we
+  // never silently unlink a symlink and falsely report clean success.
   function clearAllScopes({ strict = true } = {}) {
     indexCache.clear();
     variantDiskCache.clear();
@@ -942,24 +1003,24 @@ function createSiteIconCache({
     cleanupLegacyGlobalVariants({ strict });
     const cacheRoot = assertSafeExistingChain(getRootDir(), ['site-icon-cache']);
     if (!cacheRoot) return;
-    for (const name of fs.readdirSync(cacheRoot)) {
+    const entries = fs.readdirSync(cacheRoot);
+    for (const name of entries) {
       const full = path.join(cacheRoot, name);
       const stat = fs.lstatSync(full);
       if (stat.isSymbolicLink() || !stat.isDirectory()) {
         if (strict) throw new Error(`Refused to clear unsafe entry inside site-icon-cache: ${name}`);
         continue;
       }
-      // Verify blobs/index/variants inside each scope aren't symlinks before recursive delete.
-      const blobs = path.join(full, 'blobs');
-      try {
-        const bstat = fs.lstatSync(blobs);
-        if (bstat.isSymbolicLink() || !bstat.isDirectory()) {
-          if (strict) throw new Error(`Refused to clear symlinked blobs directory in scope ${name}`);
-          continue;
-        }
-      } catch (err) {
-        if (err?.code !== 'ENOENT') throw err;
+      if (strict) assertNoSymlinksRecursive(full);
+    }
+    for (const name of entries) {
+      const full = path.join(cacheRoot, name);
+      let stat;
+      try { stat = fs.lstatSync(full); } catch (err) {
+        if (err?.code === 'ENOENT') continue;
+        throw err;
       }
+      if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
       fs.rmSync(full, { recursive: true, force: false });
     }
   }
