@@ -4316,76 +4316,138 @@ function resolveSharedTitlePublishUrl(win, liveUrl) {
   return cleanLive;
 }
 
-function scheduleSharedTitlePublish(win) {
-  if (!win?.sharedTabId || !syncEnabled()) return;
-  clearTimeout(win._sharedTitleTimer);
-  const publishSeq = win._sharedTitlePublishSeq = (win._sharedTitlePublishSeq || 0) + 1;
-  win._sharedTitleTimer = setTimeout(async () => {
-    win._sharedTitleTimer = null;
-    try {
-      // Wait for any in-flight explicit shared navigation publish to settle first so
-      // path/hash pushState title updates use the newly committed canonical revision.
+// Single serialized, versioned convergence loop per tab for authoritative shared-tab title sync.
+// Guarantees:
+//  - At most one in-flight POST /title or GET /shared_tabs reconcile per tab (older responses
+//    can never overtake and overwrite a newer title).
+//  - Concurrent title updates during a delayed 409 reconcile coalesce and re-sample live
+//    (revision, url, title) so the latest valid title always converges instead of being dropped.
+//  - Unpublished local routes (canonical_url mismatch) record _sharedTitleNoMatch and stop
+//    cleanly without overwriting the old canonical_url or retrying infinitely.
+async function runSharedTitleConvergence(win) {
+  if (!win || win._sharedTitleRunning) return;
+  win._sharedTitleRunning = true;
+  try {
+    let steps = 0;
+    const MAX_STEPS = 6;
+    while (win._sharedTitleDirty && steps < MAX_STEPS) {
+      win._sharedTitleDirty = false;
+      steps += 1;
+
+      if (!win.sharedTabId || !syncEnabled()) return;
       if (win._sharedPublishChain) await win._sharedPublishChain.catch(() => {});
+
       const wc = win.view?.webContents;
-      if (!wc || wc.isDestroyed?.() || win._sharedTitlePublishSeq !== publishSeq) return;
-      const navSeq = win._navSeq;
-      const docGen = win._iconDocGen || 0;
       const scopeEpoch = getIconAccountScopeEpoch();
+      if (!wc || wc.isDestroyed?.() || win._iconScopeRevoked || win._ownerIconScopeEpoch !== scopeEpoch) return;
+
+      const navSeq = win._navSeq;
       const sharedTabId = win.sharedTabId;
       const sharedGeneration = Number(win.sharedGeneration || 0);
       const liveUrl = publicPageUrl(wc.getURL() || "");
-      const url = resolveSharedTitlePublishUrl(win, liveUrl);
+      const publishUrl = resolveSharedTitlePublishUrl(win, liveUrl);
       const title = String(wc.getTitle() || "").trim();
       const revision = Number(win.sharedCanonicalRevision || 0);
-      if (!revision || !url || !title || title === "about:blank") return;
-      const isCurrent = () => {
-        if (wc.isDestroyed?.()) return false;
-        if (win._sharedTitlePublishSeq !== publishSeq) return false;
-        if (win._navSeq !== navSeq || (win._iconDocGen || 0) !== docGen) return false;
-        if (getIconAccountScopeEpoch() !== scopeEpoch) return false;
-        if (win.sharedTabId !== sharedTabId || Number(win.sharedGeneration || 0) !== sharedGeneration) return false;
-        if (publicPageUrl(wc.getURL() || "") !== liveUrl) return false;
-        if (String(wc.getTitle() || "").trim() !== title) return false;
-        return true;
-      };
+      if (!revision || !publishUrl || !title || title === "about:blank") continue;
+
+      const stillOwned = () => !wc.isDestroyed?.()
+        && !win._iconScopeRevoked
+        && win._ownerIconScopeEpoch === scopeEpoch
+        && getIconAccountScopeEpoch() === scopeEpoch
+        && win.sharedTabId === sharedTabId
+        && Number(win.sharedGeneration || 0) === sharedGeneration;
+
       const base = serverSync.baseUrl.replace(/\/+$/, "");
       const headers = { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` };
-      const postTitle = (rev, targetUrl) => businessFetch(`${base}/api/cobrowser/shared_tabs/title`, {
+      const res = await businessFetch(`${base}/api/cobrowser/shared_tabs/title`, {
         method: "POST", headers,
         body: JSON.stringify({ shared_tab_id: sharedTabId, generation: sharedGeneration,
-          canonical_revision: rev, url: targetUrl, title }), signal: AbortSignal.timeout(4000),
+          canonical_revision: revision, url: publishUrl, title }),
+        signal: AbortSignal.timeout(4000),
       });
-      const res = await postTitle(revision, url);
-      if (res && res.status === 409) {
-        if (!isCurrent()) return;
-        // Reconcile once against authoritative server state in case another path
-        // (address bar or peer) already advanced canonical_revision/canonical_url.
-        // Never overwrite an older canonical_url with an unpublished local route's title.
-        const reconcileKey = `${revision}:${liveUrl}`;
-        if (win._sharedTitleReconcileKey === reconcileKey) return;
-        win._sharedTitleReconcileKey = reconcileKey;
-        const listed = await businessFetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, {
-          headers: { Authorization: `Bearer ${serverSync.token}` }, signal: AbortSignal.timeout(4000),
-        });
-        if (!isCurrent()) return;
-        const list = listed?.ok ? await listed.json().catch(() => null) : null;
-        if (!isCurrent()) return;
-        const tab = Array.isArray(list?.shared_tabs) ? list.shared_tabs.find((x) => x?.shared_tab_id === sharedTabId) : null;
-        if (!tab || Number(tab.generation || 0) !== sharedGeneration) return;
-        const serverRev = Number(tab.canonical_revision || 0);
-        const serverUrl = publicPageUrl(tab.canonical_url || "");
-        const localRev = Number(win.sharedCanonicalRevision || 0);
-        if (serverRev >= Math.max(revision, localRev) && serverUrl) {
-          win.sharedCanonicalRevision = serverRev;
-          win.sharedCanonicalUrl = serverUrl;
-          if (!isCurrent()) return;
-          const retryUrl = resolveSharedTitlePublishUrl(win, liveUrl);
-          if (retryUrl === serverUrl && (serverRev !== revision || retryUrl !== url)) {
-            await postTitle(serverRev, retryUrl);
+      if (!stillOwned()) return;
+
+      if (res && res.ok) {
+        win._sharedTitleNoMatch = null;
+        // If nothing actually changed while POST was in flight, avoid redundant duplicate POSTs.
+        if (win._sharedTitleDirty) {
+          const curUrl = publicPageUrl(wc.getURL() || "");
+          const curTitle = String(wc.getTitle() || "").trim();
+          const curRev = Number(win.sharedCanonicalRevision || 0);
+          if (curUrl === liveUrl && curTitle === title && curRev === revision) {
+            win._sharedTitleDirty = false;
           }
         }
+        continue;
       }
-    } catch (_e) { /* title display falls back locally while offline */ }
+
+      if (!res || res.status !== 409) return;
+
+      const noMatch = win._sharedTitleNoMatch;
+      if (noMatch && noMatch.serverRev === revision && noMatch.liveUrl === liveUrl) {
+        win._sharedTitleDirty = false;
+        continue;
+      }
+
+      // Single serialized reconcile against authoritative server state.
+      const listed = await businessFetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, {
+        headers: { Authorization: `Bearer ${serverSync.token}` }, signal: AbortSignal.timeout(4000),
+      });
+      if (!stillOwned()) return;
+      const list = listed?.ok ? await listed.json().catch(() => null) : null;
+      if (!stillOwned()) return;
+      if (win._navSeq !== navSeq) continue;
+
+      const tab = Array.isArray(list?.shared_tabs)
+        ? list.shared_tabs.find((x) => x?.shared_tab_id === sharedTabId && Number(x.generation || 0) === sharedGeneration)
+        : null;
+      if (!tab) return;
+
+      const serverRev = Number(tab.canonical_revision || 0);
+      const serverUrl = publicPageUrl(tab.canonical_url || "");
+      const localRev = Number(win.sharedCanonicalRevision || 0);
+      if (serverRev >= Math.max(revision, localRev) && serverUrl) {
+        win.sharedCanonicalRevision = serverRev;
+        win.sharedCanonicalUrl = serverUrl;
+      }
+
+      // Re-sample latest live state AFTER reconcile so any title updates that arrived
+      // while GET /shared_tabs was in flight coalesce and converge on the next step.
+      const freshLiveUrl = publicPageUrl(wc.getURL() || "");
+      const freshPublishUrl = resolveSharedTitlePublishUrl(win, freshLiveUrl);
+      const freshTitle = String(wc.getTitle() || "").trim();
+      const freshRev = Number(win.sharedCanonicalRevision || 0);
+      const activeServerUrl = publicPageUrl(win.sharedCanonicalUrl || "");
+
+      // Clear any dirty flag raised during reconcile before deciding whether a real change
+      // warrants another convergence step (prevents infinite retries on identical 409 state).
+      win._sharedTitleDirty = false;
+      if (!freshRev || !freshPublishUrl || !freshTitle || freshTitle === "about:blank") continue;
+      if (freshPublishUrl !== activeServerUrl) {
+        win._sharedTitleNoMatch = { serverRev: freshRev, liveUrl: freshLiveUrl };
+        continue;
+      }
+      win._sharedTitleNoMatch = null;
+      if (freshRev !== revision || freshPublishUrl !== publishUrl || freshTitle !== title) {
+        win._sharedTitleDirty = true;
+      }
+    }
+  } catch (_e) {
+    /* title display falls back locally while offline */
+  } finally {
+    win._sharedTitleRunning = false;
+  }
+}
+
+function scheduleSharedTitlePublish(win) {
+  if (!win?.sharedTabId || !syncEnabled()) return;
+  win._sharedTitleVersion = (win._sharedTitleVersion || 0) + 1;
+  win._sharedTitleDirty = true;
+  if (win._sharedTitleRunning) return;
+  clearTimeout(win._sharedTitleTimer);
+  win._sharedTitleTimer = setTimeout(() => {
+    win._sharedTitleTimer = null;
+    void runSharedTitleConvergence(win);
   }, 180);
   win._sharedTitleTimer.unref?.();
 }
@@ -5517,7 +5579,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
     win._iconDocGen = (win._iconDocGen || 0) + 1;
-    win._sharedTitlePublishSeq = (win._sharedTitlePublishSeq || 0) + 1;
+    win._sharedTitleVersion = (win._sharedTitleVersion || 0) + 1;
+    win._sharedTitleNoMatch = null;
     win._redirectAlias = null;
     const startedUrl = publicPageUrl(d.url || '');
     win._pendingRedirectFromUrl = /^https?:$/i.test((() => { try { return new URL(startedUrl).protocol; } catch { return ''; } })())
@@ -5601,6 +5664,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.on("did-navigate-in-page", (_e, navUrl, isMainFrame) => {
     if (isMainFrame) {
+      win._sharedTitleNoMatch = null;
       if (win._redirectAlias && exactNavUrl(navUrl) !== exactNavUrl(win._redirectAlias.landingUrl)) {
         win._redirectAlias = null;
       }
@@ -8839,7 +8903,10 @@ async function runCommand(command, a, gkey, ctx) {
           return { ok: true, ignored: true, error: "stale shared-tab canonical revision" };
         }
         const targetUrl = String(a.url || "");
-        if (canonicalRevision) existing.sharedCanonicalRevision = canonicalRevision;
+        if (canonicalRevision) {
+          existing.sharedCanonicalRevision = canonicalRevision;
+          existing._sharedTitleNoMatch = null;
+        }
         if (targetUrl) existing.sharedCanonicalUrl = targetUrl;
         // A native background-tab disposition is stronger evidence than a
         // missing/legacy relay field. In particular, when the claim response
@@ -9951,7 +10018,9 @@ async function runCommand(command, a, gkey, ctx) {
           w.faviconUrls = [];
           w._faviconRequest = (w._faviconRequest || 0) + 1;
           w._iconDocGen = (w._iconDocGen || 0) + 1;
-          w._sharedTitlePublishSeq = (w._sharedTitlePublishSeq || 0) + 1;
+          w._sharedTitleVersion = (w._sharedTitleVersion || 0) + 1;
+          w._sharedTitleDirty = false;
+          w._sharedTitleNoMatch = null;
         }
         broadcastIconVariants('scope', { epoch: iconScope.epoch });
       }

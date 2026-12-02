@@ -127,6 +127,7 @@ for line in sys.stdin:
   };
   let activeBackendUserId = 'acct-a';
   let holdNextSharedList = null;
+  let holdNextSharedTitlePost = null;
 
   const businessNetPath = require.resolve(path.join(root, 'main/businessNetwork.js'));
   require.cache[businessNetPath] = {
@@ -144,6 +145,12 @@ for line in sys.stdin:
         if (uStr.includes('/sync') && options.body) metrics.syncPayloads.push(String(options.body));
         if (uStr.includes('/api/cobrowser/shared_tabs/title') && options.body) {
           const payload = JSON.parse(String(options.body));
+          if (holdNextSharedTitlePost) {
+            const gate = holdNextSharedTitlePost;
+            holdNextSharedTitlePost = null;
+            gate.markEntered(payload);
+            await gate.promise;
+          }
           const res = await callBackendStore('title', { userId: activeBackendUserId, ...payload });
           metrics.sharedTitlePublishes.push({ ...payload, status: res.status, error: res.body?.error || null });
           return { ok: res.ok, status: res.status, json: async () => res.body };
@@ -157,6 +164,7 @@ for line in sys.stdin:
           const parsedUrl = new URL(uStr);
           const convId = parsedUrl.searchParams.get('conversation_id') || '';
           const res = await callBackendStore('list', { userId: activeBackendUserId, convId });
+          metrics.sharedListCalls = (metrics.sharedListCalls || 0) + 1;
           if (holdNextSharedList) {
             const gate = holdNextSharedList;
             holdNextSharedList = null;
@@ -800,6 +808,7 @@ for line in sys.stdin:
       );
 
       // (3) Path pushState('/section-2') WITHOUT gesture: also rejected with 409, apex stays unpolluted!
+      //     Repeated title changes on the same unpublished route must NOT spam GET /shared_tabs!
       const pubBeforePath = metrics.sharedTitlePublishes.length;
       await redirWc.executeJavaScript(`(() => {
         history.pushState({}, '', '/section-2');
@@ -808,6 +817,14 @@ for line in sys.stdin:
       await until(() => metrics.sharedTitlePublishes.slice(pubBeforePath).some(
         (p) => p.shared_tab_id === apexTabId && p.title === 'Unpublished Section Title' && p.status === 409 && p.error === 'stale_document',
       ));
+      await wait(120);
+      const listCallsAfterFirst409 = metrics.sharedListCalls || 0;
+      await redirWc.executeJavaScript(`document.title = 'Unpublished Section Title 2'; void 0`);
+      await until(() => metrics.sharedTitlePublishes.slice(pubBeforePath).some(
+        (p) => p.shared_tab_id === apexTabId && p.title === 'Unpublished Section Title 2' && p.status === 409,
+      ));
+      await wait(120);
+      assert.equal(metrics.sharedListCalls || 0, listCallsAfterFirst409, 'repeated 409 on same unpublished route must not spam GET /shared_tabs');
       const backendApexReadback = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === apexTabId);
       assert.equal(backendApexReadback.canonical_url, REDIRECT_APEX);
       assert.equal(backendApexReadback.title, 'Redirected Real Title', 'real backend store must preserve original apex title');
@@ -906,13 +923,14 @@ for line in sys.stdin:
         return row && row.canonical_revision === extNav.body.shared_tab.canonical_revision && row.title === 'Reconciled Final Title';
       });
 
-      // (4d) DELAYED 409 LIST-RESPONSE RACE REGRESSION:
-      //      1. External revision bumps (rev N -> N+1); old title "Stale Delayed Title" hits 409
-      //         and starts GET /shared_tabs (held mid-flight).
-      //      2. While old GET /shared_tabs is still in flight, new revision N+1 arrives AND
-      //         "Latest Fresh Title" commits to real backend store (200 OK).
-      //      3. Delayed old GET /shared_tabs finally resolves -> MUST NOT retry "Stale Delayed Title"
-      //         at rev N+1 or overwrite "Latest Fresh Title"!
+      // (4d) DELAYED 409 LIST-RESPONSE + CONSECUTIVE UPDATES REGRESSION (b0b45a3a + 9ee8b965):
+      //      1. Server advances revision externally (rev N -> N+1, server title becomes "");
+      //         old title "Stale Delayed Title" hits 409 and starts GET /shared_tabs (held).
+      //      2. While that 409 GET /shared_tabs is STILL delayed (NO sharedtab.open arrives!),
+      //         page updates title consecutively: "Intermediate Title" -> "Converged After Delayed 409".
+      //      3. Delayed GET /shared_tabs resolves -> single convergence loop MUST coalesce,
+      //         NEVER write "Stale Delayed Title" at rev N+1, NEVER leave server title empty,
+      //         and converge cleanly to "Converged After Delayed 409" (200 OK)!
       const preRaceRow = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
       const raceNav = await callBackendStore('navigate', {
         userId: 'acct-a',
@@ -933,30 +951,56 @@ for line in sys.stdin:
       const pubBeforeRace = metrics.sharedTitlePublishes.length;
       await spaNavWc.executeJavaScript(`document.title = 'Stale Delayed Title'; void 0`);
       await until(() => delayedListEntered);
-      // Now new revision arrives and "Latest Fresh Title" publishes and commits first:
-      await cmd('sharedtab.open', {
-        sharedTabId: spaNavTabId,
-        instanceId: 'win-shspanav1111111',
-        generation: preRaceRow.generation,
-        canonicalRevision: raceNewRev,
-        ownerConversationId: cid,
-        url: `${REDIRECT_WWW}/section-3#hash-final`,
-        activate: false,
+      // Consecutive title updates arrive while old 409 GET /shared_tabs is still in flight (NO sharedtab.open):
+      await spaNavWc.executeJavaScript(`document.title = 'Intermediate Title'; void 0`);
+      await wait(40);
+      await spaNavWc.executeJavaScript(`document.title = 'Converged After Delayed 409'; void 0`);
+      await wait(220);
+      // Release the delayed 409 GET /shared_tabs response:
+      releaseDelayedList();
+      await until(async () => {
+        const row = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
+        return row && row.canonical_revision === raceNewRev && row.title === 'Converged After Delayed 409';
       });
+      await wait(200);
+      const racePublishes = metrics.sharedTitlePublishes.slice(pubBeforeRace).filter((p) => p.shared_tab_id === spaNavTabId && p.canonical_revision === raceNewRev);
+      assert.deepEqual(
+        racePublishes.filter((p) => p.title === 'Stale Delayed Title' || p.title === 'Intermediate Title'),
+        [],
+        'coalesced convergence must never publish stale/intermediate titles under the new revision',
+      );
+
+      // (4e) DELAYED POST /title + CONSECUTIVE RAPID UPDATES COALESCING:
+      //      Hold POST /title for "Slow First Title" while "Skipped Mid Title" -> "Latest Fresh Title"
+      //      arrive; verify single serialized loop guarantees "Latest Fresh Title" wins last!
+      let releaseDelayedPost = null;
+      let delayedPostPayload = null;
+      holdNextSharedTitlePost = {
+        promise: new Promise((resolve) => { releaseDelayedPost = resolve; }),
+        markEntered: (p) => { delayedPostPayload = p; },
+      };
+      const pubBeforeSlowPost = metrics.sharedTitlePublishes.length;
+      await spaNavWc.executeJavaScript(`document.title = 'Slow First Title'; void 0`);
+      await until(() => delayedPostPayload !== null);
+      assert.equal(delayedPostPayload.title, 'Slow First Title');
+      await spaNavWc.executeJavaScript(`document.title = 'Skipped Mid Title'; void 0`);
+      await wait(40);
       await spaNavWc.executeJavaScript(`document.title = 'Latest Fresh Title'; void 0`);
+      await wait(220);
+      releaseDelayedPost();
       await until(async () => {
         const row = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
         return row && row.canonical_revision === raceNewRev && row.title === 'Latest Fresh Title';
       });
-      // Release the delayed old 409 GET /shared_tabs response and confirm it NEVER overwrites!
-      releaseDelayedList();
-      await wait(350);
-      const staleRetriesAtNewRev = metrics.sharedTitlePublishes.slice(pubBeforeRace).filter(
-        (p) => p.shared_tab_id === spaNavTabId && p.canonical_revision === raceNewRev && p.title === 'Stale Delayed Title',
+      await wait(200);
+      const slowPostPublishes = metrics.sharedTitlePublishes.slice(pubBeforeSlowPost).filter((p) => p.shared_tab_id === spaNavTabId);
+      assert.deepEqual(
+        slowPostPublishes.filter((p) => p.title === 'Skipped Mid Title'),
+        [],
+        'intermediate rapid title update must be coalesced by the single convergence loop',
       );
-      assert.deepEqual(staleRetriesAtNewRev, [], 'delayed 409 reconcile must NEVER retry stale title under new revision');
       const backendSpaNavReadback = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
-      assert.equal(backendSpaNavReadback.title, 'Latest Fresh Title', 'real backend store must retain Latest Fresh Title after delayed 409 list releases');
+      assert.equal(backendSpaNavReadback.title, 'Latest Fresh Title', 'real backend store must retain Latest Fresh Title');
       const backendReadbackOut = process.env.ICON_PROBE_BACKEND_TAB || '';
       if (backendReadbackOut) {
         fs.writeFileSync(backendReadbackOut, JSON.stringify({
