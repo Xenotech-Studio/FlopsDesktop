@@ -13,7 +13,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 const FIXTURE_BASE = 'http://icon-fixture.test';
@@ -145,7 +145,7 @@ async function worker() {
       return new Response('', { status: 302, headers: { location: `${REDIRECT_WWW}/explore`, 'cache-control': 'no-store' } });
     }
     if (u.hostname === 'www.redirect-fixture.test' && u.pathname === '/explore') {
-      return new Response('<title>Redirected Real Title</title><link rel="icon" href="http://icon-fixture.test/xhs-red.svg">', { status: 200, headers });
+      return new Response('<title>Redirected Real Title</title><link id="redir-icon" rel="icon" href="http://icon-fixture.test/xhs-red.svg">', { status: 200, headers });
     }
     if (u.pathname === '/slow-from-a') {
       return new Response('<title>Slow From A</title><link rel="icon" href="/race-slow-red.svg?slow-from-a=1"><a id="site-link" href="/b-user-link">Go B</a>', { status: 200, headers });
@@ -509,12 +509,29 @@ async function worker() {
       assert.deepEqual(afterJsReload?.faviconUrls || [], []);
       assert.equal(afterJsReload?.iconScopeEpoch || 0, 0);
 
+      // (ii-c) Revoked Account A page calling window.open() MUST still open the webpage normally,
+      //        while the child popup inherits opener revocation (0 B icon fetches, 0 B cache writes)!
+      const tabsBeforePopup = new Set((await cmd('get_state')).tabs.map((x) => x.id));
+      const hitsBeforePopup = metrics.iconHits;
+      await reusedWcRevoked.executeJavaScript(`window.open(${JSON.stringify(`${FIXTURE_BASE}/a-unsolicited-popup`)}); void 0`);
+      await until(() => webContents.getAllWebContents().some((w) => w.getURL() === `${FIXTURE_BASE}/a-unsolicited-popup`));
+      await wait(250);
+      const stateAfterPopup = await cmd('get_state');
+      const popupTab = stateAfterPopup.tabs.find((x) => !tabsBeforePopup.has(x.id));
+      assert.ok(popupTab, 'window.open from revoked page must still open webpage normally');
+      assert.deepEqual(popupTab.faviconUrls || [], [], 'child popup must inherit opener icon-cache revocation');
+      assert.equal(popupTab.iconScopeEpoch || 0, 0);
+      assert.equal(metrics.iconHits, hitsBeforePopup, 'revoked child popup must trigger zero icon fetches under Account B');
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/a-unsolicited-popup`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, [], 'revoked child popup must not write into Account B cache');
+      await cmd('window.reap', { windowId: popupTab.id });
+
       // (iii-a) Mid-flight hijack by old Account A timer before Account B navigate commits stays revoked.
+      await cmd('tab.activate', { id: reusedTab.id });
       let slowBCommittedBeforeHijack = false;
-      const trackHijackCommit = (_e, u) => { if (String(u).includes('/slow-from-b?delay=600')) slowBCommittedBeforeHijack = true; };
+      const trackHijackCommit = (_e, u) => { if (String(u).includes('/slow-from-b?delay=1800')) slowBCommittedBeforeHijack = true; };
       reusedWcRevoked.on('did-navigate', trackHijackCommit);
-      await reusedWcRevoked.executeJavaScript(`setTimeout(() => { location.href = ${JSON.stringify(`${FIXTURE_BASE}/a-midflight-hijack`)}; }, 120); void 0`);
-      void js(`window.flopsCore.browser.command('navigate', { window_id: ${JSON.stringify(reusedTab.id)}, url: ${JSON.stringify(`${FIXTURE_BASE}/slow-from-b?delay=600`)} }, 'icon-restore-probe')`);
+      await reusedWcRevoked.executeJavaScript(`setTimeout(() => { location.href = ${JSON.stringify(`${FIXTURE_BASE}/a-midflight-hijack`)}; }, 50); void 0`);
+      void js(`window.flopsCore.browser.command('navigate', { window_id: ${JSON.stringify(reusedTab.id)}, url: ${JSON.stringify(`${FIXTURE_BASE}/slow-from-b?delay=1800`)} }, 'icon-restore-probe')`);
       await until(() => reusedWcRevoked.getURL() === `${FIXTURE_BASE}/a-midflight-hijack`);
       await wait(250);
       reusedWcRevoked.removeListener('did-navigate', trackHijackCommit);
@@ -648,7 +665,57 @@ async function worker() {
         const r = await readRows();
         return r['shared-redir']?.state === 'favicon' && r['shared-redir']?.backing === 'false';
       });
-      assert.equal((await assets.iconAsset({ pageUrl: REDIRECT_APEX, dark: true, purpose: 'tab', cacheOnly: true })).candidates.length, 1, 'redirected tab icon must also be aliased under its canonical start URL for restart restore');
+      const apexCachedBeforePush = await assets.iconAsset({ pageUrl: REDIRECT_APEX, dark: true, purpose: 'tab', cacheOnly: true });
+      assert.equal(apexCachedBeforePush.candidates.length, 1, 'redirected tab icon must also be aliased under its canonical start URL for restart restore');
+      const apexIconDataBeforePush = apexCachedBeforePush.candidates[0].data;
+
+      // Now pushState to /section-2 on the redirect landing page WITHOUT updating canonical_revision!
+      // The redirect alias MUST be invalidated so:
+      //   - "Section 2 Title" is NEVER published under REDIRECT_APEX (only under .../section-2, which backend rejects).
+      //   - /section-2's blue icon is cached ONLY under .../section-2 and NEVER overwrites REDIRECT_APEX's red icon.
+      const redirWc = webContents.getAllWebContents().find((w) => w.getURL() === `${REDIRECT_WWW}/explore`);
+      assert.ok(redirWc, 'redirect landing WebContents must be live');
+      const publishesBeforePush = metrics.sharedTitlePublishes.length;
+      await redirWc.executeJavaScript(`(() => {
+        history.pushState({}, '', '/section-2');
+        document.title = 'Section 2 Title';
+        document.getElementById('redir-icon').href = 'http://icon-fixture.test/race-fast-blue.svg';
+      })()`);
+      let section2State = null;
+      await until(async () => {
+        const t = (await cmd('get_state')).tabs.find((x) => x.id === sharedRedirectRes.id);
+        if (t && t.url === `${REDIRECT_WWW}/section-2` && t.title === 'Section 2 Title'
+            && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'))
+            && t.iconDocSeq > sharedRedirectState.iconDocSeq) {
+          section2State = t;
+          return true;
+        }
+        return false;
+      });
+      await until(() => metrics.sharedTitlePublishes.slice(publishesBeforePush).some(
+        (p) => p.shared_tab_id === 'shared-redirect-1' && p.title === 'Section 2 Title',
+      ));
+      const postPushPublishes = metrics.sharedTitlePublishes.slice(publishesBeforePush).filter(
+        (p) => p.shared_tab_id === 'shared-redirect-1' && p.title === 'Section 2 Title',
+      );
+      assert.ok(postPushPublishes.length > 0);
+      assert.ok(
+        postPushPublishes.every((p) => p.url === `${REDIRECT_WWW}/section-2`),
+        `post-pushState title must never be published under original apex URL, got: ${JSON.stringify(postPushPublishes)}`,
+      );
+      // Render & commit /section-2's blue icon via real browser:iconAsset IPC:
+      await js(`window.probeSetRows(${JSON.stringify([
+        { id: 'shared-redir-sec2', pageUrl: `${REDIRECT_WWW}/section-2`, urls: section2State.faviconUrls, cacheOnly: false, scopeEpoch: section2State.iconScopeEpoch, windowId: sharedRedirectRes.id, docSeq: section2State.iconDocSeq },
+      ])}); void 0`);
+      await until(async () => {
+        const r = await readRows();
+        return r['shared-redir-sec2']?.state === 'favicon' && r['shared-redir-sec2']?.pixel?.[2] === 255;
+      });
+      // REDIRECT_APEX MUST still keep the original red landing icon, NOT /section-2's blue icon!
+      const apexCachedAfterPush = await assets.iconAsset({ pageUrl: REDIRECT_APEX, dark: true, purpose: 'tab', cacheOnly: true });
+      assert.equal(apexCachedAfterPush.candidates.length, 1);
+      assert.equal(apexCachedAfterPush.candidates[0].data, apexIconDataBeforePush, 'post-pushState section icon must NOT overwrite original apex redirect icon');
+      assert.equal((await assets.iconAsset({ pageUrl: `${REDIRECT_WWW}/section-2`, dark: true, purpose: 'tab', cacheOnly: true })).candidates.length, 1);
       await cmd('window.reap', { windowId: sharedRedirectRes.id });
 
       // 6b3. CRITICAL REGRESSION: Same-document history.pushState route + candidate change!
@@ -684,6 +751,7 @@ async function worker() {
         const t = st.tabs.find((x) => x.id === spaTab.id);
         if (t && t.url === `${SPA_BASE}/spa-b`
             && t.faviconUrls?.some((u) => u.endsWith('/race-fast-blue.svg'))
+            && t.iconCandidates?.some((u) => u.endsWith('/race-fast-blue.svg'))
             && t.iconDocSeq > spaStateA.iconDocSeq) {
           spaStateB = t;
           return true;
@@ -835,6 +903,10 @@ async function worker() {
       // Mount the REAL CobrowserPane component with sleeping v1 tabs and uninstantiated v2 shared tabs!
       await shell.loadFile(path.join(bundleDir, 'restore.html'), { search: '?mode=pane' });
       await setTheme('dark');
+      const backendReadbackFile = process.env.ICON_PROBE_BACKEND_TAB || '';
+      const backendRedirectTab = backendReadbackFile && fs.existsSync(backendReadbackFile)
+        ? JSON.parse(fs.readFileSync(backendReadbackFile, 'utf8'))
+        : { shared_tab_id: 'shared-redirect-1', generation: 1, canonical_revision: 3, canonical_url: REDIRECT_APEX, title: 'Redirected Real Title', instances: [] };
       await js(`window.probeMountPane(${JSON.stringify({
         session: {
           device_id: 'mac-probe',
@@ -855,7 +927,7 @@ async function worker() {
           { shared_tab_id: 'shared-themed-1', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/themed`, title: 'Themed', instances: [] },
           { shared_tab_id: 'shared-themed-race', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/themed-race`, title: 'ThemedRace', instances: [] },
           { shared_tab_id: 'shared-spa-c', generation: 1, canonical_revision: 1, canonical_url: `${SPA_BASE}/spa-c`, title: 'SpaC', instances: [] },
-          { shared_tab_id: 'shared-redirect-1', generation: 1, canonical_revision: 3, canonical_url: REDIRECT_APEX, title: 'Redirected Real Title', instances: [] },
+          { ...backendRedirectTab, shared_tab_id: 'shared-redirect-1', instances: [] },
           { shared_tab_id: 'shared-peer-only', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/peer-unloaded`, title: 'PeerShared', instances: [{ device_id: 'remote-pc' }] },
         ],
       })}); void 0`);
@@ -869,12 +941,14 @@ async function worker() {
           const img = tab.querySelector('img');
           const label = tab.querySelector('.browser-tab-label')?.textContent || '';
           let pixel = null;
+          let edgePixel = null;
           if (img && img.src) {
             try {
               await img.decode();
               const c = document.createElement('canvas'); c.width = c.height = 32;
               const x = c.getContext('2d'); x.drawImage(img, 0, 0, 32, 32);
               pixel = [...x.getImageData(16, 16, 1, 1).data];
+              edgePixel = [...x.getImageData(8, 16, 1, 1).data];
             } catch {}
           }
           out[id] = {
@@ -885,6 +959,7 @@ async function worker() {
             backing: wrap?.dataset.iconBacking ?? null,
             url: img?.dataset.iconUrl || '',
             pixel,
+            edgePixel,
           };
         }
         return out;
@@ -928,9 +1003,10 @@ async function worker() {
       assert.equal(darkPane['shared-themed-1'].shared, true);
       assert.equal(darkPane['shared-themed-1'].state, 'favicon');
       assert.equal(darkPane['shared-redirect-1'].shared, true);
-      assert.equal(darkPane['shared-redirect-1'].label, 'Redirected Real Title', 'shared tab restores published title immediately on restart');
+      assert.equal(darkPane['shared-redirect-1'].label, 'Redirected Real Title', 'shared tab restores published title read back from backend store immediately on restart');
       assert.equal(darkPane['shared-redirect-1'].state, 'favicon', 'redirected shared tab restores cached icon via canonical URL alias');
       assert.equal(darkPane['shared-redirect-1'].backing, 'false', 'redirected vivid red icon stays unbacked in dark mode');
+      assert.ok(darkPane['shared-redirect-1'].edgePixel?.[0] > 230 && darkPane['shared-redirect-1'].edgePixel?.[2] < 100, `redirected apex tab must keep red landing icon, not /section-2 blue: ${JSON.stringify(darkPane['shared-redirect-1'].edgePixel)}`);
       assert.equal(darkPane['mac-probe:win-xhs1111111111111'].label, 'XHS', 'v1 sleeping tab restores authoritative title immediately on restart');
 
       // Switch theme dark -> light inside real CobrowserPane with ZERO network requests.
@@ -1019,6 +1095,8 @@ async function controller() {
 
   const electronBin = path.join(root, 'node_modules/.bin', process.platform === 'win32' ? 'electron.cmd' : 'electron');
 
+  const backendTabFile = path.join(profile, 'backend-redirect-tab.json');
+
   const runPhase = (phase) => new Promise((resolve, reject) => {
     const metricsFile = path.join(profile, `metrics-${phase}.json`);
     const child = spawn(electronBin, [
@@ -1034,6 +1112,7 @@ async function controller() {
         ICON_PROBE_PHASE: phase,
         ICON_PROBE_BUNDLE: bundleDir,
         ICON_PROBE_METRICS: metricsFile,
+        ICON_PROBE_BACKEND_TAB: backendTabFile,
       },
     });
     child.on('error', reject);
@@ -1049,6 +1128,65 @@ async function controller() {
     for (const raw of m1.syncPayloads) {
       assert.equal(raw.includes('favicon'), false, 'sync payload must never contain favicon fields');
       assert.equal(raw.includes('data:image'), false, 'sync payload must never contain icon data');
+    }
+
+    // Real backend cobrowser_store.py persistence + read-back verification (isolated in-memory FakeRedis):
+    // Replay the EXACT /api/cobrowser/shared_tabs/title payloads emitted by Electron browserView.js!
+    const backendStorePath = path.resolve(root, '..', 'backend', 'agent', 'tools', 'cobrowser_store.py');
+    const backendTestPath = path.resolve(root, '..', 'backend', 'tests', 'test_cobrowser_store.py');
+    if (fs.existsSync(backendStorePath) && fs.existsSync(backendTestPath)) {
+      const pyScript = `
+import importlib.util, json, sys
+store_path, test_path, apex_url, payloads_json = sys.argv[1:5]
+payloads = json.loads(payloads_json)
+spec_t = importlib.util.spec_from_file_location("t_cs", test_path)
+mod_t = importlib.util.module_from_spec(spec_t)
+spec_t.loader.exec_module(mod_t)
+S = mod_t.S
+r = mod_t.FakeRedis()
+tab = S.open_shared_tab(r, "acct-a", "icon-restore-probe", "mac-probe", apex_url)
+assert tab and tab["canonical_revision"] == 1
+n2 = S.navigate_shared_tab(r, "acct-a", tab["shared_tab_id"], tab["generation"], 1, apex_url, "explicit")
+assert n2["ok"] and n2["shared_tab"]["canonical_revision"] == 2
+n3 = S.navigate_shared_tab(r, "acct-a", tab["shared_tab_id"], tab["generation"], 2, apex_url, "explicit")
+assert n3["ok"] and n3["shared_tab"]["canonical_revision"] == 3
+accepted = []
+rejected = []
+for p in payloads:
+    if p.get("shared_tab_id") != "shared-redirect-1":
+        continue
+    if int(p.get("canonical_revision") or 0) != 3:
+        continue
+    res = S.update_shared_title(r, "acct-a", tab["shared_tab_id"], tab["generation"], 3, p["url"], p["title"])
+    if res.get("ok"):
+        accepted.append(p)
+    else:
+        rejected.append({"payload": p, "error": res.get("error")})
+rows = S.list_shared_tabs(r, "acct-a", "icon-restore-probe")
+assert len(rows) == 1
+stored = rows[0]
+assert stored["canonical_url"] == apex_url, stored
+assert stored["title"] == "Redirected Real Title", stored
+assert any(p["title"] == "Redirected Real Title" for p in accepted), accepted
+assert any(x["payload"]["title"] == "Section 2 Title" and x["error"] == "stale_document" for x in rejected), rejected
+print(json.dumps({"stored": stored, "acceptedCount": len(accepted), "rejectedCount": len(rejected)}))
+`;
+      const out = execFileSync('python3', [
+        '-c',
+        pyScript,
+        backendStorePath,
+        backendTestPath,
+        REDIRECT_APEX,
+        JSON.stringify(m1.sharedTitlePublishes || []),
+      ], { encoding: 'utf8' }).trim();
+      const parsed = JSON.parse(out);
+      fs.writeFileSync(backendTabFile, JSON.stringify(parsed.stored));
+      console.log('PASS backend-store-readback', JSON.stringify({
+        canonicalUrl: parsed.stored.canonical_url,
+        title: parsed.stored.title,
+        acceptedCount: parsed.acceptedCount,
+        rejectedCount: parsed.rejectedCount,
+      }));
     }
 
     const m2 = await runPhase('real-pane-offline-restore');

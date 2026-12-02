@@ -4277,6 +4277,15 @@ function consumeIconProductGrant(win, { url = '', rendererInitiated = false } = 
   return true;
 }
 
+function getActiveRedirectAlias(win, liveUrl) {
+  const alias = win?._redirectAlias;
+  if (!alias || alias.navSeq !== win._navSeq) return null;
+  const cleanLive = publicPageUrl(liveUrl || "");
+  if (!cleanLive || isSensitiveCallbackUrl(cleanLive)) return null;
+  if (canonicalIconNavUrl(cleanLive) !== canonicalIconNavUrl(alias.landingUrl)) return null;
+  return alias;
+}
+
 function resolveSharedTitlePublishUrl(win, liveUrl) {
   const cleanLive = publicPageUrl(liveUrl || "");
   if (!cleanLive || isSensitiveCallbackUrl(cleanLive)) return "";
@@ -4285,12 +4294,11 @@ function resolveSharedTitlePublishUrl(win, liveUrl) {
   if (cleanLive === canonicalUrl || canonicalIconNavUrl(cleanLive) === canonicalIconNavUrl(canonicalUrl)) {
     return canonicalUrl;
   }
-  // If this exact committed navigation originated from canonicalUrl and HTTP-redirected
-  // to a non-sensitive landing URL (e.g. apex -> www.), publish the title for canonicalUrl
-  // so the server's canonical_url match accepts it instead of returning 409 stale_document.
-  const navSnap = win?.navigation?.snapshot?.();
-  const initialUrl = publicPageUrl(navSnap?.initialRequestedUrl || win?.requestedUrl || "");
-  if (initialUrl && canonicalIconNavUrl(initialUrl) === canonicalIconNavUrl(canonicalUrl)) {
+  // Only while the exact committed redirect landing document from canonicalUrl is
+  // still active (cleared on any subsequent navigation or pushState route change)
+  // publish the title under canonicalUrl so the server's canonical_url check accepts it.
+  const alias = getActiveRedirectAlias(win, cleanLive);
+  if (alias && canonicalIconNavUrl(alias.fromUrl) === canonicalIconNavUrl(canonicalUrl)) {
     return canonicalUrl;
   }
   return cleanLive;
@@ -4823,7 +4831,7 @@ function popupNavigationOptions({ referrer, postBody }) {
 }
 
 function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner, suppressLegacySync = false, localOnly = false,
-  sharedTabId = "", sharedGeneration = 0, sharedCanonicalRevision = 0, sharedCanonicalUrl = "", instanceId = "" }) {
+  sharedTabId = "", sharedGeneration = 0, sharedCanonicalRevision = 0, sharedCanonicalUrl = "", instanceId = "", iconScopeRevoked = false }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
   if (!mainWin) throw new Error("main window not available");
@@ -4880,14 +4888,17 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // - _ownerIconScopeEpoch binds the currently committed top-level document.
     // - Account switch/logout revokes existing documents so uncertain-ownership old
     //   pages cannot write into the new account's cache (webpage behavior untouched).
+    // - Child popups inherit their opener's icon-cache revocation state.
     // - Explicit browser-initiated product navigation/reload/history actions under
     //   the new account can safely re-authorize via _iconProductNavGrant -> did-navigate.
-    _ownerIconScopeEpoch: getIconAccountScope() === 'signed-out' ? 0 : getIconAccountScopeEpoch(),
+    _ownerIconScopeEpoch: (iconScopeRevoked || getIconAccountScope() === 'signed-out') ? 0 : getIconAccountScopeEpoch(),
     _iconScopeEpoch: 0,
-    _iconScopeRevoked: getIconAccountScope() === 'signed-out',
+    _iconScopeRevoked: Boolean(iconScopeRevoked) || getIconAccountScope() === 'signed-out',
     _pendingNavScopeEpoch: 0,
     _pendingNavSeq: 0,
     _iconProductNavGrant: null,
+    _pendingRedirectFromUrl: '',
+    _redirectAlias: null,
     _faviconHasSchemeMedia: false,
     _iconDocGen: 0,
     passive: !!passive,
@@ -5224,6 +5235,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
         });
         const openerDocument = win.navigation.identity();
         const inheritExternalInput = externalApps.popupInput();
+        // Child popups inherit their opener document's icon-cache permission so a
+        // revoked old-account page cannot write icons into the new account via window.open.
+        const openerIconRevoked = Boolean(win._iconScopeRevoked) || win._ownerIconScopeEpoch !== getIconAccountScopeEpoch();
         return {
           action: "allow",
           outlivesOpener: true,
@@ -5242,6 +5256,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 navigationOptions: popupNavigationOptions(details),
                 recordHistory: win.recordHistory !== false,
                 suppressLegacySync: true,
+                iconScopeRevoked: openerIconRevoked,
               });
               recordPresentation(ownerKey, 'popup-native-created', {
                 wid: win.id,
@@ -5432,6 +5447,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
     win._iconDocGen = (win._iconDocGen || 0) + 1;
+    win._redirectAlias = null;
+    const startedUrl = publicPageUrl(d.url || '');
+    win._pendingRedirectFromUrl = /^https?:$/i.test((() => { try { return new URL(startedUrl).protocol; } catch { return ''; } })())
+      ? startedUrl : '';
     // Authorize this top-level navigation only if either:
     //  (a) the currently committed document is ALREADY owned by the current signed-in
     //      account (normal browsing: in-page link clicks, site redirects, reloads), OR
@@ -5468,6 +5487,15 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // Only a top-level document authorized at navigation start AND committed
     // under the current signed-in account re-authorizes a reused WebContents.
     const u = String(navUrl || "");
+    const landingUrl = publicPageUrl(u);
+    const fromUrl = win._pendingRedirectFromUrl || '';
+    win._pendingRedirectFromUrl = '';
+    if (fromUrl && landingUrl && !u.startsWith("about:") && !isSensitiveCallbackUrl(landingUrl)
+        && canonicalIconNavUrl(fromUrl) !== canonicalIconNavUrl(landingUrl)) {
+      win._redirectAlias = { fromUrl, landingUrl, navSeq: win._navSeq };
+    } else {
+      win._redirectAlias = null;
+    }
     const currentEpoch = getIconAccountScopeEpoch();
     if (win._iconProductNavGrant && (win._iconProductNavGrant.epoch !== currentEpoch || nowMs() > win._iconProductNavGrant.expiresAt)) {
       win._iconProductNavGrant = null;
@@ -5502,6 +5530,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.on("did-navigate-in-page", (_e, navUrl, isMainFrame) => {
     if (isMainFrame) {
+      if (win._redirectAlias && canonicalIconNavUrl(navUrl) !== canonicalIconNavUrl(win._redirectAlias.landingUrl)) {
+        win._redirectAlias = null;
+      }
       if (win._iconProductNavGrant && (
         win._iconProductNavGrant.source === 'back'
         || win._iconProductNavGrant.source === 'forward'
@@ -8762,10 +8793,11 @@ async function runCommand(command, a, gkey, ctx) {
         const navSnap = existing.navigation?.snapshot?.();
         const inFlightUrl = publicPageUrl(navSnap?.requestedUrl || existing.requestedUrl || "");
         const inFlightSame = (existing.documentLoading || !!navSnap?.loading || existing.view.webContents.isLoadingMainFrame?.()) && inFlightUrl === publicPageUrl(targetUrl);
+        const activeRedirect = getActiveRedirectAlias(existing, currentUrl);
         const alreadyLoadedSame = targetUrl && (
           currentUrl === publicPageUrl(targetUrl)
           || canonicalIconNavUrl(currentUrl) === canonicalIconNavUrl(targetUrl)
-          || (navSnap?.initialRequestedUrl && canonicalIconNavUrl(navSnap.initialRequestedUrl) === canonicalIconNavUrl(targetUrl))
+          || (activeRedirect && canonicalIconNavUrl(activeRedirect.fromUrl) === canonicalIconNavUrl(targetUrl))
         );
         if (targetUrl && !alreadyLoadedSame && !inFlightSame) {
           clearSharedGestureBudget(existing);
@@ -9838,6 +9870,8 @@ async function runCommand(command, a, gkey, ctx) {
           w._pendingNavScopeEpoch = 0;
           w._pendingNavSeq = 0;
           clearIconNavGrants(w);
+          w._pendingRedirectFromUrl = '';
+          w._redirectAlias = null;
           w._faviconHasSchemeMedia = false;
           w._faviconEventUrls = [];
           w.iconCandidates = [];
@@ -10276,18 +10310,16 @@ function registerIpcHandlers(ipcMain) {
       };
       const liveWin = getWindow(targetId);
       const hintThemeScoped = Boolean(liveWin?._faviconHasSchemeMedia);
-      // When a navigation HTTP-redirected (e.g. apex -> www.), alias the decoded icon
-      // under the navigation's initial/canonical URL so restart cacheOnly lookups hit.
+      // Only while this exact committed redirect landing document is still active
+      // (invalidated on any subsequent navigation or pushState route change), alias
+      // the decoded icon under the redirect origin URL so restart cacheOnly lookups hit.
       const aliasPageUrls = [];
-      if (liveWin && !isSensitiveCallbackUrl(payload.pageUrl)) {
-        const navInitial = publicPageUrl(liveWin.navigation?.snapshot?.()?.initialRequestedUrl || '');
+      const activeRedirect = liveWin ? getActiveRedirectAlias(liveWin, payload.pageUrl) : null;
+      if (activeRedirect) {
+        aliasPageUrls.push(activeRedirect.fromUrl);
         const sharedCanonical = publicPageUrl(liveWin.sharedCanonicalUrl || '');
-        if (navInitial && /^https?:$/i.test((() => { try { return new URL(navInitial).protocol; } catch { return ''; } })())) {
-          if (canonicalIconNavUrl(navInitial) !== canonicalIconNavUrl(payload.pageUrl)) aliasPageUrls.push(navInitial);
-          if (sharedCanonical && canonicalIconNavUrl(sharedCanonical) === canonicalIconNavUrl(navInitial)
-              && canonicalIconNavUrl(sharedCanonical) !== canonicalIconNavUrl(payload.pageUrl)) {
-            aliasPageUrls.push(sharedCanonical);
-          }
+        if (sharedCanonical && canonicalIconNavUrl(sharedCanonical) === canonicalIconNavUrl(activeRedirect.fromUrl)) {
+          aliasPageUrls.push(sharedCanonical);
         }
       }
       return iconAsset({ ...payload, themeScoped: hintThemeScoped, aliasPageUrls, validateDoc });
