@@ -140,8 +140,8 @@ def dispatch(args):
         if error := _request_error(args):
             exit_code = 2
             raise ControlError("bad_request", error)
-        if sys.platform not in ("darwin", "win32"):
-            raise ControlError("unsupported_platform", "Coding agent control requires macOS or Windows.")
+        if sys.platform not in ("darwin", "win32", "linux"):
+            raise ControlError("unsupported_platform", "Coding agent control requires Linux, macOS, or Windows.")
         if args.coding_command == "proxy":
             return _proxy(args)
         if args.coding_command == "list":

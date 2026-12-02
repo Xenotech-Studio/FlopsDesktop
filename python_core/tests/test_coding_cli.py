@@ -22,7 +22,7 @@ from python_core.executor.running_agent_sessions import current_launch
 from python_core.shared.service.server import _start_coding_agent_control
 
 AGENTS = ("claude", "codex", "cursor", "agy")
-pytestmark = pytest.mark.skipif(sys.platform not in ("darwin", "win32"), reason="Managed coding control platform")
+pytestmark = pytest.mark.skipif(sys.platform not in coding_agents.MANAGED_PLATFORMS, reason="Managed coding control platform")
 CLI = [sys.executable, "-m", "python_cli.flops_cli", "coding"]
 
 
@@ -129,6 +129,45 @@ def test_member_revoked_before_spawn(core, monkeypatch, capsys):
     state[0] = None
     assert cli("list", "--json") == 1
     assert json.loads(capsys.readouterr().out)["error"] == "not_logged_in"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process proxy policy")
+def test_linux_member_policy_and_failed_probe_never_spawn(core, monkeypatch, capsys):
+    service, _, home = core
+    config = home / "claude" / "settings.json"
+    config.parent.mkdir()
+    config.write_text('{"env":{"KEEP":"untouched"},"permissions":{"allow":["fixture"]}}')
+    monkeypatch.setattr(coding_agents, "member_status", lambda _: (True, True))
+    monkeypatch.setitem(coding_agents.PROBES, "claude", (lambda: True, lambda: str(home / "fixture")))
+    monkeypatch.setattr(coding_agents, "AgentTerminal", lambda *_args, **_kwargs: pytest.fail("attempted to launch"))
+
+    assert cli("proxy", "set", "claude", "member", "--json") == 0
+    state = json.loads(capsys.readouterr().out)
+    assert state["bridge_enforcement"] == "process_proxy"
+    assert not state["member_config_pending"]
+    assert json.loads(config.read_text()) == {
+        "permissions": {"allow": ["fixture"]},
+        "env": {"KEEP": "untouched", "FLOPS_CODING_AGENT_PROXY_MODE": "member"},
+    }
+    policy = service.settings.launch("claude", home, service.bridge)
+    assert policy.sandbox_port is None
+    assert policy.environment({"NO_PROXY": "*", "ALL_PROXY": "example.invalid"}) == {
+        "CLAUDE_CONFIG_DIR": str(config.parent),
+        **policy.values,
+    }
+    assert policy.values["HTTPS_PROXY"].startswith("http://127.0.0.1:")
+
+    def unavailable(_listener, agent, **_opts):
+        assert agent == "claude"
+        return {"state": "unavailable", "reason": "upstream_unavailable"}
+
+    monkeypatch.setattr(coding_agents.MemberProxy, "verify_egress", unavailable)
+    assert cli("proxy", "check", "claude", "--fresh", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "upstream_unavailable"
+    result = coding_cli.call("login_start_cli", agent_id="claude", cwd=str(home), cols=80, rows=24,
+                            login_id="22222222-2222-2222-2222-222222222222")
+    assert result["bridge"]["reason"] == "upstream_unavailable"
+    assert service.settings.read("claude").mode == "member"
 
 
 def test_active_scope_interrupt_request_and_terminal_state(core, monkeypatch, capsys):

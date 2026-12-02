@@ -259,7 +259,7 @@ flops ports revoke im_XXXXXXXX          # 导入方：import id 或本地端口�
 
 ## 本机 coding agent 管理
 
-`flops coding` 用当前 OS 用户的私有控制通道连接已启动的 Core。支持 macOS 和 Windows。请先启动支持此命令的 Core。配置和启动使用 Core 识别的用户目录、供应商 CLI 和启动策略。Agent ID 为 `claude`、`codex`、`cursor`、`agy`。
+`flops coding` 用当前 OS 用户的私有控制通道连接已启动的 Core。支持 Linux、macOS 和 Windows。请先启动支持此命令的 Core。配置和启动使用 Core 识别的用户目录、供应商 CLI 和启动策略。Agent ID 为 `claude`、`codex`、`cursor`、`agy`。 Linux 需自行安装供应商 CLI。Linux 会员模式在启动前验证认证隧道，预检失败时拒绝启动。启动后通过进程代理设置接入会员桥，这些设置不具备 OS 级出站隔离。
 
 ```text
 flops coding proxy get AGENT [--json]

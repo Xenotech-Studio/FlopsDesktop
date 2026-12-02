@@ -55,7 +55,8 @@ _VERIFY_STAGES = {
 }
 
 
-MANAGED_PLATFORMS = ("darwin", "win32")
+INSTALL_PLATFORMS = ("darwin", "win32")
+MANAGED_PLATFORMS = (*INSTALL_PLATFORMS, "linux")
 CLI_TERMINAL_START = "coding_agents.login_start_cli"
 CLI_TERMINAL_EXCHANGE = "coding_agents.login_exchange_cli"
 CLI_TERMINAL_CLOSE = "coding_agents.login_close_cli"
@@ -137,7 +138,7 @@ class CodingAgents:
         return {"agents": [
             {"agent_id": agent, "label": item["label"], "available": f"executor.{agent}.agent" in labels,
              "capability_tags": [tag for tag in labels if tag.startswith(f"executor.{agent}.")],
-             "install_supported": sys.platform in MANAGED_PLATFORMS,
+             "install_supported": sys.platform in INSTALL_PLATFORMS,
              "terminal_supported": sys.platform in MANAGED_PLATFORMS,
              "login_supported": agent == "agy" and sys.platform in MANAGED_PLATFORMS}
             for agent, item in AGENTS.items()
@@ -158,7 +159,7 @@ class CodingAgents:
 
     def _bridge_support(self, agent):
         """Return the support reason and a display-safe version from the existing probe."""
-        if sys.platform == "win32" and agent == "agy":
+        if sys.platform == "linux" or (sys.platform == "win32" and agent == "agy"):
             if websocket is None:
                 return "transport", None
             return (None if PROBES[agent][1]() else "cli_missing"), None
@@ -485,10 +486,10 @@ class CodingAgents:
                 "display_mode": display_mode, "config_file": str(snapshot.path), "revision": snapshot.revision, "proxy_url": url,
                 "has_http_proxy": bool(values), "conflicts": conflicts, "supported_modes": modes,
                 "member_config_pending": agent == "claude" and snapshot.mode == "member"
-                and snapshot.claude_bridge_written != (sys.platform != "win32"),
+                and snapshot.claude_bridge_written != (sys.platform == "darwin"),
                 "eligibility": eligibility, "bridge_supported": supports_member,
                 "bridge_unsupported_reason": unsupported_reason, "cli_version": cli_version,
-                "bridge_enforcement": ("process_proxy" if sys.platform == "win32" else "sandbox")
+                "bridge_enforcement": ("sandbox" if sys.platform == "darwin" else "process_proxy")
                 if supports_member else None,
                 "bridge_state": ("unknown" if eligibility in ("unknown", "signed_out") else
                                  "configured" if configured else "unconfigured"),
@@ -497,7 +498,7 @@ class CodingAgents:
     def update_config(self, req):
         agent, mode = req["agent_id"], req.get("mode")
         if sys.platform not in MANAGED_PLATFORMS:
-            raise AgentConfigError("unsupported_platform", "Managed coding-agent settings are available on macOS and Windows.")
+            raise AgentConfigError("unsupported_platform", "Managed coding-agent settings are available on Linux, macOS, and Windows.")
         if mode not in MODES:
             raise AgentConfigError("invalid_mode", "Select a supported proxy mode.")
         revision = req.get("expected_revision")
@@ -517,7 +518,7 @@ class CodingAgents:
         return {**self.get_config(agent), "changed": changed}
 
     def start_install(self, req):
-        if sys.platform not in MANAGED_PLATFORMS:
+        if sys.platform not in INSTALL_PLATFORMS:
             raise AgentConfigError("unsupported_platform", "Core installation jobs are available on macOS and Windows.")
         agent = req["agent_id"]
         key, force, route = req.get("idempotency_key"), req.get("force", False), req.get("download_route", "inherit")

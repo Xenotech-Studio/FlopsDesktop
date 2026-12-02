@@ -897,7 +897,7 @@ def run_server(host: str, port: int) -> None:
 
 
 def _start_coding_agent_control(service: RuntimeService):
-    if sys.platform not in ("darwin", "win32"):
+    if sys.platform not in ("darwin", "win32", "linux"):
         return None
     from ...portfwd import ControlServer
     try:

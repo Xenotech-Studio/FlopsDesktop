@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.66",
+    "date": "2026-12-02",
+    "changes": [
+      "Linux 支持 flops coding 的代理设置与检查、交互终端、会话列表和打断。"
+    ]
+  },
+  {
     "version": "0.1.65",
     "date": "2026-11-28",
     "changes": [

@@ -123,7 +123,7 @@ class Snapshot:
             updates = {} if legacy else {MARKER: mode}
             if mode == "local":
                 updates.update(self._local_values(url))
-            elif mode == "member" and sys.platform != "win32":
+            elif mode == "member" and sys.platform == "darwin":
                 updates.update(dict.fromkeys(HTTP_KEYS, CLAUDE_BRIDGE_URL))
             removals = {key for key in self.values if _proxy_key(key) in HTTP_KEYS} - updates.keys()
             return patch_object(text, self.data, updates, removals, parent="env").encode()
@@ -339,7 +339,7 @@ def _native_conflicts(snapshot, cwd, mode, url, managed_claude_dir):
         if path == snapshot.path or (not path.exists() and not path.is_symlink()):
             continue
         settings = _load(path, "claude")
-        if mode == "member" and sys.platform == "win32" and settings.values:
+        if mode == "member" and sys.platform in ("win32", "linux") and settings.values:
             raise AgentConfigError("proxy_conflict", f"Claude has proxy entries in {path}.")
         if any(value and (mode != "local" or value != url) for value in settings.proxy_values(HTTP_KEYS + ALL_KEYS)):
             raise AgentConfigError("proxy_conflict", f"Claude has an overriding proxy in {path}.")
@@ -466,7 +466,7 @@ class AgentProxySettings:
                 raise AgentConfigError("revision_conflict", "Proxy settings changed. Reload and retry.")
             values = [value for value in snapshot.proxy_values(HTTP_KEYS) if value]
             desired = [url] if mode == "local" else []
-            if agent == "claude" and mode == "member" and sys.platform != "win32":
+            if agent == "claude" and mode == "member" and sys.platform == "darwin":
                 desired = [CLAUDE_BRIDGE_URL]
             if snapshot.claude_bridge_written:
                 values = []
@@ -497,13 +497,14 @@ class AgentProxySettings:
             return None
         raw_values = snapshot.proxy_values(HTTP_KEYS)
         windows_member = sys.platform == "win32" and mode == "member" and agent in ("claude", "codex", "cursor")
+        injected_member = mode == "member" and (windows_member or sys.platform == "linux")
         if mode == "local":
             if not raw_values or any(value != raw_values[0] for value in raw_values):
                 raise AgentConfigError("proxy_conflict", "HTTP and HTTPS proxy entries differ or are missing.")
             url = proxy_url(raw_values[0])
         else:
             # A native empty HTTP key can also override an injected value.
-            native_conflict = (bool(raw_values) if windows_member
+            native_conflict = (bool(raw_values) if injected_member
                                else any(raw_values) and not snapshot.claude_bridge_written)
             if native_conflict:
                 raise AgentConfigError("proxy_conflict", "Native HTTP/HTTPS entries conflict with the selected mode.")

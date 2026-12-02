@@ -115,6 +115,30 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
             ]
             assert rows[-1]["attempt_id"] == rows[-2]["attempt_id"]
             assert "wrong-name.example" not in json.dumps(rows)
+
+            if sys.platform == "linux":
+                from python_cli import coding_cli
+                from python_core.executor import coding_agents
+                from python_core.executor.coding_agent_proxy import AgentProxySettings
+                from python_core.shared.service import server as core_server
+
+                monkeypatch.setenv("HOME", str(tmp_path))
+                monkeypatch.setattr(core_server, "SESSION_FILE", tmp_path / ".flops-desktop" / "session.json")
+                monkeypatch.setitem(member_proxy.PROBE_TARGETS, "agy", (host,))
+                service = coding_agents.CodingAgents(lambda: [], lambda: session)
+                service.settings = AgentProxySettings(tmp_path)
+                snapshot = service.settings.read("agy")
+                service.settings.save("agy", "member", None, snapshot.revision)
+                control = core_server._start_coding_agent_control(SimpleNamespace(coding_agents=service))
+                assert control is not None
+                try:
+                    result = coding_cli.call("verify_egress", agent_id="agy", fresh=True)
+                    assert (result["available"], result["stage"], result["error"]) == (True, "tls", None)
+                    assert connects[-1] == host
+                    assert not requests
+                finally:
+                    control.stop()
+                    service.close()
         finally:
             proxy.close()
             server.shutdown()
