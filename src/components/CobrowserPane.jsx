@@ -2781,7 +2781,8 @@ function OrdinaryCobrowserPane({
   // 客观归属：注入本机 executor id（供窗口标注 executorId）+ 服务端同步凭据（主进程据此把
   // 窗口注册表元数据镜像到服务器，实现跨设备可见/重启恢复）。token 变化时会重注入。
   useEffect(() => {
-    if (!browser || typeof browser.identify !== "function" || !localDeviceId) return;
+    if (!browser || typeof browser.identify !== "function") return;
+    if (!localDeviceId && session?.access_token) return;
     try {
       browser.identify(
         localDeviceId,

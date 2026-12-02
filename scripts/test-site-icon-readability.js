@@ -43,9 +43,14 @@ app.whenReady().then(async()=>{
   nativeTheme.themeSource='dark';
   const tab=await cmd('tab.new',{url:base+'/variant'});
   await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id)?.iconCandidates?.some(x=>x.endsWith('icon-default.svg')));
-  // DOM metadata is persisted as URL references only; no manual registry seeding.
-  await until(()=>{try{return JSON.parse(fs.readFileSync(path.join(profile,'site-icon-variants.json')))[base+'/variant']?.dark?.includes(base+'/icon-dark.svg')}catch{return false}});
-  assert.ok(JSON.parse(fs.readFileSync(path.join(profile,'site-icon-variants.json')))[base+'/variant'].dark.includes(base+'/icon-dark.svg'));
+  // DOM metadata is persisted under account-scoped variants.json only; no legacy global file.
+  const { accountScopeId, variantKeyHash } = require('../main/siteIconCache');
+  const scopeId = accountScopeId({ serverBaseUrl: base, accessToken: 'isolated' });
+  const variantFile = path.join(profile, 'site-icon-cache', scopeId, 'variants.json');
+  const variantKey = variantKeyHash(base + '/variant');
+  await until(()=>{try{return JSON.parse(fs.readFileSync(variantFile,'utf8')).records?.[variantKey]?.dark?.includes(base+'/icon-dark.svg')}catch{return false}});
+  assert.ok(JSON.parse(fs.readFileSync(variantFile,'utf8')).records[variantKey].dark.includes(base+'/icon-dark.svg'));
+  assert.equal(fs.existsSync(path.join(profile,'site-icon-variants.json')),false,'legacy global variants file must not be written');
   await shell.loadFile(path.join(profile,'icons.html'));shell.showInactive();
   const js=code=>shell.webContents.executeJavaScript(code),results=[];
   for(const theme of ['light','dark','light']){

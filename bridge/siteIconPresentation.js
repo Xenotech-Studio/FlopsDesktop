@@ -5,6 +5,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   const cache = new Map();
   const CACHE_TTL = 5 * 60 * 1000;
+  let generation = 0;
   const dark = () => document.documentElement.dataset.theme
     ? document.documentElement.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   function observeTheme(callback) {
@@ -65,6 +66,10 @@
       document.body.append(img);
       img.onload = () => {
         try {
+          if (!(img.naturalWidth > 0 && img.naturalHeight > 0)) {
+            reject(Error('empty image'));
+            return;
+          }
           // Canvas reads the image element's computed embedding scheme. Flush
           // styles before drawing (cached SVGs can load before a layout tick).
           getComputedStyle(img).colorScheme;
@@ -74,12 +79,17 @@
             const canvas = document.createElement('canvas');
             const scale = Math.min(1, 512 / Math.max(img.naturalWidth, img.naturalHeight));
             canvas.width = Math.max(1, Math.round(img.naturalWidth * scale)); canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-            canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-            rendered = canvas.toDataURL(); // Freeze the SAME theme pixels that were measured.
+            const ctx = canvas.getContext('2d');
+            if (!ctx) { reject(Error('canvas unavailable')); return; }
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            rendered = canvas.toDataURL(); // Freeze the SAME theme pixels that were measured; never fall back to raw SVG.
           }
           resolve({ src: rendered, width: img.naturalWidth, height: img.naturalHeight, ...analysis });
-        } catch { resolve({ src, width: img.naturalWidth, height: img.naturalHeight }); }
-        finally { clean(); }
+        } catch {
+          reject(Error('image decode failed'));
+        } finally {
+          clean();
+        }
       };
       img.onerror = () => { clean(); reject(Error('image unavailable')); };
       img.referrerPolicy = 'no-referrer'; img.src = src;
@@ -87,22 +97,59 @@
   }
   async function resolve(url, pageUrl, isDark, transport, purpose = 'bookmark', options = {}) {
     const cacheOnly = Boolean(options?.cacheOnly);
-    const key = JSON.stringify([url, pageUrl, isDark, purpose, cacheOnly]);
-    const cached = cache.get(key);
-    if (cached && cached.expiresAt > Date.now()) return cached.task;
-    const task = (async () => {
-      let result; try { result = await transport?.({ url, pageUrl, dark: isDark, purpose, cacheOnly }); } catch {}
-      for (const item of result?.candidates || []) {
-        if (!item.data) continue;
-        try { return { ...await decode(item.data, isDark), url: item.url, colorScheme: isDark ? 'dark' : 'light' }; } catch {}
-      }
-      // A raw URL retry in shell chrome would use its default session and leak
-      // past the page's proxy. Let the caller try another icon/placeholder.
-      if (transport || cacheOnly || !url) throw Error('image unavailable');
-      return { ...await decode(url, isDark), url, colorScheme: isDark ? 'dark' : 'light' };
-    })();
-    cache.set(key, { task, expiresAt: Date.now() + CACHE_TTL }); if (cache.size > 128) cache.delete(cache.keys().next().value);
-    try { return await task; } catch (e) { if (cache.get(key)?.task === task) cache.delete(key); throw e; }
+    const signal = options?.signal;
+    const startGen = generation;
+    const key = JSON.stringify([startGen, url, pageUrl, isDark, purpose, cacheOnly]);
+    let entry = cache.get(key);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      const task = (async () => {
+        let result; try { result = await transport?.({ url, pageUrl, dark: isDark, purpose, cacheOnly }); } catch {}
+        if (startGen !== generation || result?.stale) throw Error('image invalidated');
+        for (const item of result?.candidates || []) {
+          if (!item.data) continue;
+          try {
+            const decoded = await decode(item.data, isDark);
+            if (startGen !== generation) throw Error('image invalidated');
+            return { ...decoded, url: item.url, colorScheme: isDark ? 'dark' : 'light', _commitToken: item.commitToken || '' };
+          } catch (err) {
+            if (startGen !== generation || err?.message === 'image invalidated') throw err;
+          }
+        }
+        // A raw URL retry in shell chrome would use its default session and leak
+        // past the page's proxy. Let the caller try another icon/placeholder.
+        if (transport || cacheOnly || !url) throw Error('image unavailable');
+        const decoded = await decode(url, isDark);
+        if (startGen !== generation) throw Error('image invalidated');
+        return { ...decoded, url, colorScheme: isDark ? 'dark' : 'light', _commitToken: '' };
+      })();
+      entry = { task, expiresAt: Date.now() + CACHE_TTL };
+      cache.set(key, entry);
+      if (cache.size > 128) cache.delete(cache.keys().next().value);
+    }
+    let resolved;
+    try {
+      resolved = await entry.task;
+    } catch (e) {
+      if (cache.get(key)?.task === entry.task) cache.delete(key);
+      throw e;
+    }
+    if (startGen !== generation || signal?.aborted) throw Error('image invalidated');
+    if (resolved._commitToken && transport) {
+      const token = resolved._commitToken;
+      resolved._commitToken = '';
+      try { await transport({ action: 'commit', commitToken: token }); } catch {}
+      if (startGen !== generation || signal?.aborted) throw Error('image invalidated');
+    }
+    const { _commitToken, ...publicResult } = resolved;
+    return publicResult;
   }
-  return { dark, observeTheme, measure, resolve, invalidate: () => cache.clear(), backing: '#f2f2f2' };
+  return {
+    dark,
+    observeTheme,
+    measure,
+    decode,
+    resolve,
+    invalidate: () => { generation += 1; cache.clear(); },
+    backing: '#f2f2f2',
+  };
 });

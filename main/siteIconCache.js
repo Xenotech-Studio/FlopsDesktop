@@ -4,25 +4,31 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_VARIANT_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_ICON_BYTES = 512 * 1024;
 const DEFAULT_MAX_PAGES = 500;
 const DEFAULT_MAX_ORIGINS = 250;
 const DEFAULT_MAX_BLOBS = 256;
+const DEFAULT_MAX_VARIANTS = 1000;
 const DEFAULT_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 const BLOB_HASH_RE = /^[a-f0-9]{32}$/;
+const SCOPE_RE = /^[a-z0-9_-]{1,32}$/;
 
 function sha256Hex(value, len = 32) {
   return crypto.createHash('sha256').update(value).digest('hex').slice(0, len);
 }
 
-function accountScopeId({ serverBaseUrl = '', userId = '', accessToken = '' } = {}) {
+function accountScopeId({ serverBaseUrl = '', userId = '', accessToken = '', authenticated } = {}) {
   const base = String(serverBaseUrl || '').trim().replace(/\/+$/, '');
   const uid = String(userId || '').trim();
   const token = String(accessToken || '').trim();
+  if (authenticated === false) return 'signed-out';
   if (!base && !uid && !token) return 'local';
-  if (!uid && !token) return 'signed-out';
+  // An explicit logout (empty accessToken) must never keep reading/writing the
+  // previous user's scope even if a stale userId or serverBaseUrl remains.
+  if (!token) return 'signed-out';
   let subject = uid;
-  if (!subject && token) {
+  if (!subject) {
     try {
       const part = token.split('.')[1];
       if (part) subject = String(JSON.parse(Buffer.from(part, 'base64url').toString('utf8'))?.sub || '').trim();
@@ -43,6 +49,13 @@ function parseHttpUrl(value) {
   }
 }
 
+function stripFragmentUrl(value) {
+  const u = parseHttpUrl(value);
+  if (!u) return '';
+  u.hash = '';
+  return u.href;
+}
+
 function pageIdentity(pageUrl) {
   const u = parseHttpUrl(pageUrl);
   if (!u) return null;
@@ -55,35 +68,79 @@ function pageIdentity(pageUrl) {
   };
 }
 
-function sanitizeIconLabel(iconUrl, mime) {
-  const u = parseHttpUrl(iconUrl);
-  if (u) return `${u.origin}${u.pathname || '/'}`;
-  if (typeof iconUrl === 'string' && iconUrl.startsWith('data:image/')) return `inline:${mime || 'image'}`;
-  return '';
+function variantKeyHash(url) {
+  const u = parseHttpUrl(url);
+  if (!u) return '';
+  return sha256Hex(`variant\n${u.origin}${u.pathname || '/'}`, 32);
 }
 
-function detectMagicImageType(bytes) {
+function isSafeSvgText(text) {
+  if (typeof text !== 'string' || !text.length) return false;
+  const head = text.slice(0, 1024).replace(/^\uFEFF?\s*(?:<\?xml[^>]*>\s*)?/i, '').trimStart();
+  if (!/^<svg(?:\s|>)/i.test(head)) return false;
+  if (/<(?:script|foreignobject|iframe|object|embed)\b/i.test(text)) return false;
+  if (/<!entity\b/i.test(text)) return false;
+  if (/(?:[\s/])on[a-z]+\s*=/i.test(text)) return false;
+  if (/(?:javascript|vbscript)\s*:/i.test(text)) return false;
+  if (/data\s*:\s*text\/html/i.test(text)) return false;
+  if (/(?:href|xlink:href)\s*=\s*["']\s*(?:https?:|\/\/)/i.test(text)) return false;
+  if (/url\(\s*["']?\s*(?:https?:|\/\/)/i.test(text)) return false;
+  if (/@import\b/i.test(text)) return false;
+  return true;
+}
+
+function hasValidPngChunks(bytes) {
+  if (bytes.length < 33) return false;
+  if (bytes.subarray(12, 16).toString('ascii') !== 'IHDR') return false;
+  // Verify chunk framing reaches an IEND chunk without overrunning the buffer.
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const len = bytes.readUInt32BE(offset);
+    const type = bytes.subarray(offset + 4, offset + 8).toString('ascii');
+    const next = offset + 12 + len;
+    if (next > bytes.length) return false;
+    if (type === 'IEND') return len === 0;
+    offset = next;
+  }
+  return false;
+}
+
+function detectMagicImageType(bytes, { validateRaster } = {}) {
   if (!Buffer.isBuffer(bytes) || bytes.length === 0) return '';
-  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
-  if (bytes.length >= 6 && /^GIF8[79]a/.test(bytes.subarray(0, 6).toString('ascii'))) return 'image/gif';
-  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
-  if (bytes.length >= 12 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
+  let mime = '';
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    if (!hasValidPngChunks(bytes)) return '';
+    mime = 'image/png';
+  } else if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    if (bytes.indexOf(Buffer.from([0xff, 0xd9]), 3) < 0) return '';
+    mime = 'image/jpeg';
+  } else if (bytes.length >= 6 && /^GIF8[79]a/.test(bytes.subarray(0, 6).toString('ascii'))) {
+    mime = 'image/gif';
+  } else if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
+    mime = 'image/webp';
+  } else if (bytes.length >= 12 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
     const brand = bytes.subarray(8, 12).toString('ascii');
-    if (brand === 'avif' || brand === 'avis' || brand === 'mif1') return 'image/avif';
+    if (brand === 'avif' || brand === 'avis' || brand === 'mif1') mime = 'image/avif';
+  } else if (bytes.length >= 22 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0) {
+    const count = bytes.readUInt16LE(4);
+    if (count >= 1 && bytes.length >= 6 + count * 16) mime = 'image/x-icon';
+  } else {
+    const text = bytes.toString('utf8');
+    if (isSafeSvgText(text)) return 'image/svg+xml';
+    return '';
   }
-  if (bytes.length >= 22 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0 && bytes.readUInt16LE(4) >= 1) return 'image/x-icon';
-  const head = bytes.subarray(0, Math.min(bytes.length, 1024)).toString('utf8')
-    .replace(/^\uFEFF?\s*(?:<\?xml[^>]*>\s*)?/i, '').trimStart();
-  if (/^<svg(?:\s|>)/i.test(head)) {
-    const fullText = bytes.toString('utf8');
-    if (/<script\b/i.test(fullText)) return '';
-    return 'image/svg+xml';
+  if (!mime) return '';
+  if (validateRaster && (mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/x-icon')) {
+    try {
+      if (!validateRaster(bytes, mime)) return '';
+    } catch {
+      return '';
+    }
   }
-  return '';
+  return mime;
 }
 
-function parseDataUrlBytes(dataUrl, maxBytes = DEFAULT_MAX_ICON_BYTES) {
+function parseDataUrlBytes(dataUrl, maxBytes = DEFAULT_MAX_ICON_BYTES, options = {}) {
   if (typeof dataUrl !== 'string') return null;
   const match = /^data:(image\/(?:png|jpeg|gif|webp|avif|svg\+xml|x-icon|vnd\.microsoft\.icon));base64,([a-z0-9+/=]+)$/i.exec(dataUrl);
   if (!match) return null;
@@ -91,30 +148,55 @@ function parseDataUrlBytes(dataUrl, maxBytes = DEFAULT_MAX_ICON_BYTES) {
   let bytes;
   try { bytes = Buffer.from(match[2], 'base64'); } catch { return null; }
   if (!bytes.length || bytes.length > maxBytes) return null;
-  const mime = detectMagicImageType(bytes);
+  const mime = detectMagicImageType(bytes, options);
   if (!mime) return null;
   return { bytes, mime };
 }
 
-function ensurePrivateDir(dirPath) {
-  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+function verifyDirChain(baseDir, segments, { create = false } = {}) {
+  if (!baseDir) return null;
   try {
-    const stat = fs.lstatSync(dirPath);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-    try { fs.chmodSync(dirPath, 0o700); } catch {}
-    return true;
+    if (create && !fs.existsSync(baseDir)) fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+    const baseStat = fs.lstatSync(baseDir);
+    if (!baseStat.isDirectory() || baseStat.isSymbolicLink()) return null;
   } catch {
-    return false;
+    return null;
   }
+  let current = baseDir;
+  for (const seg of segments) {
+    if (!seg || seg.includes('/') || seg.includes('\\') || seg === '.' || seg === '..') return null;
+    current = path.join(current, seg);
+    let stat = null;
+    try { stat = fs.lstatSync(current); } catch (err) {
+      if (err?.code !== 'ENOENT' || !create) return null;
+    }
+    if (!stat) {
+      try { fs.mkdirSync(current, { mode: 0o700 }); } catch { return null; }
+      try { stat = fs.lstatSync(current); } catch { return null; }
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
+    if (create) {
+      try { fs.chmodSync(current, 0o700); } catch {}
+    }
+  }
+  return current;
+}
+
+function assertNotSymlinkIfExists(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink()) return false;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return false;
+  }
+  return true;
 }
 
 function atomicWriteFile(filePath, content) {
-  try {
-    if (fs.existsSync(filePath) && fs.lstatSync(filePath).isSymbolicLink()) return false;
-  } catch {}
+  if (!assertNotSymlinkIfExists(filePath)) return false;
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    fs.writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
     try { fs.chmodSync(tmp, 0o600); } catch {}
     fs.renameSync(tmp, filePath);
     return true;
@@ -124,72 +206,142 @@ function atomicWriteFile(filePath, content) {
   }
 }
 
+function ensureVerifiedBlobFile(blobsDirPath, blobHash, bytes) {
+  const blobPath = path.join(blobsDirPath, `${blobHash}.bin`);
+  let exactMatch = false;
+  try {
+    const stat = fs.lstatSync(blobPath);
+    if (stat.isSymbolicLink()) return false;
+    if (stat.isFile() && stat.size === bytes.length) {
+      const existing = fs.readFileSync(blobPath);
+      if (existing.length === bytes.length && Buffer.compare(existing, bytes) === 0) {
+        if ((stat.mode & 0o777) !== 0o600) {
+          try { fs.chmodSync(blobPath, 0o600); } catch {}
+        }
+        exactMatch = true;
+      }
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return false;
+  }
+  if (exactMatch) return true;
+  return atomicWriteFile(blobPath, bytes);
+}
+
 function emptyIndex() {
-  return { version: 1, blobs: {}, pages: {}, origins: {} };
+  return { version: 2, blobs: {}, pages: {}, origins: {} };
+}
+
+function emptyVariants() {
+  return { version: 2, records: {} };
 }
 
 function createSiteIconCache({
   getRootDir,
+  validateRaster = null,
   ttlMs = DEFAULT_TTL_MS,
+  variantTtlMs = DEFAULT_VARIANT_TTL_MS,
   maxIconBytes = DEFAULT_MAX_ICON_BYTES,
   maxPages = DEFAULT_MAX_PAGES,
   maxOrigins = DEFAULT_MAX_ORIGINS,
   maxBlobs = DEFAULT_MAX_BLOBS,
+  maxVariants = DEFAULT_MAX_VARIANTS,
   maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
   now = () => Date.now(),
 } = {}) {
   let scope = 'local';
-  let loadedScope = '';
-  let loadedRoot = '';
-  let index = null;
+  const indexCache = new Map();    // `${root}\n${scopeId}` -> index object
+  const variantCache = new Map();  // `${root}\n${scopeId}` -> variants object
+  const cleanedLegacyRoots = new Set();
 
-  function rootDir() {
-    return path.join(getRootDir(), 'site-icon-cache');
+  function usableScope(requested) {
+    const id = requested == null ? scope : String(requested).trim();
+    if (!id || id === 'signed-out' || !SCOPE_RE.test(id)) return '';
+    return id;
   }
 
-  function scopeDir(activeScope = scope) {
-    if (!activeScope || activeScope === 'signed-out' || !/^[a-z0-9_-]{1,32}$/.test(activeScope)) return '';
-    return path.join(rootDir(), activeScope);
-  }
-
-  function indexFile(dir) {
-    return path.join(dir, 'index.json');
-  }
-
-  function blobsDir(dir) {
-    return path.join(dir, 'blobs');
-  }
-
-  function load() {
-    const dir = scopeDir();
-    if (!dir) return emptyIndex();
+  function cleanupLegacyGlobalVariants() {
     const base = getRootDir();
-    if (index && loadedScope === scope && loadedRoot === base) return index;
-    loadedScope = scope;
-    loadedRoot = base;
+    if (!base || cleanedLegacyRoots.has(base)) return;
+    cleanedLegacyRoots.add(base);
+    const legacy = path.join(base, 'site-icon-variants.json');
     try {
-      const file = indexFile(dir);
-      const stat = fs.lstatSync(file);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4 * 1024 * 1024) {
-        index = emptyIndex();
-        return index;
-      }
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (parsed && parsed.version === 1 && parsed.blobs && typeof parsed.blobs === 'object'
-          && parsed.pages && typeof parsed.pages === 'object'
-          && parsed.origins && typeof parsed.origins === 'object') {
-        index = parsed;
-        return index;
-      }
+      const stat = fs.lstatSync(legacy);
+      if (stat.isFile() && !stat.isSymbolicLink()) fs.unlinkSync(legacy);
     } catch {}
-    index = emptyIndex();
-    return index;
   }
 
-  function pruneAndPersist() {
-    const dir = scopeDir();
-    if (!dir) return;
-    const data = load();
+  function cacheKey(scopeId) {
+    return `${getRootDir()}\n${scopeId}`;
+  }
+
+  function resolveScopeDir(scopeId, { create = false } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return null;
+    cleanupLegacyGlobalVariants();
+    return verifyDirChain(getRootDir(), ['site-icon-cache', id], { create });
+  }
+
+  function resolveBlobsDir(scopeId, { create = false } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return null;
+    cleanupLegacyGlobalVariants();
+    return verifyDirChain(getRootDir(), ['site-icon-cache', id, 'blobs'], { create });
+  }
+
+  function loadIndex(scopeId) {
+    const id = usableScope(scopeId);
+    if (!id) return emptyIndex();
+    const key = cacheKey(id);
+    if (indexCache.has(key)) return indexCache.get(key);
+    const dir = resolveScopeDir(id, { create: false });
+    let loaded = emptyIndex();
+    if (dir) {
+      const file = path.join(dir, 'index.json');
+      try {
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4 * 1024 * 1024) {
+          const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+          if (parsed && (parsed.version === 1 || parsed.version === 2)
+              && parsed.blobs && typeof parsed.blobs === 'object'
+              && parsed.pages && typeof parsed.pages === 'object'
+              && parsed.origins && typeof parsed.origins === 'object') {
+            loaded = { version: 2, blobs: parsed.blobs, pages: parsed.pages, origins: parsed.origins };
+          }
+        }
+      } catch {}
+    }
+    indexCache.set(key, loaded);
+    return loaded;
+  }
+
+  function loadVariants(scopeId) {
+    const id = usableScope(scopeId);
+    if (!id) return emptyVariants();
+    const key = cacheKey(id);
+    if (variantCache.has(key)) return variantCache.get(key);
+    const dir = resolveScopeDir(id, { create: false });
+    let loaded = emptyVariants();
+    if (dir) {
+      const file = path.join(dir, 'variants.json');
+      try {
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4 * 1024 * 1024) {
+          const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+          if (parsed && parsed.version === 2 && parsed.records && typeof parsed.records === 'object') {
+            loaded = parsed;
+          }
+        }
+      } catch {}
+    }
+    variantCache.set(key, loaded);
+    return loaded;
+  }
+
+  function pruneAndPersistIndex(scopeId, { strict = false } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return false;
+    const data = loadIndex(id);
     const ts = now();
 
     const pruneTable = (table, limit) => {
@@ -259,32 +411,74 @@ function createSiteIconCache({
       }
     }
 
-    if (!ensurePrivateDir(rootDir()) || !ensurePrivateDir(dir) || !ensurePrivateDir(blobsDir(dir))) return;
-    atomicWriteFile(indexFile(dir), JSON.stringify(data));
-    try {
-      const bdir = blobsDir(dir);
-      for (const name of fs.readdirSync(bdir)) {
-        if (!name.endsWith('.bin')) continue;
-        const hash = name.slice(0, -4);
-        if (!data.blobs[hash]) {
-          const full = path.join(bdir, name);
-          try { if (!fs.lstatSync(full).isSymbolicLink()) fs.unlinkSync(full); } catch {}
+    const dir = resolveScopeDir(id, { create: true });
+    const bdir = resolveBlobsDir(id, { create: true });
+    if (!dir || !bdir) {
+      if (strict) throw new Error('Site icon cache directory failed safety checks');
+      return false;
+    }
+    if (!atomicWriteFile(path.join(dir, 'index.json'), JSON.stringify(data))) {
+      if (strict) throw new Error('Failed to persist site icon cache index');
+      return false;
+    }
+    const entries = fs.readdirSync(bdir);
+    for (const name of entries) {
+      if (!name.endsWith('.bin')) continue;
+      const hash = name.slice(0, -4);
+      if (!data.blobs[hash]) {
+        const full = path.join(bdir, name);
+        const stat = fs.lstatSync(full);
+        if (stat.isSymbolicLink()) {
+          if (strict) throw new Error('Refused to unlink symlink inside site icon blobs directory');
+          continue;
         }
+        fs.unlinkSync(full);
       }
-    } catch {}
+    }
+    return true;
   }
 
-  function readValidatedBlob(blobHash) {
-    const dir = scopeDir();
-    if (!dir || !BLOB_HASH_RE.test(blobHash || '')) return null;
-    const file = path.join(blobsDir(dir), `${blobHash}.bin`);
+  function persistVariants(scopeId, { strict = false } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return false;
+    const data = loadVariants(id);
+    const ts = now();
+    for (const [key, rec] of Object.entries(data.records)) {
+      if (!rec || typeof rec !== 'object') { delete data.records[key]; continue; }
+      const freshDark = Number(rec.updatedAt?.dark || 0) > ts - variantTtlMs;
+      const freshLight = Number(rec.updatedAt?.light || 0) > ts - variantTtlMs;
+      if (!freshDark) { delete rec.dark; if (rec.updatedAt) delete rec.updatedAt.dark; }
+      if (!freshLight) { delete rec.light; if (rec.updatedAt) delete rec.updatedAt.light; }
+      if (!freshDark && !freshLight) delete data.records[key];
+    }
+    const keys = Object.keys(data.records);
+    if (keys.length > maxVariants) {
+      keys.sort((a, b) => Number(data.records[a]?.lastUsedAt || 0) - Number(data.records[b]?.lastUsedAt || 0));
+      for (const k of keys.slice(0, keys.length - maxVariants)) delete data.records[k];
+    }
+    const dir = resolveScopeDir(id, { create: true });
+    if (!dir) {
+      if (strict) throw new Error('Site icon variants directory failed safety checks');
+      return false;
+    }
+    if (!atomicWriteFile(path.join(dir, 'variants.json'), JSON.stringify(data))) {
+      if (strict) throw new Error('Failed to persist site icon variants');
+      return false;
+    }
+    return true;
+  }
+
+  function readValidatedBlob(blobHash, scopeId) {
+    const bdir = resolveBlobsDir(scopeId, { create: false });
+    if (!bdir || !BLOB_HASH_RE.test(blobHash || '')) return null;
+    const file = path.join(bdir, `${blobHash}.bin`);
     try {
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 || stat.size > maxIconBytes) return null;
       const bytes = fs.readFileSync(file);
       if (bytes.length <= 0 || bytes.length > maxIconBytes) return null;
       if (sha256Hex(bytes, 32) !== blobHash) return null;
-      const mime = detectMagicImageType(bytes);
+      const mime = detectMagicImageType(bytes, { validateRaster });
       if (!mime) return null;
       return { mime, data: `data:${mime};base64,${bytes.toString('base64')}`, size: bytes.length };
     } catch {
@@ -296,10 +490,9 @@ function createSiteIconCache({
     const next = typeof identity === 'string'
       ? (identity.trim() || 'local')
       : accountScopeId(identity || {});
+    cleanupLegacyGlobalVariants();
     if (next === scope) return scope;
     scope = next;
-    index = null;
-    loadedScope = '';
     return scope;
   }
 
@@ -307,29 +500,23 @@ function createSiteIconCache({
     return scope;
   }
 
-  function recordTabIcon({ pageUrl, iconUrl, dataUrl, scheme = 'light', themeScoped = false } = {}) {
-    const dir = scopeDir();
-    if (!dir) return false;
+  function recordTabIcon({ pageUrl, iconUrl, dataUrl, scheme = 'light', themeScoped = false, scopeId } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return false;
     const identity = pageIdentity(pageUrl);
     if (!identity) return false;
-    const parsed = parseDataUrlBytes(dataUrl, maxIconBytes);
+    const parsed = parseDataUrlBytes(dataUrl, maxIconBytes, { validateRaster });
     if (!parsed) return false;
     const normalizedScheme = scheme === 'dark' ? 'dark' : 'light';
     const otherScheme = normalizedScheme === 'dark' ? 'light' : 'dark';
     const blobHash = sha256Hex(parsed.bytes, 32);
-    const label = sanitizeIconLabel(iconUrl, parsed.mime);
-    if (!label) return false;
+    const iconHash = sha256Hex(`icon\n${String(iconUrl || parsed.mime)}`, 32);
 
-    if (!ensurePrivateDir(rootDir()) || !ensurePrivateDir(dir) || !ensurePrivateDir(blobsDir(dir))) return false;
-    const blobPath = path.join(blobsDir(dir), `${blobHash}.bin`);
-    let blobPresent = false;
-    try {
-      const st = fs.lstatSync(blobPath);
-      blobPresent = st.isFile() && !st.isSymbolicLink() && st.size === parsed.bytes.length;
-    } catch {}
-    if (!blobPresent && !atomicWriteFile(blobPath, parsed.bytes)) return false;
+    const bdir = resolveBlobsDir(id, { create: true });
+    if (!bdir) return false;
+    if (!ensureVerifiedBlobFile(bdir, blobHash, parsed.bytes)) return false;
 
-    const data = load();
+    const data = loadIndex(id);
     const ts = now();
     const existingBlob = data.blobs[blobHash];
     data.blobs[blobHash] = {
@@ -343,8 +530,9 @@ function createSiteIconCache({
       const prev = table[key] && typeof table[key] === 'object' ? table[key] : { byScheme: {} };
       const byScheme = prev.byScheme && typeof prev.byScheme === 'object' ? { ...prev.byScheme } : {};
       const other = byScheme[otherScheme];
-      const differsAcrossTheme = !!(other && (other.blobHash !== blobHash || other.iconLabel !== label));
-      byScheme[normalizedScheme] = { blobHash, iconLabel: label, updatedAt: ts };
+      const differsAcrossTheme = !!(other && (other.blobHash !== blobHash || (other.iconHash && other.iconHash !== iconHash)));
+      // Store only opaque digests and metadata (no plaintext page or icon URLs).
+      byScheme[normalizedScheme] = { blobHash, iconHash, updatedAt: ts };
       table[key] = {
         ...prev,
         ...extra,
@@ -356,16 +544,61 @@ function createSiteIconCache({
 
     upsert(data.pages, identity.pageHash, { originHash: identity.originHash });
     upsert(data.origins, identity.originHash, { sourcePageHash: identity.pageHash });
-    pruneAndPersist();
-    return true;
+    return pruneAndPersistIndex(id);
   }
 
-  function markThemeScoped(pageUrl) {
-    const dir = scopeDir();
-    if (!dir) return;
+  function recordVariants({ pageUrl, urls = [], themeUrls = [], scheme = 'dark', scopeId } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return false;
+    const identity = pageIdentity(pageUrl);
+    if (!identity) return false;
+    const normalizedScheme = scheme === 'dark' ? 'dark' : 'light';
+    const matching = [...new Set((themeUrls || []).map(stripFragmentUrl).filter(Boolean))].slice(0, 12);
+    if (matching.length > 0) markThemeScoped(pageUrl, { scopeId: id });
+    const data = loadVariants(id);
+    const ts = now();
+    let changed = false;
+    for (const rawKey of [pageUrl, ...(urls || [])]) {
+      const keyHash = variantKeyHash(rawKey);
+      if (!keyHash) continue;
+      const prev = data.records[keyHash] && typeof data.records[keyHash] === 'object' ? data.records[keyHash] : {};
+      data.records[keyHash] = {
+        ...prev,
+        originHash: identity.originHash,
+        [normalizedScheme]: matching,
+        updatedAt: { ...(prev.updatedAt || {}), [normalizedScheme]: ts },
+        lastUsedAt: ts,
+      };
+      changed = true;
+    }
+    if (!changed) return false;
+    return persistVariants(id);
+  }
+
+  function lookupVariants({ pageUrl, iconUrl, scheme = 'dark', scopeId } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return { urls: [], hasAny: false, fresh: false };
+    const normalizedScheme = scheme === 'dark' ? 'dark' : 'light';
+    const data = loadVariants(id);
+    const ts = now();
+    const key1 = variantKeyHash(pageUrl);
+    const key2 = variantKeyHash(iconUrl);
+    const entry = (key1 && data.records[key1]) || (key2 && data.records[key2]) || null;
+    if (!entry) return { urls: [], hasAny: false, fresh: false };
+    const freshDark = Number(entry.updatedAt?.dark || 0) > ts - variantTtlMs;
+    const freshLight = Number(entry.updatedAt?.light || 0) > ts - variantTtlMs;
+    const hasAny = Boolean((freshDark && entry.dark?.length) || (freshLight && entry.light?.length));
+    const fresh = Number(entry.updatedAt?.[normalizedScheme] || 0) > ts - variantTtlMs;
+    const urls = fresh && Array.isArray(entry[normalizedScheme]) ? entry[normalizedScheme] : [];
+    return { urls, hasAny, fresh };
+  }
+
+  function markThemeScoped(pageUrl, { scopeId } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return;
     const identity = pageIdentity(pageUrl);
     if (!identity) return;
-    const data = load();
+    const data = loadIndex(id);
     let changed = false;
     for (const [table, key] of [[data.pages, identity.pageHash], [data.origins, identity.originHash]]) {
       if (table[key] && !table[key].themeScoped) {
@@ -373,38 +606,38 @@ function createSiteIconCache({
         changed = true;
       }
     }
-    if (changed) pruneAndPersist();
+    if (changed) pruneAndPersistIndex(id);
   }
 
-  function lookupTabIcon({ pageUrl, scheme = 'light', requireSchemeMatch = false } = {}) {
-    const dir = scopeDir();
-    if (!dir) return null;
+  function lookupTabIcon({ pageUrl, scheme = 'light', requireSchemeMatch = false, scopeId } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return null;
     const identity = pageIdentity(pageUrl);
     if (!identity) return null;
     const normalizedScheme = scheme === 'dark' ? 'dark' : 'light';
     const otherScheme = normalizedScheme === 'dark' ? 'light' : 'dark';
-    const data = load();
+    const data = loadIndex(id);
     const ts = now();
 
     const tryEntry = (entry) => {
       if (!entry || typeof entry !== 'object' || !entry.byScheme) return { matchedEntry: false, result: null };
       const primary = entry.byScheme[normalizedScheme];
       if (primary && ts - Number(primary.updatedAt || 0) <= ttlMs) {
-        const blob = readValidatedBlob(primary.blobHash);
+        const blob = readValidatedBlob(primary.blobHash, id);
         if (blob) {
           entry.lastUsedAt = ts;
           if (data.blobs[primary.blobHash]) data.blobs[primary.blobHash].lastUsedAt = ts;
-          return { matchedEntry: true, result: { url: primary.iconLabel, data: blob.data, scheme: normalizedScheme } };
+          return { matchedEntry: true, result: { url: `cached:${primary.blobHash}`, data: blob.data, scheme: normalizedScheme } };
         }
       }
       if (!requireSchemeMatch && !entry.themeScoped) {
         const fallback = entry.byScheme[otherScheme];
         if (fallback && ts - Number(fallback.updatedAt || 0) <= ttlMs) {
-          const blob = readValidatedBlob(fallback.blobHash);
+          const blob = readValidatedBlob(fallback.blobHash, id);
           if (blob) {
             entry.lastUsedAt = ts;
             if (data.blobs[fallback.blobHash]) data.blobs[fallback.blobHash].lastUsedAt = ts;
-            return { matchedEntry: true, result: { url: fallback.iconLabel, data: blob.data, scheme: otherScheme } };
+            return { matchedEntry: true, result: { url: `cached:${fallback.blobHash}`, data: blob.data, scheme: otherScheme } };
           }
         }
       }
@@ -413,19 +646,17 @@ function createSiteIconCache({
 
     const pageAttempt = tryEntry(data.pages[identity.pageHash]);
     if (pageAttempt.result) return pageAttempt.result;
-    // If this exact page is known to be theme-scoped and lacks the target scheme,
-    // do not fall back to an origin entry of the wrong theme.
     if (pageAttempt.matchedEntry) return null;
     const originAttempt = tryEntry(data.origins[identity.originHash]);
     return originAttempt.result;
   }
 
-  function invalidatePage(pageUrl) {
-    const dir = scopeDir();
-    if (!dir) return false;
+  function invalidatePage(pageUrl, { scopeId, strict = false } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return false;
     const identity = pageIdentity(pageUrl);
     if (!identity) return false;
-    const data = load();
+    const data = loadIndex(id);
     let changed = false;
     if (data.pages[identity.pageHash]) {
       delete data.pages[identity.pageHash];
@@ -435,59 +666,88 @@ function createSiteIconCache({
       delete data.origins[identity.originHash];
       changed = true;
     }
-    if (changed) pruneAndPersist();
+    if (changed) pruneAndPersistIndex(id, { strict });
     return changed;
   }
 
-  function invalidateOrigin(originUrl) {
-    const dir = scopeDir();
-    if (!dir) return false;
+  function invalidateOrigin(originUrl, { scopeId, strict = true } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return false;
     const identity = pageIdentity(originUrl);
     if (!identity) return false;
-    const data = load();
-    let changed = false;
+    const data = loadIndex(id);
+    let indexChanged = false;
     if (data.origins[identity.originHash]) {
       delete data.origins[identity.originHash];
-      changed = true;
+      indexChanged = true;
     }
     for (const [pageHash, entry] of Object.entries(data.pages)) {
       if (entry?.originHash === identity.originHash) {
         delete data.pages[pageHash];
-        changed = true;
+        indexChanged = true;
       }
     }
-    if (changed) pruneAndPersist();
-    return changed;
+    if (indexChanged) pruneAndPersistIndex(id, { strict });
+
+    const vdata = loadVariants(id);
+    let variantsChanged = false;
+    for (const [key, rec] of Object.entries(vdata.records)) {
+      if (rec?.originHash === identity.originHash) {
+        delete vdata.records[key];
+        variantsChanged = true;
+      }
+    }
+    if (variantsChanged) persistVariants(id, { strict });
+    return indexChanged || variantsChanged;
   }
 
-  function clearCurrentScope() {
-    const dir = scopeDir();
-    index = emptyIndex();
-    loadedScope = scope;
-    loadedRoot = getRootDir();
-    if (!dir) return;
-    try {
-      const stat = fs.lstatSync(dir);
-      if (stat.isDirectory() && !stat.isSymbolicLink()) fs.rmSync(dir, { recursive: true, force: true });
-    } catch {}
+  function clearScope(scopeId, { strict = true } = {}) {
+    const id = usableScope(scopeId);
+    if (!id) return;
+    const key = cacheKey(id);
+    indexCache.set(key, emptyIndex());
+    variantCache.set(key, emptyVariants());
+    const rootOk = verifyDirChain(getRootDir(), ['site-icon-cache'], { create: false });
+    if (!rootOk) {
+      const candidate = path.join(getRootDir(), 'site-icon-cache');
+      if (fs.existsSync(candidate)) {
+        if (strict) throw new Error('Site icon cache root failed safety checks');
+      }
+      return;
+    }
+    const target = path.join(rootOk, id);
+    let stat;
+    try { stat = fs.lstatSync(target); } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      if (strict) throw err;
+      return;
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      if (strict) throw new Error('Refused to clear unsafe site icon scope directory');
+      return;
+    }
+    fs.rmSync(target, { recursive: true, force: false });
   }
 
   function resetMemory() {
-    index = null;
-    loadedScope = '';
-    loadedRoot = '';
+    indexCache.clear();
+    variantCache.clear();
   }
 
   return {
     setAccountScope,
     getAccountScope,
     recordTabIcon,
+    recordVariants,
+    lookupVariants,
     markThemeScoped,
     lookupTabIcon,
     invalidatePage,
     invalidateOrigin,
-    clearCurrentScope,
+    clearCurrentScope: (opts) => clearScope(scope, opts),
+    clearScope,
     resetMemory,
+    cleanupLegacyGlobalVariants,
   };
 }
 
@@ -495,8 +755,11 @@ module.exports = {
   createSiteIconCache,
   accountScopeId,
   pageIdentity,
+  variantKeyHash,
+  isSafeSvgText,
   detectMagicImageType,
   parseDataUrlBytes,
   DEFAULT_TTL_MS,
+  DEFAULT_VARIANT_TTL_MS,
   DEFAULT_MAX_ICON_BYTES,
 };

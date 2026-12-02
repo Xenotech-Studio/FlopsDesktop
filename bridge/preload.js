@@ -145,7 +145,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   browser: {
     iconAsset: payload => ipcRenderer.invoke('browser:iconAsset', payload),
     onIconVariants: callback => {
-      const listener = () => callback(); ipcRenderer.on('browser:iconVariants', listener);
+      const listener = (_event, payload) => callback(payload); ipcRenderer.on('browser:iconVariants', listener);
       return () => ipcRenderer.removeListener('browser:iconVariants', listener);
     },
     openPasswords: (windowId) => ipcRenderer.invoke("browser:passwords:open", { windowId }),
@@ -210,7 +210,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
     identify: (executorId, serverBaseUrl, accessToken, userId) =>
       ipcRenderer.invoke("browser:command", {
         command: "env.identify",
-        args: { executorId, serverBaseUrl, accessToken, ...(userId ? { userId } : {}) },
+        args: { executorId, serverBaseUrl, accessToken, ...(userId === undefined ? {} : { userId: String(userId || "") }) },
       }),
     /** 双向查：对话→窗口。 */
     windowsForConversation: (conversationId) =>

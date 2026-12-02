@@ -26,7 +26,7 @@ async function diskBytes(file) {
 const LEGACY = /^flopsbrowser%3[aA][a-f0-9]{32}$/;
 const DATA_TYPES = ['cookies', 'localStorage', 'indexedDB', 'serviceWorkers', 'fileSystems', 'backgroundFetch'];
 
-function createDataManager({ session, userData, tabs, measure, clearSessionStorage, clearIconCache, trash, legacyInUse }) {
+function createDataManager({ session, userData, tabs, measure, clearSessionStorage, captureIconScope, beginIconClear, clearIconCache, trash, legacyInUse }) {
   let lease = null, runningAgents = 0, clearing = false;
   const pending = () => { if (lease && lease.expires < Date.now() && !clearing) lease = null; return lease; };
   const beginAgent = () => {
@@ -101,7 +101,8 @@ function createDataManager({ session, userData, tabs, measure, clearSessionStora
     if (action === 'legacy' && !LEGACY.test(legacyId || '')) throw Error('无效旧分区');
     const domain = origin && domainOf(origin);
     const affected = tabs().filter(t => action === 'httpCache' || (domain && domainOf(t.url) === domain));
-    lease = { token: crypto.randomUUID(), action, origin, domain, legacyId, expires: Date.now() + 120000 };
+    const iconScope = captureIconScope ? captureIconScope() : undefined;
+    lease = { token: crypto.randomUUID(), action, origin, domain, legacyId, iconScope, expires: Date.now() + 120000 };
     return { ...lease, tabs: affected.map(t => ({ id: t.id, origin: originOf(t.url) })),
       message: action === 'legacy' ? '将此旧分区移到废纸篓，可从废纸篓恢复。不会清理当前分区。' :
         action === 'httpCache' ? '影响本机所有 Cobrowser 标签，仅清 HTTP 缓存，不清 Cookie。' :
@@ -110,6 +111,10 @@ function createDataManager({ session, userData, tabs, measure, clearSessionStora
   async function commit(token) {
     const plan = pending();
     if (!plan || plan.token !== token || clearing) throw Error('确认已过期，请重新检查范围');
+    if (captureIconScope && plan.iconScope !== undefined && captureIconScope() !== plan.iconScope) {
+      lease = null;
+      throw Error('账号已切换，请重新检查清理范围');
+    }
     clearing = true;
     try {
       const ses = session();
@@ -120,18 +125,21 @@ function createDataManager({ session, userData, tabs, measure, clearSessionStora
         await trash(file);
         return { message: '旧分区已移至废纸篓，可恢复。', verification: [] };
       }
+      if (['httpCache', 'cache', 'data'].includes(plan.action)) {
+        beginIconClear?.({ action: plan.action, origin: plan.origin, scopeId: plan.iconScope });
+      }
       if (plan.action === 'httpCache') {
         await ses.clearCache();
-        await clearIconCache?.({ action: 'httpCache' });
+        await clearIconCache?.({ action: 'httpCache', scopeId: plan.iconScope });
       } else if (plan.action === 'cache') {
         await ses.clearData({ origins: [plan.origin], dataTypes: ['cache'] });
-        await clearIconCache?.({ action: 'cache', origin: plan.origin });
+        await clearIconCache?.({ action: 'cache', origin: plan.origin, scopeId: plan.iconScope });
       } else {
         await ses.clearData({ origins: [plan.origin], dataTypes: plan.action === 'cookies' ? ['cookies'] : DATA_TYPES });
         if (plan.action === 'data') {
           await ses.clearStorageData({ origin: plan.origin, storages: ['cachestorage'] });
           await clearSessionStorage(plan.origin);
-          await clearIconCache?.({ action: 'data', origin: plan.origin });
+          await clearIconCache?.({ action: 'data', origin: plan.origin, scopeId: plan.iconScope });
         }
       }
       const verification = [];

@@ -169,10 +169,14 @@ const browserData = createDataManager({
       if (result.entries?.length) throw Error('SessionStorage 已被重新写入');
     }
   },
-  clearIconCache: ({ action, origin } = {}) => {
-    if (action === 'httpCache') clearPersistentIconCache();
-    else if (origin) invalidateOriginIcons(origin);
-    broadcastIconVariants();
+  captureIconScope: () => getIconAccountScope(),
+  beginIconClear: ({ action, origin, scopeId } = {}) => {
+    beginIconCacheClear({ action, origin, scopeId });
+  },
+  clearIconCache: ({ action, origin, scopeId } = {}) => {
+    if (action === 'httpCache') clearPersistentIconCache({ scopeId });
+    else if (origin) invalidateOriginIcons(origin, { scopeId });
+    broadcastIconVariants('clear');
   },
   trash: file => shell.trashItem(file),
   legacyInUse: async file => {
@@ -503,13 +507,15 @@ const {
   rememberVariants,
   invalidatePageIcons,
   setIconAccountScope,
+  getIconAccountScope,
+  beginIconCacheClear,
   invalidateOriginIcons,
   clearPersistentIconCache,
 } = require('./siteIconAssets');
-function broadcastIconVariants() {
+function broadcastIconVariants(reason = 'variants') {
   for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
     ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
-    if (target && !target.isDestroyed()) target.send('browser:iconVariants');
+    if (target && !target.isDestroyed()) target.send('browser:iconVariants', { reason });
   }
 }
 const { mergeTabIconCandidates } = require('./tabIconCandidates');
@@ -1859,7 +1865,7 @@ function watchThemeForSeamLine() {
     nativeTheme.on("updated", () => {
       // Event/updated delivery can interleave: don't cancel new-theme events.
       currentIconThemeEpoch();
-      broadcastIconVariants();
+      broadcastIconVariants('theme');
       const win = windowForSeamLine();
       if (win) scheduleSeamLineColorSync(win, [80, 250, 700, 1500], false);
     });
@@ -4895,7 +4901,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   cobrowserProxy.trackPage(wc, id);
   const refreshIconBytes = (pageUrl, urls) => {
     invalidatePageIcons(pageUrl, urls);
-    broadcastIconVariants();
+    broadcastIconVariants('reload');
   };
   const reconcileTabIconCandidates = () => {
     const themeUrls = win.iconScheme === (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
@@ -9560,7 +9566,8 @@ async function runCommand(command, a, gkey, ctx) {
         }
       }
       // 服务端同步凭据随身份一起注入（主进程自身没有用户 token）。渲染层在登录/换 token 时重注入。
-      const nextWaitUserId = a.userId == null ? waitUserId : String(a.userId || '').trim();
+      const tokenCleared = a.accessToken != null && !String(a.accessToken || '').trim();
+      const nextWaitUserId = tokenCleared ? '' : (a.userId == null ? waitUserId : String(a.userId || '').trim());
       if (nextWaitUserId !== waitUserId || (a.serverBaseUrl != null && String(a.serverBaseUrl || '').trim() !== serverSync.baseUrl) ||
           (a.accessToken != null && (!nextWaitUserId || !String(a.accessToken).trim()) && String(a.accessToken || '').trim() !== serverSync.token)) {
         waitSession += 1;
@@ -9573,8 +9580,9 @@ async function runCommand(command, a, gkey, ctx) {
         serverBaseUrl: serverSync.baseUrl,
         userId: waitUserId,
         accessToken: serverSync.token,
+        authenticated: !tokenCleared,
       });
-      if (iconScope.changed) broadcastIconVariants();
+      if (iconScope.changed) broadcastIconVariants('scope');
       void cobrowserProxy.setAuth({
         userId: a.userId != null ? String(a.userId || "").trim() : "",
         serverBaseUrl: serverSync.baseUrl,
