@@ -1051,12 +1051,8 @@ export default function ChatTab({
                 onDragEnd={handleTabDragEnd}
                 onDragOver={(e) => handleTabDragOver(e, c.id)}
                 onDrop={(e) => handleTabDrop(e, c.id)}
-                title={
-                  tabCollapsed
-                    ? `${c.title}${tabStatusLabel ? `（${tabStatusLabel}）` : ""}｜已折叠，点击展开`
-                    : c.title
-                }
-                aria-label={tabCollapsed ? `${c.title}（已折叠，点击展开）` : undefined}
+                aria-label={tabCollapsed ? `${c.title}（已折叠，点击展开）` : c.title}
+                aria-description={[tabStatusLabel, tabAudible ? "正在播放声音" : ""].filter(Boolean).join("，") || undefined}
               >
                 {tabCollapsed ? (
                   /* 折叠态：无标题/状态图标/关闭钮，只保留一个状态点——后台还在跑的对话被折叠后
@@ -1067,7 +1063,7 @@ export default function ChatTab({
                 <>
                 <span className="conversation-tab-label">{c.title}</span>
                 {tabAudible ? (
-                  <span className="conversation-tab-audio" role="img" aria-label="正在播放声音" title="正在播放声音">
+                  <span className="conversation-tab-audio" role="img" aria-label="正在播放声音">
                     <Volume2 size={14} strokeWidth={2.2} aria-hidden="true" />
                   </span>
                 ) : null}
@@ -1075,8 +1071,7 @@ export default function ChatTab({
                   /* 三种状态（转圈 / 时钟 / 对勾）共用固定宽度状态槽，切换状态不改变布局宽度、消除抖动 */
                   <span
                     className="conversation-tab-status"
-                    aria-label={tabStreaming ? "回复生成中" : tabHasTasks ? "有未完成后台任务" : "有新回复"}
-                    title={tabStreaming ? "回复生成中" : tabHasTasks ? "有未完成后台任务" : "新回复"}
+                    aria-label={tabStatusLabel}
                   >
                     {tabStreaming ? (
                       <span className="conversation-tab-stream-spinner" aria-hidden="true" />
