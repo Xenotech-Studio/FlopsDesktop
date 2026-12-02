@@ -3604,6 +3604,90 @@ class RuntimeService:
             "k_conv_b64": k_conv_b64,
         }
 
+    def request_capture_records(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Open Agent-scoped diagnostic records in Core, using a fresh binding."""
+        import urllib.parse
+        from ..http import request_json
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from ...client.srp_client import derive_agent_run_key
+
+        cid = payload.get("conversation_id")
+        after = payload.get("after", 0)
+        if not isinstance(cid, str) or not cid or type(after) is not int or after < 0:
+            return {"records": [], "next_after": 0}
+        session = self._load_session_or_raise()
+
+        def current():
+            meta = self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url, access_token=session.access_token,
+                device_id=session.device_id, conversation_id=cid,
+            )
+            return self._agent_run_credentials(session, cid, meta) if isinstance(meta, dict) else None
+
+        def export():
+            return request_json(
+                method="GET", base_url=session.server_base_url,
+                path=f"/api/conversations/{urllib.parse.quote(cid, safe='')}/request-capture/records",
+                query={"after": str(after), "limit": "1"}, token=session.access_token,
+                extra_headers={"X-Flops-Device-Id": session.device_id},
+            )
+
+        page = export()
+        records = page.get("records")
+        if not isinstance(records, list):
+            return {"records": [], "next_after": after}
+        encoding = "aes256gcm-agent-run-v1"
+        credentials = current() if any(row.get("encoding") == encoding for row in records) else None
+        ordinary = [row for row in records if row.get("encoding") != encoding]
+        if self.store.load() != session:
+            return {"records": [], "next_after": after}
+        if credentials is None:
+            return {**page, "records": ordinary}
+        binding, agent_key = credentials
+        opened = []
+        for row in records:
+            if row.get("encoding") != encoding:
+                opened.append(row)
+                continue
+            try:
+                scope = json.loads(row["agent_scope"])
+                run_id = row["run_id"]
+                if (row["user_id"], row["conversation_id"]) != (session.user_id, cid) or not isinstance(run_id, str):
+                    continue
+                if (scope.get("v") != 1 or scope.get("run_id") != run_id
+                    or (scope.get("agent_id"), scope.get("binding_revision"), scope.get("agent_key_revision")) != binding):
+                    continue
+                key = derive_agent_run_key(agent_key, user_id=session.user_id, conversation_id=cid,
+                                           binding=binding, run_id=run_id, purpose="request-capture")
+                fields = {}
+                for part, field in (("body", "payload"), ("context", "context")):
+                    aad = json.dumps(
+                        ["flops-request-capture", encoding, session.user_id, cid, row["capture_id"],
+                         row["attempt_id"], row["agent_scope"], part],
+                        ensure_ascii=False, separators=(",", ":"),
+                    ).encode()
+                    blob = base64.b64decode(row[f"{field}_ciphertext"], validate=True)
+                    raw = AESGCM(key).decrypt(blob[:12], blob[12:], aad)
+                    fields[f"{field}_opened"] = base64.b64encode(raw).decode("ascii")
+                opened.append({**row, **fields})
+            except (ValueError, TypeError, KeyError, AttributeError, InvalidTag):
+                continue
+        if self.store.load() != session:
+            return {"records": [], "next_after": after}
+        if current() != credentials:
+            return {**page, "records": ordinary}
+
+        def capture_identity(row):
+            return tuple(row.get(field) for field in
+                         ("attempt_id", "agent_scope", "payload_ciphertext", "context_ciphertext"))
+
+        visible = {capture_identity(row) for row in export().get("records", [])}
+        if self.store.load() != session:
+            return {"records": [], "next_after": after}
+        return {**page, "records": [row for row in opened if row.get("encoding") != encoding
+                                    or capture_identity(row) in visible]}
+
     def protected_reply(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Open or submit a protected reply using the current Core-owned Agent key."""
         import hmac
