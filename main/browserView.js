@@ -4215,19 +4215,14 @@ function clearSharedGestureBudget(win) {
   win._sharedGestureAt = 0;
 }
 
-// Icon account-scope document re-authorization grants (one-shot, epoch-bound, TTL-bounded).
-// - Already-authorized documents (!win._iconScopeRevoked && _ownerIconScopeEpoch === currentEpoch)
-//   retain ownership across normal in-page links and site redirects.
-// - Revoked WebContents (left over from a previous account or signed-out state) NEVER
-//   re-authorize from arbitrary page-initiated navigations (location.href, location.reload,
-//   meta refresh, timers, synthetic link.click(), form.submit(), history.back()).
-// - Re-authorizing a revoked WebContents requires either:
-//   (1) an explicit product navigation/reload/history command under the current signed-in
-//       account (browser-initiated, !details.initiator, matching expectedUrl when provided), OR
-//   (2) a genuine physical user input gesture (before-mouse-event left/middle click or
-//       before-input-event Enter keyDown) strictly after the account switch, consumed one-shot.
+// Minimal account-scope icon guard:
+// - Normal same-account tabs (!win._iconScopeRevoked && _ownerIconScopeEpoch === currentEpoch)
+//   keep ownership across all standard in-page navigations, links, redirects, and reloads.
+// - After an account switch/logout, existing documents are revoked so uncertain-ownership
+//   old pages cannot write icons into the new account's cache (webpage behavior and user
+//   state are untouched). Re-authorizing a revoked tab only happens on an explicit
+//   browser-initiated product navigation/reload/history action (no gesture guessing).
 const ICON_PRODUCT_NAV_GRANT_TTL_MS = 10_000;
-const ICON_GESTURE_NAV_GRANT_TTL_MS = 1_200;
 
 function canonicalIconNavUrl(rawUrl) {
   const normalized = normalizeUrl(rawUrl);
@@ -4244,7 +4239,6 @@ function canonicalIconNavUrl(rawUrl) {
 function clearIconNavGrants(win) {
   if (!win) return;
   win._iconProductNavGrant = null;
-  win._iconGestureNavGrant = null;
 }
 
 function grantIconProductNavigation(win, { expectedUrl = null, source = 'product', ttlMs = ICON_PRODUCT_NAV_GRANT_TTL_MS } = {}) {
@@ -4263,65 +4257,43 @@ function grantIconProductNavigation(win, { expectedUrl = null, source = 'product
   return grant;
 }
 
-function grantIconGestureNavigation(win, { ttlMs = ICON_GESTURE_NAV_GRANT_TTL_MS } = {}) {
-  if (!win) return null;
-  if (getIconAccountScope() === 'signed-out') {
-    win._iconGestureNavGrant = null;
-    return null;
-  }
-  const grant = {
-    epoch: getIconAccountScopeEpoch(),
-    expiresAt: nowMs() + Math.max(100, Number(ttlMs) || ICON_GESTURE_NAV_GRANT_TTL_MS),
-  };
-  win._iconGestureNavGrant = grant;
-  return grant;
-}
-
-function hasFreshIconGestureGrant(win) {
-  if (!win || getIconAccountScope() === 'signed-out') return false;
-  const grant = win._iconGestureNavGrant;
-  if (!grant) return false;
-  if (grant.epoch !== getIconAccountScopeEpoch() || nowMs() > grant.expiresAt) {
-    win._iconGestureNavGrant = null;
-    return false;
-  }
-  return true;
-}
-
-function consumeIconReauthGrant(win, { url = '', rendererInitiated = false } = {}) {
+function consumeIconProductGrant(win, { url = '', rendererInitiated = false } = {}) {
   if (!win || getIconAccountScope() === 'signed-out') return false;
   const currentEpoch = getIconAccountScopeEpoch();
   const now = nowMs();
   const navUrl = String(url || '');
   if (!navUrl || navUrl.startsWith('about:')) return false;
 
-  // 1. Explicit product navigation/reload/history command: MUST be browser-initiated
-  //    (!details.initiator) so a concurrent page script (location.href) cannot hijack it.
   const product = win._iconProductNavGrant;
-  if (product) {
-    if (product.epoch !== currentEpoch || now > product.expiresAt) {
-      win._iconProductNavGrant = null;
-    } else if (!rendererInitiated) {
-      const targetUrl = canonicalIconNavUrl(navUrl);
-      if (!product.expectedUrl || product.expectedUrl === targetUrl) {
-        win._iconProductNavGrant = null;
-        win._iconGestureNavGrant = null;
-        return true;
-      }
-    }
+  if (!product) return false;
+  if (product.epoch !== currentEpoch || now > product.expiresAt) {
+    win._iconProductNavGrant = null;
+    return false;
   }
+  if (rendererInitiated) return false;
+  const targetUrl = canonicalIconNavUrl(navUrl);
+  if (product.expectedUrl && product.expectedUrl !== targetUrl) return false;
+  win._iconProductNavGrant = null;
+  return true;
+}
 
-  // 2. Genuine physical user gesture (left/middle click or Enter keyDown) strictly
-  //    under the current account: consumed one-shot on the first renderer-initiated nav.
-  const gesture = win._iconGestureNavGrant;
-  if (gesture) {
-    win._iconGestureNavGrant = null;
-    if (rendererInitiated && gesture.epoch === currentEpoch && now <= gesture.expiresAt) {
-      return true;
-    }
+function resolveSharedTitlePublishUrl(win, liveUrl) {
+  const cleanLive = publicPageUrl(liveUrl || "");
+  if (!cleanLive || isSensitiveCallbackUrl(cleanLive)) return "";
+  const canonicalUrl = publicPageUrl(win?.sharedCanonicalUrl || "");
+  if (!canonicalUrl) return cleanLive;
+  if (cleanLive === canonicalUrl || canonicalIconNavUrl(cleanLive) === canonicalIconNavUrl(canonicalUrl)) {
+    return canonicalUrl;
   }
-
-  return false;
+  // If this exact committed navigation originated from canonicalUrl and HTTP-redirected
+  // to a non-sensitive landing URL (e.g. apex -> www.), publish the title for canonicalUrl
+  // so the server's canonical_url match accepts it instead of returning 409 stale_document.
+  const navSnap = win?.navigation?.snapshot?.();
+  const initialUrl = publicPageUrl(navSnap?.initialRequestedUrl || win?.requestedUrl || "");
+  if (initialUrl && canonicalIconNavUrl(initialUrl) === canonicalIconNavUrl(canonicalUrl)) {
+    return canonicalUrl;
+  }
+  return cleanLive;
 }
 
 function scheduleSharedTitlePublish(win) {
@@ -4332,7 +4304,8 @@ function scheduleSharedTitlePublish(win) {
     try {
       const wc = win.view?.webContents;
       if (!wc || wc.isDestroyed?.()) return;
-      const url = publicPageUrl(wc.getURL() || "");
+      const liveUrl = publicPageUrl(wc.getURL() || "");
+      const url = resolveSharedTitlePublishUrl(win, liveUrl);
       const title = String(wc.getTitle() || "").trim();
       const revision = Number(win.sharedCanonicalRevision || 0);
       if (!revision || !url || !title || title === "about:blank") return;
@@ -4390,6 +4363,7 @@ async function publishSharedCanonicalFromGesture(win, url) {
         const revision = Number(body?.shared_tab?.canonical_revision || 0);
         if (revision) {
           win.sharedCanonicalRevision = Math.max(Number(win.sharedCanonicalRevision || 0), revision);
+          win.sharedCanonicalUrl = String(body?.shared_tab?.canonical_url || cleanUrl);
           scheduleSharedTitlePublish(win);
         }
       }
@@ -4441,7 +4415,7 @@ async function claimSharedPopup(win, { foreground }) {
     const res = await businessFetch(`${base}/api/cobrowser/shared_tabs/open`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, device_id: selfExecutorId, url: win.requestedUrl || win.url, mutation_id: win._sharedClaimMutationId, select: !!foreground }), signal: AbortSignal.timeout(8000) });
     const body = await res.json(); const tab = body?.shared_tab;
     if (!res.ok || !tab?.shared_tab_id) throw new Error(`shared popup claim rejected (${res.status})`);
-    win.sharedTabId = String(tab.shared_tab_id); win.sharedGeneration = Number(tab.generation || 0); win.sharedCanonicalRevision = Number(tab.canonical_revision || 0); win.instanceId = String((tab.instances || []).find((x) => x.device_id === selfExecutorId)?.instance_id || '');
+    win.sharedTabId = String(tab.shared_tab_id); win.sharedGeneration = Number(tab.generation || 0); win.sharedCanonicalRevision = Number(tab.canonical_revision || 0); win.sharedCanonicalUrl = String(tab.canonical_url || ''); win.instanceId = String((tab.instances || []).find((x) => x.device_id === selfExecutorId)?.instance_id || '');
     win._awaitingSharedClaim = false;
     win._sharedClaimAttempts = 0;
     clearTimeout(win._sharedClaimTimer); win._sharedClaimTimer = null;
@@ -4455,6 +4429,7 @@ async function claimSharedPopup(win, { foreground }) {
     // shared chip). Always publish the transition; cloud selection itself still
     // comes from the authoritative response/inbox stream.
     broadcastConvState(groupKeyOf(win.ownerConversationId));
+    scheduleSharedTitlePublish(win);
     return true;
   } catch (error) {
     // A transient offline/5xx response used to strand the guest forever in
@@ -4848,7 +4823,7 @@ function popupNavigationOptions({ referrer, postBody }) {
 }
 
 function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true, externalPopupOwner, suppressLegacySync = false, localOnly = false,
-  sharedTabId = "", sharedGeneration = 0, sharedCanonicalRevision = 0, instanceId = "" }) {
+  sharedTabId = "", sharedGeneration = 0, sharedCanonicalRevision = 0, sharedCanonicalUrl = "", instanceId = "" }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
   if (!mainWin) throw new Error("main window not available");
@@ -4881,6 +4856,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     sharedTabId: String(sharedTabId || ""),
     sharedGeneration: Number(sharedGeneration || 0),
     sharedCanonicalRevision: Number(sharedCanonicalRevision || 0),
+    sharedCanonicalUrl: String(sharedCanonicalUrl || ""),
     instanceId: String(instanceId || ""),
     sharedWith: new Set(),
     url: publicPageUrl(normalizeUrl(url)),
@@ -4900,21 +4876,18 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     iconCandidates: [],
     iconThemeCandidates: [],
     iconScheme: '',
-    // Account/document lifecycle for icon reporting:
+    // Basic account-scope icon isolation:
     // - _ownerIconScopeEpoch binds the currently committed top-level document.
-    // - Account switch/logout revokes the current document AND clears any
-    //   pending navigation or grants so old pages, page-initiated redirects
-    //   (location.href), or slow old navigations cannot acquire the new account's epoch.
-    // - Re-authorizing a revoked WebContents requires a one-shot epoch-bound grant
-    //   from an explicit product navigation/reload/history action or a genuine physical
-    //   user gesture under the new account, committed via did-navigate.
+    // - Account switch/logout revokes existing documents so uncertain-ownership old
+    //   pages cannot write into the new account's cache (webpage behavior untouched).
+    // - Explicit browser-initiated product navigation/reload/history actions under
+    //   the new account can safely re-authorize via _iconProductNavGrant -> did-navigate.
     _ownerIconScopeEpoch: getIconAccountScope() === 'signed-out' ? 0 : getIconAccountScopeEpoch(),
     _iconScopeEpoch: 0,
     _iconScopeRevoked: getIconAccountScope() === 'signed-out',
     _pendingNavScopeEpoch: 0,
     _pendingNavSeq: 0,
     _iconProductNavGrant: null,
-    _iconGestureNavGrant: null,
     _faviconHasSchemeMedia: false,
     _iconDocGen: 0,
     passive: !!passive,
@@ -5251,17 +5224,6 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
         });
         const openerDocument = win.navigation.identity();
         const inheritExternalInput = externalApps.popupInput();
-        // If the opener document is revoked (left over from a prior account or
-        // signed-out state), only a fresh physical user gesture under the current
-        // account may authorize the spawned popup for icon reporting.
-        let openerPopupRevoked = false;
-        if (win._iconScopeRevoked || win._ownerIconScopeEpoch !== getIconAccountScopeEpoch()) {
-          if (hasFreshIconGestureGrant(win)) {
-            win._iconGestureNavGrant = null;
-          } else {
-            openerPopupRevoked = true;
-          }
-        }
         return {
           action: "allow",
           outlivesOpener: true,
@@ -5281,14 +5243,6 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 recordHistory: win.recordHistory !== false,
                 suppressLegacySync: true,
               });
-              if (openerPopupRevoked) {
-                child._iconScopeRevoked = true;
-                child._ownerIconScopeEpoch = 0;
-                child._iconScopeEpoch = 0;
-                child._pendingNavScopeEpoch = 0;
-                child._pendingNavSeq = 0;
-                clearIconNavGrants(child);
-              }
               recordPresentation(ownerKey, 'popup-native-created', {
                 wid: win.id,
                 childId: child.id,
@@ -5410,7 +5364,6 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // but the automatic redirect sequence which follows cannot overwrite it.
     const type = String(input?.type || event?.type || '');
     const key = String(input?.key || '');
-    const button = String(input?.button || '');
     if (type === 'keyDown' && key === 'Meta') win._humanMetaDown = true;
     if (type === 'keyUp' && key === 'Meta') win._humanMetaDown = false;
     if (type === 'keyDown' && key === 'Control') win._humanControlDown = true;
@@ -5425,12 +5378,6 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       win._humanPopupGestureAt = nowMs();
       win._sharedGestureBudget = true;
       win._sharedGestureAt = nowMs();
-    }
-    const isNavClick = (type === 'mouseDown' || (type === 'mouseUp' && !win._waitNavigating))
-      && (button === 'left' || button === 'middle');
-    const isNavEnter = type === 'keyDown' && key === 'Enter' && !input?.alt;
-    if (isNavClick || isNavEnter) {
-      grantIconGestureNavigation(win);
     }
     if (['mouseDown', 'mouseUp'].includes(type) ||
         (['keyDown', 'keyUp'].includes(type) && ['Meta', 'Control', 'Enter'].includes(key))) {
@@ -5448,10 +5395,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on('before-input-event', humanInput);
   wc.on('before-mouse-event', humanInput);
   wc.on('did-redirect-navigation', (details) => {
-    if (details?.isMainFrame === true) {
-      clearSharedGestureBudget(win);
-      win._iconGestureNavGrant = null;
-    }
+    if (details?.isMainFrame === true) clearSharedGestureBudget(win);
   });
   bindHistory(wc, { store: browserHistory, tab: win.id, source: () => win._historySource,
     allowed: () => win.recordHistory !== false && !isDefaultPageWindow(win) && win.navigation.historyAllowed() });
@@ -5492,17 +5436,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     //  (a) the currently committed document is ALREADY owned by the current signed-in
     //      account (normal browsing: in-page link clicks, site redirects, reloads), OR
     //  (b) the WebContents was revoked (e.g. leftover old-account page) AND this exact
-    //      navigation consumes a fresh, one-shot epoch-bound grant (explicit product
-    //      navigation/reload/history action or genuine physical user click/Enter).
-    // Revocation stays active until did-navigate commits so late events from the old
-    // document (or a mid-flight page hijack) cannot borrow the new account's epoch.
+    //      navigation consumes an explicit browser-initiated product navigation/reload grant.
     const currentEpoch = getIconAccountScopeEpoch();
     const isAboutUrl = String(d.url || '').startsWith('about:');
     if (getIconAccountScope() !== 'signed-out' && !isAboutUrl) {
       const alreadyOwned = !win._iconScopeRevoked && win._ownerIconScopeEpoch === currentEpoch;
       const reauthorized = alreadyOwned
-        ? (consumeIconReauthGrant(win, { url: d.url, rendererInitiated: !!d.initiator }), true)
-        : consumeIconReauthGrant(win, { url: d.url, rendererInitiated: !!d.initiator });
+        ? (consumeIconProductGrant(win, { url: d.url, rendererInitiated: !!d.initiator }), true)
+        : consumeIconProductGrant(win, { url: d.url, rendererInitiated: !!d.initiator });
       if (reauthorized) {
         win._pendingNavScopeEpoch = currentEpoch;
         win._pendingNavSeq = win._navSeq;
@@ -5524,7 +5465,6 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.on("did-navigate", (_e, navUrl) => {
     win._waitNavigating = false;
-    win._iconGestureNavGrant = null;
     // Only a top-level document authorized at navigation start AND committed
     // under the current signed-in account re-authorizes a reused WebContents.
     const u = String(navUrl || "");
@@ -5562,7 +5502,6 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.on("did-navigate-in-page", (_e, navUrl, isMainFrame) => {
     if (isMainFrame) {
-      win._iconGestureNavGrant = null;
       if (win._iconProductNavGrant && (
         win._iconProductNavGrant.source === 'back'
         || win._iconProductNavGrant.source === 'forward'
@@ -6080,7 +6019,7 @@ async function restoreSession(id, info, conversationId) {
 }
 
 function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title = '', faviconUrls,
-  sharedTabId = '', sharedGeneration = 0, sharedCanonicalRevision = 0, instanceId = '', localOnly = false } = {}) {
+  sharedTabId = '', sharedGeneration = 0, sharedCanonicalRevision = 0, sharedCanonicalUrl = '', instanceId = '', localOnly = false } = {}) {
   pruneDeadWindows();
   const objId = normalizeObjectId(rawObjectId);
   if (objId && consumedNewtabs(selfExecutorId).has(globalWindowId(objId))) {
@@ -6093,7 +6032,7 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title =
     rememberRestoreInfo(objId, info);
     if (alive) { repairBlankSession(alive, info); return alive; }
     const win = createWindow({ ownerConvId: info.ownerConvId, url: info.url, passive, id: objId,
-      sharedTabId, sharedGeneration, sharedCanonicalRevision, instanceId });
+      sharedTabId, sharedGeneration, sharedCanonicalRevision, sharedCanonicalUrl, instanceId });
     win.title = info.title; win._faviconEventUrls = info.faviconUrls || []; win.faviconUrls = info.faviconUrls || []; win._restoreEligible = true;
     win._iconScopeEpoch = info.faviconUrls?.length && getIconAccountScope() !== 'signed-out' ? getIconAccountScopeEpoch() : 0;
     win._faviconPageUrl = info.url;
@@ -8788,6 +8727,7 @@ async function runCommand(command, a, gkey, ctx) {
           existing.sharedTabId = tabId;
           existing.sharedGeneration = generation;
           existing.sharedCanonicalRevision = canonicalRevision;
+          existing.sharedCanonicalUrl = String(a.url || "");
           existing.instanceId = String(a.instanceId || "");
         }
       }
@@ -8796,7 +8736,9 @@ async function runCommand(command, a, gkey, ctx) {
         if (canonicalRevision && canonicalRevision < Number(existing.sharedCanonicalRevision || 0)) {
           return { ok: true, ignored: true, error: "stale shared-tab canonical revision" };
         }
+        const targetUrl = String(a.url || "");
         if (canonicalRevision) existing.sharedCanonicalRevision = canonicalRevision;
+        if (targetUrl) existing.sharedCanonicalUrl = targetUrl;
         // A native background-tab disposition is stronger evidence than a
         // missing/legacy relay field. In particular, when the claim response
         // labels this exact popup before an older server's sharedtab.open
@@ -8813,7 +8755,6 @@ async function runCommand(command, a, gkey, ctx) {
         });
         // Canonical fanout is programmatic: it deliberately has no gesture
         // budget, so receiving a revision can never echo it back to the server.
-        const targetUrl = String(a.url || "");
         if (targetUrl && publicPageUrl(normalizeUrl(targetUrl)) !== HOME_URL) {
           promoteSharedDefaultWindow(existing, a.instanceId);
         }
@@ -8821,9 +8762,18 @@ async function runCommand(command, a, gkey, ctx) {
         const navSnap = existing.navigation?.snapshot?.();
         const inFlightUrl = publicPageUrl(navSnap?.requestedUrl || existing.requestedUrl || "");
         const inFlightSame = (existing.documentLoading || !!navSnap?.loading || existing.view.webContents.isLoadingMainFrame?.()) && inFlightUrl === publicPageUrl(targetUrl);
-        if (targetUrl && currentUrl !== publicPageUrl(targetUrl) && !inFlightSame) {
+        const alreadyLoadedSame = targetUrl && (
+          currentUrl === publicPageUrl(targetUrl)
+          || canonicalIconNavUrl(currentUrl) === canonicalIconNavUrl(targetUrl)
+          || (navSnap?.initialRequestedUrl && canonicalIconNavUrl(navSnap.initialRequestedUrl) === canonicalIconNavUrl(targetUrl))
+        );
+        if (targetUrl && !alreadyLoadedSame && !inFlightSame) {
           clearSharedGestureBudget(existing);
           void requestNavigation(existing, targetUrl);
+        } else {
+          // Document already loaded (or popup just adopted) under the new canonical revision:
+          // ensure its current title is published to the authoritative shared-tab record.
+          scheduleSharedTitlePublish(existing);
         }
         attachWindowToConv(gkey, existing.id, { active: shouldActivate, origin: ctx.origin });
         broadcastConvState(gkey);
@@ -8833,9 +8783,11 @@ async function runCommand(command, a, gkey, ctx) {
       if (!gate.accepted) {
         return { ok: false, ignored: true, error: "stale shared-tab open after local close" };
       }
+      const canonicalUrl = String(gate.canonicalUrl || a.url || HOME_URL);
       const win = ensureSession(instanceId, {
-        ownerConvId: String(a.ownerConversationId || gkey), url: String(gate.canonicalUrl || a.url || HOME_URL),
-        sharedTabId: tabId, sharedGeneration: generation, sharedCanonicalRevision: canonicalRevision, instanceId: String(a.instanceId || ""),
+        ownerConvId: String(a.ownerConversationId || gkey), url: canonicalUrl,
+        sharedTabId: tabId, sharedGeneration: generation, sharedCanonicalRevision: canonicalRevision,
+        sharedCanonicalUrl: canonicalUrl, instanceId: String(a.instanceId || ""),
       });
       attachWindowToConv(gkey, win.id, { active: activate, origin: ctx.origin });
       broadcastConvState(gkey);
@@ -9886,7 +9838,6 @@ async function runCommand(command, a, gkey, ctx) {
           w._pendingNavScopeEpoch = 0;
           w._pendingNavSeq = 0;
           clearIconNavGrants(w);
-          w._humanPopupGestureAt = 0;
           w._faviconHasSchemeMedia = false;
           w._faviconEventUrls = [];
           w.iconCandidates = [];
@@ -10325,7 +10276,21 @@ function registerIpcHandlers(ipcMain) {
       };
       const liveWin = getWindow(targetId);
       const hintThemeScoped = Boolean(liveWin?._faviconHasSchemeMedia);
-      return iconAsset({ ...payload, themeScoped: hintThemeScoped, validateDoc });
+      // When a navigation HTTP-redirected (e.g. apex -> www.), alias the decoded icon
+      // under the navigation's initial/canonical URL so restart cacheOnly lookups hit.
+      const aliasPageUrls = [];
+      if (liveWin && !isSensitiveCallbackUrl(payload.pageUrl)) {
+        const navInitial = publicPageUrl(liveWin.navigation?.snapshot?.()?.initialRequestedUrl || '');
+        const sharedCanonical = publicPageUrl(liveWin.sharedCanonicalUrl || '');
+        if (navInitial && /^https?:$/i.test((() => { try { return new URL(navInitial).protocol; } catch { return ''; } })())) {
+          if (canonicalIconNavUrl(navInitial) !== canonicalIconNavUrl(payload.pageUrl)) aliasPageUrls.push(navInitial);
+          if (sharedCanonical && canonicalIconNavUrl(sharedCanonical) === canonicalIconNavUrl(navInitial)
+              && canonicalIconNavUrl(sharedCanonical) !== canonicalIconNavUrl(payload.pageUrl)) {
+            aliasPageUrls.push(sharedCanonical);
+          }
+        }
+      }
+      return iconAsset({ ...payload, themeScoped: hintThemeScoped, aliasPageUrls, validateDoc });
     }
     return iconAsset(payload);
   });

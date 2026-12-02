@@ -251,14 +251,30 @@ function commitDecodedIcon(commitToken) {
     scheme: entry.scheme,
     scopeId: entry.lease.scopeId,
   });
+  const resolvedThemeScoped = Boolean(entry.themeScoped || latestVariants.hasAny);
   const ok = diskCache.recordTabIcon({
     pageUrl: entry.pageUrl,
     iconUrl: entry.iconUrl,
     dataUrl: entry.dataUrl,
     scheme: entry.scheme,
-    themeScoped: Boolean(entry.themeScoped || latestVariants.hasAny),
+    themeScoped: resolvedThemeScoped,
     scopeId: entry.lease.scopeId,
   });
+  if (ok && Array.isArray(entry.aliasPageUrls) && entry.aliasPageUrls.length > 0) {
+    for (const aliasUrl of entry.aliasPageUrls) {
+      if (resolvedThemeScoped) {
+        diskCache.markThemeScoped({ pageUrl: aliasUrl, scheme: entry.scheme, scopeId: entry.lease.scopeId });
+      }
+      diskCache.recordTabIcon({
+        pageUrl: aliasUrl,
+        iconUrl: entry.iconUrl,
+        dataUrl: entry.dataUrl,
+        scheme: entry.scheme,
+        themeScoped: resolvedThemeScoped,
+        scopeId: entry.lease.scopeId,
+      });
+    }
+  }
   return { committed: ok, stale: false };
 }
 
@@ -272,6 +288,7 @@ async function iconAsset({
   cacheOnly,
   scopeEpoch,
   themeScoped: hintThemeScoped,
+  aliasPageUrls,
   validateDoc,
 } = {}) {
   if (action === 'commit') return commitDecodedIcon(commitToken);
@@ -329,6 +346,9 @@ async function iconAsset({
   }
 
   const themeScoped = Boolean(hintThemeScoped || variantInfo.hasAny);
+  const safeAliases = Array.isArray(aliasPageUrls)
+    ? [...new Set(aliasPageUrls.map(safeIconUrl).filter((u) => u && u !== safePage))].slice(0, 2)
+    : [];
   const candidates = fetched.map(item => {
     if (purpose === 'tab' && safePage && item.data && lease.scopeId !== 'signed-out') {
       const parsed = parseDataUrlBytes(item.data, DEFAULT_MAX_ICON_BYTES, { validateRaster });
@@ -336,6 +356,7 @@ async function iconAsset({
         const token = registerPendingCommit({
           lease,
           pageUrl: safePage,
+          aliasPageUrls: safeAliases,
           iconUrl: item.url,
           dataUrl: item.data,
           scheme,
