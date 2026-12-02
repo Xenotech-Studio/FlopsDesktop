@@ -361,35 +361,71 @@ async function worker() {
       const slowAcctRes = await slowAcctPromise;
       assert.equal(slowAcctRes.stale, true, 'slow Account A request completing under Account B must be discarded');
       assert.deepEqual(slowAcctRes.candidates, []);
-      const acctBLookup = await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/race-acct`, dark: true, purpose: 'tab', cacheOnly: true });
-      assert.deepEqual(acctBLookup.candidates, [], 'Account B must not receive Account A icon');
-
-      // 6b. Renderer-side slow fetch started under Account A + switch to Account B mid-flight:
-      // Account B UI must never display Account A's late response for the same pageUrl.
+      // 6b. CRITICAL REGRESSION: Account switch AND logout WHILE OLD CANDIDATES STAY MOUNTED!
+      // Do NOT clear probeSetRows before switching accounts or logging out: the mounted
+      // CobrowserTabIcon still holds Account A's old `urls` prop (both with and without
+      // explicit scopeEpoch). Switching to Account B or logging out MUST issue ZERO new
+      // HTTP requests, MUST clear the UI, and MUST NOT write anything into Account B!
       await cmd('env.identify', {
         executorId: 'mac-probe',
         serverBaseUrl: FIXTURE_BASE,
         accessToken: 'tok-acct-a',
         userId: 'acct-a',
       });
+      const acctAEpoch = assets.getIconAccountScopeEpoch();
       await js(`window.probeSetRows(${JSON.stringify([
-        { id: 'slow-ui', pageUrl: `${FIXTURE_BASE}/race-ui`, urls: [`${FIXTURE_BASE}/race-slow-red.svg?delay=350&ui=1`], cacheOnly: false },
+        { id: 'retained-with-epoch', pageUrl: `${FIXTURE_BASE}/retained-1`, urls: [`${FIXTURE_BASE}/race-slow-red.svg?ret=1`], cacheOnly: false, scopeEpoch: acctAEpoch },
+        { id: 'retained-no-epoch', pageUrl: `${FIXTURE_BASE}/retained-2`, urls: [`${FIXTURE_BASE}/race-fast-blue.svg?ret=2`], cacheOnly: false },
       ])}); void 0`);
-      await wait(60);
+      await until(async () => {
+        const r = await readRows();
+        return r['retained-with-epoch']?.state === 'favicon' && r['retained-no-epoch']?.state === 'favicon';
+      });
+      // Switch to Account B while BOTH rows still keep Account A's `urls` props mounted!
+      const hitsBeforeSwitch = metrics.iconHits;
       await cmd('env.identify', {
         executorId: 'mac-probe',
         serverBaseUrl: FIXTURE_BASE,
         accessToken: 'tok-acct-b',
         userId: 'acct-b',
       });
+      await wait(400);
+      assert.equal(metrics.iconHits, hitsBeforeSwitch, 'account switch with retained old candidates must trigger ZERO HTTP fetches');
+      const rowsAfterSwitch = await readRows();
+      assert.equal(rowsAfterSwitch['retained-with-epoch']?.state, 'default', 'old candidate with epoch must clear on account switch');
+      assert.equal(rowsAfterSwitch['retained-no-epoch']?.state, 'default', 'old candidate without epoch must clear on account switch');
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/retained-1`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, [], 'Account B must not receive retained-1');
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/retained-2`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, [], 'Account B must not receive retained-2');
+      // Also verify main-process live tabs had their previous-account faviconUrls purged!
+      const liveAfterSwitch = await cmd('get_state');
+      assert.ok(liveAfterSwitch.tabs.every((t) => (t.faviconUrls || []).length === 0 && t.iconScopeEpoch === 0), 'main must purge old-account faviconUrls on scope switch');
+
+      // 6c. Renderer-side slow fetch started under Account A + switch to Account B mid-flight
+      // (WITHOUT clearing the mounted row's urls prop!):
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-a',
+        userId: 'acct-a',
+      });
+      const acctAEpoch2 = assets.getIconAccountScopeEpoch();
       await js(`window.probeSetRows(${JSON.stringify([
-        { id: 'slow-ui', pageUrl: `${FIXTURE_BASE}/race-ui`, urls: [], cacheOnly: true },
+        { id: 'slow-ui', pageUrl: `${FIXTURE_BASE}/race-ui`, urls: [`${FIXTURE_BASE}/race-slow-red.svg?delay=350&ui=1`], cacheOnly: false, scopeEpoch: acctAEpoch2 },
       ])}); void 0`);
+      await wait(60);
+      const hitsMidSlow = metrics.iconHits;
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-b',
+        userId: 'acct-b',
+      });
       await wait(450);
+      assert.equal(metrics.iconHits, hitsMidSlow, 'switching to Account B mid-flight must not start a duplicate fetch under Account B');
       assert.equal((await readRows())['slow-ui']?.state, 'default', 'late Account A renderer decode must never render under Account B');
       assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/race-ui`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, []);
 
-      // 7. Real preload logout (empty accessToken & empty userId) clears waitUserId, blocks cache, clears renderer DOM!
+      // 7. Real preload logout WHILE old live candidates remain mounted:
       await cmd('env.identify', {
         executorId: 'mac-probe',
         serverBaseUrl: FIXTURE_BASE,
@@ -397,20 +433,34 @@ async function worker() {
         userId: 'acct-a',
       });
       await js(`window.probeSetRows(${JSON.stringify([
-        { id: 'logout-check', pageUrl: `${FIXTURE_BASE}/xhs-red`, urls: [], cacheOnly: true },
+        { id: 'logout-live', pageUrl: `${FIXTURE_BASE}/logout-live`, urls: [`${FIXTURE_BASE}/race-fast-blue.svg?lo=1`], cacheOnly: false },
+        { id: 'logout-cache', pageUrl: `${FIXTURE_BASE}/xhs-red`, urls: [], cacheOnly: true },
       ])}); void 0`);
-      await until(async () => (await readRows())['logout-check']?.state === 'favicon');
-      // Call through the ACTUAL preload bridge identify(executorId, baseUrl, "", "")!
+      await until(async () => {
+        const r = await readRows();
+        return r['logout-live']?.state === 'favicon' && r['logout-cache']?.state === 'favicon';
+      });
+      const hitsBeforeLogout = metrics.iconHits;
+      // Call through the ACTUAL preload bridge identify(executorId, baseUrl, "", "") while BOTH rows stay mounted!
       await js(`window.flopsCore.browser.identify('mac-probe', ${JSON.stringify(FIXTURE_BASE)}, '', '')`);
-      await until(async () => (await readRows())['logout-check']?.state === 'default');
+      await until(async () => {
+        const r = await readRows();
+        return r['logout-live']?.state === 'default' && r['logout-cache']?.state === 'default';
+      });
+      await wait(250);
+      assert.equal(metrics.iconHits, hitsBeforeLogout, 'logout with retained candidates must issue ZERO HTTP requests');
       const signedOutLookup = await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/xhs-red`, dark: true, purpose: 'tab', cacheOnly: true });
       assert.deepEqual(signedOutLookup.candidates, [], 'signed-out state must not read previous account cache');
 
-      // Privacy verification on Account A's index.json.
+      // Verify zero plaintext hosts/paths/queries in Account A's index.json AND variants.json!
       const scopeA = accountScopeId({ serverBaseUrl: FIXTURE_BASE, userId: 'acct-a', accessToken: 'tok-acct-a' });
       const indexText = fs.readFileSync(path.join(profile, 'site-icon-cache', scopeA, 'index.json'), 'utf8');
+      const variantsPathA = path.join(profile, 'site-icon-cache', scopeA, 'variants.json');
+      const variantsText = fs.existsSync(variantsPathA) ? fs.readFileSync(variantsPathA, 'utf8') : '';
       assert.equal(indexText.includes('icon-fixture.test'), false, 'index.json must not contain plaintext host');
       assert.equal(indexText.includes('/xhs-red'), false, 'index.json must not contain plaintext path');
+      assert.equal(variantsText.includes('icon-fixture.test'), false, 'variants.json must not contain plaintext host');
+      assert.equal(variantsText.includes('/dark-theme.svg'), false, 'variants.json must not contain plaintext icon path');
       assert.equal(fs.existsSync(legacyFile), false, 'legacy global variants file must not exist');
 
       // Flush sync debounce and assert zero icon fields in sync payloads.
@@ -439,10 +489,12 @@ async function worker() {
           { window_id: 'mac-probe:win-rel3333333333333', executor_id: 'mac-probe', owner_conversation_id: 'icon-restore-probe', title: 'Reload', url: `${FIXTURE_BASE}/reloadable`, created_at: 3, sort_key: 3 },
           { window_id: 'mac-probe:win-gd44444444444444', executor_id: 'mac-probe', owner_conversation_id: 'icon-restore-probe', title: 'Good', url: `${FIXTURE_BASE}/good-then-bad`, created_at: 4, sort_key: 4 },
           { window_id: 'mac-probe:win-nv55555555555555', executor_id: 'mac-probe', owner_conversation_id: 'icon-restore-probe', title: 'Never', url: 'http://never-visited.invalid/page', created_at: 5, sort_key: 5 },
+          { window_id: 'remote-pc:win-rm66666666666666', executor_id: 'remote-pc', owner_conversation_id: 'icon-restore-probe', title: 'PeerTab', url: `${FIXTURE_BASE}/xhs-red`, created_at: 6, sort_key: 6 },
         ],
         sharedTabs: [
           { shared_tab_id: 'shared-adaptive-1', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/adaptive`, title: 'Adaptive', instances: [] },
           { shared_tab_id: 'shared-themed-1', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/themed`, title: 'Themed', instances: [] },
+          { shared_tab_id: 'shared-peer-only', generation: 1, canonical_revision: 1, canonical_url: `${FIXTURE_BASE}/peer-unloaded`, title: 'PeerShared', instances: [{ device_id: 'remote-pc' }] },
         ],
       })}); void 0`);
 
@@ -501,6 +553,9 @@ async function worker() {
       assert.deepEqual(darkPane['mac-probe:win-rel3333333333333'].pixel, [0, 0, 255, 255], 'real pane restores updated v2 blue');
       assert.deepEqual(darkPane['mac-probe:win-gd44444444444444'].pixel, [0, 170, 0, 255], 'real pane keeps intact good green icon');
       assert.equal(darkPane['mac-probe:win-nv55555555555555'].state, 'default');
+      assert.equal(darkPane['remote-pc:win-rm66666666666666'].state, 'default', 'remote peer v1 tab must not render local cached icon or issue fetch');
+      assert.equal(darkPane['shared-peer-only'].state, '', 'unloaded peer-only shared tab renders static Globe without mounting CobrowserTabIcon');
+      assert.equal(darkPane['shared-peer-only'].pixel, null);
       assert.equal(darkPane['shared-adaptive-1'].shared, true);
       assert.deepEqual(darkPane['shared-adaptive-1'].pixel, [255, 255, 255, 255], 'shared tab restores adaptive SVG white in dark');
       assert.equal(darkPane['shared-themed-1'].shared, true);

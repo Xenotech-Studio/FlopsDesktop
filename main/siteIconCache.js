@@ -24,7 +24,7 @@ function accountScopeId({ serverBaseUrl = '', userId = '', accessToken = '', aut
   const token = String(accessToken || '').trim();
   if (authenticated === false) return 'signed-out';
   if (!base && !uid && !token) return 'local';
-  // An explicit logout (empty accessToken) must never keep reading/writing the
+  // Explicit logout (empty accessToken) must never keep reading/writing the
   // previous user's scope even if a stale userId or serverBaseUrl remains.
   if (!token) return 'signed-out';
   let subject = uid;
@@ -74,6 +74,9 @@ function variantKeyHash(url) {
   return sha256Hex(`variant\n${u.origin}${u.pathname || '/'}`, 32);
 }
 
+// Defense-in-depth heuristic filter for SVG text. This is NOT a formal SVG/XML
+// sanitizer; primary execution isolation relies on Chromium's non-scripting <img>
+// loader plus mandatory <canvas> PNG rasterization with no raw-SVG fallback.
 function isSafeSvgText(text) {
   if (typeof text !== 'string' || !text.length) return false;
   const head = text.slice(0, 1024).replace(/^\uFEFF?\s*(?:<\?xml[^>]*>\s*)?/i, '').trimStart();
@@ -92,7 +95,6 @@ function isSafeSvgText(text) {
 function hasValidPngChunks(bytes) {
   if (bytes.length < 33) return false;
   if (bytes.subarray(12, 16).toString('ascii') !== 'IHDR') return false;
-  // Verify chunk framing reaches an IEND chunk without overrunning the buffer.
   let offset = 8;
   while (offset + 12 <= bytes.length) {
     const len = bytes.readUInt32BE(offset);
@@ -175,17 +177,71 @@ function verifyDirChain(baseDir, segments, { create = false } = {}) {
       try { stat = fs.lstatSync(current); } catch { return null; }
     }
     if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
-    if (create) {
+    if (create && process.platform !== 'win32') {
       try { fs.chmodSync(current, 0o700); } catch {}
     }
   }
   return current;
 }
 
+// Strict safety check for existing path segments: missing segments are allowed
+// (nothing on disk to clean), while ANY symlink or wrong node type throws.
+function assertSafeExistingChain(baseDir, segments) {
+  if (!baseDir) throw new Error('Missing site icon cache base directory');
+  let baseStat;
+  try { baseStat = fs.lstatSync(baseDir); } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (!baseStat.isDirectory() || baseStat.isSymbolicLink()) {
+    throw new Error('Site icon cache base directory failed safety check');
+  }
+  let current = baseDir;
+  for (const seg of segments) {
+    if (!seg || seg.includes('/') || seg.includes('\\') || seg === '.' || seg === '..') {
+      throw new Error('Unsafe site icon cache path segment');
+    }
+    current = path.join(current, seg);
+    let stat;
+    try { stat = fs.lstatSync(current); } catch (err) {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw new Error(`Site icon cache path failed symlink safety check: ${seg}`);
+    }
+  }
+  return current;
+}
+
+function assertSafeExistingFile(filePath) {
+  let stat;
+  try { stat = fs.lstatSync(filePath); } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error('Site icon cache file failed symlink safety check');
+  }
+  return stat;
+}
+
+function enforcePrivateFileMode(filePath, stat) {
+  if (process.platform === 'win32') return true;
+  if ((stat.mode & 0o077) === 0) return true;
+  try {
+    fs.chmodSync(filePath, 0o600);
+    const updated = fs.lstatSync(filePath);
+    return updated.isFile() && !updated.isSymbolicLink() && (updated.mode & 0o077) === 0;
+  } catch {
+    return false;
+  }
+}
+
 function assertNotSymlinkIfExists(filePath) {
   try {
     const stat = fs.lstatSync(filePath);
-    if (stat.isSymbolicLink()) return false;
+    if (stat.isSymbolicLink() || !stat.isFile()) return false;
   } catch (err) {
     if (err?.code !== 'ENOENT') return false;
   }
@@ -197,7 +253,14 @@ function atomicWriteFile(filePath, content) {
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
     fs.writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
-    try { fs.chmodSync(tmp, 0o600); } catch {}
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tmp, 0o600);
+      const st = fs.lstatSync(tmp);
+      if ((st.mode & 0o077) !== 0) {
+        try { fs.unlinkSync(tmp); } catch {}
+        return false;
+      }
+    }
     fs.renameSync(tmp, filePath);
     return true;
   } catch {
@@ -211,14 +274,11 @@ function ensureVerifiedBlobFile(blobsDirPath, blobHash, bytes) {
   let exactMatch = false;
   try {
     const stat = fs.lstatSync(blobPath);
-    if (stat.isSymbolicLink()) return false;
-    if (stat.isFile() && stat.size === bytes.length) {
+    if (stat.isSymbolicLink() || !stat.isFile()) return false;
+    if (stat.size === bytes.length) {
       const existing = fs.readFileSync(blobPath);
       if (existing.length === bytes.length && Buffer.compare(existing, bytes) === 0) {
-        if ((stat.mode & 0o777) !== 0o600) {
-          try { fs.chmodSync(blobPath, 0o600); } catch {}
-        }
-        exactMatch = true;
+        if (enforcePrivateFileMode(blobPath, stat)) exactMatch = true;
       }
     }
   } catch (err) {
@@ -233,7 +293,102 @@ function emptyIndex() {
 }
 
 function emptyVariants() {
-  return { version: 2, records: {} };
+  return { version: 3, records: {} };
+}
+
+// Strict whitelisting migrator: strips legacy v1 fields (e.g. plaintext iconLabel)
+// on load so neither read-only access nor subsequent writes carry them forward.
+function sanitizeLoadedIndex(parsed) {
+  if (!parsed || (parsed.version !== 1 && parsed.version !== 2)
+      || !parsed.blobs || typeof parsed.blobs !== 'object'
+      || !parsed.pages || typeof parsed.pages !== 'object'
+      || !parsed.origins || typeof parsed.origins !== 'object') {
+    return { index: emptyIndex(), migrated: false };
+  }
+  let migrated = parsed.version !== 2;
+  const blobs = {};
+  for (const [hash, meta] of Object.entries(parsed.blobs)) {
+    if (!BLOB_HASH_RE.test(hash) || !meta || typeof meta !== 'object') { migrated = true; continue; }
+    blobs[hash] = {
+      mime: String(meta.mime || ''),
+      size: Number(meta.size || 0),
+      createdAt: Number(meta.createdAt || 0),
+      lastUsedAt: Number(meta.lastUsedAt || meta.createdAt || 0),
+    };
+  }
+  const sanitizeTable = (rawTable, includeOrigin) => {
+    const out = {};
+    for (const [key, entry] of Object.entries(rawTable)) {
+      if (!BLOB_HASH_RE.test(key) || !entry || typeof entry !== 'object' || !entry.byScheme || typeof entry.byScheme !== 'object') {
+        migrated = true;
+        continue;
+      }
+      const byScheme = {};
+      for (const scheme of ['dark', 'light']) {
+        const slot = entry.byScheme[scheme];
+        if (!slot || typeof slot !== 'object' || !BLOB_HASH_RE.test(slot.blobHash || '')) continue;
+        if ('iconLabel' in slot || Object.keys(slot).some((k) => !['blobHash', 'iconHash', 'updatedAt'].includes(k))) {
+          migrated = true;
+        }
+        const iconHash = typeof slot.iconHash === 'string' && BLOB_HASH_RE.test(slot.iconHash)
+          ? slot.iconHash
+          : sha256Hex(`migrated\n${slot.blobHash}`, 32);
+        byScheme[scheme] = {
+          blobHash: slot.blobHash,
+          iconHash,
+          updatedAt: Number(slot.updatedAt || 0),
+        };
+      }
+      if (!Object.keys(byScheme).length) { migrated = true; continue; }
+      const clean = {
+        themeScoped: Boolean(entry.themeScoped),
+        byScheme,
+        lastUsedAt: Number(entry.lastUsedAt || 0),
+      };
+      if (includeOrigin && typeof entry.originHash === 'string' && BLOB_HASH_RE.test(entry.originHash)) {
+        clean.originHash = entry.originHash;
+      }
+      if (!includeOrigin && typeof entry.sourcePageHash === 'string' && BLOB_HASH_RE.test(entry.sourcePageHash)) {
+        clean.sourcePageHash = entry.sourcePageHash;
+      }
+      out[key] = clean;
+    }
+    return out;
+  };
+  return {
+    index: {
+      version: 2,
+      blobs,
+      pages: sanitizeTable(parsed.pages, true),
+      origins: sanitizeTable(parsed.origins, false),
+    },
+    migrated,
+  };
+}
+
+// Strict whitelisting migrator for variants.json: strips plaintext URL arrays from
+// older v2 files, retaining only hashed keys + originHash + per-scheme timestamps.
+function sanitizeLoadedVariants(parsed) {
+  if (!parsed || (parsed.version !== 2 && parsed.version !== 3) || !parsed.records || typeof parsed.records !== 'object') {
+    return { variants: emptyVariants(), migrated: false };
+  }
+  let migrated = parsed.version !== 3;
+  const records = {};
+  for (const [key, rec] of Object.entries(parsed.records)) {
+    if (!BLOB_HASH_RE.test(key) || !rec || typeof rec !== 'object') { migrated = true; continue; }
+    if ('dark' in rec || 'light' in rec) migrated = true;
+    const schemes = {};
+    const srcSchemes = rec.schemes && typeof rec.schemes === 'object' ? rec.schemes : {};
+    for (const s of ['dark', 'light']) {
+      const ts = Number(srcSchemes[s] || (Array.isArray(rec[s]) && rec[s].length ? rec.updatedAt?.[s] : 0) || 0);
+      if (ts > 0) schemes[s] = ts;
+    }
+    if (!Object.keys(schemes).length) { migrated = true; continue; }
+    const clean = { schemes, lastUsedAt: Number(rec.lastUsedAt || 0) };
+    if (typeof rec.originHash === 'string' && BLOB_HASH_RE.test(rec.originHash)) clean.originHash = rec.originHash;
+    records[key] = clean;
+  }
+  return { variants: { version: 3, records }, migrated };
 }
 
 function createSiteIconCache({
@@ -250,8 +405,9 @@ function createSiteIconCache({
   now = () => Date.now(),
 } = {}) {
   let scope = 'local';
-  const indexCache = new Map();    // `${root}\n${scopeId}` -> index object
-  const variantCache = new Map();  // `${root}\n${scopeId}` -> variants object
+  const indexCache = new Map();        // `${root}\n${scopeId}` -> index object
+  const variantDiskCache = new Map();  // `${root}\n${scopeId}` -> persisted v3 variants metadata (no URLs)
+  const variantMemCache = new Map();   // `${root}\n${scopeId}` -> Map(keyHash -> { originHash, dark, light, updatedAt })
   const cleanedLegacyRoots = new Set();
 
   function usableScope(requested) {
@@ -260,15 +416,23 @@ function createSiteIconCache({
     return id;
   }
 
-  function cleanupLegacyGlobalVariants() {
+  function cleanupLegacyGlobalVariants({ strict = false } = {}) {
     const base = getRootDir();
-    if (!base || cleanedLegacyRoots.has(base)) return;
-    cleanedLegacyRoots.add(base);
+    if (!base) return;
+    if (!strict && cleanedLegacyRoots.has(base)) return;
     const legacy = path.join(base, 'site-icon-variants.json');
     try {
       const stat = fs.lstatSync(legacy);
-      if (stat.isFile() && !stat.isSymbolicLink()) fs.unlinkSync(legacy);
-    } catch {}
+      if (stat.isSymbolicLink()) {
+        if (strict) throw new Error('Refused to unlink symlinked legacy site-icon-variants.json');
+        return;
+      }
+      if (stat.isFile()) fs.unlinkSync(legacy);
+      cleanedLegacyRoots.add(base);
+    } catch (err) {
+      if (err?.code === 'ENOENT') { cleanedLegacyRoots.add(base); return; }
+      if (strict) throw err;
+    }
   }
 
   function cacheKey(scopeId) {
@@ -296,46 +460,59 @@ function createSiteIconCache({
     if (indexCache.has(key)) return indexCache.get(key);
     const dir = resolveScopeDir(id, { create: false });
     let loaded = emptyIndex();
+    let needsMigrationWrite = false;
     if (dir) {
       const file = path.join(dir, 'index.json');
       try {
         const stat = fs.lstatSync(file);
-        if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4 * 1024 * 1024) {
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4 * 1024 * 1024 && enforcePrivateFileMode(file, stat)) {
           const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-          if (parsed && (parsed.version === 1 || parsed.version === 2)
-              && parsed.blobs && typeof parsed.blobs === 'object'
-              && parsed.pages && typeof parsed.pages === 'object'
-              && parsed.origins && typeof parsed.origins === 'object') {
-            loaded = { version: 2, blobs: parsed.blobs, pages: parsed.pages, origins: parsed.origins };
-          }
+          const sanitized = sanitizeLoadedIndex(parsed);
+          loaded = sanitized.index;
+          needsMigrationWrite = sanitized.migrated;
         }
       } catch {}
     }
     indexCache.set(key, loaded);
+    // Scrub legacy plaintext fields on disk immediately, even on read-only paths.
+    if (needsMigrationWrite) {
+      try { pruneAndPersistIndex(id, { strict: false }); } catch {}
+    }
     return loaded;
   }
 
-  function loadVariants(scopeId) {
+  function loadVariantDisk(scopeId) {
     const id = usableScope(scopeId);
     if (!id) return emptyVariants();
     const key = cacheKey(id);
-    if (variantCache.has(key)) return variantCache.get(key);
+    if (variantDiskCache.has(key)) return variantDiskCache.get(key);
     const dir = resolveScopeDir(id, { create: false });
     let loaded = emptyVariants();
+    let needsMigrationWrite = false;
     if (dir) {
       const file = path.join(dir, 'variants.json');
       try {
         const stat = fs.lstatSync(file);
-        if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4 * 1024 * 1024) {
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4 * 1024 * 1024 && enforcePrivateFileMode(file, stat)) {
           const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-          if (parsed && parsed.version === 2 && parsed.records && typeof parsed.records === 'object') {
-            loaded = parsed;
-          }
+          const sanitized = sanitizeLoadedVariants(parsed);
+          loaded = sanitized.variants;
+          needsMigrationWrite = sanitized.migrated;
         }
       } catch {}
     }
-    variantCache.set(key, loaded);
+    variantDiskCache.set(key, loaded);
+    if (needsMigrationWrite) {
+      try { persistVariantDisk(id, { strict: false }); } catch {}
+    }
     return loaded;
+  }
+
+  function getVariantMem(scopeId) {
+    const key = cacheKey(scopeId);
+    let map = variantMemCache.get(key);
+    if (!map) { map = new Map(); variantMemCache.set(key, map); }
+    return map;
   }
 
   function pruneAndPersistIndex(scopeId, { strict = false } = {}) {
@@ -438,18 +615,17 @@ function createSiteIconCache({
     return true;
   }
 
-  function persistVariants(scopeId, { strict = false } = {}) {
+  function persistVariantDisk(scopeId, { strict = false } = {}) {
     const id = usableScope(scopeId);
     if (!id) return false;
-    const data = loadVariants(id);
+    const data = loadVariantDisk(id);
     const ts = now();
     for (const [key, rec] of Object.entries(data.records)) {
-      if (!rec || typeof rec !== 'object') { delete data.records[key]; continue; }
-      const freshDark = Number(rec.updatedAt?.dark || 0) > ts - variantTtlMs;
-      const freshLight = Number(rec.updatedAt?.light || 0) > ts - variantTtlMs;
-      if (!freshDark) { delete rec.dark; if (rec.updatedAt) delete rec.updatedAt.dark; }
-      if (!freshLight) { delete rec.light; if (rec.updatedAt) delete rec.updatedAt.light; }
-      if (!freshDark && !freshLight) delete data.records[key];
+      if (!rec || typeof rec !== 'object' || !rec.schemes) { delete data.records[key]; continue; }
+      for (const s of Object.keys(rec.schemes)) {
+        if (!(Number(rec.schemes[s] || 0) > ts - variantTtlMs)) delete rec.schemes[s];
+      }
+      if (!Object.keys(rec.schemes).length) delete data.records[key];
     }
     const keys = Object.keys(data.records);
     if (keys.length > maxVariants) {
@@ -475,6 +651,7 @@ function createSiteIconCache({
     try {
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 || stat.size > maxIconBytes) return null;
+      if (!enforcePrivateFileMode(file, stat)) return null;
       const bytes = fs.readFileSync(file);
       if (bytes.length <= 0 || bytes.length > maxIconBytes) return null;
       if (sha256Hex(bytes, 32) !== blobHash) return null;
@@ -531,7 +708,6 @@ function createSiteIconCache({
       const byScheme = prev.byScheme && typeof prev.byScheme === 'object' ? { ...prev.byScheme } : {};
       const other = byScheme[otherScheme];
       const differsAcrossTheme = !!(other && (other.blobHash !== blobHash || (other.iconHash && other.iconHash !== iconHash)));
-      // Store only opaque digests and metadata (no plaintext page or icon URLs).
       byScheme[normalizedScheme] = { blobHash, iconHash, updatedAt: ts };
       table[key] = {
         ...prev,
@@ -547,6 +723,8 @@ function createSiteIconCache({
     return pruneAndPersistIndex(id);
   }
 
+  // Live variant URLs stay strictly in memory (never written in plaintext with
+  // path/query to disk); variants.json stores only hashed keys + scheme timestamps.
   function recordVariants({ pageUrl, urls = [], themeUrls = [], scheme = 'dark', scopeId } = {}) {
     const id = usableScope(scopeId);
     if (!id) return false;
@@ -555,42 +733,64 @@ function createSiteIconCache({
     const normalizedScheme = scheme === 'dark' ? 'dark' : 'light';
     const matching = [...new Set((themeUrls || []).map(stripFragmentUrl).filter(Boolean))].slice(0, 12);
     if (matching.length > 0) markThemeScoped(pageUrl, { scopeId: id });
-    const data = loadVariants(id);
+    const mem = getVariantMem(id);
+    const disk = loadVariantDisk(id);
     const ts = now();
-    let changed = false;
+    let diskChanged = false;
     for (const rawKey of [pageUrl, ...(urls || [])]) {
       const keyHash = variantKeyHash(rawKey);
       if (!keyHash) continue;
-      const prev = data.records[keyHash] && typeof data.records[keyHash] === 'object' ? data.records[keyHash] : {};
-      data.records[keyHash] = {
-        ...prev,
+      const prevMem = mem.get(keyHash) || {};
+      mem.set(keyHash, {
+        ...prevMem,
         originHash: identity.originHash,
         [normalizedScheme]: matching,
-        updatedAt: { ...(prev.updatedAt || {}), [normalizedScheme]: ts },
-        lastUsedAt: ts,
-      };
-      changed = true;
+        updatedAt: { ...(prevMem.updatedAt || {}), [normalizedScheme]: ts },
+      });
+      if (mem.size > maxVariants) mem.delete(mem.keys().next().value);
+      const prevDisk = disk.records[keyHash] && typeof disk.records[keyHash] === 'object' ? disk.records[keyHash] : { schemes: {} };
+      const schemes = { ...(prevDisk.schemes || {}) };
+      if (matching.length > 0) schemes[normalizedScheme] = ts;
+      else delete schemes[normalizedScheme];
+      if (Object.keys(schemes).length > 0) {
+        disk.records[keyHash] = { originHash: identity.originHash, schemes, lastUsedAt: ts };
+        diskChanged = true;
+      } else if (disk.records[keyHash]) {
+        delete disk.records[keyHash];
+        diskChanged = true;
+      }
     }
-    if (!changed) return false;
-    return persistVariants(id);
+    if (diskChanged) return persistVariantDisk(id);
+    return true;
   }
 
   function lookupVariants({ pageUrl, iconUrl, scheme = 'dark', scopeId } = {}) {
     const id = usableScope(scopeId);
-    if (!id) return { urls: [], hasAny: false, fresh: false };
+    if (!id) return { urls: [], hasAny: false, fresh: false, hasDiskVariantForScheme: false };
     const normalizedScheme = scheme === 'dark' ? 'dark' : 'light';
-    const data = loadVariants(id);
     const ts = now();
     const key1 = variantKeyHash(pageUrl);
     const key2 = variantKeyHash(iconUrl);
-    const entry = (key1 && data.records[key1]) || (key2 && data.records[key2]) || null;
-    if (!entry) return { urls: [], hasAny: false, fresh: false };
-    const freshDark = Number(entry.updatedAt?.dark || 0) > ts - variantTtlMs;
-    const freshLight = Number(entry.updatedAt?.light || 0) > ts - variantTtlMs;
-    const hasAny = Boolean((freshDark && entry.dark?.length) || (freshLight && entry.light?.length));
-    const fresh = Number(entry.updatedAt?.[normalizedScheme] || 0) > ts - variantTtlMs;
-    const urls = fresh && Array.isArray(entry[normalizedScheme]) ? entry[normalizedScheme] : [];
-    return { urls, hasAny, fresh };
+    const mem = getVariantMem(id);
+    const memEntry = (key1 && mem.get(key1)) || (key2 && mem.get(key2)) || null;
+    const disk = loadVariantDisk(id);
+    const diskEntry = (key1 && disk.records[key1]) || (key2 && disk.records[key2]) || null;
+
+    const freshMemDark = Number(memEntry?.updatedAt?.dark || 0) > ts - variantTtlMs;
+    const freshMemLight = Number(memEntry?.updatedAt?.light || 0) > ts - variantTtlMs;
+    const freshDiskDark = Number(diskEntry?.schemes?.dark || 0) > ts - variantTtlMs;
+    const freshDiskLight = Number(diskEntry?.schemes?.light || 0) > ts - variantTtlMs;
+
+    const hasAny = Boolean(
+      (freshMemDark && memEntry?.dark?.length)
+      || (freshMemLight && memEntry?.light?.length)
+      || freshDiskDark
+      || freshDiskLight,
+    );
+    const fresh = Number(memEntry?.updatedAt?.[normalizedScheme] || 0) > ts - variantTtlMs;
+    const urls = fresh && Array.isArray(memEntry?.[normalizedScheme]) ? memEntry[normalizedScheme] : [];
+    const hasDiskVariantForScheme = normalizedScheme === 'dark' ? freshDiskDark : freshDiskLight;
+    return { urls, hasAny, fresh, hasDiskVariantForScheme };
   }
 
   function markThemeScoped(pageUrl, { scopeId } = {}) {
@@ -651,9 +851,19 @@ function createSiteIconCache({
     return originAttempt.result;
   }
 
+  function assertStrictScopeSafety(id) {
+    const scopeDir = assertSafeExistingChain(getRootDir(), ['site-icon-cache', id]);
+    if (!scopeDir) return null;
+    assertSafeExistingChain(getRootDir(), ['site-icon-cache', id, 'blobs']);
+    assertSafeExistingFile(path.join(scopeDir, 'index.json'));
+    assertSafeExistingFile(path.join(scopeDir, 'variants.json'));
+    return scopeDir;
+  }
+
   function invalidatePage(pageUrl, { scopeId, strict = false } = {}) {
     const id = usableScope(scopeId);
     if (!id) return false;
+    if (strict) assertStrictScopeSafety(id);
     const identity = pageIdentity(pageUrl);
     if (!identity) return false;
     const data = loadIndex(id);
@@ -672,7 +882,11 @@ function createSiteIconCache({
 
   function invalidateOrigin(originUrl, { scopeId, strict = true } = {}) {
     const id = usableScope(scopeId);
-    if (!id) return false;
+    if (!id) {
+      if (strict && scopeId && scopeId !== 'signed-out') throw new Error('Invalid site icon scope');
+      return false;
+    }
+    if (strict) assertStrictScopeSafety(id);
     const identity = pageIdentity(originUrl);
     if (!identity) return false;
     const data = loadIndex(id);
@@ -689,7 +903,11 @@ function createSiteIconCache({
     }
     if (indexChanged) pruneAndPersistIndex(id, { strict });
 
-    const vdata = loadVariants(id);
+    const mem = getVariantMem(id);
+    for (const [key, rec] of [...mem.entries()]) {
+      if (rec?.originHash === identity.originHash) mem.delete(key);
+    }
+    const vdata = loadVariantDisk(id);
     let variantsChanged = false;
     for (const [key, rec] of Object.entries(vdata.records)) {
       if (rec?.originHash === identity.originHash) {
@@ -697,41 +915,59 @@ function createSiteIconCache({
         variantsChanged = true;
       }
     }
-    if (variantsChanged) persistVariants(id, { strict });
+    if (variantsChanged) persistVariantDisk(id, { strict });
     return indexChanged || variantsChanged;
   }
 
   function clearScope(scopeId, { strict = true } = {}) {
     const id = usableScope(scopeId);
-    if (!id) return;
+    if (!id) {
+      if (strict && scopeId && scopeId !== 'signed-out') throw new Error('Invalid site icon scope');
+      return;
+    }
     const key = cacheKey(id);
     indexCache.set(key, emptyIndex());
-    variantCache.set(key, emptyVariants());
-    const rootOk = verifyDirChain(getRootDir(), ['site-icon-cache'], { create: false });
-    if (!rootOk) {
-      const candidate = path.join(getRootDir(), 'site-icon-cache');
-      if (fs.existsSync(candidate)) {
-        if (strict) throw new Error('Site icon cache root failed safety checks');
-      }
-      return;
-    }
-    const target = path.join(rootOk, id);
-    let stat;
-    try { stat = fs.lstatSync(target); } catch (err) {
-      if (err?.code === 'ENOENT') return;
-      if (strict) throw err;
-      return;
-    }
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      if (strict) throw new Error('Refused to clear unsafe site icon scope directory');
-      return;
-    }
+    variantDiskCache.set(key, emptyVariants());
+    variantMemCache.delete(key);
+    const target = assertStrictScopeSafety(id);
+    if (!target) return;
     fs.rmSync(target, { recursive: true, force: false });
+  }
+
+  // Global machine-wide icon cache clear matching `httpCache`'s all-tabs semantics.
+  function clearAllScopes({ strict = true } = {}) {
+    indexCache.clear();
+    variantDiskCache.clear();
+    variantMemCache.clear();
+    cleanupLegacyGlobalVariants({ strict });
+    const cacheRoot = assertSafeExistingChain(getRootDir(), ['site-icon-cache']);
+    if (!cacheRoot) return;
+    for (const name of fs.readdirSync(cacheRoot)) {
+      const full = path.join(cacheRoot, name);
+      const stat = fs.lstatSync(full);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        if (strict) throw new Error(`Refused to clear unsafe entry inside site-icon-cache: ${name}`);
+        continue;
+      }
+      // Verify blobs/index/variants inside each scope aren't symlinks before recursive delete.
+      const blobs = path.join(full, 'blobs');
+      try {
+        const bstat = fs.lstatSync(blobs);
+        if (bstat.isSymbolicLink() || !bstat.isDirectory()) {
+          if (strict) throw new Error(`Refused to clear symlinked blobs directory in scope ${name}`);
+          continue;
+        }
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+      fs.rmSync(full, { recursive: true, force: false });
+    }
   }
 
   function resetMemory() {
     indexCache.clear();
-    variantCache.clear();
+    variantDiskCache.clear();
+    variantMemCache.clear();
   }
 
   return {
@@ -746,6 +982,7 @@ function createSiteIconCache({
     invalidateOrigin,
     clearCurrentScope: (opts) => clearScope(scope, opts),
     clearScope,
+    clearAllScopes,
     resetMemory,
     cleanupLegacyGlobalVariants,
   };

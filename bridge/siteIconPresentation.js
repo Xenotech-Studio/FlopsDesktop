@@ -98,12 +98,19 @@
   async function resolve(url, pageUrl, isDark, transport, purpose = 'bookmark', options = {}) {
     const cacheOnly = Boolean(options?.cacheOnly);
     const signal = options?.signal;
+    const scopeEpoch = options?.scopeEpoch;
+    const windowId = options?.windowId;
+    const docSeq = options?.docSeq;
     const startGen = generation;
-    const key = JSON.stringify([startGen, url, pageUrl, isDark, purpose, cacheOnly]);
+    const key = JSON.stringify([startGen, url, pageUrl, isDark, purpose, cacheOnly, scopeEpoch ?? null, windowId || '', docSeq ?? null]);
     let entry = cache.get(key);
     if (!entry || entry.expiresAt <= Date.now()) {
       const task = (async () => {
-        let result; try { result = await transport?.({ url, pageUrl, dark: isDark, purpose, cacheOnly }); } catch {}
+        const req = { url, pageUrl, dark: isDark, purpose, cacheOnly };
+        if (scopeEpoch != null) req.scopeEpoch = scopeEpoch;
+        if (windowId) req.windowId = windowId;
+        if (docSeq != null) req.docSeq = docSeq;
+        let result; try { result = await transport?.(req); } catch {}
         if (startGen !== generation || result?.stale) throw Error('image invalidated');
         for (const item of result?.candidates || []) {
           if (!item.data) continue;

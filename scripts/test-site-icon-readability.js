@@ -43,13 +43,15 @@ app.whenReady().then(async()=>{
   nativeTheme.themeSource='dark';
   const tab=await cmd('tab.new',{url:base+'/variant'});
   await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id)?.iconCandidates?.some(x=>x.endsWith('icon-default.svg')));
-  // DOM metadata is persisted under account-scoped variants.json only; no legacy global file.
+  // DOM metadata is persisted under account-scoped variants.json as hashed scheme flags only; no plaintext URLs or legacy global file.
   const { accountScopeId, variantKeyHash } = require('../main/siteIconCache');
   const scopeId = accountScopeId({ serverBaseUrl: base, accessToken: 'isolated' });
   const variantFile = path.join(profile, 'site-icon-cache', scopeId, 'variants.json');
   const variantKey = variantKeyHash(base + '/variant');
-  await until(()=>{try{return JSON.parse(fs.readFileSync(variantFile,'utf8')).records?.[variantKey]?.dark?.includes(base+'/icon-dark.svg')}catch{return false}});
-  assert.ok(JSON.parse(fs.readFileSync(variantFile,'utf8')).records[variantKey].dark.includes(base+'/icon-dark.svg'));
+  await until(()=>{try{return Number(JSON.parse(fs.readFileSync(variantFile,'utf8')).records?.[variantKey]?.schemes?.dark||0)>0}catch{return false}});
+  const rawVariants = fs.readFileSync(variantFile,'utf8');
+  assert.ok(Number(JSON.parse(rawVariants).records[variantKey].schemes.dark)>0);
+  assert.equal(rawVariants.includes('/icon-dark.svg'),false,'variants.json must not persist plaintext icon URL paths');
   assert.equal(fs.existsSync(path.join(profile,'site-icon-variants.json')),false,'legacy global variants file must not be written');
   await shell.loadFile(path.join(profile,'icons.html'));shell.showInactive();
   const js=code=>shell.webContents.executeJavaScript(code),results=[];

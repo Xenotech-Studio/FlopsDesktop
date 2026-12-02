@@ -1596,6 +1596,8 @@ function OrdinaryCobrowserPane({
         live: !!live,
         metaSyncedAt: live?.metaSyncedAt,
         faviconUrls: live?.faviconUrls || [],
+        iconScopeEpoch: live?.iconScopeEpoch || 0,
+        iconDocSeq: live?.iconDocSeq ?? null,
         loading: !!live?.loading,
         awaitingSharedClaim: !!live?.awaitingSharedClaim,
         audible: !!live?.audible,
@@ -1661,6 +1663,8 @@ function OrdinaryCobrowserPane({
         live: true,
         metaSyncedAt: t.metaSyncedAt,
         faviconUrls: t.faviconUrls || [],
+        iconScopeEpoch: t.iconScopeEpoch || 0,
+        iconDocSeq: t.iconDocSeq ?? null,
         loading: !!t.loading,
         awaitingSharedClaim: !!t.awaitingSharedClaim,
         audible: !!t.audible,
@@ -3796,12 +3800,14 @@ function OrdinaryCobrowserPane({
                 // instance is fresher during its initial navigation/title
                 // event, so use it as a presentation overlay rather than
                 // creating a second legacy tab merely to show that title.
-                const localTab = tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id);
+                const localTab = targetDeviceId === localDeviceId
+                  ? tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id)
+                  : null;
                 const sharedLabel = localTab?.title || shared.title || shared.canonical_url || UNTITLED_LABEL;
                 // Per-tab sound is a property of a live WebContents on this
                 // Mac, not of the shared cloud identity. A peer may own and
                 // play the same identity without making this machine audible.
-                const localAudioTab = targetDeviceId === localDeviceId ? localTab : null;
+                const localAudioTab = localTab;
                 return <div key={shared.presentationKey || shared.shared_tab_id} className={`browser-tab browser-tab--shared${dragTabId === `shared:${shared.shared_tab_id}` ? " browser-tab--dragging" : ""}${!activePendingSharedClaim && tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
                   draggable={!shared.optimistic}
@@ -3816,9 +3822,12 @@ function OrdinaryCobrowserPane({
                   onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setTabMenu({ shared, placement: { top: r.bottom + 2, left: r.left } }); }}
                   title={local ? "共享标签：本机有网页实体" : "共享标签：本机尚未打开"}>
                   {localTab ? <CobrowserTabIcon local newtab={localTab.special === "newtab"} loading={localTab.loading}
-                    urls={localTab.faviconUrls || []} pageUrl={localTab.url || shared.canonical_url} />
-                    : <CobrowserTabIcon local newtab={shared.canonical_url === "flops://newtab"} loading={false}
-                      urls={[]} pageUrl={shared.canonical_url || ""} cacheOnly />}
+                    urls={localTab.faviconUrls || []} pageUrl={localTab.url || shared.canonical_url}
+                    scopeEpoch={localTab.iconScopeEpoch} windowId={localTab.id} docSeq={localTab.iconDocSeq} />
+                    : targetDeviceId === localDeviceId && (local || !(shared.instances || []).length)
+                      ? <CobrowserTabIcon local newtab={shared.canonical_url === "flops://newtab"} loading={false}
+                        urls={[]} pageUrl={shared.canonical_url || ""} cacheOnly />
+                      : <Globe size={14} aria-hidden />}
                   <span className="browser-tab-label">{sharedLabel}</span>
                   {localAudioTab?.special !== "newtab" && localAudioTab?.dictationMuted ? (
                     <span className="browser-tab-audible" role="img" aria-label="听写期间暂时静音" title="听写期间暂时静音，结束后恢复声音">
@@ -3910,7 +3919,17 @@ function OrdinaryCobrowserPane({
                     }}
                     title={[state, where, t.url || t.title || ""].filter(Boolean).join("\n")}
                   >
-                    <CobrowserTabIcon local={nearby} newtab={t.special === 'newtab'} loading={t.loading} urls={t.faviconUrls} pageUrl={t.url} cacheOnly={!t.live} />
+                    <CobrowserTabIcon
+                      local={nearby && targetDeviceId === localDeviceId}
+                      newtab={t.special === 'newtab'}
+                      loading={nearby && targetDeviceId === localDeviceId ? t.loading : false}
+                      urls={nearby && targetDeviceId === localDeviceId && t.live ? t.faviconUrls : []}
+                      pageUrl={t.url}
+                      cacheOnly={nearby && targetDeviceId === localDeviceId && !t.live}
+                      scopeEpoch={t.iconScopeEpoch}
+                      windowId={nearby && targetDeviceId === localDeviceId && t.live ? t.localId : ''}
+                      docSeq={t.iconDocSeq}
+                    />
                     {agentHere ? <span className="browser-tab-agent-dot" aria-label="Agent 正在用这个标签页" /> : null}
                     {/* 标题没到就显示 Untitled（不退回 URL）：等宽标签下，一格里塞半截 URL 既读不出
                         是什么站、又会在标题到达时整格文字跳变。URL 仍在 title 悬浮提示里，随时可查。 */}

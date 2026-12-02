@@ -29,6 +29,9 @@ function IconRowsFixture() {
             urls={row.urls || []}
             pageUrl={row.pageUrl || ''}
             cacheOnly={Boolean(row.cacheOnly)}
+            scopeEpoch={row.scopeEpoch ?? null}
+            windowId={row.windowId || ''}
+            docSeq={row.docSeq ?? null}
           />
         </section>
       ))}

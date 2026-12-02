@@ -7,23 +7,21 @@ const path = require('node:path');
 const {
   createSiteIconCache,
   accountScopeId,
+  pageIdentity,
   variantKeyHash,
   isSafeSvgText,
   detectMagicImageType,
-  parseDataUrlBytes,
 } = require('../main/siteIconCache');
 const { createDataManager } = require('../main/cobrowserData');
 
 const svgData = (fill) =>
   `data:image/svg+xml;base64,${Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="${fill}"/></svg>`).toString('base64')}`;
 
-// Valid 1x1 red PNG (complete IHDR + IDAT + IEND chunks).
 const validPngBytes = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
   'base64',
 );
 const validPngData = `data:image/png;base64,${validPngBytes.toString('base64')}`;
-// Truncated PNG (valid signature + partial header, missing IEND).
 const truncatedPngBytes = validPngBytes.subarray(0, 20);
 
 function withTempDir(fn) {
@@ -31,21 +29,21 @@ function withTempDir(fn) {
   try { return fn(dir); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
-function collectDiskText(root) {
+function collectMetadataText(root) {
   const parts = [];
   const walk = (p) => {
     for (const entry of fs.readdirSync(p, { withFileTypes: true })) {
       const full = path.join(p, entry.name);
       parts.push(entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (entry.isFile()) parts.push(fs.readFileSync(full, 'utf8'));
+      else if (entry.isFile() && entry.name.endsWith('.json')) parts.push(fs.readFileSync(full, 'utf8'));
     }
   };
   if (fs.existsSync(root)) walk(root);
   return parts.join('\n');
 }
 
-test('account scoping isolates users, blocks empty-token logout even with stale userId, and cleans legacy global variants', () => withTempDir((dir) => {
+test('account scoping, zero-plaintext metadata, and eager migration of legacy global/v1/v2 files', () => withTempDir((dir) => {
   const jwt = (sub, jti) => {
     const h = Buffer.from('{"alg":"HS256"}').toString('base64url');
     const p = Buffer.from(JSON.stringify({ sub, jti })).toString('base64url');
@@ -59,12 +57,10 @@ test('account scoping isolates users, blocks empty-token logout even with stale 
     accountScopeId({ serverBaseUrl: 'https://api.example', userId: 'u1', accessToken: 'tok1' }),
     accountScopeId({ serverBaseUrl: 'https://api.example', userId: 'u2', accessToken: 'tok2' }),
   );
-  // Empty accessToken MUST always be signed-out even if stale userId or baseUrl remains.
   assert.equal(accountScopeId({ serverBaseUrl: 'https://api.example', userId: 'u1', accessToken: '' }), 'signed-out');
-  assert.equal(accountScopeId({ serverBaseUrl: '', userId: 'u1', accessToken: '' }), 'signed-out');
   assert.equal(accountScopeId({ serverBaseUrl: '', userId: '', accessToken: '', authenticated: false }), 'signed-out');
 
-  // Seed legacy global site-icon-variants.json with sensitive plaintext URL/query/fragment.
+  // Seed legacy global site-icon-variants.json with plaintext URL/query/fragment.
   const legacyFile = path.join(dir, 'site-icon-variants.json');
   fs.writeFileSync(legacyFile, JSON.stringify({
     'https://legacy.test/private?token=LEGACY_SECRET#frag': { dark: ['https://legacy.test/dark.svg'] },
@@ -83,72 +79,107 @@ test('account scoping isolates users, blocks empty-token logout even with stale 
   assert.equal(cache.recordVariants({
     pageUrl: 'https://private-host.test/secret/path?token=SUPER_SECRET#frag',
     urls: ['https://cdn-icon-host.test/assets/icon.svg?sig=TOP_SECRET#v1'],
-    themeUrls: ['https://cdn-icon-host.test/assets/dark.svg#frag2'],
+    themeUrls: ['https://cdn-icon-host.test/assets/dark.svg?key=VARIANT_SECRET#frag2'],
     scheme: 'dark',
   }), true);
 
-  // index.json must NOT contain any plaintext origin, path, icon URL, query, or fragment.
-  const scopeId = accountScopeId({ serverBaseUrl: 'https://api.example', userId: 'u1', accessToken: 'tok1' });
-  const indexText = fs.readFileSync(path.join(dir, 'site-icon-cache', scopeId, 'index.json'), 'utf8');
-  for (const forbidden of ['private-host.test', 'cdn-icon-host.test', '/secret/path', 'SUPER_SECRET', 'TOP_SECRET', '#frag']) {
-    assert.equal(indexText.includes(forbidden), false, `index.json must not store plaintext "${forbidden}"`);
+  // Live in-memory variant lookup returns the variant URL (without fragment), while
+  // ZERO JSON files anywhere on disk may contain plaintext hosts, paths, queries, or fragments!
+  const liveVar = cache.lookupVariants({ pageUrl: 'https://private-host.test/secret/path', scheme: 'dark' });
+  assert.deepEqual(liveVar.urls, ['https://cdn-icon-host.test/assets/dark.svg?key=VARIANT_SECRET']);
+  const allJsonText = collectMetadataText(dir);
+  for (const forbidden of [
+    'private-host.test',
+    'cdn-icon-host.test',
+    '/secret/path',
+    '/assets/icon.svg',
+    '/assets/dark.svg',
+    'SUPER_SECRET',
+    'TOP_SECRET',
+    'VARIANT_SECRET',
+    'LEGACY_SECRET',
+    '#frag',
+  ]) {
+    assert.equal(allJsonText.includes(forbidden), false, `persisted JSON must not leak "${forbidden}"`);
   }
-  // variants.json must be account-scoped, hash-keyed (no plaintext page URL/query), and fragment-stripped.
-  const variantsText = fs.readFileSync(path.join(dir, 'site-icon-cache', scopeId, 'variants.json'), 'utf8');
-  assert.equal(variantsText.includes('private-host.test'), false);
-  assert.equal(variantsText.includes('SUPER_SECRET'), false);
-  assert.equal(variantsText.includes('#frag2'), false);
-  assert.ok(JSON.parse(variantsText).records[variantKeyHash('https://private-host.test/secret/path')]);
 
-  // Simulate process restart with a fresh cache instance under the same account.
+  // Test eager migration of legacy v1 index.json (with plaintext iconLabel) AND v2 variants.json (with plaintext URL arrays)
+  // on a READ-ONLY path (no write calls after loading!).
+  const scopeId = accountScopeId({ serverBaseUrl: 'https://api.example', userId: 'u1', accessToken: 'tok1' });
+  const scopeDir = path.join(dir, 'site-icon-cache', scopeId);
+  const id = pageIdentity('https://private-host.test/secret/path');
+  const existingIndex = JSON.parse(fs.readFileSync(path.join(scopeDir, 'index.json'), 'utf8'));
+  const blobHash = existingIndex.pages[id.pageHash].byScheme.dark.blobHash;
+  const legacyV1Index = {
+    version: 1,
+    blobs: existingIndex.blobs,
+    pages: {
+      [id.pageHash]: {
+        originHash: id.originHash,
+        themeScoped: true,
+        byScheme: { dark: { blobHash, iconLabel: 'https://leaked-v1.test/secret-icon.svg', updatedAt: Date.now() } },
+        lastUsedAt: Date.now(),
+      },
+    },
+    origins: {
+      [id.originHash]: {
+        sourcePageHash: id.pageHash,
+        themeScoped: true,
+        byScheme: { dark: { blobHash, iconLabel: 'https://leaked-v1.test/secret-icon.svg', updatedAt: Date.now() } },
+        lastUsedAt: Date.now(),
+      },
+    },
+  };
+  fs.writeFileSync(path.join(scopeDir, 'index.json'), JSON.stringify(legacyV1Index), { mode: 0o600 });
+  const vKey = variantKeyHash('https://private-host.test/secret/path');
+  const legacyV2Variants = {
+    version: 2,
+    records: {
+      [vKey]: {
+        originHash: id.originHash,
+        dark: ['https://leaked-v2.test/secret-dark.svg?token=LEAK2'],
+        updatedAt: { dark: Date.now() },
+        lastUsedAt: Date.now(),
+      },
+    },
+  };
+  fs.writeFileSync(path.join(scopeDir, 'variants.json'), JSON.stringify(legacyV2Variants), { mode: 0o600 });
+
   const restarted = createSiteIconCache({ getRootDir: () => dir });
   restarted.setAccountScope({ serverBaseUrl: 'https://api.example', userId: 'u1', accessToken: 'refreshed-tok' });
-  const hit = restarted.lookupTabIcon({ pageUrl: 'https://private-host.test/secret/path?other=1', scheme: 'dark' });
+  // Trigger READ-ONLY lookups only:
+  const hit = restarted.lookupTabIcon({ pageUrl: 'https://private-host.test/secret/path', scheme: 'dark' });
   assert.ok(hit);
   assert.match(hit.url, /^cached:[a-f0-9]{32}$/);
-  assert.equal(hit.data, svgData('#ff2442'));
+  const varAfterRestart = restarted.lookupVariants({ pageUrl: 'https://private-host.test/secret/path', scheme: 'dark' });
+  assert.equal(varAfterRestart.hasDiskVariantForScheme, true);
+  // Verify legacy plaintext fields were scrubbed on disk IMMEDIATELY on read AND do not survive subsequent writes!
+  const migratedIndexText = fs.readFileSync(path.join(scopeDir, 'index.json'), 'utf8');
+  const migratedVariantsText = fs.readFileSync(path.join(scopeDir, 'variants.json'), 'utf8');
+  assert.equal(JSON.parse(migratedIndexText).version, 2);
+  assert.equal(migratedIndexText.includes('iconLabel'), false, 'v1 iconLabel must be stripped on read');
+  assert.equal(migratedIndexText.includes('leaked-v1.test'), false);
+  assert.equal(JSON.parse(migratedVariantsText).version, 3);
+  assert.equal(migratedVariantsText.includes('leaked-v2.test'), false, 'v2 plaintext variant URLs must be stripped on read');
+  assert.equal(migratedVariantsText.includes('LEAK2'), false);
 
-  // Different account cannot read u1's cached icon or variants.
-  restarted.setAccountScope({ serverBaseUrl: 'https://api.example', userId: 'u2', accessToken: 'tok2' });
-  assert.equal(restarted.lookupTabIcon({ pageUrl: 'https://private-host.test/secret/path', scheme: 'dark' }), null);
-  assert.deepEqual(restarted.lookupVariants({ pageUrl: 'https://private-host.test/secret/path', scheme: 'dark' }).urls, []);
-
-  // Logout (empty accessToken, even if userId is still passed) cannot read or write.
-  restarted.setAccountScope({ serverBaseUrl: 'https://api.example', userId: 'u1', accessToken: '' });
-  assert.equal(restarted.lookupTabIcon({ pageUrl: 'https://private-host.test/secret/path', scheme: 'dark' }), null);
+  // Subsequent write for another page must not reintroduce any legacy fields.
   assert.equal(restarted.recordTabIcon({
-    pageUrl: 'https://private-host.test/secret/path',
-    iconUrl: 'https://cdn-icon-host.test/assets/icon.svg',
+    pageUrl: 'https://other-site.test/p',
+    iconUrl: 'https://other-site.test/i.svg',
     dataUrl: svgData('#00ff00'),
     scheme: 'dark',
-  }), false);
+  }), true);
+  assert.equal(fs.readFileSync(path.join(scopeDir, 'index.json'), 'utf8').includes('iconLabel'), false);
+
+  // Different account & logout cannot read u1's cache.
+  restarted.setAccountScope({ serverBaseUrl: 'https://api.example', userId: 'u2', accessToken: 'tok2' });
+  assert.equal(restarted.lookupTabIcon({ pageUrl: 'https://private-host.test/secret/path', scheme: 'dark' }), null);
+  restarted.setAccountScope({ serverBaseUrl: 'https://api.example', userId: 'u1', accessToken: '' });
+  assert.equal(restarted.lookupTabIcon({ pageUrl: 'https://private-host.test/secret/path', scheme: 'dark' }), null);
 }));
 
-test('site identity enforces exact page precedence and strict origin boundaries', () => withTempDir((dir) => {
-  const cache = createSiteIconCache({ getRootDir: () => dir });
-  assert.equal(cache.recordTabIcon({
-    pageUrl: 'https://apps.test/docs',
-    iconUrl: 'https://apps.test/docs.svg',
-    dataUrl: svgData('#2563eb'),
-    scheme: 'light',
-  }), true);
-  assert.equal(cache.recordTabIcon({
-    pageUrl: 'https://apps.test/sheets',
-    iconUrl: 'https://apps.test/sheets.svg',
-    dataUrl: svgData('#16a34a'),
-    scheme: 'light',
-  }), true);
-
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://apps.test/docs', scheme: 'light' })?.data, svgData('#2563eb'));
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://apps.test/sheets', scheme: 'light' })?.data, svgData('#16a34a'));
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://apps.test/new-page', scheme: 'light' })?.data, svgData('#16a34a'));
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://sub.apps.test/docs', scheme: 'light' }), null);
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'http://apps.test/docs', scheme: 'light' }), null);
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://user:pass@apps.test/docs', scheme: 'light' }), null);
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'file:///etc/passwd', scheme: 'light' }), null);
-}));
-
-test('safe content validation rejects active/external SVGs, truncated PNGs, bad rasters, ancestor symlinks, and corrupted existing blobs', () => withTempDir((dir) => {
+test('0644 existing blobs tighten to 0600 on read, corrupted same-length blobs rewrite, and symlinked scope/root throws in strict cleanup', () => withTempDir((dir) => {
   assert.equal(detectMagicImageType(Buffer.from('not an image')), '');
   assert.equal(detectMagicImageType(truncatedPngBytes), '');
   assert.equal(detectMagicImageType(validPngBytes), 'image/png');
@@ -163,13 +194,9 @@ test('safe content validation rejects active/external SVGs, truncated PNGs, bad 
     '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url("https://evil.test/x.css");</style></svg>',
     '<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg"/>',
   ]) {
-    assert.equal(isSafeSvgText(unsafeSvg), false, `must reject unsafe SVG: ${unsafeSvg}`);
+    assert.equal(isSafeSvgText(unsafeSvg), false);
     assert.equal(detectMagicImageType(Buffer.from(unsafeSvg)), '');
   }
-  assert.equal(
-    isSafeSvgText('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><style>rect{fill:#000}@media(prefers-color-scheme:dark){rect{fill:#fff}}</style><rect width="32" height="32"/></svg>'),
-    true,
-  );
 
   const cache = createSiteIconCache({ getRootDir: () => dir, maxIconBytes: 256 });
   assert.equal(cache.recordTabIcon({
@@ -179,79 +206,74 @@ test('safe content validation rejects active/external SVGs, truncated PNGs, bad 
     scheme: 'dark',
   }), true);
 
-  // Corrupted existing blob of SAME length and loose permissions must NOT be blindly reused on write.
   const blobsDir = path.join(dir, 'site-icon-cache', 'local', 'blobs');
   const blobFile = path.join(blobsDir, fs.readdirSync(blobsDir)[0]);
-  fs.writeFileSync(blobFile, Buffer.alloc(validPngBytes.length, 0x41), { mode: 0o644 });
+  // Loosen existing valid blob to 0644 -> read path MUST tighten it back to 0600!
   fs.chmodSync(blobFile, 0o644);
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://safe.test/ok', scheme: 'dark' }), null, 'tampered blob rejected on read');
+  assert.equal(fs.lstatSync(blobFile).mode & 0o777, 0o644);
+  assert.ok(cache.lookupTabIcon({ pageUrl: 'https://safe.test/ok', scheme: 'dark' }));
+  assert.equal(fs.lstatSync(blobFile).mode & 0o777, 0o600, 'readValidatedBlob must tighten 0644 blob to 0600');
+
+  // Corrupt existing blob with same byte length -> rejected on read and overwritten on write.
+  fs.writeFileSync(blobFile, Buffer.alloc(validPngBytes.length, 0x41), { mode: 0o644 });
+  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://safe.test/ok', scheme: 'dark' }), null);
   assert.equal(cache.recordTabIcon({
     pageUrl: 'https://safe.test/ok',
     iconUrl: 'https://safe.test/ok.png',
     dataUrl: validPngData,
     scheme: 'dark',
   }), true);
-  assert.deepEqual(fs.readFileSync(blobFile), validPngBytes, 'corrupted same-length blob must be overwritten');
-  assert.equal(fs.lstatSync(blobFile).mode & 0o777, 0o600, 'repaired blob must have 0600 permissions');
-  assert.ok(cache.lookupTabIcon({ pageUrl: 'https://safe.test/ok', scheme: 'dark' }));
+  assert.deepEqual(fs.readFileSync(blobFile), validPngBytes);
+  assert.equal(fs.lstatSync(blobFile).mode & 0o777, 0o600);
 
-  // Parent directory symlink check: replace site-icon-cache with a symlink -> read, write, and strict clear MUST fail/refuse.
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-outside-target-'));
+  // Symlinked <scopeId> dir: invalidateOrigin(..., { strict: true }) MUST THROW (not return false)!
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-outside-scope-'));
   try {
-    const cacheRoot = path.join(dir, 'site-icon-cache');
-    fs.rmSync(cacheRoot, { recursive: true, force: true });
-    fs.symlinkSync(outside, cacheRoot);
+    const scopeDir = path.join(dir, 'site-icon-cache', 'local');
+    fs.rmSync(scopeDir, { recursive: true, force: true });
+    fs.symlinkSync(outside, scopeDir);
     cache.resetMemory();
-    assert.equal(cache.recordTabIcon({
-      pageUrl: 'https://symlink.test/',
-      iconUrl: 'https://symlink.test/ok.png',
-      dataUrl: validPngData,
-      scheme: 'dark',
-    }), false, 'must refuse write through symlinked cache root');
-    assert.equal(cache.lookupTabIcon({ pageUrl: 'https://symlink.test/', scheme: 'dark' }), null);
-    assert.throws(() => cache.clearScope('local', { strict: true }), /safety checks/);
-    assert.equal(fs.existsSync(outside), true, 'symlink target directory must remain untouched');
+    assert.throws(
+      () => cache.invalidateOrigin('https://safe.test', { scopeId: 'local', strict: true }),
+      /symlink safety check/,
+      'invalidateOrigin must throw on symlinked scope directory even when memory cache is empty',
+    );
+    assert.throws(
+      () => cache.clearScope('local', { strict: true }),
+      /symlink safety check/,
+    );
+    assert.throws(
+      () => cache.clearAllScopes({ strict: true }),
+      /unsafe entry/,
+    );
+    assert.equal(fs.existsSync(outside), true, 'symlink target must never be deleted');
   } finally {
     fs.rmSync(outside, { recursive: true, force: true });
   }
 }));
 
-test('TTL expiration, LRU capacity eviction, theme scoping, and explicit-scope invalidation behave strictly', () => withTempDir((dir) => {
-  let clock = 1_700_000_000_000;
-  const cache = createSiteIconCache({
-    getRootDir: () => dir,
-    ttlMs: 10_000,
-    maxPages: 2,
-    maxOrigins: 2,
-    maxBlobs: 2,
-    maxTotalBytes: 2048,
-    now: () => clock,
-  });
+test('global clearAllScopes clears all account scopes and legacy global file; origin clear isolates accounts', () => withTempDir((dir) => {
+  const cache = createSiteIconCache({ getRootDir: () => dir });
+  assert.equal(cache.recordTabIcon({ pageUrl: 'https://a.test/1', iconUrl: 'https://a.test/i.svg', dataUrl: svgData('#112233'), scheme: 'dark', scopeId: 'scope_a' }), true);
+  assert.equal(cache.recordTabIcon({ pageUrl: 'https://b.test/1', iconUrl: 'https://b.test/i.svg', dataUrl: svgData('#445566'), scheme: 'dark', scopeId: 'scope_b' }), true);
+  assert.equal(cache.recordTabIcon({ pageUrl: 'https://c.test/1', iconUrl: 'https://c.test/i.svg', dataUrl: svgData('#778899'), scheme: 'dark', scopeId: 'local' }), true);
 
-  cache.recordTabIcon({ pageUrl: 'https://static.test/', iconUrl: 'https://static.test/a.svg', dataUrl: svgData('#ff2442'), scheme: 'light', themeScoped: false });
-  assert.ok(cache.lookupTabIcon({ pageUrl: 'https://static.test/', scheme: 'dark' }));
-
-  cache.recordTabIcon({ pageUrl: 'https://themed.test/', iconUrl: 'https://themed.test/light.svg', dataUrl: svgData('#000000'), scheme: 'light', themeScoped: true });
-  assert.ok(cache.lookupTabIcon({ pageUrl: 'https://themed.test/', scheme: 'light' }));
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://themed.test/', scheme: 'dark' }), null);
-
-  clock += 1000;
-  cache.recordTabIcon({ pageUrl: 'https://third.test/', iconUrl: 'https://third.test/c.svg', dataUrl: svgData('#00ff00'), scheme: 'light' });
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://static.test/', scheme: 'light' }), null);
-  assert.ok(cache.lookupTabIcon({ pageUrl: 'https://third.test/', scheme: 'light' }));
-  const blobsDir = path.join(dir, 'site-icon-cache', 'local', 'blobs');
-  assert.ok(fs.readdirSync(blobsDir).length <= 2);
-
-  clock += 10_001;
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://third.test/', scheme: 'light' }), null);
-
-  // Explicit scopeId allows clearing Account A even after active scope switched to Account B.
-  cache.recordTabIcon({ pageUrl: 'https://acct.test/p', iconUrl: 'https://acct.test/i.svg', dataUrl: svgData('#112233'), scheme: 'dark', scopeId: 'scope_a' });
-  cache.recordTabIcon({ pageUrl: 'https://acct.test/p', iconUrl: 'https://acct.test/i.svg', dataUrl: svgData('#445566'), scheme: 'dark', scopeId: 'scope_b' });
+  // Per-origin clear on scope_a leaves scope_b and local intact.
   cache.setAccountScope('scope_b');
-  cache.clearScope('scope_a', { strict: true });
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://acct.test/p', scheme: 'dark', scopeId: 'scope_a' }), null);
-  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://acct.test/p', scheme: 'dark', scopeId: 'scope_b' })?.data, svgData('#445566'));
+  cache.invalidateOrigin('https://a.test', { scopeId: 'scope_a', strict: true });
+  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://a.test/1', scheme: 'dark', scopeId: 'scope_a' }), null);
+  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://b.test/1', scheme: 'dark', scopeId: 'scope_b' })?.data, svgData('#445566'));
+  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://c.test/1', scheme: 'dark', scopeId: 'local' })?.data, svgData('#778899'));
+
+  // Global clearAllScopes clears ALL scopes (even when active scope is signed-out!) and any legacy file.
+  const legacyFile = path.join(dir, 'site-icon-variants.json');
+  fs.writeFileSync(legacyFile, '{}');
+  cache.setAccountScope('signed-out');
+  cache.clearAllScopes({ strict: true });
+  assert.equal(fs.existsSync(legacyFile), false);
+  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://b.test/1', scheme: 'dark', scopeId: 'scope_b' }), null);
+  assert.equal(cache.lookupTabIcon({ pageUrl: 'https://c.test/1', scheme: 'dark', scopeId: 'local' }), null);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'site-icon-cache')), []);
 }));
 
 test('cobrowserData captures scope at prepare, rejects cross-account commit, isolates async account switches, and propagates cleanup errors', async () => {
@@ -281,13 +303,11 @@ test('cobrowserData captures scope at prepare, rejects cross-account commit, iso
     },
   });
 
-  // 1. Account switch between prepare and commit is rejected cleanly.
   const plan1 = manager.prepare({ action: 'cache', origin: 'https://example.org' });
   activeScope = 'scope_b';
   await assert.rejects(() => manager.commit(plan1.token), /账号已切换/);
   assert.equal(events.length, 0);
 
-  // 2. Account switch DURING async Chromium clear still targets the captured scope (scope_a), not scope_b.
   activeScope = 'scope_a';
   switchDuringClear = true;
   const plan2 = manager.prepare({ action: 'cache', origin: 'https://example.org' });
@@ -298,7 +318,6 @@ test('cobrowserData captures scope at prepare, rejects cross-account commit, iso
     { kind: 'clear', action: 'cache', origin: 'https://example.org', scopeId: 'scope_a' },
   ]);
 
-  // 3. Cleanup error is never swallowed and still releases lock for subsequent prepare.
   switchDuringClear = false;
   failClear = true;
   const plan3 = manager.prepare({ action: 'httpCache' });

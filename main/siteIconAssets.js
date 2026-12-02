@@ -1,7 +1,7 @@
 // Anonymous, bounded image transport for trusted UI only.
-// Successfully decoded tab icons and theme variants are persisted locally per
-// account scope with strict TTL, capacity, symlink, and active-content guards.
-// Icon bytes are never synced remotely and never fetched in cacheOnly mode.
+// Successfully decoded tab icons are persisted locally per account scope with
+// strict TTL, capacity, symlink, permission, and content guards. Icon bytes are
+// never synced remotely and never fetched in cacheOnly or signed-out tab mode.
 const { app, net, nativeImage } = require('electron');
 const crypto = require('node:crypto');
 const { getBrowserSession } = require('./cobrowserSession');
@@ -48,7 +48,7 @@ const lifecycle = {
   pageGen: new Map(),       // `${scopeId}\n${pageHash}` -> number
   pageWriteSeq: new Map(),  // `${scopeId}\n${pageHash}\n${scheme}` -> number
 };
-const pendingCommits = new Map(); // token -> { lease, pageUrl, iconUrl, dataUrl, scheme, themeScoped, expiresAt }
+const pendingCommits = new Map(); // token -> { lease, pageUrl, iconUrl, dataUrl, scheme, themeScoped, validateDoc, expiresAt }
 
 function bumpCounter(map, key) {
   const next = (map.get(key) || 0) + 1;
@@ -77,20 +77,23 @@ function captureLease(pageUrl, scheme = 'light', { claimWrite = false } = {}) {
   };
 }
 
-function isLeaseValid(lease) {
+function isLeaseValid(lease, validateDoc) {
   if (!lease) return false;
   if (lease.scopeEpoch !== lifecycle.scopeEpoch || lease.scopeId !== lifecycle.scopeId) return false;
   if (lease.globalClearGen !== lifecycle.globalClearGen) return false;
   if (lease.originKey && (lifecycle.originGen.get(lease.originKey) || 0) !== lease.originGen) return false;
   if (lease.pageKey && (lifecycle.pageGen.get(lease.pageKey) || 0) !== lease.pageGen) return false;
   if (lease.writeKey && lease.writeSeq && (lifecycle.pageWriteSeq.get(lease.writeKey) || 0) !== lease.writeSeq) return false;
+  if (typeof validateDoc === 'function') {
+    try { if (!validateDoc(lease.scopeEpoch)) return false; } catch { return false; }
+  }
   return true;
 }
 
 function prunePendingCommits() {
   const now = Date.now();
   for (const [token, entry] of pendingCommits) {
-    if (entry.expiresAt <= now || !isLeaseValid(entry.lease)) pendingCommits.delete(token);
+    if (entry.expiresAt <= now || !isLeaseValid(entry.lease, entry.validateDoc)) pendingCommits.delete(token);
   }
   while (pendingCommits.size > MAX_PENDING_COMMITS) {
     pendingCommits.delete(pendingCommits.keys().next().value);
@@ -139,8 +142,10 @@ function safeInlineIcon(value) {
   return canonical;
 }
 
-function rememberVariants(page, urls, themeUrls, scheme = 'dark') {
+function rememberVariants(page, urls, themeUrls, scheme = 'dark', expectedScopeEpoch) {
   if (!safeIconUrl(page)) return;
+  if (lifecycle.scopeId === 'signed-out') return;
+  if (expectedScopeEpoch != null && Number(expectedScopeEpoch) !== lifecycle.scopeEpoch) return;
   diskCache.recordVariants({
     pageUrl: page,
     urls,
@@ -222,7 +227,7 @@ function commitDecodedIcon(commitToken) {
   if (typeof commitToken !== 'string' || !commitToken) return { committed: false, stale: true };
   const entry = pendingCommits.get(commitToken);
   pendingCommits.delete(commitToken);
-  if (!entry || entry.expiresAt <= Date.now() || !isLeaseValid(entry.lease)) {
+  if (!entry || entry.expiresAt <= Date.now() || !isLeaseValid(entry.lease, entry.validateDoc)) {
     return { committed: false, stale: true };
   }
   const ok = diskCache.recordTabIcon({
@@ -236,7 +241,17 @@ function commitDecodedIcon(commitToken) {
   return { committed: ok, stale: false };
 }
 
-async function iconAsset({ action, commitToken, url, pageUrl, dark, purpose, cacheOnly } = {}) {
+async function iconAsset({
+  action,
+  commitToken,
+  url,
+  pageUrl,
+  dark,
+  purpose,
+  cacheOnly,
+  scopeEpoch,
+  validateDoc,
+} = {}) {
   if (action === 'commit') return commitDecodedIcon(commitToken);
 
   const scheme = dark ? 'dark' : 'light';
@@ -248,7 +263,7 @@ async function iconAsset({ action, commitToken, url, pageUrl, dark, purpose, cac
       return { candidates: [], cacheOnly: true, epoch: lease.scopeEpoch };
     }
     const variantInfo = diskCache.lookupVariants({ pageUrl: safePage, scheme, scopeId: lease.scopeId });
-    const requireSchemeMatch = Boolean(variantInfo.fresh && variantInfo.urls.length > 0);
+    const requireSchemeMatch = Boolean(variantInfo.hasDiskVariantForScheme || (variantInfo.fresh && variantInfo.urls.length > 0));
     const hit = diskCache.lookupTabIcon({
       pageUrl: safePage,
       scheme,
@@ -257,6 +272,18 @@ async function iconAsset({ action, commitToken, url, pageUrl, dark, purpose, cac
     });
     if (!isLeaseValid(lease)) return { candidates: [], cacheOnly: true, stale: true, epoch: lifecycle.scopeEpoch };
     return { candidates: hit ? [{ url: hit.url, data: hit.data }] : [], cacheOnly: true, epoch: lease.scopeEpoch };
+  }
+
+  // Reject stale-account or signed-out tab candidate fetches before hitting the network.
+  if (scopeEpoch != null && Number(scopeEpoch) !== lifecycle.scopeEpoch) {
+    return { candidates: [], stale: true, epoch: lifecycle.scopeEpoch };
+  }
+  if (purpose === 'tab' && lifecycle.scopeId === 'signed-out') {
+    return { candidates: [], stale: true, epoch: lifecycle.scopeEpoch };
+  }
+  if (typeof validateDoc === 'function') {
+    try { if (!validateDoc(lifecycle.scopeEpoch)) return { candidates: [], stale: true, epoch: lifecycle.scopeEpoch }; }
+    catch { return { candidates: [], stale: true, epoch: lifecycle.scopeEpoch }; }
   }
 
   url = safeInlineIcon(url) || remoteIconUrl(url);
@@ -273,7 +300,7 @@ async function iconAsset({ action, commitToken, url, pageUrl, dark, purpose, cac
     data: await fetchAsset(src, networkSession, lease.scopeEpoch),
   })));
 
-  if (!isLeaseValid(lease)) {
+  if (!isLeaseValid(lease, validateDoc)) {
     return { candidates: [], stale: true, epoch: lifecycle.scopeEpoch };
   }
 
@@ -289,6 +316,7 @@ async function iconAsset({ action, commitToken, url, pageUrl, dark, purpose, cac
           dataUrl: item.data,
           scheme,
           themeScoped,
+          validateDoc,
         });
         return { url: item.url, data: item.data, commitToken: token };
       }
@@ -335,11 +363,16 @@ function getIconAccountScope() {
   return lifecycle.scopeId;
 }
 
+function getIconAccountScopeEpoch() {
+  return lifecycle.scopeEpoch;
+}
+
 function beginIconCacheClear({ action, origin, scopeId } = {}) {
   const targetScope = scopeId == null ? lifecycle.scopeId : String(scopeId);
   if (action === 'httpCache') {
     lifecycle.globalClearGen += 1;
-    if (targetScope === lifecycle.scopeId) sessionAssets = new WeakMap();
+    sessionAssets = new WeakMap();
+    pendingCommits.clear();
   } else if (origin) {
     const identity = pageIdentity(origin);
     if (identity) bumpCounter(lifecycle.originGen, `${targetScope}\n${identity.originHash}`);
@@ -360,15 +393,22 @@ function clearPersistentIconCache({ scopeId } = {}) {
   diskCache.clearScope(targetScope, { strict: true });
 }
 
+function clearAllPersistentIconCaches() {
+  beginIconCacheClear({ action: 'httpCache' });
+  diskCache.clearAllScopes({ strict: true });
+}
+
 module.exports = {
   iconAsset,
   rememberVariants,
   invalidatePageIcons,
   setIconAccountScope,
   getIconAccountScope,
+  getIconAccountScopeEpoch,
   beginIconCacheClear,
   invalidateOriginIcons,
   clearPersistentIconCache,
+  clearAllPersistentIconCaches,
   clearAssetCache: () => {
     lifecycle.globalClearGen += 1;
     sessionAssets = new WeakMap();

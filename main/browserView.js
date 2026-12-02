@@ -174,7 +174,7 @@ const browserData = createDataManager({
     beginIconCacheClear({ action, origin, scopeId });
   },
   clearIconCache: ({ action, origin, scopeId } = {}) => {
-    if (action === 'httpCache') clearPersistentIconCache({ scopeId });
+    if (action === 'httpCache') clearAllPersistentIconCaches();
     else if (origin) invalidateOriginIcons(origin, { scopeId });
     broadcastIconVariants('clear');
   },
@@ -508,14 +508,16 @@ const {
   invalidatePageIcons,
   setIconAccountScope,
   getIconAccountScope,
+  getIconAccountScopeEpoch,
   beginIconCacheClear,
   invalidateOriginIcons,
-  clearPersistentIconCache,
+  clearAllPersistentIconCaches,
 } = require('./siteIconAssets');
-function broadcastIconVariants(reason = 'variants') {
+function broadcastIconVariants(reason = 'variants', extra = {}) {
+  const payload = { reason, epoch: getIconAccountScopeEpoch(), ...extra };
   for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
     ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
-    if (target && !target.isDestroyed()) target.send('browser:iconVariants', { reason });
+    if (target && !target.isDestroyed()) target.send('browser:iconVariants', payload);
   }
 }
 const { mergeTabIconCandidates } = require('./tabIconCandidates');
@@ -4080,8 +4082,10 @@ function windowSummary(win, conv) {
     sharedGeneration: Number(win.sharedGeneration || 0),
     instanceId: win.instanceId || "",
     awaitingSharedClaim: !!win._awaitingSharedClaim,
-    iconCandidates: win.iconCandidates || [],
-    faviconUrls: win.faviconUrls || [],
+    iconCandidates: win._iconScopeEpoch === getIconAccountScopeEpoch() ? (win.iconCandidates || []) : [],
+    faviconUrls: win._iconScopeEpoch === getIconAccountScopeEpoch() ? (win.faviconUrls || []) : [],
+    iconScopeEpoch: win._iconScopeEpoch === getIconAccountScopeEpoch() ? win._iconScopeEpoch : 0,
+    iconDocSeq: win._navSeq || 0,
     audible: !!win.audible,
     dictationMuted: !!win.dictationMuted,
     needsRestore: !!win._restoreEligible && isBlankPage(win.view.webContents.getURL()) && !usableRestoreUrl(win.requestedUrl),
@@ -4971,12 +4975,15 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const pageUrl = wc.getURL();
     const request = win._faviconRequest = (win._faviconRequest || 0) + 1;
     const theme = currentIconThemeEpoch();
+    const scopeEpoch = getIconAccountScopeEpoch();
+    if (getIconAccountScope() === 'signed-out') return;
     try {
       // Coalesce JS replacing multiple links; invalidate old work at event arrival.
       await new Promise(resolve => setTimeout(resolve, 40));
-      if (wc.isDestroyed() || request !== win._faviconRequest || theme !== currentIconThemeEpoch()) return;
+      if (wc.isDestroyed() || request !== win._faviconRequest || theme !== currentIconThemeEpoch() || scopeEpoch !== getIconAccountScopeEpoch()) return;
       const ranked = await rankedFavicons(wc, urls);
-      if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest || theme !== currentIconThemeEpoch()) return;
+      if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest || theme !== currentIconThemeEpoch() || scopeEpoch !== getIconAccountScopeEpoch()) return;
+      win._iconScopeEpoch = scopeEpoch;
       win._faviconEventUrls = ranked;
       reconcileTabIconCandidates();
       win._faviconPageUrl = pageUrl;
@@ -5000,18 +5007,22 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.ipc.on("browser:pageIcons", (event, data) => {
     if (event.senderFrame !== wc.mainFrame || data?.pageUrl !== wc.getURL() || !Array.isArray(data.urls)) return;
+    if (getIconAccountScope() === 'signed-out') return;
+    const scopeEpoch = getIconAccountScopeEpoch();
     const urls = [...new Set(data.urls.slice(0, 12).map(safeIconUrl).filter(Boolean))];
     const themeUrls = [...new Set((Array.isArray(data.themeUrls) ? data.themeUrls : []).slice(0, 12).map(safeIconUrl).filter(Boolean))];
     const scheme = data.scheme === 'dark' ? 'dark' : 'light';
     if (scheme !== (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')) return;
-    rememberVariants(data.pageUrl, urls, themeUrls, scheme);
-    if (JSON.stringify([urls, themeUrls, scheme]) === JSON.stringify([win.iconCandidates || [], win.iconThemeCandidates || [], win.iconScheme])) return;
+    rememberVariants(data.pageUrl, urls, themeUrls, scheme, scopeEpoch);
+    if (win._iconScopeEpoch === scopeEpoch
+        && JSON.stringify([urls, themeUrls, scheme]) === JSON.stringify([win.iconCandidates || [], win.iconThemeCandidates || [], win.iconScheme])) return;
     const refreshVariants = themeUrls.length > 0 || win.iconThemeCandidates?.length > 0;
+    win._iconScopeEpoch = scopeEpoch;
     win.iconCandidates = urls;
     win.iconThemeCandidates = themeUrls;
     win.iconScheme = scheme;
     reconcileTabIconCandidates();
-    if (refreshVariants) broadcastIconVariants();
+    if (refreshVariants) broadcastIconVariants('variants');
     broadcastWindowConvs(id);
     markWindowDirty(id);
     if (chromeView.page?.url === data.pageUrl) chromeView.page = { ...chromeView.page, iconCandidates: urls };
@@ -5823,6 +5834,7 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title =
     const win = createWindow({ ownerConvId: info.ownerConvId, url: info.url, passive, id: objId,
       sharedTabId, sharedGeneration, sharedCanonicalRevision, instanceId });
     win.title = info.title; win._faviconEventUrls = info.faviconUrls || []; win.faviconUrls = info.faviconUrls || []; win._restoreEligible = true;
+    win._iconScopeEpoch = info.faviconUrls?.length && getIconAccountScope() !== 'signed-out' ? getIconAccountScopeEpoch() : 0;
     win._faviconPageUrl = info.url;
     return win;
   }
@@ -9582,7 +9594,21 @@ async function runCommand(command, a, gkey, ctx) {
         accessToken: serverSync.token,
         authenticated: !tokenCleared,
       });
-      if (iconScope.changed) broadcastIconVariants('scope');
+      if (iconScope.changed) {
+        // Destroy all previous-account tab icon candidates and in-memory restoreInfo
+        // so stale candidates can never be re-fetched or persisted under the new scope.
+        restoreInfo.clear();
+        for (const [, w] of windows) {
+          w._iconScopeEpoch = 0;
+          w._faviconEventUrls = [];
+          w.iconCandidates = [];
+          w.iconThemeCandidates = [];
+          w.iconScheme = '';
+          w.faviconUrls = [];
+          w._faviconRequest = (w._faviconRequest || 0) + 1;
+        }
+        broadcastIconVariants('scope', { epoch: iconScope.epoch });
+      }
       void cobrowserProxy.setAuth({
         userId: a.userId != null ? String(a.userId || "").trim() : "",
         serverBaseUrl: serverSync.baseUrl,
@@ -9988,6 +10014,16 @@ function registerIpcHandlers(ipcMain) {
   ipcMain.handle('browser:iconAsset', (event, payload) => {
     if (event.senderFrame !== event.sender.mainFrame ||
         ![getMainWindow()?.webContents, chromeView.view?.webContents].includes(event.sender)) return null;
+    if (payload && typeof payload === 'object' && payload.windowId && payload.docSeq != null && !payload.cacheOnly && payload.action !== 'commit') {
+      const targetId = normalizeObjectId(payload.windowId);
+      const expectedDocSeq = Number(payload.docSeq);
+      const validateDoc = (expectedEpoch) => {
+        const w = getWindow(targetId);
+        if (!w || w.view?.webContents?.isDestroyed?.()) return false;
+        return (w._navSeq || 0) === expectedDocSeq && w._iconScopeEpoch === expectedEpoch;
+      };
+      return iconAsset({ ...payload, validateDoc });
+    }
     return iconAsset(payload);
   });
   // Local trusted shell only: never expose credentials via browser:command or relay.
