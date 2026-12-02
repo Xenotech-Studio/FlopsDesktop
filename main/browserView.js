@@ -1365,11 +1365,17 @@ function reloadPage(win, hard, { publish = true } = {}) {
   if (!wc || wc.isDestroyed()) return false;
   try {
     if (publish && win.sharedTabId && !isDefaultPageWindow(win) && syncEnabled()) void businessFetch(`${serverSync.baseUrl.replace(/\/+$/, '')}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, { headers: { Authorization: `Bearer ${serverSync.token}` }, signal: AbortSignal.timeout(4000) }).then(r => r.ok ? r.json() : null).then(data => { const tab = data?.shared_tabs?.find(x => x.shared_tab_id === win.sharedTabId); if (tab) return businessFetch(`${serverSync.baseUrl.replace(/\/+$/, '')}/api/cobrowser/shared_tabs/reload`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` }, body: JSON.stringify({ conversation_id: win.ownerConversationId, shared_tab_id: win.sharedTabId, generation: win.sharedGeneration, canonical_revision: tab.canonical_revision, device_id: selfExecutorId, hard: !!hard }), signal: AbortSignal.timeout(4000) }); }).catch(() => {});
-    if (win.navigation) return win.navigation.retry(hard).ok;
+    grantIconProductNavigation(win, { source: hard ? 'reload-hard' : 'reload' });
+    if (win.navigation) {
+      const res = win.navigation.retry(hard);
+      if (!res.ok) win._iconProductNavGrant = null;
+      return res.ok;
+    }
     if (hard) wc.reloadIgnoringCache();
     else wc.reload();
     return true;
   } catch (_e) {
+    if (win) win._iconProductNavGrant = null;
     return false;
   }
 }
@@ -4209,6 +4215,115 @@ function clearSharedGestureBudget(win) {
   win._sharedGestureAt = 0;
 }
 
+// Icon account-scope document re-authorization grants (one-shot, epoch-bound, TTL-bounded).
+// - Already-authorized documents (!win._iconScopeRevoked && _ownerIconScopeEpoch === currentEpoch)
+//   retain ownership across normal in-page links and site redirects.
+// - Revoked WebContents (left over from a previous account or signed-out state) NEVER
+//   re-authorize from arbitrary page-initiated navigations (location.href, location.reload,
+//   meta refresh, timers, synthetic link.click(), form.submit(), history.back()).
+// - Re-authorizing a revoked WebContents requires either:
+//   (1) an explicit product navigation/reload/history command under the current signed-in
+//       account (browser-initiated, !details.initiator, matching expectedUrl when provided), OR
+//   (2) a genuine physical user input gesture (before-mouse-event left/middle click or
+//       before-input-event Enter keyDown) strictly after the account switch, consumed one-shot.
+const ICON_PRODUCT_NAV_GRANT_TTL_MS = 10_000;
+const ICON_GESTURE_NAV_GRANT_TTL_MS = 1_200;
+
+function canonicalIconNavUrl(rawUrl) {
+  const normalized = normalizeUrl(rawUrl);
+  if (!normalized) return '';
+  try {
+    const parsed = new URL(normalized);
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return normalized;
+  }
+}
+
+function clearIconNavGrants(win) {
+  if (!win) return;
+  win._iconProductNavGrant = null;
+  win._iconGestureNavGrant = null;
+}
+
+function grantIconProductNavigation(win, { expectedUrl = null, source = 'product', ttlMs = ICON_PRODUCT_NAV_GRANT_TTL_MS } = {}) {
+  if (!win) return null;
+  if (getIconAccountScope() === 'signed-out') {
+    win._iconProductNavGrant = null;
+    return null;
+  }
+  const grant = {
+    epoch: getIconAccountScopeEpoch(),
+    source: String(source || 'product'),
+    expectedUrl: expectedUrl ? canonicalIconNavUrl(expectedUrl) : null,
+    expiresAt: nowMs() + Math.max(100, Number(ttlMs) || ICON_PRODUCT_NAV_GRANT_TTL_MS),
+  };
+  win._iconProductNavGrant = grant;
+  return grant;
+}
+
+function grantIconGestureNavigation(win, { ttlMs = ICON_GESTURE_NAV_GRANT_TTL_MS } = {}) {
+  if (!win) return null;
+  if (getIconAccountScope() === 'signed-out') {
+    win._iconGestureNavGrant = null;
+    return null;
+  }
+  const grant = {
+    epoch: getIconAccountScopeEpoch(),
+    expiresAt: nowMs() + Math.max(100, Number(ttlMs) || ICON_GESTURE_NAV_GRANT_TTL_MS),
+  };
+  win._iconGestureNavGrant = grant;
+  return grant;
+}
+
+function hasFreshIconGestureGrant(win) {
+  if (!win || getIconAccountScope() === 'signed-out') return false;
+  const grant = win._iconGestureNavGrant;
+  if (!grant) return false;
+  if (grant.epoch !== getIconAccountScopeEpoch() || nowMs() > grant.expiresAt) {
+    win._iconGestureNavGrant = null;
+    return false;
+  }
+  return true;
+}
+
+function consumeIconReauthGrant(win, { url = '', rendererInitiated = false } = {}) {
+  if (!win || getIconAccountScope() === 'signed-out') return false;
+  const currentEpoch = getIconAccountScopeEpoch();
+  const now = nowMs();
+  const navUrl = String(url || '');
+  if (!navUrl || navUrl.startsWith('about:')) return false;
+
+  // 1. Explicit product navigation/reload/history command: MUST be browser-initiated
+  //    (!details.initiator) so a concurrent page script (location.href) cannot hijack it.
+  const product = win._iconProductNavGrant;
+  if (product) {
+    if (product.epoch !== currentEpoch || now > product.expiresAt) {
+      win._iconProductNavGrant = null;
+    } else if (!rendererInitiated) {
+      const targetUrl = canonicalIconNavUrl(navUrl);
+      if (!product.expectedUrl || product.expectedUrl === targetUrl) {
+        win._iconProductNavGrant = null;
+        win._iconGestureNavGrant = null;
+        return true;
+      }
+    }
+  }
+
+  // 2. Genuine physical user gesture (left/middle click or Enter keyDown) strictly
+  //    under the current account: consumed one-shot on the first renderer-initiated nav.
+  const gesture = win._iconGestureNavGrant;
+  if (gesture) {
+    win._iconGestureNavGrant = null;
+    if (rendererInitiated && gesture.epoch === currentEpoch && now <= gesture.expiresAt) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function scheduleSharedTitlePublish(win) {
   if (!win?.sharedTabId || !syncEnabled()) return;
   clearTimeout(win._sharedTitleTimer);
@@ -4645,8 +4760,8 @@ function buildPageContextMenu(win, params) {
   // accelerator 仅作**右侧快捷键提示**（弹出菜单不注册快捷键，registerAccelerator:false 显式声明）；
   // 实际按键由 Chromium 在页面里处理（Alt+←/→ 导航、Ctrl+C/V/X/A 编辑本就生效），这里只是显示对齐浏览器习惯。
   const t = [
-    { label: "后退", accelerator: "Alt+Left", registerAccelerator: false, enabled: !!canBack, click: () => { try { if (win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); } nav ? nav.goBack() : wc.goBack(); } catch (_e) {} } },
-    { label: "前进", accelerator: "Alt+Right", registerAccelerator: false, enabled: !!canFwd, click: () => { try { if (win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); } nav ? nav.goForward() : wc.goForward(); } catch (_e) {} } },
+    { label: "后退", accelerator: "Alt+Left", registerAccelerator: false, enabled: !!canBack, click: () => { try { if (!canBack) return; if (win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); } grantIconProductNavigation(win, { source: 'back' }); nav ? nav.goBack() : wc.goBack(); } catch (_e) { win._iconProductNavGrant = null; } } },
+    { label: "前进", accelerator: "Alt+Right", registerAccelerator: false, enabled: !!canFwd, click: () => { try { if (!canFwd) return; if (win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); } grantIconProductNavigation(win, { source: 'forward' }); nav ? nav.goForward() : wc.goForward(); } catch (_e) { win._iconProductNavGrant = null; } } },
     { label: "重新加载", accelerator: "CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, false) },
     { label: "强制重新加载（忽略缓存）", accelerator: "Shift+CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, true) },
   ];
@@ -4788,16 +4903,18 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // Account/document lifecycle for icon reporting:
     // - _ownerIconScopeEpoch binds the currently committed top-level document.
     // - Account switch/logout revokes the current document AND clears any
-    //   pending navigation so old pages or slow old navigations cannot acquire
-    //   the new account's epoch.
-    // - Only a brand-new top-level navigation initiated AND committed under the
-    //   new active account (_pendingNavScopeEpoch + _pendingNavSeq -> did-navigate)
-    //   re-authorizes the reused WebContents for that new document.
+    //   pending navigation or grants so old pages, page-initiated redirects
+    //   (location.href), or slow old navigations cannot acquire the new account's epoch.
+    // - Re-authorizing a revoked WebContents requires a one-shot epoch-bound grant
+    //   from an explicit product navigation/reload/history action or a genuine physical
+    //   user gesture under the new account, committed via did-navigate.
     _ownerIconScopeEpoch: getIconAccountScope() === 'signed-out' ? 0 : getIconAccountScopeEpoch(),
     _iconScopeEpoch: 0,
     _iconScopeRevoked: getIconAccountScope() === 'signed-out',
     _pendingNavScopeEpoch: 0,
     _pendingNavSeq: 0,
+    _iconProductNavGrant: null,
+    _iconGestureNavGrant: null,
     _faviconHasSchemeMedia: false,
     _iconDocGen: 0,
     passive: !!passive,
@@ -5134,6 +5251,17 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
         });
         const openerDocument = win.navigation.identity();
         const inheritExternalInput = externalApps.popupInput();
+        // If the opener document is revoked (left over from a prior account or
+        // signed-out state), only a fresh physical user gesture under the current
+        // account may authorize the spawned popup for icon reporting.
+        let openerPopupRevoked = false;
+        if (win._iconScopeRevoked || win._ownerIconScopeEpoch !== getIconAccountScopeEpoch()) {
+          if (hasFreshIconGestureGrant(win)) {
+            win._iconGestureNavGrant = null;
+          } else {
+            openerPopupRevoked = true;
+          }
+        }
         return {
           action: "allow",
           outlivesOpener: true,
@@ -5153,6 +5281,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 recordHistory: win.recordHistory !== false,
                 suppressLegacySync: true,
               });
+              if (openerPopupRevoked) {
+                child._iconScopeRevoked = true;
+                child._ownerIconScopeEpoch = 0;
+                child._iconScopeEpoch = 0;
+                child._pendingNavScopeEpoch = 0;
+                child._pendingNavSeq = 0;
+                clearIconNavGrants(child);
+              }
               recordPresentation(ownerKey, 'popup-native-created', {
                 wid: win.id,
                 childId: child.id,
@@ -5274,6 +5410,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // but the automatic redirect sequence which follows cannot overwrite it.
     const type = String(input?.type || event?.type || '');
     const key = String(input?.key || '');
+    const button = String(input?.button || '');
     if (type === 'keyDown' && key === 'Meta') win._humanMetaDown = true;
     if (type === 'keyUp' && key === 'Meta') win._humanMetaDown = false;
     if (type === 'keyDown' && key === 'Control') win._humanControlDown = true;
@@ -5288,6 +5425,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       win._humanPopupGestureAt = nowMs();
       win._sharedGestureBudget = true;
       win._sharedGestureAt = nowMs();
+    }
+    const isNavClick = (type === 'mouseDown' || (type === 'mouseUp' && !win._waitNavigating))
+      && (button === 'left' || button === 'middle');
+    const isNavEnter = type === 'keyDown' && key === 'Enter' && !input?.alt;
+    if (isNavClick || isNavEnter) {
+      grantIconGestureNavigation(win);
     }
     if (['mouseDown', 'mouseUp'].includes(type) ||
         (['keyDown', 'keyUp'].includes(type) && ['Meta', 'Control', 'Enter'].includes(key))) {
@@ -5305,7 +5448,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on('before-input-event', humanInput);
   wc.on('before-mouse-event', humanInput);
   wc.on('did-redirect-navigation', (details) => {
-    if (details?.isMainFrame === true) clearSharedGestureBudget(win);
+    if (details?.isMainFrame === true) {
+      clearSharedGestureBudget(win);
+      win._iconGestureNavGrant = null;
+    }
   });
   bindHistory(wc, { store: browserHistory, tab: win.id, source: () => win._historySource,
     allowed: () => win.recordHistory !== false && !isDefaultPageWindow(win) && win.navigation.historyAllowed() });
@@ -5342,24 +5488,50 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
     win._iconDocGen = (win._iconDocGen || 0) + 1;
-    // Record the account epoch initiating this top-level navigation, but keep
-    // any revocation active until did-navigate commits the new document so late
-    // events from the old document cannot borrow the new account's epoch.
-    if (getIconAccountScope() !== 'signed-out') {
-      win._pendingNavScopeEpoch = getIconAccountScopeEpoch();
-      win._pendingNavSeq = win._navSeq;
+    // Authorize this top-level navigation only if either:
+    //  (a) the currently committed document is ALREADY owned by the current signed-in
+    //      account (normal browsing: in-page link clicks, site redirects, reloads), OR
+    //  (b) the WebContents was revoked (e.g. leftover old-account page) AND this exact
+    //      navigation consumes a fresh, one-shot epoch-bound grant (explicit product
+    //      navigation/reload/history action or genuine physical user click/Enter).
+    // Revocation stays active until did-navigate commits so late events from the old
+    // document (or a mid-flight page hijack) cannot borrow the new account's epoch.
+    const currentEpoch = getIconAccountScopeEpoch();
+    const isAboutUrl = String(d.url || '').startsWith('about:');
+    if (getIconAccountScope() !== 'signed-out' && !isAboutUrl) {
+      const alreadyOwned = !win._iconScopeRevoked && win._ownerIconScopeEpoch === currentEpoch;
+      const reauthorized = alreadyOwned
+        ? (consumeIconReauthGrant(win, { url: d.url, rendererInitiated: !!d.initiator }), true)
+        : consumeIconReauthGrant(win, { url: d.url, rendererInitiated: !!d.initiator });
+      if (reauthorized) {
+        win._pendingNavScopeEpoch = currentEpoch;
+        win._pendingNavSeq = win._navSeq;
+      } else {
+        win._pendingNavScopeEpoch = 0;
+        win._pendingNavSeq = 0;
+      }
     } else {
       win._pendingNavScopeEpoch = 0;
       win._pendingNavSeq = 0;
     }
     broadcastWindowConvs(id);
   });
+  wc.on("did-fail-load", (_e, errorCode, _desc, _url, isMainFrame) => {
+    if (isMainFrame === true && errorCode !== -3 && !wc.isLoadingMainFrame()) {
+      win._pendingNavScopeEpoch = 0;
+      win._pendingNavSeq = 0;
+    }
+  });
   wc.on("did-navigate", (_e, navUrl) => {
     win._waitNavigating = false;
-    // Only a top-level document initiated AND committed under the current
-    // signed-in account re-authorizes a reused WebContents for icon reporting.
+    win._iconGestureNavGrant = null;
+    // Only a top-level document authorized at navigation start AND committed
+    // under the current signed-in account re-authorizes a reused WebContents.
     const u = String(navUrl || "");
     const currentEpoch = getIconAccountScopeEpoch();
+    if (win._iconProductNavGrant && (win._iconProductNavGrant.epoch !== currentEpoch || nowMs() > win._iconProductNavGrant.expiresAt)) {
+      win._iconProductNavGrant = null;
+    }
     if (u && !u.startsWith("about:") && getIconAccountScope() !== 'signed-out'
         && win._pendingNavSeq === win._navSeq
         && win._pendingNavScopeEpoch === currentEpoch) {
@@ -5369,6 +5541,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       win._pendingNavScopeEpoch = 0;
       win._pendingNavSeq = 0;
       win._iconDocGen = (win._iconDocGen || 0) + 1;
+      // Re-request icons on committed top-level navigation so BFCache restores
+      // (back/forward) re-publish the restored document's <link rel="icon">.
+      try { wc.send("browser:requestIcons"); } catch (_e) {}
     } else if (win._pendingNavSeq === win._navSeq) {
       win._pendingNavScopeEpoch = 0;
       win._pendingNavSeq = 0;
@@ -5387,6 +5562,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.on("did-navigate-in-page", (_e, navUrl, isMainFrame) => {
     if (isMainFrame) {
+      win._iconGestureNavGrant = null;
+      if (win._iconProductNavGrant && (
+        win._iconProductNavGrant.source === 'back'
+        || win._iconProductNavGrant.source === 'forward'
+        || (win._iconProductNavGrant.expectedUrl && win._iconProductNavGrant.expectedUrl === canonicalIconNavUrl(navUrl))
+      )) {
+        win._iconProductNavGrant = null;
+      }
       const prevId = pageIdentity(win._faviconPageUrl || win.url);
       const nextId = pageIdentity(navUrl);
       if (nextId && (!prevId || prevId.pageHash !== nextId.pageHash)) {
@@ -5700,13 +5883,16 @@ function requestNavigation(win, url, { restore = false } = {}) {
   if (win?.sharedTabId && normalizeUrl(url) !== homePageUrl()) {
     promoteSharedDefaultWindow(win);
   }
+  grantIconProductNavigation(win, { expectedUrl: url, source: restore ? 'restore' : 'navigate' });
   if (!win._bootstrapDone) {
     win._pendingNavUrl = String(url || "");
     return win._bootstrap || Promise.resolve();
   }
   try {
     win.navigation.load(normalizeUrl(url));
-  } catch (_e) {}
+  } catch (_e) {
+    win._iconProductNavGrant = null;
+  }
   return Promise.resolve();
 }
 
@@ -9049,18 +9235,35 @@ async function runCommand(command, a, gkey, ctx) {
       }
       if (action === "back") {
         if (win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); }
-        if (wc.navigationHistory && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
-        else if (wc.canGoBack && wc.canGoBack()) wc.goBack();
+        if (wc.navigationHistory && wc.navigationHistory.canGoBack()) {
+          grantIconProductNavigation(win, { source: 'back' });
+          wc.navigationHistory.goBack();
+        } else if (wc.canGoBack && wc.canGoBack()) {
+          grantIconProductNavigation(win, { source: 'back' });
+          wc.goBack();
+        }
       } else if (action === "forward") {
         if (win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); }
-        if (wc.navigationHistory && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
-        else if (wc.canGoForward && wc.canGoForward()) wc.goForward();
+        if (wc.navigationHistory && wc.navigationHistory.canGoForward()) {
+          grantIconProductNavigation(win, { source: 'forward' });
+          wc.navigationHistory.goForward();
+        } else if (wc.canGoForward && wc.canGoForward()) {
+          grantIconProductNavigation(win, { source: 'forward' });
+          wc.goForward();
+        }
       } else if (action === "reload") {
         // ignore_cache：强制刷新（绕过 HTTP 缓存，等于 ⇧⌘R）。走 navigate 的既有参数通道，跨机中继
         // 白名单按命令名放行、args 原样透传，不必另加命令。
+        grantIconProductNavigation(win, { source: a.ignore_cache ? 'reload-hard' : 'reload' });
         const retry = win.navigation.retry(!!a.ignore_cache);
-        if (!retry.ok) return retry;
+        if (!retry.ok) {
+          win._iconProductNavGrant = null;
+          return retry;
+        }
       } else if (action === "stop") {
+        clearIconNavGrants(win);
+        win._pendingNavScopeEpoch = 0;
+        win._pendingNavSeq = 0;
         win.navigation.stop();
       }
       const waited = a.wait !== false;
@@ -9682,6 +9885,8 @@ async function runCommand(command, a, gkey, ctx) {
           w._iconScopeEpoch = 0;
           w._pendingNavScopeEpoch = 0;
           w._pendingNavSeq = 0;
+          clearIconNavGrants(w);
+          w._humanPopupGestureAt = 0;
           w._faviconHasSchemeMedia = false;
           w._faviconEventUrls = [];
           w.iconCandidates = [];

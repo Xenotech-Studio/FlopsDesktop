@@ -137,10 +137,19 @@ async function worker() {
       return new Response('<title>SPA A</title><link id="spa-icon" rel="icon" href="/race-slow-red.svg">', { status: 200, headers });
     }
     if (u.pathname === '/slow-from-a') {
-      return new Response('<title>Slow From A</title><link rel="icon" href="/race-slow-red.svg?slow-from-a=1">', { status: 200, headers });
+      return new Response('<title>Slow From A</title><link rel="icon" href="/race-slow-red.svg?slow-from-a=1"><a id="site-link" href="/b-user-link">Go B</a>', { status: 200, headers });
+    }
+    if (u.pathname === '/a-self-redirect' || u.pathname === '/a-midflight-hijack' || u.pathname === '/a-after-expired-gesture' || u.pathname === '/a-unsolicited-popup') {
+      return new Response(`<title>${u.pathname}</title><link rel="icon" href="/race-slow-red.svg?from=${encodeURIComponent(u.pathname)}"><body style="margin:0"><a id="site-link" href="/b-user-link" style="display:block;width:240px;height:240px">Go B</a></body>`, { status: 200, headers });
+    }
+    if (u.pathname === '/slow-from-b') {
+      return new Response('<title>Slow From B</title><link rel="icon" href="/race-fast-blue.svg?slow-from-b=1">', { status: 200, headers });
     }
     if (u.pathname === '/b-reused-nav') {
-      return new Response('<title>B Reused Nav</title><link rel="icon" href="/race-fast-blue.svg?b-reused=1">', { status: 200, headers });
+      return new Response('<title>B Reused Nav</title><link rel="icon" href="/race-fast-blue.svg?b-reused=1"><a id="in-site-link" href="/b-in-site-link">In-site</a>', { status: 200, headers });
+    }
+    if (u.pathname === '/b-user-link' || u.pathname === '/b-in-site-link') {
+      return new Response(`<title>${u.pathname}</title><link rel="icon" href="/race-fast-blue.svg?ok=${encodeURIComponent(u.pathname)}"><a id="site-link" href="/b-user-link">Go B</a>`, { status: 200, headers });
     }
     const name = u.pathname.slice(1) || 'index';
     return new Response(`<title>${name}</title><link rel="icon" href="/${name}.svg">`, { status: 200, headers });
@@ -432,11 +441,16 @@ async function worker() {
       assert.equal(metrics.iconHits, hitsBeforeOldEmit, 'revoked old WebContents must trigger zero icon fetches under Account B');
       assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/xhs-red`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, [], 'Account B cache must stay empty after old WebContents emits');
 
-      // 6b2b. CRITICAL REGRESSION: Reused WebContents lifecycle across A→B switch!
-      //  (i)  Slow navigation started under Account A that commits AFTER switching to Account B
-      //       MUST stay revoked and NEVER pollute Account B.
-      //  (ii) Real preload/IPC navigation & reload initiated AND committed under Account B on
-      //       that SAME reused WebContents MUST safely re-authorize and restore icons for Account B!
+      // 6b2b. CRITICAL REGRESSION: Reused WebContents one-shot authorization lifecycle across A→B switch!
+      //  (i)   Slow navigation started under Account A committing under Account B MUST stay revoked.
+      //  (ii)  Old Account A page self-navigating via location.href, synthetic a.click(), location.reload(),
+      //        or unsolicited window.open() after A→B switch MUST stay revoked (0 B cache pollution).
+      //  (iii) Expired gesture grant (>1200ms) MUST NOT authorize a later page location.href.
+      //  (iv)  Mid-flight Account A location.href hijacking an in-flight Account B navigate MUST stay revoked,
+      //        and an in-flight Account B navigate interrupted by B→C switch MUST NOT authorize under C.
+      //  (v)   Genuine Account B product navigate (preload IPC), product reload (preload IPC), normal
+      //        in-site link click on an owned B tab, AND genuine physical user link activation (Enter)
+      //        on a reused tab MUST cleanly re-authorize and persist icons for Account B.
       await cmd('env.identify', {
         executorId: 'mac-probe',
         serverBaseUrl: FIXTURE_BASE,
@@ -445,8 +459,8 @@ async function worker() {
       });
       const reusedTab = await cmd('tab.new', { url: `${FIXTURE_BASE}/xhs-red` });
       await until(async () => (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id)?.faviconUrls?.length > 0);
-      // Start a slow navigation under Account A, then switch to Account B BEFORE it commits!
-      void cmd('navigate', { windowId: reusedTab.id, url: `${FIXTURE_BASE}/slow-from-a?delay=320` });
+      // (i) Start a slow navigation under Account A, then switch to Account B BEFORE it commits!
+      void cmd('navigate', { window_id: reusedTab.id, url: `${FIXTURE_BASE}/slow-from-a?delay=320` });
       await wait(50);
       await cmd('env.identify', {
         executorId: 'mac-probe',
@@ -461,14 +475,175 @@ async function worker() {
       assert.equal(afterSlowOldNav?.iconScopeEpoch || 0, 0);
       assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/slow-from-a`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, [], 'slow Account A navigation must not pollute Account B cache');
 
-      // Now Account B navigates that SAME reused WebContents via real preload IPC!
+      // (ii-a) Old Account A page self-navigates via location.href WITHOUT any product IPC or user input!
+      const reusedWcRevoked = webContents.getAllWebContents().find((w) => w.getURL().startsWith(`${FIXTURE_BASE}/slow-from-a`));
+      assert.ok(reusedWcRevoked, 'revoked reused WebContents must be live');
+      const hitsBeforeSelfRedirect = metrics.iconHits;
+      await reusedWcRevoked.executeJavaScript(`location.href = ${JSON.stringify(`${FIXTURE_BASE}/a-self-redirect`)}; void 0`);
+      await until(() => reusedWcRevoked.getURL() === `${FIXTURE_BASE}/a-self-redirect`);
+      await wait(250);
+      const afterSelfRedirect = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+      assert.deepEqual(afterSelfRedirect?.faviconUrls || [], [], 'page-initiated location.href on revoked tab must NOT re-authorize under Account B');
+      assert.equal(afterSelfRedirect?.iconScopeEpoch || 0, 0);
+      assert.equal(metrics.iconHits, hitsBeforeSelfRedirect, 'page-initiated location.href on revoked tab must trigger zero icon fetches');
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/a-self-redirect`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, [], 'page-initiated location.href must not pollute Account B cache');
+
+      // (ii-b) Synthetic JS a.click() and location.reload() on revoked tab MUST ALSO stay revoked!
+      await reusedWcRevoked.executeJavaScript(`document.getElementById('site-link').click(); void 0`);
+      await until(() => reusedWcRevoked.getURL() === `${FIXTURE_BASE}/b-user-link`);
+      await wait(250);
+      const afterSyntheticClick = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+      assert.deepEqual(afterSyntheticClick?.faviconUrls || [], [], 'synthetic JS a.click() on revoked tab must NOT re-authorize');
+      assert.equal(afterSyntheticClick?.iconScopeEpoch || 0, 0);
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/b-user-link`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, []);
+      await reusedWcRevoked.executeJavaScript(`location.reload(); void 0`);
+      await wait(250);
+      const afterJsReload = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+      assert.deepEqual(afterJsReload?.faviconUrls || [], [], 'page JS location.reload() on revoked tab must NOT re-authorize');
+      assert.equal(afterJsReload?.iconScopeEpoch || 0, 0);
+
+      // (ii-c) Unsolicited window.open() from revoked Account A page MUST spawn a revoked popup!
+      const tabsBeforePopup = new Set((await cmd('get_state')).tabs.map((x) => x.id));
+      await reusedWcRevoked.executeJavaScript(`window.open(${JSON.stringify(`${FIXTURE_BASE}/a-unsolicited-popup`)}); void 0`);
+      await until(() => webContents.getAllWebContents().some((w) => w.getURL() === `${FIXTURE_BASE}/a-unsolicited-popup`));
+      await wait(250);
+      const stateAfterPopup = await cmd('get_state');
+      const popupTab = stateAfterPopup.tabs.find((x) => !tabsBeforePopup.has(x.id));
+      assert.ok(popupTab, 'unsolicited popup tab was created');
+      assert.deepEqual(popupTab.faviconUrls || [], [], 'unsolicited popup from revoked Account A page must stay revoked');
+      assert.equal(popupTab.iconScopeEpoch || 0, 0);
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/a-unsolicited-popup`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, []);
+      await cmd('window.reap', { windowId: popupTab.id });
+
+      // (iii) Expired physical gesture (>1200ms TTL) MUST NOT authorize a later page location.href!
+      reusedWcRevoked.sendInputEvent({ type: 'mouseDown', x: 5, y: 5, button: 'left', clickCount: 1 });
+      reusedWcRevoked.sendInputEvent({ type: 'mouseUp', x: 5, y: 5, button: 'left', clickCount: 1 });
+      await wait(1350);
+      await reusedWcRevoked.executeJavaScript(`location.href = ${JSON.stringify(`${FIXTURE_BASE}/a-after-expired-gesture`)}; void 0`);
+      await until(() => reusedWcRevoked.getURL() === `${FIXTURE_BASE}/a-after-expired-gesture`);
+      await wait(250);
+      const afterExpiredGesture = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+      assert.deepEqual(afterExpiredGesture?.faviconUrls || [], [], 'expired gesture grant must not authorize later location.href');
+      assert.equal(afterExpiredGesture?.iconScopeEpoch || 0, 0);
+
+      // (iv-a) Mid-flight hijack: Account A's old document arms a timer that fires location.href
+      //        WHILE Account B's slow product navigate is in flight (after one-shot grant consumption,
+      //        before /slow-from-b commits) -> /a-midflight-hijack aborts /slow-from-b and MUST stay revoked!
+      let slowBCommittedBeforeHijack = false;
+      const trackHijackCommit = (_e, u) => { if (String(u).includes('/slow-from-b?delay=600')) slowBCommittedBeforeHijack = true; };
+      reusedWcRevoked.on('did-navigate', trackHijackCommit);
+      await reusedWcRevoked.executeJavaScript(`setTimeout(() => { location.href = ${JSON.stringify(`${FIXTURE_BASE}/a-midflight-hijack`)}; }, 120); void 0`);
+      void js(`window.flopsCore.browser.command('navigate', { window_id: ${JSON.stringify(reusedTab.id)}, url: ${JSON.stringify(`${FIXTURE_BASE}/slow-from-b?delay=600`)} }, 'icon-restore-probe')`);
+      await until(() => reusedWcRevoked.getURL() === `${FIXTURE_BASE}/a-midflight-hijack`);
+      await wait(250);
+      reusedWcRevoked.removeListener('did-navigate', trackHijackCommit);
+      assert.equal(slowBCommittedBeforeHijack, false, 'hijack timer must have fired mid-flight BEFORE /slow-from-b committed');
+      const afterHijack = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+      assert.deepEqual(afterHijack?.faviconUrls || [], [], 'mid-flight location.href hijack after one-shot product grant consumption must stay revoked');
+      assert.equal(afterHijack?.iconScopeEpoch || 0, 0);
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/a-midflight-hijack`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, []);
+
+      // (iv-b) Account switch B→C while Account B's product navigate is in flight MUST NOT authorize under C!
+      void js(`window.flopsCore.browser.command('navigate', { window_id: ${JSON.stringify(reusedTab.id)}, url: ${JSON.stringify(`${FIXTURE_BASE}/slow-from-b?delay=320&b2c=1`)} }, 'icon-restore-probe')`);
+      await wait(50);
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-c',
+        userId: 'acct-c',
+      });
+      await until(() => reusedWcRevoked.getURL().startsWith(`${FIXTURE_BASE}/slow-from-b`));
+      await wait(250);
+      const afterBtoC = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+      assert.deepEqual(afterBtoC?.faviconUrls || [], [], 'in-flight Account B product grant must be invalidated on B→C switch');
+      assert.equal(afterBtoC?.iconScopeEpoch || 0, 0);
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/slow-from-b`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, []);
+
+      // Switch back to Account B for legitimate re-authorization flows!
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-b',
+        userId: 'acct-b',
+      });
+
+      // (v-a) Genuine Account B product reload IPC on revoked tab MUST re-authorize!
       const bEpoch = assets.getIconAccountScopeEpoch();
-      await js(`window.flopsCore.browser.command('navigate', { windowId: ${JSON.stringify(reusedTab.id)}, url: ${JSON.stringify(`${FIXTURE_BASE}/b-reused-nav`)} }, 'icon-restore-probe')`);
+      await js(`window.flopsCore.browser.command('navigate', { window_id: ${JSON.stringify(reusedTab.id)}, action: 'reload' }, 'icon-restore-probe')`);
+      await until(async () => {
+        const t = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+        return t && t.iconScopeEpoch === bEpoch && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'));
+      });
+
+      // Revoke again via A→B so we test genuine physical user link activation (Enter) on a revoked tab!
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-a',
+        userId: 'acct-a',
+      });
+      await cmd('navigate', { window_id: reusedTab.id, url: `${FIXTURE_BASE}/a-self-redirect` });
+      await until(() => reusedWcRevoked.getURL() === `${FIXTURE_BASE}/a-self-redirect`);
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-b',
+        userId: 'acct-b',
+      });
+      const bEpoch2 = assets.getIconAccountScopeEpoch();
+      // (v-b) Genuine physical user click (before-mouse-event left click -> link navigation)
+      //        on a revoked tab MUST re-authorize under Account B!
+      //        (Contrast with (ii-b) where synthetic a.click() without physical input was rejected,
+      //        and (iii) where an expired >1200ms physical click was rejected.)
+      reusedWcRevoked.sendInputEvent({ type: 'mouseDown', x: 50, y: 50, button: 'left', clickCount: 1 });
+      reusedWcRevoked.sendInputEvent({ type: 'mouseUp', x: 50, y: 50, button: 'left', clickCount: 1 });
+      await reusedWcRevoked.executeJavaScript(`document.getElementById('site-link').click(); void 0`);
+      await until(async () => {
+        const t = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+        return t && t.url === `${FIXTURE_BASE}/b-user-link` && t.iconScopeEpoch === bEpoch2 && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'));
+      });
+
+      // (v-b2) Genuine Account B product history Back IPC on a revoked tab MUST re-authorize!
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-a',
+        userId: 'acct-a',
+      });
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-b',
+        userId: 'acct-b',
+      });
+      const bEpochBack = assets.getIconAccountScopeEpoch();
+      await js(`window.flopsCore.browser.command('navigate', { window_id: ${JSON.stringify(reusedTab.id)}, action: 'back' }, 'icon-restore-probe')`);
+      await until(async () => {
+        const t = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+        return t && t.url !== `${FIXTURE_BASE}/b-user-link` && t.iconScopeEpoch === bEpochBack && t.faviconUrls?.length > 0;
+      });
+
+      // Revoke once more to verify genuine Account B product navigate IPC + normal in-site link click!
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-a',
+        userId: 'acct-a',
+      });
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-b',
+        userId: 'acct-b',
+      });
+      const bEpoch3 = assets.getIconAccountScopeEpoch();
+      // (v-c) Account B navigates that SAME revoked reused WebContents via real preload IPC!
+      await js(`window.flopsCore.browser.command('navigate', { window_id: ${JSON.stringify(reusedTab.id)}, url: ${JSON.stringify(`${FIXTURE_BASE}/b-reused-nav`)} }, 'icon-restore-probe')`);
       let reusedStateB = null;
       await until(async () => {
         const st = await cmd('get_state');
         const t = st.tabs.find((x) => x.id === reusedTab.id);
-        if (t && t.url === `${FIXTURE_BASE}/b-reused-nav` && t.iconScopeEpoch === bEpoch && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'))) {
+        if (t && t.url === `${FIXTURE_BASE}/b-reused-nav` && t.iconScopeEpoch === bEpoch3 && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'))) {
           reusedStateB = t;
           return true;
         }
@@ -483,15 +658,13 @@ async function worker() {
         return r['reused-b']?.state === 'favicon' && r['reused-b']?.pixel?.[2] === 255;
       });
       assert.equal((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/b-reused-nav`, dark: true, purpose: 'tab', cacheOnly: true })).candidates.length, 1, 'reused WebContents new top-level doc under Account B must persist icon under Account B');
-      // Reload that same reused tab under Account B and confirm icon remains authorized!
-      const reusedWc = webContents.getAllWebContents().find((w) => w.getURL() === `${FIXTURE_BASE}/b-reused-nav`);
-      assert.ok(reusedWc);
-      reusedWc.reload();
+      // (v-d) Once owned by Account B, normal in-site navigation (link click / site nav) stays authorized cleanly!
+      await reusedWcRevoked.executeJavaScript(`document.getElementById('in-site-link').click(); void 0`);
       await until(async () => {
         const t = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
-        return t && t.iconScopeEpoch === bEpoch && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'));
+        return t && t.url === `${FIXTURE_BASE}/b-in-site-link` && t.iconScopeEpoch === bEpoch3 && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'));
       });
-      // Clean up Account B's test entry on /b-reused-nav so later Account B isolation checks stay clean.
+      // Clean up Account B's test entry so later Account B isolation checks stay clean.
       assets.clearPersistentIconCache({ scopeId: assets.getIconAccountScope() });
       await cmd('window.reap', { windowId: reusedTab.id });
 
