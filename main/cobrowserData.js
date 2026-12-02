@@ -26,7 +26,7 @@ async function diskBytes(file) {
 const LEGACY = /^flopsbrowser%3[aA][a-f0-9]{32}$/;
 const DATA_TYPES = ['cookies', 'localStorage', 'indexedDB', 'serviceWorkers', 'fileSystems', 'backgroundFetch'];
 
-function createDataManager({ session, userData, tabs, measure, clearSessionStorage, trash, legacyInUse }) {
+function createDataManager({ session, userData, tabs, measure, clearSessionStorage, clearIconCache, trash, legacyInUse }) {
   let lease = null, runningAgents = 0, clearing = false;
   const pending = () => { if (lease && lease.expires < Date.now() && !clearing) lease = null; return lease; };
   const beginAgent = () => {
@@ -120,13 +120,18 @@ function createDataManager({ session, userData, tabs, measure, clearSessionStora
         await trash(file);
         return { message: '旧分区已移至废纸篓，可恢复。', verification: [] };
       }
-      if (plan.action === 'httpCache') await ses.clearCache();
-      else if (plan.action === 'cache') await ses.clearData({ origins: [plan.origin], dataTypes: ['cache'] });
-      else {
+      if (plan.action === 'httpCache') {
+        await ses.clearCache();
+        await clearIconCache?.({ action: 'httpCache' });
+      } else if (plan.action === 'cache') {
+        await ses.clearData({ origins: [plan.origin], dataTypes: ['cache'] });
+        await clearIconCache?.({ action: 'cache', origin: plan.origin });
+      } else {
         await ses.clearData({ origins: [plan.origin], dataTypes: plan.action === 'cookies' ? ['cookies'] : DATA_TYPES });
         if (plan.action === 'data') {
           await ses.clearStorageData({ origin: plan.origin, storages: ['cachestorage'] });
           await clearSessionStorage(plan.origin);
+          await clearIconCache?.({ action: 'data', origin: plan.origin });
         }
       }
       const verification = [];

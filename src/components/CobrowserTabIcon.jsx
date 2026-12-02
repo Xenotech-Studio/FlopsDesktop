@@ -2,13 +2,14 @@ import React from 'react';
 import useSiteIcon from '../lib/useSiteIcon';
 import { Globe, Monitor } from 'lucide-react';
 
-export default function CobrowserTabIcon({ local, newtab, loading, urls = [], pageUrl = '' }) {
+export default function CobrowserTabIcon({ local, newtab, loading, urls = [], pageUrl = '', cacheOnly = false }) {
   // Keep the previous image until its replacement is decoded, not a default flash.
-  return <TabIconImage local={local} newtab={newtab} loading={loading} urls={urls} pageUrl={pageUrl} />;
+  return <TabIconImage local={local} newtab={newtab} loading={loading} urls={urls} pageUrl={pageUrl} cacheOnly={cacheOnly} />;
 }
 
-function TabIconImage({ local, newtab, loading, urls, pageUrl }) {
-  const image = useSiteIcon(local && !newtab ? urls : [], pageUrl, 'tab', loading);
+function TabIconImage({ local, newtab, loading, urls, pageUrl, cacheOnly }) {
+  const allowCacheOnly = local && !newtab && (cacheOnly || (loading && !urls.length)) && /^https?:/i.test(String(pageUrl || ''));
+  const image = useSiteIcon(local && !newtab ? urls : [], pageUrl, 'tab', loading, { cacheOnly: allowCacheOnly });
   const src = image && !image.missing ? image.src : '';
   const spinning = local && !newtab && loading;
   return <span className={`cobrowser-tab-site-icon${spinning ? ' is-loading' : ''}`} aria-hidden="true" data-icon-state={spinning ? (src ? 'loading-icon' : 'loading') : (src ? 'favicon' : 'default')}>

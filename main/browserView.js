@@ -169,6 +169,11 @@ const browserData = createDataManager({
       if (result.entries?.length) throw Error('SessionStorage 已被重新写入');
     }
   },
+  clearIconCache: ({ action, origin } = {}) => {
+    if (action === 'httpCache') clearPersistentIconCache();
+    else if (origin) invalidateOriginIcons(origin);
+    broadcastIconVariants();
+  },
   trash: file => shell.trashItem(file),
   legacyInUse: async file => {
     if (electronWebContents.getAllWebContents().some(wc => wc.session.getStoragePath() === file)) return true;
@@ -493,7 +498,20 @@ const cobrowserProxy = require("./cobrowserProxy");
 const { failureDomain } = require("./cobrowserProxyFailures");
 const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
 const { rankedFavicons } = require("./tabFavicons");
-const { iconAsset, rememberVariants, invalidatePageIcons } = require('./siteIconAssets');
+const {
+  iconAsset,
+  rememberVariants,
+  invalidatePageIcons,
+  setIconAccountScope,
+  invalidateOriginIcons,
+  clearPersistentIconCache,
+} = require('./siteIconAssets');
+function broadcastIconVariants() {
+  for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
+    ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
+    if (target && !target.isDestroyed()) target.send('browser:iconVariants');
+  }
+}
 const { mergeTabIconCandidates } = require('./tabIconCandidates');
 const videoCodec = require("./cobrowserCodec");
 const viewLog = require("./cobrowserViewLog");
@@ -1841,6 +1859,7 @@ function watchThemeForSeamLine() {
     nativeTheme.on("updated", () => {
       // Event/updated delivery can interleave: don't cancel new-theme events.
       currentIconThemeEpoch();
+      broadcastIconVariants();
       const win = windowForSeamLine();
       if (win) scheduleSeamLineColorSync(win, [80, 250, 700, 1500], false);
     });
@@ -4876,10 +4895,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   cobrowserProxy.trackPage(wc, id);
   const refreshIconBytes = (pageUrl, urls) => {
     invalidatePageIcons(pageUrl, urls);
-    for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
-      ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
-      if (target && !target.isDestroyed()) target.send('browser:iconVariants');
-    }
+    broadcastIconVariants();
   };
   const reconcileTabIconCandidates = () => {
     const themeUrls = win.iconScheme === (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
@@ -4989,10 +5005,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     win.iconThemeCandidates = themeUrls;
     win.iconScheme = scheme;
     reconcileTabIconCandidates();
-    if (refreshVariants) for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
-      ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
-      if (target && !target.isDestroyed()) target.send('browser:iconVariants');
-    }
+    if (refreshVariants) broadcastIconVariants();
     broadcastWindowConvs(id);
     markWindowDirty(id);
     if (chromeView.page?.url === data.pageUrl) chromeView.page = { ...chromeView.page, iconCandidates: urls };
@@ -9556,6 +9569,12 @@ async function runCommand(command, a, gkey, ctx) {
       waitUserId = nextWaitUserId;
       if (a.serverBaseUrl != null) serverSync.baseUrl = String(a.serverBaseUrl || "").trim();
       if (a.accessToken != null) serverSync.token = String(a.accessToken || "").trim();
+      const iconScope = setIconAccountScope({
+        serverBaseUrl: serverSync.baseUrl,
+        userId: waitUserId,
+        accessToken: serverSync.token,
+      });
+      if (iconScope.changed) broadcastIconVariants();
       void cobrowserProxy.setAuth({
         userId: a.userId != null ? String(a.userId || "").trim() : "",
         serverBaseUrl: serverSync.baseUrl,

@@ -1,16 +1,21 @@
-// Anonymous, bounded image transport for trusted UI only. Never persist image bytes.
+// Anonymous, bounded image transport for trusted UI only.
+// Successfully fetched tab icons are persisted locally per account scope with strict
+// TTL, size/count bounds, and magic-byte validation so restored tabs display cached
+// icons without background website requests. Icon bytes are never synced remotely.
 const { app, net } = require('electron');
 const { getBrowserSession } = require('./cobrowserSession');
 const fs = require('node:fs');
 const path = require('node:path');
 const { safeIconUrl } = require('./cobrowserBookmarks');
 const { canonicalDataIcon } = require('./iconDataUrl');
+const { createSiteIconCache } = require('./siteIconCache');
 let sessionAssets = new WeakMap();
 const ASSET_TTL = 5 * 60 * 1000;
 const VARIANT_TTL = 24 * 60 * 60 * 1000;
 const MAX_ICON_BYTES = 1024 * 1024;
 const IMAGE_TYPES = /^image\/(png|jpeg|gif|webp|avif|svg\+xml|x-icon|vnd\.microsoft\.icon)$/;
 let variants;
+const diskCache = createSiteIconCache({ getRootDir: () => app.getPath('userData') });
 function remoteIconUrl(value) {
   if (typeof value !== 'string' || value.length > 4096) return '';
   try { const url = new URL(value); return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.href : ''; } catch { return ''; }
@@ -34,9 +39,15 @@ function registry() {
   }
   return variants;
 }
+function hasVariantEntry(entry) {
+  if (!entry) return false;
+  if (Array.isArray(entry)) return entry.length > 0;
+  return Boolean(entry.dark?.length || entry.light?.length);
+}
 function rememberVariants(page, urls, themeUrls, scheme = 'dark') {
   if (!safeIconUrl(page)) return;
   const matching = [...new Set((themeUrls || []).map(safeIconUrl).filter(Boolean))].slice(0, 12);
+  if (matching.length > 0) diskCache.markThemeScoped(page);
   const records = registry();
   let changed = false;
   for (const key of [page, ...urls].map(safeIconUrl).filter(Boolean)) {
@@ -102,22 +113,67 @@ async function fetchAsset(url, networkSession) {
   if (!result && assets.get(url)?.task === task) assets.delete(url);
   return result;
 }
-async function iconAsset({ url, pageUrl, dark, purpose } = {}) {
-  url = canonicalDataIcon(url) || remoteIconUrl(url); if (!url) return null;
-  const entry = registry()[safeIconUrl(pageUrl)] || registry()[url];
-  // Bookmark metadata must never rewrite authoritative tab event candidates.
+async function iconAsset({ url, pageUrl, dark, purpose, cacheOnly } = {}) {
   const scheme = dark ? 'dark' : 'light';
+  const safePage = safeIconUrl(pageUrl);
+  if (cacheOnly) {
+    if (!safePage) return { candidates: [], cacheOnly: true };
+    const entry = registry()[safePage];
+    const freshSchemeVariant = Boolean(entry?.updatedAt?.[scheme] > Date.now() - VARIANT_TTL && entry?.[scheme]?.length);
+    const hit = diskCache.lookupTabIcon({ pageUrl: safePage, scheme, requireSchemeMatch: freshSchemeVariant });
+    return { candidates: hit ? [{ url: hit.url, data: hit.data }] : [], cacheOnly: true };
+  }
+  url = canonicalDataIcon(url) || remoteIconUrl(url); if (!url) return null;
+  const entry = registry()[safePage] || registry()[url];
+  // Bookmark metadata must never rewrite authoritative tab event candidates.
   // Legacy records have no observation date: ignore until the next DOM scan.
   const fresh = entry?.updatedAt?.[scheme] > Date.now() - VARIANT_TTL;
   const alternatives = purpose === 'tab' || !fresh ? [] : entry?.[scheme] || [];
   // Returning candidates lets the shared decoder reject malformed images too.
   const urls = [...new Set([...alternatives, url])];
   const networkSession = getBrowserSession();
-  return { candidates: await Promise.all(urls.map(async src => ({ url: src, data: await fetchAsset(src, networkSession) }))) };
+  const candidates = await Promise.all(urls.map(async src => ({ url: src, data: await fetchAsset(src, networkSession) })));
+  if (purpose === 'tab' && safePage) {
+    const first = candidates.find(item => item.data);
+    if (first) {
+      diskCache.recordTabIcon({
+        pageUrl: safePage,
+        iconUrl: first.url,
+        dataUrl: first.data,
+        scheme,
+        themeScoped: hasVariantEntry(registry()[safePage]),
+      });
+    }
+  }
+  return { candidates };
 }
-function invalidatePageIcons(pageUrl, urls = []) {
-  const entry = registry()[safeIconUrl(pageUrl)];
+function invalidatePageIcons(pageUrl, urls = [], { persistent = false } = {}) {
+  const safePage = safeIconUrl(pageUrl);
+  const entry = registry()[safePage];
   const assets = sessionAssets.get(getBrowserSession());
   for (const url of [...urls, ...(Array.isArray(entry) ? entry : [...(entry?.dark || []), ...(entry?.light || [])])]) assets?.delete(url);
+  if (persistent && safePage) diskCache.invalidatePage(safePage);
 }
-module.exports = { iconAsset, rememberVariants, invalidatePageIcons, clearAssetCache: () => { sessionAssets = new WeakMap(); } };
+function setIconAccountScope(identity) {
+  const previous = diskCache.getAccountScope();
+  const next = diskCache.setAccountScope(identity);
+  if (next !== previous) sessionAssets = new WeakMap();
+  return { changed: next !== previous, scope: next };
+}
+function invalidateOriginIcons(originUrl) {
+  sessionAssets = new WeakMap();
+  return diskCache.invalidateOrigin(originUrl);
+}
+function clearPersistentIconCache() {
+  sessionAssets = new WeakMap();
+  diskCache.clearCurrentScope();
+}
+module.exports = {
+  iconAsset,
+  rememberVariants,
+  invalidatePageIcons,
+  setIconAccountScope,
+  invalidateOriginIcons,
+  clearPersistentIconCache,
+  clearAssetCache: () => { sessionAssets = new WeakMap(); diskCache.resetMemory(); },
+};

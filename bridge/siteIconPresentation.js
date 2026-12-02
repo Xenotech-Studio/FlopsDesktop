@@ -19,15 +19,40 @@
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(image, 0, 0, 32, 32);
     const pixels = ctx.getImageData(0, 0, 32, 32).data;
-    let transparent = 0, edge = 0, weight = 0, brightness = 0;
+    let transparent = 0, edge = 0, weight = 0, brightness = 0, chromaSum = 0, darkDistSum = 0, vividWeight = 0;
+    const bgR = 32, bgG = 32, bgB = 32;
     for (let i = 0; i < 1024; i++) {
       const a = pixels[i * 4 + 3] / 255, x = i % 32, y = Math.floor(i / 32);
       if (a < 0.2) { transparent++; if (x === 0 || x === 31 || y === 0 || y === 31) edge++; }
-      if (a >= 0.2) { weight += a; brightness += a * (0.2126 * pixels[i*4] + 0.7152 * pixels[i*4+1] + 0.0722 * pixels[i*4+2]) / 255; }
+      if (a >= 0.2) {
+        const r = pixels[i * 4], g = pixels[i * 4 + 1], b = pixels[i * 4 + 2];
+        const maxCh = Math.max(r, g, b) / 255, minCh = Math.min(r, g, b) / 255;
+        const chroma = maxCh - minCh;
+        const dr = r - bgR, dg = g - bgG, db = b - bgB, rMean = (r + bgR) / 2;
+        const darkDist = Math.sqrt((2 + rMean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rMean) / 256) * db * db) / 765;
+        weight += a;
+        brightness += a * (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        chromaSum += a * chroma;
+        darkDistSum += a * darkDist;
+        if (chroma >= 0.28 && maxCh >= 0.5 && darkDist >= 0.3) vividWeight += a;
+      }
     }
     const luminance = weight ? brightness / weight : 1;
-    return { transparent: transparent / 1024 >= 0.2 || edge / 124 >= 0.5, luminance,
-      needsBacking: weight > 0 && (transparent / 1024 >= 0.2 || edge / 124 >= 0.5) && luminance < 0.42 };
+    const chroma = weight ? chromaSum / weight : 0;
+    const darkContrast = weight ? darkDistSum / weight : 1;
+    const vividRatio = weight ? vividWeight / weight : 0;
+    const isTransparent = transparent / 1024 >= 0.2 || edge / 124 >= 0.5;
+    // Vivid chromatic marks (e.g. bright red/blue/purple transparent logos) have low
+    // Rec.709 luminance yet strong perceptual contrast on dark tab surfaces.
+    const chromaticReadable = vividRatio >= 0.35 && darkContrast >= 0.3;
+    return {
+      transparent: isTransparent,
+      luminance,
+      chroma,
+      darkContrast,
+      vividRatio,
+      needsBacking: weight > 0 && isTransparent && luminance < 0.42 && !chromaticReadable,
+    };
   }
   async function decode(src, isDark) {
     return new Promise((resolve, reject) => {
@@ -60,19 +85,20 @@
       img.referrerPolicy = 'no-referrer'; img.src = src;
     });
   }
-  async function resolve(url, pageUrl, isDark, transport, purpose = 'bookmark') {
-    const key = JSON.stringify([url, pageUrl, isDark, purpose]);
+  async function resolve(url, pageUrl, isDark, transport, purpose = 'bookmark', options = {}) {
+    const cacheOnly = Boolean(options?.cacheOnly);
+    const key = JSON.stringify([url, pageUrl, isDark, purpose, cacheOnly]);
     const cached = cache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.task;
     const task = (async () => {
-      let result; try { result = await transport?.({ url, pageUrl, dark: isDark, purpose }); } catch {}
+      let result; try { result = await transport?.({ url, pageUrl, dark: isDark, purpose, cacheOnly }); } catch {}
       for (const item of result?.candidates || []) {
         if (!item.data) continue;
         try { return { ...await decode(item.data, isDark), url: item.url, colorScheme: isDark ? 'dark' : 'light' }; } catch {}
       }
       // A raw URL retry in shell chrome would use its default session and leak
       // past the page's proxy. Let the caller try another icon/placeholder.
-      if (transport) throw Error('image unavailable');
+      if (transport || cacheOnly || !url) throw Error('image unavailable');
       return { ...await decode(url, isDark), url, colorScheme: isDark ? 'dark' : 'light' };
     })();
     cache.set(key, { task, expiresAt: Date.now() + CACHE_TTL }); if (cache.size > 128) cache.delete(cache.keys().next().value);
