@@ -159,6 +159,7 @@ export function CallCard({ call, index, total, reasoningSeconds, title, summary 
 const RECOMMENDATION_OUTCOMES = {
   obsolete: '结果已失效', timeout: '超时', invalid_output: '输出未通过校验',
   cancelled: '已取消', request_failed: '请求失败', key_unavailable: '密钥不可用',
+  source_unavailable: '缺少可用的请求上下文',
 };
 
 export default function MessageDetailsModal({ open, onClose, message, conversationId, loading }) {
@@ -355,8 +356,9 @@ export default function MessageDetailsModal({ open, onClose, message, conversati
           {record ? (
             <CallCard title="回复建议" call={record.call} summary={
               record.outcome === 'ready'
-                ? `${record.option_count} 项建议${record.call ? '' : ' · 规则直出，未调用模型'}`
-                : `${RECOMMENDATION_OUTCOMES[record.outcome] || '未生成建议'}${record.call ? '' : ' · 未调用模型'}`
+                ? `${record.option_count} 项建议${record.call ? '' : ' · 历史记录，无模型请求'}`
+                : record.outcome === 'scheduled' ? '已排定，暂无结果'
+                : `${RECOMMENDATION_OUTCOMES[record.outcome] || '未生成建议'}${record.call ? '' : ' · 无模型请求记录'}`
             } />
           ) : history ? (
             <p className="message-details-empty">{history.unavailable ? '暂时无法读取回复建议记录' : '暂无回复建议记录'}</p>

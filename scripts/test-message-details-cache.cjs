@@ -113,7 +113,7 @@ test('real modal portal and transform: precise cache ratios, unknown tokens, per
   }
 });
 
-test('reply suggestion is a separate whole-run card and a rule has no LLM metrics', async () => {
+test('reply suggestion is a separate whole-run card with honest pending and legacy states', async () => {
   const dom = new JSDOM('<main id="root"></main>', { url: 'http://localhost/', pretendToBeVisual: true });
   const previous = { window: global.window, document: global.document, act: global.IS_REACT_ACT_ENVIRONMENT };
   global.window = dom.window; global.document = dom.window.document; global.IS_REACT_ACT_ENVIRONMENT = true;
@@ -124,6 +124,7 @@ test('reply suggestion is a separate whole-run card and a rule has no LLM metric
       requests.push([conversationId, run_id]);
       if (run_id === 'model' && !available) return { records: [] };
       if (run_id === 'unavailable') throw new Error('fixture network failure');
+      if (run_id === 'scheduled') return { records: [{ run_id, outcome: 'scheduled', option_count: 0, call: null }] };
       return { records: [{ run_id, outcome: 'ready', option_count: 1,
         call: run_id === 'rule' ? null : call({ prompt_tokens: 42 }) }] };
     },
@@ -171,8 +172,13 @@ test('reply suggestion is a separate whole-run card and a rule has no LLM metric
     assert.doesNotMatch(document.body.textContent, /回复建议/);
     await act(() => document.querySelector('.message-details-view-toggle').click());
     const rule = [...document.querySelectorAll('.message-details-call')].at(-1);
-    assert.match(rule.textContent, /规则直出，未调用模型/);
+    assert.match(rule.textContent, /历史记录，无模型请求/);
     assert.equal(value(rule, '输入 tokens'), undefined);
+    await show('scheduled');
+    await act(() => document.querySelector('.message-details-view-toggle').click());
+    const scheduled = [...document.querySelectorAll('.message-details-call')].at(-1);
+    assert.match(scheduled.textContent, /已排定，暂无结果/);
+    assert.equal(value(scheduled, '输入 tokens'), undefined);
     await act(() => root.render(React.createElement(Modal, {
       conversationId: 'conversation', open: true, onClose() {},
       message: { role: 'assistant', _llmCallId: 'live-call', blocks: [
