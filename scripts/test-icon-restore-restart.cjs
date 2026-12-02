@@ -126,6 +126,7 @@ for line in sys.stdin:
     backendProc = null;
   };
   let activeBackendUserId = 'acct-a';
+  let holdNextSharedList = null;
 
   const businessNetPath = require.resolve(path.join(root, 'main/businessNetwork.js'));
   require.cache[businessNetPath] = {
@@ -156,6 +157,12 @@ for line in sys.stdin:
           const parsedUrl = new URL(uStr);
           const convId = parsedUrl.searchParams.get('conversation_id') || '';
           const res = await callBackendStore('list', { userId: activeBackendUserId, convId });
+          if (holdNextSharedList) {
+            const gate = holdNextSharedList;
+            holdNextSharedList = null;
+            gate.markEntered();
+            await gate.promise;
+          }
           return { ok: res.ok, status: res.status, json: async () => res.body };
         }
         return {
@@ -898,7 +905,58 @@ for line in sys.stdin:
         const row = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
         return row && row.canonical_revision === extNav.body.shared_tab.canonical_revision && row.title === 'Reconciled Final Title';
       });
+
+      // (4d) DELAYED 409 LIST-RESPONSE RACE REGRESSION:
+      //      1. External revision bumps (rev N -> N+1); old title "Stale Delayed Title" hits 409
+      //         and starts GET /shared_tabs (held mid-flight).
+      //      2. While old GET /shared_tabs is still in flight, new revision N+1 arrives AND
+      //         "Latest Fresh Title" commits to real backend store (200 OK).
+      //      3. Delayed old GET /shared_tabs finally resolves -> MUST NOT retry "Stale Delayed Title"
+      //         at rev N+1 or overwrite "Latest Fresh Title"!
+      const preRaceRow = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
+      const raceNav = await callBackendStore('navigate', {
+        userId: 'acct-a',
+        shared_tab_id: spaNavTabId,
+        generation: preRaceRow.generation,
+        base_revision: preRaceRow.canonical_revision,
+        url: `${REDIRECT_WWW}/section-3#hash-final`,
+        source: 'explicit',
+      });
+      assert.equal(raceNav.ok, true);
+      const raceNewRev = raceNav.body.shared_tab.canonical_revision;
+      let releaseDelayedList = null;
+      let delayedListEntered = false;
+      holdNextSharedList = {
+        promise: new Promise((resolve) => { releaseDelayedList = resolve; }),
+        markEntered: () => { delayedListEntered = true; },
+      };
+      const pubBeforeRace = metrics.sharedTitlePublishes.length;
+      await spaNavWc.executeJavaScript(`document.title = 'Stale Delayed Title'; void 0`);
+      await until(() => delayedListEntered);
+      // Now new revision arrives and "Latest Fresh Title" publishes and commits first:
+      await cmd('sharedtab.open', {
+        sharedTabId: spaNavTabId,
+        instanceId: 'win-shspanav1111111',
+        generation: preRaceRow.generation,
+        canonicalRevision: raceNewRev,
+        ownerConversationId: cid,
+        url: `${REDIRECT_WWW}/section-3#hash-final`,
+        activate: false,
+      });
+      await spaNavWc.executeJavaScript(`document.title = 'Latest Fresh Title'; void 0`);
+      await until(async () => {
+        const row = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
+        return row && row.canonical_revision === raceNewRev && row.title === 'Latest Fresh Title';
+      });
+      // Release the delayed old 409 GET /shared_tabs response and confirm it NEVER overwrites!
+      releaseDelayedList();
+      await wait(350);
+      const staleRetriesAtNewRev = metrics.sharedTitlePublishes.slice(pubBeforeRace).filter(
+        (p) => p.shared_tab_id === spaNavTabId && p.canonical_revision === raceNewRev && p.title === 'Stale Delayed Title',
+      );
+      assert.deepEqual(staleRetriesAtNewRev, [], 'delayed 409 reconcile must NEVER retry stale title under new revision');
       const backendSpaNavReadback = (await callBackendStore('list', { userId: 'acct-a', convId: cid })).body.shared_tabs.find((x) => x.shared_tab_id === spaNavTabId);
+      assert.equal(backendSpaNavReadback.title, 'Latest Fresh Title', 'real backend store must retain Latest Fresh Title after delayed 409 list releases');
       const backendReadbackOut = process.env.ICON_PROBE_BACKEND_TAB || '';
       if (backendReadbackOut) {
         fs.writeFileSync(backendReadbackOut, JSON.stringify({
@@ -1102,7 +1160,7 @@ for line in sys.stdin:
         ? JSON.parse(fs.readFileSync(backendReadbackFile, 'utf8'))
         : null;
       const backendApexTab = backendReadback?.apexTab || { shared_tab_id: 'shared-redirect-1', generation: 1, canonical_revision: 2, canonical_url: REDIRECT_APEX, title: 'Redirected Real Title', instances: [] };
-      const backendSpaNavTab = backendReadback?.spaNavTab || { shared_tab_id: 'shared-spanav-1', generation: 1, canonical_revision: 4, canonical_url: `${REDIRECT_WWW}/section-3#hash-final`, title: 'Reconciled Final Title', instances: [] };
+      const backendSpaNavTab = backendReadback?.spaNavTab || { shared_tab_id: 'shared-spanav-1', generation: 1, canonical_revision: 5, canonical_url: `${REDIRECT_WWW}/section-3#hash-final`, title: 'Latest Fresh Title', instances: [] };
       await js(`window.probeMountPane(${JSON.stringify({
         session: {
           device_id: 'mac-probe',
@@ -1206,7 +1264,7 @@ for line in sys.stdin:
       assert.equal(darkPane['shared-redirect-1'].backing, 'false', 'redirected vivid red icon stays unbacked in dark mode');
       assert.ok(darkPane['shared-redirect-1'].edgePixel?.[0] > 230 && darkPane['shared-redirect-1'].edgePixel?.[2] < 100, `redirected apex tab must keep red landing icon, not hash/section blue: ${JSON.stringify(darkPane['shared-redirect-1'].edgePixel)}`);
       assert.equal(darkPane['shared-spanav-1'].shared, true);
-      assert.equal(darkPane['shared-spanav-1'].label, 'Reconciled Final Title', 'converged path+hash shared tab restores final title from backend store');
+      assert.equal(darkPane['shared-spanav-1'].label, 'Latest Fresh Title', 'converged path+hash shared tab restores Latest Fresh Title (not Stale Delayed Title) from backend store');
       assert.deepEqual(darkPane['shared-spanav-1'].pixel, [0, 0, 255, 255], 'converged path+hash shared tab restores its own blue icon');
       assert.equal(darkPane['mac-probe:win-xhs1111111111111'].label, 'XHS', 'v1 sleeping tab restores authoritative title immediately on restart');
 

@@ -4319,6 +4319,7 @@ function resolveSharedTitlePublishUrl(win, liveUrl) {
 function scheduleSharedTitlePublish(win) {
   if (!win?.sharedTabId || !syncEnabled()) return;
   clearTimeout(win._sharedTitleTimer);
+  const publishSeq = win._sharedTitlePublishSeq = (win._sharedTitlePublishSeq || 0) + 1;
   win._sharedTitleTimer = setTimeout(async () => {
     win._sharedTitleTimer = null;
     try {
@@ -4326,21 +4327,37 @@ function scheduleSharedTitlePublish(win) {
       // path/hash pushState title updates use the newly committed canonical revision.
       if (win._sharedPublishChain) await win._sharedPublishChain.catch(() => {});
       const wc = win.view?.webContents;
-      if (!wc || wc.isDestroyed?.()) return;
+      if (!wc || wc.isDestroyed?.() || win._sharedTitlePublishSeq !== publishSeq) return;
+      const navSeq = win._navSeq;
+      const docGen = win._iconDocGen || 0;
+      const scopeEpoch = getIconAccountScopeEpoch();
+      const sharedTabId = win.sharedTabId;
+      const sharedGeneration = Number(win.sharedGeneration || 0);
       const liveUrl = publicPageUrl(wc.getURL() || "");
       const url = resolveSharedTitlePublishUrl(win, liveUrl);
       const title = String(wc.getTitle() || "").trim();
       const revision = Number(win.sharedCanonicalRevision || 0);
       if (!revision || !url || !title || title === "about:blank") return;
+      const isCurrent = () => {
+        if (wc.isDestroyed?.()) return false;
+        if (win._sharedTitlePublishSeq !== publishSeq) return false;
+        if (win._navSeq !== navSeq || (win._iconDocGen || 0) !== docGen) return false;
+        if (getIconAccountScopeEpoch() !== scopeEpoch) return false;
+        if (win.sharedTabId !== sharedTabId || Number(win.sharedGeneration || 0) !== sharedGeneration) return false;
+        if (publicPageUrl(wc.getURL() || "") !== liveUrl) return false;
+        if (String(wc.getTitle() || "").trim() !== title) return false;
+        return true;
+      };
       const base = serverSync.baseUrl.replace(/\/+$/, "");
       const headers = { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` };
       const postTitle = (rev, targetUrl) => businessFetch(`${base}/api/cobrowser/shared_tabs/title`, {
         method: "POST", headers,
-        body: JSON.stringify({ shared_tab_id: win.sharedTabId, generation: win.sharedGeneration,
+        body: JSON.stringify({ shared_tab_id: sharedTabId, generation: sharedGeneration,
           canonical_revision: rev, url: targetUrl, title }), signal: AbortSignal.timeout(4000),
       });
       const res = await postTitle(revision, url);
       if (res && res.status === 409) {
+        if (!isCurrent()) return;
         // Reconcile once against authoritative server state in case another path
         // (address bar or peer) already advanced canonical_revision/canonical_url.
         // Never overwrite an older canonical_url with an unpublished local route's title.
@@ -4350,14 +4367,18 @@ function scheduleSharedTitlePublish(win) {
         const listed = await businessFetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(win.ownerConversationId || '')}`, {
           headers: { Authorization: `Bearer ${serverSync.token}` }, signal: AbortSignal.timeout(4000),
         });
+        if (!isCurrent()) return;
         const list = listed?.ok ? await listed.json().catch(() => null) : null;
-        const tab = Array.isArray(list?.shared_tabs) ? list.shared_tabs.find((x) => x?.shared_tab_id === win.sharedTabId) : null;
-        if (!tab || Number(tab.generation || 0) !== Number(win.sharedGeneration || 0)) return;
+        if (!isCurrent()) return;
+        const tab = Array.isArray(list?.shared_tabs) ? list.shared_tabs.find((x) => x?.shared_tab_id === sharedTabId) : null;
+        if (!tab || Number(tab.generation || 0) !== sharedGeneration) return;
         const serverRev = Number(tab.canonical_revision || 0);
         const serverUrl = publicPageUrl(tab.canonical_url || "");
-        if (serverRev >= revision && serverUrl) {
+        const localRev = Number(win.sharedCanonicalRevision || 0);
+        if (serverRev >= Math.max(revision, localRev) && serverUrl) {
           win.sharedCanonicalRevision = serverRev;
           win.sharedCanonicalUrl = serverUrl;
+          if (!isCurrent()) return;
           const retryUrl = resolveSharedTitlePublishUrl(win, liveUrl);
           if (retryUrl === serverUrl && (serverRev !== revision || retryUrl !== url)) {
             await postTitle(serverRev, retryUrl);
@@ -5496,6 +5517,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
     win._iconDocGen = (win._iconDocGen || 0) + 1;
+    win._sharedTitlePublishSeq = (win._sharedTitlePublishSeq || 0) + 1;
     win._redirectAlias = null;
     const startedUrl = publicPageUrl(d.url || '');
     win._pendingRedirectFromUrl = /^https?:$/i.test((() => { try { return new URL(startedUrl).protocol; } catch { return ''; } })())
@@ -9929,6 +9951,7 @@ async function runCommand(command, a, gkey, ctx) {
           w.faviconUrls = [];
           w._faviconRequest = (w._faviconRequest || 0) + 1;
           w._iconDocGen = (w._iconDocGen || 0) + 1;
+          w._sharedTitlePublishSeq = (w._sharedTitlePublishSeq || 0) + 1;
         }
         broadcastIconVariants('scope', { epoch: iconScope.epoch });
       }
