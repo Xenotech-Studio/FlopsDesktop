@@ -501,10 +501,11 @@ const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption
 const cobrowserProxy = require("./cobrowserProxy");
 const { failureDomain } = require("./cobrowserProxyFailures");
 const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
-const { rankedFavicons } = require("./tabFavicons");
+const { inspectFavicons } = require("./tabFavicons");
 const {
   iconAsset,
   rememberVariants,
+  markPageThemeScoped,
   invalidatePageIcons,
   setIconAccountScope,
   getIconAccountScope,
@@ -4784,12 +4785,20 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     iconCandidates: [],
     iconThemeCandidates: [],
     iconScheme: '',
-    // Immutable owner scope epoch bound when this WebContents was created:
-    // after account switch/logout, an old WebContents can never re-acquire
-    // icon eligibility for the new account even if it emits late favicon events.
+    // Account/document lifecycle for icon reporting:
+    // - _ownerIconScopeEpoch binds the currently committed top-level document.
+    // - Account switch/logout revokes the current document AND clears any
+    //   pending navigation so old pages or slow old navigations cannot acquire
+    //   the new account's epoch.
+    // - Only a brand-new top-level navigation initiated AND committed under the
+    //   new active account (_pendingNavScopeEpoch + _pendingNavSeq -> did-navigate)
+    //   re-authorizes the reused WebContents for that new document.
     _ownerIconScopeEpoch: getIconAccountScope() === 'signed-out' ? 0 : getIconAccountScopeEpoch(),
     _iconScopeEpoch: 0,
     _iconScopeRevoked: getIconAccountScope() === 'signed-out',
+    _pendingNavScopeEpoch: 0,
+    _pendingNavSeq: 0,
+    _faviconHasSchemeMedia: false,
     _iconDocGen: 0,
     passive: !!passive,
     _awaitingSharedClaim: !!suppressLegacySync,
@@ -4990,12 +4999,18 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       await new Promise(resolve => setTimeout(resolve, 40));
       if (wc.isDestroyed() || request !== win._faviconRequest || theme !== currentIconThemeEpoch()
           || win._iconScopeRevoked || win._ownerIconScopeEpoch !== scopeEpoch || scopeEpoch !== getIconAccountScopeEpoch()) return;
-      const ranked = await rankedFavicons(wc, urls);
+      const inspected = await inspectFavicons(wc, urls);
+      const ranked = inspected?.urls || [];
+      const hasSchemeMedia = Boolean(inspected?.hasSchemeMedia);
       if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest
           || theme !== currentIconThemeEpoch() || win._iconScopeRevoked
           || win._ownerIconScopeEpoch !== scopeEpoch || scopeEpoch !== getIconAccountScopeEpoch()) return;
       const prevKey = JSON.stringify([win._faviconPageUrl || '', win.faviconUrls || []]);
       win._iconScopeEpoch = scopeEpoch;
+      win._faviconHasSchemeMedia = Boolean(win._faviconHasSchemeMedia || hasSchemeMedia);
+      if (win._faviconHasSchemeMedia) {
+        markPageThemeScoped(pageUrl, nativeTheme.shouldUseDarkColors ? 'dark' : 'light', scopeEpoch);
+      }
       win._faviconEventUrls = ranked;
       reconcileTabIconCandidates();
       win._faviconPageUrl = pageUrl;
@@ -5026,6 +5041,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const themeUrls = [...new Set((Array.isArray(data.themeUrls) ? data.themeUrls : []).slice(0, 12).map(safeIconUrl).filter(Boolean))];
     const scheme = data.scheme === 'dark' ? 'dark' : 'light';
     if (scheme !== (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')) return;
+    if (data.hasSchemeMedia || themeUrls.length > 0) {
+      win._faviconHasSchemeMedia = true;
+      markPageThemeScoped(data.pageUrl, scheme, scopeEpoch);
+    }
     rememberVariants(data.pageUrl, urls, themeUrls, scheme, scopeEpoch);
     if (win._iconScopeEpoch === scopeEpoch
         && win._faviconPageUrl === data.pageUrl
@@ -5317,15 +5336,43 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     win.iconCandidates = [];
     win.iconThemeCandidates = [];
     win.iconScheme = '';
+    win._faviconHasSchemeMedia = false;
     reconcileTabIconCandidates();
     externalRequests.abort(win.id);
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
     win._iconDocGen = (win._iconDocGen || 0) + 1;
+    // Record the account epoch initiating this top-level navigation, but keep
+    // any revocation active until did-navigate commits the new document so late
+    // events from the old document cannot borrow the new account's epoch.
+    if (getIconAccountScope() !== 'signed-out') {
+      win._pendingNavScopeEpoch = getIconAccountScopeEpoch();
+      win._pendingNavSeq = win._navSeq;
+    } else {
+      win._pendingNavScopeEpoch = 0;
+      win._pendingNavSeq = 0;
+    }
     broadcastWindowConvs(id);
   });
   wc.on("did-navigate", (_e, navUrl) => {
     win._waitNavigating = false;
+    // Only a top-level document initiated AND committed under the current
+    // signed-in account re-authorizes a reused WebContents for icon reporting.
+    const u = String(navUrl || "");
+    const currentEpoch = getIconAccountScopeEpoch();
+    if (u && !u.startsWith("about:") && getIconAccountScope() !== 'signed-out'
+        && win._pendingNavSeq === win._navSeq
+        && win._pendingNavScopeEpoch === currentEpoch) {
+      win._iconScopeRevoked = false;
+      win._ownerIconScopeEpoch = currentEpoch;
+      win._iconScopeEpoch = 0;
+      win._pendingNavScopeEpoch = 0;
+      win._pendingNavSeq = 0;
+      win._iconDocGen = (win._iconDocGen || 0) + 1;
+    } else if (win._pendingNavSeq === win._navSeq) {
+      win._pendingNavScopeEpoch = 0;
+      win._pendingNavSeq = 0;
+    }
     // Once a top-level document commits, any unconsumed gesture budget from
     // the previous document (e.g. a sensitive callback skipped by the gate)
     // must not leak into automatic pushState/replaceState on the new page.
@@ -5334,7 +5381,6 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // synchronously; ordinary clicks already consumed it in will-navigate.
     void publishSharedCanonicalFromGesture(win, navUrl);
     clearSharedGestureBudget(win);
-    const u = String(navUrl || "");
     if (!u || u.startsWith("about:")) return; // about:blank 上没有页面脚本，无需注入
     if (win._newDocScriptsAt > 0 && win._lastNavStartAt >= win._newDocScriptsAt) return; // 注册在先，CDP 已覆盖
     void injectNewDocumentScriptsLate(win, u);
@@ -9624,14 +9670,19 @@ async function runCommand(command, a, gkey, ctx) {
         authenticated: !tokenCleared,
       });
       if (iconScope.changed) {
-        // Permanently revoke icon eligibility on all existing windows from the
-        // previous scope so an un-navigated old WebContents can never re-report
-        // favicons under the new account epoch.
+        // Revoke icon eligibility on currently loaded documents AND clear any
+        // in-flight navigation scope so neither an un-navigated old WebContents
+        // nor a slow navigation started under the old account can acquire the
+        // new account's epoch. A fresh top-level navigation started AND committed
+        // under the new account will re-authorize cleanly in did-navigate.
         restoreInfo.clear();
         for (const [, w] of windows) {
           w._iconScopeRevoked = true;
           w._ownerIconScopeEpoch = 0;
           w._iconScopeEpoch = 0;
+          w._pendingNavScopeEpoch = 0;
+          w._pendingNavSeq = 0;
+          w._faviconHasSchemeMedia = false;
           w._faviconEventUrls = [];
           w.iconCandidates = [];
           w.iconThemeCandidates = [];
@@ -10067,7 +10118,9 @@ function registerIpcHandlers(ipcMain) {
         }
         return true;
       };
-      return iconAsset({ ...payload, validateDoc });
+      const liveWin = getWindow(targetId);
+      const hintThemeScoped = Boolean(liveWin?._faviconHasSchemeMedia);
+      return iconAsset({ ...payload, themeScoped: hintThemeScoped, validateDoc });
     }
     return iconAsset(payload);
   });

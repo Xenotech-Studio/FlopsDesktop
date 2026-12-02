@@ -783,14 +783,15 @@ function createSiteIconCache({
 
   // Live variant URLs stay strictly in memory (never written in plaintext with
   // path/query to disk); variants.json stores only hashed keys + scheme timestamps.
-  function recordVariants({ pageUrl, urls = [], themeUrls = [], scheme = 'dark', scopeId } = {}) {
+  function recordVariants({ pageUrl, urls = [], themeUrls = [], scheme = 'dark', scopeId, recordFlagOnly = false } = {}) {
     const id = usableScope(scopeId);
     if (!id) return false;
     const identity = pageIdentity(pageUrl);
     if (!identity) return false;
     const normalizedScheme = scheme === 'dark' ? 'dark' : 'light';
-    const matching = [...new Set((themeUrls || []).map(stripFragmentUrl).filter(Boolean))].slice(0, 12);
-    if (matching.length > 0) markThemeScoped(pageUrl, { scopeId: id });
+    const matching = recordFlagOnly ? [] : [...new Set((themeUrls || []).map(stripFragmentUrl).filter(Boolean))].slice(0, 12);
+    const hasVariant = recordFlagOnly || matching.length > 0;
+    if (hasVariant) markThemeScoped(pageUrl, { scopeId: id });
     const mem = getVariantMem(id);
     const disk = loadVariantDisk(id);
     const ts = now();
@@ -798,20 +799,27 @@ function createSiteIconCache({
     for (const rawKey of [pageUrl, ...(urls || [])]) {
       const keyHash = variantKeyHash(rawKey);
       if (!keyHash) continue;
-      const prevMem = mem.get(keyHash) || {};
-      mem.set(keyHash, {
-        ...prevMem,
-        originHash: identity.originHash,
-        [normalizedScheme]: matching,
-        updatedAt: { ...(prevMem.updatedAt || {}), [normalizedScheme]: ts },
-      });
-      if (mem.size > maxVariants) mem.delete(mem.keys().next().value);
+      if (!recordFlagOnly) {
+        const prevMem = mem.get(keyHash) || {};
+        mem.set(keyHash, {
+          ...prevMem,
+          originHash: identity.originHash,
+          [normalizedScheme]: matching,
+          updatedAt: { ...(prevMem.updatedAt || {}), [normalizedScheme]: ts },
+        });
+        if (mem.size > maxVariants) mem.delete(mem.keys().next().value);
+      }
       const prevDisk = disk.records[keyHash] && typeof disk.records[keyHash] === 'object' ? disk.records[keyHash] : { schemes: {} };
       const schemes = { ...(prevDisk.schemes || {}) };
-      if (matching.length > 0) schemes[normalizedScheme] = ts;
-      else delete schemes[normalizedScheme];
+      if (hasVariant) schemes[normalizedScheme] = ts;
+      else if (!prevDisk.flagOnly) delete schemes[normalizedScheme];
       if (Object.keys(schemes).length > 0) {
-        disk.records[keyHash] = { originHash: identity.originHash, schemes, lastUsedAt: ts };
+        disk.records[keyHash] = {
+          originHash: identity.originHash,
+          schemes,
+          ...(recordFlagOnly || prevDisk.flagOnly ? { flagOnly: true } : {}),
+          lastUsedAt: ts,
+        };
         diskChanged = true;
       } else if (disk.records[keyHash]) {
         delete disk.records[keyHash];

@@ -105,17 +105,19 @@ if (process.isMainFrame) {
       const scheme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
       const candidates = siteIcons.filter(icon => !icon.media || matchMedia(icon.media).matches);
       const themeCandidates = [];
+      let hasSchemeMedia = siteIcons.some(icon => /prefers-color-scheme/i.test(icon.media || ''));
       const add = (src, rank, pixels, base) => { const url = httpUrl(src, base); if (url) candidates.push({ url, rank, pixels }); };
       const publish = () => {
         if (gen !== generation || location.href !== pageUrl) return;
         candidates.sort((a, b) => a.rank - b.rank || b.pixels - a.pixels);
-        ipcRenderer.send('browser:pageIcons', { pageUrl, urls: [...new Set(candidates.map(x => x.url))].slice(0, 12), scheme, themeUrls: themeCandidates.sort((a,b) => b.pixels-a.pixels).map(x => x.url) });
+        ipcRenderer.send('browser:pageIcons', { pageUrl, urls: [...new Set(candidates.map(x => x.url))].slice(0, 12), scheme, themeUrls: themeCandidates.sort((a,b) => b.pixels-a.pixels).map(x => x.url), hasSchemeMedia });
       };
       const manifestUrls = [...siteManifestUrls];
       document.querySelectorAll('link[rel][href]').forEach(link => {
         const rel = link.rel.toLowerCase().split(/\s+/);
         const pixels = size(link.getAttribute('sizes'));
         const media = link.getAttribute('media') || '';
+        if (rel.includes('icon') && /prefers-color-scheme/i.test(media)) hasSchemeMedia = true;
         if (media && !matchMedia(media).matches) return;
         if (rel.includes('icon') && media) {
           const url = httpUrl(link.href); if (url) themeCandidates.push({ url, pixels });

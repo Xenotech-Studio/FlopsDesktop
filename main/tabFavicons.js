@@ -2,7 +2,7 @@ const { canonicalDataIcon } = require('./iconDataUrl');
 
 // Electron supplies URLs, not dimensions. Decode using the page's session,
 // in an isolated world so website JS cannot replace Image or Promise.
-async function rankedFavicons(wc, urls) {
+async function inspectFavicons(wc, urls) {
   const candidates = [...new Set(urls.filter(url => {
     if (canonicalDataIcon(url)) return true;
     try { return ['https:', 'http:'].includes(new URL(url).protocol); } catch { return false; }
@@ -10,6 +10,9 @@ async function rankedFavicons(wc, urls) {
   return wc.executeJavaScriptInIsolatedWorld(998, [{ code: `
     (() => {
     const links = [...document.querySelectorAll('link[rel~="icon"][href]')];
+    // Detect prefers-color-scheme icon media immediately in the same isolated
+    // DOM read so themeScoped never races with preload's debounced pageIcons IPC.
+    const hasSchemeMedia = links.some(x => /prefers-color-scheme/i.test(x.media || ''));
     // Chromium already matched media and observes website JS href changes.
     // DOM is a fallback only, never a replacement for event candidates.
     const supplied = ${JSON.stringify(candidates)};
@@ -22,8 +25,14 @@ async function rankedFavicons(wc, urls) {
       image.onerror = () => finish(0); image.src = url;
     // A dimension timeout/CSP restriction is not evidence that Chromium's URL
     // is invalid. Keep undecoded candidates last; trusted UI owns final fallback.
-    }))).then(items => items.sort((a,b) => b.size-a.size).map(x => x.url));
+    }))).then(items => ({ urls: items.sort((a,b) => b.size-a.size).map(x => x.url), hasSchemeMedia }));
     })()
   ` }]);
 }
-module.exports = { rankedFavicons };
+
+async function rankedFavicons(wc, urls) {
+  const result = await inspectFavicons(wc, urls);
+  return result.urls;
+}
+
+module.exports = { rankedFavicons, inspectFavicons };

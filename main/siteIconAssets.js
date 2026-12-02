@@ -142,6 +142,21 @@ function safeInlineIcon(value) {
   return canonical;
 }
 
+function markPageThemeScoped(page, scheme = 'dark', expectedScopeEpoch) {
+  if (!safeIconUrl(page)) return;
+  if (lifecycle.scopeId === 'signed-out') return;
+  if (expectedScopeEpoch != null && Number(expectedScopeEpoch) !== lifecycle.scopeEpoch) return;
+  diskCache.markThemeScoped(page, { scopeId: lifecycle.scopeId });
+  diskCache.recordVariants({
+    pageUrl: page,
+    urls: [],
+    themeUrls: [],
+    scheme: scheme === 'dark' ? 'dark' : 'light',
+    scopeId: lifecycle.scopeId,
+    recordFlagOnly: true,
+  });
+}
+
 function rememberVariants(page, urls, themeUrls, scheme = 'dark', expectedScopeEpoch) {
   if (!safeIconUrl(page)) return;
   if (lifecycle.scopeId === 'signed-out') return;
@@ -256,6 +271,7 @@ async function iconAsset({
   purpose,
   cacheOnly,
   scopeEpoch,
+  themeScoped: hintThemeScoped,
   validateDoc,
 } = {}) {
   if (action === 'commit') return commitDecodedIcon(commitToken);
@@ -312,7 +328,7 @@ async function iconAsset({
     return { candidates: [], stale: true, epoch: lifecycle.scopeEpoch };
   }
 
-  const themeScoped = Boolean(variantInfo.hasAny);
+  const themeScoped = Boolean(hintThemeScoped || variantInfo.hasAny);
   const candidates = fetched.map(item => {
     if (purpose === 'tab' && safePage && item.data && lease.scopeId !== 'signed-out') {
       const parsed = parseDataUrlBytes(item.data, DEFAULT_MAX_ICON_BYTES, { validateRaster });
@@ -409,6 +425,7 @@ function clearAllPersistentIconCaches() {
 module.exports = {
   iconAsset,
   rememberVariants,
+  markPageThemeScoped,
   invalidatePageIcons,
   setIconAccountScope,
   getIconAccountScope,

@@ -127,12 +127,20 @@ async function worker() {
       return new Response('', { status: 404 });
     }
     metrics.pageHits += 1;
+    const pageDelayMs = Number(u.searchParams.get('delay') || 0);
+    if (pageDelayMs > 0) await wait(pageDelayMs);
     const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' };
     if (u.pathname === '/themed') {
       return new Response('<title>Themed</title><link rel="icon" media="(prefers-color-scheme: light)" href="/light-theme.svg"><link rel="icon" media="(prefers-color-scheme: dark)" href="/dark-theme.svg">', { status: 200, headers });
     }
     if (u.pathname === '/spa-a') {
       return new Response('<title>SPA A</title><link id="spa-icon" rel="icon" href="/race-slow-red.svg">', { status: 200, headers });
+    }
+    if (u.pathname === '/slow-from-a') {
+      return new Response('<title>Slow From A</title><link rel="icon" href="/race-slow-red.svg?slow-from-a=1">', { status: 200, headers });
+    }
+    if (u.pathname === '/b-reused-nav') {
+      return new Response('<title>B Reused Nav</title><link rel="icon" href="/race-fast-blue.svg?b-reused=1">', { status: 200, headers });
     }
     const name = u.pathname.slice(1) || 'index';
     return new Response(`<title>${name}</title><link rel="icon" href="/${name}.svg">`, { status: 200, headers });
@@ -423,6 +431,69 @@ async function worker() {
       );
       assert.equal(metrics.iconHits, hitsBeforeOldEmit, 'revoked old WebContents must trigger zero icon fetches under Account B');
       assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/xhs-red`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, [], 'Account B cache must stay empty after old WebContents emits');
+
+      // 6b2b. CRITICAL REGRESSION: Reused WebContents lifecycle across A→B switch!
+      //  (i)  Slow navigation started under Account A that commits AFTER switching to Account B
+      //       MUST stay revoked and NEVER pollute Account B.
+      //  (ii) Real preload/IPC navigation & reload initiated AND committed under Account B on
+      //       that SAME reused WebContents MUST safely re-authorize and restore icons for Account B!
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-a',
+        userId: 'acct-a',
+      });
+      const reusedTab = await cmd('tab.new', { url: `${FIXTURE_BASE}/xhs-red` });
+      await until(async () => (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id)?.faviconUrls?.length > 0);
+      // Start a slow navigation under Account A, then switch to Account B BEFORE it commits!
+      void cmd('navigate', { windowId: reusedTab.id, url: `${FIXTURE_BASE}/slow-from-a?delay=320` });
+      await wait(50);
+      await cmd('env.identify', {
+        executorId: 'mac-probe',
+        serverBaseUrl: FIXTURE_BASE,
+        accessToken: 'tok-acct-b',
+        userId: 'acct-b',
+      });
+      await until(() => webContents.getAllWebContents().some((w) => w.getURL().startsWith(`${FIXTURE_BASE}/slow-from-a`)));
+      await wait(250);
+      const afterSlowOldNav = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+      assert.deepEqual(afterSlowOldNav?.faviconUrls || [], [], 'slow Account A navigation committing under Account B must stay revoked');
+      assert.equal(afterSlowOldNav?.iconScopeEpoch || 0, 0);
+      assert.deepEqual((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/slow-from-a`, dark: true, purpose: 'tab', cacheOnly: true })).candidates, [], 'slow Account A navigation must not pollute Account B cache');
+
+      // Now Account B navigates that SAME reused WebContents via real preload IPC!
+      const bEpoch = assets.getIconAccountScopeEpoch();
+      await js(`window.flopsCore.browser.command('navigate', { windowId: ${JSON.stringify(reusedTab.id)}, url: ${JSON.stringify(`${FIXTURE_BASE}/b-reused-nav`)} }, 'icon-restore-probe')`);
+      let reusedStateB = null;
+      await until(async () => {
+        const st = await cmd('get_state');
+        const t = st.tabs.find((x) => x.id === reusedTab.id);
+        if (t && t.url === `${FIXTURE_BASE}/b-reused-nav` && t.iconScopeEpoch === bEpoch && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'))) {
+          reusedStateB = t;
+          return true;
+        }
+        return false;
+      });
+      // Render and commit Account B's icon on the reused tab!
+      await js(`window.probeSetRows(${JSON.stringify([
+        { id: 'reused-b', pageUrl: `${FIXTURE_BASE}/b-reused-nav`, urls: reusedStateB.faviconUrls, cacheOnly: false, scopeEpoch: reusedStateB.iconScopeEpoch, windowId: reusedTab.id, docSeq: reusedStateB.iconDocSeq },
+      ])}); void 0`);
+      await until(async () => {
+        const r = await readRows();
+        return r['reused-b']?.state === 'favicon' && r['reused-b']?.pixel?.[2] === 255;
+      });
+      assert.equal((await assets.iconAsset({ pageUrl: `${FIXTURE_BASE}/b-reused-nav`, dark: true, purpose: 'tab', cacheOnly: true })).candidates.length, 1, 'reused WebContents new top-level doc under Account B must persist icon under Account B');
+      // Reload that same reused tab under Account B and confirm icon remains authorized!
+      const reusedWc = webContents.getAllWebContents().find((w) => w.getURL() === `${FIXTURE_BASE}/b-reused-nav`);
+      assert.ok(reusedWc);
+      reusedWc.reload();
+      await until(async () => {
+        const t = (await cmd('get_state')).tabs.find((x) => x.id === reusedTab.id);
+        return t && t.iconScopeEpoch === bEpoch && t.faviconUrls?.some((u) => u.includes('/race-fast-blue.svg'));
+      });
+      // Clean up Account B's test entry on /b-reused-nav so later Account B isolation checks stay clean.
+      assets.clearPersistentIconCache({ scopeId: assets.getIconAccountScope() });
+      await cmd('window.reap', { windowId: reusedTab.id });
 
       // 6b3. CRITICAL REGRESSION: Same-document history.pushState route + candidate change!
       // Old route URL + old candidate IPC must be rejected (both with old docSeq AND with new docSeq),
