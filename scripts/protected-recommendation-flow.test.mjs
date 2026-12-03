@@ -286,6 +286,9 @@ function createTreeRenderer() {
     },
     tree: () => renderedTree,
     unmount() {
+      effectsPaused = true;
+      rootElement = null;
+      pendingEffects.length = 0;
       for (const inst of instances.values()) unmountInstance(inst);
       instances.clear();
       renderedTree = null;
@@ -1281,10 +1284,15 @@ test('Real mounted ChatConversationPanel: 3h resume replaces persistent model op
     await new Promise(r => setTimeout(r, 120));
     assert.deepEqual(recLabels(), ['4 小时过去了，我们之前在聊什么来着？']);
 
-    // 4. Subsequent cloud_background failure (cloud_tasks: null) resets inbox to UNKNOWN -> restores model options!
-    updateResumeInbox({ type: 'cloud_background', cloud_tasks: null, cloud_revision: '999' }, resumeAccount);
+    // 4. Subsequent cloud_background failure (cloud_tasks: null) transitions cloud to UNKNOWN -> restores model options!
+    updateResumeInbox({ type: 'cloud_background', cloud_tasks: null, cloud_revision: '1000000000000000999' }, resumeAccount);
     await new Promise(r => setTimeout(r, 90));
     assert.deepEqual(recLabels(), ['持久化模型建议A', '持久化模型建议B']);
+
+    // 5. Healthy cloud_background broadcast arrives on the SAME SSE connection -> evidence recovers and 3h resume returns!
+    updateResumeInbox({ type: 'cloud_background', cloud_tasks: {}, cloud_revision: '1000000000000001000' }, resumeAccount);
+    await new Promise(r => setTimeout(r, 120));
+    assert.deepEqual(recLabels(), ['4 小时过去了，我们之前在聊什么来着？']);
   } finally {
     panel.unmount();
     resetResumeInbox(null);

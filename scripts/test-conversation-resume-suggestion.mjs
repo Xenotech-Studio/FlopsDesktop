@@ -86,3 +86,42 @@ test("requires complete inbox evidence and invalidates only affected conversatio
   resetResumeInbox(account);
   assert.equal(evidence("two"), null);
 });
+
+test("cloud_background null transitions evidence to unknown and recovers on subsequent healthy cloud_background", () => {
+  const account = "account-cloud-recover";
+  const update = event => updateResumeInbox(event, account);
+  const evidence = id => resumeInboxEvidence(account, id);
+  resetResumeInbox(account);
+
+  // 1. Healthy idle snapshot -> evidence valid.
+  update({ type: "inbox_snapshot", running: {}, tasks: {}, cloud_tasks: {}, cloud_revision: "10" });
+  const initial = evidence("c1");
+  assert.ok(initial);
+
+  // 2. Transient cloud_background failure (cloud_tasks: null) -> unknown (null).
+  update({ type: "cloud_background", cloud_tasks: null, cloud_revision: "11" });
+  assert.equal(evidence("c1"), null);
+  assert.equal(evidence("c2"), null);
+
+  // 3. Executor task starts on c2 while cloud is unknown -> base deltas are STILL tracked!
+  update({ type: "task_status", conversation_id: "c2", task_id: "exec-1", status: "running" });
+  assert.equal(evidence("c2"), null);
+
+  // 4. Stale older healthy cloud_background revision is ignored; stays unknown.
+  update({ type: "cloud_background", cloud_tasks: {}, cloud_revision: "10" });
+  assert.equal(evidence("c1"), null);
+
+  // 5. Healthy newer cloud_background arrives on the SAME SSE connection -> c1 recovers, c2 stays busy!
+  update({ type: "cloud_background", cloud_tasks: {}, cloud_revision: "12" });
+  const recovered = evidence("c1");
+  assert.ok(recovered);
+  assert.notEqual(recovered, initial);
+  assert.equal(evidence("c2"), null);
+
+  // 6. Initial snapshot with cloud_tasks: null also recovers once healthy cloud_background arrives.
+  update({ type: "inbox_snapshot", running: {}, tasks: {}, cloud_tasks: null, cloud_revision: "20" });
+  assert.equal(evidence("c1"), null);
+  update({ type: "cloud_background", cloud_tasks: {}, cloud_revision: "21" });
+  assert.ok(evidence("c1"));
+  resetResumeInbox(null);
+});

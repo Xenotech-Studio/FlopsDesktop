@@ -7,7 +7,9 @@ let runs = {};
 let tasks = {};
 let versions = new Map();
 let unknown = new Set();
-let complete = false;
+let baseComplete = false;
+let cloudComplete = false;
+let cloudRevision = "";
 
 const publish = () => listeners.forEach(listener => listener());
 const recordChange = id => versions.set(id, (versions.get(id) || 0) + 1);
@@ -21,7 +23,9 @@ export function resetResumeInbox(scope = null) {
   tasks = {};
   versions = new Map();
   unknown = new Set();
-  complete = false;
+  baseComplete = false;
+  cloudComplete = false;
+  cloudRevision = "";
   publish();
 }
 
@@ -31,25 +35,30 @@ export function subscribeResumeInbox(listener) {
 }
 
 export function resumeInboxEvidence(scope, id) {
-  if (!complete || account !== scope || !id || unknown.has(id) || busy(id)) return null;
+  if (!baseComplete || !cloudComplete || account !== scope || !id || unknown.has(id) || busy(id)) return null;
   return `${generation}:${versions.get(id) || 0}`;
 }
 
 export function updateResumeInbox(event, scope) {
   if (!scope || account !== scope) return;
   if (event.type === "inbox_snapshot") {
-    // These are complete, sparse inventories. Older incomplete snapshots are unknown.
-    complete = isMap(event.running) && Object.values(event.running).every(value => typeof value === "boolean") &&
-      isMap(event.tasks) && Object.values(event.tasks).every(Array.isArray) && isMap(event.cloud_tasks);
+    // These are complete, sparse inventories. Older incomplete snapshots stay unknown
+    // until both base (running/tasks) and cloud_tasks inventories are confirmed healthy.
+    baseComplete = isMap(event.running) && Object.values(event.running).every(value => typeof value === "boolean") &&
+      isMap(event.tasks) && Object.values(event.tasks).every(Array.isArray);
+    cloudComplete = isMap(event.cloud_tasks);
+    cloudRevision = String(event.cloud_revision || "");
     generation += 1;
     versions = new Map();
     unknown = new Set();
-    runs = complete ? { ...event.running } : {};
-    tasks = complete ? reduceBackgroundTasks({}, event) : {};
+    runs = baseComplete ? { ...event.running } : {};
+    tasks = baseComplete
+      ? reduceBackgroundTasks({}, cloudComplete ? event : { ...event, cloud_tasks: {} })
+      : {};
     publish();
     return;
   }
-  if (!complete) return;
+  if (!baseComplete) return;
   const id = String(event.conversation_id ?? "").trim();
   if (event.type === "conversation_run" && id) {
     if (typeof event.running !== "boolean") unknown.add(id);
@@ -60,18 +69,31 @@ export function updateResumeInbox(event, scope) {
       (event.type === "reply_recommendations_changed" && event.protected === true)) && id) {
     recordChange(id);
     publish();
-  } else if (event.type === "cloud_background" || event.type === "task_status") {
-    if (event.type === "cloud_background" && !isMap(event.cloud_tasks)) {
-      resetResumeInbox(scope);
+  } else if (event.type === "cloud_background") {
+    const incoming = String(event.cloud_revision || "");
+    if (incoming < cloudRevision) return;
+    cloudRevision = incoming;
+    if (!isMap(event.cloud_tasks)) {
+      cloudComplete = false;
+      generation += 1;
+      publish();
       return;
     }
-    if (event.type === "task_status") {
-      if (!id) return;
-      if (!event.task_id || !["running", "exited", "killed", "success", "done", "failed", "cancelled", "error"].includes(event.status)) {
-        unknown.add(id);
-        publish();
-        return;
-      }
+    const previous = tasks;
+    tasks = reduceBackgroundTasks(previous, event);
+    const recovered = !cloudComplete;
+    cloudComplete = true;
+    if (recovered) generation += 1;
+    for (const cid of new Set([...Object.keys(previous), ...Object.keys(tasks)])) {
+      if (Boolean(previous[cid]) !== Boolean(tasks[cid])) recordChange(cid);
+    }
+    publish();
+  } else if (event.type === "task_status") {
+    if (!id) return;
+    if (!event.task_id || !["running", "exited", "killed", "success", "done", "failed", "cancelled", "error"].includes(event.status)) {
+      unknown.add(id);
+      publish();
+      return;
     }
     const previous = tasks;
     tasks = reduceBackgroundTasks(previous, event);
