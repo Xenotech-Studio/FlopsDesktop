@@ -183,7 +183,7 @@ class InstallCancelled(Exception):
 
 
 class InstallTimedOut(Exception):
-    """A managed installer step exhausted its time or transfer budget."""
+    """A managed installer connection or transfer stalled."""
 
 
 class InstallExecution:
@@ -200,34 +200,26 @@ class InstallExecution:
         if self.cancelled.is_set():
             raise InstallCancelled()
 
-    def run(self, argv, *, timeout, check=False, download_only=False, **kwargs):
+    def run(self, argv, *, check=False, download_only=False, **kwargs):
         self.checkpoint()
         posix = sys.platform != "win32"
         with subprocess.Popen(argv, start_new_session=posix, **kwargs) as proc:
             self.process_started = True
             if not download_only:
                 self.vendor_started = True
-            deadline = time.monotonic() + timeout
             try:
                 while True:
                     if posix:
                         self.checkpoint()
                     self._report_progress()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise InstallTimedOut()
                     try:
-                        code = proc.wait(timeout=min(0.2, remaining))
+                        code = proc.wait(timeout=0.2)
                         self._report_progress()
                         break
                     except subprocess.TimeoutExpired:
                         continue
-            except (InstallCancelled, InstallTimedOut):
-                if posix:
-                    self._stop_group(proc)
-                else:
-                    # On Windows only the timeout reaches here while still running.
-                    proc.kill()
+            except InstallCancelled:
+                self._stop_group(proc)
                 raise
         self.checkpoint()
         if self.transfer_timed_out:
@@ -298,9 +290,10 @@ def _curl_binary():
 
 
 def _curl_route(proxy):
+    # Bound connection setup and stalled transfers, not the duration of an active transfer.
     return ["--disable", "--proxy", proxy or "", "--noproxy", "" if proxy else "*",
             "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
-            "--speed-limit", "1024", "--speed-time", "30"]
+            "--speed-limit", "1", "--speed-time", "30"]
 
 
 def _configure_agy_downloads(source, proxy, phase_file):
@@ -312,14 +305,14 @@ def _configure_agy_downloads(source, proxy, phase_file):
     if source.count(staging) != 1:
         raise ValueError("AGY installer staging layout changed")
     source = source.replace(staging, f"STAGING_DIR={shlex.quote(str(phase_file.parent / 'staging'))}".encode())
-    for stage, limit, patterns, args in (
-        ("release_manifest", 45, (b'curl -fsSL "$1"', b'wget -q -O - "$1"'), '-- "$1"'),
-        ("release_payload", 300, (b'curl -fsSL -o "$dst" "$src"', b'wget -q -O "$dst" "$src"'),
+    for stage, patterns, args in (
+        ("release_manifest", (b'curl -fsSL "$1"', b'wget -q -O - "$1"'), '-- "$1"'),
+        ("release_payload", (b'curl -fsSL -o "$dst" "$src"', b'wget -q -O "$dst" "$src"'),
          '-o "$dst" -- "$src"'),
     ):
         status_path = shlex.quote(str(phase_file))
         command = (f"printf '%s' {stage} > {status_path}; "
-                   f"if {route} -fsSL --max-time {limit} {args}; then :; "
+                   f"if {route} -fsSL {args}; then :; "
                    'else rc=$?; if [ "$rc" -eq 28 ]; then '
                    f"printf '%s' {stage}_timeout > {status_path}; fi; " 'return "$rc"; fi')
         for marker in patterns:
@@ -343,9 +336,9 @@ def _download_installer(url, path, env, explicit_proxy, *, execution=None, direc
         if not curl:
             raise OSError("curl is required for managed installs")
         execution.run([curl, *_curl_route(None if direct else env["HTTPS_PROXY"]), "--fail",
-                       "--silent", "--show-error", "--location", "--max-time", "30",
+                       "--silent", "--show-error", "--location",
                        "--max-filesize", str(limit), "--output", str(path), "--", url],
-                      env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35, check=True, download_only=True)
+                      env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, download_only=True)
         with path.open("rb") as script:
             source = script.read(limit + 1)
     elif explicit_proxy:
@@ -361,9 +354,10 @@ def _download_installer(url, path, env, explicit_proxy, *, execution=None, direc
         # install, and --noproxy "" also overrides the client's bypass defaults.
         subprocess.run(
             [curl, "--disable", "--noproxy", "", "--fail", "--silent", "--show-error",
-             "--location", "--proto", "=https", "--proto-redir", "=https", "--max-time", "30",
+             "--location", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
+             "--speed-limit", "1", "--speed-time", "30",
              "--max-filesize", str(limit), "--output", str(path), "--", url],
-            env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35, check=True,
+            env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
         )
         with path.open("rb") as script:
             source = script.read(limit + 1)
@@ -478,11 +472,11 @@ def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: N
             runner = subprocess.run if execution is None else execution.run
             if execution is not None and agent_key == "agy" and not windows and update_executable is None:
                 execution.progress = (phase_file, phase)
-            return runner(argv, env=env, stdin=subprocess.DEVNULL, timeout=600,
+            return runner(argv, env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL if quiet else None,
                                   stderr=subprocess.DEVNULL if quiet else None).returncode
-        except (OSError, subprocess.TimeoutExpired):
-            _eprint(f"[install:{agent_key}] 无法启动安装脚本，或安装超时")
+        except OSError:
+            _eprint(f"[install:{agent_key}] 无法启动安装脚本")
             return 1
 
 

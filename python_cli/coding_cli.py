@@ -169,24 +169,76 @@ def _set_proxy(args):
     return 0
 
 
+class _InstallProgress:
+    def __init__(self, action, stream):
+        self.action = action
+        self.stream = stream
+        self.tty = stream.isatty()
+        self.started = time.monotonic()
+        self.last = None
+        self.width = 0
+
+    def show(self, job):
+        phase = job["phase"]
+        if phase not in ("queued", "downloading", "executing", "release_manifest",
+                         "release_payload", "saving_proxy"):
+            phase = "working"
+        route = job.get("route")
+        routing = f" via {route}" if route in ("bridge", "direct", "local proxy") else " (selecting proxy)"
+        status = f"{phase}{routing}"
+        if not self.tty:
+            if status != self.last:
+                print(f"[coding {self.action}] {status}", file=self.stream, flush=True)
+            self.last = status
+            return
+        self.last = status
+        self._draw()
+
+    def _draw(self):
+        elapsed = int(time.monotonic() - self.started)
+        hours, remainder = divmod(elapsed, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        message = f"{hours:02}:{minutes:02}:{seconds:02} [coding {self.action}] {self.last}"
+        try:
+            columns = os.get_terminal_size(self.stream.fileno()).columns
+        except (OSError, ValueError):
+            columns = 80
+        if columns <= 1:
+            columns = 80
+        # Carriage return and padding work on terminals without ANSI support.
+        max_width = columns - 1
+        message = message[:max_width]
+        self.stream.write("\r" + message.ljust(min(self.width, max_width)))
+        self.stream.flush()
+        self.width = len(message)
+
+    def finish(self):
+        if self.tty and self.last is not None:
+            self._draw()
+            self.stream.write("\n")
+            self.stream.flush()
+            self.last = None
+
+
 def _install(args):
     agent, action = args.agent, args.coding_command
     key = uuid.uuid4().hex
+    progress = _InstallProgress(action, sys.stderr)
     try:
         job = call("manage_install", agent_id=agent, action=action, setup_proxy=args.setup_proxy,
                    runtime_proxy=getattr(args, "proxy", None), idempotency_key=key)
-        phase = None
-        next_progress = 0.0
         while job["state"] == "running":
-            now = time.monotonic()
-            if job["phase"] != phase or now >= next_progress:
-                phase = job["phase"]
-                route = f" via {job['route']}" if job.get("route") else ""
-                print(f"[coding {action}] {phase}{route}", file=sys.stderr)
-                next_progress = now + 10
+            progress.show(job)
             time.sleep(0.5)
-            job = call("install_status", job_id=job["job_id"])
+            job_id = job["job_id"]
+            try:
+                job = call("install_status", job_id=job_id)
+            except (ControlError, OSError, ValueError) as exc:
+                raise ControlError("install_status_unavailable",
+                                   f"Lost status for Core job {job_id}. Its final state is unknown. "
+                                   "It may still be running. No cancellation was sent.") from exc
     except KeyboardInterrupt:
+        progress.finish()
         try:
             job = call("cancel_install", idempotency_key=key)
             if job["state"] == "running" and job.get("cancel_requested"):
@@ -207,6 +259,8 @@ def _install(args):
         except (ControlError, KeyboardInterrupt, OSError, ValueError):
             print("Core did not confirm cancellation. The installation may still be running.", file=sys.stderr)
         return 130
+    finally:
+        progress.finish()
     if job["state"] != "succeeded":
         raise ControlError(job.get("error") or "install_failed",
                            job.get("message") or "The official installer could not complete.")

@@ -653,7 +653,7 @@ class CodingAgents:
             note = (" The vendor may have left installation changes or detached processes."
                     if job["execution"].vendor_started else "")
             update(state="failed", phase="complete", error="install_timeout",
-                   message=f"The installer timed out during {stage} via {job['route']}. "
+                   message=f"A network connection or transfer timed out during {stage} via {job['route']}. "
                            f"Check reachability before retrying. No alternate route was attempted.{note}")
         except AgentConfigError as exc:
             update(state="failed", phase="complete", error=exc.code, message=str(exc))

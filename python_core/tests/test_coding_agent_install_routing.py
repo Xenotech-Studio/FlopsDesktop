@@ -348,7 +348,7 @@ def test_agy_updates_with_native_command_after_proxy_preflight(monkeypatch, plat
 
 @pytest.mark.skipif(sys.platform == "win32", reason="official Unix AGY shell download layout")
 @pytest.mark.parametrize("proxy", ("http://127.0.0.1:7890", None))
-def test_agy_managed_download_pins_route_and_bounds_both_stages(monkeypatch, tmp_path, proxy):
+def test_agy_managed_download_pins_route_without_transfer_deadline(monkeypatch, tmp_path, proxy):
     curl = tmp_path / "curl shim"
     args_path = tmp_path / "args"
     curl.write_text('#!/bin/sh\nprintf "<%s>" "$@" >> "$FIXTURE_ARGS"\nprintf "\\n" >> "$FIXTURE_ARGS"\n')
@@ -376,11 +376,13 @@ fi
     phases = []
     execution = installer.InstallExecution()
     execution.progress = (phase_file, phases.append)
-    assert execution.run(["/bin/sh", str(script)], timeout=5).returncode == 0
+    assert execution.run(["/bin/sh", str(script)]).returncode == 0
     first, second = args_path.read_text().splitlines()
     route = "<--proxy><http://127.0.0.1:7890><--noproxy><>" if proxy else "<--proxy><><--noproxy><*>"
     assert route in first and route in second
-    assert "<--max-time><45>" in first and "<--max-time><300>" in second
+    for args in (first, second):
+        assert "<--max-time>" not in args
+        assert "<--connect-timeout><15>" in args and "<--speed-limit><1>" in args
     assert first.startswith("<--disable>") and second.startswith("<--disable>")
     assert "<--proto-redir><=https>" in second
     assert phases[-1] == "release_payload"
@@ -407,5 +409,29 @@ def test_unreviewed_agy_script_refused_even_if_known_fragments_remain(monkeypatc
 def test_managed_download_timeout_classifies_curl_exit_code():
     execution = installer.InstallExecution()
     with pytest.raises(installer.InstallTimedOut):
-        execution.run([sys.executable, "-c", "raise SystemExit(28)"], timeout=3, check=True, download_only=True)
+        execution.run([sys.executable, "-c", "raise SystemExit(28)"], check=True, download_only=True)
     assert not execution.vendor_started
+
+
+def test_install_step_can_outlive_old_deadline(monkeypatch):
+    clock = [0]
+
+    class LongRunningStep:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def wait(self, *, timeout):
+            assert timeout == 0.2
+            clock[0] += 350
+            if clock[0] < 1050:
+                raise installer.subprocess.TimeoutExpired("fixture", timeout)
+            return 0
+
+    monkeypatch.setattr(installer.subprocess, "Popen", lambda *args, **kwargs: LongRunningStep())
+    monkeypatch.setattr(installer, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    execution = installer.InstallExecution()
+    assert execution.run(["fixture"]).returncode == 0
+    assert execution.vendor_started and clock[0] == 1050

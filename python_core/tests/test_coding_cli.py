@@ -1,6 +1,7 @@
 """Exercise the public CLI over the real, isolated Core control transport."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -84,6 +85,97 @@ def test_managed_install_legacy_validation_hint(core, monkeypatch, capsys, actio
     assert request["action"] == action and request["setup_proxy"] == setup
     assert request["runtime_proxy"] is None
     assert not service._jobs
+
+
+@pytest.mark.parametrize("outcome", ("success", "failure", "lost", "interrupt"))
+@pytest.mark.parametrize("tty", (True, False))
+@pytest.mark.parametrize("action", ("install", "update"))
+def test_install_progress_and_cleanup(monkeypatch, capsys, tty, outcome, action):
+    class ProgressStream(io.StringIO):
+        def isatty(self):
+            return tty
+
+    stream = ProgressStream()
+    clock = [0]
+    monkeypatch.setattr(coding_cli, "sys", SimpleNamespace(**{**vars(sys), "stderr": stream}))
+
+    def sleep(_):
+        clock[0] += 301
+        if clock[0] == 903 and outcome == "interrupt":
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(coding_cli, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+
+    def call(operation, **kwargs):
+        if operation == "manage_install" or clock[0] < 602:
+            return dict(job_id="fixture-job", state="running", phase="downloading", route="bridge")
+        if operation == "cancel_install":
+            return dict(job_id="fixture-job", state="cancelled", cancel_verified=False)
+        if clock[0] == 602:
+            return dict(job_id="fixture-job", state="running", phase="executing", route="bridge")
+        if outcome == "lost":
+            raise ControlError("control_unavailable", "private transport details")
+        if outcome == "failure":
+            return dict(state="failed", error="install_failed", message="Fixture install failed.")
+        return dict(state="succeeded")
+
+    monkeypatch.setattr(coding_cli, "call", call)
+    assert cli(action, "codex") == {"success": 0, "failure": 1, "lost": 1, "interrupt": 130}[outcome]
+    progress = stream.getvalue()
+    assert "executing via bridge" in progress
+    if tty:
+        assert "\r" in progress and "00:15:03" in progress
+        first_line = progress.split("\n", 1)[0]
+        assert first_line.count("downloading via bridge") == 2
+        assert first_line.endswith("executing via bridge")
+    else:
+        assert "\r" not in progress and "\x1b" not in progress
+        assert progress.count("downloading via bridge") == 1
+        assert progress.count("executing via bridge") == 1
+    if outcome == "interrupt":
+        assert "state: cancel_unconfirmed" in progress
+    elif outcome == "lost":
+        assert "fixture-job" in progress and "may still be running" in progress
+        assert "private transport details" not in progress
+    elif outcome == "failure":
+        assert "Fixture install failed." in progress
+    else:
+        assert ("Installed" if action == "install" else "Updated") + " codex." in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal fixture")
+def test_install_progress_on_real_pty(core, monkeypatch):
+    import pty
+    import select
+
+    _, _, home = core
+    installed = Event()
+    monkeypatch.setitem(coding_agents.PROBES, "codex", (installed.is_set, lambda: "fake-codex" if installed.is_set() else None))
+
+    def vendor(agent, proxy, *, phase, **kwargs):
+        phase("executing")
+        time.sleep(1.2)
+        installed.set()
+        return 0
+
+    monkeypatch.setattr(coding_agents, "_run_install", vendor)
+    master, slave = pty.openpty()
+    output = bytearray()
+    try:
+        result = subprocess.run([*CLI, "install", "codex", "--setup-proxy", "direct", "--proxy", "direct"],
+                                stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
+                                env={**os.environ, "PYTHONPATH": str(Path(coding_cli.__file__).resolve().parents[1])},
+                                cwd=home, timeout=10)
+        assert result.returncode == 0
+        while select.select([master], [], [], 0.1)[0]:
+            output.extend(os.read(master, 8192))
+    finally:
+        os.close(master)
+        os.close(slave)
+    progress, success = output.split(b"\n", 1)
+    assert progress.count(b"\r") >= 3
+    assert b"[coding install] executing via direct" in progress
+    assert b"Installed codex." in success
 
 
 def test_proxy_saved_config_round_trip_and_racing_revision(core, capsys):
@@ -611,7 +703,7 @@ def test_ctrl_c_reports_only_verified_install_outcomes(core, monkeypatch, capsys
             argv = [sys.executable, "-c", runner, sys.executable, "-c", child]
         else:
             argv = [sys.executable, "-c", child]
-        execution.run([*argv, str(marker), str(released), str(detached_finished)], timeout=12)
+        execution.run([*argv, str(marker), str(released), str(detached_finished)])
         return 0
 
     monkeypatch.setattr(coding_agents, "_run_install", vendor)
