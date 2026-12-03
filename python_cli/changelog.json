@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.67",
+    "date": "2026-12-03",
+    "changes": [
+      "flops coding 支持 Agent 列表、详情、运行代理配置、安装和更新。",
+      "flops update 成为 Flops 自更新的首选命令，旧 upgrade 仍可用。"
+    ]
+  },
+  {
     "version": "0.1.66",
     "date": "2026-12-02",
     "changes": [
