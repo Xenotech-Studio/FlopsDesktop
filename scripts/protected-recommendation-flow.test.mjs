@@ -9,6 +9,7 @@ import vm from 'node:vm';
 import {
   buildTabRecommendationSelection,
   finishDictationBeforeRecommendationSend,
+  isEditableRecommendationPreview,
   resolveComposerProtectedAdoption,
   resolveRecommendationMatch,
   selectActiveRecommendations,
@@ -16,7 +17,9 @@ import {
 } from '../src/lib/replyRecommendationsState.js';
 import { watchProtectedReplies } from '../src/lib/watchProtectedReplies.js';
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../src/utils/inputPresentation.mjs';
-import { isRunAlreadyActiveError } from '../src/utils/activeRunFollow.js';
+import { chatStreamRunId, classifyActiveRun, isRunAlreadyActiveError } from '../src/utils/activeRunFollow.js';
+import { composerInterjectionKeyAction } from '../src/utils/composerInterjectionShortcut.mjs';
+import { createComposerDraft, isComposerDraftEmpty, restoreComposerDraft } from '../src/utils/composerDraft.js';
 
 const require = createRequire(import.meta.url);
 const babel = require('@babel/core');
@@ -87,8 +90,10 @@ function createTreeRenderer() {
 
   let isFlushing = false;
   let needsRerender = false;
+  let effectsPaused = false;
 
   function flushEffects() {
+    if (effectsPaused) return;
     let guard = 0;
     while (pendingEffects.length) {
       if (++guard > 200) throw new Error('Effect flush loop exceeded 200 iterations');
@@ -264,6 +269,10 @@ function createTreeRenderer() {
       rootElement = el;
       return rerender();
     },
+    setEffectsPaused(paused) {
+      effectsPaused = Boolean(paused);
+      if (!effectsPaused) rerender();
+    },
     tree: () => renderedTree,
     unmount() {
       for (const inst of instances.values()) unmountInstance(inst);
@@ -371,8 +380,10 @@ function mountRealChatConversationPanel({
     return { Provider };
   };
   let latestMessages = [];
+  let latestMessageListProps = null;
   const ChatConversationMessagesStub = props => {
     latestMessages = props.messages || [];
+    latestMessageListProps = props;
     return renderer.hooks.h('div', { 'data-testid': 'messages' });
   };
   const passthroughComp = ({ children }) => ({ tag: 'div', props: {}, children: children || [] });
@@ -454,6 +465,9 @@ function mountRealChatConversationPanel({
 
   const streamCalls = [];
   const enqueueCalls = [];
+  const injectCalls = [];
+  const draftWrites = [];
+  const errors = [];
   const protectedReplyCalls = [];
 
   const { importNames } = stripImportsAndExports('src/components/ChatConversationPanel.jsx');
@@ -525,6 +539,7 @@ function mountRealChatConversationPanel({
     DesktopChatComposerPill: DesktopChatComposerPillStub,
     buildTabRecommendationSelection,
     finishDictationBeforeRecommendationSend,
+    isEditableRecommendationPreview,
     resolveComposerProtectedAdoption,
     resolveRecommendationMatch,
     selectActiveRecommendations,
@@ -532,7 +547,15 @@ function mountRealChatConversationPanel({
     startInputPresentation,
     projectInputPresentation,
     reconcilePendingPresentation,
+    chatStreamRunId,
+    classifyActiveRun,
     isRunAlreadyActiveError,
+    composerInterjectionKeyAction,
+    WIDGET_ECHO_EVENT: 'flops:widget-echo',
+    WIDGET_ECHO_ACK_EVENT: 'flops:widget-echo-ack',
+    WIDGET_ECHO_MAX_TEXT: 4000,
+    WIDGET_ECHO_QUEUE_SOFT_MAX: 8,
+    formatWidgetEcho: (_title, text) => text,
     prependConversationResumeSuggestion: (resumeText, options) => {
       if (!resumeText) return options;
       if (!options?.length) return [resumeText];
@@ -563,9 +586,9 @@ function mountRealChatConversationPanel({
     getReadyAttachmentsForSend: () => EMPTY_ARR,
     getQueueableImageAttachments: () => EMPTY_ARR,
     buildChatOutboundMessage: text => text,
-    isComposerDraftEmpty: () => true,
-    createComposerDraft: () => STUB_EMPTY_OBJ,
-    restoreComposerDraft: () => STUB_EMPTY_OBJ,
+    isComposerDraftEmpty,
+    createComposerDraft,
+    restoreComposerDraft,
     readChatLayoutMap: () => STUB_EMPTY_OBJ,
     normalizeCowriterLayoutFromSaved: () => null,
     normalizeCocoderLayout: () => null,
@@ -605,6 +628,8 @@ function mountRealChatConversationPanel({
 
   const ChatConversationPanel = compileModule('src/components/ChatConversationPanel.jsx', panelScope);
 
+  let activeChatV2RunId = null;
+  let holdNextGetConversation = null;
   const serverMessages = [
     { role: 'user', content: 'hi', _msg_id: 'm0' },
     { role: 'assistant', content: 'hello', _msg_id: 'm1', run_id: 'run-panel-1' },
@@ -617,21 +642,36 @@ function mountRealChatConversationPanel({
       return snapshotResponder(req);
     },
     enqueueSendQueue: async payload => {
-      enqueueCalls.push(structuredClone(payload));
-      return enqueueResponder ? enqueueResponder(payload) : { ok: true, id: payload.client_msg_id };
+      const id = payload.client_msg_id || `q-${enqueueCalls.length + 1}`;
+      enqueueCalls.push({ ...JSON.parse(JSON.stringify(payload)), id });
+      return enqueueResponder ? enqueueResponder(payload) : { ok: true, id };
     },
-    getConversation: async () => ({
-      conversation: {
-        id: 'conv-panel-1',
-        encrypted: false,
-        bound_agent_id: 'agent-enc',
-        messages: [...serverMessages],
-      },
-    }),
+    injectSendQueueItem: async payload => {
+      injectCalls.push(JSON.parse(JSON.stringify(payload)));
+      return { ok: true };
+    },
+    getConversation: async () => {
+      if (holdNextGetConversation) {
+        const waiter = holdNextGetConversation;
+        holdNextGetConversation = null;
+        await waiter;
+      }
+      return {
+        conversation: {
+          id: 'conv-panel-1',
+          encrypted: false,
+          bound_agent_id: 'agent-enc',
+          ...(activeChatV2RunId ? { active_chat_v2_run_id: activeChatV2RunId } : {}),
+          messages: [...serverMessages],
+        },
+      };
+    },
     getSendQueue: async () => ({ protocol: 2, items: [] }),
-    loadComposerDraft: async () => null,
-    saveComposerDraft: async () => ({ ok: true }),
-    deleteComposerDraft: async () => ({ ok: true }),
+    getComposerDraft: async () => null,
+    setComposerDraft: async (cid, draft, ts) => {
+      draftWrites.push({ cid, draft: draft ? JSON.parse(JSON.stringify(draft)) : null, ts });
+      return { ok: true };
+    },
     getManualCompactionStatus: async () => ({}),
   };
 
@@ -648,7 +688,7 @@ function mountRealChatConversationPanel({
     getServerBaseUrl: () => 'https://srv',
     getAuthHeaders: () => ({ Authorization: 'Bearer tok' }),
     boundAgentId: 'agent-enc',
-    onError: noop,
+    onError: msg => { if (msg) errors.push(String(msg)); },
     onStreamingChange: noop,
     onConversationMetaUpdate: noop,
     disableLeftPane: true,
@@ -660,10 +700,16 @@ function mountRealChatConversationPanel({
     renderer,
     composerHandle,
     serverMessages,
+    setActiveChatV2RunId: rid => { activeChatV2RunId = rid; },
+    holdNextGetConversation: promise => { holdNextGetConversation = promise; },
     getComposerProps: () => latestComposerProps,
+    getMessageListProps: () => latestMessageListProps,
     getMessages: () => latestMessages,
     streamCalls,
     enqueueCalls,
+    injectCalls,
+    draftWrites,
+    errors,
     protectedReplyCalls,
     rerenderProps: patch => renderer.update(renderer.hooks.h(ChatConversationPanel, { ...baseProps, ...patch })),
     unmount: () => renderer.unmount(),
@@ -928,7 +974,7 @@ test('Real mounted ChatConversationPanel: click sends adoption scope + stops dic
     assert.equal(panel.streamCalls[6].init.initialPayload.message, '继续');
     assert.equal('protected_recommendation_adoption' in panel.streamCalls[6].init.initialPayload, false);
 
-    // 9. CRITICAL REGRESSION: loading + unedited Tab preview NEVER calls enqueueSendQueue (clears preview instead)!
+    // 9. CRITICAL REGRESSION: REAL loading=true verification (both normal transition AND same-tick Enter / Alt+Enter race!)
     env.doc.visibilityState = 'visible';
     const scope7 = { ...scope, source_run_id: 'run-panel-7', source_message_id: 'm7' };
     currentSnapshot = {
@@ -938,31 +984,209 @@ test('Real mounted ChatConversationPanel: click sends adoption scope + stops dic
     };
     env.doc.dispatchEvent({ type: 'visibilitychange' });
     await new Promise(r => setTimeout(r, 90));
+
+    // 9A. Normal loading transition via real WIDGET_ECHO_EVENT (with valid nonce):
+    //     assert loading===true BEFORE inspecting, streamCalls only grew by the widget trigger, enqueueCalls===0.
     panel.getComposerProps().onComposerKeyDown({ key: 'Tab', preventDefault: () => {} });
     assert.equal(panel.composerHandle.getText(), '加载中绝不入队');
-    // Start a run via widget-echo override while unedited Tab preview sits in composer, then submit while loading=true:
-    let releaseBg;
+    assert.equal(panel.getComposerProps().loading, false);
+    const streamsBefore9A = panel.streamCalls.length;
+    let releaseBg1;
     nextStreamHandler = async (init, onEvent) => {
       onEvent({ type: 'input_accepted', protocol: 2, receipt: { client_msg_id: init.initialPayload.client_msg_id } });
-      await new Promise(r => { releaseBg = r; });
-      recordServerTurn(init, onEvent, 'done');
-      onEvent({ content: 'done', done: true });
+      await new Promise(r => { releaseBg1 = r; });
+      recordServerTurn(init, onEvent, 'bg1 done');
+      onEvent({ content: 'bg1 done', done: true });
     };
     env.win.dispatchEvent(new CustomEvent('flops:widget-echo', {
-      detail: { conversationId: 'conv-panel-1', text: 'widget trigger' },
+      detail: { conversationId: 'conv-panel-1', nonce: 'nonce-9a', text: 'widget trigger 9a' },
     }));
-    panel.getComposerProps().onSubmit();
-    await new Promise(r => setTimeout(r, 20));
-    assert.equal(panel.enqueueCalls.length, 0);
+    assert.equal(panel.getComposerProps().loading, true);
+    assert.equal(panel.streamCalls.length, streamsBefore9A + 1);
+    assert.equal(panel.streamCalls.at(-1).init.initialPayload.message, 'widget trigger 9a');
     assert.equal(panel.composerHandle.getText(), '');
-    // Conversely, ordinary typed text while loading=true MUST still queue normally via enqueueSendQueue!
+    assert.equal(panel.enqueueCalls.length, 0);
+
+    // 9B. While loading===true, ordinary typed text MUST queue via Enter (enqueueSendQueue)
+    //     and inject via Ctrl+Enter/Alt+Enter (enqueueSendQueue + injectSendQueueItem)!
     panel.composerHandle.setPlainText('运行中我手打的普通排队消息');
+    assert.equal(panel.getComposerProps().loading, true);
     panel.getComposerProps().onSubmit();
     await new Promise(r => setTimeout(r, 20));
+    assert.equal(panel.streamCalls.length, streamsBefore9A + 1); // no new direct stream
     assert.equal(panel.enqueueCalls.length, 1);
     assert.equal(panel.enqueueCalls[0].message, '运行中我手打的普通排队消息');
-    releaseBg?.();
+
+    panel.composerHandle.setPlainText('运行中立刻穿插消息');
+    assert.equal(panel.getComposerProps().loading, true);
+    panel.getComposerProps().onComposerKeyDown({
+      key: 'Enter',
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      preventDefault: () => {},
+    });
     await new Promise(r => setTimeout(r, 20));
+    assert.equal(panel.enqueueCalls.length, 2);
+    assert.equal(panel.enqueueCalls[1].message, '运行中立刻穿插消息');
+    assert.equal(panel.injectCalls.length, 1);
+    assert.equal(panel.injectCalls[0].itemId, panel.enqueueCalls[1].id);
+    releaseBg1();
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(panel.getComposerProps().loading, false);
+
+    // 9C. EXACT SAME-TICK RACE: user clicks Continue (requestContinueAgent -> synchronous setLoading(true) BEFORE
+    //     React's deferred unlink useEffect runs) while unedited Tab preview is STILL in composer:
+    //     BOTH Enter (streamingEnqueue) AND Ctrl+Enter (enqueueAndInject) MUST refuse to queue/inject,
+    //     clear the preview, emit explicit onError feedback, and add 0 extra streams!
+    for (const [mode, triggerAction] of [
+      ['enter', () => panel.getComposerProps().onSubmit()],
+      ['inject', () => panel.getComposerProps().onComposerKeyDown({
+        key: 'Enter', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, preventDefault: () => {},
+      })],
+    ]) {
+      const scopeRace = { ...scope, source_run_id: `run-panel-race-${mode}`, source_message_id: `mr-${mode}` };
+      currentSnapshot = {
+        eligible: true,
+        offer: { scope: scopeRace, options_id: scopeRace.source_run_id, expires_at: Date.now() / 1000 + 300, options: ['同帧竞态预览'] },
+        messages: [],
+      };
+      emitReplyUpdate();
+      await new Promise(r => setTimeout(r, 90));
+      panel.getComposerProps().onComposerKeyDown({ key: 'Tab', preventDefault: () => {} });
+      assert.equal(panel.composerHandle.getText(), '同帧竞态预览');
+      assert.equal(panel.getComposerProps().loading, false);
+
+      let releaseRace;
+      nextStreamHandler = async (_init, onEvent) => {
+        await new Promise(r => { releaseRace = r; });
+        onEvent({ content: 'continued done', done: true });
+      };
+      const enqBefore = panel.enqueueCalls.length;
+      const injBefore = panel.injectCalls.length;
+      const errBefore = panel.errors.length;
+      // Pause deferred useEffect flush across synchronous setLoading(true) (matching React's render-before-effect window).
+      panel.renderer.setEffectsPaused(true);
+      panel.getMessageListProps().requestContinueAgent();
+
+      // Prove REAL live state BEFORE submitting: loading IS true AND unedited preview IS still in composer!
+      assert.equal(panel.getComposerProps().loading, true, `Expected loading=true before ${mode}`);
+      assert.equal(panel.composerHandle.getText(), '同帧竞态预览', `Expected preview text before ${mode}`);
+      const streamsAfterContinue = panel.streamCalls.length;
+
+      triggerAction();
+      await new Promise(r => setTimeout(r, 10));
+      assert.equal(panel.streamCalls.length, streamsAfterContinue, `${mode} must not start a direct stream`);
+      assert.equal(panel.enqueueCalls.length, enqBefore, `${mode} must not enqueue unedited protected preview`);
+      assert.equal(panel.injectCalls.length, injBefore, `${mode} must not inject unedited protected preview`);
+      assert.equal(panel.composerHandle.getText(), '');
+      assert.equal(panel.errors.length, errBefore + 1, `${mode} must show explicit feedback instead of silent clear`);
+      assert.match(panel.errors.at(-1), /受保护推荐已失效/);
+
+      panel.renderer.setEffectsPaused(false);
+      releaseRace();
+      await new Promise(r => setTimeout(r, 40));
+      assert.equal(panel.getComposerProps().loading, false);
+    }
+
+    // 10. CRITICAL REGRESSION: Tab -> Edit -> Edit back to original recommendation text -> Escape / Tab MUST NOT clear user text!
+    //     And normal unedited Tab -> Escape / Tab cycling STILL works!
+    const scope10 = { ...scope, source_run_id: 'run-panel-10', source_message_id: 'm10' };
+    currentSnapshot = {
+      eligible: true,
+      offer: { scope: scope10, options_id: 'run-panel-10', expires_at: Date.now() / 1000 + 300, options: ['帮我核对配置', '继续'] },
+      messages: [],
+    };
+    emitReplyUpdate();
+    await new Promise(r => setTimeout(r, 90));
+
+    // 10A. Normal unedited Tab -> Tab -> Tab clears on wrap, and unedited Tab -> Escape clears preview.
+    panel.getComposerProps().onComposerKeyDown({ key: 'Tab', preventDefault: () => {} });
+    assert.equal(panel.composerHandle.getText(), '帮我核对配置');
+    panel.getComposerProps().onComposerKeyDown({ key: 'Tab', preventDefault: () => {} });
+    assert.equal(panel.composerHandle.getText(), '继续');
+    panel.getComposerProps().onComposerKeyDown({ key: 'Tab', preventDefault: () => {} });
+    assert.equal(panel.composerHandle.getText(), '');
+
+    panel.getComposerProps().onComposerKeyDown({ key: 'Tab', preventDefault: () => {} });
+    assert.equal(panel.composerHandle.getText(), '帮我核对配置');
+    let escPreventedUnedited = false;
+    panel.getComposerProps().onComposerKeyDown({
+      key: 'Escape', preventDefault: () => { escPreventedUnedited = true; }, stopPropagation: () => {},
+    });
+    assert.equal(escPreventedUnedited, true);
+    assert.equal(panel.composerHandle.getText(), '');
+
+    // 10B. Tab -> Edit -> Edit BACK to '帮我核对配置' (or '继续') -> Escape & Tab MUST NEVER wipe or overwrite!
+    panel.getComposerProps().onComposerKeyDown({ key: 'Tab', preventDefault: () => {} });
+    assert.equal(panel.composerHandle.getText(), '帮我核对配置');
+    panel.composerHandle.setPlainText('帮我核对配置1');
+    panel.composerHandle.setPlainText('帮我核对配置'); // reverted to exact option text!
+
+    let escPreventedEditedBack = false;
+    panel.getComposerProps().onComposerKeyDown({
+      key: 'Escape', preventDefault: () => { escPreventedEditedBack = true; }, stopPropagation: () => {},
+    });
+    assert.equal(escPreventedEditedBack, false);
+    assert.equal(panel.composerHandle.getText(), '帮我核对配置');
+
+    let tabPreventedEditedBack = false;
+    panel.getComposerProps().onComposerKeyDown({
+      key: 'Tab', preventDefault: () => { tabPreventedEditedBack = true; },
+    });
+    assert.equal(tabPreventedEditedBack, false);
+    assert.equal(panel.composerHandle.getText(), '帮我核对配置');
+
+    // Same for last option '继续' (previously Tab wrap cleared it!):
+    panel.composerHandle.setPlainText('继续');
+    let tabPreventedLast = false;
+    panel.getComposerProps().onComposerKeyDown({
+      key: 'Tab', preventDefault: () => { tabPreventedLast = true; },
+    });
+    assert.equal(tabPreventedLast, false);
+    assert.equal(panel.composerHandle.getText(), '继续');
+
+    // Submit edited-back text -> sends WITHOUT protected_recommendation_adoption!
+    nextStreamHandler = async (init, onEvent) => {
+      onEvent({ type: 'input_accepted', protocol: 2, receipt: { client_msg_id: init.initialPayload.client_msg_id } });
+      recordServerTurn(init, onEvent, 'edited-back ok');
+      onEvent({ content: 'edited-back ok', done: true });
+    };
+    const streamsBefore10B = panel.streamCalls.length;
+    panel.getComposerProps().onSubmit();
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(panel.streamCalls.length, streamsBefore10B + 1);
+    assert.equal(panel.streamCalls.at(-1).init.initialPayload.message, '继续');
+    assert.equal('protected_recommendation_adoption' in panel.streamCalls.at(-1).init.initialPayload, false);
+
+    // 11. CRITICAL REGRESSION: Draft saving is suppressed ONLY for unedited protected Tab preview,
+    //     and IMMEDIATELY resumes saving to setComposerDraft once the user edits the text!
+    const scope11 = { ...scope, source_run_id: 'run-panel-11', source_message_id: 'm11' };
+    currentSnapshot = {
+      eligible: true,
+      offer: { scope: scope11, options_id: 'run-panel-11', expires_at: Date.now() / 1000 + 300, options: ['机密预览不落草稿'] },
+      messages: [],
+    };
+    emitReplyUpdate();
+    await new Promise(r => setTimeout(r, 90));
+    const draftsBeforeTab = panel.draftWrites.length;
+    panel.getComposerProps().onComposerKeyDown({ key: 'Tab', preventDefault: () => {} });
+    assert.equal(panel.composerHandle.getText(), '机密预览不落草稿');
+    await new Promise(r => setTimeout(r, 650));
+    // Unedited protected preview MUST NOT be persisted to disk draft!
+    assert.equal(
+      panel.draftWrites.slice(draftsBeforeTab).some(w => JSON.stringify(w.draft).includes('机密预览不落草稿')),
+      false,
+    );
+
+    // Now user edits the text -> draft saving MUST resume and persist the user's edited draft!
+    panel.composerHandle.setPlainText('机密预览不落草稿，但我改成了自己的草稿');
+    await new Promise(r => setTimeout(r, 650));
+    assert.equal(
+      panel.draftWrites.slice(draftsBeforeTab).some(w => JSON.stringify(w.draft).includes('但我改成了自己的草稿')),
+      true,
+    );
   } finally {
     panel.unmount();
     env.restore();

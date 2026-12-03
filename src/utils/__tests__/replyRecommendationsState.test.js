@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildTabRecommendationSelection,
   finishDictationBeforeRecommendationSend,
+  isEditableRecommendationPreview,
   resolveComposerProtectedAdoption,
   resolveRecommendationMatch,
   selectActiveRecommendations,
@@ -117,11 +118,14 @@ test("typed or voice-dictated text matching a protected option never clears user
   assert.deepEqual(matched, {
     key: "protected-key-1",
     text: "继续",
-    keepVolatileOnEdit: true,
+    isTabPreview: false,
+    keepVolatileOnEdit: false,
     clearOnRevoke: false,
   });
-  // Even if offer is revoked or expires, user's own typed/dictated text is never wiped.
+  // Even if offer is revoked/expires or Escape/Tab is pressed, user's own typed/dictated/edited-back text is never wiped.
+  assert.equal(isEditableRecommendationPreview({ linked: matched, composerText: "继续" }), false);
   assert.equal(shouldClearUnadoptedPreviewOnUnlink({ linked: matched, composerText: "继续" }), false);
+  assert.equal(resolveComposerProtectedAdoption({ linked: matched, composerText: "继续" }), null);
 
   // Dismissed recommendation cannot re-match (prevents double-send race).
   assert.equal(
@@ -156,16 +160,25 @@ test("Tab-selected protected preview stays volatile, carries adoption scope, and
   assert.deepEqual(tabSelection, {
     key: "protected-key-1",
     text: "帮我核对配置",
-    keepVolatileOnEdit: true,
+    isTabPreview: true,
+    keepVolatileOnEdit: false,
     clearOnRevoke: true,
     adoption,
   });
-  // Unedited Tab preview clears immediately on hide/disconnect/revocation/expiry.
+  // Unedited Tab preview clears immediately on hide/disconnect/revocation/expiry or Escape.
+  assert.equal(
+    isEditableRecommendationPreview({ linked: tabSelection, composerText: "帮我核对配置" }),
+    true,
+  );
   assert.equal(
     shouldClearUnadoptedPreviewOnUnlink({ linked: tabSelection, composerText: "帮我核对配置" }),
     true,
   );
   // Once user edits the text, it is user-authored: must not be wiped AND drops stale adoption scope.
+  assert.equal(
+    isEditableRecommendationPreview({ linked: tabSelection, composerText: "帮我核对配置并运行测试" }),
+    false,
+  );
   assert.equal(
     shouldClearUnadoptedPreviewOnUnlink({ linked: tabSelection, composerText: "帮我核对配置并运行测试" }),
     false,
@@ -179,7 +192,7 @@ test("Tab-selected protected preview stays volatile, carries adoption scope, and
     null,
   );
 
-  // Local resume suggestion does not set clearOnRevoke or adoption as a protected server offer.
+  // Local resume suggestion is a Tab preview but does not set clearOnRevoke or adoption as a protected server offer.
   const resumeTabSelection = buildTabRecommendationSelection({
     option: "3 小时过去了，我们之前在聊什么来着？",
     resumeText: "3 小时过去了，我们之前在聊什么来着？",
@@ -189,8 +202,9 @@ test("Tab-selected protected preview stays volatile, carries adoption scope, and
     isProtected: true,
     adoption,
   });
+  assert.equal(resumeTabSelection.isTabPreview, true);
   assert.equal(resumeTabSelection.clearOnRevoke, false);
-  assert.equal(resumeTabSelection.keepVolatileOnEdit, true);
+  assert.equal(resumeTabSelection.keepVolatileOnEdit, false);
   assert.equal(resumeTabSelection.adoption, null);
 });
 

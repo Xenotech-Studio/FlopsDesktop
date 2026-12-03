@@ -74,11 +74,13 @@ export function resolveRecommendationMatch({
   const key = isResume ? resumeKey : recommendationKey;
   if (!key || dismissedKey === key) return null;
   if (isResume ? !isResumeCurrent?.(text) : expiresAt * 1000 <= now) return null;
-  // Typed or dictated text that happens to equal an option must never be wiped on revoke/expiry.
+  // Typed, dictated, or edited-back text that happens to equal an option is user-authored:
+  // never mark as a Tab preview, never wipe on Escape/Tab/revoke/expiry, and never block draft save.
   return {
     key,
     text,
-    keepVolatileOnEdit: Boolean(isResume || encrypted || isProtected),
+    isTabPreview: false,
+    keepVolatileOnEdit: false,
     clearOnRevoke: false,
   };
 }
@@ -97,15 +99,21 @@ export function buildTabRecommendationSelection({
   return {
     key,
     text: option,
-    keepVolatileOnEdit: Boolean(isResume || encrypted || isProtected),
+    isTabPreview: true,
+    // Once the user edits away from the unedited preview, normal draft saving resumes immediately.
+    keepVolatileOnEdit: false,
     // Only unadopted Tab-populated protected previews should clear on hide/disconnect/revocation.
     clearOnRevoke: Boolean(!isResume && isProtected),
     adoption: !isResume && isProtected ? (adoption || null) : null,
   };
 }
 
+export function isEditableRecommendationPreview({ linked, composerText }) {
+  return Boolean(linked?.isTabPreview && composerText === linked.text);
+}
+
 export function shouldClearUnadoptedPreviewOnUnlink({ linked, composerText }) {
-  return Boolean(linked?.clearOnRevoke && composerText === linked.text);
+  return Boolean(linked?.isTabPreview && linked?.clearOnRevoke && composerText === linked.text);
 }
 
 /**

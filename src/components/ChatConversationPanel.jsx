@@ -55,6 +55,7 @@ import { useReplyRecommendations } from "../lib/useReplyRecommendations.js";
 import {
   buildTabRecommendationSelection,
   finishDictationBeforeRecommendationSend,
+  isEditableRecommendationPreview,
   resolveComposerProtectedAdoption,
   resolveRecommendationMatch,
   selectActiveRecommendations,
@@ -1327,28 +1328,33 @@ function ChatConversationPanel({
           linkedRecommendationRef.current = null;
           setSelectedRecommendation(null);
         }
+        protectedRecommendationDraftRef.current = false;
       } else if (isPlain && !isComposing) {
-        const matched = resolveOrdinaryRecommendationMatch(snap.text);
-        if (matched) {
-          if (!linked || linked.key !== matched.key || linked.text !== matched.text) {
-            protectedRecommendationDraftRef.current = true;
-            linkedRecommendationRef.current = matched;
-            setSelectedRecommendation(matched);
+        if (isEditableRecommendationPreview({ linked, composerText: snap.text })) {
+          // Still holding the exact unedited Tab preview; keep preview linkage and draft volatility.
+        } else {
+          const matched = resolveOrdinaryRecommendationMatch(snap.text);
+          if (matched) {
+            // User-typed or edited-back text matching an option is user-authored, never a volatile preview.
+            protectedRecommendationDraftRef.current = false;
+            if (!linked || linked.isTabPreview || linked.key !== matched.key || linked.text !== matched.text) {
+              linkedRecommendationRef.current = matched;
+              setSelectedRecommendation(matched);
+            }
+          } else if (linked) {
+            linkedRecommendationRef.current = null;
+            setSelectedRecommendation(null);
+            protectedRecommendationDraftRef.current = false;
           }
-        } else if (linked) {
-          linkedRecommendationRef.current = null;
-          setSelectedRecommendation(null);
-          if (!linked.keepVolatileOnEdit) protectedRecommendationDraftRef.current = false;
         }
       } else if (linked) {
         linkedRecommendationRef.current = null;
         setSelectedRecommendation(null);
-        if (!linked.keepVolatileOnEdit && !snap.isEmpty) protectedRecommendationDraftRef.current = false;
+        protectedRecommendationDraftRef.current = false;
       }
       const volatileDraft = protectedRecommendationDraftRef.current;
       const wasEmpty = composerWasEmptyForDraftRef.current;
       composerWasEmptyForDraftRef.current = snap.isEmpty;
-      if (snap.isEmpty) protectedRecommendationDraftRef.current = false;
       if (!volatileDraft && !(snap.isEmpty && wasEmpty)) scheduleComposerDraft();
       const { isEmpty } = snap;
       const hasPendingRefs = snap.pendingRefCount > 0;
@@ -6307,7 +6313,7 @@ function ChatConversationPanel({
     encrypted: Boolean(activeRecommendations?.encrypted),
     isProtected: Boolean(activeRecommendations?.isProtected),
   };
-  const selectedOption = selectedRecommendation &&
+  const selectedOption = selectedRecommendation?.isTabPreview &&
     (selectedRecommendation.key === recommendationKey || selectedRecommendation.key === resumeKey) &&
     candidateOrdinaryOptions?.includes(selectedRecommendation.text)
     ? selectedRecommendation.text : null;
@@ -6322,9 +6328,9 @@ function ChatConversationPanel({
       if (linked && (loading || !canUseReplyRecommendations)) {
         const shouldClear = shouldClearUnadoptedPreviewOnUnlink({ linked, composerText: composer.getText() });
         linkedRecommendationRef.current = null;
+        protectedRecommendationDraftRef.current = false;
         setSelectedRecommendation(null);
         if (shouldClear) {
-          protectedRecommendationDraftRef.current = false;
           composer.clear();
         }
       }
@@ -6334,6 +6340,7 @@ function ChatConversationPanel({
     if (!isPlain || composer.isComposing?.()) {
       if (linked) {
         linkedRecommendationRef.current = null;
+        protectedRecommendationDraftRef.current = false;
         setSelectedRecommendation(null);
       }
       return;
@@ -6341,19 +6348,17 @@ function ChatConversationPanel({
     const matched = resolveOrdinaryRecommendationMatch(composer.getText());
     if (matched) {
       if (!linked || linked.key !== matched.key || linked.text !== matched.text) {
-        protectedRecommendationDraftRef.current = true;
         linkedRecommendationRef.current = matched;
+        protectedRecommendationDraftRef.current = false;
         setSelectedRecommendation(matched);
       }
     } else if (linked) {
       const shouldClear = shouldClearUnadoptedPreviewOnUnlink({ linked, composerText: composer.getText() });
       linkedRecommendationRef.current = null;
+      protectedRecommendationDraftRef.current = false;
       setSelectedRecommendation(null);
       if (shouldClear) {
-        protectedRecommendationDraftRef.current = false;
         composer.clear();
-      } else if (!linked.keepVolatileOnEdit) {
-        protectedRecommendationDraftRef.current = false;
       }
     }
   }, [
@@ -6376,7 +6381,7 @@ function ChatConversationPanel({
       bootLoadingRef.current || panelIdRef.current !== panelId ||
       agentSwitchBusyRef.current || scrollComposingRef.current || !composer || composer.hasPendingRefs() ||
       pendingAttachmentsForDraftRef.current.length ||
-      (!composer.isEmpty() && !(linked?.key === selectedRecommendation?.key && composer.getText() === linked?.text))) return false;
+      (!composer.isEmpty() && !(isEditableRecommendationPreview({ linked, composerText: composer.getText() }) && linked?.key === selectedRecommendation?.key))) return false;
     const protectedAdoption = !isResume && activeRecommendations?.isProtected
       ? (activeRecommendations.adoption || null)
       : null;
@@ -6389,16 +6394,17 @@ function ChatConversationPanel({
       });
       dismissedRecommendationRef.current = key;
       linkedRecommendationRef.current = null;
+      protectedRecommendationDraftRef.current = false;
       setSelectedRecommendation(null);
       composer.focus();
       void handleSendMessageRef.current?.(undefined, {
         overrideText: option,
-        clearRecommendationDraft: Boolean(linked),
+        clearRecommendationDraft: Boolean(linked?.isTabPreview),
         protectedRecommendationAdoption: protectedAdoption,
       });
       return true;
     }
-    protectedRecommendationDraftRef.current = true;
+    protectedRecommendationDraftRef.current = Boolean(!isResume && (activeRecommendations?.encrypted || activeRecommendations?.isProtected));
     const selection = buildTabRecommendationSelection({
       option,
       resumeText,
@@ -7510,6 +7516,7 @@ function ChatConversationPanel({
         setSelectedRecommendation(null);
         setProtectedOfferState(null);
         composerRef.current?.clear?.();
+        onError?.("当前有回复正在生成，原受保护推荐已失效，请重新输入或等待本轮结束。");
         return;
       }
       // 图片能随消息一起入队 → 与普通发送同款上传门槛：还在传/传失败时先拦住，
@@ -7556,6 +7563,13 @@ function ChatConversationPanel({
           })
         : null) ||
       null;
+    const clearUneditedPreviewOnOverride = Boolean(
+      hasOverride &&
+      shouldClearUnadoptedPreviewOnUnlink({
+        linked: linkedRecommendationRef.current,
+        composerText: composerRef.current?.getText() || "",
+      }),
+    );
     if (linkedRecommendationRef.current) {
       dismissedRecommendationRef.current = linkedRecommendationRef.current.key;
       linkedRecommendationRef.current = null;
@@ -7575,7 +7589,10 @@ function ChatConversationPanel({
       conversationId: panelId, direct: true, thinkingStrength: sendThinkingStrength, historyLength: override?.historyLength ?? messages.length,
       protectedRecommendationAdoption: protectedAdoption,
       clearComposer: () => {
-        if (!hasOverride || override.clearRecommendationDraft) composerRef.current?.clear();
+        if (!hasOverride || override.clearRecommendationDraft || clearUneditedPreviewOnOverride) {
+          protectedRecommendationDraftRef.current = false;
+          composerRef.current?.clear();
+        }
         if (!hasOverride) {
           refDataByKeyRef.current = new Map();
           clearPendingAttachments();
@@ -8258,6 +8275,7 @@ function ChatConversationPanel({
       setSelectedRecommendation(null);
       setProtectedOfferState(null);
       composerRef.current?.clear?.();
+      onError?.("当前有回复正在生成，原受保护推荐已失效，请重新输入或等待本轮结束。");
       return;
     }
     const editorText = isOverride ? overrideText : rawComposerText.trim();
@@ -8388,7 +8406,22 @@ function ChatConversationPanel({
   const enqueueAndInject = useCallback(async () => {
     const id = String(panelId || "").trim();
     if (!id || !coreApi?.enqueueSendQueue || !coreApi?.injectSendQueueItem) return;
-    const editorText = (composerRef.current?.getText() || "").trim();
+    const rawComposerText = composerRef.current?.getText() || "";
+    if (
+      shouldClearUnadoptedPreviewOnUnlink({
+        linked: linkedRecommendationRef.current,
+        composerText: rawComposerText,
+      })
+    ) {
+      linkedRecommendationRef.current = null;
+      protectedRecommendationDraftRef.current = false;
+      setSelectedRecommendation(null);
+      setProtectedOfferState(null);
+      composerRef.current?.clear?.();
+      onError?.("当前有回复正在生成，原受保护推荐已失效，请重新输入或等待本轮结束。");
+      return;
+    }
+    const editorText = rawComposerText.trim();
     if (composerRef.current?.hasPendingRefs?.()) return;
     const editorRefKeys = composerRef.current?.getRefKeys() || [];
     const refsSnapshot = editorRefKeys
@@ -8446,8 +8479,9 @@ function ChatConversationPanel({
     (e) => {
       if (e.key === "Escape" && !e.defaultPrevented) {
         const linked = linkedRecommendationRef.current;
-        if (linked && composerRef.current?.getText() === linked.text) {
+        if (isEditableRecommendationPreview({ linked, composerText: composerRef.current?.getText() })) {
           linkedRecommendationRef.current = null;
+          protectedRecommendationDraftRef.current = false;
           setSelectedRecommendation(null);
           composerRef.current.clear();
           e.preventDefault();
@@ -8457,13 +8491,22 @@ function ChatConversationPanel({
       }
       if (e.key === "Tab" && !e.defaultPrevented && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey &&
           !e.nativeEvent?.isComposing && !loading) {
-        if (ordinaryOptions?.length) {
+        const composer = composerRef.current;
+        const canCyclePreview = Boolean(
+          composer &&
+          (composer.isEmpty() || isEditableRecommendationPreview({
+            linked: linkedRecommendationRef.current,
+            composerText: composer.getText(),
+          })),
+        );
+        if (ordinaryOptions?.length && canCyclePreview) {
           const currentIndex = selectedOption === null ? -1 : ordinaryOptions.indexOf(selectedOption);
           if (currentIndex === ordinaryOptions.length - 1) {
             linkedRecommendationRef.current = null;
+            protectedRecommendationDraftRef.current = false;
             setSelectedRecommendation(null);
-            composerRef.current?.clear();
-            composerRef.current?.focus();
+            composer.clear();
+            composer.focus();
             e.preventDefault();
             return;
           }
