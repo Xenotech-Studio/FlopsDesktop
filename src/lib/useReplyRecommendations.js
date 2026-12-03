@@ -2,12 +2,19 @@ import { useEffect, useState } from 'react';
 import { hasReplyUpdateEvents } from './streamInbox.js';
 
 const pollDelays = [40, 700, 1800, 3000];
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function isUnexpired(result) {
+  if (!result) return false;
+  if (result.persistent === true || result.expires_at == null) return true;
+  return Number.isFinite(result.expires_at) && result.expires_at * 1000 > Date.now();
+}
 
 function matchesReply(result, conversationId, assistantMessageId, runId) {
   return Boolean(result && result.conversation_id === conversationId &&
     (!assistantMessageId || result.assistant_msg_id === assistantMessageId) &&
     (!runId || result.run_id === runId) &&
-    result.expires_at * 1000 > Date.now());
+    isUnexpired(result));
 }
 
 export function useReplyRecommendations({
@@ -55,7 +62,22 @@ export function useReplyRecommendations({
           return;
         }
         setEntry({ result, refreshKey, load });
-        timer = setTimeout(() => setEntry(null), result.expires_at * 1000 - Date.now());
+        if (result.persistent !== true && Number.isFinite(result.expires_at)) {
+          const deadlineMs = result.expires_at * 1000;
+          const scheduleExpiry = () => {
+            const remaining = deadlineMs - Date.now();
+            if (remaining <= 0) {
+              setEntry(null);
+              return;
+            }
+            timer = setTimeout(() => {
+              if (sequence !== generation) return;
+              if (Date.now() >= deadlineMs) setEntry(null);
+              else scheduleExpiry();
+            }, Math.min(MAX_TIMEOUT_MS, remaining));
+          };
+          scheduleExpiry();
+        }
       };
       schedule();
     };

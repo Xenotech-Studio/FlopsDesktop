@@ -35,7 +35,7 @@ def test_protected_snapshot_opens_in_one_rpc_without_meta_and_fails_closed_on_ke
                "bound_agent_id": scope["agent_id"], "agent_binding_revision": "binding",
                "agent_profile": {"encrypted": True, "agent_id": scope["agent_id"], "k_agent_blob": "fixture",
                                  "key_revision": "revision"}}
-    offer = {"scope": scope, "options_id": "run", "expires_at": 9999999999,
+    offer = {"scope": scope, "options_id": "run", "expires_at": None, "persistent": True,
              "ciphertext": sealed("options", "run", ["Continue"])}
     history = [{"scope": scope, "purpose": "assistant-result", "turn_id": "turn",
                 "ciphertext": sealed("assistant-result", "turn", {"text": "Synthetic reply"})}]
@@ -45,6 +45,8 @@ def test_protected_snapshot_opens_in_one_rpc_without_meta_and_fails_closed_on_ke
 
     found = service.protected_reply(payload)
     assert found["offer"]["options"] == ["Continue"]
+    assert found["offer"]["persistent"] is True
+    assert found["offer"]["expires_at"] is None
     assert found["messages"] == [{"turn_id": "turn", "role": "assistant", "text": "Synthetic reply"}]
     assert request.call_count == 1 and request.call_args.kwargs["path"].endswith("/protected-replies/snapshot")
     service.client_remote.get_conversation_meta.assert_not_called()

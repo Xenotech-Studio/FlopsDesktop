@@ -64,7 +64,7 @@ import {
 import { useLocalDictation } from "../lib/localDictationStore.jsx";
 import { resumeInboxEvidence, subscribeResumeInbox } from "../lib/conversationResumeInbox.js";
 import {
-  conversationResumeSuggestion, latestConversationInstant, prependConversationResumeSuggestion,
+  conversationResumeSuggestion, latestConversationInstant, resolveReplySuggestionOptions,
 } from "../lib/conversationResumeSuggestion.js";
 import { marketIdOf, modelSupportsVision } from "../utils/models.js";
 import ChatSkeleton from "./ChatSkeleton.jsx";
@@ -6444,7 +6444,7 @@ function ChatConversationPanel({
   const modelOptions = recommendationKey && dismissedRecommendationRef.current !== recommendationKey
     ? activeRecommendations.options : null;
   const candidateOrdinaryOptions = !loading && canUseReplyRecommendations
-    ? prependConversationResumeSuggestion(resumeText, modelOptions) : null;
+    ? resolveReplySuggestionOptions(resumeText, modelOptions) : null;
   recommendationMatchContextRef.current = {
     options: candidateOrdinaryOptions,
     resumeText,
@@ -6518,7 +6518,7 @@ function ChatConversationPanel({
     const key = isResume ? resumeKey : recommendationKey;
     // Draft IPC controls persistence, while the live editor decides whether a suggestion can replace its contents.
     if (!ordinaryOptions?.includes(option) || dismissedRecommendationRef.current === key ||
-      (isResume ? !isResumeCurrent(option) : !activeRecommendations || activeRecommendations.expiresAt * 1000 <= Date.now()) ||
+      (isResume ? !isResumeCurrent(option) : !activeRecommendations || (Number.isFinite(activeRecommendations.expiresAt) && activeRecommendations.expiresAt * 1000 <= Date.now())) ||
       !isActiveRef.current || loadingRef.current ||
       bootLoadingRef.current || panelIdRef.current !== panelId ||
       agentSwitchBusyRef.current || scrollComposingRef.current || !composer || composer.hasPendingRefs() ||

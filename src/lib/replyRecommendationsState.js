@@ -28,7 +28,10 @@ export function selectActiveRecommendations({
         replyRecommendations.message_version,
       ]),
       options: replyRecommendations.options,
-      expiresAt: replyRecommendations.expires_at,
+      expiresAt:
+        replyRecommendations.persistent || replyRecommendations.expires_at == null
+          ? Number.POSITIVE_INFINITY
+          : replyRecommendations.expires_at,
       encrypted: Boolean(replyRecommendations.encrypted),
       isProtected: false,
     };
@@ -40,12 +43,15 @@ export function selectActiveRecommendations({
       : null;
   if (
     offer?.options?.length &&
-    (!offer.expires_at || offer.expires_at * 1000 > now)
+    (!offer.expires_at || offer.persistent === true || offer.expires_at * 1000 > now)
   ) {
     return {
       key: JSON.stringify([resumeAccount, panelId, offer.options_id, offer.scope]),
       options: offer.options,
-      expiresAt: offer.expires_at ?? Number.POSITIVE_INFINITY,
+      expiresAt:
+        offer.persistent || offer.expires_at == null
+          ? Number.POSITIVE_INFINITY
+          : offer.expires_at,
       encrypted: true,
       isProtected: true,
       adoption: offer.scope && offer.options_id
@@ -73,7 +79,7 @@ export function resolveRecommendationMatch({
   const isResume = text === resumeText;
   const key = isResume ? resumeKey : recommendationKey;
   if (!key || dismissedKey === key) return null;
-  if (isResume ? !isResumeCurrent?.(text) : expiresAt * 1000 <= now) return null;
+  if (isResume ? !isResumeCurrent?.(text) : Number.isFinite(expiresAt) && expiresAt * 1000 <= now) return null;
   // Typed, dictated, or edited-back text that happens to equal an option is user-authored:
   // never mark as a Tab preview, never wipe on Escape/Tab/revoke/expiry, and never block draft save.
   return {

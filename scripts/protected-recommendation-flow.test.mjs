@@ -556,6 +556,7 @@ function mountRealChatConversationPanel({
     WIDGET_ECHO_MAX_TEXT: 4000,
     WIDGET_ECHO_QUEUE_SOFT_MAX: 8,
     formatWidgetEcho: (_title, text) => text,
+    resolveReplySuggestionOptions: (resumeText, options) => (resumeText ? [resumeText] : options),
     prependConversationResumeSuggestion: (resumeText, options) => {
       if (!resumeText) return options;
       if (!options?.length) return [resumeText];

@@ -3795,7 +3795,9 @@ class RuntimeService:
                 options = opened(offer, "options", offer["options_id"], meta) if isinstance(offer, dict) and offer.get("scope") else None
                 return {"legacy": legacy, "messages": messages,
                         "offer": {"scope": offer["scope"], "options_id": offer["options_id"],
-                                  "expires_at": offer.get("expires_at"), "options": options} if options else None}
+                                  "expires_at": offer.get("expires_at"),
+                                  **({"persistent": True} if offer.get("persistent") is True else {}),
+                                  "options": options} if options else None}
             if operation == "options":
                 if not isinstance(offer, dict) or not offer.get("scope"):
                     return {}

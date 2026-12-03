@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  conversationResumeSuggestion, latestConversationInstant, prependConversationResumeSuggestion,
+  conversationResumeSuggestion, latestConversationInstant,
+  prependConversationResumeSuggestion, resolveReplySuggestionOptions,
 } from "../src/lib/conversationResumeSuggestion.js";
 import { resetResumeInbox, resumeInboxEvidence, updateResumeInbox } from "../src/lib/conversationResumeInbox.js";
 
@@ -29,6 +30,21 @@ test("uses the latest conversation turn, excluding tool and task rows and retain
   assert.equal(latestConversationInstant([user]), now - hour);
   assert.equal(latestConversationInstant([user, { role: "assistant" }]), null);
   assert.equal(latestConversationInstant([user, { role: "assistant", created_at: "invalid" }]), null);
+});
+
+test("replaces model options with the 3-hour resume suggestion only when resumeText is active", () => {
+  const options = ["进展如何", "桌面客户端怎么更新？"];
+  assert.deepEqual(
+    resolveReplySuggestionOptions("3 小时过去了，我们之前在聊什么来着？", options),
+    ["3 小时过去了，我们之前在聊什么来着？"],
+  );
+  assert.deepEqual(
+    resolveReplySuggestionOptions("3 小时过去了，我们之前在聊什么来着？", null),
+    ["3 小时过去了，我们之前在聊什么来着？"],
+  );
+  // When resumeText is null (<3h, running tasks, or unknown background-task status), keep model options intact.
+  assert.strictEqual(resolveReplySuggestionOptions(null, options), options);
+  assert.deepEqual(options, ["进展如何", "桌面客户端怎么更新？"]);
 });
 
 test("prioritizes one local suggestion without mutating or duplicating model options", () => {

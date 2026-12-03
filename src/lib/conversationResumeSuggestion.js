@@ -29,6 +29,11 @@ export function conversationResumeSuggestion(epoch, now = Date.now()) {
   };
 }
 
+export function resolveReplySuggestionOptions(resumeText, modelOptions) {
+  if (resumeText) return [resumeText];
+  return modelOptions;
+}
+
 export function prependConversationResumeSuggestion(text, options) {
   if (!text) return options;
   return [...new Set([text, ...(options || [])])].slice(0, 3);

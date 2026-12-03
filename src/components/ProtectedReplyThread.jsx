@@ -49,7 +49,7 @@ export default function ProtectedReplyThread({
   const validOffer = Boolean(
     currentState &&
     state.offer?.options?.length &&
-    (!state.offer.expires_at || state.offer.expires_at * 1000 > Date.now()),
+    (!state.offer.expires_at || state.offer.persistent === true || state.offer.expires_at * 1000 > Date.now()),
   );
   const safeResumeHistory = Boolean(currentState && state.resumeHistoryKnown);
 
@@ -65,11 +65,25 @@ export default function ProtectedReplyThread({
   }, [validOffer, conversationId, accountId, state?.offer, onOfferChange]);
 
   useEffect(() => {
-    if (!state?.offer?.expires_at) return undefined;
-    const expire = setTimeout(() => {
-      setState(value => (value?.offer === state.offer ? { ...value, offer: null } : value));
-    }, Math.max(0, state.offer.expires_at * 1000 - Date.now()));
-    return () => clearTimeout(expire);
+    if (!state?.offer?.expires_at || state.offer.persistent === true) return undefined;
+    const deadlineMs = state.offer.expires_at * 1000;
+    let timer;
+    const scheduleExpiry = () => {
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        setState(value => (value?.offer === state.offer ? { ...value, offer: null } : value));
+        return;
+      }
+      timer = setTimeout(() => {
+        if (Date.now() >= deadlineMs) {
+          setState(value => (value?.offer === state.offer ? { ...value, offer: null } : value));
+        } else {
+          scheduleExpiry();
+        }
+      }, Math.min(2_147_483_647, remaining));
+    };
+    scheduleExpiry();
+    return () => clearTimeout(timer);
   }, [state?.offer]);
 
   if (!currentState || !state.messages.length) return null;
