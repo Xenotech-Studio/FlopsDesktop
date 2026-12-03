@@ -545,25 +545,31 @@ def test_eligible_default_does_not_retry_direct(core, monkeypatch, capsys):
     assert not service.settings.read("agy").path.exists()
 
 
-@pytest.mark.parametrize("kind", ("before_vendor", "posix_escape", "windows_deferred"))
+@pytest.mark.parametrize("kind", ("before_vendor", "before_vendor_windows", "posix_escape", "windows_deferred"))
 def test_ctrl_c_reports_only_verified_install_outcomes(core, monkeypatch, capsys, kind):
     from python_core.executor import coding_agent_install as installer
 
     if kind == "posix_escape" and sys.platform == "win32":
         pytest.skip("POSIX setsid fixture")
+    before_vendor = kind in ("before_vendor", "before_vendor_windows")
+    windows_client = sys.platform == "win32" or kind in ("before_vendor_windows", "windows_deferred")
     service, _, home = core
     launched = Event()
     released = home / "release-fixture"
     marker = home / "vendor-started"
     detached_finished = home / "detached-finished"
     monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: None))
+    if windows_client and sys.platform != "win32":
+        monkeypatch.setattr(coding_cli, "sys", SimpleNamespace(**{**vars(sys), "platform": "win32"}))
     if kind == "windows_deferred":
         monkeypatch.setattr(installer, "sys", SimpleNamespace(platform="win32"))
 
     def vendor(agent, proxy, *, execution, **options):
         launched.set()
-        if kind == "before_vendor":
+        if before_vendor:
             assert execution.cancelled.wait(5)
+            if windows_client:
+                wait_for(released)
             execution.checkpoint()
         child = ("import pathlib,sys,time; "
                  "ready,release,done=map(pathlib.Path,sys.argv[1:]); ready.touch(); "
@@ -593,7 +599,7 @@ def test_ctrl_c_reports_only_verified_install_outcomes(core, monkeypatch, capsys
         nonlocal interrupted
         if not interrupted and seconds == 0.5:
             assert launched.wait(5)
-            if kind != "before_vendor":
+            if not before_vendor:
                 wait_for(marker)
             interrupted = True
             raise KeyboardInterrupt()
@@ -601,25 +607,36 @@ def test_ctrl_c_reports_only_verified_install_outcomes(core, monkeypatch, capsys
 
     def call(operation, **kwargs):
         result = original_call(operation, **kwargs)
-        if operation == "cancel_install" and kind == "windows_deferred":
-            assert result["state"] == "running" and not detached_finished.exists()
-            released.touch()
+        if operation == "cancel_install" and windows_client:
+            assert result["state"] == "running" and result["cancel_requested"]
+            assert not detached_finished.exists()
+        if operation == "install_status" and windows_client:
+            pytest.fail("Windows CLI waited on a pending cancellation")
         return result
 
     monkeypatch.setattr(coding_cli.time, "sleep", sleep)
     monkeypatch.setattr(coding_cli, "call", call)
     try:
         assert cli("install", "agy", "--setup-proxy", "direct", "--proxy", "direct") == 130
-        expected = "cancelled" if kind == "before_vendor" else "cancel_unconfirmed"
+        output = capsys.readouterr().err
+        expected = "cancelled" if before_vendor else "cancel_unconfirmed"
         job_id, = service._jobs
+        if windows_client:
+            # Keep Core pending until the CLI has returned, even when the
+            # worker could otherwise finish before the reply is rendered.
+            assert original_call("install_status", job_id=job_id)["state"] == "running"
+            assert "state: running" in output and "state: cancelled" not in output
+            assert "Core may still be running this installation." in output
+            released.touch()
+        else:
+            assert f"state: {expected}" in output
         status = original_call("install_status", job_id=job_id)
         deadline = time.monotonic() + 5
         while status["state"] == "running" and time.monotonic() < deadline:
             original_sleep(.02)
             status = original_call("install_status", job_id=job_id)
         assert status["state"] == expected
-        output = capsys.readouterr().err
-        assert "state: cancelled" in output if kind == "before_vendor" else "state: cancelled" not in output
+        assert (status.get("cancel_verified") is True) == before_vendor
         assert not service.settings.read("agy").path.exists()
         if kind == "posix_escape":
             assert not detached_finished.exists()
