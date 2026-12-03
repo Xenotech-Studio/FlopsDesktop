@@ -386,3 +386,26 @@ fi
     assert phases[-1] == "release_payload"
     with pytest.raises(ValueError, match="download layout changed"):
         installer._configure_agy_downloads(fixture.replace(b"curl -fsSL", b"curl --something"), proxy, phase_file)
+
+
+@pytest.mark.parametrize("windows", (False, True))
+def test_unreviewed_agy_script_refused_even_if_known_fragments_remain(monkeypatch, windows):
+    import hashlib
+
+    reviewed = b'curl -fsSL "$1"\n"$BINARY_PATH" install\n'
+    changed = reviewed + b'echo additional-command\n'
+    monkeypatch.setitem(installer._AGY_INSTALLER_SHA256, windows, hashlib.sha256(reviewed).hexdigest())
+    installer._verify_agy_installer(reviewed, windows)
+    monkeypatch.setattr(installer, "sys", SimpleNamespace(platform="win32" if windows else "linux"))
+    monkeypatch.setattr(installer, "_download_installer", lambda *args: changed)
+    monkeypatch.setattr(installer.subprocess, "run", lambda *a, **k: pytest.fail("unreviewed script started"))
+    phases = []
+    assert installer._run_install("agy", "http://127.0.0.1:7890", phase=phases.append, quiet=True) == 1
+    assert phases == ["downloading", "unreviewed_installer"]
+
+
+def test_managed_download_timeout_classifies_curl_exit_code():
+    execution = installer.InstallExecution()
+    with pytest.raises(installer.InstallTimedOut):
+        execution.run([sys.executable, "-c", "raise SystemExit(28)"], timeout=3, check=True, download_only=True)
+    assert not execution.vendor_started

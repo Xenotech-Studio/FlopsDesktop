@@ -545,39 +545,88 @@ def test_eligible_default_does_not_retry_direct(core, monkeypatch, capsys):
     assert not service.settings.read("agy").path.exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX owned installer process group")
-def test_ctrl_c_requests_cancellation_over_private_control(core, monkeypatch, capsys):
-    import time
+@pytest.mark.parametrize("kind", ("before_vendor", "posix_escape", "windows_deferred"))
+def test_ctrl_c_reports_only_verified_install_outcomes(core, monkeypatch, capsys, kind):
+    from python_core.executor import coding_agent_install as installer
 
+    if kind == "posix_escape" and sys.platform == "win32":
+        pytest.skip("POSIX setsid fixture")
     service, _, home = core
     launched = Event()
+    released = home / "release-fixture"
+    marker = home / "vendor-started"
+    detached_finished = home / "detached-finished"
     monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: None))
-    result = home / "should-not-exist"
+    if kind == "windows_deferred":
+        monkeypatch.setattr(installer, "sys", SimpleNamespace(platform="win32"))
 
     def vendor(agent, proxy, *, execution, **options):
         launched.set()
-        execution.run([sys.executable, "-c",
-                       "import pathlib,sys,time; time.sleep(2); pathlib.Path(sys.argv[1]).touch()", str(result)],
-                      timeout=12)
+        if kind == "before_vendor":
+            assert execution.cancelled.wait(5)
+            execution.checkpoint()
+        child = ("import pathlib,sys,time; "
+                 "ready,release,done=map(pathlib.Path,sys.argv[1:]); ready.touch(); "
+                 "end=time.monotonic()+8; "
+                 "exec('while not release.exists() and time.monotonic()<end: time.sleep(0.02)'); done.touch()")
+        if kind == "posix_escape":
+            runner = ("import subprocess,sys,time; subprocess.Popen(sys.argv[1:],start_new_session=True); "
+                      "time.sleep(10)")
+            argv = [sys.executable, "-c", runner, sys.executable, "-c", child]
+        else:
+            argv = [sys.executable, "-c", child]
+        execution.run([*argv, str(marker), str(released), str(detached_finished)], timeout=12)
         return 0
 
     monkeypatch.setattr(coding_agents, "_run_install", vendor)
     original_sleep = time.sleep
+    original_call = coding_cli.call
     interrupted = False
+
+    def wait_for(path):
+        deadline = time.monotonic() + 5
+        while not path.exists() and time.monotonic() < deadline:
+            original_sleep(0.02)
+        assert path.exists()
 
     def sleep(seconds):
         nonlocal interrupted
         if not interrupted and seconds == 0.5:
             assert launched.wait(5)
+            if kind != "before_vendor":
+                wait_for(marker)
             interrupted = True
             raise KeyboardInterrupt()
         original_sleep(seconds)
 
+    def call(operation, **kwargs):
+        result = original_call(operation, **kwargs)
+        if operation == "cancel_install" and kind == "windows_deferred":
+            assert result["state"] == "running" and not detached_finished.exists()
+            released.touch()
+        return result
+
     monkeypatch.setattr(coding_cli.time, "sleep", sleep)
-    assert cli("install", "agy", "--setup-proxy", "direct", "--proxy", "direct") == 130
-    assert "state: cancelled" in capsys.readouterr().err
-    assert not result.exists()
-    assert not service.settings.read("agy").path.exists()
+    monkeypatch.setattr(coding_cli, "call", call)
+    try:
+        assert cli("install", "agy", "--setup-proxy", "direct", "--proxy", "direct") == 130
+        expected = "cancelled" if kind == "before_vendor" else "cancel_unconfirmed"
+        job_id, = service._jobs
+        status = original_call("install_status", job_id=job_id)
+        deadline = time.monotonic() + 5
+        while status["state"] == "running" and time.monotonic() < deadline:
+            original_sleep(.02)
+            status = original_call("install_status", job_id=job_id)
+        assert status["state"] == expected
+        output = capsys.readouterr().err
+        assert "state: cancelled" in output if kind == "before_vendor" else "state: cancelled" not in output
+        assert not service.settings.read("agy").path.exists()
+        if kind == "posix_escape":
+            assert not detached_finished.exists()
+            released.touch()
+            wait_for(detached_finished)
+    finally:
+        released.touch()
 
 
 @pytest.mark.parametrize("concurrent", (False, True))
@@ -600,3 +649,32 @@ def test_unspecified_runtime_preserves_user_choices_and_concurrent_updates(core,
     if concurrent:
         assert "revision_conflict" in capsys.readouterr().err
     assert service.settings.read("agy").proxy_values(("HTTPS_PROXY",)) == ["http://127.0.0.1:2345"]
+
+
+def test_install_timeout_reports_route_and_stage(core, monkeypatch, capsys):
+    from python_core.executor.coding_agent_install import InstallTimedOut
+
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: None))
+
+    def vendor(agent, proxy, *, phase, **options):
+        phase("release_payload")
+        raise InstallTimedOut()
+
+    monkeypatch.setattr(coding_agents, "_run_install", vendor)
+    assert cli("install", "agy", "--setup-proxy", "direct", "--proxy", "direct") == 1
+    output = capsys.readouterr().err
+    assert "install_timeout" in output and "release_payload via direct" in output
+    assert "No alternate route was attempted" in output
+
+
+def test_cli_does_not_echo_unverified_cancelled_from_old_core(monkeypatch, capsys):
+    def call(operation, **kwargs):
+        if operation == "manage_install":
+            raise KeyboardInterrupt()
+        assert operation == "cancel_install"
+        return {"job_id": "fixture", "state": "cancelled"}
+
+    monkeypatch.setattr(coding_cli, "call", call)
+    assert cli("install", "agy") == 130
+    result = capsys.readouterr().err
+    assert "state: cancel_unconfirmed" in result and "state: cancelled" not in result

@@ -191,8 +191,13 @@ def _install(args):
                     while job["state"] == "running" and time.monotonic() < deadline:
                         time.sleep(0.2)
                         job = call("install_status", job_id=job["job_id"])
-            print(f"Install job {job['job_id']} state: {job['state']}.", file=sys.stderr)
-            if job["state"] == "running":
+            state = job["state"]
+            if state == "cancelled" and job.get("cancel_verified") is not True:
+                state = "cancel_unconfirmed"
+            print(f"Install job {job['job_id']} state: {state}.", file=sys.stderr)
+            if state == "cancel_unconfirmed":
+                print(job.get("message") or "Core could not confirm the vendor process tree stopped.", file=sys.stderr)
+            elif state == "running":
                 print("Core may still be running this installation.", file=sys.stderr)
         except (ControlError, KeyboardInterrupt, OSError, ValueError):
             print("Core did not confirm cancellation. The installation may still be running.", file=sys.stderr)

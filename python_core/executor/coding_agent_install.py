@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -178,24 +179,34 @@ def _install_env(agent_key: str, proxy: Optional[str]) -> Dict[str, str]:
 
 
 class InstallCancelled(Exception):
-    """The installer stopped without completing its configuration write."""
+    """Core stopped advancing the install job."""
+
+
+class InstallTimedOut(Exception):
+    """A managed installer step exhausted its time or transfer budget."""
 
 
 class InstallExecution:
-    """Own the POSIX process group for each managed installer step."""
+    """Track the launched step and own its original POSIX process group."""
 
     def __init__(self):
         self.cancelled = threading.Event()
         self.progress = None
+        self.process_started = False
+        self.vendor_started = False
+        self.transfer_timed_out = False
 
     def checkpoint(self):
         if self.cancelled.is_set():
             raise InstallCancelled()
 
-    def run(self, argv, *, timeout, check=False, **kwargs):
+    def run(self, argv, *, timeout, check=False, download_only=False, **kwargs):
         self.checkpoint()
         posix = sys.platform != "win32"
         with subprocess.Popen(argv, start_new_session=posix, **kwargs) as proc:
+            self.process_started = True
+            if not download_only:
+                self.vendor_started = True
             deadline = time.monotonic() + timeout
             try:
                 while True:
@@ -204,36 +215,48 @@ class InstallExecution:
                     self._report_progress()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise subprocess.TimeoutExpired(argv, timeout)
+                        raise InstallTimedOut()
                     try:
                         code = proc.wait(timeout=min(0.2, remaining))
                         self._report_progress()
                         break
                     except subprocess.TimeoutExpired:
                         continue
-            except (InstallCancelled, subprocess.TimeoutExpired):
+            except (InstallCancelled, InstallTimedOut):
                 if posix:
-                    # These are only the processes we started for this step.
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                        proc.wait(timeout=1)
-                    except ProcessLookupError:
-                        pass
-                    except subprocess.TimeoutExpired:
-                        pass
-                    # A downloader can outlive the script that launched it.
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    self._stop_group(proc)
                 else:
+                    # On Windows only the timeout reaches here while still running.
                     proc.kill()
                 raise
         self.checkpoint()
+        if self.transfer_timed_out:
+            raise InstallTimedOut()
         if check and code:
+            if download_only and code == 28:  # curl operation timed out
+                raise InstallTimedOut()
             raise subprocess.CalledProcessError(code, argv)
         return subprocess.CompletedProcess(argv, code)
 
+    @staticmethod
+    def _stop_group(proc):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            proc.kill()
+            return
+        # Keep our direct child unreaped until the last signal. A vendor may
+        # have detached descendants, which are deliberately outside this scope.
+        time.sleep(0.3)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # macOS can report EPERM when only the unreaped leader remains.
+            proc.kill()
 
     def _report_progress(self):
         if self.progress is None:
@@ -243,8 +266,29 @@ class InstallExecution:
             value = path.read_text(encoding="ascii")
         except (OSError, UnicodeError):
             return
-        if value in ("release_manifest", "release_payload"):
-            phase(value)
+        for stage in ("release_manifest", "release_payload"):
+            if value == stage:
+                phase(stage)
+                return
+            if value == stage + "_timeout":
+                phase(stage)
+                # On the final read the script has already exited. Do not
+                # signal a process group after the child was reaped.
+                self.transfer_timed_out = True
+                return
+
+
+# Byte-for-byte copies reviewed from the two official AGY installer endpoints.
+# A vendor script change requires reviewing and updating the applicable digest.
+_AGY_INSTALLER_SHA256 = {
+    False: "62966c07365423bd4dc209355060744058fb30d60f5323e2d360e39de64e5042",
+    True: "51c2cb4fada22ce0228da71b9506370383d6544bfebcec85fe7616a52b805344",
+}
+
+
+def _verify_agy_installer(source, windows):
+    if hashlib.sha256(source).hexdigest() != _AGY_INSTALLER_SHA256[windows]:
+        raise ValueError("unreviewed AGY installer bytes")
 
 
 def _curl_binary():
@@ -273,7 +317,11 @@ def _configure_agy_downloads(source, proxy, phase_file):
         ("release_payload", 300, (b'curl -fsSL -o "$dst" "$src"', b'wget -q -O "$dst" "$src"'),
          '-o "$dst" -- "$src"'),
     ):
-        command = f"printf '%s' {stage} > {shlex.quote(str(phase_file))}; {route} -fsSL --max-time {limit} {args}"
+        status_path = shlex.quote(str(phase_file))
+        command = (f"printf '%s' {stage} > {status_path}; "
+                   f"if {route} -fsSL --max-time {limit} {args}; then :; "
+                   'else rc=$?; if [ "$rc" -eq 28 ]; then '
+                   f"printf '%s' {stage}_timeout > {status_path}; fi; " 'return "$rc"; fi')
         for marker in patterns:
             if source.count(marker) != 1:
                 raise ValueError("AGY installer download layout changed")
@@ -297,7 +345,7 @@ def _download_installer(url, path, env, explicit_proxy, *, execution=None, direc
         execution.run([curl, *_curl_route(None if direct else env["HTTPS_PROXY"]), "--fail",
                        "--silent", "--show-error", "--location", "--max-time", "30",
                        "--max-filesize", str(limit), "--output", str(path), "--", url],
-                      env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35, check=True)
+                      env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35, check=True, download_only=True)
         with path.open("rb") as script:
             source = script.read(limit + 1)
     elif explicit_proxy:
@@ -377,6 +425,14 @@ def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: N
         except (OSError, ValueError, subprocess.SubprocessError):
             _eprint(f"[install:{agent_key}] 下载官方安装脚本失败")
             return 1
+        if agent_key == "agy" and update_executable is None:
+            try:
+                _verify_agy_installer(source, windows)
+            except ValueError:
+                phase("unreviewed_installer")
+                if not quiet:
+                    _eprint("[install:agy] Official installer contents changed. Review is required before execution.")
+                return 1
         if agent_key == "agy" and not windows and update_executable is None:
             marker = b'"$BINARY_PATH" install'
             if source.count(marker) not in (1, 2):

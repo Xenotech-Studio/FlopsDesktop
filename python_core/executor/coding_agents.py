@@ -16,7 +16,7 @@ from . import agy_cli, claude_cli, codex_cli, cursor_cli
 from .running_agent_sessions import InterruptError, RunningAgentSessions, account_scope
 from .agy_login import AgentTerminal, AgyLogin
 from .agy_proxy import AgyProxyConfigError, child_env as agy_child_env
-from .coding_agent_install import AGENTS, InstallCancelled, InstallExecution, _run_install
+from .coding_agent_install import AGENTS, InstallCancelled, InstallExecution, InstallTimedOut, _run_install
 from .coding_agent_diagnostics import DiagnosticJournal, TerminalEvent
 from .coding_agent_proxy import (
     ALL_KEYS, BYPASS_KEYS, CLAUDE_BRIDGE_PORT, HTTP_KEYS, MODES, AgentConfigError, AgentProxySettings,
@@ -623,6 +623,8 @@ class CodingAgents:
             execution.checkpoint()
             if rc:
                 stage = job["phase"]
+                if stage in ("unreviewed_installer", "installer_layout_changed"):
+                    raise AgentConfigError("unreviewed_installer", "The official AGY installer changed and was not executed. Core must review the new script.")
                 raise AgentConfigError("install_failed", f"The installer failed during {stage} using {job['route']}.")
             if not PROBES[agent][1]():
                 raise AgentConfigError("installed_not_discoverable", "Core could not find the agent after installation.")
@@ -639,7 +641,20 @@ class CodingAgents:
                     raise AgentConfigError(exc.code, f"The agent was installed, but its runtime proxy was not saved. {exc}") from None
             update(state="succeeded", phase="complete")
         except InstallCancelled:
-            update(state="cancelled", phase="complete", error="install_cancelled")
+            execution = job["execution"]
+            if execution.process_started:
+                note = " Installation changes may remain." if execution.vendor_started else ""
+                update(state="cancel_unconfirmed", phase="complete", error="cancel_unconfirmed",
+                       message="Core ended the job but cannot confirm that detached processes stopped." + note)
+            else:
+                update(state="cancelled", phase="complete", error="install_cancelled", cancel_verified=True)
+        except InstallTimedOut:
+            stage = job["phase"]
+            note = (" The vendor may have left installation changes or detached processes."
+                    if job["execution"].vendor_started else "")
+            update(state="failed", phase="complete", error="install_timeout",
+                   message=f"The installer timed out during {stage} via {job['route']}. "
+                           f"Check reachability before retrying. No alternate route was attempted.{note}")
         except AgentConfigError as exc:
             update(state="failed", phase="complete", error=exc.code, message=str(exc))
         except (OSError, ValueError):

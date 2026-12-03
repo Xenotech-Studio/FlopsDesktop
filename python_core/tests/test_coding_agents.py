@@ -485,6 +485,7 @@ def test_installer_uses_registered_url_and_argv_without_interpolation(monkeypatc
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(coding_agent_install, "_download_installer", download)
+    monkeypatch.setattr(coding_agent_install, "_verify_agy_installer", lambda source, windows: None)
     monkeypatch.setattr(coding_agent_install.subprocess, "run", run)
     assert coding_agent_install._run_install("agy", proxy, phase=phases.append, quiet=True) == 0
     assert phases == ["downloading", "executing"]
