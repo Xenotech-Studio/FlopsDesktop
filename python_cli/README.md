@@ -278,6 +278,8 @@ flops update [--beta] [--version X.Y.Z]
 
 旧的顶层 `flops install` 参数语义保持兼容。Flops 自更新首选 `flops update`，`flops upgrade` 继续可用。
 
+`flops update` 安装新包，但不会停止正在运行的 Core。待现有任务结束并按正常方式切换到新 Core 后，首次启动会从旧会话文件导入本地登录。新 Core 随后使用独立的会话文件，退出登录后不会重新导入旧会话。旧 Core 的本地登录保持独立。请勿在同一数据目录以不同端口同时运行两代 Core，共享的控制端点仍按单实例使用。
+
 ```text
 flops coding proxy get AGENT [--json]
 flops coding proxy set AGENT direct|member|local [--url ADDRESS] [--if-revision REV] [--replace-http-proxy] [--json]

@@ -32,7 +32,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional
 
-from ..config.defaults import SESSION_DIR
+from ..config.defaults import DEFAULT_RUNTIME_HOST, SESSION_DIR
 
 RUNTIME_LOCK_FILE = SESSION_DIR / "runtime.pid"
 
@@ -224,6 +224,15 @@ def detect_running_instance(host: str, port: int) -> Optional[Dict[str, Any]]:
         return None
     if int(info.get("pid") or 0) == os.getpid():
         return None
+    recorded_port = info.get("port")
+    if type(recorded_port) is int and 0 < recorded_port < 65536 and recorded_port != port:
+        # A different requested port does not make the profile independent.
+        # Require a matching /health PID to avoid blocking on a stale marker
+        # whose port or process has since been reused.
+        for address in dict.fromkeys((host, DEFAULT_RUNTIME_HOST)):
+            incumbent = probe_health(address, recorded_port)
+            if incumbent is not None and incumbent.get("pid") == info["pid"]:
+                return {**incumbent, "port": recorded_port, "source": "lock_file_health"}
     # pid 还活着但 HTTP 不应答：可能是 core 卡死，也可能是 pid 被系统复用给了别人。
     # 端口空着说明它已经不占端口了，放行（新实例能 bind 就是它说了算）。
     if port_is_free(host, port):

@@ -824,8 +824,9 @@ def run_server(host: str, port: int) -> None:
     # 任务可能落到马上要死的那个实例上。
     existing = runtime_lock.detect_running_instance(host, port)
     if existing is not None:
+        incumbent_port = existing.get("port") or port
         print(
-            f"[runtime] 本机已有 core 在 {host}:{port} 上运行："
+            f"[runtime] 本机已有 core 在端口 {incumbent_port} 上运行："
             f"{runtime_lock.describe_instance(existing)}；本进程退出，不重复注册 executor。",
             file=sys.stderr,
         )
@@ -836,7 +837,10 @@ def run_server(host: str, port: int) -> None:
         )
         raise SystemExit(3)
 
-    service = RuntimeService(store=SessionStore(SESSION_FILE), config_store=AppConfigStore(CONFIG_FILE))
+    # Old packages can still bind a different port. They use session.json
+    # and cannot take part in the new store's proxy-commit lock.
+    store = SessionStore(SESSION_FILE.with_suffix(".v2.json"), retain_signed_out=True)
+    service = RuntimeService(store=store, config_store=AppConfigStore(CONFIG_FILE))
     server_holder: Dict[str, ThreadingHTTPServer] = {}
 
     def _request_shutdown() -> None:
@@ -863,6 +867,13 @@ def run_server(host: str, port: int) -> None:
         )
         raise SystemExit(3) from exc
 
+    try:
+        store.migrate_from(SESSION_FILE)
+    except (OSError, ValueError, KeyError, TypeError):
+        server.server_close()
+        print("[runtime] Could not safely import the local session. Core did not start.", file=sys.stderr)
+        raise SystemExit(3) from None
+
     server_holder["server"] = server
     runtime_lock.write_lock(port)
     atexit.register(runtime_lock.release_lock)
@@ -878,7 +889,7 @@ def run_server(host: str, port: int) -> None:
         f"lock={runtime_lock.RUNTIME_LOCK_FILE}",
         file=sys.stderr,
     )
-    print("[runtime] Executor will connect via WebSocket when session exists (~/.flops-desktop/session.json).", file=sys.stderr)
+    print("[runtime] Executor will connect via WebSocket when the local profile is signed in.", file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

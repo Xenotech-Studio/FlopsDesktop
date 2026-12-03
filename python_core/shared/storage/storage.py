@@ -7,6 +7,7 @@ import os
 import platform
 import socket
 import stat
+import tempfile
 import threading
 import uuid
 from contextlib import contextmanager
@@ -46,8 +47,9 @@ class Session:
 
 
 class SessionStore:
-    def __init__(self, session_file: Path) -> None:
+    def __init__(self, session_file: Path, *, retain_signed_out: bool = False) -> None:
         self._file = session_file
+        self._retain_signed_out = retain_signed_out
         self._lock = threading.Lock()
         self._lock_file = session_file.with_name(session_file.name + ".lock")
 
@@ -76,10 +78,13 @@ class SessionStore:
                 # OS lock even if a process crashes before leaving this block.
                 yield lock
 
-    def _load(self) -> Optional[Session]:
+    @staticmethod
+    def _read_session(path: Path) -> Optional[Session]:
         try:
-            payload = json.loads(self._file.read_text(encoding="utf-8"))
+            payload = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
+            return None
+        if payload is None:
             return None
         return Session(
             user_id=payload["user_id"],
@@ -105,31 +110,59 @@ class SessionStore:
             generation = lock.read(32)
             if len(generation) != 32:
                 generation = self._new_generation(lock)
-            yield self._load(), generation
+            yield self._read_session(self._file), generation
 
     def load(self) -> Optional[Session]:
         with self._transaction():
-            return self._load()
+            return self._read_session(self._file)
+
+    def migrate_from(self, legacy_file: Path) -> None:
+        """Import once into a distinct file. Older Core processes own the legacy file."""
+        with self._transaction():
+            if not self._file.exists():
+                try:
+                    session = self._read_session(legacy_file)
+                except (ValueError, KeyError, TypeError):
+                    # An invalid legacy file must not prevent a new login.
+                    session = None
+                self._write_session(session)
+
+    def _write_session(self, session: Optional[Session]) -> None:
+        payload = session.to_dict() if session is not None else None
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self._file.parent, mode="w", encoding="utf-8",
+                                             prefix=".session-", delete=False) as stream:
+                tmp = Path(stream.name)
+                json.dump(payload, stream, ensure_ascii=True, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, self._file)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     def save(self, session: Session) -> None:
         with self._transaction() as lock:
             try:
-                before = self._load()
+                before = self._read_session(self._file)
             except (ValueError, KeyError, TypeError):
                 before = None
             if (before is None or (before.user_id, str(before.server_base_url).rstrip("/"), before.access_token) !=
                     (session.user_id, session.server_base_url.rstrip("/"), session.access_token)):
                 self._new_generation(lock)
-            self._file.write_text(
-                json.dumps(session.to_dict(), ensure_ascii=True, indent=2),
-                encoding="utf-8",
-            )
+            self._write_session(session)
 
     def clear(self) -> None:
         with self._transaction() as lock:
             if self._file.exists():
                 self._new_generation(lock)
-                self._file.unlink()
+                if self._retain_signed_out:
+                    # Presence distinguishes a logout from a profile that has
+                    # never imported its legacy session.
+                    self._write_session(None)
+                else:
+                    self._file.unlink()
 
 
 class AppConfigStore:
