@@ -307,3 +307,40 @@ def test_explicit_windows_proxy_without_curl_fails_closed(monkeypatch):
     monkeypatch.setattr(installer.urllib.request, "build_opener", lambda *_args: pytest.fail("must not use urllib"))
     monkeypatch.setattr(installer.subprocess, "run", lambda *_a, **_kw: pytest.fail("must not start installer"))
     assert installer._run_install("claude", "127.0.0.1:8080") == 1
+
+
+@pytest.mark.parametrize("platform", ("darwin", "linux", "win32"))
+def test_agy_updates_with_native_command_after_proxy_preflight(monkeypatch, platform):
+    from python_core.executor import coding_agent_install as installer
+
+    monkeypatch.setattr(installer.sys, "platform", platform)
+    exe = r"C:\fixture\agy.exe" if platform == "win32" else "/fixture/agy"
+    proxy = "http://127.0.0.1:7890"
+    calls = []
+
+    def download(url, path, env, explicit_proxy):
+        assert url == installer.AGENTS["agy"]["install_windows_url" if platform == "win32" else "install_unix_url"]
+        assert explicit_proxy and env["HTTPS_PROXY"] == proxy
+        calls.append("preflight")
+        return b"bootstrap is not run for updates"
+
+    def run(argv, *, env, **options):
+        assert argv[-2:] == [exe, "update"]
+        assert (argv[0] == "/usr/bin/sandbox-exec") == (platform == "darwin")
+        assert env["HTTPS_PROXY"] == proxy
+        assert options["stdin"] == installer.subprocess.DEVNULL
+        calls.append("update")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(installer, "_download_installer", download)
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    options = {"update_executable": exe, "bridge_sandbox_port": 7890 if platform == "darwin" else None}
+    assert installer._run_install("agy", proxy, **options) == 0
+    assert calls == ["preflight", "update"]
+
+    def rejected(*args):
+        raise OSError("proxy rejected bootstrap")
+
+    monkeypatch.setattr(installer, "_download_installer", rejected)
+    assert installer._run_install("agy", proxy, **options) == 1
+    assert calls == ["preflight", "update"]

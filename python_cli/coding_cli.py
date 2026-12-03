@@ -6,6 +6,8 @@ import json
 import os
 import re
 import sys
+import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +20,21 @@ AGENTS = ("claude", "codex", "cursor", "agy")
 
 def add_parser(sub):
     coding = sub.add_parser("coding", help="Manage coding agents on this machine")
-    commands = coding.add_subparsers(dest="coding_command", required=True)
+    coding.add_argument("-v", "--verbose", action="store_true", help="Include a brief proxy summary in the agent inventory")
+    commands = coding.add_subparsers(dest="coding_command")
+    show = commands.add_parser("show", help="Show an agent's installation and proxy status")
+    show.add_argument("agent", choices=AGENTS)
+    set_proxy = commands.add_parser("set-proxy", help="Set the saved proxy for future agent launches")
+    set_proxy.add_argument("agent", choices=AGENTS)
+    set_proxy.add_argument("route", metavar="ADDRESS|bridge|direct")
+    for action in ("install", "update"):
+        command = commands.add_parser(action, help=f"{action.capitalize()} an agent using its official installer")
+        command.add_argument("agent", choices=AGENTS)
+        command.add_argument("--setup-proxy", default="bridge", metavar="ADDRESS|bridge",
+                             help="Proxy for this installer only (default: bridge)")
+        if action == "install":
+            command.add_argument("--proxy", metavar="ADDRESS|bridge|direct",
+                                 help="Save this agent runtime proxy after successful installation")
 
     proxy = commands.add_parser("proxy", help="Manage the saved proxy policy")
     proxy_commands = proxy.add_subparsers(dest="proxy_command", required=True)
@@ -102,6 +118,75 @@ def _proxy(args):
     return 0
 
 
+def _route_label(mode):
+    return "bridge" if mode == "member" else mode
+
+
+def _summary(config):
+    mode = _route_label(config["configured_mode"])
+    effective = _route_label(config["effective_mode"])
+    address = config.get("proxy_url")
+    return f"{mode} ({effective})" + (f" · {address}" if address else "")
+
+
+def _inventory(args):
+    agent = getattr(args, "agent", None)
+    rows = call("inventory", agent_id=agent, detailed=bool(agent or args.verbose))["agents"]
+    if agent:
+        row, = rows
+        config = row["proxy"]
+        print(f"{row['label']} ({agent}): {'installed' if row['installed'] else 'not installed'}")
+        print(f"Proxy: {_summary(config)}")
+        print(f"Bridge: {config['eligibility']}, {config['bridge_state']}")
+        if reason := config.get("bridge_unsupported_reason"):
+            print(f"Bridge status: {reason}")
+        if conflicts := config.get("conflicts"):
+            print("Conflicts: " + ", ".join(conflicts))
+        print(f"Config file: {config['config_file']}")
+        return 0
+    for row in rows:
+        line = f"{row['agent_id']}  {row['label']}  {'installed' if row['installed'] else 'not installed'}"
+        if args.verbose:
+            proxy = _summary(row["proxy"]) if "proxy" in row else row["proxy_error"]
+            line += f"  proxy: {proxy}"
+        print(line)
+    return 0
+
+
+def _set_proxy(args):
+    modes = {"bridge": "member", "member": "member", "direct": "direct"}
+    mode = modes.get(args.route, "local")
+    revision = call("get_config", agent_id=args.agent)["revision"]
+    result = call("update_config", agent_id=args.agent, mode=mode,
+                  proxy_url=args.route if mode == "local" else None,
+                  expected_revision=revision, accept_replace_http_proxy_keys=True)
+    print(f"{args.agent}: {_summary(result)}")
+    return 0
+
+
+def _install(args):
+    agent, action = args.agent, args.coding_command
+    job = call("manage_install", agent_id=agent, action=action, setup_proxy=args.setup_proxy,
+               runtime_proxy=getattr(args, "proxy", None), idempotency_key=uuid.uuid4().hex)
+    phase = None
+    while job["state"] == "running":
+        if job["phase"] != phase:
+            phase = job["phase"]
+            print(f"[coding {action}] {phase}", file=sys.stderr)
+        time.sleep(0.5)
+        job = call("install_status", job_id=job["job_id"])
+    if job["state"] != "succeeded":
+        raise ControlError(job.get("error") or "install_failed",
+                           job.get("message") or "The official installer could not complete.")
+    if job.get("skipped"):
+        print(f"{agent} is already installed.")
+    elif action == "install":
+        print(f"Installed {agent}. Use `flops coding run {agent}` to launch it and sign in.")
+    else:
+        print(f"Updated {agent}. Its saved runtime proxy was preserved.")
+    return 0
+
+
 def _list(args):
     result = call("list_running_cli", agent_id=args.agent)
     if args.background:
@@ -142,6 +227,12 @@ def dispatch(args):
             raise ControlError("bad_request", error)
         if sys.platform not in ("darwin", "win32", "linux"):
             raise ControlError("unsupported_platform", "Coding agent control requires Linux, macOS, or Windows.")
+        if args.coding_command in (None, "show"):
+            return _inventory(args)
+        if args.coding_command == "set-proxy":
+            return _set_proxy(args)
+        if args.coding_command in ("install", "update"):
+            return _install(args)
         if args.coding_command == "proxy":
             return _proxy(args)
         if args.coding_command == "list":

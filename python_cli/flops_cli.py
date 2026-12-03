@@ -859,7 +859,7 @@ def _run_upgrade_command(cmd: str) -> int:
             return subprocess.call(["bash", "-c", f"set -o pipefail; {cmd}"], stdin=subprocess.DEVNULL)
         return subprocess.call(["sh", "-c", cmd], stdin=subprocess.DEVNULL)
     except FileNotFoundError as exc:
-        print(f"[upgrade] 无法执行升级命令（找不到 {exc.filename or 'shell'}）。", file=sys.stderr)
+        print(f"[update] 无法执行升级命令（找不到 {exc.filename or 'shell'}）。", file=sys.stderr)
         return 1
 
 
@@ -876,27 +876,27 @@ def run_upgrade(channel: str = "stable", version: str = "") -> int:
     try:
         policy = _load_network_policy()
     except Exception as exc:
-        print(f"[upgrade] 网络设置不可用：{exc}。请显式启动或升级 Core。", file=sys.stderr)
+        print(f"[update] 网络设置不可用：{exc}。请显式启动或升级 Core。", file=sys.stderr)
         return 1
     if policy["core_effective"]:
-        print("[upgrade] 外部 shell 安装脚本沿用 shell 自身网络设置，不受业务直连开关控制。", file=sys.stderr)
+        print("[update] 外部 shell 安装脚本沿用 shell 自身网络设置，不受业务直连开关控制。", file=sys.stderr)
     server = (os.environ.get("FLOPS_SERVER_URL") or "").strip().rstrip("/") or DEFAULT_SERVER_URL.rstrip("/")
     version = (version or "").strip()
     label = f"version {version}" if version else ("beta" if channel == "beta" else "stable")
     cmd = _upgrade_command_line(server, channel, version)
-    print(f"[upgrade] ({label}) 拉取并执行 install 脚本 ...", file=sys.stderr)
+    print(f"[update] ({label}) 拉取并执行 install 脚本 ...", file=sys.stderr)
     rc = _run_upgrade_command(cmd)
     if rc == 0:
-        print("[upgrade] 完成。请重新运行 `flops` 进入新版本。", file=sys.stderr)
+        print("[update] 完成。请重新运行 `flops` 进入新版本。", file=sys.stderr)
     else:
-        print(f"[upgrade] 失败(exit {rc})。可手动执行: {cmd}", file=sys.stderr)
+        print(f"[update] 失败(exit {rc})。可手动执行: {cmd}", file=sys.stderr)
     return rc
 
 
 def run_upgrade_slash_line(rest: str) -> None:
-    """REPL 内 ``/upgrade [beta|stable|<版本号>]``（也认 --beta / --version X.Y.Z）。
+    """REPL 内 ``/update [beta|stable|<版本号>]``（也认 --beta / --version X.Y.Z）。
 
-    例：``/upgrade``（stable）、``/upgrade beta``、``/upgrade 0.1.6``。
+    例：``/update``（stable）、``/update beta``、``/update 0.1.6``。
     升级会替换磁盘上的二进制与 ~/.local/bin/flops 软链；当前 REPL 仍是旧进程，
     跑完后 /exit 重开 flops 即进新版本。
     """
@@ -915,20 +915,20 @@ def run_upgrade_slash_line(rest: str) -> None:
             if i < len(toks):
                 version = toks[i]
             else:
-                print("[upgrade] --version 后需跟版本号，如 /upgrade --version 0.1.6", file=sys.stderr)
+                print("[update] --version 后需跟版本号，如 /update --version 0.1.6", file=sys.stderr)
                 return
         elif t and (t[0].isdigit() or t.startswith("v") and t[1:2].isdigit()):
             version = toks[i].lstrip("vV")
         else:
             print(
-                f"[upgrade] 未识别参数：{toks[i]}（用法：/upgrade [beta|stable|<版本号>]）",
+                f"[update] 未识别参数：{toks[i]}（用法：/update [beta|stable|<版本号>]）",
                 file=sys.stderr,
             )
             return
         i += 1
     rc = run_upgrade(channel=channel, version=version)
     if rc == 0:
-        print("[upgrade] 新版本已就位，/exit 后重开 flops 即生效。", file=sys.stderr)
+        print("[update] 新版本已就位，/exit 后重开 flops 即生效。", file=sys.stderr)
 
 
 def _maybe_prompt_self_update(*, interactive: bool) -> None:
@@ -2431,10 +2431,10 @@ Executer 指令：行首 `/executer …`（兼容 `/executor …`）：
   /skills show | migrate | uninstall <slug>
   /skills devices | hot | discover | search <描述> | detail <slug> | install <slug|GitHub URL>
   可加 --json 输出完整 JSON；install 可 --executor <device_id>。详见仅输入 /skills。
-升级：行首 `/upgrade …`（就地替换二进制与软链，/exit 重开生效）：
-  /upgrade            升级到最新 stable
-  /upgrade beta       升级到最新 beta（已上传未发布）
-  /upgrade <版本号>   升级/降级到指定确切版本（如 /upgrade 0.1.6，beta 亦可）
+更新：行首 `/update …`（兼容 `/upgrade`）（就地替换二进制与软链，/exit 重开生效）：
+  /update             升级到最新 stable
+  /update beta        升级到最新 beta（已上传未发布）
+  /update <版本号>    升级/降级到指定确切版本（如 /update 0.1.6，beta 亦可）
 其它：/help 显示本说明；/exit、/quit 退出。
 """
     )
@@ -2963,6 +2963,9 @@ def _slash_command_completion_items() -> List[str]:
         "/skills search ",
         "/skills detail ",
         "/skills install ",
+        "/update",
+        "/update beta",
+        "/update stable",
         "/upgrade",
         "/upgrade beta",
         "/upgrade stable",
@@ -3096,8 +3099,9 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
         help="Kill process(es) listening on the core TCP port only; do not start runtime (for manual python core)",
     )
     upgrade_p = sub.add_parser(
-        "upgrade",
-        help="Upgrade flops CLI in-place via the server install script (curl … | bash).",
+        "update",
+        aliases=["upgrade"],
+        help="Update flops CLI in-place via the server install script (curl … | bash).",
     )
     upgrade_p.add_argument(
         "--beta", action="store_true",
@@ -3231,7 +3235,7 @@ def dispatch(args: argparse.Namespace) -> int:
         return run_core_restart()
     if args.command == "stop":
         return run_core_stop()
-    if args.command == "upgrade":
+    if args.command in ("update", "upgrade"):
         ch = "beta" if getattr(args, "beta", False) else "stable"
         return run_upgrade(channel=ch, version=(getattr(args, "version", "") or ""))
     if args.command == "session":
@@ -3285,12 +3289,12 @@ def handle_interactive_line(
             rest = line[7:].strip() if len(line) > 7 else ""
             run_skills_slash_line(rest)
             return None
-        if line == "/upgrade" or line.startswith("/upgrade "):
-            rest = line[8:].strip() if len(line) > 8 else ""
-            run_upgrade_slash_line(rest)
+        if low.split(maxsplit=1)[0] in ("/update", "/upgrade"):
+            parts = line.split(maxsplit=1)
+            run_upgrade_slash_line(parts[1] if len(parts) > 1 else "")
             return None
         print(
-            "未知指令。可用 /core …、/executer …、/skills …、/upgrade …（例：/skills show、/upgrade beta），/help 查看说明。",
+            "未知指令。可用 /core …、/executer …、/skills …、/update …（例：/skills show、/update beta），/help 查看说明。",
             file=sys.stderr,
         )
         return None

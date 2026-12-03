@@ -215,6 +215,9 @@ class CodingAgents:
                 "cli_version_unavailable": f"Core could not read the version of {AGENTS[agent]['label']}.",
             }.get(reason, "Member bridge is not verified for this CLI build and platform.")
             raise AgentConfigError("bridge_unsupported", detail)
+        self._require_bridge_account()
+
+    def _require_bridge_account(self):
         state, configured = self._eligibility()
         if state != "eligible":
             code = "eligibility_unknown" if state == "unknown" else "membership_required"
@@ -517,34 +520,152 @@ class CodingAgents:
         changed = self.settings.save(agent, mode, url, revision, replace_existing=accept, prepare=prepare)
         return {**self.get_config(agent), "changed": changed}
 
+    def inventory(self, agent=None, *, detailed=False):
+        rows = []
+        for key in (agent,) if agent else AGENTS:
+            row = {"agent_id": key, "label": AGENTS[key]["label"],
+                   "installed": bool(PROBES[key][1]()),
+                   "install_supported": sys.platform in MANAGED_PLATFORMS}
+            if detailed:
+                try:
+                    row["proxy"] = self.get_config(key)
+                except AgentConfigError as exc:
+                    if agent:
+                        raise
+                    row["proxy_error"] = exc.code
+            rows.append(row)
+        return {"agents": rows}
+
+    @staticmethod
+    def _proxy_selection(value):
+        if value in ("bridge", "member"):
+            return "member", None
+        if value == "direct":
+            return "direct", None
+        return "local", proxy_url(value)
+
+    def _install_through_bridge(self, agent, phase, **options):
+        if websocket is None:
+            raise AgentConfigError("bridge_unavailable", "The bridge transport is unavailable.")
+        identity = _session_key(self.session_loader())
+        self._require_bridge_account()
+
+        def pinned_session():
+            session = self.session_loader()
+            return session if identity is not None and _session_key(session) == identity else None
+
+        if pinned_session() is None:
+            raise AgentConfigError("session_changed", "Core login changed before installation.")
+        try:
+            listener = MemberProxy(pinned_session, port=0, status_loader=member_status, direct_relay=True)
+        except ProxyError:
+            raise AgentConfigError("bridge_unavailable", "Could not start the installer bridge.") from None
+        try:
+            if not listener.listening:
+                raise AgentConfigError("bridge_unavailable", "The installer bridge is unavailable.")
+            proxy = f"http://127.0.0.1:{listener.port}"
+            return _run_install(agent, proxy, phase=phase, quiet=True, **options,
+                                bridge_sandbox_port=listener.port if sys.platform == "darwin" else None)
+        finally:
+            listener.close()
+
+    def _install_managed(self, job, agent, action, setup, runtime_proxy):
+        def update(**fields):
+            with self._lock:
+                job.update(fields)
+
+        try:
+            executable = PROBES[agent][1]()
+            if action == "install" and executable:
+                update(state="succeeded", skipped=True, phase="complete")
+                return
+            if action == "update" and not executable:
+                raise AgentConfigError("not_installed", f"Install {agent} first with flops coding install {agent}.")
+            revision = None
+            if runtime_proxy is not None:
+                mode, url = self._proxy_selection(runtime_proxy)
+                if mode == "member":
+                    self._require_bridge_account()
+                revision = self.settings.read(agent).revision
+            options = {}
+            if action == "update" and agent == "agy":
+                options["update_executable"] = executable
+
+            def phase(value):
+                update(phase=value)
+
+            if setup == "direct":
+                raise AgentConfigError("invalid_proxy_url", "Installer setup requires bridge or an HTTP(S) proxy.")
+            if setup in ("bridge", "member"):
+                rc = self._install_through_bridge(agent, phase, **options)
+            else:
+                rc = _run_install(agent, proxy_url(setup), phase=phase, quiet=True, **options)
+            if rc:
+                raise AgentConfigError("install_failed", "The installer failed on the selected proxy route. No direct retry was attempted.")
+            if not PROBES[agent][1]():
+                raise AgentConfigError("installed_not_discoverable", "Core could not find the agent after installation.")
+            if revision is not None:
+                update(phase="saving_proxy")
+                try:
+                    self.update_config({"agent_id": agent, "mode": mode, "proxy_url": url,
+                                        "expected_revision": revision, "accept_replace_http_proxy_keys": True})
+                except AgentConfigError as exc:
+                    raise AgentConfigError(exc.code, f"The agent was installed, but its runtime proxy was not saved. {exc}") from None
+            update(state="succeeded", phase="complete")
+        except AgentConfigError as exc:
+            update(state="failed", phase="complete", error=exc.code, message=str(exc))
+        except (OSError, ValueError):
+            update(state="failed", phase="complete", error="install_failed")
+        except Exception:
+            update(state="failed", phase="complete", error="internal_error")
+
     def start_install(self, req):
-        if sys.platform not in INSTALL_PLATFORMS:
-            raise AgentConfigError("unsupported_platform", "Core installation jobs are available on macOS and Windows.")
+        managed = req.get("op") == "coding_agents.manage_install"
+        platforms = MANAGED_PLATFORMS if managed else INSTALL_PLATFORMS
+        if sys.platform not in platforms:
+            raise AgentConfigError("unsupported_platform", "Core installation jobs are unavailable on this platform.")
         agent = req["agent_id"]
         key, force, route = req.get("idempotency_key"), req.get("force", False), req.get("download_route", "inherit")
         if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key) or type(force) is not bool:
             raise AgentConfigError("bad_request", "A valid install idempotency key is required.")
-        if route not in ("inherit", "local_proxy") or (route == "inherit" and req.get("download_proxy_url") is not None):
-            raise AgentConfigError("bad_request", "Invalid installer download routing.")
-        proxy = proxy_url(req.get("download_proxy_url")) if route == "local_proxy" else None
+        worker = self._install
+        if managed:
+            action, setup, runtime_proxy = req.get("action"), req.get("setup_proxy", "bridge"), req.get("runtime_proxy")
+            if (req.keys() - {"v", "op", "agent_id", "idempotency_key", "action", "setup_proxy", "runtime_proxy"}
+                    or action not in ("install", "update") or not isinstance(setup, str)
+                    or (runtime_proxy is not None and (action != "install" or not isinstance(runtime_proxy, str)))):
+                raise AgentConfigError("bad_request", "Invalid managed installation request.")
+            request = (agent, action, setup, runtime_proxy)
+            worker = self._install_managed
+        else:
+            if route not in ("inherit", "local_proxy") or (route == "inherit" and req.get("download_proxy_url") is not None):
+                raise AgentConfigError("bad_request", "Invalid installer download routing.")
+            proxy = proxy_url(req.get("download_proxy_url")) if route == "local_proxy" else None
+            request = (agent, force, proxy)
         with self._lock:
             for job in self._jobs.values():
                 if job["key"] == key:
-                    if job["request"] != (agent, force, proxy):
+                    if job["request"] != request:
                         raise AgentConfigError("idempotency_conflict", "The install key belongs to a different request.")
                     return self._public(job)
+            if managed:
+                installed = bool(PROBES[agent][1]())
+                if action == "install" and installed:
+                    return {"agent_id": agent, "state": "succeeded", "phase": "complete", "skipped": True}
+                if action == "update" and not installed:
+                    raise AgentConfigError("not_installed", f"Install {agent} first with flops coding install {agent}.")
             if any(job["state"] == "running" for job in self._jobs.values()):
                 raise AgentConfigError("install_busy", "Another coding-agent installation is in progress.")
             if self._closed:
                 raise AgentConfigError("control_unavailable", "Core is shutting down.")
             job_id = uuid.uuid4().hex
-            job = {"job_id": job_id, "key": key, "request": (agent, force, proxy),
+            job = {"job_id": job_id, "key": key, "request": request,
                    "agent_id": agent, "state": "running", "phase": "queued"}
             self._jobs[job_id] = job
             if len(self._jobs) > 32:
                 self._jobs.pop(next(iter(self._jobs)))
             # Non-daemon keeps a running vendor install from being abandoned on a normal Core shutdown.
-            threading.Thread(target=self._install, args=(job, agent, force, proxy),
+            threading.Thread(target=worker, args=(job, *request),
                              name="coding-agent-install").start()
             return self._public(job)
 
@@ -805,6 +926,12 @@ class CodingAgents:
                 result["probe_events"] = probe_events
             return result
         agent = req.get("agent_id")
+        if op == "coding_agents.inventory":
+            detailed = req.get("detailed", False)
+            if (req.keys() - {"v", "op", "agent_id", "detailed"} or type(detailed) is not bool
+                    or (agent is not None and (not isinstance(agent, str) or agent not in AGENTS))):
+                raise AgentConfigError("bad_request", "Invalid agent inventory request.")
+            return self.inventory(agent, detailed=detailed)
         if op == "coding_agents.list_running_cli":
             if agent is not None and (not isinstance(agent, str) or agent not in AGENTS):
                 raise AgentConfigError("unknown_agent", "Unknown coding agent.")
@@ -821,6 +948,6 @@ class CodingAgents:
             return self.verify_egress(agent, req)
         if op == "coding_agents.update_config":
             return self.update_config(req)
-        if op == "coding_agents.start_install":
+        if op in ("coding_agents.start_install", "coding_agents.manage_install"):
             return self.start_install(req)
         raise AgentConfigError("unknown_op", "Unknown coding-agent control operation.")

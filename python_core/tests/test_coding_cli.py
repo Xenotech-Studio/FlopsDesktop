@@ -406,3 +406,88 @@ def test_processed_ctrl_c_cancels_turn_without_closing_private_terminal(core, mo
     finally:
         # Both the outer test console and the Core-owned terminal are private.
         console.close(force=True)
+
+
+@pytest.mark.parametrize("agent", AGENTS)
+def test_agent_inventory_and_uninstalled_show(core, monkeypatch, capsys, agent):
+    service, _, _ = core
+    for key in AGENTS:
+        monkeypatch.setitem(coding_agents.PROBES, key, (lambda **_: pytest.fail("launched vendor CLI"), lambda: None))
+    assert cli() == 0
+    plain = capsys.readouterr().out
+    assert all(key in plain for key in AGENTS) and "proxy:" not in plain
+    assert cli("-v") == 0
+    inventory = capsys.readouterr().out
+    assert all(key in inventory for key in AGENTS)
+    assert "proxy: legacy" in inventory
+    assert cli("show", agent) == 0
+    output = capsys.readouterr().out
+    assert "not installed" in output and "Proxy: legacy" in output and "Config file:" in output
+    assert not service.settings.read(agent).path.exists()
+
+
+@pytest.mark.parametrize("agent", AGENTS)
+def test_agent_install_update_and_routes(core, monkeypatch, capsys, agent):
+    service, _, _ = core
+    installed = [False]
+    calls = []
+    monkeypatch.setitem(coding_agents.PROBES, agent, (lambda **_: pytest.fail("probed vendor CLI"),
+                                                    lambda: "fixture" if installed[0] else None))
+    monkeypatch.setattr(service, "_bridge_support", lambda _: ("cli_missing", None))
+
+    def vendor(key, proxy, **options):
+        if len(calls) and agent == "agy":
+            assert options["update_executable"] == "fixture"
+        else:
+            assert "update_executable" not in options
+        calls.append((key, proxy))
+        installed[0] = True
+        return 0
+
+    monkeypatch.setattr(coding_agents, "_run_install", vendor)
+    monkeypatch.setattr(service, "_install_through_bridge", lambda key, phase, **options: vendor(key, "bridge", **options))
+    assert cli("update", agent) == 1
+    assert "Install " in capsys.readouterr().err
+    assert calls == []
+    assert cli("install", agent, "--proxy", "127.0.0.1:7890",
+               "--setup-proxy", "https://127.0.0.1:9999") == 0
+    assert f"flops coding run {agent}" in capsys.readouterr().out
+    assert calls == [(agent, "https://127.0.0.1:9999")]
+    snapshot = service.settings.read(agent)
+    assert snapshot.mode == "local" and "http://127.0.0.1:7890" in snapshot.proxy_values(("HTTPS_PROXY",))
+    jobs = len(service._jobs)
+    assert cli("install", agent, "--proxy", "invalid url", "--setup-proxy", "invalid url") == 0
+    assert "already installed" in capsys.readouterr().out
+    assert len(service._jobs) == jobs
+    assert service.settings.read(agent).revision == snapshot.revision
+    assert calls == [(agent, "https://127.0.0.1:9999")]
+    assert cli("update", agent) == 0
+    assert calls[-1] == (agent, "bridge")
+    assert cli("update", agent, "--setup-proxy", "127.0.0.1:8888") == 0
+    assert calls[-1] == (agent, "http://127.0.0.1:8888")
+    assert service.settings.read(agent).revision == snapshot.revision
+
+
+def test_default_install_bridge_failure_is_closed_and_set_proxy_alias(core, monkeypatch, capsys):
+    service, _, _ = core
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: None))
+    monkeypatch.setattr(coding_agents, "websocket", object())
+    monkeypatch.setattr(coding_agents, "_run_install", lambda *a, **k: pytest.fail("unexpected direct installer"))
+    assert cli("install", "agy", "--proxy", "127.0.0.1:7890") == 1
+    assert "membership_required" in capsys.readouterr().err
+    assert not service.settings.read("agy").path.exists()
+    assert cli("set-proxy", "agy", "https://127.0.0.1:7890") == 0
+    assert cli("set-proxy", "agy", "direct") == 0
+    monkeypatch.setattr(service, "_require_member", lambda _: None)
+    for value in ("bridge", "member"):
+        assert cli("set-proxy", "agy", value) == 0
+        assert "bridge" in capsys.readouterr().out
+        assert service.settings.read("agy").mode == "member"
+
+
+def test_update_and_upgrade_alias(monkeypatch):
+    calls = []
+    monkeypatch.setattr(flops_cli, "run_upgrade", lambda **options: calls.append(options) or 0)
+    for name in ("update", "upgrade"):
+        assert flops_cli.dispatch(flops_cli.build_parser().parse_args([name, "--beta"])) == 0
+    assert calls == [{"channel": "beta", "version": ""}] * 2

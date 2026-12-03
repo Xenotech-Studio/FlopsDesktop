@@ -259,7 +259,24 @@ flops ports revoke im_XXXXXXXX          # 导入方：import id 或本地端口�
 
 ## 本机 coding agent 管理
 
-`flops coding` 用当前 OS 用户的私有控制通道连接已启动的 Core。支持 Linux、macOS 和 Windows。请先启动支持此命令的 Core。配置和启动使用 Core 识别的用户目录、供应商 CLI 和启动策略。Agent ID 为 `claude`、`codex`、`cursor`、`agy`。 Linux 需自行安装供应商 CLI。Linux 会员模式在启动前验证认证隧道，预检失败时拒绝启动。启动后通过进程代理设置接入会员桥，这些设置不具备 OS 级出站隔离。
+`flops coding` 用当前 OS 用户的私有控制通道连接已启动的 Core。支持 Linux、macOS 和 Windows。请先启动支持此命令的 Core。配置和启动使用 Core 识别的用户目录、供应商 CLI 和启动策略。Agent ID 为 `claude`、`codex`、`cursor`、`agy`。Linux 会员模式在启动前验证认证隧道，预检失败时拒绝启动。启动后通过进程代理设置接入会员桥，这些设置不具备 OS 级出站隔离。
+
+裸命令列出 Core 可发现的 Agent，`-v` 加上简要代理状态。`show` 即使 Agent 尚未安装也会显示设备上的代理配置。
+
+```text
+flops coding [-v]
+flops coding show AGENT
+flops coding set-proxy AGENT ADDRESS|bridge|direct
+flops coding install AGENT [--proxy ADDRESS|bridge|direct] [--setup-proxy ADDRESS|bridge]
+flops coding update AGENT [--setup-proxy ADDRESS|bridge]
+flops update [--beta] [--version X.Y.Z]
+```
+
+`set-proxy` 修改以后启动的 Agent。地址可写 `127.0.0.1:7890` 或 HTTP(S) URL。`bridge` 是原有 `member` 模式的新名称，旧值和旧命令继续可用。
+
+`coding install` 的 `--proxy` 在安装成功后保存为运行代理，省略时保留已有设置。`--setup-proxy` 只用于本次安装，默认走需要会员权限的 bridge。预检失败时直接报错。若已安装，命令立即提示并退出。`coding update` 需要已安装的 Agent，保留运行代理。AGY 调用原生 `agy update`，因为其安装脚本在检测到已有二进制时会直接退出。其余 Agent 使用已有的供应商安装入口。安装成功后用 `flops coding run AGENT` 启动，登录由 Agent 自己处理。供应商脚本及其下载域名能否经选定的代理访问取决于实际网络和供应商发布。Linux 和 Windows 使用进程代理设置。
+
+旧的顶层 `flops install` 参数语义保持兼容。Flops 自更新首选 `flops update`，`flops upgrade` 继续可用。
 
 ```text
 flops coding proxy get AGENT [--json]

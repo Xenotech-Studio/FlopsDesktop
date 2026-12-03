@@ -231,7 +231,8 @@ if (-not $?) { exit 1 }
     return script
 
 
-def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: None, quiet=False) -> int:
+def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: None, quiet=False, bridge_sandbox_port=None,
+                 update_executable=None) -> int:
     """Run only the registered vendor installer under the current OS user."""
     env = _install_env(agent_key, proxy)
     agent = AGENTS[agent_key]
@@ -245,7 +246,7 @@ def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: N
         except (OSError, ValueError, subprocess.SubprocessError):
             _eprint(f"[install:{agent_key}] 下载官方安装脚本失败")
             return 1
-        if agent_key == "agy" and not windows:
+        if agent_key == "agy" and not windows and update_executable is None:
             marker = b'"$BINARY_PATH" install'
             if source.count(marker) not in (1, 2):
                 _eprint("[install:agy] 官方脚本结构已变化，无法安全跳过 shell-profile 修改")
@@ -265,11 +266,21 @@ def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: N
                 for name in names:
                     (curl_home / name).write_text('noproxy = ""\n', encoding="ascii")
                 env["CURL_HOME"] = str(curl_home)
-            if windows:
+            if update_executable is not None:
+                # The AGY installer exits zero without updating an existing binary.
+                # Use its documented updater while keeping the isolated installer environment.
+                if windows and not update_executable.lower().endswith(".exe"):
+                    _eprint("[install:agy] Windows updates require the native agy.exe entry point")
+                    return 1
+                argv = [update_executable, "update"]
+            elif windows:
                 entry = _windows_proxy_bootstrap(path.parent) if proxy else path
                 argv = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(entry)]
             else:
                 argv = [agent["install_unix_shell"], str(path)]
+            if bridge_sandbox_port is not None:
+                from .coding_agent_proxy import member_sandbox
+                argv = [*member_sandbox(bridge_sandbox_port), *argv]
             return subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, timeout=600,
                                   stdout=subprocess.DEVNULL if quiet else None,
                                   stderr=subprocess.DEVNULL if quiet else None).returncode
