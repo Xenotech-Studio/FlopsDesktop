@@ -267,14 +267,14 @@ flops ports revoke im_XXXXXXXX          # 导入方：import id 或本地端口�
 flops coding [-v]
 flops coding show AGENT
 flops coding set-proxy AGENT ADDRESS|bridge|direct
-flops coding install AGENT [--proxy ADDRESS|bridge|direct] [--setup-proxy ADDRESS|bridge]
-flops coding update AGENT [--setup-proxy ADDRESS|bridge]
+flops coding install AGENT [--proxy ADDRESS|bridge|direct] [--setup-proxy ADDRESS|bridge|direct]
+flops coding update AGENT [--setup-proxy ADDRESS|bridge|direct]
 flops update [--beta] [--version X.Y.Z]
 ```
 
 `set-proxy` 修改以后启动的 Agent。地址可写 `127.0.0.1:7890` 或 HTTP(S) URL。`bridge` 是原有 `member` 模式的新名称，旧值和旧命令继续可用。
 
-`coding install` 的 `--proxy` 在安装成功后保存为运行代理，省略时保留已有设置。`--setup-proxy` 只用于本次安装，默认走需要会员权限的 bridge。预检失败时直接报错。若已安装，命令立即提示并退出。`coding update` 需要已安装的 Agent，保留运行代理。AGY 调用原生 `agy update`，因为其安装脚本在检测到已有二进制时会直接退出。其余 Agent 使用已有的供应商安装入口。安装成功后用 `flops coding run AGENT` 启动，登录由 Agent 自己处理。供应商脚本及其下载域名能否经选定的代理访问取决于实际网络和供应商发布。Linux 和 Windows 使用进程代理设置。
+`coding install` 的 `--proxy` 在安装成功后保存为运行代理。`--setup-proxy` 只用于本次安装。未显式指定时，有 bridge 权益的账号默认使用 bridge，已知无权益或未登录时默认直连。已有的运行代理配置会保留，除非显式指定 `--proxy`。权益未知会报错，bridge 失败不会重试直连。若已安装，命令立即提示并退出。`coding update` 需要已安装的 Agent，保留运行代理。AGY 调用原生 `agy update`，因为其安装脚本在检测到已有二进制时会直接退出。其余 Agent 使用已有的供应商安装入口。安装成功后用 `flops coding run AGENT` 启动，登录由 Agent 自己处理。供应商脚本及其下载域名能否经选定的代理访问取决于实际网络和供应商发布。Linux 和 Windows 使用进程代理设置。Unix 上的 AGY 安装为 release manifest 和 payload 分别设置下载时限，并显示固定阶段。安装输出使用固定状态，避免显示供应商日志中的地址或其他数据。Ctrl-C 会请求 Core 取消安装。POSIX 平台会停止该步骤的独立进程组，Windows 会在当前步骤结束后取消余下工作。终态未经确认时，CLI 会明确提示安装可能仍在后台运行。
 
 旧的顶层 `flops install` 参数语义保持兼容。Flops 自更新首选 `flops update`，`flops upgrade` 继续可用。
 

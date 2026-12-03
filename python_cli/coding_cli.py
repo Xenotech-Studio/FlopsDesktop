@@ -30,11 +30,11 @@ def add_parser(sub):
     for action in ("install", "update"):
         command = commands.add_parser(action, help=f"{action.capitalize()} an agent using its official installer")
         command.add_argument("agent", choices=AGENTS)
-        command.add_argument("--setup-proxy", default="bridge", metavar="ADDRESS|bridge",
-                             help="Proxy for this installer only (default: bridge)")
+        command.add_argument("--setup-proxy", metavar="ADDRESS|bridge|direct",
+                             help="Proxy for this installer only (default: based on bridge entitlement)")
         if action == "install":
             command.add_argument("--proxy", metavar="ADDRESS|bridge|direct",
-                                 help="Save this agent runtime proxy after successful installation")
+                                 help="Save this agent runtime proxy after installation (default: based on bridge entitlement)")
 
     proxy = commands.add_parser("proxy", help="Manage the saved proxy policy")
     proxy_commands = proxy.add_subparsers(dest="proxy_command", required=True)
@@ -166,15 +166,37 @@ def _set_proxy(args):
 
 def _install(args):
     agent, action = args.agent, args.coding_command
-    job = call("manage_install", agent_id=agent, action=action, setup_proxy=args.setup_proxy,
-               runtime_proxy=getattr(args, "proxy", None), idempotency_key=uuid.uuid4().hex)
-    phase = None
-    while job["state"] == "running":
-        if job["phase"] != phase:
-            phase = job["phase"]
-            print(f"[coding {action}] {phase}", file=sys.stderr)
-        time.sleep(0.5)
-        job = call("install_status", job_id=job["job_id"])
+    key = uuid.uuid4().hex
+    try:
+        job = call("manage_install", agent_id=agent, action=action, setup_proxy=args.setup_proxy,
+                   runtime_proxy=getattr(args, "proxy", None), idempotency_key=key)
+        phase = None
+        next_progress = 0.0
+        while job["state"] == "running":
+            now = time.monotonic()
+            if job["phase"] != phase or now >= next_progress:
+                phase = job["phase"]
+                route = f" via {job['route']}" if job.get("route") else ""
+                print(f"[coding {action}] {phase}{route}", file=sys.stderr)
+                next_progress = now + 10
+            time.sleep(0.5)
+            job = call("install_status", job_id=job["job_id"])
+    except KeyboardInterrupt:
+        try:
+            job = call("cancel_install", idempotency_key=key)
+            if job["state"] == "running" and job.get("cancel_requested"):
+                print(f"Cancellation requested for install job {job['job_id']}.", file=sys.stderr)
+                if sys.platform != "win32":
+                    deadline = time.monotonic() + 5
+                    while job["state"] == "running" and time.monotonic() < deadline:
+                        time.sleep(0.2)
+                        job = call("install_status", job_id=job["job_id"])
+            print(f"Install job {job['job_id']} state: {job['state']}.", file=sys.stderr)
+            if job["state"] == "running":
+                print("Core may still be running this installation.", file=sys.stderr)
+        except (ControlError, KeyboardInterrupt, OSError, ValueError):
+            print("Core did not confirm cancellation. The installation may still be running.", file=sys.stderr)
+        return 130
     if job["state"] != "succeeded":
         raise ControlError(job.get("error") or "install_failed",
                            job.get("message") or "The official installer could not complete.")

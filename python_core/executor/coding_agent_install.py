@@ -5,8 +5,12 @@ import argparse
 import json
 import os
 import shutil
+import shlex
+import signal
 import subprocess
 import sys
+import threading
+import time
 import urllib.request
 from urllib.parse import urlsplit
 import tempfile
@@ -173,6 +177,110 @@ def _install_env(agent_key: str, proxy: Optional[str]) -> Dict[str, str]:
     return env
 
 
+class InstallCancelled(Exception):
+    """The installer stopped without completing its configuration write."""
+
+
+class InstallExecution:
+    """Own the POSIX process group for each managed installer step."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.progress = None
+
+    def checkpoint(self):
+        if self.cancelled.is_set():
+            raise InstallCancelled()
+
+    def run(self, argv, *, timeout, check=False, **kwargs):
+        self.checkpoint()
+        posix = sys.platform != "win32"
+        with subprocess.Popen(argv, start_new_session=posix, **kwargs) as proc:
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
+                    if posix:
+                        self.checkpoint()
+                    self._report_progress()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    try:
+                        code = proc.wait(timeout=min(0.2, remaining))
+                        self._report_progress()
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except (InstallCancelled, subprocess.TimeoutExpired):
+                if posix:
+                    # These are only the processes we started for this step.
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=1)
+                    except ProcessLookupError:
+                        pass
+                    except subprocess.TimeoutExpired:
+                        pass
+                    # A downloader can outlive the script that launched it.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.kill()
+                raise
+        self.checkpoint()
+        if check and code:
+            raise subprocess.CalledProcessError(code, argv)
+        return subprocess.CompletedProcess(argv, code)
+
+
+    def _report_progress(self):
+        if self.progress is None:
+            return
+        path, phase = self.progress
+        try:
+            value = path.read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            return
+        if value in ("release_manifest", "release_payload"):
+            phase(value)
+
+
+def _curl_binary():
+    return "/usr/bin/curl" if sys.platform == "darwin" else shutil.which(
+        "curl.exe" if sys.platform == "win32" else "curl"
+    )
+
+
+def _curl_route(proxy):
+    return ["--disable", "--proxy", proxy or "", "--noproxy", "" if proxy else "*",
+            "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
+            "--speed-limit", "1024", "--speed-time", "30"]
+
+
+def _configure_agy_downloads(source, proxy, phase_file):
+    curl = _curl_binary()
+    if not curl:
+        raise OSError("curl is required for managed AGY downloads")
+    route = shlex.join([curl, *_curl_route(proxy)])
+    staging = b'STAGING_DIR="$HOME/.cache/antigravity/staging"'
+    if source.count(staging) != 1:
+        raise ValueError("AGY installer staging layout changed")
+    source = source.replace(staging, f"STAGING_DIR={shlex.quote(str(phase_file.parent / 'staging'))}".encode())
+    for stage, limit, patterns, args in (
+        ("release_manifest", 45, (b'curl -fsSL "$1"', b'wget -q -O - "$1"'), '-- "$1"'),
+        ("release_payload", 300, (b'curl -fsSL -o "$dst" "$src"', b'wget -q -O "$dst" "$src"'),
+         '-o "$dst" -- "$src"'),
+    ):
+        command = f"printf '%s' {stage} > {shlex.quote(str(phase_file))}; {route} -fsSL --max-time {limit} {args}"
+        for marker in patterns:
+            if source.count(marker) != 1:
+                raise ValueError("AGY installer download layout changed")
+            source = source.replace(marker, command.encode())
+    return source
+
+
 class _HTTPSRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urlsplit(newurl).scheme != "https":
@@ -180,9 +288,19 @@ class _HTTPSRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _download_installer(url, path, env, explicit_proxy):
+def _download_installer(url, path, env, explicit_proxy, *, execution=None, direct=False):
     limit = 2 * 1024 * 1024
-    if explicit_proxy:
+    if execution is not None:
+        curl = _curl_binary()
+        if not curl:
+            raise OSError("curl is required for managed installs")
+        execution.run([curl, *_curl_route(None if direct else env["HTTPS_PROXY"]), "--fail",
+                       "--silent", "--show-error", "--location", "--max-time", "30",
+                       "--max-filesize", str(limit), "--output", str(path), "--", url],
+                      env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35, check=True)
+        with path.open("rb") as script:
+            source = script.read(limit + 1)
+    elif explicit_proxy:
         address = urlsplit(env["HTTPS_PROXY"])
         if address.scheme not in ("http", "https") or not address.hostname or address.port == 0:
             raise ValueError("invalid HTTP(S) proxy")
@@ -217,6 +335,12 @@ def _windows_proxy_bootstrap(folder):
     script = folder / "run-install.ps1"
     script.write_text(r"""
 $ErrorActionPreference = 'Stop'
+if (-not $env:HTTPS_PROXY) {
+    [System.Net.WebRequest]::DefaultWebProxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+    & (Join-Path $PSScriptRoot 'install.ps1')
+    if (-not $?) { exit 1 }
+    exit 0
+}
 $uri = [uri]$env:HTTPS_PROXY
 $proxy = New-Object System.Net.WebProxy -ArgumentList $uri, $false
 if ($uri.UserInfo) {
@@ -232,9 +356,13 @@ if (-not $?) { exit 1 }
 
 
 def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: None, quiet=False, bridge_sandbox_port=None,
-                 update_executable=None) -> int:
+                 update_executable=None, execution=None, direct=False) -> int:
     """Run only the registered vendor installer under the current OS user."""
     env = _install_env(agent_key, proxy)
+    if direct:
+        env = {key: value for key, value in env.items()
+               if key.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+        env.update(NO_PROXY="*", no_proxy="*")
     agent = AGENTS[agent_key]
     windows = sys.platform == "win32"
     url = agent["install_windows_url" if windows else "install_unix_url"]
@@ -242,7 +370,10 @@ def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: N
         path = Path(folder) / ("install.ps1" if windows else "install.sh")
         phase("downloading")
         try:
-            source = _download_installer(url, path, env, bool(proxy))
+            if execution is None:
+                source = _download_installer(url, path, env, bool(proxy))
+            else:
+                source = _download_installer(url, path, env, bool(proxy), execution=execution, direct=direct)
         except (OSError, ValueError, subprocess.SubprocessError):
             _eprint(f"[install:{agent_key}] 下载官方安装脚本失败")
             return 1
@@ -252,10 +383,17 @@ def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: N
                 _eprint("[install:agy] 官方脚本结构已变化，无法安全跳过 shell-profile 修改")
                 return 1
             source = source.replace(marker, b": # Flops: do not mutate shell profiles")
+        phase_file = path.parent / "download-phase"
+        if execution is not None and agent_key == "agy" and not windows and update_executable is None:
+            try:
+                source = _configure_agy_downloads(source, proxy, phase_file)
+            except (OSError, ValueError):
+                phase("installer_layout_changed")
+                return 1
         phase("executing")
         try:
             path.write_bytes(source)
-            if proxy:
+            if proxy or direct:
                 # curl looks here before the user's normal config directories.
                 # Use an actual config file so lookup doesn't fall through.
                 # This applies to curl's automatic config, including absolute
@@ -264,7 +402,7 @@ def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: N
                 curl_home.mkdir(mode=0o700)
                 names = (".curlrc", "_curlrc") if windows else (".curlrc",)
                 for name in names:
-                    (curl_home / name).write_text('noproxy = ""\n', encoding="ascii")
+                    (curl_home / name).write_text('noproxy = "*"\n' if direct else 'noproxy = ""\n', encoding="ascii")
                 env["CURL_HOME"] = str(curl_home)
             if update_executable is not None:
                 # The AGY installer exits zero without updating an existing binary.
@@ -274,14 +412,17 @@ def _run_install(agent_key: str, proxy: Optional[str], *, phase=lambda _phase: N
                     return 1
                 argv = [update_executable, "update"]
             elif windows:
-                entry = _windows_proxy_bootstrap(path.parent) if proxy else path
+                entry = _windows_proxy_bootstrap(path.parent) if proxy or direct else path
                 argv = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(entry)]
             else:
                 argv = [agent["install_unix_shell"], str(path)]
             if bridge_sandbox_port is not None:
                 from .coding_agent_proxy import member_sandbox
                 argv = [*member_sandbox(bridge_sandbox_port), *argv]
-            return subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, timeout=600,
+            runner = subprocess.run if execution is None else execution.run
+            if execution is not None and agent_key == "agy" and not windows and update_executable is None:
+                execution.progress = (phase_file, phase)
+            return runner(argv, env=env, stdin=subprocess.DEVNULL, timeout=600,
                                   stdout=subprocess.DEVNULL if quiet else None,
                                   stderr=subprocess.DEVNULL if quiet else None).returncode
         except (OSError, subprocess.TimeoutExpired):

@@ -462,7 +462,7 @@ def test_agent_install_update_and_routes(core, monkeypatch, capsys, agent):
     assert service.settings.read(agent).revision == snapshot.revision
     assert calls == [(agent, "https://127.0.0.1:9999")]
     assert cli("update", agent) == 0
-    assert calls[-1] == (agent, "bridge")
+    assert calls[-1] == (agent, None)
     assert cli("update", agent, "--setup-proxy", "127.0.0.1:8888") == 0
     assert calls[-1] == (agent, "http://127.0.0.1:8888")
     assert service.settings.read(agent).revision == snapshot.revision
@@ -473,7 +473,7 @@ def test_default_install_bridge_failure_is_closed_and_set_proxy_alias(core, monk
     monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: None))
     monkeypatch.setattr(coding_agents, "websocket", object())
     monkeypatch.setattr(coding_agents, "_run_install", lambda *a, **k: pytest.fail("unexpected direct installer"))
-    assert cli("install", "agy", "--proxy", "127.0.0.1:7890") == 1
+    assert cli("install", "agy", "--proxy", "127.0.0.1:7890", "--setup-proxy", "bridge") == 1
     assert "membership_required" in capsys.readouterr().err
     assert not service.settings.read("agy").path.exists()
     assert cli("set-proxy", "agy", "https://127.0.0.1:7890") == 0
@@ -491,3 +491,112 @@ def test_update_and_upgrade_alias(monkeypatch):
     for name in ("update", "upgrade"):
         assert flops_cli.dispatch(flops_cli.build_parser().parse_args([name, "--beta"])) == 0
     assert calls == [{"channel": "beta", "version": ""}] * 2
+
+
+@pytest.mark.parametrize(("eligibility", "setup", "runtime", "expected_route", "expected_mode"), (
+    ("eligible", None, None, "bridge", "member"),
+    ("ineligible", None, None, "direct", "direct"),
+    ("signed_out", None, None, "direct", "direct"),
+    ("unknown", None, None, None, None),
+    ("unknown", "127.0.0.1:7890", "direct", "local", "direct"),
+    ("unknown", "direct", None, None, None),
+    ("eligible", "direct", "127.0.0.1:7890", "direct", "local"),
+))
+def test_independent_installer_defaults(core, monkeypatch, capsys, eligibility, setup, runtime,
+                                        expected_route, expected_mode):
+    service, _, _ = core
+    installed = []
+    monkeypatch.setattr(service, "_eligibility", lambda: (eligibility, True))
+    monkeypatch.setattr(service, "_bridge_support", lambda _: (None, None))
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: "fixture" if installed else None))
+
+    def install(agent, proxy, *, direct, **options):
+        installed.append("direct" if direct else "local")
+        return 0
+
+    def bridge(agent, phase, **options):
+        installed.append("bridge")
+        return 0
+
+    monkeypatch.setattr(coding_agents, "_run_install", install)
+    monkeypatch.setattr(service, "_install_through_bridge", bridge)
+    args = ["install", "agy"]
+    if setup:
+        args.extend(("--setup-proxy", setup))
+    if runtime:
+        args.extend(("--proxy", runtime))
+    assert cli(*args) == (0 if expected_route else 1)
+    if expected_route:
+        assert installed == [expected_route]
+        assert service.settings.read("agy").mode == expected_mode
+    else:
+        assert not installed and not service.settings.read("agy").path.exists()
+        assert "eligibility_unknown" in capsys.readouterr().err
+
+
+def test_eligible_default_does_not_retry_direct(core, monkeypatch, capsys):
+    service, _, _ = core
+    monkeypatch.setattr(service, "_eligibility", lambda: ("eligible", True))
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: None))
+    monkeypatch.setattr(service, "_install_through_bridge", lambda *a, **k: 1)
+    monkeypatch.setattr(coding_agents, "_run_install", lambda *a, **k: pytest.fail("direct retry"))
+    assert cli("install", "agy") == 1
+    assert "using bridge" in capsys.readouterr().err
+    assert not service.settings.read("agy").path.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX owned installer process group")
+def test_ctrl_c_requests_cancellation_over_private_control(core, monkeypatch, capsys):
+    import time
+
+    service, _, home = core
+    launched = Event()
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: None))
+    result = home / "should-not-exist"
+
+    def vendor(agent, proxy, *, execution, **options):
+        launched.set()
+        execution.run([sys.executable, "-c",
+                       "import pathlib,sys,time; time.sleep(2); pathlib.Path(sys.argv[1]).touch()", str(result)],
+                      timeout=12)
+        return 0
+
+    monkeypatch.setattr(coding_agents, "_run_install", vendor)
+    original_sleep = time.sleep
+    interrupted = False
+
+    def sleep(seconds):
+        nonlocal interrupted
+        if not interrupted and seconds == 0.5:
+            assert launched.wait(5)
+            interrupted = True
+            raise KeyboardInterrupt()
+        original_sleep(seconds)
+
+    monkeypatch.setattr(coding_cli.time, "sleep", sleep)
+    assert cli("install", "agy", "--setup-proxy", "direct", "--proxy", "direct") == 130
+    assert "state: cancelled" in capsys.readouterr().err
+    assert not result.exists()
+    assert not service.settings.read("agy").path.exists()
+
+
+@pytest.mark.parametrize("concurrent", (False, True))
+def test_unspecified_runtime_preserves_user_choices_and_concurrent_updates(core, monkeypatch, capsys, concurrent):
+    service, _, _ = core
+    installed = []
+    monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: "fixture" if installed else None))
+    snapshot = service.settings.read("agy")
+    if not concurrent:
+        service.settings.save("agy", "local", "http://127.0.0.1:2345", snapshot.revision)
+
+    def installer(*args, **kwargs):
+        if concurrent:
+            service.settings.save("agy", "local", "http://127.0.0.1:2345", snapshot.revision)
+        installed.append(True)
+        return 0
+
+    monkeypatch.setattr(coding_agents, "_run_install", installer)
+    assert cli("install", "agy", "--setup-proxy", "direct") == int(concurrent)
+    if concurrent:
+        assert "revision_conflict" in capsys.readouterr().err
+    assert service.settings.read("agy").proxy_values(("HTTPS_PROXY",)) == ["http://127.0.0.1:2345"]

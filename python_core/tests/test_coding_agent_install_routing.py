@@ -344,3 +344,45 @@ def test_agy_updates_with_native_command_after_proxy_preflight(monkeypatch, plat
     monkeypatch.setattr(installer, "_download_installer", rejected)
     assert installer._run_install("agy", proxy, **options) == 1
     assert calls == ["preflight", "update"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="official Unix AGY shell download layout")
+@pytest.mark.parametrize("proxy", ("http://127.0.0.1:7890", None))
+def test_agy_managed_download_pins_route_and_bounds_both_stages(monkeypatch, tmp_path, proxy):
+    curl = tmp_path / "curl shim"
+    args_path = tmp_path / "args"
+    curl.write_text('#!/bin/sh\nprintf "<%s>" "$@" >> "$FIXTURE_ARGS"\nprintf "\\n" >> "$FIXTURE_ARGS"\n')
+    curl.chmod(0o700)
+    monkeypatch.setattr(installer, "_curl_binary", lambda: str(curl))
+    monkeypatch.setenv("FIXTURE_ARGS", str(args_path))
+    fixture = b'''STAGING_DIR="$HOME/.cache/antigravity/staging"
+if true; then
+    set -- https://manifest.example/fixture
+    curl -fsSL "$1"
+else
+    wget -q -O - "$1"
+fi
+dst="$STAGING_DIR/fixture"
+src=https://payload.example/fixture
+if true; then
+    curl -fsSL -o "$dst" "$src"
+else
+    wget -q -O "$dst" "$src"
+fi
+'''
+    phase_file = tmp_path / "phase"
+    script = tmp_path / "installer"
+    script.write_bytes(installer._configure_agy_downloads(fixture, proxy, phase_file))
+    phases = []
+    execution = installer.InstallExecution()
+    execution.progress = (phase_file, phases.append)
+    assert execution.run(["/bin/sh", str(script)], timeout=5).returncode == 0
+    first, second = args_path.read_text().splitlines()
+    route = "<--proxy><http://127.0.0.1:7890><--noproxy><>" if proxy else "<--proxy><><--noproxy><*>"
+    assert route in first and route in second
+    assert "<--max-time><45>" in first and "<--max-time><300>" in second
+    assert first.startswith("<--disable>") and second.startswith("<--disable>")
+    assert "<--proto-redir><=https>" in second
+    assert phases[-1] == "release_payload"
+    with pytest.raises(ValueError, match="download layout changed"):
+        installer._configure_agy_downloads(fixture.replace(b"curl -fsSL", b"curl --something"), proxy, phase_file)

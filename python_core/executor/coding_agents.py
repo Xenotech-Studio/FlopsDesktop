@@ -16,7 +16,7 @@ from . import agy_cli, claude_cli, codex_cli, cursor_cli
 from .running_agent_sessions import InterruptError, RunningAgentSessions, account_scope
 from .agy_login import AgentTerminal, AgyLogin
 from .agy_proxy import AgyProxyConfigError, child_env as agy_child_env
-from .coding_agent_install import AGENTS, _run_install
+from .coding_agent_install import AGENTS, InstallCancelled, InstallExecution, _run_install
 from .coding_agent_diagnostics import DiagnosticJournal, TerminalEvent
 from .coding_agent_proxy import (
     ALL_KEYS, BYPASS_KEYS, CLAUDE_BRIDGE_PORT, HTTP_KEYS, MODES, AgentConfigError, AgentProxySettings,
@@ -581,37 +581,65 @@ class CodingAgents:
                 return
             if action == "update" and not executable:
                 raise AgentConfigError("not_installed", f"Install {agent} first with flops coding install {agent}.")
+            execution = job["execution"]
+            execution.checkpoint()
+            identity = _session_key(self.session_loader())
             revision = None
-            if runtime_proxy is not None:
-                mode, url = self._proxy_selection(runtime_proxy)
+            default_runtime = False
+            if action == "install":
+                saved = self.settings.read(agent)
+                default_runtime = (runtime_proxy is None and saved.mode == "legacy"
+                                   and not any(saved.proxy_values(HTTP_KEYS + ALL_KEYS + BYPASS_KEYS))
+                                   and not saved.data.get("mode"))
+                if runtime_proxy is not None or default_runtime:
+                    revision = saved.revision
+
+            default = None
+            if setup is None or default_runtime:
+                eligibility, _ = self._eligibility()
+                if eligibility == "unknown" or _session_key(self.session_loader()) != identity:
+                    raise AgentConfigError("eligibility_unknown", "Could not verify bridge eligibility for the installer defaults.")
+                default = "bridge" if eligibility == "eligible" else "direct"
+            if revision is not None:
+                mode, url = self._proxy_selection(default if default_runtime else runtime_proxy)
                 if mode == "member":
                     self._require_bridge_account()
-                revision = self.settings.read(agent).revision
-            options = {}
+            if setup is None:
+                setup = default
+            options = {"execution": execution}
             if action == "update" and agent == "agy":
                 options["update_executable"] = executable
 
             def phase(value):
                 update(phase=value)
 
-            if setup == "direct":
-                raise AgentConfigError("invalid_proxy_url", "Installer setup requires bridge or an HTTP(S) proxy.")
+            update(route="bridge" if setup in ("bridge", "member") else "direct" if setup == "direct" else "local proxy")
             if setup in ("bridge", "member"):
                 rc = self._install_through_bridge(agent, phase, **options)
             else:
-                rc = _run_install(agent, proxy_url(setup), phase=phase, quiet=True, **options)
+                direct = setup == "direct"
+                rc = _run_install(agent, None if direct else proxy_url(setup), direct=direct,
+                                  phase=phase, quiet=True, **options)
+            execution.checkpoint()
             if rc:
-                raise AgentConfigError("install_failed", "The installer failed on the selected proxy route. No direct retry was attempted.")
+                stage = job["phase"]
+                raise AgentConfigError("install_failed", f"The installer failed during {stage} using {job['route']}.")
             if not PROBES[agent][1]():
                 raise AgentConfigError("installed_not_discoverable", "Core could not find the agent after installation.")
             if revision is not None:
-                update(phase="saving_proxy")
+                with self._lock:
+                    execution.checkpoint()
+                    if _session_key(self.session_loader()) != identity:
+                        raise AgentConfigError("session_changed", "Core login changed during installation. The runtime proxy was not saved.")
+                    job["phase"] = "saving_proxy"
                 try:
                     self.update_config({"agent_id": agent, "mode": mode, "proxy_url": url,
                                         "expected_revision": revision, "accept_replace_http_proxy_keys": True})
                 except AgentConfigError as exc:
                     raise AgentConfigError(exc.code, f"The agent was installed, but its runtime proxy was not saved. {exc}") from None
             update(state="succeeded", phase="complete")
+        except InstallCancelled:
+            update(state="cancelled", phase="complete", error="install_cancelled")
         except AgentConfigError as exc:
             update(state="failed", phase="complete", error=exc.code, message=str(exc))
         except (OSError, ValueError):
@@ -630,9 +658,9 @@ class CodingAgents:
             raise AgentConfigError("bad_request", "A valid install idempotency key is required.")
         worker = self._install
         if managed:
-            action, setup, runtime_proxy = req.get("action"), req.get("setup_proxy", "bridge"), req.get("runtime_proxy")
+            action, setup, runtime_proxy = req.get("action"), req.get("setup_proxy"), req.get("runtime_proxy")
             if (req.keys() - {"v", "op", "agent_id", "idempotency_key", "action", "setup_proxy", "runtime_proxy"}
-                    or action not in ("install", "update") or not isinstance(setup, str)
+                    or action not in ("install", "update") or (setup is not None and not isinstance(setup, str))
                     or (runtime_proxy is not None and (action != "install" or not isinstance(runtime_proxy, str)))):
                 raise AgentConfigError("bad_request", "Invalid managed installation request.")
             request = (agent, action, setup, runtime_proxy)
@@ -661,6 +689,8 @@ class CodingAgents:
             job_id = uuid.uuid4().hex
             job = {"job_id": job_id, "key": key, "request": request,
                    "agent_id": agent, "state": "running", "phase": "queued"}
+            if managed:
+                job["execution"] = InstallExecution()
             self._jobs[job_id] = job
             if len(self._jobs) > 32:
                 self._jobs.pop(next(iter(self._jobs)))
@@ -671,7 +701,7 @@ class CodingAgents:
 
     @staticmethod
     def _public(job):
-        return {key: value for key, value in job.items() if key not in ("key", "request")}
+        return {key: value for key, value in job.items() if key not in ("key", "request", "execution")}
 
     def install_status(self, req):
         job_id = req.get("job_id")
@@ -680,6 +710,20 @@ class CodingAgents:
             if job is None:
                 raise AgentConfigError("install_not_found", "This installation is no longer tracked by Core.")
             return self._public(job)
+
+    def cancel_install(self, req):
+        key = req.get("idempotency_key")
+        if not isinstance(key, str) or req.keys() - {"op", "v", "idempotency_key"}:
+            raise AgentConfigError("bad_request", "A valid installation key is required.")
+        with self._lock:
+            for job in self._jobs.values():
+                if job["key"] != key or "execution" not in job:
+                    continue
+                if job["state"] == "running" and job["phase"] != "saving_proxy":
+                    job["execution"].cancelled.set()
+                    job["cancel_requested"] = True
+                return self._public(job)
+        raise AgentConfigError("install_not_found", "Core has not acknowledged this installation.")
 
     def _install(self, job, agent, force, proxy):
         def update(**fields):
@@ -915,6 +959,8 @@ class CodingAgents:
             return self.list()
         if op == "coding_agents.install_status":
             return self.install_status(req)
+        if op == "coding_agents.cancel_install":
+            return self.cancel_install(req)
         if op == "coding_agents.diagnostic_summary":
             if req.keys() - {"op", "v"}:
                 raise AgentConfigError("bad_request", "Unexpected diagnostic request field.")
