@@ -357,13 +357,15 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   useImperativeHandle(
     ref,
     () => ({
-      scrollToEnd: () => {
+      scrollToEnd: (shouldFollow) => {
         const n = virtualRows.length;
         if (n === 0) return;
+        const allowed = () => typeof shouldFollow !== 'function' || shouldFollow();
         if (nonVirtual) {
           const el = chatMessagesScrollRef ? chatMessagesScrollRef.current : null;
           if (!el) return;
           const run = () => {
+            if (!allowed()) return;
             el.scrollTop = el.scrollHeight;
           };
           run();
@@ -375,6 +377,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         }
         const lastIdx = n - 1;
         const run = () => {
+          if (!allowed()) return;
           virtualizer.scrollToIndex(lastIdx, { align: 'end', behavior: 'auto' });
         };
         run();

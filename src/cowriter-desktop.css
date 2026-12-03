@@ -168,17 +168,6 @@
   margin-right: auto;
 }
 
-.app-content .chat-body--cowriter .chat-composer-chrome-parent {
-  align-items: flex-start;
-}
-
-/* 与 .chat-area-scroll-inner 同宽：全局 composer 含 +10px 是为单列居中时与滚动条对齐；Cowriter 内层已限宽 640，勿再加宽输入条 */
-.app-content .chat-body--cowriter .chat-composer-chrome {
-  width: min(100%, var(--chat-content-max-width));
-  margin-left: 0;
-  margin-right: auto;
-}
-
 /* CoWriter：聊天区 max-width 见上（640px）；左内边距与分栏对齐 */
 .app-content .chat-body--cowriter .chat-area {
   padding-left: 10px;
@@ -193,9 +182,6 @@
   padding-left: 8px;
   padding-right: var(--chat-cowriter-inline-pad);
   padding-block: var(--space-content);
-}
-.chat-body--cowriter .chat-composer-chrome-parent {
-  padding-inline: var(--chat-cowriter-inline-pad);
 }
 
 .chat-body--cowriter.chat-body-main--cowriter-chat-handle {

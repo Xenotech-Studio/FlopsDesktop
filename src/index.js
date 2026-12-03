@@ -1,3 +1,4 @@
+import { resetResumeInbox } from "./lib/conversationResumeInbox.js";
 import { createConversationRunState } from "./lib/conversationRunState.js";
 import SubscriptionUsageRing from "./components/SubscriptionUsageRing.jsx";
 import { reduceBackgroundTasks } from './flops-chat-ui/backgroundTasks.js';
@@ -1287,9 +1288,14 @@ function App() {
    */
   useEffect(() => {
     if (!session || !coreApi || !coreApi.runtimeBaseUrl) return undefined;
+    const account = JSON.stringify([session.server_base_url, session.user_id]);
+    const invalidateResumeInbox = () => resetResumeInbox(account);
+    invalidateResumeInbox();
+    window.addEventListener("flopsInboxDisconnected", invalidateResumeInbox);
+    window.addEventListener("offline", invalidateResumeInbox);
     const onInbox = (ev) => {
       if (!ev || typeof ev !== "object") return;
-      dispatchInboxHistoryEvent(ev);
+      dispatchInboxHistoryEvent(ev, account);
       if (ev.type === "inbox_snapshot" && ev.running && typeof ev.running === "object") {
         void runStateRef.current.inbox(ev);
         if (ev.unread && typeof ev.unread === "object") {
@@ -1480,6 +1486,9 @@ function App() {
     };
     const stop = runInboxStreamLoop(coreApi.runtimeBaseUrl, onInbox);
     return () => {
+      window.removeEventListener("flopsInboxDisconnected", invalidateResumeInbox);
+      window.removeEventListener("offline", invalidateResumeInbox);
+      resetResumeInbox();
       try {
         stop();
       } catch {

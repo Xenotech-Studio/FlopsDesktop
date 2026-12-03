@@ -10,7 +10,7 @@ import '../flops-chat-ui/conversationReferences.css';
 import { ConversationReferencesProvider } from "../flops-chat-ui/ConversationReferences.jsx";
 import { useComposerReferences, useConversationReferencePaste } from '../flops-chat-ui/useComposerReferences.js';
 import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
-import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
 import {
@@ -52,6 +52,10 @@ import ProtectedReplyThread from "./ProtectedReplyThread.jsx";
 import ReplyRecommendations from "./ReplyRecommendations.jsx";
 import { loadReplyRecommendations } from "../lib/loadReplyRecommendations.js";
 import { useReplyRecommendations } from "../lib/useReplyRecommendations.js";
+import { resumeInboxEvidence, subscribeResumeInbox } from "../lib/conversationResumeInbox.js";
+import {
+  conversationResumeSuggestion, latestConversationInstant, prependConversationResumeSuggestion,
+} from "../lib/conversationResumeSuggestion.js";
 import { marketIdOf, modelSupportsVision } from "../utils/models.js";
 import ChatSkeleton from "./ChatSkeleton.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
@@ -329,16 +333,19 @@ function conversationMessageCountForMeta(conv) {
   return Array.isArray(m) ? m.length : 0;
 }
 
+const SUGGESTED_REPLY_PLACEHOLDER = "Tab to use a suggested reply";
+
 /** 贴底：优先虚拟列表 scrollToEnd，否则直接滚滚动容器 */
-function snapChatThreadToEndDesktop(scrollRootRef, virtualMessageListRef) {
+function snapChatThreadToEndDesktop(scrollRootRef, virtualMessageListRef, shouldFollow) {
   if (virtualMessageListRef?.current?.scrollToEnd) {
-    virtualMessageListRef.current.scrollToEnd();
+    virtualMessageListRef.current.scrollToEnd(shouldFollow);
     return;
   }
   const list = scrollRootRef?.current;
   if (!list) return;
   const apply = () => {
-    list.scrollTop = Math.max(0, list.scrollHeight - list.clientHeight);
+    if (typeof shouldFollow === "function" && !shouldFollow()) return;
+    list.scrollTop = list.scrollHeight;
   };
   apply();
   requestAnimationFrame(() => {
@@ -1219,9 +1226,33 @@ function ChatConversationPanel({
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
   const protectedRecommendationDraftRef = useRef(false);
+  const composerWasEmptyForDraftRef = useRef(true);
+  const protectedReplyControl = useRef(null);
   const linkedRecommendationRef = useRef(null);
   const dismissedRecommendationRef = useRef(null);
+  const recommendationMatchContextRef = useRef(null);
+  const syncComposerLayoutRef = useRef(null);
   const [selectedRecommendation, setSelectedRecommendation] = useState(null);
+  const resumeAccount = JSON.stringify([session?.server_base_url, session?.user_id]);
+  const getResumeEvidence = useCallback(() => resumeInboxEvidence(resumeAccount, panelId), [resumeAccount, panelId]);
+  const resumeEvidence = useSyncExternalStore(subscribeResumeInbox, getResumeEvidence);
+  const [resumeSnapshot, setResumeSnapshot] = useState(null);
+  const [protectedResumeHistory, setProtectedResumeHistory] = useState(null);
+  const [dismissedResume, setDismissedResume] = useState(() => new Map());
+  const [resumeClockTick, refreshResumeClock] = useState(0);
+  const composerWrapRef = useRef(null);
+  const composerStackRef = useRef(null);
+  const chatContentRef = useRef(null);
+  const storeResumeSnapshot = useCallback((id, evidence, conversation) => {
+    if (!conversation || conversation.id !== id || panelIdRef.current !== id) return;
+    setResumeSnapshot({
+      id, evidence, account: resumeAccount,
+      idle: conversation.has_running_tasks === false && !conversation.active_chat_v2_run_id &&
+        !conversation.pending_user_interaction && !conversation.locked_reason,
+      epoch: latestConversationInstant(conversation.messages),
+      protectedHistory: conversation.agent_profile?.encrypted === true && conversation.encrypted !== true,
+    });
+  }, [resumeAccount]);
 
   /** 防抖结束、切对话或卸载时，再整理并写入最新的编辑器内容。 */
   const flushComposerDraft = useCallback((empty = false) => {
@@ -1254,17 +1285,55 @@ function ChatConversationPanel({
     draftWriteTimerRef.current = window.setTimeout(flushComposerDraft, 600);
   }, [panelId, flushComposerDraft]);
 
+  const resolveOrdinaryRecommendationMatch = useCallback((text) => {
+    const ctx = recommendationMatchContextRef.current;
+    if (!ctx || !ctx.options?.length || !ctx.options.includes(text)) return null;
+    const isResume = text === ctx.ordinaryResumeText;
+    const key = isResume ? ctx.resumeKey : ctx.recommendationKey;
+    if (!key || dismissedRecommendationRef.current === key) return null;
+    if (isResume ? !ctx.isResumeCurrent?.(text) : (ctx.expiresAt * 1000 <= Date.now())) return null;
+    return { key, text, keepVolatileOnEdit: Boolean(isResume || ctx.encrypted) };
+  }, []);
+
   const handleComposerChange = useCallback(
     (snap) => {
       latestComposerDocumentRef.current = snap.document;
+      const isPlain = !snap.pendingRefCount && !snap.refKeys?.length && !snap.skillSlug;
+      const isComposing = Boolean(snap.isComposing);
+      protectedReplyControl.current?.changeDraft(snap.text, {
+        isEmpty: snap.isEmpty,
+        isPlain,
+        isComposing,
+      });
       const linked = linkedRecommendationRef.current;
-      if (linked && (snap.text !== linked.text || snap.pendingRefCount || snap.refKeys?.length || snap.skillSlug)) {
-        dismissedRecommendationRef.current = linked.key;
+      if (snap.isEmpty) {
+        if (linked) {
+          linkedRecommendationRef.current = null;
+          setSelectedRecommendation(null);
+        }
+      } else if (isPlain && !isComposing && !protectedReplyControl.current?.hasDraft()) {
+        const matched = resolveOrdinaryRecommendationMatch(snap.text);
+        if (matched) {
+          if (!linked || linked.key !== matched.key || linked.text !== matched.text) {
+            protectedRecommendationDraftRef.current = true;
+            linkedRecommendationRef.current = matched;
+            setSelectedRecommendation(matched);
+          }
+        } else if (linked) {
+          linkedRecommendationRef.current = null;
+          setSelectedRecommendation(null);
+          if (!linked.keepVolatileOnEdit) protectedRecommendationDraftRef.current = false;
+        }
+      } else if (linked) {
         linkedRecommendationRef.current = null;
         setSelectedRecommendation(null);
+        if (!linked.keepVolatileOnEdit && !snap.isEmpty) protectedRecommendationDraftRef.current = false;
       }
-      if (snap.isEmpty) protectedRecommendationDraftRef.current = false;
-      scheduleComposerDraft();
+      const volatileDraft = protectedRecommendationDraftRef.current;
+      const wasEmpty = composerWasEmptyForDraftRef.current;
+      composerWasEmptyForDraftRef.current = snap.isEmpty;
+      if (snap.isEmpty && !protectedReplyControl.current?.hasDraft()) protectedRecommendationDraftRef.current = false;
+      if (!volatileDraft && !(snap.isEmpty && wasEmpty)) scheduleComposerDraft();
       const { isEmpty } = snap;
       const hasPendingRefs = snap.pendingRefCount > 0;
       const hasSkill = Boolean(snap.skillSlug);
@@ -1273,7 +1342,7 @@ function ChatConversationPanel({
           ? previous
           : { isEmpty, hasPendingRefs, hasSkill });
     },
-    [scheduleComposerDraft],
+    [resolveOrdinaryRecommendationMatch, scheduleComposerDraft],
   );
 
   const refDataByKeyRef = useRef(new Map());
@@ -1768,7 +1837,7 @@ function ChatConversationPanel({
       const zone = dropZoneFromEvent(e);
       setDropZone(null);
       setDropZoneForbidden(false);
-      if (conversationDeleted) return;
+      if (conversationDeleted || protectedReplyControl.current?.hasDraft()) return;
       const entries = buildDropEntries(e);
       if (entries.length === 0) return;
       if (zone === "ref") {
@@ -1788,7 +1857,7 @@ function ChatConversationPanel({
    */
   const onChatPagePaste = useCallback(
     (e) => {
-      if (conversationDeleted) return;
+      if (conversationDeleted || protectedReplyControl.current?.hasDraft()) return;
       const cd = e.clipboardData;
       if (!cd) return;
       const files = cd.files;
@@ -5066,6 +5135,7 @@ function ChatConversationPanel({
         // 后台对齐走 hydrateInBackground）传 false → 不清服务端 chat_v2_unread、不广播 unread=False，
         // 避免把别端 run 结束刚点亮的未读绿点瞬间灭掉。流式途中的 hydrate 缺省（true）无害——彼时未读未置。
         const activityTicket = onStreamingChange?.(cid, false, { type: 'read' });
+        const resumeTicket = getResumeEvidence();
         const res = await coreApi.getConversation(cid, {
           messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
           ...(options.markRead === false ? { markRead: false } : {}),
@@ -5085,6 +5155,7 @@ function ChatConversationPanel({
         }
         const conv = res?.conversation;
         if (!conv) return false;
+        storeResumeSnapshot(cid, resumeTicket, conv);
         setReceiptAccess({ conversationId: cid, agentId: conv?.bound_agent_id, locked: Boolean(conv?.locked_reason) });
         contextUsage.acceptGet(cid, conv);
         captureConversationBoundProject(conv);
@@ -5184,7 +5255,8 @@ function ChatConversationPanel({
         return false;
       }
     },
-    [panelId, coreApi, onConversationMetaUpdate, applyCowriterLayoutFromServerPayload, contextUsage.acceptGet],
+    [panelId, coreApi, onConversationMetaUpdate, applyCowriterLayoutFromServerPayload, contextUsage.acceptGet,
+      getResumeEvidence, storeResumeSnapshot],
   );
 
   /**
@@ -6128,10 +6200,24 @@ function ChatConversationPanel({
   );
 
   const [recommendationRefresh, setRecommendationRefresh] = useState(0);
-  const [protectedReplyEditing, setProtectedReplyEditing] = useState(false);
+  const [protectedEditor, setProtectedEditor] = useState(null);
+  const [protectedOptionsAvailable, setProtectedOptionsAvailable] = useState(null);
+  const protectedAccount = `${session?.server_base_url || ""}:${session?.user_id || ""}`;
+  const protectedReplyEditing = protectedEditor?.conversationId === panelId &&
+    protectedEditor.accountId === protectedAccount;
   const [protectedComposerHost, setProtectedComposerHost] = useState(null);
-  const protectedReplyControl = useRef(null);
-  const focusOrdinaryComposer = useCallback(() => composerRef.current?.focus(), []);
+
+  const writeProtectedComposer = useCallback(text => {
+    const composer = composerRef.current;
+    if (!composer) return;
+    protectedRecommendationDraftRef.current = true;
+    if (text === null) {
+      composer.clear();
+      return;
+    }
+    composer.setPlainText(text);
+    composer.focus();
+  }, []);
   useEffect(() => {
     if (!isActive || !panelId) return undefined;
     const refresh = () => setRecommendationRefresh(count => count + 1);
@@ -6162,27 +6248,122 @@ function ChatConversationPanel({
   });
   const canUseReplyRecommendations = !composerStatus.hasPendingRefs &&
     !pendingAttachments.length && editingUserAfterIndex == null;
-  const canOfferReplyRecommendations = composerStatus.isEmpty && canUseReplyRecommendations;
+  const resumeSnapshotCurrent = resumeSnapshot?.id === panelId && resumeSnapshot.account === resumeAccount;
+  const protectedHistoryCurrent = protectedResumeHistory?.id === panelId &&
+    protectedResumeHistory.account === resumeAccount;
+  const resumeProtectedHistoryKnown = !resumeSnapshot?.protectedHistory ||
+    (protectedHistoryCurrent && protectedResumeHistory.safe);
+  const resumeScope = JSON.stringify([resumeAccount, panelId]);
+  const resumeKey = resumeSnapshotCurrent && JSON.stringify([resumeScope, resumeSnapshot.epoch]);
+  const resumeEligible = resumeKey && resumeSnapshot.idle && resumeEvidence !== null &&
+    resumeSnapshot.evidence === resumeEvidence && resumeProtectedHistoryKnown &&
+    dismissedResume.get(resumeScope) !== resumeKey && dismissedRecommendationRef.current !== resumeKey &&
+    session && isActive && !bootLoading && !loading && !conversationDeleted && !v2ResumeRunId &&
+    !pendingSafetyReview && !directInputs.length && inputPresentation.queue.length === 0;
+  const resumeEpoch = resumeEligible ? resumeSnapshot.epoch : null;
+  const now = Date.now();
+  const resumeSuggestion = conversationResumeSuggestion(resumeEpoch, now);
+  useEffect(() => {
+    if (resumeEpoch === null) return undefined;
+    // Update the label at the next boundary, including the first three-hour threshold.
+    const deadline = conversationResumeSuggestion(resumeEpoch)?.nextChange ?? resumeEpoch + 3 * 60 * 60 * 1000;
+    const timer = setTimeout(() => refreshResumeClock(count => count + 1),
+      Math.min(2_147_483_647, Math.max(1, deadline - Date.now())));
+    const unsubscribe = subscribeAppForeground(() => refreshResumeClock(count => count + 1));
+    return () => { clearTimeout(timer); unsubscribe(); };
+  }, [resumeEpoch, resumeSuggestion?.nextChange, resumeClockTick]);
+  const resumeText = resumeSuggestion?.text || null;
+  const isResumeCurrent = useCallback(option => (
+    getResumeEvidence() === resumeEvidence && conversationResumeSuggestion(resumeEpoch)?.text === option
+  ), [getResumeEvidence, resumeEvidence, resumeEpoch]);
+  const ordinaryResumeText = protectedHistoryCurrent && protectedResumeHistory.hasOffer ? null : resumeText;
+  const dismissResumeSuggestion = useCallback(() => {
+    if (resumeKey) setDismissedResume(previous => new Map(previous).set(resumeScope, resumeKey));
+  }, [resumeScope, resumeKey]);
+
   const recommendationKey = replyRecommendations && JSON.stringify([
-    panelId, replyRecommendations.run_id, replyRecommendations.assistant_msg_id, replyRecommendations.message_version,
+    resumeAccount, panelId, replyRecommendations.run_id, replyRecommendations.assistant_msg_id, replyRecommendations.message_version,
   ]);
-  const selectedOption = selectedRecommendation?.key === recommendationKey ? selectedRecommendation?.text : null;
-  const ordinaryOptions = !protectedReplyEditing && !loading && recommendationKey &&
-    dismissedRecommendationRef.current !== recommendationKey &&
-    canUseReplyRecommendations && (composerStatus.isEmpty || selectedOption) ? replyRecommendations.options : null;
+  const modelOptions = recommendationKey && dismissedRecommendationRef.current !== recommendationKey
+    ? replyRecommendations.options : null;
+  const candidateOrdinaryOptions = !protectedReplyEditing && !loading && canUseReplyRecommendations
+    ? prependConversationResumeSuggestion(ordinaryResumeText, modelOptions) : null;
+  recommendationMatchContextRef.current = {
+    options: candidateOrdinaryOptions,
+    ordinaryResumeText,
+    resumeKey,
+    recommendationKey,
+    isResumeCurrent,
+    expiresAt: replyRecommendations?.expires_at ?? 0,
+    encrypted: Boolean(replyRecommendations?.encrypted),
+  };
+  const selectedOption = selectedRecommendation &&
+    (selectedRecommendation.key === recommendationKey || selectedRecommendation.key === resumeKey) &&
+    candidateOrdinaryOptions?.includes(selectedRecommendation.text)
+    ? selectedRecommendation.text : null;
+  const ordinaryOptions = candidateOrdinaryOptions && (composerStatus.isEmpty || selectedOption)
+    ? candidateOrdinaryOptions : null;
+  const hasProtectedReplySuggestions = Boolean(
+    protectedOptionsAvailable?.conversationId === panelId &&
+    protectedOptionsAvailable.accountId === protectedAccount &&
+    protectedOptionsAvailable.available,
+  );
+  const hasAvailableReplySuggestions = Boolean(ordinaryOptions?.length || hasProtectedReplySuggestions);
+  useEffect(() => {
+    const composer = composerRef.current;
+    if (!composer) return;
+    const linked = linkedRecommendationRef.current;
+    if (protectedReplyEditing || loading || !canUseReplyRecommendations || composer.isEmpty()) {
+      if (linked && (protectedReplyEditing || loading || !canUseReplyRecommendations)) {
+        linkedRecommendationRef.current = null;
+        setSelectedRecommendation(null);
+      }
+      return;
+    }
+    const isPlain = !composer.hasPendingRefs?.() && !composer.getRefKeys?.()?.length && !composer.getSkillSlug?.();
+    if (!isPlain || composer.isComposing?.()) {
+      if (linked) {
+        linkedRecommendationRef.current = null;
+        setSelectedRecommendation(null);
+      }
+      return;
+    }
+    const matched = resolveOrdinaryRecommendationMatch(composer.getText());
+    if (matched) {
+      if (!linked || linked.key !== matched.key || linked.text !== matched.text) {
+        protectedRecommendationDraftRef.current = true;
+        linkedRecommendationRef.current = matched;
+        setSelectedRecommendation(matched);
+      }
+    } else if (linked) {
+      linkedRecommendationRef.current = null;
+      setSelectedRecommendation(null);
+      if (!linked.keepVolatileOnEdit) protectedRecommendationDraftRef.current = false;
+    }
+  }, [
+    candidateOrdinaryOptions,
+    recommendationKey,
+    resumeKey,
+    protectedReplyEditing,
+    loading,
+    canUseReplyRecommendations,
+    resolveOrdinaryRecommendationMatch,
+  ]);
   const applyReplyRecommendation = useCallback((option, sendNow) => {
     const composer = composerRef.current;
     const linked = linkedRecommendationRef.current;
+    const isResume = option === ordinaryResumeText;
+    const key = isResume ? resumeKey : recommendationKey;
     // Draft IPC controls persistence, while the live editor decides whether a suggestion can replace its contents.
-    if (!ordinaryOptions?.includes(option) || dismissedRecommendationRef.current === recommendationKey ||
-      replyRecommendations.expires_at * 1000 <= Date.now() ||
+    if (!ordinaryOptions?.includes(option) || dismissedRecommendationRef.current === key ||
+      (isResume ? !isResumeCurrent(option) : replyRecommendations.expires_at * 1000 <= Date.now()) ||
       !isActiveRef.current || loadingRef.current ||
-      bootLoadingRef.current || panelIdRef.current !== replyRecommendations.conversation_id ||
+      bootLoadingRef.current || panelIdRef.current !== panelId ||
       agentSwitchBusyRef.current || scrollComposingRef.current || !composer || composer.hasPendingRefs() ||
       pendingAttachmentsForDraftRef.current.length ||
-      (!composer.isEmpty() && !(linked?.key === recommendationKey && composer.getText() === linked.text))) return false;
+      (!composer.isEmpty() && !(linked?.key === selectedRecommendation?.key && composer.getText() === linked?.text))) return false;
     if (sendNow) {
-      dismissedRecommendationRef.current = recommendationKey;
+      dismissedRecommendationRef.current = key;
       linkedRecommendationRef.current = null;
       setSelectedRecommendation(null);
       composer.focus();
@@ -6192,14 +6373,15 @@ function ChatConversationPanel({
       });
       return true;
     }
-    if (replyRecommendations.encrypted) protectedRecommendationDraftRef.current = true;
-    const selection = { key: recommendationKey, text: option };
+    protectedRecommendationDraftRef.current = true;
+    const selection = { key, text: option, keepVolatileOnEdit: isResume || replyRecommendations.encrypted };
     linkedRecommendationRef.current = selection;
     setSelectedRecommendation(selection);
     composer.setPlainText(option);
     composer.focus();
     return true;
-  }, [ordinaryOptions, recommendationKey, replyRecommendations]);
+  }, [ordinaryOptions, ordinaryResumeText, resumeKey, recommendationKey, isResumeCurrent,
+    replyRecommendations, panelId, selectedRecommendation]);
 
   const canSend = useMemo(() => {
     if (!session || loading || protectedReplyEditing || composerStatus.hasPendingRefs) return false;
@@ -6231,7 +6413,7 @@ function ChatConversationPanel({
     if (forceSnapOnceRef.current) {
       forceSnapOnceRef.current = false;
       autoFollowRef.current = true;
-      snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef);
+      snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef, () => autoFollowRef.current);
       return;
     }
     // 用户已上滚离开底部：流式 token、落库 hydrate、挂起恢复一律不再把他拽回底部。
@@ -6240,7 +6422,7 @@ function ChatConversationPanel({
     if (!autoFollowRef.current) return;
     const streamingFromResumeUi = Boolean(v2ResumeRunId && loading);
     if (bootLoading || !loading || streamingFromResumeUi) {
-      snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef);
+      snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef, () => autoFollowRef.current);
       return;
     }
     scrollThreadToEndDesktop(chatAreaRef, "smooth");
@@ -6279,6 +6461,11 @@ function ChatConversationPanel({
     if (assignedCidRef.current && assignedCidRef.current === panelId) return;
     // 换会话：跟随意图复位（上个会话里用户上滚过，不该让新会话一进来就停在半空不贴底）
     autoFollowRef.current = true;
+    linkedRecommendationRef.current = null;
+    dismissedRecommendationRef.current = null;
+    protectedRecommendationDraftRef.current = false;
+    setSelectedRecommendation(null);
+    setProtectedOptionsAvailable(null);
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
     setComposerStatus(EMPTY_COMPOSER_STATUS);
@@ -6339,6 +6526,7 @@ function ChatConversationPanel({
             // 结束时本面板可能正后台挂载着，boot 重拉若清未读会广播 unread=False 灭掉绿点。真正「打开会话」
             // 清未读由 index.js selectConversation（用户点 tab）走默认 markRead=true 的轻量 GET 触发。
             const activityTicket = onStreamingChange?.(panelId, false, { type: 'read' });
+            const resumeTicket = getResumeEvidence();
             const res = await coreApi.getConversation(panelId, {
               messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
               markRead: false,
@@ -6356,6 +6544,7 @@ function ChatConversationPanel({
               return;
             }
             const conv = res?.conversation;
+            storeResumeSnapshot(panelId, resumeTicket, conv);
             setReceiptAccess({ conversationId: panelId, agentId: conv?.bound_agent_id, locked: Boolean(conv?.locked_reason) });
             captureConversationBoundProject(conv);
             applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
@@ -6465,7 +6654,7 @@ function ChatConversationPanel({
     return () => {
       cancelled = true;
     };
-  }, [panelId, coreApi, isActive, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce, contextUsage.acceptGet]);
+  }, [panelId, coreApi, isActive, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce, contextUsage.acceptGet, getResumeEvidence, storeResumeSnapshot]);
 
   /**
    * inbox 实时:别端发消息 / 后台任务在本会话起了 run（index.js 的常驻 inbox 流派发 flopsInboxConversationRun）。
@@ -6882,6 +7071,12 @@ function ChatConversationPanel({
 
   const [pendingInboxHistory, setPendingInboxHistory] = useState(null);
   useEffect(() => {
+    if (isActive && panelId && resumeEvidence !== null &&
+        resumeSnapshotCurrent && resumeSnapshot.evidence !== resumeEvidence) {
+      setPendingInboxHistory({ panelId });
+    }
+  }, [isActive, panelId, resumeEvidence, resumeSnapshotCurrent, resumeSnapshot?.evidence]);
+  useEffect(() => {
     if (!isActive || !panelId) return undefined;
     const onHistoryChanged = (event) => {
       if (event.detail?.conversationId === panelId) setPendingInboxHistory({ panelId });
@@ -7228,6 +7423,7 @@ function ChatConversationPanel({
 
   async function handleSendMessage(event, opts) {
     event?.preventDefault?.();
+    if (!opts && protectedReplyControl.current?.submitDraft()) return;
     if (agentSwitchBusyRef.current) {
       setAgentSwitchNotice("正在切换 agent，请稍后再发送。");
       return;
@@ -7300,6 +7496,12 @@ function ChatConversationPanel({
     }
 
     // 计时起点：所有发送前校验已过、本次必然起流（排队/打断/空发送均已早返回）→ 普通消息口径开表。
+    dismissResumeSuggestion();
+    if (linkedRecommendationRef.current) {
+      dismissedRecommendationRef.current = linkedRecommendationRef.current.key;
+      linkedRecommendationRef.current = null;
+      setSelectedRecommendation(null);
+    }
     markChatSend();
     // 对照 web Chat.jsx：用户主动发新消息立刻停掉旧语音（continue-agent 走 handleContinueAgent，不经此路径）。
     globalVoiceAudio.stopPlayback();
@@ -8156,11 +8358,46 @@ function ChatConversationPanel({
    *  仅拦截 Windows Alt+Enter / macOS Command+Enter（Linux 保持原 Mod+Enter）；其余按键交回 composer。 */
   const handleComposerKeyDown = useCallback(
     (e) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        if (protectedReplyControl.current?.cancelDraft()) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const linked = linkedRecommendationRef.current;
+        if (linked && composerRef.current?.getText() === linked.text) {
+          linkedRecommendationRef.current = null;
+          setSelectedRecommendation(null);
+          composerRef.current.clear();
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+      }
+      if (protectedReplyEditing && e.key === "Enter" && e.repeat && !e.shiftKey) {
+        e.preventDefault();
+        return;
+      }
       if (e.key === "Tab" && !e.defaultPrevented && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey &&
           !e.nativeEvent?.isComposing && !loading) {
-        const next = ordinaryOptions?.[(ordinaryOptions.indexOf(selectedOption) + 1) % ordinaryOptions.length];
-        if ((next && applyReplyRecommendation(next, false)) ||
-            (canOfferReplyRecommendations && protectedReplyControl.current?.selectNext())) {
+        if (ordinaryOptions?.length) {
+          const currentIndex = selectedOption === null ? -1 : ordinaryOptions.indexOf(selectedOption);
+          if (currentIndex === ordinaryOptions.length - 1) {
+            linkedRecommendationRef.current = null;
+            setSelectedRecommendation(null);
+            composerRef.current?.clear();
+            composerRef.current?.focus();
+            e.preventDefault();
+            return;
+          }
+          const next = ordinaryOptions[currentIndex + 1];
+          if (next && applyReplyRecommendation(next, false)) {
+            e.preventDefault();
+            return;
+          }
+        }
+        if (canUseReplyRecommendations && protectedReplyControl.current?.selectNext()) {
+          composerRef.current?.focus();
           e.preventDefault();
           return;
         }
@@ -8172,7 +8409,7 @@ function ChatConversationPanel({
         if (action === "trigger") void enqueueAndInject();
       }
     },
-    [loading, panelId, enqueueAndInject, ordinaryOptions, selectedOption, applyReplyRecommendation, canOfferReplyRecommendations],
+    [loading, panelId, enqueueAndInject, ordinaryOptions, selectedOption, applyReplyRecommendation, canUseReplyRecommendations, protectedReplyEditing],
   );
   // Clients only notify the server consumer; queue ownership never moves to a UI.
   const claimSendQueueHead = useCallback(
@@ -8696,6 +8933,92 @@ function ChatConversationPanel({
    *  故加载完成边独立于 wasActiveRef，专补这种被初值 false 骗过去的场景。
    *  setTimeout(0) 兜一帧确保父层 chat-panel-layer 的 inert 已撤、focus 不被吞。 */
   const wasActiveRef = useRef(null);
+  useLayoutEffect(() => {
+    const wrap = composerWrapRef.current;
+    const stack = composerStackRef.current;
+    const scroll = chatAreaRef.current;
+    const content = chatContentRef.current;
+    if (!wrap || !stack || !scroll || !content) return undefined;
+    const pill = wrap.querySelector(".composer-pill");
+    let prevWrapHeight = null;
+    let prevAboveHeight = null;
+    let prevScrollHeight = null;
+    let prevClientHeight = null;
+    const syncComposerLayout = (entries) => {
+      const frame = stack.getBoundingClientRect();
+      const column = content.getBoundingClientRect();
+      if (!frame.width || !column.width) return;
+      const wrapRect = wrap.getBoundingClientRect();
+      const activePill = pill?.isConnected ? pill : wrap.querySelector(".composer-pill");
+      const pillRect = activePill?.getBoundingClientRect();
+      // 仅把推荐/附件/待发队列等位于 composer(.composer-pill) 之上的高度重叠进消息区；
+      // 消息滚动容器底边始终对齐实际 composer 顶部，随多行输入和窗口缩放动态跟随。
+      const aboveComposerHeight = pillRect
+        ? Math.max(0, Math.round((pillRect.top - wrapRect.top) * 100) / 100)
+        : 0;
+      // 取实际消息列的边缘，将滚动条占位、分栏宽度和列对齐交给消息布局。
+      stack.style.setProperty("--chat-composer-content-left", `${column.left - frame.left}px`);
+      stack.style.setProperty("--chat-composer-content-right", `${frame.right - column.right}px`);
+      stack.style.setProperty("--chat-composer-above-height", `${aboveComposerHeight}px`);
+      const nextScrollHeight = scroll.scrollHeight;
+      const nextClientHeight = scroll.clientHeight;
+      const onlyContentResized = Array.isArray(entries) && entries.length > 0 &&
+        entries.every((entry) => entry.target === content);
+      const geometryChanged =
+        prevWrapHeight !== wrapRect.height ||
+        prevAboveHeight !== aboveComposerHeight ||
+        prevScrollHeight !== nextScrollHeight ||
+        prevClientHeight !== nextClientHeight;
+      prevWrapHeight = wrapRect.height;
+      prevAboveHeight = aboveComposerHeight;
+      prevScrollHeight = nextScrollHeight;
+      prevClientHeight = nextClientHeight;
+      // 布局变化（推荐/附件显隐、composer 多行增高、异步图片/受保护回复/row-cv 撑高）发生时，
+      // ResizeObserver 回调里 scrollHeight/clientHeight 已是新值，不能再用旧的距底<=2px 几何门槛；
+      // 统一以用户跟随意图 autoFollowRef 为准，避免贴底残留一段可向下滚动的空隙，也不抢用户上滚锚点。
+      if (
+        geometryChanged &&
+        autoFollowRef.current &&
+        !olderScrollRestoreRef.current &&
+        !suppressAutoScrollOnceRef.current
+      ) {
+        const remaining = nextScrollHeight - nextClientHeight - scroll.scrollTop;
+        if (remaining > 0.5) {
+          if (loadingRef.current && onlyContentResized) {
+            scrollThreadToEndDesktop(chatAreaRef, "smooth");
+          } else {
+            scroll.scrollTop = nextScrollHeight;
+          }
+        }
+      }
+    };
+    syncComposerLayoutRef.current = syncComposerLayout;
+    syncComposerLayout();
+    const observer = new ResizeObserver((entries) => syncComposerLayout(entries));
+    observer.observe(stack);
+    observer.observe(wrap);
+    if (pill) observer.observe(pill);
+    observer.observe(scroll);
+    observer.observe(content, { box: "border-box" });
+    return () => {
+      if (syncComposerLayoutRef.current === syncComposerLayout) syncComposerLayoutRef.current = null;
+      observer.disconnect();
+      stack.style.removeProperty("--chat-composer-content-left");
+      stack.style.removeProperty("--chat-composer-content-right");
+      stack.style.removeProperty("--chat-composer-above-height");
+    };
+  }, [conversationDeleted, showWelcomeChrome, leftPaneLayoutActive]);
+
+  useLayoutEffect(() => {
+    syncComposerLayoutRef.current?.();
+  }, [
+    ordinaryOptions,
+    protectedOptionsAvailable,
+    pendingAttachments.length,
+    inputPresentation.queue.length,
+    inputPresentation.retries.length,
+  ]);
+
   const prevBootLoadingRef = useRef(bootLoading);
   const prevComposerFocusTickleRef = useRef(composerFocusTickle);
   useEffect(() => {
@@ -8861,7 +9184,17 @@ function ChatConversationPanel({
         // A cancelled first step or changing message heights may end a smooth
         // scroll short. Retarget the measured bottom, never assume a duration.
         el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-      } else scrollFocusPendingRef.current = false;
+      } else {
+        scrollFocusPendingRef.current = false;
+        if (
+          autoFollowRef.current &&
+          !olderScrollRestoreRef.current &&
+          !suppressAutoScrollOnceRef.current &&
+          el.scrollHeight - el.clientHeight - el.scrollTop > 0.5
+        ) {
+          el.scrollTop = el.scrollHeight;
+        }
+      }
     };
     el.addEventListener("scrollend", onScrollEnd);
     el.addEventListener("wheel", onWheel, { passive: true });
@@ -9651,7 +9984,7 @@ function ChatConversationPanel({
             {cocoderRefToast}
           </div>
         ) : null}
-      <div className="chat-body-main__stack">
+      <div className="chat-body-main__stack" ref={composerStackRef}>
       <div
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
       >
@@ -9662,7 +9995,7 @@ function ChatConversationPanel({
           ref={chatAreaRef}
           className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}${USE_NON_VIRTUAL ? " chat-area-scroll--nonvirtual" : ""}${USE_NON_VIRTUAL && USE_ROW_CV ? " chat-area-scroll--rowcv" : ""}`}
         >
-          <div className="chat-area-scroll-inner">
+          <div className="chat-area-scroll-inner" ref={chatContentRef}>
             {messageWindowMeta?.hasOlder ? <ChatSkeleton variant="older" /> : null}
             <ModelVisionContext.Provider value={visionSupported}>
             <ChatConversationMessages
@@ -9723,11 +10056,16 @@ function ChatConversationPanel({
               onOpenConversation={onOpenConversation}
             />
             </ModelVisionContext.Provider>
-            <ProtectedReplyThread conversationId={panelId} accountId={`${session?.server_base_url || ""}:${session?.user_id || ""}`}
+            <ProtectedReplyThread conversationId={panelId} accountId={protectedAccount}
               enabled={Boolean(isActive && panelId && session && !bootLoading && !conversationDeleted)}
-              canChoose={canOfferReplyRecommendations && !loading} nativeReply={coreApi?.protectedReply}
-              onEditing={setProtectedReplyEditing} composerHost={protectedComposerHost}
-              controlRef={protectedReplyControl} focusComposer={focusOrdinaryComposer} />
+              canChoose={canUseReplyRecommendations && !loading}
+              composerEmpty={composerStatus.isEmpty}
+              nativeReply={coreApi?.protectedReply}
+              onEditing={setProtectedEditor} onOptionsAvailable={setProtectedOptionsAvailable}
+              composerHost={protectedComposerHost}
+              controlRef={protectedReplyControl} writeComposer={writeProtectedComposer}
+              resumeAccount={resumeAccount} resumeText={resumeText} isResumeCurrent={isResumeCurrent}
+              onResumeHistory={setProtectedResumeHistory} onSubmitStarted={dismissResumeSuggestion} />
             {reloadPending ? (
               <div className="chat-reload-pending-banner" aria-live="polite">
                 <span className="chat-reload-pending-banner__dot" />
@@ -9746,8 +10084,7 @@ function ChatConversationPanel({
       </div>
 
       {!conversationDeleted ? (
-        <div className="chat-composer-wrap">
-          <div className="chat-composer-backdrop" aria-hidden="true" />
+        <div className="chat-composer-wrap" ref={composerWrapRef}>
           <div className="chat-composer-chrome-parent">
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
@@ -9857,13 +10194,15 @@ function ChatConversationPanel({
                 <div className="reply-recommendations-dock" ref={setProtectedComposerHost} />
                 <DesktopChatComposerPill
                   composerRef={composerRef}
-                  hidden={protectedReplyEditing}
+                  recommendationPreview={protectedReplyEditing ? protectedEditor.linked : Boolean(selectedOption)}
+                  plainTextOnly={protectedReplyEditing}
+                  textareaDisabled={bootLoading || (protectedReplyEditing && protectedEditor.readOnly)}
                   onComposerChange={handleComposerChange}
                   onSubmit={stableSendForComposer}
                   onComposerKeyDown={handleComposerKeyDown}
                   onStop={stableStopForComposer}
                   loading={loading}
-                  canSend={canSend}
+                  canSend={protectedReplyEditing ? protectedEditor.canSubmit : canSend}
                   disabled={bootLoading}
                   attachmentInputRef={attachmentInputRef}
                   onAttachmentSelected={handleAttachmentSelected}
@@ -9881,7 +10220,11 @@ function ChatConversationPanel({
                   onOpenCobrowser={disableLeftPane ? null : handleOpenCobrowserFromComposer}
                   onPasteText={onComposerPasteText}
                   placeholder={
-                    composerStatus.hasSkill ? "追加内容（可选）…" : "Type a message"
+                    composerStatus.hasSkill
+                      ? "追加内容（可选）…"
+                      : composerStatus.isEmpty && hasAvailableReplySuggestions
+                        ? SUGGESTED_REPLY_PLACEHOLDER
+                        : "Type a message"
                   }
                 />
               </div>
@@ -10006,6 +10349,7 @@ function ChatConversationPanel({
               ) : null}
             </div>
           </div>
+          <div className="chat-composer-backdrop" aria-hidden="true" />
         </div>
       ) : null}
       </div>

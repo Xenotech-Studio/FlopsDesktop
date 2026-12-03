@@ -1,10 +1,13 @@
 import { fetchRuntimeCoreOrV1 } from "./runtimeCoreOrV1Fetch.js";
 import { subscribeAppForeground } from "./appForeground.js";
 
+import { updateResumeInbox } from "./conversationResumeInbox.js";
+
 let replyUpdateEvents = false;
 export const hasReplyUpdateEvents = () => replyUpdateEvents;
 
-export function dispatchInboxHistoryEvent(event) {
+export function dispatchInboxHistoryEvent(event, account) {
+  updateResumeInbox(event, account);
   if (event.type === "inbox_snapshot") {
     replyUpdateEvents = event.reply_update_events === true;
     window.dispatchEvent(new Event("flopsInboxReconnected"));

@@ -456,8 +456,8 @@ function renderElement(props) {
   }
 }
 
-function renderLeaf({ attributes, children, leaf }) {
-  if (leaf.asrPending) {
+function renderLeaf({ attributes, children, leaf }, recommendationPreview = false) {
+  if (leaf.asrPending || recommendationPreview) {
     return (
       <span {...attributes} style={{ opacity: 0.5 }}>
         {children}
@@ -510,7 +510,7 @@ function isEventDuringImeComposition(reactKeyboardEvent, imeComposingRef) {
 }
 
 const MiniSlateComposer = forwardRef(function MiniSlateComposer(
-  { disabled = false, placeholder = "", onChange, onSend, onKeyDown: onKeyDownProp, onPasteText },
+  { disabled = false, placeholder = "", onChange, onSend, onKeyDown: onKeyDownProp, onPasteText, recommendationPreview = false, plainTextOnly = false },
   ref,
 ) {
   const editor = useMemo(() => withInlinesAndVoids(withReact(withHistory(createEditor()))), []);
@@ -574,7 +574,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     const empty = isEditorEmpty(editor);
     const isMultiline =
       isMultilineRef.current !== null ? isMultilineRef.current : measureIsMultilineSync(editableContainerRef.current);
-    onChange({ text, skillSlug, refKeys, document: editor.children, pendingRefCount: pendingRefCount(editor), isMultiline, isEmpty: empty });
+    onChange({ text, skillSlug, refKeys, document: editor.children, pendingRefCount: pendingRefCount(editor), isMultiline, isEmpty: empty, isComposing: imeComposingRef.current });
   }, [editor, onChange, refLifecycle]);
   changeRef.current = reportChange;
 
@@ -607,6 +607,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         focus();
       },
       isEmpty: () => isEditorEmpty(editor),
+      isComposing: () => imeComposingRef.current,
       getText: () => extractTextFromValue(editor.children),
       getSkillSlug: () => extractSkillSlug(editor),
       getRefKeys: () => extractRefKeys(editor),
@@ -719,6 +720,11 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       // 也避免把图文混合的 HTML paste 误吞为 URL。
       const cd = e.clipboardData;
       if (!cd) return;
+      if (plainTextOnly) {
+        e.preventDefault();
+        editor.insertTextData(cd);
+        return;
+      }
       const files = cd.files;
       if (files && files.length > 0) return;
       const text = cd.getData?.("text/plain") || "";
@@ -732,7 +738,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         editor.insertTextData(cd);
       }
     },
-    [editor, onPasteText],
+    [editor, onPasteText, plainTextOnly],
   );
 
   const handleKeyDown = useCallback(
@@ -759,6 +765,8 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     [editor, onKeyDownProp, onSend],
   );
 
+  const renderComposerLeaf = useCallback(props => renderLeaf(props, recommendationPreview), [recommendationPreview]);
+
   return (
     <Slate editor={editor} initialValue={initialValue} onChange={onSlateChange}>
       {refNotice ? <div className="composer-ref-notice" role="status">{refNotice}</div> : null}
@@ -767,7 +775,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           readOnly={disabled}
           placeholder={placeholder}
           renderElement={renderElement}
-          renderLeaf={renderLeaf}
+          renderLeaf={renderComposerLeaf}
           onCompositionStart={() => {
             imeComposingRef.current = true;
             reportImeComposing(true);
@@ -775,6 +783,10 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           onCompositionEnd={() => {
             imeComposingRef.current = false;
             reportImeComposing(false);
+            changeRef.current();
+            queueMicrotask(() => {
+              if (!imeComposingRef.current) changeRef.current();
+            });
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}

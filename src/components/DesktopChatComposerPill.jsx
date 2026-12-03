@@ -24,7 +24,8 @@ const EMPTY_COMPOSER_UI = { isEmpty: true, isMultiline: false, hasPendingRefs: f
  */
 function DesktopChatComposerPill({
   composerRef,
-  hidden = false,
+  recommendationPreview = false,
+  plainTextOnly = false,
   onComposerChange,
   onSubmit,
   onComposerKeyDown,
@@ -111,7 +112,7 @@ function DesktopChatComposerPill({
 
   // 检测首行 `/xxx`：已有 skill-pill（skillSlug）时收起；否则据当前查询开合并更新过滤。
   useEffect(() => {
-    if (slashQuery !== null) {
+    if (!plainTextOnly && slashQuery !== null) {
       setSlashMenuActiveIdx(0);
       if (!slashMenuOpen) {
         setSlashMenuOpen(true);
@@ -120,7 +121,7 @@ function DesktopChatComposerPill({
     } else if (slashMenuOpen) {
       setSlashMenuOpen(false);
     }
-  }, [slashQuery, slashMenuOpen, loadSlashSkills]);
+  }, [slashQuery, slashMenuOpen, loadSlashSkills, plainTextOnly]);
 
   const slashMenuFiltered = useMemo(() => {
     const q = slashQuery?.toLowerCase().trim();
@@ -282,7 +283,7 @@ function DesktopChatComposerPill({
     // The form is display:contents in production, so it has no visibility box.
     // Inspect the mic wrapper, which has a box even when focus is elsewhere.
     available: Boolean(micWrapRef.current?.checkVisibility() && !micWrapRef.current.closest('[inert]')),
-    ready: !disabled && dictationState !== "finalizing",
+    ready: !plainTextOnly && !disabled && dictationState !== "finalizing",
     invoke: onMicClick,
   });
   useLayoutEffect(() => registerQuickOpenMic(composerRef, () => quickOpenMicRef.current()), [composerRef]);
@@ -561,8 +562,7 @@ function DesktopChatComposerPill({
   useEffect(() => () => clearMicLongPressTimer(), [clearMicLongPressTimer]);
 
   return (
-    <form ref={formRef} onSubmit={onSubmit} className={className || "chat-composer-inline-form"}
-      style={hidden ? { display: "none" } : undefined}>
+    <form ref={formRef} onSubmit={onSubmit} className={className || "chat-composer-inline-form"}>
       <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
         <input
           ref={attachmentInputRef}
@@ -573,7 +573,7 @@ function DesktopChatComposerPill({
           onChange={onAttachmentSelected}
         />
         <ComposerAttachWithFlowdoc
-          disabled={disabled}
+          disabled={disabled || plainTextOnly}
           attachmentInputRef={attachmentInputRef}
           getAuthHeaders={getAuthHeaders}
           flowdocTxBase={flowdocTxBase}
@@ -593,6 +593,8 @@ function DesktopChatComposerPill({
             onSend={handleComposerSend}
             onKeyDown={handleComposerKeyDownWithSlash}
             onPasteText={onPasteText}
+            recommendationPreview={recommendationPreview}
+            plainTextOnly={plainTextOnly}
           />
         </div>
         {slashMenuOpen ? (
@@ -667,7 +669,7 @@ function DesktopChatComposerPill({
             onPointerLeave={endMicPress}
             onPointerCancel={endMicPress}
             onContextMenu={(e) => { e.preventDefault(); void openMicMenu(); }}
-            disabled={disabled || dictationState === "finalizing"}
+            disabled={plainTextOnly || disabled || dictationState === "finalizing"}
             aria-busy={dictationState === "starting"}
             aria-pressed={dictationActive}
             aria-haspopup="menu"

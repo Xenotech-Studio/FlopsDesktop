@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  conversationResumeSuggestion, latestConversationInstant, prependConversationResumeSuggestion,
+} from "../src/lib/conversationResumeSuggestion.js";
+import { resetResumeInbox, resumeInboxEvidence, updateResumeInbox } from "../src/lib/conversationResumeInbox.js";
+
+const hour = 3_600_000;
+const now = Date.parse("2026-11-01T12:00:00Z");
+
+test("uses elapsed hours until 24 hours, then whole elapsed days", () => {
+  assert.equal(conversationResumeSuggestion(now - 3 * hour + 1, now), null);
+  assert.equal(conversationResumeSuggestion(now + hour, now), null);
+  assert.equal(conversationResumeSuggestion(null, now), null);
+  assert.deepEqual(conversationResumeSuggestion(now - 3 * hour, now), {
+    text: "3 小时过去了，我们之前在聊什么来着？",
+    nextChange: now + hour,
+  });
+  assert.match(conversationResumeSuggestion(now - 24 * hour + 1, now).text, /^23 小时过去了/);
+  assert.match(conversationResumeSuggestion(now - 24 * hour, now).text, /^1 天过去了/);
+  assert.equal(conversationResumeSuggestion(now - 52 * hour, now).text, "2 天过去了，我们之前在聊什么来着？");
+});
+
+test("uses the latest conversation turn, excluding tool and task rows and retaining opaque turns", () => {
+  const user = { role: "user", metadata: { timestamp: "2026-11-01T11:00:00+00:00" } };
+  const opaque = { role: "assistant", content_ciphertext: "ciphertext", created_at: now / 1000 };
+  assert.equal(latestConversationInstant([user, opaque, { role: "tool" },
+    { role: "user", kind: "task_event" }, { role: "user", isMeta: true }]), now);
+  assert.equal(latestConversationInstant([user]), now - hour);
+  assert.equal(latestConversationInstant([user, { role: "assistant" }]), null);
+  assert.equal(latestConversationInstant([user, { role: "assistant", created_at: "invalid" }]), null);
+});
+
+test("prioritizes one local suggestion without mutating or duplicating model options", () => {
+  const options = ["一", "续聊", "三"];
+  assert.deepEqual(prependConversationResumeSuggestion("续聊", options), ["续聊", "一", "三"]);
+  assert.deepEqual(prependConversationResumeSuggestion("四", options), ["四", "一", "续聊"]);
+  assert.strictEqual(prependConversationResumeSuggestion(null, options), options);
+  assert.deepEqual(options, ["一", "续聊", "三"]);
+});
+
+test("requires complete inbox evidence and invalidates only affected conversation histories", () => {
+  const account = "account";
+  const update = event => updateResumeInbox(event, account);
+  const evidence = id => resumeInboxEvidence(account, id);
+  resetResumeInbox(account);
+  assert.equal(evidence("one"), null);
+  update({ type: "inbox_snapshot", running: {}, tasks: {} });
+  assert.equal(evidence("one"), null);
+  update({ type: "inbox_snapshot", running: {}, tasks: { one: ["task"] }, cloud_tasks: {} });
+  assert.equal(evidence("one"), null);
+  const two = evidence("two");
+  assert.ok(two);
+  assert.equal(resumeInboxEvidence("another account", "two"), null);
+  update({ type: "task_status", conversation_id: "one", task_id: "task", status: "exited" });
+  const one = evidence("one");
+  assert.ok(one);
+  update({ type: "cloud_background", cloud_revision: "2", cloud_tasks: { one: { cloud: { kind: "flops_conversation" } } } });
+  assert.equal(evidence("one"), null);
+  update({ type: "cloud_background", cloud_revision: "3", cloud_tasks: {} });
+  assert.notEqual(evidence("one"), one);
+  update({ type: "conversation_run", conversation_id: "one", running: true });
+  assert.equal(evidence("one"), null);
+  update({ type: "conversation_run", conversation_id: "one", running: false });
+  const afterRun = evidence("one");
+  assert.ok(afterRun);
+  update({ type: "conversation_history_changed", conversation_id: "one" });
+  assert.notEqual(evidence("one"), afterRun);
+  assert.equal(evidence("two"), two);
+  resetResumeInbox(account);
+  assert.equal(evidence("two"), null);
+});

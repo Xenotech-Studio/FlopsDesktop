@@ -2142,7 +2142,31 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   font-size: 13px;
 }
 
-/* 对话底部输入区：与 FlopsWeb Chat.css 对齐（实底 + 上缘渐变在 backdrop；chrome 与消息列同宽） */
+/* 消息可视滚动区底边动态对齐实际 composer(.composer-pill) 顶部；仅把推荐/附件等上方浮层
+   重叠进消息区（不抬高遮挡、不硬截断），底部留位保证最后一条消息可完整滚到渐变与浮层上方。 */
+.chat-body-main__stack:has(> .chat-composer-wrap) {
+  --chat-composer-bottom-clearance: max(
+    calc(var(--chat-composer-above-height, 0px) + 12px),
+    var(--chat-composer-backdrop-fade-height, 40px)
+  );
+}
+
+.chat-body-main__stack:has(> .chat-composer-wrap) > .chat-area {
+  padding-bottom: 0;
+  margin-bottom: calc(-1 * var(--chat-composer-above-height, 0px));
+}
+
+.chat-body-main__stack:has(> .chat-composer-wrap) .chat-area-scroll {
+  scroll-padding-bottom: var(--chat-composer-bottom-clearance, 0px);
+}
+
+.chat-body-main__stack:has(> .chat-composer-wrap) .chat-area-scroll::after {
+  content: "";
+  display: block;
+  height: var(--chat-composer-bottom-clearance, 0px);
+}
+
+/* 渐变在输入框上缘达到实色，推荐和附件不参与锚点定位。 */
 .chat-composer-wrap {
   position: relative;
   z-index: 1;
@@ -2155,26 +2179,36 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   background: transparent;
   pointer-events: none;
   overflow: visible;
+  anchor-scope: --chat-composer-input;
+}
+
+.chat-composer-wrap .composer-pill {
+  anchor-name: --chat-composer-input;
 }
 
 .chat-composer-backdrop {
+  --chat-composer-backdrop-color: var(--color-bg, #ffffff);
+
   position: absolute;
-  inset: 0;
-  right: var(--chat-main-scrollbar-gutter, 12px);
+  inset: 0 var(--chat-main-scrollbar-gutter, 12px) 0 0;
+  top: anchor(--chat-composer-input top, var(--chat-composer-above-height, 0px));
   z-index: 0;
-  background: var(--color-bg, #ffffff);
+  background: var(--chat-composer-backdrop-color);
   pointer-events: none;
 }
 
 .chat-composer-backdrop::before {
   content: "";
   position: absolute;
-  left: 0;
-  right: var(--chat-main-scrollbar-gutter, 12px);
+  inset-inline: 0;
   bottom: 100%;
   height: var(--chat-composer-backdrop-fade-height, 40px);
-  pointer-events: none;
-  background: linear-gradient(to top, var(--color-bg, #ffffff), transparent);
+  background: linear-gradient(
+    to top,
+    var(--chat-composer-backdrop-color),
+    color-mix(in srgb, var(--chat-composer-backdrop-color) 55%, transparent) 55%,
+    transparent
+  );
 }
 
 .chat-composer-chrome-parent {
@@ -2184,8 +2218,9 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  padding-inline: var(--space-content, 16px);
+  align-items: stretch;
+  padding-left: var(--chat-composer-content-left, var(--space-content, 16px));
+  padding-right: var(--chat-composer-content-right, var(--space-content, 16px));
   pointer-events: none;
 }
 
@@ -2193,8 +2228,6 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   display: flex;
   flex-direction: column;
   flex: 0 0 auto;
-  width: min(100%, calc(var(--chat-content-max-width, 768px) + 10px));
-  margin-right: 10px;
   box-sizing: border-box;
   padding: 0 0 var(--chat-composer-chrome-padding-bottom, 20px);
   background: transparent;
@@ -2204,6 +2237,16 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
 
 .chat-composer-chrome .chat-input-container,
 .chat-composer-chrome .chat-composer-model-agent-row {
+  pointer-events: auto;
+}
+
+.chat-composer-wrap .chat-input-container,
+.chat-composer-wrap .chat-input-container > .attachment-row {
+  pointer-events: none;
+}
+
+.chat-composer-wrap .chat-input-container > *,
+.chat-composer-wrap .chat-input-container .attachment-chip {
   pointer-events: auto;
 }
 

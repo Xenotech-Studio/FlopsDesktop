@@ -545,11 +545,7 @@ html[data-theme="dark"] .model-select-wrap {
 }
 
 html[data-theme="dark"] .chat-composer-backdrop {
-  background: var(--dt-bg);
-}
-
-html[data-theme="dark"] .chat-composer-backdrop::before {
-  background: linear-gradient(to top, var(--dt-bg), transparent);
+  --chat-composer-backdrop-color: var(--dt-bg);
 }
 
 /* Cowriter 顶部渐变遮罩：遮罩浮在 .chat-area 之上，须与其实际底色 --dt-bg(#161616) 一致。
