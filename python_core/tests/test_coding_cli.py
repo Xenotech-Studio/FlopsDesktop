@@ -56,6 +56,36 @@ def cli(*args):
     return flops_cli.dispatch(flops_cli.build_parser().parse_args(["coding", *args]))
 
 
+@pytest.mark.parametrize("action", ("install", "update"))
+@pytest.mark.parametrize("setup, message, unsupported", (
+    (None, "Invalid managed installation request.", True),
+    ("direct", "Invalid managed installation request.", False),
+    (None, "A valid install idempotency key is required.", False),
+))
+def test_managed_install_legacy_validation_hint(core, monkeypatch, capsys, action, setup, message, unsupported):
+    service, _, _ = core
+    requests = []
+
+    def reject(request):
+        requests.append(request)
+        raise coding_agents.AgentConfigError("bad_request", message)
+
+    monkeypatch.setattr(service, "start_install", reject)
+    options = () if setup is None else ("--setup-proxy", setup)
+    assert cli(action, "agy", *options) == 1
+    error = capsys.readouterr().err
+    if unsupported:
+        assert "unsupported_core" in error
+        assert "Flops Core 0.2.58 or later. Switch to an updated Core and retry." in error
+    else:
+        assert f"bad_request: {message}" in error
+    request, = requests
+    assert request["op"] == "coding_agents.manage_install"
+    assert request["action"] == action and request["setup_proxy"] == setup
+    assert request["runtime_proxy"] is None
+    assert not service._jobs
+
+
 def test_proxy_saved_config_round_trip_and_racing_revision(core, capsys):
     service, _, home = core
     config = home / "claude" / "settings.json"

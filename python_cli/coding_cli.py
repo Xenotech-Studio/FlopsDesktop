@@ -69,6 +69,11 @@ def call(operation, **params):
     try:
         result = ports_cli.call(f"coding_agents.{operation}", control_namespace="coding-agents", **params)
     except ControlError as exc:
+        # Core 0.2.57 rejects the null setup route before creating a job.
+        if (operation == "manage_install" and params.get("setup_proxy", "") is None
+                and exc.code == "bad_request" and exc.message == "Invalid managed installation request."):
+            raise ControlError("unsupported_core", "Selecting the installer proxy by bridge entitlement requires "
+                               "Flops Core 0.2.58 or later. Switch to an updated Core and retry.") from None
         if exc.code == "unknown_op" or (operation == "list_running_cli" and exc.code == "unknown_agent"):
             raise ControlError("unsupported_core", "This Core does not support the command. Upgrade Core.") from None
         if exc.code == "core_not_running":
