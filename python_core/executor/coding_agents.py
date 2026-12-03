@@ -115,6 +115,7 @@ class CodingAgents:
         self.capabilities = capabilities
         self.session_loader = session_loader
         self._session_snapshot = session_snapshot
+        self.install_profile_current = lambda: True
         self.settings = AgentProxySettings()
         self.running_sessions = RunningAgentSessions()
         self._agy_member_proxy = agy_member_proxy
@@ -600,9 +601,15 @@ class CodingAgents:
         if self._session_snapshot is None:
             raise AgentConfigError("session_unavailable", "Core could not confirm authorization to save the runtime proxy.")
         with self._session_snapshot() as (session, generation):
+            if not self.install_profile_current():
+                raise AgentConfigError("core_changed", "Core ownership could not be confirmed before saving.")
             if generation != job["session_generation"] or account_scope(session) != job["owner"]:
                 raise AgentConfigError("session_changed", "Core login changed during installation.")
             yield
+            if not self.install_profile_current():
+                raise AgentConfigError("proxy_commit_unconfirmed",
+                                       "The agent was installed, but Core changed during the proxy save. "
+                                       "The saved runtime proxy could not be confirmed.")
 
     def _install_managed(self, job, agent, action, setup, runtime_proxy):
         def update(**fields):
@@ -678,6 +685,8 @@ class CodingAgents:
                                        "expected_revision": revision, "accept_replace_http_proxy_keys": True},
                                       expected_owner=owner, commit_guard=lambda: self._install_proxy_commit(job))
                 except AgentConfigError as exc:
+                    if exc.code == "proxy_commit_unconfirmed":
+                        raise
                     raise AgentConfigError(exc.code, f"The agent was installed, but its runtime proxy was not saved. {exc}") from None
             update(state="succeeded", phase="complete")
         except InstallCancelled:

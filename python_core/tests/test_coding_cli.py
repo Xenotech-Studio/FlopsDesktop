@@ -67,7 +67,11 @@ def core(monkeypatch):
 
 
 def cli(*args):
-    return flops_cli.dispatch(flops_cli.build_parser().parse_args(["coding", *args]))
+    from unittest.mock import patch
+
+    # The in-process control fixtures use this process as their HTTP Core.
+    with patch.object(coding_cli.ports_cli, "install_runtime_pid", return_value=os.getpid()):
+        return flops_cli.dispatch(flops_cli.build_parser().parse_args(["coding", *args]))
 
 
 @pytest.mark.parametrize("action", ("install", "update"))
@@ -415,6 +419,53 @@ store.save(Session("other-fixture-user", "synthetic", "https://example.invalid",
             child.wait(timeout=10)
 
 
+@pytest.mark.parametrize("handoff", ("before", "during"))
+def test_installer_reports_profile_loss_around_proxy_replace(core, install_commit, monkeypatch, handoff):
+    from python_core.executor import coding_agent_proxy
+
+    service, _, _ = core
+    _, _, path, installed = install_commit
+    current = [True]
+    monkeypatch.setattr(service, "install_profile_current", lambda: current[0])
+    original_write = coding_agent_proxy._write
+    original_replace = os.replace
+    previous = path.read_bytes()
+
+    def write(snapshot, content, **options):
+        if handoff == "before":
+            current[0] = False
+        return original_write(snapshot, content, **options)
+
+    def replace(src, dst, *args, **kwargs):
+        if handoff == "during" and dst == path:
+            current[0] = False
+        return original_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(coding_agent_proxy, "_write", write)
+    monkeypatch.setattr(coding_agent_proxy.os, "replace", replace)
+    status = _wait_commit_install(_start_commit_install())
+    assert installed.is_set() and status["state"] == "failed"
+    if handoff == "before":
+        assert status["error"] == "core_changed"
+        assert "runtime proxy was not saved" in status["message"]
+        assert path.read_bytes() == previous
+    else:
+        assert status["error"] == "proxy_commit_unconfirmed"
+        assert "could not be confirmed" in status["message"]
+        assert "not saved" not in status["message"]
+        assert path.read_bytes() != previous
+
+
+def test_install_control_rejects_same_user_wrong_core_pid(core):
+    service, _, _ = core
+    with pytest.raises(ControlError) as denied:
+        coding_cli.call("manage_install", expected_pid=os.getpid() + 1,
+                        agent_id="codex", action="install", idempotency_key="wrong-core")
+    assert denied.value.code == "control_core_mismatch"
+    assert "request was not sent" in denied.value.message
+    assert not service._jobs
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix socket connection fixture")
 def test_install_submission_connection_refused(monkeypatch, capsys):
     import socket
@@ -523,6 +574,8 @@ def test_install_progress_and_cleanup(monkeypatch, capsys, tty, outcome, action)
 def test_install_progress_on_real_pty(core, monkeypatch):
     import pty
     import select
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
 
     _, _, home = core
     installed = Event()
@@ -535,12 +588,25 @@ def test_install_progress_on_real_pty(core, monkeypatch):
         return 0
 
     monkeypatch.setattr(coding_agents, "_run_install", vendor)
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"pid": os.getpid()}).encode())
+
+        def log_message(self, *_args):
+            pass
+
+    health = ThreadingHTTPServer(("127.0.0.1", 0), Health)
+    health_thread = Thread(target=health.serve_forever, daemon=True)
+    health_thread.start()
     master, slave = pty.openpty()
     output = bytearray()
     try:
         result = subprocess.run([*CLI, "install", "codex", "--setup-proxy", "direct", "--proxy", "direct"],
                                 stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
-                                env={**os.environ, "PYTHONPATH": str(Path(coding_cli.__file__).resolve().parents[1])},
+                                env={**os.environ, "PYTHONPATH": str(Path(coding_cli.__file__).resolve().parents[1]),
+                                     "FLOPS_RUNTIME_URL": f"http://127.0.0.1:{health.server_port}"},
                                 cwd=home, timeout=10)
         assert result.returncode == 0
         while select.select([master], [], [], 0.1)[0]:
@@ -548,6 +614,9 @@ def test_install_progress_on_real_pty(core, monkeypatch):
     finally:
         os.close(master)
         os.close(slave)
+        health.shutdown()
+        health.server_close()
+        health_thread.join(timeout=3)
     progress, success = output.split(b"\n", 1)
     assert progress.count(b"\r") >= 3
     assert b"[coding install] executing via direct" in progress

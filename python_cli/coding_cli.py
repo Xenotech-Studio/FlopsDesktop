@@ -77,9 +77,10 @@ def _valid_install_receipt(result):
                  or (state == "succeeded" and result.get("skipped") is True)))
 
 
-def call(operation, **params):
+def call(operation, *, expected_pid=None, **params):
     try:
-        result = ports_cli.call(f"coding_agents.{operation}", control_namespace="coding-agents", **params)
+        result = ports_cli.call(f"coding_agents.{operation}", control_namespace="coding-agents",
+                                expected_pid=expected_pid, **params)
         if operation in ("manage_install", "install_status", "cancel_install") and not _valid_install_receipt(result):
             raise ports_cli.ControlDeliveryUnknown("control_unavailable", "Invalid Core installation acknowledgement")
     except ControlError as exc:
@@ -245,17 +246,21 @@ class _InstallProgress:
 
 def _install(args):
     agent, action = args.agent, args.coding_command
+    try:
+        core_pid = ports_cli.install_runtime_pid()
+    except KeyboardInterrupt:
+        return 130
     key = uuid.uuid4().hex
     progress = _InstallProgress(action, sys.stderr)
     try:
         job = call("manage_install", agent_id=agent, action=action, setup_proxy=args.setup_proxy,
-                   runtime_proxy=getattr(args, "proxy", None), idempotency_key=key)
+                   runtime_proxy=getattr(args, "proxy", None), idempotency_key=key, expected_pid=core_pid)
         while job["state"] == "running":
             progress.show(job)
             time.sleep(0.5)
             job_id = job["job_id"]
             try:
-                job = call("install_status", job_id=job_id)
+                job = call("install_status", job_id=job_id, expected_pid=core_pid)
             except (ControlError, OSError, ValueError) as exc:
                 raise ControlError("install_status_unavailable",
                                    f"Lost status for Core job {job_id}. Its final state is unknown. "
@@ -263,14 +268,14 @@ def _install(args):
     except KeyboardInterrupt:
         progress.finish()
         try:
-            job = call("cancel_install", idempotency_key=key)
+            job = call("cancel_install", idempotency_key=key, expected_pid=core_pid)
             if job["state"] == "running" and job.get("cancel_requested"):
                 print(f"Cancellation requested for install job {job['job_id']}.", file=sys.stderr)
                 if sys.platform != "win32":
                     deadline = time.monotonic() + 5
                     while job["state"] == "running" and time.monotonic() < deadline:
                         time.sleep(0.2)
-                        job = call("install_status", job_id=job["job_id"])
+                        job = call("install_status", job_id=job["job_id"], expected_pid=core_pid)
             state = job["state"]
             if state == "cancelled" and job.get("cancel_verified") is not True:
                 state = "cancel_unconfirmed"

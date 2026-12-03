@@ -69,6 +69,7 @@ class ControlServer:
         self._slots = threading.BoundedSemaphore(MAX_HANDLERS)
         self._thread: Optional[threading.Thread] = None
         self._unix_sock: Optional[socket.socket] = None
+        self._unix_endpoint_id: Optional[tuple[int, int]] = None
         self.error = ""
         self._ready = threading.Event()
         self._workers_lock = threading.Lock()
@@ -124,17 +125,32 @@ class ControlServer:
             self.stop()
         return not self.error
 
+    def owns_endpoint(self) -> bool:
+        if self._stop.is_set():
+            return False
+        if sys.platform == "win32":
+            return self._thread is not None and self._thread.is_alive() and not self.error
+        try:
+            st = os.lstat(self.endpoint)
+        except OSError:
+            return False
+        return self._unix_endpoint_id == (st.st_dev, st.st_ino)
+
     def stop(self) -> None:
+        owned = self.owns_endpoint()
         self._stop.set()
         if self._unix_sock is not None:
             try:
                 self._unix_sock.close()
             except OSError:
                 pass
-            try:
-                os.unlink(self.endpoint)
-            except OSError:
-                pass
+            if owned:
+                try:
+                    st = os.lstat(self.endpoint)
+                    if self._unix_endpoint_id == (st.st_dev, st.st_ino):
+                        os.unlink(self.endpoint)
+                except OSError:
+                    pass
         if self._thread is not None:
             self._thread.join(timeout=3.0)
         with self._workers_lock:
@@ -221,9 +237,20 @@ class ControlServer:
             if path.exists() or path.is_symlink():
                 if not stat.S_ISSOCK(os.lstat(path).st_mode):
                     raise OSError("control path exists and is not a socket")
-                path.unlink()
+                if self.namespace == "coding-agents":
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.settimeout(0.5)
+                        try:
+                            probe.connect(str(path))
+                        except (FileNotFoundError, ConnectionRefusedError):
+                            pass
+                        else:
+                            raise OSError("coding control is already served by a running Core")
+                path.unlink(missing_ok=True)
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(path))
+            st = path.lstat()
+            self._unix_endpoint_id = (st.st_dev, st.st_ino)
             os.chmod(path, 0o600)
             srv.listen(8)
         except OSError as exc:

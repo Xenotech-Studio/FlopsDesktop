@@ -837,10 +837,7 @@ def run_server(host: str, port: int) -> None:
         )
         raise SystemExit(3)
 
-    # Old packages can still bind a different port. They use session.json
-    # and cannot take part in the new store's proxy-commit lock.
-    store = SessionStore(SESSION_FILE.with_suffix(".v2.json"), retain_signed_out=True)
-    service = RuntimeService(store=store, config_store=AppConfigStore(CONFIG_FILE))
+    service = RuntimeService(store=SessionStore(SESSION_FILE), config_store=AppConfigStore(CONFIG_FILE))
     server_holder: Dict[str, ThreadingHTTPServer] = {}
 
     def _request_shutdown() -> None:
@@ -867,15 +864,8 @@ def run_server(host: str, port: int) -> None:
         )
         raise SystemExit(3) from exc
 
-    try:
-        store.migrate_from(SESSION_FILE)
-    except (OSError, ValueError, KeyError, TypeError):
-        server.server_close()
-        print("[runtime] Could not safely import the local session. Core did not start.", file=sys.stderr)
-        raise SystemExit(3) from None
-
     server_holder["server"] = server
-    runtime_lock.write_lock(port)
+    profile_identity = runtime_lock.write_lock(port)
     atexit.register(runtime_lock.release_lock)
     _install_signal_handlers(_request_shutdown)
 
@@ -883,6 +873,10 @@ def run_server(host: str, port: int) -> None:
     service.start_executor_presence_loop()
     portfwd = _start_port_forwarding(service, port)
     coding_control = _start_coding_agent_control(service)
+    service.coding_agents.install_profile_current = lambda: (
+        coding_control is not None and coding_control.owns_endpoint()
+        and runtime_lock.read_lock() == profile_identity
+    )
     print(f"[runtime] HTTP server listening on http://{host}:{port}", file=sys.stderr)
     print(
         f"[runtime] pid={identity['pid']} launcher={identity['launcher']} "

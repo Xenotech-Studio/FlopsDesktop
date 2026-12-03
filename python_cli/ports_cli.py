@@ -20,6 +20,7 @@ import struct
 import sys
 import time
 from pathlib import Path
+from urllib.request import ProxyHandler, build_opener
 from typing import Any, Dict, List, Optional
 
 MAX_MESSAGE = 64 * 1024
@@ -47,6 +48,20 @@ class ControlEndpointMissing(ControlRequestNotSent):
 
 class ControlConnectRefused(ControlRequestNotSent):
     """The Unix connect failed before any request bytes could be sent."""
+
+
+def install_runtime_pid() -> int:
+    """Select the same local Core that handles CLI login and logout."""
+    base = os.environ.get("FLOPS_RUNTIME_URL", "http://127.0.0.1:18300").rstrip("/")
+    try:
+        with build_opener(ProxyHandler({})).open(base + "/health", timeout=2) as reply:
+            identity = json.load(reply)
+        pid = identity.get("pid") if isinstance(identity, dict) else None
+        if type(pid) is int and pid > 0:
+            return pid
+    except (OSError, ValueError):
+        pass
+    raise ControlError("control_unavailable", "Could not identify the running Core. The install request was not sent.")
 
 
 def session_dir() -> Path:
@@ -114,7 +129,7 @@ if sys.platform == "win32":
         finally:
             _k32.CloseHandle(proc)
 
-    def _win_roundtrip(name: str, payload: bytes) -> bytes:
+    def _win_roundtrip(name: str, payload: bytes, expected_pid: Optional[int]) -> bytes:
         invalid = wintypes.HANDLE(-1).value
         deadline = time.monotonic() + 5.0
         while True:
@@ -133,6 +148,7 @@ if sys.platform == "win32":
             pid = wintypes.ULONG(0)
             if not _k32.GetNamedPipeServerProcessId(handle, ctypes.byref(pid)) or _pid_sid(pid.value) != current_user_sid():
                 raise ControlRequestNotSent("control_untrusted", "control pipe is not owned by a process of the current user")
+            _verify_install_peer(pid.value, expected_pid)
             try:
                 written = wintypes.DWORD(0)
                 if not _k32.WriteFile(handle, payload, len(payload), ctypes.byref(written), None) or written.value != len(payload):
@@ -158,7 +174,22 @@ def control_endpoint(base: Optional[Path] = None, *, namespace: str = "portfwd")
     return str(Path(resolved) / namespace / "control.sock")
 
 
-def _unix_roundtrip(path: str, payload: bytes) -> bytes:
+def _verify_install_peer(peer_pid: int, expected_pid: Optional[int]) -> None:
+    if expected_pid is not None and peer_pid != expected_pid:
+        raise ControlRequestNotSent("control_core_mismatch", "Core HTTP and installer control belong to different processes.")
+
+
+def _unix_peer_pid(sock: socket.socket) -> int:
+    try:
+        if sys.platform == "darwin":
+            return sock.getsockopt(0, 0x002)  # SOL_LOCAL, LOCAL_PEERPID
+        raw = sock.getsockopt(socket.SOL_SOCKET, getattr(socket, "SO_PEERCRED", 17), struct.calcsize("3i"))
+        return struct.unpack("3i", raw)[0]
+    except (OSError, struct.error) as exc:
+        raise ControlRequestNotSent("control_untrusted", "Cannot identify the installer control process.") from exc
+
+
+def _unix_roundtrip(path: str, payload: bytes, expected_pid: Optional[int]) -> bytes:
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)  # pyright: ignore[reportAttributeAccessIssue]
     except OSError as exc:
@@ -179,6 +210,8 @@ def _unix_roundtrip(path: str, payload: bytes) -> bytes:
             raise ControlRequestNotSent("control_unavailable", "Cannot check ownership of the Core control socket") from exc
         if st.st_uid != os.getuid():  # pyright: ignore[reportAttributeAccessIssue]
             raise ControlRequestNotSent("control_untrusted", "control socket is not owned by the current user")
+        if expected_pid is not None:
+            _verify_install_peer(_unix_peer_pid(sock), expected_pid)
         try:
             sock.sendall(payload)
             head = b""
@@ -203,7 +236,7 @@ def _unix_roundtrip(path: str, payload: bytes) -> bytes:
         sock.close()
 
 
-def call(op: str, *, control_namespace: str = "portfwd", **params: Any) -> Any:
+def call(op: str, *, control_namespace: str = "portfwd", expected_pid: Optional[int] = None, **params: Any) -> Any:
     body = json.dumps({"v": 1, "op": op, **params}).encode("utf-8")
     if len(body) > MAX_MESSAGE:
         raise ControlError("bad_request", "oversized control request")
@@ -220,7 +253,8 @@ def call(op: str, *, control_namespace: str = "portfwd", **params: Any) -> Any:
         if (not stat.S_ISDIR(directory.st_mode) or not stat.S_ISSOCK(socket_info.st_mode)
                 or any(info.st_uid != os.getuid() or info.st_mode & 0o077 for info in (directory, socket_info))):
             raise ControlRequestNotSent("control_untrusted", "Coding control socket is not private")
-    raw = _win_roundtrip(endpoint, payload) if sys.platform == "win32" else _unix_roundtrip(endpoint, payload)
+    roundtrip = _win_roundtrip if sys.platform == "win32" else _unix_roundtrip
+    raw = roundtrip(endpoint, payload, expected_pid)
     try:
         reply: Any = json.loads(raw.decode("utf-8"))
     except ValueError as exc:

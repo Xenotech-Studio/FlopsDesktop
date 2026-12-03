@@ -105,3 +105,28 @@ def test_cli_derives_same_endpoint(short_base: Path):
 
     base = short_base
     assert ports_cli.control_endpoint(base) == control_endpoint(base)
+
+
+def test_coding_socket_preserves_a_live_incumbent_and_a_replacement(tmp_path):
+    import tempfile
+    from pathlib import Path
+
+    # Keep under the short Unix socket pathname limit on macOS.
+    with tempfile.TemporaryDirectory(prefix="flc-owner-", dir="/tmp") as directory:
+        owner = ControlServer(None, Path(directory), namespace="coding-agents")
+        contender = ControlServer(None, Path(directory), namespace="coding-agents")
+        assert owner.start()
+        try:
+            assert not contender.start()
+            assert owner.owns_endpoint()
+            endpoint = Path(owner.endpoint)
+            endpoint.unlink()  # An old release can still replace a live pathname.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as replacement:
+                replacement.bind(str(endpoint))
+                replacement.listen()
+                assert not owner.owns_endpoint()
+                owner.stop()
+                assert endpoint.exists()
+        finally:
+            owner.stop()
+            contender.stop()
