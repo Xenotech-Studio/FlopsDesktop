@@ -68,6 +68,11 @@ def add_parser(sub):
 def call(operation, **params):
     try:
         result = ports_cli.call(f"coding_agents.{operation}", control_namespace="coding-agents", **params)
+        if operation == "manage_install" and (
+            not isinstance(result, dict) or not isinstance(result.get("state"), str)
+            or (result["state"] == "running" and not result.get("job_id"))
+        ):
+            raise ports_cli.ControlDeliveryUnknown("control_unavailable", "Invalid Core installation acknowledgement")
     except ControlError as exc:
         # Core 0.2.57 rejects the null setup route before creating a job.
         if (operation == "manage_install" and params.get("setup_proxy", "") is None
@@ -76,8 +81,17 @@ def call(operation, **params):
                                "Flops Core 0.2.58 or later. Switch to an updated Core and retry.") from None
         if exc.code == "unknown_op" or (operation == "list_running_cli" and exc.code == "unknown_agent"):
             raise ControlError("unsupported_core", "This Core does not support the command. Upgrade Core.") from None
+        if operation == "manage_install" and isinstance(exc, ports_cli.ControlDeliveryUnknown):
+            raise ControlError("install_submission_unknown",
+                               "Core did not acknowledge the request. The job may have started and its final state "
+                               "is unconfirmed. Do not submit it again until you verify its outcome.") from None
         if exc.code == "core_not_running":
-            raise ControlError("control_unavailable", "Coding control is absent. Start Core or upgrade an older Core.") from None
+            message = "Coding control is absent. Start Core or upgrade an older Core."
+            if operation == "manage_install":
+                message += " The request was not sent."
+            raise ControlError("control_unavailable", message) from None
+        if operation == "manage_install" and isinstance(exc, ports_cli.ControlRequestNotSent):
+            raise ControlError(exc.code, f"{exc.message} The request was not sent.") from None
         raise
     if not isinstance(result, dict):
         raise ControlError("bad_response", "Core returned an invalid coding control response.")

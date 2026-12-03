@@ -58,6 +58,71 @@ def cli(*args):
 
 
 @pytest.mark.parametrize("action", ("install", "update"))
+@pytest.mark.parametrize("drop", (True, False), ids=("disconnect", "missing-job-id"))
+def test_install_submission_unacknowledged_after_core_accepts(core, monkeypatch, capsys, action, drop):
+    from python_core.portfwd import ControlServer
+
+    service, _, _ = core
+    installed = Event()
+    if action == "update":
+        installed.set()
+    monkeypatch.setitem(coding_agents.PROBES, "codex", (installed.is_set, lambda: "fake-codex" if installed.is_set() else None))
+
+    def vendor(*args, **kwargs):
+        installed.set()
+        return 0
+
+    monkeypatch.setattr(coding_agents, "_run_install", vendor)
+    seen = []
+    handle = ControlServer.handle
+
+    def modify_reply(server, request):
+        result = handle(server, request)
+        seen.append(request["op"])
+        if request["op"] == "coding_agents.manage_install":
+            assert result["ok"] and result["result"]["job_id"]
+            if drop:
+                raise ConnectionResetError("private fixture details")
+            return {"ok": True, "result": {"state": "running"}}
+        return result
+
+    monkeypatch.setattr(ControlServer, "handle", modify_reply)
+    assert cli(action, "codex", "--setup-proxy", "127.0.0.1:54321") == 1
+    captured = capsys.readouterr()
+    assert "install_submission_unknown" in captured.err
+    assert "may have started" in captured.err and "final state is unconfirmed" in captured.err
+    assert "Do not submit it again" in captured.err
+    assert "127.0.0.1:54321" not in captured.err and "private fixture details" not in captured.err
+    assert not captured.out
+    assert seen == ["coding_agents.manage_install"]
+    job_id, = service._jobs
+    deadline = time.monotonic() + 5
+    status = coding_cli.call("install_status", job_id=job_id)
+    while status["state"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.02)
+        status = coding_cli.call("install_status", job_id=job_id)
+    assert status["state"] == "succeeded"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix socket connection fixture")
+def test_install_submission_connection_refused(monkeypatch, capsys):
+    import socket
+
+    with tempfile.TemporaryDirectory(prefix="flc-refused-", dir="/tmp") as folder:
+        monkeypatch.setenv("HOME", folder)
+        directory = Path(folder) / ".flops-desktop/coding-agents"
+        directory.mkdir(parents=True, mode=0o700)
+        endpoint = directory / "control.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(endpoint))
+            endpoint.chmod(0o600)
+            assert cli("install", "codex") == 1
+        error = capsys.readouterr().err
+        assert "control_unavailable" in error and "request was not sent" in error
+        assert "may have started" not in error
+
+
+@pytest.mark.parametrize("action", ("install", "update"))
 @pytest.mark.parametrize("setup, message, unsupported", (
     (None, "Invalid managed installation request.", True),
     ("direct", "Invalid managed installation request.", False),

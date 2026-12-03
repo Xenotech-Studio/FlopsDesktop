@@ -33,11 +33,19 @@ class ControlError(Exception):
         self.message = message
 
 
-class ControlEndpointMissing(ControlError):
+class ControlRequestNotSent(ControlError):
+    """The transport failed before attempting to send the request."""
+
+
+class ControlDeliveryUnknown(ControlError):
+    """Sending began, but no valid reply established the outcome."""
+
+
+class ControlEndpointMissing(ControlRequestNotSent):
     """The named pipe was absent before any request bytes could be sent."""
 
 
-class ControlConnectRefused(ControlError):
+class ControlConnectRefused(ControlRequestNotSent):
     """The Unix connect failed before any request bytes could be sent."""
 
 
@@ -120,23 +128,24 @@ if sys.platform == "win32":
                 continue
             if code == 2:
                 raise ControlEndpointMissing("core_not_running", "Core control pipe does not exist for this user")
-            raise ControlError("control_unavailable", f"cannot open Core control pipe: {ctypes.FormatError(code).strip()}")
+            raise ControlRequestNotSent("control_unavailable", f"cannot open Core control pipe: {ctypes.FormatError(code).strip()}")
         try:
             pid = wintypes.ULONG(0)
             if not _k32.GetNamedPipeServerProcessId(handle, ctypes.byref(pid)) or _pid_sid(pid.value) != current_user_sid():
-                raise ControlError("control_untrusted", "control pipe is not owned by a process of the current user")
-            written = wintypes.DWORD(0)
-            if not _k32.WriteFile(handle, payload, len(payload), ctypes.byref(written), None) or written.value != len(payload):
-                raise ControlError("control_unavailable", "write to Core control pipe failed")
-            from python_core.portfwd.winsec import read_exact
+                raise ControlRequestNotSent("control_untrusted", "control pipe is not owned by a process of the current user")
+            try:
+                written = wintypes.DWORD(0)
+                if not _k32.WriteFile(handle, payload, len(payload), ctypes.byref(written), None) or written.value != len(payload):
+                    raise ControlDeliveryUnknown("control_unavailable", "write to Core control pipe failed")
+                from python_core.portfwd.winsec import read_exact
 
-            deadline = time.monotonic() + TIMEOUT_S
-            size = struct.unpack(">I", read_exact(handle, 4, deadline))[0]
-            if size > MAX_MESSAGE:
-                raise ControlError("control_unavailable", "oversized reply")
-            return read_exact(handle, size, deadline)
-        except (OSError, TimeoutError) as exc:
-            raise ControlError("control_unavailable", "Core control pipe response unavailable") from exc
+                deadline = time.monotonic() + TIMEOUT_S
+                size = struct.unpack(">I", read_exact(handle, 4, deadline))[0]
+                if size > MAX_MESSAGE:
+                    raise ControlDeliveryUnknown("control_unavailable", "oversized reply")
+                return read_exact(handle, size, deadline)
+            except OSError as exc:
+                raise ControlDeliveryUnknown("control_unavailable", "Core control pipe response unavailable") from exc
         finally:
             _k32.CloseHandle(handle)
 
@@ -150,37 +159,46 @@ def control_endpoint(base: Optional[Path] = None, *, namespace: str = "portfwd")
 
 
 def _unix_roundtrip(path: str, payload: bytes) -> bytes:
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)  # pyright: ignore[reportAttributeAccessIssue]
-    sock.settimeout(TIMEOUT_S)
     try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)  # pyright: ignore[reportAttributeAccessIssue]
+    except OSError as exc:
+        raise ControlRequestNotSent("control_unavailable", "Cannot create the Core control socket") from exc
+    try:
+        sock.settimeout(TIMEOUT_S)
         try:
             sock.connect(path)
         except FileNotFoundError as exc:
-            raise ControlError("core_not_running", "Flops Core is not running for this user") from exc
+            raise ControlEndpointMissing("core_not_running", "Flops Core is not running for this user") from exc
         except ConnectionRefusedError as exc:
             raise ControlConnectRefused("control_unavailable", f"cannot open Core control socket: {exc}") from exc
         except OSError as exc:
-            raise ControlError("control_unavailable", f"cannot open Core control socket: {exc}") from exc
-        st = os.stat(path)
+            raise ControlRequestNotSent("control_unavailable", f"cannot open Core control socket: {exc}") from exc
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            raise ControlRequestNotSent("control_unavailable", "Cannot check ownership of the Core control socket") from exc
         if st.st_uid != os.getuid():  # pyright: ignore[reportAttributeAccessIssue]
-            raise ControlError("control_untrusted", "control socket is not owned by the current user")
-        sock.sendall(payload)
-        head = b""
-        while len(head) < 4:
-            chunk = sock.recv(4 - len(head))
-            if not chunk:
-                raise ControlError("control_unavailable", "Core closed the control socket")
-            head += chunk
-        (size,) = struct.unpack(">I", head)
-        if size > MAX_MESSAGE:
-            raise ControlError("control_unavailable", "oversized reply")
-        body = b""
-        while len(body) < size:
-            chunk = sock.recv(size - len(body))
-            if not chunk:
-                raise ControlError("control_unavailable", "Core closed the control socket")
-            body += chunk
-        return body
+            raise ControlRequestNotSent("control_untrusted", "control socket is not owned by the current user")
+        try:
+            sock.sendall(payload)
+            head = b""
+            while len(head) < 4:
+                chunk = sock.recv(4 - len(head))
+                if not chunk:
+                    raise ControlDeliveryUnknown("control_unavailable", "Core closed the control socket")
+                head += chunk
+            (size,) = struct.unpack(">I", head)
+            if size > MAX_MESSAGE:
+                raise ControlDeliveryUnknown("control_unavailable", "oversized reply")
+            body = b""
+            while len(body) < size:
+                chunk = sock.recv(size - len(body))
+                if not chunk:
+                    raise ControlDeliveryUnknown("control_unavailable", "Core closed the control socket")
+                body += chunk
+            return body
+        except OSError as exc:
+            raise ControlDeliveryUnknown("control_unavailable", "Core control socket response unavailable") from exc
     finally:
         sock.close()
 
@@ -197,13 +215,18 @@ def call(op: str, *, control_namespace: str = "portfwd", **params: Any) -> Any:
             directory, socket_info = path.parent.lstat(), path.lstat()
         except FileNotFoundError:
             raise ControlEndpointMissing("core_not_running", "Coding control socket does not exist") from None
+        except OSError as exc:
+            raise ControlRequestNotSent("control_unavailable", "Cannot check the Core control socket") from exc
         if (not stat.S_ISDIR(directory.st_mode) or not stat.S_ISSOCK(socket_info.st_mode)
                 or any(info.st_uid != os.getuid() or info.st_mode & 0o077 for info in (directory, socket_info))):
-            raise ControlError("control_untrusted", "Coding control socket is not private")
+            raise ControlRequestNotSent("control_untrusted", "Coding control socket is not private")
     raw = _win_roundtrip(endpoint, payload) if sys.platform == "win32" else _unix_roundtrip(endpoint, payload)
-    reply: Any = json.loads(raw.decode("utf-8"))
-    if not isinstance(reply, dict):
-        raise ControlError("control_unavailable", "malformed reply")
+    try:
+        reply: Any = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        raise ControlDeliveryUnknown("control_unavailable", "malformed reply") from exc
+    if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
+        raise ControlDeliveryUnknown("control_unavailable", "malformed reply")
     if not reply.get("ok"):
         raise ControlError(str(reply.get("error") or "error"), str(reply.get("message") or reply.get("error")))
     return reply.get("result")
