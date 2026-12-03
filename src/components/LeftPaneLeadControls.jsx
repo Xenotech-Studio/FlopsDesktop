@@ -14,12 +14,13 @@ import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
  *   'menu' — 右图标也是模式下拉（plan/code 占位无树时）
  *
  * switcher（左半边的形态）：
- *   'menu'    — 单图标 + 下拉（默认，窄版）
- *   'capsule' — 分段胶囊、四个候选全是 icon（SidebarModeSwitcher labels="none"）。宿主在
- *               「超宽桶任何时候」与「宽版但目录列没铺开」时用它：这两种情形横向空间足够，
- *               不必把候选藏进下拉；而 wide-tree 铺开时顶栏这一格根本不渲染，胶囊在目录列
- *               header 上。胶囊本身已含全部候选，catalogMode='menu' 那个"再开一个下拉"的
- *               右图标就没意义了，一并省掉；'tree' 的目录开合按钮照旧保留。
+ *   'menu'    — 单图标 + 下拉（默认，兼容保留）
+ *   'capsule' — 分段胶囊、可用候选全是 icon（SidebarModeSwitcher labels="none"）。宿主在
+ *               「超宽桶任何时候」与「屏幕较窄导致外置目录列隐藏（!cowriterWideTreeActive）」时
+ *               用它，与目录列 header 共用同一组 activeModes 筛选的 tabs；而 wide-tree 铺开时
+ *               顶栏这一格根本不渲染，胶囊在目录列 header 上。胶囊本身已含全部可用候选，
+ *               catalogMode='menu' 那个"再开一个下拉"的右图标就没意义了，一并省掉；
+ *               'tree' 的目录开合按钮照旧保留。
  */
 export default function LeftPaneLeadControls({
   mode,

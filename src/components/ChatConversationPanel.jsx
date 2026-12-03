@@ -8755,15 +8755,15 @@ function ChatConversationPanel({
 
   /**
    * 左区顶栏那一格模式切换器的形态（LeftPaneLeadControls switcher）：
-   *   · 超宽桶（xwide = 浏览器）任何时候 → 分段胶囊（全 icon）
-   *   · 宽版桶（flowbase）且目录列没铺开（cowriterWideTreeActive 假）→ 分段胶囊（全 icon）
-   *   · 其余（窄版）→ 单图标 + 下拉
+   *   · 超宽桶（xwide = 浏览器 / 项目）任何时候 → 分段胶囊（全 icon）
+   *   · 屏幕较窄导致外置目录侧栏隐藏（cowriterWideTreeActive 假）时 → 四模态统一分段胶囊（全 icon），
+   *     与左上角侧栏 header 的 SidebarModeSwitcher 共用同一组按 activeLeftPaneModes 筛选的 tabs
    * 目录列铺开时顶栏这一格本就不渲染（hideModeSwitcher / hideInlineTreeUI），胶囊在目录列 header
-   * 上（带文字那版）。浏览器永不铺目录列（见 cowriterWideTreeActive 的 cobrowser 例外），
+   * 上（带文字那版，原样不变）。浏览器永不铺目录列（见 cowriterWideTreeActive 的 cobrowser 例外），
    * 所以它恒走胶囊。
    */
   const leftPaneLeadSwitcher =
-    leftPaneWidthKind === "xwide" || (leftPaneWidthKind === "flowbase" && !cowriterWideTreeActive)
+    leftPaneWidthKind === "xwide" || !cowriterWideTreeActive
       ? "capsule"
       : "menu";
 

@@ -2231,6 +2231,37 @@ html[data-theme="dark"] .cowriter-doc-tabs-scroll--overflowing .cowriter-doc-cat
   );
 }
 
+/* 组合胶囊（1~4 个模态图标按钮 + 分隔 + 目录按钮）宽度随已打开模态数变化，固定 38%/52% 百分比
+   会在第 3/4 个图标处提前变透明；按「实色覆满整个胶囊、越过右缘 28px 再渐隐」精确分段。 */
+.cowriter-doc-tabs-scroll--overflowing .cowriter-doc-catalog-in-track--capsule::before {
+  background: linear-gradient(
+    to right,
+    var(--color-bg-muted, #f3f4f6) 0,
+    var(--color-bg-muted, #f3f4f6) calc(100% - var(--cowriter-doc-catalog-fade-past-edge, 28px)),
+    color-mix(in srgb, var(--color-bg-muted, #f3f4f6) 42%, transparent)
+      calc(100% - var(--cowriter-doc-catalog-fade-past-edge, 28px) + 10px),
+    transparent 100%
+  );
+}
+
+html[data-theme="dark"]
+  .cowriter-doc-tabs-scroll--overflowing
+  .cowriter-doc-catalog-in-track--capsule::before {
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--color-bg) 72%, var(--color-border)) 0,
+    color-mix(in srgb, var(--color-bg) 72%, var(--color-border))
+      calc(100% - var(--cowriter-doc-catalog-fade-past-edge, 28px)),
+    color-mix(
+      in srgb,
+      color-mix(in srgb, var(--color-bg) 72%, var(--color-border)) 42%,
+      transparent
+    )
+      calc(100% - var(--cowriter-doc-catalog-fade-past-edge, 28px) + 10px),
+    transparent 100%
+  );
+}
+
 .cowriter-doc-tabs-scroll--overflowing .cowriter-doc-catalog-inline-btn {
   position: relative;
   z-index: 1;
@@ -3317,9 +3348,9 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   max-width: 84px;
 }
 
-/* 全 icon 档位（SidebarModeSwitcher labels="none"）：四格都只剩图标、**激活项也不带文字**。
+/* 全 icon 档位（SidebarModeSwitcher labels="none"）：各格都只剩图标、**激活项也不带文字**。
    给左区顶栏标签轨道里那一格用（LeftPaneLeadControls switcher="capsule"：超宽桶任何时候、
-   宽版但目录列没铺开时）。每格锁成与同一胶囊里目录开合按钮（.cowriter-doc-catalog-inline-btn）
+   或屏幕较窄导致外置目录列隐藏时）。每格锁成与同一胶囊里目录开合按钮（.cowriter-doc-catalog-inline-btn）
    同尺寸的正方：边长 = 标签胶囊高（cobrowser 顶栏 30.5px / 其余 28px），border-box 含 1px 边框。 */
 .sidebar-mode-switcher--icons-all .sidebar-mode-switcher__seg {
   flex: 0 0 auto;
