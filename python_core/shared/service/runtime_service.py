@@ -3795,14 +3795,20 @@ class RuntimeService:
                 return {"legacy": legacy, "messages": messages,
                         "offer": {"scope": offer["scope"], "options_id": offer["options_id"],
                                   "expires_at": offer.get("expires_at"), "options": options} if options else None}
-            if not isinstance(offer, dict) or not offer.get("scope"):
-                return {"state": "revoked"} if operation == "submit" else {}
             if operation == "options":
+                if not isinstance(offer, dict) or not offer.get("scope"):
+                    return {}
                 options = opened(offer, "options", offer["options_id"], meta)
                 return {"scope": offer["scope"], "options_id": offer["options_id"], "options": options} if options else {}
             scope = payload.get("scope")
-            if scope != offer["scope"] or payload.get("options_id") != offer["options_id"]:
+            options_id = payload.get("options_id")
+            if (not isinstance(scope, dict) or not isinstance(options_id, str)
+                    or not options_id or options_id != scope.get("source_run_id")):
                 return {"state": "revoked"}
+            if isinstance(offer, dict) and (scope != offer.get("scope") or options_id != offer.get("options_id")):
+                return {"state": "revoked"}
+            # An active protected run temporarily suppresses the offer. The submit
+            # endpoint still enforces the source tail and returns busy or revoked.
             text, turn_id = payload.get("text"), payload.get("turn_id")
             if not isinstance(text, str) or not text.strip() or len(text) > 4096 or not isinstance(turn_id, str) or not turn_id:
                 return {}
@@ -3810,10 +3816,10 @@ class RuntimeService:
             if keys is None:
                 return {"state": "revoked"}
             body = {"scope": scope, "purpose": "edited-input", "turn_id": turn_id,
-                    "payload": {"text": text, "options_id": offer["options_id"]}}
+                    "payload": {"text": text, "options_id": options_id}}
             ciphertext = base64.b64encode(_aes_gcm_encrypt(canonical(body), keys[1])).decode("ascii")
             return request_json(method="POST", path=route, payload={
-                "scope": scope, "options_id": offer["options_id"], "turn_id": turn_id, "ciphertext": ciphertext,
+                "scope": scope, "options_id": options_id, "turn_id": turn_id, "ciphertext": ciphertext,
                 "key_wire": wrap_kagent_for_wire(keys[0], fetch_transport_pubkey(session.server_base_url, session.device_id)),
             }, timeout=15, **request_args)
         except Exception:

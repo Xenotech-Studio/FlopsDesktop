@@ -1,7 +1,7 @@
-// Website receipt turns publish their sealed reply through the receipt card.
+// Protected runs publish their results through snapshots, outside chat SSE.
 export function chatStreamRunId(runId) {
   const id = typeof runId === "string" ? runId.trim() : "";
-  return id.startsWith("protected-wait-") ? "" : id;
+  return id.startsWith("protected-wait-") || id.startsWith("protected-reply-") ? "" : id;
 }
 
 /**

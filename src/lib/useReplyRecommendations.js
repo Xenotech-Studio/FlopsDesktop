@@ -54,7 +54,7 @@ export function useReplyRecommendations({
           if (failed || current.signal.aborted || !hasReplyUpdateEvents()) schedule();
           return;
         }
-        setEntry({ result, refreshKey });
+        setEntry({ result, refreshKey, load });
         timer = setTimeout(() => setEntry(null), result.expires_at * 1000 - Date.now());
       };
       schedule();
@@ -88,6 +88,6 @@ export function useReplyRecommendations({
   }, [assistantMessageId, conversationId, enabled, load, refreshKey, runId]);
 
   const result = entry?.result;
-  return enabled && (assistantMessageId || runId) && entry?.refreshKey === refreshKey &&
+  return enabled && (assistantMessageId || runId) && entry?.refreshKey === refreshKey && entry.load === load &&
     matchesReply(result, conversationId, assistantMessageId, runId) ? result : null;
 }

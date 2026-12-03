@@ -6173,9 +6173,10 @@ function ChatConversationPanel({
   const applyReplyRecommendation = useCallback((option, sendNow) => {
     const composer = composerRef.current;
     const linked = linkedRecommendationRef.current;
+    // Draft IPC controls persistence, while the live editor decides whether a suggestion can replace its contents.
     if (!ordinaryOptions?.includes(option) || dismissedRecommendationRef.current === recommendationKey ||
       replyRecommendations.expires_at * 1000 <= Date.now() ||
-      !draftPersistEnabledRef.current || !isActiveRef.current || loadingRef.current ||
+      !isActiveRef.current || loadingRef.current ||
       bootLoadingRef.current || panelIdRef.current !== replyRecommendations.conversation_id ||
       agentSwitchBusyRef.current || scrollComposingRef.current || !composer || composer.hasPendingRefs() ||
       pendingAttachmentsForDraftRef.current.length ||
@@ -6184,9 +6185,11 @@ function ChatConversationPanel({
       dismissedRecommendationRef.current = recommendationKey;
       linkedRecommendationRef.current = null;
       setSelectedRecommendation(null);
-      if (linked) composer.clear();
       composer.focus();
-      void handleSendMessageRef.current?.(undefined, { overrideText: option });
+      void handleSendMessageRef.current?.(undefined, {
+        overrideText: option,
+        clearRecommendationDraft: Boolean(linked),
+      });
       return true;
     }
     if (replyRecommendations.encrypted) protectedRecommendationDraftRef.current = true;
@@ -7309,9 +7312,13 @@ function ChatConversationPanel({
     const clientMessageId = override?.clientMsgId || crypto.randomUUID();
     startInputPresentation({ id: clientMessageId, content: userMessage, refs: refsSnapshot,
       conversationId: panelId, direct: true, thinkingStrength: sendThinkingStrength, historyLength: override?.historyLength ?? messages.length,
-      clearComposer: () => { if (!hasOverride) {
-        composerRef.current?.clear(); refDataByKeyRef.current = new Map(); clearPendingAttachments();
-      } },
+      clearComposer: () => {
+        if (!hasOverride || override.clearRecommendationDraft) composerRef.current?.clear();
+        if (!hasOverride) {
+          refDataByKeyRef.current = new Map();
+          clearPendingAttachments();
+        }
+      },
       publish: snapshot => setDirectInputs(current => [...current.filter(item => item.id !== snapshot.id), snapshot]),
     });
     onError?.("");

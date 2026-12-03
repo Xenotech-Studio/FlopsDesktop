@@ -61,3 +61,25 @@ def test_protected_snapshot_opens_in_one_rpc_without_meta_and_fails_closed_on_ke
     fallback = service.protected_reply(payload)
     assert fallback["legacy"] and fallback["offer"]["options"] == ["Continue"]
     assert service.client_remote.get_conversation_meta.call_count == 2
+
+    # A concurrent protected run can hide the offer while the binding remains current.
+    receipt = {"state": "busy", "turn_id": "turn"}
+    request.side_effect = [{"binding": binding, "offer": None}, receipt]
+    monkeypatch.setattr(srp_client, "fetch_transport_pubkey", lambda *_: b"test-public-key")
+    monkeypatch.setattr(srp_client, "wrap_kagent_for_wire", lambda *_: "wrapped")
+    retry = {**payload, "operation": "submit", "scope": scope, "options_id": "run",
+             "turn_id": "turn", "text": "Continue"}
+    assert service.protected_reply(retry) == receipt
+    post = request.call_args.kwargs
+    assert post["method"] == "POST"
+    assert post["payload"]["turn_id"] == "turn"
+    assert "text" not in post["payload"]
+    purpose_key = hmac.digest(key, b"flops:protected-reply:v1\0" +
+                              canonical([scope, "edited-input"]), hashlib.sha256)
+    opened = json.loads(srp_client._aes_gcm_decrypt(base64.b64decode(post["payload"]["ciphertext"]), purpose_key))
+    assert opened["payload"] == {"text": "Continue", "options_id": "run"}
+
+    request.reset_mock(side_effect=True)
+    request.return_value = {"binding": binding, "offer": None}
+    assert service.protected_reply({**retry, "scope": {**scope, "binding_revision": "old"}}) == {"state": "revoked"}
+    assert request.call_count == 1

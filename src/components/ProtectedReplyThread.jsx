@@ -9,7 +9,7 @@ export default function ProtectedReplyThread({
   const [state, setState] = useState(null);
   const [draft, setDraft] = useState(null);
   const [sending, setSending] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState("");
   const [linked, setLinked] = useState(false);
   const current = useRef(null);
   const attempt = useRef(null);
@@ -35,25 +35,36 @@ export default function ProtectedReplyThread({
     setState(null);
     setDraft(null);
     setSending(false);
-    setError(false);
+    setError("");
     setLinked(false);
     if (!enabled || !nativeReply) return () => load.abort();
     const resetSelection = () => {
       selected.current = null;
       attempt.current = null;
+      submitting.current = false;
       setDraft(null);
       setLinked(false);
+      setSending(false);
     };
     const watcher = watchProtectedReplies({
       conversationId,
       load: () => request("snapshot", {}, load.signal),
-      update: ({ offer, messages }) => {
+      update: ({ offer, messages, eligible }) => {
         setState({ conversationId, accountId, offer, messages: messages || [] });
+        const pending = attempt.current;
+        if (pending && messages?.some(message => message.role === "user" && message.turn_id === pending.turn_id)) {
+          resetSelection();
+          setError("");
+          requestAnimationFrame(() => focusComposer?.());
+          return;
+        }
+        // While a protected run is active the server omits the offer from snapshots.
+        if (pending && !offer && eligible !== false) return;
         if (selected.current !== offerIdentity(offer)) resetSelection();
       },
       invalidate: offerOnly => {
         setState(value => offerOnly && value ? { ...value, offer: null } : null);
-        if (!offerOnly || !submitting.current) resetSelection();
+        if (!offerOnly || !attempt.current) resetSelection();
       },
     });
     scope.refresh = watcher.refresh;
@@ -66,13 +77,13 @@ export default function ProtectedReplyThread({
   const currentState = enabled && state?.conversationId === conversationId && state.accountId === accountId;
   const validOffer = currentState && state.offer &&
     (!state.offer.expires_at || state.offer.expires_at * 1000 > Date.now());
-  const editing = validOffer && draft !== null;
+  const editing = Boolean(currentState && draft !== null && (validOffer || attempt.current));
   useEffect(() => {
     if (!state?.offer?.expires_at) return undefined;
     const expire = setTimeout(() => {
       setState(value => value?.offer === state.offer ? { ...value, offer: null } : value);
+      if (attempt.current) return;
       selected.current = null;
-      attempt.current = null;
       setDraft(null);
       setLinked(false);
     }, Math.max(0, state.offer.expires_at * 1000 - Date.now()));
@@ -89,35 +100,48 @@ export default function ProtectedReplyThread({
   function closeDraft() {
     setDraft(null);
     setLinked(false);
-    if (draft !== null) requestAnimationFrame(() => focusComposer?.());
+    requestAnimationFrame(() => focusComposer?.());
   }
 
   async function submit(text) {
-    if (submitting.current || !validOffer || !text?.trim() || !state?.offer?.scope ||
-        selected.current !== offerIdentity(state.offer)) return;
+    if (submitting.current || !currentState || !text?.trim()) return;
+    if (!attempt.current) {
+      if (!validOffer || !state.offer.scope || selected.current !== offerIdentity(state.offer)) return;
+      attempt.current = { scope: state.offer.scope, options_id: state.offer.options_id, turn_id: crypto.randomUUID(), text };
+    }
     const scope = current.current;
+    const pending = attempt.current;
+    const isCurrent = () => current.current === scope && !scope.load.signal.aborted && attempt.current === pending;
     submitting.current = true;
     setSending(true);
     setLinked(false);
-    setError(false);
-    attempt.current ??= { scope: state.offer.scope, options_id: state.offer.options_id, turn_id: crypto.randomUUID(), text };
+    setError("");
     setDraft(text);
     try {
-      const receipt = await request("submit", attempt.current, scope.load.signal);
-      if (current.current !== scope || scope.load.signal.aborted) return;
+      const receipt = await request("submit", pending, scope.load.signal);
+      if (!isCurrent()) return;
       if (receipt.state === "accepted") {
         attempt.current = null;
         closeDraft();
-        scope.refresh?.();
       } else if (receipt.state === "revoked") {
         attempt.current = null;
         closeDraft();
-        setState(null);
-      } else setError(true);
+        setState(value => value ? { ...value, offer: null } : value);
+        setError("推荐回复已失效，请重新选择。");
+      } else if (["failed", "cancelled", "invalid", "history_limit"].includes(receipt.state)) {
+        attempt.current = null;
+        setError("发送失败。");
+      } else {
+        setError("发送未确认，可重试。");
+      }
+      scope.refresh?.();
     } catch {
-      if (current.current === scope && !scope.load.signal.aborted) setError(true);
+      if (isCurrent()) {
+        setError("发送未确认，可重试。");
+        scope.refresh?.();
+      }
     } finally {
-      if (current.current === scope && !scope.load.signal.aborted) {
+      if (current.current === scope && !scope.load.signal.aborted && (!attempt.current || attempt.current === pending)) {
         submitting.current = false;
         setSending(false);
       }
@@ -164,9 +188,9 @@ export default function ProtectedReplyThread({
           autoComplete="off" spellCheck={false} maxLength={4096} />
         <button disabled={sending || !draft.trim()} type="submit">发送</button>
         <button disabled={sending || !!attempt.current} type="button" onClick={closeDraft}>取消</button>
-        {error && <span role="status">发送未确认，可重试。</span>}
       </form>
     )}
+    {(sending || error) && <span role="status">{sending ? "正在发送…" : error}</span>}
   </>;
 
   return (
