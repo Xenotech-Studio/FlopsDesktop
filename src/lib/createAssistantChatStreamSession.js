@@ -386,6 +386,7 @@ export function createAssistantChatStreamSession({
       const err = new Error(
         (errDetail && (errDetail.message || errDetail.error)) || eventPayload.error,
       );
+      if (Number.isInteger(eventPayload.error_status)) err.httpStatus = eventPayload.error_status;
       if (errDetail) err.detail = errDetail;
       throw err;
     }

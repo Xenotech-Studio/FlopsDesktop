@@ -829,6 +829,7 @@ class ClientRemote:
         thinking_strength: Any = None,
         k_conv_bytes: Optional[bytes] = None,
         k_agent_bytes: Optional[bytes] = None,
+        protected_recommendation_adoption: Optional[Dict[str, Any]] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         """Stream chat events via server chat_v2 (aligned with FlopsWeb).
 
@@ -871,6 +872,8 @@ class ClientRemote:
             body["message"] = message
             if client_msg_id:
                 body["client_msg_id"] = client_msg_id
+            if isinstance(protected_recommendation_adoption, dict) and protected_recommendation_adoption:
+                body["protected_recommendation_adoption"] = protected_recommendation_adoption
         if (
             not subscribe_only
             and not continue_agent

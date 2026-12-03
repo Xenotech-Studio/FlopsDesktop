@@ -93,8 +93,8 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
       // Ignore parse error and use fallback message.
     }
     const err = new Error(detail);
+    err.httpStatus = response.status;
     if (structured) {
-      err.httpStatus = response.status;
       err.detail = structured;
     }
     throw err;

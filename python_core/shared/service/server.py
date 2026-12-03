@@ -466,6 +466,7 @@ def build_handler(
                         error_event = {
                             "conversation_id": conversation_id,
                             "error": str(exc.detail),
+                            "error_status": int(exc.status_code),
                             "done": True,
                         }
                         # 结构化 detail（如 regenerate 二次确认安全闸）透传给前端，

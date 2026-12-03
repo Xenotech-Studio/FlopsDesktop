@@ -48,6 +48,9 @@ export function selectActiveRecommendations({
       expiresAt: offer.expires_at ?? Number.POSITIVE_INFINITY,
       encrypted: true,
       isProtected: true,
+      adoption: offer.scope && offer.options_id
+        ? { scope: offer.scope, options_id: offer.options_id }
+        : null,
     };
   }
   return null;
@@ -87,6 +90,7 @@ export function buildTabRecommendationSelection({
   recommendationKey,
   encrypted,
   isProtected,
+  adoption = null,
 }) {
   const isResume = option === resumeText;
   const key = isResume ? resumeKey : recommendationKey;
@@ -96,9 +100,27 @@ export function buildTabRecommendationSelection({
     keepVolatileOnEdit: Boolean(isResume || encrypted || isProtected),
     // Only unadopted Tab-populated protected previews should clear on hide/disconnect/revocation.
     clearOnRevoke: Boolean(!isResume && isProtected),
+    adoption: !isResume && isProtected ? (adoption || null) : null,
   };
 }
 
 export function shouldClearUnadoptedPreviewOnUnlink({ linked, composerText }) {
   return Boolean(linked?.clearOnRevoke && composerText === linked.text);
+}
+
+export function finishDictationBeforeRecommendationSend({
+  dictationState,
+  dictationLocked,
+  flushDictationForSend,
+  cancelLocalDictation,
+}) {
+  if (dictationLocked) {
+    flushDictationForSend?.();
+    return "flushed";
+  }
+  if (dictationState && dictationState !== "idle") {
+    cancelLocalDictation?.();
+    return "cancelled";
+  }
+  return "idle";
 }

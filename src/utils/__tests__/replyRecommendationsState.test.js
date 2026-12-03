@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildTabRecommendationSelection,
+  finishDictationBeforeRecommendationSend,
   resolveRecommendationMatch,
   selectActiveRecommendations,
   shouldClearUnadoptedPreviewOnUnlink,
@@ -44,6 +45,7 @@ test("selectActiveRecommendations unifies ordinary and encrypted-Agent protected
   assert.deepEqual(active.options, ["继续", "帮我核对配置"]);
   assert.equal(active.encrypted, true);
   assert.equal(active.isProtected, true);
+  assert.deepEqual(active.adoption, { scope, options_id: "run-1" });
 
   // Wrong conversation, wrong account, ineligible (e.g. sending/loading), or expired -> null.
   assert.equal(
@@ -139,7 +141,8 @@ test("typed or voice-dictated text matching a protected option never clears user
   );
 });
 
-test("Tab-selected protected preview stays volatile and clears on revocation only while unedited", () => {
+test("Tab-selected protected preview stays volatile, carries adoption scope, and clears on revocation only while unedited", () => {
+  const adoption = { scope, options_id: "run-1" };
   const tabSelection = buildTabRecommendationSelection({
     option: "帮我核对配置",
     resumeText: null,
@@ -147,12 +150,14 @@ test("Tab-selected protected preview stays volatile and clears on revocation onl
     recommendationKey: "protected-key-1",
     encrypted: true,
     isProtected: true,
+    adoption,
   });
   assert.deepEqual(tabSelection, {
     key: "protected-key-1",
     text: "帮我核对配置",
     keepVolatileOnEdit: true,
     clearOnRevoke: true,
+    adoption,
   });
   // Unedited Tab preview clears immediately on hide/disconnect/revocation/expiry.
   assert.equal(
@@ -165,7 +170,7 @@ test("Tab-selected protected preview stays volatile and clears on revocation onl
     false,
   );
 
-  // Local resume suggestion does not set clearOnRevoke as a protected server offer.
+  // Local resume suggestion does not set clearOnRevoke or adoption as a protected server offer.
   const resumeTabSelection = buildTabRecommendationSelection({
     option: "3 小时过去了，我们之前在聊什么来着？",
     resumeText: "3 小时过去了，我们之前在聊什么来着？",
@@ -173,7 +178,50 @@ test("Tab-selected protected preview stays volatile and clears on revocation onl
     recommendationKey: "protected-key-1",
     encrypted: true,
     isProtected: true,
+    adoption,
   });
   assert.equal(resumeTabSelection.clearOnRevoke, false);
   assert.equal(resumeTabSelection.keepVolatileOnEdit, true);
+  assert.equal(resumeTabSelection.adoption, null);
+});
+
+test("finishDictationBeforeRecommendationSend flushes locked dictation and cancels active unlocked dictation", () => {
+  const calls = [];
+  assert.equal(
+    finishDictationBeforeRecommendationSend({
+      dictationState: "recording",
+      dictationLocked: true,
+      flushDictationForSend: () => calls.push("flush"),
+      cancelLocalDictation: () => calls.push("cancel"),
+    }),
+    "flushed",
+  );
+  assert.equal(
+    finishDictationBeforeRecommendationSend({
+      dictationState: "recording",
+      dictationLocked: false,
+      flushDictationForSend: () => calls.push("flush"),
+      cancelLocalDictation: () => calls.push("cancel"),
+    }),
+    "cancelled",
+  );
+  assert.equal(
+    finishDictationBeforeRecommendationSend({
+      dictationState: "starting",
+      dictationLocked: false,
+      flushDictationForSend: () => calls.push("flush"),
+      cancelLocalDictation: () => calls.push("cancel"),
+    }),
+    "cancelled",
+  );
+  assert.equal(
+    finishDictationBeforeRecommendationSend({
+      dictationState: "idle",
+      dictationLocked: false,
+      flushDictationForSend: () => calls.push("flush"),
+      cancelLocalDictation: () => calls.push("cancel"),
+    }),
+    "idle",
+  );
+  assert.deepEqual(calls, ["flush", "cancel", "cancel"]);
 });

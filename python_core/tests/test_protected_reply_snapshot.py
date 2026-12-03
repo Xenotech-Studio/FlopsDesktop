@@ -83,3 +83,66 @@ def test_protected_snapshot_opens_in_one_rpc_without_meta_and_fails_closed_on_ke
     request.return_value = {"binding": binding, "offer": None}
     assert service.protected_reply({**retry, "scope": {**scope, "binding_revision": "old"}}) == {"state": "revoked"}
     assert request.call_count == 1
+
+
+def test_prepare_chat_stream_forwards_protected_adoption_without_plaintext_outbox(monkeypatch, tmp_path):
+    from python_core.client.input_outbox import InputOutbox
+
+    outbox_path = tmp_path / "outbox.sqlite"
+    monkeypatch.setenv("FLOPS_INPUT_OUTBOX_PATH", str(outbox_path))
+
+    session = SimpleNamespace(
+        user_id="synthetic-owner",
+        device_id="synthetic-device",
+        server_base_url="http://127.0.0.1:1",
+        access_token="synthetic-token",
+        k_user_base64=base64.b64encode(b"u" * 32).decode(),
+    )
+    adoption = {
+        "scope": {
+            "account_id": session.user_id,
+            "conversation_id": "conv-protected-1",
+            "agent_id": "agent-enc",
+            "binding_revision": "bind-1",
+            "agent_key_revision": "key-1",
+            "source_run_id": "run-1",
+            "source_message_id": "msg-1",
+            "source_message_version": 0,
+        },
+        "options_id": "run-1",
+    }
+    captured = {}
+
+    def fake_iter_chat_events(**kwargs):
+        captured.update(kwargs)
+        yield {"type": "input_accepted", "protocol": 2, "receipt": {"client_msg_id": kwargs["client_msg_id"]}}
+        yield {"content": "ok", "done": True}
+
+    service = RuntimeService.__new__(RuntimeService)
+    service._load_session_or_raise = Mock(return_value=session)
+    service._resolve_kconv_for_conv = Mock(return_value=None)
+    service._resolve_kagent_for_conv = Mock(return_value=b"a" * 32)
+    service._resolve_flops_ref_keys = Mock(return_value={})
+    service._open_agent_run_events = Mock(side_effect=lambda _s, _cid, it: it)
+    service.client_remote = SimpleNamespace(
+        get_send_queue=Mock(return_value={"protocol": 2, "items": []}),
+        iter_chat_events=fake_iter_chat_events,
+    )
+
+    _, cid, events = service.prepare_chat_stream({
+        "conversation_id": "conv-protected-1",
+        "message": "Secret adopted recommendation text",
+        "client_msg_id": "cmid-core-1",
+        "protected_recommendation_adoption": adoption,
+    })
+    assert cid == "conv-protected-1"
+    received = list(events)
+    assert any(ev.get("done") for ev in received)
+    assert captured["protected_recommendation_adoption"] == adoption
+    assert captured["k_agent_bytes"] == b"a" * 32
+    assert captured["client_msg_id"] == "cmid-core-1"
+    # Unaccepted protected adoption must NEVER be persisted into plaintext InputOutbox.
+    assert not outbox_path.exists() or InputOutbox(outbox_path).list(
+        f"{session.server_base_url}:{session.user_id}:{cid}",
+    ) == []
+

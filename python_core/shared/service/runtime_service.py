@@ -8914,6 +8914,10 @@ class RuntimeService:
             if not conversation_id:
                 raise RuntimeErrorResponse(502, "Failed to create conversation")
 
+        protected_adoption = payload.get("protected_recommendation_adoption")
+        if not (isinstance(protected_adoption, dict) and protected_adoption):
+            protected_adoption = None
+
         durable_outbox = None
         durable_id = ""
         durable_scope = ""
@@ -8922,11 +8926,14 @@ class RuntimeService:
             import uuid
             durable_id = str(payload.get("client_msg_id") or uuid.uuid4().hex)
             durable_scope = f"{session.server_base_url}:{session.user_id}:{conversation_id}"
-            durable_outbox = InputOutbox()
-            durable_outbox.put(durable_scope, durable_id,
-                {"content": message, "metadata": {"flops_refs": flops_refs or []},
-                 "thinking_strength": thinking_strength, "direct_input": True},
-                RuntimeService._input_storage_key(self, session, conversation_id))
+            # Never persist unaccepted protected recommendation text into plaintext
+            # local InputOutbox before server-side authorization succeeds.
+            if protected_adoption is None:
+                durable_outbox = InputOutbox()
+                durable_outbox.put(durable_scope, durable_id,
+                    {"content": message, "metadata": {"flops_refs": flops_refs or []},
+                     "thinking_strength": thinking_strength, "direct_input": True},
+                    RuntimeService._input_storage_key(self, session, conversation_id))
             protocol = self.client_remote.get_send_queue(base_url=session.server_base_url,
                 access_token=session.access_token, device_id=session.device_id, conversation_id=conversation_id)
             if protocol.get("protocol") != 2:
@@ -8959,6 +8966,7 @@ class RuntimeService:
             thinking_strength=thinking_strength,
             k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
             k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
+            **({"protected_recommendation_adoption": protected_adoption} if protected_adoption is not None else {}),
         )
         if durable_outbox is not None:
             upstream = event_iter

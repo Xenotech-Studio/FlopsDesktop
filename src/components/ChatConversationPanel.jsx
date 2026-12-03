@@ -54,10 +54,12 @@ import { loadReplyRecommendations } from "../lib/loadReplyRecommendations.js";
 import { useReplyRecommendations } from "../lib/useReplyRecommendations.js";
 import {
   buildTabRecommendationSelection,
+  finishDictationBeforeRecommendationSend,
   resolveRecommendationMatch,
   selectActiveRecommendations,
   shouldClearUnadoptedPreviewOnUnlink,
 } from "../lib/replyRecommendationsState.js";
+import { useLocalDictation } from "../lib/localDictationStore.jsx";
 import { resumeInboxEvidence, subscribeResumeInbox } from "../lib/conversationResumeInbox.js";
 import {
   conversationResumeSuggestion, latestConversationInstant, prependConversationResumeSuggestion,
@@ -1232,6 +1234,13 @@ function ChatConversationPanel({
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
   const protectedRecommendationDraftRef = useRef(false);
+  const pendingProtectedAdoptionRef = useRef(null);
+  const {
+    dictationState,
+    locked: dictationLocked,
+    cancelLocalDictation,
+    flushDictationForSend,
+  } = useLocalDictation();
   const composerWasEmptyForDraftRef = useRef(true);
   const linkedRecommendationRef = useRef(null);
   const dismissedRecommendationRef = useRef(null);
@@ -1339,7 +1348,10 @@ function ChatConversationPanel({
       const volatileDraft = protectedRecommendationDraftRef.current;
       const wasEmpty = composerWasEmptyForDraftRef.current;
       composerWasEmptyForDraftRef.current = snap.isEmpty;
-      if (snap.isEmpty) protectedRecommendationDraftRef.current = false;
+      if (snap.isEmpty) {
+        protectedRecommendationDraftRef.current = false;
+        pendingProtectedAdoptionRef.current = null;
+      }
       if (!volatileDraft && !(snap.isEmpty && wasEmpty)) scheduleComposerDraft();
       const { isEmpty } = snap;
       const hasPendingRefs = snap.pendingRefCount > 0;
@@ -6316,6 +6328,7 @@ function ChatConversationPanel({
         setSelectedRecommendation(null);
         if (shouldClear) {
           protectedRecommendationDraftRef.current = false;
+          pendingProtectedAdoptionRef.current = null;
           composer.clear();
         }
       }
@@ -6342,6 +6355,7 @@ function ChatConversationPanel({
       setSelectedRecommendation(null);
       if (shouldClear) {
         protectedRecommendationDraftRef.current = false;
+        pendingProtectedAdoptionRef.current = null;
         composer.clear();
       } else if (!linked.keepVolatileOnEdit) {
         protectedRecommendationDraftRef.current = false;
@@ -6368,14 +6382,25 @@ function ChatConversationPanel({
       agentSwitchBusyRef.current || scrollComposingRef.current || !composer || composer.hasPendingRefs() ||
       pendingAttachmentsForDraftRef.current.length ||
       (!composer.isEmpty() && !(linked?.key === selectedRecommendation?.key && composer.getText() === linked?.text))) return false;
+    const protectedAdoption = !isResume && activeRecommendations?.isProtected
+      ? (activeRecommendations.adoption || null)
+      : null;
     if (sendNow) {
+      finishDictationBeforeRecommendationSend({
+        dictationState,
+        dictationLocked,
+        flushDictationForSend,
+        cancelLocalDictation,
+      });
       dismissedRecommendationRef.current = key;
       linkedRecommendationRef.current = null;
+      pendingProtectedAdoptionRef.current = null;
       setSelectedRecommendation(null);
       composer.focus();
       void handleSendMessageRef.current?.(undefined, {
         overrideText: option,
         clearRecommendationDraft: Boolean(linked),
+        protectedRecommendationAdoption: protectedAdoption,
       });
       return true;
     }
@@ -6387,14 +6412,17 @@ function ChatConversationPanel({
       recommendationKey,
       encrypted: Boolean(activeRecommendations?.encrypted),
       isProtected: Boolean(activeRecommendations?.isProtected),
+      adoption: protectedAdoption,
     });
     linkedRecommendationRef.current = selection;
+    pendingProtectedAdoptionRef.current = selection.adoption || null;
     setSelectedRecommendation(selection);
     composer.setPlainText(option);
     composer.focus();
     return true;
   }, [ordinaryOptions, resumeText, resumeKey, recommendationKey, isResumeCurrent,
-    activeRecommendations, panelId, selectedRecommendation]);
+    activeRecommendations, panelId, selectedRecommendation,
+    dictationState, dictationLocked, flushDictationForSend, cancelLocalDictation]);
 
   const canSend = useMemo(() => {
     if (!session || loading || composerStatus.hasPendingRefs) return false;
@@ -6477,6 +6505,7 @@ function ChatConversationPanel({
     linkedRecommendationRef.current = null;
     dismissedRecommendationRef.current = null;
     protectedRecommendationDraftRef.current = false;
+    pendingProtectedAdoptionRef.current = null;
     setSelectedRecommendation(null);
     setProtectedOfferState(null);
     composerRef.current?.clear();
@@ -7509,6 +7538,11 @@ function ChatConversationPanel({
 
     // 计时起点：所有发送前校验已过、本次必然起流（排队/打断/空发送均已早返回）→ 普通消息口径开表。
     dismissResumeSuggestion();
+    const protectedAdoption =
+      override?.protectedRecommendationAdoption ||
+      (!hasOverride ? pendingProtectedAdoptionRef.current : null) ||
+      null;
+    pendingProtectedAdoptionRef.current = null;
     if (linkedRecommendationRef.current) {
       dismissedRecommendationRef.current = linkedRecommendationRef.current.key;
       linkedRecommendationRef.current = null;
@@ -7526,6 +7560,7 @@ function ChatConversationPanel({
     const clientMessageId = override?.clientMsgId || crypto.randomUUID();
     startInputPresentation({ id: clientMessageId, content: userMessage, refs: refsSnapshot,
       conversationId: panelId, direct: true, thinkingStrength: sendThinkingStrength, historyLength: override?.historyLength ?? messages.length,
+      protectedRecommendationAdoption: protectedAdoption,
       clearComposer: () => {
         if (!hasOverride || override.clearRecommendationDraft) composerRef.current?.clear();
         if (!hasOverride) {
@@ -7641,6 +7676,7 @@ function ChatConversationPanel({
                 ? { bound_agent_id: String(welcomeBoundAgentId).trim() }
                 : {}),
               ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
+              ...(protectedAdoption ? { protected_recommendation_adoption: protectedAdoption } : {}),
             },
           },
           wrapOnEvent,
@@ -7681,11 +7717,21 @@ function ChatConversationPanel({
       // 后台对齐 canonical（不 await、不堵输入）。挂起态保留本地 awaiting 卡，跳过 hydrate。
       if (!suspendedSend) hydrateInBackground();
     } catch (e) {
-      if (!inputAccepted) setDirectInputs(current => current.map(item => item.id === clientMessageId
-        ? { ...item, pending: false, local_pending: true } : item));
+      const rejectedProtectedAdoption = Boolean(
+        !inputAccepted &&
+        protectedAdoption &&
+        ((Number.isInteger(e?.httpStatus) && e.httpStatus >= 400 && e.httpStatus < 500) || isRunAlreadyActiveError(e)),
+      );
+      if (rejectedProtectedAdoption) {
+        setDirectInputs(current => current.filter(item => item.id !== clientMessageId));
+        setProtectedOfferState(null);
+      } else if (!inputAccepted) {
+        setDirectInputs(current => current.map(item => item.id === clientMessageId
+          ? { ...item, pending: false, local_pending: true } : item));
+      }
       if (e?.name === "AbortError" && manualStopRef.current) {
         /* stop handler */
-      } else if (isRunAlreadyActiveError(e) && String(panelId || "").trim()) {
+      } else if (!protectedAdoption && isRunAlreadyActiveError(e) && String(panelId || "").trim()) {
         // 服务端已有 run 在跑而本面板没在跟（对账漏网的兜底）：这不是用户的错，不弹红气泡。
         // 服务端排队等待当前 run 收束；本次直发的可见位置仍保留在对话流，
         // 并立刻按服务端真值对账把面板接回正在跑的 run（输入框随之进入排队态）。
@@ -10082,7 +10128,7 @@ function ChatConversationPanel({
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length })}>
+                  disabled={loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
                   发送未确认，重试</button>)}
                 {inputPresentation.queue.length > 0 ? (
                   <div className="send-queue" aria-label="待发消息队列">
