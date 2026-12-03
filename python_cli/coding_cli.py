@@ -65,13 +65,22 @@ def add_parser(sub):
     interrupt.add_argument("--json", action="store_true")
 
 
+def _valid_install_receipt(result):
+    if not isinstance(result, dict):
+        return False
+    state = result.get("state")
+    phase = result.get("phase")
+    job_id = result.get("job_id")
+    return (state in ("running", "succeeded", "failed", "cancelled", "cancel_unconfirmed")
+            and isinstance(phase, str) and bool(phase.strip())
+            and ((isinstance(job_id, str) and bool(job_id.strip()))
+                 or (state == "succeeded" and result.get("skipped") is True)))
+
+
 def call(operation, **params):
     try:
         result = ports_cli.call(f"coding_agents.{operation}", control_namespace="coding-agents", **params)
-        if operation == "manage_install" and (
-            not isinstance(result, dict) or not isinstance(result.get("state"), str)
-            or (result["state"] == "running" and not result.get("job_id"))
-        ):
+        if operation in ("manage_install", "install_status", "cancel_install") and not _valid_install_receipt(result):
             raise ports_cli.ControlDeliveryUnknown("control_unavailable", "Invalid Core installation acknowledgement")
     except ControlError as exc:
         # Core 0.2.57 rejects the null setup route before creating a job.

@@ -57,6 +57,7 @@ _VERIFY_STAGES = {
 
 INSTALL_PLATFORMS = ("darwin", "win32")
 MANAGED_PLATFORMS = (*INSTALL_PLATFORMS, "linux")
+_ANY_ACCOUNT = object()
 CLI_TERMINAL_START = "coding_agents.login_start_cli"
 CLI_TERMINAL_EXCHANGE = "coding_agents.login_exchange_cli"
 CLI_TERMINAL_CLOSE = "coding_agents.login_close_cli"
@@ -144,8 +145,10 @@ class CodingAgents:
             for agent, item in AGENTS.items()
         ]}
 
-    def _eligibility(self):
+    def _eligibility(self, *, expected_owner=_ANY_ACCOUNT):
         session = self.session_loader()
+        if expected_owner is not _ANY_ACCOUNT and account_scope(session) != expected_owner:
+            return "unknown", False
         if _identity(session) is None:
             return "signed_out", False
         try:
@@ -217,8 +220,9 @@ class CodingAgents:
             raise AgentConfigError("bridge_unsupported", detail)
         self._require_bridge_account()
 
-    def _require_bridge_account(self):
-        state, configured = self._eligibility()
+    def _require_bridge_account(self, *, expected_owner=_ANY_ACCOUNT):
+        status = self._eligibility() if expected_owner is _ANY_ACCOUNT else self._eligibility(expected_owner=expected_owner)
+        state, configured = status
         if state != "eligible":
             code = "eligibility_unknown" if state == "unknown" else "membership_required"
             raise AgentConfigError(code, "Could not verify member bridge access." if state == "unknown"
@@ -498,7 +502,7 @@ class CodingAgents:
                                  "configured" if configured else "unconfigured"),
                 "applies_to": "new_processes"}
 
-    def update_config(self, req):
+    def update_config(self, req, *, expected_owner=_ANY_ACCOUNT):
         agent, mode = req["agent_id"], req.get("mode")
         if sys.platform not in MANAGED_PLATFORMS:
             raise AgentConfigError("unsupported_platform", "Managed coding-agent settings are available on Linux, macOS, and Windows.")
@@ -517,6 +521,19 @@ class CodingAgents:
                 prepare = lambda: self.bridge(agent)
             else:
                 prepare = lambda: self._require_member(agent)
+        if expected_owner is not _ANY_ACCOUNT:
+            prepare_bridge = prepare
+
+            def check_owner():
+                if account_scope(self.session_loader()) != expected_owner:
+                    raise AgentConfigError("session_changed", "Core login changed before saving the runtime proxy.")
+
+            def prepare():
+                check_owner()
+                if prepare_bridge is not None:
+                    prepare_bridge()
+                    check_owner()
+
         changed = self.settings.save(agent, mode, url, revision, replace_existing=accept, prepare=prepare)
         return {**self.get_config(agent), "changed": changed}
 
@@ -544,11 +561,14 @@ class CodingAgents:
             return "direct", None
         return "local", proxy_url(value)
 
-    def _install_through_bridge(self, agent, phase, **options):
+    def _install_through_bridge(self, agent, phase, *, owner, **options):
         if websocket is None:
             raise AgentConfigError("bridge_unavailable", "The bridge transport is unavailable.")
-        identity = _session_key(self.session_loader())
-        self._require_bridge_account()
+        session = self.session_loader()
+        if account_scope(session) != owner:
+            raise AgentConfigError("session_changed", "Core login changed before installation.")
+        identity = _session_key(session)
+        self._require_bridge_account(expected_owner=owner)
 
         def pinned_session():
             session = self.session_loader()
@@ -575,6 +595,9 @@ class CodingAgents:
                 job.update(fields)
 
         try:
+            owner = job["owner"]
+            if account_scope(self.session_loader()) != owner:
+                raise AgentConfigError("session_changed", "Core login changed before installation.")
             executable = PROBES[agent][1]()
             if action == "install" and executable:
                 update(state="succeeded", skipped=True, phase="complete")
@@ -583,7 +606,6 @@ class CodingAgents:
                 raise AgentConfigError("not_installed", f"Install {agent} first with flops coding install {agent}.")
             execution = job["execution"]
             execution.checkpoint()
-            identity = _session_key(self.session_loader())
             revision = None
             default_runtime = False
             if action == "install":
@@ -596,14 +618,14 @@ class CodingAgents:
 
             default = None
             if setup is None or default_runtime:
-                eligibility, _ = self._eligibility()
-                if eligibility == "unknown" or _session_key(self.session_loader()) != identity:
+                eligibility, _ = self._eligibility(expected_owner=owner)
+                if eligibility == "unknown" or account_scope(self.session_loader()) != owner:
                     raise AgentConfigError("eligibility_unknown", "Could not verify bridge eligibility for the installer defaults.")
                 default = "bridge" if eligibility == "eligible" else "direct"
             if revision is not None:
                 mode, url = self._proxy_selection(default if default_runtime else runtime_proxy)
                 if mode == "member":
-                    self._require_bridge_account()
+                    self._require_bridge_account(expected_owner=owner)
             if setup is None:
                 setup = default
             options = {"execution": execution}
@@ -613,9 +635,11 @@ class CodingAgents:
             def phase(value):
                 update(phase=value)
 
+            if account_scope(self.session_loader()) != owner:
+                raise AgentConfigError("session_changed", "Core login changed before installation.")
             update(route="bridge" if setup in ("bridge", "member") else "direct" if setup == "direct" else "local proxy")
             if setup in ("bridge", "member"):
-                rc = self._install_through_bridge(agent, phase, **options)
+                rc = self._install_through_bridge(agent, phase, owner=owner, **options)
             else:
                 direct = setup == "direct"
                 rc = _run_install(agent, None if direct else proxy_url(setup), direct=direct,
@@ -631,12 +655,13 @@ class CodingAgents:
             if revision is not None:
                 with self._lock:
                     execution.checkpoint()
-                    if _session_key(self.session_loader()) != identity:
+                    if account_scope(self.session_loader()) != owner:
                         raise AgentConfigError("session_changed", "Core login changed during installation. The runtime proxy was not saved.")
                     job["phase"] = "saving_proxy"
                 try:
                     self.update_config({"agent_id": agent, "mode": mode, "proxy_url": url,
-                                        "expected_revision": revision, "accept_replace_http_proxy_keys": True})
+                                        "expected_revision": revision, "accept_replace_http_proxy_keys": True},
+                                       expected_owner=owner)
                 except AgentConfigError as exc:
                     raise AgentConfigError(exc.code, f"The agent was installed, but its runtime proxy was not saved. {exc}") from None
             update(state="succeeded", phase="complete")
@@ -686,8 +711,9 @@ class CodingAgents:
             proxy = proxy_url(req.get("download_proxy_url")) if route == "local_proxy" else None
             request = (agent, force, proxy)
         with self._lock:
+            owner = account_scope(self.session_loader())
             for job in self._jobs.values():
-                if job["key"] == key:
+                if self._owned_install(job, owner) and job["key"] == key:
                     if job["request"] != request:
                         raise AgentConfigError("idempotency_conflict", "The install key belongs to a different request.")
                     return self._public(job)
@@ -697,12 +723,16 @@ class CodingAgents:
                     return {"agent_id": agent, "state": "succeeded", "phase": "complete", "skipped": True}
                 if action == "update" and not installed:
                     raise AgentConfigError("not_installed", f"Install {agent} first with flops coding install {agent}.")
-            if any(job["state"] == "running" for job in self._jobs.values()):
-                raise AgentConfigError("install_busy", "Another coding-agent installation is in progress.")
             if self._closed:
                 raise AgentConfigError("control_unavailable", "Core is shutting down.")
+            for job in self._jobs.values():
+                if job["state"] == "running":
+                    if self._owned_install(job, owner):
+                        raise AgentConfigError("install_busy", "Another coding-agent installation is in progress.")
+                    # Installers share binaries and settings on this OS account.
+                    raise AgentConfigError("install_unavailable", "Installation is unavailable on this Core right now.")
             job_id = uuid.uuid4().hex
-            job = {"job_id": job_id, "key": key, "request": request,
+            job = {"job_id": job_id, "key": key, "request": request, "owner": owner,
                    "agent_id": agent, "state": "running", "phase": "queued"}
             if managed:
                 job["execution"] = InstallExecution()
@@ -715,14 +745,20 @@ class CodingAgents:
             return self._public(job)
 
     @staticmethod
+    def _owned_install(job, owner):
+        # None is the signed-out local scope. Older entries with no owner
+        # cannot be safely attributed, including to that scope.
+        return "owner" in job and job["owner"] == owner
+
+    @staticmethod
     def _public(job):
-        return {key: value for key, value in job.items() if key not in ("key", "request", "execution")}
+        return {key: value for key, value in job.items() if key not in ("key", "request", "execution", "owner")}
 
     def install_status(self, req):
         job_id = req.get("job_id")
         with self._lock:
             job = self._jobs.get(job_id) if isinstance(job_id, str) else None
-            if job is None:
+            if job is None or not self._owned_install(job, account_scope(self.session_loader())):
                 raise AgentConfigError("install_not_found", "This installation is no longer tracked by Core.")
             return self._public(job)
 
@@ -731,8 +767,9 @@ class CodingAgents:
         if not isinstance(key, str) or req.keys() - {"op", "v", "idempotency_key"}:
             raise AgentConfigError("bad_request", "A valid installation key is required.")
         with self._lock:
+            owner = account_scope(self.session_loader())
             for job in self._jobs.values():
-                if job["key"] != key or "execution" not in job:
+                if not self._owned_install(job, owner) or job["key"] != key or "execution" not in job:
                     continue
                 if job["state"] == "running" and job["phase"] != "saving_proxy":
                     job["execution"].cancelled.set()
@@ -747,9 +784,15 @@ class CodingAgents:
 
         probe = PROBES[agent][0]
         try:
+            if account_scope(self.session_loader()) != job["owner"]:
+                update(phase="complete", state="failed", error="session_changed")
+                return
             update(phase="probing")
             if probe(force_refresh=True) and not force:
                 update(phase="complete", state="succeeded", available_after=True, skipped=True)
+                return
+            if account_scope(self.session_loader()) != job["owner"]:
+                update(phase="complete", state="failed", error="session_changed")
                 return
             exit_code = _run_install(agent, proxy, phase=lambda phase: update(phase=phase), quiet=True)
             if exit_code:

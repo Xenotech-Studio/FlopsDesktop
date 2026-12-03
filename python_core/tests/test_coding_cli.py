@@ -58,8 +58,8 @@ def cli(*args):
 
 
 @pytest.mark.parametrize("action", ("install", "update"))
-@pytest.mark.parametrize("drop", (True, False), ids=("disconnect", "missing-job-id"))
-def test_install_submission_unacknowledged_after_core_accepts(core, monkeypatch, capsys, action, drop):
+@pytest.mark.parametrize("fault", ("disconnect", "missing-job-id", "missing-phase", "invalid-state"))
+def test_install_submission_unacknowledged_after_core_accepts(core, monkeypatch, capsys, action, fault):
     from python_core.portfwd import ControlServer
 
     service, _, _ = core
@@ -81,9 +81,16 @@ def test_install_submission_unacknowledged_after_core_accepts(core, monkeypatch,
         seen.append(request["op"])
         if request["op"] == "coding_agents.manage_install":
             assert result["ok"] and result["result"]["job_id"]
-            if drop:
+            if fault == "disconnect":
                 raise ConnectionResetError("private fixture details")
-            return {"ok": True, "result": {"state": "running"}}
+            receipt = {"state": "running", "phase": "queued", "job_id": result["result"]["job_id"]}
+            if fault == "missing-job-id":
+                receipt.pop("job_id")
+            elif fault == "missing-phase":
+                receipt.pop("phase")
+            else:
+                receipt["state"] = "unexpected"
+            return {"ok": True, "result": receipt}
         return result
 
     monkeypatch.setattr(ControlServer, "handle", modify_reply)
@@ -102,6 +109,134 @@ def test_install_submission_unacknowledged_after_core_accepts(core, monkeypatch,
         time.sleep(0.02)
         status = coding_cli.call("install_status", job_id=job_id)
     assert status["state"] == "succeeded"
+
+
+def test_install_jobs_are_account_scoped_over_private_control(core, monkeypatch):
+    service, session, _ = core
+    account_a = session[0]
+    account_b = SimpleNamespace(**{**vars(account_a), "user_id": "other-fixture-user"})
+    other_server = SimpleNamespace(**{**vars(account_a), "server_base_url": "https://other.example.invalid"})
+    started, release = Event(), Event()
+    monkeypatch.setitem(coding_agents.PROBES, "codex", (lambda: False, lambda: None))
+
+    def vendor(agent, proxy, *, execution, direct, **kwargs):
+        assert direct and proxy is None
+        started.set()
+        assert release.wait(5)
+        execution.checkpoint()
+        return 1
+
+    monkeypatch.setattr(coding_agents, "_run_install", vendor)
+    params = dict(agent_id="codex", action="install", setup_proxy=None, idempotency_key="shared-key")
+
+    def submit():
+        return coding_cli.call("manage_install", **params)
+
+    def assert_denied(operation, **kwargs):
+        with pytest.raises(ControlError) as foreign:
+            coding_cli.call(operation, **kwargs)
+        with pytest.raises(ControlError) as missing:
+            coding_cli.call(operation, **{key: "missing" for key in kwargs})
+        assert (foreign.value.code, foreign.value.message) == (missing.value.code, missing.value.message)
+        assert foreign.value.code == "install_not_found"
+
+    def terminal(job_id):
+        deadline = time.monotonic() + 5
+        while True:
+            status = coding_cli.call("install_status", job_id=job_id)
+            if status["state"] != "running":
+                return status
+            assert time.monotonic() < deadline
+            time.sleep(.02)
+
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            first, duplicate = pool.map(lambda _: submit(), range(2))
+        job_id = first["job_id"]
+        assert duplicate["job_id"] == job_id and started.wait(5)
+        assert "owner" not in first and not service._jobs[job_id]["execution"].cancelled.is_set()
+        for principal in (account_b, other_server, None):
+            session[0] = principal
+            assert_denied("install_status", job_id=job_id)
+            assert_denied("cancel_install", idempotency_key=params["idempotency_key"])
+            for key in (params["idempotency_key"], "unrelated-key"):
+                with pytest.raises(ControlError) as busy:
+                    coding_cli.call("manage_install", **{**params, "idempotency_key": key})
+                assert busy.value.code == "install_unavailable"
+            assert not service._jobs[job_id]["execution"].cancelled.is_set()
+
+        session[0] = SimpleNamespace(**{**vars(account_a), "access_token": "refreshed-fixture-token",
+                                        "server_base_url": account_a.server_base_url + "/"})
+        assert submit()["job_id"] == job_id
+        assert coding_cli.call("install_status", job_id=job_id)["state"] == "running"
+        assert coding_cli.call("cancel_install", idempotency_key=params["idempotency_key"])["cancel_requested"]
+        release.set()
+        assert terminal(job_id)["cancel_verified"]
+
+        for principal in (account_b, None):
+            session[0] = principal
+            new_id = submit()["job_id"]
+            assert new_id != job_id
+            assert terminal(new_id)["route"] == "direct"
+            assert_denied("install_status", job_id=job_id)
+
+        # An entry without ownership cannot be adopted as a signed-out job.
+        service._jobs[job_id].pop("owner")
+        assert_denied("install_status", job_id=job_id)
+        service._jobs[job_id]["key"] = "old-unscoped-key"
+        assert_denied("cancel_install", idempotency_key="old-unscoped-key")
+        fresh = coding_cli.call("manage_install", **{**params, "idempotency_key": "old-unscoped-key"})
+        assert fresh["job_id"] != job_id
+        assert terminal(fresh["job_id"])["route"] == "direct"
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("switch_at", ("queued", "executing"))
+def test_account_switch_does_not_authorize_installer_side_effects(core, monkeypatch, switch_at):
+    service, session, _ = core
+    account_a = session[0]
+    account_b = SimpleNamespace(**{**vars(account_a), "user_id": "other-fixture-user"})
+    entered, release, finished = Event(), Event(), Event()
+    ran = []
+    monkeypatch.setitem(coding_agents.PROBES, "codex", (lambda: bool(ran), lambda: "fake-codex" if ran else None))
+
+    def vendor(*args, **kwargs):
+        ran.append(True)
+        entered.set()
+        assert release.wait(5)
+        return 0
+
+    worker = service._install_managed
+
+    def gated_worker(*args):
+        try:
+            if switch_at == "queued":
+                entered.set()
+                assert release.wait(5)
+            worker(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(coding_agents, "_run_install", vendor)
+    monkeypatch.setattr(service, "_install_managed", gated_worker)
+    job = coding_cli.call("manage_install", agent_id="codex", action="install",
+                          setup_proxy="direct", runtime_proxy="direct", idempotency_key="switch")
+    try:
+        assert entered.wait(5)
+        session[0] = account_b
+        release.set()
+        assert finished.wait(5)
+        with pytest.raises(ControlError) as error:
+            coding_cli.call("install_status", job_id=job["job_id"])
+        assert error.value.code == "install_not_found"
+        session[0] = account_a
+        status = coding_cli.call("install_status", job_id=job["job_id"])
+        assert status["state"] == "failed" and status["error"] == "session_changed"
+        assert bool(ran) == (switch_at == "executing")
+        assert not service.settings.read("codex").path.exists()
+    finally:
+        release.set()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix socket connection fixture")
@@ -693,7 +828,7 @@ def test_independent_installer_defaults(core, monkeypatch, capsys, eligibility, 
                                         expected_route, expected_mode):
     service, _, _ = core
     installed = []
-    monkeypatch.setattr(service, "_eligibility", lambda: (eligibility, True))
+    monkeypatch.setattr(service, "_eligibility", lambda **_: (eligibility, True))
     monkeypatch.setattr(service, "_bridge_support", lambda _: (None, None))
     monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: "fixture" if installed else None))
 
@@ -723,7 +858,7 @@ def test_independent_installer_defaults(core, monkeypatch, capsys, eligibility, 
 
 def test_eligible_default_does_not_retry_direct(core, monkeypatch, capsys):
     service, _, _ = core
-    monkeypatch.setattr(service, "_eligibility", lambda: ("eligible", True))
+    monkeypatch.setattr(service, "_eligibility", lambda **_: ("eligible", True))
     monkeypatch.setitem(coding_agents.PROBES, "agy", (lambda **_: False, lambda: None))
     monkeypatch.setattr(service, "_install_through_bridge", lambda *a, **k: 1)
     monkeypatch.setattr(coding_agents, "_run_install", lambda *a, **k: pytest.fail("direct retry"))
