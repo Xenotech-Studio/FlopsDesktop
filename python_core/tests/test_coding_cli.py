@@ -21,6 +21,7 @@ from python_core.executor import bg_task_registry, coding_agents
 from python_core.executor.coding_agent_proxy import AgentProxySettings
 from python_core.executor.running_agent_sessions import current_launch
 from python_core.shared.service.server import _start_coding_agent_control
+from python_core.shared.storage import Session, SessionStore
 
 AGENTS = ("claude", "codex", "cursor", "agy")
 pytestmark = pytest.mark.skipif(sys.platform not in coding_agents.MANAGED_PLATFORMS, reason="Managed coding control platform")
@@ -38,11 +39,23 @@ def core(monkeypatch):
         monkeypatch.setenv("CODEX_HOME", str(home / "codex"))
         monkeypatch.setenv("CURSOR_CONFIG_DIR", str(home / "cursor"))
         monkeypatch.setattr("python_core.shared.service.server.SESSION_FILE", home / ".flops-desktop" / "session.json")
-        session = SimpleNamespace(user_id="fixture-user", access_token="fixture-token",
-                                  device_id="fixture-device", server_base_url="https://example.invalid")
-        state = [session]
+        store = SessionStore(home / ".flops-desktop" / "session.json")
+        store.save(Session(user_id="fixture-user", access_token="fixture-token",
+                           device_id="fixture-device", server_base_url="https://example.invalid"))
+
+        class FixtureSession:
+            def __getitem__(self, _):
+                return store.load()
+
+            def __setitem__(self, _, value):
+                if value is None:
+                    store.clear()
+                else:
+                    store.save(Session(**vars(value)))
+
+        state = FixtureSession()
         monkeypatch.setattr(coding_agents, "member_status", lambda _: (False, True))
-        service = coding_agents.CodingAgents(lambda: [], lambda: state[0])
+        service = coding_agents.CodingAgents(lambda: [], store.load, session_snapshot=store.locked_snapshot)
         service.settings = AgentProxySettings(home, managed_claude_dir=home / "managed")
         server = _start_coding_agent_control(SimpleNamespace(coding_agents=service))
         assert server is not None
@@ -237,6 +250,169 @@ def test_account_switch_does_not_authorize_installer_side_effects(core, monkeypa
         assert not service.settings.read("codex").path.exists()
     finally:
         release.set()
+
+
+@pytest.fixture
+def install_commit(core, monkeypatch):
+    service, state, home = core
+    installed = Event()
+    snapshot = service.settings.read("codex")
+    snapshot.path.parent.mkdir(parents=True, exist_ok=True)
+    snapshot.path.write_text("KEEP_FIXTURE=preserved\n", encoding="utf-8")
+    monkeypatch.setitem(coding_agents.PROBES, "codex", (installed.is_set, lambda: "fake-codex" if installed.is_set() else None))
+
+    def vendor(agent, proxy, *, direct, **kwargs):
+        assert direct and proxy is None
+        installed.set()
+        return 0
+
+    monkeypatch.setattr(coding_agents, "_run_install", vendor)
+    return state, home, snapshot.path, installed
+
+
+def _start_commit_install():
+    return coding_cli.call("manage_install", agent_id="codex", action="install",
+                           runtime_proxy="direct", idempotency_key="commit-fixture")["job_id"]
+
+
+def _wait_commit_install(job_id):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        status = coding_cli.call("install_status", job_id=job_id)
+        if status["state"] != "running":
+            return status
+        time.sleep(0.02)
+    pytest.fail("installation did not reach a terminal state")
+
+
+@pytest.mark.parametrize("mutation", ("other-account", "other-account-new-config", "same-account-relogin", "same-name-other-server",
+                                      "anonymous-login", "anonymous-no-change", "same-session-metadata",
+                                      "revision-conflict"))
+def test_install_proxy_commit_rechecks_session_and_revision(core, install_commit, monkeypatch, mutation):
+    from python_core.executor import coding_agent_proxy
+
+    state, home, path, installed = install_commit
+    account_a = state[0]
+    writer = SessionStore(home / ".flops-desktop" / "session.json")
+    if mutation.startswith("anonymous"):
+        writer.clear()
+    before_commit, release, worker_done = Event(), Event(), Event()
+    service, _, _ = core
+    original_write = coding_agent_proxy._write
+    worker = service._install_managed
+
+    def observe_worker(*args):
+        try:
+            worker(*args)
+        finally:
+            worker_done.set()
+
+    monkeypatch.setattr(service, "_install_managed", observe_worker)
+
+    def gated_write(snapshot, content, **kwargs):
+        before_commit.set()
+        assert release.wait(8)
+        return original_write(snapshot, content, **kwargs)
+
+    monkeypatch.setattr(coding_agent_proxy, "_write", gated_write)
+    job_id = _start_commit_install()
+    expected = path.read_bytes()
+    changed_accounts = ("other-account", "other-account-new-config", "same-name-other-server", "anonymous-login")
+    try:
+        assert before_commit.wait(5) and installed.is_set()
+        if mutation in changed_accounts:
+            if mutation == "same-name-other-server":
+                replacement = Session(**{**vars(account_a), "server_base_url": "https://other.example.invalid"})
+            else:
+                replacement = Session(**{**vars(account_a), "user_id": "other-fixture-user"})
+            writer.clear()
+            writer.save(replacement)
+            if mutation == "other-account-new-config":
+                path.write_text("KEEP_FIXTURE=other-account-config\n", encoding="utf-8")
+                expected = path.read_bytes()
+        elif mutation == "same-account-relogin":
+            writer.clear()
+            writer.save(account_a)  # Identical token and account cannot revive the old authorization.
+        elif mutation == "same-session-metadata":
+            writer.save(Session(**{**vars(account_a), "k_user_base64": "fixture-metadata"}))
+        elif mutation == "revision-conflict":
+            path.write_text("KEEP_FIXTURE=newer-revision\n", encoding="utf-8")
+            expected = path.read_bytes()
+        release.set()
+        assert worker_done.wait(8)
+        if mutation in changed_accounts:
+            with pytest.raises(ControlError) as hidden:
+                coding_cli.call("install_status", job_id=job_id)
+            assert hidden.value.code == "install_not_found"
+            if mutation == "anonymous-login":
+                writer.clear()
+            else:
+                writer.save(account_a)
+        status = _wait_commit_install(job_id)
+        assert "session_generation" not in status
+        if mutation in ("anonymous-no-change", "same-session-metadata"):
+            assert status["state"] == "succeeded"
+            assert b"FLOPS_CODING_AGENT_PROXY_MODE=direct" in path.read_bytes()
+        else:
+            assert status["state"] == "failed"
+            assert status["error"] == ("revision_conflict" if mutation == "revision-conflict" else "session_changed")
+            assert "installed, but its runtime proxy was not saved" in status["message"]
+            assert path.read_bytes() == expected
+        assert installed.is_set()
+    finally:
+        release.set()
+
+
+def test_session_writer_in_another_process_waits_for_proxy_commit(install_commit, monkeypatch):
+    from python_core.executor import coding_agent_proxy
+
+    state, home, path, _ = install_commit
+    account_a = state[0]
+    replacing, release = Event(), Event()
+    original_replace = os.replace
+
+    def gated_replace(src, dst, *args, **kwargs):
+        if dst == path:
+            replacing.set()
+            assert release.wait(8)
+        return original_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(coding_agent_proxy.os, "replace", gated_replace)
+    job_id = _start_commit_install()
+    attempt, finished = home / "switch-attempted", home / "switch-finished"
+    child = None
+    try:
+        assert replacing.wait(5)
+        child = subprocess.Popen([sys.executable, "-c", """
+from pathlib import Path
+import sys
+from python_core.shared.storage import Session, SessionStore
+home = Path(sys.argv[1])
+store = SessionStore(home / ".flops-desktop" / "session.json")
+(home / "switch-attempted").touch()
+store.clear()
+store.save(Session("other-fixture-user", "synthetic", "https://example.invalid", "synthetic-device"))
+(home / "switch-finished").touch()
+""", str(home)], cwd=Path(coding_cli.__file__).resolve().parents[1])
+        deadline = time.monotonic() + 5
+        while not attempt.exists() and time.monotonic() < deadline and child.poll() is None:
+            time.sleep(.02)
+        assert attempt.exists()
+        with pytest.raises(subprocess.TimeoutExpired):
+            child.wait(timeout=.25)
+        assert not finished.exists()
+        release.set()
+        assert child.wait(timeout=8) == 0 and finished.exists()
+        with pytest.raises(ControlError) as hidden:
+            coding_cli.call("install_status", job_id=job_id)
+        assert hidden.value.code == "install_not_found"
+        state[0] = account_a
+        assert _wait_commit_install(job_id)["state"] == "succeeded"
+        assert b"FLOPS_CODING_AGENT_PROXY_MODE=direct" in path.read_bytes()
+    finally:
+        release.set()
+        if child is not None:
+            child.wait(timeout=10)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix socket connection fixture")

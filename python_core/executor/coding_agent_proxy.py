@@ -9,6 +9,7 @@ import stat
 import sys
 import tempfile
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -261,10 +262,11 @@ def _copy_macos_metadata(source, target):
         raise OSError(ctypes.get_errno(), "cannot preserve macOS ACL and extended attributes")
 
 
-def _write(snapshot, content):
+def _write(snapshot, content, *, commit_guard=nullcontext):
     path = snapshot.path
     if snapshot.raw == content:
-        return False
+        with commit_guard():
+            return False
     tmp = None
     try:
         if path.parent.resolve() != path.parent:
@@ -286,16 +288,17 @@ def _write(snapshot, content):
             output.write(content)
             output.flush()
             os.fsync(output.fileno())
-        current, info = _read(path)
-        if current != snapshot.raw or info != snapshot.info:
-            # Reads may change atime. Compare the identity and the write metadata.
-            fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_mtime_ns", "st_ctime_ns")
-            if current != snapshot.raw or any(
-                getattr(info, key, None) != getattr(snapshot.info, key, None) for key in fields
-            ):
-                raise AgentConfigError("revision_conflict", "Proxy settings changed while saving. Reload and retry.")
-        os.replace(tmp, path)
-        return True
+        with commit_guard():
+            current, info = _read(path)
+            if current != snapshot.raw or info != snapshot.info:
+                # Reads may change atime. Compare the identity and the write metadata.
+                fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_mtime_ns", "st_ctime_ns")
+                if current != snapshot.raw or any(
+                    getattr(info, key, None) != getattr(snapshot.info, key, None) for key in fields
+                ):
+                    raise AgentConfigError("revision_conflict", "Proxy settings changed while saving. Reload and retry.")
+            os.replace(tmp, path)
+            return True
     except (OSError, ValueError):
         raise AgentConfigError("config_not_writable", f"Cannot safely replace {path.name}.") from None
     finally:
@@ -459,7 +462,8 @@ class AgentProxySettings:
                     "agy": "flops-agy-use-settings.json"}[agent]
         return _load(root / filename, agent, allow_legacy_invalid=allow_legacy_invalid)
 
-    def save(self, agent, mode, url, expected_revision, *, replace_existing=False, cwd=None, prepare=None):
+    def save(self, agent, mode, url, expected_revision, *, replace_existing=False, cwd=None, prepare=None,
+             commit_guard=nullcontext):
         with self.lock:
             snapshot = self.read(agent)
             if snapshot.revision != expected_revision:
@@ -480,7 +484,7 @@ class AgentProxySettings:
             content = snapshot.render(mode, url)
             if prepare is not None:
                 prepare()
-            return _write(snapshot, content)
+            return _write(snapshot, content, commit_guard=commit_guard)
 
     def legacy_setup(self, agent, url):
         with self.lock:

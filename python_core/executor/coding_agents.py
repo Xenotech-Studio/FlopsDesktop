@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from . import agy_cli, claude_cli, codex_cli, cursor_cli
@@ -110,9 +111,10 @@ def _bridge_key(agent, identity):
 
 
 class CodingAgents:
-    def __init__(self, capabilities, session_loader, agy_member_proxy=None, *, diagnostics_dir=None):
+    def __init__(self, capabilities, session_loader, agy_member_proxy=None, *, diagnostics_dir=None, session_snapshot=None):
         self.capabilities = capabilities
         self.session_loader = session_loader
+        self._session_snapshot = session_snapshot
         self.settings = AgentProxySettings()
         self.running_sessions = RunningAgentSessions()
         self._agy_member_proxy = agy_member_proxy
@@ -502,7 +504,11 @@ class CodingAgents:
                                  "configured" if configured else "unconfigured"),
                 "applies_to": "new_processes"}
 
-    def update_config(self, req, *, expected_owner=_ANY_ACCOUNT):
+    def update_config(self, req):
+        changed = self._save_config(req)
+        return {**self.get_config(req["agent_id"]), "changed": changed}
+
+    def _save_config(self, req, *, expected_owner=_ANY_ACCOUNT, commit_guard=nullcontext):
         agent, mode = req["agent_id"], req.get("mode")
         if sys.platform not in MANAGED_PLATFORMS:
             raise AgentConfigError("unsupported_platform", "Managed coding-agent settings are available on Linux, macOS, and Windows.")
@@ -534,8 +540,8 @@ class CodingAgents:
                     prepare_bridge()
                     check_owner()
 
-        changed = self.settings.save(agent, mode, url, revision, replace_existing=accept, prepare=prepare)
-        return {**self.get_config(agent), "changed": changed}
+        return self.settings.save(agent, mode, url, revision, replace_existing=accept, prepare=prepare,
+                                  commit_guard=commit_guard)
 
     def inventory(self, agent=None, *, detailed=False):
         rows = []
@@ -588,6 +594,15 @@ class CodingAgents:
                                 bridge_sandbox_port=listener.port if sys.platform == "darwin" else None)
         finally:
             listener.close()
+
+    @contextmanager
+    def _install_proxy_commit(self, job):
+        if self._session_snapshot is None:
+            raise AgentConfigError("session_unavailable", "Core could not confirm authorization to save the runtime proxy.")
+        with self._session_snapshot() as (session, generation):
+            if generation != job["session_generation"] or account_scope(session) != job["owner"]:
+                raise AgentConfigError("session_changed", "Core login changed during installation.")
+            yield
 
     def _install_managed(self, job, agent, action, setup, runtime_proxy):
         def update(**fields):
@@ -659,9 +674,9 @@ class CodingAgents:
                         raise AgentConfigError("session_changed", "Core login changed during installation. The runtime proxy was not saved.")
                     job["phase"] = "saving_proxy"
                 try:
-                    self.update_config({"agent_id": agent, "mode": mode, "proxy_url": url,
-                                        "expected_revision": revision, "accept_replace_http_proxy_keys": True},
-                                       expected_owner=owner)
+                    self._save_config({"agent_id": agent, "mode": mode, "proxy_url": url,
+                                       "expected_revision": revision, "accept_replace_http_proxy_keys": True},
+                                      expected_owner=owner, commit_guard=lambda: self._install_proxy_commit(job))
                 except AgentConfigError as exc:
                     raise AgentConfigError(exc.code, f"The agent was installed, but its runtime proxy was not saved. {exc}") from None
             update(state="succeeded", phase="complete")
@@ -711,7 +726,12 @@ class CodingAgents:
             proxy = proxy_url(req.get("download_proxy_url")) if route == "local_proxy" else None
             request = (agent, force, proxy)
         with self._lock:
-            owner = account_scope(self.session_loader())
+            generation = None
+            if managed and self._session_snapshot is not None:
+                with self._session_snapshot() as (session, generation):
+                    owner = account_scope(session)
+            else:
+                owner = account_scope(self.session_loader())
             for job in self._jobs.values():
                 if self._owned_install(job, owner) and job["key"] == key:
                     if job["request"] != request:
@@ -736,6 +756,7 @@ class CodingAgents:
                    "agent_id": agent, "state": "running", "phase": "queued"}
             if managed:
                 job["execution"] = InstallExecution()
+                job["session_generation"] = generation
             self._jobs[job_id] = job
             if len(self._jobs) > 32:
                 self._jobs.pop(next(iter(self._jobs)))
@@ -752,7 +773,7 @@ class CodingAgents:
 
     @staticmethod
     def _public(job):
-        return {key: value for key, value in job.items() if key not in ("key", "request", "execution", "owner")}
+        return {key: value for key, value in job.items() if key not in ("key", "request", "execution", "owner", "session_generation")}
 
     def install_status(self, req):
         job_id = req.get("job_id")

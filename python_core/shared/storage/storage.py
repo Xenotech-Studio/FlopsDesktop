@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import socket
+import stat
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -46,31 +49,86 @@ class SessionStore:
     def __init__(self, session_file: Path) -> None:
         self._file = session_file
         self._lock = threading.Lock()
+        self._lock_file = session_file.with_name(session_file.name + ".lock")
+
+    @contextmanager
+    def _transaction(self):
+        with self._lock:
+            self._file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            fd = os.open(self._lock_file, flags, 0o600)
+            with os.fdopen(fd, "r+b", buffering=0) as lock:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("The session lock is not a regular file.")
+                if os.name == "nt":
+                    import msvcrt
+
+                    # Lock beyond the fixed-size generation marker so the
+                    # marker remains readable and writable on this handle.
+                    lock.seek(64)
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    lock.seek(0)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                # The sidecar stays in place. Closing the handle releases the
+                # OS lock even if a process crashes before leaving this block.
+                yield lock
+
+    def _load(self) -> Optional[Session]:
+        try:
+            payload = json.loads(self._file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        return Session(
+            user_id=payload["user_id"],
+            access_token=payload["access_token"],
+            server_base_url=payload["server_base_url"],
+            device_id=payload.get("device_id", ""),
+            k_user_base64=payload.get("k_user_base64", ""),
+        )
+
+    @staticmethod
+    def _new_generation(lock) -> bytes:
+        generation = uuid.uuid4().hex.encode("ascii")
+        lock.seek(0)
+        if lock.write(generation) != len(generation):
+            raise OSError("Could not record the session generation.")
+        os.fsync(lock.fileno())
+        return generation
+
+    @contextmanager
+    def locked_snapshot(self):
+        """Keep login/logout serialized with a short, local authorized commit."""
+        with self._transaction() as lock:
+            generation = lock.read(32)
+            if len(generation) != 32:
+                generation = self._new_generation(lock)
+            yield self._load(), generation
 
     def load(self) -> Optional[Session]:
-        with self._lock:
-            if not self._file.exists():
-                return None
-            payload = json.loads(self._file.read_text(encoding="utf-8"))
-            return Session(
-                user_id=payload["user_id"],
-                access_token=payload["access_token"],
-                server_base_url=payload["server_base_url"],
-                device_id=payload.get("device_id", ""),
-                k_user_base64=payload.get("k_user_base64", ""),
-            )
+        with self._transaction():
+            return self._load()
 
     def save(self, session: Session) -> None:
-        with self._lock:
-            self._file.parent.mkdir(parents=True, exist_ok=True)
+        with self._transaction() as lock:
+            try:
+                before = self._load()
+            except (ValueError, KeyError, TypeError):
+                before = None
+            if (before is None or (before.user_id, str(before.server_base_url).rstrip("/"), before.access_token) !=
+                    (session.user_id, session.server_base_url.rstrip("/"), session.access_token)):
+                self._new_generation(lock)
             self._file.write_text(
                 json.dumps(session.to_dict(), ensure_ascii=True, indent=2),
                 encoding="utf-8",
             )
 
     def clear(self) -> None:
-        with self._lock:
+        with self._transaction() as lock:
             if self._file.exists():
+                self._new_generation(lock)
                 self._file.unlink()
 
 
