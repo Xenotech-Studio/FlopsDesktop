@@ -52,6 +52,12 @@ import ProtectedReplyThread from "./ProtectedReplyThread.jsx";
 import ReplyRecommendations from "./ReplyRecommendations.jsx";
 import { loadReplyRecommendations } from "../lib/loadReplyRecommendations.js";
 import { useReplyRecommendations } from "../lib/useReplyRecommendations.js";
+import {
+  buildTabRecommendationSelection,
+  resolveRecommendationMatch,
+  selectActiveRecommendations,
+  shouldClearUnadoptedPreviewOnUnlink,
+} from "../lib/replyRecommendationsState.js";
 import { resumeInboxEvidence, subscribeResumeInbox } from "../lib/conversationResumeInbox.js";
 import {
   conversationResumeSuggestion, latestConversationInstant, prependConversationResumeSuggestion,
@@ -1227,7 +1233,6 @@ function ChatConversationPanel({
   const draftPersistEnabledRef = useRef(false);
   const protectedRecommendationDraftRef = useRef(false);
   const composerWasEmptyForDraftRef = useRef(true);
-  const protectedReplyControl = useRef(null);
   const linkedRecommendationRef = useRef(null);
   const dismissedRecommendationRef = useRef(null);
   const recommendationMatchContextRef = useRef(null);
@@ -1287,12 +1292,19 @@ function ChatConversationPanel({
 
   const resolveOrdinaryRecommendationMatch = useCallback((text) => {
     const ctx = recommendationMatchContextRef.current;
-    if (!ctx || !ctx.options?.length || !ctx.options.includes(text)) return null;
-    const isResume = text === ctx.ordinaryResumeText;
-    const key = isResume ? ctx.resumeKey : ctx.recommendationKey;
-    if (!key || dismissedRecommendationRef.current === key) return null;
-    if (isResume ? !ctx.isResumeCurrent?.(text) : (ctx.expiresAt * 1000 <= Date.now())) return null;
-    return { key, text, keepVolatileOnEdit: Boolean(isResume || ctx.encrypted) };
+    if (!ctx) return null;
+    return resolveRecommendationMatch({
+      text,
+      options: ctx.options,
+      resumeText: ctx.resumeText,
+      resumeKey: ctx.resumeKey,
+      recommendationKey: ctx.recommendationKey,
+      isResumeCurrent: ctx.isResumeCurrent,
+      dismissedKey: dismissedRecommendationRef.current,
+      expiresAt: ctx.expiresAt,
+      encrypted: ctx.encrypted,
+      isProtected: ctx.isProtected,
+    });
   }, []);
 
   const handleComposerChange = useCallback(
@@ -1300,18 +1312,13 @@ function ChatConversationPanel({
       latestComposerDocumentRef.current = snap.document;
       const isPlain = !snap.pendingRefCount && !snap.refKeys?.length && !snap.skillSlug;
       const isComposing = Boolean(snap.isComposing);
-      protectedReplyControl.current?.changeDraft(snap.text, {
-        isEmpty: snap.isEmpty,
-        isPlain,
-        isComposing,
-      });
       const linked = linkedRecommendationRef.current;
       if (snap.isEmpty) {
         if (linked) {
           linkedRecommendationRef.current = null;
           setSelectedRecommendation(null);
         }
-      } else if (isPlain && !isComposing && !protectedReplyControl.current?.hasDraft()) {
+      } else if (isPlain && !isComposing) {
         const matched = resolveOrdinaryRecommendationMatch(snap.text);
         if (matched) {
           if (!linked || linked.key !== matched.key || linked.text !== matched.text) {
@@ -1332,7 +1339,7 @@ function ChatConversationPanel({
       const volatileDraft = protectedRecommendationDraftRef.current;
       const wasEmpty = composerWasEmptyForDraftRef.current;
       composerWasEmptyForDraftRef.current = snap.isEmpty;
-      if (snap.isEmpty && !protectedReplyControl.current?.hasDraft()) protectedRecommendationDraftRef.current = false;
+      if (snap.isEmpty) protectedRecommendationDraftRef.current = false;
       if (!volatileDraft && !(snap.isEmpty && wasEmpty)) scheduleComposerDraft();
       const { isEmpty } = snap;
       const hasPendingRefs = snap.pendingRefCount > 0;
@@ -1837,7 +1844,7 @@ function ChatConversationPanel({
       const zone = dropZoneFromEvent(e);
       setDropZone(null);
       setDropZoneForbidden(false);
-      if (conversationDeleted || protectedReplyControl.current?.hasDraft()) return;
+      if (conversationDeleted) return;
       const entries = buildDropEntries(e);
       if (entries.length === 0) return;
       if (zone === "ref") {
@@ -1857,7 +1864,7 @@ function ChatConversationPanel({
    */
   const onChatPagePaste = useCallback(
     (e) => {
-      if (conversationDeleted || protectedReplyControl.current?.hasDraft()) return;
+      if (conversationDeleted) return;
       const cd = e.clipboardData;
       if (!cd) return;
       const files = cd.files;
@@ -6200,24 +6207,8 @@ function ChatConversationPanel({
   );
 
   const [recommendationRefresh, setRecommendationRefresh] = useState(0);
-  const [protectedEditor, setProtectedEditor] = useState(null);
-  const [protectedOptionsAvailable, setProtectedOptionsAvailable] = useState(null);
+  const [protectedOfferState, setProtectedOfferState] = useState(null);
   const protectedAccount = `${session?.server_base_url || ""}:${session?.user_id || ""}`;
-  const protectedReplyEditing = protectedEditor?.conversationId === panelId &&
-    protectedEditor.accountId === protectedAccount;
-  const [protectedComposerHost, setProtectedComposerHost] = useState(null);
-
-  const writeProtectedComposer = useCallback(text => {
-    const composer = composerRef.current;
-    if (!composer) return;
-    protectedRecommendationDraftRef.current = true;
-    if (text === null) {
-      composer.clear();
-      return;
-    }
-    composer.setPlainText(text);
-    composer.focus();
-  }, []);
   useEffect(() => {
     if (!isActive || !panelId) return undefined;
     const refresh = () => setRecommendationRefresh(count => count + 1);
@@ -6276,26 +6267,36 @@ function ChatConversationPanel({
   const isResumeCurrent = useCallback(option => (
     getResumeEvidence() === resumeEvidence && conversationResumeSuggestion(resumeEpoch)?.text === option
   ), [getResumeEvidence, resumeEvidence, resumeEpoch]);
-  const ordinaryResumeText = protectedHistoryCurrent && protectedResumeHistory.hasOffer ? null : resumeText;
   const dismissResumeSuggestion = useCallback(() => {
     if (resumeKey) setDismissedResume(previous => new Map(previous).set(resumeScope, resumeKey));
   }, [resumeScope, resumeKey]);
 
-  const recommendationKey = replyRecommendations && JSON.stringify([
-    resumeAccount, panelId, replyRecommendations.run_id, replyRecommendations.assistant_msg_id, replyRecommendations.message_version,
-  ]);
+  const recommendationsEligible = Boolean(
+    session && isActive && !bootLoading && !loading && !conversationDeleted &&
+    !v2ResumeRunId && !pendingSafetyReview && !directInputs.length && inputPresentation.queue.length === 0,
+  );
+  const activeRecommendations = selectActiveRecommendations({
+    replyRecommendations,
+    protectedOfferState,
+    panelId,
+    protectedAccount,
+    resumeAccount,
+    eligible: recommendationsEligible,
+  });
+  const recommendationKey = activeRecommendations?.key ?? null;
   const modelOptions = recommendationKey && dismissedRecommendationRef.current !== recommendationKey
-    ? replyRecommendations.options : null;
-  const candidateOrdinaryOptions = !protectedReplyEditing && !loading && canUseReplyRecommendations
-    ? prependConversationResumeSuggestion(ordinaryResumeText, modelOptions) : null;
+    ? activeRecommendations.options : null;
+  const candidateOrdinaryOptions = !loading && canUseReplyRecommendations
+    ? prependConversationResumeSuggestion(resumeText, modelOptions) : null;
   recommendationMatchContextRef.current = {
     options: candidateOrdinaryOptions,
-    ordinaryResumeText,
+    resumeText,
     resumeKey,
     recommendationKey,
     isResumeCurrent,
-    expiresAt: replyRecommendations?.expires_at ?? 0,
-    encrypted: Boolean(replyRecommendations?.encrypted),
+    expiresAt: activeRecommendations?.expiresAt ?? 0,
+    encrypted: Boolean(activeRecommendations?.encrypted),
+    isProtected: Boolean(activeRecommendations?.isProtected),
   };
   const selectedOption = selectedRecommendation &&
     (selectedRecommendation.key === recommendationKey || selectedRecommendation.key === resumeKey) &&
@@ -6303,20 +6304,20 @@ function ChatConversationPanel({
     ? selectedRecommendation.text : null;
   const ordinaryOptions = candidateOrdinaryOptions && (composerStatus.isEmpty || selectedOption)
     ? candidateOrdinaryOptions : null;
-  const hasProtectedReplySuggestions = Boolean(
-    protectedOptionsAvailable?.conversationId === panelId &&
-    protectedOptionsAvailable.accountId === protectedAccount &&
-    protectedOptionsAvailable.available,
-  );
-  const hasAvailableReplySuggestions = Boolean(ordinaryOptions?.length || hasProtectedReplySuggestions);
+  const hasAvailableReplySuggestions = Boolean(ordinaryOptions?.length);
   useEffect(() => {
     const composer = composerRef.current;
     if (!composer) return;
     const linked = linkedRecommendationRef.current;
-    if (protectedReplyEditing || loading || !canUseReplyRecommendations || composer.isEmpty()) {
-      if (linked && (protectedReplyEditing || loading || !canUseReplyRecommendations)) {
+    if (loading || !canUseReplyRecommendations || composer.isEmpty()) {
+      if (linked && (loading || !canUseReplyRecommendations)) {
+        const shouldClear = shouldClearUnadoptedPreviewOnUnlink({ linked, composerText: composer.getText() });
         linkedRecommendationRef.current = null;
         setSelectedRecommendation(null);
+        if (shouldClear) {
+          protectedRecommendationDraftRef.current = false;
+          composer.clear();
+        }
       }
       return;
     }
@@ -6336,15 +6337,20 @@ function ChatConversationPanel({
         setSelectedRecommendation(matched);
       }
     } else if (linked) {
+      const shouldClear = shouldClearUnadoptedPreviewOnUnlink({ linked, composerText: composer.getText() });
       linkedRecommendationRef.current = null;
       setSelectedRecommendation(null);
-      if (!linked.keepVolatileOnEdit) protectedRecommendationDraftRef.current = false;
+      if (shouldClear) {
+        protectedRecommendationDraftRef.current = false;
+        composer.clear();
+      } else if (!linked.keepVolatileOnEdit) {
+        protectedRecommendationDraftRef.current = false;
+      }
     }
   }, [
     candidateOrdinaryOptions,
     recommendationKey,
     resumeKey,
-    protectedReplyEditing,
     loading,
     canUseReplyRecommendations,
     resolveOrdinaryRecommendationMatch,
@@ -6352,11 +6358,11 @@ function ChatConversationPanel({
   const applyReplyRecommendation = useCallback((option, sendNow) => {
     const composer = composerRef.current;
     const linked = linkedRecommendationRef.current;
-    const isResume = option === ordinaryResumeText;
+    const isResume = option === resumeText;
     const key = isResume ? resumeKey : recommendationKey;
     // Draft IPC controls persistence, while the live editor decides whether a suggestion can replace its contents.
     if (!ordinaryOptions?.includes(option) || dismissedRecommendationRef.current === key ||
-      (isResume ? !isResumeCurrent(option) : replyRecommendations.expires_at * 1000 <= Date.now()) ||
+      (isResume ? !isResumeCurrent(option) : !activeRecommendations || activeRecommendations.expiresAt * 1000 <= Date.now()) ||
       !isActiveRef.current || loadingRef.current ||
       bootLoadingRef.current || panelIdRef.current !== panelId ||
       agentSwitchBusyRef.current || scrollComposingRef.current || !composer || composer.hasPendingRefs() ||
@@ -6374,21 +6380,28 @@ function ChatConversationPanel({
       return true;
     }
     protectedRecommendationDraftRef.current = true;
-    const selection = { key, text: option, keepVolatileOnEdit: isResume || replyRecommendations.encrypted };
+    const selection = buildTabRecommendationSelection({
+      option,
+      resumeText,
+      resumeKey,
+      recommendationKey,
+      encrypted: Boolean(activeRecommendations?.encrypted),
+      isProtected: Boolean(activeRecommendations?.isProtected),
+    });
     linkedRecommendationRef.current = selection;
     setSelectedRecommendation(selection);
     composer.setPlainText(option);
     composer.focus();
     return true;
-  }, [ordinaryOptions, ordinaryResumeText, resumeKey, recommendationKey, isResumeCurrent,
-    replyRecommendations, panelId, selectedRecommendation]);
+  }, [ordinaryOptions, resumeText, resumeKey, recommendationKey, isResumeCurrent,
+    activeRecommendations, panelId, selectedRecommendation]);
 
   const canSend = useMemo(() => {
-    if (!session || loading || protectedReplyEditing || composerStatus.hasPendingRefs) return false;
+    if (!session || loading || composerStatus.hasPendingRefs) return false;
     const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
     if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
     return Boolean(!composerStatus.isEmpty || hasReady);
-  }, [session, loading, protectedReplyEditing, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs]);
+  }, [session, loading, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs]);
 
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -6465,7 +6478,7 @@ function ChatConversationPanel({
     dismissedRecommendationRef.current = null;
     protectedRecommendationDraftRef.current = false;
     setSelectedRecommendation(null);
-    setProtectedOptionsAvailable(null);
+    setProtectedOfferState(null);
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
     setComposerStatus(EMPTY_COMPOSER_STATUS);
@@ -7423,7 +7436,6 @@ function ChatConversationPanel({
 
   async function handleSendMessage(event, opts) {
     event?.preventDefault?.();
-    if (!opts && protectedReplyControl.current?.submitDraft()) return;
     if (agentSwitchBusyRef.current) {
       setAgentSwitchNotice("正在切换 agent，请稍后再发送。");
       return;
@@ -8359,11 +8371,6 @@ function ChatConversationPanel({
   const handleComposerKeyDown = useCallback(
     (e) => {
       if (e.key === "Escape" && !e.defaultPrevented) {
-        if (protectedReplyControl.current?.cancelDraft()) {
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
         const linked = linkedRecommendationRef.current;
         if (linked && composerRef.current?.getText() === linked.text) {
           linkedRecommendationRef.current = null;
@@ -8373,10 +8380,6 @@ function ChatConversationPanel({
           e.stopPropagation();
           return;
         }
-      }
-      if (protectedReplyEditing && e.key === "Enter" && e.repeat && !e.shiftKey) {
-        e.preventDefault();
-        return;
       }
       if (e.key === "Tab" && !e.defaultPrevented && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey &&
           !e.nativeEvent?.isComposing && !loading) {
@@ -8396,11 +8399,6 @@ function ChatConversationPanel({
             return;
           }
         }
-        if (canUseReplyRecommendations && protectedReplyControl.current?.selectNext()) {
-          composerRef.current?.focus();
-          e.preventDefault();
-          return;
-        }
       }
       if (loading && String(panelId || "").trim()) {
         const action = composerInterjectionKeyAction(e);
@@ -8409,7 +8407,7 @@ function ChatConversationPanel({
         if (action === "trigger") void enqueueAndInject();
       }
     },
-    [loading, panelId, enqueueAndInject, ordinaryOptions, selectedOption, applyReplyRecommendation, canUseReplyRecommendations, protectedReplyEditing],
+    [loading, panelId, enqueueAndInject, ordinaryOptions, selectedOption, applyReplyRecommendation],
   );
   // Clients only notify the server consumer; queue ownership never moves to a UI.
   const claimSendQueueHead = useCallback(
@@ -9013,7 +9011,6 @@ function ChatConversationPanel({
     syncComposerLayoutRef.current?.();
   }, [
     ordinaryOptions,
-    protectedOptionsAvailable,
     pendingAttachments.length,
     inputPresentation.queue.length,
     inputPresentation.retries.length,
@@ -10058,14 +10055,10 @@ function ChatConversationPanel({
             </ModelVisionContext.Provider>
             <ProtectedReplyThread conversationId={panelId} accountId={protectedAccount}
               enabled={Boolean(isActive && panelId && session && !bootLoading && !conversationDeleted)}
-              canChoose={canUseReplyRecommendations && !loading}
-              composerEmpty={composerStatus.isEmpty}
               nativeReply={coreApi?.protectedReply}
-              onEditing={setProtectedEditor} onOptionsAvailable={setProtectedOptionsAvailable}
-              composerHost={protectedComposerHost}
-              controlRef={protectedReplyControl} writeComposer={writeProtectedComposer}
-              resumeAccount={resumeAccount} resumeText={resumeText} isResumeCurrent={isResumeCurrent}
-              onResumeHistory={setProtectedResumeHistory} onSubmitStarted={dismissResumeSuggestion} />
+              resumeAccount={resumeAccount}
+              onResumeHistory={setProtectedResumeHistory}
+              onOfferChange={setProtectedOfferState} />
             {reloadPending ? (
               <div className="chat-reload-pending-banner" aria-live="polite">
                 <span className="chat-reload-pending-banner__dot" />
@@ -10191,18 +10184,16 @@ function ChatConversationPanel({
                 />
                 <ReplyRecommendations options={ordinaryOptions} selected={selectedOption}
                   onSelect={option => applyReplyRecommendation(option, true)} />
-                <div className="reply-recommendations-dock" ref={setProtectedComposerHost} />
                 <DesktopChatComposerPill
                   composerRef={composerRef}
-                  recommendationPreview={protectedReplyEditing ? protectedEditor.linked : Boolean(selectedOption)}
-                  plainTextOnly={protectedReplyEditing}
-                  textareaDisabled={bootLoading || (protectedReplyEditing && protectedEditor.readOnly)}
+                  recommendationPreview={Boolean(selectedOption)}
+                  textareaDisabled={bootLoading}
                   onComposerChange={handleComposerChange}
                   onSubmit={stableSendForComposer}
                   onComposerKeyDown={handleComposerKeyDown}
                   onStop={stableStopForComposer}
                   loading={loading}
-                  canSend={protectedReplyEditing ? protectedEditor.canSubmit : canSend}
+                  canSend={canSend}
                   disabled={bootLoading}
                   attachmentInputRef={attachmentInputRef}
                   onAttachmentSelected={handleAttachmentSelected}
