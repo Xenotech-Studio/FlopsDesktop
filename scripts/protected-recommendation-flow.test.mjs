@@ -15,6 +15,17 @@ import {
   selectActiveRecommendations,
   shouldClearUnadoptedPreviewOnUnlink,
 } from '../src/lib/replyRecommendationsState.js';
+import {
+  conversationResumeSuggestion,
+  latestConversationInstant,
+  resolveReplySuggestionOptions,
+} from '../src/lib/conversationResumeSuggestion.js';
+import {
+  resetResumeInbox,
+  resumeInboxEvidence,
+  subscribeResumeInbox,
+  updateResumeInbox,
+} from '../src/lib/conversationResumeInbox.js';
 import { watchProtectedReplies } from '../src/lib/watchProtectedReplies.js';
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../src/utils/inputPresentation.mjs';
 import { chatStreamRunId, classifyActiveRun, isRunAlreadyActiveError } from '../src/utils/activeRunFollow.js';
@@ -372,6 +383,9 @@ function mountRealChatConversationPanel({
   streamResponder,
   enqueueResponder,
   dictationControl,
+  getHasRunningTasks,
+  initialMessages,
+  agentProfile,
 }) {
   const renderer = createTreeRenderer();
   const noop = () => {};
@@ -556,7 +570,7 @@ function mountRealChatConversationPanel({
     WIDGET_ECHO_MAX_TEXT: 4000,
     WIDGET_ECHO_QUEUE_SOFT_MAX: 8,
     formatWidgetEcho: (_title, text) => text,
-    resolveReplySuggestionOptions: (resumeText, options) => (resumeText ? [resumeText] : options),
+    resolveReplySuggestionOptions,
     prependConversationResumeSuggestion: (resumeText, options) => {
       if (!resumeText) return options;
       if (!options?.length) return [resumeText];
@@ -574,10 +588,10 @@ function mountRealChatConversationPanel({
     useCocoderDeviceList: () => STUB_DEVICES,
     subscribeAppForeground: () => noop,
     getForegroundEpoch: () => 0,
-    subscribeResumeInbox: () => noop,
-    resumeInboxEvidence: () => 0,
-    conversationResumeSuggestion: () => null,
-    latestConversationInstant: () => null,
+    subscribeResumeInbox,
+    resumeInboxEvidence,
+    conversationResumeSuggestion,
+    latestConversationInstant,
     globalVoiceAudio: { stopPlayback: noop, subscribe: () => noop, registerAudioSaved: () => noop },
     mergeDocumentBlocks: blocks => blocks || EMPTY_ARR,
     reconcileInjections: (a, b) => [...(a || EMPTY_ARR), ...(b || EMPTY_ARR)],
@@ -631,7 +645,7 @@ function mountRealChatConversationPanel({
 
   let activeChatV2RunId = null;
   let holdNextGetConversation = null;
-  const serverMessages = [
+  const serverMessages = initialMessages ? [...initialMessages] : [
     { role: 'user', content: 'hi', _msg_id: 'm0' },
     { role: 'assistant', content: 'hello', _msg_id: 'm1', run_id: 'run-panel-1' },
   ];
@@ -662,6 +676,8 @@ function mountRealChatConversationPanel({
           id: 'conv-panel-1',
           encrypted: false,
           bound_agent_id: 'agent-enc',
+          ...(agentProfile ? { agent_profile: agentProfile } : {}),
+          ...(getHasRunningTasks ? { has_running_tasks: getHasRunningTasks() } : {}),
           ...(activeChatV2RunId ? { active_chat_v2_run_id: activeChatV2RunId } : {}),
           messages: [...serverMessages],
         },
@@ -1190,6 +1206,88 @@ test('Real mounted ChatConversationPanel: click sends adoption scope + stops dic
     );
   } finally {
     panel.unmount();
+    env.restore();
+  }
+});
+
+test('Real mounted ChatConversationPanel: 3h resume replaces persistent model options ONLY when SSE inbox + conversation confirm idle, never when background tasks are unknown', async () => {
+  const env = installBrowserGlobals();
+  const fourHoursAgoSec = Math.floor((Date.now() - 4 * 3600 * 1000) / 1000);
+  const resumeAccount = JSON.stringify(['https://srv', 'acct-panel']);
+  let convHasRunningTasks = null; // Starts UNKNOWN (simulating backend Redis failure -> null)
+  const scope = {
+    account_id: 'acct-panel',
+    conversation_id: 'conv-panel-1',
+    agent_id: 'agent-enc',
+    binding_revision: 'bind-1',
+    agent_key_revision: 'key-1',
+    source_run_id: 'run-3h-1',
+    source_message_id: 'm-3h-1',
+    source_message_version: 1,
+  };
+  const currentSnapshot = {
+    eligible: true,
+    offer: {
+      scope,
+      options_id: 'run-3h-1',
+      persistent: true,
+      expires_at: null,
+      options: ['持久化模型建议A', '持久化模型建议B'],
+    },
+    messages: [],
+  };
+
+  resetResumeInbox(resumeAccount);
+  const panel = mountRealChatConversationPanel({
+    snapshotResponder: async () => currentSnapshot,
+    streamResponder: async () => {},
+    dictationControl: {
+      current: {
+        dictationState: 'idle',
+        locked: false,
+        flushDictationForSend: () => {},
+        cancelLocalDictation: () => {},
+      },
+    },
+    getHasRunningTasks: () => convHasRunningTasks,
+    agentProfile: { encrypted: true, agent_id: 'agent-enc' },
+    initialMessages: [
+      { _msg_id: 'u-3h-1', role: 'user', content: 'hi', created_at: fourHoursAgoSec - 10 },
+      { _msg_id: 'm-3h-1', role: 'assistant', content: 'done', run_id: 'run-3h-1', created_at: fourHoursAgoSec },
+    ],
+  });
+
+  try {
+    const recLabels = () =>
+      findNodes(panel.renderer.tree(), n => n.tag === 'button' && n.props.className === 'reply-recommendations__option')
+        .map(n => n.children.join(''));
+
+    await new Promise(r => setTimeout(r, 90));
+
+    // 1. SSE inbox_snapshot arrives with tasks=null (backend Redis failure) + has_running_tasks=null -> UNKNOWN!
+    //    Persistent model options MUST remain visible and NOT be replaced by 3h resume suggestion!
+    updateResumeInbox({ type: 'inbox_snapshot', running: {}, tasks: null, cloud_tasks: {} }, resumeAccount);
+    await new Promise(r => setTimeout(r, 60));
+    assert.deepEqual(recLabels(), ['持久化模型建议A', '持久化模型建议B']);
+
+    // 2. SSE inbox_snapshot becomes complete & idle, BUT conversation.has_running_tasks is STILL null -> MUST NOT replace!
+    updateResumeInbox({ type: 'inbox_snapshot', running: {}, tasks: {}, cloud_tasks: {} }, resumeAccount);
+    await new Promise(r => setTimeout(r, 90));
+    assert.deepEqual(recLabels(), ['持久化模型建议A', '持久化模型建议B']);
+
+    // 3. Conversation now reports has_running_tasks: false AND SSE inbox is complete & idle -> triggers reload & REPLACES!
+    convHasRunningTasks = false;
+    updateResumeInbox({ type: 'conversation_history_changed', conversation_id: 'conv-panel-1' }, resumeAccount);
+    await new Promise(r => setTimeout(r, 120));
+    assert.deepEqual(recLabels(), ['4 小时过去了，我们之前在聊什么来着？']);
+
+    // 4. Subsequent cloud_background failure (cloud_tasks: null) resets inbox to UNKNOWN -> restores model options!
+    updateResumeInbox({ type: 'cloud_background', cloud_tasks: null, cloud_revision: '999' }, resumeAccount);
+    await new Promise(r => setTimeout(r, 90));
+    assert.deepEqual(recLabels(), ['持久化模型建议A', '持久化模型建议B']);
+  } finally {
+    panel.unmount();
+    resetResumeInbox(null);
     env.restore();
   }
 });

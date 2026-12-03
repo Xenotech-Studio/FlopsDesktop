@@ -1303,9 +1303,13 @@ function App() {
             Object.fromEntries(Object.entries(ev.unread).filter(([, v]) => v === true)),
           );
         }
-        setPanelRunningTasksById(prev => reduceBackgroundTasks(prev, ev));
+        if (ev.tasks && typeof ev.tasks === "object" && ev.cloud_tasks && typeof ev.cloud_tasks === "object") {
+          setPanelRunningTasksById(prev => reduceBackgroundTasks(prev, ev));
+        }
       } else if (ev.type === "cloud_background") {
-        setPanelRunningTasksById(prev => reduceBackgroundTasks(prev, ev));
+        if (ev.cloud_tasks && typeof ev.cloud_tasks === "object") {
+          setPanelRunningTasksById(prev => reduceBackgroundTasks(prev, ev));
+        }
       } else if (ev.type === "task_status" && ev.conversation_id != null) {
         // 后台任务级实时状态：running 加入会话运行集，exited/killed 移除。驱动 tab ⏳；
         // 同时派发 DOM 事件让本对话的 ComposerExecutorPill 立即刷新（推送驱动，替代快轮询）。

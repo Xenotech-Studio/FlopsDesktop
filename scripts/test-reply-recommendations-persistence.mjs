@@ -69,7 +69,8 @@ test("decodeReplyRecommendations accepts persistent ordinary and encrypted paylo
   assert.equal(decNew.encrypted, true);
   assert.deepEqual(decNew.options, ["加密新建议"]);
 
-  // 3. Legacy pre-patch archived encrypted payload (inner expires_at in the past, outer persistent=true, expires_at=null).
+  // 3. Pre-patch legacy archived encrypted payload (inner expires_at in the past, NO inner persistent=true)
+  //    MUST fail closed even if outer envelope sets persistent=true (prevents outer metadata upgrade).
   const legacyInner = {
     conversation_id: "c1",
     run_id: "r-old",
@@ -79,46 +80,71 @@ test("decodeReplyRecommendations accepts persistent ordinary and encrypted paylo
     options: ["桌面客户端怎么更新？"],
   };
   const legacyCt = await sealKConv(legacyInner, key);
-  const decLegacy = await decodeReplyRecommendations({
+  assert.equal(
+    await decodeReplyRecommendations({
+      conversation_id: "c1",
+      run_id: "r-old",
+      assistant_msg_id: "m-old",
+      message_version: 1,
+      persistent: true,
+      expires_at: null,
+      ciphertext: legacyCt,
+    }, async () => key),
+    null,
+  );
+
+  // 3b. Genuine persistent encrypted payload past its 20-day compat window (outer expires_at=null,
+  //     inner ciphertext authenticates persistent=true) MUST succeed!
+  const agedPersistentInner = {
     conversation_id: "c1",
-    run_id: "r-old",
-    assistant_msg_id: "m-old",
+    run_id: "r-aged",
+    assistant_msg_id: "m-aged",
+    message_version: 1,
+    persistent: true,
+    expires_at: pastTs,
+    options: ["超20天仍持久保留"],
+  };
+  const agedCt = await sealKConv(agedPersistentInner, key);
+  const decAged = await decodeReplyRecommendations({
+    conversation_id: "c1",
+    run_id: "r-aged",
+    assistant_msg_id: "m-aged",
     message_version: 1,
     persistent: true,
     expires_at: null,
-    ciphertext: legacyCt,
+    ciphertext: agedCt,
   }, async () => key);
-  assert.ok(decLegacy);
-  assert.equal(decLegacy.persistent, true);
-  assert.equal(decLegacy.expires_at, null);
-  assert.deepEqual(decLegacy.options, ["桌面客户端怎么更新？"]);
+  assert.ok(decAged);
+  assert.equal(decAged.persistent, true);
+  assert.equal(decAged.expires_at, null);
+  assert.deepEqual(decAged.options, ["超20天仍持久保留"]);
 
   // 4. Security boundaries: wrong key, missing key, or tampered run_id/message_version/conversation_id MUST fail closed.
   assert.equal(
     await decodeReplyRecommendations({
-      conversation_id: "c1", run_id: "r-old", assistant_msg_id: "m-old", message_version: 1,
-      persistent: true, expires_at: null, ciphertext: legacyCt,
+      conversation_id: "c1", run_id: "r-aged", assistant_msg_id: "m-aged", message_version: 1,
+      persistent: true, expires_at: null, ciphertext: agedCt,
     }, async () => wrongKey),
     null,
   );
   assert.equal(
     await decodeReplyRecommendations({
-      conversation_id: "c1", run_id: "r-old", assistant_msg_id: "m-old", message_version: 1,
-      persistent: true, expires_at: null, ciphertext: legacyCt,
+      conversation_id: "c1", run_id: "r-aged", assistant_msg_id: "m-aged", message_version: 1,
+      persistent: true, expires_at: null, ciphertext: agedCt,
     }, async () => null),
     null,
   );
   assert.equal(
     await decodeReplyRecommendations({
-      conversation_id: "c1", run_id: "r-other", assistant_msg_id: "m-old", message_version: 1,
-      persistent: true, expires_at: null, ciphertext: legacyCt,
+      conversation_id: "c1", run_id: "r-other", assistant_msg_id: "m-aged", message_version: 1,
+      persistent: true, expires_at: null, ciphertext: agedCt,
     }, async () => key),
     null,
   );
   assert.equal(
     await decodeReplyRecommendations({
-      conversation_id: "c1", run_id: "r-old", assistant_msg_id: "m-old", message_version: 2,
-      persistent: true, expires_at: null, ciphertext: legacyCt,
+      conversation_id: "c1", run_id: "r-aged", assistant_msg_id: "m-aged", message_version: 2,
+      persistent: true, expires_at: null, ciphertext: agedCt,
     }, async () => key),
     null,
   );

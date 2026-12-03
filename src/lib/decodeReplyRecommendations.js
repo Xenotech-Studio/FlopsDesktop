@@ -42,8 +42,13 @@ export async function decodeReplyRecommendations(payload, getKey) {
     if (!decoded || !coreIdentityFields.every(field => decoded[field] === payload[field])) return null;
     if (!persistent) {
       if (decoded.expires_at !== payload.expires_at) return null;
-    } else if (payload.expires_at != null && decoded.expires_at != null && decoded.expires_at !== payload.expires_at) {
-      return null;
+    } else {
+      // Encrypted persistent recommendations MUST carry persistent=true inside the K_conv-authenticated
+      // ciphertext so an expired legacy record cannot be upgraded by mutating outer metadata.
+      if (decoded.persistent !== true) return null;
+      if (payload.expires_at != null && decoded.expires_at != null && decoded.expires_at !== payload.expires_at) {
+        return null;
+      }
     }
   }
   const { options } = decoded;
