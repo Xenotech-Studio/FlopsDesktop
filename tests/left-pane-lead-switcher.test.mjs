@@ -32,6 +32,8 @@ function evaluatePanelSwitcher({
   treeWidth = 240,
   chatMainMaxW = 450,
   bootDocSkeletonVisible = false,
+  cowriterExternalTreeResizing = false,
+  cowriterWideTreeDragLock = null,
 }) {
   const cobrowserVisible = chatLayoutMode === 'cobrowser';
   const cocoderVisible = chatLayoutMode === 'cocoder';
@@ -60,6 +62,9 @@ function evaluatePanelSwitcher({
     cocoderVisible,
     leftPaneVisible,
     bootDocSkeletonVisible,
+    cowriterExternalTreeResizing,
+    cowriterWideTreeDragLockRef: { current: cowriterWideTreeDragLock },
+    cowriterWideTreeActiveRef: { current: false },
     cowriterFullRowWidthPx: rowW,
     cowriterChatMainLayoutOuterPx: chatMainMaxW,
     cowriterExternalTreeWidth: treeWidth,

@@ -13,6 +13,7 @@ import {
   Folder,
   FolderPlus,
   MoreHorizontal,
+  PanelLeftClose,
   Pencil,
   Search,
   Trash2,
@@ -433,6 +434,9 @@ export default function CowriterFlowDocTreeSidebar({
    * 由宿主注入标签 + 回调。只对具体节点生效，根/空白右键菜单不显示。
    */
   rowContextMenuExtras = [],
+  /** 抽屉态当前宽度（px，供 separator aria-valuenow）与右缘拖拽回调；wide-tree 或 dialog 不传 */
+  treeWidth = undefined,
+  onResizeStart = null,
 }) {
   const [flat, setFlat] = useState(() => readCachedTree(cacheKey)?.flat || []);
   const [rootId, setRootId] = useState(() => readCachedTree(cacheKey)?.rootId ?? null);
@@ -1013,10 +1017,14 @@ export default function CowriterFlowDocTreeSidebar({
             type="button"
             className="cowriter-flowdoc-tree-panel-close"
             onClick={onClose}
-            aria-label="关闭文档树"
-            title="关闭"
+            aria-label={isDialog ? "关闭文档树" : "收起侧边栏"}
+            title={isDialog ? "关闭" : "收起侧边栏"}
           >
-            <X size={16} strokeWidth={2} aria-hidden />
+            {isDialog ? (
+              <X size={16} strokeWidth={2} aria-hidden />
+            ) : (
+              <PanelLeftClose size={16} strokeWidth={2} aria-hidden />
+            )}
           </button>
         </div>
         <div
@@ -1090,6 +1098,16 @@ export default function CowriterFlowDocTreeSidebar({
           )}
         </div>
         {flashMsg ? <div className="cowriter-flowdoc-tree-flash">{flashMsg}</div> : null}
+        {open && !isDialog && typeof onResizeStart === "function" ? (
+          <div
+            className="cowriter-flowdoc-tree-drawer-resize-handle"
+            onMouseDown={onResizeStart}
+            title="拖拽调整目录宽度"
+            role="separator"
+            aria-orientation="vertical"
+            aria-valuenow={treeWidth}
+          />
+        ) : null}
       </div>
       {deleteRequest ? <TreeDeleteDialog request={deleteRequest} flat={flat} treeManager={treeManager}
         onClose={() => setDeleteRequest(null)} onChanged={notifyTreeChanged} /> : null}

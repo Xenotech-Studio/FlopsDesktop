@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronRight, Clock, Folder, ListTodo, Plus, X } from "lucide-react";
+import { ChevronRight, Clock, Folder, ListTodo, PanelLeftClose, Plus, X } from "lucide-react";
 import { fetchUserProjects, taskApi, requestUserInfo } from "../flowtaskCoreInit.js";
 import { ContextMenu, EditProjectModal, getCoreDeps } from "../flowtask-core";
 import { acquireEscClaim } from "../lib/escClaimRegistry.js";
@@ -135,6 +135,8 @@ export default function CoplannerProjectTreeSidebar({
   onDeleteProject = null,
   onArchiveProject = null,
   onUnarchiveProject = null,
+  treeWidth = undefined,
+  onResizeStart = null,
 }) {
   const overlay = typeof onClose === "function";
   const isDialog = overlay && presentation === "dialog";
@@ -363,10 +365,14 @@ export default function CoplannerProjectTreeSidebar({
                   type="button"
                   className="cowriter-flowdoc-tree-panel-close"
                   onClick={onClose}
-                  aria-label="关闭项目目录"
-                  title="关闭"
+                  aria-label={isDialog ? "关闭项目目录" : "收起侧边栏"}
+                  title={isDialog ? "关闭" : "收起侧边栏"}
                 >
-                  <X size={16} strokeWidth={2} aria-hidden />
+                  {isDialog ? (
+                    <X size={16} strokeWidth={2} aria-hidden />
+                  ) : (
+                    <PanelLeftClose size={16} strokeWidth={2} aria-hidden />
+                  )}
                 </button>
               ) : null}
             </div>
@@ -419,6 +425,16 @@ export default function CoplannerProjectTreeSidebar({
           </div>
         )}
         </div>
+        {overlay && panelOpen && !isDialog && typeof onResizeStart === "function" ? (
+          <div
+            className="cowriter-flowdoc-tree-drawer-resize-handle"
+            onMouseDown={onResizeStart}
+            title="拖拽调整目录宽度"
+            role="separator"
+            aria-orientation="vertical"
+            aria-valuenow={treeWidth}
+          />
+        ) : null}
       </div>
       {ctxMenu.visible ? (
         <div className="ftc-root">

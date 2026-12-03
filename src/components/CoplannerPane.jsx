@@ -141,6 +141,9 @@ export default function CoplannerPane({
   /** 任务引用回调 onInsertTaskRef({taskId,projectId,title,mode})：引用落到 composer（非直接给 AI）。
    *  本组件据此拼出 flowtask-core 通用的 nodeContextMenuExtras 注入节点右键菜单（submodule 不认业务语义）。 */
   onInsertTaskRef = null,
+  /** 内联目录抽屉宽度（px）与拖拽回调：与宽屏外置侧栏同源 */
+  treeWidth = undefined,
+  onTreeResizeStart = null,
 }) {
   const ids = useMemo(
     () => (Array.isArray(openProjectIds) ? openProjectIds.map((x) => String(x)) : []),
@@ -276,6 +279,8 @@ export default function CoplannerPane({
           openProjectIds={ids}
           onSelectProject={handleTreeSelectProject}
           onCreateProject={onCreateProject}
+          treeWidth={treeWidth}
+          onResizeStart={onTreeResizeStart}
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">

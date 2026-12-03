@@ -540,23 +540,31 @@ export default function ChatTab({
       Chromium/Electron 不会把 deltaY 自动转成横向滚动——只会沿祖先链找竖直可滚元素，
       导致横向-only 容器的鼠标滚轮失灵。这里手动 scrollLeft += delta。
       必须用原生 non-passive 监听：React 的 onWheel 在 root 上按 passive 注册，
-      其中 preventDefault 无效（还会告警）；用原生监听才能吃掉事件不冒泡去滚外层。 */
-  const tabsWrapRef = useRef(null);
+      其中 preventDefault 无效（还会告警）；用原生监听才能吃掉事件不冒泡去滚外层。
+      用 callback ref + state 跟踪真实挂载节点，避免启动期 bootRestoring/restoreError
+      早返回导致首次 effect 时 ref 为空、恢复完成后依赖未变从而漏挂监听。 */
+  const [tabsWrapEl, setTabsWrapEl] = useState(null);
   useEffect(() => {
-    const el = tabsWrapRef.current;
+    const el = tabsWrapEl;
     if (!el) return undefined;
     const onWheel = (e) => {
-      if (el.scrollWidth <= el.clientWidth) return; // 无横向溢出，放行
-      const delta =
-        Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-      if (!delta) return;
-      el.scrollLeft += delta;
+      if (e.ctrlKey) return; // 保留触控板双指缩放
+      if (el.scrollWidth <= el.clientWidth + 1) return; // 无横向溢出，放行
+      // 横向主导（触控板横滑 / 支持横向的滚轮 / 系统已转成 deltaX 的 Shift+滚轮）交给浏览器原生横向滚动
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (!e.deltaY) return;
+      const unit =
+        e.deltaMode === 1
+          ? 16
+          : e.deltaMode === 2
+            ? Math.max(el.clientWidth, 120)
+            : 1;
+      el.scrollLeft += e.deltaY * unit;
       e.preventDefault();
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-    // 依赖顶栏出现/消失的条件：wrap 条件渲染，bar 出现时才 attach；避免流式重渲染反复 re-attach
-  }, [workspaceActive, conversationList.length]);
+  }, [tabsWrapEl]);
 
   /** 顶部 tab 拖拽排序（原生 HTML5 DnD，与 SettingsTab Agent 排序同款）。 */
   const tabDragIdRef = useRef(null);
@@ -999,7 +1007,7 @@ export default function ChatTab({
         </div>
         <div
           className="conversation-tabs-wrap"
-          ref={tabsWrapRef}
+          ref={setTabsWrapEl}
           onDragOver={handleTabsTailDragOver}
           onDrop={handleTabsTailDrop}
         >

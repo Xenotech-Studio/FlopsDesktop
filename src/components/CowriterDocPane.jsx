@@ -1646,6 +1646,9 @@ export default function CowriterDocPane({
   onDocWideChange = null,
   /** 本对话是否是当前打开的那个（宿主 isActive）：只有它预取全部文档 tab，见下方 activatedDocIds */
   paneActive = true,
+  /** 内联目录抽屉宽度（px）与拖拽回调：与宽屏外置侧栏同源 */
+  treeWidth = undefined,
+  onTreeResizeStart = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   useDeletedTreeTabs(ids, onCloseDoc);
@@ -2614,6 +2617,8 @@ export default function CowriterDocPane({
           autoRevealActive={autoRevealInTree}
           revealTarget={treeSidebarOpen ? treeRevealTarget : null}
           onRevealed={onTreeRevealed}
+          treeWidth={treeWidth}
+          onResizeStart={onTreeResizeStart}
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">

@@ -230,6 +230,9 @@ import { composerInterjectionKeyAction } from "../utils/composerInterjectionShor
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
 const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 180;
+const COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX = 120;
+const COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX = 600;
+const COWRITER_INLINE_TREE_MAX_RATIO = 0.86;
 const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
 /**
  * 抽屉(全部对话侧栏)开/合的 .conv-sidebar 宽度过渡时长(conversation-sidebar.css = 0.18s)+ 缓冲。
@@ -2679,7 +2682,13 @@ function ChatConversationPanel({
       const saved = lsGet(LS_KEYS.cowriterExternalTreeWidth, null);
       if (saved != null && saved !== "") {
         const n = parseInt(saved, 10);
-        if (Number.isFinite(n) && n >= 120 && n <= 600) return n;
+        if (
+          Number.isFinite(n) &&
+          n >= COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX &&
+          n <= COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX
+        ) {
+          return n;
+        }
       }
     } catch {
       /* ignore */
@@ -2690,6 +2699,12 @@ function ChatConversationPanel({
   const cowriterExternalTreeResizingRef = useRef(false);
   const cowriterExternalTreeResizeStartX = useRef(0);
   const cowriterExternalTreeResizeStartWidth = useRef(0);
+  const cowriterExternalTreeResizeSavedWidthRef = useRef(cowriterExternalTreeWidth);
+  const cowriterExternalTreeResizeMinWidthRef = useRef(COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX);
+  const cowriterExternalTreeResizeMaxWidthRef = useRef(COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX);
+  const cowriterExternalTreeResizeMovedRef = useRef(false);
+  const cowriterWideTreeDragLockRef = useRef(null);
+  const cowriterWideTreeActiveRef = useRef(false);
   const cowriterExternalTreeWidthRef = useRef(cowriterExternalTreeWidth);
 
   useEffect(() => {
@@ -2700,40 +2715,167 @@ function ChatConversationPanel({
     cowriterExternalTreeResizingRef.current = cowriterExternalTreeResizing;
   }, [cowriterExternalTreeResizing]);
 
-  useEffect(() => {
-    if (!cowriterExternalTreeResizing) return;
-    const handleMouseMove = (e) => {
-      const deltaX = e.clientX - cowriterExternalTreeResizeStartX.current;
-      const next = Math.max(120, Math.min(600, cowriterExternalTreeResizeStartWidth.current + deltaX));
-      setCowriterExternalTreeWidth(next);
-    };
-    const handleMouseUp = () => {
-      setCowriterExternalTreeResizing(false);
-      try {
-        lsSet(LS_KEYS.cowriterExternalTreeWidth, cowriterExternalTreeWidthRef.current);
-      } catch {
-        /* ignore */
+  const syncCowriterExternalTreeWidthFromLocalSettings = useCallback((patch = { __cleared: true }) => {
+    if (cowriterExternalTreeResizingRef.current) return;
+    const all = patch?.__cleared === true;
+    if (!all && !Object.prototype.hasOwnProperty.call(patch || {}, LS_KEYS.cowriterExternalTreeWidth)) return;
+    let next = COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX;
+    try {
+      const saved = lsGet(LS_KEYS.cowriterExternalTreeWidth, null);
+      if (saved != null && saved !== "") {
+        const n = parseInt(saved, 10);
+        if (
+          Number.isFinite(n) &&
+          n >= COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX &&
+          n <= COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX
+        ) {
+          next = n;
+        }
       }
+    } catch {
+      /* ignore */
+    }
+    cowriterExternalTreeWidthRef.current = next;
+    setCowriterExternalTreeWidth(next);
+  }, []);
+
+  useEffect(
+    () => lsSubscribe(syncCowriterExternalTreeWidthFromLocalSettings),
+    [syncCowriterExternalTreeWidthFromLocalSettings],
+  );
+
+  useEffect(() => {
+    if (!isActive) return;
+    syncCowriterExternalTreeWidthFromLocalSettings();
+  }, [isActive, syncCowriterExternalTreeWidthFromLocalSettings]);
+
+  // 拖拽结束策略：
+  // · 正常松手（mouseup）或移出窗口释放/失焦/切后台/指针取消（window blur / pointercancel /
+  //   visibilitychange hidden / mousemove 时主按键已松开 buttons&1===0）：
+  //   清理 resizing、光标、userSelect 与宽树锁；若已有真实位移则保存最后拖到的宽度，否则不覆写保存值。
+  // · 显式取消（拖拽中按 Escape）：恢复拖拽前保存宽度、不持久化，并清理全部状态与样式。
+  // · 组件卸载时由 effect cleanup 统一移除全部 window/document 监听并复位 body 样式，不泄漏。
+  useEffect(() => {
+    if (!cowriterExternalTreeResizing) return undefined;
+    let finished = false;
+    const clearBodyDragStyle = () => {
       document.body.style.userSelect = "";
       document.body.style.cursor = "";
     };
+    const finishResize = ({ cancel = false } = {}) => {
+      if (finished) return;
+      finished = true;
+      const moved = cowriterExternalTreeResizeMovedRef.current;
+      cowriterExternalTreeResizeMovedRef.current = false;
+      cowriterExternalTreeResizingRef.current = false;
+      cowriterWideTreeDragLockRef.current = null;
+      clearBodyDragStyle();
+      if (cancel) {
+        if (moved) {
+          const restored = cowriterExternalTreeResizeSavedWidthRef.current;
+          cowriterExternalTreeWidthRef.current = restored;
+          setCowriterExternalTreeWidth(restored);
+        }
+      } else if (moved) {
+        try {
+          lsSet(LS_KEYS.cowriterExternalTreeWidth, cowriterExternalTreeWidthRef.current);
+        } catch {
+          /* ignore */
+        }
+      }
+      setCowriterExternalTreeResizing(false);
+    };
+    const handleMouseMove = (e) => {
+      if (typeof e.buttons === "number" && (e.buttons & 1) === 0) {
+        finishResize({ cancel: false });
+        return;
+      }
+      const deltaX = e.clientX - cowriterExternalTreeResizeStartX.current;
+      if (deltaX === 0 && !cowriterExternalTreeResizeMovedRef.current) return;
+      cowriterExternalTreeResizeMovedRef.current = true;
+      const minW = cowriterExternalTreeResizeMinWidthRef.current;
+      const maxW = cowriterExternalTreeResizeMaxWidthRef.current;
+      const next = Math.round(Math.max(minW, Math.min(maxW, cowriterExternalTreeResizeStartWidth.current + deltaX)));
+      cowriterExternalTreeWidthRef.current = next;
+      setCowriterExternalTreeWidth(next);
+    };
+    const handleMouseUp = () => finishResize({ cancel: false });
+    const handleBlur = () => finishResize({ cancel: false });
+    const handlePointerCancel = () => finishResize({ cancel: false });
+    const handleVisibilityChange = () => {
+      if (document.hidden) finishResize({ cancel: false });
+    };
+    const handleKeyDown = (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      finishResize({ cancel: true });
+    };
     document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", handleMouseUp);
+    window.addEventListener("mouseup", handleMouseUp, true);
+    window.addEventListener("blur", handleBlur);
+    window.addEventListener("pointercancel", handlePointerCancel);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("keydown", handleKeyDown, true);
     document.body.style.userSelect = "none";
     document.body.style.cursor = "col-resize";
     return () => {
       document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", handleMouseUp);
-      document.body.style.userSelect = "";
-      document.body.style.cursor = "";
+      window.removeEventListener("mouseup", handleMouseUp, true);
+      window.removeEventListener("blur", handleBlur);
+      window.removeEventListener("pointercancel", handlePointerCancel);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("keydown", handleKeyDown, true);
+      if (!finished) {
+        finished = true;
+        cowriterExternalTreeResizeMovedRef.current = false;
+        cowriterExternalTreeResizingRef.current = false;
+        cowriterWideTreeDragLockRef.current = null;
+      }
+      clearBodyDragStyle();
     };
   }, [cowriterExternalTreeResizing]);
 
   const onCowriterExternalTreeResizeStart = useCallback((e) => {
+    if (typeof e.button === "number" && e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     cowriterExternalTreeResizeStartX.current = e.clientX;
+    cowriterExternalTreeResizeSavedWidthRef.current = cowriterExternalTreeWidthRef.current;
     cowriterExternalTreeResizeStartWidth.current = cowriterExternalTreeWidthRef.current;
+    cowriterExternalTreeResizeMinWidthRef.current = COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX;
+    cowriterExternalTreeResizeMaxWidthRef.current = COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX;
+    cowriterExternalTreeResizeMovedRef.current = false;
+    cowriterWideTreeDragLockRef.current = cowriterWideTreeActiveRef.current;
+    setCowriterExternalTreeResizing(true);
+  }, []);
+
+  /**
+   * 窄屏抽屉拖拽调宽：与宽屏外置侧栏共用 cowriterExternalTreeWidth 状态与持久化键。
+   * 起点取抽屉当前实际可见宽（受 86% 视口约束时避免向左拖出现死区），且仅在发生真实
+   * 位移后才写入状态与本地设置，保证单纯点击或窗口变窄不意外覆盖用户保存值。
+   */
+  const onCowriterInlineTreeResizeStart = useCallback((e) => {
+    if (typeof e.button === "number" && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const panelEl = e.currentTarget?.closest?.(".cowriter-flowdoc-tree-panel") || null;
+    const paneEl = panelEl?.offsetParent || panelEl?.closest?.(".cowriter-doc-pane") || null;
+    const paneW = paneEl ? paneEl.clientWidth : 0;
+    const maxW =
+      paneW > 0
+        ? Math.max(80, Math.min(COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX, Math.floor(paneW * COWRITER_INLINE_TREE_MAX_RATIO)))
+        : COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX;
+    const minW = Math.min(COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX, maxW);
+    const renderedW = panelEl ? Math.round(panelEl.getBoundingClientRect().width) : 0;
+    cowriterExternalTreeResizeStartX.current = e.clientX;
+    cowriterExternalTreeResizeSavedWidthRef.current = cowriterExternalTreeWidthRef.current;
+    cowriterExternalTreeResizeStartWidth.current =
+      renderedW > 0 ? renderedW : Math.min(cowriterExternalTreeWidthRef.current, maxW);
+    cowriterExternalTreeResizeMinWidthRef.current = minW;
+    cowriterExternalTreeResizeMaxWidthRef.current = maxW;
+    cowriterExternalTreeResizeMovedRef.current = false;
+    cowriterWideTreeDragLockRef.current = cowriterWideTreeActiveRef.current;
     setCowriterExternalTreeResizing(true);
   }, []);
 
@@ -8858,6 +9000,9 @@ function ChatConversationPanel({
     // cobrowser 例外：浏览器不需要外置目录侧栏，且自带模式切换器，永不铺 wide-tree 列。
     if (cobrowserVisible) return false;
     if (!(leftPaneVisible || bootDocSkeletonVisible)) return false;
+    if (cowriterExternalTreeResizing && cowriterWideTreeDragLockRef.current !== null) {
+      return cowriterWideTreeDragLockRef.current;
+    }
     const rowW = cowriterFullRowWidthPx;
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
     const DOC_SHELL_MARGIN_H = 40;
@@ -8866,7 +9011,8 @@ function ChatConversationPanel({
     const totalNeeded =
       TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W + SAFE_PADDING;
     return rowW >= totalNeeded;
-  }, [cobrowserVisible, leftPaneVisible, bootDocSkeletonVisible, cowriterPaneEffectiveWidthPx, cowriterFullRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
+  }, [cobrowserVisible, leftPaneVisible, bootDocSkeletonVisible, cowriterExternalTreeResizing, cowriterPaneEffectiveWidthPx, cowriterFullRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
+  cowriterWideTreeActiveRef.current = cowriterWideTreeActive;
 
   /**
    * 左区顶栏那一格模式切换器的形态（LeftPaneLeadControls switcher）：
@@ -9622,7 +9768,7 @@ function ChatConversationPanel({
         cowriterWideTreeActive ? " chat-body--cowriter-wide-tree" : ""
       }`}
       style={{
-        ...(cowriterWideTreeActive
+        ...(leftPaneLayoutActive
           ? { "--cowriter-external-tree-width": `${cowriterExternalTreeWidth}px` }
           : {}),
         "--cowriter-group-padding-left": `${cowriterGroupPaddingLeft}px`,
@@ -9785,6 +9931,8 @@ function ChatConversationPanel({
             tabTitleOverrides={cowriterDraftTabTitleByDocId}
             localDraftMarkdownByDocId={cowriterDraftMarkdownByDocId}
             hideInlineTreeUI={cowriterWideTreeActive}
+            treeWidth={cowriterExternalTreeWidth}
+            onTreeResizeStart={onCowriterInlineTreeResizeStart}
             onPickSelectionAsChatRef={handlePickSelectionAsChatRef}
             onPickDocAsChatRef={(docId, opts) =>
               handlePickFlowDocRef({ docId, title: opts?.label || "" })
@@ -9832,6 +9980,8 @@ function ChatConversationPanel({
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
             leadSwitcher={leftPaneLeadSwitcher}
+            treeWidth={cowriterExternalTreeWidth}
+            onTreeResizeStart={onCowriterInlineTreeResizeStart}
             focusTaskRequest={coplannerFocusTask}
             onFocusResult={handleCoplannerFocusResult}
             onInsertTaskRef={insertFlowtaskTaskRef}
@@ -9876,6 +10026,8 @@ function ChatConversationPanel({
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
             LeadControls={leftPaneLeadSwitcher === "capsule" ? LeftPaneLeadControlsCapsule : LeftPaneLeadControls}
+            treeWidth={cowriterExternalTreeWidth}
+            onTreeResizeStart={onCowriterInlineTreeResizeStart}
             session={session}
             sessionId={panelId}
             roots={cocoderRoots}

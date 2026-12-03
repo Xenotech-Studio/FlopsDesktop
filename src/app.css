@@ -2768,6 +2768,7 @@ button.context-ring-extreme-btn--disabled {
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
+  overscroll-behavior-x: contain;
   /* 快捷键角标向下探出 tab 2px，而这里的 overflow-y:hidden（overflow-x:auto 的强制搭配，
      写 visible 也会被算成 auto）会把它切掉。用 padding 把裁剪边界往下推、再用等量负
      margin 把外框尺寸还原：tab 行的位置与容器占位一点没变，只是多出 2px 可见余量。
