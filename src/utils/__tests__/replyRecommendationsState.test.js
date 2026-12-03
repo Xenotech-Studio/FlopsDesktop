@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildTabRecommendationSelection,
   finishDictationBeforeRecommendationSend,
+  resolveComposerProtectedAdoption,
   resolveRecommendationMatch,
   selectActiveRecommendations,
   shouldClearUnadoptedPreviewOnUnlink,
@@ -164,10 +165,18 @@ test("Tab-selected protected preview stays volatile, carries adoption scope, and
     shouldClearUnadoptedPreviewOnUnlink({ linked: tabSelection, composerText: "帮我核对配置" }),
     true,
   );
-  // Once user edits the text, it is user-authored and must not be wiped.
+  // Once user edits the text, it is user-authored: must not be wiped AND drops stale adoption scope.
   assert.equal(
     shouldClearUnadoptedPreviewOnUnlink({ linked: tabSelection, composerText: "帮我核对配置并运行测试" }),
     false,
+  );
+  assert.deepEqual(
+    resolveComposerProtectedAdoption({ linked: tabSelection, composerText: "帮我核对配置" }),
+    adoption,
+  );
+  assert.equal(
+    resolveComposerProtectedAdoption({ linked: tabSelection, composerText: "帮我核对配置并运行测试" }),
+    null,
   );
 
   // Local resume suggestion does not set clearOnRevoke or adoption as a protected server offer.

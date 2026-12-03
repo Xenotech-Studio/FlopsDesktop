@@ -55,6 +55,7 @@ import { useReplyRecommendations } from "../lib/useReplyRecommendations.js";
 import {
   buildTabRecommendationSelection,
   finishDictationBeforeRecommendationSend,
+  resolveComposerProtectedAdoption,
   resolveRecommendationMatch,
   selectActiveRecommendations,
   shouldClearUnadoptedPreviewOnUnlink,
@@ -1234,7 +1235,6 @@ function ChatConversationPanel({
   const draftRestoredRef = useRef(false);
   const draftPersistEnabledRef = useRef(false);
   const protectedRecommendationDraftRef = useRef(false);
-  const pendingProtectedAdoptionRef = useRef(null);
   const {
     dictationState,
     locked: dictationLocked,
@@ -1348,10 +1348,7 @@ function ChatConversationPanel({
       const volatileDraft = protectedRecommendationDraftRef.current;
       const wasEmpty = composerWasEmptyForDraftRef.current;
       composerWasEmptyForDraftRef.current = snap.isEmpty;
-      if (snap.isEmpty) {
-        protectedRecommendationDraftRef.current = false;
-        pendingProtectedAdoptionRef.current = null;
-      }
+      if (snap.isEmpty) protectedRecommendationDraftRef.current = false;
       if (!volatileDraft && !(snap.isEmpty && wasEmpty)) scheduleComposerDraft();
       const { isEmpty } = snap;
       const hasPendingRefs = snap.pendingRefCount > 0;
@@ -6328,7 +6325,6 @@ function ChatConversationPanel({
         setSelectedRecommendation(null);
         if (shouldClear) {
           protectedRecommendationDraftRef.current = false;
-          pendingProtectedAdoptionRef.current = null;
           composer.clear();
         }
       }
@@ -6355,7 +6351,6 @@ function ChatConversationPanel({
       setSelectedRecommendation(null);
       if (shouldClear) {
         protectedRecommendationDraftRef.current = false;
-        pendingProtectedAdoptionRef.current = null;
         composer.clear();
       } else if (!linked.keepVolatileOnEdit) {
         protectedRecommendationDraftRef.current = false;
@@ -6394,7 +6389,6 @@ function ChatConversationPanel({
       });
       dismissedRecommendationRef.current = key;
       linkedRecommendationRef.current = null;
-      pendingProtectedAdoptionRef.current = null;
       setSelectedRecommendation(null);
       composer.focus();
       void handleSendMessageRef.current?.(undefined, {
@@ -6415,7 +6409,6 @@ function ChatConversationPanel({
       adoption: protectedAdoption,
     });
     linkedRecommendationRef.current = selection;
-    pendingProtectedAdoptionRef.current = selection.adoption || null;
     setSelectedRecommendation(selection);
     composer.setPlainText(option);
     composer.focus();
@@ -6505,7 +6498,6 @@ function ChatConversationPanel({
     linkedRecommendationRef.current = null;
     dismissedRecommendationRef.current = null;
     protectedRecommendationDraftRef.current = false;
-    pendingProtectedAdoptionRef.current = null;
     setSelectedRecommendation(null);
     setProtectedOfferState(null);
     composerRef.current?.clear();
@@ -7505,7 +7497,21 @@ function ChatConversationPanel({
 
     // P2：agent 在跑时发送 → 入待发队列（不打断当前 run）；空发送由按钮走停止，不会进这里。
     // override 认领续发时 loading 已落定、意在直发，即便竞态也不该回落入队，故仅非 override 走此分支。
+    const uneditedProtectedPreview = !hasOverride && shouldClearUnadoptedPreviewOnUnlink({
+      linked: linkedRecommendationRef.current,
+      composerText: editorText,
+    });
     if (streamingEnqueue) {
+      // Unedited protected recommendation previews must never slip into /send_queue
+      // when loading flips true; an active run already invalidates the offer.
+      if (uneditedProtectedPreview) {
+        linkedRecommendationRef.current = null;
+        protectedRecommendationDraftRef.current = false;
+        setSelectedRecommendation(null);
+        setProtectedOfferState(null);
+        composerRef.current?.clear?.();
+        return;
+      }
       // 图片能随消息一起入队 → 与普通发送同款上传门槛：还在传/传失败时先拦住，
       // 否则这张图会被留在待发行里、和它本该同行的文字分家。
       const imageAtts = filesSnapshot;
@@ -7538,11 +7544,18 @@ function ChatConversationPanel({
 
     // 计时起点：所有发送前校验已过、本次必然起流（排队/打断/空发送均已早返回）→ 普通消息口径开表。
     dismissResumeSuggestion();
+    // Attach protected_recommendation_adoption ONLY for explicit clicks or unedited
+    // Tab-populated protected previews. Once the user edits the text (or types/dictates
+    // on their own), it is ordinary user text and must never fail/clear on stale offer 409.
     const protectedAdoption =
       override?.protectedRecommendationAdoption ||
-      (!hasOverride ? pendingProtectedAdoptionRef.current : null) ||
+      (!hasOverride
+        ? resolveComposerProtectedAdoption({
+            linked: linkedRecommendationRef.current,
+            composerText: editorText,
+          })
+        : null) ||
       null;
-    pendingProtectedAdoptionRef.current = null;
     if (linkedRecommendationRef.current) {
       dismissedRecommendationRef.current = linkedRecommendationRef.current.key;
       linkedRecommendationRef.current = null;
@@ -8232,7 +8245,22 @@ function ChatConversationPanel({
     const overrideText =
       opts && typeof opts.overrideText === "string" ? opts.overrideText.trim() : "";
     const isOverride = Boolean(overrideText);
-    const editorText = isOverride ? overrideText : (composerRef.current?.getText() || "").trim();
+    const rawComposerText = isOverride ? "" : (composerRef.current?.getText() || "");
+    if (
+      !isOverride &&
+      shouldClearUnadoptedPreviewOnUnlink({
+        linked: linkedRecommendationRef.current,
+        composerText: rawComposerText,
+      })
+    ) {
+      linkedRecommendationRef.current = null;
+      protectedRecommendationDraftRef.current = false;
+      setSelectedRecommendation(null);
+      setProtectedOfferState(null);
+      composerRef.current?.clear?.();
+      return;
+    }
+    const editorText = isOverride ? overrideText : rawComposerText.trim();
     if (!isOverride && composerRef.current?.hasPendingRefs?.()) return;
     const editorRefKeys = isOverride ? [] : composerRef.current?.getRefKeys() || [];
     const refsSnapshot = editorRefKeys

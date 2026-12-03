@@ -108,6 +108,17 @@ export function shouldClearUnadoptedPreviewOnUnlink({ linked, composerText }) {
   return Boolean(linked?.clearOnRevoke && composerText === linked.text);
 }
 
+/**
+ * Return the protected recommendation adoption scope ONLY when the composer still
+ * holds an unedited Tab-populated protected preview. Once edited by the user (or
+ * typed/dictated independently), the text is ordinary user input with no stale
+ * recommendation scope attached.
+ */
+export function resolveComposerProtectedAdoption({ linked, composerText }) {
+  if (!shouldClearUnadoptedPreviewOnUnlink({ linked, composerText })) return null;
+  return linked?.adoption || null;
+}
+
 export function finishDictationBeforeRecommendationSend({
   dictationState,
   dictationLocked,

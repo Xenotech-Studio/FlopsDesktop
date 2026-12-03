@@ -76,6 +76,7 @@ export default function ProtectedReplyThread({
 
   return (
     <section aria-label="受保护的对话内容">
+      <p role="note">历史受保护续聊（仅只读展示，不进入后续普通对话上下文）</p>
       {state.messages.map(message => <p key={message.turn_id + message.role}>{message.text}</p>)}
     </section>
   );
