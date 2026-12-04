@@ -182,6 +182,7 @@ class DiagnosticJournal:
         self._abort = threading.Event()
         self._closed = False
         self._shutdown_failures = 0
+        self._reported_late_drop = False
         self._inflight = (None, 0)
         self._scope_key = secrets.token_bytes(32)
         self._queue_limit = 512
@@ -232,22 +233,32 @@ class DiagnosticJournal:
         with self._lock:
             if self._closed:
                 self._count_loss(scope, "shutdown_dropped", count)
+                if self._reported_late_drop:
+                    return
+                self._reported_late_drop = True
+            else:
+                self._enqueue(scope, write, args, count)
                 return
-            if len(self._queue) >= self._queue_limit:
-                self._count_loss(scope, "queue_dropped", count)
-                return
-            self._queue.append((scope, write, args, count))
-            if not self._writing:
-                self._writing = True
-                self._idle.clear()
-                try:
-                    threading.Thread(target=self._flush, daemon=True, name="coding-diagnostic-journal").start()
-                except RuntimeError:
-                    self._writing = False
-                    while self._queue:
-                        owner, _, _, n = self._queue.popleft()
-                        self._count_loss(owner, "write_failed", n)
-                    self._idle.set()
+        logging.getLogger(__name__).warning(
+            "Coding diagnostics dropped events after shutdown sealed the journal (first batch=%d)", count,
+        )
+
+    def _enqueue(self, scope, write, args, count):
+        if len(self._queue) >= self._queue_limit:
+            self._count_loss(scope, "queue_dropped", count)
+            return
+        self._queue.append((scope, write, args, count))
+        if not self._writing:
+            self._writing = True
+            self._idle.clear()
+            try:
+                threading.Thread(target=self._flush, daemon=True, name="coding-diagnostic-journal").start()
+            except RuntimeError:
+                self._writing = False
+                while self._queue:
+                    owner, _, _, n = self._queue.popleft()
+                    self._count_loss(owner, "write_failed", n)
+                self._idle.set()
 
     def _flush(self):
         while True:

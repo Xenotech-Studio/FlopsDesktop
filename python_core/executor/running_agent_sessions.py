@@ -191,7 +191,7 @@ class RunningAgentSessions:
                 if (startup_failed and result is None) or (rejected and fields.get("execution_status") is None
                                                            and not launch.process_creation_entered):
                     fields = {**fields, "execution_status": "failed"}
-                if background and agent == "codex" and fields.get("deduplicated") is True:
+                if background and fields.get("deduplicated") is True:
                     registry.discard_task_diagnostics(task_id, launch.id)
                 elif not background or (
                     (result is None or rejected) and registry.discard_task_diagnostics(task_id, launch.id)

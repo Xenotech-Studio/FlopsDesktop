@@ -1259,3 +1259,59 @@ def test_revoked_ping_train_cannot_extend_relay_release(tmp_path):
             server.shutdown()
             thread.join(timeout=2)
             journal.close()
+
+
+def test_runtime_stop_reports_late_closed_from_real_relay(tmp_path, monkeypatch, caplog):
+    from python_core.executor.coding_agents import CodingAgents
+    from python_core.shared.service import runtime_service
+
+    revoke = threading.Event()
+    finish_peer = threading.Event()
+
+    def handler(ws):
+        ws.recv(timeout=3)
+        ws.send(json.dumps({"type": "ready", "window": WINDOW}))
+        assert revoke.wait(3)
+        ws.send(json.dumps({"type": "error", "code": "revoked"}))
+        finish_peer.wait(3)  # No close frame during the diagnostic drain.
+
+    with serve(handler, "127.0.0.1", 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        session = SimpleNamespace(user_id="private-fixture-account", access_token="private-fixture-token",
+                                  device_id="fixture", server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
+        scope = (session.server_base_url, session.user_id)
+        runtime = runtime_service.RuntimeService.__new__(runtime_service.RuntimeService)
+        runtime.coding_agents = CodingAgents(lambda: [], lambda: session, diagnostics_dir=tmp_path)
+        journal = runtime.coding_agents.diagnostics
+        proxy = MemberProxy(lambda: session, port=0, diagnostics=journal)
+        runtime._member_proxy_lock = threading.Lock()
+        runtime._member_proxy = proxy
+        runtime._oauth = SimpleNamespace(cancel_active=lambda: None)
+        runtime._git_queries = SimpleNamespace(close=lambda: None)
+        runtime._stop_event = threading.Event()
+        runtime._wsl_keepalive_stop = threading.Event()
+        monkeypatch.setattr(runtime_service, "get_bg_task_registry", lambda: SimpleNamespace(shutdown=lambda **_: None))
+        monkeypatch.setattr(runtime_service, "get_terminal_manager", lambda: SimpleNamespace(shutdown=lambda: None))
+        try:
+            sock, reply = connect(proxy.port)
+            with sock:
+                assert b"200" in reply
+                revoke.set()
+                assert sock.recv(1) == b""
+            start = time.monotonic()
+            runtime.stop_executor_presence_loop()
+            assert time.monotonic() - start < .65
+            assert runtime._member_proxy is None
+            deadline = time.monotonic() + 2
+            while "dropped events after shutdown sealed the journal" not in caplog.text:
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            assert journal.health(scope=scope)["shutdown_dropped"] == 1
+            assert "private-fixture" not in caplog.text
+        finally:
+            revoke.set()
+            finish_peer.set()
+            proxy.close()
+            server.shutdown()
+            thread.join(timeout=2)

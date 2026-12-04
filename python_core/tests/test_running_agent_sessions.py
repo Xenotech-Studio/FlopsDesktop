@@ -520,8 +520,15 @@ def test_failed_background_start_logs_terminal_result_and_releases_reservation(f
     assert "sensitive" not in str(rows)
 
 
-def test_real_codex_replay_does_not_consume_pending_diagnostic_capacity(fixture, tmp_path):
+@pytest.mark.parametrize("agent", ("codex", "claude", "agy"))
+def test_real_replay_does_not_consume_pending_diagnostic_capacity(fixture, tmp_path, agent):
+    import time
+
+    from python_core.executor.agy_sessions import AgySessions
+    from python_core.executor.claude_sessions import ClaudeSessions
     from python_core.executor.codex_sessions import CodexSessions
+    from .test_agy_sessions import FakeAcp
+    from .test_claude_steering import FakeStream
     from .test_coding_agent_diagnostics import wait_journal
     from .test_codex_steering import FakeRPC
 
@@ -530,7 +537,12 @@ def test_real_codex_replay_does_not_consume_pending_diagnostic_capacity(fixture,
     scope = (owner.server_base_url, owner.user_id)
     service.coding_agents = CodingAgents(lambda: [], service.store.load, diagnostics_dir=tmp_path)
     journal = service.coding_agents.diagnostics
-    manager = CodexSessions("fake", registry, tmp_path / "codex", factory=FakeRPC, probe=lambda _: {}, idle_seconds=1000)
+    if agent == "codex":
+        manager = CodexSessions("fake", registry, tmp_path / agent, factory=FakeRPC, probe=lambda _: {}, idle_seconds=1000)
+    elif agent == "claude":
+        manager = ClaudeSessions("fake", registry, tmp_path / agent, factory=FakeStream, monitor=False, linger_seconds=0)
+    else:
+        manager = AgySessions("fake", registry, tmp_path / agent, env={}, factory=FakeAcp, settings_updater=lambda: None)
     original = []
 
     def run(args, *, task_id, **_):
@@ -539,26 +551,49 @@ def test_real_codex_replay_does_not_consume_pending_diagnostic_capacity(fixture,
         return manager.run({**args, "prompt": "fixture", "message_id": "replayed"},
                            {"user_id": owner.user_id}, task_id=task_id, cwd=str(tmp_path))
 
-    service.run_codex_agent = run
+    setattr(service, f"run_{agent}_agent", run)
     pending = journal.trace("task", "cursor", launch_id="1" * 32, scope=scope)
     registry.track_task_diagnostics("late-registration", "1" * 32, pending)
     try:
-        result = dispatch(service, "codex", "original", scope=scope, background=True)
+        result = dispatch(service, agent, "original", scope=scope, background=True)
         assert result["execution_status"] == "running", result
-        rpc = FakeRPC.instances[-1]
-        for i in range(260):
-            if i == 130:
-                rpc.finish()
-            replay = dispatch(service, "codex", f"replay-{i}", scope=scope, background=True)
+        if agent == "claude":
+            FakeStream.instances[-1].echo()
+        for i in range(520):
+            if i == 260:
+                if agent == "codex":
+                    FakeRPC.instances[-1].finish()
+                elif agent == "claude":
+                    FakeStream.instances[-1].result()
+                else:
+                    acp_owner = manager.owners["s1"]
+                    acp_owner.event("session/update", {"update": {
+                        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "fixture answer"},
+                    }})
+                    rpc = acp_owner.rpc
+                    next(iter(rpc.pending.values())).set_result({"result": {"stopReason": "end_turn"}})
+            replay = dispatch(service, agent, f"replay-{i}", scope=scope, background=True)
             assert replay["deduplicated"] is True
         assert list(registry._pending_task_diagnostics) == [("late-registration", "1" * 32)]
-        assert len([method for method, _ in rpc.calls if method == "turn/start"]) == 1
+        if agent == "codex":
+            assert sum(method == "turn/start" for method, _ in FakeRPC.instances[-1].calls) == 1
+        elif agent == "claude":
+            assert len(FakeStream.instances[-1].users()) == 1
+        else:
+            assert len(rpc.pending) == 1
         registry.register_managed(task_id="late-registration", pid=0, cancel=lambda: None, display_launch_id="1" * 32)
         registry.complete_managed("late-registration", {"agent_ok": True}, 0)
         wait_journal(journal, scope)
-        assert [(row["trace_id"], row["code"]) for row in journal.summary(scope=scope)] == [
-            (original[0], "succeeded"), ("1" * 32, "succeeded"),
-        ]
+        deadline = time.monotonic() + 2
+        while len(rows := journal.summary(scope=scope)) < 2:
+            assert time.monotonic() < deadline, rows
+            time.sleep(.01)
+        assert {row["trace_id"]: row["code"] for row in rows} == {
+            original[0]: "succeeded", "1" * 32: "succeeded",
+        }
     finally:
-        manager.close_idle()
+        if agent == "codex":
+            manager.close_idle()
+        elif agent == "claude":
+            manager.close()
         journal.close()
