@@ -1,7 +1,7 @@
 import { resetResumeInbox } from "./lib/conversationResumeInbox.js";
 import { createConversationRunState } from "./lib/conversationRunState.js";
 import SubscriptionUsageRing from "./components/SubscriptionUsageRing.jsx";
-import { reduceBackgroundTasks } from './flops-chat-ui/backgroundTasks.js';
+import { reduceInboxBackgroundTasks } from './lib/inboxBackgroundTasks.js';
 import { dispatcher, useShortcut, useShortcutHost } from './shortcuts/store.js';
 import { conversationCollapseMutation, isCommandBackquotePress, isCommandBackquoteRelease, isMac } from './shortcuts/core.mjs';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -1296,20 +1296,18 @@ function App() {
     const onInbox = (ev) => {
       if (!ev || typeof ev !== "object") return;
       dispatchInboxHistoryEvent(ev, account);
-      if (ev.type === "inbox_snapshot" && ev.running && typeof ev.running === "object") {
-        void runStateRef.current.inbox(ev);
+      if (ev.type === "inbox_snapshot") {
+        if (ev.running && typeof ev.running === "object") {
+          void runStateRef.current.inbox(ev);
+        }
         if (ev.unread && typeof ev.unread === "object") {
           setPanelUnreadById(
             Object.fromEntries(Object.entries(ev.unread).filter(([, v]) => v === true)),
           );
         }
-        if (ev.tasks && typeof ev.tasks === "object" && ev.cloud_tasks && typeof ev.cloud_tasks === "object") {
-          setPanelRunningTasksById(prev => reduceBackgroundTasks(prev, ev));
-        }
+        setPanelRunningTasksById(prev => reduceInboxBackgroundTasks(prev, ev));
       } else if (ev.type === "cloud_background") {
-        if (ev.cloud_tasks && typeof ev.cloud_tasks === "object") {
-          setPanelRunningTasksById(prev => reduceBackgroundTasks(prev, ev));
-        }
+        setPanelRunningTasksById(prev => reduceInboxBackgroundTasks(prev, ev));
       } else if (ev.type === "task_status" && ev.conversation_id != null) {
         // 后台任务级实时状态：running 加入会话运行集，exited/killed 移除。驱动 tab ⏳；
         // 同时派发 DOM 事件让本对话的 ComposerExecutorPill 立即刷新（推送驱动，替代快轮询）。
@@ -1317,7 +1315,7 @@ function App() {
         const tid = String(ev.task_id || "").trim();
         const status = String(ev.status || "").toLowerCase();
         if (id && tid) {
-          setPanelRunningTasksById(prev => reduceBackgroundTasks(prev, ev));
+          setPanelRunningTasksById(prev => reduceInboxBackgroundTasks(prev, ev));
         }
         try {
           window.dispatchEvent(
