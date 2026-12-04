@@ -1261,57 +1261,93 @@ def test_revoked_ping_train_cannot_extend_relay_release(tmp_path):
             journal.close()
 
 
-def test_runtime_stop_reports_late_closed_from_real_relay(tmp_path, monkeypatch, caplog):
-    from python_core.executor.coding_agents import CodingAgents
-    from python_core.shared.service import runtime_service
+@pytest.mark.parametrize("stall_upgrade", (False, True))
+def test_runtime_stop_immediate_process_exit_reports_or_persists_bridge_close(tmp_path, stall_upgrade):
+    import sqlite3
+    import subprocess
+    from contextlib import closing
 
-    revoke = threading.Event()
     finish_peer = threading.Event()
+    marker = tmp_path / "upgrade-started"
+
+    def process_request(ws, request):
+        if stall_upgrade:
+            marker.touch()
+            finish_peer.wait(5)
 
     def handler(ws):
+        if stall_upgrade:
+            return
         ws.recv(timeout=3)
         ws.send(json.dumps({"type": "ready", "window": WINDOW}))
-        assert revoke.wait(3)
+        ws.recv(timeout=3)
         ws.send(json.dumps({"type": "error", "code": "revoked"}))
-        finish_peer.wait(3)  # No close frame during the diagnostic drain.
+        finish_peer.wait(5)  # Leave the child in its real close-frame drain.
 
-    with serve(handler, "127.0.0.1", 0) as server:
+    script = r"""
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from python_core.executor.coding_agents import CodingAgents
+from python_core.executor.member_proxy import MemberProxy
+from python_core.shared.service import runtime_service
+from python_core.tests.test_member_proxy import connect
+
+directory = Path(sys.argv[1])
+session = SimpleNamespace(user_id="private-fixture-account", access_token="private-fixture-token",
+                          device_id="fixture", server_base_url="http://127.0.0.1:" + sys.argv[2])
+runtime = runtime_service.RuntimeService.__new__(runtime_service.RuntimeService)
+runtime.coding_agents = CodingAgents(lambda: [], lambda: session, diagnostics_dir=directory)
+proxy = MemberProxy(lambda: session, port=0, diagnostics=runtime.coding_agents.diagnostics)
+runtime._member_proxy_lock = threading.Lock()
+runtime._member_proxy = proxy
+runtime._oauth = SimpleNamespace(cancel_active=lambda: None)
+runtime._git_queries = SimpleNamespace(close=lambda: None)
+runtime._stop_event = threading.Event()
+runtime._wsl_keepalive_stop = threading.Event()
+runtime_service.get_bg_task_registry = lambda: SimpleNamespace(shutdown=lambda **_: None)
+runtime_service.get_terminal_manager = lambda: SimpleNamespace(shutdown=lambda: None)
+
+if sys.argv[3] == "True":
+    sock = socket.create_connection(("127.0.0.1", proxy.port), timeout=3)
+    sock.sendall(b"CONNECT private-fixture-target.test:443 HTTP/1.1\r\nHost: private-fixture-target.test:443\r\n\r\n")
+    deadline = time.monotonic() + 3
+    while not (directory / "upgrade-started").exists():
+        assert time.monotonic() < deadline
+        time.sleep(.01)
+else:
+    sock, reply = connect(proxy.port, "private-fixture-target.test")
+    assert b"200" in reply
+    sock.sendall(b"x")
+    assert sock.recv(1) == b""
+started = time.monotonic()
+runtime.stop_executor_presence_loop()
+assert time.monotonic() - started < 1
+assert runtime._member_proxy is None
+# Exit normally without waiting for any daemon threads.
+"""
+    with serve(handler, "127.0.0.1", 0, process_request=process_request) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        session = SimpleNamespace(user_id="private-fixture-account", access_token="private-fixture-token",
-                                  device_id="fixture", server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
-        scope = (session.server_base_url, session.user_id)
-        runtime = runtime_service.RuntimeService.__new__(runtime_service.RuntimeService)
-        runtime.coding_agents = CodingAgents(lambda: [], lambda: session, diagnostics_dir=tmp_path)
-        journal = runtime.coding_agents.diagnostics
-        proxy = MemberProxy(lambda: session, port=0, diagnostics=journal)
-        runtime._member_proxy_lock = threading.Lock()
-        runtime._member_proxy = proxy
-        runtime._oauth = SimpleNamespace(cancel_active=lambda: None)
-        runtime._git_queries = SimpleNamespace(close=lambda: None)
-        runtime._stop_event = threading.Event()
-        runtime._wsl_keepalive_stop = threading.Event()
-        monkeypatch.setattr(runtime_service, "get_bg_task_registry", lambda: SimpleNamespace(shutdown=lambda **_: None))
-        monkeypatch.setattr(runtime_service, "get_terminal_manager", lambda: SimpleNamespace(shutdown=lambda: None))
         try:
-            sock, reply = connect(proxy.port)
-            with sock:
-                assert b"200" in reply
-                revoke.set()
-                assert sock.recv(1) == b""
-            start = time.monotonic()
-            runtime.stop_executor_presence_loop()
-            assert time.monotonic() - start < .65
-            assert runtime._member_proxy is None
-            deadline = time.monotonic() + 2
-            while "dropped events after shutdown sealed the journal" not in caplog.text:
-                assert time.monotonic() < deadline
-                time.sleep(.01)
-            assert journal.health(scope=scope)["shutdown_dropped"] == 1
-            assert "private-fixture" not in caplog.text
+            result = subprocess.run(
+                [sys.executable, "-c", script, str(tmp_path), str(server.socket.getsockname()[1]), str(stall_upgrade)],
+                capture_output=True, text=True, timeout=10,
+            )
+            assert result.returncode == 0, result.stderr
+            assert "private-fixture" not in result.stderr
+            warning = "1 bridge connection(s) still finishing at shutdown deadline."
+            with closing(sqlite3.connect(tmp_path / "events.sqlite3")) as db:
+                codes = [row[0] for row in db.execute("SELECT code FROM events")]
+            if stall_upgrade:
+                assert warning in result.stderr and "closed" not in codes
+            else:
+                assert warning not in result.stderr
+                assert "revoked" in codes and "closed" in codes
         finally:
-            revoke.set()
             finish_peer.set()
-            proxy.close()
             server.shutdown()
             thread.join(timeout=2)

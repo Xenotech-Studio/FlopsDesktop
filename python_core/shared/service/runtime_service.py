@@ -10038,10 +10038,11 @@ class RuntimeService:
         self._git_queries.warmup()
 
     def stop_executor_presence_loop(self) -> None:
-        self.coding_agents.close()
+        bridges = self.coding_agents.close()
         with self._member_proxy_lock:
             if self._member_proxy is not None:
                 self._member_proxy.close()
+                bridges.append(self._member_proxy)
                 self._member_proxy = None
         self._oauth.cancel_active()
         self._stop_event.set()
@@ -10057,4 +10058,9 @@ class RuntimeService:
         except Exception:
             pass
         if self.coding_agents.diagnostics is not None:
+            deadline = time.monotonic() + 0.25
+            unfinished = sum(bridge.wait_for_shutdown(deadline) for bridge in bridges)
+            if unfinished:
+                print(f"[runtime] Coding diagnostics: {unfinished} bridge connection(s) still finishing at shutdown deadline.",
+                      file=sys.stderr, flush=True)
             self.coding_agents.diagnostics.close()

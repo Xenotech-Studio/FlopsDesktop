@@ -373,9 +373,11 @@ class CodingAgents:
                 self._terminal_agent = None
             with self._lock:
                 self._closed = True
-                for bridge in self._proxies.values():
+                bridges = list(self._proxies.values())
+                for bridge in bridges:
                     bridge.close()
                 self._proxies.clear()
+        return bridges
 
     def _legacy_display_mode(self, snapshot, eligibility, configured, url, conflicts):
         """Describe a known legacy route without changing how it is launched."""

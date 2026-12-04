@@ -248,6 +248,7 @@ class MemberProxy:
         self._observed_identity = None
         self._observations = {}
         self._clients = set()
+        self._clients_changed = threading.Condition(self._lock)
         self._open_business_tunnels = {}
         self._limit = threading.BoundedSemaphore(32)
         self._stop = threading.Event()
@@ -456,6 +457,12 @@ class MemberProxy:
             except OSError:
                 pass
             client.close()
+
+    def wait_for_shutdown(self, deadline):
+        """Return the number of handlers still finishing at the shutdown deadline."""
+        with self._clients_changed:
+            self._clients_changed.wait_for(lambda: not self._clients, timeout=max(0, deadline - time.monotonic()))
+            return len(self._clients)
 
     def _accept(self):
         while not self._stop.is_set():
@@ -823,8 +830,11 @@ class MemberProxy:
         finally:
             close_both()
             client.close()
-            with self._lock:
-                self._clients.discard(client)
-                self._open_business_tunnels.pop(client, None)
-            self._limit.release()
-            record(TerminalEvent.TUNNEL_CLOSED)
+            try:
+                record(TerminalEvent.TUNNEL_CLOSED)
+            finally:
+                with self._clients_changed:
+                    self._open_business_tunnels.pop(client, None)
+                    self._clients.discard(client)
+                    self._clients_changed.notify_all()
+                self._limit.release()
