@@ -124,7 +124,7 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
       </div></div>
         <button type="button" className="browser-tab-new" title="新建无痕标签" aria-label="新建无痕标签" onClick={() => void command('new')}><Plus size={15} /></button>
       </div>
-    </div><div className="cowriter-doc-close-slot cobrowser-actions"><button type="button" className="cowriter-doc-pane-close" title="收起浏览器工作区" aria-label="收起浏览器工作区" onClick={paneProps.onClosePane}><X size={16} /></button></div></div>
+    </div><div className="cowriter-doc-close-slot cobrowser-actions"><button type="button" className="cowriter-doc-pane-close" title="收起浏览器工作区" aria-label="收起浏览器工作区" onClick={() => {}}><X size={16} /></button></div></div>
     <div className="browser-addressbar cobrowser-addressbar">
       <button className="browser-nav-btn" aria-label="后退" disabled={!active?.canGoBack} onClick={() => void command('back')}><ArrowLeft size={16} /></button>
       <button className="browser-nav-btn" aria-label="前进" disabled={!active?.canGoForward} onClick={() => void command('forward')}><ArrowRight size={16} /></button>

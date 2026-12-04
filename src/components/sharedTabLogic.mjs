@@ -200,6 +200,41 @@ export function workspaceHasVisibleTabs({ legacyTabs, sharedTabs }) {
     || (Array.isArray(sharedTabs) && sharedTabs.length > 0);
 }
 
+/** Decide whether an explicit user tab-close operation emptied every visible
+ * representation in this conversation's browser workspace (shared v2 tabs,
+ * legacy windows, internal management tabs, and local private tabs), and
+ * should therefore close the browser modal.  Remote shared identities,
+ * device-neutral newtabs, and in-flight opens all keep the workspace open. */
+export function shouldCloseCobrowserPaneAfterTabClose({
+  remainingSharedTabs = [],
+  remainingLegacyTabs = [],
+  remainingInternalTabs = [],
+  hasPrivateTabs = false,
+  openingPage = false,
+} = {}) {
+  if (openingPage || hasPrivateTabs) return false;
+  if (workspaceHasVisibleTabs({ legacyTabs: remainingLegacyTabs, sharedTabs: remainingSharedTabs })) {
+    return false;
+  }
+  return !(Array.isArray(remainingInternalTabs) && remainingInternalTabs.length > 0);
+}
+
+/** Close the browser modal when the last private tab in this conversation is
+ * closed and no ordinary tabs remain.  Conversation switches must never close
+ * a workspace even if the previous conversation had private tabs. */
+export function shouldCloseCobrowserPaneAfterPrivateTabClose({
+  previousConversationId = "",
+  currentConversationId = "",
+  previousPrivateCount = 0,
+  currentPrivateCount = 0,
+  hasOrdinaryTabs = false,
+} = {}) {
+  const prevCid = String(previousConversationId || "");
+  const currCid = String(currentConversationId || "");
+  if (!prevCid || prevCid !== currCid) return false;
+  return Number(previousPrivateCount) > 0 && Number(currentPrivateCount) === 0 && !hasOrdinaryTabs;
+}
+
 /** The rail, not a device's live WebContentsView list, defines close fallback. */
 export function visibleCloseFallback(rail, closedId, closingIds = new Set()) {
   const list = Array.isArray(rail) ? rail : [];

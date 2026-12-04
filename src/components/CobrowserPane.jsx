@@ -29,7 +29,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, useViewportSurfacePresence, probeAnchor, probeSurfaceVisible } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, orderedSharedTabs, presentationSharedTabs, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
+import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, orderedSharedTabs, presentationSharedTabs, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, shouldCloseCobrowserPaneAfterPrivateTabClose, shouldCloseCobrowserPaneAfterTabClose, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
 import { CocoderPortIndicator, openPortForwardDialog } from "./CocoderPorts.jsx";
 
 let relayTimingSequence = 0;
@@ -205,6 +205,23 @@ const showDocSettledIds = new Set();
 export default function CobrowserPane(props) {
   const group = usePrivateGroup(props.conversationId, props.paneActive !== false, props.reflowSignal);
   const { state, command, hostRef } = group;
+  const ordinaryTabsPresentRef = useRef(false);
+  const prevPrivateRef = useRef({ cid: String(props.conversationId || ""), count: 0 });
+  useEffect(() => {
+    const cid = String(props.conversationId || "");
+    const count = state.tabs.length;
+    const prev = prevPrivateRef.current;
+    prevPrivateRef.current = { cid, count };
+    if (shouldCloseCobrowserPaneAfterPrivateTabClose({
+      previousConversationId: prev.cid,
+      currentConversationId: cid,
+      previousPrivateCount: prev.count,
+      currentPrivateCount: count,
+      hasOrdinaryTabs: ordinaryTabsPresentRef.current,
+    })) {
+      props.onClosePane?.();
+    }
+  }, [props.conversationId, props.onClosePane, state.tabs.length]);
   // The ordinary branch receives only a boolean/icon, never private IDs or URLs.
   const toggle = <PrivateGroupToggle available={state.tabs.length > 0} selected={state.selected} command={command} />;
   const onNavStateChange = useCallback(snapshot => {
@@ -216,6 +233,7 @@ export default function CobrowserPane(props) {
   return <div className="cobrowser-group-host" ref={hostRef}>
     <div className="cobrowser-ordinary-branch" style={{ display: state.selected ? 'none' : 'contents' }}>
       <OrdinaryCobrowserPane {...props} paneActive={props.paneActive !== false && !state.selected}
+        hasPrivateTabs={state.tabs.length > 0} ordinaryTabsPresentRef={ordinaryTabsPresentRef}
         privacySwitcher={toggle} onNavStateChange={onNavStateChange} />
     </div>
     {state.selected && <CobrowserPrivatePane group={group} paneProps={props} toggle={toggle} />}
@@ -224,6 +242,8 @@ export default function CobrowserPane(props) {
 
 function OrdinaryCobrowserPane({
   privacySwitcher = null,
+  hasPrivateTabs = false,
+  ordinaryTabsPresentRef = null,
   conversationId,
   layoutMode,
   onSelectLayoutMode,
@@ -325,10 +345,10 @@ function OrdinaryCobrowserPane({
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const cid = String(conversationId || "").trim();
-    if (!base || !tok || !cid) return [];
+    if (!base || !tok || !cid) return null;
     try {
       const res = await fetch(`${base}/api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(cid)}`, { headers: { Authorization: `Bearer ${tok}` } });
-      if (!res.ok) return [];
+      if (!res.ok) return null;
       const data = await res.json();
       const rows = Array.isArray(data?.shared_tabs) ? data.shared_tabs : [];
       const orderRevision = Number(data?.shared_order_revision || 0);
@@ -342,7 +362,7 @@ function OrdinaryCobrowserPane({
         setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
       }
       return rows;
-    } catch { return []; }
+    } catch { return null; }
   }, [session?.server_base_url, session?.access_token, conversationId]);
   useEffect(() => {
     void fetchSharedTabs();
@@ -1023,6 +1043,8 @@ function OrdinaryCobrowserPane({
    *  用 ref 读取最新值，回调本身不必因列表变化而重建。 */
   const allTabsRef = useRef([]);
   const sharedTabsRef = useRef([]);
+  const hasPrivateTabsRef = useRef(hasPrivateTabs);
+  hasPrivateTabsRef.current = hasPrivateTabs;
   const initialPageHandledRef = useRef(false);
   const openingPageRef = useRef(false);
   const [stateReadyFor, setStateReadyFor] = useState("");
@@ -1409,7 +1431,19 @@ function OrdinaryCobrowserPane({
     if (closing?.kind === "passwords") {
       void managementBridge?.passwordSurface?.({ action: "close" });
     }
-  }, [activeInternalTabId, managementBridge]);
+    const remainingLegacyTabs = allTabsRef.current.filter(
+      (t) => !closedTombstonesRef.current.has(t.globalId),
+    );
+    if (shouldCloseCobrowserPaneAfterTabClose({
+      remainingSharedTabs: sharedTabsRef.current.length ? sharedTabsRef.current : sharedTabs,
+      remainingLegacyTabs,
+      remainingInternalTabs: result.tabs,
+      hasPrivateTabs: hasPrivateTabsRef.current,
+      openingPage: openingPageRef.current,
+    })) {
+      onClosePane?.();
+    }
+  }, [activeInternalTabId, managementBridge, sharedTabs, onClosePane]);
 
   useEffect(() => {
     if (!managementBridge?.onOpenTab) return undefined;
@@ -1794,6 +1828,15 @@ function OrdinaryCobrowserPane({
   const presentedRailKeys = baseRailKeys;
   const railOrder = new Map(presentedRailKeys.map((key, index) => [key, index]));
   sharedTabsRef.current = presentedSharedTabs.filter((row) => !row.optimistic);
+  if (ordinaryTabsPresentRef) {
+    ordinaryTabsPresentRef.current = Boolean(
+      sharedTabsRef.current.length ||
+      sharedTabs.length ||
+      internalTabs.length ||
+      openingPageRef.current ||
+      allTabs.some((t) => !closedTombstonesRef.current.has(t.globalId)),
+    );
+  }
   // Keep the decision order identical to the rendered rail: v2 shared chips
   // and legacy chips share one stable key order. The entries are presentation
   // only; only an explicit shared selection mutates collaborative selection.
@@ -2213,9 +2256,16 @@ function OrdinaryCobrowserPane({
       });
       // Only confirmed user closes exit the mode. Live-state loss, GC and remote polling do not.
       // Include other executors/ghosts and concurrent opens when deciding whether this was the last tab.
-      if (closed.every(Boolean) && remaining?.length === 0 && !hasVisibleSharedTabs && !openingPageRef.current &&
-          !internalTabsRef.current.length &&
-          !allTabsRef.current.some((t) => !closing.has(t.globalId) && !closedTombstonesRef.current.has(t.globalId))) {
+      const remainingLocalLegacy = allTabsRef.current.filter(
+        (t) => !closing.has(t.globalId) && !closedTombstonesRef.current.has(t.globalId),
+      );
+      if (closed.every(Boolean) && shouldCloseCobrowserPaneAfterTabClose({
+        remainingSharedTabs: hasVisibleSharedTabs ? sharedTabs : [],
+        remainingLegacyTabs: [...(remaining || []), ...remainingLocalLegacy],
+        remainingInternalTabs: internalTabsRef.current,
+        hasPrivateTabs: hasPrivateTabsRef.current,
+        openingPage: openingPageRef.current,
+      })) {
         onClosePane?.();
       }
     },
@@ -2302,8 +2352,25 @@ function OrdinaryCobrowserPane({
         }
         if (presentProgress && !job.cancelled) setSharedDeleteJob({ total: job.total, completed: job.completed, cancelling: false });
       }
+      const deletedSharedIds = new Set(batches.flat().map((row) => row.shared_tab_id));
       setSharedChoice(null);
-      await fetchSharedTabs();
+      const refreshedSharedTabs = await fetchSharedTabs();
+      const remainingSharedTabs = Array.isArray(refreshedSharedTabs)
+        ? refreshedSharedTabs
+        : sharedTabsRef.current.filter((tab) => !deletedSharedIds.has(tab.shared_tab_id));
+      const remainingLegacyTabs = allTabsRef.current.filter(
+        (t) => !closedTombstonesRef.current.has(t.globalId),
+      );
+      if (!job.cancelled && shouldCloseCobrowserPaneAfterTabClose({
+        remainingSharedTabs,
+        remainingLegacyTabs,
+        remainingInternalTabs: internalTabsRef.current,
+        hasPrivateTabs: hasPrivateTabsRef.current,
+        openingPage: openingPageRef.current,
+      })) {
+        onClosePane?.();
+        return true;
+      }
       // Deleting the selected shared chip is the sole case that may move
       // focus.  The server moves the selection to the left-first shared
       // neighbour in the delete transaction itself, whoever deletes; writing
@@ -2317,6 +2384,8 @@ function OrdinaryCobrowserPane({
         updateSharedSelection(fallback.sharedTabId, Number(finalSelection?.revision || 0));
       } else if (!job.cancelled && !serverMovedSelection && fallback) {
         onTabClick(fallback);
+      } else if (!job.cancelled && !serverMovedSelection && !remainingSharedTabs.length && !remainingLegacyTabs.length && internalTabsRef.current.length) {
+        setActiveInternalTabId((prev) => prev || internalTabsRef.current[0]?.id || null);
       }
       return !job.cancelled;
     } catch (error) {
@@ -2328,7 +2397,7 @@ function OrdinaryCobrowserPane({
         if (presentProgress) setSharedDeleteJob(null);
       }
     }
-  }, [session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs, sharedSelection.shared_tab_id, visibleRail, updateSharedSelection, onTabClick]);
+  }, [session?.server_base_url, session?.access_token, conversationId, fetchSharedTabs, sharedSelection.shared_tab_id, visibleRail, updateSharedSelection, onTabClick, onClosePane]);
 
   const requestSharedTabClose = useCallback((rows) => {
     const targets = (rows || []).filter(Boolean);
@@ -4208,7 +4277,7 @@ function OrdinaryCobrowserPane({
           <button
             type="button"
             className="cowriter-doc-pane-close"
-            onClick={onClosePane}
+            onClick={() => {}}
             title="收起浏览器工作区（恢复单列聊天）"
             aria-label="收起浏览器工作区"
           >
