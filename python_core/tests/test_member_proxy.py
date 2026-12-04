@@ -484,9 +484,9 @@ def test_diagnostics_distinguish_account_read_failure_from_probe_and_business_re
         sock, reply = connect(proxy.port)
         sock.close()
         assert b"502" in reply and b"account_status_failed" in reply
-        assert [row["code"] for row in journal.summary()] == ["account_status_failed"]
+        assert [row["code"] for row in journal.summary()] == ["connect_started", "account_status_failed"]
         assert proxy.verify_egress("claude", fresh=True)["reason"] == "account_status_failed"
-        assert len(journal.summary()) == 1 and not seen
+        assert len(journal.summary()) == 2 and not seen
         assert [event["result"] for event in await_probe_rows(journal, 1)] == ["account_status_failed"]
         failed[0] = False
         sock, reply = connect(proxy.port)
@@ -495,9 +495,10 @@ def test_diagnostics_distinguish_account_read_failure_from_probe_and_business_re
             sock.sendall(b"synthetic terminal bytes")
             assert sock.recv(64) == b"synthetic terminal bytes"
         rows = journal.summary()
-        assert [row["code"] for row in rows[:2]] == ["account_status_failed", "connect_ready"]
-        assert rows[0]["trace_id"] != rows[1]["trace_id"]
-        assert seen[0]["attempt_id"] == rows[1]["trace_id"]
+        business = [row for row in rows if row["attempt_id"] == seen[0]["attempt_id"]]
+        assert [row["code"] for row in business[:4]] == ["connect_started", "connected", "sent", "connect_ready"]
+        assert rows[0]["attempt_id"] != business[0]["attempt_id"]
+        assert all(row["task_attribution"] == row["reconnect"] == "unknown" for row in business)
         assert "synthetic" not in json.dumps(rows)
     finally:
         proxy.close()
@@ -1096,3 +1097,44 @@ else:
         assert native.read_bytes() == b'{"unrelated":true}'
     finally:
         service.close()
+
+
+def test_relay_close_code_and_next_attempt_without_claiming_reconnect(tmp_path):
+    from python_core.executor.coding_agent_diagnostics import DiagnosticJournal
+
+    attempts = []
+    close = threading.Event()
+
+    def handler(ws):
+        attempts.append(json.loads(ws.recv(timeout=3))["attempt_id"])
+        ws.send(json.dumps({"type": "ready", "window": WINDOW}))
+        assert close.wait(3)
+        ws.close(code=1011, reason="sensitive-fixture-close-reason")
+
+    with serve(handler, "127.0.0.1", 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        journal = DiagnosticJournal(tmp_path / "diagnostics")
+        session = SimpleNamespace(user_id="fixture-user", access_token="fixture-token", device_id="fixture-device",
+                                  server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
+        proxy = MemberProxy(lambda: session, port=0, diagnostics=journal)
+        try:
+            for _ in range(2):
+                close.clear()
+                sock, reply = connect(proxy.port, "sensitive-fixture-target.test")
+                with sock:
+                    assert b"200" in reply
+                    close.set()
+                    assert sock.recv(1) == b""
+            rows = journal.summary()
+            assert len(set(attempts)) == 2
+            for attempt in attempts:
+                [event] = [row for row in rows if row["attempt_id"] == attempt and row["code"] == "wss_close"]
+                assert event["stage"] == "tunnel_relay" and event["close_code"] == 1011
+                assert event["reconnect"] == event["task_attribution"] == "unknown"
+            assert "sensitive-fixture" not in json.dumps(rows) and "fixture-token" not in json.dumps(rows)
+        finally:
+            close.set()
+            proxy.close()
+            server.shutdown()
+            thread.join(timeout=2)

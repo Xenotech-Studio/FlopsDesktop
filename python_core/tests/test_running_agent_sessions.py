@@ -451,3 +451,36 @@ def test_native_submission_without_confirmed_turn_does_not_offer_unsafe_stop(fix
         finally:
             release.set()
         assert future.result(5)["delivery"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("agent", ("claude", "codex", "cursor", "agy"))
+def test_task_diagnostic_uses_launch_identity_and_async_terminal_evidence(fixture, tmp_path, agent):
+    import json
+
+    service, registry, state = fixture
+    service.coding_agents = CodingAgents(lambda: [], service.store.load, diagnostics_dir=tmp_path / "diagnostics")
+    owner = state[0]
+    scope = (owner.server_base_url, owner.user_id)
+    launch_ids = []
+
+    def launch(args, **_):
+        launch_ids.append(current_launch().id)
+        if args["background"]:
+            return {"ok": True, "execution_status": "running"}
+        return {"execution_status": "completed", "exit_code": 0, "stdout": "private-task-output"}
+
+    setattr(service, f"run_{agent}_agent", launch)
+    dispatch(service, agent, "private-sync", scope=scope)
+    dispatch(service, agent, "private-async", scope=scope, background=True)
+    journal = service.coding_agents.diagnostics
+    assert [row["code"] for row in journal.summary()] == ["succeeded"]
+    # Controllers can register a background receipt from a worker with no launch ContextVar.
+    assert current_launch() is None
+    registry.register_managed(task_id="private-async", pid=0, cancel=lambda: None,
+                              display_launch_id=launch_ids[1], extra={"subagent_kind": agent})
+    registry.complete_managed("private-async", {"execution_status": "unknown", "stdout": "private-task-output"}, 1)
+    rows = journal.summary()
+    assert [(row["trace_id"], row["agent"], row["code"]) for row in rows] == [
+        (launch_ids[0], agent, "succeeded"), (launch_ids[1], agent, "unknown"),
+    ]
+    assert "private-" not in json.dumps(rows)

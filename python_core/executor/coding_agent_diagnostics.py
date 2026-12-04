@@ -1,4 +1,4 @@
-"""Bounded Core diagnostics for one managed coding-agent terminal attempt."""
+"""Bounded Core diagnostics for agent terminals, tasks, and member tunnels."""
 
 import threading
 import time
@@ -31,6 +31,21 @@ class TerminalEvent(Enum):
     PRECHECK_ACCOUNT_UNAVAILABLE = ("precheck", "account_status_failed")
     TUNNEL_ACCOUNT_UNAVAILABLE = ("tunnel", "account_status_failed")
     TUNNEL_RELAY_UNAVAILABLE = ("tunnel", "relay_connect_failed")
+    TUNNEL_CONNECT_STARTED = ("tunnel", "connect_started")
+    TUNNEL_WSS_CONNECTED = ("tunnel_wss", "connected")
+    TUNNEL_HELLO_SENT = ("tunnel_hello", "sent")
+    TUNNEL_WSS_FAILED = ("tunnel_wss", "failed")
+    TUNNEL_HELLO_FAILED = ("tunnel_hello", "failed")
+    TUNNEL_LOCAL_CLOSED = ("tunnel_relay", "client_eof")
+    TUNNEL_LOCAL_IO_ERROR = ("tunnel_relay", "client_io_error")
+    TUNNEL_REMOTE_CLOSED = ("tunnel_relay", "wss_close")
+    TUNNEL_REMOTE_IO_ERROR = ("tunnel_relay", "wss_io_error")
+    TUNNEL_RELAY_PROTOCOL_ERROR = ("tunnel_relay", "protocol_error")
+    TUNNEL_SESSION_CHANGED = ("tunnel_relay", "session_changed")
+    TASK_SUCCEEDED = ("task", "succeeded")
+    TASK_FAILED = ("task", "failed")
+    TASK_INTERRUPTED = ("task", "interrupted")
+    TASK_UNKNOWN = ("task", "unknown")
     TUNNEL_READY = ("tunnel", "connect_ready")
     TUNNEL_CLOSED = ("tunnel", "closed")
     TUNNEL_CONNECT_FAILED = ("tunnel", "connect_failed")
@@ -78,14 +93,17 @@ class TerminalDiagnostics:
         self._publish = publish
         self.trace_id = trace_id
 
-    def record(self, event: TerminalEvent, *, exit_code: int | None = None) -> None:
+    def record(self, event: TerminalEvent, *, exit_code: int | None = None, close_code: int | None = None) -> None:
         if type(event) is not TerminalEvent:
             raise TypeError("Expected a fixed terminal diagnostic event")
         if exit_code is not None and (
-            event is not TerminalEvent.EXITED or type(exit_code) is not int
+            (event is not TerminalEvent.EXITED and event.value[0] != "task") or type(exit_code) is not int
             or not -(2**31) <= exit_code <= 2**32 - 1
         ):
             raise ValueError("Invalid process exit status")
+        if close_code is not None and (event is not TerminalEvent.TUNNEL_REMOTE_CLOSED
+                                       or type(close_code) is not int or not 1000 <= close_code <= 4999):
+            raise ValueError("Invalid WebSocket close code")
         stage, code = event.value
         with self._lock:
             self._sequence += 1
@@ -97,7 +115,26 @@ class TerminalDiagnostics:
             bucket = {"tunnel": self._tunnel, "exit": self._exit}.get(stage, self._startup)
             bucket.append(entry)
             if self._publish is not None:
-                self._publish(entry)
+                self._publish(entry, close_code)
+
+    def record_task_result(self, fields, *, interrupted=False):
+        status = fields.get("execution_status")
+        if interrupted:
+            status = "interrupted"
+        elif status is None and fields.get("agent_ok") is True:
+            status = "completed"
+        elif status is None and fields.get("agent_ok") is False:
+            status = "failed"
+        exit_code = fields.get("exit_code")
+        event = {
+            "completed": TerminalEvent.TASK_SUCCEEDED,
+            "succeeded": TerminalEvent.TASK_SUCCEEDED,
+            "failed": TerminalEvent.TASK_FAILED,
+            "interrupted": TerminalEvent.TASK_INTERRUPTED,
+        }.get(status if isinstance(status, str) else None, TerminalEvent.TASK_UNKNOWN)
+        if type(exit_code) is not int or not -(2**31) <= exit_code <= 2**32 - 1:
+            exit_code = None
+        self.record(event, exit_code=exit_code)
 
     def snapshot(self) -> tuple[DiagnosticEvent, ...]:
         with self._lock:
@@ -108,7 +145,7 @@ class TerminalDiagnostics:
 _CODES = frozenset(event.value for event in TerminalEvent)
 _AGENTS = frozenset(("agy", "claude", "codex", "cursor"))
 _RELAY_PROBE_RESULTS = frozenset(code for stage, code in _CODES if stage == "tunnel") - {
-    "connect_ready", "closed",
+    "connect_started", "connect_ready", "closed",
 } | {"ready", "probe_timeout"}
 _TLS_PROBE_RESULTS = frozenset({
     "passed", "tls_certificate_failed", "tls_eof", "tls_timeout", "tls_io_failed",
@@ -136,23 +173,30 @@ class DiagnosticJournal:
         self._probe_batches = deque()
         self._probe_writer_running = False
 
-    def trace(self, kind, agent=None):
+    def trace(self, kind, agent=None, *, launch_id=None):
         if (kind == "terminal" and agent not in _AGENTS) or (kind == "tunnel" and agent is not None):
             raise ValueError("invalid diagnostic scope")
-        if kind not in ("terminal", "tunnel"):
+        if kind not in ("terminal", "tunnel", "task") or (kind == "task" and agent not in _AGENTS):
             raise ValueError("invalid diagnostic scope")
-        trace_id = secrets.token_hex(16 if kind == "tunnel" else 8)
-        return TerminalDiagnostics(lambda event: self._append(kind, agent, trace_id, event), trace_id=trace_id)
+        if kind == "task":
+            if not isinstance(launch_id, str) or not re.fullmatch(r"[0-9a-f]{32}", launch_id):
+                raise ValueError("invalid launch diagnostic identifier")
+            trace_id = launch_id
+        else:
+            trace_id = secrets.token_hex(16 if kind == "tunnel" else 8)
+        return TerminalDiagnostics(lambda event, close_code: self._append(kind, agent, trace_id, event, close_code), trace_id=trace_id)
 
-    def _append(self, kind, agent, trace_id, event):
+    def _append(self, kind, agent, trace_id, event, close_code):
         try:
             self._directory.mkdir(mode=0o700, exist_ok=True)
             with closing(sqlite3.connect(self._file, timeout=0.05)) as db, db:
                 db.execute("""CREATE TABLE IF NOT EXISTS events (
                     kind TEXT, agent TEXT, trace_id TEXT, timestamp_ms INTEGER, elapsed_ms INTEGER,
-                    sequence INTEGER, stage TEXT, code TEXT, exit_code INTEGER)""")
-                db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                           (kind, agent, trace_id, *asdict(event).values()))
+                    sequence INTEGER, stage TEXT, code TEXT, exit_code INTEGER, close_code INTEGER)""")
+                if "close_code" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
+                    db.execute("ALTER TABLE events ADD COLUMN close_code INTEGER")
+                db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (kind, agent, trace_id, *asdict(event).values(), close_code))
                 db.execute("""DELETE FROM events WHERE kind = ? AND rowid < COALESCE(
                     (SELECT rowid FROM events WHERE kind = ? ORDER BY rowid DESC LIMIT 1 OFFSET ?), 0)""",
                            (kind, kind, 255 if kind == "terminal" else 511))
@@ -215,24 +259,34 @@ class DiagnosticJournal:
             return []
         try:
             with closing(sqlite3.connect(self._file.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
-                rows = db.execute("""SELECT kind, agent, trace_id, timestamp_ms, elapsed_ms, sequence, stage, code,
-                    exit_code FROM events WHERE rowid IN (
+                close_field = "close_code" if "close_code" in {
+                    row[1] for row in db.execute("PRAGMA table_info(events)")
+                } else "NULL"
+                rows = db.execute(f"""SELECT kind, agent, trace_id, timestamp_ms, elapsed_ms, sequence, stage, code,
+                    exit_code, {close_field} FROM events WHERE rowid IN (
                     SELECT rowid FROM (SELECT rowid FROM events WHERE kind = 'terminal' ORDER BY rowid DESC LIMIT 64)
+                    UNION ALL
+                    SELECT rowid FROM (SELECT rowid FROM events WHERE kind = 'task' ORDER BY rowid DESC LIMIT 64)
                     UNION ALL
                     SELECT rowid FROM (SELECT rowid FROM events WHERE kind = 'tunnel' ORDER BY rowid DESC LIMIT 128)
                     ) ORDER BY rowid""").fetchall()
         except (OSError, sqlite3.Error):
             return []
         results = []
-        for kind, agent, trace_id, stamp, elapsed, sequence, stage, code, exit_code in rows:
-            id_pattern = r"[0-9a-f]{32}" if kind == "tunnel" else r"[0-9a-f]{16}"
-            if ((kind, agent) not in {("terminal", name) for name in _AGENTS} | {("tunnel", None)}
+        for kind, agent, trace_id, stamp, elapsed, sequence, stage, code, exit_code, close_code in rows:
+            id_pattern = r"[0-9a-f]{32}" if kind in ("tunnel", "task") else r"[0-9a-f]{16}"
+            if ((kind, agent) not in {(scope, name) for name in _AGENTS for scope in ("terminal", "task")} | {("tunnel", None)}
                     or not isinstance(trace_id, str) or not re.fullmatch(id_pattern, trace_id)
-                    or (stage, code) not in _CODES or (kind == "tunnel") != (stage == "tunnel")
+                    or (stage, code) not in _CODES or (kind == "tunnel") != stage.startswith("tunnel")
+                    or (kind == "task") != (stage == "task")
                     or any(type(value) is not int or value < 0 for value in (stamp, elapsed, sequence))
-                    or (exit_code is not None and (code != "process_exit" or type(exit_code) is not int
+                    or (exit_code is not None and ((code != "process_exit" and kind != "task") or type(exit_code) is not int
                                                   or not -(2**31) <= exit_code <= 2**32 - 1))):
                 continue
-            results.append({"kind": kind, "agent": agent, "trace_id": trace_id,
+            if close_code is not None and (code != "wss_close" or type(close_code) is not int or not 1000 <= close_code <= 4999):
+                continue
+            details = ({"attempt_id": trace_id, "task_attribution": "unknown", "reconnect": "unknown",
+                        "close_code": close_code} if kind == "tunnel" else {})
+            results.append({**details, "kind": kind, "agent": agent, "trace_id": trace_id,
                             **asdict(DiagnosticEvent(stamp, elapsed, sequence, stage, code, exit_code))})
         return results

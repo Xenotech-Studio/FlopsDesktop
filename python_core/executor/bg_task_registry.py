@@ -294,6 +294,7 @@ class BgTaskRegistry:
         self._lock = threading.Lock()
         self._pending_conv_keys: Dict[str, tuple[float, str]] = {}
         self._tasks: Dict[str, Dict[str, Any]] = {}
+        self._pending_task_diagnostics = {}
         # 外部注入：在 WS 已建立时，bg_task_registry 通过它把 task_finished 发给 server
         self._async_event_sender: Optional[Callable[[Dict[str, Any]], None]] = None
         # 外部注入（runtime_service 提供）：把 K_user-包裹的 k_conv_blob / k_agent_blob 现场
@@ -931,6 +932,9 @@ class BgTaskRegistry:
             if pending is not None and pending[0] > time.monotonic():
                 record["_k_conv_escrow"] = pending[1]
             record["_display_launch_id"] = display_launch_id
+            diagnostics = self._pending_task_diagnostics.pop((tid, display_launch_id), None)
+            if diagnostics is not None:
+                record["_task_diagnostics"] = diagnostics
             self._tasks[tid] = record
 
         if managed_cancel is None:
@@ -956,6 +960,13 @@ class BgTaskRegistry:
             "cwd": cwd,
             "started_at": started_at,
         }
+
+    def track_task_diagnostics(self, task_id, launch_id, diagnostics):
+        with self._lock:
+            pending = self._pending_task_diagnostics
+            if len(pending) >= 512:
+                pending.pop(next(iter(pending)))
+            pending[(task_id, launch_id)] = diagnostics
 
     def register_managed(self, *, task_id: str, pid: int, cancel: Callable[[], Any], **kwargs: Any) -> Dict[str, Any]:
         """A native Codex turn has logical completion independent of process exit."""
@@ -1121,6 +1132,9 @@ class BgTaskRegistry:
                 "terminal_error": {"code": "user_interrupted", "message": "Subagent interrupted by user.",
                                    "source": "executor"},
             })
+        diagnostics = r.pop("_task_diagnostics", None)
+        if diagnostics is not None:
+            diagnostics.record_task_result(r, interrupted=r.get("status") == "killed")
         if ev is not None:
             ev.set()
         # 尝试发送；发送失败时记录留在表里（_finished_emitted 未置），下次重连 _reemit_pending_finished 重发。

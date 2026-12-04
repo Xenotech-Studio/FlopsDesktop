@@ -7,6 +7,8 @@ from time import time
 from typing import Callable
 from uuid import uuid4
 
+from .coding_agent_diagnostics import TerminalDiagnostics
+
 dispatch_scope = ContextVar("running_agent_dispatch_scope", default=None)
 _current = ContextVar("running_agent_launch", default=None)
 
@@ -94,6 +96,7 @@ class Launch:
     process_creation_entered: bool = False
     interrupt_failure: str = ""
     detached: bool = False
+    diagnostics: TerminalDiagnostics | None = None
     lock: Lock = field(default_factory=Lock)
 
     def running(self, session_id="", *, is_active=None, awaiting_start=None, stop=None):
@@ -139,14 +142,20 @@ class Launch:
 class RunningAgentSessions:
     """Track dispatches until their caller returns or their managed work ends."""
 
-    def __init__(self):
+    def __init__(self, diagnostics=None):
         self._lock = Lock()
         self._launches = {}
+        self._diagnostics = diagnostics
 
     def run(self, registry, scope, agent, task_id, background, invoke, on_startup_cancel=None):
         if scope is None:
             return invoke()
         launch = Launch(scope, agent, task_id, background)
+        if self._diagnostics is not None:
+            launch.diagnostics = self._diagnostics.trace("task", agent, launch_id=launch.id)
+            if background:
+                registry.track_task_diagnostics(task_id, launch.id, launch.diagnostics)
+        result = None
         with self._lock:
             self._launches[launch.id] = launch
         token = _current.set(launch)
@@ -167,9 +176,16 @@ class RunningAgentSessions:
         except StartupInterrupted:
             if on_startup_cancel is None:
                 raise
-            return on_startup_cancel()
+            result = on_startup_cancel()
+            return result
         finally:
             _current.reset(token)
+            fields = result if isinstance(result, dict) else {}
+            delivery = fields.get("delivery")
+            if launch.diagnostics is not None and (
+                not background or (isinstance(delivery, dict) and delivery.get("status") == "not_delivered")
+            ):
+                launch.diagnostics.record_task_result(fields)
             with self._lock:
                 task = self._background(registry, launch)
                 if task or (launch.is_active is not None and launch.is_active()):

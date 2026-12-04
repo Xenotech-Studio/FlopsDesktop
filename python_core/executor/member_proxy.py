@@ -483,6 +483,12 @@ class MemberProxy:
         connect_failure = TerminalEvent.TUNNEL_CONNECT_FAILED
         route_started = time.monotonic()
         host = None
+        handshake_stage = None
+
+        def record(event, *, close_code=None):
+            if trace is not None:
+                trace.record(event, close_code=close_code)
+
         def send_json(value):
             with send_lock:
                 ws.send(json.dumps(value, separators=(",", ":")))
@@ -539,6 +545,7 @@ class MemberProxy:
                 return
             if not internal_probe and self._diagnostics is not None:
                 trace = self._diagnostics.trace("tunnel")
+                record(TerminalEvent.TUNNEL_CONNECT_STARTED)
             connect_failure = TerminalEvent.TUNNEL_ACCOUNT_UNAVAILABLE
             session = self._session_loader()
             if session is None or not session.access_token:
@@ -561,11 +568,14 @@ class MemberProxy:
             if self._direct_relay or parsed_url.hostname in ("localhost", "127.0.0.1", "::1"):
                 from ..portfwd.manager import _direct_socket
                 options["socket"] = _direct_socket(parsed_url.scheme, parsed_url.hostname, parsed_url.port)
+            handshake_stage = TerminalEvent.TUNNEL_WSS_FAILED
             ws = websocket.create_connection(url, **options)
             if _client_gone(client):
                 return
             if ws.getstatus() != 101:
                 raise ProxyError("relay upgrade rejected")
+            record(TerminalEvent.TUNNEL_WSS_CONNECTED)
+            handshake_stage = TerminalEvent.TUNNEL_HELLO_FAILED
             # websocket-client otherwise allocates an unbounded peer-supplied
             # frame before returning it. Reject fragmentation and large frames.
             frame_buffer = ws.frame_buffer
@@ -589,6 +599,7 @@ class MemberProxy:
                 if len(attempts) == 1 and re.fullmatch(rb"[0-9a-f]{32}", attempts[0]):
                     hello["attempt_id"] = attempts[0].decode("ascii")
             ws.send(json.dumps(hello, separators=(",", ":")))
+            record(TerminalEvent.TUNNEL_HELLO_SENT)
             message = _wait_relay_ready(client, ws)
             if message is None:
                 return
@@ -632,6 +643,8 @@ class MemberProxy:
                             amount = min(CHUNK, credit[0])
                         data = client.recv(amount)
                         if not data:
+                            if not done.is_set():
+                                record(TerminalEvent.TUNNEL_LOCAL_CLOSED)
                             break
                         with condition:
                             with send_lock:
@@ -639,12 +652,14 @@ class MemberProxy:
                                     ws.send_binary(b"\x01\x00\x00\x00\x01" + data)
                                 except (OSError, websocket.WebSocketException):
                                     if not done.is_set():
+                                        record(TerminalEvent.TUNNEL_REMOTE_IO_ERROR)
                                         observe_tunnel("tunnel_disconnected", host)
                                     break
                             credit[0] -= len(data)
                             outstanding[0] += len(data)
                 except Exception:
-                    pass
+                    if not done.is_set():
+                        record(TerminalEvent.TUNNEL_LOCAL_IO_ERROR)
                 finally:
                     close_both()
             def watch_session():
@@ -655,6 +670,8 @@ class MemberProxy:
                             break
                     except Exception:
                         break
+                if not done.is_set():
+                    record(TerminalEvent.TUNNEL_SESSION_CHANGED)
                 close_both()
             threading.Thread(target=upstream, daemon=True, name="member-proxy-upstream").start()
             threading.Thread(target=watch_session, daemon=True, name="member-proxy-session").start()
@@ -663,32 +680,58 @@ class MemberProxy:
                     opcode, frame = ws.recv_data()
                 except Exception:
                     if not done.is_set():
+                        record(TerminalEvent.TUNNEL_REMOTE_IO_ERROR)
                         observe_tunnel("tunnel_disconnected", host)
                     break
                 if opcode == websocket.ABNF.OPCODE_CLOSE:
+                    if not done.is_set():
+                        code = int.from_bytes(frame[:2], "big") if isinstance(frame, bytes) and len(frame) >= 2 else None
+                        record(TerminalEvent.TUNNEL_REMOTE_CLOSED,
+                               close_code=code if code is not None and 1000 <= code <= 4999 else None)
                     if not done.is_set() and frame[:2] != b"\x03\xe8":
                         observe_tunnel("tunnel_disconnected", host)
                     break
                 if opcode == websocket.ABNF.OPCODE_TEXT:
-                    frame = frame.decode("utf-8")
+                    try:
+                        frame = frame.decode("utf-8")
+                    except UnicodeError:
+                        record(TerminalEvent.TUNNEL_RELAY_PROTOCOL_ERROR)
+                        break
                 if isinstance(frame, bytes):
                     if len(frame) < 6 or len(frame) > CHUNK + 5 or frame[:5] != b"\x01\x00\x00\x00\x01":
+                        record(TerminalEvent.TUNNEL_RELAY_PROTOCOL_ERROR)
                         break
                     data = frame[5:]
                     received_credit[0] -= len(data)
                     if received_credit[0] < 0:
+                        record(TerminalEvent.TUNNEL_RELAY_PROTOCOL_ERROR)
                         break
-                    client.sendall(data)
-                    send_json({"type": "credit", "bytes": len(data)})
+                    try:
+                        client.sendall(data)
+                    except OSError:
+                        if not done.is_set():
+                            record(TerminalEvent.TUNNEL_LOCAL_IO_ERROR)
+                        raise
+                    try:
+                        send_json({"type": "credit", "bytes": len(data)})
+                    except (OSError, websocket.WebSocketException):
+                        if not done.is_set():
+                            record(TerminalEvent.TUNNEL_REMOTE_IO_ERROR)
+                        raise
                     received_credit[0] += len(data)
                 elif isinstance(frame, str):
-                    msg = json.loads(frame)
+                    try:
+                        msg = json.loads(frame)
+                    except ValueError:
+                        record(TerminalEvent.TUNNEL_RELAY_PROTOCOL_ERROR)
+                        break
                     if isinstance(msg, dict) and msg.get("type") == "error":
                         code = msg.get("code")
                         reason = code if isinstance(code, str) and code in TUNNEL_ERRORS else "tunnel_disconnected"
                         observe_tunnel(reason, host)
                         break
                     if not isinstance(msg, dict) or msg.get("type") != "credit":
+                        record(TerminalEvent.TUNNEL_RELAY_PROTOCOL_ERROR)
                         break
                     amount = msg.get("bytes")
                     with condition:
@@ -701,6 +744,8 @@ class MemberProxy:
                     break
         except Exception:
             if not success:
+                if handshake_stage is not None:
+                    record(handshake_stage)
                 if identity is not None and not self._stop.is_set() and not _client_gone(client):
                     observe_tunnel(connect_failure.value[1], host)
                 elif trace is not None and identity is None:

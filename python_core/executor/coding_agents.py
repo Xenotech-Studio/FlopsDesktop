@@ -117,7 +117,6 @@ class CodingAgents:
         self._session_snapshot = session_snapshot
         self.install_profile_current = lambda: True
         self.settings = AgentProxySettings()
-        self.running_sessions = RunningAgentSessions()
         self._agy_member_proxy = agy_member_proxy
         self._agy_login = None
         self._agy_login_bridge = None
@@ -133,6 +132,7 @@ class CodingAgents:
         self._jobs = {}
         self._proxies = {}
         self.diagnostics = DiagnosticJournal(diagnostics_dir) if diagnostics_dir is not None else None
+        self.running_sessions = RunningAgentSessions(self.diagnostics)
         self._diagnostic_lock = threading.Lock()
         self._version_cache = {}
         self._closed = False
@@ -584,7 +584,8 @@ class CodingAgents:
         if pinned_session() is None:
             raise AgentConfigError("session_changed", "Core login changed before installation.")
         try:
-            listener = MemberProxy(pinned_session, port=0, status_loader=member_status, direct_relay=True)
+            listener = MemberProxy(pinned_session, port=0, status_loader=member_status, direct_relay=True,
+                                   diagnostics=self.diagnostics)
         except ProxyError:
             raise AgentConfigError("bridge_unavailable", "Could not start the installer bridge.") from None
         try:

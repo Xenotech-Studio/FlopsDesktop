@@ -84,8 +84,8 @@ def test_summary_drops_non_schema_values(tmp_path):
     journal.trace("terminal", "codex").record(TerminalEvent.START)
     marker = "https://fixture.invalid/192.0.2.1?token=synthetic"
     with closing(sqlite3.connect(journal._file)) as db, db:
-        db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                   ("terminal", "codex", "0123456789abcdef", 1, 1, 1, "launch", marker, None))
+        db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   ("terminal", "codex", "0123456789abcdef", 1, 1, 1, "launch", marker, None, None))
     report = journal.summary()
     assert len(report) == 1 and marker not in json.dumps(report)
 
@@ -169,3 +169,19 @@ def test_codex_precheck_failure_records_fixed_code_and_retries_have_separate_ids
     assert [row["sequence"] for row in rows] == [1, 2, 3] * 2
     assert len({row["trace_id"] for row in rows}) == 2
     assert "synthetic" not in json.dumps(rows)
+
+
+def test_reads_and_upgrades_previous_journal_without_close_codes(tmp_path):
+    journal = DiagnosticJournal(tmp_path)
+    attempt = "01" * 16
+    with closing(sqlite3.connect(journal._file)) as db, db:
+        db.execute("""CREATE TABLE events (
+            kind TEXT, agent TEXT, trace_id TEXT, timestamp_ms INTEGER, elapsed_ms INTEGER,
+            sequence INTEGER, stage TEXT, code TEXT, exit_code INTEGER)""")
+        db.execute("INSERT INTO events VALUES (?, NULL, ?, 1, 0, 1, ?, ?, NULL)",
+                   ("tunnel", attempt, "tunnel", "connect_ready"))
+    [prior] = journal.summary()
+    assert prior["attempt_id"] == attempt and prior["close_code"] is None
+    journal.trace("tunnel").record(TerminalEvent.TUNNEL_REMOTE_CLOSED, close_code=1001)
+    prior, current = journal.summary()
+    assert prior["close_code"] is None and current["close_code"] == 1001
