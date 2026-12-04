@@ -9448,13 +9448,33 @@ class RuntimeService:
                         pass
 
         if tool_name == "local_browser_navigate":
+            url_val = a.get("url")
+            action_val = a.get("action")
+            url_str = url_val.strip() if isinstance(url_val, str) else ""
+            action_str = action_val.strip() if isinstance(action_val, str) else ""
+            new_tab = bool(a.get("new_tab"))
+            window_id_val = a.get("window_id")
+            window_id_str = str(window_id_val).strip() if window_id_val is not None else ""
+            if action_str and action_str not in ("back", "forward", "reload", "stop"):
+                return {
+                    "ok": False,
+                    "error": f"invalid navigate action: {action_str} (expected one of: back, forward, reload, stop)",
+                }
+            if url_str and action_str:
+                return {"ok": False, "error": "url 与 action 互斥：打开网页请只传 url，不要同时传 action"}
+            if not url_str and not action_str:
+                return {"ok": False, "error": "navigate 需要提供 url 或 action（二选一）"}
+            if new_tab and action_str:
+                return {"ok": False, "error": "new_tab 与 action 互斥：new_tab 仅用于配合 url 打开新标签页"}
+            if new_tab and window_id_str:
+                return {"ok": False, "error": "new_tab 与 window_id 互斥：要在指定窗口里导航就别传 new_tab"}
             return call_browser(
                 "navigate",
                 {
-                    "url": a.get("url"),
-                    "action": a.get("action"),
-                    "new_tab": bool(a.get("new_tab")),
-                    "window_id": a.get("window_id"),
+                    "url": url_str or None,
+                    "action": action_str or None,
+                    "new_tab": new_tab,
+                    "window_id": window_id_val,
                 },
                 conversation_id=cid,
             )

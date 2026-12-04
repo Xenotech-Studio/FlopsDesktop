@@ -47,6 +47,7 @@ const { bindHistory } = require('./cobrowserHistoryNavigation');
 const { installExternalAppNavigation, handleExternalAppPermission, classifyExternalUrl } = require('./cobrowserExternalApps');
 const { createNavigation, navigationOverlay, navigationFailure } = require('./cobrowserNavigation');
 const { SHARED_GESTURE_TTL_MS, isSensitiveCallbackUrl, isFreshGestureBudget } = require('./cobrowserSharedNavigation');
+const { validateNavigateArgs } = require('./cobrowserNavigateValidation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installPageNavigationRelay, installFrameNavigation, NAVIGATION_BINDING } = require('./pageNavigationRelay');
 const { installMacWorkspaceKeyRelay } = require('./macWorkspaceKeyRelay');
@@ -9479,42 +9480,84 @@ async function runCommand(command, a, gkey, ctx) {
 
     // 导航 / 读取 / 操作 —— 面向 agent（也用于 UI go/reload）
     case "navigate": {
-      if (typeof isInternalManagementUrl === "function" && isInternalManagementUrl(a.url)) {
+      const checked = validateNavigateArgs(a);
+      if (!checked.ok) return checked;
+      const rawUrl = checked.url;
+      const action = checked.action;
+      if (rawUrl && typeof isInternalManagementUrl === "function" && isInternalManagementUrl(rawUrl)) {
         return { ok: false, error: "internal management pages are local-only" };
       }
       let win;
-      if (a.new_tab && a.window_id) {
-        // **显式报错而不是静默择一**：这两个参数表达的是互相矛盾的意图（「开一个新的」vs
-        // 「就用那一个」）。静默选一个，agent 会以为另一个也生效了，而它拿不到任何反馈；
-        // 报错则让它当场知道自己搞错了。代价只是一个 if。
-        return { ok: false, error: "new_tab 与 window_id 互斥：要在指定窗口里导航就别传 new_tab" };
-      }
-      if (a.new_tab) {
-        win = normalizeUrl(a.url) === homePageUrl() ? await createDefaultSession(gkey)
-          : createWindow({ ownerConvId: gkey, url: a.url, passive: false });
+      let createdDirect = false;
+      if (checked.newTab) {
+        win = normalizeUrl(rawUrl) === homePageUrl() ? await createDefaultSession(gkey)
+          : createWindow({ ownerConvId: gkey, url: rawUrl, passive: false });
         attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
         broadcastConvState(gkey);
+        createdDirect = true;
+      } else if (action) {
+        // 动作类（back/forward/reload/stop）只能作用于已有标签，绝不在空对话上凭空制造空白页。
+        const resolved = ctx.targetWin
+          ? { win: ctx.targetWin }
+          : await resolveWindow(gkey, a.window_id, { origin: ctx.origin, createIfMissing: false });
+        if (resolved.error) return { ok: false, error: resolved.error };
+        win = resolved.win;
+        if (!win) {
+          return {
+            ok: false,
+            error: a.window_id
+              ? `no such window: ${a.window_id}`
+              : "no active window for navigation action; pass url to open a page first",
+          };
+        }
       } else {
-        win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
-        if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
+        // 纯 url 导航：若当前对话尚无窗口且未显式指定 window_id，直接建目标页窗口，
+        // 避免先在服务端制造一个幽灵 flops://newtab 再立刻消费掉。
+        const resolved = ctx.targetWin
+          ? { win: ctx.targetWin }
+          : await resolveWindow(gkey, a.window_id, {
+              origin: ctx.origin,
+              createIfMissing: !!a.window_id,
+            });
+        if (resolved.error) return { ok: false, error: resolved.error };
+        win = resolved.win;
+        if (!win) {
+          if (a.window_id) return { ok: false, error: `no such window: ${a.window_id}` };
+          win = normalizeUrl(rawUrl) === homePageUrl() ? await createDefaultSession(gkey)
+            : createWindow({ ownerConvId: gkey, url: rawUrl, passive: false });
+          attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
+          broadcastConvState(gkey);
+          createdDirect = true;
+        }
       }
-      if (isDefaultPageWindow(win) && !win.sharedTabId && a.url && !a.action && normalizeUrl(a.url) !== homePageUrl()) {
-        win = openFromNewtab(win, a.url, ctx.origin, gkey);
+      if (!createdDirect && isDefaultPageWindow(win) && !win.sharedTabId && rawUrl && !action && normalizeUrl(rawUrl) !== homePageUrl()) {
+        win = openFromNewtab(win, rawUrl, ctx.origin, gkey);
       }
       if (isAgent) win.lastAgentAt = nowMs();
       const wc = win.view.webContents;
-      const action = String(a.action || "").trim();
       // **不能绕过 bootstrap 直接动这个 wc**（见 bootstrapWindow）：窗口可能是上面 resolveWindow /
       // ensureActiveWindow 刚按记录恢复出来的，about:blank → CDP 注册 → 目标 URL 那条链还在跑。
-      // 带 url 的导航交给 requestNavigation（bootstrap 代发，注册在先）；其余情况（new_tab 已把 url
+      // 带 url 的导航交给 requestNavigation（bootstrap 代发，注册在先）；其余情况（new_tab / 直接建窗已把 url
       // 交给 createWindow；back/forward/reload/stop）等它跑完再做 —— 对着 about:blank 做这些没有
       // 意义，而且同样会打断注册。等完再 waitForIdle 才等的是目标页，而不是 about:blank 的空档。
-      if (a.url && !action && !a.new_tab) {
+      if (rawUrl && !action && !createdDirect) {
         // An agent's direct navigate is an explicit command, unlike page-driven
-        // redirects. Reuse the one-shot publisher; it still cannot publish any
-        // redirect that follows this requested URL.
-        if (isAgent && win.sharedTabId) { win._sharedGestureBudget = true; win._sharedGestureAt = nowMs(); }
-        await requestNavigation(win, a.url);
+        // redirects. Publish the explicit requested URL immediately before
+        // issuing loadURL (matching openFromNewtab): Electron's wc.loadURL does
+        // not emit will-navigate, and waiting until did-navigate can miss the
+        // 2.5s gesture budget on slower sites and leave shared_tab.canonical_url
+        // stuck at flops://newtab.
+        if (isAgent && win.sharedTabId) {
+          win._sharedGestureBudget = true;
+          win._sharedGestureAt = nowMs();
+          const targetDest = normalizeUrl(rawUrl);
+          if (targetDest !== homePageUrl()) {
+            promoteSharedDefaultWindow(win);
+            broadcastWindowConvs(win.id);
+            void publishSharedCanonicalFromGesture(win, targetDest);
+          }
+        }
+        await requestNavigation(win, rawUrl);
       } else if (!win._bootstrapDone && win._bootstrap) {
         await win._bootstrap;
         // bootstrap 刚把目标页**发出去**（还没加载完）：back/forward/reload 要作用在目标页上，
@@ -9559,7 +9602,7 @@ async function runCommand(command, a, gkey, ctx) {
       const result = win.navigation.outcome(waited, complete);
       return { ok: result.outcome !== 'failed' && result.outcome !== 'timeout', accepted: true,
         ...(result.outcome === 'failed' ? { error: 'navigation_failed' } : result.outcome === 'timeout' ? { error: 'navigation_wait_timeout' } : {}),
-        id: win.id, url: result.navigation.requestedUrl || wc.getURL(), title: wc.getTitle(), ...result };
+        id: win.id, url: publicPageUrl(result.navigation.requestedUrl || wc.getURL()), title: wc.getTitle(), ...result };
     }
     case "read": {
       // window_id 缺省＝**agent 自己的工作窗口**（人调用时是视图窗口）；传了就按它定位，
