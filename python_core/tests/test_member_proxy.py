@@ -1262,7 +1262,8 @@ def test_revoked_ping_train_cannot_extend_relay_release(tmp_path):
 
 
 @pytest.mark.parametrize("stall_upgrade", (False, True))
-def test_runtime_stop_immediate_process_exit_reports_or_persists_bridge_close(tmp_path, stall_upgrade):
+@pytest.mark.parametrize("installer", (False, True))
+def test_runtime_stop_immediate_process_exit_reports_or_persists_bridge_close(tmp_path, stall_upgrade, installer):
     import sqlite3
     import subprocess
     from contextlib import closing
@@ -1270,9 +1271,16 @@ def test_runtime_stop_immediate_process_exit_reports_or_persists_bridge_close(tm
     finish_peer = threading.Event()
     marker = tmp_path / "upgrade-started"
 
+    upgrades = []
+    upgrade_lock = threading.Lock()
+    bridge_count = 2 if installer else 1
+
     def process_request(ws, request):
         if stall_upgrade:
-            marker.touch()
+            with upgrade_lock:
+                upgrades.append(None)
+                if len(upgrades) == bridge_count:
+                    marker.touch()
             finish_peer.wait(5)
 
     def handler(ws):
@@ -1285,12 +1293,14 @@ def test_runtime_stop_immediate_process_exit_reports_or_persists_bridge_close(tm
         finish_peer.wait(5)  # Leave the child in its real close-frame drain.
 
     script = r"""
+import queue
 import socket
 import sys
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from python_core.executor import coding_agents
 from python_core.executor.coding_agents import CodingAgents
 from python_core.executor.member_proxy import MemberProxy
 from python_core.shared.service import runtime_service
@@ -1301,7 +1311,8 @@ session = SimpleNamespace(user_id="private-fixture-account", access_token="priva
                           device_id="fixture", server_base_url="http://127.0.0.1:" + sys.argv[2])
 runtime = runtime_service.RuntimeService.__new__(runtime_service.RuntimeService)
 runtime.coding_agents = CodingAgents(lambda: [], lambda: session, diagnostics_dir=directory)
-proxy = MemberProxy(lambda: session, port=0, diagnostics=runtime.coding_agents.diagnostics)
+installer = sys.argv[4] == "True"
+proxy = None if installer else MemberProxy(lambda: session, port=0, diagnostics=runtime.coding_agents.diagnostics)
 runtime._member_proxy_lock = threading.Lock()
 runtime._member_proxy = proxy
 runtime._oauth = SimpleNamespace(cancel_active=lambda: None)
@@ -1311,22 +1322,71 @@ runtime._wsl_keepalive_stop = threading.Event()
 runtime_service.get_bg_task_registry = lambda: SimpleNamespace(shutdown=lambda **_: None)
 runtime_service.get_terminal_manager = lambda: SimpleNamespace(shutdown=lambda: None)
 
-if sys.argv[3] == "True":
-    sock = socket.create_connection(("127.0.0.1", proxy.port), timeout=3)
-    sock.sendall(b"CONNECT private-fixture-target.test:443 HTTP/1.1\r\nHost: private-fixture-target.test:443\r\n\r\n")
-    deadline = time.monotonic() + 3
-    while not (directory / "upgrade-started").exists():
-        assert time.monotonic() < deadline
-        time.sleep(.01)
+def exercise(port):
+    if sys.argv[3] == "True":
+        sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+        sock.sendall(b"CONNECT private-fixture-target.test:443 HTTP/1.1\r\nHost: private-fixture-target.test:443\r\n\r\n")
+        deadline = time.monotonic() + 3
+        while not (directory / "upgrade-started").exists():
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+    else:
+        sock, reply = connect(port, "private-fixture-target.test")
+        assert b"200" in reply
+        sock.sendall(b"x")
+        assert sock.recv(1) == b""
+    return sock
+
+if installer:
+    ports = queue.Queue()
+    release = threading.Event()
+    results = queue.Queue()
+    coding_agents.member_status = lambda session: (True, True)
+    runtime.coding_agents._require_bridge_account = lambda **kwargs: None
+
+    def fake_supplier(agent, proxy, **opts):
+        port = int(proxy.rsplit(":", 1)[1])
+        with exercise(port):
+            ports.put(port)
+            if agent == "codex":
+                assert release.wait(4)
+            else:
+                threading.Event().wait(8)
+        return 17
+
+    coding_agents._run_install = fake_supplier
+    scope = (session.server_base_url, session.user_id)
+
+    def install(agent):
+        results.put(runtime.coding_agents._install_through_bridge(agent, lambda *_: None, owner=scope))
+
+    for agent in ("codex", "agy"):
+        threading.Thread(target=install, args=(agent,), daemon=True).start()
+    installed_ports = {ports.get(timeout=4), ports.get(timeout=4)}
+    assert len(installed_ports) == 2
 else:
-    sock, reply = connect(proxy.port, "private-fixture-target.test")
-    assert b"200" in reply
-    sock.sendall(b"x")
-    assert sock.recv(1) == b""
+    sock = exercise(proxy.port)
 started = time.monotonic()
 runtime.stop_executor_presence_loop()
 assert time.monotonic() - started < 1
 assert runtime._member_proxy is None
+if installer:
+    for port in installed_ports:
+        try:
+            reopened = socket.create_connection(("127.0.0.1", port), timeout=.1)
+        except ConnectionRefusedError:
+            pass
+        else:
+            reopened.close()
+            raise AssertionError("temporary bridge still listening")
+    release.set()
+    assert results.get(timeout=1) == 17  # Installer finally runs after Runtime closed its listener.
+    try:
+        runtime.coding_agents._install_through_bridge("codex", lambda *_: None, owner=scope)
+    except coding_agents.AgentConfigError as error:
+        assert error.code == "bridge_unavailable"
+    else:
+        raise AssertionError("installer bridge opened after shutdown")
 # Exit normally without waiting for any daemon threads.
 """
     with serve(handler, "127.0.0.1", 0, process_request=process_request) as server:
@@ -1334,19 +1394,19 @@ assert runtime._member_proxy is None
         thread.start()
         try:
             result = subprocess.run(
-                [sys.executable, "-c", script, str(tmp_path), str(server.socket.getsockname()[1]), str(stall_upgrade)],
+                [sys.executable, "-c", script, str(tmp_path), str(server.socket.getsockname()[1]), str(stall_upgrade), str(installer)],
                 capture_output=True, text=True, timeout=10,
             )
             assert result.returncode == 0, result.stderr
             assert "private-fixture" not in result.stderr
-            warning = "1 bridge connection(s) still finishing at shutdown deadline."
+            warning = f"{bridge_count} bridge connection(s) still finishing at shutdown deadline."
             with closing(sqlite3.connect(tmp_path / "events.sqlite3")) as db:
                 codes = [row[0] for row in db.execute("SELECT code FROM events")]
             if stall_upgrade:
                 assert warning in result.stderr and "closed" not in codes
             else:
                 assert warning not in result.stderr
-                assert "revoked" in codes and "closed" in codes
+                assert codes.count("revoked") == codes.count("closed") == bridge_count
         finally:
             finish_peer.set()
             server.shutdown()

@@ -447,16 +447,17 @@ class MemberProxy:
                 pass
 
     def close(self):
-        self._stop.set()
-        self._socket.close()
         with self._lock:
-            clients = list(self._clients)
-        for client in clients:
-            try:
-                client.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            client.close()
+            if self._stop.is_set():
+                return
+            self._stop.set()
+            self._socket.close()
+            for client in self._clients:
+                try:
+                    client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                client.close()
 
     def wait_for_shutdown(self, deadline):
         """Return the number of handlers still finishing at the shutdown deadline."""

@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from weakref import WeakSet
 
 from . import agy_cli, claude_cli, codex_cli, cursor_cli
 from .running_agent_sessions import InterruptError, RunningAgentSessions, account_scope
@@ -131,6 +132,8 @@ class CodingAgents:
         self._lock = threading.RLock()
         self._jobs = {}
         self._proxies = {}
+        # A finishing connection retains its bridge even after the installer's finally.
+        self._installer_bridges = WeakSet()
         self.diagnostics = DiagnosticJournal(diagnostics_dir) if diagnostics_dir is not None else None
         self.running_sessions = RunningAgentSessions(self.diagnostics)
         self._diagnostic_lock = threading.Lock()
@@ -373,7 +376,8 @@ class CodingAgents:
                 self._terminal_agent = None
             with self._lock:
                 self._closed = True
-                bridges = list(self._proxies.values())
+                bridges = [*self._proxies.values(), *self._installer_bridges]
+                self._installer_bridges.clear()
                 for bridge in bridges:
                     bridge.close()
                 self._proxies.clear()
@@ -583,13 +587,17 @@ class CodingAgents:
             session = self.session_loader()
             return session if identity is not None and _session_key(session) == identity else None
 
-        if pinned_session() is None:
-            raise AgentConfigError("session_changed", "Core login changed before installation.")
-        try:
-            listener = MemberProxy(pinned_session, port=0, status_loader=member_status, direct_relay=True,
-                                   diagnostics=self.diagnostics)
-        except ProxyError:
-            raise AgentConfigError("bridge_unavailable", "Could not start the installer bridge.") from None
+        with self._lock:
+            if self._closed:
+                raise AgentConfigError("bridge_unavailable", "Core is shutting down.")
+            if pinned_session() is None:
+                raise AgentConfigError("session_changed", "Core login changed before installation.")
+            try:
+                listener = MemberProxy(pinned_session, port=0, status_loader=member_status, direct_relay=True,
+                                       diagnostics=self.diagnostics)
+            except ProxyError:
+                raise AgentConfigError("bridge_unavailable", "Could not start the installer bridge.") from None
+            self._installer_bridges.add(listener)
         try:
             if not listener.listening:
                 raise AgentConfigError("bridge_unavailable", "The installer bridge is unavailable.")
