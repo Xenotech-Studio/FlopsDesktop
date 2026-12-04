@@ -554,6 +554,7 @@ const externalWaits = createExternalWaitRequests({
   }, context),
 });
 const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption");
+const { agentBrowserResult } = require("./cobrowserAgentResult");
 const cobrowserProxy = require("./cobrowserProxy");
 const { failureDomain } = require("./cobrowserProxyFailures");
 const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
@@ -10501,7 +10502,11 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     });
   }
   if (errored) throw errored;
-  return result;
+  // consumedNewtabIds is a device-local UI reconciliation ledger, not browser
+  // tool output.  It can contain the whole history of neutral-page replicas and
+  // therefore must not be copied into every Agent result.  Native user IPC and
+  // browser:state broadcasts still receive it from convWindowsPayload above.
+  return agentBrowserResult(result);
 }
 
 // ── 反向通道：回环 HTTP 服务（python_core → 主进程）────────────────────────────

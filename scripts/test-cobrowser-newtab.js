@@ -18,6 +18,7 @@ app.setPath("sessionData", profile);
 const browser = require("../main/browserView");
 const ctx = { origin: "user", conversationId: "newtab-test" };
 const cmd = (name, args = {}) => browser.execCommand(name, args, ctx);
+const agentCmd = (name, args = {}) => browser.execCommand(name, args, { ...ctx, origin: "agent" });
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let gid = "newtab-0123456789abcdef";
 let exists = true;
@@ -106,6 +107,10 @@ app.whenReady().then(async () => {
   const state = await cmd("get_state");
   assert.equal(state.tabs.length, 1, "search replaces the local default with exactly one result");
   assert.ok(state.consumedNewtabIds.includes(gid));
+  const agentState = await agentCmd("tab.list");
+  assert.equal(Object.hasOwn(agentState, "consumedNewtabIds"), false,
+    "Agent tool replies must not include the device-local consumption ledger");
+  assert.equal(agentState.tabs.length, 1, "omitting the ledger must not change actual Agent-visible tabs");
   const result = state.tabs[0];
   assert.ok(result.globalId.startsWith("device-mac:"));
   assert.equal(result.special, "");
