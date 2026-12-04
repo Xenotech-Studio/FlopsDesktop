@@ -18,25 +18,28 @@ export default function ProtectedReplyThread({
     const load = new AbortController();
     setState(null);
     if (!enabled || !nativeReply) return () => load.abort();
-    async function readSnapshot() {
-      if (load.signal.aborted) return {};
+    async function readSnapshot(signal) {
+      if (load.signal.aborted || signal?.aborted) return {};
       const result = await nativeReply({ conversation_id: conversationId, operation: "snapshot" });
-      return load.signal.aborted ? {} : result || {};
+      return (load.signal.aborted || signal?.aborted) ? {} : result || {};
     }
     const watcher = watchProtectedReplies({
       conversationId,
       load: readSnapshot,
-      update: ({ offer, messages, eligible }) => {
+      update: ({ offer, messages, eligible, generating }) => {
         setState({
           conversationId,
           accountId,
           offer: offer || null,
+          generating: Boolean(eligible !== false && !offer?.options?.length && generating === true),
           messages: Array.isArray(messages) ? messages : [],
           resumeHistoryKnown: eligible !== false && Array.isArray(messages) && messages.length === 0,
         });
       },
       invalidate: offerOnly => {
-        setState(value => (offerOnly && value ? { ...value, offer: null } : null));
+        setState(value => (offerOnly && value
+          ? { ...value, offer: null, generating: false, resumeHistoryKnown: false }
+          : null));
       },
     });
     return () => {
@@ -51,6 +54,7 @@ export default function ProtectedReplyThread({
     state.offer?.options?.length &&
     (!state.offer.expires_at || state.offer.persistent === true || state.offer.expires_at * 1000 > Date.now()),
   );
+  const isGenerating = Boolean(currentState && !validOffer && state.generating === true);
   const safeResumeHistory = Boolean(currentState && state.resumeHistoryKnown);
 
   useEffect(() => {
@@ -58,11 +62,17 @@ export default function ProtectedReplyThread({
   }, [conversationId, resumeAccount, safeResumeHistory, validOffer, onResumeHistory]);
 
   useLayoutEffect(() => {
-    onOfferChange?.(validOffer ? { conversationId, accountId, offer: state.offer } : null);
+    if (validOffer) {
+      onOfferChange?.({ conversationId, accountId, offer: state.offer, generating: false });
+    } else if (isGenerating) {
+      onOfferChange?.({ conversationId, accountId, offer: null, generating: true });
+    } else {
+      onOfferChange?.(null);
+    }
     return () => {
       onOfferChange?.(null);
     };
-  }, [validOffer, conversationId, accountId, state?.offer, onOfferChange]);
+  }, [validOffer, isGenerating, conversationId, accountId, state?.offer, onOfferChange]);
 
   useEffect(() => {
     if (!state?.offer?.expires_at || state.offer.persistent === true) return undefined;

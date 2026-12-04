@@ -1,10 +1,33 @@
 .reply-recommendations {
+  --reply-spring-ease: cubic-bezier(0.22, 1.24, 0.36, 1);
+  --reply-tuck-ease: cubic-bezier(0.32, 0, 0.67, 0);
+
+  position: relative;
   display: flex;
   overflow-x: auto;
   gap: 4px;
   min-width: 0;
   margin: 0;
   padding-inline: 8px;
+
+  transform-origin: var(--reply-origin-x, 50%) 50%;
+  transform: translate3d(0, 0, 0) scale(1, 1);
+  opacity: 1;
+  will-change: transform, opacity;
+  transition:
+    transform 500ms var(--reply-spring-ease),
+    opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@supports (animation-timing-function: linear(0, 1)) {
+  .reply-recommendations {
+    /* Damped harmonic spring (zeta=0.56, w0=19.5, 500ms, ~11.8% elastic overshoot) */
+    --reply-spring-ease: linear(
+      0.0000, 0.0704, 0.2366, 0.4419, 0.6451, 0.8205, 0.9552, 1.0466,
+      1.0984, 1.1185, 1.1157, 1.0988, 1.0751, 1.0503, 1.0280, 1.0102,
+      0.9975, 0.9898, 0.9863, 0.9858, 0.9874, 0.9900, 0.9930, 0.9958, 1.0000
+    );
+  }
 }
 
 .reply-recommendations-dock:empty {
@@ -14,6 +37,23 @@
 .chat-input-container > .reply-recommendations,
 .reply-recommendations-dock > .reply-recommendations:last-child {
   margin-block-end: 2px;
+}
+
+/* Collapsed state: move the whole pill row as one unified container anchored at
+   the visible pills' center, keeping layout footprint stable (zero reflow / zero scroll jump)
+   and passing pointer events cleanly through. */
+.reply-recommendations[data-scroll-hidden="true"],
+.chat-composer-wrap .chat-input-container > .reply-recommendations[data-scroll-hidden="true"] {
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(0, 14px, 0) scale(0.94, 0.80);
+  transition:
+    transform 240ms var(--reply-tuck-ease),
+    opacity 170ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.reply-recommendations[data-scroll-hidden="true"] .reply-recommendations__option {
+  pointer-events: none;
 }
 
 .reply-recommendations__option {
@@ -48,4 +88,75 @@
 .reply-recommendations__option:focus-visible {
   outline: 1px solid currentColor;
   outline-offset: -2px;
+}
+
+.reply-recommendations__option--placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  cursor: default;
+  pointer-events: none;
+  user-select: none;
+}
+
+.reply-recommendations__option--placeholder::before {
+  content: "\200b";
+  width: 0;
+  overflow: hidden;
+}
+
+.reply-recommendations__option--placeholder:hover {
+  background: var(--reply-option-bg);
+}
+
+.reply-recommendations__dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 1.4em;
+}
+
+.reply-recommendations__dot {
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.36;
+  animation: reply-recommendations-dot-wave 1.15s ease-in-out infinite;
+}
+
+.reply-recommendations__dot:nth-child(2) {
+  animation-delay: 160ms;
+}
+
+.reply-recommendations__dot:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+@keyframes reply-recommendations-dot-wave {
+  0%, 60%, 100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0.34;
+  }
+  30% {
+    transform: translate3d(0, -2.5px, 0);
+    opacity: 0.92;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reply-recommendations,
+  .reply-recommendations[data-scroll-hidden="true"],
+  .chat-composer-wrap .chat-input-container > .reply-recommendations[data-scroll-hidden="true"] {
+    transform: none;
+    will-change: opacity;
+    transition: opacity 140ms linear;
+  }
+
+  .reply-recommendations__dot {
+    animation: none;
+    transform: none;
+    opacity: 0.62;
+  }
 }

@@ -61,6 +61,7 @@ import {
   selectActiveRecommendations,
   shouldClearUnadoptedPreviewOnUnlink,
 } from "../lib/replyRecommendationsState.js";
+import { createReplyRecommendationsScrollController } from "../lib/replyRecommendationsScrollState.js";
 import { useLocalDictation } from "../lib/localDictationStore.jsx";
 import { resumeInboxEvidence, subscribeResumeInbox } from "../lib/conversationResumeInbox.js";
 import {
@@ -1526,6 +1527,7 @@ function ChatConversationPanel({
   const remoteMicScroll = useCallback((delta) => {
     const el = chatAreaRef.current;
     if (!el) return;
+    recommendationsScrollRef.current?.noteUserGesture(Date.now());
     const step = Math.max(120, Math.round(el.clientHeight * 0.35));
     el.scrollBy({ top: (delta < 0 ? -1 : 1) * step, behavior: "smooth" });
   }, []);
@@ -1549,6 +1551,14 @@ function ChatConversationPanel({
   const scrollFocusPendingRef = useRef(false);
   const scrollComposingRef = useRef(false);
   const scrollToBottomPendingRef = useRef(false);
+  const recommendationsScrollRef = useRef(null);
+  if (!recommendationsScrollRef.current) {
+    recommendationsScrollRef.current = createReplyRecommendationsScrollController() || null;
+  }
+  const [recommendationsScrollHidden, setRecommendationsScrollHidden] = useState(false);
+  const noteRecommendationsProgrammaticScroll = useCallback((durationMs) => {
+    recommendationsScrollRef.current?.noteProgrammaticScroll?.(Date.now(), durationMs);
+  }, []);
   const focusComposerAtBottom = useCallback(() => {
     const el = chatAreaRef.current;
     if (!isActiveRef.current || !el || !scrollFocusPendingRef.current) return;
@@ -5770,7 +5780,10 @@ function ChatConversationPanel({
         setLocatingContextCompress(false);
       }
     }
-    const doFine = () => scrollChatToContextCompressCentered(chatAreaRef);
+    const doFine = () => {
+      noteRecommendationsProgrammaticScroll(550);
+      scrollChatToContextCompressCentered(chatAreaRef);
+    };
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         if (activePanelIdForCompactRef.current !== panelId) return;
@@ -6462,6 +6475,49 @@ function ChatConversationPanel({
   const ordinaryOptions = candidateOrdinaryOptions && (composerStatus.isEmpty || selectedOption)
     ? candidateOrdinaryOptions : null;
   const hasAvailableReplySuggestions = Boolean(ordinaryOptions?.length);
+  const ordinaryRecommendationsGenerating = replyRecommendations?.status === "generating";
+  const protectedRecommendationsGenerating = Boolean(
+    protectedOfferState?.conversationId === panelId &&
+    protectedOfferState.accountId === protectedAccount &&
+    protectedOfferState.generating === true,
+  );
+  const recommendationsGenerating = Boolean(
+    !hasAvailableReplySuggestions &&
+    recommendationsEligible &&
+    !loading &&
+    canUseReplyRecommendations &&
+    composerStatus.isEmpty &&
+    (ordinaryRecommendationsGenerating || protectedRecommendationsGenerating),
+  );
+  const recommendationsScrollCollapsed = Boolean(recommendationsScrollHidden && !selectedOption);
+  const recommendationTurnRunId = recommendationTail?.role === "assistant" ? (recommendationTail.run_id || "") : "";
+  const recommendationScrollScopeKey = `${panelId || ""}::${recommendationMessageId || ""}::${recommendationTurnRunId}::${resumeKey || ""}`;
+  const prevRecommendationScrollPanelIdRef = useRef(panelId);
+  useEffect(() => {
+    const el = chatAreaRef.current;
+    const panelSwitched = prevRecommendationScrollPanelIdRef.current !== panelId;
+    prevRecommendationScrollPanelIdRef.current = panelId;
+    const distFromBottom = el
+      ? Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop)
+      : 0;
+    const keepCollapsed =
+      !panelSwitched &&
+      !autoFollowRef.current &&
+      recommendationsScrollRef.current?.collapsed === true &&
+      distFromBottom > 36;
+    recommendationsScrollRef.current?.reset?.({
+      scrollTop: el?.scrollTop ?? 0,
+      scrollHeight: el?.scrollHeight ?? 0,
+      clientHeight: el?.clientHeight ?? 0,
+      expanded: !keepCollapsed,
+    });
+    setRecommendationsScrollHidden(keepCollapsed);
+  }, [recommendationScrollScopeKey, panelId]);
+  useEffect(() => {
+    if (!selectedOption) return;
+    recommendationsScrollRef.current?.expand?.(Date.now());
+    setRecommendationsScrollHidden(false);
+  }, [selectedOption]);
   useEffect(() => {
     const composer = composerRef.current;
     if (!composer) return;
@@ -6595,6 +6651,7 @@ function ChatConversationPanel({
     if (forceSnapOnceRef.current) {
       forceSnapOnceRef.current = false;
       autoFollowRef.current = true;
+      noteRecommendationsProgrammaticScroll(450);
       snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef, () => autoFollowRef.current);
       return;
     }
@@ -6604,9 +6661,11 @@ function ChatConversationPanel({
     if (!autoFollowRef.current) return;
     const streamingFromResumeUi = Boolean(v2ResumeRunId && loading);
     if (bootLoading || !loading || streamingFromResumeUi) {
+      noteRecommendationsProgrammaticScroll(350);
       snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef, () => autoFollowRef.current);
       return;
     }
+    noteRecommendationsProgrammaticScroll(450);
     scrollThreadToEndDesktop(chatAreaRef, "smooth");
   }, [
     isActive,
@@ -9237,6 +9296,17 @@ function ChatConversationPanel({
       // 布局变化（推荐/附件显隐、composer 多行增高、异步图片/受保护回复/row-cv 撑高）发生时，
       // ResizeObserver 回调里 scrollHeight/clientHeight 已是新值，不能再用旧的距底<=2px 几何门槛；
       // 统一以用户跟随意图 autoFollowRef 为准，避免贴底残留一段可向下滚动的空隙，也不抢用户上滚锚点。
+      if (geometryChanged) {
+        const ctrl = recommendationsScrollRef.current;
+        if (ctrl?.noteGeometryChange?.({
+          scrollTop: scroll.scrollTop,
+          scrollHeight: nextScrollHeight,
+          clientHeight: nextClientHeight,
+          now: Date.now(),
+        })) {
+          setRecommendationsScrollHidden(Boolean(ctrl.collapsed));
+        }
+      }
       if (
         geometryChanged &&
         autoFollowRef.current &&
@@ -9245,6 +9315,7 @@ function ChatConversationPanel({
       ) {
         const remaining = nextScrollHeight - nextClientHeight - scroll.scrollTop;
         if (remaining > 0.5) {
+          noteRecommendationsProgrammaticScroll(loadingRef.current && onlyContentResized ? 450 : 280);
           if (loadingRef.current && onlyContentResized) {
             scrollThreadToEndDesktop(chatAreaRef, "smooth");
           } else {
@@ -9274,6 +9345,7 @@ function ChatConversationPanel({
     syncComposerLayoutRef.current?.();
   }, [
     ordinaryOptions,
+    recommendationsGenerating,
     pendingAttachments.length,
     inputPresentation.queue.length,
     inputPresentation.retries.length,
@@ -9397,6 +9469,7 @@ function ChatConversationPanel({
     };
 
     const onWheel = (e) => {
+      if (e.deltaY !== 0) recommendationsScrollRef.current?.noteUserGesture?.(Date.now());
       if (e.deltaY < 0) stopFollow();
       else if (e.deltaY > 0 && !scrollComposingRef.current) {
         scrollFocusPendingRef.current = true;
@@ -9405,16 +9478,23 @@ function ChatConversationPanel({
     };
     const onTouchStart = (e) => {
       touchY = e.touches?.[0]?.clientY ?? 0;
+      recommendationsScrollRef.current?.noteUserGesture?.(Date.now());
     };
     const onTouchMove = (e) => {
       const y = e.touches?.[0]?.clientY ?? 0;
+      if (Math.abs(y - touchY) > 1) recommendationsScrollRef.current?.noteUserGesture?.(Date.now());
       if (y > touchY + 2) stopFollow(); // 手指下滑 = 内容上滚
       if (y < touchY - 2 && !scrollComposingRef.current) scrollFocusPendingRef.current = true;
       touchY = y;
     };
     const onKeyDown = (e) => {
       // ArrowUp 改由下方平台箭头滚动 handler 接管（它自己置 autoFollowRef=false），此处不再监听，避免双重触发。
-      if (e.key === "PageUp" || e.key === "Home") stopFollow();
+      if (e.key === "PageUp" || e.key === "Home") {
+        recommendationsScrollRef.current?.noteUserGesture?.(Date.now());
+        stopFollow();
+      } else if (e.key === "PageDown" || e.key === "End") {
+        recommendationsScrollRef.current?.noteUserGesture?.(Date.now());
+      }
     };
     const onScroll = () => {
       const top = el.scrollTop;
@@ -9423,6 +9503,26 @@ function ChatConversationPanel({
       const prevH = lastH;
       lastTop = top;
       lastH = h;
+      const recScrollCtrl = recommendationsScrollRef.current;
+      if (recScrollCtrl?.onScroll) {
+        const nextRecScroll = recScrollCtrl.onScroll({
+          scrollTop: top,
+          scrollHeight: h,
+          clientHeight: el.clientHeight,
+          now: Date.now(),
+          suppressed: Boolean(
+            loadingRef.current ||
+            bootLoadingRef.current ||
+            loadingOlderRef.current ||
+            olderScrollRestoreRef.current ||
+            suppressAutoScrollOnceRef.current ||
+            scrollToBottomPendingRef.current,
+          ),
+        });
+        if (nextRecScroll?.changed) {
+          setRecommendationsScrollHidden(Boolean(nextRecScroll.collapsed));
+        }
+      }
       const dist = h - top - el.clientHeight;
       if (dist <= AT_BOTTOM_EPS) {
         // Scrollbar dragging has no DOM pointer event. A downward return while
@@ -9443,6 +9543,7 @@ function ChatConversationPanel({
       if (scrollToBottomPendingRef.current && isActiveRef.current && !scrollComposingRef.current) {
         // A cancelled first step or changing message heights may end a smooth
         // scroll short. Retarget the measured bottom, never assume a duration.
+        noteRecommendationsProgrammaticScroll(450);
         el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
       } else {
         scrollFocusPendingRef.current = false;
@@ -9452,6 +9553,7 @@ function ChatConversationPanel({
           !suppressAutoScrollOnceRef.current &&
           el.scrollHeight - el.clientHeight - el.scrollTop > 0.5
         ) {
+          noteRecommendationsProgrammaticScroll(250);
           el.scrollTop = el.scrollHeight;
         }
       }
@@ -9551,11 +9653,13 @@ function ChatConversationPanel({
       // 键盘上滚同样是「我要往上看」：停掉流式跟随。这里显式置位而不指望 scroll 事件那条兜底规则——
       // 它走的是程序 scrollBy，流式期间 scrollHeight 每拍都在变，那条规则会被「高度变了就跳过」滤掉。
       if (e.key === 'ArrowUp') {
+        recommendationsScrollRef.current?.noteUserGesture?.(now);
         autoFollowRef.current = false;
         scrollFocusPendingRef.current = false;
         lastDownTapTime = 0;
         scrollToBottomPendingRef.current = false;
       } else {
+        recommendationsScrollRef.current?.noteUserGesture?.(now);
         scrollFocusPendingRef.current = true;
         focusComposerAtBottom();
       }
@@ -9585,6 +9689,9 @@ function ChatConversationPanel({
         scrollToBottomPendingRef.current = true;
         scrollFocusPendingRef.current = true;
         autoFollowRef.current = true; // 主动到底 = 重新跟随流式
+        if (recommendationsScrollRef.current?.expand?.(now)) {
+          setRecommendationsScrollHidden(false);
+        }
         el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
         focusComposerAtBottom();
         return;
@@ -10451,8 +10558,13 @@ function ChatConversationPanel({
                   items={pendingAttachments}
                   onRemove={handleRemoveAttachment}
                 />
-                <ReplyRecommendations options={ordinaryOptions} selected={selectedOption}
-                  onSelect={option => applyReplyRecommendation(option, true)} />
+                <ReplyRecommendations
+                  options={ordinaryOptions}
+                  selected={selectedOption}
+                  collapsed={recommendationsScrollCollapsed}
+                  generating={recommendationsGenerating}
+                  onSelect={option => applyReplyRecommendation(option, true)}
+                />
                 <DesktopChatComposerPill
                   composerRef={composerRef}
                   recommendationPreview={Boolean(selectedOption)}

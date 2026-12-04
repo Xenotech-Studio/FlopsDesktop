@@ -15,6 +15,7 @@ import {
   selectActiveRecommendations,
   shouldClearUnadoptedPreviewOnUnlink,
 } from '../src/lib/replyRecommendationsState.js';
+import { createReplyRecommendationsScrollController } from '../src/lib/replyRecommendationsScrollState.js';
 import {
   conversationResumeSuggestion,
   latestConversationInstant,
@@ -86,7 +87,7 @@ function compileModule(relPath, scope, extraTail = '') {
  * hooks across nested components (ChatConversationPanel -> ProtectedReplyThread,
  * ReplyRecommendations, DesktopChatComposerPill) without needing jsdom.
  */
-function createTreeRenderer() {
+function createTreeRenderer({ onHostElement } = {}) {
   const instances = new Map();
   let currentInst = null;
   let rootElement = null;
@@ -153,6 +154,9 @@ function createTreeRenderer() {
     }
     if (tag && typeof tag === 'object' && typeof tag.Provider === 'function') {
       return renderNode(children, `${path}.ctx`, seen);
+    }
+    if (typeof onHostElement === 'function') {
+      onHostElement(tag, props);
     }
     return {
       tag,
@@ -390,7 +394,37 @@ function mountRealChatConversationPanel({
   initialMessages,
   agentProfile,
 }) {
-  const renderer = createTreeRenderer();
+  const chatScrollListeners = new Map();
+  const chatScrollEl = {
+    scrollTop: 1400,
+    scrollHeight: 2000,
+    clientHeight: 600,
+    addEventListener(type, fn) {
+      if (!chatScrollListeners.has(type)) chatScrollListeners.set(type, new Set());
+      chatScrollListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      chatScrollListeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of [...(chatScrollListeners.get(type) || [])]) fn(event);
+    },
+    scrollTo({ top }) {
+      if (Number.isFinite(top)) this.scrollTop = top;
+    },
+    scrollBy({ top }) {
+      if (Number.isFinite(top)) this.scrollTop += top;
+    },
+    getBoundingClientRect: () => ({ top: 0, left: 0, right: 800, bottom: 600, width: 800, height: 600 }),
+  };
+
+  const renderer = createTreeRenderer({
+    onHostElement(tag, props) {
+      if (tag === 'div' && typeof props?.className === 'string' && props.className.includes('chat-area-scroll') && props.ref) {
+        props.ref.current = chatScrollEl;
+      }
+    },
+  });
   const noop = () => {};
   const ctxStub = () => {
     const Provider = ({ children }) => children;
@@ -448,6 +482,8 @@ function mountRealChatConversationPanel({
     console,
     setTimeout,
     clearTimeout,
+    requestAnimationFrame: cb => setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: clearTimeout,
     Date,
     AbortController,
   });
@@ -533,6 +569,8 @@ function mountRealChatConversationPanel({
     crypto: globalThis.crypto,
     setTimeout,
     clearTimeout,
+    requestAnimationFrame: cb => setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: clearTimeout,
     Date,
     Math,
     JSON,
@@ -561,6 +599,7 @@ function mountRealChatConversationPanel({
     resolveRecommendationMatch,
     selectActiveRecommendations,
     shouldClearUnadoptedPreviewOnUnlink,
+    createReplyRecommendationsScrollController,
     startInputPresentation,
     projectInputPresentation,
     reconcilePendingPresentation,
@@ -722,6 +761,7 @@ function mountRealChatConversationPanel({
     serverMessages,
     setActiveChatV2RunId: rid => { activeChatV2RunId = rid; },
     holdNextGetConversation: promise => { holdNextGetConversation = promise; },
+    chatScrollEl,
     getComposerProps: () => latestComposerProps,
     getMessageListProps: () => latestMessageListProps,
     getMessages: () => latestMessages,
@@ -1296,6 +1336,263 @@ test('Real mounted ChatConversationPanel: 3h resume replaces persistent model op
   } finally {
     panel.unmount();
     resetResumeInbox(null);
+    env.restore();
+  }
+});
+
+test('Real mounted ChatConversationPanel: scroll up collapses recommendations, mid-thread downward scroll or Tab expands without deleting protected offers', async () => {
+  const env = installBrowserGlobals();
+  const scope = {
+    account_id: 'acct-panel',
+    conversation_id: 'conv-panel-1',
+    agent_id: 'agent-enc',
+    binding_revision: 'bind-1',
+    agent_key_revision: 'key-1',
+    source_run_id: 'run-scroll-1',
+    source_message_id: 'm-scroll-1',
+    source_message_version: 1,
+  };
+  const currentSnapshot = {
+    eligible: true,
+    offer: {
+      scope,
+      options_id: 'run-scroll-1',
+      persistent: true,
+      expires_at: null,
+      options: ['继续分析日志', '列出下一步方案'],
+    },
+    messages: [],
+  };
+
+  const panel = mountRealChatConversationPanel({
+    snapshotResponder: async () => currentSnapshot,
+    streamResponder: async () => {},
+    dictationControl: {
+      current: {
+        dictationState: 'idle',
+        locked: false,
+        flushDictationForSend: () => {},
+        cancelLocalDictation: () => {},
+      },
+    },
+    agentProfile: { encrypted: true, agent_id: 'agent-enc' },
+    initialMessages: [
+      { _msg_id: 'u-scroll-1', role: 'user', content: 'hi' },
+      { _msg_id: 'm-scroll-1', role: 'assistant', content: 'done', run_id: 'run-scroll-1' },
+    ],
+  });
+
+  try {
+    const recGroup = () =>
+      findNodes(panel.renderer.tree(), n => n.tag === 'div' && n.props.className === 'reply-recommendations')[0];
+    const recButtons = () =>
+      findNodes(panel.renderer.tree(), n => n.tag === 'button' && n.props.className === 'reply-recommendations__option');
+
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(recButtons().length, 2);
+    assert.equal(recGroup().props['data-scroll-hidden'], 'false');
+
+    // Sync initial scroll position at bottom (scrollTop=1400, scrollHeight=2000, clientHeight=600)
+    panel.chatScrollEl.scrollTop = 1400;
+    panel.chatScrollEl.scrollHeight = 2000;
+    panel.chatScrollEl.clientHeight = 600;
+    panel.chatScrollEl.dispatch('scroll');
+
+    // 1. Small upward jitter (<44px) stays expanded
+    panel.chatScrollEl.dispatch('wheel', { deltaY: -20 });
+    panel.chatScrollEl.scrollTop = 1380;
+    panel.chatScrollEl.dispatch('scroll');
+    assert.equal(recGroup().props['data-scroll-hidden'], 'false');
+
+    // 2. Intentional upward scroll reading history collapses visually while keeping options intact
+    panel.chatScrollEl.dispatch('wheel', { deltaY: -120 });
+    panel.chatScrollEl.scrollTop = 1260;
+    panel.chatScrollEl.dispatch('scroll');
+    assert.equal(recGroup().props['data-scroll-hidden'], 'true');
+    assert.equal(recGroup().props['aria-hidden'], 'true');
+    assert.equal(recButtons().length, 2);
+
+    // 3. Layout/streaming height growth does NOT misfire expand while scrolled up
+    await new Promise(r => setTimeout(r, 250));
+    panel.chatScrollEl.scrollTop = 800;
+    panel.chatScrollEl.scrollHeight = 2240;
+    panel.chatScrollEl.dispatch('scroll');
+    assert.equal(recGroup().props['data-scroll-hidden'], 'true');
+
+    // 4. Mid-thread downward scroll >=56px (still >700px away from bottom!) springs back open
+    panel.chatScrollEl.dispatch('wheel', { deltaY: 80 });
+    panel.chatScrollEl.scrollTop = 880;
+    panel.chatScrollEl.dispatch('scroll');
+    assert.equal(recGroup().props['data-scroll-hidden'], 'false');
+    assert.equal(recGroup().props['aria-hidden'], undefined);
+
+    // 5. Collapse again via upward scroll, then press Tab in composer -> previews AND springs open!
+    await new Promise(r => setTimeout(r, 250));
+    panel.chatScrollEl.dispatch('wheel', { deltaY: -100 });
+    panel.chatScrollEl.scrollTop = 780;
+    panel.chatScrollEl.dispatch('scroll');
+    assert.equal(recGroup().props['data-scroll-hidden'], 'true');
+
+    let tabDefaultPrevented = false;
+    panel.getComposerProps().onComposerKeyDown({
+      key: 'Tab',
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      preventDefault: () => { tabDefaultPrevented = true; },
+    });
+    assert.equal(tabDefaultPrevented, true);
+    assert.equal(panel.composerHandle.getText(), '继续分析日志');
+    assert.equal(recGroup().props['data-scroll-hidden'], 'false');
+    assert.equal(recButtons()[0].props['aria-pressed'], true);
+  } finally {
+    panel.unmount();
+    env.restore();
+  }
+});
+
+test('Real mounted ChatConversationPanel: confirmed generating snapshot shows 3-dot placeholder, swaps in-place to protected options, hides on typing/failure/loading', async () => {
+  const env = installBrowserGlobals();
+  const scope = {
+    account_id: 'acct-panel',
+    conversation_id: 'conv-panel-1',
+    agent_id: 'agent-enc',
+    binding_revision: 'bind-1',
+    agent_key_revision: 'key-1',
+    source_run_id: 'run-gen-1',
+    source_message_id: 'm-gen-1',
+    source_message_version: 0,
+  };
+  let currentSnapshot = {
+    eligible: true,
+    offer: null,
+    generating: true,
+    messages: [],
+  };
+
+  const panel = mountRealChatConversationPanel({
+    snapshotResponder: async () => currentSnapshot,
+    streamResponder: async () => {},
+    dictationControl: {
+      current: {
+        dictationState: 'idle',
+        locked: false,
+        flushDictationForSend: () => {},
+        cancelLocalDictation: () => {},
+      },
+    },
+    agentProfile: { encrypted: true, agent_id: 'agent-enc' },
+    initialMessages: [
+      { _msg_id: 'u-gen-1', role: 'user', content: 'hi' },
+      { _msg_id: 'm-gen-1', role: 'assistant', content: 'done', run_id: 'run-gen-1' },
+    ],
+  });
+
+  try {
+    const recGroup = () =>
+      findNodes(panel.renderer.tree(), n => n.tag === 'div' && n.props.className === 'reply-recommendations')[0];
+    const recPlaceholder = () =>
+      findNodes(panel.renderer.tree(), n => n.tag === 'span' && typeof n.props.className === 'string' && n.props.className.includes('reply-recommendations__option--placeholder'))[0];
+    const recButtons = () =>
+      findNodes(panel.renderer.tree(), n => n.tag === 'button' && n.props.className === 'reply-recommendations__option');
+
+    await new Promise(r => setTimeout(r, 90));
+    assert.ok(recGroup());
+    assert.equal(recGroup().props['data-generating'], 'true');
+    assert.ok(recPlaceholder());
+    assert.equal(recButtons().length, 0);
+
+    // Tab while generating must NOT adopt/select placeholder
+    let tabPrevented = false;
+    panel.getComposerProps().onComposerKeyDown({
+      key: 'Tab', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false,
+      preventDefault: () => { tabPrevented = true; },
+    });
+    assert.equal(tabPrevented, false);
+    assert.equal(panel.composerHandle.getText(), '');
+
+    // Typing in composer hides placeholder without error; clearing restores it while still generating
+    panel.composerHandle.setPlainText('我自己打字');
+    assert.equal(recGroup(), undefined);
+    panel.composerHandle.clear();
+    assert.ok(recPlaceholder());
+
+    // Generation finishes -> SSE flopsReplyUpdate swaps placeholder in-place for real protected options
+    currentSnapshot = {
+      eligible: true,
+      offer: {
+        scope,
+        options_id: 'run-gen-1',
+        persistent: true,
+        expires_at: null,
+        options: ['生成完成建议1', '生成完成建议2'],
+      },
+      messages: [],
+    };
+    globalThis.window.dispatchEvent(new globalThis.CustomEvent('flopsReplyUpdate', {
+      detail: { conversationId: 'conv-panel-1', protected: true },
+    }));
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(recGroup().props['data-generating'], 'false');
+    assert.equal(recPlaceholder(), undefined);
+    assert.equal(recButtons().length, 2);
+
+    // Generation ends/fails with no offer and no generating flag -> disappears completely
+    currentSnapshot = { eligible: true, offer: null, messages: [] };
+    globalThis.window.dispatchEvent(new globalThis.CustomEvent('flopsReplyUpdate', {
+      detail: { conversationId: 'conv-panel-1', protected: true },
+    }));
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(recGroup(), undefined);
+
+    // Collapsed placeholder -> ready options transition MUST preserve scroll-collapsed state!
+    currentSnapshot = { eligible: true, offer: null, generating: true, messages: [] };
+    globalThis.window.dispatchEvent(new globalThis.CustomEvent('flopsReplyUpdate', {
+      detail: { conversationId: 'conv-panel-1', protected: true },
+    }));
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(recGroup().props['data-generating'], 'true');
+    assert.equal(recGroup().props['data-scroll-hidden'], 'false');
+
+    // User scrolls UP while placeholder is showing -> collapses
+    panel.chatScrollEl.scrollTop = 1400;
+    panel.chatScrollEl.scrollHeight = 2000;
+    panel.chatScrollEl.clientHeight = 600;
+    panel.chatScrollEl.dispatch('scroll');
+    panel.chatScrollEl.dispatch('wheel', { deltaY: -120 });
+    panel.chatScrollEl.scrollTop = 1260;
+    panel.chatScrollEl.dispatch('scroll');
+    assert.equal(recGroup().props['data-scroll-hidden'], 'true');
+
+    // Generation finishes while user is still scrolled up reading history -> MUST stay collapsed!
+    currentSnapshot = {
+      eligible: true,
+      offer: {
+        scope,
+        options_id: 'run-gen-1',
+        persistent: true,
+        expires_at: null,
+        options: ['保持收起态的建议1', '保持收起态的建议2'],
+      },
+      messages: [],
+    };
+    globalThis.window.dispatchEvent(new globalThis.CustomEvent('flopsReplyUpdate', {
+      detail: { conversationId: 'conv-panel-1', protected: true },
+    }));
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(recGroup().props['data-generating'], 'false');
+    assert.equal(recButtons().length, 2);
+    assert.equal(recGroup().props['data-scroll-hidden'], 'true');
+
+    // User scrolls DOWN enough mid-thread (still away from bottom) -> now springs open with ready pills!
+    await new Promise(r => setTimeout(r, 250));
+    panel.chatScrollEl.dispatch('wheel', { deltaY: 80 });
+    panel.chatScrollEl.scrollTop = 1340;
+    panel.chatScrollEl.dispatch('scroll');
+    assert.equal(recGroup().props['data-scroll-hidden'], 'false');
+  } finally {
+    panel.unmount();
     env.restore();
   }
 });

@@ -3793,11 +3793,13 @@ class RuntimeService:
                 if operation == "history":
                     return {"messages": messages}
                 options = opened(offer, "options", offer["options_id"], meta) if isinstance(offer, dict) and offer.get("scope") else None
+                generating = snapshot.get("generating") is True and options is None
                 return {"legacy": legacy, "messages": messages,
                         "offer": {"scope": offer["scope"], "options_id": offer["options_id"],
                                   "expires_at": offer.get("expires_at"),
                                   **({"persistent": True} if offer.get("persistent") is True else {}),
-                                  "options": options} if options else None}
+                                  "options": options} if options else None,
+                        **({"generating": True} if generating else {})}
             if operation == "options":
                 if not isinstance(offer, dict) or not offer.get("scope"):
                     return {}
