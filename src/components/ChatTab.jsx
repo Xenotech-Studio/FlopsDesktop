@@ -82,6 +82,11 @@ export default function ChatTab({
   ttsAutoplay = false,
   onToggleTtsAutoplay,
   onOpenAgentMemorySettings,
+  onOpenDeviceSettings,
+  onOpenExecutorSettings,
+  runtimeUp = true,
+  localDeviceId = "",
+  onRefreshRuntimeInfo,
   welcomeComposerFocusTick = 0,
   welcomeEntranceSkipToken = 0,
   agentMenuRef,
@@ -830,6 +835,11 @@ export default function ChatTab({
       hideShortThinking,
       ttsAutoplay,
       composerFocusTickle,
+      onOpenDeviceSettings,
+      onOpenExecutorSettings,
+      runtimeUp,
+      localDeviceId,
+      onRefreshRuntimeInfo,
     }),
     [
       panelRunningTasksById,
@@ -853,6 +863,11 @@ export default function ChatTab({
       hideShortThinking,
       ttsAutoplay,
       composerFocusTickle,
+      onOpenDeviceSettings,
+      onOpenExecutorSettings,
+      runtimeUp,
+      localDeviceId,
+      onRefreshRuntimeInfo,
     ],
   );
 
@@ -1319,6 +1334,11 @@ export default function ChatTab({
               modelContextConfig={modelContextConfig}
               hideShortThinking={hideShortThinking}
               ttsAutoplay={ttsAutoplay}
+              onOpenDeviceSettings={onOpenDeviceSettings}
+              onOpenExecutorSettings={onOpenExecutorSettings}
+              runtimeUp={runtimeUp}
+              localDeviceId={localDeviceId}
+              onRefreshRuntimeInfo={onRefreshRuntimeInfo}
               isWelcomeChrome
               welcomeUserId={session?.user_id || ""}
               welcomeAgentLabel={draftComposerAgentLabel}
@@ -1396,6 +1416,11 @@ export default function ChatTab({
                 modelContextConfig={modelContextConfig}
                 hideShortThinking={hideShortThinking}
                 ttsAutoplay={ttsAutoplay}
+                onOpenDeviceSettings={onOpenDeviceSettings}
+                onOpenExecutorSettings={onOpenExecutorSettings}
+                runtimeUp={runtimeUp}
+                localDeviceId={localDeviceId}
+                onRefreshRuntimeInfo={onRefreshRuntimeInfo}
                 /* 仅激活面板需随侧边栏宽度重算 wide-tree；非激活面板恒 0 → 侧边栏开合不连锁重算 */
                 convSidebarOpenWidthPx={isActive && historyDropdownOpen ? 296 : 0}
                 composerFocusTickle={composerFocusTickle}

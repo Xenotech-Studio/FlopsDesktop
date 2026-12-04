@@ -2649,16 +2649,28 @@ function App() {
     setSettingsAgentsFocusToken((x) => x + 1);
   }, []);
 
-  const handleGoToExecutorInSettings = useCallback(() => {
+  const refreshRuntimeInfoRef = useRef(refreshRuntimeInfo);
+  refreshRuntimeInfoRef.current = refreshRuntimeInfo;
+  const stableRefreshRuntimeInfo = useCallback((options) => refreshRuntimeInfoRef.current?.(options), []);
+
+  const handleOpenSettingsSection = useCallback((section) => {
     setHistoryDropdownOpen(false);
     setProjectMenuOpen(false);
     setModelMenuOpen(false);
     setAgentMenuOpen(false);
     setTabContextMenu(null);
     selectMainTab("settings");
-    setActiveSettingsSection("executor");
+    setActiveSettingsSection(section);
   }, [selectMainTab]);
+
+  const handleGoToExecutorInSettings = useCallback(() => {
+    handleOpenSettingsSection("executor");
+  }, [handleOpenSettingsSection]);
   useShortcut("settings.executor.open", handleGoToExecutorInSettings, Boolean(session));
+
+  const handleGoToDevicesInSettings = useCallback(() => {
+    handleOpenSettingsSection("devices");
+  }, [handleOpenSettingsSection]);
 
   const agentPickerOptions = useMemo(
     () => agentIds.map((id) => ({ value: id, label: formatAgentDisplayLabel(id) })),
@@ -3053,6 +3065,11 @@ function App() {
               ttsAutoplay={ttsAutoplay}
               onToggleTtsAutoplay={handleToggleTtsAutoplay}
               onOpenAgentMemorySettings={handleOpenAgentMemorySettings}
+              onOpenDeviceSettings={handleGoToDevicesInSettings}
+              onOpenExecutorSettings={handleGoToExecutorInSettings}
+              runtimeUp={runtimeUp}
+              localDeviceId={runtimeInfo?.device?.device_id || session?.device_id || ""}
+              onRefreshRuntimeInfo={stableRefreshRuntimeInfo}
               welcomeComposerFocusTick={welcomeComposerFocusTick}
               welcomeEntranceSkipToken={welcomeEntranceSkipToken}
               agentMenuRef={agentMenuRef}

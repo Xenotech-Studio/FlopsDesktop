@@ -1,5 +1,5 @@
 import React, { useCallback, useState } from "react";
-import { DeviceManagementView } from "../flops-chat-ui";
+import DeviceManagementView from "../flops-chat-ui/DeviceManagementView.jsx";
 import { fetchDesktopApi } from "../lib/clientCompat.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { formatUserDateTime } from "../utils/userTime.js";
@@ -40,6 +40,9 @@ export default function DeviceManagementPanel({
   onGoToExecutorTab,
   renameDevice = defaultRenameDevice,
   pollIntervalMs = REFRESH_INTERVAL_MS,
+  hideNote = false,
+  hideToolbar = false,
+  onSummaryChange,
 }) {
   const [shareModalOpen, setShareModalOpen] = useState(false);
   useEscClaim(shareModalOpen);
@@ -131,6 +134,9 @@ export default function DeviceManagementPanel({
       disabledMessage="本机 Core 当前未运行，暂无法读取设备列表。启动 Core 后将自动刷新。"
       disabledActionLabel={typeof onGoToExecutorTab === "function" ? "前往 Executor" : ""}
       onDisabledAction={onGoToExecutorTab}
+      hideNote={hideNote}
+      hideToolbar={hideToolbar}
+      onSummaryChange={onSummaryChange}
       embedded
     />
   );

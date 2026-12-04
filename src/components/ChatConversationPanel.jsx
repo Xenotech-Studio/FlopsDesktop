@@ -735,6 +735,11 @@ function ChatConversationPanel({
   hideShortThinking = false,
   /** 语音播放开关：开=连 /api/ws/audio 订阅后端合成语音，关=不连。见 utils/voiceSynthesis.js */
   ttsAutoplay = false,
+  onOpenDeviceSettings,
+  onOpenExecutorSettings,
+  runtimeUp = true,
+  localDeviceId = "",
+  onRefreshRuntimeInfo,
   /**
    * B1：欢迎页模式
    * panelId === "" 且 isWelcomeChrome 为 true 时，render 欢迎装饰（标题/副标题/历史按钮 + 可写 agent picker），
@@ -10800,6 +10805,11 @@ function ChatConversationPanel({
                         active={isActive}
                         conversationId={panelId}
                         runningTasks={panelRunningTasksById?.[panelId]}
+                        runtimeUp={runtimeUp}
+                        localDeviceId={localDeviceId || session?.device_id || ""}
+                        onRefreshRuntimeInfo={onRefreshRuntimeInfo}
+                        onOpenDeviceSettings={onOpenDeviceSettings}
+                        onOpenExecutorSettings={onOpenExecutorSettings}
                       />
                     ) : null}
                     {composerContextMeter || (showTokenUsageInChat && !panelId && !bootLoading && !conversationDeleted) ? (
