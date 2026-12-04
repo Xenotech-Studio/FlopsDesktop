@@ -152,10 +152,11 @@ class RunningAgentSessions:
             return invoke()
         launch = Launch(scope, agent, task_id, background)
         if self._diagnostics is not None:
-            launch.diagnostics = self._diagnostics.trace("task", agent, launch_id=launch.id)
+            launch.diagnostics = self._diagnostics.trace("task", agent, launch_id=launch.id, scope=scope)
             if background:
                 registry.track_task_diagnostics(task_id, launch.id, launch.diagnostics)
         result = None
+        startup_failed = False
         with self._lock:
             self._launches[launch.id] = launch
         token = _current.set(launch)
@@ -166,6 +167,7 @@ class RunningAgentSessions:
             except StartupInterrupted:
                 raise
             except Exception:
+                startup_failed = launch.startup_open and not launch.process_creation_entered
                 # A setup failure can win the race to the next checkpoint.
                 if launch.finish_setup(failed=True):
                     raise StartupInterrupted from None
@@ -182,10 +184,17 @@ class RunningAgentSessions:
             _current.reset(token)
             fields = result if isinstance(result, dict) else {}
             delivery = fields.get("delivery")
-            if launch.diagnostics is not None and (
-                not background or (isinstance(delivery, dict) and delivery.get("status") == "not_delivered")
-            ):
-                launch.diagnostics.record_task_result(fields)
+            if launch.diagnostics is not None:
+                rejected = (isinstance(delivery, dict) and delivery.get("status") == "not_delivered") or (
+                    fields.get("ok") is False and not delivery and not launch.process_creation_entered
+                )
+                if (startup_failed and result is None) or (rejected and fields.get("execution_status") is None
+                                                           and not launch.process_creation_entered):
+                    fields = {**fields, "execution_status": "failed"}
+                if not background or (
+                    (result is None or rejected) and registry.discard_task_diagnostics(task_id, launch.id)
+                ):
+                    launch.diagnostics.record_task_result(fields)
             with self._lock:
                 task = self._background(registry, launch)
                 if task or (launch.is_active is not None and launch.is_active()):

@@ -885,7 +885,7 @@ class CodingAgents:
                         raise AgentConfigError("invalid_cwd", "The working directory must be accessible to Core.") from None
                     options.update(cwd=cwd, size=_terminal_size(req),
                                    authorize=lambda: self._authorize_cli_terminal(identity))
-                trace = self.diagnostics.trace("terminal", agent) if self.diagnostics is not None else None
+                trace = self.diagnostics.trace("terminal", agent, scope=terminal_scope) if self.diagnostics is not None else None
                 if trace is not None:
                     trace.record(TerminalEvent.START)
                 executable = PROBES[agent][1]()
@@ -1055,8 +1055,17 @@ class CodingAgents:
                 raise AgentConfigError("bad_request", "Unexpected diagnostic request field.")
             if self.diagnostics is None:
                 return {"events": []}
-            result = {"events": self.diagnostics.summary()}
-            probe_events = self.diagnostics.probe_summary()
+            session = self.session_loader()
+            scope = account_scope(session)
+            if scope is None or not session.access_token:
+                return {"events": []}
+            access_token = session.access_token
+            result = {"events": self.diagnostics.summary(scope=scope),
+                      "journal": self.diagnostics.health(scope=scope)}
+            probe_events = self.diagnostics.probe_summary(scope=scope)
+            current = self.session_loader()
+            if account_scope(current) != scope or current.access_token != access_token:
+                return {"events": []}
             if probe_events:
                 result["probe_events"] = probe_events
             return result

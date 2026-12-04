@@ -467,20 +467,54 @@ def test_task_diagnostic_uses_launch_identity_and_async_terminal_evidence(fixtur
         launch_ids.append(current_launch().id)
         if args["background"]:
             return {"ok": True, "execution_status": "running"}
-        return {"execution_status": "completed", "exit_code": 0, "stdout": "private-task-output"}
+        return {"ok": True, "exit_code": 0, "stdout": "private-task-output"}
 
     setattr(service, f"run_{agent}_agent", launch)
     dispatch(service, agent, "private-sync", scope=scope)
     dispatch(service, agent, "private-async", scope=scope, background=True)
     journal = service.coding_agents.diagnostics
-    assert [row["code"] for row in journal.summary()] == ["succeeded"]
+    from .test_coding_agent_diagnostics import wait_journal
+    wait_journal(journal, scope)
+    assert [row["code"] for row in journal.summary(scope=scope)] == ["succeeded"]
     # Controllers can register a background receipt from a worker with no launch ContextVar.
     assert current_launch() is None
     registry.register_managed(task_id="private-async", pid=0, cancel=lambda: None,
                               display_launch_id=launch_ids[1], extra={"subagent_kind": agent})
     registry.complete_managed("private-async", {"execution_status": "unknown", "stdout": "private-task-output"}, 1)
-    rows = journal.summary()
+    wait_journal(journal, scope)
+    rows = journal.summary(scope=scope)
     assert [(row["trace_id"], row["agent"], row["code"]) for row in rows] == [
         (launch_ids[0], agent, "succeeded"), (launch_ids[1], agent, "unknown"),
     ]
     assert "private-" not in json.dumps(rows)
+
+
+def test_failed_background_start_logs_terminal_result_and_releases_reservation(fixture, tmp_path):
+    import sqlite3
+    import time
+    from contextlib import closing
+    from .test_coding_agent_diagnostics import wait_journal
+
+    service, registry, state = fixture
+    service.coding_agents = CodingAgents(lambda: [], service.store.load, diagnostics_dir=tmp_path)
+    owner = state[0]
+    scope = (owner.server_base_url, owner.user_id)
+    journal = service.coding_agents.diagnostics
+
+    def fail(*_, **__):
+        raise RuntimeError("sensitive startup details")
+
+    service.run_cursor_agent = fail
+    with closing(sqlite3.connect(journal._file)) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        started = time.monotonic()
+        for index in range(10):
+            with pytest.raises(RuntimeError):
+                dispatch(service, "cursor", f"failed-{index}", scope=scope, background=True)
+        assert time.monotonic() - started < .12
+        assert not registry._pending_task_diagnostics
+        db.rollback()
+    wait_journal(journal, scope)
+    rows = journal.summary(scope=scope)
+    assert [row["code"] for row in rows] == ["failed"] * 10
+    assert "sensitive" not in str(rows)

@@ -134,13 +134,17 @@ def _client_gone(client):
         return True
 
 
-def _wait_relay_ready(client, ws):
+def _wait_relay_ready(client, ws, on_close):
     """Release a pending relay when the CONNECT caller cancels before ready."""
     deadline = time.monotonic() + 10
     while not _client_gone(client):
         ws.settimeout(min(0.2, _remaining(deadline)))
         try:
-            return ws.recv()
+            opcode, value = ws.recv_data()
+            if opcode == websocket.ABNF.OPCODE_CLOSE:
+                on_close(value)
+                raise ProxyError("relay closed before ready")
+            return value
         except websocket.WebSocketTimeoutException:
             continue
     return None
@@ -421,7 +425,7 @@ class MemberProxy:
         finally:
             self._probe_lock.release()
             if probe_events:
-                self._diagnostics.submit_probe_events(probe_events)
+                self._diagnostics.submit_probe_events(probe_events, scope=(identity[3].rstrip("/"), identity[0]))
 
     def _watch_accounts(self):
         previous = None
@@ -484,10 +488,35 @@ class MemberProxy:
         route_started = time.monotonic()
         host = None
         handshake_stage = None
+        remote_close_observed = False
+        draining_close = threading.Event()
 
         def record(event, *, close_code=None):
             if trace is not None:
                 trace.record(event, close_code=close_code)
+
+        def record_remote_close(frame):
+            nonlocal remote_close_observed, connect_failure
+            remote_close_observed = True
+            if not success:
+                connect_failure = TerminalEvent.TUNNEL_DISCONNECTED
+            code = int.from_bytes(frame[:2], "big") if isinstance(frame, bytes) and len(frame) >= 2 else None
+            record(TerminalEvent.TUNNEL_REMOTE_CLOSED if success else TerminalEvent.TUNNEL_HELLO_CLOSED,
+                   close_code=code if code is not None and 1000 <= code <= 4999 else None)
+
+        def drain_remote_close():
+            if trace is None or remote_close_observed:
+                return
+            deadline = time.monotonic() + 0.15
+            try:
+                while time.monotonic() < deadline:
+                    ws.settimeout(_remaining(deadline))
+                    opcode, frame = ws.recv_data()
+                    if opcode == websocket.ABNF.OPCODE_CLOSE:
+                        record_remote_close(frame)
+                        break
+            except (OSError, TimeoutError, ProxyError, websocket.WebSocketException):
+                pass
 
         def send_json(value):
             with send_lock:
@@ -544,10 +573,13 @@ class MemberProxy:
                 client.sendall(b"HTTP/1.1 403 Proxy Error\r\nX-Flops-Proxy-Error: target_denied\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                 return
             if not internal_probe and self._diagnostics is not None:
-                trace = self._diagnostics.trace("tunnel")
+                session = self._session_loader()
+                scope = (session.server_base_url.rstrip("/"), session.user_id) if session and session.access_token else None
+                trace = self._diagnostics.trace("tunnel", scope=scope)
                 record(TerminalEvent.TUNNEL_CONNECT_STARTED)
+            else:
+                session = self._session_loader()
             connect_failure = TerminalEvent.TUNNEL_ACCOUNT_UNAVAILABLE
-            session = self._session_loader()
             if session is None or not session.access_token:
                 raise ProxyError("not logged in")
             identity = _session_key(session)
@@ -576,6 +608,7 @@ class MemberProxy:
                 raise ProxyError("relay upgrade rejected")
             record(TerminalEvent.TUNNEL_WSS_CONNECTED)
             handshake_stage = TerminalEvent.TUNNEL_HELLO_FAILED
+            connect_failure = TerminalEvent.TUNNEL_PROTOCOL_ERROR
             # websocket-client otherwise allocates an unbounded peer-supplied
             # frame before returning it. Reject fragmentation and large frames.
             frame_buffer = ws.frame_buffer
@@ -600,7 +633,7 @@ class MemberProxy:
                     hello["attempt_id"] = attempts[0].decode("ascii")
             ws.send(json.dumps(hello, separators=(",", ":")))
             record(TerminalEvent.TUNNEL_HELLO_SENT)
-            message = _wait_relay_ready(client, ws)
+            message = _wait_relay_ready(client, ws, record_remote_close)
             if message is None:
                 return
             reply = json.loads(message)
@@ -617,6 +650,7 @@ class MemberProxy:
                                  else TerminalEvent.TUNNEL_PROTOCOL_ERROR)
                 status = statuses.get(safe_code, 502)
                 client.sendall(f"HTTP/1.1 {status} Proxy Error\r\nX-Flops-Proxy-Error: {safe_code}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".encode())
+                drain_remote_close()
                 return
             current = self._session_loader()
             if current is None or (current.user_id, current.access_token, current.device_id, current.server_base_url) != identity:
@@ -661,7 +695,8 @@ class MemberProxy:
                     if not done.is_set():
                         record(TerminalEvent.TUNNEL_LOCAL_IO_ERROR)
                 finally:
-                    close_both()
+                    if not draining_close.is_set():
+                        close_both()
             def watch_session():
                 while not done.wait(0.5):
                     try:
@@ -672,7 +707,8 @@ class MemberProxy:
                         break
                 if not done.is_set():
                     record(TerminalEvent.TUNNEL_SESSION_CHANGED)
-                close_both()
+                if not draining_close.is_set():
+                    close_both()
             threading.Thread(target=upstream, daemon=True, name="member-proxy-upstream").start()
             threading.Thread(target=watch_session, daemon=True, name="member-proxy-session").start()
             while not done.is_set():
@@ -684,10 +720,7 @@ class MemberProxy:
                         observe_tunnel("tunnel_disconnected", host)
                     break
                 if opcode == websocket.ABNF.OPCODE_CLOSE:
-                    if not done.is_set():
-                        code = int.from_bytes(frame[:2], "big") if isinstance(frame, bytes) and len(frame) >= 2 else None
-                        record(TerminalEvent.TUNNEL_REMOTE_CLOSED,
-                               close_code=code if code is not None and 1000 <= code <= 4999 else None)
+                    record_remote_close(frame)
                     if not done.is_set() and frame[:2] != b"\x03\xe8":
                         observe_tunnel("tunnel_disconnected", host)
                     break
@@ -728,7 +761,16 @@ class MemberProxy:
                     if isinstance(msg, dict) and msg.get("type") == "error":
                         code = msg.get("code")
                         reason = code if isinstance(code, str) and code in TUNNEL_ERRORS else "tunnel_disconnected"
+                        draining_close.set()
+                        done.set()
+                        with condition:
+                            condition.notify_all()
                         observe_tunnel(reason, host)
+                        try:
+                            client.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        drain_remote_close()
                         break
                     if not isinstance(msg, dict) or msg.get("type") != "credit":
                         record(TerminalEvent.TUNNEL_RELAY_PROTOCOL_ERROR)
@@ -762,5 +804,4 @@ class MemberProxy:
                 self._clients.discard(client)
                 self._open_business_tunnels.pop(client, None)
             self._limit.release()
-            if trace is not None and success:
-                trace.record(TerminalEvent.TUNNEL_CLOSED)
+            record(TerminalEvent.TUNNEL_CLOSED)

@@ -109,7 +109,7 @@ def test_egress_proof_over_relay_with_tls_and_inflight_failure(monkeypatch, tmp_
             assert proxy.probe_status("agy")["state"] == "unverified"
             monkeypatch.setitem(member_proxy.PROBE_TARGETS, "agy", ("wrong-name.example",))
             assert proxy.verify_egress("agy")["reason"] == "tls_failed"
-            rows = await_probe_rows(journal, 7)
+            rows = await_probe_rows(journal, 7, session)
             assert [(row["stage"], row["result"]) for row in rows[-2:]] == [
                 ("relay_ready", "ready"), ("target_tls", "tls_certificate_failed"),
             ]
@@ -484,17 +484,21 @@ def test_diagnostics_distinguish_account_read_failure_from_probe_and_business_re
         sock, reply = connect(proxy.port)
         sock.close()
         assert b"502" in reply and b"account_status_failed" in reply
-        assert [row["code"] for row in journal.summary()] == ["connect_started", "account_status_failed"]
+        scope = (session.server_base_url, session.user_id)
+        from .test_coding_agent_diagnostics import wait_journal
+        wait_journal(journal, scope)
+        assert [row["code"] for row in journal.summary(scope=scope)] == ["connect_started", "account_status_failed", "closed"]
         assert proxy.verify_egress("claude", fresh=True)["reason"] == "account_status_failed"
-        assert len(journal.summary()) == 2 and not seen
-        assert [event["result"] for event in await_probe_rows(journal, 1)] == ["account_status_failed"]
+        assert len(journal.summary(scope=scope)) == 3 and not seen
+        assert [event["result"] for event in await_probe_rows(journal, 1, session)] == ["account_status_failed"]
         failed[0] = False
         sock, reply = connect(proxy.port)
         with sock:
             assert b"200" in reply
             sock.sendall(b"synthetic terminal bytes")
             assert sock.recv(64) == b"synthetic terminal bytes"
-        rows = journal.summary()
+        wait_journal(journal, scope)
+        rows = journal.summary(scope=scope)
         business = [row for row in rows if row["attempt_id"] == seen[0]["attempt_id"]]
         assert [row["code"] for row in business[:4]] == ["connect_started", "connected", "sent", "connect_ready"]
         assert rows[0]["attempt_id"] != business[0]["attempt_id"]
@@ -504,10 +508,10 @@ def test_diagnostics_distinguish_account_read_failure_from_probe_and_business_re
         proxy.close()
 
 
-def await_probe_rows(journal, count):
+def await_probe_rows(journal, count, session=None):
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
-        rows = journal.probe_summary()
+        rows = journal.probe_summary(scope=(session.server_base_url, session.user_id) if session else None)
         if len(rows) >= count:
             return rows
         time.sleep(0.01)
@@ -555,7 +559,7 @@ def test_codex_precheck_correlates_tls_failure_and_missing_tracker_without_start
         try:
             assert service.handle(req)["error"] == "bridge_probe_failed"
             assert service._agy_login is None
-            await_probe_rows(service.diagnostics, 3)
+            await_probe_rows(service.diagnostics, 3, session)
             summary = service.handle({"op": "coding_agents.diagnostic_summary"})
             rows = summary["probe_events"]
             assert [(r["candidate"], r["stage"], r["result"]) for r in rows] == [
@@ -1126,7 +1130,10 @@ def test_relay_close_code_and_next_attempt_without_claiming_reconnect(tmp_path):
                     assert b"200" in reply
                     close.set()
                     assert sock.recv(1) == b""
-            rows = journal.summary()
+            from .test_coding_agent_diagnostics import wait_journal
+            scope = (session.server_base_url, session.user_id)
+            wait_journal(journal, scope)
+            rows = journal.summary(scope=scope)
             assert len(set(attempts)) == 2
             for attempt in attempts:
                 [event] = [row for row in rows if row["attempt_id"] == attempt and row["code"] == "wss_close"]
@@ -1135,6 +1142,61 @@ def test_relay_close_code_and_next_attempt_without_claiming_reconnect(tmp_path):
             assert "sensitive-fixture" not in json.dumps(rows) and "fixture-token" not in json.dumps(rows)
         finally:
             close.set()
+            proxy.close()
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("ready", (False, True))
+def test_relay_close_before_ready_or_after_revocation_with_locked_journal(tmp_path, ready):
+    import sqlite3
+    from contextlib import closing
+    from python_core.executor.coding_agent_diagnostics import DiagnosticJournal
+    from .test_coding_agent_diagnostics import wait_journal
+
+    release = threading.Event()
+
+    def handler(ws):
+        ws.recv(timeout=3)
+        if ready:
+            ws.send(json.dumps({"type": "ready", "window": WINDOW}))
+            assert release.wait(3)
+            ws.send(json.dumps({"type": "error", "code": "revoked"}))
+        ws.close(code=1008, reason="private-close-text")
+
+    with serve(handler, "127.0.0.1", 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
+                                  server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
+        scope = (session.server_base_url, session.user_id)
+        journal = DiagnosticJournal(tmp_path)
+        proxy = MemberProxy(lambda: session, port=0, diagnostics=journal)
+        try:
+            with closing(sqlite3.connect(journal._file)) as db:
+                db.execute("BEGIN EXCLUSIVE")
+                sock, reply = connect(proxy.port)
+                with sock:
+                    assert (b"200" if ready else b"502") in reply
+                    release.set()
+                    assert sock.recv(1) == b""
+                assert journal.health(scope=scope).get("write_failed", 0) == 0
+                db.rollback()
+            deadline = time.monotonic() + 3
+            while True:
+                rows = journal.summary(scope=scope)
+                if rows and rows[-1]["code"] == "closed":
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            [close] = [row for row in rows if row["code"] == "wss_close"]
+            assert close["close_code"] == 1008
+            assert close["stage"] == ("tunnel_relay" if ready else "tunnel_hello")
+            assert all(row["code"] != "relay_connect_failed" for row in rows)
+            assert any(row["code"] == "revoked" for row in rows) == ready
+            assert "private-close-text" not in json.dumps(rows)
+        finally:
+            release.set()
             proxy.close()
             server.shutdown()
             thread.join(timeout=2)

@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+import time
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import json
@@ -8,6 +11,13 @@ from contextlib import closing
 import pytest
 
 from python_core.executor.coding_agent_diagnostics import DiagnosticJournal, TerminalDiagnostics, TerminalEvent
+
+
+def wait_journal(journal, scope=None):
+    deadline = time.monotonic() + 3
+    while journal.health(scope=scope)["pending"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
 
 
 def test_synthetic_terminal_and_tunnel_events_have_only_fixed_fields():
@@ -71,6 +81,7 @@ def test_journal_keeps_independent_terminal_and_tunnel_traces_across_core_instan
     second.record(TerminalEvent.START)
     first.record(TerminalEvent.EXITED, exit_code=0)
     tunnel.record(TerminalEvent.TUNNEL_DISCONNECTED)
+    wait_journal(journal)
     report = DiagnosticJournal(tmp_path / "diagnostics").summary()
     assert len({event["trace_id"] for event in report}) == 3
     assert [event["sequence"] for event in report] == [1, 1, 1, 2, 2]
@@ -82,9 +93,10 @@ def test_journal_keeps_independent_terminal_and_tunnel_traces_across_core_instan
 def test_summary_drops_non_schema_values(tmp_path):
     journal = DiagnosticJournal(tmp_path / "diagnostics")
     journal.trace("terminal", "codex").record(TerminalEvent.START)
+    wait_journal(journal)
     marker = "https://fixture.invalid/192.0.2.1?token=synthetic"
     with closing(sqlite3.connect(journal._file)) as db, db:
-        db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
                    ("terminal", "codex", "0123456789abcdef", 1, 1, 1, "launch", marker, None, None))
     report = journal.summary()
     assert len(report) == 1 and marker not in json.dumps(report)
@@ -133,20 +145,36 @@ def test_probe_batches_do_not_wait_for_disk_and_preserve_phase_order(tmp_path, m
     assert done.wait(2) and recorded == first + second
 
 
-def test_private_summary_does_not_touch_active_terminal_or_account(tmp_path):
+def test_private_summary_isolates_accounts_without_touching_terminal(tmp_path):
     from python_core.executor.coding_agents import CodingAgents
 
     class UntouchableTerminal:
         def __getattribute__(self, name):
             pytest.fail(f"diagnostic read touched terminal {name}")
 
-    service = CodingAgents(lambda: [], pytest.fail, diagnostics_dir=tmp_path / "diagnostics")
+    session = [None]
+    service = CodingAgents(lambda: [], lambda: session[0], diagnostics_dir=tmp_path / "diagnostics")
     service._agy_login = UntouchableTerminal()
     op = {"op": "coding_agents.diagnostic_summary", "v": 1}
     assert service.handle(op) == {"events": []}
     assert not (tmp_path / "diagnostics").exists()
-    service.diagnostics.trace("terminal", "codex").record(TerminalEvent.START)
+    scope = ("https://fixture.invalid", "first-user")
+    session[0] = SimpleNamespace(user_id=scope[1], server_base_url=scope[0], access_token="fixture-token")
+    service.diagnostics.trace("terminal", "codex", scope=scope).record(TerminalEvent.START)
+    service.diagnostics.submit_probe_events([("3" * 32, 1, "relay_ready", "ready", 10)], scope=scope)
+    wait_journal(service.diagnostics, scope)
     assert service.handle(op)["events"][0]["code"] == "requested"
+    assert len(service.handle(op)["probe_events"]) == 1
+    session[0].user_id = "other-user"
+    assert service.handle(op)["events"] == [] and "probe_events" not in service.handle(op)
+    session[0].user_id = scope[1]
+    session[0].server_base_url = "https://other-fixture.invalid"
+    assert service.handle(op)["events"] == []
+    session[0].server_base_url = scope[0]
+    assert service.handle(op)["events"][0]["code"] == "requested"
+    assert DiagnosticJournal(tmp_path / "diagnostics").summary(scope=scope) == []
+    session[0] = None
+    assert service.handle(op) == {"events": []}
 
 
 def test_codex_precheck_failure_records_fixed_code_and_retries_have_separate_ids(tmp_path, monkeypatch):
@@ -154,7 +182,8 @@ def test_codex_precheck_failure_records_fixed_code_and_retries_have_separate_ids
 
     monkeypatch.setattr(coding_agents, "MANAGED_PLATFORMS", (coding_agents.sys.platform,))
     monkeypatch.setitem(coding_agents.PROBES, "codex", (pytest.fail, lambda: "synthetic-executable"))
-    service = coding_agents.CodingAgents(lambda: [], lambda: None, diagnostics_dir=tmp_path / "diagnostics")
+    session = SimpleNamespace(user_id="fixture", server_base_url="https://fixture.invalid", access_token="synthetic")
+    service = coding_agents.CodingAgents(lambda: [], lambda: session, diagnostics_dir=tmp_path / "diagnostics")
 
     def failed(*args, **kwargs):
         raise coding_agents.BridgeProbeError({"reason": "account_status_failed"})
@@ -164,6 +193,7 @@ def test_codex_precheck_failure_records_fixed_code_and_retries_have_separate_ids
            "login_id": "00000000-0000-4000-8000-000000000000"}
     for _ in range(2):
         assert service.handle(req)["error"] == "bridge_probe_failed"
+    wait_journal(service.diagnostics, (session.server_base_url, session.user_id))
     rows = service.handle({"op": "coding_agents.diagnostic_summary"})["events"]
     assert [row["code"] for row in rows] == ["requested", "started", "account_status_failed"] * 2
     assert [row["sequence"] for row in rows] == [1, 2, 3] * 2
@@ -183,5 +213,27 @@ def test_reads_and_upgrades_previous_journal_without_close_codes(tmp_path):
     [prior] = journal.summary()
     assert prior["attempt_id"] == attempt and prior["close_code"] is None
     journal.trace("tunnel").record(TerminalEvent.TUNNEL_REMOTE_CLOSED, close_code=1001)
+    wait_journal(journal)
     prior, current = journal.summary()
     assert prior["close_code"] is None and current["close_code"] == 1001
+
+
+def test_locked_journal_keeps_producer_fast_and_exposes_queue_and_disk_loss(tmp_path):
+    journal = DiagnosticJournal(tmp_path)
+    trace = journal.trace("tunnel")
+    trace.record(TerminalEvent.TUNNEL_CONNECT_STARTED)
+    wait_journal(journal)
+    journal._queue_limit = 2
+    with closing(sqlite3.connect(journal._file)) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        started = time.monotonic()
+        for _ in range(50):
+            trace.record(TerminalEvent.TUNNEL_CLOSED)
+        assert time.monotonic() - started < 0.12
+        wait_journal(journal)
+        health = journal.health()
+        assert health["write_failed"] + health["queue_dropped"] == 50
+        db.rollback()
+    trace.record(TerminalEvent.TUNNEL_REMOTE_CLOSED, close_code=1011)
+    wait_journal(journal)
+    assert journal.summary()[-1]["close_code"] == 1011

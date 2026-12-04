@@ -1,5 +1,7 @@
 """Bounded Core diagnostics for agent terminals, tasks, and member tunnels."""
 
+import hmac
+import json
 import threading
 import time
 import re
@@ -38,6 +40,7 @@ class TerminalEvent(Enum):
     TUNNEL_HELLO_FAILED = ("tunnel_hello", "failed")
     TUNNEL_LOCAL_CLOSED = ("tunnel_relay", "client_eof")
     TUNNEL_LOCAL_IO_ERROR = ("tunnel_relay", "client_io_error")
+    TUNNEL_HELLO_CLOSED = ("tunnel_hello", "wss_close")
     TUNNEL_REMOTE_CLOSED = ("tunnel_relay", "wss_close")
     TUNNEL_REMOTE_IO_ERROR = ("tunnel_relay", "wss_io_error")
     TUNNEL_RELAY_PROTOCOL_ERROR = ("tunnel_relay", "protocol_error")
@@ -101,7 +104,7 @@ class TerminalDiagnostics:
             or not -(2**31) <= exit_code <= 2**32 - 1
         ):
             raise ValueError("Invalid process exit status")
-        if close_code is not None and (event is not TerminalEvent.TUNNEL_REMOTE_CLOSED
+        if close_code is not None and (event not in (TerminalEvent.TUNNEL_HELLO_CLOSED, TerminalEvent.TUNNEL_REMOTE_CLOSED)
                                        or type(close_code) is not int or not 1000 <= close_code <= 4999):
             raise ValueError("Invalid WebSocket close code")
         stage, code = event.value
@@ -121,7 +124,8 @@ class TerminalDiagnostics:
         status = fields.get("execution_status")
         if interrupted:
             status = "interrupted"
-        elif status is None and fields.get("agent_ok") is True:
+        elif status is None and (fields.get("agent_ok") is True or
+                                 (fields.get("ok") is True and fields.get("exit_code") == 0)):
             status = "completed"
         elif status is None and fields.get("agent_ok") is False:
             status = "failed"
@@ -169,11 +173,76 @@ class DiagnosticJournal:
     def __init__(self, directory):
         self._directory = directory
         self._file = directory / "events.sqlite3"
-        self._probe_lock = threading.Lock()
-        self._probe_batches = deque()
-        self._probe_writer_running = False
+        self._lock = threading.Lock()
+        self._queue = deque()
+        self._writing = False
+        self._inflight = (None, 0)
+        self._scope_key = secrets.token_bytes(32)
+        self._queue_limit = 512
+        self._loss = {}
 
-    def trace(self, kind, agent=None, *, launch_id=None):
+    def _tag(self, scope):
+        if scope is None:
+            return ""
+        return hmac.digest(self._scope_key, json.dumps(scope).encode(), "sha256").hex()
+
+    def _count_loss(self, scope, key, count):
+        if scope not in self._loss and len(self._loss) >= 128:
+            self._loss.pop(next(iter(self._loss)))
+        counts = self._loss.setdefault(scope, {})
+        counts[key] = counts.get(key, 0) + count
+
+    def health(self, *, scope=None):
+        tag = self._tag(scope)
+        with self._lock:
+            return {**self._loss.get(tag, {}),
+                    "pending": sum(n for owner, _, _, n in self._queue if owner == tag)
+                    + (self._inflight[1] if self._writing and self._inflight[0] == tag else 0),
+                    "counter_scope": "core_lifetime"}
+
+    def _submit(self, scope, write, args, count):
+        with self._lock:
+            if len(self._queue) >= self._queue_limit:
+                self._count_loss(scope, "queue_dropped", count)
+                return
+            self._queue.append((scope, write, args, count))
+            if not self._writing:
+                self._writing = True
+                try:
+                    threading.Thread(target=self._flush, daemon=True, name="coding-diagnostic-journal").start()
+                except RuntimeError:
+                    self._writing = False
+                    while self._queue:
+                        owner, _, _, n = self._queue.popleft()
+                        self._count_loss(owner, "write_failed", n)
+
+    def _flush(self):
+        while True:
+            with self._lock:
+                if not self._queue:
+                    self._writing = False
+                    return
+                scope, write, args, count = self._queue.popleft()
+                self._inflight = (scope, count)
+            failed = False
+            for retry in range(4):
+                try:
+                    write(*args, scope=scope) if scope else write(*args)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if (getattr(exc, "sqlite_errorcode", 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or retry == 3:
+                        failed = True
+                        break
+                    time.sleep(0.05)
+                except (OSError, sqlite3.Error):
+                    failed = True
+                    break
+            with self._lock:
+                self._inflight = (None, 0)
+                if failed:
+                    self._count_loss(scope, "write_failed", count)
+
+    def trace(self, kind, agent=None, *, launch_id=None, scope=None):
         if (kind == "terminal" and agent not in _AGENTS) or (kind == "tunnel" and agent is not None):
             raise ValueError("invalid diagnostic scope")
         if kind not in ("terminal", "tunnel", "task") or (kind == "task" and agent not in _AGENTS):
@@ -184,77 +253,67 @@ class DiagnosticJournal:
             trace_id = launch_id
         else:
             trace_id = secrets.token_hex(16 if kind == "tunnel" else 8)
-        return TerminalDiagnostics(lambda event, close_code: self._append(kind, agent, trace_id, event, close_code), trace_id=trace_id)
+        tag = self._tag(scope)
+        return TerminalDiagnostics(
+            lambda event, close_code: self._submit(tag, self._append, (kind, agent, trace_id, event, close_code), 1),
+            trace_id=trace_id)
 
-    def _append(self, kind, agent, trace_id, event, close_code):
-        try:
-            self._directory.mkdir(mode=0o700, exist_ok=True)
-            with closing(sqlite3.connect(self._file, timeout=0.05)) as db, db:
-                db.execute("""CREATE TABLE IF NOT EXISTS events (
-                    kind TEXT, agent TEXT, trace_id TEXT, timestamp_ms INTEGER, elapsed_ms INTEGER,
-                    sequence INTEGER, stage TEXT, code TEXT, exit_code INTEGER, close_code INTEGER)""")
-                if "close_code" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
-                    db.execute("ALTER TABLE events ADD COLUMN close_code INTEGER")
-                db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                           (kind, agent, trace_id, *asdict(event).values(), close_code))
-                db.execute("""DELETE FROM events WHERE kind = ? AND rowid < COALESCE(
-                    (SELECT rowid FROM events WHERE kind = ? ORDER BY rowid DESC LIMIT 1 OFFSET ?), 0)""",
-                           (kind, kind, 255 if kind == "terminal" else 511))
-        except (OSError, sqlite3.Error):
-            # Local diagnostics must not prevent launch, transport, or cleanup.
-            pass
+    @staticmethod
+    def _columns(db, table):
+        return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
 
-    def submit_probe_events(self, events):
-        """Keep disk waits outside the caller's preflight deadline."""
-        with self._probe_lock:
-            if len(self._probe_batches) >= 16:
-                return
-            self._probe_batches.append(events)
-            if not self._probe_writer_running:
-                self._probe_writer_running = True
-                try:
-                    threading.Thread(target=self._flush_probe_events, daemon=True, name="member-probe-journal").start()
-                except RuntimeError:
-                    self._probe_writer_running = False
-                    self._probe_batches.clear()
+    def _append(self, kind, agent, trace_id, event, close_code, *, scope=""):
+        self._directory.mkdir(mode=0o700, exist_ok=True)
+        with closing(sqlite3.connect(self._file, timeout=0.15)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS events (
+                kind TEXT, agent TEXT, trace_id TEXT, timestamp_ms INTEGER, elapsed_ms INTEGER,
+                sequence INTEGER, stage TEXT, code TEXT, exit_code INTEGER, close_code INTEGER, scope TEXT)""")
+            columns = self._columns(db, "events")
+            if "close_code" not in columns:
+                db.execute("ALTER TABLE events ADD COLUMN close_code INTEGER")
+            if "scope" not in columns:
+                db.execute("ALTER TABLE events ADD COLUMN scope TEXT")
+            db.execute("""INSERT INTO events (kind, agent, trace_id, timestamp_ms, elapsed_ms, sequence,
+                stage, code, exit_code, close_code, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (kind, agent, trace_id, *asdict(event).values(), close_code, scope))
+            db.execute("""DELETE FROM events WHERE kind = ? AND rowid < COALESCE(
+                (SELECT rowid FROM events WHERE kind = ? ORDER BY rowid DESC LIMIT 1 OFFSET ?), 0)""",
+                       (kind, kind, 255 if kind == "terminal" else 511))
 
-    def _flush_probe_events(self):
-        while True:
-            with self._probe_lock:
-                if not self._probe_batches:
-                    self._probe_writer_running = False
-                    return
-                batch = self._probe_batches.popleft()
-            self.record_probe_events(batch)
-
-    def record_probe_events(self, events):
+    def submit_probe_events(self, events, *, scope=None):
         rows = [row for row in events if _valid_probe_event(row)]
+        if rows:
+            self._submit(self._tag(scope), self.record_probe_events, (rows,), len(rows))
+
+    def record_probe_events(self, events, *, scope=""):
+        rows = [(*row, scope) for row in events if _valid_probe_event(row)]
         if not rows:
             return
-        try:
-            self._directory.mkdir(mode=0o700, exist_ok=True)
-            with closing(sqlite3.connect(self._file, timeout=0.05)) as db, db:
-                db.execute("""CREATE TABLE IF NOT EXISTS probe_events (
-                    attempt_id TEXT, candidate INTEGER, stage TEXT, result TEXT, elapsed_ms INTEGER)""")
-                db.executemany("INSERT INTO probe_events VALUES (?, ?, ?, ?, ?)", rows)
-                db.execute("""DELETE FROM probe_events WHERE rowid < COALESCE(
-                    (SELECT rowid FROM probe_events ORDER BY rowid DESC LIMIT 1 OFFSET 127), 0)""")
-        except (OSError, sqlite3.Error):
-            pass
+        self._directory.mkdir(mode=0o700, exist_ok=True)
+        with closing(sqlite3.connect(self._file, timeout=0.15)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS probe_events (
+                attempt_id TEXT, candidate INTEGER, stage TEXT, result TEXT, elapsed_ms INTEGER, scope TEXT)""")
+            if "scope" not in self._columns(db, "probe_events"):
+                db.execute("ALTER TABLE probe_events ADD COLUMN scope TEXT")
+            db.executemany("INSERT INTO probe_events VALUES (?, ?, ?, ?, ?, ?)", rows)
+            db.execute("""DELETE FROM probe_events WHERE rowid < COALESCE(
+                (SELECT rowid FROM probe_events ORDER BY rowid DESC LIMIT 1 OFFSET 127), 0)""")
 
-    def probe_summary(self):
+    def probe_summary(self, *, scope=None):
         if not self._file.is_file():
             return []
         try:
             with closing(sqlite3.connect(self._file.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
-                rows = db.execute("""SELECT attempt_id, candidate, stage, result, elapsed_ms
-                    FROM probe_events ORDER BY rowid DESC LIMIT 48""").fetchall()
+                tag = self._tag(scope)
+                field = "COALESCE(scope, '')" if "scope" in self._columns(db, "probe_events") else "''"
+                rows = db.execute(f"""SELECT attempt_id, candidate, stage, result, elapsed_ms
+                    FROM probe_events WHERE {field} = ? ORDER BY rowid DESC LIMIT 48""", (tag,)).fetchall()
         except (OSError, sqlite3.Error):
             return []
         fields = ("attempt_id", "candidate", "stage", "result", "elapsed_ms")
         return [dict(zip(fields, row)) for row in reversed(rows) if _valid_probe_event(row)]
 
-    def summary(self):
+    def summary(self, *, scope=None):
         if not self._file.is_file():
             return []
         try:
@@ -262,14 +321,16 @@ class DiagnosticJournal:
                 close_field = "close_code" if "close_code" in {
                     row[1] for row in db.execute("PRAGMA table_info(events)")
                 } else "NULL"
+                tag = self._tag(scope)
+                field = "COALESCE(scope, '')" if "scope" in self._columns(db, "events") else "''"
                 rows = db.execute(f"""SELECT kind, agent, trace_id, timestamp_ms, elapsed_ms, sequence, stage, code,
                     exit_code, {close_field} FROM events WHERE rowid IN (
-                    SELECT rowid FROM (SELECT rowid FROM events WHERE kind = 'terminal' ORDER BY rowid DESC LIMIT 64)
+                    SELECT rowid FROM (SELECT rowid FROM events WHERE kind = 'terminal' AND {field} = ? ORDER BY rowid DESC LIMIT 64)
                     UNION ALL
-                    SELECT rowid FROM (SELECT rowid FROM events WHERE kind = 'task' ORDER BY rowid DESC LIMIT 64)
+                    SELECT rowid FROM (SELECT rowid FROM events WHERE kind = 'task' AND {field} = ? ORDER BY rowid DESC LIMIT 64)
                     UNION ALL
-                    SELECT rowid FROM (SELECT rowid FROM events WHERE kind = 'tunnel' ORDER BY rowid DESC LIMIT 128)
-                    ) ORDER BY rowid""").fetchall()
+                    SELECT rowid FROM (SELECT rowid FROM events WHERE kind = 'tunnel' AND {field} = ? ORDER BY rowid DESC LIMIT 128)
+                    ) ORDER BY rowid""", (tag, tag, tag)).fetchall()
         except (OSError, sqlite3.Error):
             return []
         results = []

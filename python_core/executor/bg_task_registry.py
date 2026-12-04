@@ -968,6 +968,10 @@ class BgTaskRegistry:
                 pending.pop(next(iter(pending)))
             pending[(task_id, launch_id)] = diagnostics
 
+    def discard_task_diagnostics(self, task_id, launch_id):
+        with self._lock:
+            return self._pending_task_diagnostics.pop((task_id, launch_id), None) is not None
+
     def register_managed(self, *, task_id: str, pid: int, cancel: Callable[[], Any], **kwargs: Any) -> Dict[str, Any]:
         """A native Codex turn has logical completion independent of process exit."""
         return self.register(task_id=task_id, proc=None, log_path="", kind="subagent",
