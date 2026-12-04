@@ -7238,7 +7238,7 @@ html[data-theme="dark"] .composer-attach-menu {
 .attachment-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
   width: 100%;
   max-width: 760px;
@@ -7249,53 +7249,126 @@ html[data-theme="dark"] .composer-attach-menu {
   max-width: 640px;
 }
 
+/* 待发送附件胶囊：去掉 border，色调/透明度/hover 与推荐回复气泡（.reply-recommendations__option）对齐 */
 .attachment-chip {
+  --attachment-chip-text: var(--dt-text-dim, var(--color-text-muted, #525252));
+  --attachment-chip-bg: color-mix(
+    in srgb,
+    var(--dt-raised, var(--color-bg, #fff)),
+    var(--attachment-chip-text) 7%
+  );
+  --attachment-chip-bg-hover: color-mix(
+    in srgb,
+    var(--attachment-chip-bg),
+    var(--attachment-chip-text) 8%
+  );
+
   display: inline-flex;
   align-items: center;
   border-radius: 999px;
-  border: 1px solid #d4d4d4;
-  background: #f9fafb;
-  color: #525252;
+  border: 0;
+  box-shadow: none;
+  background: var(--attachment-chip-bg);
+  color: var(--attachment-chip-text);
   font-size: 12px;
   padding: 4px 10px;
-  gap: 6px;
+  gap: 4px;
 }
 
-.attachment-chip-remove {
-  border: none;
-  background: transparent;
-  color: #6b7280;
-  cursor: pointer;
-  padding: 0;
-  line-height: 1;
-  font-size: 14px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
-  border-radius: 999px;
+.attachment-chip--interactive:hover {
+  background: var(--attachment-chip-bg-hover);
 }
 
 .attachment-chip-image {
-  border-radius: 12px;
-  padding: 6px 8px;
+  --attachment-chip-radius: 16px;
+  --attachment-thumb-inset: 4px;
+
+  border-radius: var(--attachment-chip-radius);
+  padding: var(--attachment-thumb-inset) 8px var(--attachment-thumb-inset) var(--attachment-thumb-inset);
   align-items: center;
-  max-width: 200px;
+  max-width: 248px;
+}
+
+.attachment-chip-image:not(.attachment-chip-file) {
+  --attachment-chip-radius: 18px;
 }
 
 .attachment-chip-image.attachment-chip--error {
-  border-color: #f87171;
+  background: color-mix(
+    in srgb,
+    var(--dt-raised, var(--color-bg, #fff)),
+    var(--error, #ef4444) 12%
+  );
+  color: var(--error, #dc2626);
+}
+
+.attachment-chip-body {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+
+.attachment-chip-body--clickable {
+  cursor: pointer;
+  border-radius: 12px;
+}
+
+.attachment-chip-body--clickable:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: 1px;
+}
+
+.attachment-chip-remove {
+  position: relative;
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: var(--attachment-chip-text);
+  cursor: pointer;
+  padding: 0;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.attachment-chip-remove:hover {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  color: var(--dt-text, var(--color-text-body, #262626));
+}
+
+.attachment-chip-remove:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: -1px;
 }
 
 .attachment-thumb-wrap {
   position: relative;
-  width: 48px;
-  height: 48px;
+  width: 36px;
+  height: 36px;
   flex-shrink: 0;
-  border-radius: 8px;
+  border-radius: 12px;
   overflow: hidden;
-  background: #f3f4f6;
+  background: color-mix(in srgb, var(--attachment-chip-bg), var(--attachment-chip-text) 6%);
+}
+
+.attachment-chip-image:not(.attachment-chip-file) .attachment-thumb-wrap {
+  width: 44px;
+  height: 44px;
+  border-radius: calc(var(--attachment-chip-radius) - var(--attachment-thumb-inset));
 }
 
 .attachment-thumb {
@@ -7309,14 +7382,13 @@ html[data-theme="dark"] .composer-attach-menu {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 22px;
   line-height: 1;
   object-fit: initial;
-  background: #e5e7eb;
+  background: color-mix(in srgb, var(--attachment-chip-bg), var(--attachment-chip-text) 8%);
 }
 
 .attachment-chip-file .attachment-thumb-wrap {
-  background: #e5e7eb;
+  background: color-mix(in srgb, var(--attachment-chip-bg), var(--attachment-chip-text) 8%);
 }
 
 .attachment-thumb-badge {
@@ -7325,12 +7397,12 @@ html[data-theme="dark"] .composer-attach-menu {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
+  font-size: 9px;
   color: #fff;
   background: rgba(0, 0, 0, 0.55);
   text-align: center;
-  line-height: 1.2;
-  padding: 4px;
+  line-height: 1.15;
+  padding: 2px;
 }
 
 .attachment-thumb-badge--err {
@@ -7359,7 +7431,7 @@ html[data-theme="dark"] .composer-attach-menu {
 
 .attachment-thumb-badge--compact-pct {
   inset: auto;
-  top: 4px;
+  top: 3px;
   left: 50%;
   transform: translateX(-50%);
   width: auto;
@@ -7367,7 +7439,7 @@ html[data-theme="dark"] .composer-attach-menu {
   bottom: auto;
   right: auto;
   height: auto;
-  padding: 2px 5px;
+  padding: 1px 4px;
   border-radius: 4px;
   font-size: 9px;
   font-weight: 600;
@@ -7380,8 +7452,8 @@ html[data-theme="dark"] .composer-attach-menu {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
-  color: #525252;
+  font-size: 12px;
+  color: inherit;
 }
 
 .welcome-dialog-overlay {

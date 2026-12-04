@@ -1,5 +1,6 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { uploadFileForChatApi } from "../apis/file_to_url.js";
+import { cloneMarkupStrokes } from "./pendingImageMarkupMath.js";
 
 /** @typedef {"image" | "file"} ChatAttachmentKind */
 
@@ -112,20 +113,252 @@ export function buildMultimodalUserMessage(textTrim, readyUrls) {
   return buildChatOutboundMessage(textTrim, items);
 }
 
+function revokeBlobUrl(url) {
+  if (typeof url === "string" && url.startsWith("blob:")) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function revokeAttachmentBlobUrls(item) {
+  if (!item) return;
+  revokeBlobUrl(item.previewUrl);
+  if (item.originalPreviewUrl && item.originalPreviewUrl !== item.previewUrl) {
+    revokeBlobUrl(item.originalPreviewUrl);
+  }
+}
+
+/**
+ * 原地替换待发送图片附件的标注结果（纯状态转换，便于单测）：
+ * - 保留原 id、name、kind 与在列表中的顺序，不丢失其他附件；
+ * - 立即清空旧 cosUrl（防止发送未标注的旧图），切为 uploading 触发重传；
+ * - 保留 originalFile / originalPreviewUrl / originalCosUrl，支持再次打开修改或清除标注还原原图。
+ */
+export function applyAnnotatedAttachmentUpdate({
+  attachments,
+  attachmentId,
+  annotatedFile = null,
+  previewUrl = null,
+  strokes = [],
+  uploadToken = 1,
+  revertToOriginal = false,
+}) {
+  const list = Array.isArray(attachments) ? attachments : [];
+  const target = list.find((a) => a && a.id === attachmentId);
+  if (!target || target.kind !== "image") {
+    return {
+      applied: false,
+      nextAttachments: [...list],
+      updatedItem: null,
+      needsUpload: false,
+      uploadFile: null,
+      revokePreviewUrl: null,
+    };
+  }
+
+  const originalFile = target.originalFile || target.file || null;
+  const originalPreviewUrl = target.originalPreviewUrl || target.previewUrl || target.cosUrl || null;
+  const originalCosUrl =
+    target.originalCosUrl ||
+    (!(target.markupStrokes && target.markupStrokes.length > 0) &&
+    target.status === "ready" &&
+    target.cosUrl
+      ? target.cosUrl
+      : null);
+  const oldPreviewToRevoke =
+    target.previewUrl &&
+    target.previewUrl !== originalPreviewUrl &&
+    target.previewUrl.startsWith("blob:")
+      ? target.previewUrl
+      : null;
+
+  if (revertToOriginal) {
+    if (!originalPreviewUrl && !originalFile) {
+      return {
+        applied: false,
+        nextAttachments: [...list],
+        updatedItem: null,
+        needsUpload: false,
+        uploadFile: null,
+        revokePreviewUrl: null,
+      };
+    }
+    const canRestoreReady = Boolean(originalCosUrl && originalPreviewUrl);
+    const updatedItem = {
+      ...target,
+      file: originalFile || target.file || null,
+      mimeType: originalFile?.type || target.mimeType,
+      size: Number.isFinite(originalFile?.size) ? originalFile.size : target.size,
+      previewUrl: originalPreviewUrl,
+      originalFile,
+      originalPreviewUrl,
+      originalCosUrl,
+      cosUrl: canRestoreReady ? originalCosUrl : null,
+      status: canRestoreReady ? "ready" : "uploading",
+      uploadProgress: canRestoreReady ? undefined : 0,
+      error: null,
+      markupStrokes: [],
+      uploadToken,
+    };
+    return {
+      applied: true,
+      nextAttachments: list.map((a) => (a.id === attachmentId ? updatedItem : a)),
+      updatedItem,
+      needsUpload: !canRestoreReady && Boolean(originalFile),
+      uploadFile: !canRestoreReady ? originalFile : null,
+      revokePreviewUrl: oldPreviewToRevoke,
+    };
+  }
+
+  if (!annotatedFile || !previewUrl) {
+    return {
+      applied: false,
+      nextAttachments: [...list],
+      updatedItem: null,
+      needsUpload: false,
+      uploadFile: null,
+      revokePreviewUrl: null,
+    };
+  }
+
+  const updatedItem = {
+    ...target,
+    file: annotatedFile,
+    mimeType: annotatedFile.type || target.mimeType,
+    size: Number.isFinite(annotatedFile.size) ? annotatedFile.size : target.size,
+    previewUrl,
+    originalFile,
+    originalPreviewUrl,
+    originalCosUrl,
+    cosUrl: null,
+    status: "uploading",
+    uploadProgress: 0,
+    error: null,
+    markupStrokes: cloneMarkupStrokes(strokes),
+    uploadToken,
+  };
+  return {
+    applied: true,
+    nextAttachments: list.map((a) => (a.id === attachmentId ? updatedItem : a)),
+    updatedItem,
+    needsUpload: true,
+    uploadFile: annotatedFile,
+    revokePreviewUrl: oldPreviewToRevoke,
+  };
+}
+
 /**
  * @param {{ getServerBaseUrl: () => string, getUploadHeaders?: () => Record<string, string> }} opts
  */
 export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) {
   const [pendingAttachments, setPendingAttachments] = useState([]);
+  const pendingAttachmentsRef = useRef(pendingAttachments);
+  pendingAttachmentsRef.current = pendingAttachments;
   const attachmentInputRef = useRef(null);
+  const uploadTokenSeqRef = useRef(1);
+  const uploadControllersRef = useRef(new Map());
+
+  const abortUploadById = useCallback((id) => {
+    const ctrl = uploadControllersRef.current.get(id);
+    if (ctrl) {
+      uploadControllersRef.current.delete(id);
+      try {
+        ctrl.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+  }, []);
+
+  const abortAllUploads = useCallback(() => {
+    for (const ctrl of uploadControllersRef.current.values()) {
+      try {
+        ctrl.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    uploadControllersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortAllUploads();
+      for (const x of pendingAttachmentsRef.current) {
+        revokeAttachmentBlobUrls(x);
+      }
+    };
+  }, [abortAllUploads]);
 
   const uploadOne = useCallback(
-    async (file, onProgress) => {
+    async (file, onProgress, signal) => {
       const baseUrl = getServerBaseUrl();
       const headers = typeof getUploadHeaders === "function" ? getUploadHeaders() : {};
-      return uploadFileForChatApi(file, { baseUrl, headers }, onProgress);
+      return uploadFileForChatApi(file, { baseUrl, headers, signal }, onProgress);
     },
     [getServerBaseUrl, getUploadHeaders],
+  );
+
+  const startUploadForAttachment = useCallback(
+    (id, file, uploadToken, { recordOriginalCosUrl = false } = {}) => {
+      abortUploadById(id);
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      if (controller) uploadControllersRef.current.set(id, controller);
+      void (async () => {
+        try {
+          const uploaded = await uploadOne(
+            file,
+            (pct) => {
+              setPendingAttachments((prev) =>
+                prev.map((x) =>
+                  x.id === id && x.uploadToken === uploadToken ? { ...x, uploadProgress: pct } : x,
+                ),
+              );
+            },
+            controller?.signal,
+          );
+          if (controller?.signal?.aborted) return;
+          setPendingAttachments((prev) =>
+            prev.map((x) => {
+              if (x.id !== id || x.uploadToken !== uploadToken) return x;
+              const next = {
+                ...x,
+                status: "ready",
+                cosUrl: uploaded.url,
+                uploadProgress: undefined,
+                error: null,
+              };
+              if (recordOriginalCosUrl && !(x.markupStrokes && x.markupStrokes.length > 0)) {
+                next.originalCosUrl = uploaded.url;
+              }
+              return next;
+            }),
+          );
+        } catch (err) {
+          if (controller?.signal?.aborted) return;
+          setPendingAttachments((prev) =>
+            prev.map((x) =>
+              x.id === id && x.uploadToken === uploadToken
+                ? {
+                    ...x,
+                    status: "error",
+                    error: err?.message || "上传失败",
+                    uploadProgress: undefined,
+                  }
+                : x,
+            ),
+          );
+        } finally {
+          if (controller && uploadControllersRef.current.get(id) === controller) {
+            uploadControllersRef.current.delete(id);
+          }
+        }
+      })();
+    },
+    [abortUploadById, uploadOne],
   );
 
   const handlePickAttachments = useCallback(() => {
@@ -137,53 +370,45 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
       const raw = Array.from(files || []);
       if (!raw.length) return;
 
+      const added = [];
       for (const file of raw) {
         const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         const kind = classifyChatAttachmentKind(file);
         const previewUrl = kind === "image" ? URL.createObjectURL(file) : null;
         const mimeType = String(file.type || "");
-        setPendingAttachments((prev) => [
-          ...prev,
-          {
-            id,
-            file,
-            name: file.name,
-            kind,
-            mimeType,
-            previewUrl,
-            cosUrl: null,
-            status: "uploading",
-            uploadProgress: 0,
-            error: null,
-          },
-        ]);
-        void (async () => {
-          try {
-            const uploaded = await uploadOne(file, (pct) => {
-              setPendingAttachments((prev) =>
-                prev.map((x) => (x.id === id ? { ...x, uploadProgress: pct } : x)),
-              );
-            });
-            setPendingAttachments((prev) =>
-              prev.map((x) =>
-                x.id === id
-                  ? { ...x, status: "ready", cosUrl: uploaded.url, uploadProgress: undefined }
-                  : x,
-              ),
-            );
-          } catch (err) {
-            setPendingAttachments((prev) =>
-              prev.map((x) =>
-                x.id === id
-                  ? { ...x, status: "error", error: err?.message || "上传失败", uploadProgress: undefined }
-                  : x,
-              ),
-            );
-          }
-        })();
+        const uploadToken = ++uploadTokenSeqRef.current;
+        const entry = {
+          id,
+          file,
+          name: file.name,
+          kind,
+          mimeType,
+          size: Number.isFinite(file.size) ? file.size : undefined,
+          previewUrl,
+          originalFile: kind === "image" ? file : null,
+          originalPreviewUrl: kind === "image" ? previewUrl : null,
+          originalCosUrl: null,
+          markupStrokes: [],
+          cosUrl: null,
+          status: "uploading",
+          uploadProgress: 0,
+          error: null,
+          uploadToken,
+        };
+        added.push(entry);
+      }
+
+      const nextList = [...pendingAttachmentsRef.current, ...added];
+      pendingAttachmentsRef.current = nextList;
+      setPendingAttachments(nextList);
+
+      for (const entry of added) {
+        startUploadForAttachment(entry.id, entry.file, entry.uploadToken, {
+          recordOriginalCosUrl: entry.kind === "image",
+        });
       }
     },
-    [uploadOne],
+    [startUploadForAttachment],
   );
 
   const handleAttachmentSelected = useCallback(
@@ -196,44 +421,92 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
     [handleAttachmentFiles],
   );
 
-  const handleRemoveAttachment = useCallback((indexToRemove) => {
-    setPendingAttachments((prev) => {
+  const handleUpdateAnnotatedAttachment = useCallback(
+    (attachmentId, { file = null, strokes = [], revertToOriginal = false } = {}) => {
+      const uploadToken = ++uploadTokenSeqRef.current;
+      const nextPreviewUrl = !revertToOriginal && file ? URL.createObjectURL(file) : null;
+      const outcome = applyAnnotatedAttachmentUpdate({
+        attachments: pendingAttachmentsRef.current,
+        attachmentId,
+        annotatedFile: file,
+        previewUrl: nextPreviewUrl,
+        strokes,
+        uploadToken,
+        revertToOriginal,
+      });
+      if (!outcome.applied) {
+        if (nextPreviewUrl) revokeBlobUrl(nextPreviewUrl);
+        return false;
+      }
+      abortUploadById(attachmentId);
+      if (outcome.revokePreviewUrl) revokeBlobUrl(outcome.revokePreviewUrl);
+      pendingAttachmentsRef.current = outcome.nextAttachments;
+      setPendingAttachments(outcome.nextAttachments);
+      if (outcome.needsUpload && outcome.uploadFile) {
+        startUploadForAttachment(attachmentId, outcome.uploadFile, uploadToken, {
+          recordOriginalCosUrl: Boolean(revertToOriginal),
+        });
+      }
+      return true;
+    },
+    [abortUploadById, startUploadForAttachment],
+  );
+
+  const handleRemoveAttachment = useCallback(
+    (indexToRemove) => {
+      const prev = pendingAttachmentsRef.current;
       const item = prev[indexToRemove];
-      if (item?.previewUrl) URL.revokeObjectURL(item.previewUrl);
-      return prev.filter((_, i) => i !== indexToRemove);
-    });
-  }, []);
+      if (!item) return;
+      abortUploadById(item.id);
+      revokeAttachmentBlobUrls(item);
+      const next = prev.filter((_, i) => i !== indexToRemove);
+      pendingAttachmentsRef.current = next;
+      setPendingAttachments(next);
+    },
+    [abortUploadById],
+  );
 
   const clearPendingAttachments = useCallback(() => {
-    setPendingAttachments((prev) => {
-      for (const x of prev) {
-        if (x?.previewUrl) URL.revokeObjectURL(x.previewUrl);
-      }
-      return [];
-    });
-  }, []);
+    abortAllUploads();
+    for (const x of pendingAttachmentsRef.current) {
+      revokeAttachmentBlobUrls(x);
+    }
+    pendingAttachmentsRef.current = [];
+    setPendingAttachments([]);
+  }, [abortAllUploads]);
 
   /** 草稿恢复专用：先释放当前 blob URL，再以已校验的持久化条目整体替换。 */
-  const replacePendingAttachments = useCallback((items) => {
-    setPendingAttachments((prev) => {
-      for (const x of prev) {
-        if (x?.previewUrl?.startsWith?.("blob:")) URL.revokeObjectURL(x.previewUrl);
+  const replacePendingAttachments = useCallback(
+    (items) => {
+      abortAllUploads();
+      for (const x of pendingAttachmentsRef.current) {
+        revokeAttachmentBlobUrls(x);
       }
-      return Array.isArray(items) ? items : [];
-    });
-  }, []);
+      const next = Array.isArray(items) ? items : [];
+      pendingAttachmentsRef.current = next;
+      setPendingAttachments(next);
+    },
+    [abortAllUploads],
+  );
 
   /** 按 id 定点移除（入队只带走图片段 → 只清掉被带走的那几张，非图片附件仍留在行里）。 */
-  const removePendingAttachmentsByIds = useCallback((ids) => {
-    const kill = new Set((ids || []).filter(Boolean));
-    if (kill.size === 0) return;
-    setPendingAttachments((prev) => {
+  const removePendingAttachmentsByIds = useCallback(
+    (ids) => {
+      const kill = new Set((ids || []).filter(Boolean));
+      if (kill.size === 0) return;
+      const prev = pendingAttachmentsRef.current;
       for (const x of prev) {
-        if (kill.has(x?.id) && x?.previewUrl) URL.revokeObjectURL(x.previewUrl);
+        if (kill.has(x?.id)) {
+          abortUploadById(x.id);
+          revokeAttachmentBlobUrls(x);
+        }
       }
-      return prev.filter((x) => !kill.has(x?.id));
-    });
-  }, []);
+      const next = prev.filter((x) => !kill.has(x?.id));
+      pendingAttachmentsRef.current = next;
+      setPendingAttachments(next);
+    },
+    [abortUploadById],
+  );
 
   return {
     pendingAttachments,
@@ -241,6 +514,7 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
     handlePickAttachments,
     handleAttachmentSelected,
     handleAttachmentFiles,
+    handleUpdateAnnotatedAttachment,
     handleRemoveAttachment,
     clearPendingAttachments,
     replacePendingAttachments,

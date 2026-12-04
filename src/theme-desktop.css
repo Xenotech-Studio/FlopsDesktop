@@ -668,26 +668,9 @@ html[data-theme="dark"] .welcome-subtitle {
   color: var(--dt-text-dim);
 }
 
-html[data-theme="dark"] .attachment-chip {
-  background: var(--dt-muted);
-  border-color: var(--dt-border);
-  color: var(--dt-text-dim);
-}
-
-html[data-theme="dark"] .attachment-chip-remove {
-  color: var(--dt-text-dim);
-}
-
-html[data-theme="dark"] .attachment-thumb-wrap {
-  background: var(--dt-muted);
-}
-
-html[data-theme="dark"] .attachment-chip-filename {
-  color: var(--dt-text-dim);
-}
-
+/* 附件胶囊在暗色下与 .reply-recommendations__option 共用 --dt-raised / --dt-text-dim color-mix 语义，无需硬编码 border 或背景 */
 html[data-theme="dark"] .attachment-chip-image.attachment-chip--error {
-  border-color: #f87171;
+  color: var(--error, #ff6b6b);
 }
 
 html[data-theme="dark"] .settings-page {

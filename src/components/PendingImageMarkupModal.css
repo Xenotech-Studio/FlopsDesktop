@@ -1,0 +1,423 @@
+/* 待发送图片附件的全屏预览 + 手绘红线标注弹窗（与 PaperImagePreview & Mobile PendingImageMarkupModal 视觉统一） */
+
+.pending-img-markup-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(8, 8, 10, 0.94);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  user-select: none;
+  -webkit-user-select: none;
+  animation: pending-img-markup-fade 0.14s ease-out;
+}
+
+@keyframes pending-img-markup-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.pending-img-markup-scrim {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 64px;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.56), rgba(0, 0, 0, 0));
+}
+
+.pending-img-markup-toolbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 3;
+  display: grid;
+  grid-template-columns: 1fr minmax(0, 2fr) 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  box-sizing: border-box;
+  color: rgba(255, 255, 255, 0.92);
+  pointer-events: none;
+}
+
+.pending-img-markup-toolbar > * {
+  pointer-events: auto;
+}
+
+.pending-img-markup-counter {
+  justify-self: start;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.pending-img-markup-caption {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-align: center;
+  font-size: 0.85rem;
+  line-height: 1.35;
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.pending-img-markup-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pending-img-markup-meta {
+  flex: 0 0 auto;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.56);
+  white-space: nowrap;
+}
+
+.pending-img-markup-status {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.88);
+  white-space: nowrap;
+}
+
+.pending-img-markup-status.is-error {
+  background: rgba(239, 68, 68, 0.28);
+  color: #fecaca;
+}
+
+.pending-img-markup-actions {
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pending-img-markup-pencil-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.pending-img-markup-pencil-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.pending-img-markup-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.92);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.pending-img-markup-close-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.pending-img-markup-preview-stage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  touch-action: none;
+  cursor: zoom-out;
+}
+
+.pending-img-markup-imgwrap {
+  transform-origin: center center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pending-img-markup-preview-img {
+  display: block;
+  max-width: 90vw;
+  max-height: calc(86vh - var(--pim-top-offset, 0px));
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.5);
+  background: rgba(255, 255, 255, 0.04);
+  pointer-events: none;
+}
+
+.pending-img-markup-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.92);
+  cursor: pointer;
+  transition: background 0.14s ease, opacity 0.14s ease;
+}
+
+.pending-img-markup-nav:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.pending-img-markup-nav:disabled {
+  opacity: 0.26;
+  cursor: default;
+}
+
+.pending-img-markup-nav--prev {
+  left: 16px;
+}
+
+.pending-img-markup-nav--next {
+  right: 16px;
+}
+
+/* -------------------- Draw 模式布局 -------------------- */
+
+.pending-img-markup-draw-layout {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.pending-img-markup-draw-topbar {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: 1fr minmax(0, 2fr) 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 18px 8px;
+}
+
+.pending-img-markup-pill-btn {
+  justify-self: start;
+  height: 34px;
+  padding: 0 15px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.pending-img-markup-pill-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.pending-img-markup-pill-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.pending-img-markup-draw-title {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pending-img-markup-draw-subname {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.pending-img-markup-confirm-btn {
+  justify-self: end;
+  height: 34px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  color: rgba(255, 255, 255, 0.52);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: default;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.pending-img-markup-confirm-btn.is-enabled {
+  background: #f4f4f5;
+  color: #111827;
+  cursor: pointer;
+}
+
+.pending-img-markup-confirm-btn.is-enabled:hover:not(:disabled) {
+  background: #ffffff;
+}
+
+.pending-img-markup-error-banner {
+  flex: 0 0 auto;
+  align-self: center;
+  margin: 4px 16px 0;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.24);
+  color: #fecaca;
+  font-size: 12px;
+}
+
+.pending-img-markup-draw-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 8px 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.pending-img-markup-draw-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  pointer-events: none;
+}
+
+.pending-img-markup-svg {
+  position: absolute;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.pending-img-markup-bottombar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 16px 20px;
+}
+
+.pending-img-markup-tool-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(34, 34, 38, 0.92);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+}
+
+.pending-img-markup-redpen {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.pending-img-markup-redpen-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: #ef4444;
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.28);
+}
+
+.pending-img-markup-tool-divider {
+  width: 1px;
+  height: 16px;
+  background: rgba(255, 255, 255, 0.14);
+  margin: 0 2px;
+}
+
+.pending-img-markup-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, opacity 0.12s ease;
+}
+
+.pending-img-markup-tool-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.pending-img-markup-tool-btn:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.pending-img-markup-pencil-btn:focus-visible,
+.pending-img-markup-close-btn:focus-visible,
+.pending-img-markup-pill-btn:focus-visible,
+.pending-img-markup-confirm-btn:focus-visible,
+.pending-img-markup-tool-btn:focus-visible,
+.pending-img-markup-nav:focus-visible {
+  outline: 1.5px solid rgba(255, 255, 255, 0.85);
+  outline-offset: 2px;
+}

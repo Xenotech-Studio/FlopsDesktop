@@ -62,7 +62,7 @@ export function uploadFileToURL(file, folder, callback, onProgress) {
 /**
  * 对话单文件上传：POST `/api/file_to_url`。使用 XHR 以支持 upload progress（fetch 无法上报）。
  * @param {File} file
- * @param {{ baseUrl?: string, headers?: Record<string, string> }} [opts]
+ * @param {{ baseUrl?: string, headers?: Record<string, string>, signal?: AbortSignal }} [opts]
  * @param {(pct: number) => void} [onProgress] 0–100；若浏览器无法计算总长度，可能仅在开始/结束时回调
  * @returns {Promise<{ name: string, url: string }>}
  */
@@ -75,12 +75,22 @@ export function uploadFileForChatApi(file, opts = {}, onProgress) {
       reject(new Error("未配置服务器地址，无法上传附件"));
       return;
     }
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      reject(new Error("上传已取消"));
+      return;
+    }
     const uploadPath = "/api/file_to_url";
     const uploadUrl = `${root}${uploadPath}`;
     const fd = new FormData();
     fd.append("folder", "");
     fd.append("file", file);
     const xhr = new XMLHttpRequest();
+    const onAbortSignal = () => xhr.abort();
+    const cleanupSignal = () => {
+      signal?.removeEventListener?.("abort", onAbortSignal);
+    };
+    signal?.addEventListener?.("abort", onAbortSignal, { once: true });
     xhr.open("POST", uploadUrl);
     const headers = { ...(opts?.headers || {}) };
     for (const [k, v] of Object.entries(headers)) {
@@ -97,6 +107,7 @@ export function uploadFileForChatApi(file, opts = {}, onProgress) {
       });
     }
     xhr.addEventListener("load", () => {
+      cleanupSignal();
       if (typeof onProgress === "function") {
         onProgress(100);
       }
@@ -125,9 +136,11 @@ export function uploadFileForChatApi(file, opts = {}, onProgress) {
       }
     });
     xhr.addEventListener("error", () => {
+      cleanupSignal();
       reject(new Error("上传失败：网络错误"));
     });
     xhr.addEventListener("abort", () => {
+      cleanupSignal();
       reject(new Error("上传已取消"));
     });
     xhr.send(fd);

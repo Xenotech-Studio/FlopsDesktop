@@ -1825,6 +1825,7 @@ function ChatConversationPanel({
     attachmentInputRef,
     handleAttachmentSelected,
     handleAttachmentFiles,
+    handleUpdateAnnotatedAttachment,
     handleRemoveAttachment,
     clearPendingAttachments,
     replacePendingAttachments,
@@ -9911,6 +9912,8 @@ function ChatConversationPanel({
           <PendingImageAttachmentsRow
             items={pendingAttachments}
             onRemove={handleRemoveAttachment}
+            onAnnotateImage={handleUpdateAnnotatedAttachment}
+            active={isActive}
             className="attachment-row-empty"
           />
           <div className="composer-empty-row">
@@ -10707,6 +10710,8 @@ function ChatConversationPanel({
                 <PendingImageAttachmentsRow
                   items={pendingAttachments}
                   onRemove={handleRemoveAttachment}
+                  onAnnotateImage={handleUpdateAnnotatedAttachment}
+                  active={isActive}
                 />
                 <ReplyRecommendations
                   options={ordinaryOptions}
