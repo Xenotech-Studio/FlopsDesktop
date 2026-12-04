@@ -247,6 +247,47 @@ class ClientRemote:
             payload=payload,
         )
 
+    def trigger_background_wake(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        k_conv_bytes: Optional[bytes] = None,
+        k_agent_bytes: Optional[bytes] = None,
+        timeout: int = 15,
+    ) -> bool:
+        """Start a standard background_trigger run for queued keyless events via chat_v2."""
+        from .srp_client import fetch_transport_pubkey, wrap_kagent_for_wire, wrap_kconv_for_wire
+
+        body: Dict[str, Any] = {"background_trigger": True, "device_id": device_id}
+        if k_conv_bytes is not None or k_agent_bytes is not None:
+            pem = fetch_transport_pubkey(base_url, device_id)
+            if k_conv_bytes is not None:
+                body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if k_agent_bytes is not None:
+                body["k_agent_wire"] = wrap_kagent_for_wire(k_agent_bytes, pem)
+        url = base_url.rstrip("/") + f"/api/conversations/{urllib.parse.quote(conversation_id, safe='')}/chat_v2"
+        req = urllib.request.Request(
+            url=url,
+            data=json.dumps(body).encode("utf-8"),
+            headers=origin_headers({
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "Authorization": f"Bearer {access_token}",
+                "X-Flops-Device-Id": device_id,
+            }),
+            method="POST",
+        )
+        try:
+            with open_business(req, timeout=timeout) as response:
+                return 200 <= getattr(response, "status", 200) < 300
+        except urllib.error.HTTPError as exc:
+            if exc.code == 409:
+                return False
+            raise
+
     def get_agent_profile_remote(
         self, *, base_url: str, access_token: str, device_id: str, agent_id: str
     ) -> Dict[str, Any]:

@@ -1562,16 +1562,9 @@ class RuntimeService:
     def logout(self) -> Dict[str, Any]:
         self._oauth.cancel_active()
         self.store.clear()
-        # 顺手清掉 K_conv 内存缓存 + transport.pub 缓存（重新登录 transport.pub 仍有效，
-        # 但为了对齐 Web logout 的"全清"语义，清掉无害）
+        self._bump_auth_epoch(clear_caches=True)
         try:
-            from ...client.srp_client import (
-                clear_cached_kconv,
-                clear_cached_kagent,
-                reset_transport_pubkey_cache,
-            )
-            clear_cached_kconv()
-            clear_cached_kagent()
+            from ...client.srp_client import reset_transport_pubkey_cache
             reset_transport_pubkey_cache()
         except Exception:
             pass
@@ -1605,12 +1598,7 @@ class RuntimeService:
                 self.store.save(session)
             except Exception:
                 pass
-            try:
-                from ...client.srp_client import clear_cached_kconv, clear_cached_kagent
-                clear_cached_kconv()  # K_user 概念上没变，但保险起见清掉所有 K_conv 缓存
-                clear_cached_kagent()
-            except Exception:
-                pass
+            self._bump_auth_epoch(clear_caches=True)
         return {
             "ok": True,
             "message": result.get("message", "Password changed successfully"),
@@ -1696,6 +1684,7 @@ class RuntimeService:
         # 本地 session 也作废（自己的 token 也被 server 干掉了）
         self._oauth.cancel_active()
         self.store.clear()
+        self._bump_auth_epoch(clear_caches=True)
         return {"ok": True, **(result if isinstance(result, dict) else {})}
 
     def create_manual_token(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1992,6 +1981,51 @@ class RuntimeService:
             except Exception:
                 pass  # Older/offline servers or missing keys preserve unknown.
 
+    def _current_auth_epoch(self) -> int:
+        return int(getattr(self, "_auth_epoch", 0))
+
+    def _bump_auth_epoch(self, *, clear_caches: bool = True, conv_id: Optional[str] = None) -> int:
+        lock = getattr(self, "_auth_epoch_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            setattr(self, "_auth_epoch_lock", lock)
+        with lock:
+            nxt = int(getattr(self, "_auth_epoch", 0)) + 1
+            setattr(self, "_auth_epoch", nxt)
+        if clear_caches:
+            try:
+                from ...client.srp_client import (
+                    clear_cached_conv_crypto_meta,
+                    clear_cached_kagent,
+                    clear_cached_kconv,
+                )
+                clear_cached_conv_crypto_meta(conv_id)
+                if conv_id is None:
+                    clear_cached_kconv()
+                clear_cached_kagent()
+            except Exception:
+                pass
+        return nxt
+
+    def _session_matches(self, session: Session) -> bool:
+        try:
+            latest = self.store.load()
+        except Exception:
+            return False
+        if latest is None:
+            return False
+        return (
+            getattr(latest, "user_id", None),
+            getattr(latest, "server_base_url", None),
+            getattr(latest, "access_token", None),
+            getattr(latest, "k_user_base64", None),
+        ) == (
+            getattr(session, "user_id", None),
+            getattr(session, "server_base_url", None),
+            getattr(session, "access_token", None),
+            getattr(session, "k_user_base64", None),
+        )
+
     def _agent_run_credentials(
         self, session: Session, conversation_id: str, meta: Dict[str, Any],
     ) -> Optional[tuple[tuple[str, str, str], bytes]]:
@@ -2012,9 +2046,158 @@ class RuntimeService:
         agent_key = derive_kagent_from_blob(blob, base64.b64decode(session.k_user_base64))
         return (aid, revision, key_revision), agent_key
 
+    def _project_wait_messages_local(
+        self,
+        session: Session,
+        conversation_id: str,
+        messages: List[Any],
+        *,
+        meta: Optional[Dict[str, Any]] = None,
+        kconv: Optional[bytes] = None,
+        locked: bool = False,
+        start_epoch: Optional[int] = None,
+    ) -> List[Any]:
+        """Unseal protected external_wait task_event cards inside Core for history & catch-up."""
+        if not isinstance(messages, list):
+            return messages
+        needs_agent = False
+        needs_any = False
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            ev = msg.get("task_event")
+            if isinstance(ev, dict) and ev.get("kind") == "external_wait":
+                if isinstance(ev.get("notification_agent_ciphertext"), str) and ev.get("notification_agent_ciphertext"):
+                    needs_agent = True
+                    needs_any = True
+                elif isinstance(ev.get("notification_ciphertext"), str) and ev.get("notification_ciphertext"):
+                    needs_any = True
+        if not needs_any:
+            return messages
+        from ...client.srp_client import project_wait_task_event_local
+
+        valid_auth = self._session_matches(session) and (
+            start_epoch is None or self._current_auth_epoch() == start_epoch
+        )
+        has_user_key = bool(valid_auth and getattr(session, "k_user_base64", ""))
+        effective_locked = bool(locked or not valid_auth)
+        agent_creds: Optional[tuple[tuple[str, str, str], bytes]] = None
+        if needs_agent and has_user_key and not effective_locked:
+            try:
+                resolved_meta = meta
+                if resolved_meta is None:
+                    resolved_meta = self.client_remote.get_conversation_meta(
+                        base_url=session.server_base_url,
+                        access_token=session.access_token,
+                        device_id=session.device_id,
+                        conversation_id=conversation_id,
+                    )
+                if isinstance(resolved_meta, dict):
+                    if resolved_meta.get("locked_reason"):
+                        effective_locked = True
+                    else:
+                        agent_creds = self._agent_run_credentials(session, conversation_id, resolved_meta)
+            except Exception:
+                agent_creds = None
+
+        # Final auth check before attaching any plaintext projection.
+        if not self._session_matches(session) or (start_epoch is not None and self._current_auth_epoch() != start_epoch):
+            effective_locked = True
+            has_user_key = False
+            kconv = None
+            agent_creds = None
+
+        projected: List[Any] = []
+        for msg in messages:
+            if isinstance(msg, dict) and isinstance(msg.get("task_event"), dict) and msg["task_event"].get("kind") == "external_wait":
+                projected_ev = project_wait_task_event_local(
+                    msg["task_event"],
+                    conversation_id=conversation_id,
+                    k_conv=kconv if not effective_locked else None,
+                    agent_credentials=agent_creds if not effective_locked else None,
+                    locked=effective_locked,
+                    has_user_key=has_user_key,
+                )
+                projected.append({**msg, "task_event": projected_ev})
+            else:
+                projected.append(msg)
+        return projected
+
+    def _schedule_pending_keyed_wake(
+        self,
+        session: Session,
+        conversation_id: str,
+        *,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Single-flight background wake for keyless pending external_wait events via standard chat_v2."""
+        if not conversation_id or not getattr(session, "k_user_base64", "") or not self._session_matches(session):
+            return
+        lock = getattr(self, "_pending_wake_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            setattr(self, "_pending_wake_lock", lock)
+        inflight = getattr(self, "_pending_wake_inflight", None)
+        if inflight is None:
+            inflight = set()
+            setattr(self, "_pending_wake_inflight", inflight)
+        key = (getattr(session, "user_id", ""), conversation_id)
+        with lock:
+            if key in inflight:
+                return
+            inflight.add(key)
+        start_epoch = self._current_auth_epoch()
+
+        def _worker() -> None:
+            try:
+                if not self._session_matches(session) or self._current_auth_epoch() != start_epoch:
+                    return
+                resolved_meta = meta
+                if resolved_meta is None:
+                    resolved_meta = self.client_remote.get_conversation_meta(
+                        base_url=session.server_base_url,
+                        access_token=session.access_token,
+                        device_id=session.device_id,
+                        conversation_id=conversation_id,
+                    )
+                if not isinstance(resolved_meta, dict) or resolved_meta.get("locked_reason"):
+                    return
+                k_conv: Optional[bytes] = None
+                k_agent: Optional[bytes] = None
+                if resolved_meta.get("encrypted"):
+                    k_conv = self._resolve_kconv_for_conv(session, conversation_id)
+                    if k_conv is None:
+                        return
+                profile = resolved_meta.get("agent_profile")
+                if isinstance(profile, dict) and profile.get("encrypted") is True:
+                    blob = profile.get("k_agent_blob")
+                    if not isinstance(blob, str) or not blob:
+                        return
+                    from ...client.srp_client import derive_kagent_from_blob
+                    k_agent = derive_kagent_from_blob(blob, base64.b64decode(session.k_user_base64))
+                if k_conv is None and k_agent is None:
+                    return
+                if not self._session_matches(session) or self._current_auth_epoch() != start_epoch:
+                    return
+                self.client_remote.trigger_background_wake(
+                    base_url=session.server_base_url,
+                    access_token=session.access_token,
+                    device_id=session.device_id,
+                    conversation_id=conversation_id,
+                    k_conv_bytes=k_conv,
+                    k_agent_bytes=k_agent,
+                )
+            except Exception:
+                pass
+            finally:
+                with lock:
+                    inflight.discard(key)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _open_agent_run_history(
         self, session: Session, conversation_id: str, payload: Dict[str, Any],
-        *, meta: Optional[Dict[str, Any]] = None,
+        *, meta: Optional[Dict[str, Any]] = None, start_epoch: Optional[int] = None,
     ) -> None:
         messages = payload.get("messages")
         if not session.k_user_base64 or not isinstance(messages, list) or not any(
@@ -2042,7 +2225,7 @@ class RuntimeService:
                 ) if isinstance(message, dict) else message
                 for message in messages
             ]
-            if self.store.load() == session:
+            if self._session_matches(session) and (start_epoch is None or self._current_auth_epoch() == start_epoch):
                 payload["messages"] = opened
                 pending = payload.pop("protected_pending_interaction", None)
                 if isinstance(pending, dict):
@@ -2068,34 +2251,89 @@ class RuntimeService:
     def _open_agent_run_events(
         self, session: Session, conversation_id: str, upstream: Generator[Dict[str, Any], None, None],
     ) -> Generator[Dict[str, Any], None, None]:
-        credentials = None
+        from ...client.srp_client import decrypt_agent_run_event_local, project_wait_task_event_local
+
+        start_epoch = self._current_auth_epoch()
+        credentials: Optional[tuple[tuple[str, str, str], bytes]] = None
+        meta_loaded = False
+        conv_locked = False
+        kconv_loaded = False
+        kconv_bytes: Optional[bytes] = None
+
+        def _ensure_agent_creds() -> Optional[tuple[tuple[str, str, str], bytes]]:
+            nonlocal credentials, meta_loaded, conv_locked
+            if meta_loaded:
+                return credentials
+            meta_loaded = True
+            if not getattr(session, "k_user_base64", ""):
+                return None
+            try:
+                meta = self.client_remote.get_conversation_meta(
+                    base_url=session.server_base_url, access_token=session.access_token,
+                    device_id=session.device_id, conversation_id=conversation_id,
+                )
+                if isinstance(meta, dict):
+                    conv_locked = bool(meta.get("locked_reason"))
+                    if not conv_locked:
+                        credentials = self._agent_run_credentials(session, conversation_id, meta)
+            except Exception:
+                credentials = None
+            return credentials
+
+        def _ensure_kconv() -> Optional[bytes]:
+            nonlocal kconv_loaded, kconv_bytes
+            if kconv_loaded:
+                return kconv_bytes
+            kconv_loaded = True
+            try:
+                kconv_bytes = self._resolve_kconv_for_conv(session, conversation_id)
+            except Exception:
+                kconv_bytes = None
+            return kconv_bytes
+
         try:
             for event in upstream:
-                if "protected_agent_run" not in event:
+                if not isinstance(event, dict):
                     yield event
                     continue
-                if self.store.load() != session:
-                    return
-                if credentials is None:
-                    if not session.k_user_base64:
+                if "protected_agent_run" in event:
+                    if not self._session_matches(session) or self._current_auth_epoch() != start_epoch:
                         return
-                    meta = self.client_remote.get_conversation_meta(
-                        base_url=session.server_base_url, access_token=session.access_token,
-                        device_id=session.device_id, conversation_id=conversation_id,
+                    creds = _ensure_agent_creds()
+                    if creds is None:
+                        return
+                    binding, agent_key = creds
+                    opened = decrypt_agent_run_event_local(
+                        event, user_id=session.user_id, conversation_id=conversation_id,
+                        binding=binding, agent_key=agent_key,
                     )
-                    credentials = self._agent_run_credentials(session, conversation_id, meta)
-                    if credentials is None:
+                    if opened is None or not self._session_matches(session) or self._current_auth_epoch() != start_epoch:
                         return
-                from ...client.srp_client import decrypt_agent_run_event_local
-
-                binding, agent_key = credentials
-                opened = decrypt_agent_run_event_local(
-                    event, user_id=session.user_id, conversation_id=conversation_id,
-                    binding=binding, agent_key=agent_key,
-                )
-                if opened is None or self.store.load() != session:
-                    return
-                yield opened
+                    event = opened
+                if (event.get("type") == "task_event"
+                        and isinstance(event.get("task_event"), dict)
+                        and event["task_event"].get("kind") == "external_wait"):
+                    te = event["task_event"]
+                    auth_ok = self._session_matches(session) and self._current_auth_epoch() == start_epoch
+                    has_uk = bool(auth_ok and getattr(session, "k_user_base64", ""))
+                    creds_for_te = None
+                    kconv_for_te = None
+                    if auth_ok and has_uk:
+                        if isinstance(te.get("notification_agent_ciphertext"), str) and te.get("notification_agent_ciphertext"):
+                            creds_for_te = _ensure_agent_creds()
+                        elif isinstance(te.get("notification_ciphertext"), str) and te.get("notification_ciphertext"):
+                            kconv_for_te = _ensure_kconv()
+                    still_ok = self._session_matches(session) and self._current_auth_epoch() == start_epoch
+                    projected_te = project_wait_task_event_local(
+                        te,
+                        conversation_id=conversation_id,
+                        k_conv=kconv_for_te if still_ok else None,
+                        agent_credentials=creds_for_te if still_ok else None,
+                        locked=(conv_locked or not still_ok),
+                        has_user_key=(has_uk and still_ok),
+                    )
+                    event = {**event, "task_event": projected_te}
+                yield event
         finally:
             close = getattr(upstream, "close", None)
             if close is not None:
@@ -2105,6 +2343,7 @@ class RuntimeService:
         self, conversation_id: str, messages_limit: Optional[int] = None, mark_read: bool = True
     ) -> Dict[str, Any]:
         session = self._load_session_or_raise()
+        start_epoch = self._current_auth_epoch()
         # [getconv-perf] 临时埋点：拆 Core-side 往返为 (a) 远端 flops HTTP 往返 与 (b) 本机逐条解密，定位
         # 644ms 大头是网络还是 Core 内部处理。配合 `touch /tmp/flops-http-timing` 可把 (a) 再拆 connect/
         # send/ttfb/body 四段。诊断完即删，勿 commit。
@@ -2191,7 +2430,32 @@ class RuntimeService:
                 for m in conversation["messages"]
             ]
         if isinstance(conversation, dict) and not conversation.get("encrypted"):
-            self._open_agent_run_history(session, conversation_id, conversation, meta=conversation)
+            self._open_agent_run_history(
+                session, conversation_id, conversation, meta=conversation, start_epoch=start_epoch,
+            )
+        if isinstance(conversation, dict) and isinstance(conversation.get("messages"), list):
+            kconv_for_wait = None
+            if conversation.get("encrypted"):
+                try:
+                    from ...client.srp_client import get_cached_kconv
+                    kconv_for_wait = get_cached_kconv(conversation_id)
+                except Exception:
+                    kconv_for_wait = None
+            conversation["messages"] = self._project_wait_messages_local(
+                session,
+                conversation_id,
+                conversation["messages"],
+                meta=conversation,
+                kconv=kconv_for_wait,
+                locked=bool(conversation.get("locked_reason")),
+                start_epoch=start_epoch,
+            )
+            if (conversation.get("pending_wake_needs_key") is True
+                    and not conversation.get("locked_reason")
+                    and getattr(session, "k_user_base64", "")
+                    and self._session_matches(session)
+                    and self._current_auth_epoch() == start_epoch):
+                self._schedule_pending_keyed_wake(session, conversation_id, meta=conversation)
         # [getconv-perf] 临时埋点：decrypt 段含 _prime_conv_crypto_caches + 逐条 decrypt_message_local + title。
         # http=远端往返(含远端 GET handler 自报的 ~0.1s)，decrypt=Core 本机解密。诊断完即删，勿 commit。
         _perf_dec_ms = (time.perf_counter() - _perf_dec0) * 1000.0
@@ -2465,6 +2729,7 @@ class RuntimeService:
         self, conversation_id: str, before_index: int, limit: int
     ) -> Dict[str, Any]:
         session = self._load_session_or_raise()
+        start_epoch = self._current_auth_epoch()
         result = self.client_remote.get_conversation_messages_before(
             base_url=session.server_base_url,
             access_token=session.access_token,
@@ -2486,7 +2751,14 @@ class RuntimeService:
                     for m in result["messages"]
                 ]
                 if kconv is None:
-                    self._open_agent_run_history(session, conversation_id, result)
+                    self._open_agent_run_history(session, conversation_id, result, start_epoch=start_epoch)
+                result["messages"] = self._project_wait_messages_local(
+                    session,
+                    conversation_id,
+                    result["messages"],
+                    kconv=kconv,
+                    start_epoch=start_epoch,
+                )
             except Exception:
                 pass
         return result
@@ -2511,7 +2783,8 @@ class RuntimeService:
             base_url=session.server_base_url, access_token=session.access_token,
             device_id=session.device_id, conversation_id=cid, bound_agent_id=aid,
         )
-        # 绑定已落库；同步换掉按 conversation 缓存的 agent 身份与加密状态。
+        # 绑定已落库；同步撤除旧绑定缓存并换掉按 conversation 缓存的 agent 身份与加密状态。
+        self._bump_auth_epoch(clear_caches=True, conv_id=cid)
         conv = result.get("conversation")
         if isinstance(conv, dict):
             self._prime_conv_crypto_caches(session, cid, conv)
@@ -3830,6 +4103,61 @@ class RuntimeService:
         except Exception:
             return {"retry": True} if operation == "snapshot" else {}
 
+    def wait_notification_wake_wires(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Compute one-shot transport-wrapped wake wires for frontend external waits inside Core."""
+        cid = payload.get("conversationId") if isinstance(payload, dict) else None
+        if not isinstance(cid, str) or not cid:
+            return {}
+        session = self._load_session_or_raise()
+        if not session.k_user_base64 or not self._session_matches(session):
+            return {}
+        start_epoch = self._current_auth_epoch()
+        try:
+            meta = self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=cid,
+            )
+            if not isinstance(meta, dict) or meta.get("id") != cid or meta.get("locked_reason"):
+                return {}
+            from ...client.srp_client import (
+                derive_kagent_from_blob,
+                derive_kconv_from_blob,
+                fetch_transport_pubkey,
+                wrap_kagent_for_wire,
+                wrap_kconv_for_wire,
+            )
+            k_user = base64.b64decode(session.k_user_base64)
+            k_conv: Optional[bytes] = None
+            k_agent: Optional[bytes] = None
+            if meta.get("encrypted") is True:
+                kconv_blob = meta.get("k_conv_blob")
+                if isinstance(kconv_blob, str) and kconv_blob:
+                    k_conv = derive_kconv_from_blob(kconv_blob, k_user)
+                else:
+                    k_conv = self._resolve_kconv_for_conv(session, cid)
+            profile = meta.get("agent_profile")
+            bound = meta.get("bound_agent_id")
+            if (isinstance(bound, str) and bound and isinstance(profile, dict)
+                    and profile.get("agent_id") == bound and profile.get("encrypted") is True):
+                blob = profile.get("k_agent_blob")
+                if isinstance(blob, str) and blob:
+                    k_agent = derive_kagent_from_blob(blob, k_user)
+            if k_conv is None and k_agent is None:
+                return {}
+            if not self._session_matches(session) or self._current_auth_epoch() != start_epoch:
+                return {}
+            pem = fetch_transport_pubkey(session.server_base_url, session.device_id)
+            out: Dict[str, str] = {}
+            if k_conv is not None:
+                out["k_conv_wire"] = wrap_kconv_for_wire(k_conv, pem)
+            if k_agent is not None:
+                out["k_agent_wire"] = wrap_kagent_for_wire(k_agent, pem)
+            return out if self._session_matches(session) and self._current_auth_epoch() == start_epoch else {}
+        except Exception:
+            return {}
+
     def protected_wait_notification(self, payload: Dict[str, Any], *, seal: bool) -> Dict[str, Any]:
         """Seal or open a receipt using the current bound Agent key inside Core."""
         import hashlib
@@ -3891,6 +4219,13 @@ class RuntimeService:
                     return {"runState": "authorization_failed"} if self.store.load() == session else {}
             if not isinstance(envelope, dict) or any(envelope.get(field) != value for field, value in binding.items()):
                 return {}
+            env_binding_rev = envelope.get("agentBindingRevision")
+            env_key_rev = envelope.get("agentKeyRevision")
+            if env_binding_rev is not None or env_key_rev is not None:
+                current_binding_rev = meta.get("agent_binding_revision") or "initial"
+                current_key_rev = profile.get("key_revision")
+                if (env_binding_rev, env_key_rev) != (current_binding_rev, current_key_rev):
+                    return {"runState": "authorization_failed"} if self._session_matches(session) else {}
             notification = envelope.get("notification")
             if not isinstance(notification, dict):
                 return {}
@@ -8845,6 +9180,17 @@ class RuntimeService:
                                         ).decode("utf-8"))
                         except Exception:
                             pass  # 保留 cipher/sentinel；下一次完整列表拉取还能重试。
+                if (event.get("type") == "sidebar_refresh"
+                        and event.get("reason") in ("agent_keys", "conversation_agent")):
+                    self._bump_auth_epoch(clear_caches=True)
+                elif (event.get("type") == "reply_recommendations_changed"
+                        and event.get("authorization_changed") is True):
+                    self._bump_auth_epoch(clear_caches=True)
+                elif (event.get("type") == "conversation_history_changed"
+                        and event.get("pending_wake_needs_key") is True):
+                    cid_wake = str(event.get("conversation_id") or "").strip()
+                    if cid_wake and getattr(session, "k_user_base64", "") and self._session_matches(session):
+                        self._schedule_pending_keyed_wake(session, cid_wake)
                 yield event
 
         return _events()

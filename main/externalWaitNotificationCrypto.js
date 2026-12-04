@@ -41,34 +41,20 @@ async function sealAgentWaitNotification(conversationId, agentId, origin, phase,
   return typeof reply?.ciphertext === 'string' ? reply.ciphertext : undefined;
 }
 
-const pendingAgentReceipts = new Set();
-
-function wakeAgentWaitNotification(context, waitId, phase, id, fields) {
-  const agentId = fields.notification_agent_id;
-  const ciphertext = fields.notification_agent_ciphertext;
-  if (!agentId || !ciphertext) return;
-  const job = JSON.stringify([context.conversationId, waitId, phase]);
-  if (pendingAgentReceipts.has(job)) return;
-  pendingAgentReceipts.add(job);
-  const body = JSON.stringify({
-    conversationId: context.conversationId, agentId, origin: context.origin,
-    phase, id, ciphertext, waitId,
-  });
-  const advance = async () => {
-    try {
-      const reply = await requestRuntime('/core/chat/wait_notification/open', {
-        method: 'POST', timeoutMs: 20000, body,
-      });
-      if (reply?.summaryPending) {
-        setTimeout(advance, 1800).unref();
-        return;
-      }
-    } catch (_) {
-      // A later card mount can resume the durable job after Core reconnects.
-    }
-    pendingAgentReceipts.delete(job);
-  };
-  void advance();
+async function getWaitWakeWires(conversationId) {
+  if (typeof conversationId !== 'string' || !conversationId) return {};
+  try {
+    const reply = await requestRuntime('/core/chat/wait_notification/wire', {
+      method: 'POST', timeoutMs: 5000,
+      body: JSON.stringify({ conversationId }),
+    });
+    const out = {};
+    if (typeof reply?.k_conv_wire === 'string' && reply.k_conv_wire) out.k_conv_wire = reply.k_conv_wire;
+    if (typeof reply?.k_agent_wire === 'string' && reply.k_agent_wire) out.k_agent_wire = reply.k_agent_wire;
+    return out;
+  } catch (_) {
+    return {};
+  }
 }
 
-module.exports = { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification, wakeAgentWaitNotification };
+module.exports = { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification, getWaitWakeWires };

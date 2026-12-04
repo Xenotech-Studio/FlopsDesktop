@@ -1,7 +1,6 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback } from 'react';
 import { ChevronDown, ExternalLink, Maximize2, Cloud } from 'lucide-react';
 import { fetchDesktopApi } from '../lib/clientCompat';
-import { aesGcmDecrypt, base64ToBytes } from '../flops-chat-ui/crypto/index.js';
 import { formatMessageTime, parseWechatSender } from '../flops-chat-ui';
 
 /** runtime_seconds → 紧凑文案（<60s 显示秒，否则分秒） */
@@ -89,19 +88,6 @@ function waitNotificationDisplay({ title, subtitle, url }) {
   return { title: text(title, 120), subtitle: text(subtitle, 240), url };
 }
 
-function openWaitNotification(ciphertext, conversationId, origin, phase, id, key) {
-  if (!key || typeof ciphertext !== 'string' || ciphertext.length > 14_000) return null;
-  try {
-    const plain = aesGcmDecrypt(base64ToBytes(ciphertext), key);
-    const envelope = JSON.parse(new TextDecoder().decode(plain));
-    if (envelope.conversationId !== conversationId || envelope.origin !== origin ||
-        envelope.phase !== phase || envelope.id !== id || !envelope.notification) return null;
-    return waitNotificationDisplay(envelope.notification);
-  } catch (_) {
-    return null;
-  }
-}
-
 function externalWaitLink(raw, origin) {
   if (typeof raw !== 'string' || raw.length > 2048 || /[^\x21-\x7e]|\\/.test(raw)) return '';
   try {
@@ -150,70 +136,33 @@ export default function TaskEventCard({
   /** 资源节点微信监听：来了新消息触发唤醒。不是"任务完成"，直接把消息内容显示出来。 */
   const isWechat = kind === 'wechat_message';
   // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。
+  // 解封与保护边界已统一收口到客户端 Core（chat SSE 与 getConversation/补拉均输出同一 core_projection），
+  // 渲染器不再单独调 /core/chat/wait_notification/open 或 getConversationKConv，也不重复推进 Agent。
   const isExternalWait = kind === 'external_wait';
   const agentId = ev.notification_agent_id;
+  const coreProjection = isExternalWait && ev.core_projection && typeof ev.core_projection === 'object'
+    ? ev.core_projection : null;
   const receiptRevoked = revokeState === 'revoked' || revokeState === 'ended' ||
-    ev.protected_run_status === 'authorization_failed';
-  const sealed = isExternalWait && !conversationLocked && !(agentId && receiptRevoked) && conversationId &&
-    ev.notification_conversation_id === conversationId &&
-    (agentId ? boundAgentId === agentId && ev.notification_agent_ciphertext : ev.notification_ciphertext);
-  const [opened, setOpened] = useState(null);
-  const [runFeedback, setRunFeedback] = useState(null);
-  useEffect(() => {
-    setOpened(null);
-    setRunFeedback(null);
-    if (!sealed) return undefined;
-    let current = true;
-    const { origin, phase, notification_binding_id: id } = ev;
-    let timer;
-    if (agentId) {
-      const payload = { conversationId, agentId, origin, phase, id, ciphertext: sealed, waitId: ev.wait_id };
-      let advanced = false;
-      const display = result => {
-        if (!current) return;
-        setOpened(result?.notification ? {
-          sealed, conversationId, agentId, origin, phase, id, value: waitNotificationDisplay(result.notification),
-          summary: typeof result.summary === 'string' ? result.summary : '',
-        } : null);
-      };
-      const openAgent = async () => {
-        try {
-          const result = await window.flopsCore?.openAgentWaitNotification?.(payload);
-          if (!current) return;
-          advanced = true;
-          setRunFeedback({ sealed, state: result?.runState });
-          display(result);
-          if (result?.summaryPending || result?.runState === 'running') timer = setTimeout(openAgent, 1800);
-        } catch (_) {
-          if (current) timer = setTimeout(openAgent, 1800);
-        }
-      };
-      // Opening the website title has its own authorization check in Core.
-      // It can finish while the independent protected turn is still being admitted.
-      void window.flopsCore?.openAgentWaitNotification?.({ ...payload, notificationOnly: true })
-        ?.then(result => { if (!advanced) display(result); }).catch(() => {});
-      void openAgent();
-      return () => { current = false; clearTimeout(timer); };
-    }
-    const open = window.flopsCore?.getConversationKConv?.({ conversation_id: conversationId }).then(result => {
-        if (!current || result?.conversation_id !== conversationId || !result.k_conv_b64) return;
-        const key = base64ToBytes(result.k_conv_b64);
-        try {
-          return openWaitNotification(sealed, conversationId, origin, phase, id, key);
-        } finally { key.fill(0); }
-      });
-    void open?.then(value => {
-      if (current && value) setOpened({ sealed, conversationId, agentId, origin, phase, id, value });
-    }).catch(() => {});
-    return () => { current = false; };
-  }, [sealed, conversationId, agentId, ev.origin, ev.phase, ev.notification_binding_id, ev.wait_id]);
-  const decrypted = sealed && opened?.sealed === sealed && opened.conversationId === conversationId && opened.agentId === agentId &&
-    opened.origin === ev.origin && opened.phase === ev.phase && opened.id === ev.notification_binding_id ? opened.value : null;
-  const protectedSummary = decrypted && opened?.summary;
-  const protectedReceipt = isExternalWait && agentId && ev.notification_agent_ciphertext;
-  const runState = protectedReceipt && (conversationLocked ? 'needs_unlock'
-    : receiptRevoked || (boundAgentId != null && boundAgentId !== agentId) ? 'authorization_failed'
-    : (sealed && runFeedback?.sealed === sealed && runFeedback.state) || ev.protected_run_status);
+    ev.protected_run_status === 'authorization_failed' ||
+    coreProjection?.state === 'authorization_failed';
+  const protectedReceipt = Boolean(isExternalWait && agentId && ev.notification_agent_ciphertext);
+  const projectionAllowed = Boolean(
+    coreProjection &&
+    coreProjection.state === 'opened' &&
+    !conversationLocked &&
+    !(agentId && receiptRevoked) &&
+    (!conversationId || !ev.notification_conversation_id || ev.notification_conversation_id === conversationId) &&
+    (!agentId || !boundAgentId || boundAgentId === agentId)
+  );
+  const decrypted = projectionAllowed && coreProjection.notification && typeof coreProjection.notification === 'object'
+    ? waitNotificationDisplay(coreProjection.notification) : null;
+  const protectedSummary = projectionAllowed && typeof coreProjection.summary === 'string' && coreProjection.summary
+    ? coreProjection.summary : '';
+  const runState = protectedReceipt && (
+    conversationLocked || coreProjection?.state === 'needs_unlock' ? 'needs_unlock'
+      : receiptRevoked || (boundAgentId != null && boundAgentId !== agentId) ? 'authorization_failed'
+      : coreProjection?.run_status || ev.protected_run_status || null
+  );
   const runStatus = {
     needs_unlock: '解锁后可运行 Agent',
     authorization_failed: 'Agent 授权已失效，请重新授权',
@@ -536,6 +485,11 @@ export default function TaskEventCard({
       if (!response.ok) throw new Error('revoke failed');
       const receipt = await response.json();
       setRevokeState(receipt.state === 'revoked' ? 'revoked' : 'ended');
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('flopsWaitAuthorizationChanged', {
+          detail: { conversationId, waitId: ev.wait_id },
+        }));
+      }
     } catch {
       setRevokeState('error');
     }

@@ -838,10 +838,17 @@ function ChatConversationPanel({
     try {
       const result = await coreApi.setConversationAgent({ conversation_id: panelId, bound_agent_id: aid });
       if (!result?.ok || !result?.conversation?.bound_agent_id) throw new Error(result?.error || "服务端未返回新的 agent 绑定");
+      scrubProtectedMemoryRef.current?.("rebind");
+      setReceiptAccess({
+        conversationId: panelId,
+        agentId: result.conversation.bound_agent_id,
+        locked: Boolean(result.conversation.locked_reason),
+      });
       onConversationMetaUpdate?.(panelId, {
         bound_agent_id: result.conversation.bound_agent_id,
         agent_profile: result.conversation.agent_profile || {},
       });
+      setPendingInboxHistory({ panelId });
     } catch (e) {
       setAgentSwitchNotice(`切换 agent 失败：${e?.message || e}`);
     } finally {
@@ -1047,6 +1054,123 @@ function ChatConversationPanel({
   const [bootLoading, setBootLoading] = useState(false);
   const [conversationDeleted, setConversationDeleted] = useState(false);
   const [receiptAccess, setReceiptAccess] = useState(null);
+  const historyRequestGenRef = useRef(0);
+  const scrubProtectedMemoryRef = useRef(null);
+  const scrubProtectedMemoryState = useCallback((reason, detail = {}) => {
+    historyRequestGenRef.current += 1;
+    const waitId = typeof detail?.waitId === "string" && detail.waitId ? detail.waitId : null;
+    const nextState = reason === "lock" ? "needs_unlock" : "authorization_failed";
+    const scrubEvent = (ev) => {
+      if (!ev || typeof ev !== "object" || ev.kind !== "external_wait") return ev;
+      if (!ev.notification_agent_ciphertext && !ev.notification_ciphertext) return ev;
+      if (waitId && ev.wait_id !== waitId) return ev;
+      if (!waitId && reason === "rebind" && !ev.notification_agent_ciphertext) return ev;
+      return {
+        ...ev,
+        core_projection: {
+          v: 1,
+          state: nextState,
+          run_status: ev.notification_agent_ciphertext ? nextState : null,
+        },
+      };
+    };
+    const scrubBlock = (block) => {
+      if (!block || typeof block !== "object") return block;
+      if (block.type === "task_event" && block.task_event) {
+        return { ...block, task_event: scrubEvent(block.task_event) };
+      }
+      return block;
+    };
+    const shouldDropProtectedAssistant = reason !== "wait_revoke";
+    setRawServerMessages((prev) =>
+      Array.isArray(prev)
+        ? prev.map((msg) => {
+            if (!msg || typeof msg !== "object") return msg;
+            if (msg.kind === "task_event" && msg.task_event) {
+              return { ...msg, task_event: scrubEvent(msg.task_event) };
+            }
+            if (shouldDropProtectedAssistant && msg.metadata?.protected_agent_run) {
+              return { ...msg, content: "", reasoning_content: undefined, tool_calls: undefined };
+            }
+            return msg;
+          })
+        : prev,
+    );
+    setMessages((prev) =>
+      Array.isArray(prev)
+        ? prev.map((msg) => {
+            if (!msg || typeof msg !== "object") return msg;
+            if (msg.role === "task_event" && msg.task_event) {
+              return { ...msg, task_event: scrubEvent(msg.task_event) };
+            }
+            if (msg.role === "assistant" && Array.isArray(msg.blocks)) {
+              return { ...msg, blocks: msg.blocks.map(scrubBlock) };
+            }
+            return msg;
+          })
+        : prev,
+    );
+    setCurrentAssistantBlocks((prev) => (Array.isArray(prev) ? prev.map(scrubBlock) : prev));
+    if (reason === "lock" || reason === "logout") {
+      setReceiptAccess((prev) => (prev ? { ...prev, locked: true } : prev));
+    }
+  }, []);
+  scrubProtectedMemoryRef.current = scrubProtectedMemoryState;
+
+  const upsertTriggerTaskEvent = useCallback((eventPayload) => {
+    if (!eventPayload || !eventPayload.task_event) return;
+    const stableId =
+      eventPayload._msg_id ||
+      (eventPayload.task_event?.notification_id
+        ? `task-event-${eventPayload.task_event.notification_id}`
+        : null);
+    const localCard = {
+      _msg_id: stableId,
+      role: "task_event",
+      content: typeof eventPayload.content === "string" ? eventPayload.content : "",
+      task_event: eventPayload.task_event,
+      arrival: "trigger",
+    };
+    setMessages((prev) => {
+      if (!Array.isArray(prev)) return [localCard];
+      if (stableId) {
+        const idx = prev.findIndex(
+          (m) =>
+            m?.role === "task_event" &&
+            (m._msg_id === stableId ||
+              (m.task_event?.notification_id &&
+                `task-event-${m.task_event.notification_id}` === stableId)),
+        );
+        if (idx >= 0) {
+          return prev.map((m, i) => (i === idx ? { ...m, ...localCard } : m));
+        }
+      }
+      return [...prev, localCard];
+    });
+  }, []);
+
+  const authSessionFingerprint = session
+    ? JSON.stringify([
+        session.server_base_url || "",
+        session.user_id || "",
+        session.access_token || "",
+        Boolean(session.k_user_base64),
+      ])
+    : "";
+  const prevAuthSessionRef = useRef(authSessionFingerprint);
+  useEffect(() => {
+    if (prevAuthSessionRef.current === authSessionFingerprint) return;
+    const hadKey = prevAuthSessionRef.current.endsWith("true]");
+    const hasKey = authSessionFingerprint.endsWith("true]");
+    prevAuthSessionRef.current = authSessionFingerprint;
+    if (!authSessionFingerprint) {
+      scrubProtectedMemoryState("logout");
+    } else if (hadKey && !hasKey) {
+      scrubProtectedMemoryState("lock");
+    } else {
+      historyRequestGenRef.current += 1;
+    }
+  }, [authSessionFingerprint, scrubProtectedMemoryState]);
   /** inbox 实时触发重载：别端发消息/后台任务在本会话起 run 时 bump，让 boot 加载 effect 重跑(重拉新消息+订阅) */
   const [inboxReloadNonce, setInboxReloadNonce] = useState(0);
   /** 服务端仍有进行中的 chat_v2 run 时，由 getConversation 填入，用于 subscribe_only 恢复 */
@@ -5294,6 +5418,7 @@ function ChatConversationPanel({
       /* B1: 首发刚发出、parent 还没把 panelId 同步成新 cid 时，用 ref 兜底 */
       const cid = String(panelId || "").trim() || assignedCidRef.current || "";
       if (!cid || !coreApi || typeof coreApi.getConversation !== "function") return false;
+      const reqGen = historyRequestGenRef.current;
       try {
         // [getconv-perf] 临时埋点：把 644ms 后台 getConv 拆成两段——(a) await 往返(IPC→Core→远端 flops→Core 解密)
         // 与 (b) await 之后的纯前端转换+setMessages。背景 hydrate 在 eotReported 之后跑，markEotStage 全 no-op，
@@ -5314,6 +5439,9 @@ function ChatConversationPanel({
           messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
           ...(options.markRead === false ? { markRead: false } : {}),
         });
+        if (reqGen !== historyRequestGenRef.current || (panelIdRef.current && panelIdRef.current !== cid)) {
+          return false;
+        }
         onStreamingChange?.(cid, false, { type: 'snapshot', ticket: activityTicket, conversation: res?.conversation });
         markEotStage("getConv-done");
         const _perfFetch = _perfNow();
@@ -5482,12 +5610,14 @@ function ChatConversationPanel({
     setLoadingOlderMessages(true);
     // 非虚拟化下加载闸由「异步撑高补偿」结束时释放（见下方 settle）；置位后 finally 不立即释放
     let gateHeldBySettle = false;
+    const reqGen = historyRequestGenRef.current;
     try {
       const data = await coreApi.getConversationMessagesBefore({
         conversationId: panelId,
         before_index: vs,
         limit: CHAT_MESSAGES_LOAD_OLDER,
       });
+      if (reqGen !== historyRequestGenRef.current) return;
       const older = Array.isArray(data.messages) ? data.messages : [];
       const w = data.window;
       if (!w || typeof w.total !== "number") return;
@@ -6734,6 +6864,7 @@ function ChatConversationPanel({
     setContextSummaries([]);
     setMessageWindowMeta(null);
     serverActiveChatV2RunIdRef.current = null;
+    historyRequestGenRef.current += 1;
   }, [panelId]);
 
   useEffect(() => {
@@ -6768,11 +6899,12 @@ function ChatConversationPanel({
             // 清未读由 index.js selectConversation（用户点 tab）走默认 markRead=true 的轻量 GET 触发。
             const activityTicket = onStreamingChange?.(panelId, false, { type: 'read' });
             const resumeTicket = getResumeEvidence();
+            const reqGen = historyRequestGenRef.current;
             const res = await coreApi.getConversation(panelId, {
               messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
               markRead: false,
             });
-            if (cancelled) return;
+            if (cancelled || reqGen !== historyRequestGenRef.current) return;
             onStreamingChange?.(panelId, false, { type: 'snapshot', ticket: activityTicket, conversation: res?.conversation });
             if (res && res.notFound === true) {
               if (attempt + 1 < maxAttempts) {
@@ -7025,6 +7157,7 @@ function ChatConversationPanel({
         onUserInjection: (event) => {
           setLiveInjections((p) => reconcileInjections(p, [event]));
         },
+        onTriggerTaskEvent: upsertTriggerTaskEvent,
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
           // 队列续发等同一次新发送：无条件贴底，让新 user 气泡 + 续跑的流式跟随到底（对齐普通发送；
@@ -7323,13 +7456,29 @@ function ChatConversationPanel({
       if (event.detail?.conversationId === panelId) setPendingInboxHistory({ panelId });
     };
     const onReconnect = () => setPendingInboxHistory({ panelId });
+    const onAuthorizationChanged = (event) => {
+      const cid = event?.detail?.conversationId;
+      if (cid && cid !== panelId) return;
+      scrubProtectedMemoryState("rebind");
+      setPendingInboxHistory({ panelId });
+    };
+    const onWaitAuthorizationChanged = (event) => {
+      const cid = event?.detail?.conversationId;
+      if (cid && cid !== panelId) return;
+      scrubProtectedMemoryState("wait_revoke", { waitId: event?.detail?.waitId });
+      setPendingInboxHistory({ panelId });
+    };
     window.addEventListener("flopsInboxConversationHistoryChanged", onHistoryChanged);
     window.addEventListener("flopsInboxReconnected", onReconnect);
+    window.addEventListener("flopsReplyAuthorizationChanged", onAuthorizationChanged);
+    window.addEventListener("flopsWaitAuthorizationChanged", onWaitAuthorizationChanged);
     return () => {
       window.removeEventListener("flopsInboxConversationHistoryChanged", onHistoryChanged);
       window.removeEventListener("flopsInboxReconnected", onReconnect);
+      window.removeEventListener("flopsReplyAuthorizationChanged", onAuthorizationChanged);
+      window.removeEventListener("flopsWaitAuthorizationChanged", onWaitAuthorizationChanged);
     };
-  }, [isActive, panelId]);
+  }, [isActive, panelId, scrubProtectedMemoryState]);
 
   useEffect(() => {
     if (!isActive || conversationDeleted || pendingInboxHistory?.panelId !== panelId ||
@@ -7832,6 +7981,7 @@ function ChatConversationPanel({
         onUserInjection: (event) => {
           setLiveInjections((p) => reconcileInjections(p, [event]));
         },
+        onTriggerTaskEvent: upsertTriggerTaskEvent,
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
           // 队列续发等同一次新发送：无条件贴底，让新 user 气泡 + 续跑的流式跟随到底（对齐普通发送；

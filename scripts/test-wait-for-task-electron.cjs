@@ -49,6 +49,7 @@ if (!REAL_CORE && (AGENT_RECEIPT || probeKey || !process.env.FLOPS_PROBE_SERVER)
       assert.equal(payload.agentId, agentId);
       return AGENT_RECEIPT || fixtureKeyAvailable ? { ciphertext: sealFixtureAgentReceipt(payload) } : {};
     }
+    if (route === '/core/chat/wait_notification/wire') return {};
     if (route === '/core/chat/wait_notification/open') return {};
     assert.equal(route, '/core/chat/kconv');
     const { conversation_id } = JSON.parse(options.body);
@@ -135,19 +136,23 @@ app.whenReady().then(async () => {
   }
   stage('bundle'); await bundle(); stage('bundled');
   fs.writeFileSync(path.join(temp, 'index.html'), '<meta charset="utf-8"><div id="root"></div><script src="fixture.js"></script>');
-  main = new BrowserWindow({ show: true, width: 1000, height: 800, webPreferences: { preload: path.join(root, 'bridge/preload.js'), sandbox: true, contextIsolation: true } });
+  main = new BrowserWindow({ show: true, width: 1000, height: 800, webPreferences: { preload: path.join(root, 'bridge/preload.js'), sandbox: true, contextIsolation: true, backgroundThrottling: false } });
   main.webContents.on('console-message', event => { if (event.level === 'error') console.error('RENDERER', event.message); });
   browser.configure({ getMainWindow: () => main, app, appRoot: root });
   browser.registerIpcHandlers(ipcMain);
   ipcMain.on('localSettings:hydrate', event => { event.returnValue = {}; });
+  let cardOpenCalls = 0;
+  let cardKconvCalls = 0;
   if (probeKey) {
     ipcMain.handle('core:chat:getConversationKConv', (event, payload) => {
+      cardKconvCalls += 1;
       assert.equal(event.sender, main.webContents);
       assert.equal(payload.conversation_id, conv);
       return { conversation_id: conv, k_conv_b64: probeKey };
     });
   }
   if (stubServer || AGENT_RECEIPT) ipcMain.handle('core:chat:openAgentWaitNotification', (event, payload) => {
+    cardOpenCalls += 1;
     assert.equal(event.sender, main.webContents);
     if (!REAL_CORE) return openFixtureAgentReceipt(payload);
     return require('../bridge/runtimeClient').requestRuntime('/core/chat/wait_notification/open', {
@@ -181,13 +186,24 @@ app.whenReady().then(async () => {
 
   if (probeKey) {
     const { sealWaitNotification } = require('../main/externalWaitNotificationCrypto');
+    const openConvFixture = (ciphertext, conversationId, expectedOrigin, expectedPhase, expectedId, keyB64) => {
+      const bytes = Buffer.from(ciphertext, 'base64');
+      const decipher = createDecipheriv('aes-256-gcm', Buffer.from(keyB64, 'base64'), bytes.subarray(0, 12));
+      decipher.setAuthTag(bytes.subarray(-16));
+      const env = JSON.parse(Buffer.concat([decipher.update(bytes.subarray(12, -16)), decipher.final()]).toString());
+      return env.conversationId === conversationId && env.origin === expectedOrigin &&
+        env.phase === expectedPhase && env.id === expectedId
+        ? { v: 1, state: 'opened', notification: env.notification, run_status: null }
+        : { v: 1, state: 'unavailable', run_status: null };
+    };
     for (const phase of ['registered', 'terminal']) {
       const title = '演示加密气泡 ' + phase;
       const id = 'sealed-' + phase;
       const ciphertext = await sealWaitNotification(conv, origin, phase, id, { title });
       const event = { kind: 'external_wait', phase, status: phase === 'registered' ? 'running' : 'succeeded',
         state: phase === 'registered' ? 'active' : 'succeeded', origin, notification_ciphertext: ciphertext,
-        notification_conversation_id: conv, notification_binding_id: id };
+        notification_conversation_id: conv, notification_binding_id: id,
+        core_projection: openConvFixture(ciphertext, conv, origin, phase, id, probeKey) };
       const project = async (conversationId, locked) => {
         await host(`window.__fixture.setReceipt(${JSON.stringify({ event, conversationId, locked })}); 1`);
       };
@@ -199,6 +215,7 @@ app.whenReady().then(async () => {
       await project('unrelated-conversation', false);
       assert.equal(await shown(), false);
     }
+    assert.equal(cardKconvCalls, 0, 'TaskEventCard must not request getConversationKConv directly');
     await host('window.__fixture.setReceipt(null); 1');
     console.log('PASS encrypted receipt cards show both phases only in the unlocked original conversation');
   }
@@ -272,6 +289,7 @@ app.whenReady().then(async () => {
           const cards = [...document.querySelectorAll('.task-event-head')];
           if (!trace.dom && cards.length) {
             trace.dom = performance.now();
+            trace.firstDomHadTitle = cards.some(card => card.textContent.includes(marker));
             requestAnimationFrame(() => { trace.frame = performance.now(); });
           }
           if (!trace.title && cards.some(card => card.textContent.includes(marker))) {
@@ -339,12 +357,24 @@ app.whenReady().then(async () => {
             return ['click', 'handler', 'inbox', 'dom', 'frame', 'title'].every(key => Number.isFinite(t[key])) ? t : null;
           })()`), 'registration first-frame timing');
           for (const key of ['click', 'handler', 'inbox', 'dom', 'frame', 'title']) assert.ok(Number.isFinite(timing[key]), key);
+          assert.equal(timing.firstDomHadTitle, true, 'first rendered card must already carry website custom title');
+          assert.equal(cardOpenCalls, 0, 'TaskEventCard must not call openAgentWaitNotification');
           console.log('WAIT TIMING ' + JSON.stringify({ requestId: receipt.requestId, waitId: receipt.waitId, ...timing }));
         }
         continue;
       }
+      const opened = openFixtureAgentReceipt({
+        ciphertext: event.notification_agent_ciphertext, conversationId: conv, agentId, origin, phase,
+        id: event.notification_binding_id,
+      });
+      const projectedEvent = {
+        ...event,
+        core_projection: opened?.notification
+          ? { v: 1, state: 'opened', notification: opened.notification, run_status: null }
+          : { v: 1, state: 'authorization_failed', run_status: 'authorization_failed' },
+      };
       const project = (boundAgentId, locked) => host(`window.__fixture.setReceipt(${JSON.stringify({
-        event, conversationId: conv, boundAgentId, locked,
+        event: projectedEvent, conversationId: conv, boundAgentId, locked,
       })}); 1`);
       const shown = () => host(`document.body.textContent.includes(${JSON.stringify(title)})`);
       await project(agentId, false);
@@ -439,6 +469,8 @@ app.whenReady().then(async () => {
 
 
 
+      assert.equal(cardOpenCalls, 0, 'real Electron run must make 0 card /open calls');
+      assert.equal(cardKconvCalls, 0, 'real Electron run must make 0 card getConversationKConv calls');
     }
     console.log('PASS real Electron displayed protected registration and completion from isolated server history');
     app.quit();
@@ -576,10 +608,17 @@ app.whenReady().then(async () => {
         ]) {
           assert.equal(body.notification_agent_id, agentId);
           assert.equal(JSON.stringify(body).includes(title), false);
+          const opened = openFixtureAgentReceipt({
+            ciphertext: body.notification_agent_ciphertext, conversationId: conv, agentId, origin, phase, id,
+          });
           const event = {
             kind: 'external_wait', origin, phase, state: phase === 'registered' ? 'active' : 'succeeded',
             notification_agent_id: agentId, notification_agent_ciphertext: body.notification_agent_ciphertext,
             notification_conversation_id: conv, notification_binding_id: id,
+            core_projection: opened?.notification
+              ? { v: 1, state: 'opened', notification: opened.notification, run_status: null,
+                  ...(process.env.FLOPS_PROBE_TRANSPORT_PUBLIC_KEY ? { summary: 'synthetic-summary-' + title } : {}) }
+              : { v: 1, state: 'authorization_failed', run_status: 'authorization_failed' },
           };
           const project = (boundAgentId, locked) => host(`window.__fixture.setReceipt(${JSON.stringify({
             event, conversationId: conv, boundAgentId, locked,
@@ -588,15 +627,16 @@ app.whenReady().then(async () => {
           await project(agentId, false);
           await until(shown, 'agent receipt displayed in the original conversation');
           if (process.env.FLOPS_PROBE_TRANSPORT_PUBLIC_KEY) {
-        await host("document.querySelector('.task-event-head[aria-expanded=false]')?.click(); 1");
-        await until(() => host(`document.body.textContent.includes(${JSON.stringify('synthetic-summary-' + title)})`),
-          'protected summary displayed');
-      }
-      await project(agentId, true);
+            await host("document.querySelector('.task-event-head[aria-expanded=false]')?.click(); 1");
+            await until(() => host(`document.body.textContent.includes(${JSON.stringify('synthetic-summary-' + title)})`),
+              'protected summary displayed');
+          }
+          await project(agentId, true);
           await until(async () => !(await shown()), 'agent receipt hidden while locked');
           await project('rebound-agent', false);
           assert.equal(await shown(), false);
         }
+        assert.equal(cardOpenCalls, 0, 'TaskEventCard must not call openAgentWaitNotification directly');
         await host('window.__fixture.setReceipt(null); 1');
       }
     }

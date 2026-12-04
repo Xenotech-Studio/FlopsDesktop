@@ -619,6 +619,221 @@ def decrypt_agent_run_event_local(
 # 在 srp_login() 头部 import json 已隐式（用过 json.dumps 的话）。补一个 import json 在
 # 顶部确保 decrypt_message_local 能用。
 import json  # noqa: E402  (intentional late import for module clarity)
+import unicodedata  # noqa: E402
+from urllib.parse import urlsplit as _urlsplit  # noqa: E402
+
+
+def _clean_wait_text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(ch for ch in value if unicodedata.category(ch) not in ("Cc", "Cf")).strip()
+    return cleaned[:limit]
+
+
+def _safe_wait_url(raw: Any, origin: str) -> str:
+    if not isinstance(raw, str) or not raw or len(raw) > 2048:
+        return ""
+    if "\\" in raw or any(not 33 <= ord(ch) <= 126 for ch in raw):
+        return ""
+    try:
+        parsed = _urlsplit(raw)
+        if not parsed.netloc or "@" in parsed.netloc or parsed.username or parsed.password:
+            return ""
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return ""
+        if ":" in host:
+            host = f"[{host}]"
+        default_port = {"http": 80, "https": 443}.get(scheme)
+        if default_port is None:
+            return ""
+        port = f":{parsed.port}" if parsed.port is not None and parsed.port != default_port else ""
+        if f"{scheme}://{host}{port}" != origin:
+            return ""
+        if scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+            return ""
+        return raw
+    except Exception:
+        return ""
+
+
+def sanitize_wait_notification_display(raw: Any, origin: str) -> Optional[Dict[str, str]]:
+    """Extract only sanitized display fields (title, subtitle, url); never expose agentText."""
+    if not isinstance(raw, dict):
+        return None
+    out: Dict[str, str] = {}
+    title = _clean_wait_text(raw.get("title"), 120)
+    if title:
+        out["title"] = title
+    subtitle = _clean_wait_text(raw.get("subtitle"), 240)
+    if subtitle:
+        out["subtitle"] = subtitle
+    url = _safe_wait_url(raw.get("url"), origin)
+    if url:
+        out["url"] = url
+    return out
+
+
+def project_wait_task_event_local(
+    event: Dict[str, Any],
+    *,
+    conversation_id: str,
+    k_conv: Optional[bytes] = None,
+    agent_credentials: Optional[Tuple[Tuple[str, str, str], bytes]] = None,
+    locked: bool = False,
+    has_user_key: bool = False,
+) -> Dict[str, Any]:
+    """Unseal protected external_wait task_event inside Core into a unified core_projection.
+
+    Never mutates the input dict and never exposes agentText. Used identically for
+    getConversation, getConversationMessagesBefore, and chat_v2 SSE task_event frames.
+    """
+    if not isinstance(event, dict) or event.get("kind") != "external_wait":
+        return event
+    out = dict(event)
+    out.pop("core_projection", None)
+    agent_ct = event.get("notification_agent_ciphertext")
+    conv_ct = event.get("notification_ciphertext")
+    if not isinstance(agent_ct, str) and not isinstance(conv_ct, str):
+        return out
+
+    origin = event.get("origin")
+    phase = event.get("phase")
+    binding_id = event.get("notification_binding_id")
+    notif_cid = event.get("notification_conversation_id")
+    server_run_status = event.get("protected_run_status")
+    run_status = server_run_status if isinstance(server_run_status, str) and server_run_status else None
+
+    if isinstance(agent_ct, str) and agent_ct:
+        aid = event.get("notification_agent_id")
+        wait_id = event.get("wait_id")
+        if run_status == "authorization_failed":
+            out["core_projection"] = {
+                "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+            }
+            return out
+        if locked or not has_user_key:
+            out["core_projection"] = {
+                "v": 1, "state": "needs_unlock", "run_status": "needs_unlock",
+            }
+            return out
+        if (not isinstance(aid, str) or not aid or not isinstance(origin, str) or not origin
+                or phase not in ("registered", "terminal") or not isinstance(binding_id, str) or not binding_id
+                or notif_cid != conversation_id or len(agent_ct) > 14_000):
+            out["core_projection"] = {
+                "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+            }
+            return out
+        if isinstance(wait_id, str) and wait_id and (not wait_id.startswith("xw_") or (phase == "terminal" and wait_id != binding_id)):
+            out["core_projection"] = {
+                "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+            }
+            return out
+        if agent_credentials is None:
+            out["core_projection"] = {
+                "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+            }
+            return out
+        current_binding, agent_key = agent_credentials
+        if current_binding[0] != aid:
+            out["core_projection"] = {
+                "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+            }
+            return out
+        binding = {
+            "conversationId": conversation_id, "agentId": aid,
+            "origin": origin, "phase": phase, "id": binding_id,
+        }
+        legacy_key = hmac.digest(agent_key, b"flops:external-wait:agent-notification:v1", "sha256")
+        scope_bytes = json.dumps(list(binding.values()), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        scoped_key = hmac.digest(legacy_key, scope_bytes, "sha256")
+        try:
+            raw_ct = base64.b64decode(agent_ct, validate=True)
+            envelope = None
+            scoped = True
+            try:
+                envelope = json.loads(_aes_gcm_decrypt(raw_ct, scoped_key))
+            except (RuntimeErrorResponse, ValueError):
+                scoped = False
+                envelope = json.loads(_aes_gcm_decrypt(raw_ct, legacy_key))
+            if not isinstance(envelope, dict) or any(envelope.get(field) != value for field, value in binding.items()):
+                out["core_projection"] = {
+                    "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+                }
+                return out
+            env_binding_rev = envelope.get("agentBindingRevision")
+            env_key_rev = envelope.get("agentKeyRevision")
+            if env_binding_rev is not None or env_key_rev is not None:
+                if (env_binding_rev, env_key_rev) != (current_binding[1], current_binding[2]):
+                    out["core_projection"] = {
+                        "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+                    }
+                    return out
+            display = sanitize_wait_notification_display(envelope.get("notification"), origin)
+            if display is None:
+                out["core_projection"] = {
+                    "v": 1, "state": "unavailable", "run_status": run_status,
+                }
+                return out
+            proj: Dict[str, Any] = {
+                "v": 1, "state": "opened", "notification": display, "run_status": run_status,
+            }
+            legacy_result_ct = event.get("protected_result_ciphertext")
+            if scoped and isinstance(legacy_result_ct, str) and legacy_result_ct and len(legacy_result_ct) <= 14_000:
+                try:
+                    opened_res = json.loads(_aes_gcm_decrypt(base64.b64decode(legacy_result_ct, validate=True), scoped_key))
+                    if isinstance(opened_res, dict) and all(opened_res.get(field) == value for field, value in binding.items()):
+                        if opened_res.get("purpose") == "protected-wait-result/v1" and isinstance(opened_res.get("summary"), str):
+                            proj["summary"] = opened_res["summary"][:1500]
+                except Exception:
+                    pass
+            out["core_projection"] = proj
+            return out
+        except Exception:
+            out["core_projection"] = {
+                "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+            }
+            return out
+
+    # Encrypted conversation notification_ciphertext
+    if locked or k_conv is None:
+        out["core_projection"] = {"v": 1, "state": "needs_unlock", "run_status": None}
+        return out
+    if (not isinstance(origin, str) or not origin or phase not in ("registered", "terminal")
+            or not isinstance(binding_id, str) or not binding_id
+            or notif_cid != conversation_id or not isinstance(conv_ct, str) or len(conv_ct) > 14_000):
+        out["core_projection"] = {"v": 1, "state": "unavailable", "run_status": None}
+        return out
+    try:
+        envelope = json.loads(_aes_gcm_decrypt(base64.b64decode(conv_ct, validate=True), k_conv))
+        if (not isinstance(envelope, dict)
+                or envelope.get("conversationId") != conversation_id
+                or envelope.get("origin") != origin
+                or envelope.get("phase") != phase
+                or envelope.get("id") != binding_id):
+            out["core_projection"] = {"v": 1, "state": "unavailable", "run_status": None}
+            return out
+        display = sanitize_wait_notification_display(envelope.get("notification"), origin)
+        if display is None:
+            out["core_projection"] = {"v": 1, "state": "unavailable", "run_status": None}
+            return out
+        out["core_projection"] = {"v": 1, "state": "opened", "notification": display, "run_status": None}
+        return out
+    except Exception:
+        out["core_projection"] = {"v": 1, "state": "unavailable", "run_status": None}
+        return out
+
+
+def strip_wait_projection_local(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Remove any Core-projected plaintext from an external_wait task_event message."""
+    if not isinstance(message, dict):
+        return message
+    ev = message.get("task_event")
+    if isinstance(ev, dict) and "core_projection" in ev:
+        clean_ev = {k: v for k, v in ev.items() if k != "core_projection"}
+        return {**message, "task_event": clean_ev}
+    return message
 
 
 def srp_login(

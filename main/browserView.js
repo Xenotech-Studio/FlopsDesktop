@@ -395,7 +395,7 @@ async function cleanupWait(path, payload, context) {
     } catch (_) {}
   }
 }
-const { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification, wakeAgentWaitNotification } = require('./externalWaitNotificationCrypto');
+const { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification, getWaitWakeWires } = require('./externalWaitNotificationCrypto');
 async function waitNotificationPolicy(context, auth) {
   if (!auth.base || !auth.token) return undefined;
   try {
@@ -493,6 +493,11 @@ const externalWaits = createExternalWaitRequests({
         Object.assign(payload, fields, { notification_consent: true });
       }
     }
+    if (parsed.mode === 'frontend' && context.session === waitSession) {
+      const wires = await getWaitWakeWires(context.conversationId);
+      if (!stillPending()) return { ok: false };
+      Object.assign(payload, wires);
+    }
     let reply;
     try { reply = await postWait('/authorize', payload, auth); }
     catch (error) {
@@ -507,7 +512,6 @@ const externalWaits = createExternalWaitRequests({
     if (parsed.mode === 'frontend') {
       if (body?.mode !== 'frontend' || body.state !== 'active' || !body.wait_id ||
           !body.lease_expires_at || !Number.isFinite(body.heartbeat_interval_ms)) throw new Error('invalid wait receipt');
-      wakeAgentWaitNotification(context, body.wait_id, 'registered', parsed.requestId, payload);
       return { ok: true, waitId: body.wait_id, leaseExpiresAt: body.lease_expires_at,
         heartbeatIntervalMs: body.heartbeat_interval_ms, notificationPolicy };
     }
@@ -530,12 +534,16 @@ const externalWaits = createExternalWaitRequests({
         Object.assign(bodyPayload, fields);
       } else Object.assign(bodyPayload, binding.notificationRetry.fields);
     }
+    if (operation === 'complete' && context.session === waitSession) {
+      const wires = await getWaitWakeWires(context.conversationId);
+      if (!isWaitDocumentCurrent(context)) return { ok: false, error: 'cancelled' };
+      Object.assign(bodyPayload, wires);
+    }
     if (!isWaitDocumentCurrent(context)) return { ok: false, error: 'cancelled' };
     const reply = await postWait(`/${encodeURIComponent(waitId)}/${operation}`, bodyPayload, auth);
     if (!reply.ok) return reply;
     const body = reply.body;
     if (body?.wait_id !== waitId) return { ok: false };
-    if (operation === 'complete') wakeAgentWaitNotification(context, waitId, 'terminal', waitId, bodyPayload);
     return { ok: true, leaseExpiresAt: body.lease_expires_at, state: body.state,
       resultBody: body.result_body, idempotent: body.idempotent };
   },

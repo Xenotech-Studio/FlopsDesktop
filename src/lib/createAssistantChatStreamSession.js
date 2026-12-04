@@ -74,6 +74,8 @@ export function createAssistantChatStreamSession({
   onCowriterLayout,
   /** P2 SSE user_injection：用户「立刻穿插」消息流式推来，内联进当前工作块；回调让上层撤掉乐观钉 */
   onUserInjection,
+  /** SSE task_event(arrival='trigger')：后台唤醒首帧推来独立触发气泡，上层按稳定 ID 去重插入。 */
+  onTriggerTaskEvent,
   /** P2 SSE send_queue_trigger：流式中途消费待发队首作为 trigger 用户回合 → 上层定格当前 assistant
    *  回合 + 加 user 气泡 + 移除待发条；session 这里负责重置流式累积块。 */
   onSendQueueTrigger,
@@ -491,17 +493,50 @@ export function createAssistantChatStreamSession({
       }
     }
     if (eventPayload.type === "task_event") {
-      // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
-      localAssistantBlocks = [
-        ...localAssistantBlocks,
-        {
+      // 后台任务事件（成功/失败一视同仁）：trigger 走独立气泡，injection 内联进当前工作块，均按稳定 ID 去重
+      const stableId =
+        eventPayload._msg_id ||
+        (eventPayload.task_event?.notification_id
+          ? `task-event-${eventPayload.task_event.notification_id}`
+          : null);
+      const arrival = eventPayload.arrival || "injection";
+      if (arrival === "trigger" && typeof onTriggerTaskEvent === "function") {
+        try {
+          onTriggerTaskEvent({
+            _msg_id: stableId,
+            task_event: eventPayload.task_event,
+            content: eventPayload.content,
+            arrival: "trigger",
+          });
+        } catch {
+          /* ignore */
+        }
+      } else {
+        const nextBlock = {
+          _msg_id: stableId,
           type: "task_event",
           task_event: eventPayload.task_event,
           content: eventPayload.content,
-          arrival: eventPayload.arrival || "injection",
-        },
-      ];
-      syncBlocks();
+          arrival,
+        };
+        const existingIdx = stableId
+          ? localAssistantBlocks.findIndex(
+              (b) =>
+                b?.type === "task_event" &&
+                (b._msg_id === stableId ||
+                  (b.task_event?.notification_id &&
+                    `task-event-${b.task_event.notification_id}` === stableId)),
+            )
+          : -1;
+        if (existingIdx >= 0) {
+          localAssistantBlocks = localAssistantBlocks.map((b, idx) =>
+            idx === existingIdx ? nextBlock : b,
+          );
+        } else {
+          localAssistantBlocks = [...localAssistantBlocks, nextBlock];
+        }
+        syncBlocks();
+      }
     }
     if (eventPayload.type === "send_queue_trigger") {
       // P2：消费待发队首作为新 trigger 用户回合。先把当前 assistant 回合的块/文本交给上层定格，

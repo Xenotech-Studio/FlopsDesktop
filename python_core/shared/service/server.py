@@ -625,6 +625,12 @@ def build_handler(
                 if path == "/core/chat/wait_notification/seal":
                     _json_response(self, 200, service.protected_wait_notification(payload, seal=True))
                     return
+                if path == "/core/chat/wait_notification/wire":
+                    if self.headers.get("Origin") is not None:
+                        _json_response(self, 403, {"ok": False, "error": "native_client_required"})
+                        return
+                    _json_response(self, 200, service.wait_notification_wake_wires(payload))
+                    return
                 if path == "/core/chat/wait_notification/open":
                     _json_response(self, 200, service.protected_wait_notification(payload, seal=False))
                     return
