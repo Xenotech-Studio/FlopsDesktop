@@ -1139,6 +1139,8 @@ def test_relay_close_code_and_next_attempt_without_claiming_reconnect(tmp_path):
                 [event] = [row for row in rows if row["attempt_id"] == attempt and row["code"] == "wss_close"]
                 assert event["stage"] == "tunnel_relay" and event["close_code"] == 1011
                 assert event["reconnect"] == event["task_attribution"] == "unknown"
+                codes = {row["code"] for row in rows if row["attempt_id"] == attempt}
+                assert "tunnel_disconnected" in codes and "protocol_error" not in codes
             assert "sensitive-fixture" not in json.dumps(rows) and "fixture-token" not in json.dumps(rows)
         finally:
             close.set()
@@ -1200,3 +1202,60 @@ def test_relay_close_before_ready_or_after_revocation_with_locked_journal(tmp_pa
             proxy.close()
             server.shutdown()
             thread.join(timeout=2)
+
+
+def test_revoked_ping_train_cannot_extend_relay_release(tmp_path):
+    from websockets.exceptions import ConnectionClosed
+    from python_core.executor.coding_agent_diagnostics import DiagnosticJournal
+
+    start_ping = threading.Event()
+    released = threading.Event()
+    elapsed = []
+
+    def handler(ws):
+        ws.recv(timeout=3)
+        ws.send(json.dumps({"type": "ready", "window": WINDOW}))
+        if not start_ping.wait(3):
+            return
+        start = time.monotonic()
+        ws.send(json.dumps({"type": "error", "code": "revoked"}))
+        try:
+            for _ in range(26):
+                ws.ping()
+                time.sleep(.025)
+        except ConnectionClosed:
+            pass
+        finally:
+            elapsed.append(time.monotonic() - start)
+            released.set()
+
+    with serve(handler, "127.0.0.1", 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
+                                  server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
+        journal = DiagnosticJournal(tmp_path)
+        proxy = MemberProxy(lambda: session, port=0, diagnostics=journal)
+        try:
+            sock, reply = connect(proxy.port)
+            with sock:
+                assert b"200" in reply
+                start_ping.set()
+                assert sock.recv(1) == b""
+            assert released.wait(2)
+            assert elapsed[0] < .35
+            scope = (session.server_base_url, session.user_id)
+            deadline = time.monotonic() + 2
+            while True:
+                codes = [row["code"] for row in journal.summary(scope=scope)]
+                if "closed" in codes:
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            assert "revoked" in codes and "wss_close" not in codes
+        finally:
+            start_ping.set()
+            proxy.close()
+            server.shutdown()
+            thread.join(timeout=2)
+            journal.close()

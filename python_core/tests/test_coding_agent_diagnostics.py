@@ -237,3 +237,49 @@ def test_locked_journal_keeps_producer_fast_and_exposes_queue_and_disk_loss(tmp_
     trace.record(TerminalEvent.TUNNEL_REMOTE_CLOSED, close_code=1011)
     wait_journal(journal)
     assert journal.summary()[-1]["close_code"] == 1011
+
+
+def test_locked_summary_reports_read_unavailable_and_recovers(tmp_path):
+    from python_core.executor.coding_agents import CodingAgents
+
+    scope = ("https://fixture.invalid", "fixture-user")
+    session = SimpleNamespace(server_base_url=scope[0], user_id=scope[1], access_token="synthetic")
+    service = CodingAgents(lambda: [], lambda: session, diagnostics_dir=tmp_path)
+    journal = service.diagnostics
+    request = {"op": "coding_agents.diagnostic_summary"}
+    journal.trace("terminal", "codex", scope=scope).record(TerminalEvent.START)
+    wait_journal(journal, scope)
+    assert "read_status" not in service.handle(request)["journal"]  # Probe table does not exist yet.
+    with closing(sqlite3.connect(journal._file)) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        result = service.handle(request)
+        assert result["events"] == []
+        assert result["journal"]["read_status"] == {"events": "unavailable", "probe_events": "unavailable"}
+        db.rollback()
+    assert len(service.handle(request)["events"]) == 1
+    assert "read_status" not in service.handle(request)["journal"]
+    journal.close()
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_journal_shutdown_flushes_or_reports_unconfirmed_real_writes(tmp_path, locked, caplog):
+    journal = DiagnosticJournal(tmp_path)
+    trace = journal.trace("tunnel")
+    trace.record(TerminalEvent.TUNNEL_CONNECT_STARTED)
+    wait_journal(journal)
+    with closing(sqlite3.connect(journal._file)) as db:
+        if locked:
+            db.execute("BEGIN EXCLUSIVE")
+        for _ in range(8):
+            trace.record(TerminalEvent.TUNNEL_CLOSED)
+        started = time.monotonic()
+        journal.close(timeout=.08 if locked else 1)
+        if locked:
+            assert time.monotonic() - started < .25
+            assert journal.health()["shutdown_dropped"] >= 7
+            assert "Coding diagnostics shutdown: dropped=" in caplog.text
+            db.rollback()
+        else:
+            assert [row["code"] for row in journal.summary()].count("closed") == 8
+    trace.record(TerminalEvent.TUNNEL_CLOSED)
+    assert journal.health()["shutdown_dropped"] >= 1

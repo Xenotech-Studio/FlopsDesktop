@@ -518,3 +518,47 @@ def test_failed_background_start_logs_terminal_result_and_releases_reservation(f
     rows = journal.summary(scope=scope)
     assert [row["code"] for row in rows] == ["failed"] * 10
     assert "sensitive" not in str(rows)
+
+
+def test_real_codex_replay_does_not_consume_pending_diagnostic_capacity(fixture, tmp_path):
+    from python_core.executor.codex_sessions import CodexSessions
+    from .test_coding_agent_diagnostics import wait_journal
+    from .test_codex_steering import FakeRPC
+
+    service, registry, state = fixture
+    owner = state[0]
+    scope = (owner.server_base_url, owner.user_id)
+    service.coding_agents = CodingAgents(lambda: [], service.store.load, diagnostics_dir=tmp_path)
+    journal = service.coding_agents.diagnostics
+    manager = CodexSessions("fake", registry, tmp_path / "codex", factory=FakeRPC, probe=lambda _: {}, idle_seconds=1000)
+    original = []
+
+    def run(args, *, task_id, **_):
+        if not original:
+            original.append(current_launch().id)
+        return manager.run({**args, "prompt": "fixture", "message_id": "replayed"},
+                           {"user_id": owner.user_id}, task_id=task_id, cwd=str(tmp_path))
+
+    service.run_codex_agent = run
+    pending = journal.trace("task", "cursor", launch_id="1" * 32, scope=scope)
+    registry.track_task_diagnostics("late-registration", "1" * 32, pending)
+    try:
+        result = dispatch(service, "codex", "original", scope=scope, background=True)
+        assert result["execution_status"] == "running", result
+        rpc = FakeRPC.instances[-1]
+        for i in range(260):
+            if i == 130:
+                rpc.finish()
+            replay = dispatch(service, "codex", f"replay-{i}", scope=scope, background=True)
+            assert replay["deduplicated"] is True
+        assert list(registry._pending_task_diagnostics) == [("late-registration", "1" * 32)]
+        assert len([method for method, _ in rpc.calls if method == "turn/start"]) == 1
+        registry.register_managed(task_id="late-registration", pid=0, cancel=lambda: None, display_launch_id="1" * 32)
+        registry.complete_managed("late-registration", {"agent_ok": True}, 0)
+        wait_journal(journal, scope)
+        assert [(row["trace_id"], row["code"]) for row in journal.summary(scope=scope)] == [
+            (original[0], "succeeded"), ("1" * 32, "succeeded"),
+        ]
+    finally:
+        manager.close_idle()
+        journal.close()

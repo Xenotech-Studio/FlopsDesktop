@@ -1060,9 +1060,12 @@ class CodingAgents:
             if scope is None or not session.access_token:
                 return {"events": []}
             access_token = session.access_token
-            result = {"events": self.diagnostics.summary(scope=scope),
+            read_status = {}
+            result = {"events": self.diagnostics.summary(scope=scope, read_status=read_status),
                       "journal": self.diagnostics.health(scope=scope)}
-            probe_events = self.diagnostics.probe_summary(scope=scope)
+            probe_events = self.diagnostics.probe_summary(scope=scope, read_status=read_status)
+            if read_status:
+                result["journal"]["read_status"] = read_status
             current = self.session_loader()
             if account_scope(current) != scope or current.access_token != access_token:
                 return {"events": []}

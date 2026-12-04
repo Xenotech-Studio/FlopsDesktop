@@ -10056,3 +10056,5 @@ class RuntimeService:
             get_terminal_manager().shutdown()
         except Exception:
             pass
+        if self.coding_agents.diagnostics is not None:
+            self.coding_agents.diagnostics.close()

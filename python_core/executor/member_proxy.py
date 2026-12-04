@@ -39,6 +39,10 @@ PROBE_TIMEOUT = 8.0
 PROBE_REUSE = 10.0
 PROBE_FRESHNESS = 120.0
 FAILURE_FRESHNESS = 180.0
+_TUNNEL_DIAGNOSTIC_BY_REASON = {
+    event.value[1]: event for event in TerminalEvent if event.value[0] == "tunnel"
+}
+
 TUNNEL_ERRORS = frozenset({
     "membership_required", "invalid_token", "revoked", "target_denied", "busy",
     "quota_exceeded", "upstream_unavailable", "service_unavailable", "session_expired",
@@ -507,16 +511,33 @@ class MemberProxy:
         def drain_remote_close():
             if trace is None or remote_close_observed:
                 return
+            relay_socket = ws.sock
+            if relay_socket is None:
+                return
+
+            def expire():
+                try:
+                    relay_socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+            # A socket read timeout restarts on each ping or partial frame.
+            # Shut down this relay socket at the absolute drain deadline.
             deadline = time.monotonic() + 0.15
+            timer = threading.Timer(_remaining(deadline), expire)
+            timer.daemon = True
+            timer.start()
             try:
                 while time.monotonic() < deadline:
                     ws.settimeout(_remaining(deadline))
-                    opcode, frame = ws.recv_data()
+                    opcode, frame = ws.recv_data(control_frame=True)
                     if opcode == websocket.ABNF.OPCODE_CLOSE:
                         record_remote_close(frame)
                         break
             except (OSError, TimeoutError, ProxyError, websocket.WebSocketException):
                 pass
+            finally:
+                timer.cancel()
 
         def send_json(value):
             with send_lock:
@@ -544,7 +565,9 @@ class MemberProxy:
             if not internal_probe:
                 self._observe(identity, "tunnel", reason, observed_host, route_started)
                 if trace is not None:
-                    trace.record(TerminalEvent.__members__.get("TUNNEL_" + reason.upper(), connect_failure))
+                    event = _TUNNEL_DIAGNOSTIC_BY_REASON.get(reason)
+                    if event is not None:
+                        trace.record(event)
 
         try:
             client.settimeout(10)
