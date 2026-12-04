@@ -1488,3 +1488,89 @@ def test_runtime_shutdown_blocks_legacy_agy_bridge_recreation(relay, tmp_path, m
         assert len(listeners) == len(seen) == 2
     finally:
         fresh.stop_executor_presence_loop()
+
+
+@pytest.mark.parametrize("race", ("stop", "account_switch", "parallel"))
+def test_runtime_bridge_status_http_does_not_hold_creation_lock(tmp_path, monkeypatch, race):
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from python_core.executor import member_proxy
+    from python_core.executor.agy_proxy import AgyProxyConfigError
+    from python_core.executor.coding_agents import CodingAgents
+    from python_core.shared.service import runtime_service
+
+    release = threading.Event()
+    requests = threading.Semaphore(0)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.path == "/api/member-proxy/v1/status"
+            requests.release()
+            if not release.wait(4):
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"eligible":true,"configured":true}')
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
+                              server_base_url=f"http://127.0.0.1:{server.server_port}")
+    state = [session]
+    runtime = runtime_service.RuntimeService.__new__(runtime_service.RuntimeService)
+    runtime.store = SimpleNamespace(load=lambda: state[0])
+    runtime.coding_agents = CodingAgents(lambda: [], runtime.store.load, diagnostics_dir=tmp_path)
+    runtime._member_proxy_lock = threading.Lock()
+    runtime._member_proxy = None
+    runtime._stop_event = threading.Event()
+    runtime._wsl_keepalive_stop = threading.Event()
+    runtime._oauth = SimpleNamespace(cancel_active=lambda: None)
+    runtime._git_queries = SimpleNamespace(close=lambda: None)
+    listeners = []
+
+    def make_listener(*args, **kwargs):
+        listener = MemberProxy(*args, port=0, **kwargs)
+        listeners.append(listener)
+        return listener
+
+    monkeypatch.setattr(member_proxy, "MemberProxy", make_listener)
+    monkeypatch.setattr(runtime_service, "get_bg_task_registry", lambda: SimpleNamespace(shutdown=lambda **_: None))
+    monkeypatch.setattr(runtime_service, "get_terminal_manager", lambda: SimpleNamespace(shutdown=lambda: None))
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(runtime._ensure_member_proxy, True, verify=False)
+            try:
+                assert requests.acquire(timeout=2)
+                if race == "stop":
+                    executor.submit(runtime.stop_executor_presence_loop).result(timeout=1)
+                    assert not first.done() and runtime.coding_agents.diagnostics._closed
+                    release.set()
+                    with pytest.raises(AgyProxyConfigError, match="shutting down"):
+                        first.result(timeout=2)
+                    assert not listeners
+                elif race == "account_switch":
+                    state[0] = SimpleNamespace(**{**vars(session), "user_id": "other-fixture", "access_token": "other-token"})
+                    release.set()
+                    with pytest.raises(AgyProxyConfigError, match="login changed"):
+                        first.result(timeout=2)
+                    assert not listeners
+                    assert runtime._ensure_member_proxy(True, verify=False)
+                    assert len(listeners) == 1
+                else:
+                    second = executor.submit(runtime._ensure_member_proxy, True, verify=False)
+                    assert requests.acquire(timeout=2)  # Both HTTP requests reached the server before release.
+                    release.set()
+                    assert first.result(timeout=2) == second.result(timeout=2)
+                    assert len(listeners) == 1 and runtime._member_proxy is listeners[0]
+            finally:
+                release.set()
+    finally:
+        runtime.stop_executor_presence_loop()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

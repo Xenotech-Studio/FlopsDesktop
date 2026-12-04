@@ -6938,17 +6938,22 @@ class RuntimeService:
 
     def _ensure_member_proxy(self, required=False, *, verify=True):
         from ...executor.agy_proxy import AgyProxyConfigError
-        from ...executor.member_proxy import MemberProxy, ProxyError, member_status
-        with self._member_proxy_lock:
-            if self._stop_event.is_set():
-                raise AgyProxyConfigError("Core is shutting down.")
-            session = self.store.load()
-            if session is None or not session.access_token:
-                raise AgyProxyConfigError("member proxy requires login")
-            try:
-                eligible, configured = member_status(session)
-                current = self.store.load()
-                if current is None or (current.user_id, current.access_token, current.device_id, current.server_base_url) != (session.user_id, session.access_token, session.device_id, session.server_base_url):
+        from ...executor.member_proxy import MemberProxy, ProxyError, _session_key, member_status
+        try:
+            with self._member_proxy_lock:
+                if self._stop_event.is_set():
+                    raise ProxyError("Core is shutting down.")
+                session = self.store.load()
+                identity = _session_key(session)
+                if identity is None:
+                    raise ProxyError("member proxy requires login")
+
+            eligible, configured = member_status(session)
+
+            with self._member_proxy_lock:
+                if self._stop_event.is_set():
+                    raise ProxyError("Core is shutting down.")
+                if _session_key(self.store.load()) != identity:
                     raise ProxyError("member proxy login changed")
                 if not eligible:
                     if required:
@@ -6963,8 +6968,8 @@ class RuntimeService:
                 listener = self._member_proxy
                 if not listener.listening:
                     raise ProxyError("member proxy listener unavailable")
-            except ProxyError as exc:
-                raise AgyProxyConfigError(str(exc)) from exc
+        except ProxyError as exc:
+            raise AgyProxyConfigError(str(exc)) from exc
         if verify:
             status = listener.verify_egress("agy")
             if status["state"] != "available":
