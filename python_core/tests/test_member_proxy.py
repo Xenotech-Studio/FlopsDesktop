@@ -806,6 +806,7 @@ def test_runtime_auto_policy_never_treats_unknown_as_nonmember(monkeypatch):
     service = RuntimeService.__new__(RuntimeService)
     service.store = Store()
     service._member_proxy_lock = threading.Lock()
+    service._stop_event = threading.Event()
     service._member_proxy = None
     starts = []
     listener = SimpleNamespace(listening=True, verify_egress=lambda _agent: {"state": "available"})
@@ -1411,3 +1412,79 @@ if installer:
             finish_peer.set()
             server.shutdown()
             thread.join(timeout=2)
+
+
+def test_runtime_shutdown_blocks_legacy_agy_bridge_recreation(relay, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from python_core.executor import member_proxy
+    from python_core.executor.agy_proxy import AgyProxyConfigError
+    from python_core.executor.coding_agents import CodingAgents
+    from python_core.shared.service import runtime_service
+
+    server, seen = relay
+    session = SimpleNamespace(user_id="fixture", access_token="synthetic", device_id="fixture",
+                              server_base_url=f"http://127.0.0.1:{server.socket.getsockname()[1]}")
+    detached, finish_stop = threading.Event(), threading.Event()
+    listeners = []
+
+    def make_listener(*args, **kwargs):
+        listener = MemberProxy(*args, port=0, **kwargs)
+        listeners.append(listener)
+        return listener
+
+    def after_detach():
+        detached.set()
+        assert finish_stop.wait(3)
+
+    def make_runtime(name, *, cancel_active=lambda: None):
+        runtime = runtime_service.RuntimeService.__new__(runtime_service.RuntimeService)
+        runtime.store = SimpleNamespace(load=lambda: session)
+        runtime.coding_agents = CodingAgents(lambda: [], runtime.store.load, diagnostics_dir=tmp_path / name)
+        runtime._member_proxy_lock = threading.Lock()
+        runtime._member_proxy = None
+        runtime._stop_event = threading.Event()
+        runtime._executor_thread = None
+        runtime._start_wsl_keepalive = lambda: pytest.fail("Stopped Runtime attempted to restart")
+        runtime._wsl_keepalive_stop = threading.Event()
+        runtime._oauth = SimpleNamespace(cancel_active=cancel_active)
+        runtime._git_queries = SimpleNamespace(close=lambda: None)
+        return runtime
+
+    monkeypatch.setattr(member_proxy, "MemberProxy", make_listener)
+    monkeypatch.setattr(member_proxy, "member_status", lambda _: (True, True))
+    monkeypatch.setattr(runtime_service, "get_bg_task_registry", lambda: SimpleNamespace(shutdown=lambda **_: None))
+    monkeypatch.setattr(runtime_service, "get_terminal_manager", lambda: SimpleNamespace(shutdown=lambda: None))
+    runtime = make_runtime("old", cancel_active=after_detach)
+    runtime._ensure_member_proxy(verify=False)
+    old_port = listeners[0].port
+    sock, reply = connect(old_port)
+    with sock, ThreadPoolExecutor(max_workers=1) as pool:
+        assert b"200" in reply
+        stopping = pool.submit(runtime.stop_executor_presence_loop)
+        try:
+            assert detached.wait(3) and runtime._member_proxy is None
+            for required in (False, True):
+                with pytest.raises(AgyProxyConfigError, match="shutting down"):
+                    runtime._ensure_member_proxy(required, verify=False)
+            with pytest.raises(ConnectionRefusedError):
+                socket.create_connection(("127.0.0.1", old_port), timeout=.3)
+            assert sock.recv(1) == b""
+        finally:
+            finish_stop.set()
+            stopping.result(timeout=3)
+
+    runtime.start_executor_presence_loop()
+    with pytest.raises(AgyProxyConfigError, match="shutting down"):
+        runtime._ensure_member_proxy(verify=False)
+    assert len(listeners) == 1
+
+    fresh = make_runtime("fresh")
+    try:
+        fresh._ensure_member_proxy(verify=False)
+        sock, reply = connect(listeners[-1].port)
+        with sock:
+            assert b"200" in reply
+        assert len(listeners) == len(seen) == 2
+    finally:
+        fresh.stop_executor_presence_loop()

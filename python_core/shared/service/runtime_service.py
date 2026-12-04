@@ -6940,6 +6940,8 @@ class RuntimeService:
         from ...executor.agy_proxy import AgyProxyConfigError
         from ...executor.member_proxy import MemberProxy, ProxyError, member_status
         with self._member_proxy_lock:
+            if self._stop_event.is_set():
+                raise AgyProxyConfigError("Core is shutting down.")
             session = self.store.load()
             if session is None or not session.access_token:
                 raise AgyProxyConfigError("member proxy requires login")
@@ -9891,6 +9893,9 @@ class RuntimeService:
         self._wsl_keepalive_thread.start()
 
     def start_executor_presence_loop(self) -> None:
+        # Stop is terminal for this RuntimeService, including its diagnostic journal.
+        if self._stop_event.is_set():
+            return
         if self._executor_thread and self._executor_thread.is_alive():
             return
 
@@ -10038,14 +10043,16 @@ class RuntimeService:
         self._git_queries.warmup()
 
     def stop_executor_presence_loop(self) -> None:
-        bridges = self.coding_agents.close()
         with self._member_proxy_lock:
-            if self._member_proxy is not None:
-                self._member_proxy.close()
-                bridges.append(self._member_proxy)
+            self._stop_event.set()
+            member_proxy = self._member_proxy
+            if member_proxy is not None:
+                member_proxy.close()
                 self._member_proxy = None
+        bridges = self.coding_agents.close()
+        if member_proxy is not None:
+            bridges.append(member_proxy)
         self._oauth.cancel_active()
-        self._stop_event.set()
         self._git_queries.close()
         self._wsl_keepalive_stop.set()  # 停 WSL 保活线程
         # 关停时一并杀掉自己起的后台任务，避免泄露孤儿进程；atexit 也兜底但前置做更稳妥。
