@@ -10,7 +10,7 @@ const { createNewtabHandoff } = require('../main/cobrowserNewtabHandoff');
 const { bindHistory } = require('../main/cobrowserHistoryNavigation');
 const { fixture: privateFixture } = require('./private-browser-fixture.cjs');
 const A = 'https://a.invalid/', B = 'https://b.invalid/';
-function fixture() {
+function fixture(options = {}) {
   const wc = new EventEmitter(), timers = new Map(), calls = [], changes = [];
   let counter = 0, url = '', stops = 0, loading = false;
   wc.getURL = () => url; wc.getTitle = () => 'test'; wc.isDestroyed = () => false;
@@ -24,7 +24,8 @@ function fixture() {
     return new Promise((resolve, reject) => Object.assign(c, { resolve, reject }));
   };
   const nav = createNavigation(wc, { changed: s => changes.push(s), now: () => 123,
-    setTimer: (fn, ms) => { assert.equal(ms, 10000); const id = ++counter; timers.set(id, fn); return id; },
+    automaticRetryKey: options.automaticRetryKey,
+    setTimer: (fn, ms) => { const id = ++counter; timers.set(id, { fn, ms }); return id; },
     clearTimer: id => timers.delete(id) });
   const finish = (target = nav.snapshot().requestedUrl, status = 200) => {
     url = target; loading = false; wc.emit('did-navigate', {}, target, status, ''); wc.emit('did-finish-load'); wc.emit('did-stop-loading');
@@ -69,6 +70,34 @@ test('GET retry reissues failed target, keeps WC identity, does not reload old d
 test('POST failure never replays body', () => {
   const f = fixture(); f.nav.load(A, { postData: [{ bytes: Buffer.from('sentinel') }] }); f.fail();
   assert.equal(f.nav.retry().ok, false); assert.equal(f.calls.length, 1); assert(!JSON.stringify(f.nav.snapshot()).includes('sentinel')); f.nav.dispose();
+});
+test('same-proxy GET proxy-connect failure retries once after a bounded delay', () => {
+  let generation = 7;
+  const f = fixture({ automaticRetryKey: () => generation });
+  f.nav.load(A); f.fail('ERR_PROXY_CONNECTION_FAILED', -130);
+  assert.equal(f.nav.snapshot().status, 'retrying'); assert.equal(navigationOverlay(f.nav.snapshot()), false);
+  assert.equal(f.timers.size, 1);
+  const timer = [...f.timers.values()][0]; assert.equal(timer.ms, 250); f.timers.clear(); timer.fn();
+  assert.equal(f.calls.length, 2); assert.equal(f.calls.at(-1).url, A);
+  f.fail('ERR_PROXY_CONNECTION_FAILED', -130);
+  assert.equal(f.timers.size, 0, 'the automatic replay has no second budget');
+  assert.equal(f.nav.snapshot().status, 'failed'); f.nav.dispose();
+});
+test('automatic proxy retry is cancelled by route change, navigation change, and unsafe method', () => {
+  let generation = 3;
+  const changed = fixture({ automaticRetryKey: () => generation });
+  changed.nav.load(A); changed.fail('ERR_PROXY_CONNECTION_FAILED', -130);
+  const routeTimer = [...changed.timers.values()][0]; changed.timers.clear(); generation++; routeTimer.fn();
+  assert.equal(changed.calls.length, 1); assert.equal(changed.nav.snapshot().status, 'failed'); changed.nav.dispose();
+
+  const superseded = fixture({ automaticRetryKey: () => 1 });
+  superseded.nav.load(A); superseded.fail('ERR_PROXY_CONNECTION_FAILED', -130);
+  const oldTimer = [...superseded.timers.values()][0]; superseded.nav.load(B); oldTimer.fn();
+  assert.equal(superseded.calls.length, 2); assert.equal(superseded.calls.at(-1).url, B); superseded.nav.dispose();
+
+  const post = fixture({ automaticRetryKey: () => 1 });
+  post.nav.load(A, { postData: [{ bytes: Buffer.from('sentinel') }] });
+  post.fail('ERR_PROXY_CONNECTION_FAILED', -130); assert.equal(post.timers.size, 0); post.nav.dispose();
 });
 test('unknown method from page navigation is not assumed GET', () => {
   const f = fixture(); f.wc.emit('did-start-navigation', { url: A, isMainFrame: true }); f.fail();

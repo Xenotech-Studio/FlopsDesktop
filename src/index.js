@@ -51,6 +51,7 @@ import * as composerPerfDebug from "./lib/composerPerfDebug.js";
 import { initComposerRendering } from "./lib/composerRendering.js";
 import { decryptConvListTitles } from "./lib/convTitleDecrypt.js";
 import { createRuntimeInfoStore } from "./lib/runtimeInfoStore.js";
+import { cobrowserProxyAuthPayload } from "./lib/cobrowserProxyAuthSync.mjs";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
 installClientCompat();
@@ -229,6 +230,9 @@ function App() {
   const [userId, setUserId] = useState("");
   const [password, setPassword] = useState("");
   const [session, setSession] = useState(null);
+  // `null` is also the renderer's pre-hydration value. A UI hot reload must
+  // not publish it as logout while the main process owns live CoBrowser tabs.
+  const [sessionHydrated, setSessionHydrated] = useState(false);
   const [conversationId, setConversationId] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -451,17 +455,14 @@ function App() {
 
   // 同步当前登录态给主进程 cobrowserProxy（退出/切号会立即清空在线方案缓存，绝不串账号）。
   useEffect(() => {
+    const payload = cobrowserProxyAuthPayload(session, sessionHydrated);
+    if (!payload) return;
     try {
-      void window.cobrowserProxy?.setAuth?.({
-        userId: String(session?.user_id || "").trim(),
-        serverBaseUrl: String(session?.server_base_url || "").trim(),
-        accessToken: String(session?.access_token || "").trim(),
-        deviceId: String(session?.device_id || "").trim(),
-      });
+      void window.cobrowserProxy?.setAuth?.(payload);
     } catch {
       /* ignore */
     }
-  }, [session?.user_id, session?.server_base_url, session?.access_token, session?.device_id]);
+  }, [sessionHydrated, session?.user_id, session?.server_base_url, session?.access_token, session?.device_id]);
 
   /** macOS hiddenInset / Win frameless：顶栏布局类名 */
   useLayoutEffect(() => {
@@ -1653,7 +1654,8 @@ function App() {
           syncAuthStorageFromSession(res.session);
         }
       })
-      .catch((e) => setError(e.message || String(e)));
+      .catch((e) => setError(e.message || String(e)))
+      .finally(() => setSessionHydrated(true));
 
     if (typeof coreApi.runtimeInfo === "function") {
       runtimeInfoStore.refresh(() => coreApi.runtimeInfo())

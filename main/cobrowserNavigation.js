@@ -23,10 +23,12 @@ function navigationOverlay(state) {
 }
 function navigationFailure(state) { return !!state && ['failed', 'crashed'].includes(state.status); }
 
-function createNavigation(wc, { changed = () => {}, enabled = () => true, now = Date.now, externalProtocol = () => false } = {}) {
+function createNavigation(wc, { changed = () => {}, enabled = () => true, now = Date.now, externalProtocol = () => false,
+  automaticRetryKey = null, setTimer = setTimeout, clearTimer = clearTimeout, automaticRetryDelayMs = 250 } = {}) {
   let state = { instance: randomUUID(), revision: 0, sequence: 0, status: 'idle', requestedUrl: '', finalUrl: '', lastCommittedUrl: '',
     method: null, canRetry: false, loading: false, unresponsive: false, error: null };
   let disposed = false, expectedStart = null, committed = false;
+  let automaticRetryUsed = false, automaticRetryTimer = null;
   let documentEpoch = 0, returnRoute = null, popupOwner = null, popupEligible = false, popupCommits = 0;
   const historyPoint = () => {
     try { const index = wc.navigationHistory.getActiveIndex(); const entry = wc.navigationHistory.getEntryAtIndex(index);
@@ -38,7 +40,13 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
   const listeners = [], provisional = [], methods = new Map();
   const snapshot = () => ({ ...state, error: state.error ? { ...state.error } : null });
   const emit = () => { if (!disposed) { state.revision++; changed(snapshot()); } };
-  function begin(url, method = null, rendererInitiated = false) {
+  const cancelAutomaticRetry = () => {
+    if (automaticRetryTimer != null) clearTimer(automaticRetryTimer);
+    automaticRetryTimer = null;
+  };
+  function begin(url, method = null, rendererInitiated = false, preserveAutomaticRetry = false) {
+    cancelAutomaticRetry();
+    if (!preserveAutomaticRetry) automaticRetryUsed = false;
     if (rendererInitiated) returnRoute ||= historyPoint();
     else { returnRoute = null; if (popupCommits > 0) popupEligible = false; }
     committed = false;
@@ -56,12 +64,29 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
     if (!matches(token, url) || state.status === 'crashed' || state.status === 'loaded') return;
     // Cancellation is not a network error (stop, superseded navigation, download).
     if (numericCode === -3 || code === 'ERR_ABORTED') return;
-    if (state.status === 'failed') return; // provisional + final + promise rejection dedupe
+    if (state.status === 'failed' || state.status === 'retrying') return; // provisional + final + promise rejection dedupe
     const [category, stage] = classify(code);
+    const automatic = code === 'ERR_PROXY_CONNECTION_FAILED' && state.method === 'GET' && !automaticRetryUsed &&
+      typeof automaticRetryKey === 'function' && state.requestedUrl;
     committed = false;
-    state = { ...state, status: 'failed', loading: false, unresponsive: false,
+    state = { ...state, status: automatic ? 'retrying' : 'failed', loading: false, unresponsive: false,
       error: { code, numericCode: Number.isFinite(numericCode) ? numericCode : null, category, stage, at: now() } };
     emit();
+    if (automatic) {
+      const key = automaticRetryKey();
+      const sequence = state.sequence;
+      automaticRetryTimer = setTimer(() => {
+        automaticRetryTimer = null;
+        if (disposed || sequence !== state.sequence || state.status !== 'retrying' ||
+            state.error?.code !== code || state.method !== 'GET') return;
+        if (automaticRetryKey() !== key) {
+          state = { ...state, status: 'failed' }; emit(); return;
+        }
+        automaticRetryUsed = true;
+        retry(false, true);
+      }, automaticRetryDelayMs);
+      automaticRetryTimer?.unref?.();
+    }
   }
   function rejected(token, error) {
     // Never retain Error.message: Electron includes the full URL in it.
@@ -158,27 +183,29 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
   on('before-mouse-event', (_event, input) => { if (input.type === 'mouseDown') abandonAutomaticChain(); });
   on('unresponsive', () => { if (enabled() && !navigationFailure(state)) { state.unresponsive = true; emit(); } });
   on('responsive', () => { if (enabled() && state.unresponsive) { state.unresponsive = false; emit(); } });
-  function stop() {
+  function stop(preserveAutomaticRetry = false) {
+    cancelAutomaticRetry();
+    if (!preserveAutomaticRetry) automaticRetryUsed = false;
     abandonAutomaticChain();
     expectedStart = null;
     state = { ...state, sequence: state.sequence + 1, status: 'cancelled', loading: false, unresponsive: false, error: null };
     emit(); wc.stop();
   }
-  function load(url, options) {
+  function load(url, options, preserveAutomaticRetry = false) {
     // An explicit shell navigation takes ownership away from a popup launch.
     if (state.sequence > 0) abandonAutomaticChain();
-    const token = begin(url, options?.postData ? 'POST' : 'GET');
+    const token = begin(url, options?.postData ? 'POST' : 'GET', false, preserveAutomaticRetry);
     expectedStart = { token, url };
     try { void Promise.resolve(wc.loadURL(url, options)).then(() => loaded(token), error => rejected(token, error)); }
     catch (error) { rejected(token, error); }
     return token;
   }
-  function retry(hard = false) {
-    if (navigationOverlay(state) || (state.status === 'loading' && !committed) || state.unresponsive || state.status === 'cancelled') {
+  function retry(hard = false, automatic = false) {
+    if (navigationOverlay(state) || state.status === 'retrying' || (state.status === 'loading' && !committed) || state.unresponsive || state.status === 'cancelled') {
       if (!state.canRetry || !state.requestedUrl) return { ok: false, error: 'unsafe_navigation_retry', navigation: snapshot() };
       const url = state.requestedUrl;
       // Invalidate promises/events before cancelling; no POST/body replay.
-      stop(); load(url, hard ? { extraHeaders: 'Cache-Control: no-cache\nPragma: no-cache\n' } : undefined);
+      stop(automatic); load(url, hard ? { extraHeaders: 'Cache-Control: no-cache\nPragma: no-cache\n' } : undefined, automatic);
     } else {
       // Normal reload retains Chromium's own history/form-resubmission semantics.
       if (hard) wc.reloadIgnoringCache(); else wc.reload();
@@ -215,7 +242,7 @@ function createNavigation(wc, { changed = () => {}, enabled = () => true, now = 
   }
   function ownPopup(owner) { popupOwner = owner; popupEligible = true; popupCommits = 0; }
   function dispose() {
-    if (disposed) return; disposed = true;
+    if (disposed) return; disposed = true; cancelAutomaticRetry();
     for (const [event, fn] of listeners) { try { wc.removeListener?.(event, fn); } catch {} }
     listeners.length = 0; methods.clear(); provisional.length = 0;
   }

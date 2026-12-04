@@ -5287,6 +5287,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   win.navigation = createNavigation(wc, {
     externalProtocol: url => classifyExternalUrl(url).kind !== 'web',
     enabled: () => win._bootstrapDone && !isDefaultPageWindow(win),
+    // A one-shot retry is allowed only while the exact proxy application
+    // generation remains installed. Route/auth changes settle elsewhere.
+    automaticRetryKey: () => cobrowserProxy.routingGeneration(),
     changed: state => {
       win.documentLoading = state.loading;
       if (navigationOverlay(state) || state.status === 'cancelled' || state.externalHandoff) {

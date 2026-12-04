@@ -41,6 +41,7 @@ let state = { mode: "direct", manualSourceId: "" };
 /** 地址栏功能区那颗按钮显不显示。只管显示，不影响代理本身。 */
 let buttonEnabled = false;
 let applied = { key: "", pac: "" };
+let routingGeneration = 0;
 let desired = state;
 let changeVersion = 0;
 let applyQueue = Promise.resolve();
@@ -196,6 +197,7 @@ async function applyCurrent({ force = false, cfg = state, onlineSnapshot = onlin
   try {
     await ses.setProxy(config);
     applied = { key, pac };
+    routingGeneration += 1;
     return true;
   } catch (_e) {
     return false;
@@ -854,6 +856,7 @@ module.exports = {
   setButtonEnabled,
   setAuth,
   syncOnline,
+  routingGeneration: () => routingGeneration,
   createPreference,
   updatePreference,
   deletePreference,
