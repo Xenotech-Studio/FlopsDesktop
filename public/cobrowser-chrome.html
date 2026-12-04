@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>CoBrowser Chrome</title>
+    <style>
+      :root {
+        --color-bg: #ffffff;
+        --color-bg-muted: #f3f4f6;
+        --color-border: #e5e5e5;
+        --color-border-strong: #d4d4d4;
+        --color-text: #262626;
+        --color-text-body: #262626;
+        --color-text-strong: #171717;
+        --color-text-muted: #737373;
+        --color-text-secondary: #8a8a8a;
+      }
+      html[data-theme="dark"] {
+        --color-bg: #1e1e1e;
+        --color-bg-muted: #2a2a2a;
+        --color-border: rgba(255, 255, 255, 0.14);
+        --color-border-strong: #4a4a4a;
+        --color-text: #ededed;
+        --color-text-body: #ededed;
+        --color-text-strong: #fafafa;
+        --color-text-muted: #a3a3a3;
+        --color-text-secondary: #9a9a9a;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --color-bg: #1e1e1e;
+          --color-bg-muted: #2a2a2a;
+          --color-border: rgba(255, 255, 255, 0.14);
+          --color-border-strong: #4a4a4a;
+          --color-text: #ededed;
+          --color-text-body: #ededed;
+          --color-text-strong: #fafafa;
+          --color-text-muted: #a3a3a3;
+          --color-text-secondary: #9a9a9a;
+        }
+      }
+      html,
+      body,
+      #root {
+        background: transparent !important;
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        overflow: hidden;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

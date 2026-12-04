@@ -1,11 +1,16 @@
 'use strict';
 const $ = id => document.getElementById(id);
+const isTabSurface = (() => {
+  try { return new URLSearchParams(location.search).get('surface') === 'tab'; } catch { return false; }
+})();
+if (isTabSurface) document.body.classList.add('is-tab');
 const messages = { secure_storage_unavailable: '系统安全存储不可用，未保存任何密码。', vault_unavailable_or_corrupt: '无法解锁密码库；原文件已保留，请勿覆盖。',
   ambiguous_or_missing_form: '未找到唯一的登录表单，请使用顶层单一登录表单。', https_page_required: '请先打开本机 HTTPS 登录页面。',
   document_changed: '页面已变化，请重新选择。', fill_rejected: '页面与账号不匹配，或授权已失效。', preload_rejected: '表单已变化或不支持，请重新输入。' };
 let refreshVersion = 0;
 let busy = false;
 let pendingStorageAction = null;
+let lastState = null;
 const storageErrors = new Set(['secure_storage_authorization_required', 'secure_storage_unavailable', 'vault_unavailable_or_corrupt']);
 function storageFailure(r, operation, retried) {
   if (!storageErrors.has(r.error)) return false;
@@ -41,20 +46,11 @@ async function action(name, id) {
     render(r);
   } finally { busy = false; }
 }
-function render(r) {
-  $('storage-access').hidden = true;
-  refreshVersion++;
-  $('origin').textContent = r.origin || '当前页面不能填充（需要本机 HTTPS 页面）';
-  $('capture').disabled = !r.origin;
-  hideCandidatePassword();
-  $('management').hidden = r.mode === 'save';
-  $('candidate').hidden = !r.candidate;
-  if (r.candidate) { $('save-title').textContent = r.candidate.updating ? '更新此网站的密码？' : '保存此网站的密码？';
-    $('candidate-label').textContent = r.candidate.origin;
-    $('candidate-user').textContent = r.candidate.username || '（无用户名）';
-    $('save').textContent = r.candidate.updating ? '更新密码' : '保存'; }
+function renderEntries(r) {
+  const query = ($('search')?.value || '').trim().toLocaleLowerCase();
+  const entries = (r.entries || []).filter(item => !query || `${item.origin}\n${item.username || ''}`.toLocaleLowerCase().includes(query));
   $('entries').replaceChildren();
-  for (const item of r.entries || []) {
+  for (const item of entries) {
     const row = document.createElement('div'); row.className = 'entry';
     for (const text of [item.origin, item.username || '（无用户名）']) { const p = document.createElement('p'); p.textContent = text; row.append(p); }
     const button = (label, fn) => { const b = document.createElement('button'); b.textContent = label; b.onclick = fn; row.append(b); return b; };
@@ -74,14 +70,31 @@ function render(r) {
     const remove = button('删除', () => { if (!deleting) { deleting = true; remove.textContent = '确认删除'; } else action('delete', item.entryId); });
     $('entries').append(row);
   }
+  if (!r.entries?.length) $('entries').textContent = '尚无保存的密码。';
+  else if (!entries.length) $('entries').textContent = '没有匹配的已保存账号。';
+}
+function render(r) {
+  lastState = r;
+  $('storage-access').hidden = true;
+  refreshVersion++;
+  $('origin').textContent = r.origin ? `当前关联页面：${r.origin}` : '当前页面不能填充（需要本机 HTTPS 页面）';
+  $('capture').disabled = !r.origin;
+  hideCandidatePassword();
+  $('management').hidden = r.mode === 'save';
+  $('candidate').hidden = !r.candidate;
+  if (r.candidate) { $('save-title').textContent = r.candidate.updating ? '更新此网站的密码？' : '保存此网站的密码？';
+    $('candidate-label').textContent = r.candidate.origin;
+    $('candidate-user').textContent = r.candidate.username || '（无用户名）';
+    $('save').textContent = r.candidate.updating ? '更新密码' : '保存'; }
+  renderEntries(r);
   $('never-sites').replaceChildren();
   for (const origin of r.neverSave || []) {
-    const row = document.createElement('p'); row.textContent = origin + ' ';
+    const row = document.createElement('p'); row.className = 'never-row';
+    const label = document.createElement('span'); label.textContent = origin;
     const button = document.createElement('button'); button.textContent = '重新询问'; button.onclick = () => action('allow-save', origin);
-    row.append(button); $('never-sites').append(row);
+    row.append(label, button); $('never-sites').append(row);
   }
   if (!r.neverSave?.length) $('never-sites').textContent = '无';
-  if (!r.entries?.length) $('entries').textContent = '尚无保存的密码。';
 }
 async function authorize(retried) {
   if (busy) return;
@@ -106,6 +119,11 @@ function hideCandidatePassword() {
   candidateShown = false; clearTimeout(revealTimer);
   $('candidate-password').value = '••••••••••••'; $('candidate-password').setAttribute('aria-label', '密码（已隐藏）'); $('show-candidate').textContent = '显示';
 }
+function hideAllSecrets() {
+  hideCandidatePassword();
+  for (const el of document.querySelectorAll('.secret')) { el.value = ''; el.remove(); }
+  for (const btn of document.querySelectorAll('.entry button')) { if (btn.textContent === '隐藏') btn.textContent = '显示'; }
+}
 $('show-candidate').onclick = async () => {
   if (candidateShown) { hideCandidatePassword(); return; }
   const version = refreshVersion;
@@ -115,7 +133,11 @@ $('show-candidate').onclick = async () => {
   candidateShown = true; $('candidate-password').value = r.password; $('candidate-password').setAttribute('aria-label', '密码（已显示）'); $('show-candidate').textContent = '隐藏';
   revealTimer = setTimeout(hideCandidatePassword, 15000);
 };
+$('search')?.addEventListener('input', () => {
+  if (lastState) { refreshVersion++; renderEntries(lastState); }
+});
 for (const name of ['capture','save','dismiss','never']) $(name).onclick = () => action(name);
 window.passwords.onRefresh(() => action('state'));
-window.addEventListener('blur', () => { hideCandidatePassword(); for (const el of document.querySelectorAll('.secret')) { el.value = ''; el.remove(); } });
+window.passwords.onHideSecrets?.(() => hideAllSecrets());
+window.addEventListener('blur', () => hideAllSecrets());
 action('state');

@@ -75,7 +75,7 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
     <div className="cbchrome-failure-actions">
       <button disabled={busy} onClick={dismiss}>取消</button>
       {!canEditActive ? (
-        <button className="is-primary" disabled={busy} onClick={() => bridge?.setMode?.('settings', 'proxy')}>打开设置…</button>
+        <button className="is-primary" disabled={busy} onClick={() => bridge?.openTab ? void bridge.openTab({ kind: 'settings', subpage: 'proxy' }) : bridge?.setMode?.('settings', 'proxy')}>打开设置…</button>
       ) : (
         <button className="is-primary" disabled={busy || !selected.length} onClick={add}>{busy ? '应用中…' : '应用'}</button>
       )}

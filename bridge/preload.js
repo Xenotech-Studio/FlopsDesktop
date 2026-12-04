@@ -598,6 +598,7 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
   permissions: request => ipcRenderer.invoke('cobrowserChrome:permissions', request),
   data: request => ipcRenderer.invoke('cobrowserChrome:data', request),
   history: request => ipcRenderer.invoke('cobrowserChrome:history', request),
+  openTab: payload => ipcRenderer.invoke('cobrowserChrome:openTab', payload),
   onPresent: (cb) => {
     const listener = (_e, data) => {
       try {
@@ -626,6 +627,23 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
   setManualProxySource: (sourceId) => ipcRenderer.invoke("cobrowserChrome:setManualProxySource", { sourceId }),
   addProxyConditions: payload => ipcRenderer.invoke('cobrowserChrome:addProxyConditions', payload),
   dismiss: () => ipcRenderer.invoke("cobrowserChrome:dismiss"),
+});
+
+// Device-local CoBrowser management tabs bridge (trusted main-window shell only).
+// Never exposes credentials to the main renderer; password management renders in its
+// own isolated WebContentsView via cobrowserPasswordUiPreload.js.
+contextBridge.exposeInMainWorld("cobrowserManagement", {
+  history: request => ipcRenderer.invoke('cobrowserChrome:history', request),
+  data: request => ipcRenderer.invoke('cobrowserChrome:data', request),
+  permissions: request => ipcRenderer.invoke('cobrowserChrome:permissions', request),
+  passwordSurface: payload => ipcRenderer.invoke('cobrowserManagement:passwordSurface', payload),
+  onOpenTab: (cb) => {
+    const listener = (_e, data) => {
+      try { cb(data); } catch (_err) {}
+    };
+    ipcRenderer.on("cobrowserManagement:open", listener);
+    return () => ipcRenderer.removeListener("cobrowserManagement:open", listener);
+  },
 });
 
 // ── window.cobrowserProxy：内建浏览器的代理（以账号方案为唯一来源 + 独立运行模式）──────

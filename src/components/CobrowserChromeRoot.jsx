@@ -1,4 +1,22 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Cable,
+  ChevronLeft,
+  ChevronRight,
+  Cookie,
+  Database,
+  FolderPlus,
+  History,
+  KeyRound,
+  LibraryBig,
+  Pencil,
+  Search,
+  Settings,
+  ShieldCheck,
+  VenetianMask,
+  X,
+  ZoomIn,
+} from "lucide-react";
 import BookmarkIcon from "./BookmarkIcon";
 import BookmarkFolderIcon from "./BookmarkFolderIcon";
 import { normalizeBookmarkUrl } from "../../main/cobrowserBookmarkUrl";
@@ -42,6 +60,38 @@ const CSS = `
   --cbchrome-border-strong: #d7d7d7;
   --cbchrome-hover: rgba(0,0,0,.06);
   --cbchrome-hover-strong: rgba(0,0,0,.08);
+  --cbchrome-popover-bg: #ffffff;
+  --cbchrome-popover-text: #171717;
+  --cbchrome-popover-border: rgba(17,17,17,.12);
+  --cbchrome-popover-shadow: 0 6px 20px rgba(15,15,15,.1);
+  --cbchrome-popover-hover: rgba(17,17,17,.06);
+  --cbchrome-popover-sep: #e5e5e5;
+  --cbchrome-popover-ctrl-bg: #f3f4f6;
+  --cbchrome-popover-ctrl-hover: rgba(17,17,17,.08);
+  --cbchrome-popover-primary-bg: #171717;
+  --cbchrome-popover-primary-text: #ffffff;
+  --cbchrome-more-bg: var(--cbchrome-popover-bg);
+  --cbchrome-more-text: var(--cbchrome-popover-text);
+  --cbchrome-more-border: var(--cbchrome-popover-border);
+  --cbchrome-more-shadow: var(--cbchrome-popover-shadow);
+  --cbchrome-more-hover: var(--cbchrome-popover-hover);
+  --cbchrome-more-sep: var(--cbchrome-popover-sep);
+  --cbchrome-more-ctrl-bg: var(--cbchrome-popover-ctrl-bg);
+  --cbchrome-more-ctrl-hover: var(--cbchrome-popover-ctrl-hover);
+  --cbchrome-list-input-bg: rgba(17,17,17,.045);
+  --cbchrome-list-input-focus-bg: #ffffff;
+  --cbchrome-list-input-focus-border: rgba(17,17,17,.24);
+  --cbchrome-list-surface-subtle: rgba(17,17,17,.03);
+  --cbchrome-list-badge-bg: rgba(17,17,17,.06);
+  --cbchrome-list-icon-bg: rgba(17,17,17,.055);
+  --cbchrome-list-icon-ring: rgba(17,17,17,.08);
+  --cbchrome-list-shadow: 0 10px 30px rgba(15,15,15,.12), 0 2px 6px rgba(15,15,15,.05);
+  --cbchrome-scroll-thumb: rgba(17,17,17,.16);
+  --cbchrome-scroll-thumb-hover: rgba(17,17,17,.30);
+  --cbchrome-list-primary-bg: #171717;
+  --cbchrome-list-primary-text: #ffffff;
+  --cbchrome-danger: #b42318;
+  --cbchrome-danger-hover: rgba(180,35,24,.10);
 }
 :root, html, body, #root { background: transparent !important; margin: 0; padding: 0; height: 100%; }
 /* 这条 view 比菜单本体大一圈（主进程 CHROME_SHADOW_PAD），多出来的那圈是给 box-shadow 的
@@ -56,17 +106,88 @@ const CSS = `
   font: 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-user-select: none; user-select: none;
 }
-.cbchrome-row { min-width: 0; display: flex; align-items: center; gap: 8px; padding: 2px 4px; }
-.cbchrome-lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--cbchrome-muted); font-size: 12px; margin-right: 2px; }
-.cbchrome-ctrl { min-width: 0; display: flex; align-items: center; gap: 2px; background: var(--cbchrome-bg-muted); border-radius: 999px; padding: 2px; }
+.cbchrome-row { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px 2px 10px; }
+.cbchrome-lbl { min-width: 0; display: inline-flex; align-items: center; gap: 8px; color: var(--cbchrome-muted); font-size: 12px; }
+.cbchrome-lbl-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-ctrl { flex: 0 0 auto; min-width: 0; display: flex; align-items: center; gap: 2px; background: var(--cbchrome-bg-muted); border-radius: 999px; padding: 2px; }
 .cbchrome-btn { min-width: 0; padding: 0; width: 28px; height: 28px; border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-text); font-size: 15px; line-height: 0; cursor: pointer; }
 .cbchrome-btn:hover:not(:disabled) { background: var(--cbchrome-hover-strong); }
 .cbchrome-btn:disabled { opacity: .4; cursor: default; }
 .cbchrome-val { width: 52px; flex: 0 1 52px; min-width: 0; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; height: 28px; border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-text); font-size: 12px; cursor: pointer; }
 .cbchrome-val:hover { background: var(--cbchrome-hover-strong); }
 .cbchrome-sep { height: 1px; margin: 4px 6px; background: var(--cbchrome-border); }
-.cbchrome-item { display: block; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--cbchrome-text); font-size: 12px; text-align: left; cursor: pointer; }
-.cbchrome-item:hover { background: var(--cbchrome-hover); }
+.cbchrome-item { display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--cbchrome-text); font-size: 12px; text-align: left; cursor: pointer; }
+.cbchrome-item:hover:not(:disabled) { background: var(--cbchrome-hover); }
+.cbchrome-item:disabled { opacity: .45; cursor: default; }
+.cbchrome-item-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-icon { width: 14px; height: 14px; flex: 0 0 14px; display: block; color: currentColor; }
+/* 浏览器 ⋮ 菜单：对齐顶部对话 tab 右键菜单（.webpage-header-subtab-dropdown + .cowriter-doc-tab-context-menu） */
+.cbchrome-menu--more {
+  min-width: 132px;
+  max-height: calc(100vh - 2 * var(--cbchrome-pad, 28px));
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--cbchrome-more-bg);
+  color: var(--cbchrome-more-text);
+  border: 1px solid var(--cbchrome-more-border);
+  box-shadow: var(--cbchrome-more-shadow);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  line-height: 18px;
+}
+.cbchrome-menu--more .cbchrome-row {
+  padding: 2px 4px 2px 8px;
+  gap: 12px;
+}
+.cbchrome-menu--more .cbchrome-lbl {
+  color: var(--cbchrome-more-text);
+  font-size: 13px;
+  line-height: 18px;
+}
+.cbchrome-menu--more .cbchrome-ctrl {
+  background: var(--cbchrome-more-ctrl-bg);
+}
+.cbchrome-menu--more .cbchrome-btn {
+  width: 26px;
+  height: 26px;
+  color: var(--cbchrome-more-text);
+  font-size: 15px;
+}
+.cbchrome-menu--more .cbchrome-btn:hover:not(:disabled) {
+  background: var(--cbchrome-more-ctrl-hover);
+}
+.cbchrome-menu--more .cbchrome-val {
+  width: 48px;
+  flex: 0 0 48px;
+  height: 26px;
+  color: var(--cbchrome-more-text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.cbchrome-menu--more .cbchrome-val:hover {
+  background: var(--cbchrome-more-ctrl-hover);
+}
+.cbchrome-menu--more .cbchrome-sep {
+  height: 1px;
+  margin: 2px 10px;
+  background: var(--cbchrome-more-sep);
+}
+.cbchrome-menu--more .cbchrome-item {
+  height: auto;
+  padding: 6px 8px;
+  border-radius: 5px;
+  color: var(--cbchrome-more-text);
+  font-size: 13px;
+  line-height: 18px;
+}
+.cbchrome-menu--more .cbchrome-item:hover:not(:disabled) {
+  background: var(--cbchrome-more-hover);
+}
+.cbchrome-menu--more .cbchrome-item:disabled {
+  opacity: .4;
+  cursor: default;
+}
 .cbchrome-bookmark { box-sizing: border-box; width: calc(100% - 2 * var(--cbchrome-pad, 28px)); min-width: 0; max-height: calc(100% - 2 * var(--cbchrome-pad, 28px)); overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 16px; }
 .cbchrome-bookmark > * { flex-shrink: 0; }
 .cbchrome-bookmark .cbchrome-input { height: 32px; min-height: 32px; }
@@ -78,18 +199,35 @@ const CSS = `
 .cbchrome-bookmark-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--cbchrome-muted); font-size: 11px; line-height: 14px; }
 .cbchrome-site-icon { position: relative; flex: 0 0 48px; width: 48px; height: 48px; border-radius: 10px; overflow: hidden; display: inline-flex; align-items: center; justify-content: center; background: var(--cbchrome-hover); color: var(--cbchrome-muted); font-size: 22px; font-weight: 600; }
 .cbchrome-site-icon img { position: absolute; width: 100%; height: 100%; object-fit: cover; }
-.cbchrome-bookmark-row .cbchrome-site-icon { flex-basis: 28px; width: 28px; height: 28px; border-radius: 6px; font-size: 14px; }
+.cbchrome-bookmark-row .cbchrome-site-icon { flex: 0 0 28px; width: 28px; height: 28px; border-radius: 7px; font-size: 12px; font-weight: 600; background: var(--cbchrome-list-icon-bg); color: var(--cbchrome-muted); box-shadow: inset 0 0 0 1px var(--cbchrome-list-icon-ring); }
 .cbchrome-bookmark-row .cbchrome-site-icon img { max-width: 100%; max-height: 100%; }
 .cbchrome-folder-icon { box-sizing: border-box; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(3, minmax(0, 1fr)); gap: 1px; width: 48px; height: 48px; flex: 0 0 48px; padding: 3px; border-radius: 10px; overflow: hidden; background: var(--cbchrome-hover-strong); }
-.cbchrome-folder-cell { display: grid; place-items: center; overflow: hidden; min-width: 0; background: var(--cbchrome-bg-muted); font-size: 8px; }
-.cbchrome-folder-icon .cbchrome-site-icon { width: 100%; height: 100%; min-width: 0; border-radius: 0; font-size: 8px; }
+.cbchrome-bookmark-row .cbchrome-folder-icon { width: 28px; height: 28px; flex: 0 0 28px; padding: 2px; gap: 1px; border-radius: 7px; background: var(--cbchrome-list-icon-bg); box-shadow: inset 0 0 0 1px var(--cbchrome-list-icon-ring); }
+.cbchrome-folder-cell { display: grid; place-items: center; overflow: hidden; min-width: 0; background: var(--cbchrome-bg-muted); border-radius: 1px; font-size: 8px; }
+.cbchrome-bookmark-row .cbchrome-folder-cell { font-size: 6px; background: var(--cbchrome-list-surface-subtle); }
+.cbchrome-folder-icon .cbchrome-site-icon { width: 100%; height: 100%; min-width: 0; border-radius: 0; font-size: 8px; box-shadow: none; background: transparent; }
+.cbchrome-bookmark-row .cbchrome-folder-icon .cbchrome-site-icon { flex: 0 0 auto; width: 100%; height: 100%; font-size: 6px; }
 .cbchrome-folder-icon .cbchrome-site-icon img { width: 100% !important; height: 100% !important; object-fit: cover !important; }
 .cbchrome-folder-picker { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .cbchrome-folder-picker select { flex: 1; min-width: 0; }
-.cbchrome-folder-form, .cbchrome-breadcrumb { display: flex; gap: 6px; align-items: center; margin: 8px 0; min-width: 0; }
-.cbchrome-folder-form .cbchrome-input { flex: 1; min-width: 0; width: 0; }
-.cbchrome-breadcrumb span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cbchrome-bookmark-open { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.cbchrome-folder-form { display: flex; gap: 6px; align-items: center; margin: 0 10px 8px; padding: 6px; border-radius: 8px; background: var(--cbchrome-list-surface-subtle); border: 1px solid var(--cbchrome-more-border); min-width: 0; box-sizing: border-box; }
+.cbchrome-folder-form .cbchrome-action { height: 28px; padding: 0 10px; border-radius: 6px; font-size: 12px; flex-shrink: 0; background: var(--cbchrome-list-input-bg); border-color: var(--cbchrome-more-border); color: var(--cbchrome-more-text); }
+.cbchrome-folder-form .cbchrome-action:hover:not(:disabled) { background: var(--cbchrome-more-hover); }
+.cbchrome-folder-form .cbchrome-action.primary { background: var(--cbchrome-list-primary-bg); border-color: var(--cbchrome-list-primary-bg); color: var(--cbchrome-list-primary-text); font-weight: 600; }
+.cbchrome-folder-form .cbchrome-action.primary:hover:not(:disabled) { opacity: .88; background: var(--cbchrome-list-primary-bg); }
+.cbchrome-breadcrumb { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 10px 8px 12px; min-height: 40px; min-width: 0; box-sizing: border-box; }
+.cbchrome-breadcrumb-main { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.cbchrome-list-title-icon { width: 14px; height: 14px; flex: 0 0 14px; color: var(--cbchrome-muted); display: block; }
+.cbchrome-list-title { font-size: 13px; font-weight: 600; line-height: 18px; color: var(--cbchrome-more-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-list-count { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; background: var(--cbchrome-list-badge-bg); color: var(--cbchrome-muted); font-size: 11px; line-height: 15px; font-variant-numeric: tabular-nums; }
+.cbchrome-list-head-btn { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--cbchrome-muted); font: inherit; font-size: 12px; line-height: 1; cursor: pointer; transition: background-color .12s ease, color .12s ease; }
+.cbchrome-list-head-btn:hover { background: var(--cbchrome-more-hover); color: var(--cbchrome-more-text); }
+.cbchrome-list-back { margin-left: -4px; padding-left: 5px; padding-right: 7px; }
+.cbchrome-search-wrap { position: relative; display: flex; align-items: center; margin: 0 10px 8px; flex: 0 0 auto; }
+.cbchrome-search-icon { position: absolute; left: 10px; width: 13px; height: 13px; color: var(--cbchrome-muted); pointer-events: none; z-index: 1; }
+.cbchrome-search-clear { position: absolute; right: 5px; width: 20px; height: 20px; border: 0; border-radius: 999px; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: transparent; color: var(--cbchrome-muted); cursor: pointer; z-index: 1; }
+.cbchrome-search-clear:hover { background: var(--cbchrome-more-hover); color: var(--cbchrome-more-text); }
+.cbchrome-bookmark-open { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
 .cbchrome-title { height: 28px; display: flex; align-items: center; padding: 0 10px; font-size: 12px; font-weight: 600; }
 .cbchrome-input { box-sizing: border-box; width: 100%; min-width: 0; height: 30px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; outline: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: ltr; }
 .cbchrome-input::placeholder { color: var(--cbchrome-muted); }
@@ -106,18 +244,93 @@ const CSS = `
 .cbchrome-action.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--cbchrome-bg-muted) 90%, var(--cbchrome-text)); }
 .cbchrome-action.cancel { margin-right: auto; background: transparent; color: var(--cbchrome-text); border-color: var(--cbchrome-border-strong); }
 .cbchrome-action.cancel:hover:not(:disabled) { background: var(--cbchrome-hover); }
-.cbchrome-error { margin-top: 8px; color: #b42318; font-size: 11px; }
-.cbchrome-list { display: flex; flex-direction: column; box-sizing: border-box; width: calc(100% - 2 * var(--cbchrome-pad, 28px)); height: calc(100% - 2 * var(--cbchrome-pad, 28px)); min-width: 0; }
-.cbchrome-list .cbchrome-input { flex: 0 0 auto; }
-.cbchrome-list-scroll { min-height: 0; overflow: auto; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--cbchrome-border); }
-.cbchrome-bookmark-row { box-sizing: border-box; display: flex; align-items: center; gap: 8px; width: 100%; min-height: 42px; border: 0; border-radius: 8px; padding: 5px 8px 5px 10px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
-.cbchrome-bookmark-row:hover { background: var(--cbchrome-hover); }
+.cbchrome-error { margin: 0 12px 6px; color: var(--cbchrome-danger); font-size: 11px; line-height: 1.4; }
+.cbchrome-list {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: calc(100% - 2 * var(--cbchrome-pad, 28px));
+  height: calc(100% - 2 * var(--cbchrome-pad, 28px));
+  min-width: 0;
+  padding: 0;
+  border-radius: 10px;
+  background: var(--cbchrome-more-bg);
+  color: var(--cbchrome-more-text);
+  border: 1px solid var(--cbchrome-more-border);
+  box-shadow: var(--cbchrome-list-shadow);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  overflow: hidden;
+}
+.cbchrome-list > .cbchrome-input { flex: 0 0 auto; }
+.cbchrome-list .cbchrome-folder-form .cbchrome-input { flex: 1 1 0; min-width: 0; width: auto; height: 28px; padding: 0 8px; border-radius: 6px; background: var(--cbchrome-list-input-bg); color: var(--cbchrome-more-text); }
+.cbchrome-list .cbchrome-folder-form .cbchrome-input:focus { background: var(--cbchrome-list-input-focus-bg); border-color: var(--cbchrome-list-input-focus-border); }
+.cbchrome-list .cbchrome-input.cbchrome-search-input { width: 100%; height: 30px; padding: 0 28px 0 30px; border-radius: 7px; background: var(--cbchrome-list-input-bg); border: 1px solid transparent; color: var(--cbchrome-more-text); font-size: 12px; }
+.cbchrome-list .cbchrome-input.cbchrome-search-input:focus { background: var(--cbchrome-list-input-focus-bg); border-color: var(--cbchrome-list-input-focus-border); }
+.cbchrome-list-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 6px 6px 8px;
+  border-top: 1px solid var(--cbchrome-more-sep);
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.cbchrome-list-scroll:hover { scrollbar-color: var(--cbchrome-scroll-thumb) transparent; }
+.cbchrome-list-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+.cbchrome-list-scroll::-webkit-scrollbar-track { background: transparent; }
+.cbchrome-list-scroll::-webkit-scrollbar-thumb {
+  background: var(--cbchrome-scroll-thumb);
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background-clip: content-box;
+}
+.cbchrome-list-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--cbchrome-scroll-thumb-hover);
+  background-clip: content-box;
+}
+.cbchrome-list-empty {
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px 16px;
+  text-align: center;
+  color: var(--cbchrome-muted);
+}
+.cbchrome-list-empty-icon { width: 20px; height: 20px; opacity: .55; }
+.cbchrome-list-empty-title { font-size: 13px; font-weight: 500; color: var(--cbchrome-more-text); opacity: .78; line-height: 18px; }
+.cbchrome-list-empty-hint { font-size: 11px; color: var(--cbchrome-muted); line-height: 16px; }
+.cbchrome-bookmark-row { position: relative; box-sizing: border-box; display: flex; align-items: center; gap: 6px; width: 100%; min-height: 44px; border: 0; border-radius: 7px; padding: 6px 6px 6px 8px; background: transparent; color: inherit; text-align: left; cursor: pointer; transition: background-color .1s ease; }
+.cbchrome-bookmark-row:hover, .cbchrome-bookmark-row:focus-within { background: var(--cbchrome-more-hover); }
 .cbchrome-bookmark-copy { min-width: 0; flex: 1; }
 .cbchrome-bookmark-name, .cbchrome-bookmark-url { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cbchrome-bookmark-name { font-size: 12px; font-weight: 500; line-height: 1.25; }
-.cbchrome-bookmark-url { color: var(--cbchrome-muted); font-size: 10px; line-height: 1.25; margin-top: 2px; }
-.cbchrome-delete { border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-subtle); cursor: pointer; width: 26px; height: 26px; padding: 0; }
-.cbchrome-delete:hover { background: rgba(180,35,24,.1); color: #b42318; }
+.cbchrome-bookmark-name { font-size: 13px; font-weight: 500; line-height: 18px; color: var(--cbchrome-more-text); }
+.cbchrome-bookmark-url { color: var(--cbchrome-muted); font-size: 11px; line-height: 15px; margin-top: 1px; }
+.cbchrome-row-actions { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 2px; }
+.cbchrome-folder-chevron { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); width: 14px; height: 14px; color: var(--cbchrome-muted); opacity: .65; pointer-events: none; transition: opacity .12s ease; }
+.cbchrome-bookmark-row:hover .cbchrome-folder-chevron, .cbchrome-bookmark-row:focus-within .cbchrome-folder-chevron { opacity: 0; }
+.cbchrome-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cbchrome-muted);
+  cursor: pointer;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  opacity: 0;
+  transition: opacity .12s ease, background-color .12s ease, color .12s ease;
+}
+.cbchrome-bookmark-row:hover .cbchrome-delete,
+.cbchrome-bookmark-row:focus-within .cbchrome-delete { opacity: 1; }
+.cbchrome-delete:hover { background: var(--cbchrome-more-hover); color: var(--cbchrome-more-text); }
+.cbchrome-delete--danger:hover { background: var(--cbchrome-danger-hover); color: var(--cbchrome-danger); }
 /* 代理情景：一行一个，当前那条打勾。表由主进程随 present 下发（真源在 main/cobrowserProxy.js）。 */
 .cbchrome-proxy { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--cbchrome-text); font-size: 12px; text-align: left; cursor: pointer; }
 .cbchrome-proxy:hover { background: var(--cbchrome-hover); }
@@ -146,6 +359,25 @@ const CSS = `
 .cbchrome-failure-actions button:hover { filter: brightness(.94); }
 .cbchrome-failure-actions button:disabled { opacity: .5; cursor: default; }
 .cbchrome-failure-actions .is-primary { background: var(--cbchrome-primary-bg); color: var(--cbchrome-primary-text); }
+/* 代理弹层（proxy 下拉 & proxyFailures）：对齐设置菜单与收藏夹的共享弹层表面色/边框/阴影/圆角 */
+.cbchrome-menu--proxy,
+.cbchrome-proxy-failures {
+  border-radius: 8px;
+  background: var(--cbchrome-popover-bg);
+  color: var(--cbchrome-popover-text);
+  border: 1px solid var(--cbchrome-popover-border);
+  box-shadow: var(--cbchrome-popover-shadow);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+.cbchrome-menu--proxy .cbchrome-proxy,
+.cbchrome-menu--proxy .cbchrome-item { color: var(--cbchrome-popover-text); }
+.cbchrome-menu--proxy .cbchrome-proxy:hover,
+.cbchrome-menu--proxy .cbchrome-item:hover:not(:disabled) { background: var(--cbchrome-popover-hover); }
+.cbchrome-menu--proxy .cbchrome-sep { background: var(--cbchrome-popover-sep); }
+.cbchrome-menu--proxy .cbchrome-domain-choice select { background: var(--cbchrome-popover-ctrl-bg); }
+.cbchrome-proxy-failures .cbchrome-failure-action select,
+.cbchrome-proxy-failures .cbchrome-failure-actions button { background: var(--cbchrome-popover-ctrl-bg); }
+.cbchrome-proxy-failures .cbchrome-failure-actions .is-primary { background: var(--cbchrome-popover-primary-bg); color: var(--cbchrome-popover-primary-text); }
 @media (prefers-color-scheme: dark) {
   :root {
     --cbchrome-bg: #1e1e1e;
@@ -160,6 +392,38 @@ const CSS = `
     --cbchrome-border-strong: #4a4a4a;
     --cbchrome-hover: rgba(255,255,255,.10);
     --cbchrome-hover-strong: rgba(255,255,255,.10);
+    --cbchrome-popover-bg: #2f2f2f;
+    --cbchrome-popover-text: rgba(255,255,255,.88);
+    --cbchrome-popover-border: rgba(255,255,255,.12);
+    --cbchrome-popover-shadow: 0 6px 20px rgba(0,0,0,.35);
+    --cbchrome-popover-hover: rgba(255,255,255,.08);
+    --cbchrome-popover-sep: #3e3e3e;
+    --cbchrome-popover-ctrl-bg: rgba(255,255,255,.08);
+    --cbchrome-popover-ctrl-hover: rgba(255,255,255,.14);
+    --cbchrome-popover-primary-bg: #ededed;
+    --cbchrome-popover-primary-text: #171717;
+    --cbchrome-more-bg: var(--cbchrome-popover-bg);
+    --cbchrome-more-text: var(--cbchrome-popover-text);
+    --cbchrome-more-border: var(--cbchrome-popover-border);
+    --cbchrome-more-shadow: var(--cbchrome-popover-shadow);
+    --cbchrome-more-hover: var(--cbchrome-popover-hover);
+    --cbchrome-more-sep: var(--cbchrome-popover-sep);
+    --cbchrome-more-ctrl-bg: var(--cbchrome-popover-ctrl-bg);
+    --cbchrome-more-ctrl-hover: var(--cbchrome-popover-ctrl-hover);
+    --cbchrome-list-input-bg: rgba(255,255,255,.06);
+    --cbchrome-list-input-focus-bg: rgba(255,255,255,.09);
+    --cbchrome-list-input-focus-border: rgba(255,255,255,.24);
+    --cbchrome-list-surface-subtle: rgba(255,255,255,.04);
+    --cbchrome-list-badge-bg: rgba(255,255,255,.08);
+    --cbchrome-list-icon-bg: rgba(255,255,255,.07);
+    --cbchrome-list-icon-ring: rgba(255,255,255,.10);
+    --cbchrome-list-shadow: 0 12px 32px rgba(0,0,0,.45), 0 2px 8px rgba(0,0,0,.25);
+    --cbchrome-scroll-thumb: rgba(255,255,255,.18);
+    --cbchrome-scroll-thumb-hover: rgba(255,255,255,.32);
+    --cbchrome-list-primary-bg: #ededed;
+    --cbchrome-list-primary-text: #171717;
+    --cbchrome-danger: #f28b82;
+    --cbchrome-danger-hover: rgba(242,139,130,.14);
   }
 }
 `;
@@ -168,40 +432,7 @@ export default function CobrowserChromeRoot() {
   const bridge = typeof window !== "undefined" ? window.cobrowserChrome : null;
   const core = typeof window !== "undefined" ? window.flopsCore : null;
 
-  // present === null：主进程还没告诉我们要渲染什么 → 全透明什么都不画。
-  // ── 样式没加载上时自救一次 ────────────────────────────────────────────────
-  // 这条 view 是**长命**的：ensureChromeView 只在第一次用到时 loadURL，之后整个应用生命周期都不重载。
-  // dev 下 webpack-dev-server 开着 hot:true，style-loader 的热更新会先摘掉旧 <style> 再插新的；
-  // 万一这中间出岔子（或渲染进程复活后没带上样式），这条 view 就会一直停在"有 DOM、没样式"的状态 ——
-  // 用户报的"设置弹窗样式全丢"正是这个形状（内容都在、全是浏览器默认样式）。
-  // 判据用**规则条数**而不是 <style> 标签数：标签可能在、里面是空的。整包正常是 6000+ 条，
-  // 这里给个极宽松的下限，只兜"几乎什么都没有"的情形，然后重载一次（sessionStorage 上锁，绝不循环）。
-  useEffect(() => {
-    let rules = 0;
-    try {
-      for (const sheet of document.styleSheets) {
-        try {
-          rules += sheet.cssRules ? sheet.cssRules.length : 0;
-        } catch (_e) {
-          /* 跨源样式表读不到规则，忽略 */
-        }
-      }
-    } catch (_e) {
-      return;
-    }
-    if (rules >= 200) return;
-    try {
-      if (sessionStorage.getItem("cbchrome:style-reloaded") === "1") return;
-      sessionStorage.setItem("cbchrome:style-reloaded", "1");
-    } catch (_e) {
-      return; // sessionStorage 都没有就别自作主张重载
-    }
-    try {
-      console.warn("[cobrowser-chrome] 样式表只有", rules, "条规则，判为没加载上，重载一次自救");
-      location.reload();
-    } catch (_e) {}
-  }, []);
-
+  // present === null：主进程还没告诉我们要渲染什么（或菜单已收起）→ 全透明什么都不画。
   const [present, setPresent] = useState(null);
   const [privateError, setPrivateError] = useState('');
   const mode = present ? present.mode : null;
@@ -213,6 +444,9 @@ export default function CobrowserChromeRoot() {
     if (!bridge) return undefined;
     const offPresent = bridge.onPresent?.((data) => {
       setPresent(data || null);
+      if (Array.isArray(data?.cachedBookmarks)) {
+        setBookmarks((prev) => (prev.length ? prev : data.cachedBookmarks));
+      }
       const z = Number(data && data.zoom);
       if (Number.isFinite(z) && z > 0) setZoom(z);
       // 阴影圈的宽度由主进程说了算（它同时决定 view 的 bounds），这里只负责按它内缩。
@@ -250,7 +484,7 @@ export default function CobrowserChromeRoot() {
   useEffect(() => {
     if (!["menu", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode)) return undefined;
     const onKey = (e) => {
-      if (e.key === "Escape") dismiss();
+      if (e.key === "Escape" && !e.defaultPrevented) dismiss();
     };
     const onBlur = () => dismiss();
     window.addEventListener("keydown", onKey);
@@ -282,9 +516,14 @@ export default function CobrowserChromeRoot() {
     [zoom, applyZoom],
   );
 
-  const openSettings = useCallback((page) => {
+  const openSettings = useCallback((page = "") => {
+    const subpage = typeof page === "string" ? page : "";
+    if (bridge?.openTab) {
+      void bridge.openTab({ kind: "settings", subpage });
+      return;
+    }
     try {
-      bridge?.setMode?.("settings", typeof page === "string" ? page : "");
+      bridge?.setMode?.("settings", subpage);
     } catch (_e) {}
   }, [bridge]);
 
@@ -486,6 +725,38 @@ export default function CobrowserChromeRoot() {
     return items.filter((x) => `${x.name || x.title || ""}\n${x.url || ""}`.toLocaleLowerCase().includes(q));
   }, [bookmarks, bookmarkQuery, listFolder]);
 
+  // All hooks MUST stay above any early return so mode transitions (null -> menu -> proxy -> ...)
+  // never violate React's Rules of Hooks.
+  const activeHttpOrigin = useMemo(() => {
+    try {
+      const u = new URL(activePage?.url || "");
+      return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.origin : "";
+    } catch {
+      return "";
+    }
+  }, [activePage?.url]);
+  const openManagementTab = useCallback((kind, options = {}) => {
+    const opts = typeof options === "string" ? { origin: options } : (options || {});
+    const subpage = typeof opts.subpage === "string" ? opts.subpage : "";
+    const origin = typeof opts.origin === "string" ? opts.origin : "";
+    if (bridge?.openTab) {
+      void bridge.openTab({
+        kind,
+        ...(kind === "settings" ? { subpage } : {}),
+        ...(kind === "data" || (kind === "settings" && subpage === "data") ? { origin } : {}),
+      });
+      return;
+    }
+    if (kind === "settings") {
+      if (subpage === "data") bridge?.setMode?.(origin ? "site" : "data");
+      else if (subpage === "history") bridge?.setMode?.("history");
+      else if (subpage === "permissions") bridge?.setMode?.("permissions");
+      else bridge?.setMode?.("settings", subpage);
+    } else if (kind === "data") bridge?.setMode?.(origin ? "site" : "data");
+    else if (kind === "history") bridge?.setMode?.("history");
+    else if (kind === "permissions") bridge?.setMode?.("permissions");
+  }, [bridge]);
+
   const styleTag = <style>{CSS}</style>;
 
   if (!present) return styleTag;
@@ -533,23 +804,87 @@ export default function CobrowserChromeRoot() {
   }
 
   if (mode === "bookmarks") {
-    return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-list">
-      <div className="cbchrome-breadcrumb">{listFolder && <button className="cbchrome-action" onClick={() => { setListFolder(bookmarks.find(x => x.id === listFolder)?.parentFolderId || null); setBookmarkQuery(''); setFolderDraft(null); }}>返回</button>}<span>{listFolder ? bookmarks.find(x => x.id === listFolder)?.name : '收藏夹'}</span>
-        {!listFolder && <button className="cbchrome-action" onClick={() => setFolderDraft({ name: '' })}>新建文件夹</button>}</div>
-      {folderDraft && <div className="cbchrome-folder-form"><input className="cbchrome-input" aria-label="文件夹名称" maxLength={256} value={folderDraft.name} onChange={e => setFolderDraft({ ...folderDraft, name: e.target.value })} onKeyDown={e => { if (e.key === 'Enter') void saveFolder(); }} /><button className="cbchrome-action" onClick={() => setFolderDraft(null)}>取消</button><button className="cbchrome-action primary" onClick={() => void saveFolder()}>确认</button></div>}
-      <input className="cbchrome-input" autoFocus value={bookmarkQuery} onChange={(e) => setBookmarkQuery(e.target.value)} placeholder="搜索标题或网址" />
-      {bookmarkMessage ? <div className="cbchrome-error">{bookmarkMessage}</div> : null}
-      <div className="cbchrome-list-scroll">
-        {bookmarkLoading && !bookmarks.length ? <div className="cbchrome-url">正在加载…</div> : null}
-        {!bookmarkLoading && !filteredBookmarks.length ? <div className="cbchrome-url">没有匹配的收藏</div> : null}
-        {filteredBookmarks.map((item) => <div key={item.id} className="cbchrome-bookmark-row" data-id={item.id}>
-          <button type="button" className="cbchrome-bookmark-open" onClick={() => item.type === 'folder' ? (setListFolder(item.id), setBookmarkQuery(''), setFolderDraft(null)) : void core?.browser?.command?.("bookmarks.open", { url: item.url }, groupKey)}>
-            {item.type === 'folder' ? <BookmarkFolderIcon folder={item} items={bookmarks} /> : <BookmarkIcon url={item.url} iconUrl={item.iconUrl} />}
-            <span className="cbchrome-bookmark-copy"><span className="cbchrome-bookmark-name">{item.name || item.title || item.url}</span><span className="cbchrome-bookmark-url">{item.type === 'folder' ? `${bookmarks.filter(x => x.parentFolderId === item.id).length} 项` : item.url}</span></span>
+    const activeFolder = listFolder ? bookmarks.find((x) => x.id === listFolder) || null : null;
+    const hasQuery = bookmarkQuery.trim().length > 0;
+    return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-list" role="dialog" aria-label="收藏夹">
+      <div className="cbchrome-breadcrumb">
+        <div className="cbchrome-breadcrumb-main">
+          {listFolder ? (
+            <button type="button" className="cbchrome-list-head-btn cbchrome-list-back" onClick={() => { setListFolder(activeFolder?.parentFolderId || null); setBookmarkQuery(''); setFolderDraft(null); }}>
+              <ChevronLeft size={14} strokeWidth={2} aria-hidden="true" />
+              <span>返回</span>
+            </button>
+          ) : (
+            <LibraryBig size={14} strokeWidth={2} className="cbchrome-list-title-icon" aria-hidden="true" />
+          )}
+          <span className="cbchrome-list-title" title={activeFolder ? activeFolder.name : '收藏夹'}>{activeFolder ? activeFolder.name : '收藏夹'}</span>
+          {!bookmarkLoading && filteredBookmarks.length > 0 ? <span className="cbchrome-list-count">{filteredBookmarks.length}</span> : null}
+        </div>
+        {!listFolder ? (
+          <button type="button" className="cbchrome-list-head-btn" onClick={() => setFolderDraft({ name: '' })}>
+            <FolderPlus size={13} strokeWidth={2} aria-hidden="true" />
+            <span>新建文件夹</span>
           </button>
-          {item.type === 'folder' && <button className="cbchrome-delete" aria-label="重命名文件夹" title="重命名" onClick={() => setFolderDraft({ id: item.id, name: item.name })}>✎</button>}
-          <button className="cbchrome-delete" aria-label={item.type === 'folder' ? '删除文件夹（内容移回根级）' : '删除收藏'} title="删除" onClick={() => void deleteBookmark(item)}>×</button>
-        </div>)}
+        ) : null}
+      </div>
+      {folderDraft && (
+        <div className="cbchrome-folder-form">
+          <input
+            className="cbchrome-input"
+            autoFocus
+            aria-label="文件夹名称"
+            placeholder={folderDraft.id ? '重命名文件夹' : '文件夹名称'}
+            maxLength={256}
+            value={folderDraft.name}
+            onChange={(e) => setFolderDraft({ ...folderDraft, name: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void saveFolder();
+              else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setFolderDraft(null); }
+            }}
+          />
+          <button type="button" className="cbchrome-action" onClick={() => setFolderDraft(null)}>取消</button>
+          <button type="button" className="cbchrome-action primary" onClick={() => void saveFolder()}>确认</button>
+        </div>
+      )}
+      <div className="cbchrome-search-wrap">
+        <Search size={13} strokeWidth={2} className="cbchrome-search-icon" aria-hidden="true" />
+        <input className="cbchrome-input cbchrome-search-input" autoFocus={!folderDraft} value={bookmarkQuery} onChange={(e) => setBookmarkQuery(e.target.value)} placeholder="搜索标题或网址" />
+        {hasQuery ? (
+          <button type="button" className="cbchrome-search-clear" aria-label="清空搜索" title="清空搜索" onClick={() => setBookmarkQuery('')}>
+            <X size={12} strokeWidth={2} aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
+      {bookmarkMessage ? <div className="cbchrome-error" role="alert">{bookmarkMessage}</div> : null}
+      <div className="cbchrome-list-scroll">
+        {bookmarkLoading && !bookmarks.length ? (
+          <div className="cbchrome-list-empty" role="status">
+            <span className="cbchrome-list-empty-hint">正在加载收藏…</span>
+          </div>
+        ) : null}
+        {!bookmarkLoading && !filteredBookmarks.length ? (
+          <div className="cbchrome-list-empty" role="status">
+            {hasQuery ? <Search size={20} strokeWidth={1.75} className="cbchrome-list-empty-icon" aria-hidden="true" /> : <LibraryBig size={20} strokeWidth={1.75} className="cbchrome-list-empty-icon" aria-hidden="true" />}
+            <span className="cbchrome-list-empty-title">{hasQuery ? '没有匹配的收藏' : (listFolder ? '此文件夹暂无收藏' : '还没有收藏')}</span>
+            <span className="cbchrome-list-empty-hint">{hasQuery ? '试试其他关键词或清空搜索' : (listFolder ? '编辑收藏时可移入此文件夹' : '点击地址栏星标即可收藏当前网页')}</span>
+          </div>
+        ) : null}
+        {filteredBookmarks.map((item) => {
+          const isFolder = item.type === 'folder';
+          const title = item.name || item.title || item.url;
+          const subtitle = isFolder ? `${bookmarks.filter(x => x.parentFolderId === item.id).length} 项` : item.url;
+          return <div key={item.id} className="cbchrome-bookmark-row" data-id={item.id}>
+            <button type="button" className="cbchrome-bookmark-open" title={isFolder ? title : `${title}\n${item.url}`} onClick={() => isFolder ? (setListFolder(item.id), setBookmarkQuery(''), setFolderDraft(null)) : void core?.browser?.command?.("bookmarks.open", { url: item.url }, groupKey)}>
+              {isFolder ? <BookmarkFolderIcon folder={item} items={bookmarks} /> : <BookmarkIcon url={item.url} iconUrl={item.iconUrl} />}
+              <span className="cbchrome-bookmark-copy"><span className="cbchrome-bookmark-name">{title}</span><span className="cbchrome-bookmark-url">{subtitle}</span></span>
+            </button>
+            <span className="cbchrome-row-actions">
+              {isFolder ? <ChevronRight size={13} strokeWidth={2} className="cbchrome-folder-chevron" aria-hidden="true" /> : null}
+              {isFolder && <button type="button" className="cbchrome-delete" aria-label="重命名文件夹" title="重命名" onClick={() => setFolderDraft({ id: item.id, name: item.name })}><Pencil size={13} strokeWidth={2} aria-hidden="true" /></button>}
+              <button type="button" className="cbchrome-delete cbchrome-delete--danger" aria-label={isFolder ? '删除文件夹（内容移回根级）' : '删除收藏'} title="删除" onClick={() => void deleteBookmark(item)}><X size={13} strokeWidth={2} aria-hidden="true" /></button>
+            </span>
+          </div>;
+        })}
       </div>
     </div></>;
   }
@@ -562,7 +897,7 @@ export default function CobrowserChromeRoot() {
       <>
         {styleTag}
         <div className="cbchrome-pad" onMouseDown={dismiss} />
-        <div className="cbchrome-menu">
+        <div className="cbchrome-menu cbchrome-menu--proxy">
           {PROXY_MODES.map((m) => (
             <button
               key={m.id}
@@ -639,7 +974,7 @@ export default function CobrowserChromeRoot() {
     );
   }
 
-  // menu 模式：胶囊菜单（− 100% + 步进 + 设置…）。开发者工具那一组已撤 —— F12 就够了，
+  // menu 模式：胶囊菜单（− 100% + 步进 + 管理标签页 + 设置…）。开发者工具那一组已撤 —— F12 就够了，
   // 形态切换现在由 devtools 自己顶栏里那组 Dock side 按钮接管（意图经 console 桥回传，见 browserView）。
   return (
     <>
@@ -648,9 +983,12 @@ export default function CobrowserChromeRoot() {
           CSS 的 pointer-events 只管页面内部的分发）。从前这块本属于网页，点它=点菜单外面，
           由网页获焦顺带收起菜单；现在得我们自己收 —— 语义等价。 */}
       <div className="cbchrome-pad" onMouseDown={dismiss} />
-      <div className="cbchrome-menu">
+      <div className="cbchrome-menu cbchrome-menu--more" role="menu" aria-label="浏览器菜单">
         <div className="cbchrome-row">
-          <span className="cbchrome-lbl">显示比例</span>
+          <span className="cbchrome-lbl">
+            <ZoomIn size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+            <span className="cbchrome-lbl-text">显示比例</span>
+          </span>
           <span className="cbchrome-ctrl">
             <button
               type="button"
@@ -675,18 +1013,47 @@ export default function CobrowserChromeRoot() {
             </button>
           </span>
         </div>
-        <div className="cbchrome-sep" />
-        <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('site')}>当前网站数据…</button>
-        <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('data')}>浏览数据管理…</button>
-        <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('history')}>浏览历史…</button>
-        <button type="button" className="cbchrome-item" title={privateError || '在本对话打开仅本机可见的无痕标签组'} onClick={async () => {
+        <div className="cbchrome-sep" role="separator" />
+        <button type="button" role="menuitem" className="cbchrome-item" disabled={!activeHttpOrigin} title={activeHttpOrigin ? `查看 ${activeHttpOrigin} 的网站数据` : "当前标签页不是普通网站"} onClick={() => openManagementTab('settings', { subpage: 'data', origin: activeHttpOrigin })}>
+          <Cookie size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+          <span className="cbchrome-item-label">当前网站数据</span>
+        </button>
+        <button type="button" role="menuitem" className="cbchrome-item" title={privateError || '在本对话打开仅本机可见的无痕标签组'} onClick={async () => {
           try { const result = await bridge.openPrivate(); setPrivateError(result?.ok ? '' : '无法打开无痕，请重试'); }
           catch { setPrivateError('无法打开无痕，请重试'); }
-        }}>{privateError || '新建无痕标签…'}</button>
-        <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('permissions')}>网站权限…</button>
-        <button type="button" className="cbchrome-item" onClick={() => bridge.openPortForward()}>端口转发…</button>
-        <button type="button" className="cbchrome-item" onClick={() => openSettings("")}>
-          设置…
+        }}>
+          <VenetianMask size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+          <span className="cbchrome-item-label">{privateError || '新建无痕标签…'}</span>
+        </button>
+        <div className="cbchrome-sep" role="separator" />
+        <button type="button" role="menuitem" className="cbchrome-item" onClick={() => openManagementTab('passwords')}>
+          <KeyRound size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+          <span className="cbchrome-item-label">密码管理</span>
+        </button>
+        <button type="button" role="menuitem" className="cbchrome-item" onClick={() => bridge.openPortForward()}>
+          <Cable size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+          <span className="cbchrome-item-label">端口转发…</span>
+        </button>
+        <button type="button" role="menuitem" className="cbchrome-item" onClick={() => bridge?.setMode?.('bookmarks')}>
+          <LibraryBig size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+          <span className="cbchrome-item-label">收藏夹</span>
+        </button>
+        <div className="cbchrome-sep" role="separator" />
+        <button type="button" role="menuitem" className="cbchrome-item" onClick={() => openSettings("")}>
+          <Settings size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+          <span className="cbchrome-item-label">设置</span>
+        </button>
+        <button type="button" role="menuitem" className="cbchrome-item" onClick={() => openManagementTab('settings', { subpage: 'data', origin: '' })}>
+          <Database size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+          <span className="cbchrome-item-label">浏览数据管理</span>
+        </button>
+        <button type="button" role="menuitem" className="cbchrome-item" onClick={() => openManagementTab('settings', { subpage: 'history' })}>
+          <History size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+          <span className="cbchrome-item-label">浏览历史</span>
+        </button>
+        <button type="button" role="menuitem" className="cbchrome-item" onClick={() => openManagementTab('settings', { subpage: 'permissions' })}>
+          <ShieldCheck size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+          <span className="cbchrome-item-label">网站权限</span>
         </button>
       </div>
     </>

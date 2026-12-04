@@ -14,7 +14,9 @@ import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiG
 import { isSensitiveCallbackUrl } from "../../main/cobrowserSharedNavigation.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreHorizontal, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig, Volume2, VolumeX, Cable } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreHorizontal, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig, Volume2, VolumeX, Cable, History, Database, ShieldCheck, Settings } from "lucide-react";
+import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
+import { closeInternalTab, isSafeHttpUrl, openOrReuseInternalTab, parseInternalTabUrl } from "../lib/cobrowserInternalTabs.mjs";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
 import { supportsRelayVp9, createRelayVideoDecoder } from "../lib/cobrowserVideo.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
@@ -635,6 +637,28 @@ function OrdinaryCobrowserPane({
   const [activityLog, setActivityLog] = useState([]);
   const [agentBusy, setAgentBusy] = useState(false);
 
+  // Device-local browser management tabs (flops://passwords, flops://history,
+  // flops://data, flops://permissions). Never synced to serverWindows/sharedTabs
+  // or browserView's website registry; isolated from peer devices and agents.
+  const managementBridge = typeof window !== "undefined" ? window.cobrowserManagement : null;
+  const [internalTabs, setInternalTabs] = useState([]);
+  const [activeInternalTabId, setActiveInternalTabId] = useState(null);
+  const [internalRefreshNonce, setInternalRefreshNonce] = useState(0);
+  const internalTabsRef = useRef([]);
+  internalTabsRef.current = internalTabs;
+  const activeInternalTab = useMemo(
+    () => (activeInternalTabId ? internalTabs.find((t) => t.id === activeInternalTabId) || null : null),
+    [internalTabs, activeInternalTabId],
+  );
+  useEffect(() => {
+    setInternalTabs([]);
+    setActiveInternalTabId(null);
+    void managementBridge?.passwordSurface?.({ action: "close" });
+  }, [conversationId, managementBridge]);
+  useEffect(() => () => {
+    void managementBridge?.passwordSurface?.({ action: "close" });
+  }, [managementBridge]);
+
   const activeTab = tabs.find((t) => t.id === activeId) || null;
   const activePendingSharedClaim = !!activeTab?.awaitingSharedClaim;
   const selectedSharedTab = useMemo(
@@ -655,13 +679,15 @@ function OrdinaryCobrowserPane({
   );
   // Mirror canonical_url into the address bar whenever the selected shared
   // identity has no live website entity here (preview-choice / locally closed).
-  const addressTab = selectedSharedTab
-    ? (showingSharedChoice || !selectedSharedLocalTab
-        ? { url: selectedSharedTab.canonical_url || "", navigation: null }
-        : selectedSharedLocalTab)
-    : activeTab;
+  const addressTab = activeInternalTab
+    ? { url: activeInternalTab.url, navigation: null }
+    : selectedSharedTab
+      ? (showingSharedChoice || !selectedSharedLocalTab
+          ? { url: selectedSharedTab.canonical_url || "", navigation: null }
+          : selectedSharedLocalTab)
+      : activeTab;
   const addressInput = useBrowserAddress(
-    JSON.stringify([conversationId, targetDeviceId, selectedSharedTab?.shared_tab_id || activeId]),
+    JSON.stringify([conversationId, targetDeviceId, activeInternalTab ? `${activeInternalTab.id}:${activeInternalTab.url}` : (selectedSharedTab?.shared_tab_id || activeId)]),
     addressTab,
   );
   const address = addressInput.value;
@@ -683,11 +709,16 @@ function OrdinaryCobrowserPane({
   /** 视口此刻**真的**在屏幕上吗 / 上面压着东西吗 —— 观察 DOM 得出，不枚举页面和浮层。
    *  见 lib/nativeViewportVisibility.js：判据是锚点的 checkVisibility + elementsFromPoint 采样。
    *  跨机时不必探测（那边是 DOM 画布，浮层本来就盖得住）。 */
-  const surfacePresence = useViewportSurfacePresence(viewportWrapRef, { active: !!paneActive && !isCross, refreshKey: reflowSignal });
+  const surfacePresence = useViewportSurfacePresence(viewportWrapRef, { active: !!paneActive && (!isCross || !!activeInternalTab), refreshKey: reflowSignal });
   const presence = useNativeViewportPresence(anchorRef, {
-    active: !!paneActive && !isCross,
+    active: !!paneActive && !isCross && !activeInternalTab,
     refreshKey: `${activeId}:${showingSharedChoice}`,
-    targetKey: `${isCross}:${showingSharedChoice}`,
+    targetKey: `${isCross}:${showingSharedChoice}:${activeInternalTab?.id || ""}`,
+  });
+  const passwordSurfacePresence = useNativeViewportPresence(viewportWrapRef, {
+    active: !!paneActive && activeInternalTab?.kind === "passwords",
+    refreshKey: `${activeInternalTab?.openRevision || 0}:${reflowSignal}`,
+    targetKey: `${activeInternalTab?.id || ""}`,
   });
   /** 显式认领**降级为逃生舱**：几何探测看不见 pointer-events:none 的装饰浮层，也赶不上
    *  「浮层已决定要开、但还没落进 DOM」的那一帧。主路是上面的 presence。 */
@@ -744,11 +775,13 @@ function OrdinaryCobrowserPane({
    *  挂载 / 切执行端 / 从全屏回收时被调，页面内导航一次都不会触发。于是它永远停在新窗口刚建好
    *  那一刻的 canGoBack=false，前进后退按钮就此永久置灰。单一事实源杜绝这种「tabs 更新了、
    *  navState 没跟上」的偏差。 */
-  const navState = {
-    canGoBack: !!activeTab?.canGoBack,
-    canGoForward: !!activeTab?.canGoForward,
-    loading: !!activeTab?.loading,
-  };
+  const navState = activeInternalTab
+    ? { canGoBack: false, canGoForward: false, loading: false }
+    : {
+        canGoBack: !!activeTab?.canGoBack,
+        canGoForward: !!activeTab?.canGoForward,
+        loading: !!activeTab?.loading,
+      };
 
   // 实时标签的全局 id：主进程给的是稳定的 tab-object id，服务端记录统一带执行端前缀。
   // 「有活 session」= 该 object id 出现在实时标签里；否则它就是下面的影子标签。
@@ -1167,7 +1200,7 @@ function OrdinaryCobrowserPane({
   useLayoutEffect(() => {
     if (!tabMenu) return undefined;
     const sync = () => {
-      const tabId = tabMenu.shared?.shared_tab_id || tabMenu.tab?.globalId;
+      const tabId = tabMenu.internal?.id || tabMenu.shared?.shared_tab_id || tabMenu.tab?.globalId;
       const el = tabId ? document.querySelector(`[data-cobrowser-tab="${CSS.escape(tabId)}"]`) : null;
       if (!el) return;
       const r = el.getBoundingClientRect();
@@ -1357,23 +1390,66 @@ function OrdinaryCobrowserPane({
     }
   }, [isCross, api, conversationId, chromeToggleViewport]);
 
+  const openInternalTab = useCallback((spec) => {
+    const result = openOrReuseInternalTab(internalTabsRef.current, spec);
+    if (!result.tab) return;
+    internalTabsRef.current = result.tabs;
+    setInternalTabs(result.tabs);
+    setActiveInternalTabId(result.activeId);
+    setChromeMenuOpen(false);
+    setMoreMenu(null);
+  }, []);
+
+  const closeInternalTabById = useCallback((id) => {
+    const closing = internalTabsRef.current.find((t) => t.id === id);
+    const result = closeInternalTab(internalTabsRef.current, activeInternalTabId, id);
+    internalTabsRef.current = result.tabs;
+    setInternalTabs(result.tabs);
+    setActiveInternalTabId(result.nextActiveId);
+    if (closing?.kind === "passwords") {
+      void managementBridge?.passwordSurface?.({ action: "close" });
+    }
+  }, [activeInternalTabId, managementBridge]);
+
+  useEffect(() => {
+    if (!managementBridge?.onOpenTab) return undefined;
+    return managementBridge.onOpenTab((payload) => {
+      if (!payload || !payload.kind) return;
+      const targetGroup = String(payload.conversationId || "").trim();
+      if (targetGroup && targetGroup !== myGroupKey) return;
+      openInternalTab({
+        kind: payload.kind,
+        ...(Object.prototype.hasOwnProperty.call(payload, "subpage") ? { subpage: payload.subpage || "" } : {}),
+        ...(Object.prototype.hasOwnProperty.call(payload, "origin") ? { origin: payload.origin || "" } : {}),
+        ...(payload.kind === "passwords" ? { targetWindowId: payload.targetWindowId || null } : {}),
+      });
+    });
+  }, [managementBridge, myGroupKey, openInternalTab]);
+
   const onMoreClick = useCallback(async () => {
-    if (isCross) {
+    if (isCross && !activeInternalTab) {
       // 跨机：chrome view 只在本机画、远端看不到 → 保持外壳下拉降级路径。
       openShellMoreMenu();
       return;
     }
     // 本机：切独立 chrome view 的 ⋮ 菜单（不冻结页面、能戳出视口边界、页面零感知）。
     // 归本地视图管线（直连 IPC，不走服务器中继）——见主进程 chrome.toggle 命令。
-    const { bounds } = chromeToggleViewport(null);
+    const { anchorX, bounds } = chromeToggleViewport(moreBtnRef);
     try {
-      // 显式带上 mode：主进程按它决定开哪一种（menu = ⋮，proxy = 功能区那颗代理按钮）
-      const res = await api?.browser?.command?.("chrome.toggle", { mode: "menu", bounds }, conversationId);
+      // 显式带上 mode：主进程按它决定开哪一种（menu = ⋮，proxy = 功能区那颗代理按钮）。
+      // 同时传递 ⋮ 按钮的 anchorX，便于菜单内切到收藏夹等面板时继续贴着触发位展开。
+      const payload = {
+        mode: "menu",
+        bounds,
+        ...(anchorX != null ? { anchorX } : {}),
+        ...(activeInternalTab ? { page: { url: activeInternalTab.url, title: activeInternalTab.title } } : {}),
+      };
+      const res = await api?.browser?.command?.("chrome.toggle", payload, conversationId);
       setChromeMenuOpen(!!cmdPayload(res)?.visible);
     } catch (_e) {
       setChromeMenuOpen(false);
     }
-  }, [isCross, api, conversationId, openShellMoreMenu, chromeToggleViewport]);
+  }, [isCross, activeInternalTab, api, conversationId, openShellMoreMenu, chromeToggleViewport]);
 
   const bookmarkBtnRef = useRef(null);
   const bookmarkListBtnRef = useRef(null);
@@ -1390,13 +1466,14 @@ function OrdinaryCobrowserPane({
   }), [browser]);
   useEffect(() => browser?.onBookmarkOpened?.((payload) => {
     if (payload?.groupKey !== myGroupKey || !localDeviceId) return;
+    setActiveInternalTabId(null);
     // 收藏列表永远在这台 Electron 上开；若刚才正在查看远端，随即切回本机让新标签可见。
     setViewTargetOverride(localDeviceId);
     void fetchServerWindows();
   }), [browser, myGroupKey, localDeviceId, fetchServerWindows]);
-  const bookmarked = !!activeTab?.url && bookmarks.some((item) => item.url === activeTab.url);
+  const bookmarked = !activeInternalTab && !!activeTab?.url && bookmarks.some((item) => item.url === activeTab.url);
   const onBookmarkClick = useCallback(async () => {
-    if (!activeTab?.url || activeTab.url === "flops://newtab") return;
+    if (activeInternalTab || !activeTab?.url || activeTab.url === "flops://newtab") return;
     const { anchorX, bounds } = chromeToggleViewport(bookmarkBtnRef);
     try {
       const res = await api?.browser?.command?.("chrome.toggle", {
@@ -1787,6 +1864,7 @@ function OrdinaryCobrowserPane({
    *  分流，所以不能在这里直接发 —— 挂起，等 targetDeviceId 真的变过去（下面那个 effect）。 */
   const onTabClick = useCallback(
     (t) => {
+      setActiveInternalTabId(null);
       clearSharedSelection();
       if (t.special === "newtab" && !localCanHostBrowser) {
         setCmdError("默认页由本机独立显示；本机浏览器执行端不可用，请在桌面端启动本机执行端。");
@@ -1838,6 +1916,11 @@ function OrdinaryCobrowserPane({
     (globalId) => {
       const gid = String(globalId || "").trim();
       if (!gid) return;
+      if (gid.startsWith("internal:")) {
+        const internal = (internalTabsRef.current || []).find((x) => x.id === gid);
+        if (internal) setActiveInternalTabId(internal.id);
+        return;
+      }
       const t = (allTabsRef.current || []).find((x) => x.globalId === gid);
       if (t) onTabClick(t);
     },
@@ -1854,11 +1937,11 @@ function OrdinaryCobrowserPane({
     if (typeof cb !== "function") return;
     const activeTab = allTabs.find((t) => t.isCurrentDevice && t.localId === activeId);
     cb({
-      keys: allTabs.map((t) => t.globalId),
-      activeKey: activeTab ? activeTab.globalId : null,
+      keys: [...allTabs.map((t) => t.globalId), ...internalTabs.map((t) => t.id)],
+      activeKey: activeInternalTab ? activeInternalTab.id : (activeTab ? activeTab.globalId : null),
       select: selectTabByGlobalId,
     });
-  }, [allTabs, activeId, selectTabByGlobalId]);
+  }, [allTabs, internalTabs, activeInternalTab, activeId, selectTabByGlobalId]);
 
   // ── 上次选中的那一格：记住 + 重启后复原 ──────────────────────────────────────
   //
@@ -2131,6 +2214,7 @@ function OrdinaryCobrowserPane({
       // Only confirmed user closes exit the mode. Live-state loss, GC and remote polling do not.
       // Include other executors/ghosts and concurrent opens when deciding whether this was the last tab.
       if (closed.every(Boolean) && remaining?.length === 0 && !hasVisibleSharedTabs && !openingPageRef.current &&
+          !internalTabsRef.current.length &&
           !allTabsRef.current.some((t) => !closing.has(t.globalId) && !closedTombstonesRef.current.has(t.globalId))) {
         onClosePane?.();
       }
@@ -2140,7 +2224,8 @@ function OrdinaryCobrowserPane({
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
 
-  const openSharedTabHere = useCallback(async (shared = null) => {
+  const openSharedTabHere = useCallback(async (shared = null, initialUrl = HOME_URL) => {
+    setActiveInternalTabId(null);
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     if (!base || !tok || !localDeviceId || !localCanHostSharedTabs) {
@@ -2149,13 +2234,13 @@ function OrdinaryCobrowserPane({
     }
     const requestKey = shared
       ? `instance:${shared.shared_tab_id}:${shared.generation}`
-      : `new:${conversationId}`;
+      : `new:${conversationId}:${initialUrl === HOME_URL ? "home" : initialUrl}`;
     if (!sharedOpenRequestsRef.current.begin(requestKey)) return;
     try {
       const endpoint = shared ? "/api/cobrowser/shared_tabs/instances/open" : "/api/cobrowser/shared_tabs/open";
       const body = shared
         ? { shared_tab_id: shared.shared_tab_id, generation: shared.generation, device_id: localDeviceId }
-        : { conversation_id: conversationId, device_id: localDeviceId, url: HOME_URL, mutation_id: crypto.randomUUID() };
+        : { conversation_id: conversationId, device_id: localDeviceId, url: initialUrl || HOME_URL, mutation_id: crypto.randomUUID(), select: true };
       const res = await fetch(`${base}${endpoint}`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
         body: JSON.stringify(body),
@@ -2305,6 +2390,7 @@ function OrdinaryCobrowserPane({
   }, [session?.server_base_url, session?.access_token, localDeviceId, sharedSelection.shared_tab_id, sendCmdTo, fetchSharedTabs, deviceNameOf]);
 
   const selectSharedTab = useCallback((shared) => {
+    setActiveInternalTabId(null);
     updateSharedSelection(shared.shared_tab_id);
   }, [updateSharedSelection]);
 
@@ -2842,7 +2928,7 @@ function OrdinaryCobrowserPane({
     // 而 ChatTab 是 display:none 隐藏、不卸载 —— 切到设置页时 paneActive 依然为真，原生视图
     // 就那么浮在设置页上面。改判「锚点此刻真的画在屏幕上吗」，设置页/项目工作区/docs/
     // 面板收起 全部一次覆盖，将来新增的顶层界面也不用回来补判断。
-    const presenting = !!paneActive && !isCross && presence.onScreen && !showingSharedChoice;
+    const presenting = !!paneActive && !isCross && presence.onScreen && !showingSharedChoice && !activeInternalTab;
     const wantVisible = presenting && !yieldViewport;
     browser.setVisible(wantVisible, conversationId, "pane", presenting && yieldViewport ? `yield:${stillReason}` : "presence");
     let frame = 0;
@@ -2855,7 +2941,7 @@ function OrdinaryCobrowserPane({
     return () => cancelAnimationFrame(frame);
     // Selection is applied by the main process before its broadcast. Renewing
     // this lease on activeId would hide that freshly selected page for a frame.
-  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, showingSharedChoice, sendBounds, refreshState]);
+  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, showingSharedChoice, activeInternalTab, sendBounds, refreshState]);
 
   useEffect(() => () => {
     if (browser) void browser.setVisible(false, conversationId, "pane", "effect-cleanup").catch(() => {});
@@ -2864,9 +2950,69 @@ function OrdinaryCobrowserPane({
   // 分栏自身在屏态与视口矩形（与网页视图让位解耦）：chrome 菜单（代理/⋮/收藏）只看分栏本身是否在屏。
   useEffect(() => {
     if (!browser) return;
-    const visible = !!paneActive && !isCross && surfacePresence.onScreen;
+    const visible = !!paneActive && (!isCross || !!activeInternalTab) && surfacePresence.onScreen;
     void browser.command("view.setPanePresence", { visible, bounds: visible ? surfacePresence.rect : null }, conversationId).catch(() => {});
-  }, [browser, conversationId, paneActive, isCross, surfacePresence.onScreen, surfacePresence.rectKey]);
+  }, [browser, conversationId, paneActive, isCross, activeInternalTab, surfacePresence.onScreen, surfacePresence.rectKey]);
+
+  // Sync the isolated password-manager WebContentsView surface when the
+  // flops://passwords management tab is active. Plaintext passwords never enter
+  // mainWindow's JS realm or persist:flopsbrowser.
+  useLayoutEffect(() => {
+    if (!managementBridge?.passwordSurface) return undefined;
+    const isPasswordTab = activeInternalTab?.kind === "passwords";
+    if (!isPasswordTab) {
+      void managementBridge.passwordSurface({
+        action: "layout",
+        conversationId,
+        active: false,
+        visible: false,
+        bounds: null,
+      });
+      return undefined;
+    }
+    const send = () => {
+      const surfaceEl = viewportWrapRef.current;
+      const rect = surfaceEl?.getBoundingClientRect?.();
+      const surface = surfaceEl ? probeSurfaceVisible(surfaceEl) : { onScreen: false, rect: null };
+      const box = surface.rect || (rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null);
+      const visible = !!paneActive && surface.onScreen && passwordSurfacePresence.onScreen && !passwordSurfacePresence.occluded && !occludedByClaim && !stillReason && !!box && box.width > 0 && box.height > 0;
+      const corners = readCornerConfig(surfaceEl);
+      void managementBridge.passwordSurface({
+        action: "layout",
+        conversationId,
+        active: true,
+        visible,
+        bounds: box,
+        corners,
+        targetWindowId: activeInternalTab.targetWindowId || null,
+      });
+    };
+    send();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(send) : null;
+    if (observer && viewportWrapRef.current) observer.observe(viewportWrapRef.current);
+    window.addEventListener("resize", send);
+    window.addEventListener("scroll", send, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", send);
+      window.removeEventListener("scroll", send, true);
+    };
+  }, [
+    managementBridge,
+    conversationId,
+    activeInternalTab?.kind,
+    activeInternalTab?.targetWindowId,
+    activeInternalTab?.openRevision,
+    paneActive,
+    surfacePresence.onScreen,
+    surfacePresence.rectKey,
+    passwordSurfacePresence.onScreen,
+    passwordSurfacePresence.occluded,
+    passwordSurfacePresence.rectKey,
+    occludedByClaim,
+    stillReason,
+    reflowSignal,
+  ]);
 
   useEffect(() => {
     if (!browser) return undefined;
@@ -3293,8 +3439,43 @@ function OrdinaryCobrowserPane({
     [relay, remoteDefaultPage, pendingFocus, activeId],
   );
 
+  const openExternalUrlInOrdinaryTab = useCallback(
+    (rawUrl, { requireHttp = false } = {}) => {
+      const text = String(rawUrl || "").trim();
+      if (!text) return;
+      if (requireHttp && !isSafeHttpUrl(text)) return;
+      setActiveInternalTabId(null);
+      const targetUrl = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)
+        ? text
+        : /^[^\s/]+\.[^\s/]+/.test(text)
+          ? `https://${text}`
+          : `https://www.bing.com/search?q=${encodeURIComponent(text)}`;
+      if (localCanHostSharedTabs && !isSensitiveCallbackUrl(targetUrl)) {
+        void openSharedTabHere(null, targetUrl);
+        return;
+      }
+      void sendCmd("navigate", { url: targetUrl, new_tab: true, wait: false });
+    },
+    [localCanHostSharedTabs, openSharedTabHere, sendCmd],
+  );
+
   const go = useCallback(
     (url) => {
+      // Intercept local internal management routes before any shared-tab or
+      // remote-relay navigation so local management pages never sync to peers.
+      const internalTarget = parseInternalTabUrl(url);
+      if (internalTarget) {
+        openInternalTab({
+          kind: internalTarget.kind,
+          ...(internalTarget.kind === "settings" ? { subpage: internalTarget.subpage, ...(internalTarget.subpage === "data" ? { origin: internalTarget.origin } : {}) } : {}),
+          ...(internalTarget.kind === "passwords" && !activeInternalTab && !isCross ? { targetWindowId: activeTab?.id || null } : {}),
+        });
+        return;
+      }
+      if (activeInternalTab) {
+        openExternalUrlInOrdinaryTab(url);
+        return;
+      }
       if (showingSharedChoice && selectedSharedTab) {
         if (!isSensitiveCallbackUrl(url)) {
           const base = String(session?.server_base_url || "").replace(/\/+$/, "");
@@ -3322,7 +3503,7 @@ function OrdinaryCobrowserPane({
         }).then(() => fetchSharedTabs()).catch(() => {});
       }
     },
-    [showingSharedChoice, selectedSharedTab, sendCmd, activeTab, sharedTabs, session?.server_base_url, session?.access_token, localDeviceId, fetchSharedTabs],
+    [openInternalTab, activeInternalTab, isCross, openExternalUrlInOrdinaryTab, showingSharedChoice, selectedSharedTab, sendCmd, activeTab, sharedTabs, session?.server_base_url, session?.access_token, localDeviceId, fetchSharedTabs],
   );
 
   /** 把某个标签页引用进对话。
@@ -3684,13 +3865,20 @@ function OrdinaryCobrowserPane({
   /** extra：随 action 一起带给 navigate 的附加参数（目前只有 reload 的 ignore_cache＝强制刷新）。 */
   const navAction = useCallback(
     (action, extra = {}) => {
+      if (activeInternalTab) {
+        if (action === "reload") {
+          if (activeInternalTab.kind === "passwords") void managementBridge?.passwordSurface?.({ action: "refresh" });
+          else setInternalRefreshNonce((n) => n + 1);
+        }
+        return;
+      }
       if (showingSharedChoice) {
         if (action === "reload") void fetchSharedTabs();
         return;
       }
       sendCmd("navigate", { action, wait: false, ...extra });
     },
-    [sendCmd, showingSharedChoice, fetchSharedTabs],
+    [activeInternalTab, managementBridge, sendCmd, showingSharedChoice, fetchSharedTabs],
   );
 
   /** 切「视图跟随 agent」。乐观置位 —— 主进程广播（含落盘后的权威值）随后会回填。 */
@@ -3808,7 +3996,7 @@ function OrdinaryCobrowserPane({
                 // Mac, not of the shared cloud identity. A peer may own and
                 // play the same identity without making this machine audible.
                 const localAudioTab = localTab;
-                return <div key={shared.presentationKey || shared.shared_tab_id} className={`browser-tab browser-tab--shared${dragTabId === `shared:${shared.shared_tab_id}` ? " browser-tab--dragging" : ""}${!activePendingSharedClaim && tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
+                return <div key={shared.presentationKey || shared.shared_tab_id} className={`browser-tab browser-tab--shared${dragTabId === `shared:${shared.shared_tab_id}` ? " browser-tab--dragging" : ""}${!activeInternalTab && !activePendingSharedClaim && tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
                   draggable={!shared.optimistic}
                   onDragStart={(e) => {
@@ -3860,9 +4048,9 @@ function OrdinaryCobrowserPane({
                 // 关标签时 UI 会立刻把选中态乐观切过去，而它的实体要等执行端恢复完才回来。
                 // 要求 live 的话，那段时间里这一格照样不高亮 —— 正是要消除的"无选中"空缺。
                 // 虚线（未加载）与选中是两个正交的视觉通道，本来就该能同时出现。
-                const selected = t.awaitingSharedClaim
+                const selected = !activeInternalTab && (t.awaitingSharedClaim
                   ? t.isCurrentDevice && t.localId === activeId
-                  : tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, localId: t.localId, activeId, currentDevice: t.isCurrentDevice });
+                  : tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, localId: t.localId, activeId, currentDevice: t.isCurrentDevice }));
                 // 「本地快通路」按**本机**判，不是按当前查看的执行端判：能走近路的定义就是
                 // 「这个窗口长在我这台机器的主进程里」。
                 const nearby = t.special === "newtab" || (!!localDeviceId && t.executorId === localDeviceId);
@@ -3959,6 +4147,50 @@ function OrdinaryCobrowserPane({
                   </div>
                 );
               })].sort((a, b) => (railOrder.get(String(a.key)) ?? Number.MAX_SAFE_INTEGER) - (railOrder.get(String(b.key)) ?? Number.MAX_SAFE_INTEGER))}
+              {internalTabs.map((item) => {
+                const isSelected = activeInternalTabId === item.id;
+                const Icon = item.kind === "passwords"
+                  ? KeyRound
+                  : item.subpage === "history"
+                    ? History
+                    : item.subpage === "data"
+                      ? Database
+                      : item.subpage === "permissions"
+                        ? ShieldCheck
+                        : Settings;
+                return (
+                  <div
+                    key={item.id}
+                    className={`browser-tab browser-tab--internal${isSelected ? " is-active" : ""}`}
+                    data-cobrowser-tab={item.id}
+                    role="tab"
+                    aria-selected={isSelected}
+                    onClick={() => setActiveInternalTabId(item.id)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const r = e.currentTarget.getBoundingClientRect();
+                      setTabMenu({ internal: item, placement: { top: r.bottom + 2, left: r.left } });
+                    }}
+                    title={`${item.title}（仅此设备）\n${item.url}`}
+                  >
+                    <span className="cobrowser-tab-site-icon" aria-hidden="true"><Icon size={13} /></span>
+                    <span className="browser-tab-label">{item.title}</span>
+                    <button
+                      type="button"
+                      className="browser-tab-close"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        closeInternalTabById(item.id);
+                      }}
+                      title={`关闭 ${item.title}`}
+                      aria-label={`关闭 ${item.title}`}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           </div>
               <button
@@ -4019,7 +4251,7 @@ function OrdinaryCobrowserPane({
           <RotateCw size={16} />
         </button>
         <button type="button" className="browser-nav-btn" title="停止加载" aria-label="停止加载"
-          disabled={!activeTab?.navigation?.loading && !activeTab?.loading} onClick={() => navAction('stop')}><X size={16} /></button>
+          disabled={!!activeInternalTab || (!activeTab?.navigation?.loading && !activeTab?.loading)} onClick={() => navAction('stop')}><X size={16} /></button>
         <form
           className="browser-address-form"
           onSubmit={(e) => {
@@ -4042,9 +4274,9 @@ function OrdinaryCobrowserPane({
           <button ref={bookmarkBtnRef} type="button"
             className={`browser-nav-btn browser-address-star${bookmarked ? " is-bookmarked" : ""}`}
             aria-label={bookmarked ? "编辑收藏" : "添加收藏"} aria-pressed={bookmarked} aria-haspopup="dialog"
-            title={activeTab?.url === "flops://newtab" ? "默认页不能收藏" : bookmarked ? "编辑收藏" : "添加收藏"}
+            title={activeInternalTab ? "内部管理页不能收藏" : activeTab?.url === "flops://newtab" ? "默认页不能收藏" : bookmarked ? "编辑收藏" : "添加收藏"}
             onMouseDown={(e) => e.preventDefault()}
-            disabled={!activeTab?.url || activeTab.url === "flops://newtab"} onClick={() => void onBookmarkClick()}>
+            disabled={!!activeInternalTab || !activeTab?.url || activeTab.url === "flops://newtab"} onClick={() => void onBookmarkClick()}>
             <Star size={15} strokeWidth={2} fill={bookmarked ? "currentColor" : "none"} />
           </button>
         </form>
@@ -4108,10 +4340,11 @@ function OrdinaryCobrowserPane({
             ) : null}
           </button>
         ) : null}
-        <button type="button" className="browser-nav-btn" aria-label="本机密码库"
-          title={isCross ? "请在页面所在设备打开密码库" : "本机密码库"}
-          disabled={isCross || !browser?.openPasswords}
-          onClick={() => void browser.openPasswords(activeTab?.id)}><KeyRound size={16} /></button>
+        <button type="button" className="browser-nav-btn" aria-label="密码管理"
+          aria-pressed={activeInternalTab?.kind === "passwords"}
+          title={isCross && !activeInternalTab ? "请在页面所在设备打开密码库" : "密码管理（仅此设备）"}
+          disabled={(isCross && !activeInternalTab) || !managementBridge}
+          onClick={() => openInternalTab({ kind: "passwords", ...(!activeInternalTab && !isCross ? { targetWindowId: activeTab?.id || null } : {}) })}><KeyRound size={16} /></button>
         <button ref={bookmarkListBtnRef} type="button" className="browser-nav-btn" aria-label="收藏夹" title="收藏夹"
           onClick={() => void onBookmarkListClick()}><LibraryBig size={16} /></button>
         <button
@@ -4129,11 +4362,11 @@ function OrdinaryCobrowserPane({
       </div>
 
       {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
-      {(!isCross || !crossOffline) && <CobrowserNavigationNotice navigation={activeTab?.navigation} onStop={() => navAction('stop')} />}
-      {isCross && !crossOffline && activeTab?.pendingDialog?.via === 'cdp' &&
+      {!activeInternalTab && (!isCross || !crossOffline) && <CobrowserNavigationNotice navigation={activeTab?.navigation} onStop={() => navAction('stop')} />}
+      {!activeInternalTab && isCross && !crossOffline && activeTab?.pendingDialog?.via === 'cdp' &&
         <div className="cobrowser-navigation-notice" role="status">执行设备上有原生网页对话框，请在执行设备上处理；这里不会重复弹出确认卡。</div>}
       <div className="cobrowser-viewport-wrap" ref={viewportWrapRef}>
-        {(!isCross || !crossOffline) && <CobrowserNavigationStatus navigation={activeTab?.navigation}
+        {!activeInternalTab && (!isCross || !crossOffline) && <CobrowserNavigationStatus navigation={activeTab?.navigation}
           device={isCross ? crossDeviceName : '本机'} onRetry={() => navAction('reload')}
           onStop={() => navAction('stop')} onBack={() => navAction('back')} canGoBack={activeTab?.canGoBack} />}
         {/* 页内 JS 对话框的应答入口 —— **本机、跨机一律渲染**。
@@ -4224,7 +4457,32 @@ function OrdinaryCobrowserPane({
             </div>
           </div>
         ) : null}
-        {sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId) ? (() => {
+        {activeInternalTab ? (
+          activeInternalTab.kind === "settings" ? (
+            <CobrowserSettingsModal
+              variant="tab"
+              activeSubpage={activeInternalTab.subpage || ""}
+              onSubpageChange={(nextSubpage) => openInternalTab({
+                kind: "settings",
+                subpage: nextSubpage,
+                ...(nextSubpage === "data" ? { origin: "" } : {}),
+              })}
+              managementBridge={managementBridge}
+              currentOrigin={activeInternalTab.origin || ""}
+              refreshNonce={internalRefreshNonce}
+              onOpenUrl={(url) => openExternalUrlInOrdinaryTab(url, { requireHttp: true })}
+              onOpenTab={(spec) => openInternalTab(spec)}
+            />
+          ) : (
+            <div className="cobrowser-remote-empty cobrowser-internal-password-surface" data-native-viewport-surface="password-tab" role="status">
+              <KeyRound size={22} strokeWidth={1.5} aria-hidden />
+              <p>本机浏览器密码管理</p>
+              <p className="cobrowser-remote-empty-hint">
+                {managementBridge ? "关闭当前浮层后恢复密码管理视图（仅此设备，不会同步到其它设备）。" : "当前环境不支持本机密码管理。"}
+              </p>
+            </div>
+          )
+        ) : sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId) ? (() => {
           const remoteInstance = (sharedChoice.instances || []).find((row) => row?.device_id && row.device_id !== localDeviceId) || null;
           return (
             <div className={`cobrowser-shared-choice${sharedPreview ? " cobrowser-shared-choice--with-preview" : ""}`} role="region" aria-label="共享标签设备选择">
@@ -4412,7 +4670,45 @@ function OrdinaryCobrowserPane({
               role="menu"
               onClick={(e) => e.stopPropagation()}
             >
-              {tabMenu.shared ? (() => {
+              {tabMenu.internal ? (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="webpage-header-subtab-dropdown__item"
+                    onClick={() => {
+                      const id = tabMenu.internal.id;
+                      setTabMenu(null);
+                      closeInternalTabById(id);
+                    }}
+                  >
+                    <X size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 关闭
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="webpage-header-subtab-dropdown__item"
+                    onClick={() => {
+                      const url = tabMenu.internal.url || "";
+                      setTabMenu(null);
+                      if (url) void navigator.clipboard?.writeText(url).catch(() => {});
+                    }}
+                  >
+                    <Copy size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 复制地址
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="webpage-header-subtab-dropdown__item"
+                    onClick={() => {
+                      setTabMenu(null);
+                      void openNewTab();
+                    }}
+                  >
+                    <Plus size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 新建标签页
+                  </button>
+                </>
+              ) : tabMenu.shared ? (() => {
                 const closeTargets = sharedCloseTargets(sharedTabs, tabMenu.shared.shared_tab_id, "one");
                 return <>
                 <div className="cobrowser-tab-ctx-dropdown__close-row">

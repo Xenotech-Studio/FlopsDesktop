@@ -279,10 +279,57 @@ const proxyRefresh = require('./cobrowserProxyRefresh').createProxyRefresh({
     }
   },
 });
+const INTERNAL_MANAGEMENT_HOSTS = new Set(["passwords", "settings", "history", "data", "permissions"]);
+const INTERNAL_SETTINGS_SUBPAGES = new Set(["", "proxy", "data", "history", "permissions", "security", "devtools"]);
+const LEGACY_SETTINGS_SUBPAGES = new Set(["history", "data", "permissions"]);
+function isInternalManagementUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!/^flops:\/\//i.test(s)) return false;
+  try {
+    const u = new URL(s);
+    return u.protocol.toLowerCase() === "flops:" && INTERNAL_MANAGEMENT_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+const passwordTabSurface = {
+  gkey: null,
+  active: false,
+  visible: false,
+  bounds: null,
+  corners: null,
+  targetWindowId: null,
+};
+function emitOpenManagementTab({ conversationId, kind, subpage = "", origin = "", targetWindowId = null }) {
+  const rawKind = String(kind || "").trim().toLowerCase();
+  const normalizedKind = LEGACY_SETTINGS_SUBPAGES.has(rawKind) ? "settings" : rawKind;
+  if (normalizedKind !== "passwords" && normalizedKind !== "settings") return false;
+  const normalizedSubpage = normalizedKind === "settings"
+    ? (LEGACY_SETTINGS_SUBPAGES.has(rawKind) ? rawKind : String(subpage || "").trim().toLowerCase())
+    : "";
+  if (normalizedKind === "settings" && !INTERNAL_SETTINGS_SUBPAGES.has(normalizedSubpage)) return false;
+  const mw = getMainWindow();
+  if (!mw || mw.isDestroyed() || mw.webContents.isDestroyed()) return false;
+  mw.webContents.send("cobrowserManagement:open", {
+    conversationId: groupKeyOf(conversationId),
+    kind: normalizedKind,
+    ...(normalizedKind === "settings" ? { subpage: normalizedSubpage } : {}),
+    origin: normalizedKind === "settings" && normalizedSubpage === "data" ? String(origin || "") : "",
+    targetWindowId: normalizedKind === "passwords" ? (targetWindowId || null) : null,
+  });
+  return true;
+}
 let passwordManager = null;
 function ensurePasswordManager() {
-  if (!passwordManager) passwordManager = createPasswordManager({ getParent: getMainWindow,
-    partition: session.fromPartition(BROWSER_PARTITION) });
+  if (!passwordManager) passwordManager = createPasswordManager({
+    getParent: getMainWindow,
+    partition: session.fromPartition(BROWSER_PARTITION),
+    onOpenManageTab: (wc) => {
+      const win = [...windows.values()].find(w => w.view.webContents === wc) || null;
+      const gkey = win ? (presentingConvKeyForWindow(win.id) || groupKeyOf(win.ownerConversationId)) : GLOBAL_GROUP;
+      emitOpenManagementTab({ conversationId: gkey, kind: "passwords", targetWindowId: win?.id || null });
+    },
+  });
   return passwordManager;
 }
 const { createExternalReferenceRequests } = require("./externalReferenceRequests");
@@ -3101,7 +3148,7 @@ function destroyCornerMasks() {
  *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
-const CHROME_MENU_BASE_H = 252; // 缩放、当前站点、数据管理、历史、无痕、权限、设置
+const CHROME_MENU_BASE_H = 336; // 缩放 + 3 段分隔 + 9 项菜单（对齐顶部对话 tab 右键菜单 13px / 30px 行高）
 // 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
@@ -3581,7 +3628,25 @@ function chromeAppRoot() {
   return deps.appRoot || path.join(__dirname, "..");
 }
 
+let chromePrewarmTimer = null;
+
+function scheduleChromePrewarm() {
+  if (chromeView.view || chromePrewarmTimer) return;
+  if (embeddedPrivateBrowser?.blocksOrdinary()) return;
+  chromePrewarmTimer = setTimeout(() => {
+    chromePrewarmTimer = null;
+    if (!chromeView.view && getMainWindow() && !getMainWindow().isDestroyed()) {
+      ensureChromeView();
+    }
+  }, 150);
+  if (chromePrewarmTimer.unref) chromePrewarmTimer.unref();
+}
+
 function ensureChromeView() {
+  if (chromePrewarmTimer) {
+    clearTimeout(chromePrewarmTimer);
+    chromePrewarmTimer = null;
+  }
   if (chromeView.view) return chromeView.view;
   const v = new WebContentsView({
     webPreferences: {
@@ -3595,6 +3660,7 @@ function ensureChromeView() {
   });
   try {
     v.setBackgroundColor("#00000000");
+    v.setVisible(false);
   } catch (_e) {}
   chromeView.view = v;
   chromeView.orderDirty = true;
@@ -3608,21 +3674,23 @@ function ensureChromeView() {
     event.preventDefault();
     reloadPage(win, chord.hard);
   });
-  v.webContents.on("did-finish-load", () => {
-    chromeView.ready = true;
-    const p = chromeView.pendingPresent;
-    chromeView.pendingPresent = null;
-    if (p) {
-      try {
-        v.webContents.send("cobrowserChrome:present", p);
-      } catch (_e) {}
-    }
-  });
   try {
     if (app && app.isPackaged) {
-      void v.webContents.loadFile(path.join(chromeAppRoot(), "dist", "index.html"), { hash: CHROME_ROUTE_HASH });
+      const dedicatedHtml = path.join(chromeAppRoot(), "dist", "cobrowser-chrome.html");
+      if (fs.existsSync(dedicatedHtml)) {
+        void v.webContents.loadFile(dedicatedHtml);
+      } else {
+        void v.webContents.loadFile(path.join(chromeAppRoot(), "dist", "index.html"), { hash: CHROME_ROUTE_HASH });
+      }
     } else {
-      void v.webContents.loadURL(`http://localhost:4000/#/${CHROME_ROUTE_HASH}`);
+      const dedicatedUrl = "http://localhost:4000/cobrowser-chrome.html";
+      const legacyUrl = `http://localhost:4000/#/${CHROME_ROUTE_HASH}`;
+      v.webContents.on("did-navigate", (_e, navUrl, httpResponseCode) => {
+        if (navUrl === dedicatedUrl && httpResponseCode >= 400 && !v.webContents.isDestroyed()) {
+          void v.webContents.loadURL(legacyUrl);
+        }
+      });
+      void v.webContents.loadURL(dedicatedUrl);
     }
     chromeView.loaded = true;
   } catch (_e) {}
@@ -3646,26 +3714,30 @@ function activeWindowUrl(w) {
   return navigationAddress(w.navigation?.snapshot(), docUrl, !w._bootstrapDone ? w.requestedUrl : "") || docUrl;
 }
 
-/** 把「让 chrome UI 渲染什么」推给它。渲染层还没 ready 时先挂起，did-finish-load 再 flush。 */
+/** 把「让 chrome UI 渲染什么」推给它。渲染层还没 ready 时先挂起，cobrowserChrome:ready 再 flush。 */
 function sendChromePresent() {
-  // 菜单里已经没有开发者工具那一组了（F12 开关 + devtools 自己顶栏的 Dock side 就够用），
-  // 所以这里也不再推它的开关/形态。
-  const activePage = (!["proxy", "proxyFailures"].includes(chromeView.mode) && chromeView.page) || (() => {
-    const w = activeWindowOf(chromeView.gkey || "");
-    return w ? { url: activeWindowUrl(w), title: w.view?.webContents?.getTitle?.() || w.title || "", iconCandidates: w.iconCandidates || [] } : null;
-  })();
+  if (!chromeView.view) return;
+  if (!chromeView.visible) {
+    chromeView.pendingPresent = null;
+    return;
+  }
+  const needProxy = chromeView.mode === "proxy" || chromeView.mode === "proxyFailures";
+  const needBookmarks = chromeView.mode === "bookmark" || chromeView.mode === "bookmarks";
+  const activeWin = activeWindowOf(chromeView.gkey || "");
+  const activePage = (!needProxy && chromeView.page) || (activeWin
+    ? { url: activeWindowUrl(activeWin), title: activeWin.view?.webContents?.getTitle?.() || activeWin.title || "", iconCandidates: activeWin.iconCandidates || [] }
+    : null);
   const payload = {
     mode: chromeView.mode,
     openRevision: chromeView.openRevision || 0,
     zoom: cobrowserZoom,
     groupKey: chromeView.gkey || "",
     shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
-    proxy: cobrowserProxy.publicState(activeWindowOf(chromeView.gkey || "")?.id),
+    ...(needProxy ? { proxy: cobrowserProxy.publicState(activeWin?.id), activeProxyDomain: failureDomain(activePage?.url || "") } : {}),
+    ...(needBookmarks ? { cachedBookmarks: bookmarkManager.readCache() } : {}),
     settingsPage: chromeView.settingsPage || "",
     activePage,
-    activeProxyDomain: failureDomain(activePage?.url || ""),
   };
-  if (!chromeView.view) return;
   if (chromeView.ready) {
     try {
       const wc = chromeView.view.webContents;
@@ -3695,6 +3767,12 @@ function raiseChromeView() {
   } catch (_e) {}
 }
 
+function parseOptionalAnchorX(value) {
+  if (value == null || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
 /** 菜单矩形：右上角、上移探出视口顶；settings 矩形 = 整块视口。 */
 function chromeBoundsFor(rect, mode) {
   if (["settings", "data", "site", "permissions", "history"].includes(mode)) {
@@ -3702,26 +3780,34 @@ function chromeBoundsFor(rect, mode) {
   }
   const desiredW = mode === "proxyFailures" ? 400 : mode === "bookmark" ? CHROME_BOOKMARK_W : mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W;
   const w = Math.min(desiredW, rect.width);
-  const proxyState = cobrowserProxy.publicState(activeWindowOf(chromeView.gkey || "")?.id);
-  const failureRows = proxyState.failures.length;
-  const active = activeWindowOf(chromeView.gkey || "");
-  const effectiveAuto = proxyState.effectiveAuto || {};
-  const hasCurrentDomain =
-    proxyState.mode === "auto" &&
-    effectiveAuto.kind === "online_active" &&
-    !!failureDomain(activeWindowUrl(active));
-  const hasManualPicker =
-    proxyState.mode === "proxy" &&
-    effectiveAuto.kind === "online_active" &&
-    Array.isArray(effectiveAuto.sources) &&
-    effectiveAuto.sources.length > 0;
-  const proxyAlert =
-    effectiveAuto.kind !== "online_active" &&
-    (proxyState.mode !== "direct" || ["revoked", "deleted", "approval_required"].includes(proxyState.online?.active?.status || ""));
-  const desiredH = mode === "proxyFailures" ? (w < 360 ? 340 : 260) + Math.min(6, failureRows) * 32 : mode === "proxy" ? CHROME_PROXY_H + (proxyAlert ? 86 : 0) + (hasManualPicker ? 40 : 0) + (failureRows ? 30 : 0) + (hasCurrentDomain ? 40 : 0) : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
+  let desiredH = mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
+  if (mode === "proxy" || mode === "proxyFailures") {
+    const active = activeWindowOf(chromeView.gkey || "");
+    const proxyState = cobrowserProxy.publicState(active?.id);
+    const failureRows = proxyState.failures.length;
+    const effectiveAuto = proxyState.effectiveAuto || {};
+    const hasCurrentDomain =
+      proxyState.mode === "auto" &&
+      effectiveAuto.kind === "online_active" &&
+      !!failureDomain(activeWindowUrl(active));
+    const hasManualPicker =
+      proxyState.mode === "proxy" &&
+      effectiveAuto.kind === "online_active" &&
+      Array.isArray(effectiveAuto.sources) &&
+      effectiveAuto.sources.length > 0;
+    const proxyAlert =
+      effectiveAuto.kind !== "online_active" &&
+      (proxyState.mode !== "direct" || ["revoked", "deleted", "approval_required"].includes(proxyState.online?.active?.status || ""));
+    desiredH = mode === "proxyFailures"
+      ? (w < 360 ? 340 : 260) + Math.min(6, failureRows) * 32
+      : CHROME_PROXY_H + (proxyAlert ? 86 : 0) + (hasManualPicker ? 40 : 0) + (failureRows ? 30 : 0) + (hasCurrentDomain ? 40 : 0);
+  }
   const h = Math.min(desiredH, rect.height);
-  // 代理下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
-  const anchor = ["proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
+  // 代理/收藏下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
+  // 注意不能直接 Number(null)（会变 0 并把下拉钉到视口最左缘），必须用 parseOptionalAnchorX 保留 null 兜底。
+  const anchor = ["proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode)
+    ? parseOptionalAnchorX(chromeView.anchorX)
+    : null;
   let x = anchor == null ? rect.x + rect.width - w - CHROME_MENU_MARGIN : rect.x + anchor - w;
   if (x < rect.x) x = rect.x;
   if (x + w > rect.x + rect.width) x = rect.x + rect.width - w;
@@ -3735,12 +3821,38 @@ function chromeBoundsFor(rect, mode) {
   return { x: x - pad, y: y - pad, width: w + pad * 2, height: h + pad * 2 };
 }
 
-/** 把 chrome view 贴到当前上屏视口矩形上；无上屏视口 → 隐藏。由 applyBounds 统一调度。 */
+function resolveChromeRect() {
+  if (embeddedPrivateBrowser?.blocksOrdinary()) return null;
+  if (passwordTabSurface.active && passwordTabSurface.visible && hasArea(passwordTabSurface.bounds)) {
+    return roundRect(passwordTabSurface.bounds);
+  }
+  const targetConv = chromeView.gkey ? convs.get(chromeView.gkey) : null;
+  if (targetConv) {
+    const rect = targetConv.paneVisible
+      ? (targetConv.paneBounds || targetConv.bounds)
+      : (targetConv.visible ? targetConv.bounds : null);
+    if (hasArea(rect)) return roundRect(rect);
+  }
+  for (const [, conv] of convs) {
+    const rect = conv.paneVisible
+      ? (conv.paneBounds || conv.bounds)
+      : (conv.visible ? conv.bounds : null);
+    if (hasArea(rect)) return roundRect(rect);
+  }
+  return null;
+}
+
+/** 把 chrome view 贴到当前上屏视口矩形上；无上屏视口 → 隐藏。由 applyBounds / applyChromeOnly 调度。 */
 function applyChromeBounds(rect) {
   if (embeddedPrivateBrowser?.blocksOrdinary()) { hideChromeView('private-presentation'); return; }
   if (!chromeView.view || !chromeView.visible) return;
   if (!rect || !hasArea(rect)) {
     hideChromeView("no-viewport");
+    return;
+  }
+  // Never reveal an unhydrated WebContentsView before cobrowserChrome:ready — prevents cold-boot blank flash.
+  if (!chromeView.ready) {
+    try { chromeView.view.setVisible(false); } catch (_e) {}
     return;
   }
   try {
@@ -3751,6 +3863,11 @@ function applyChromeBounds(rect) {
   if (chromeView.orderDirty || (mainWin && mainWin.contentView.children.at(-1) !== chromeView.view)) raiseChromeView();
 }
 
+/** Fast-path layout for chromeView toggles/mode switches without re-laying out every browser tab. */
+function applyChromeOnly() {
+  applyChromeBounds(resolveChromeRect());
+}
+
 function showChromeView(gkey, mode) {
   if (embeddedPrivateBrowser?.blocksOrdinary()) { hideChromeView('private-presentation'); return; }
   ensureChromeView();
@@ -3759,16 +3876,24 @@ function showChromeView(gkey, mode) {
   chromeView.mode = ["settings", "data", "site", "permissions", "history", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   chromeView.visible = true;
   chromeView.orderDirty = true;
-  applyBounds(); // 由 applyBounds 据当前上屏视口贴 bounds + 提层
   sendChromePresent();
+  applyChromeOnly();
 }
 
 function hideChromeView(_reason) {
   if (!chromeView.view || !chromeView.visible) return;
   chromeView.visible = false;
+  chromeView.pendingPresent = null;
+  chromeView.anchorX = null;
   try {
     chromeView.view.setVisible(false);
   } catch (_e) {}
+  if (chromeView.ready) {
+    try {
+      const wc = chromeView.view.webContents;
+      if (wc && !wc.isDestroyed()) wc.send("cobrowserChrome:present", null);
+    } catch (_e) {}
+  }
 }
 
 /** ⋮ 开关：开着就收起，否则以 menu 模式打开。 */
@@ -3790,17 +3915,22 @@ function chromeSetMode(mode, page) {
   chromeView.mode = ["settings", "data", "site", "permissions", "history", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   if (chromeView.mode === "settings") chromeView.settingsPage = String(page || "");
   chromeView.orderDirty = true;
-  applyBounds();
   sendChromePresent();
+  applyChromeOnly();
 }
 
 function destroyChromeView() {
+  if (chromePrewarmTimer) {
+    clearTimeout(chromePrewarmTimer);
+    chromePrewarmTimer = null;
+  }
   const v = chromeView.view;
   chromeView.view = null;
   chromeView.loaded = false;
   chromeView.ready = false;
   chromeView.visible = false;
   chromeView.orderDirty = true;
+  chromeView.anchorX = null;
   chromeView.page = null;
   if (!v) return;
   try {
@@ -4003,6 +4133,27 @@ function applyBounds() {
   }
   pageFirstPaint.afterLayout();
   newtabHandoff.afterLayout();
+  const passwordSurfaceShown = !privatePresented && passwordTabSurface.active && passwordTabSurface.visible && hasArea(passwordTabSurface.bounds);
+  if (passwordSurfaceShown) {
+    const targetWin = passwordTabSurface.targetWindowId ? getWindow(normalizeObjectId(passwordTabSurface.targetWindowId)) : null;
+    const shown = ensurePasswordManager().syncTabSurface({
+      host: getMainWindow(),
+      visible: true,
+      bounds: roundRect(passwordTabSurface.bounds),
+      targetWc: targetWin && !targetWin.view.webContents.isDestroyed() ? targetWin.view.webContents : null,
+    });
+    if (shown) {
+      const rect = roundRect(passwordTabSurface.bounds);
+      const conv = passwordTabSurface.gkey ? convs.get(passwordTabSurface.gkey) : null;
+      const corners = passwordTabSurface.corners || conv?.corners || null;
+      if (!maskTarget && corners) maskTarget = { rect, corners };
+      if (!chromeRect) chromeRect = rect;
+      cornerMasks.orderDirty = true;
+      if (chromeView.visible) chromeView.orderDirty = true;
+    }
+  } else if (passwordManager) {
+    passwordManager.syncTabSurface({ host: getMainWindow(), visible: false, bounds: null });
+  }
   // 遮罩重排（重复 addChildView 提顶）会压住 chrome view 与中缝 —— 记下来，好让它们在其后再提一次。
   const masksWereDirty = cornerMasks.orderDirty;
   applyCornerMasks(maskTarget);
@@ -8740,6 +8891,7 @@ async function runCommand(command, a, gkey, ctx) {
       if (!conv.paneVisible && chromeView.visible && chromeView.gkey === gkey) {
         hideChromeView("pane-hidden");
       }
+      if (conv.paneVisible) scheduleChromePrewarm();
       applyBounds();
       return { ok: true, visible: conv.paneVisible };
     }
@@ -8755,7 +8907,7 @@ async function runCommand(command, a, gkey, ctx) {
         conv.paneBounds = roundRect(a.bounds);
         conv.paneVisible = true;
       }
-      chromeView.anchorX = Number.isFinite(Number(a.anchorX)) ? Number(a.anchorX) : null;
+      chromeView.anchorX = parseOptionalAnchorX(a.anchorX);
       chromeView.page = a.page && typeof a.page === "object" ? { url: String(a.page.url || ""), title: String(a.page.title || ""), iconCandidates: Array.isArray(a.page.iconCandidates) ? a.page.iconCandidates.slice(0, 12).map(safeIconUrl).filter(Boolean) : [] } : null;
       if (a.mode === "bookmark") {
         const target = activeWindowOf(gkey);
@@ -9086,6 +9238,9 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true };
     }
     case "tab.new": {
+      if (typeof isInternalManagementUrl === "function" && isInternalManagementUrl(a.url)) {
+        return { ok: false, error: "internal management pages are local-only" };
+      }
       // windowId：恢复一个已存在的 tab-object（影子标签）。经 ensureSession 保证 1:1——
       // 该 object 若已有活 session（例如另一个对话刚恢复过它）就直接复用，不会重复开。
       // ownerConversationId：沿用 object 的第一归属对话。归属是 object 的固有属性，
@@ -9316,6 +9471,9 @@ async function runCommand(command, a, gkey, ctx) {
 
     // 导航 / 读取 / 操作 —— 面向 agent（也用于 UI go/reload）
     case "navigate": {
+      if (typeof isInternalManagementUrl === "function" && isInternalManagementUrl(a.url)) {
+        return { ok: false, error: "internal management pages are local-only" };
+      }
       let win;
       if (a.new_tab && a.window_id) {
         // **显式报错而不是静默择一**：这两个参数表达的是互相矛盾的意图（「开一个新的」vs
@@ -10373,6 +10531,12 @@ function stopBridgeServer() {
 }
 
 function destroyAll() {
+  passwordTabSurface.gkey = null;
+  passwordTabSurface.active = false;
+  passwordTabSurface.visible = false;
+  passwordTabSurface.bounds = null;
+  passwordTabSurface.corners = null;
+  passwordTabSurface.targetWindowId = null;
   passwordManager?.dispose(); passwordManager = null;
   destroyCornerMasks();
   destroyChromeView();
@@ -10535,11 +10699,70 @@ function registerIpcHandlers(ipcMain) {
   ipcMain.handle("cobrowserChrome:ready", (event) => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
     chromeView.ready = true;
-    sendChromePresent();
+    if (chromeView.visible) {
+      sendChromePresent();
+      applyChromeOnly();
+    }
     return { ok: true };
   });
-  ipcMain.handle('cobrowserChrome:data', async (event, request) => {
+  ipcMain.handle('cobrowserChrome:openTab', (event, payload) => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false, error: 'forbidden' };
+    const rawKind = String(payload?.kind || '').trim().toLowerCase();
+    const kind = LEGACY_SETTINGS_SUBPAGES.has(rawKind) ? 'settings' : rawKind;
+    if (kind !== 'passwords' && kind !== 'settings') return { ok: false, error: 'unsupported' };
+    const subpage = kind === 'settings'
+      ? (LEGACY_SETTINGS_SUBPAGES.has(rawKind) ? rawKind : String(payload?.subpage || '').trim().toLowerCase())
+      : '';
+    if (kind === 'settings' && !INTERNAL_SETTINGS_SUBPAGES.has(subpage)) return { ok: false, error: 'unsupported' };
+    const gkey = chromeView.gkey || GLOBAL_GROUP;
+    const activeWin = activeWindowOf(gkey);
+    const origin = kind === 'settings' && subpage === 'data' ? (dataOrigin(payload?.origin || '') || '') : '';
+    const targetWindowId = kind === 'passwords' ? (activeWin?.id || null) : null;
+    hideChromeView('open-management-tab');
+    const ok = emitOpenManagementTab({ conversationId: gkey, kind, subpage, origin, targetWindowId });
+    return { ok };
+  });
+  ipcMain.handle('cobrowserManagement:passwordSurface', (event, payload = {}) => {
+    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false, error: 'forbidden' };
+    const action = String(payload?.action || '');
+    if (action === 'close') {
+      passwordTabSurface.gkey = null;
+      passwordTabSurface.active = false;
+      passwordTabSurface.visible = false;
+      passwordTabSurface.bounds = null;
+      passwordTabSurface.corners = null;
+      passwordTabSurface.targetWindowId = null;
+      passwordManager?.closeTabSurface();
+      applyBounds();
+      return { ok: true };
+    }
+    if (action === 'refresh') {
+      passwordManager?.refreshTab();
+      return { ok: true };
+    }
+    if (action === 'layout') {
+      const gkey = groupKeyOf(payload.conversationId);
+      const active = payload.active === true;
+      const visible = active && payload.visible === true;
+      const b = payload.bounds;
+      const validBounds = b && ['x', 'y', 'width', 'height'].every(k => Number.isFinite(Number(b[k]))) && Number(b.width) > 0 && Number(b.height) > 0
+        ? { x: Number(b.x), y: Number(b.y), width: Number(b.width), height: Number(b.height) }
+        : null;
+      passwordTabSurface.gkey = active ? gkey : null;
+      passwordTabSurface.active = active;
+      passwordTabSurface.visible = visible && !!validBounds;
+      passwordTabSurface.bounds = validBounds;
+      passwordTabSurface.corners = payload.corners && typeof payload.corners === 'object' ? payload.corners : null;
+      if (Object.prototype.hasOwnProperty.call(payload, 'targetWindowId')) {
+        passwordTabSurface.targetWindowId = payload.targetWindowId ? String(payload.targetWindowId) : null;
+      }
+      applyBounds();
+      return { ok: true };
+    }
+    return { ok: false, error: 'unsupported' };
+  });
+  ipcMain.handle('cobrowserChrome:data', async (event, request) => {
+    if (event.senderFrame !== event.sender?.mainFrame || (event.sender !== chromeView.view?.webContents && (typeof getMainWindow !== 'function' || event.sender !== getMainWindow()?.webContents))) return { ok: false, error: 'forbidden' };
     try {
       const action = request?.operation;
       let result;
@@ -10553,7 +10776,7 @@ function registerIpcHandlers(ipcMain) {
     } catch { return { ok: false, error: '操作未完成：可能仍有 agent 操作、数据正在使用或接口不可用。部分清理可能已生效；请刷新检查，不要假定已全部清空。' }; }
   });
   ipcMain.handle('cobrowserChrome:history', async (event, request) => {
-    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false, error: 'forbidden' };
+    if (event.senderFrame !== event.sender?.mainFrame || (event.sender !== chromeView.view?.webContents && (typeof getMainWindow !== 'function' || event.sender !== getMainWindow()?.webContents))) return { ok: false, error: 'forbidden' };
     try {
       if (request?.operation === 'list') return { ok: true, result: await browserHistory.list(request) };
       if (request?.operation === 'pause') await browserHistory.pause(request.paused);
@@ -10563,7 +10786,7 @@ function registerIpcHandlers(ipcMain) {
     } catch { return { ok: false, error: '历史操作未完成：请检查系统加密授权或磁盘状态，然后刷新重试。没有明文存储回退。' }; }
   });
   ipcMain.handle('cobrowserChrome:permissions', async (event, request) => {
-    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+    if (event.senderFrame !== event.sender?.mainFrame || (event.sender !== chromeView.view?.webContents && (typeof getMainWindow !== 'function' || event.sender !== getMainWindow()?.webContents))) return { ok: false };
     try {
       if (request?.operation === 'list') return { ok: true, result: browserPermissions.list() };
       if (request?.operation === 'answer') return { ok: browserPermissions.answer(request) };

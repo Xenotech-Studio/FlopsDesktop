@@ -14,7 +14,10 @@ const paperPdfViewerLibWebpack = path.join(
 );
 
 module.exports = {
-    entry: path.resolve(__dirname, '../src/index.js'),
+    entry: {
+        bundle: path.resolve(__dirname, '../src/index.js'),
+        'cobrowser-chrome': path.resolve(__dirname, '../src/cobrowserChromeEntry.jsx'),
+    },
     resolve: {
         modules: [path.join(rootDir, 'node_modules'), 'node_modules'],
         // flowtask-core 内部用无扩展名 import 引用 .jsx 文件（如 UserAvatarDisplay），
@@ -27,7 +30,7 @@ module.exports = {
     },
     output: {
         path: path.resolve(__dirname, '../dist'),
-        filename: 'bundle.js',
+        filename: '[name].js',
     },
     module: {
         rules: [
@@ -80,6 +83,12 @@ module.exports = {
         }),
         new HtmlWebpackPlugin({
             template: path.resolve(__dirname, '../public/index.html'),
+            chunks: ['bundle'],
+        }),
+        new HtmlWebpackPlugin({
+            template: path.resolve(__dirname, '../public/cobrowser-chrome.html'),
+            filename: 'cobrowser-chrome.html',
+            chunks: ['cobrowser-chrome'],
         }),
     ],
     devServer: {

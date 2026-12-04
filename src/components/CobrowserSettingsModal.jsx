@@ -1,13 +1,16 @@
 import { normalizeWebApiScopes } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CobrowserProxySettings from "./CobrowserProxySettings.jsx";
+import CobrowserDataPanel from "./CobrowserDataPanel.jsx";
+import CobrowserHistoryPanel from "./CobrowserHistoryPanel.jsx";
+import CobrowserPermissionsPanel from "./CobrowserPermissionsPanel.jsx";
 // **自带样式，不靠全局表**：这个弹窗活在独立的 chrome view 里，那条 view 的页面长驻不重载，
 // 全局样式表一旦没到位（dev 的 HMR 半途失败等）弹窗就整个退化成浏览器默认样式（用户实测撞见过）。
 // 同一条 view 里的 ⋮ 菜单（CobrowserChromeRoot）从来没这个毛病，因为它的样式是组件内联的 ——
 // 这里照它的做法：?raw 拿到文本，渲染时自己 <style> 进去。见 CobrowserSettingsModal.css 的文件头。
 import settingsCss from "./CobrowserSettingsModal.css?raw";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
+import { Database, History, Lock, Network, ShieldCheck, Wrench, X } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
 
@@ -39,15 +42,46 @@ function normalizeTrustedInsecureOrigin(value) {
  *
  * bridge 自取 window.flopsCore：与 CobrowserPane 同款（那边也是自取），不必让面板多透传一层。
  */
-const PAGES = [
-  { id: "proxy", label: "代理" },
-  { id: "security", label: "安全上下文" },
-  { id: "devtools", label: "开发者工具" },
+const MODAL_PAGES = [
+  { id: "proxy", label: "代理", Icon: Network },
+  { id: "security", label: "安全上下文", Icon: Lock },
+  { id: "devtools", label: "开发者工具", Icon: Wrench },
 ];
 
-export default function CobrowserSettingsModal({ onClose = () => {}, initialPage = "" }) {
-  // 左侧栏分页。initialPage 由主进程随 present 下发 —— 从代理下拉里点「设置…」时直接落到代理页。
-  const [page, setPage] = useState(PAGES.some((x) => x.id === initialPage) ? initialPage : PAGES[0].id);
+const TAB_PAGES = [
+  { id: "proxy", label: "代理", Icon: Network },
+  { id: "data", label: "浏览数据管理", Icon: Database },
+  { id: "history", label: "浏览历史", Icon: History },
+  { id: "permissions", label: "网站权限", Icon: ShieldCheck },
+  { id: "security", label: "安全上下文", Icon: Lock },
+  { id: "devtools", label: "开发者工具", Icon: Wrench },
+];
+
+export default function CobrowserSettingsModal({
+  onClose = () => {},
+  initialPage = "",
+  variant = "modal",
+  activeSubpage = "",
+  onSubpageChange = null,
+  managementBridge = null,
+  currentOrigin = "",
+  refreshNonce = 0,
+  onOpenUrl = null,
+  onOpenTab = null,
+}) {
+  const isTab = variant === "tab";
+  const pages = isTab ? TAB_PAGES : MODAL_PAGES;
+  const resolvePage = useCallback(
+    (candidate) => (pages.some((x) => x.id === candidate) ? candidate : pages[0].id),
+    [pages],
+  );
+  // 左侧栏分页。tab 模式下与 flops://settings[/<subpage>] 路由双向同步；
+  // modal 模式下 initialPage 由主进程随 present 下发。
+  const [page, setPage] = useState(() => resolvePage(isTab ? activeSubpage : initialPage));
+  useEffect(() => {
+    if (!isTab) return;
+    setPage(resolvePage(activeSubpage));
+  }, [isTab, activeSubpage, resolvePage]);
 
   // 代理页是编辑即保存（防抖），但关窗 / 切页那一下防抖可能还没到点，密码框里也可能有没提交的字，
   // 所以关闭和切页前都先问它一句"还有没存的吗"，有就替它冲掉（句柄见 CobrowserProxySettings）。
@@ -59,6 +93,9 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
       if (h.isDirty()) await h.save();
     } catch (_e) {}
   }, []);
+  useEffect(() => () => {
+    void flushProxy();
+  }, [flushProxy]);
   const closeWithFlush = useCallback(() => {
     void flushProxy().finally(() => onClose());
   }, [flushProxy, onClose]);
@@ -66,9 +103,12 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
     (id) => {
       if (id === page) return;
       // 先冲代理页的草稿再换页（换页会把那一页卸掉）
-      void flushProxy().finally(() => setPage(id));
+      void flushProxy().finally(() => {
+        setPage(id);
+        if (isTab && typeof onSubpageChange === "function") onSubpageChange(id);
+      });
     },
-    [page, flushProxy],
+    [page, flushProxy, isTab, onSubpageChange],
   );
   const coreApi = typeof window !== "undefined" ? window.flopsCore : null;
   const supported = !!coreApi && typeof coreApi.getCobrowserTrustedInsecureOrigins === "function";
@@ -107,7 +147,7 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
   const [relaunching, setRelaunching] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
-  useEscClaim(true);
+  useEscClaim(!isTab);
 
   useEffect(() => {
     if (!supported) return undefined;
@@ -131,9 +171,9 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
     };
   }, [coreApi, supported]);
 
-  // Esc 关闭。useEscClaim(true) 只是向注册表宣告"这一层吃 Esc"（好让下层别抢），
-  // 真正的关闭动作仍要自己监听 —— 与其它弹窗一致。
+  // Esc 关闭（仅 modal 模式）。tab 模式作为普通浏览器标签页，不拦截全局 Esc。
   useEffect(() => {
+    if (isTab) return undefined;
     const onKey = (ev) => {
       if (ev.key !== "Escape" || ev.repeat) return;
       ev.preventDefault();
@@ -141,7 +181,7 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [closeWithFlush]);
+  }, [isTab, closeWithFlush]);
 
   /** 逐行解析草稿：合法的归一化留下，非法的原样留着报给用户（**不静默吞掉**，
    *  否则用户以为自己加上了，实际上那一行被丢了 —— 这个开关写错不会报错，只会不生效）。 */
@@ -241,38 +281,65 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
     }
   };
 
-  return createPortal(
-    <>
-    <style>{settingsCss}</style>
-    <div className="cobrowser-settings-backdrop" {...backdropDismiss(closeWithFlush)}>
-      <div className="cobrowser-settings-card" role="dialog" aria-modal="true" aria-label="内建浏览器设置">
-        <div className="cobrowser-settings-head">
-          <div>
-            <h2 className="cobrowser-settings-title">内建浏览器设置</h2>
-            <p className="cobrowser-settings-subtitle">对本机所有对话生效</p>
-          </div>
-          <button type="button" className="cobrowser-settings-close" onClick={closeWithFlush} aria-label="关闭" title="关闭">
-            <X size={16} />
-          </button>
-        </div>
-
-        <div className="cobrowser-settings-body cbset-split">
-          <nav className="cbset-nav">
-            {PAGES.map((x) => (
-              <button
-                key={x.id}
-                type="button"
-                className={`cbset-nav-item${page === x.id ? " is-on" : ""}`}
-                onClick={() => switchPage(x.id)}
-              >
-                {x.label}
-              </button>
-            ))}
-          </nav>
-          <div className="cbset-page">
-          {/* 代理情景（自研的 SwitchyOmega 等价物，真源在 main/cobrowserProxy.js） */}
-          {page === "proxy" ? <CobrowserProxySettings ref={proxyRef} /> : null}
-          {page === "security" ? (
+  const splitBody = (
+    <div className={`cobrowser-settings-body cbset-split${isTab ? " cb-settings-page-body" : ""}`}>
+      <nav className="cbset-nav" aria-label="内建浏览器设置分页">
+        {pages.map((x) => {
+          const NavIcon = x.Icon;
+          return (
+            <button
+              key={x.id}
+              type="button"
+              className={`cbset-nav-item${page === x.id ? " is-on" : ""}`}
+              aria-current={page === x.id ? "page" : undefined}
+              onClick={() => switchPage(x.id)}
+            >
+              {isTab && NavIcon ? <NavIcon size={14} strokeWidth={2} className="cbset-nav-icon" aria-hidden="true" /> : null}
+              <span>{x.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+      <div className="cbset-page">
+      {/* 代理情景（自研的 SwitchyOmega 等价物，真源在 main/cobrowserProxy.js） */}
+      {page === "proxy" ? <CobrowserProxySettings ref={proxyRef} /> : null}
+      {isTab && page === "data" ? (
+        managementBridge ? (
+          <CobrowserDataPanel
+            variant="embedded"
+            bridge={managementBridge}
+            currentOrigin={currentOrigin}
+            refreshNonce={refreshNonce}
+            onOpenTab={onOpenTab}
+          />
+        ) : (
+          <p className="cobrowser-settings-hint">当前环境不支持管理本机浏览数据。</p>
+        )
+      ) : null}
+      {isTab && page === "history" ? (
+        managementBridge ? (
+          <CobrowserHistoryPanel
+            variant="embedded"
+            bridge={managementBridge}
+            refreshNonce={refreshNonce}
+            onOpenUrl={onOpenUrl}
+          />
+        ) : (
+          <p className="cobrowser-settings-hint">当前环境不支持查看本机浏览历史。</p>
+        )
+      ) : null}
+      {isTab && page === "permissions" ? (
+        managementBridge ? (
+          <CobrowserPermissionsPanel
+            variant="embedded"
+            bridge={managementBridge}
+            refreshNonce={refreshNonce}
+          />
+        ) : (
+          <p className="cobrowser-settings-hint">当前环境不支持管理本机网站权限。</p>
+        )
+      ) : null}
+      {page === "security" ? (
           <section className="cobrowser-settings-section">
             <h3 className="cobrowser-settings-section-title">安全上下文白名单</h3>
             <p className="cobrowser-settings-desc">
@@ -414,6 +481,38 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
           ) : null}
           </div>
         </div>
+  );
+
+  if (isTab) {
+    return (
+      <div className="cb-settings-page" role="region" aria-label="内建浏览器设置">
+        <style>{settingsCss}</style>
+        <header className="cobrowser-settings-head cb-settings-page-head">
+          <div className="cb-settings-page-title-wrap">
+            <h2 className="cobrowser-settings-title">内建浏览器设置</h2>
+            <span className="cb-settings-page-badge">仅此设备 · 对本机所有对话生效</span>
+          </div>
+        </header>
+        {splitBody}
+      </div>
+    );
+  }
+
+  return createPortal(
+    <>
+    <style>{settingsCss}</style>
+    <div className="cobrowser-settings-backdrop" {...backdropDismiss(closeWithFlush)}>
+      <div className="cobrowser-settings-card" role="dialog" aria-modal="true" aria-label="内建浏览器设置">
+        <div className="cobrowser-settings-head">
+          <div>
+            <h2 className="cobrowser-settings-title">内建浏览器设置</h2>
+            <p className="cobrowser-settings-subtitle">对本机所有对话生效</p>
+          </div>
+          <button type="button" className="cobrowser-settings-close" onClick={closeWithFlush} aria-label="关闭" title="关闭">
+            <X size={16} />
+          </button>
+        </div>
+        {splitBody}
       </div>
     </div>
     </>,
