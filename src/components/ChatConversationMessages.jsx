@@ -47,6 +47,7 @@ function arePropsEqual(prev, next) {
     prev.liveInjections === next.liveInjections &&
     prev.streamStatus === next.streamStatus &&
     prev.rawServerMessages === next.rawServerMessages &&
+    prev.receiptAccess === next.receiptAccess &&
     prev.usageByAssistantIdx === next.usageByAssistantIdx &&
     prev.completedAtByAssistantIdx === next.completedAtByAssistantIdx &&
     prev.contextCompressPlacement === next.contextCompressPlacement &&
@@ -176,7 +177,7 @@ function ChatConversationMessagesInner({
   const conversation = useMemo(() => ({
     messages: rawServerMessages,
     bound_agent_id: receiptAccess?.agentId,
-    locked_reason: !receiptAccess || receiptAccess.locked ? "unavailable" : null,
+    locked_reason: receiptAccess?.locked ? "unavailable" : null,
   }), [rawServerMessages, receiptAccess]);
 
   const modelConfigSnapshot = useMemo(

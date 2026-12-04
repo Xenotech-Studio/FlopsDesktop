@@ -158,13 +158,19 @@ export default function TaskEventCard({
     ? waitNotificationDisplay(coreProjection.notification) : null;
   const protectedSummary = projectionAllowed && typeof coreProjection.summary === 'string' && coreProjection.summary
     ? coreProjection.summary : '';
-  const runState = protectedReceipt && (
-    conversationLocked || coreProjection?.state === 'needs_unlock' ? 'needs_unlock'
-      : receiptRevoked || (boundAgentId != null && boundAgentId !== agentId) ? 'authorization_failed'
-      : coreProjection?.run_status || ev.protected_run_status || null
-  );
+  const encryptedConvReceipt = Boolean(isExternalWait && !protectedReceipt && ev.notification_ciphertext);
+  const runState = protectedReceipt
+    ? (
+      conversationLocked || coreProjection?.state === 'needs_unlock' ? 'needs_unlock'
+        : receiptRevoked || (boundAgentId != null && boundAgentId !== agentId) ? 'authorization_failed'
+        : coreProjection?.run_status || ev.protected_run_status || null
+    )
+    : encryptedConvReceipt && (conversationLocked || coreProjection?.state === 'needs_unlock')
+      ? 'conv_needs_unlock'
+      : null;
   const runStatus = {
     needs_unlock: '解锁后可运行 Agent',
+    conv_needs_unlock: '解锁后可查看网站文案',
     authorization_failed: 'Agent 授权已失效，请重新授权',
     execution_failed: 'Agent 执行失败',
     stopped: 'Agent 已停止',

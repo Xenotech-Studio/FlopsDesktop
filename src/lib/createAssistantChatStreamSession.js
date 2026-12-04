@@ -1,5 +1,5 @@
 import { upsertProviderDisplay } from "../utils/providerActivity.mjs";
-import { upsertInjection } from "../utils/injectionIdentity.mjs";
+import { upsertInjection, upsertTaskEventBlock } from "../utils/injectionIdentity.mjs";
 import { mergeDocumentBlocks } from "../utils/mergeCallDocumentBlocks.js";
 import { saveDocumentToFlowdoc } from "./flowdocApi.js";
 import {
@@ -512,29 +512,12 @@ export function createAssistantChatStreamSession({
           /* ignore */
         }
       } else {
-        const nextBlock = {
+        localAssistantBlocks = upsertTaskEventBlock(localAssistantBlocks, {
           _msg_id: stableId,
-          type: "task_event",
           task_event: eventPayload.task_event,
           content: eventPayload.content,
           arrival,
-        };
-        const existingIdx = stableId
-          ? localAssistantBlocks.findIndex(
-              (b) =>
-                b?.type === "task_event" &&
-                (b._msg_id === stableId ||
-                  (b.task_event?.notification_id &&
-                    `task-event-${b.task_event.notification_id}` === stableId)),
-            )
-          : -1;
-        if (existingIdx >= 0) {
-          localAssistantBlocks = localAssistantBlocks.map((b, idx) =>
-            idx === existingIdx ? nextBlock : b,
-          );
-        } else {
-          localAssistantBlocks = [...localAssistantBlocks, nextBlock];
-        }
+        });
         syncBlocks();
       }
     }

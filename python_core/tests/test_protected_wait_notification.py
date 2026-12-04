@@ -206,3 +206,62 @@ def test_core_unifies_history_pagination_and_sse_wait_projection_and_rejects_sta
         "v": 1, "state": "opened", "notification": {"title": "加密会话完成"}, "run_status": None,
     }
     assert "ENC_AGENT_ONLY" not in str(sse_enc)
+
+
+def test_open_agent_run_events_recovers_after_transient_meta_error():
+    """Transient get_conversation_meta failures must not permanently poison SSE wait projection."""
+    user_key = b"u" * 32
+    agent_key = b"a" * 32
+    session = SimpleNamespace(
+        user_id="u1", server_base_url="https://example.test", access_token="synthetic",
+        device_id="device", k_user_base64=base64.b64encode(user_key).decode("ascii"),
+    )
+    meta = {
+        "id": "conv-flaky", "bound_agent_id": "agent", "encrypted": False,
+        "agent_binding_revision": "rev-1",
+        "agent_profile": {
+            "agent_id": "agent", "encrypted": True, "key_revision": "krev-1",
+            "k_agent_blob": base64.b64encode(_aes_gcm_encrypt(agent_key, user_key)).decode("ascii"),
+        },
+    }
+    service = RuntimeService.__new__(RuntimeService)
+    service._load_session_or_raise = Mock(return_value=session)
+    service.store = Mock()
+    service.store.load.return_value = session
+    service.client_remote = Mock()
+    service.client_remote.get_conversation_meta.return_value = meta
+    binding = {
+        "conversationId": "conv-flaky", "agentId": "agent",
+        "origin": "https://shop.example.test", "phase": "registered", "id": "req-flaky",
+    }
+    sealed = service.protected_wait_notification(
+        {**binding, "notification": {"title": "FLAKY_RECOVERED_TITLE", "agentText": "SECRET_ONLY"}},
+        seal=True,
+    )
+    calls = {"n": 0}
+
+    def flaky_meta(**_kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient network blip")
+        return meta
+
+    service.client_remote.get_conversation_meta.side_effect = flaky_meta
+    te = {
+        "kind": "external_wait", "phase": "registered", "wait_id": "xw_flaky",
+        "notification_id": "xwait:xw_flaky:registered", "origin": "https://shop.example.test",
+        "notification_agent_id": "agent", "notification_agent_ciphertext": sealed["ciphertext"],
+        "notification_conversation_id": "conv-flaky", "notification_binding_id": "req-flaky",
+    }
+    events = list(service._open_agent_run_events(
+        session, "conv-flaky",
+        iter([
+            {"type": "task_event", "_msg_id": "task-event-1", "task_event": dict(te)},
+            {"type": "task_event", "_msg_id": "task-event-2", "task_event": dict(te)},
+        ]),
+    ))
+    assert calls["n"] == 2
+    assert events[0]["task_event"]["core_projection"]["state"] == "authorization_failed"
+    assert events[1]["task_event"]["core_projection"]["state"] == "opened"
+    assert events[1]["task_event"]["core_projection"]["notification"]["title"] == "FLAKY_RECOVERED_TITLE"
+    assert "SECRET_ONLY" not in str(events)

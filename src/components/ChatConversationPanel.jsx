@@ -1,6 +1,6 @@
 import { normalizeCocoderLayout } from "../cocoder-ui-core/lib/cocoderIdentity.js";
 import { mergeDocumentBlocks } from "../utils/mergeCallDocumentBlocks.js";
-import { injectionBlocks, reconcileInjections } from "../utils/injectionIdentity.mjs";
+import { injectionBlocks, reconcileInjections, upsertTriggerTaskEventMessage } from "../utils/injectionIdentity.mjs";
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../utils/inputPresentation.mjs';
 import { cancelAndRefreshInput, isPendingInput } from '../utils/queueCancellation.mjs';
 import { mergeDeliveredInput } from '../utils/inputOutbox.mjs';
@@ -1117,41 +1117,18 @@ function ChatConversationPanel({
     );
     setCurrentAssistantBlocks((prev) => (Array.isArray(prev) ? prev.map(scrubBlock) : prev));
     if (reason === "lock" || reason === "logout") {
-      setReceiptAccess((prev) => (prev ? { ...prev, locked: true } : prev));
+      setReceiptAccess((prev) => ({
+        conversationId: prev?.conversationId || panelIdRef.current || "",
+        agentId: prev?.agentId,
+        locked: true,
+      }));
     }
   }, []);
   scrubProtectedMemoryRef.current = scrubProtectedMemoryState;
 
   const upsertTriggerTaskEvent = useCallback((eventPayload) => {
     if (!eventPayload || !eventPayload.task_event) return;
-    const stableId =
-      eventPayload._msg_id ||
-      (eventPayload.task_event?.notification_id
-        ? `task-event-${eventPayload.task_event.notification_id}`
-        : null);
-    const localCard = {
-      _msg_id: stableId,
-      role: "task_event",
-      content: typeof eventPayload.content === "string" ? eventPayload.content : "",
-      task_event: eventPayload.task_event,
-      arrival: "trigger",
-    };
-    setMessages((prev) => {
-      if (!Array.isArray(prev)) return [localCard];
-      if (stableId) {
-        const idx = prev.findIndex(
-          (m) =>
-            m?.role === "task_event" &&
-            (m._msg_id === stableId ||
-              (m.task_event?.notification_id &&
-                `task-event-${m.task_event.notification_id}` === stableId)),
-        );
-        if (idx >= 0) {
-          return prev.map((m, i) => (i === idx ? { ...m, ...localCard } : m));
-        }
-      }
-      return [...prev, localCard];
-    });
+    setMessages((prev) => upsertTriggerTaskEventMessage(prev, eventPayload));
   }, []);
 
   const authSessionFingerprint = session

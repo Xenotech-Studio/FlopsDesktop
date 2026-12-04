@@ -2264,7 +2264,6 @@ class RuntimeService:
             nonlocal credentials, meta_loaded, conv_locked
             if meta_loaded:
                 return credentials
-            meta_loaded = True
             if not getattr(session, "k_user_base64", ""):
                 return None
             try:
@@ -2273,6 +2272,7 @@ class RuntimeService:
                     device_id=session.device_id, conversation_id=conversation_id,
                 )
                 if isinstance(meta, dict):
+                    meta_loaded = True
                     conv_locked = bool(meta.get("locked_reason"))
                     if not conv_locked:
                         credentials = self._agent_run_credentials(session, conversation_id, meta)
@@ -2757,6 +2757,7 @@ class RuntimeService:
                     conversation_id,
                     result["messages"],
                     kconv=kconv,
+                    locked=not bool(getattr(session, "k_user_base64", "")),
                     start_epoch=start_epoch,
                 )
             except Exception:

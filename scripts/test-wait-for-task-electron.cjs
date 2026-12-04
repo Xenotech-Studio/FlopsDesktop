@@ -279,7 +279,7 @@ app.whenReady().then(async () => {
     await card();
     if (REAL_CORE) {
       await host(`(() => {
-        const trace = window.__waitTrace = { origin: performance.timeOrigin };
+        const trace = window.__waitTrace = { origin: performance.timeOrigin, everSawPlaceholder: false, maxCardsSeen: 0 };
         const marker = ${JSON.stringify(registration)};
         document.addEventListener('click', event => {
           trace.click = event.timeStamp;
@@ -287,6 +287,10 @@ app.whenReady().then(async () => {
         }, { capture: true, once: true });
         const observer = new MutationObserver(() => {
           const cards = [...document.querySelectorAll('.task-event-head')];
+          if (cards.length > trace.maxCardsSeen) trace.maxCardsSeen = cards.length;
+          if (cards.some(card => card.textContent.includes('网站任务等待已登记') && !card.textContent.includes(marker))) {
+            trace.everSawPlaceholder = true;
+          }
           if (!trace.dom && cards.length) {
             trace.dom = performance.now();
             trace.firstDomHadTitle = cards.some(card => card.textContent.includes(marker));
@@ -294,7 +298,6 @@ app.whenReady().then(async () => {
           }
           if (!trace.title && cards.some(card => card.textContent.includes(marker))) {
             trace.title = performance.now();
-            observer.disconnect();
           }
         });
         observer.observe(document.body, { subtree: true, childList: true, characterData: true });
@@ -339,9 +342,30 @@ app.whenReady().then(async () => {
           phase + ' interrupt control while streaming');
         await until(() => host(`[...document.querySelectorAll('.bubble-role')].some(role =>
           role.textContent.includes('(thinking)'))`), phase + ' reasoning stream visible');
-        fs.writeFileSync(path.join(temp, phase + '.allow-reply'), '');
+        const expectedCards = phase === 'registered' ? 1 : 2;
+        assert.equal(await host('document.querySelectorAll(".task-event-head").length'), expectedCards,
+          phase + ' must render exactly ' + expectedCards + ' card(s) with zero duplicate while thinking');
+        assert.equal(await host('document.querySelectorAll(".assistant-bubble .task-event-head").length'), 0,
+          phase + ' trigger card must not duplicate inside FLOPS (THINKING) bubble');
         await until(() => host(`window.__fixture.inboxTrace.some(event =>
           event.type === 'conversation_run' && /^[a-f0-9]{32}$/.test(event.runId) && event.running)`), 'protected run start received');
+        let reloadedMidThinking = false;
+        if (phase === 'terminal' && process.env.FLOPS_PROBE_RELOAD_DURING_THINKING === '1') {
+          reloadedMidThinking = true;
+          const reloaded = once(main.webContents, 'did-finish-load');
+          main.webContents.reload();
+          await reloaded;
+          await until(() => host('window.__fixture.inboxReady'), 'post-reload inbox reconnected');
+          await until(() => host(`[...document.querySelectorAll('.task-event-head')].some(
+            card => card.textContent.includes(${JSON.stringify(title)}))`), 'post-reload terminal card visible');
+          await until(() => host(`[...document.querySelectorAll('.bubble-role')].some(role =>
+            role.textContent.includes('(thinking)'))`), 'post-reload thinking resumed');
+          assert.equal(await host('document.querySelectorAll(".task-event-head").length'), 2,
+            'post-reload mid-thinking must still show exactly 2 cards');
+          assert.equal(await host('document.querySelectorAll(".assistant-bubble .task-event-head").length'), 0,
+            'post-reload mid-thinking must have 0 cards inside FLOPS (THINKING)');
+        }
+        fs.writeFileSync(path.join(temp, phase + '.allow-reply'), '');
         const reply = `[...document.querySelectorAll('.assistant-bubble')].filter(bubble =>
           bubble.textContent.includes(${JSON.stringify('synthetic-reply-' + title)}))`;
         await until(() => host(`(${reply}).length === 1`), phase + ' standard assistant bubble');
@@ -351,6 +375,10 @@ app.whenReady().then(async () => {
         await until(() => host(`!!(${reply})[0]?.querySelector('.markdown-content-toolbar .markdown-regenerate-btn')`),
           phase + ' standard regenerate action');
         assert.equal(await host(`[...document.querySelectorAll('.bubble-role')].some(role => role.textContent.includes('(thinking)'))`), false);
+        if (reloadedMidThinking) {
+          await until(() => host(`window.__fixture.inboxTrace.some(event =>
+            event.type === 'conversation_run' && /^[a-f0-9]{32}$/.test(event.runId) && !event.running)`), 'post-reload terminal run end received');
+        }
         if (phase === 'registered') {
           const timing = await until(() => host(`(() => {
             const t = { ...window.__waitTrace, inbox: window.__fixture.inboxTrace[0]?.time };
@@ -358,6 +386,8 @@ app.whenReady().then(async () => {
           })()`), 'registration first-frame timing');
           for (const key of ['click', 'handler', 'inbox', 'dom', 'frame', 'title']) assert.ok(Number.isFinite(timing[key]), key);
           assert.equal(timing.firstDomHadTitle, true, 'first rendered card must already carry website custom title');
+          assert.equal(timing.everSawPlaceholder, false, 'must never flash default placeholder title before custom title');
+          assert.equal(timing.maxCardsSeen, 1, 'must never render duplicate cards during registration');
           assert.equal(cardOpenCalls, 0, 'TaskEventCard must not call openAgentWaitNotification');
           console.log('WAIT TIMING ' + JSON.stringify({ requestId: receipt.requestId, waitId: receipt.waitId, ...timing }));
         }
@@ -388,9 +418,10 @@ app.whenReady().then(async () => {
     }
     if (REAL_CORE) {
       const replies = '[...document.querySelectorAll(".assistant-bubble")].filter(b => b.textContent.includes("synthetic-reply-synthetic-electron-agent"))';
+      const expectedRunEnds = process.env.FLOPS_PROBE_RELOAD_DURING_THINKING === '1' ? 1 : 2;
       await until(() => host(`new Set(window.__fixture.inboxTrace.filter(event =>
         event.type === 'conversation_run' && /^[a-f0-9]{32}$/.test(event.runId) && !event.running)
-        .map(event => event.runId)).size === 2`), 'both standard runs delivered terminal events');
+        .map(event => event.runId)).size === ${expectedRunEnds}`), 'standard runs delivered terminal events');
       await host('window.__fixture.reconnectInbox(); 1');
       await until(() => host('window.__fixture.inboxReady'), 'inbox reconnected');
       assert.equal(await host(replies + '.length'), 2);
