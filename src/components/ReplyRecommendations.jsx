@@ -1,5 +1,16 @@
-import React, { useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import './ReplyRecommendations.css';
+
+const ENTRANCE_ANIMATION_NAME = 'reply-recommendations-enter-transform';
+const ENTRANCE_FALLBACK_MS = 650;
+
+function prefersReducedMotion() {
+  return Boolean(
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)')?.matches,
+  );
+}
 
 /**
  * Compute the horizontal center (px relative to container left edge) of the
@@ -33,10 +44,16 @@ export default function ReplyRecommendations({
   generating = false,
 }) {
   const groupRef = useRef(null);
+  const prevModeRef = useRef(null);
+  const shownSignatureRef = useRef('');
+  const [entering, setEntering] = useState(false);
+
   const hasOptions = Boolean(options?.length);
   const showPlaceholder = !hasOptions && Boolean(generating);
+  const mode = hasOptions ? 'options' : (showPlaceholder ? 'generating' : 'idle');
+  const optionsSignature = hasOptions ? options.join('\0') : '';
   const contentSignature = hasOptions
-    ? options.join('\0')
+    ? optionsSignature
     : (showPlaceholder ? '__generating__' : '');
 
   useEffect(() => {
@@ -81,6 +98,56 @@ export default function ReplyRecommendations({
     };
   }, [contentSignature]);
 
+  useLayoutEffect(() => {
+    const prevMode = prevModeRef.current;
+    prevModeRef.current = mode;
+
+    if (mode === 'generating') {
+      // Clear previous signature so settled pills after a new generation always animate in.
+      shownSignatureRef.current = '';
+      setEntering(false);
+      return;
+    }
+
+    if (mode !== 'options') {
+      setEntering(false);
+      return;
+    }
+
+    const isNewOptions = optionsSignature !== shownSignatureRef.current;
+    const isFirstAppearance = prevMode !== 'options' && isNewOptions;
+    shownSignatureRef.current = optionsSignature;
+
+    if (collapsed) {
+      // Never force reveal or trigger entrance while user has scrolled recommendations away.
+      setEntering(false);
+      return;
+    }
+
+    if (isFirstAppearance && !prefersReducedMotion()) {
+      setEntering(true);
+    }
+  }, [mode, optionsSignature, collapsed]);
+
+  useEffect(() => {
+    if (!entering || typeof setTimeout !== 'function' || typeof clearTimeout !== 'function') {
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setEntering(false);
+    }, ENTRANCE_FALLBACK_MS);
+    return () => clearTimeout(timer);
+  }, [entering]);
+
+  const handleAnimationEnd = event => {
+    if (
+      event.target === event.currentTarget &&
+      event.animationName === ENTRANCE_ANIMATION_NAME
+    ) {
+      setEntering(false);
+    }
+  };
+
   if (!hasOptions && !showPlaceholder) return null;
   return (
     <div
@@ -91,6 +158,8 @@ export default function ReplyRecommendations({
       aria-hidden={collapsed ? 'true' : undefined}
       data-scroll-hidden={collapsed ? 'true' : 'false'}
       data-generating={showPlaceholder ? 'true' : 'false'}
+      data-entering={entering && !collapsed ? 'true' : 'false'}
+      onAnimationEnd={handleAnimationEnd}
     >
       {hasOptions ? (
         options.map(option => (

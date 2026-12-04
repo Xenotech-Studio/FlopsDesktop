@@ -179,7 +179,11 @@ test('ReplyRecommendations keeps options mounted while collapsed, sets accessibi
       useEffect: React.useEffect,
       useLayoutEffect: React.useLayoutEffect,
       useRef: React.useRef,
+      useState: React.useState,
+      window: dom.window,
       document: dom.window.document,
+      setTimeout,
+      clearTimeout,
     });
 
     // Verify computeVisibleGroupCenterX across 1 pill, multiple pills, width changes, and horizontal scroll overflow
@@ -516,7 +520,11 @@ test('ReplyRecommendations renders 3-dot generating placeholder only when genera
       useEffect: React.useEffect,
       useLayoutEffect: React.useLayoutEffect,
       useRef: React.useRef,
+      useState: React.useState,
+      window: dom.window,
       document: dom.window.document,
+      setTimeout,
+      clearTimeout,
     });
 
     const container = dom.window.document.getElementById('root');
@@ -1215,5 +1223,152 @@ test('ProtectedReplyThread contrast: transient snapshot timeout preserves author
     globalThis.setTimeout = prevSetTimeout;
     globalThis.clearTimeout = prevClearTimeout;
   }
+});
+
+test('ReplyRecommendations first-appearance entrance: fires on generating->options and idle->options, respects scroll collapse, ignores ordinary re-renders/updates, honors reduced motion, and uses slightly wider horizontal pill padding', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>');
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  let reducedMotion = false;
+  dom.window.matchMedia = query => ({
+    matches: query === '(prefers-reduced-motion: reduce)' ? reducedMotion : false,
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+
+  const clock = createFakeClock();
+
+  try {
+    const React = require('react');
+    const { createRoot } = require('react-dom/client');
+    const { act } = React;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+    const { default: ReplyRecommendations } = compileComponent('src/components/ReplyRecommendations.jsx', {
+      React,
+      useEffect: React.useEffect,
+      useLayoutEffect: React.useLayoutEffect,
+      useRef: React.useRef,
+      useState: React.useState,
+      window: dom.window,
+      document: dom.window.document,
+      setTimeout: (fn, delay) => clock.setTimeout(fn, delay),
+      clearTimeout: id => clock.clearTimeout(id),
+    });
+
+    const container = dom.window.document.getElementById('root');
+    const root = createRoot(container);
+    const render = props => act(async () => {
+      root.render(React.createElement(ReplyRecommendations, {
+        onSelect: () => {},
+        ...props,
+      }));
+    });
+    const getGroup = () => container.querySelector('.reply-recommendations');
+    const dispatchAnimEnd = (target, animationName) => {
+      const ev = new dom.window.Event('animationend', { bubbles: true });
+      Object.defineProperty(ev, 'animationName', { value: animationName });
+      target.dispatchEvent(ev);
+    };
+
+    // 1. Generating placeholder -> real options swap triggers entrance once
+    await render({ options: null, generating: true, collapsed: false });
+    assert.equal(getGroup().getAttribute('data-generating'), 'true');
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    await render({ options: ['继续排查', '先跑测试'], generating: false, collapsed: false });
+    const groupAfterSwap = getGroup();
+    assert.equal(groupAfterSwap.getAttribute('data-generating'), 'false');
+    assert.equal(groupAfterSwap.getAttribute('data-entering'), 'true');
+    assert.equal(groupAfterSwap.getAttribute('data-scroll-hidden'), 'false');
+
+    // Unrelated animationend (opacity or child dot wave) must NOT prematurely clear data-entering
+    await act(async () => {
+      dispatchAnimEnd(groupAfterSwap, 'reply-recommendations-enter-opacity');
+      dispatchAnimEnd(groupAfterSwap.querySelector('button'), 'reply-recommendations-enter-transform');
+    });
+    assert.equal(getGroup().getAttribute('data-entering'), 'true');
+
+    // Main transform animationend clears data-entering cleanly
+    await act(async () => {
+      dispatchAnimEnd(groupAfterSwap, 'reply-recommendations-enter-transform');
+    });
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    // 2. Ordinary re-renders, selection change, in-place option updates, and scroll toggle MUST NOT re-trigger entrance
+    await render({ options: ['继续排查', '先跑测试'], generating: false, collapsed: false, selected: '继续排查' });
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    await render({ options: ['继续排查', '先跑测试', '补充一条'], generating: false, collapsed: false, selected: null });
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    await render({ options: ['继续排查', '先跑测试', '补充一条'], generating: false, collapsed: true });
+    assert.equal(getGroup().getAttribute('data-scroll-hidden'), 'true');
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    await render({ options: ['继续排查', '先跑测试', '补充一条'], generating: false, collapsed: false });
+    assert.equal(getGroup().getAttribute('data-scroll-hidden'), 'false');
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    // 3. Transient idle -> same options (e.g., tab switch or typing+backspace without new generation) MUST NOT re-trigger
+    await render({ options: null, generating: false, collapsed: false });
+    assert.equal(getGroup(), null);
+    await render({ options: ['继续排查', '先跑测试', '补充一条'], generating: false, collapsed: false });
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    // 4. No-placeholder first appearance of new options (idle -> new options) DOES trigger entrance,
+    //    and safety fallback timer clears data-entering even if animationend never fires
+    await render({ options: null, generating: false, collapsed: false });
+    await render({ options: ['全新建议A', '全新建议B'], generating: false, collapsed: false });
+    assert.equal(getGroup().getAttribute('data-entering'), 'true');
+    await act(async () => {
+      await clock.advanceBy(650);
+    });
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    // 5. Scrolling up mid-entrance immediately cancels entrance and hands over to collapse
+    await render({ options: null, generating: true, collapsed: false });
+    await render({ options: ['全新建议A', '全新建议B'], generating: false, collapsed: false });
+    // Even with identical text, going through generating=true resets signature and animates!
+    assert.equal(getGroup().getAttribute('data-entering'), 'true');
+    await render({ options: ['全新建议A', '全新建议B'], generating: false, collapsed: true });
+    assert.equal(getGroup().getAttribute('data-scroll-hidden'), 'true');
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    // 6. Generation finishing while user has already scrolled collapsed MUST respect collapse (never force visible)
+    await render({ options: null, generating: true, collapsed: true });
+    assert.equal(getGroup().getAttribute('data-scroll-hidden'), 'true');
+    await render({ options: ['收起状态下到达A', '收起状态下到达B'], generating: false, collapsed: true });
+    assert.equal(getGroup().getAttribute('data-scroll-hidden'), 'true');
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+    // Later scrolling back down uses normal scroll-expand transition without double-triggering entrance
+    await render({ options: ['收起状态下到达A', '收起状态下到达B'], generating: false, collapsed: false });
+    assert.equal(getGroup().getAttribute('data-scroll-hidden'), 'false');
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    // 7. Reduced motion disables entrance animation
+    reducedMotion = true;
+    await render({ options: null, generating: true, collapsed: false });
+    await render({ options: ['无动效建议'], generating: false, collapsed: false });
+    assert.equal(getGroup().getAttribute('data-entering'), 'false');
+
+    await act(async () => {
+      root.unmount();
+    });
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
+
+  // 8. Verify CSS contract: slightly wider horizontal pill padding (6px 13px), centered unified group entrance,
+  //    scroll-hidden guard, and prefers-reduced-motion override.
+  const css = fs.readFileSync(path.join(rootDir, 'src/components/ReplyRecommendations.css'), 'utf8');
+  assert.match(css, /\.reply-recommendations__option\s*\{[\s\S]*?padding:\s*6px 13px;/);
+  assert.match(css, /\.reply-recommendations\[data-entering="true"\]\[data-scroll-hidden="false"\]/);
+  assert.match(css, /@keyframes reply-recommendations-enter-transform/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.reply-recommendations\[data-entering="true"\]\[data-scroll-hidden="false"\][\s\S]*?animation:\s*none;/);
 });
 

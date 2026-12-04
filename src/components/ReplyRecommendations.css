@@ -56,13 +56,41 @@
   pointer-events: none;
 }
 
+/* First-appearance entrance: whole pill row springs in cleanly from its visible
+   content center using the same damped harmonic spring physics as scroll expand.
+   Requires data-scroll-hidden="false" so a collapsed row is never forced visible
+   and upward scroll immediately takes over if triggered mid-entrance. */
+.reply-recommendations[data-entering="true"][data-scroll-hidden="false"] {
+  animation:
+    reply-recommendations-enter-transform 500ms var(--reply-spring-ease) both,
+    reply-recommendations-enter-opacity 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes reply-recommendations-enter-transform {
+  from {
+    transform: translate3d(0, 12px, 0) scale(0.94, 0.82);
+  }
+  to {
+    transform: translate3d(0, 0, 0) scale(1, 1);
+  }
+}
+
+@keyframes reply-recommendations-enter-opacity {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .reply-recommendations__option {
   --reply-option-text: var(--dt-text-dim, var(--color-text-muted, #525252));
   --reply-option-bg: color-mix(
     in srgb, var(--dt-raised, var(--color-bg, #fff)), var(--reply-option-text) 7%
   );
 
-  padding: 6px 10px;
+  padding: 6px 13px;
   color: var(--reply-option-text);
   font: inherit;
   font-size: 0.92em;
@@ -152,6 +180,10 @@
     transform: none;
     will-change: opacity;
     transition: opacity 140ms linear;
+  }
+
+  .reply-recommendations[data-entering="true"][data-scroll-hidden="false"] {
+    animation: none;
   }
 
   .reply-recommendations__dot {
