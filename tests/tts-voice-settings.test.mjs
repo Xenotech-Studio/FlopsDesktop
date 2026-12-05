@@ -118,9 +118,110 @@ test("SettingsTab mounts TtsVoiceSettings with coreApi and session", () => {
   assert.match(src, /<TtsVoiceSettings coreApi=\{coreApi\} session=\{session\} \/>/);
 });
 
-test("Desktop TtsVoiceSettings renders flat Voice A / B options cleanly", () => {
+test("Desktop TtsVoiceSettings renders flat Voice A / B options with direct preview", () => {
   const src = fs.readFileSync(path.join(__dirname, "../src/components/TtsVoiceSettings.jsx"), "utf8");
-  assert.match(src, /value=\{voiceState\.effectiveSpeaker\}/);
+  assert.match(src, /voiceState\.effectiveSpeaker === v\.id/);
+  assert.match(src, /DesktopTtsPreviewPlayer/);
+  assert.match(src, /试听/);
   assert.doesNotMatch(src, /跟随服务端默认|服务端默认/);
   assert.doesNotMatch(src, /<optgroup/);
+});
+
+test("DesktopTtsPreviewPlayer builds wss preview URL, plays first chunk before done, and stops on switch", async () => {
+  const { DesktopTtsPreviewPlayer, buildDesktopTtsPreviewWsUrl } = await import(
+    "../src/utils/ttsPreviewPlayer.js"
+  );
+  const session = {
+    server_base_url: "https://flops.xenotech.studio/",
+    access_token: "desk-tok",
+  };
+  assert.equal(
+    buildDesktopTtsPreviewWsUrl(session, VOICE_A_SPEAKER_ID),
+    `wss://flops.xenotech.studio/api/ws/tts?preview=1&speaker=${VOICE_A_SPEAKER_ID}&access_token=desk-tok`,
+  );
+  assert.throws(() => buildDesktopTtsPreviewWsUrl(session, "zh_female_vv_uranus_bigtts"));
+
+  const sockets = [];
+  class FakeWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      this.closed = false;
+      sockets.push(this);
+    }
+    send(d) {
+      this.sent.push(JSON.parse(d));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+
+  let resumes = 0;
+  const starts = [];
+  const stops = [];
+  class FakeAudioCtx {
+    constructor() {
+      this.state = "suspended";
+      this.currentTime = 0;
+      this.destination = {};
+    }
+    resume() {
+      resumes += 1;
+      this.state = "running";
+      return Promise.resolve();
+    }
+    createBuffer(_ch, len, sr) {
+      return { length: len, sampleRate: sr, copyToChannel() {} };
+    }
+    createBufferSource() {
+      const s = {
+        buffer: null,
+        onended: null,
+        connect() {},
+        disconnect() {},
+        start(when) {
+          starts.push({ when, len: this.buffer.length });
+        },
+        stop() {
+          stops.push(s);
+        },
+      };
+      return s;
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  const states = [];
+  const errors = [];
+  const player = new DesktopTtsPreviewPlayer({
+    WebSocketImpl: FakeWS,
+    AudioContextImpl: FakeAudioCtx,
+    onStateChange: (s) => states.push(s),
+    onError: (e) => errors.push(e),
+  });
+
+  player.start({ session, speaker: VOICE_A_SPEAKER_ID });
+  assert.equal(resumes, 1);
+  sockets[0].onmessage({ data: JSON.stringify({ type: "ready", sample_rate: 24000 }) });
+  assert.deepEqual(sockets[0].sent, [{ type: "preview" }]);
+  sockets[0].onmessage({ data: new Uint8Array(960).buffer });
+  assert.equal(starts.length, 1);
+  assert.equal(states[states.length - 1].state, "playing");
+
+  // Switch mid-stream to Voice B
+  player.start({ session, speaker: VOICE_B_SPEAKER_ID });
+  assert.equal(stops.length, 1);
+  assert.deepEqual(sockets[0].sent[sockets[0].sent.length - 1], { type: "cancel" });
+  assert.equal(sockets[0].closed, true);
+  assert.equal(sockets.length, 2);
+
+  sockets[1].onmessage({ data: JSON.stringify({ type: "error", message: "合成失败" }) });
+  assert.deepEqual(errors, ["合成失败"]);
+  assert.equal(states[states.length - 1].state, "idle");
+  player.dispose();
 });
