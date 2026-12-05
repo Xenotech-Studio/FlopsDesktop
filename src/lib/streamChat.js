@@ -176,7 +176,9 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
           }
           if (parsed) {
             markFirstSseEvent();
-            onEvent(parsed);
+            const handled = onEvent(parsed);
+            if (parsed.type === "history_revision" && parsed.before_output === true) await handled;
+            if (signal?.aborted) return;
             // done 或本轮挂起等用户即收口：run 已 parked，不会再有新帧，主动 cancel reader 而非
             // 干等服务端关连接（与 streamChatV2SubscribeLoop 的 completed 判定保持同口径）。
             if (parsed.done === true || parsed.type === "suspended_awaiting_user") {
@@ -270,11 +272,12 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, s
           } else {
             replayFrom += 1;
           }
+          let returnEvent;
           // A historical start can outlive its worker after a server reload.
           // Resumed subscriptions render activity only from live heartbeats.
           if (!(payload.subscribe_only && parsed.type === "context_compaction_activity"
               && parsed.running === true && !Number.isFinite(parsed._replay_from))) {
-            onEvent(parsed);
+            returnEvent = onEvent(parsed);
           }
           // 流终结判定：done:true，或本轮挂起等用户（suspended_awaiting_user）。后者 server 不一定
           // 附带 done:true——run 已 parked 等用户输入，再不会有新输出，但 SSE 会被服务端关闭。若不在此
@@ -282,6 +285,7 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, s
           // prepare_chat_stream → 重 resolve K_conv/K_agent → 重 GET conv-meta），正是 resume trace 里
           // submit 前那串重复拉取的根因。挂起即视作完成，让上层读 getSuspendedAwaitingUser() 去 park。
           if (parsed.done === true || parsed.type === "suspended_awaiting_user") completed = true;
+          return returnEvent;
         },
         signal,
         reconnectAttempt === 0 ? onConnected : null,

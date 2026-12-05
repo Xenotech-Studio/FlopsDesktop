@@ -5499,9 +5499,10 @@ function ChatConversationPanel({
         );
         setContextSummaries(Array.isArray(conv.context_summaries) ? conv.context_summaries : []);
         let local = rawMessagesToLocal(raw);
-        if (options.truncateForActiveV2 && activeRunId) {
-          // 按 run 边界截断：只砍 active(续起) run 的 partial 让 SSE replay 重填，保留挂起轮 A 的已落库内容。
-          local = truncateMessagesAfterLastUser(local, activeRunId);
+        const replayRunId = options.replayRunId || (options.truncateForActiveV2 && activeRunId);
+        if (replayRunId) {
+          // Only remove the output that this subscription will render again.
+          local = truncateMessagesAfterLastUser(local, replayRunId);
         }
         // 挂起/恢复（刷新/重启续恢复）：awaiting 态只活在 SSE 内存里、没落库，历史消息会把"待确认"的
         // 敏感 tool_call 渲染成普通"成功"卡且丢确认按钮。server GET 附带 pending_safety_review，据此把
@@ -7180,17 +7181,11 @@ function ChatConversationPanel({
         onCompactionActivity,
         contextUsageRunId: v2ResumeRunId,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
-        onHistoryRevision: () => {
-          // inbox 续起：对端 user 是本端唯一来源，不能 truncate（见 isInboxResume / inboxResumeRunIdRef 注释）。
-          // markRead 与 isInboxResume 解耦：subscribe/resume replay 是被动观察一个已存在的 run（含后台常驻
-          // tab poll 发现的同端 run），不是「用户打开会话」动作，一律 markRead:false，绝不清未读——否则重放
-          // 到的 history_revision（co 系列每个工具步都发）会在 run 结束 unread 置位后把绿点清掉。清未读只归
-          // 真正的用户打开入口（index.js selectConversation + 焦点会话 effect）。isInboxResume 只管 truncate。
-          void resumeStreamCbRef.current.hydrate({
-            truncateForActiveV2: !isInboxResume,
-            markRead: false,
-          });
-        },
+        onHistoryRevision: (event) => resumeStreamCbRef.current.hydrate({
+          truncateForActiveV2: event.before_output === true || !isInboxResume,
+          replayRunId: event.before_output === true ? v2ResumeRunId : null,
+          markRead: false,
+        }),
         onCowriterLayout: (ev) => resumeStreamCbRef.current.applyLayout(ev),
       });
       currentStreamSessionRef.current = session;
@@ -8003,9 +7998,10 @@ function ChatConversationPanel({
         onContextUsageEnd: contextUsage.finish,
         onCompactionActivity,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
-        onHistoryRevision: () => {
-          void hydrateFromServerConversation({ truncateForActiveV2: true });
-        },
+        onHistoryRevision: (event) => hydrateFromServerConversation({
+          truncateForActiveV2: true,
+          replayRunId: event.before_output === true ? currentStreamSessionRef.current?.getRunId() : null,
+        }),
         onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
       });
       currentStreamSessionRef.current = session;
@@ -8289,9 +8285,10 @@ function ChatConversationPanel({
         onContextUsageEnd: contextUsage.finish,
         onCompactionActivity,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
-        onHistoryRevision: () => {
-          void hydrateFromServerConversation({ truncateForActiveV2: true });
-        },
+        onHistoryRevision: (event) => hydrateFromServerConversation({
+          truncateForActiveV2: true,
+          replayRunId: event.before_output === true ? currentStreamSessionRef.current?.getRunId() : null,
+        }),
         onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
       });
       currentStreamSessionRef.current = session;
@@ -8426,9 +8423,10 @@ function ChatConversationPanel({
         onContextUsageEnd: contextUsage.finish,
         onCompactionActivity,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
-        onHistoryRevision: () => {
-          void hydrateFromServerConversation({ truncateForActiveV2: true });
-        },
+        onHistoryRevision: (event) => hydrateFromServerConversation({
+          truncateForActiveV2: true,
+          replayRunId: event.before_output === true ? currentStreamSessionRef.current?.getRunId() : null,
+        }),
         onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
       });
       currentStreamSessionRef.current = session;

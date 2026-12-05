@@ -835,7 +835,7 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "history_revision") {
       onContextUsageHistory?.(eventPayload);
-      onHistoryRevision?.(eventPayload);
+      return onHistoryRevision?.(eventPayload);
     }
     if (eventPayload.type === "cowriter_layout") {
       onCowriterLayout?.(eventPayload);
