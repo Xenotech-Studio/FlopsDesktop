@@ -1,7 +1,4 @@
 .reply-recommendations {
-  --reply-spring-ease: cubic-bezier(0.22, 1.24, 0.36, 1);
-  --reply-tuck-ease: cubic-bezier(0.32, 0, 0.67, 0);
-
   position: relative;
   display: flex;
   overflow-x: auto;
@@ -9,8 +6,88 @@
   min-width: 0;
   margin: 0;
   padding-inline: 8px;
+}
 
-  transform-origin: var(--reply-origin-x, 50%) 50%;
+.capsule-scroll-frame {
+  position: relative;
+  min-width: 0;
+}
+
+.capsule-scroll-overflow {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  transition: opacity 170ms ease;
+}
+
+.capsule-scroll-overflow > [data-side] {
+  --capsule-fade-color: var(--dt-bg, var(--color-bg, #fff));
+  position: absolute;
+  inset-block: 0;
+  width: min(48px, 24%);
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  padding-inline: 10px;
+  color: var(--color-text-muted);
+  font: 600 10px/14px ui-monospace, SF Mono, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.capsule-scroll-overflow > [data-side][hidden] {
+  display: none;
+}
+
+.capsule-scroll-overflow > [data-side][data-partial] {
+  width: min(20px, 15%);
+  padding: 0;
+}
+
+.capsule-scroll-overflow > [data-side="left"] {
+  left: 0;
+  background: linear-gradient(to right, var(--capsule-fade-color) 60%, transparent);
+}
+
+.capsule-scroll-overflow > [data-side="right"] {
+  right: 0;
+  justify-content: flex-end;
+  background: linear-gradient(to left, var(--capsule-fade-color) 60%, transparent);
+}
+
+.reply-recommendations-frame:has(> [data-scroll-hidden="true"]) .capsule-scroll-overflow,
+.conversation-status-capsules[data-scroll-hidden="true"] .capsule-scroll-overflow,
+.capsule-scroll-frame:has(:focus-visible) .capsule-scroll-overflow,
+.conversation-status-capsules:has(:focus-visible) .capsule-scroll-overflow {
+  opacity: 0;
+}
+
+.reply-recommendations,
+.conversation-status-capsule-track {
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y pinch-zoom;
+  user-select: none;
+}
+
+.reply-recommendations::-webkit-scrollbar,
+.conversation-status-capsule-track::-webkit-scrollbar {
+  display: none;
+}
+
+.reply-recommendations[data-dragging="true"],
+.reply-recommendations[data-dragging="true"] button,
+.conversation-status-capsule-track[data-dragging="true"],
+.conversation-status-capsule-track[data-dragging="true"] button {
+  cursor: grabbing;
+}
+
+.reply-recommendations,
+.conversation-status-capsules .conversation-status-capsule {
+  --reply-spring-ease: cubic-bezier(0.22, 1.24, 0.36, 1);
+  --reply-tuck-ease: cubic-bezier(0.32, 0, 0.67, 0);
+
+  transform-origin: var(--reply-origin-x, 50%) var(--reply-origin-y, 50%);
   transform: translate3d(0, 0, 0) scale(1, 1);
   opacity: 1;
   will-change: transform, opacity;
@@ -20,7 +97,8 @@
 }
 
 @supports (animation-timing-function: linear(0, 1)) {
-  .reply-recommendations {
+  .reply-recommendations,
+  .conversation-status-capsules .conversation-status-capsule {
     /* Damped harmonic spring (zeta=0.56, w0=19.5, 500ms, ~11.8% elastic overshoot) */
     --reply-spring-ease: linear(
       0.0000, 0.0704, 0.2366, 0.4419, 0.6451, 0.8205, 0.9552, 1.0466,
@@ -34,8 +112,8 @@
   display: none;
 }
 
-.chat-input-container > .reply-recommendations,
-.reply-recommendations-dock > .reply-recommendations:last-child {
+.chat-input-container > .reply-recommendations-frame,
+.reply-recommendations-dock > .reply-recommendations-frame:last-child {
   margin-block-end: 2px;
 }
 
@@ -43,10 +121,11 @@
    the visible pills' center, keeping layout footprint stable (zero reflow / zero scroll jump)
    and passing pointer events cleanly through. */
 .reply-recommendations[data-scroll-hidden="true"],
+.conversation-status-capsules[data-scroll-hidden="true"] .conversation-status-capsule,
 .chat-composer-wrap .chat-input-container > .reply-recommendations[data-scroll-hidden="true"] {
   pointer-events: none;
   opacity: 0;
-  transform: translate3d(0, 14px, 0) scale(0.94, 0.80);
+  transform: translate3d(var(--reply-tuck-x, 0px), var(--reply-tuck-offset, 14px), 0) scale(var(--reply-tuck-scale-x, 0.94), var(--reply-tuck-scale-y, 0.80));
   transition:
     transform 240ms var(--reply-tuck-ease),
     opacity 170ms cubic-bezier(0.4, 0, 1, 1);
@@ -60,15 +139,16 @@
    content center using the same damped harmonic spring physics as scroll expand.
    Requires data-scroll-hidden="false" so a collapsed row is never forced visible
    and upward scroll immediately takes over if triggered mid-entrance. */
-.reply-recommendations[data-entering="true"][data-scroll-hidden="false"] {
+.reply-recommendations[data-entering="true"][data-scroll-hidden="false"],
+.conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule[data-entering="true"] {
   animation:
-    reply-recommendations-enter-transform 500ms var(--reply-spring-ease) both,
-    reply-recommendations-enter-opacity 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    reply-recommendations-enter-transform 500ms var(--reply-spring-ease) var(--reply-entrance-delay, 0ms) both,
+    reply-recommendations-enter-opacity 220ms cubic-bezier(0.16, 1, 0.3, 1) var(--reply-entrance-delay, 0ms) both;
 }
 
 @keyframes reply-recommendations-enter-transform {
   from {
-    transform: translate3d(0, 12px, 0) scale(0.94, 0.82);
+    transform: translate3d(var(--reply-enter-x, 0px), var(--reply-enter-offset, 12px), 0) scale(var(--reply-enter-scale-x, 0.94), var(--reply-enter-scale-y, 0.82));
   }
   to {
     transform: translate3d(0, 0, 0) scale(1, 1);
@@ -174,7 +254,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .capsule-scroll-overflow { transition: none; }
+
   .reply-recommendations,
+  .conversation-status-capsules .conversation-status-capsule,
+  .conversation-status-capsules[data-scroll-hidden="true"] .conversation-status-capsule,
   .reply-recommendations[data-scroll-hidden="true"],
   .chat-composer-wrap .chat-input-container > .reply-recommendations[data-scroll-hidden="true"] {
     transform: none;
@@ -182,7 +266,8 @@
     transition: opacity 140ms linear;
   }
 
-  .reply-recommendations[data-entering="true"][data-scroll-hidden="false"] {
+  .reply-recommendations[data-entering="true"][data-scroll-hidden="false"],
+  .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule[data-entering="true"] {
     animation: none;
   }
 

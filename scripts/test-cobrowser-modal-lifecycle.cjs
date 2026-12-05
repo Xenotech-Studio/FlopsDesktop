@@ -2,13 +2,12 @@
 // Synthetic windowless tests for chat-to-browser modal lifecycle:
 // 1. Closing the last browser tab (shared, legacy, internal, private) closes the modal.
 // 2. Closing a non-last tab (including remote shared tab, internal tab, or local-only close) keeps it open.
-// 3. Legacy top-right close '×' button stays rendered but is a click no-op in both ordinary and private panes.
+// 3. The top-right button minimizes the workspace in both ordinary and private panes.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const React = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 const babel = require('@babel/core');
 
@@ -139,86 +138,20 @@ test('private last-tab close closes modal only when same conversation has no ord
   }), false);
 });
 
-test('legacy top-right close button stays rendered as a click no-op in ordinary and private panes', () => {
-  const cobrowserSrc = fs.readFileSync(path.join(componentsDir, 'CobrowserPane.jsx'), 'utf8');
-  const privateSrc = fs.readFileSync(path.join(componentsDir, 'CobrowserPrivatePane.jsx'), 'utf8');
+test('both browser workspace headers use the minimize action and shared hover style', () => {
+  const ordinary = fs.readFileSync(path.join(componentsDir, 'CobrowserPane.jsx'), 'utf8');
+  const privatePane = fs.readFileSync(path.join(componentsDir, 'CobrowserPrivatePane.jsx'), 'utf8');
+  assert.match(ordinary, /cobrowser-actions">\s*<MinimizeWorkspaceButton onClick=\{onMinimizePane\}/);
+  assert.match(privatePane, /cobrowser-actions"><MinimizeWorkspaceButton onClick=\{paneProps.onMinimizePane\}/);
 
-  // Ordinary pane keeps the button with no-op onClick
-  const ordinaryCloseSlot = cobrowserSrc.match(
-    /<div className="cowriter-doc-close-slot cobrowser-actions">[\s\S]*?<\/div>/,
-  );
-  assert(ordinaryCloseSlot, 'ordinary pane must keep cowriter-doc-close-slot');
-  assert(ordinaryCloseSlot[0].includes('className="cowriter-doc-pane-close"'));
-  assert(ordinaryCloseSlot[0].includes('onClick={() => {}}'));
-  assert(!ordinaryCloseSlot[0].includes('onClick={onClosePane}'));
-
-  // Private pane keeps the button with no-op onClick and invokes nothing when clicked
-  assert(privateSrc.includes('className="cowriter-doc-pane-close"'));
-  assert(!privateSrc.includes('onClick={paneProps.onClosePane}'));
-
-  let closeCalls = 0;
-  const makeResolver = (reactOverride = null) => {
-    const resolvePrivateDeps = (id) => {
-      if (reactOverride && id === 'react') return reactOverride;
-      if (id === './CobrowserDialog') return loadModule(path.join(componentsDir, 'CobrowserDialog.jsx'), resolvePrivateDeps);
-      if (id === './ModeSwitchIcon') return loadModule(path.join(componentsDir, 'ModeSwitchIcon.jsx'), resolvePrivateDeps);
-      if (id === './CobrowserNavigationStatus') {
-        return loadModule(path.join(componentsDir, 'CobrowserNavigationStatus.jsx'), resolvePrivateDeps);
-      }
-      if (id === '../lib/useBrowserAddress') return loadModule(path.join(__dirname, '../src/lib/useBrowserAddress.js'), resolvePrivateDeps);
-      if (id === '../lib/useBrowserTabEdgeFade') return loadModule(path.join(__dirname, '../src/lib/useBrowserTabEdgeFade.js'), resolvePrivateDeps);
-      if (id === '../../main/cobrowserNavigationProjection') return require(path.join(__dirname, '../main/cobrowserNavigationProjection'));
-      if (id === '../../main/cobrowserTabEdgeFade') return require(path.join(__dirname, '../main/cobrowserTabEdgeFade'));
-      if (id.endsWith('.css')) return {};
-      if (id === './LeftPaneLeadControls') return { __esModule: true, default: () => React.createElement('span') };
-      if (id.startsWith('../lib/')) return {};
-      return require(id);
-    };
-    return resolvePrivateDeps;
-  };
-  const PrivatePane = loadModule(path.join(componentsDir, 'CobrowserPrivatePane.jsx'), makeResolver()).default;
-
-  const state = {
-    selected: true,
-    tabs: [{ id: 'p-1', url: 'https://example.invalid', title: 'Private' }],
-    active: 'p-1',
-    permissions: { requests: [], labels: {} },
-  };
-  const element = React.createElement(PrivatePane, {
-    group: { state, command() {}, viewportRef: { current: null } },
-    paneProps: { onClosePane: () => { closeCalls += 1; } },
-  });
+  const Minimize = loadModule(path.join(componentsDir, 'MinimizeWorkspaceButton.jsx')).default;
+  let clicks = 0;
+  const element = Minimize({ onClick: () => { clicks += 1; } });
   const html = renderToStaticMarkup(element);
-  assert(html.includes('cowriter-doc-pane-close'));
-
-  // Verify rendered private close button click handler is a no-op via controlled hook stub
-  const PrivatePaneStubbed = loadModule(path.join(componentsDir, 'CobrowserPrivatePane.jsx'), makeResolver({
-    ...React,
-    __esModule: true,
-    default: React,
-    useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
-    useRef: (init) => ({ current: init }),
-    useLayoutEffect: () => {},
-    useEffect: () => {},
-    useCallback: (fn) => fn,
-  })).default;
-  let closeButtonOnClick = null;
-  function findCloseButton(node) {
-    if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) { node.forEach(findCloseButton); return; }
-    if (node.props?.className === 'cowriter-doc-pane-close') {
-      closeButtonOnClick = node.props.onClick;
-    }
-    if (node.props?.children) findCloseButton(node.props.children);
-  }
-  const tree = PrivatePaneStubbed({
-    group: { state, command() {}, viewportRef: { current: null } },
-    paneProps: { onClosePane: () => { closeCalls += 1; } },
-  });
-  findCloseButton(tree);
-  assert.equal(typeof closeButtonOnClick, 'function');
-  closeButtonOnClick();
-  assert.equal(closeCalls, 0);
+  assert.match(html, /class="cowriter-doc-pane-close"/);
+  assert.match(html, /aria-label="最小化工作区"/);
+  element.props.onClick();
+  assert.equal(clicks, 1);
 });
 
 test('CobrowserPane wires last-tab close on deleteSharedTabs, closeTabs, closeInternalTabById, and keeps closeSharedInstance open', () => {

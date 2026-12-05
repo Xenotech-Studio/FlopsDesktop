@@ -12,6 +12,7 @@ import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
 import { LS_KEYS } from "../lib/localSettings.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
+import { useTrackpadTabSwipe } from "./useTrackpadTabSwipe.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
 import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
@@ -919,6 +920,29 @@ export default function ChatTab({
     globalVoiceAudio.setFocusedConversation(conversationId || "");
   }, [conversationId]);
 
+  const swipeRootRef = useRef(null);
+  useTrackpadTabSwipe(!hidden && !workspaceActive && !overlayActive && !restoreError && !bootRestoring, {
+    read: () => {
+      const root = swipeRootRef.current;
+      if (!root || hasVisibleAriaModal()) return null;
+      return {
+        activeKey: conversationId,
+        items: conversationList.filter(({ id, collapsed }) => !collapsed || id === conversationId)
+          .map(({ id }) => ({ key: id })),
+        regionFor: target => {
+          const region = target?.closest(".chat-body-main");
+          return root.contains(region) && region.closest(".chat-panel-layer.is-active") ? region : null;
+        },
+      };
+    },
+    locate: item => ({
+      element: swipeRootRef.current?.querySelector(
+        `.conversation-tabs [data-tab-id="${CSS.escape(item.key)}"]`,
+      ),
+    }),
+    commit: item => selectConversation(item.key),
+  });
+
   if (restoreError || bootRestoring) {
     return (
       <div className="chat-tab-layout chat-restore-state" style={hidden ? { display: "none" } : undefined}>
@@ -940,6 +964,7 @@ export default function ChatTab({
   // 始终用同一棵布局（chat-tab-layout）；conversationList 为空时仅渲染欢迎槽位（无 conversation bar）
   return (
     <div
+      ref={swipeRootRef}
       className={`chat-tab-layout${activePanelCowriterLayout ? " chat-tab-layout--cowriter" : ""}${overlayActive ? " chat-tab-layout--overlay-active" : ""}`}
       style={hidden ? { display: "none" } : undefined}
     >

@@ -55,16 +55,16 @@ for (const mac of [false, true]) {
       ["+", "", true], ["=", "", true],
     ]) {
       const e = { ...event("Mod+Shift+=", mac), key, code, shiftKey };
-      assert.equal(d.dispatch(e), true, JSON.stringify({ key, code, shiftKey }));
+      assert.equal(d.dispatch(e), !(mac && code === "Equal" && shiftKey), JSON.stringify({ key, code, shiftKey }));
     }
-    assert.equal(hits, 11);
+    assert.equal(hits, mac ? 9 : 11);
     assert.equal(d.dispatch({ ...event("Mod+=", mac), key: "=", code: "Equal" }), true);
     const letters = createDispatcher({ mac, getBinding: () => "Mod+Shift+F" });
     letters.pushScope("chat");
     letters.register("chat.tab.expand", () => hits++);
     for (const key of ["f", "F"])
       assert.equal(letters.dispatch({ ...event("Mod+Shift+F", mac), key, code: "KeyF" }), true);
-    assert.equal(hits, 14);
+    assert.equal(hits, mac ? 12 : 14);
     for (const [key, code, base] of [
       ["_", "Minus", "-"], ["?", "Slash", "/"], [":", "Semicolon", ";"],
       ["{", "BracketLeft", "["], ["!", "Digit1", "1"], [")", "Digit0", "0"],
@@ -83,6 +83,8 @@ test("shortcut labels preserve Shift and use spaces between key names", () => {
 for (const mac of [false, true]) {
   test(`${mac ? "macOS" : "Windows"}: all actions support defaults, rebind, disable and reset`, () => {
     for (const action of actions) {
+      // Workspace presentation shortcuts are handled in conversation capture.
+      if (action.id.startsWith("workspace.presentation.")) continue;
       let overrides = {},
         hits = 0;
       const d = createDispatcher({
@@ -140,6 +142,10 @@ for (const mac of [false, true]) {
     assert.equal(rows[0].collapsed, true);
     assert.equal(d.dispatch(event("Mod+Shift+=", mac, true)), false);
     assert.equal(rows[0].collapsed, true);
+    if (mac) {
+      assert.equal(d.dispatch({ ...event("Mod+Shift+=", mac), code: "Equal", key: "layout-specific" }), false);
+      assert.equal(d.dispatch({ ...event("Mod+Shift+-", mac), code: "Minus", key: "_" }), false);
+    }
     assert.equal(d.dispatch(event("Mod+=", mac)), true);
     d.dispatch(event("Mod+Shift+=", mac));
     d.dispatch(event("Mod+Shift+=", mac));

@@ -58,6 +58,16 @@ export const actions = [
       allowInInput: true,
     }),
   ),
+  action("workspace.presentation.minimize", "最小化协同编辑器", "", "chat", "工作区导航", {
+    macDefaultBinding: "Mod+Shift+=",
+    fixedBinding: true,
+    allowInInput: true,
+  }),
+  action("workspace.presentation.restore", "展开协同编辑器", "", "chat", "工作区导航", {
+    macDefaultBinding: "Mod+Shift+-",
+    fixedBinding: true,
+    allowInInput: true,
+  }),
   ...Array.from({ length: 3 }, (_, i) =>
     action(
       `workspace.tab.select.${i + 1}`,
@@ -98,6 +108,10 @@ export const isMac = () =>
   typeof window !== "undefined" &&
   (window.flopsCore?.platform === "darwin" ||
     /Mac/i.test(globalThis.navigator?.platform || ""));
+// Physical positions reserved for the conversation workspace capture handler.
+export const isMacWorkspaceFoldChord = (e, mac = isMac()) =>
+  mac && !!e?.metaKey && !!e.shiftKey && !e.altKey && !e.ctrlKey &&
+  (e.code === "Equal" || e.code === "Minus");
 export const isCommandBackquotePress = (e, mac = isMac()) =>
   mac && !e?.isComposing && e?.keyCode !== 229 && !e?.repeat &&
   e?.code === "Backquote" && !!e?.metaKey && !e?.ctrlKey && !e?.altKey;
@@ -285,6 +299,12 @@ export function createDispatcher({
         scopes.at(-1) === "recording"
       )
         return false;
+      // The conversation capture handler owns these physical keys. Never fall
+      // back to the unshifted conversation-tab bindings when it has no action.
+      if (isMacWorkspaceFoldChord(e, mac)) {
+        pending = null;
+        return false;
+      }
       const raw = eventBinding(e, mac);
       if (!raw) return false;
       // Fixed workspace aliases belong to the capture handler, even if an old

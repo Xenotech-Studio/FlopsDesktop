@@ -11,19 +11,29 @@ export async function loadConversationHoverTasks(coreApi, conversationId, tasks)
       }
     } catch { /* 离线时保留 inbox 已知信息。 */ }
   }
-  const details = new Map();
+  const detailsByDevice = new Map();
+  const devicesByTaskId = new Map();
   await Promise.all([...deviceIds].map(async (deviceId) => {
     try {
       const result = await coreApi.localExecutorBgTasks({ deviceId, runningOnly: true });
+      const details = new Map();
       for (const task of result?.tasks || []) {
-        if (String(task.conversation_id || "") === String(conversationId)) {
-          details.set(String(task.task_id), task);
-        }
+        if (String(task.conversation_id || "") !== String(conversationId) || !task.task_id) continue;
+        const rawId = String(task.task_id);
+        details.set(rawId, task);
+        const devices = devicesByTaskId.get(rawId) || [];
+        if (!devices.includes(deviceId)) devices.push(deviceId);
+        devicesByTaskId.set(rawId, devices);
       }
+      detailsByDevice.set(deviceId, details);
     } catch { /* 单个执行端不可用不影响其他设备。 */ }
   }));
   return tasks.map((task) => {
-    const detail = details.get(task.id);
+    if (task.kind === "flops_conversation") return task;
+    const rawId = String(task.task_id || task.id);
+    const matches = devicesByTaskId.get(rawId);
+    const deviceId = task.deviceId || (matches?.length === 1 ? matches[0] : "");
+    const detail = detailsByDevice.get(deviceId)?.get(rawId);
     return {
       ...task,
       description: String(detail?.description || "").trim() || task.description,

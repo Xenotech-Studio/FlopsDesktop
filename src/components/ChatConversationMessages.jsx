@@ -2,6 +2,7 @@ import { ToolCallDetailsContext } from "../flops-chat-ui/ToolBlock/toolCallDetai
 import { injectionText, withoutPersistedInjections } from "../utils/injectionIdentity.mjs";
 import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
 import React, { Fragment, memo, useCallback, useMemo } from "react";
+import { ListPlus } from "lucide-react";
 import {
   mergeDocumentBlocks,
   ToolBlockRenderer,
@@ -269,12 +270,14 @@ function ChatConversationMessagesInner({
         );
       }
       if (block.type === "user_injection") {
-        const _uiText = injectionText(block);
-      if (!_uiText) return null;
-      return (
+        const text = injectionText(block);
+        if (!text) return null;
+        return (
           <div key={`${keyPrefix}-userinj-${blockIdx}`} className="user-injection-inline">
-            <span className="user-injection-tag">穿插</span>
-            <span className="user-injection-text">{_uiText}</span>
+            <span className="user-injection-tag" role="img" aria-label="穿插" title="穿插">
+              <ListPlus size={14} aria-hidden="true" />
+            </span>
+            <span className="user-injection-text">{text}</span>
           </div>
         );
       }

@@ -62,7 +62,7 @@ for (const hasZoomMode of [false, true]) {
     const wc = new EventEmitter(), sent = [], modes = [];
     if (hasZoomMode) wc.setZoomMode = mode => modes.push(mode);
     const win = { id: 'tab' };
-    vm.runInNewContext(shortcutBlock, { wc, win,
+    vm.runInNewContext(shortcutBlock, { wc, win, process: { platform: "darwin" },
       presentingConvKeyForWindow: () => 'conv',
       getMainWindow: () => ({ webContents: { send: (channel, payload) => sent.push({ channel, ...payload }) } }),
     });
@@ -76,8 +76,17 @@ for (const hasZoomMode of [false, true]) {
         assert.deepEqual(sent.at(-1), { channel: 'browser:zoom-shortcut', groupKey: 'conv', windowId: 'tab', direction });
       }
     }
+    for (const [code, direction] of [['Equal', 'in'], ['Minus', 'out']]) {
+      let prevented = false;
+      wc.emit('before-input-event', { preventDefault: () => { prevented = true; } },
+        { type: 'keyDown', key: 'layout-specific', code, meta: true });
+      assert.equal(prevented, true);
+      assert.equal(sent.at(-1).direction, direction);
+    }
     const count = sent.length;
     for (const input of [{ type: 'keyUp', key: '+', control: true },
+      { type: 'keyDown', key: '+', code: 'Equal', meta: true, shift: true },
+      { type: 'keyDown', key: 'layout-specific', code: 'Minus', meta: true, shift: true },
       { type: 'keyDown', key: '+' }, { type: 'keyDown', key: 'a', control: true },
       { type: 'keyDown', key: '-', control: true, alt: true }]) {
       wc.emit('before-input-event', { preventDefault: () => assert.fail('unrelated key intercepted') }, input);

@@ -552,25 +552,25 @@ html[data-theme="dark"] .chat-composer-backdrop {
    基础规则(cowriter-desktop.css)用 --color-bg，但暗色下 --color-bg=--dt-raised(#1e1e1e 抬升面)，
    比 chat 区底色亮一档 → 顶部出现可见色带。这里与 .chat-composer-backdrop 同法改用 --dt-bg。 */
 html[data-theme="dark"] .chat-body--cowriter .chat-body-main::before {
-  background: linear-gradient(
+  background: var(--chat-top-fade-background, linear-gradient(
     to bottom,
     var(--dt-bg) 0,
     var(--dt-bg) var(--chat-cowriter-split-top-edge),
     color-mix(in srgb, var(--dt-bg) 55%, transparent)
       calc(var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span) * 0.55),
     transparent calc(var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span))
-  );
+  ));
 }
 
 /* 普通对话顶部渐变：暗色下同样用 --dt-bg 替代 --color-bg(#1e1e1e) */  
 html[data-theme="dark"] .chat-body:not(.chat-body--cowriter) .chat-body-main::before {
-  background: linear-gradient(
+  background: var(--chat-top-fade-background, linear-gradient(
     to bottom,
     var(--dt-bg) 0,
     var(--dt-bg) 30%,
     color-mix(in srgb, var(--dt-bg) 55%, transparent) 55%,
     transparent 100%
-  );
+  ));
 }
 
 /* 浮动大纲表头按钮的 tooltip（core floatingOutline.css 自绘）：默认气泡是近黑 #18181b，

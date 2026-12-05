@@ -35,6 +35,8 @@ body,
   --color-text-subtle: #737373;
   --color-border: #e5e5e5;
   --color-border-strong: #d4d4d4;
+  --conversation-tab-height: 30px;
+  --conversation-tab-font-size: 13px;
 }
 
 body {
@@ -2978,13 +2980,13 @@ button.context-ring-extreme-btn--disabled {
 
 .conversation-tab {
   flex-shrink: 0;
-  height: 30px;
+  height: var(--conversation-tab-height);
   box-sizing: border-box;
   border: none;
   background: #f3f4f6;
   color: #525252;
   border-radius: 8px;
-  font-size: 13px;
+  font-size: var(--conversation-tab-font-size);
   padding: 0 12px;
   display: inline-flex;
   align-items: center;
@@ -7855,13 +7857,11 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   background: color-mix(in srgb, var(--color-text, #171717) 5%, var(--color-bg, #ffffff));
 }
 .user-injection-tag {
+  display: inline-flex;
   flex-shrink: 0;
-  font-size: 11px;
-  font-weight: 600;
-  color: #fff;
-  background: color-mix(in srgb, var(--color-text, #171717) 70%, transparent);
-  border-radius: 4px;
-  padding: 1px 6px;
+  align-self: flex-start;
+  margin-top: 1px;
+  color: var(--color-text-muted);
 }
 .user-injection-text {
   flex: 1 1 auto;

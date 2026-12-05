@@ -1,3 +1,4 @@
+import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import { useDeletedTreeTabs } from "./useDeletedTreeTabs.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -374,7 +375,7 @@ function CowriterConnectedDocSession({
   onCowriterOpenDoc = null,
   chromeTextPreset,
   /** 当前打开文档总数（用于 header 视图切换 tab 的 HTML top padding：单文档更矮、多文档更高） */
-  openDocCount = 1,
+  hasDocTabs = false,
   paperViewModeTogglePlacement = 'bottom',
   paperHeaderSlotId = 'flowdoc-paper-header-slot',
   /** 登录用户系统的用户 id，与 WebSocket access_token 一致（不再使用临时 u_*） */
@@ -1322,7 +1323,7 @@ function CowriterConnectedDocSession({
             flowdocSubdocMenuOpenId={subdocTabMenuOpenId}
             flowdocSetSubdocMenuId={setSubdocTabMenuOpenId}
             imagePreviewTopOffset={PAPER_IMAGE_PREVIEW_TOP_OFFSET}
-            htmlTopPadding={hidden || paperViewModeTogglePlacement !== 'header' ? 0 : openDocCount > 1 ? 108 : 52}
+            htmlTopPadding={hidden || paperViewModeTogglePlacement !== 'header' ? 0 : hasDocTabs ? 108 : 52}
             onBilingualModeChange={(wide) => onDocWideChange?.(id, wide)}
           />
         </div>
@@ -1614,6 +1615,7 @@ export default function CowriterDocPane({
   autoRevealInTree = true,
   onToggleAutoRevealInTree = null,
   onClosePane,
+  onMinimizePane,
   /** 顶栏关闭钮的文案（对话左栏是「收起文档面板」，Docs 独立页是「关闭当前文档」） */
   closePaneLabel = '收起文档面板（恢复单列聊天）',
   /** 只有一篇文档时，顶栏左侧显示文档名（Docs 独立页的扁平顶栏用；对话左栏保持原来的留空） */
@@ -1651,6 +1653,7 @@ export default function CowriterDocPane({
   onTreeResizeStart = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
+  const hasDocTabs = ids.length > 1 || (ids.length === 1 && Boolean(onMinimizePane));
   useDeletedTreeTabs(ids, onCloseDoc);
   // 文档 session 挂载池：挂载过就一直挂着（再切回即时、不重拉 snapshot、Yjs 连接不断）。
   // 原先是懒挂载（只有活动 + 被切到过的才挂），于是后台 tab 要等切过去才拉数据；现在改为
@@ -1901,7 +1904,7 @@ export default function CowriterDocPane({
    * 监听 tab 横向滚动 / 窗口尺寸 / active 切换；以 CSS 变量下发，CSS 负责定位与过渡。
    */
   useLayoutEffect(() => {
-    if (!tabsCollapsed || ids.length <= 1) {
+    if (!tabsCollapsed || !hasDocTabs) {
       setPaperHeaderLeftPx(null);
       return undefined;
     }
@@ -1946,7 +1949,7 @@ export default function CowriterDocPane({
       window.removeEventListener('resize', schedule);
       ro?.disconnect();
     };
-  }, [tabsCollapsed, activeDocId, ids, tabsScrollOverflowing]);
+  }, [tabsCollapsed, activeDocId, hasDocTabs, tabsScrollOverflowing]);
 
   useEscClaim(!!textPresetMenuPos);
   useEffect(() => {
@@ -2543,14 +2546,14 @@ export default function CowriterDocPane({
           switcher={leadSwitcher}
         />
       ) : null}
-      {showSingleDocTitle && ids.length === 1 ? (
+      {showSingleDocTitle && ids.length === 1 && !hasDocTabs ? (
         <CowriterDocPaneTitle
           docId={ids[0]}
           conversationId={conversationId}
           labelOverride={tabTitleOverrides[ids[0]]}
         />
       ) : null}
-      {ids.length > 1
+      {hasDocTabs
         ? ids.map((docId) => (
             <CowriterDocTabSegment
               key={docId}
@@ -2624,7 +2627,7 @@ export default function CowriterDocPane({
       <div className="cowriter-doc-floating-bar">
         <div
           className={`cowriter-doc-paper-header-center${
-            ids.length > 1 ? ' cowriter-doc-paper-header-center--with-tabs' : ''
+            hasDocTabs ? ' cowriter-doc-paper-header-center--with-tabs' : ''
           }`}
           aria-hidden="true"
         >
@@ -2655,15 +2658,17 @@ export default function CowriterDocPane({
           >
             <MoreHorizontal size={16} strokeWidth={2} aria-hidden />
           </button>
-          <button
-            type="button"
-            className="cowriter-doc-pane-close"
-            onClick={onClosePane}
-            title={closePaneLabel}
-            aria-label={closePaneLabel}
-          >
-            <X size={16} strokeWidth={2} aria-hidden />
-          </button>
+          {onMinimizePane ? <MinimizeWorkspaceButton onClick={onMinimizePane} /> : (
+            <button
+              type="button"
+              className="cowriter-doc-pane-close"
+              onClick={onClosePane}
+              title={closePaneLabel}
+              aria-label={closePaneLabel}
+            >
+              <X size={16} strokeWidth={2} aria-hidden />
+            </button>
+          )}
         </div>
       </div>
       <div className="cowriter-doc-pane-stack" ref={docStackRef} onContextMenu={handleDocStackContextMenu}>
@@ -2702,7 +2707,7 @@ export default function CowriterDocPane({
             onConsumedPendingSubdocTab={handleConsumePendingSubdocTab}
             onCowriterOpenDoc={onOpenDoc}
             chromeTextPreset={chromeTextPreset}
-            openDocCount={ids.length}
+            hasDocTabs={hasDocTabs}
             paperViewModeTogglePlacement={paperViewModeTogglePlacement}
             paperHeaderSlotId={cowriterPaperHeaderSlotId}
             localDraftMarkdown={localDraftMarkdownByDocId[docId] ?? ''}

@@ -1,3 +1,6 @@
+import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
+import { useWorkspaceTrackpadTabSwipe } from "./useWorkspaceTrackpadTabSwipe.js";
+import { useStatusCapsuleMotion, WorkspaceStatusCapsule } from "./ConversationStatusCapsules.jsx";
 import { normalizeCocoderLayout } from "../cocoder-ui-core/lib/cocoderIdentity.js";
 import { mergeDocumentBlocks } from "../utils/mergeCallDocumentBlocks.js";
 import { injectionBlocks, reconcileInjections, upsertTriggerTaskEventMessage } from "../utils/injectionIdentity.mjs";
@@ -49,7 +52,7 @@ import {
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import ProtectedReplyThread from "./ProtectedReplyThread.jsx";
-import ReplyRecommendations from "./ReplyRecommendations.jsx";
+import ReplyRecommendations, { CapsuleScrollOverflow } from "./ReplyRecommendations.jsx";
 import { loadReplyRecommendations } from "../lib/loadReplyRecommendations.js";
 import { useReplyRecommendations } from "../lib/useReplyRecommendations.js";
 import {
@@ -225,7 +228,7 @@ import {
 import { mountWorkspaceTabBadges } from "../utils/workspaceTabBadges.js";
 import { hasVisibleAriaModal } from "../lib/escClaimRegistry.js";
 import { isMac } from "../../main/shortcuts.mjs";
-import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseMacModeStepKey, parseNavDigit } from "../utils/navModifiers.js";
+import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseMacModeStepKey, parseMacWorkspaceFoldKey, parseNavDigit } from "../utils/navModifiers.js";
 import { composerInterjectionKeyAction } from "../utils/composerInterjectionShortcut.mjs";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
@@ -2032,6 +2035,23 @@ function ChatConversationPanel({
    * 三个 mode 的「打开项」是完全独立的平行 state：切换只翻本值（哪个左区可见），
    * 不动其它 mode 的打开项；回切即恢复。跨 mode 切换会整列卸载（非隐藏）。 */
   const [chatLayoutMode, setChatLayoutMode] = useState("default");
+  const workspaceMinimizedKey = panelId ? `flops.workspaceMinimized.${panelId}` : "";
+  const [workspacePresentation, setWorkspacePresentation] = useState(null);
+  const currentWorkspacePresentation = workspacePresentation?.key === workspaceMinimizedKey
+    ? workspacePresentation : null;
+  const storedWorkspaceMinimized = workspaceMinimizedKey ? lsGet(workspaceMinimizedKey) : null;
+  const workspaceMinimized = currentWorkspacePresentation?.minimized ?? Boolean(storedWorkspaceMinimized);
+  const foldedWorkspaceMode = currentWorkspacePresentation?.retainedMode || storedWorkspaceMinimized;
+  const setWorkspaceMinimized = useCallback((minimized, retainedMode = null) => {
+    if (workspaceMinimizedKey) lsSet(workspaceMinimizedKey, minimized ? retainedMode || "1" : null);
+    setWorkspacePresentation({ key: workspaceMinimizedKey, minimized, retainedMode });
+  }, [workspaceMinimizedKey]);
+  const minimizeWorkspace = useCallback(() => {
+    setWorkspaceMinimized(true, chatLayoutMode);
+  }, [setWorkspaceMinimized, chatLayoutMode]);
+  const [statusCapsuleTarget, setStatusCapsuleTarget] = useState(null);
+  useStatusCapsuleMotion(statusCapsuleTarget?.parentElement);
+
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
   const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
   /** Cowriter 预览 tab（VS Code 风格，对标 cocoderPreviewFileKey）：文档树单击临时打开的文档 id
@@ -2227,7 +2247,7 @@ function ChatConversationPanel({
     entry.resolve(!!success);
   }, []);
   const onFocusCoplannerTask = useCallback(
-    (taskId, projectId) => {
+    (taskId, projectId, { background = false } = {}) => {
       const tid = taskId != null ? String(taskId).trim() : "";
       if (!tid) return Promise.resolve(true); // 无 id 不算失败，别误弹 toast
       const pid = projectId != null ? String(projectId).trim() : "";
@@ -2235,6 +2255,11 @@ function ChatConversationPanel({
       // （disableLeftPane 下它也铺不开），失败提示同样由宿主在图上飘。
       if (typeof onHostFocusTask === "function") {
         return Promise.resolve(onHostFocusTask(tid, pid || null)).catch(() => true);
+      }
+      if (background) {
+        if (chatLayoutModeRef.current === "default") setWorkspaceMinimized(true);
+      } else {
+        setWorkspaceMinimized(false);
       }
       setChatLayoutMode("coplanner");
       if (pid) openCoplannerProject(pid);
@@ -2257,7 +2282,7 @@ function ChatConversationPanel({
         map.set(tid, { resolve, timer });
       });
     },
-    [openCoplannerProject, onHostFocusTask],
+    [openCoplannerProject, onHostFocusTask, setWorkspaceMinimized],
   );
   // ── Coplanner 任务卡「完成即自动聚焦」——对话级读/未读消费模型 ──
   const committedLatestTaskJump = useMemo(() => {
@@ -2280,7 +2305,7 @@ function ChatConversationPanel({
     if (!latest || !latest.toolCallId) return;
     if (latest.toolCallId === readCoplannerFocusWatermark(panelId)) return;
     writeCoplannerFocusWatermark(panelId, latest.toolCallId);
-    onFocusCoplannerTask(latest.taskId, latest.projectId);
+    onFocusCoplannerTask(latest.taskId, latest.projectId, { background: true });
   }, [panelId, liveLatestTaskJump, committedLatestTaskJump, onFocusCoplannerTask]);
   /** Cocoder 多根工作区状态。cocoderOpenProjectIds 复用 coplanner 同款桶（cowriter_layout）：
    *  含一个 "cocoder" 哨兵（保持 mode 可见/可回）+ 若干根 id（`${deviceId}:${absPath}`）。 */
@@ -2583,9 +2608,12 @@ function ChatConversationPanel({
       });
       setCocoderActiveProjectId(id);
       setCocoderAddOpen(false);
-      if (activate) setChatLayoutMode("cocoder");
+      if (activate) {
+        setWorkspaceMinimized(false);
+        setChatLayoutMode("cocoder");
+      }
     },
-    [persistCocoderLayout],
+    [persistCocoderLayout, setWorkspaceMinimized],
   );
   /** CocoderPane 惰性 list 补齐某执行端工作区根后登记回中心 map（刷新/旧根无 wsRoot 时）。 */
   const registerCocoderWorkspaceRoot = useCallback((deviceId, wsRoot) => {
@@ -3790,6 +3818,7 @@ function ChatConversationPanel({
     }
     if (!latest) return;
     const label = (latest.title && latest.title.trim()) || "新建文档…";
+    if (chatLayoutModeRef.current === "default") setWorkspaceMinimized(true);
     setChatLayoutMode("cowriter");
     setCowriterOpenDocIds((prev) => (prev.includes(latest.pendingId) ? prev : [...prev, latest.pendingId]));
     setCowriterActiveDocId(latest.pendingId);
@@ -3799,7 +3828,7 @@ function ChatConversationPanel({
     setCowriterDraftTabTitleByDocId((prev) =>
       prev[latest.pendingId] === label ? prev : { ...prev, [latest.pendingId]: label },
     );
-  }, [currentAssistantBlocks, panelId, conversationDeleted]);
+  }, [currentAssistantBlocks, panelId, conversationDeleted, setWorkspaceMinimized]);
 
   useEffect(() => {
     if (
@@ -3850,6 +3879,7 @@ function ChatConversationPanel({
         if (cowriterActiveDocIdRef.current !== activeAtStart) return;
         const d = String(anchorDocId || "").trim() || d0;
         const api = typeof window !== "undefined" ? window.flopsCore : null;
+        setWorkspaceMinimized(false);
         setChatLayoutMode("cowriter");
         setCowriterOpenDocIds((prev) => {
           const withoutSubTab = d0 !== d ? prev.filter((x) => String(x) !== d0) : prev;
@@ -3920,7 +3950,7 @@ function ChatConversationPanel({
         }
       })();
     },
-    [getAuthHeaders, getServerBaseUrl, panelId],
+    [setWorkspaceMinimized, getAuthHeaders, getServerBaseUrl, panelId],
   );
 
   const cowriterFlowdocTxBase = useMemo(() => {
@@ -3943,7 +3973,7 @@ function ChatConversationPanel({
         setChatLayoutMode(pickFallbackLayoutMode("cowriter"));
         setCowriterActiveDocId(null);
         if (cid && api && typeof api.patchCowriterLayout === "function") {
-          void patchLayoutTracked({ conversation_id: cid, layout_mode: "default" });
+          void patchLayoutTracked({ conversation_id: cid, layout_mode: "cowriter", doc_ids: [] });
         }
       } else {
         setCowriterActiveDocId((cur) => {
@@ -3970,16 +4000,6 @@ function ChatConversationPanel({
       return next;
     });
   }, [panelId, pickFallbackLayoutMode]);
-
-  /** Cowriter pane 右上角 X：只关当前 active 文档（复用 removeCowriterDoc 的出队 + persist 逻辑）。
-   *  还有其它文档 → 切到列表首个；关的是最后一个 → removeCowriterDoc 内部退出 cowriter 模式并落库
-   *  layout_mode=default（仅清 cowriter slot，不动 coplanner/cocoder）。 */
-  const closeCowriterActiveDoc = useCallback(() => {
-    const active =
-      String(cowriterActiveDocId || "").trim() ||
-      (cowriterOpenDocIds[0] ? String(cowriterOpenDocIds[0]) : "");
-    if (active) removeCowriterDoc(active);
-  }, [cowriterActiveDocId, cowriterOpenDocIds, removeCowriterDoc]);
 
   /** tab 切换当前文档：本地立即切换，同时把 active_doc_id 落库（刷新后回填不丢）。 */
   const onSelectCowriterDocTab = useCallback(
@@ -4304,12 +4324,13 @@ function ChatConversationPanel({
   const handleOpenCobrowserFromComposer = useCallback(() => {
     const cid = String(panelId || "").trim();
     const api = typeof window !== "undefined" ? window.flopsCore : null;
+    setWorkspaceMinimized(false);
     setCobrowserOpen(true);
     setChatLayoutMode("cobrowser");
     if (cid && api && typeof api.patchCowriterLayout === "function") {
       void patchLayoutTracked({ conversation_id: cid, layout_mode: "cobrowser", mode_only: true });
     }
-  }, [panelId]);
+  }, [panelId, setWorkspaceMinimized]);
 
   /** 聊天里点普通 http(s) 链接 → 在**本对话**的内建浏览器里开（主进程接住 window.open 后经
    *  externalUrlRouter 交到这里；见 main/externalUrlGuard.js）。
@@ -4365,9 +4386,10 @@ function ChatConversationPanel({
         return false;
       }
       if (chatLayoutModeRef.current !== "cobrowser") handleOpenCobrowserFromComposer();
+      else setWorkspaceMinimized(false);
       return true;
     },
-    [panelId, session, disableLeftPane, handleOpenCobrowserFromComposer],
+    [panelId, session, disableLeftPane, handleOpenCobrowserFromComposer, setWorkspaceMinimized],
   );
   // 只有活跃的那个面板接外链（其它面板 display:none 藏着，链接不可能从它们点出来）
   useEffect(() => {
@@ -4919,19 +4941,6 @@ function ChatConversationPanel({
     [exitCoplannerMode, persistActiveCoplannerProject, persistLeftPaneMultiProject],
   );
 
-  /** Coplanner pane 右上角 X：只关当前 active 项目（复用 closeCoplannerProject 的出队 + persist）。
-   *  还有其它项目 → 切到首个剩余；关的是最后一个 → 退出 coplanner 模式。 */
-  const closeCoplannerActiveProject = useCallback(() => {
-    const active =
-      String(coplannerActiveProjectId || "").trim() ||
-      (coplannerOpenProjectIds[0] ? String(coplannerOpenProjectIds[0]) : "");
-    if (active) {
-      closeCoplannerProject(active);
-      return;
-    }
-    exitCoplannerMode();
-  }, [coplannerActiveProjectId, coplannerOpenProjectIds, closeCoplannerProject, exitCoplannerMode]);
-
   /** tab 右键「关闭其他」：一次 setState 收剩 keepId，对标 closeOtherCowriterDocs。 */
   const closeOtherCoplannerProjects = useCallback(
     (keepId) => {
@@ -4958,6 +4967,7 @@ function ChatConversationPanel({
         return;
       }
       if (next !== "cowriter" && next !== "coplanner" && next !== "cocoder" && next !== "cobrowser") return;
+      setWorkspaceMinimized(false);
       setChatLayoutMode((prev) => (prev === next ? prev : next));
       const cid = String(panelId || "").trim();
       const api = typeof window !== "undefined" ? window.flopsCore : null;
@@ -4966,7 +4976,7 @@ function ChatConversationPanel({
         void patchLayoutTracked({ conversation_id: cid, layout_mode: next, mode_only: true });
       }
     },
-    [exitLeftPaneLayout, panelId],
+    [exitLeftPaneLayout, panelId, setWorkspaceMinimized],
   );
 
   // ── ⌘⇧← / ⌘⇧→：把四个 coxx 模式当作一个整体列表来走 ──────────────────────────
@@ -5016,6 +5026,7 @@ function ChatConversationPanel({
   const focusWorkspaceFlatTab = useCallback(
     (tab) => {
       if (!tab) return;
+      setWorkspaceMinimized(false);
       pendingWorkspaceBrowserTabRef.current = null;
       if (tab.mode !== chatLayoutModeRef.current) {
         if (tab.mode === "cobrowser" && !tab.placeholder) pendingWorkspaceBrowserTabRef.current = tab.id;
@@ -5033,7 +5044,7 @@ function ChatConversationPanel({
         if (typeof sel === "function") sel(tab.id);
       }
     },
-    [switchLeftPaneMode, openCoplannerProject, onSelectCowriterDocTab, selectCocoderFile],
+    [setWorkspaceMinimized, switchLeftPaneMode, openCoplannerProject, onSelectCowriterDocTab, selectCocoderFile],
   );
 
   /** 走一步。抽出来是因为有两个入口：本地 window keydown，以及焦点在内嵌浏览器网页里时
@@ -6279,10 +6290,11 @@ function ChatConversationPanel({
     (projectId) => {
       const pid = String(projectId || "").trim();
       if (!pid) return;
+      setWorkspaceMinimized(false);
       setChatLayoutMode("coplanner");
       openCoplannerProject(pid);
     },
-    [openCoplannerProject],
+    [openCoplannerProject, setWorkspaceMinimized],
   );
 
   /**
@@ -9022,23 +9034,48 @@ function ChatConversationPanel({
     String(session?.server_base_url || "").trim().length > 0;
 
   const cowriterVisible =
-    chatLayoutMode === "cowriter" &&
+    !workspaceMinimized && chatLayoutMode === "cowriter" &&
     cowriterOpenDocIds.length > 0 &&
     !conversationDeleted &&
     hasPaneSession;
 
   // Coplanner/Cocoder 目前为占位：mode 命中即可见（不像 cowriter 需要打开文档才铺开）
   const coplannerVisible =
-    chatLayoutMode === "coplanner" && !conversationDeleted && hasPaneSession;
+    !workspaceMinimized && chatLayoutMode === "coplanner" && !conversationDeleted && hasPaneSession;
   // cocoder 不再空占位：必须有真实根目录才可见（进入时先弹添加弹窗，加了根才显示分栏）。
   const cocoderVisible =
-    chatLayoutMode === "cocoder" && !conversationDeleted && hasPaneSession && cocoderRoots.length > 0;
+    !workspaceMinimized && chatLayoutMode === "cocoder" && !conversationDeleted && hasPaneSession && cocoderRoots.length > 0;
   // cobrowser：mode 命中即可见（标签由主进程分组，不需前端“打开项”前置）。
   const cobrowserVisible =
-    chatLayoutMode === "cobrowser" && !conversationDeleted && hasPaneSession;
+    !workspaceMinimized && chatLayoutMode === "cobrowser" && !conversationDeleted && hasPaneSession;
 
   // 多态互斥：任一 mode 命中即左侧分栏可见（几何数学对各态通用，仅内容组件不同）
+  // Keep the folded editor mounted to preserve its in-memory content and viewport.
+  const retainedWorkspace = workspaceMinimized && hasPaneSession && !conversationDeleted
+    && activeLeftPaneModes.includes(currentWorkspacePresentation?.retainedMode)
+    ? currentWorkspacePresentation.retainedMode : null;
   const leftPaneVisible = cowriterVisible || coplannerVisible || cocoderVisible || cobrowserVisible;
+  const preferredWorkspaceMode = activeLeftPaneModes.includes(foldedWorkspaceMode) ? foldedWorkspaceMode : chatLayoutMode;
+  const workspaceRestoreMode = activeLeftPaneModes.includes(preferredWorkspaceMode)
+    ? preferredWorkspaceMode : activeLeftPaneModes[0];
+
+  useEffect(() => {
+    if (!isActive || disableLeftPane || (!leftPaneVisible && !workspaceMinimized)) return undefined;
+    const onWorkspaceFoldKey = (event) => {
+      if (event.defaultPrevented || event.repeat) return;
+      const action = parseMacWorkspaceFoldKey(event);
+      if (!action || hasVisibleAriaModal() || chatBodyRef.current?.closest("[inert]")) return;
+      if (action === "minimize" && leftPaneVisible) minimizeWorkspace();
+      else if (action === "restore" && workspaceMinimized && hasPaneSession && !conversationDeleted && workspaceRestoreMode) {
+        switchLeftPaneMode(workspaceRestoreMode);
+      } else return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    window.addEventListener("keydown", onWorkspaceFoldKey, true);
+    return () => window.removeEventListener("keydown", onWorkspaceFoldKey, true);
+  }, [isActive, disableLeftPane, leftPaneVisible, workspaceMinimized, minimizeWorkspace,
+    hasPaneSession, conversationDeleted, workspaceRestoreMode, switchLeftPaneMode]);
 
   // 双语阅读放宽：仅在真实 cowriter 的 paper 文档区生效（切到非 paper 时即便标记残留也不放宽）
   const cowriterPaneWideActive = cowriterVisible && cowriterDocWide && cowriterDocKind === "paper";
@@ -9087,11 +9124,39 @@ function ChatConversationPanel({
     );
   }, [initialCowriterLayout]);
   const bootDocSkeletonVisible =
-    bootLoading && bootCowriterHint && !conversationDeleted && !leftPaneVisible && !disableLeftPane;
+    !workspaceMinimized && bootLoading && bootCowriterHint && !conversationDeleted && !leftPaneVisible && !disableLeftPane;
   // boot 文档骨架与真实 cowriter 共用同一套布局数学（文档区宽/正文宽/wide-tree 判定/外置目录 padding），
   // 这样骨架阶段就按实时测量算出真实分栏尺寸（含侧栏），水合成真实文档区时尺寸不跳。
   // 三态泛化：任一左侧工作区可见（或 boot 骨架）都激活同一套分栏几何。
   const leftPaneLayoutActive = leftPaneVisible || bootDocSkeletonVisible || cocoderVisible;
+
+  useWorkspaceTrackpadTabSwipe(
+    isActive && leftPaneVisible,
+    chatBodyRef,
+    readWorkspaceFlatState,
+    focusWorkspaceFlatTab,
+  );
+
+  useLayoutEffect(() => {
+    const main = chatBodyMainRef.current;
+    const content = chatContentRef.current;
+    const row = statusCapsuleTarget?.parentElement?.parentElement;
+    if (!isActive || !main || !content || !row) return undefined;
+
+    const alignCapsuleRow = () => {
+      const column = main.getBoundingClientRect();
+      const messages = content.getBoundingClientRect();
+      if (!column.width || !messages.width) return;
+      row.style.setProperty("--status-content-left", `${messages.left - column.left}px`);
+      row.style.setProperty("--status-content-right", `${column.right - messages.right}px`);
+    };
+
+    alignCapsuleRow();
+    const observer = new ResizeObserver(alignCapsuleRow);
+    observer.observe(main);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [isActive, leftPaneLayoutActive, panelId, statusCapsuleTarget]);
 
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!leftPaneLayoutActive) return cowriterPaneWidth;
@@ -9643,8 +9708,9 @@ function ChatConversationPanel({
           scrollHeight: h,
           clientHeight: el.clientHeight,
           now: Date.now(),
+          // Streaming alone is not a scroll operation. Its follow/snap paths
+          // mark their own programmatic scrolls, which a fresh gesture can interrupt.
           suppressed: Boolean(
-            loadingRef.current ||
             bootLoadingRef.current ||
             loadingOlderRef.current ||
             olderScrollRestoreRef.current ||
@@ -10115,7 +10181,7 @@ function ChatConversationPanel({
           <ChatSkeleton variant="doc" />
         </div>
       ) : null}
-      {cowriterVisible ? (
+      {cowriterVisible || retainedWorkspace === "cowriter" ? (
         <div
           className={`cowriter-doc-pane-shell${
             cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
@@ -10123,7 +10189,7 @@ function ChatConversationPanel({
           data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
           data-cowriter-doc-kind={cowriterDocKind}
           data-cowriter-doc-wide={cowriterPaneWideActive ? "1" : undefined}
-          style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
+          style={{ display: cowriterVisible ? undefined : "none", width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CowriterDocPane
             openDocIds={cowriterOpenDocIds}
@@ -10158,7 +10224,7 @@ function ChatConversationPanel({
             onTreeRevealed={clearCowriterTreeReveal}
             autoRevealInTree={cowriterAutoRevealInTree}
             onToggleAutoRevealInTree={toggleCowriterAutoRevealInTree}
-            onClosePane={closeCowriterActiveDoc}
+            onMinimizePane={minimizeWorkspace}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
             activeLayoutModes={activeLeftPaneModes}
@@ -10180,7 +10246,7 @@ function ChatConversationPanel({
               handlePickFlowDocRef({ docId, title: opts?.label || "" })
             }
             onDocWideChange={setCowriterDocWide}
-            paneActive={isActive}
+            paneActive={isActive && cowriterVisible}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
@@ -10194,7 +10260,7 @@ function ChatConversationPanel({
       ) : null}
       {/* Coplanner / Cocoder：与 Cowriter 共用同一分栏外壳（宽度 + resize handle）；
           跨 mode 切换是整列卸载（三个块条件互斥），非隐藏，切回由各自 state 恢复。 */}
-      {coplannerVisible ? (
+      {coplannerVisible || retainedWorkspace === "coplanner" ? (
         <div
           className={`cowriter-doc-pane-shell${
             cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
@@ -10205,13 +10271,14 @@ function ChatConversationPanel({
           // 里 [data-cowriter-doc-kind="flowbase"] 的 max-width:none，宽度本身由内联 style 决定。
           data-cowriter-doc-kind="flowbase"
           data-cowriter-width-bucket="xwide"
-          style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
+          style={{ display: coplannerVisible ? undefined : "none", width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CoplannerPane
             isActive={isActive}
+            paneVisible={coplannerVisible}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
-            onClosePane={closeCoplannerActiveProject}
+            onMinimizePane={minimizeWorkspace}
             openProjectIds={coplannerOpenProjectIds}
             activeProjectId={coplannerActiveProjectId}
             userId={session?.user_id ? String(session.user_id) : ""}
@@ -10248,7 +10315,7 @@ function ChatConversationPanel({
         onClose={closeCoplannerCreateProject}
         onCreated={handleCoplannerProjectCreated}
       />
-      {cocoderVisible ? (
+      {cocoderVisible || retainedWorkspace === "cocoder" ? (
         <div
           className={`cowriter-doc-pane-shell${
             cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
@@ -10258,13 +10325,12 @@ function ChatConversationPanel({
           // git tab 并入宽版：与 coplanner(flowbase) 同口径解除 max-width 上限（见 cowriter-desktop.css
           // [data-cowriter-doc-kind="flowbase"] max-width:none）。文件 tab 走窄版，保留默认 preset 上限。
           data-cowriter-doc-kind={leftPaneWidthKind === "flowbase" ? "flowbase" : undefined}
-          style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
+          style={{ display: cocoderVisible ? undefined : "none", width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <MemoCocoderPane
-            paneActive={isActive}
+            paneActive={isActive && cocoderVisible}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
-            onClosePane={closeCocoderMode}
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
             LeadControls={leftPaneLeadSwitcher === "capsule" ? LeftPaneLeadControlsCapsule : LeftPaneLeadControls}
@@ -10292,7 +10358,12 @@ function ChatConversationPanel({
             onReorderFiles={reorderCocoderFiles}
             onRemoveRoot={removeCocoderRoot}
             onOpenPortForward={openCocoderPortForward}
-            endControls={cocoderPortIndicator}
+            endControls={(
+              <div className="cowriter-doc-close-slot">
+                {cocoderPortIndicator}
+                <MinimizeWorkspaceButton onClick={minimizeWorkspace} />
+              </div>
+            )}
             onInsertSelectionRef={insertCocoderSelectionRef}
             mdDefaultView={cocoderMdDefaultView}
             onMdViewModeChange={handleCocoderMdViewModeChange}
@@ -10328,7 +10399,7 @@ function ChatConversationPanel({
             terminalCreatableIds={cocoderTermCreatableRef.current}
             expandedKeys={cocoderExpandedKeys}
             onExpandedChange={handleCocoderExpandedChange}
-            paneActive={isActive}
+            paneActive={isActive && cocoderVisible}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
@@ -10340,7 +10411,7 @@ function ChatConversationPanel({
           />
         </div>
       ) : null}
-      {cobrowserVisible ? (
+      {cobrowserVisible || retainedWorkspace === "cobrowser" ? (
         <div
           className={`cowriter-doc-pane-shell${
             cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
@@ -10351,17 +10422,18 @@ function ChatConversationPanel({
           // 里 [data-cowriter-doc-kind="flowbase"] 的 max-width:none，宽度本身由内联 style 决定。
           data-cowriter-doc-kind="flowbase"
           data-cowriter-width-bucket="xwide"
-          style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
+          style={{ display: cobrowserVisible ? undefined : "none", width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CobrowserPane
             conversationId={panelId}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
             onClosePane={closeCobrowserMode}
+            onMinimizePane={minimizeWorkspace}
             hideModeSwitcher={false}
             activeLayoutModes={activeLeftPaneModes}
             leadSwitcher={leftPaneLeadSwitcher}
-            paneActive={isActive}
+            paneActive={isActive && cobrowserVisible}
             onInsertRef={insertReadyRef}
             onInsertExternalReference={insertExternalReference}
             reflowSignal={cowriterPaneEffectiveWidthPx}
@@ -10492,6 +10564,26 @@ function ChatConversationPanel({
             {cocoderRefToast}
           </div>
         ) : null}
+      <div
+        className="conversation-status-capsules"
+        role="group"
+        aria-label="对话状态快捷入口"
+        data-workspace-expanded={leftPaneLayoutActive}
+        data-scroll-hidden={recommendationsScrollCollapsed}
+        inert={recommendationsScrollCollapsed || undefined}
+      >
+        <div className="conversation-status-capsule-track">
+          {workspaceMinimized && hasPaneSession && !conversationDeleted ? (
+            <WorkspaceStatusCapsule
+              modes={activeLeftPaneModes}
+              restoreMode={workspaceRestoreMode}
+              onRestore={switchLeftPaneMode}
+            />
+          ) : null}
+          <div className="conversation-status-tasks" ref={setStatusCapsuleTarget} />
+        </div>
+        <CapsuleScrollOverflow />
+      </div>
       <div className="chat-body-main__stack" ref={composerStackRef}>
       <div
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
@@ -10782,6 +10874,9 @@ function ChatConversationPanel({
                         active={isActive}
                         conversationId={panelId}
                         runningTasks={panelRunningTasksById?.[panelId]}
+                        statusCapsuleTarget={isActive && !conversationDeleted ? statusCapsuleTarget : null}
+                        statusCapsulesVisible={!recommendationsScrollCollapsed}
+                        onOpenSubagentView={handleOpenSubagentView}
                         runtimeUp={runtimeUp}
                         localDeviceId={localDeviceId || session?.device_id || ""}
                         onRefreshRuntimeInfo={onRefreshRuntimeInfo}

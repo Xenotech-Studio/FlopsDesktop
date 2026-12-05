@@ -1,3 +1,5 @@
+import { isMacWorkspaceFoldChord } from "../../main/shortcuts.mjs";
+
 /**
  * 两层导航快捷键的修饰键判据 —— **对话层**与**工作区层**。
  *
@@ -25,7 +27,7 @@
  * bridge/cobrowserWebApiPreload.js 的网页捕获监听有镜像判据（沙箱 preload 无法 import ESM）。
  * 改判据时两处一起改；tests/workspace-mode-navigation.test.mjs 校验全矩阵。
  *
- * 本文件零依赖、纯函数，可直接 node --test。
+ * 这些判据均可直接用 node --test 验证。
  */
 
 function detectIsMac() {
@@ -115,4 +117,10 @@ export function parseNavDigit(e) {
   if (m) return Number(m[1]);
   const k = String(e.key || "");
   return /^[1-9]$/.test(k) ? Number(k) : null;
+}
+
+// Workspace folding uses the physical positions, independent of the layout.
+export function parseMacWorkspaceFoldKey(e, opts) {
+  if (!isMacWorkspaceFoldChord(e, resolveIsMac(opts)) || e.isComposing || e.keyCode === 229 || e.key === "Dead") return null;
+  return e.code === "Equal" ? "minimize" : "restore";
 }

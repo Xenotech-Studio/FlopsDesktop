@@ -5876,8 +5876,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("zoom-changed", (_event, direction) => zoomShortcut(direction));
   wc.on("before-input-event", (event, input) => {
     if (input.type !== "keyDown" || !(input.control || input.meta) || input.alt) return;
-    const direction = input.key === "0" ? "reset"
-      : ["+", "="].includes(input.key) ? "in" : input.key === "-" ? "out" : null;
+    const macCommand = process.platform === "darwin" && input.meta && !input.control;
+    const physicalZoom = input.code === "Equal" ? "in" : input.code === "Minus" ? "out" : null;
+    // The shifted physical keys belong to the DOM bridge, where IME state is available.
+    if (macCommand && input.shift && physicalZoom) return;
+    const direction = (macCommand && !input.shift && physicalZoom) ||
+      (input.key === "0" ? "reset" : ["+", "="].includes(input.key) ? "in" : input.key === "-" ? "out" : null);
     if (!direction) return;
     event.preventDefault();
     zoomShortcut(direction);

@@ -1,3 +1,4 @@
+import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X, XCircle, Settings, Folder, ExternalLink, Quote } from "lucide-react";
@@ -120,7 +121,7 @@ export default function CoplannerPane({
   coreApi = typeof window !== "undefined" ? window.flopsCore : null,
   layoutMode,
   onSelectLayoutMode,
-  onClosePane,
+  onMinimizePane,
   openProjectIds = [],
   activeProjectId = null,
   userId = "",
@@ -130,6 +131,7 @@ export default function CoplannerPane({
   onCreateProject = null,
   hideModeSwitcher = false,
   isActive = true,
+  paneVisible = true,
   /** string[]：只显示「当前有打开项」的 mode，透传给 LeftPaneLeadControls */
   activeLayoutModes = undefined,
   /** 顶栏模式切换器形态 "menu" | "capsule"，由宿主按宽度桶 / 目录列状态决定（见 LeftPaneLeadControls） */
@@ -220,7 +222,7 @@ export default function CoplannerPane({
   const [tabCtxMenu, setTabCtxMenu] = useState(null);
   const tabCtxMenuRef = useRef(null);
   const [editingProject, setEditingProject] = useState(null);
-  useEscClaim(!!tabCtxMenu);
+  useEscClaim(paneVisible && !!tabCtxMenu);
 
   const handleTabContextMenu = useCallback((pid, payload) => {
     if (!pid) return;
@@ -318,15 +320,7 @@ export default function CoplannerPane({
           </div>
         </div>
         <div className="cowriter-doc-close-slot">
-          <button
-            type="button"
-            className="cowriter-doc-pane-close"
-            onClick={onClosePane}
-            title="收起整个工作区（恢复单列聊天）"
-            aria-label="收起工作区"
-          >
-            <X size={16} strokeWidth={2} aria-hidden />
-          </button>
+          <MinimizeWorkspaceButton onClick={onMinimizePane} />
         </div>
       </div>
       {hasActiveProject ? (
@@ -346,7 +340,7 @@ export default function CoplannerPane({
           onSelectProject={onSelectProject}
         />
       )}
-      {tabCtxMenu
+      {paneVisible && tabCtxMenu
         ? createPortal(
             <div
               ref={tabCtxMenuRef}

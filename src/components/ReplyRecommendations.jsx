@@ -1,10 +1,11 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { attachCapsuleHorizontalScroll } from '../lib/capsuleHorizontalScroll.mjs';
 import './ReplyRecommendations.css';
 
-const ENTRANCE_ANIMATION_NAME = 'reply-recommendations-enter-transform';
-const ENTRANCE_FALLBACK_MS = 650;
+export const ENTRANCE_ANIMATION_NAME = 'reply-recommendations-enter-transform';
+export const ENTRANCE_FALLBACK_MS = 650;
 
-function prefersReducedMotion() {
+export function prefersReducedMotion() {
   return Boolean(
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
@@ -36,6 +37,15 @@ export function computeVisibleGroupCenterX(items, { scrollLeft = 0, clientWidth 
   return Math.round(((minLeft + maxRight) / 2) * 100) / 100;
 }
 
+export function CapsuleScrollOverflow() {
+  return (
+    <div className="capsule-scroll-overflow" aria-hidden="true">
+      <span data-side="left" hidden />
+      <span data-side="right" hidden />
+    </div>
+  );
+}
+
 export default function ReplyRecommendations({
   options,
   onSelect,
@@ -64,6 +74,12 @@ export default function ReplyRecommendations({
       active.blur();
     }
   }, [collapsed]);
+
+  const hasContent = Boolean(contentSignature);
+  useLayoutEffect(() => {
+    if (!hasContent || !groupRef.current) return undefined;
+    return attachCapsuleHorizontalScroll(groupRef.current, ".reply-recommendations__option");
+  }, [hasContent]);
 
   useLayoutEffect(() => {
     const container = groupRef.current;
@@ -150,47 +166,50 @@ export default function ReplyRecommendations({
 
   if (!hasOptions && !showPlaceholder) return null;
   return (
-    <div
-      ref={groupRef}
-      className="reply-recommendations"
-      role="group"
-      aria-label="推荐回复"
-      aria-hidden={collapsed ? 'true' : undefined}
-      data-scroll-hidden={collapsed ? 'true' : 'false'}
-      data-generating={showPlaceholder ? 'true' : 'false'}
-      data-entering={entering && !collapsed ? 'true' : 'false'}
-      onAnimationEnd={handleAnimationEnd}
-    >
-      {hasOptions ? (
-        options.map(option => (
-          <button
-            className="reply-recommendations__option"
-            key={option}
-            type="button"
-            tabIndex={collapsed ? -1 : undefined}
-            aria-pressed={selected === option}
-            onMouseDown={event => event.preventDefault()}
-            onClick={() => {
-              if (!collapsed) onSelect(option);
-            }}
+    <div className="capsule-scroll-frame reply-recommendations-frame">
+      <div
+        ref={groupRef}
+        className="reply-recommendations"
+        role="group"
+        aria-label="推荐回复"
+        aria-hidden={collapsed ? 'true' : undefined}
+        data-scroll-hidden={collapsed ? 'true' : 'false'}
+        data-generating={showPlaceholder ? 'true' : 'false'}
+        data-entering={entering && !collapsed ? 'true' : 'false'}
+        onAnimationEnd={handleAnimationEnd}
+      >
+        {hasOptions ? (
+          options.map(option => (
+            <button
+              className="reply-recommendations__option"
+              key={option}
+              type="button"
+              tabIndex={collapsed ? -1 : undefined}
+              aria-pressed={selected === option}
+              onMouseDown={event => event.preventDefault()}
+              onClick={() => {
+                if (!collapsed) onSelect(option);
+              }}
+            >
+              {option}
+            </button>
+          ))
+        ) : (
+          <span
+            className="reply-recommendations__option reply-recommendations__option--placeholder"
+            role="status"
+            aria-live="polite"
+            aria-label="正在生成推荐回复"
           >
-            {option}
-          </button>
-        ))
-      ) : (
-        <span
-          className="reply-recommendations__option reply-recommendations__option--placeholder"
-          role="status"
-          aria-live="polite"
-          aria-label="正在生成推荐回复"
-        >
-          <span className="reply-recommendations__dots" aria-hidden="true">
-            <span className="reply-recommendations__dot" />
-            <span className="reply-recommendations__dot" />
-            <span className="reply-recommendations__dot" />
+            <span className="reply-recommendations__dots" aria-hidden="true">
+              <span className="reply-recommendations__dot" />
+              <span className="reply-recommendations__dot" />
+              <span className="reply-recommendations__dot" />
+            </span>
           </span>
-        </span>
-      )}
+        )}
+      </div>
+      <CapsuleScrollOverflow />
     </div>
   );
 }

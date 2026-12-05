@@ -1,3 +1,4 @@
+import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import { ZOOM_LADDER, ZOOM_DEFAULT, nextZoom, normalizeZoom } from "../lib/cobrowserZoom.mjs";
 import ExternalReferenceCard from "./ExternalReferenceCard";
 import ExternalWaitCard from "./ExternalWaitCard";
@@ -248,6 +249,7 @@ function OrdinaryCobrowserPane({
   layoutMode,
   onSelectLayoutMode,
   onClosePane,
+  onMinimizePane,
   hideModeSwitcher = false,
   activeLayoutModes = undefined,
   /** 顶栏模式切换器形态 "menu" | "capsule"，由宿主按宽度桶 / 目录列状态决定（见 LeftPaneLeadControls） */
@@ -4274,15 +4276,7 @@ function OrdinaryCobrowserPane({
           </div>
         </div>
         <div className="cowriter-doc-close-slot cobrowser-actions">
-          <button
-            type="button"
-            className="cowriter-doc-pane-close"
-            onClick={() => {}}
-            title="收起浏览器工作区（恢复单列聊天）"
-            aria-label="收起浏览器工作区"
-          >
-            <X size={16} strokeWidth={2} aria-hidden />
-          </button>
+          <MinimizeWorkspaceButton onClick={onMinimizePane} />
         </div>
       </div>
 

@@ -47,6 +47,7 @@ import useAgentMemory from "../hooks/useAgentMemory.js";
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import DictationDuckingSettings from "./DictationDuckingSettings.jsx";
+import TrackpadTabSwipeSettings from "./TrackpadTabSwipeSettings.jsx";
 import ComposerPerfDiagSettings from "./ComposerPerfDiagSettings.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
 import DeviceManagementPanel from "./DeviceManagementPanel.jsx";
@@ -1593,6 +1594,7 @@ export default function SettingsTab({
               <DictationDuckingSettings />
               <ComposerPerfDiagSettings />
               </section>
+              <TrackpadTabSwipeSettings />
               <NetworkSettings />
             </div>
           ) : null}

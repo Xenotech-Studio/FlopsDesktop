@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
+import { TaskStatusCapsules } from "./ConversationStatusCapsules.jsx";
 import BackgroundTasksPill from "../flops-chat-ui/BackgroundTasksPill.jsx";
 import ExecutorTaskDetailModal from "./ExecutorTaskDetailModal.jsx";
 import ComposerDeviceListModal from "./ComposerDeviceListModal.jsx";
@@ -11,6 +13,9 @@ export default function ComposerExecutorPill({
   onOpenExecutorSettings,
   renameDevice,
   deviceModalPollIntervalMs,
+  statusCapsuleTarget,
+  statusCapsulesVisible,
+  onOpenSubagentView,
   ...props
 }) {
   const [deviceModalOpen, setDeviceModalOpen] = useState(false);
@@ -35,6 +40,16 @@ export default function ComposerExecutorPill({
       <BackgroundTasksPill
         {...props}
         DetailModal={ExecutorTaskDetailModal}
+        renderStatusTasks={statusCapsuleTarget ? (entries, openTask) => createPortal(
+          <TaskStatusCapsules
+            entries={entries}
+            visible={statusCapsulesVisible}
+            openTask={openTask}
+            onOpenSubagentView={onOpenSubagentView}
+          />,
+          statusCapsuleTarget,
+  statusCapsulesVisible,
+        ) : undefined}
         onOpenDeviceList={handleOpenDeviceList}
       />
       <ComposerDeviceListModal

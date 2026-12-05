@@ -419,3 +419,19 @@ test("production onInbox drives both top ChatTab and composer BackgroundTasksPil
   assert.doesNotMatch(ui.pillHtml, /composer-executor-pill-count/);
   assert.doesNotMatch(ui.pillHtml, /composer-executor-pill-running-dot/);
 });
+
+test("hover keeps the inbox key and resolves detail with the provided raw task ID", async () => {
+  const { loadConversationHoverTasks } = await import("../src/utils/conversationHoverTasks.js");
+  const key = "logical-key-for-session";
+  const core = {
+    localExecutorBgTasks: async ({ deviceId }) => ({ tasks: deviceId === "executor" ? [{
+      task_id: "raw-executor-task", conversation_id: "conv", description: "Executor title",
+    }] : [] }),
+  };
+  const [task] = await loadConversationHoverTasks(core, "conv", [{
+    id: key, task_id: "raw-executor-task", deviceId: "executor",
+  }]);
+  assert.equal(task.id, key);
+  assert.equal(task.task_id, "raw-executor-task");
+  assert.equal(task.description, "Executor title");
+});

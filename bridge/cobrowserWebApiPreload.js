@@ -38,6 +38,9 @@ if (isCobrowser) {
     const modeStepCode = e.code === 'Comma' || e.code === 'Period';
     const macModeNav = mac && modeStepCode && (digitModifier || (mod && e.shiftKey));
     const optionTabNav = digitModifier && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key));
+    const commandShiftFold = mac && type === 'keydown' && !e.repeat &&
+      e.metaKey && e.shiftKey && !e.altKey && !e.ctrlKey && e.key !== 'Dead' &&
+      (e.code === 'Equal' || e.code === 'Minus');
     const modifier = ['Meta', 'Alt', 'Control', 'Shift'].includes(e.key);
     // Physical key left of Digit1. Shift only changes ` to ~ and must not change the gesture.
     const commandBackquote = mac && e.metaKey && !e.altKey && !e.ctrlKey && e.code === 'Backquote';
@@ -46,16 +49,15 @@ if (isCobrowser) {
     if (type === 'keydown' && commandBackquote) commandBackquoteHeld = true;
     const projectDigit = commandBackquoteHeld && mac && e.metaKey && !e.altKey && !e.ctrlKey && digit;
     const aliasHint = mac && modifier && (digitModifier || held);
-    if (editable(e) && !chatScroll && !scrollRelease && !optionTabNav && !macModeNav && !aliasHint && !commandBackquote && !commandDocs && !commandEscape && !projectDigit) {
+    if (editable(e) && !commandShiftFold && !chatScroll && !scrollRelease && !optionTabNav && !macModeNav && !aliasHint && !commandBackquote && !commandDocs && !commandEscape && !projectDigit) {
       if (!digitModifier) clear();
       return;
     }
-    const navigation = optionTabNav || macModeNav || mod && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key) ||
+    const navigation = commandShiftFold || optionTabNav || macModeNav || mod && (digit || ['ArrowLeft', 'ArrowRight'].includes(e.key) ||
       (!mac && e.shiftKey && ['ArrowUp', 'ArrowDown'].includes(e.key)));
     if (!navigation && !chatScroll && !modifier && !scrollRelease && !commandBackquote && !commandDocs && !commandEscape && !projectDigit) return;
     if (navigation || chatScroll || commandBackquote || commandDocs || commandEscape || projectDigit) {
-      // Noneditable page shortcuts with these chords intentionally lose to app
-      // navigation (including custom editors that do not expose editable DOM).
+      // These reserved gestures belong to app navigation.
       e.preventDefault();
       e.stopImmediatePropagation();
     }

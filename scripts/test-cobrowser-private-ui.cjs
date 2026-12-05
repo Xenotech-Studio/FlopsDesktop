@@ -8,6 +8,7 @@ function load(file) {
     presets: [['@babel/preset-env', { targets: { node: 'current' } }], '@babel/preset-react'] }).code;
   const module = { exports: {} };
   vm.runInNewContext(code, { module, exports: module.exports, require: id => {
+    if (id === './MinimizeWorkspaceButton.jsx') return load('MinimizeWorkspaceButton.jsx');
     if (id === './CobrowserDialog') return load('CobrowserDialog.jsx');
     if (id === './ModeSwitchIcon') return load('ModeSwitchIcon.jsx');
     if (id === './CobrowserNavigationStatus') return load('CobrowserNavigationStatus.jsx');

@@ -1,0 +1,186 @@
+@property --status-fade-progress {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+.conversation-status-capsules {
+  display: none;
+  position: absolute;
+  z-index: 2;
+  --status-edge-inset: 6px;
+  --status-overhang: max(0px, min(
+    9px,
+    calc(var(--status-content-left, 6px) - var(--status-edge-inset)),
+    calc(var(--status-content-right, 6px) - var(--status-edge-inset))
+  ));
+  inset: 0
+    max(var(--status-edge-inset), calc(var(--status-content-right, 6px) - var(--status-overhang)))
+    auto
+    max(var(--status-edge-inset), calc(var(--status-content-left, 6px) - var(--status-overhang)));
+  height: 50px;
+  box-sizing: border-box;
+  --status-top-padding: 8px;
+  overflow: clip;
+}
+
+.conversation-status-capsule-track {
+  position: relative;
+  --reply-tuck-offset: 0px;
+  --reply-enter-offset: 0px;
+  --reply-tuck-scale-x: 1;
+  --reply-tuck-scale-y: 1;
+  --reply-enter-scale-x: 1;
+  --reply-enter-scale-y: 1;
+  display: flex;
+  height: 100%;
+  align-items: center;
+  padding-block-start: var(--status-top-padding);
+  gap: 6px;
+  overflow-x: auto;
+}
+
+.conversation-status-capsules[data-workspace-expanded="false"] {
+  --status-top-padding: 16px;
+}
+
+.chat-body--cowriter .conversation-status-capsules {
+  height: calc(var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span));
+}
+
+.conversation-status-capsules:has(.conversation-status-capsule) {
+  display: block;
+}
+
+.conversation-status-capsules[data-scroll-hidden="true"] {
+  pointer-events: none;
+}
+
+.chat-body-main:has(> .conversation-status-capsules .conversation-status-capsule) {
+  --status-fade-base-height: 50px;
+  --status-fade-base-midpoint: 27.5px;
+  --status-fade-edge: 15px;
+  --status-fade-color: var(--dt-bg, var(--color-bg, #fff));
+  /* Interpolate the existing fade into the longer gradient without moving the scroll box. */
+  --chat-top-fade-height: calc(var(--status-fade-base-height) + (84px - var(--status-fade-base-height)) * var(--status-fade-progress));
+  --chat-top-fade-background: linear-gradient(
+    to bottom,
+    var(--status-fade-color) 0,
+    var(--status-fade-color) var(--status-fade-edge),
+    color-mix(in srgb, var(--status-fade-color) calc(55% + 29% * var(--status-fade-progress)), transparent)
+      calc(var(--status-fade-base-midpoint) + (44px - var(--status-fade-base-midpoint)) * var(--status-fade-progress)),
+    color-mix(in srgb, var(--status-fade-color) calc(45% * var(--status-fade-progress)), transparent)
+      calc(var(--status-fade-base-height) + (64px - var(--status-fade-base-height)) * var(--status-fade-progress)),
+    transparent 100%
+  );
+  transition: --status-fade-progress 220ms ease-out;
+}
+
+.chat-body--cowriter .chat-body-main:has(> .conversation-status-capsules .conversation-status-capsule) {
+  --status-fade-edge: var(--chat-cowriter-split-top-edge);
+  --status-fade-base-height: calc(var(--status-fade-edge) + var(--chat-cowriter-messages-top-fade-span));
+  --status-fade-base-midpoint: calc(var(--status-fade-edge) + var(--chat-cowriter-messages-top-fade-span) * 0.55);
+}
+
+.chat-body-main:has(> .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule) {
+  --status-fade-progress: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-body-main:has(> .conversation-status-capsules .conversation-status-capsule) {
+    transition-duration: 0ms;
+  }
+}
+
+.chat-body-main:has(.conversation-status-capsules .conversation-status-capsule) .chat-area-scroll {
+  padding-top: 50px;
+}
+
+.chat-body--cowriter .chat-body-main:has(.conversation-status-capsules .conversation-status-capsule) .chat-area-scroll {
+  padding-top: calc(var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span));
+}
+
+.conversation-status-tasks {
+  display: contents;
+}
+
+.conversation-status-capsule-slot {
+  --status-entry-x: calc(8px + var(--status-motion-index, 0) * 4px);
+  --status-entry-delay: calc(var(--status-motion-index, 0) * 24ms);
+  --reply-tuck-x: var(--status-entry-x);
+  --reply-enter-x: var(--status-entry-x);
+  display: inline-flex;
+  flex: none;
+  max-width: min(240px, 85%);
+  /* Keep each chip's travel out of the horizontal scroll range. */
+  overflow: clip;
+}
+
+.conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule {
+  transition-delay: var(--status-entry-delay);
+  --reply-entrance-delay: var(--status-entry-delay);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule {
+    transition-delay: 0ms;
+  }
+}
+
+.conversation-status-capsules .conversation-status-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32.6px;
+  padding-block: 0;
+  font-size: var(--conversation-tab-font-size);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.conversation-status-capsule > svg {
+  flex: none;
+}
+
+.conversation-status-capsule--workspace > svg:first-child {
+  translate: -5px;
+}
+
+.conversation-status-capsule__task-icon {
+  display: inline-flex;
+  flex: none;
+  /* Mirror the whole swing while the SVG keeps its original rotation pivot. */
+  scale: -1 1;
+  translate: -4.75px -1px;
+}
+
+.conversation-status-capsule__task-icon:has(> .ftc-agenda-task__hammer) {
+  /* Center the ink across the animation cycle rather than the SVG box. */
+  translate: -4.25px -1px;
+}
+
+.conversation-status-capsule__label {
+  min-width: 0;
+  max-width: 144px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conversation-status-capsule__runtime {
+  flex: none;
+  color: color-mix(in srgb, var(--reply-option-text) 50%, var(--color-text-subtle));
+  font-size: calc(var(--conversation-tab-font-size) - 1px);
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-theme="dark"] .conversation-status-capsule__runtime {
+  color: color-mix(in srgb, var(--reply-option-text) 88%, var(--color-text-subtle));
+}
+
+.conversation-status-capsule__mode-icon {
+  color: var(--color-text-subtle);
+}
+
+.conversation-status-capsules > .capsule-scroll-overflow {
+  inset-block-start: var(--status-top-padding);
+}

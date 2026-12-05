@@ -6,7 +6,7 @@ import { selectionRestoreTarget } from '../main/cobrowserSelectionRestore.js';
 
 const preload = readFileSync(new URL('../bridge/cobrowserWebApiPreload.js', import.meta.url), 'utf8');
 const capture = preload.slice(preload.indexOf('// BEGIN PAGE NAVIGATION'), preload.indexOf('// END PAGE NAVIGATION'));
-import { isConversationNavModifier, isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseMacModeStepKey, parseNavDigit } from '../src/utils/navModifiers.js';
+import { isConversationNavModifier, isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseMacModeStepKey, parseMacWorkspaceFoldKey, parseNavDigit } from '../src/utils/navModifiers.js';
 for (const platform of ['darwin', 'win32', 'linux']) test(`page capture modifier matrix on ${platform}`, () => {
   const handlers = {}, messages = [];
   const context = vm.createContext({ isCobrowser: true, process: { platform },
@@ -284,4 +284,44 @@ test('workspace capture handles Mac Comma/Period mode switching, Option Left/Rig
   }
   winCtx.onKey({code:'Comma',key:'<',altKey:true,shiftKey:true,preventDefault(){assert.fail('win must not bind Comma')},stopPropagation(){}});
   assert.deepEqual(winSteps,[[-1,'mode'],[1,'mode']]);
+});
+
+test('Mac workspace folding handles Command Shift punctuation in both page bridges and releases Option typing', () => {
+  const { frameNavigationScript } = vm.runInNewContext(
+    readFileSync(new URL('../main/pageNavigationRelay.js', import.meta.url), 'utf8') + ';module.exports', { module: { exports: {} } },
+  );
+  for (const source of [capture, frameNavigationScript(true)]) {
+    const handlers = {}, sent = [];
+    const frame = { top: {}, addEventListener: (type, handler) => { handlers[type] = handler; },
+      __flopsFrameNavigation: payload => sent.push(JSON.parse(payload).data) };
+    vm.runInNewContext(source, { isCobrowser: true, process: { platform: 'darwin' },
+      ipcRenderer: { send: (_channel, data) => sent.push(data) }, document: {}, window: frame });
+    const event = { isTrusted: true, altKey: false, shiftKey: true, ctrlKey: false, metaKey: true,
+      composedPath: () => [{ isContentEditable: true }], preventDefault() { this.prevented = true; }, stopImmediatePropagation() {} };
+    for (const [code, key, expected, extra] of [
+      ['Equal', '+', 'minimize'],
+      ['Equal', '=', 'minimize'],
+      ['Equal', 'layout-specific', 'minimize'],
+      ['BracketRight', '+', null],
+      ['NumpadAdd', '+', null],
+      ['Minus', '_', 'restore'],
+      ['Minus', 'layout-specific', 'restore'],
+      ['Slash', '-', null],
+      ['NumpadSubtract', '-', null],
+      ['Equal', 'Dead', null],
+      ['Equal', '+', null, { ctrlKey: true }],
+      ['Minus', '_', null, { isComposing: true }],
+      ['Equal', '+', null, { shiftKey: false }],
+      ['Equal', '±', null, { altKey: true, metaKey: false }],
+      ['Minus', '–', null, { altKey: true, metaKey: false, shiftKey: false }],
+      ['Minus', '_', null, { keyCode: 229 }],
+    ]) {
+      const e = { ...event, code, key, ...extra };
+      assert.equal(parseMacWorkspaceFoldKey(e, { isMac: true }), expected);
+      assert.equal(parseMacWorkspaceFoldKey(e, { isMac: false }), null);
+      handlers.keydown(e);
+      assert.equal(Boolean(e.prevented), Boolean(expected));
+      if (expected) assert.equal(sent.at(-1).code, code);
+    }
+  }
 });

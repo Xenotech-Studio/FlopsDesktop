@@ -94,6 +94,7 @@ export function createReplyRecommendationsScrollController(customOptions = {}) {
      */
     noteProgrammaticScroll(now = Date.now(), durationMs = opts.programmaticGuardMs) {
       resetAccumulators();
+      userGestureUntil = -Infinity;
       const until = now + Math.max(0, durationMs);
       if (until > programmaticUntil) programmaticUntil = until;
     },
@@ -112,11 +113,13 @@ export function createReplyRecommendationsScrollController(customOptions = {}) {
      * Record a layout/content resize without interpreting resulting scroll adjustments as user intent.
      */
     noteGeometryChange({ scrollTop = 0, scrollHeight = 0, clientHeight = 0, now = Date.now() } = {}) {
-      resetAccumulators();
+      // Streaming can resize the thread between steps of a real wheel gesture.
+      if (now >= userGestureUntil) resetAccumulators();
       syncBaseline(scrollTop, scrollHeight, clientHeight);
       const maxScroll = Math.max(0, scrollHeight - clientHeight);
       const prev = collapsed;
       if (maxScroll <= opts.collapseMinAwayPx) {
+        resetAccumulators();
         collapsed = false;
         if (collapsed !== prev) lastToggleAt = now;
       }
@@ -163,7 +166,7 @@ export function createReplyRecommendationsScrollController(customOptions = {}) {
       // never misinterpret scroll anchoring or bottom clamping as user scroll.
       if (geometryChanged || suppressed) {
         syncBaseline(clampedTop, safeScrollHeight, safeClientHeight);
-        resetAccumulators();
+        if (suppressed || now >= userGestureUntil) resetAccumulators();
         return { collapsed, changed: false };
       }
 
@@ -171,7 +174,7 @@ export function createReplyRecommendationsScrollController(customOptions = {}) {
       syncBaseline(clampedTop, safeScrollHeight, safeClientHeight);
 
       // Ignore programmatic scroll animations unless the user took over with a fresh gesture.
-      if (now < programmaticUntil && now >= userGestureUntil) {
+      if (now < programmaticUntil) {
         resetAccumulators();
         // If a programmatic snap brought us back near the bottom while collapsed, still expand cleanly.
         if (collapsed && distFromBottom <= opts.nearBottomExpandPx) {

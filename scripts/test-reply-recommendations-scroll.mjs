@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { JSDOM } from 'jsdom';
+import { attachCapsuleHorizontalScroll } from '../src/lib/capsuleHorizontalScroll.mjs';
 
 import {
   DEFAULT_SCROLL_VISIBILITY_OPTIONS,
@@ -36,6 +37,7 @@ function compileComponent(relPath, extraGlobals = {}) {
     module: mod,
     exports: mod.exports,
     require,
+    attachCapsuleHorizontalScroll,
     ...extraGlobals,
   });
   return mod.exports;
@@ -78,6 +80,30 @@ test('scroll controller collapses on intentional upward scroll and expands on su
   res = ctrl.onScroll({ scrollTop: 762, scrollHeight, clientHeight, now: (now += 30) });
   assert.equal(res.collapsed, false);
   assert.equal(res.changed, true);
+});
+
+test('stream resizes preserve real scroll accumulation, and a new automatic snap supersedes the old gesture', () => {
+  const ctrl = createReplyRecommendationsScrollController();
+  const sample = (scrollTop, scrollHeight, now) => ({
+    scrollTop, scrollHeight, clientHeight: 600, now,
+  });
+  ctrl.reset(sample(1200, 2200, 0));
+  ctrl.noteUserGesture(1000);
+  assert.equal(ctrl.onScroll(sample(1175, 2200, 1010)).collapsed, false);
+  ctrl.noteGeometryChange(sample(1175, 2300, 1020));
+  assert.equal(ctrl.onScroll(sample(1152, 2300, 1040)).collapsed, true);
+
+  ctrl.noteUserGesture(1300);
+  assert.equal(ctrl.onScroll(sample(1182, 2300, 1310)).collapsed, true);
+  assert.equal(ctrl.onScroll(sample(1202, 2350, 1320)).collapsed, true);
+  assert.equal(ctrl.onScroll(sample(1231, 2350, 1340)).collapsed, false);
+
+  ctrl.noteUserGesture(1600);
+  ctrl.onScroll(sample(1200, 2350, 1610));
+  ctrl.noteProgrammaticScroll(1620);
+  assert.equal(ctrl.onScroll(sample(1120, 2350, 1640)).collapsed, false);
+  ctrl.noteUserGesture(1650);
+  assert.equal(ctrl.onScroll(sample(1070, 2350, 1660)).collapsed, true);
 });
 
 test('scroll controller ignores micro-jitter, rubber-band overscroll, programmatic scroll, and streaming/layout geometry changes', () => {
