@@ -55,10 +55,6 @@ export default function TtsVoiceSettings({ coreApi, session }) {
     loadVoices();
   }, [loadVoices]);
 
-  const defaultVoice = useMemo(
-    () => findVoiceById(voiceState.voices, voiceState.defaultSpeaker),
-    [voiceState.voices, voiceState.defaultSpeaker],
-  );
   const effectiveVoice = useMemo(
     () => findVoiceById(voiceState.voices, voiceState.effectiveSpeaker),
     [voiceState.voices, voiceState.effectiveSpeaker],
@@ -109,14 +105,11 @@ export default function TtsVoiceSettings({ coreApi, session }) {
         <span className="startup-toggle-label">豆包朗读音色</span>
         <select
           className="app-icon-select"
-          value={voiceState.selectedSpeaker}
+          value={voiceState.effectiveSpeaker}
           onChange={handleSelectChange}
           disabled={loading || saving || !canSync}
           title="选择火山引擎豆包语音合成音色（账号级跨端同步）"
         >
-          <option value="">
-            跟随服务端默认（{defaultVoice ? defaultVoice.name : voiceState.defaultSpeaker}）
-          </option>
           {groupedVoices.female.length > 0 ? (
             <optgroup label="女声">
               {groupedVoices.female.map((v) => (

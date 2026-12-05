@@ -92,3 +92,11 @@ test("SettingsTab mounts TtsVoiceSettings with coreApi and session", () => {
   assert.match(src, /import TtsVoiceSettings from "\.\/TtsVoiceSettings\.jsx";/);
   assert.match(src, /<TtsVoiceSettings coreApi=\{coreApi\} session=\{session\} \/>/);
 });
+
+test("Desktop TtsVoiceSettings shows effective default directly as an ordinary option", () => {
+  const src = fs.readFileSync(path.join(__dirname, "../src/components/TtsVoiceSettings.jsx"), "utf8");
+  assert.match(src, /value=\{voiceState\.effectiveSpeaker\}/);
+  assert.doesNotMatch(src, /跟随服务端默认|服务端默认/);
+  const utilSrc = fs.readFileSync(path.join(__dirname, "../src/utils/ttsVoices.js"), "utf8");
+  assert.doesNotMatch(utilSrc, /默认音色/);
+});
