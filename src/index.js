@@ -46,7 +46,7 @@ import { buildAuthHeaders, setFlowtaskTimeZone } from "./flowtaskCoreInit.js";
 import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js";
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
-import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from "./lib/localSettings.js";
+import { lsGet, lsSet, lsGetJSON, lsSetJSON, lsSubscribe, LS_KEYS } from "./lib/localSettings.js";
 import * as composerPerfDebug from "./lib/composerPerfDebug.js";
 import { initComposerRendering } from "./lib/composerRendering.js";
 import { decryptConvListTitles } from "./lib/convTitleDecrypt.js";
@@ -144,18 +144,18 @@ function providerKeysFromConfigResponse(res) {
   return normalizeAllowlistProviderKeys(raw, cat);
 }
 
-/* TTS 语音自动播放开关：后端 layout-preferences（tts_autoplay，与 FlopsWeb 同键，跨端同步）为准，
-   localStorage 仅作启动前的即时缓存兜底。默认关闭。与 FlopsWeb DisplaySettingsContext 对齐。 */
-function readCachedTtsAutoplay() {
+/* 本机独立朗读开关（per-device，不随账号跨端同步，默认关闭）。
+   历史账号级 layout-preferences.tts_autoplay 与旧缓存键 app.ttsAutoplay 不再作为本机开关读写。 */
+function readLocalTtsEnabled() {
   try {
-    return lsGet(LS_KEYS.ttsAutoplay, "off") === "on";
+    return lsGet(LS_KEYS.ttsDeviceEnabled, "off") === "on";
   } catch {
     return false;
   }
 }
-function writeCachedTtsAutoplay(enabled) {
+function writeLocalTtsEnabled(enabled) {
   try {
-    lsSet(LS_KEYS.ttsAutoplay, enabled ? "on" : "off");
+    lsSet(LS_KEYS.ttsDeviceEnabled, enabled ? "on" : "off");
   } catch {
     /* 本地偏好不可用：仅本次会话生效 */
   }
@@ -340,9 +340,8 @@ function App() {
   const [usageCurrencyDisplay, setUsageCurrencyDisplay] = useState(() => normalizeUsageCurrencyMode());
   /** 用户偏好：闭合且 < 3s 的短思考整块不渲染（默认开启，与 web 一致） */
   const [hideShortThinking, setHideShortThinking] = useState(false);
-  /** TTS 语音自动播放开关：LLM 回复流式文本自动转语音朗读（见 utils/voiceAutoPlay.js）。
-   *  后端 layout-preferences.tts_autoplay 为准（跨端同步），localStorage 仅启动缓存。默认关闭。 */
-  const [ttsAutoplay, setTtsAutoplay] = useState(() => readCachedTtsAutoplay());
+  /** 本机朗读开关（per-device，仅保存在本机 localSettings，不跨端同步；默认关闭）。 */
+  const [ttsAutoplay, setTtsAutoplay] = useState(() => readLocalTtsEnabled());
   /** IANA timezone belongs to the authenticated user, never this Electron process. */
   const timeZoneIdentity = session
     ? `${String(session.server_base_url || "")}\0${String(session.user_id || "")}`
@@ -904,10 +903,6 @@ function App() {
         }
         if (p.usage_currency_display != null) {
           setUsageCurrencyDisplay(normalizeUsageCurrencyMode(p.usage_currency_display));
-        }
-        if (typeof p.tts_autoplay === "boolean") {
-          setTtsAutoplay(p.tts_autoplay);
-          writeCachedTtsAutoplay(p.tts_autoplay);
         }
         setPrefsJustSynced(true);
       }).catch(() => {});
@@ -2443,18 +2438,25 @@ function App() {
     }
   }
 
+  useEffect(() => lsSubscribe((patch) => {
+    if (patch?.__cleared || Object.prototype.hasOwnProperty.call(patch || {}, LS_KEYS.ttsDeviceEnabled)) {
+      setTtsAutoplay(readLocalTtsEnabled());
+    }
+  }), []);
+
+  const handleSetTtsAutoplay = useCallback((value) => {
+    const next = Boolean(value);
+    writeLocalTtsEnabled(next);
+    setTtsAutoplay(next);
+  }, []);
+
   const handleToggleTtsAutoplay = useCallback(() => {
     setTtsAutoplay((prev) => {
       const next = !prev;
-      writeCachedTtsAutoplay(next); // 缓存兜底，后端为准（下次拉取会覆盖）
-      if (coreApi && typeof coreApi.setLayoutPreferences === "function") {
-        coreApi.setLayoutPreferences({ tts_autoplay: next }).catch(() => {
-          /* ignore：本地已更新，下次进入会从后端对齐 */
-        });
-      }
+      writeLocalTtsEnabled(next);
       return next;
     });
-  }, [coreApi]);
+  }, []);
 
   async function handleAllowlistProviderKeyToggle(providerKey, currentlyChecked) {
     const prevProv = allowlistProviderKeys;
@@ -3178,6 +3180,8 @@ function App() {
               onShowTokenUsageInChatChange={handleShowTokenUsageInChatChange}
               hideShortThinking={hideShortThinking}
               onHideShortThinkingChange={handleHideShortThinkingChange}
+              ttsAutoplay={ttsAutoplay}
+              onTtsAutoplayChange={handleSetTtsAutoplay}
               usageCurrencyDisplay={usageCurrencyDisplay}
               onUsageCurrencyDisplayChange={handleUsageCurrencyDisplayChange}
               timeZone={timeZone}

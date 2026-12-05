@@ -129,6 +129,8 @@ export const LS_KEYS = {
   // app.*（应用级、非"布局"，清空偏好时保留）
   lastLaunchedVersion: "app.lastLaunchedVersion",
   ttsAutoplay: "app.ttsAutoplay",
+  /** 本机独立朗读开关（per-device，不随账号跨端同步，清空布局偏好时保留；默认关闭） */
+  ttsDeviceEnabled: "app.ttsDeviceEnabled",
   encryptionReloginDeferUntil: "app.encryptionReloginDeferUntil",
   /** composer 输入延迟 / FPS 诊断采样开关（见 lib/composerPerfDebug.js），默认关闭 */
   composerPerfDebugEnabled: "app.composerPerfDebugEnabled",

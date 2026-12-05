@@ -9,7 +9,7 @@ import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escCl
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
 import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
-import { LS_KEYS } from "../lib/localSettings.js";
+import { LS_KEYS, lsGet } from "../lib/localSettings.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import { useTrackpadTabSwipe } from "./useTrackpadTabSwipe.js";
@@ -326,11 +326,14 @@ export default function ChatTab({
   }, [conversationId]);
   const [branchForking, setBranchForking] = useState(false);
 
-  /* 语音开关是否被手机压制：Desktop 连着 /api/ws/audio/global 但 Mobile 在场时后端不推音频，
-     globalVoiceAudio 收到 channel_status 控制帧后经此订阅通知 UI，按钮显示"被手机压制"。 */
+  /* 语音开关是否被其他更高优先级或同级活跃设备压制：globalVoiceAudio 收到 channel_status 控制帧后经此订阅通知 UI。 */
   const [voiceSuppressed, setVoiceSuppressed] = useState(false);
+  const [voiceSuppressedBy, setVoiceSuppressedBy] = useState("");
   useEffect(() => {
-    return globalVoiceAudio.onStatusChange(({ suppressed }) => setVoiceSuppressed(suppressed));
+    return globalVoiceAudio.onStatusChange(({ suppressed, suppressedBy }) => {
+      setVoiceSuppressed(Boolean(suppressed));
+      setVoiceSuppressedBy(suppressedBy || "");
+    });
   }, []);
 
   /* 音频 WS 连接态：connecting=正在连（按钮脉冲）、disconnected=意外断开退避重连中（按钮转红）。
@@ -903,16 +906,24 @@ export default function ChatTab({
   useEffect(() => {
     composerPerfDebug.setContextSnapshot({ openTabCount: visibleConvList.length });
   }, [visibleConvList.length]);
+  const voiceDeviceId = String(localDeviceId || session?.device_id || lsGet("deviceId", "") || "").trim();
   useEffect(() => {
     if (ttsAutoplay && session?.access_token) {
       globalVoiceAudio.connect({
         token: session.access_token,
         serverBaseUrl: session.server_base_url,
+        deviceId: voiceDeviceId,
       });
     } else {
       globalVoiceAudio.disconnect();
     }
-  }, [ttsAutoplay, session?.access_token, session?.server_base_url]);
+  }, [ttsAutoplay, session?.access_token, session?.server_base_url, voiceDeviceId]);
+  useEffect(() => {
+    if (!ttsAutoplay) return undefined;
+    const onFocus = () => globalVoiceAudio.notifyActive();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [ttsAutoplay]);
   useEffect(() => {
     globalVoiceAudio.setInterest(openTabIdsKey ? openTabIdsKey.split(",") : []);
   }, [openTabIdsKey]);
@@ -1291,6 +1302,7 @@ export default function ChatTab({
             <VoiceToggleButton
               enabled={ttsAutoplay}
               suppressed={ttsAutoplay && voiceSuppressed}
+              suppressedBy={voiceSuppressedBy}
               connState={ttsAutoplay ? voiceConnState : "idle"}
               onToggle={onToggleTtsAutoplay}
             />

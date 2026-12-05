@@ -13,9 +13,11 @@
  */
 
 import { lsGet, lsSet, lsRemove, LS_KEYS } from '../lib/localSettings.js';
+import { globalVoiceAudio } from './globalVoiceAudio.js';
 
 const TARGET_SAMPLE_RATE = 16000;
 const CHUNK_BYTES = 6400; // 200ms @ 16k/16bit/mono
+let _micGuardSeq = 0;
 
 // -------------------- 连续听写（锁定模式）的 VAD 参数 --------------------
 // 连续（锁定）听写下麦克风常驻，ASR 连接按语音活动分段：静音 VAD_SILENCE_MS 收束当前段
@@ -176,12 +178,15 @@ export class VoiceDictationSession {
     this._noiseFloor = 0; // 自适应底噪 RMS（0=未初始化）
     this._preroll = []; // idle 期预录；finalizing 时保留下一句，直到上一段定稿
     this._nextSpeech = false;
+    this._micGuardId = `desktop-dictation-${++_micGuardSeq}`;
   }
 
   async start() {
     if (this.state !== 'idle') return;
     this.state = 'starting';
     this._noiseFloor = VAD_NOISE_SEED;
+    // 开麦准备说话瞬间立即停止本机正在播放的朗读并屏蔽期间新朗读（不等 getUserMedia 完成）。
+    try { globalVoiceAudio.acquireMicGuard(this._micGuardId); } catch { /* ignore */ }
     try {
       await this._openCapture();
       if (this.state !== 'starting') return;
@@ -688,6 +693,7 @@ export class VoiceDictationSession {
   }
 
   _stopCapture(cancel = false) {
+    try { globalVoiceAudio.releaseMicGuard(this._micGuardId); } catch { /* ignore */ }
     this._restoreVolume();
     try { this._stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
     try { this._tapNode?.disconnect(); } catch { /* ignore */ }

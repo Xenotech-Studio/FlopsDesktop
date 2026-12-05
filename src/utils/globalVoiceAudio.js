@@ -24,7 +24,7 @@ import { createConversationAudioReporter } from './conversationAudio.js';
 // WS 断线后自动重连的退避梯度（毫秒）；超过末项后固定用末项，直到连上或主动关闭。
 const _RECONNECT_DELAYS = [1000, 2000, 5000];
 
-class GlobalVoiceAudio {
+export class GlobalVoiceAudio {
   constructor() {
     // idle=未开/主动关；connecting=正在连；open=已连；disconnected=意外断开、退避重连中。
     this.state = 'idle';
@@ -34,6 +34,7 @@ class GlobalVoiceAudio {
     this._reconnectAttempt = 0;   // 退避梯度下标；连上（收到 ready）后归零
     this.token = '';
     this.serverBaseUrl = '';
+    this.deviceId = '';
     this._ws = null;
     this._audioCtx = null;
     this._sampleRate = 24000;
@@ -62,21 +63,36 @@ class GlobalVoiceAudio {
     // 压制状态：后端 channel_status 控制帧告知本端是否为获胜渠道。Mobile 在场时 Desktop 被压制
     // （连着但收不到音频），此时开关按钮该显示"被手机压制"。
     this._suppressed = false;
-    this._suppressedBy = '';    // 'mobile_broadcast' | 'mobile_single' | ''
+    this._suppressedBy = '';    // 'mobile_broadcast' | 'mobile_single' | 'desktop' | 'web' | ''
     this._statusCbs = new Set(); // Set<cb({suppressed, suppressedBy})>
+
+    // 本机真实麦克风占用集合（引用计数）：开麦立即停播并丢弃期间全部朗读，关麦后不补播旧段。
+    this._micHolders = new Set();
+    this._onWindowOnline = () => {
+      if (this._wantConnected && this.state === 'disconnected') {
+        this._clearReconnectTimer();
+        this._reconnectAttempt = 0;
+        this._beginConnect();
+      }
+    };
   }
 
-  /** 幂等连接。须在用户手势内首次调用（AudioContext）。token/serverBaseUrl 变化会重连。
+  /** 幂等连接。须在用户手势内首次调用（AudioContext）。token/serverBaseUrl/deviceId 变化会重连。
    *  外部每次调用都重置重连退避（视作用户明确想连）。 */
-  connect({ token, serverBaseUrl } = {}) {
+  connect({ token, serverBaseUrl, deviceId } = {}) {
     const t = token || '';
     const base = serverBaseUrl || '';
-    const targetChanged = t !== this.token || base !== this.serverBaseUrl;
+    const dev = String(deviceId || '').trim();
+    const targetChanged = t !== this.token || base !== this.serverBaseUrl || dev !== this.deviceId;
     this.token = t;
     this.serverBaseUrl = base;
+    this.deviceId = dev;
     this._wantConnected = true;
     this._clearReconnectTimer();
     this._reconnectAttempt = 0; // 外部 connect：重置退避
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', this._onWindowOnline);
+    }
     if (!targetChanged && (this.state === 'connecting' || this.state === 'open')) {
       return; // 已连 / 正在连同一目标
     }
@@ -88,9 +104,41 @@ class GlobalVoiceAudio {
     this._wantConnected = false;
     this._clearReconnectTimer();
     this._reconnectAttempt = 0;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('online', this._onWindowOnline);
+    }
     this._teardownSocket();
     this._closeAudioCtx();
     this._setState('idle');
+  }
+
+  /** 窗口聚焦时上报活跃：仅在同优先级桌面端间切换胜出者，绝不越级覆盖手机端。 */
+  notifyActive() {
+    this._send({ type: 'activate' });
+  }
+
+  isMicActive() {
+    return this._micHolders.size > 0;
+  }
+
+  /** 真实麦克风开启时登记占用：立即停播本机正在播放的朗读，期间屏蔽新朗读，不主动断连。 */
+  acquireMicGuard(holderId) {
+    const key = String(holderId || 'default');
+    const wasActive = this._micHolders.size > 0;
+    this._micHolders.add(key);
+    if (wasActive) return;
+    const wasPlaying = this._playing || this._activeSources.size > 0;
+    const prevConv = this._playingConv || String(this._currentConv || '');
+    this._haltPlayback();
+    // 仅当本机当前确为获胜且正在朗读的一方时，提前释放服务端本对话说话档，绝不误伤其他设备。
+    if (wasPlaying && !this._suppressed && prevConv) {
+      this._send({ type: 'stop_playback', conversation_id: prevConv });
+    }
+  }
+
+  /** 真实麦克风关闭/拆除时释放占用：绝不把开麦期间已屏蔽的旧 burst 翻回出声，等关麦后新 speak_start 恢复。 */
+  releaseMicGuard(holderId) {
+    this._micHolders.delete(String(holderId || 'default'));
   }
 
   /** 订阅连接状态变化（idle/connecting/open/disconnected）。立即回调一次当前态；返回取消函数。 */
@@ -307,8 +355,10 @@ class GlobalVoiceAudio {
     ws.binaryType = 'arraybuffer';
     this._ws = ws;
     ws.onopen = () => {
-      // 声明身份 + 首次兴趣集（register 自带 conversation_ids，避免与 interest 竞态）
-      this._send({ type: 'register', client: 'desktop', conversation_ids: this._interest });
+      // 声明身份 + 设备 id + 首次兴趣集（register 自带 conversation_ids，避免与 interest 竞态）
+      const reg = { type: 'register', client: 'desktop', conversation_ids: this._interest };
+      if (this.deviceId) reg.device_id = this.deviceId;
+      this._send(reg);
     };
     ws.onmessage = (ev) => this._onWsMessage(ev);
     ws.onerror = () => { /* 静默：真正的收尾在 onclose */ };
@@ -339,6 +389,13 @@ class GlobalVoiceAudio {
       this._stopConversationAudioIndicator();
       this._currentConv = String(msg.conversation_id || '');
       this._currentRunId = msg.run_id || null;
+      // 麦克风开启期间新产生的朗读：直接屏蔽丢弃，不排程也不置播放态，关麦后不补播。
+      if (this.isMicActive()) {
+        this._audible = false;
+        this._burstEnded = false;
+        this._setPlaying(false);
+        return;
+      }
       // 出声判定锁存一次：只在 burst 开始时按当时聚焦对话决定 PCM 要不要排程出声。之后切 tab 不改。
       this._audible = Boolean(this._currentConv) && this._currentConv === this._focusedConv;
       this._burstEnded = false;
@@ -348,8 +405,12 @@ class GlobalVoiceAudio {
       return;
     }
     if (msg.type === 'channel_status') {
-      // 后端优先级裁决结果：active=false 表示本端被更高优先级渠道（手机）压制，暂不出声。
-      this._setSuppressed(msg.active === false, msg.suppressed_by);
+      // 后端优先级裁决结果：active=false 表示本端被更高优先级或其他活跃设备压制，暂不出声。
+      const suppressed = msg.active === false;
+      this._setSuppressed(suppressed, msg.suppressed_by);
+      if (suppressed && (this._playing || this._activeSources.size > 0)) {
+        this._haltPlayback();
+      }
       return;
     }
     if (msg.type === 'speak_end') {
@@ -369,11 +430,11 @@ class GlobalVoiceAudio {
     }
   }
 
-  /** 收到一段 PCM：只有本 burst 在 speak_start 时被判定为出声（_audible）才排程播放，否则丢弃。 */
+  /** 收到一段 PCM：只有本 burst 在 speak_start 时被判定为出声（_audible）且未开麦才排程播放，否则丢弃。 */
   _enqueuePcm(arrayBuffer) {
     if (!this._audioCtx) return;
-    // 出声过滤：非出声 burst（背景 tab 起的 / 被压制）的音频不排程（后端仍投递以点亮 audio_saved）。
-    if (!this._audible) {
+    // 出声过滤：非出声 burst（背景 tab 起的 / 被压制 / 开麦期间）的音频不排程（后端仍投递以点亮 audio_saved）。
+    if (!this._audible || this.isMicActive()) {
       this._byteCarry = new Uint8Array(0); // 丢弃残留，避免跨 burst 拼接
       return;
     }
