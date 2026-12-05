@@ -603,11 +603,26 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
 }
 
 .settings-sidebar-title {
-  margin: 0 0 16px 0;
+  margin: 0 0 12px 0;
   padding: 0 14px;
   font-size: 16px;
   font-weight: 700;
   color: #171717;
+}
+
+.settings-sidebar-group + .settings-sidebar-group {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #eaeaea;
+}
+
+.settings-sidebar-group-label {
+  padding: 4px 14px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #8c8c8c;
+  user-select: none;
 }
 
 .settings-sidebar-list {
@@ -690,6 +705,7 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
 
 /* 适合限宽的阅读/表单类分区：在完整可用宽度内居中并各自声明舒适上限 */
 .settings-main--section-general .settings-main-inner,
+.settings-main--section-desktop .settings-main-inner,
 .settings-main--section-shortcuts .settings-main-inner,
 .settings-main--section-updates .settings-main-inner {
   --settings-content-max-width: 680px;
@@ -927,6 +943,10 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   line-height: 1.5;
 }
 
+.settings-sections--cards {
+  gap: 16px;
+}
+
 /* ── 卡片容器（与 Web settings-card 对齐）── */
 .settings-card {
   background: var(--bg-elevated, #fff);
@@ -936,17 +956,278 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 
+.settings-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.settings-card-head .settings-card-title {
+  margin: 0;
+}
+
 .settings-card-title {
   margin: 0 0 8px;
-  font-size: 1.05rem;
+  font-size: 15px;
   font-weight: 600;
+  color: var(--color-text, #171717);
 }
 
 .settings-card-desc {
-  margin: 0 0 16px;
+  margin: 0 0 14px;
   font-size: 13px;
+  line-height: 1.55;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.settings-card-footnote {
+  margin: 12px 0 0;
+  font-size: 12px;
   line-height: 1.5;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.settings-scope-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  border: 1px solid transparent;
+  user-select: none;
+}
+
+.settings-scope-badge--account {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #dbeafe;
+}
+
+.settings-scope-badge--device {
+  background: #f5f5f5;
+  color: #525252;
+  border-color: #e5e5e5;
+}
+
+.settings-scope-badge--desktop {
+  background: #f4f4f5;
+  color: #3f3f46;
+  border-color: #e4e4e7;
+}
+
+.settings-main-heading-row.has-subtitle .settings-main-section-heading {
+  margin-bottom: 6px;
+}
+
+.settings-main-section-lead {
+  margin: 0 0 20px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.settings-toggle-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13.5px;
+  color: var(--color-text, #1f2937);
+  cursor: pointer;
+}
+
+.settings-toggle-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.settings-radio-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-radio-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 13px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 8px;
+  background: var(--color-bg-muted, #f9fafb);
+  color: var(--color-text, #262626);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.settings-radio-pill:hover {
+  background: #f3f4f6;
+  border-color: #d1d5db;
+}
+
+.settings-radio-pill.is-selected {
+  background: #ffffff;
+  border-color: #171717;
+  color: #111111;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.settings-radio-pill input[type="radio"] {
+  margin: 0;
+  cursor: pointer;
+}
+
+.settings-pref-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-top: 1px solid #f0f0f0;
+}
+
+.settings-toggle-row.settings-pref-row {
+  justify-content: flex-start;
+  gap: 10px;
+}
+
+.settings-quick-open-card-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-pref-list > .settings-pref-row:first-child,
+.settings-pref-row--single {
+  border-top: none;
+  padding-top: 2px;
+}
+
+.settings-pref-list > .settings-pref-row:last-child,
+.settings-pref-row--single {
+  padding-bottom: 2px;
+}
+
+.settings-pref-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.settings-pref-row-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--color-text, #171717);
+  line-height: 1.4;
+}
+
+.settings-pref-row-desc {
+  margin: 3px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
   color: var(--color-text-muted, #737373);
+}
+
+.settings-pref-row-control {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-voice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-voice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  background: var(--color-bg-muted, #f9fafb);
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.settings-voice-row.is-selected {
+  background: #ffffff;
+  border-color: #171717;
+}
+
+.settings-voice-option {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.settings-voice-option input[type="radio"] {
+  margin: 0;
+  cursor: pointer;
+}
+
+.settings-voice-option-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--color-text, #171717);
+}
+
+.settings-voice-preview-btn {
+  min-width: 66px;
+}
+
+.settings-voice-preview-btn.is-active {
+  border-color: #171717;
+  font-weight: 600;
+}
+
+.settings-quick-open-block--card {
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+@media (max-width: 720px) {
+  .settings-main {
+    padding: 16px 16px 28px;
+  }
+
+  .settings-card {
+    padding: 16px;
+  }
+
+  .settings-pref-row {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .settings-pref-row-control {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .settings-timezone-controls {
+    max-width: none;
+  }
 }
 
 .settings-timezone-form {

@@ -7,14 +7,20 @@ export default function TrackpadTabSwipeSettings() {
   if (!trackpadTabSwipeSupported()) return null;
   return (
     <section className="settings-card">
-      <h2 className="settings-card-title">实验性功能</h2>
-      <label className="startup-toggle-row">
-        <span className="startup-toggle-label">触控板横滑切换标签</span>
+      <div className="settings-card-head">
+        <h2 className="settings-card-title">实验性交互</h2>
+        <span className="settings-scope-badge settings-scope-badge--desktop">仅桌面</span>
+      </div>
+      <p className="settings-card-desc">
+        仅在支持原生滚动桥接的 macOS 触控板上生效，用于快速在桌面多标签页间横向切换。
+      </p>
+      <label className="settings-toggle-row">
         <input
           type="checkbox"
           checked={enabled}
-          onChange={event => lsSet(LS_KEYS.trackpadTabSwipeV1, event.target.checked)}
+          onChange={(event) => lsSet(LS_KEYS.trackpadTabSwipeV1, event.target.checked)}
         />
+        <span>触控板横滑切换标签</span>
       </label>
     </section>
   );

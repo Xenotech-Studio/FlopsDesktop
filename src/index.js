@@ -2040,7 +2040,7 @@ function App() {
         const sec = payload.settingsSection;
         if (typeof sec === "string" && sec.trim()) {
           const id = sec.trim();
-          setActiveSettingsSection(id === "cli" ? "general" : id);
+          setActiveSettingsSection(id === "cli" ? "desktop" : id);
         }
       }
     });

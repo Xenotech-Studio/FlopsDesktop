@@ -37,20 +37,50 @@ export default function NetworkSettings() {
     }
   }
   const pending = state && (state.saved !== state.gui_effective || state.saved !== state.core_effective);
-  return <section className="settings-card">
-    <h2 className="settings-card-title">网络增强</h2>
-    <p className="settings-card-desc">开启后，业务连接忽略系统代理与代理环境变量。浏览器内网页仍使用自己的代理设置。保存不会中断聊天或传输，重启桌面程序和 Core 后生效。</p>
-    <label className="settings-checkbox-label">
-      <input type="checkbox" checked={state?.saved === true} disabled={busy || confirmRestart || !state || !!state.error}
-        onChange={event => void save(event.target.checked)} />网络增强
-    </label>
-    <p className="settings-card-desc">已保存：{label(state?.saved)}；GUI：{label(state?.gui_effective)}；Core：{label(state?.core_effective)}{pending ? '。有设置等待重启生效。' : ''}</p>
-    {(error || state?.error) && <p role="alert">{error || state.error}</p>}
-    <button className="app-update-check-btn" disabled={busy || restarting} onClick={() => void refresh()}>刷新状态</button>
-    <ConfirmDialog isOpen={confirmRestart} title="网络增强"
-      message={restartError || (restarting ? '正在等待 Core 安全退出，请稍候…' : '需要重启才能生效，是否立即重启？重启会中断当前聊天、传输和子任务。')}
-      confirmText={restarting ? '正在重启…' : '立即重启'} cancelText="稍后"
-      onConfirm={() => void restart()}
-      onCancel={() => { if (!restartInFlight.current) setConfirmRestart(false); }} />
-  </section>;
+  return (
+    <section className="settings-card">
+      <div className="settings-card-head">
+        <h2 className="settings-card-title">网络增强</h2>
+        <span className="settings-scope-badge settings-scope-badge--desktop">仅桌面</span>
+      </div>
+      <p className="settings-card-desc">
+        开启后，业务连接忽略系统代理与代理环境变量。浏览器内网页仍使用自己的代理设置。保存不会中断聊天或传输，重启桌面程序和 Core 后生效。
+      </p>
+      <div className="settings-pref-row settings-pref-row--single">
+        <label className="settings-toggle-row">
+          <input
+            type="checkbox"
+            checked={state?.saved === true}
+            disabled={busy || confirmRestart || !state || !!state.error}
+            onChange={(event) => void save(event.target.checked)}
+          />
+          <span>开启网络增强</span>
+        </label>
+        <div className="settings-pref-row-control">
+          <button
+            type="button"
+            className="app-update-check-btn"
+            disabled={busy || restarting}
+            onClick={() => void refresh()}
+          >
+            刷新状态
+          </button>
+        </div>
+      </div>
+      <p className="settings-card-footnote">
+        已保存：{label(state?.saved)} · GUI：{label(state?.gui_effective)} · Core：{label(state?.core_effective)}
+        {pending ? ' · 有设置等待重启生效' : ''}
+      </p>
+      {(error || state?.error) && <p role="alert" className="settings-error">{error || state.error}</p>}
+      <ConfirmDialog
+        isOpen={confirmRestart}
+        title="网络增强"
+        message={restartError || (restarting ? '正在等待 Core 安全退出，请稍候…' : '需要重启才能生效，是否立即重启？重启会中断当前聊天、传输和子任务。')}
+        confirmText={restarting ? '正在重启…' : '立即重启'}
+        cancelText="稍后"
+        onConfirm={() => void restart()}
+        onCancel={() => { if (!restartInFlight.current) setConfirmRestart(false); }}
+      />
+    </section>
+  );
 }

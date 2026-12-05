@@ -2164,9 +2164,83 @@ html[data-theme="dark"] .slash-skill-menu__item.is-active {
 }
 
 /* 设置页通用卡片：var(--bg-elevated, #fff)（暗色无 --bg-elevated 定义）→ 白卡；
-   边框走 --color-border 已自适应，仅需补背景。 */
+   边框走 --color-border 已自适应，仅需补背景与深色控件令牌。 */
 html[data-theme="dark"] .settings-card {
   background: var(--dt-raised);
+  border-color: var(--dt-border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+html[data-theme="dark"] .settings-sidebar-group + .settings-sidebar-group {
+  border-top-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .settings-sidebar-group-label {
+  color: var(--dt-text-dim);
+  opacity: 0.78;
+}
+
+html[data-theme="dark"] .settings-main-section-heading,
+html[data-theme="dark"] .settings-card-title,
+html[data-theme="dark"] .settings-pref-row-title,
+html[data-theme="dark"] .settings-toggle-row,
+html[data-theme="dark"] .settings-voice-option-label {
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .settings-main-section-lead,
+html[data-theme="dark"] .settings-card-desc,
+html[data-theme="dark"] .settings-card-footnote,
+html[data-theme="dark"] .settings-pref-row-desc {
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .settings-scope-badge--account {
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+  border-color: rgba(59, 130, 246, 0.3);
+}
+
+html[data-theme="dark"] .settings-scope-badge--device,
+html[data-theme="dark"] .settings-scope-badge--desktop {
+  background: var(--dt-muted);
+  color: var(--dt-text-dim);
+  border-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .settings-pref-row {
+  border-top-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .settings-radio-pill {
+  background: var(--dt-bg);
+  border-color: var(--dt-border);
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .settings-radio-pill:hover {
+  background: var(--dt-muted);
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .settings-radio-pill.is-selected {
+  background: var(--dt-muted);
+  border-color: var(--dt-text-dim);
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .settings-voice-row {
+  background: var(--dt-bg);
+  border-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .settings-voice-row.is-selected {
+  background: var(--dt-muted);
+  border-color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .settings-voice-preview-btn.is-active {
+  border-color: var(--dt-text-dim);
 }
 
 /* RichEditor flowdoc toast（FlowDocToast.css）：硬编码 #fff 底 + #37352f(Notion 深) 正文，

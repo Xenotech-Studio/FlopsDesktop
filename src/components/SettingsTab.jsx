@@ -12,6 +12,7 @@ import { isConversationNavModifier } from '../utils/navModifiers.js';
 import { hasVisibleAriaModal } from '../lib/escClaimRegistry.js';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
+  AppWindow,
   ArrowUpDown,
   BrainCog,
   ChartColumn,
@@ -31,6 +32,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  USD_TO_CNY_FIXED,
   USAGE_CURRENCY_USD,
   USAGE_CURRENCY_CNY,
   USAGE_CURRENCY_BOTH,
@@ -684,24 +686,48 @@ export default function SettingsTab({
     };
   }, [session, accountProfile]);
 
-  /** 侧栏图标与 FlopsWeb `SETTINGS_SECTIONS` 对齐：同类目用同一 lucide 图标 */
-  const sections = [
-    { id: "general", label: "偏好设置", Icon: SlidersHorizontal },
-    { id: "models", label: "模型", Icon: Cpu },
-    { id: "usage", label: "用量统计", Icon: ChartColumn },
-    { id: "agents", label: "身份与记忆", Icon: BrainCog },
-    { id: "deskPet", label: "桌宠", Icon: PawPrint },
-    { id: "devices", label: "设备管理", Icon: Monitor },
-    { id: "skills", label: "技能", Icon: Zap },
-    { id: "shortcuts", label: "快捷键", Icon: Keyboard },
-    { id: "account", label: "账号", Icon: User },
-    { id: "updates", label: "应用更新", Icon: Download },
+  /** 侧栏分组：上组与 FlopsWeb 设置分区一一对应，下组集中桌面软件特有能力 */
+  const sidebarGroups = [
+    {
+      id: "shared",
+      label: "通用",
+      items: [
+        { id: "general", label: "偏好设置", Icon: SlidersHorizontal },
+        { id: "models", label: "模型", Icon: Cpu },
+        { id: "usage", label: "用量统计", Icon: ChartColumn },
+        { id: "agents", label: "身份与记忆", Icon: BrainCog },
+        { id: "devices", label: "设备管理", Icon: Monitor },
+        { id: "skills", label: "技能", Icon: Zap },
+        { id: "account", label: "账号", Icon: User },
+      ],
+    },
+    {
+      id: "desktopOnly",
+      label: "桌面端专属",
+      items: [
+        { id: "desktop", label: "桌面偏好", Icon: AppWindow },
+        { id: "deskPet", label: "桌宠", Icon: PawPrint },
+        { id: "shortcuts", label: "快捷键", Icon: Keyboard },
+        { id: "updates", label: "应用更新", Icon: Download },
+      ],
+    },
   ];
+  const sections = sidebarGroups.flatMap((group) => group.items);
 
   const activeSectionLabel = useMemo(
     () => sections.find((s) => s.id === activeSection)?.label ?? (activeSection === "executor" ? "Executor" : ""),
     [activeSection],
   );
+
+  const activeSectionSubtitle = useMemo(() => {
+    if (activeSection === "general") {
+      return "与网页版对应的通用偏好设置；标注「账号同步」的选项跨端共享，标注「仅本机」的仅作用于当前设备。";
+    }
+    if (activeSection === "desktop") {
+      return "仅作用于当前桌面软件的窗口行为、系统集成、网络与诊断设置，不会同步到网页版或移动端。";
+    }
+    return "";
+  }, [activeSection]);
 
   const agentFooterPrimaryText = useMemo(() => {
     if (agentFileTab === "basic") {
@@ -733,6 +759,12 @@ export default function SettingsTab({
   ]);
 
   const [oauthProvider, setOAuthProvider] = useState("");
+  const settingsMainRef = useRef(null);
+  useEffect(() => {
+    if (settingsMainRef.current) {
+      settingsMainRef.current.scrollTop = 0;
+    }
+  }, [activeSection]);
   const { getBinding: getShortcutBinding } = useKeymap();
   const [cmdHeld, setCmdHeld] = useState(false);
   useEffect(() => {
@@ -768,25 +800,30 @@ export default function SettingsTab({
       <nav className="settings-sidebar" aria-label="设置分区">
         <h3 className="settings-sidebar-title">设置</h3>
         <div className="settings-sidebar-main">
-          <ul className="settings-sidebar-list">
-            {sections.map((item) => {
-              const SidebarIcon = item.Icon;
-              return (
-                <li key={item.id}>
-                  <button
-                    type="button"
-                    className={`settings-sidebar-item${activeSection === item.id ? " is-active" : ""}`}
-                    onClick={() => onSectionChange(item.id)}
-                  >
-                    <span className="settings-sidebar-item-icon" aria-hidden>
-                      <SidebarIcon size={16} strokeWidth={2} />
-                    </span>
-                    <span className="settings-sidebar-item-label">{item.label}</span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
+          {sidebarGroups.map((group) => (
+            <div key={group.id} className="settings-sidebar-group" data-sidebar-group={group.id}>
+              <div className="settings-sidebar-group-label">{group.label}</div>
+              <ul className="settings-sidebar-list">
+                {group.items.map((item) => {
+                  const SidebarIcon = item.Icon;
+                  return (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        className={`settings-sidebar-item${activeSection === item.id ? " is-active" : ""}`}
+                        onClick={() => onSectionChange(item.id)}
+                      >
+                        <span className="settings-sidebar-item-icon" aria-hidden>
+                          <SidebarIcon size={16} strokeWidth={2} />
+                        </span>
+                        <span className="settings-sidebar-item-label">{item.label}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
         </div>
         <div className="settings-sidebar-footer">
           <ul className="settings-sidebar-list">
@@ -811,24 +848,30 @@ export default function SettingsTab({
         </div>
       </nav>
       <div
+        ref={settingsMainRef}
         className={`settings-main settings-main--section-${activeSection}${activeSection === "agents" ? " settings-main--agents" : ""}${activeSection === "devices" ? " settings-main--devices" : ""}`}
         data-settings-section={activeSection}
       >
         <div className="settings-main-inner">
         {activeSectionLabel ? (
-          <div className="settings-main-heading-row">
-            <h2 className="settings-main-section-heading">{activeSectionLabel}</h2>
-            {activeSection === "models" ? (
-              <button type="button" className="app-update-check-btn"
-                disabled={modelCatalogueRefreshing || modelConfigForSettings == null}
-                onClick={onRefreshModelCatalogue}
-                title={modelConfigForSettings?.siwc?.connected
-                  ? "更新已连接的 ChatGPT 模型目录并重新加载配置"
-                  : "重新加载模型配置（不联网更新静态供应商目录）"}>
-                {modelCatalogueRefreshing ? "刷新中…" : "刷新"}
-              </button>
+          <>
+            <div className={`settings-main-heading-row${activeSectionSubtitle ? " has-subtitle" : ""}`}>
+              <h2 className="settings-main-section-heading">{activeSectionLabel}</h2>
+              {activeSection === "models" ? (
+                <button type="button" className="app-update-check-btn"
+                  disabled={modelCatalogueRefreshing || modelConfigForSettings == null}
+                  onClick={onRefreshModelCatalogue}
+                  title={modelConfigForSettings?.siwc?.connected
+                    ? "更新已连接的 ChatGPT 模型目录并重新加载配置"
+                    : "重新加载模型配置（不联网更新静态供应商目录）"}>
+                  {modelCatalogueRefreshing ? "刷新中…" : "刷新"}
+                </button>
+              ) : null}
+            </div>
+            {activeSectionSubtitle ? (
+              <p className="settings-main-section-lead">{activeSectionSubtitle}</p>
             ) : null}
-          </div>
+          </>
         ) : null}
         <div className="settings-sections">
           {activeSection === "shortcuts" ? <ShortcutSettings /> : null}
@@ -1265,108 +1308,120 @@ export default function SettingsTab({
           ) : null}
 
           {activeSection === "general" ? (
-            <div className="settings-sections">
+            <div className="settings-sections settings-sections--cards" data-prefs-group="web-shared">
               <section className="settings-card">
-              <h2 className="settings-card-title">时区</h2>
-              <p className="settings-card-desc">
-                按账户保存 IANA 时区，用于任务日期分界、定时日程和按日记忆；绝对时刻仍以 UTC 保存。
-                旧数据和未设置账户默认按 Asia/Shanghai 解释。
-              </p>
-              <form className="settings-timezone-form" onSubmit={saveTimeZone}>
-                <label className="settings-timezone-label" htmlFor="desktop-settings-time-zone">IANA 时区</label>
-                <div className="settings-timezone-controls">
-                  <input
-                    id="desktop-settings-time-zone"
-                    className="settings-timezone-input"
-                    list="desktop-settings-time-zone-options"
-                    value={timeZoneDraft}
-                    onChange={(event) => setTimeZoneDraft(event.target.value)}
-                    placeholder="Asia/Shanghai"
-                    spellCheck="false"
-                    autoComplete="off"
-                    disabled={timeZoneSaving}
-                  />
-                  <button type="submit" className="settings-timezone-save" disabled={timeZoneSaving || typeof onTimeZoneChange !== "function"}>
-                    {timeZoneSaving ? "保存中…" : "保存"}
-                  </button>
+                <div className="settings-card-head">
+                  <h2 className="settings-card-title">时区</h2>
+                  <span className="settings-scope-badge settings-scope-badge--account">账号同步</span>
                 </div>
-                <datalist id="desktop-settings-time-zone-options">
-                  <option value="Asia/Shanghai" />
-                  <option value="Asia/Tokyo" />
-                  <option value="UTC" />
-                  <option value="Europe/London" />
-                  <option value="America/New_York" />
-                  <option value="America/Los_Angeles" />
-                </datalist>
-              </form>
-              {timeZoneError ? <p className="settings-error" role="alert">{timeZoneError}</p> : null}
+                <p className="settings-card-desc">
+                  用 IANA 时区决定任务的日期分界、日程的当地时间和按日记忆；绝对时刻仍按 UTC 保存。
+                  旧数据及未设置账户默认按 Asia/Shanghai 解释。
+                </p>
+                <form className="settings-timezone-form" onSubmit={saveTimeZone}>
+                  <label className="settings-timezone-label" htmlFor="desktop-settings-time-zone">IANA 时区</label>
+                  <div className="settings-timezone-controls">
+                    <input
+                      id="desktop-settings-time-zone"
+                      className="settings-timezone-input"
+                      list="desktop-settings-time-zone-options"
+                      value={timeZoneDraft}
+                      onChange={(event) => setTimeZoneDraft(event.target.value)}
+                      placeholder="Asia/Shanghai"
+                      spellCheck="false"
+                      autoComplete="off"
+                      disabled={timeZoneSaving}
+                    />
+                    <button type="submit" className="settings-timezone-save" disabled={timeZoneSaving || typeof onTimeZoneChange !== "function"}>
+                      {timeZoneSaving ? "保存中…" : "保存"}
+                    </button>
+                  </div>
+                  <datalist id="desktop-settings-time-zone-options">
+                    <option value="Asia/Shanghai" />
+                    <option value="Asia/Tokyo" />
+                    <option value="UTC" />
+                    <option value="Europe/London" />
+                    <option value="America/New_York" />
+                    <option value="America/Los_Angeles" />
+                  </datalist>
+                </form>
+                {timeZoneError ? <p className="settings-error" role="alert">{timeZoneError}</p> : null}
               </section>
+
               <section className="settings-card">
-              <h2 className="settings-card-title">外观</h2>
-              <p className="settings-card-desc">选择浅色、深色，或与系统外观一致。</p>
-              <div className="settings-checkbox-row settings-usage-currency-row">
-                <label className="settings-checkbox-label">
-                  <input
-                    type="radio"
-                    name="flops-appearance-mode"
-                    checked={appearanceMode === "system"}
-                    onChange={() => onAppearanceModeChange?.("system")}
-                  />
-                  <span>跟随系统</span>
-                </label>
-                <label className="settings-checkbox-label">
-                  <input
-                    type="radio"
-                    name="flops-appearance-mode"
-                    checked={appearanceMode === "light"}
-                    onChange={() => onAppearanceModeChange?.("light")}
-                  />
-                  <span>浅色</span>
-                </label>
-                <label className="settings-checkbox-label">
-                  <input
-                    type="radio"
-                    name="flops-appearance-mode"
-                    checked={appearanceMode === "dark"}
-                    onChange={() => onAppearanceModeChange?.("dark")}
-                  />
-                  <span>深色</span>
-                </label>
-              </div>
+                <div className="settings-card-head">
+                  <h2 className="settings-card-title">外观</h2>
+                  <span className="settings-scope-badge settings-scope-badge--device">仅本机</span>
+                </div>
+                <p className="settings-card-desc">选择浅色、深色，或跟随系统外观偏好（仅作用于当前设备）。</p>
+                <div className="settings-radio-pills" role="radiogroup" aria-label="外观主题">
+                  <label className={`settings-radio-pill${appearanceMode === "light" ? " is-selected" : ""}`}>
+                    <input
+                      type="radio"
+                      name="flops-appearance-mode"
+                      checked={appearanceMode === "light"}
+                      onChange={() => onAppearanceModeChange?.("light")}
+                    />
+                    <span>浅色</span>
+                  </label>
+                  <label className={`settings-radio-pill${appearanceMode === "dark" ? " is-selected" : ""}`}>
+                    <input
+                      type="radio"
+                      name="flops-appearance-mode"
+                      checked={appearanceMode === "dark"}
+                      onChange={() => onAppearanceModeChange?.("dark")}
+                    />
+                    <span>深色</span>
+                  </label>
+                  <label className={`settings-radio-pill${appearanceMode === "system" ? " is-selected" : ""}`}>
+                    <input
+                      type="radio"
+                      name="flops-appearance-mode"
+                      checked={appearanceMode === "system"}
+                      onChange={() => onAppearanceModeChange?.("system")}
+                    />
+                    <span>跟随系统</span>
+                  </label>
+                </div>
               </section>
+
               <section className="settings-card">
-              <h2 className="settings-card-title">对话界面</h2>
-              <p className="settings-card-desc">
-                控制对话中是否显示每条回复的 token 用量（参考价），以及是否隐藏 3 秒以内的短思考。关闭用量显示后聊天区不再展示用量行，「用量统计」页仍可查看汇总（与 Web 端共用服务端偏好）。
-              </p>
-              <div className="settings-checkbox-row">
-                <label className="settings-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={showTokenUsageInChat}
-                    onChange={(e) => onShowTokenUsageInChatChange(e.target.checked)}
-                  />
-                  <span>在对话中显示 token 用量</span>
-                </label>
-              </div>
-              <div className="settings-checkbox-row">
-                <label className="settings-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={!!hideShortThinking}
-                    onChange={(e) => onHideShortThinkingChange?.(e.target.checked)}
-                  />
-                  <span>隐藏 3 秒以内的短思考</span>
-                </label>
-              </div>
+                <div className="settings-card-head">
+                  <h2 className="settings-card-title">对话界面</h2>
+                  <span className="settings-scope-badge settings-scope-badge--account">账号同步</span>
+                </div>
+                <p className="settings-card-desc">
+                  控制对话中是否显示每条回复的 token 用量（参考价），以及是否隐藏 3 秒以内的短思考。关闭用量显示后聊天区不再展示用量行，「用量统计」页仍可查看统计。
+                </p>
+                <div className="settings-pref-list">
+                  <label className="settings-toggle-row settings-pref-row">
+                    <input
+                      type="checkbox"
+                      checked={showTokenUsageInChat}
+                      onChange={(e) => onShowTokenUsageInChatChange(e.target.checked)}
+                    />
+                    <span>在对话中显示 token 用量</span>
+                  </label>
+                  <label className="settings-toggle-row settings-pref-row">
+                    <input
+                      type="checkbox"
+                      checked={!!hideShortThinking}
+                      onChange={(e) => onHideShortThinkingChange?.(e.target.checked)}
+                    />
+                    <span>隐藏 3 秒以内的短思考</span>
+                  </label>
+                </div>
               </section>
+
               <section className="settings-card">
-              <h2 className="settings-card-title">本机语音朗读</h2>
-              <p className="settings-card-desc">
-                仅控制当前设备是否启用自动朗读，不会同步或影响其他设备（默认关闭，离线也可切换）。多台已启用朗读的设备同时在线时，系统仍会按智能选声规则只选一台设备播放。
-              </p>
-              <div className="settings-checkbox-row">
-                <label className="settings-checkbox-label">
+                <div className="settings-card-head">
+                  <h2 className="settings-card-title">本机语音朗读</h2>
+                  <span className="settings-scope-badge settings-scope-badge--device">仅本机</span>
+                </div>
+                <p className="settings-card-desc">
+                  仅控制当前设备是否启用自动朗读，不会同步或影响其他设备（默认关闭，离线也可切换）。多台已启用朗读的设备同时在线时，系统仍会按智能选声规则只选一台设备播放。
+                </p>
+                <label className="settings-toggle-row">
                   <input
                     type="checkbox"
                     checked={!!ttsAutoplay}
@@ -1374,248 +1429,310 @@ export default function SettingsTab({
                   />
                   <span>本机启用自动朗读</span>
                 </label>
-              </div>
               </section>
+
+              <TtsVoiceSettings coreApi={coreApi} session={session} />
+
               <section className="settings-card">
-              <h2 className="settings-card-title">用量金额显示</h2>
-              <p className="settings-card-desc">
-                「参考价」以何种货币展示（人民币由美元按固定汇率换算，与 Web 一致）。
-              </p>
-              <div className="settings-checkbox-row settings-usage-currency-row">
-                <label className="settings-checkbox-label">
-                  <input
-                    type="radio"
-                    name="usage-currency-desktop"
-                    checked={usageCurrencyDisplay === USAGE_CURRENCY_USD}
-                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_USD)}
-                  />
-                  <span>仅美元</span>
-                </label>
-                <label className="settings-checkbox-label">
-                  <input
-                    type="radio"
-                    name="usage-currency-desktop"
-                    checked={usageCurrencyDisplay === USAGE_CURRENCY_CNY}
-                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_CNY)}
-                  />
-                  <span>仅人民币</span>
-                </label>
-                <label className="settings-checkbox-label">
-                  <input
-                    type="radio"
-                    name="usage-currency-desktop"
-                    checked={usageCurrencyDisplay === USAGE_CURRENCY_BOTH}
-                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_BOTH)}
-                  />
-                  <span>美元 + 人民币</span>
-                </label>
-              </div>
+                <div className="settings-card-head">
+                  <h2 className="settings-card-title">用量金额显示</h2>
+                  <span className="settings-scope-badge settings-scope-badge--account">账号同步</span>
+                </div>
+                <p className="settings-card-desc">
+                  对话页与用量统计中的「参考价」以何种货币展示（人民币由美元按固定汇率换算，与网页版一致）。
+                </p>
+                <div className="settings-radio-pills" role="radiogroup" aria-label="用量展示币种">
+                  <label className={`settings-radio-pill${usageCurrencyDisplay === USAGE_CURRENCY_USD ? " is-selected" : ""}`}>
+                    <input
+                      type="radio"
+                      name="usage-currency-desktop"
+                      checked={usageCurrencyDisplay === USAGE_CURRENCY_USD}
+                      onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_USD)}
+                    />
+                    <span>仅美元（~$）</span>
+                  </label>
+                  <label className={`settings-radio-pill${usageCurrencyDisplay === USAGE_CURRENCY_CNY ? " is-selected" : ""}`}>
+                    <input
+                      type="radio"
+                      name="usage-currency-desktop"
+                      checked={usageCurrencyDisplay === USAGE_CURRENCY_CNY}
+                      onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_CNY)}
+                    />
+                    <span>仅人民币（~¥）</span>
+                  </label>
+                  <label className={`settings-radio-pill${usageCurrencyDisplay === USAGE_CURRENCY_BOTH ? " is-selected" : ""}`}>
+                    <input
+                      type="radio"
+                      name="usage-currency-desktop"
+                      checked={usageCurrencyDisplay === USAGE_CURRENCY_BOTH}
+                      onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_BOTH)}
+                    />
+                    <span>美元 + 人民币</span>
+                  </label>
+                </div>
+                <p className="settings-card-footnote">
+                  参考汇率（展示用）：<strong>1 USD = {USD_TO_CNY_FIXED} CNY</strong>
+                </p>
               </section>
+            </div>
+          ) : null}
+
+          {activeSection === "desktop" ? (
+            <div className="settings-sections settings-sections--cards" data-prefs-group="desktop-only">
               <section className="settings-card">
-              <h2 className="settings-card-title">桌面与窗口</h2>
-              <div className="startup-toggle-row">
-                <span className="startup-toggle-label">开机自动启动 Core Service</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={startupSetting.enabled}
-                  onClick={onToggleStartup}
-                  disabled={startupCtlLoading || !startupSetting.supported}
-                  className={`startup-toggle${startupSetting.enabled ? " is-on" : ""}`}
-                  title={
-                    !startupSetting.supported
-                      ? "当前模式不支持"
-                      : startupSetting.enabled
-                        ? "点击关闭开机自动启动"
-                        : "点击开启开机自动启动"
-                  }
-                >
-                  <span className="startup-toggle-thumb" />
-                </button>
-                <span className="conversation-meta startup-toggle-status">
-                  {!startupSetting.supported
-                    ? "not supported in dev"
-                    : startupCtlLoading
-                      ? "updating..."
-                      : startupSetting.enabled
-                        ? "enabled"
-                        : "disabled"}
-                </span>
-              </div>
-              <div className="startup-toggle-row">
-                <span className="startup-toggle-label">关闭窗口时</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={!windowCloseBehavior.destroyWindowOnClose}
-                  onClick={onToggleWindowClose}
-                  disabled={windowCloseCtlLoading}
-                  className={`startup-toggle${!windowCloseBehavior.destroyWindowOnClose ? " is-on" : ""}`}
-                  title={
-                    windowCloseBehavior.destroyWindowOnClose
-                      ? "当前：关闭即销毁，再次打开为新建窗口。点击改为保留窗口。"
-                      : "当前：关闭仅隐藏，再次打开为恢复。点击改为关闭即销毁。"
-                  }
-                >
-                  <span className="startup-toggle-thumb" />
-                </button>
-                <span className="conversation-meta startup-toggle-status">
-                  {windowCloseCtlLoading
-                    ? "updating..."
-                    : windowCloseBehavior.destroyWindowOnClose
-                      ? "关闭即销毁（再次打开为新建）"
-                      : "关闭仅隐藏（再次打开为恢复）"}
-                </span>
-              </div>
-              {quickOpenGlobalShortcut ? (
-                <div className="settings-quick-open-block">
-                  <div className="settings-quick-open-title">全局快捷键（新开对话）</div>
-                  <p className="settings-section-desc settings-quick-open-desc">
-                    主窗口已显示时：按下后主窗口会切到聊天欢迎页并聚焦输入。主窗口未显示且已开启桌宠、桌宠快捷对话未打开时，第一次只打开桌宠输入框，再按一次则打开主窗口并回到欢迎页。未开启桌宠时行为与「直接打开主窗口」一致。另会尝试注册备用{" "}
-                    <code className="settings-code-inline">{quickOpenGlobalShortcut.secondaryAccelerator || "Control+Shift+G"}</code>
-                    （与主键相同时只注册其一）。自定义须为 Electron Accelerator 格式，可参考官方文档「Accelerator」。
-                  </p>
-                  <div className="settings-quick-open-options" role="radiogroup" aria-label="全局新开对话主快捷键">
-                    <label className="settings-quick-open-option">
-                      <input
-                        type="radio"
-                        name="flops-quick-open-preset"
-                        checked={quickOpenPresetSelection === "shift"}
-                        disabled={quickOpenBusy}
-                        onChange={() => {
-                          setQuickOpenUiMode(null);
-                          applyQuickOpenPrimary("Shift+Space");
-                        }}
-                      />
-                      <span>Shift + 空格（默认）</span>
-                    </label>
-                    {quickOpenDarwin ? (
-                      <label className="settings-quick-open-option">
+                <div className="settings-card-head">
+                  <h2 className="settings-card-title">启动与窗口</h2>
+                  <span className="settings-scope-badge settings-scope-badge--desktop">仅桌面</span>
+                </div>
+                <p className="settings-card-desc">
+                  控制桌面客户端的开机自启、关闭主窗口行为及任务栏/托盘图标外观。
+                </p>
+                <div className="settings-pref-list">
+                  <div className="settings-pref-row">
+                    <div className="settings-pref-row-main">
+                      <div className="settings-pref-row-title">开机自动启动 Core Service</div>
+                      <p className="settings-pref-row-desc">
+                        {!startupSetting.supported
+                          ? "开发模式下不支持开机自启"
+                          : startupCtlLoading
+                            ? "正在更新…"
+                            : startupSetting.enabled
+                              ? "已开启：登录系统时自动启动后台服务"
+                              : "已关闭：仅在打开应用时启动后台服务"}
+                      </p>
+                    </div>
+                    <div className="settings-pref-row-control">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="开机自动启动 Core Service"
+                        aria-checked={startupSetting.enabled}
+                        onClick={onToggleStartup}
+                        disabled={startupCtlLoading || !startupSetting.supported}
+                        className={`startup-toggle${startupSetting.enabled ? " is-on" : ""}`}
+                        title={
+                          !startupSetting.supported
+                            ? "当前模式不支持"
+                            : startupSetting.enabled
+                              ? "点击关闭开机自动启动"
+                              : "点击开启开机自动启动"
+                        }
+                      >
+                        <span className="startup-toggle-thumb" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="settings-pref-row">
+                    <div className="settings-pref-row-main">
+                      <div className="settings-pref-row-title">关闭窗口时保留后台</div>
+                      <p className="settings-pref-row-desc">
+                        {windowCloseCtlLoading
+                          ? "正在更新…"
+                          : windowCloseBehavior.destroyWindowOnClose
+                            ? "当前：关闭即销毁（再次打开为新建窗口）"
+                            : "当前：关闭仅隐藏（再次打开为恢复原窗口）"}
+                      </p>
+                    </div>
+                    <div className="settings-pref-row-control">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="关闭窗口时保留后台"
+                        aria-checked={!windowCloseBehavior.destroyWindowOnClose}
+                        onClick={onToggleWindowClose}
+                        disabled={windowCloseCtlLoading}
+                        className={`startup-toggle${!windowCloseBehavior.destroyWindowOnClose ? " is-on" : ""}`}
+                        title={
+                          windowCloseBehavior.destroyWindowOnClose
+                            ? "当前：关闭即销毁，再次打开为新建窗口。点击改为保留窗口。"
+                            : "当前：关闭仅隐藏，再次打开为恢复。点击改为关闭即销毁。"
+                        }
+                      >
+                        <span className="startup-toggle-thumb" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="settings-pref-row">
+                    <div className="settings-pref-row-main">
+                      <div className="settings-pref-row-title">应用图标</div>
+                      <p className="settings-pref-row-desc">
+                        {appIconCtlLoading ? "正在切换图标…" : "切换任务栏、系统托盘与窗口上显示的应用图标"}
+                      </p>
+                    </div>
+                    <div className="settings-pref-row-control">
+                      <select
+                        className="app-icon-select"
+                        aria-label="应用图标"
+                        value={appIcon.appIcon}
+                        onChange={(e) => onSelectAppIcon(e.target.value)}
+                        disabled={appIconCtlLoading || appIconOptions.length === 0}
+                        title="切换任务栏/托盘与窗口上显示的图标"
+                      >
+                        {appIconOptions.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section className="settings-card">
+                <div className="settings-card-head">
+                  <h2 className="settings-card-title">全局呼出快捷键</h2>
+                  <span className="settings-scope-badge settings-scope-badge--desktop">仅桌面</span>
+                </div>
+                {quickOpenGlobalShortcut ? (
+                  <div className="settings-quick-open-card-body">
+                    <p className="settings-card-desc">
+                      主窗口已显示时：按下后切到聊天欢迎页并聚焦输入。主窗口未显示且已开启桌宠、桌宠快捷对话未打开时，第一次只打开桌宠输入框，再按一次打开主窗口。另会尝试注册备用{" "}
+                      <code className="settings-code-inline">{quickOpenGlobalShortcut.secondaryAccelerator || "Control+Shift+G"}</code>
+                      （与主键相同时只注册其一）。自定义须为 Electron Accelerator 格式。
+                    </p>
+                    <div className="settings-radio-pills" role="radiogroup" aria-label="全局新开对话主快捷键">
+                      <label className={`settings-radio-pill${quickOpenPresetSelection === "shift" ? " is-selected" : ""}`}>
                         <input
                           type="radio"
                           name="flops-quick-open-preset"
-                          checked={quickOpenPresetSelection === "alt"}
+                          checked={quickOpenPresetSelection === "shift"}
                           disabled={quickOpenBusy}
                           onChange={() => {
                             setQuickOpenUiMode(null);
-                            applyQuickOpenPrimary("Alt+Space");
+                            applyQuickOpenPrimary("Shift+Space");
                           }}
                         />
-                        <span>Option + 空格（Alt+Space）</span>
+                        <span>Shift + 空格（默认）</span>
                       </label>
+                      {quickOpenDarwin ? (
+                        <label className={`settings-radio-pill${quickOpenPresetSelection === "alt" ? " is-selected" : ""}`}>
+                          <input
+                            type="radio"
+                            name="flops-quick-open-preset"
+                            checked={quickOpenPresetSelection === "alt"}
+                            disabled={quickOpenBusy}
+                            onChange={() => {
+                              setQuickOpenUiMode(null);
+                              applyQuickOpenPrimary("Alt+Space");
+                            }}
+                          />
+                          <span>Option + 空格</span>
+                        </label>
+                      ) : null}
+                      <label className={`settings-radio-pill${quickOpenPresetSelection === "custom" ? " is-selected" : ""}`}>
+                        <input
+                          type="radio"
+                          name="flops-quick-open-preset"
+                          checked={quickOpenPresetSelection === "custom"}
+                          disabled={quickOpenBusy}
+                          onChange={() => {
+                            setQuickOpenUiMode("custom");
+                            if (quickOpenDerivedPreset === "custom") {
+                              setCustomShortcutDraft(quickOpenPrimary);
+                            } else {
+                              setCustomShortcutDraft("");
+                            }
+                          }}
+                        />
+                        <span>自定义</span>
+                      </label>
+                    </div>
+                    {quickOpenPresetSelection === "custom" ? (
+                      <div className="settings-quick-open-custom-row">
+                        <input
+                          type="text"
+                          className="settings-quick-open-input"
+                          value={customShortcutDraft}
+                          onChange={(e) => setCustomShortcutDraft(e.target.value)}
+                          placeholder="例如 CommandOrControl+Shift+N"
+                          disabled={quickOpenBusy}
+                          spellCheck={false}
+                          autoComplete="off"
+                          aria-label="自定义全局快捷键（Electron Accelerator）"
+                        />
+                        <button
+                          type="button"
+                          className="app-update-check-btn"
+                          disabled={quickOpenBusy}
+                          onClick={() => {
+                            const t = customShortcutDraft.trim();
+                            if (!t) {
+                              setQuickOpenErr("请填写自定义快捷键（Electron Accelerator 格式）");
+                              return;
+                            }
+                            applyQuickOpenPrimary(t);
+                          }}
+                        >
+                          应用
+                        </button>
+                      </div>
                     ) : null}
-                    <label className="settings-quick-open-option">
-                      <input
-                        type="radio"
-                        name="flops-quick-open-preset"
-                        checked={quickOpenPresetSelection === "custom"}
-                        disabled={quickOpenBusy}
-                        onChange={() => {
-                          setQuickOpenUiMode("custom");
-                          if (quickOpenDerivedPreset === "custom") {
-                            setCustomShortcutDraft(quickOpenPrimary);
-                          } else {
-                            setCustomShortcutDraft("");
-                          }
-                        }}
-                      />
-                      <span>自定义</span>
-                    </label>
+                    {quickOpenErr ? <p className="error-message settings-error">{quickOpenErr}</p> : null}
+                    {quickOpenGlobalShortcut.primaryRegistered === false ? (
+                      <p className="error-message settings-error">
+                        当前主快捷键未能注册（可能被系统或其他应用占用），请换一组组合。
+                      </p>
+                    ) : null}
+                    <p className="settings-card-footnote">
+                      {quickOpenBusy ? "正在应用…" : `当前主键：${quickOpenPrimary}`}
+                    </p>
                   </div>
-                  {quickOpenPresetSelection === "custom" ? (
-                    <div className="settings-quick-open-custom-row">
-                      <input
-                        type="text"
-                        className="settings-quick-open-input"
-                        value={customShortcutDraft}
-                        onChange={(e) => setCustomShortcutDraft(e.target.value)}
-                        placeholder="例如 CommandOrControl+Shift+N"
-                        disabled={quickOpenBusy}
-                        spellCheck={false}
-                        autoComplete="off"
-                        aria-label="自定义全局快捷键（Electron Accelerator）"
-                      />
+                ) : (
+                  <p className="settings-card-desc">正在加载快捷键设置…</p>
+                )}
+              </section>
+
+              <DictationDuckingSettings />
+              <TrackpadTabSwipeSettings />
+              <NetworkSettings />
+
+              <section className="settings-card">
+                <div className="settings-card-head">
+                  <h2 className="settings-card-title">工具与诊断</h2>
+                  <span className="settings-scope-badge settings-scope-badge--desktop">仅桌面</span>
+                </div>
+                <p className="settings-card-desc">
+                  命令行安装、本地布局缓存清理，以及输入卡顿或显卡渲染异常时的本地排查工具。
+                </p>
+                <div className="settings-pref-list">
+                  <div className="settings-pref-row">
+                    <div className="settings-pref-row-main">
+                      <div className="settings-pref-row-title">命令行 CLI</div>
+                      <p className="settings-pref-row-desc">在系统默认浏览器打开 Flops 命令行工具下载页</p>
+                    </div>
+                    <div className="settings-pref-row-control">
                       <button
                         type="button"
                         className="app-update-check-btn"
-                        disabled={quickOpenBusy}
-                        onClick={() => {
-                          const t = customShortcutDraft.trim();
-                          if (!t) {
-                            setQuickOpenErr("请填写自定义快捷键（Electron Accelerator 格式）");
-                            return;
-                          }
-                          applyQuickOpenPrimary(t);
-                        }}
+                        onClick={handleOpenCliDownload}
+                        title="在系统默认浏览器打开下载页"
                       >
-                        应用
+                        安装 CLI
                       </button>
                     </div>
-                  ) : null}
-                  {quickOpenErr ? <p className="error-message settings-error">{quickOpenErr}</p> : null}
-                  {quickOpenGlobalShortcut.primaryRegistered === false ? (
-                    <p className="error-message settings-error">
-                      当前主快捷键未能注册（可能被系统或其他应用占用），请换一组组合。
-                    </p>
-                  ) : null}
-                  <p className="conversation-meta startup-toggle-status">
-                    {quickOpenBusy ? "正在应用…" : `当前主键：${quickOpenPrimary}`}
-                  </p>
+                  </div>
+                  <div className="settings-pref-row">
+                    <div className="settings-pref-row-main">
+                      <div className="settings-pref-row-title">本地偏好缓存</div>
+                      <p className="settings-pref-row-desc">重置分栏宽度、视口与视图模式等本地布局缓存，不影响账号、密钥与应用设置</p>
+                    </div>
+                    <div className="settings-pref-row-control">
+                      <button
+                        type="button"
+                        className="app-update-check-btn"
+                        onClick={handleClearLocalPreferences}
+                        title="清空本地布局/视图偏好（分栏宽度、视口、视图模式等），恢复默认；不影响账号、密钥与应用设置"
+                      >
+                        清空缓存
+                      </button>
+                    </div>
+                  </div>
+                  <ComposerPerfDiagSettings />
                 </div>
-              ) : (
-                <p className="settings-section-desc">正在加载快捷键设置…</p>
-              )}
-              <div className="startup-toggle-row">
-                <span className="startup-toggle-label">应用图标</span>
-                <select
-                  className="app-icon-select"
-                  value={appIcon.appIcon}
-                  onChange={(e) => onSelectAppIcon(e.target.value)}
-                  disabled={appIconCtlLoading || appIconOptions.length === 0}
-                  title="切换任务栏/托盘与窗口上显示的图标"
-                >
-                  {appIconOptions.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-                <span className="conversation-meta startup-toggle-status">
-                  {appIconCtlLoading ? "updating..." : ""}
-                </span>
-              </div>
-              <div className="startup-toggle-row">
-                <span className="startup-toggle-label">命令行 CLI</span>
-                <button
-                  type="button"
-                  className="app-update-check-btn"
-                  onClick={handleOpenCliDownload}
-                  title="在系统默认浏览器打开下载页"
-                >
-                  安装 CLI
-                </button>
-                <span className="conversation-meta startup-toggle-status">打开下载页</span>
-              </div>
-              <div className="startup-toggle-row">
-                <span className="startup-toggle-label">本地偏好缓存</span>
-                <button
-                  type="button"
-                  className="app-update-check-btn"
-                  onClick={handleClearLocalPreferences}
-                  title="清空本地布局/视图偏好（分栏宽度、视口、视图模式等），恢复默认；不影响账号、密钥与应用设置"
-                >
-                  清空本地偏好缓存
-                </button>
-                <span className="conversation-meta startup-toggle-status">
-                  重置分栏宽度 / 视口 / 视图模式等
-                </span>
-              </div>
-              <DictationDuckingSettings />
-              <TtsVoiceSettings coreApi={coreApi} session={session} />
-              <ComposerPerfDiagSettings />
               </section>
-              <TrackpadTabSwipeSettings />
-              <NetworkSettings />
             </div>
           ) : null}
 
