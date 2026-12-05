@@ -20,6 +20,7 @@ from python_core.shared.device_attribution import current_origin_device_id, orig
 
 import atexit
 import base64
+import json
 import os
 import signal
 import subprocess
@@ -40,6 +41,67 @@ _DEFAULT_LOG_TAIL_BYTES = 2048
 _DETAIL_TAIL_LINES = 3  # 任务详情弹窗只展示末 N 行（执行端就截断，省 wire 流量）
 _WAIT_TIMEOUT_CAP_SECONDS = 180.0
 _SHUTDOWN_GRACE_SECONDS_DEFAULT = 2.0
+# 完整会话块/标准输出留在各 controller ledger 或原生 transcript，绝不塞进轻量任务表。
+_HEAVY_RECORD_FIELDS = frozenset({"agent_blocks", "stdout", "response"})
+# list_tasks 对外列表白名单：只承载 UI 面板、服务端对账、会话路由与 LLM 选任务所需的有界摘要。
+# 详情字段（result_text、terminal_error、pending_question、log_tail 等）由 get_task / get_task_detail 按需读取。
+_LIST_SUMMARY_FIELDS = frozenset({
+    "task_id",
+    "pid",
+    "description",
+    "command",
+    "cwd",
+    "log_path",
+    "started_at",
+    "started_at_ts",
+    "status",
+    "exit_code",
+    "ended_at",
+    "ended_at_ts",
+    "runtime_seconds",
+    "conversation_id",
+    "user_id",
+    "device_id",
+    "origin_device_id",
+    "kind",
+    "stall_reason",
+    "subagent_kind",
+    "subagent_track",
+    "session_id",
+    "agent_cwd",
+    "prompt_preview",
+    "title",
+    "title_source",
+    "title_status",
+    "model",
+    "requested_model",
+    "actual_model",
+    "actual_model_status",
+    "agent_ok",
+    "codex_control",
+    "claude_control",
+    "agy_control",
+    "turn_id",
+    "turn_sequence",
+    "message_id",
+    "delivery",
+    "execution_status",
+    "partial",
+    "interrupted_for_question",
+    "superseded",
+    "superseded_by_task_id",
+    "superseded_by_sequence",
+    "background_tools_pending",
+    "result_state",
+    "result_text_truncated",
+    "result_text_total_chars",
+})
+_LIST_COMMAND_MAX_CHARS = 1024
+_LIST_DESCRIPTION_MAX_CHARS = 512
+_LIST_PROMPT_PREVIEW_MAX_CHARS = 256
+_LIST_DEFAULT_HISTORY_LIMIT = 200
+_LIST_MAX_LIMIT = 500
+_LIST_MAX_RESPONSE_BYTES = 512 * 1024  # 512 KiB single-page summary budget
 # P3：_watch_proc 有界等待的轮询间隔（原 _PtyJob.wait 是 0.05s；这里 watcher 层稍放宽即可）。
 _WATCH_POLL_INTERVAL_SECONDS = 0.2
 # P2：PID 存活审计线程扫描周期。兜住 watcher 漏终态化（主进程真的死了但 wait 收不到/线程异常）。
@@ -922,7 +984,7 @@ class BgTaskRegistry:
         if isinstance(extra, dict):
             for k, v in extra.items():
                 ks = str(k)
-                if ks.startswith("_") or ks in record:
+                if ks.startswith("_") or ks in _HEAVY_RECORD_FIELDS or ks in record:
                     continue
                 record[ks] = v
         with self._lock:
@@ -1025,7 +1087,7 @@ class BgTaskRegistry:
                 return False
             for k, v in fields.items():
                 ks = str(k)
-                if ks.startswith("_"):
+                if ks.startswith("_") or ks in _HEAVY_RECORD_FIELDS:
                     continue
                 r[ks] = v
             still_running = r.get("status") == "running"
@@ -1294,23 +1356,111 @@ class BgTaskRegistry:
                 return None
         return launch_id, agent, sid, proc is not None
 
-    def list_tasks(self, *, include_running_only: bool = False) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _project_list_summary(rec: Dict[str, Any]) -> Dict[str, Any]:
+        """将单条任务记录投影为有界列表摘要（白名单字段 + 超长字符串有界化）。"""
+        row: Dict[str, Any] = {}
+        for k, v in rec.items():
+            if k.startswith("_") or k not in _LIST_SUMMARY_FIELDS:
+                continue
+            if k == "command" and isinstance(v, str) and len(v) > _LIST_COMMAND_MAX_CHARS:
+                row[k] = v[:_LIST_COMMAND_MAX_CHARS]
+                row["command_truncated"] = True
+            elif k == "description" and isinstance(v, str) and len(v) > _LIST_DESCRIPTION_MAX_CHARS:
+                row[k] = v[:_LIST_DESCRIPTION_MAX_CHARS]
+            elif k == "prompt_preview" and isinstance(v, str) and len(v) > _LIST_PROMPT_PREVIEW_MAX_CHARS:
+                row[k] = v[:_LIST_PROMPT_PREVIEW_MAX_CHARS]
+            elif k == "delivery" and isinstance(v, dict):
+                row[k] = {
+                    dk: dv
+                    for dk, dv in v.items()
+                    if isinstance(dk, str) and isinstance(dv, (str, int, float, bool, type(None)))
+                }
+            else:
+                row[k] = v
+        return row
+
+    def list_tasks_page(
+        self,
+        *,
+        include_running_only: bool = False,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        max_bytes: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """分页/有界返回后台任务摘要列表。
+
+        - include_running_only=True 时默认返回全部 running 任务（确保服务端 pill 对账不误剔），
+          每条仍走 _project_list_summary 白名单投影。
+        - include_running_only=False 时默认 limit=200（可传 limit/offset 分页），并受单页字节预算约束。
+        """
         with self._lock:
             recs = list(self._tasks.values())
         recs.sort(key=lambda r: r.get("started_at_ts", 0), reverse=True)
+        if include_running_only:
+            filtered = [r for r in recs if r.get("status") == "running"]
+        else:
+            filtered = recs
+        total_count = len(filtered)
+        if include_running_only:
+            # running_only 用于对账（dead_tasks_from_snapshot），严禁按条数或偏移截断 live 运行集。
+            safe_offset = 0
+            eff_limit: Optional[int] = None
+        else:
+            safe_offset = max(0, int(offset or 0))
+            if limit is None:
+                eff_limit = _LIST_DEFAULT_HISTORY_LIMIT
+            else:
+                eff_limit = max(1, min(int(limit), _LIST_MAX_LIMIT))
+        budget = _LIST_MAX_RESPONSE_BYTES if max_bytes is None else max(1024, int(max_bytes))
+
+        window = filtered[safe_offset:] if eff_limit is None else filtered[safe_offset : safe_offset + eff_limit]
         out: List[Dict[str, Any]] = []
-        for r in recs:
-            if include_running_only and r.get("status") != "running":
-                continue
-            out.append({k: v for k, v in r.items() if not k.startswith("_")})
-        return out
+        used_bytes = 2  # []
+        byte_truncated = False
+        for r in window:
+            summary = self._project_list_summary(r)
+            item_bytes = len(json.dumps(summary, ensure_ascii=False).encode("utf-8")) + 1
+            # 至少保留首条，避免单条合法元数据刚好略超自定义测试预算时返回空页。
+            if out and not include_running_only and (used_bytes + item_bytes) > budget:
+                byte_truncated = True
+                break
+            out.append(summary)
+            used_bytes += item_bytes
+        has_more = (safe_offset + len(out)) < total_count
+        return {
+            "tasks": out,
+            "count": len(out),
+            "total_count": total_count,
+            "offset": safe_offset,
+            "limit": eff_limit,
+            "has_more": has_more,
+            "truncated": bool(has_more or byte_truncated),
+        }
+
+    def list_tasks(
+        self,
+        *,
+        include_running_only: bool = False,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        return self.list_tasks_page(
+            include_running_only=include_running_only,
+            limit=limit,
+            offset=offset,
+        )["tasks"]
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             r = self._tasks.get(task_id)
             if r is None:
                 return None
-            return {k: v for k, v in r.items() if not k.startswith("_")}
+            return {
+                k: v
+                for k, v in r.items()
+                if not k.startswith("_") and k not in _HEAVY_RECORD_FIELDS
+            }
 
     def get_task_detail(self, task_id: str, *, tail_bytes: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """单任务快照 + 实时日志尾部（前端任务详情弹窗用）。running 任务也现场读文件尾。"""

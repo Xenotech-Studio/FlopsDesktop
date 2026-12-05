@@ -9723,8 +9723,24 @@ class RuntimeService:
             )
         if tool_name == "local_task_list":
             include_running_only = bool((arguments or {}).get("running_only")) if isinstance(arguments, dict) else False
-            tasks = get_bg_task_registry().list_tasks(include_running_only=include_running_only)
-            return {"ok": True, "tasks": tasks, "count": len(tasks)}
+            limit_raw = (arguments or {}).get("limit") if isinstance(arguments, dict) else None
+            offset_raw = (arguments or {}).get("offset") if isinstance(arguments, dict) else 0
+            limit_val: Optional[int] = None
+            if limit_raw is not None:
+                try:
+                    limit_val = int(limit_raw)
+                except (TypeError, ValueError):
+                    limit_val = None
+            try:
+                offset_val = max(0, int(offset_raw or 0))
+            except (TypeError, ValueError):
+                offset_val = 0
+            page = get_bg_task_registry().list_tasks_page(
+                include_running_only=include_running_only,
+                limit=limit_val,
+                offset=offset_val,
+            )
+            return {"ok": True, **page}
         if tool_name == "local_task_stop":
             tid = (arguments or {}).get("task_id") if isinstance(arguments, dict) else None
             if not isinstance(tid, str) or not tid.strip():

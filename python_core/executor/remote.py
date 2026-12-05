@@ -7,12 +7,13 @@ from .running_agent_sessions import dispatch_scope
 
 import json
 import socket
+import struct
 import sys
 import threading
 import time
 import builtins
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _EXECUTOR_POOL_MAX_WORKERS = 8
 
@@ -22,7 +23,169 @@ except ImportError:
     websocket = None  # type: ignore[assignment]
 
 from ..shared.core_version import read_core_version_string
-from .result_outbox import get_outbox
+from .result_outbox import acknowledge_task_event, get_outbox, task_event_key
+
+
+_DEFAULT_MAX_WS_FRAME_BYTES = 12 * 1024 * 1024
+_PERMANENT_CLOSE_CODES = frozenset({1002, 1007, 1009})
+_EPHEMERAL_TASK_PREFIXES = ("web_bg_tasks_", "web_bg_task_detail_")
+
+_LIFECYCLE_SAFE_FIELDS = (
+    "type",
+    "task_id",
+    "event",
+    "event_id",
+    "status",
+    "tool_name",
+    "conversation_id",
+    "origin_device_id",
+    "subagent_kind",
+    "session_id",
+    "started_at",
+    "finished_at",
+    "exit_code",
+    "k_conv_wire",
+    "k_agent_wire",
+    "codex_control",
+    "claude_control",
+    "agy_control",
+    "execution_status",
+    "device_id",
+)
+
+
+def _is_ephemeral_task(task_id: str, delivery: str = "") -> bool:
+    if delivery == "ephemeral":
+        return True
+    return bool(task_id) and task_id.startswith(_EPHEMERAL_TASK_PREFIXES)
+
+
+def _parse_close_code(raw: Any) -> Optional[int]:
+    if isinstance(raw, (bytes, bytearray)) and len(raw) >= 2:
+        try:
+            return int(struct.unpack("!H", bytes(raw[:2]))[0])
+        except Exception:
+            return None
+    return None
+
+
+def _serialize_ws_payload(payload: Dict[str, Any], max_bytes: int) -> Tuple[Optional[str], int, Optional[str]]:
+    """Serialize payload to strict UTF-8 JSON and enforce frame byte budget."""
+    try:
+        text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        raw = text.encode("utf-8")
+    except Exception as exc:
+        return None, 0, f"payload_not_serializable:{type(exc).__name__}"
+    size = len(raw)
+    if size > max_bytes:
+        return None, size, "payload_too_large"
+    return text, size, None
+
+
+def _compact_delivery_dict(value: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(value, dict):
+        return None
+    out: Dict[str, Any] = {}
+    for k, v in value.items():
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            out[str(k)] = v[:256] if isinstance(v, str) and len(v) > 256 else v
+    return out or None
+
+
+def _build_quarantine_replacement(
+    outbox_key: str,
+    original_payload: Dict[str, Any],
+    *,
+    payload_bytes: int,
+    max_frame_bytes: int,
+    reason: str,
+    backup_path: Optional[str],
+) -> Dict[str, Any]:
+    error_code = (
+        "executor_payload_too_large"
+        if ("too_large" in reason or "1009" in reason)
+        else "executor_payload_undeliverable"
+    )
+    ptype = str(original_payload.get("type") or "")
+    if ptype in ("task_started", "task_finished"):
+        compact: Dict[str, Any] = {}
+        for k in _LIFECYCLE_SAFE_FIELDS:
+            if k in original_payload:
+                compact[k] = original_payload[k]
+        compact.setdefault("type", ptype)
+        if not compact.get("task_id") and "|" in outbox_key:
+            compact["task_id"] = outbox_key.split("|", 1)[0]
+        delivery = _compact_delivery_dict(original_payload.get("delivery"))
+        if delivery is not None:
+            compact["delivery"] = delivery
+        compact["payload_quarantined"] = True
+        compact["quarantine_reason"] = reason
+        compact["payload_bytes"] = int(payload_bytes)
+        compact["max_frame_bytes"] = int(max_frame_bytes)
+        compact["error_code"] = error_code
+        if backup_path:
+            compact["quarantined_path"] = backup_path
+        return compact
+
+    tid = str(original_payload.get("task_id") or outbox_key)
+    if error_code == "executor_payload_too_large":
+        err_msg = (
+            f"Executor tool result ({payload_bytes} bytes) exceeded the WebSocket transport limit "
+            f"({max_frame_bytes} bytes) and was preserved losslessly on the executor."
+        )
+    else:
+        err_msg = (
+            f"Executor tool result could not be delivered over WebSocket ({reason}) "
+            f"and was preserved losslessly on the executor."
+        )
+    if backup_path:
+        err_msg += f" Local backup: {backup_path}"
+    return {
+        "type": "result",
+        "task_id": tid,
+        "result": {
+            "ok": False,
+            "success": False,
+            "error": err_msg,
+            "error_code": error_code,
+            "payload_bytes": int(payload_bytes),
+            "max_frame_bytes": int(max_frame_bytes),
+            "quarantined_path": backup_path,
+            "quarantine_reason": reason,
+        },
+    }
+
+
+def _quarantine_outbox_item(
+    ob: Any,
+    outbox_key: str,
+    payload: Dict[str, Any],
+    *,
+    reason: str,
+    max_bytes: int,
+    payload_bytes_hint: int = 0,
+) -> Dict[str, Any]:
+    def _builder(backup_path: Optional[str], measured_bytes: int) -> Dict[str, Any]:
+        return _build_quarantine_replacement(
+            outbox_key,
+            payload,
+            payload_bytes=measured_bytes or payload_bytes_hint,
+            max_frame_bytes=max_bytes,
+            reason=reason,
+            backup_path=backup_path,
+        )
+
+    if hasattr(ob, "quarantine"):
+        info = ob.quarantine(
+            outbox_key,
+            payload=payload,
+            reason=reason,
+            replacement_builder=_builder,
+        )
+        repl = info.get("replacement_payload")
+        if isinstance(repl, dict):
+            return repl
+    return _builder(None, payload_bytes_hint)
 
 
 def print(*args, **kwargs):
@@ -44,6 +207,7 @@ class ExecutorRemote:
     HEARTBEAT_INTERVAL = 20.0
     HEARTBEAT_TIMEOUT = 10.0
     RETRY_MAX = 30.0
+    MAX_WS_FRAME_BYTES = _DEFAULT_MAX_WS_FRAME_BYTES
 
     def run_ws_loop(
         self,
@@ -97,6 +261,7 @@ class ExecutorRemote:
         while stop_event is None or not stop_event.is_set():
             attempt += 1
             disconnect_reason = "disconnected"
+            transport_send_failed = False
             file_streams = None
             pool = None
             git_pool = None
@@ -115,7 +280,12 @@ class ExecutorRemote:
                 core_ver = read_core_version_string().strip()
                 ws_url = _ws_url_from_base(base_url)
                 from ..shared.network_policy import websocket_options
-                ws = websocket.create_connection(ws_url, timeout=15, **websocket_options())
+                ws = websocket.create_connection(
+                    ws_url,
+                    timeout=15,
+                    enable_multithread=True,
+                    **websocket_options(),
+                )
             except Exception as e:
                 print(f"[executor] WebSocket connect failed: {e}", file=sys.stderr)
                 retry(e)
@@ -159,21 +329,84 @@ class ExecutorRemote:
                 pong_deadline = None
                 ping_payload = b"flops-core-heartbeat"
                 ws_send_lock = threading.Lock()
+                max_frame_bytes = max(1024, int(self.MAX_WS_FRAME_BYTES))
+                ws_broken = threading.Event()
+                ws_broken_error: List[str] = []
+                unacked_sent: List[Tuple[str, Dict[str, Any]]] = []
+                unacked_lock = threading.Lock()
+
+                def _record_unacked(ob_key: str, sent_payload: Dict[str, Any]) -> None:
+                    with unacked_lock:
+                        for idx, (k, _) in enumerate(unacked_sent):
+                            if k == ob_key:
+                                unacked_sent[idx] = (ob_key, sent_payload)
+                                return
+                        unacked_sent.append((ob_key, sent_payload))
+
+                def _clear_unacked(ob_key: str) -> None:
+                    with unacked_lock:
+                        unacked_sent[:] = [(k, p) for k, p in unacked_sent if k != ob_key]
+
+                def _mark_transport_broken(err: Exception) -> None:
+                    nonlocal transport_send_failed
+                    transport_send_failed = True
+                    if not ws_broken_error:
+                        ws_broken_error.append(f"websocket send failed: {err}")
+                    ws_broken.set()
+                    try:
+                        if hasattr(ws, "abort"):
+                            ws.abort()
+                        else:
+                            ws.close()
+                    except Exception:
+                        pass
 
                 # 后台任务异步事件通道：bg_task_registry 等地方通过它向 server 推 task_finished。
-                # 与 stream_chunk / result 用同一把锁与同一条 ws，断线时 send 抛错被吞掉，
-                # 任务表仍在执行端内存里，模型用 task_list 可查到最新状态。
+                # 严格做帧长预检，超限事件按无损隔离策略替换为轻量通知，避免单帧炸断整条 WS。
                 def _send_async_event(payload: Dict[str, Any]) -> None:
                     if not isinstance(payload, dict):
                         return
+                    wire_text, payload_bytes, ser_err = _serialize_ws_payload(payload, max_frame_bytes)
+                    outbound = payload
+                    ob_key: Optional[str] = None
+                    ptype = str(payload.get("type") or "")
+                    if ptype in ("task_started", "task_finished") and payload.get("task_id"):
+                        ev = "started" if ptype == "task_started" else "finished"
+                        ob_key = task_event_key(str(payload["task_id"]), ev, str(payload.get("event_id") or ""))
+                    if wire_text is None:
+                        if ob_key is not None:
+                            try:
+                                outbound = _quarantine_outbox_item(
+                                    get_outbox(),
+                                    ob_key,
+                                    payload,
+                                    reason=ser_err or "payload_too_large",
+                                    max_bytes=max_frame_bytes,
+                                    payload_bytes_hint=payload_bytes,
+                                )
+                                wire_text, _, _ = _serialize_ws_payload(outbound, max_frame_bytes)
+                            except Exception as q_err:
+                                print(f"[executor] async event quarantine failed ({ptype}): {q_err}", file=sys.stderr)
+                                return
+                        else:
+                            print(
+                                f"[executor] async event dropped before send (type={ptype}, reason={ser_err}, bytes={payload_bytes})",
+                                file=sys.stderr,
+                            )
+                            return
+                    if wire_text is None:
+                        return
                     try:
                         with ws_send_lock:
-                            ws.send(json.dumps(payload, ensure_ascii=False))
+                            ws.send(wire_text)
+                        if ob_key is not None:
+                            _record_unacked(ob_key, outbound)
                     except Exception as e:
                         print(
                             f"[executor] async event send failed (type={payload.get('type')}): {e}",
                             file=sys.stderr,
                         )
+                        _mark_transport_broken(e)
 
                 if set_async_event_sender:
                     try:
@@ -191,32 +424,62 @@ class ExecutorRemote:
 
                 # Phase 5.B：auth_ok 后第一件事——把 outbox 里所有未 ACK 的 result/failed 按 created_at 顺序重发。
                 # 覆盖"server reload 期间工具跑完了，但 result 当时发不出去"的场景。
+                # 单条超限/不可序列化载荷无损隔离并发送显式小回执，绝不阻塞后续队列；
+                # 传输层 send 失败立即中断本连接并走 finally 清理（绝不复用半写状态的 SSLSocket 进入 recv_data）。
+                ob = get_outbox()
+                pending_to_replay: List[Tuple[str, Dict[str, Any]]] = []
                 try:
-                    pending_to_replay = get_outbox().iter_pending()
-                    if pending_to_replay:
-                        print(
-                            f"[executor] Replaying {len(pending_to_replay)} pending result(s) from outbox after reconnect",
-                            file=sys.stderr,
-                        )
-                        for tid, payload in pending_to_replay:
-                            try:
-                                with ws_send_lock:
-                                    ws.send(json.dumps(payload, ensure_ascii=False))
-                                # mark_sent 只自增 attempts、不改 status——条目一律留到收到 ack 才删。
-                                # 生命周期事件（{task_id}|started/finished）与 result 走同一套：未 ack 就
-                                # 每次重连重放，收到 task_event_ack / tool_result_ack 才删。
-                                get_outbox().mark_sent(tid)
-                            except Exception as send_err:
-                                print(
-                                    f"[executor] outbox replay send failed task={tid}: {send_err}",
-                                    file=sys.stderr,
-                                )
-                                break  # ws 又断了；后续 reconnect 会再试
+                    pending_to_replay = ob.iter_pending()
                 except Exception as ob_err:
-                    print(f"[executor] outbox replay error: {ob_err}", file=sys.stderr)
-                # 顺便清掉超过 24h 的死信（防止本地 SQLite 无限增长）。
+                    print(f"[executor] outbox iter_pending error: {ob_err}", file=sys.stderr)
+                if pending_to_replay:
+                    print(
+                        f"[executor] Replaying {len(pending_to_replay)} pending result(s) from outbox after reconnect",
+                        file=sys.stderr,
+                    )
+                    for tid, payload in pending_to_replay:
+                        wire_text, payload_bytes, ser_err = _serialize_ws_payload(payload, max_frame_bytes)
+                        outbound = payload
+                        if wire_text is None:
+                            print(
+                                f"[executor] outbox entry quarantined before replay task={tid} "
+                                f"reason={ser_err} bytes={payload_bytes} limit={max_frame_bytes}",
+                                file=sys.stderr,
+                            )
+                            outbound = _quarantine_outbox_item(
+                                ob,
+                                tid,
+                                payload,
+                                reason=ser_err or "payload_too_large",
+                                max_bytes=max_frame_bytes,
+                                payload_bytes_hint=payload_bytes,
+                            )
+                            wire_text, _, _ = _serialize_ws_payload(outbound, max_frame_bytes)
+                            if wire_text is None:
+                                continue
+                        try:
+                            with ws_send_lock:
+                                ws.send(wire_text)
+                            _record_unacked(tid, outbound)
+                            # mark_sent 只自增 attempts、不改 status——条目一律留到收到 ack 才删。
+                            # 生命周期事件（{task_id}|started/finished）与 result 走同一套：未 ack 就
+                            # 每次重连重放，收到 task_event_ack / tool_result_ack 才删。
+                            ob.mark_sent(tid)
+                        except Exception as send_err:
+                            transport_send_failed = True
+                            if hasattr(ob, "mark_send_failed"):
+                                try:
+                                    ob.mark_send_failed(tid, str(send_err))
+                                except Exception:
+                                    pass
+                            print(
+                                f"[executor] outbox replay send failed task={tid}: {send_err}",
+                                file=sys.stderr,
+                            )
+                            raise ConnectionError(f"outbox replay send failed task={tid}: {send_err}") from send_err
+                # 顺便清掉超过 24h 的死信（防止本地 SQLite 无限增长；outbox_quarantine 永不被 prune）。
                 try:
-                    pruned = get_outbox().prune_old()
+                    pruned = ob.prune_old()
                     if pruned > 0:
                         print(f"[executor] outbox pruned {pruned} stale entry(ies)", file=sys.stderr)
                 except Exception:
@@ -261,6 +524,7 @@ class ExecutorRemote:
                     conversation_id: str = "",
                     origin_device_id: str = "",
                     owner_dispatched: bool = False,
+                    delivery: str = "",
                 ) -> None:
                     def _send_chunk(chunk: str) -> None:
                         try:
@@ -283,8 +547,9 @@ class ExecutorRemote:
                         except Exception:
                             pass
 
-                    # Phase 5.B：result/failed 必须先进 outbox 再尝试发送，让"ws.send 抛错或 ACK 没回来"
-                    # 也能在 server 重新上线后通过 replay_outbox 上送。
+                    # 区分临时只读查询（ephemeral：不落盘、不参与 24h 重放）与持久工具调用（durable：先进 outbox
+                    # 再发送，超限时无损隔离并回传显式结构化错误，绝不盲目截断/丢弃结果或打崩整条连接）。
+                    ephemeral = _is_ephemeral_task(tid, delivery)
                     try:
                         query_key = str(args.get("supersede_key") or "") if tname == "local_git_query" else ""
                         with git_latest_lock:
@@ -303,20 +568,94 @@ class ExecutorRemote:
                         payload = {"type": "result", "task_id": tid, "result": result}
                     except Exception as e:
                         payload = {"type": "failed", "task_id": tid, "error": str(e)}
-                    try:
-                        get_outbox().put(tid, payload)
-                    except Exception as ob_err:
-                        print(f"[executor] outbox.put failed for task {tid}: {ob_err}", file=sys.stderr)
-                    try:
-                        with ws_send_lock:
-                            ws.send(json.dumps(payload, ensure_ascii=False))
+
+                    wire_text, payload_bytes, ser_err = _serialize_ws_payload(payload, max_frame_bytes)
+                    if ephemeral:
+                        outbound = payload
+                        if wire_text is None:
+                            error_code = (
+                                "executor_payload_too_large"
+                                if ser_err == "payload_too_large"
+                                else "executor_payload_undeliverable"
+                            )
+                            outbound = {
+                                "type": "result",
+                                "task_id": tid,
+                                "result": {
+                                    "ok": False,
+                                    "success": False,
+                                    "error": (
+                                        f"Ephemeral query result ({payload_bytes} bytes) exceeded the WebSocket "
+                                        f"transport limit ({max_frame_bytes} bytes)."
+                                        if error_code == "executor_payload_too_large"
+                                        else f"Ephemeral query result could not be serialized ({ser_err})."
+                                    ),
+                                    "error_code": error_code,
+                                    "payload_bytes": int(payload_bytes),
+                                    "max_frame_bytes": int(max_frame_bytes),
+                                },
+                            }
+                            wire_text, _, _ = _serialize_ws_payload(outbound, max_frame_bytes)
+                        if wire_text is not None:
+                            try:
+                                with ws_send_lock:
+                                    ws.send(wire_text)
+                            except Exception as send_err:
+                                _mark_transport_broken(send_err)
+                        _send_executor_sync_payloads()
+                        return
+
+                    outbox = get_outbox()
+                    outbound = payload
+                    if wire_text is None:
+                        print(
+                            f"[executor] durable tool result quarantined task={tid} "
+                            f"reason={ser_err} bytes={payload_bytes} limit={max_frame_bytes}",
+                            file=sys.stderr,
+                        )
                         try:
-                            get_outbox().mark_sent(tid)
-                        except Exception:
-                            pass
-                    except Exception:
-                        # ws 断了——结果在 outbox 里，等 reconnect 后 replay 或 retry loop 处理
-                        pass
+                            outbound = _quarantine_outbox_item(
+                                outbox,
+                                tid,
+                                payload,
+                                reason=ser_err or "payload_too_large",
+                                max_bytes=max_frame_bytes,
+                                payload_bytes_hint=payload_bytes,
+                            )
+                        except Exception as q_err:
+                            print(f"[executor] quarantine failed for task {tid}: {q_err}", file=sys.stderr)
+                            outbound = _build_quarantine_replacement(
+                                tid,
+                                payload,
+                                payload_bytes=payload_bytes,
+                                max_frame_bytes=max_frame_bytes,
+                                reason=ser_err or "payload_too_large",
+                                backup_path=None,
+                            )
+                        wire_text, _, _ = _serialize_ws_payload(outbound, max_frame_bytes)
+                    else:
+                        try:
+                            outbox.put(tid, payload)
+                        except Exception as ob_err:
+                            print(f"[executor] outbox.put failed for task {tid}: {ob_err}", file=sys.stderr)
+
+                    if wire_text is not None:
+                        try:
+                            with ws_send_lock:
+                                ws.send(wire_text)
+                            _record_unacked(tid, outbound)
+                            try:
+                                outbox.mark_sent(tid)
+                            except Exception:
+                                pass
+                        except Exception as send_err:
+                            # ws 断了——结果在 outbox 里，记录失败并立刻熔断本连接以防复用半写 SSLSocket
+                            if hasattr(outbox, "mark_send_failed"):
+                                try:
+                                    outbox.mark_send_failed(tid, str(send_err))
+                                except Exception:
+                                    pass
+                            _mark_transport_broken(send_err)
                     _send_executor_sync_payloads()
 
                 from .file_stream import FileStreams
@@ -329,6 +668,8 @@ class ExecutorRemote:
                 git_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="git-request")
                 ws.settimeout(1)
                 while stop_event is None or not stop_event.is_set():
+                    if ws_broken.is_set():
+                        raise ConnectionError(ws_broken_error[0] if ws_broken_error else "websocket send failed")
                     now = time.monotonic()
                     if pong_deadline is not None and now >= pong_deadline:
                         raise ConnectionError("heartbeat pong timeout")
@@ -342,7 +683,47 @@ class ExecutorRemote:
                     except (socket.timeout, websocket.WebSocketTimeoutException):
                         continue
                     if opcode == websocket.ABNF.OPCODE_CLOSE:
-                        raise ConnectionError("server closed WebSocket")
+                        close_code = _parse_close_code(raw)
+                        if close_code in _PERMANENT_CLOSE_CODES:
+                            culprit: Optional[Tuple[str, Dict[str, Any]]] = None
+                            with unacked_lock:
+                                if unacked_sent:
+                                    culprit = unacked_sent[0]
+                            if culprit is not None:
+                                culprit_key, culprit_payload = culprit
+                                outbox_cur = get_outbox()
+                                rejects = 1
+                                if hasattr(outbox_cur, "record_protocol_reject"):
+                                    try:
+                                        rejects = outbox_cur.record_protocol_reject(
+                                            culprit_key,
+                                            close_code,
+                                            f"server closed WebSocket with permanent code {close_code}",
+                                        )
+                                    except Exception:
+                                        rejects = 1
+                                threshold = 1 if close_code == 1009 else 2
+                                if rejects >= threshold:
+                                    print(
+                                        f"[executor] quarantining outbox item after server close={close_code} "
+                                        f"task={culprit_key} (rejects={rejects})",
+                                        file=sys.stderr,
+                                    )
+                                    try:
+                                        _quarantine_outbox_item(
+                                            outbox_cur,
+                                            culprit_key,
+                                            culprit_payload,
+                                            reason=f"ws_close_{close_code}",
+                                            max_bytes=max_frame_bytes,
+                                        )
+                                    except Exception as q_err:
+                                        print(f"[executor] close-triggered quarantine failed task={culprit_key}: {q_err}", file=sys.stderr)
+                        raise ConnectionError(
+                            f"server closed WebSocket (code={close_code})"
+                            if close_code is not None
+                            else "server closed WebSocket"
+                        )
                     if opcode == websocket.ABNF.OPCODE_PONG:
                         if raw == ping_payload:
                             pong_deadline = None
@@ -376,6 +757,7 @@ class ExecutorRemote:
                         # Phase 5.B：server 确认收到 result，从 outbox 删条目（同一 task_id 不再重发）。
                         atid = str(data.get("task_id") or "").strip()
                         if atid:
+                            _clear_unacked(atid)
                             try:
                                 get_outbox().ack(atid)
                             except Exception:
@@ -386,7 +768,11 @@ class ExecutorRemote:
                         # 收到并处理后回执 → 从 outbox 删掉 {task_id}|{event} 条目，停止重放。
                         # outbox key 用复合键（task_id 主键已被同一次调用的工具 result 占用，不能撞）。
                         try:
-                            from .result_outbox import acknowledge_task_event
+                            ev_tid = str(data.get("task_id") or "").strip()
+                            ev_name = str(data.get("event") or "")
+                            ev_id = str(data.get("event_id") or "")
+                            if ev_tid and ev_name in ("started", "finished"):
+                                _clear_unacked(task_event_key(ev_tid, ev_name, ev_id))
                             acknowledge_task_event(get_outbox(), data)
                         except Exception:
                             pass
@@ -492,8 +878,17 @@ class ExecutorRemote:
                             if previous and on_cancel_tool:
                                 on_cancel_tool(previous)
                     target_pool = git_pool if tool_name == "local_git_query" else pool
-                    target_pool.submit(_run_one_tool, task_id, tool_name, arguments, conv_id,
-                                       data.get("origin_device_id", ""), data.get("owner_dispatched") is True)
+                    delivery = str(data.get("delivery") or "").strip()
+                    target_pool.submit(
+                        _run_one_tool,
+                        task_id,
+                        tool_name,
+                        arguments,
+                        conv_id,
+                        data.get("origin_device_id", ""),
+                        data.get("owner_dispatched") is True,
+                        delivery,
+                    )
             except Exception as e:
                 print(f"[executor] Disconnected: {e}", file=sys.stderr)
                 disconnect_reason = str(e)
@@ -518,9 +913,16 @@ class ExecutorRemote:
                     except Exception:
                         pass
                 try:
-                    ws.close()
+                    if transport_send_failed and hasattr(ws, "abort"):
+                        ws.abort()
+                    else:
+                        ws.close()
                 except Exception:
-                    pass
+                    try:
+                        if getattr(ws, "sock", None) is not None:
+                            ws.sock.close()
+                    except Exception:
+                        pass
             if stop_event and stop_event.is_set():
                 return
             retry(disconnect_reason)
