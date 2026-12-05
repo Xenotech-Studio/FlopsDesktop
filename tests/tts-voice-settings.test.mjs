@@ -7,13 +7,20 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_TTS_SPEAKER,
   TTS_SPEAKER_PREF_KEY,
+  VOICE_A_SPEAKER_ID,
+  VOICE_B_SPEAKER_ID,
   fetchTtsVoicesState,
+  normalizeTtsVoicesState,
   saveTtsSpeakerPreference,
 } from "../src/utils/ttsVoices.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-test("Desktop fetchTtsVoicesState calls server /api/tts/voices with bearer token and falls back to coreApi", async () => {
+test("Desktop exposes only Voice A / B and falls back empty or legacy speakers to Voice A", async () => {
+  assert.equal(VOICE_A_SPEAKER_ID, "zh_female_cancan_uranus_bigtts");
+  assert.equal(VOICE_B_SPEAKER_ID, "zh_male_m191_uranus_bigtts");
+  assert.equal(DEFAULT_TTS_SPEAKER, VOICE_A_SPEAKER_ID);
+
   const calls = [];
   const session = {
     server_base_url: "https://flops.example.com/",
@@ -26,12 +33,13 @@ test("Desktop fetchTtsVoicesState calls server /api/tts/voices with bearer token
       return {
         ok: true,
         json: async () => ({
-          configured: false,
-          default_speaker: DEFAULT_TTS_SPEAKER,
-          selected_speaker: "zh_male_wennuanahu_moon_bigtts",
+          configured: true,
+          default_speaker: VOICE_A_SPEAKER_ID,
+          selected_speaker: VOICE_B_SPEAKER_ID,
           voices: [
-            { id: DEFAULT_TTS_SPEAKER, name: "弯弯小何", gender: "female", is_default: true },
-            { id: "zh_male_wennuanahu_moon_bigtts", name: "温暖阿虎", gender: "male" },
+            { id: VOICE_A_SPEAKER_ID, name: "音色 A", is_default: true },
+            { id: VOICE_B_SPEAKER_ID, name: "音色 B", is_default: false },
+            { id: "zh_female_vv_uranus_bigtts", name: "Vivi 2.0" },
           ],
         }),
       };
@@ -40,25 +48,42 @@ test("Desktop fetchTtsVoicesState calls server /api/tts/voices with bearer token
   assert.deepEqual(calls, [
     { url: "https://flops.example.com/api/tts/voices", auth: "Bearer desktop-tok" },
   ]);
-  assert.equal(state.configured, false);
-  assert.equal(state.effectiveSpeaker, "zh_male_wennuanahu_moon_bigtts");
+  assert.equal(state.configured, true);
+  assert.equal(state.effectiveSpeaker, VOICE_B_SPEAKER_ID);
+  assert.deepEqual(
+    state.voices.map((v) => [v.id, v.name]),
+    [
+      [VOICE_A_SPEAKER_ID, "音色 A"],
+      [VOICE_B_SPEAKER_ID, "音色 B"],
+    ],
+  );
 
-  const fallback = await fetchTtsVoicesState({
+  // Fallback on 404: valid Voice B preserved; legacy speaker deterministically falls back to Voice A
+  const fallbackB = await fetchTtsVoicesState({
     session,
     coreApi: {
       async getLayoutPreferences() {
-        return { preferences: { [TTS_SPEAKER_PREF_KEY]: "zh_female_cancan_mars_bigtts" } };
+        return { preferences: { [TTS_SPEAKER_PREF_KEY]: VOICE_B_SPEAKER_ID } };
       },
     },
     fetchImpl: async () => ({ ok: false, status: 404 }),
   });
-  assert.equal(fallback.selectedSpeaker, "zh_female_cancan_mars_bigtts");
-  assert.equal(fallback.effectiveSpeaker, "zh_female_cancan_mars_bigtts");
+  assert.equal(fallbackB.selectedSpeaker, VOICE_B_SPEAKER_ID);
+  assert.equal(fallbackB.effectiveSpeaker, VOICE_B_SPEAKER_ID);
+
+  const fallbackLegacy = normalizeTtsVoicesState({
+    default_speaker: "zh_female_vv_uranus_bigtts",
+    selected_speaker: "zh_female_vv_uranus_bigtts",
+    voices: [{ id: "zh_female_vv_uranus_bigtts", name: "Vivi 2.0" }],
+  });
+  assert.equal(fallbackLegacy.selectedSpeaker, "");
+  assert.equal(fallbackLegacy.effectiveSpeaker, VOICE_A_SPEAKER_ID);
+  assert.equal(fallbackLegacy.voices.length, 2);
 });
 
-test("Desktop saveTtsSpeakerPreference writes tts_speaker via coreApi and falls back to HTTP POST", async () => {
+test("Desktop saveTtsSpeakerPreference writes A/B via coreApi and falls back to HTTP POST", async () => {
   const coreCalls = [];
-  const saved = await saveTtsSpeakerPreference("zh_male_yangguangqingnian_moon_bigtts", {
+  const saved = await saveTtsSpeakerPreference(VOICE_B_SPEAKER_ID, {
     coreApi: {
       async setLayoutPreferences(patch) {
         coreCalls.push(patch);
@@ -66,23 +91,23 @@ test("Desktop saveTtsSpeakerPreference writes tts_speaker via coreApi and falls 
       },
     },
   });
-  assert.equal(saved, "zh_male_yangguangqingnian_moon_bigtts");
-  assert.deepEqual(coreCalls, [{ tts_speaker: "zh_male_yangguangqingnian_moon_bigtts" }]);
+  assert.equal(saved, VOICE_B_SPEAKER_ID);
+  assert.deepEqual(coreCalls, [{ tts_speaker: VOICE_B_SPEAKER_ID }]);
 
   const httpCalls = [];
-  const cleared = await saveTtsSpeakerPreference("", {
+  const savedA = await saveTtsSpeakerPreference(VOICE_A_SPEAKER_ID, {
     session: { server_base_url: "https://flops.example.com", access_token: "tok" },
     fetchImpl: async (url, init) => {
       httpCalls.push({ url, method: init.method, body: JSON.parse(init.body) });
       return { ok: true };
     },
   });
-  assert.equal(cleared, "");
+  assert.equal(savedA, VOICE_A_SPEAKER_ID);
   assert.deepEqual(httpCalls, [
     {
       url: "https://flops.example.com/api/user/layout-preferences",
       method: "POST",
-      body: { tts_speaker: "" },
+      body: { tts_speaker: VOICE_A_SPEAKER_ID },
     },
   ]);
 });
@@ -93,10 +118,9 @@ test("SettingsTab mounts TtsVoiceSettings with coreApi and session", () => {
   assert.match(src, /<TtsVoiceSettings coreApi=\{coreApi\} session=\{session\} \/>/);
 });
 
-test("Desktop TtsVoiceSettings shows effective default directly as an ordinary option", () => {
+test("Desktop TtsVoiceSettings renders flat Voice A / B options cleanly", () => {
   const src = fs.readFileSync(path.join(__dirname, "../src/components/TtsVoiceSettings.jsx"), "utf8");
   assert.match(src, /value=\{voiceState\.effectiveSpeaker\}/);
   assert.doesNotMatch(src, /跟随服务端默认|服务端默认/);
-  const utilSrc = fs.readFileSync(path.join(__dirname, "../src/utils/ttsVoices.js"), "utf8");
-  assert.doesNotMatch(utilSrc, /默认音色/);
+  assert.doesNotMatch(src, /<optgroup/);
 });
