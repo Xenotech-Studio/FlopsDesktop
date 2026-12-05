@@ -47,6 +47,7 @@ import useAgentMemory from "../hooks/useAgentMemory.js";
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import DictationDuckingSettings from "./DictationDuckingSettings.jsx";
+import TtsVoiceSettings from "./TtsVoiceSettings.jsx";
 import TrackpadTabSwipeSettings from "./TrackpadTabSwipeSettings.jsx";
 import ComposerPerfDiagSettings from "./ComposerPerfDiagSettings.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
@@ -1610,6 +1611,7 @@ export default function SettingsTab({
                 </span>
               </div>
               <DictationDuckingSettings />
+              <TtsVoiceSettings coreApi={coreApi} session={session} />
               <ComposerPerfDiagSettings />
               </section>
               <TrackpadTabSwipeSettings />
