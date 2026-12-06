@@ -1,7 +1,7 @@
-import { createElement, useRef } from "react";
+import { createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { useTrackpadTabSwipe } from "../../src/components/useTrackpadTabSwipe.js";
-import { useWorkspaceTrackpadTabSwipe } from "../../src/components/useWorkspaceTrackpadTabSwipe.js";
+import { conversationSwipeRegion } from "../../src/lib/trackpadTabSwipe.mjs";
 import SidebarModeSwitcher from "../../src/components/SidebarModeSwitcher.jsx";
 import { LS_KEYS, lsSet } from "../../src/lib/localSettings.js";
 
@@ -50,21 +50,18 @@ const items = ["a", "b", "c", "d", "e", "f", "g", "h"].map(key => ({ key }));
 const workspace = {
   activeModes: ["cowriter", "cocoder"],
   mode: "cowriter",
-  cowriter: { ids: ["doc1", "doc2"], activeId: "doc1" },
-  cocoder: { ids: ["file1", "file2"], activeId: "file1" },
 };
 
 function Fixture() {
-  const bodyRef = useRef(document.querySelector("main"));
+  const body = document.querySelector("main");
   useTrackpadTabSwipe(true, {
     read: () => ({
       activeKey: "a", items,
-      regionFor: target => target?.closest(".chat-body-main"),
+      regionFor: target => conversationSwipeRegion(body, target),
     }),
     locate: item => ({ element: document.querySelector(`[data-chat-tab="${item.key}"]`) }),
     commit: item => result.commits.push(item.key),
   });
-  useWorkspaceTrackpadTabSwipe(true, bodyRef, () => workspace, item => result.commits.push(item.key));
   return null;
 }
 

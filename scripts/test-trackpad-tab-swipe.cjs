@@ -164,14 +164,27 @@ test('Ended only confirms the current visible candidate, never an unpresented or
 test('small movement does not preview; reversing past the threshold withdraws a visible preview', async () => {
   const f = fixture((await load()).attachTrackpadTabSwipe);
   f.sample(1);
-  f.sample(4, 42);
+  f.sample(4, 41);
   assert.deepEqual(f.previews, []);
-  f.sample(4, 20);
+  f.sample(4, 15);
   assert.deepEqual(f.previews, ['B']);
   f.sample(4, -12);
   assert.deepEqual(f.previews, ['B']);
   f.sample(4, -3);
-  assert.deepEqual(f.previews, ['B', null]);
+  assert.deepEqual(f.previews, ['B', 'A']);
   f.sample(8);
+  assert.deepEqual(f.previews, ['B', 'A', null]);
   assert.deepEqual(f.commits, []);
+});
+
+test('reversing past the active tab can preview and commit the previous conversation', async () => {
+  const f = fixture((await load()).attachTrackpadTabSwipe);
+  f.snapshot.activeKey = 'B';
+  f.sample(1);
+  f.sample(4, 56);
+  f.sample(4, -55);
+  f.sample(4, -56);
+  assert.deepEqual(f.previews, ['C', 'B', 'A']);
+  f.sample(8);
+  assert.deepEqual(f.commits, ['A']);
 });

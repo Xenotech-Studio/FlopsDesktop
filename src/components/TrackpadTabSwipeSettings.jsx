@@ -20,7 +20,7 @@ export default function TrackpadTabSwipeSettings() {
           checked={enabled}
           onChange={(event) => lsSet(LS_KEYS.trackpadTabSwipeV1, event.target.checked)}
         />
-        <span>触控板横滑切换标签</span>
+        <span>触控板横滑切换对话</span>
       </label>
     </section>
   );

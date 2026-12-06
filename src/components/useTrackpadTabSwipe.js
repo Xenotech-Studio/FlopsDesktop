@@ -10,7 +10,7 @@ export function useTrackpadTabSwipeEnabled() {
   return useSyncExternalStore(lsSubscribe, readEnabled);
 }
 
-function isVisiblePreview(element, { checkHit = true } = {}) {
+function isVisiblePreview(element) {
   if (document.visibilityState !== "visible" ||
       !element?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
   const rect = element.getBoundingClientRect();
@@ -25,7 +25,7 @@ function isVisiblePreview(element, { checkHit = true } = {}) {
     if (overflowX !== "visible" && (rect.left < left - 1 || rect.right > left + parent.clientWidth + 1)) return false;
     if (overflowY !== "visible" && (rect.top < top - 1 || rect.bottom > top + parent.clientHeight + 1)) return false;
   }
-  return !checkHit || element.contains(document.elementFromPoint(
+  return element.contains(document.elementFromPoint(
     rect.left + rect.width / 2, rect.top + rect.height / 2,
   ));
 }
@@ -40,7 +40,6 @@ export function useTrackpadTabSwipe(active, { read, locate, commit }) {
   useLayoutEffect(() => {
     if (!enabled || !active) return;
     let highlighted = null;
-    let caption = null;
     let frame = 0;
     return attachTrackpadTabSwipe({
       view: window,
@@ -51,27 +50,14 @@ export function useTrackpadTabSwipe(active, { read, locate, commit }) {
         cancelAnimationFrame(frame);
         frame = 0;
         highlighted?.removeAttribute("data-trackpad-preview");
-        caption?.remove();
-        caption = null;
         const anchor = item && latest.current.locate(item);
         highlighted = anchor?.element ?? null;
         if (!highlighted) return;
         highlighted.setAttribute("data-trackpad-preview", "");
         highlighted.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
-        if (anchor.label) {
-          caption = document.createElement("span");
-          caption.className = "trackpad-tab-swipe-caption";
-          caption.textContent = anchor.label;
-          const rect = highlighted.getBoundingClientRect();
-          caption.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - 248))}px`;
-          caption.style.top = `${rect.bottom + 4}px`;
-          document.body.append(caption);
-        }
         const element = highlighted;
-        const label = caption;
         const visible = () => element.hasAttribute("data-trackpad-preview") &&
-          getComputedStyle(element).outlineStyle === "solid" && isVisiblePreview(element) &&
-          (!label || isVisiblePreview(label, { checkHit: false }));
+          getComputedStyle(element).outlineStyle === "solid" && isVisiblePreview(element);
         // rAF runs before paint. The second callback allows one visible frame between
         // applying the preview and making it eligible for a subsequent Ended event.
         frame = requestAnimationFrame(() => {

@@ -12,6 +12,7 @@ import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
 import { LS_KEYS, lsGet } from "../lib/localSettings.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
+import { conversationSwipeRegion } from "../lib/trackpadTabSwipe.mjs";
 import { useTrackpadTabSwipe } from "./useTrackpadTabSwipe.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
@@ -940,10 +941,7 @@ export default function ChatTab({
         activeKey: conversationId,
         items: conversationList.filter(({ id, collapsed }) => !collapsed || id === conversationId)
           .map(({ id }) => ({ key: id })),
-        regionFor: target => {
-          const region = target?.closest(".chat-body-main");
-          return root.contains(region) && region.closest(".chat-panel-layer.is-active") ? region : null;
-        },
+        regionFor: target => conversationSwipeRegion(root, target),
       };
     },
     locate: item => ({

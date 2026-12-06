@@ -1,5 +1,4 @@
 import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
-import { useWorkspaceTrackpadTabSwipe } from "./useWorkspaceTrackpadTabSwipe.js";
 import { useStatusCapsuleMotion, WorkspaceStatusCapsule } from "./ConversationStatusCapsules.jsx";
 import { normalizeCocoderLayout } from "../cocoder-ui-core/lib/cocoderIdentity.js";
 import { mergeDocumentBlocks } from "../utils/mergeCallDocumentBlocks.js";
@@ -9128,12 +9127,6 @@ function ChatConversationPanel({
   // 三态泛化：任一左侧工作区可见（或 boot 骨架）都激活同一套分栏几何。
   const leftPaneLayoutActive = leftPaneVisible || bootDocSkeletonVisible || cocoderVisible;
 
-  useWorkspaceTrackpadTabSwipe(
-    isActive && leftPaneVisible,
-    chatBodyRef,
-    readWorkspaceFlatState,
-    focusWorkspaceFlatTab,
-  );
 
   useLayoutEffect(() => {
     const main = chatBodyMainRef.current;

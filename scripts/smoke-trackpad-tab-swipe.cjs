@@ -48,7 +48,7 @@ app.whenReady().then(async () => {
   await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(`
     <style>
       body { margin: 0 }
-      main { display: flex }
+      main.chat-panel-layer.is-active { display: flex; flex-direction: row; position: relative }
       main > section.chat-body-main, main > section.cowriter-doc-pane-shell {
         display: block; flex: 0 0 300px; width: 300px; min-width: 300px; height: 270px; overflow: visible;
       }
@@ -60,7 +60,7 @@ app.whenReady().then(async () => {
       .conversation-tabs-wrap { width: 160px }
       .conversation-tab { flex: 0 0 120px }
     </style>
-    <main>
+    <main class="chat-panel-layer is-active">
       <section class="chat-body-main">
         <div class="conversation-tabs-wrap"><div class="conversation-tabs">
           <button class="conversation-tab is-active" data-chat-tab="a">A</button>
@@ -78,6 +78,7 @@ app.whenReady().then(async () => {
         </div>
         <div class="cm-editor">Editor</div>
         <div class="cobrowser-viewport-wrap">Browser</div>
+        <aside class="workspace-overflow"><p>Wide document</p></aside>
       </section>
     </main>
     <div id="hooks"></div>
@@ -141,29 +142,32 @@ app.whenReady().then(async () => {
   await wait('result.commits.length === 1', 'chat Ended did not commit');
   sample(0, -300, 150, 120, 4);
 
-  swipe(450, 150, 80);
-  await wait('document.querySelector("[data-cowriter-doc-tab=doc2][data-trackpad-preview]") !== null',
-    'workspace tab did not preview');
-  await wait('swipeTrace.some(x => x.type === "frame" && x.target === "Doc 2")', 'missing workspace preview frame');
-  const workspaceFrame = await run('swipeTrace.find(x => x.type === "frame" && x.target === "Doc 2")');
-  assert.equal(workspaceFrame.outline, 'solid');
-  assert.equal(workspaceFrame.visible, true);
-  sample(16, 0, 450, 150);
-  await wait('!document.querySelector("[data-trackpad-preview]")', 'workspace cancel left preview visible');
-
-  swipe(450, 150, 360);
-  await wait('document.querySelector("[data-workspace-mode=cocoder][data-trackpad-preview]") !== null',
-    'cross-mode destination did not preview');
-  assert.match(await run('document.querySelector(".trackpad-tab-swipe-caption").textContent'), /代码.*第 2 个标签/);
-  await wait('swipeTrace.some(x => x.type === "frame" && x.mode === "cocoder")', 'missing cross-mode preview frame');
-  const modeFrame = await run('swipeTrace.find(x => x.type === "frame" && x.mode === "cocoder")');
-  assert.equal(modeFrame.outline, 'solid');
-  assert.equal(modeFrame.visible, true);
-  assert.deepEqual(await run('result.commits'), ['c']);
-  await wait('swipeTrace.filter(x => x.type === "frame" && x.mode === "cocoder").length >= 3', 'mode preview did not persist across frames');
+  const reverseStart = await run('swipeTrace.length');
+  swipe(450, 150, 57);
+  await wait(`swipeTrace.slice(${reverseStart}).some(x => x.type === "frame" && x.target === "B")`,
+    'workspace area did not preview conversation B at lower threshold');
+  sample(4, 10, 450, 150);
+  assert.equal(await run('document.querySelector("[data-trackpad-preview]").textContent'), 'B');
+  sample(4, 6, 450, 150);
+  await wait(`swipeTrace.slice(${reverseStart}).some(x => x.type === "frame" && x.target === "A" &&
+    x.outline === "solid" && x.visible)`, 'returning to current tab did not draw its preview');
   sample(8, 0, 450, 150);
-  await wait('result.commits.length === 2', 'workspace Ended did not commit');
-  assert.deepEqual(await run('result.commits'), ['c', 'cocoder:file2']);
+  await wait('!document.querySelector("[data-trackpad-preview]")', 'return to current left preview visible');
+  assert.deepEqual(await run('result.commits'), ['c']);
+
+  swipe(450, 150, 80);
+  await wait('!!document.querySelector("[data-chat-tab=b][data-trackpad-preview]")', 'workspace conversation preview missing');
+  sample(16, 0, 450, 150);
+  await wait('!document.querySelector("[data-trackpad-preview]")', 'cancel left preview visible');
+
+  const workspaceStart = await run('swipeTrace.length');
+  swipe(450, 150, 80);
+  await wait(`swipeTrace.slice(${workspaceStart}).filter(x => x.type === "frame" && x.target === "B" &&
+    x.visible && x.outline === "solid").length >= 3`, 'workspace conversation preview did not persist');
+  assert.equal(await run('document.querySelector("[data-workspace-mode=cowriter]").getAttribute("aria-selected")'), 'true');
+  sample(8, 0, 450, 150);
+  await wait('result.commits.length === 2', 'workspace swipe did not commit conversation');
+  assert.deepEqual(await run('result.commits'), ['c', 'b']);
   await wait(() => settings['app.trackpadTabSwipeV1'] === true, 'enabling V1 did not reach settings IPC');
 
   // The same browser event path must preserve the actual overflow scroll and embedded editor surfaces.
@@ -189,7 +193,7 @@ app.whenReady().then(async () => {
   wheel(450, 150);
   await wait('result.wheels.length === 4', 'wheel did not reach renderer after teardown');
   assert.deepEqual(await run('result.wheels[3]'), [true, false]);
-  assert.deepEqual(await run('result.commits'), ['c', 'cocoder:file2']);
+  assert.deepEqual(await run('result.commits'), ['c', 'b']);
   await wait(() => settings['app.trackpadTabSwipeV1'] === false, 'disabling V1 did not reach settings IPC');
   await run('setSwipeEnabled(true); true');
   await wait(() => settings['app.trackpadTabSwipeV1'] === true, 'V1 did not re-enable');
@@ -209,19 +213,31 @@ app.whenReady().then(async () => {
   await wait('document.querySelector(".vertical-scroll").scrollTop > 0', 'vertical scroll was intercepted');
   assert.deepEqual(await run('result.wheels.at(-1)'), [true, false]);
 
+  await new Promise(resolve => setTimeout(resolve, 500));
+
+  const workspaceScrollPoint = await run(`(() => {
+    const rect = document.querySelector(".workspace-overflow").getBoundingClientRect();
+    return [Math.round(rect.left + 20), Math.round(rect.top + 30)];
+  })()`);
+  swipe(...workspaceScrollPoint, 90);
+  wheel(...workspaceScrollPoint);
+  await wait('document.querySelector(".workspace-overflow").scrollLeft > 0', 'workspace content lost horizontal scrolling');
+  assert.deepEqual(await run('result.wheels.at(-1)'), [true, false]);
+  sample(8, 0, ...workspaceScrollPoint);
+
   const burstStart = await run('swipeTrace.length');
   swipe(150, 120, 480);
   sample(8, 0, 150, 120);
   await wait(`swipeTrace.slice(${burstStart}).some(x => x.type === "ipc" && x.phase === 8)`, 'burst Ended missing');
-  assert.deepEqual(await run('result.commits'), ['c', 'cocoder:file2'], 'unshown chat candidate committed');
+  assert.deepEqual(await run('result.commits'), ['c', 'b'], 'unshown chat candidate committed');
   const modeBurstStart = await run('swipeTrace.length');
   swipe(450, 150, 360);
   sample(8, 0, 450, 150);
   await wait(`swipeTrace.slice(${modeBurstStart}).some(x => x.type === "ipc" && x.phase === 8)`, 'workspace burst Ended missing');
-  assert.deepEqual(await run('result.commits'), ['c', 'cocoder:file2'], 'unshown workspace candidate committed');
+  assert.deepEqual(await run('result.commits'), ['c', 'b'], 'unshown workspace candidate committed');
   const tracePath = path.join(profile, 'swipe-trace.json');
   writeFileSync(tracePath, JSON.stringify(await run('swipeTrace'), null, 2));
   console.log('Frame and event trace:', tracePath);
-  console.log('PASS: visible previews in both areas, no same-frame commits, trusted scrolling and switch teardown; phases injected');
+  console.log('PASS: visible conversation previews in both areas, no same-frame commits, trusted scrolling and switch teardown; phases injected');
   app.quit();
 }).catch(error => { console.error(error); app.exit(1); });

@@ -3,7 +3,7 @@ const PHASE_CHANGED = 4;
 const PHASE_ENDED = 8;
 const PHASE_CANCELLED = 16;
 const INTENT_DISTANCE = 10;
-const TAB_DISTANCE = 120;
+const TAB_DISTANCE = 108;
 const TAB_HYSTERESIS = 12;
 const MISSING_END_MS = 1500;
 
@@ -13,6 +13,12 @@ const EXCLUDED = [
   'input', 'textarea', '[contenteditable="true"]', '[inert]', '[aria-hidden="true"]',
   '[aria-modal="true"]', '[role="menu"]',
 ].join(',');
+
+export function conversationSwipeRegion(root, target) {
+  const region = target?.closest(".chat-body-main, .cowriter-doc-pane-shell, .cowriter-external-tree-wrap");
+  return region && root?.contains(region) && region.closest(".chat-panel-layer.is-active")
+    ? region : null;
+}
 
 export function allowsTabSwipe(target, region, deltaX) {
   if (!target || !region?.contains(target) || target.closest(EXCLUDED)) return false;
@@ -63,7 +69,8 @@ export function attachTrackpadTabSwipe({ view, bridge, read, preview, commit }) 
     if (sample.phase & PHASE_CANCELLED) return reset();
     if (sample.phase & PHASE_ENDED) {
       const candidate = gesture?.candidate;
-      const shouldCommit = candidate?.isPresented?.() && valid(gesture.snapshot);
+      const shouldCommit = candidate && candidate.item.key !== gesture.snapshot.activeKey &&
+        candidate.isPresented?.() && valid(gesture.snapshot);
       reset();
       if (shouldCommit) commit(candidate.item);
       return;
@@ -113,12 +120,7 @@ export function attachTrackpadTabSwipe({ view, bridge, read, preview, commit }) 
     const steps = direction * stepCount;
     if (steps === gesture.steps) return;
     gesture.steps = steps;
-    const item = steps ? items[gesture.startIndex + steps] : null;
-    if (!item) {
-      gesture.candidate = null;
-      preview(null);
-      return;
-    }
+    const item = items[gesture.startIndex + steps];
     const candidate = { item, isPresented: null };
     gesture.candidate = candidate;
     preview(item, isPresented => {
