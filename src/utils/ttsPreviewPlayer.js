@@ -8,7 +8,7 @@
 
 import { normalizeSelectedSpeaker } from "./ttsVoices.js";
 
-export function buildDesktopTtsPreviewWsUrl(session, speaker) {
+export function buildDesktopTtsPreviewWsUrl(session, speaker, speechRate) {
   const validSpeaker = normalizeSelectedSpeaker(speaker);
   if (!validSpeaker) {
     throw new Error("仅支持试听音色 A 或音色 B");
@@ -24,6 +24,7 @@ export function buildDesktopTtsPreviewWsUrl(session, speaker) {
     speaker: validSpeaker,
     access_token: token,
   });
+  if (speechRate != null) params.set("speech_rate", String(speechRate));
   return `${wsBase}/api/ws/tts?${params.toString()}`;
 }
 
@@ -150,7 +151,7 @@ export class DesktopTtsPreviewPlayer {
     }
   }
 
-  start({ session, speaker }) {
+  start({ session, speaker, speechRate }) {
     this.stop();
     const gen = this._gen;
     const validSpeaker = normalizeSelectedSpeaker(speaker);
@@ -182,7 +183,7 @@ export class DesktopTtsPreviewPlayer {
 
     let url;
     try {
-      url = buildDesktopTtsPreviewWsUrl(session, validSpeaker);
+      url = buildDesktopTtsPreviewWsUrl(session, validSpeaker, speechRate);
     } catch (err) {
       this._emitError(err?.message || "试听地址构造失败");
       this._emitState("idle", "");

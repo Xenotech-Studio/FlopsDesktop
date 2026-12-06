@@ -9,6 +9,14 @@
  * 写偏好优先复用 `coreApi.setLayoutPreferences`（与 token 用量/币种偏好同链路），不可用时回退直连 POST。
  */
 
+export const TTS_SPEECH_RATE_PREF_KEY = "tts_speech_rate";
+export const TTS_SPEECH_RATE_MIN = -50;
+export const TTS_SPEECH_RATE_MAX = 100;
+
+export function isTtsSpeechRate(value) {
+  return Number.isInteger(value) && value >= TTS_SPEECH_RATE_MIN && value <= TTS_SPEECH_RATE_MAX;
+}
+
 export const TTS_SPEAKER_PREF_KEY = "tts_speaker";
 export const VOICE_A_SPEAKER_ID = "zh_female_cancan_uranus_bigtts";
 export const VOICE_B_SPEAKER_ID = "zh_male_m191_uranus_bigtts";
@@ -88,6 +96,7 @@ export function normalizeTtsVoicesState(payload) {
     defaultSpeaker,
     selectedSpeaker,
     effectiveSpeaker,
+    speechRate: isTtsSpeechRate(data.effective_speech_rate) ? data.effective_speech_rate : null,
     voices,
   };
 }
@@ -149,8 +158,17 @@ export async function saveTtsSpeakerPreference(
   { session, coreApi, fetchImpl = fetch } = {},
 ) {
   const value = normalizeSelectedSpeaker(speaker) || DEFAULT_TTS_SPEAKER;
+  return saveTtsPreference(TTS_SPEAKER_PREF_KEY, value, { session, coreApi, fetchImpl });
+}
+
+export function saveTtsSpeechRatePreference(value, options) {
+  if (!isTtsSpeechRate(value)) throw new RangeError("语速必须是 -50 到 100 的整数");
+  return saveTtsPreference(TTS_SPEECH_RATE_PREF_KEY, value, options);
+}
+
+async function saveTtsPreference(key, value, { session, coreApi, fetchImpl = fetch } = {}) {
   if (coreApi && typeof coreApi.setLayoutPreferences === "function") {
-    const res = await coreApi.setLayoutPreferences({ [TTS_SPEAKER_PREF_KEY]: value });
+    const res = await coreApi.setLayoutPreferences({ [key]: value });
     if (res && res.ok === false) {
       throw new Error(res.error || "保存失败");
     }
@@ -168,7 +186,7 @@ export async function saveTtsSpeakerPreference(
       "Content-Type": "application/json",
       ...headers,
     },
-    body: JSON.stringify({ [TTS_SPEAKER_PREF_KEY]: value }),
+    body: JSON.stringify({ [key]: value }),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
