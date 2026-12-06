@@ -383,7 +383,6 @@ export default function TaskEventCard({
     <button
       type="button"
       className={variant === 'trigger' ? 'task-event-head task-event-head--trigger' : 'task-event-head'}
-      style={isCloudAgent ? {flexWrap:"wrap"} : undefined}
       onClick={() => setOpen((v) => !v)}
       aria-expanded={open}
       title={desc || title}
@@ -395,11 +394,13 @@ export default function TaskEventCard({
       ) : (
         <span className="task-event-dot" aria-hidden="true" />
       )}
-      <span className="task-event-title">{title}</span>
-      {isCloudAgent && <span className="tool-card-cloud-agent" style={{display:"inline-flex",alignItems:"center",gap:4,whiteSpace:"nowrap"}}><Cloud size={12} aria-hidden="true" />云端 Agent</span>}
-      <span className="task-event-desc">{desc}</span>
-      <span className="task-event-status">{summary}</span>
-      {runStatus && <span className="task-event-status" role="status">{runStatus}</span>}
+      <span className="task-event-text">
+        <span className="task-event-title">{title}</span>
+        {isCloudAgent && <span className="tool-card-cloud-agent" style={{display:"inline-flex",alignItems:"center",gap:4,whiteSpace:"nowrap"}}><Cloud size={12} aria-hidden="true" />云端 Agent</span>}
+        {desc && <span className="task-event-desc">{desc}</span>}
+        {summary && <span className="task-event-status">{summary}</span>}
+        {runStatus && <span className="task-event-status" role="status">{runStatus}</span>}
+      </span>
       {hasHeadButtons ? null : headCaret}
     </button>
   );
