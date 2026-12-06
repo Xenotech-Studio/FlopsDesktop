@@ -145,15 +145,16 @@ test("Desktop TtsVoiceSettings renders monochrome capsule speech-rate slider pre
   assert.match(jsx, /settings-speech-rate-fill/);
   assert.match(jsx, /app-update-check-btn settings-speech-rate-save-btn/);
 
-  assert.match(appCss, /\.settings-speech-rate-track\s*\{[\s\S]*?border-radius:\s*999px;/);
-  assert.match(appCss, /\.settings-speech-rate-fill\s*\{[\s\S]*?var\(--rate-progress/);
-  assert.match(appCss, /\.settings-speech-rate-input:focus-visible::-webkit-slider-thumb/);
+  assert.match(appCss, /\.settings-speech-rate-track\s*\{[\s\S]*?height:\s*26px;[\s\S]*?border-radius:\s*999px;/);
+  assert.match(appCss, /\.settings-speech-rate-fill\s*\{[\s\S]*?var\(--rate-progress[\s\S]*?border-radius:\s*999px;/);
+  assert.match(appCss, /\.settings-speech-rate-input::-webkit-slider-thumb\s*\{[\s\S]*?opacity:\s*0;/);
+  assert.match(appCss, /\.settings-speech-rate-slider:has\(\.settings-speech-rate-input:focus-visible\)\s+\.settings-speech-rate-track/);
   assert.match(appCss, /@container \(max-width:\s*380px\)/);
 
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-row/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-track/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-fill/);
-  assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-input::-webkit-slider-thumb/);
+  assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-slider:has\(\.settings-speech-rate-input:focus-visible\)/);
 });
 
 test("DesktopTtsPreviewPlayer builds wss preview URL, plays first chunk before done, and stops on switch", async () => {
