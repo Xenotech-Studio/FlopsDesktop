@@ -144,6 +144,13 @@ export default function TtsVoiceSettings({ coreApi, session }) {
     [canSync, session, previewState.speaker, previewState.state, speechRate],
   );
 
+  const speechRateDisabled = loading || saving || !canSync;
+  const speechRateSpan = TTS_SPEECH_RATE_MAX - TTS_SPEECH_RATE_MIN;
+  const speechRateProgress =
+    speechRate == null || speechRateSpan <= 0
+      ? 0
+      : Math.min(1, Math.max(0, (speechRate - TTS_SPEECH_RATE_MIN) / speechRateSpan));
+
   return (
     <section className="settings-card">
       <div className="settings-card-head">
@@ -154,22 +161,42 @@ export default function TtsVoiceSettings({ coreApi, session }) {
         选择朗读音色，按账号跨端同步（Web / 桌面端 / 移动端），下一次朗读生效；点击右侧「试听」即时流式播放，不改变当前账号音色。
       </p>
       {voiceState.speechRate != null && (
-        <div>
-          <label htmlFor="tts-speech-rate">朗读语速 {speechRate}</label>
-          <input
-            id="tts-speech-rate"
-            type="range"
-            min={TTS_SPEECH_RATE_MIN}
-            max={TTS_SPEECH_RATE_MAX}
-            step={1}
-            value={speechRate}
-            disabled={loading || saving || !canSync}
-            onChange={(event) => setDraftRate(event.currentTarget.valueAsNumber)}
-          />
-          <button type="button" className="app-update-check-btn" onClick={handleSaveSpeechRate}
-            disabled={loading || saving || !canSync || speechRate === voiceState.speechRate}>
-            保存语速
-          </button>
+        <div className="settings-speech-rate">
+          <div
+            className={`settings-speech-rate-row${speechRateDisabled ? " is-disabled" : ""}`}
+          >
+            <label className="settings-speech-rate-label" htmlFor="tts-speech-rate">
+              <span className="settings-speech-rate-title">朗读语速</span>{" "}
+              <span className="settings-speech-rate-value">{speechRate}</span>
+            </label>
+            <div
+              className="settings-speech-rate-slider"
+              style={{ "--rate-progress": String(speechRateProgress) }}
+            >
+              <span className="settings-speech-rate-track" aria-hidden="true">
+                <span className="settings-speech-rate-fill" />
+              </span>
+              <input
+                id="tts-speech-rate"
+                className="settings-speech-rate-input"
+                type="range"
+                min={TTS_SPEECH_RATE_MIN}
+                max={TTS_SPEECH_RATE_MAX}
+                step={1}
+                value={speechRate}
+                disabled={speechRateDisabled}
+                onChange={(event) => setDraftRate(event.currentTarget.valueAsNumber)}
+              />
+            </div>
+            <button
+              type="button"
+              className="app-update-check-btn settings-speech-rate-save-btn"
+              onClick={handleSaveSpeechRate}
+              disabled={speechRateDisabled || speechRate === voiceState.speechRate}
+            >
+              保存语速
+            </button>
+          </div>
         </div>
       )}
       <div className="settings-voice-list" role="radiogroup" aria-label="朗读音色">

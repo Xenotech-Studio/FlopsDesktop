@@ -127,6 +127,35 @@ test("Desktop TtsVoiceSettings renders flat Voice A / B options with direct prev
   assert.doesNotMatch(src, /<optgroup/);
 });
 
+test("Desktop TtsVoiceSettings renders monochrome capsule speech-rate slider preserving semantics", () => {
+  const jsx = fs.readFileSync(path.join(__dirname, "../src/components/TtsVoiceSettings.jsx"), "utf8");
+  const appCss = fs.readFileSync(path.join(__dirname, "../src/app.css"), "utf8");
+  const darkCss = fs.readFileSync(path.join(__dirname, "../src/theme-desktop.css"), "utf8");
+
+  assert.match(jsx, /htmlFor="tts-speech-rate"/);
+  assert.match(jsx, /id="tts-speech-rate"/);
+  assert.match(jsx, /type="range"/);
+  assert.match(jsx, /min=\{TTS_SPEECH_RATE_MIN\}/);
+  assert.match(jsx, /max=\{TTS_SPEECH_RATE_MAX\}/);
+  assert.match(jsx, /step=\{1\}/);
+  assert.match(jsx, /value=\{speechRate\}/);
+  assert.match(jsx, /setDraftRate\(event\.currentTarget\.valueAsNumber\)/);
+  assert.match(jsx, /--rate-progress/);
+  assert.match(jsx, /settings-speech-rate-track/);
+  assert.match(jsx, /settings-speech-rate-fill/);
+  assert.match(jsx, /app-update-check-btn settings-speech-rate-save-btn/);
+
+  assert.match(appCss, /\.settings-speech-rate-track\s*\{[\s\S]*?border-radius:\s*999px;/);
+  assert.match(appCss, /\.settings-speech-rate-fill\s*\{[\s\S]*?var\(--rate-progress/);
+  assert.match(appCss, /\.settings-speech-rate-input:focus-visible::-webkit-slider-thumb/);
+  assert.match(appCss, /@container \(max-width:\s*380px\)/);
+
+  assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-row/);
+  assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-track/);
+  assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-fill/);
+  assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-input::-webkit-slider-thumb/);
+});
+
 test("DesktopTtsPreviewPlayer builds wss preview URL, plays first chunk before done, and stops on switch", async () => {
   const { DesktopTtsPreviewPlayer, buildDesktopTtsPreviewWsUrl } = await import(
     "../src/utils/ttsPreviewPlayer.js"

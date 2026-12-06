@@ -2184,7 +2184,8 @@ html[data-theme="dark"] .settings-main-section-heading,
 html[data-theme="dark"] .settings-card-title,
 html[data-theme="dark"] .settings-pref-row-title,
 html[data-theme="dark"] .settings-toggle-row,
-html[data-theme="dark"] .settings-voice-option-label {
+html[data-theme="dark"] .settings-voice-option-label,
+html[data-theme="dark"] .settings-speech-rate-title {
   color: var(--dt-text);
 }
 
@@ -2227,6 +2228,95 @@ html[data-theme="dark"] .settings-radio-pill.is-selected {
   background: var(--dt-muted);
   border-color: var(--dt-text-dim);
   color: var(--dt-text);
+}
+
+html[data-theme="dark"] .settings-speech-rate-row {
+  background: var(--dt-bg);
+  border-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .settings-speech-rate-value {
+  background: var(--dt-muted);
+  border-color: var(--dt-border);
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .settings-speech-rate-track {
+  background: var(--dt-muted);
+}
+
+html[data-theme="dark"] .settings-speech-rate-track::after {
+  box-shadow: inset 0 0 0 1px var(--dt-border);
+}
+
+html[data-theme="dark"] .settings-speech-rate-fill {
+  background: #c8c8c8;
+}
+
+html[data-theme="dark"] .settings-speech-rate-slider:has(.settings-speech-rate-input:not(:disabled):hover) .settings-speech-rate-track {
+  background: var(--dt-hover);
+}
+
+html[data-theme="dark"] .settings-speech-rate-slider:has(.settings-speech-rate-input:not(:disabled):hover) .settings-speech-rate-track::after {
+  box-shadow: inset 0 0 0 1px #525252;
+}
+
+html[data-theme="dark"] .settings-speech-rate-slider:has(.settings-speech-rate-input:not(:disabled):hover) .settings-speech-rate-fill {
+  background: #e5e5e5;
+}
+
+html[data-theme="dark"] .settings-speech-rate-input::-webkit-slider-thumb {
+  background: #ededed;
+  border-color: #1e1e1e;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+html[data-theme="dark"] .settings-speech-rate-input:not(:disabled):hover::-webkit-slider-thumb {
+  background: #ffffff;
+  border-color: #161616;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+
+html[data-theme="dark"] .settings-speech-rate-input:not(:disabled):active::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(237, 237, 237, 0.22);
+}
+
+html[data-theme="dark"] .settings-speech-rate-slider:has(.settings-speech-rate-input:focus-visible) .settings-speech-rate-track {
+  outline-color: rgba(237, 237, 237, 0.45);
+}
+
+html[data-theme="dark"] .settings-speech-rate-input:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(237, 237, 237, 0.26);
+}
+
+html[data-theme="dark"] .settings-speech-rate-input::-moz-range-thumb {
+  background: #ededed;
+  border-color: #1e1e1e;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+html[data-theme="dark"] .settings-speech-rate-input:not(:disabled):hover::-moz-range-thumb {
+  background: #ffffff;
+  border-color: #161616;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+
+html[data-theme="dark"] .settings-speech-rate-input:not(:disabled):active::-moz-range-thumb {
+  box-shadow: 0 0 0 3px rgba(237, 237, 237, 0.22);
+}
+
+html[data-theme="dark"] .settings-speech-rate-input:focus-visible::-moz-range-thumb {
+  box-shadow: 0 0 0 3px rgba(237, 237, 237, 0.26);
+}
+
+html[data-theme="dark"] .settings-speech-rate-save-btn:not(:disabled) {
+  background: var(--dt-hover);
+  border-color: var(--dt-text-dim);
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .settings-speech-rate-save-btn:not(:disabled):hover {
+  background: var(--dt-strong);
 }
 
 html[data-theme="dark"] .settings-voice-row {

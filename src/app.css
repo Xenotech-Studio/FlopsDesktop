@@ -1147,6 +1147,227 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   gap: 8px;
 }
 
+.settings-speech-rate {
+  container-type: inline-size;
+  margin-bottom: 10px;
+}
+
+.settings-speech-rate-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  background: var(--color-bg-muted, #f9fafb);
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.settings-speech-rate-row.is-disabled {
+  opacity: 0.6;
+}
+
+.settings-speech-rate-label {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.settings-speech-rate-row.is-disabled .settings-speech-rate-label {
+  cursor: not-allowed;
+}
+
+.settings-speech-rate-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--color-text, #171717);
+  white-space: nowrap;
+}
+
+.settings-speech-rate-value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 38px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid #d4d4d4;
+  background: #ffffff;
+  color: #171717;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-speech-rate-slider {
+  position: relative;
+  flex: 1 1 140px;
+  min-width: 120px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+}
+
+.settings-speech-rate-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 12px;
+  border-radius: 999px;
+  background: #ececec;
+  overflow: hidden;
+  pointer-events: none;
+  transition: background 0.12s ease;
+}
+
+.settings-speech-rate-track::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px #cfcfcf;
+  pointer-events: none;
+  transition: box-shadow 0.12s ease;
+}
+
+.settings-speech-rate-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: calc(8px + (100% - 16px) * var(--rate-progress, 0));
+  background: #262626;
+  transition: background 0.12s ease;
+}
+
+.settings-speech-rate-input {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 28px;
+  min-height: 28px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+}
+
+.settings-speech-rate-input:focus {
+  outline: none;
+}
+
+.settings-speech-rate-input:disabled {
+  cursor: not-allowed;
+}
+
+.settings-speech-rate-input::-webkit-slider-runnable-track {
+  height: 12px;
+  border-radius: 999px;
+  background: transparent;
+  border: none;
+}
+
+.settings-speech-rate-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -2px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1.5px solid #171717;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
+}
+
+.settings-speech-rate-input::-moz-range-track {
+  height: 12px;
+  border-radius: 999px;
+  background: transparent;
+  border: none;
+}
+
+.settings-speech-rate-input::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1.5px solid #171717;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
+}
+
+.settings-speech-rate-slider:has(.settings-speech-rate-input:not(:disabled):hover) .settings-speech-rate-track {
+  background: #e5e5e5;
+}
+
+.settings-speech-rate-slider:has(.settings-speech-rate-input:not(:disabled):hover) .settings-speech-rate-track::after {
+  box-shadow: inset 0 0 0 1px #b8b8b8;
+}
+
+.settings-speech-rate-slider:has(.settings-speech-rate-input:not(:disabled):hover) .settings-speech-rate-fill {
+  background: #171717;
+}
+
+.settings-speech-rate-input:not(:disabled):hover::-webkit-slider-thumb {
+  border-color: #000000;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+}
+
+.settings-speech-rate-input:not(:disabled):active {
+  cursor: grabbing;
+}
+
+.settings-speech-rate-input:not(:disabled):active::-webkit-slider-thumb {
+  transform: scale(1.06);
+  box-shadow: 0 0 0 3px rgba(23, 23, 23, 0.14);
+}
+
+.settings-speech-rate-slider:has(.settings-speech-rate-input:focus-visible) .settings-speech-rate-track {
+  outline: 2px solid rgba(23, 23, 23, 0.38);
+  outline-offset: 4px;
+}
+
+.settings-speech-rate-input:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(23, 23, 23, 0.18);
+}
+
+.settings-speech-rate-input:not(:disabled):hover::-moz-range-thumb {
+  border-color: #000000;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+}
+
+.settings-speech-rate-input:not(:disabled):active::-moz-range-thumb {
+  transform: scale(1.06);
+  box-shadow: 0 0 0 3px rgba(23, 23, 23, 0.14);
+}
+
+.settings-speech-rate-input:focus-visible::-moz-range-thumb {
+  box-shadow: 0 0 0 3px rgba(23, 23, 23, 0.18);
+}
+
+.settings-speech-rate-save-btn {
+  flex-shrink: 0;
+  min-width: 72px;
+}
+
+.settings-speech-rate-save-btn:not(:disabled) {
+  background: #ffffff;
+  border-color: #171717;
+  color: #111111;
+  font-weight: 500;
+}
+
+.settings-speech-rate-save-btn:not(:disabled):hover {
+  background: #f3f4f6;
+}
+
 .settings-voice-list {
   display: flex;
   flex-direction: column;
@@ -1227,6 +1448,40 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
 
   .settings-timezone-controls {
     max-width: none;
+  }
+}
+
+@container (max-width: 380px) {
+  .settings-speech-rate-row {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .settings-speech-rate-save-btn {
+    margin-left: auto;
+  }
+
+  .settings-speech-rate-slider {
+    order: 3;
+    flex: 1 0 100%;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 560px) {
+  .settings-speech-rate-row {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .settings-speech-rate-save-btn {
+    margin-left: auto;
+  }
+
+  .settings-speech-rate-slider {
+    order: 3;
+    flex: 1 0 100%;
+    min-width: 0;
   }
 }
 
