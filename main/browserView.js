@@ -6922,7 +6922,8 @@ const WEB_API_JS = (nonce) => `(function () {
   }
   var api = Object.freeze({ version: 1, waitNotificationVersion: 1, waitEncryptedNotificationVersion: 1, showDocument: showDocument, insertReference: insertReference, waitForTask: waitForTask,
     heartbeatTask: function (waitId, options) { return reportTask('heartbeatTask', waitId, options); },
-    finishTask: function (waitId, options) { return reportTask('finishTask', waitId, options); } });
+    finishTask: function (waitId, options) { return reportTask('finishTask', waitId, options); },
+    siteWaitControl: function (waitId) { return reportTask('siteWaitControl', waitId); } });
   try { Object.defineProperty(window, 'flops', { value: api, writable: false, configurable: false, enumerable: false }); }
   catch (e) { window.flops = api; }
 })()`;
@@ -10721,6 +10722,27 @@ function registerIpcHandlers(ipcMain) {
     const conversationId = presentingConvKeyForWindow(context.windowId);
     return externalWaits.request(raw, { ...context,
       conversationId: conversationId && conversationId !== GLOBAL_GROUP ? conversationId : null });
+  });
+  ipcMain.handle("browser:siteWaitControl", async (event, waitId) => {
+    if (waitId !== undefined && (typeof waitId !== "string" || !/^xw_[a-f0-9]{32}$/.test(waitId))) {
+      return { success: false, reason: "invalid_params" };
+    }
+    const context = waitIpcDocument(event);
+    if (!context || embeddedPrivateBrowser?.blocksOrdinary()) return { success: false, reason: "forbidden" };
+    const conversationId = presentingConvKeyForWindow(context.windowId);
+    if (!conversationId || conversationId === GLOBAL_GROUP) return { success: false, reason: "no_conversation" };
+    try {
+      const reply = await postWait("/site-control", {
+        conversation_id: conversationId, origin: context.origin, ...(waitId === undefined ? {} : { wait_id: waitId }),
+      });
+      if (!isWaitDocumentCurrent(context) || presentingConvKeyForWindow(context.windowId) !== conversationId) {
+        return { success: false, reason: "cancelled" };
+      }
+      if (!reply.ok || !Array.isArray(reply.body?.waits)) return { success: false, reason: "unavailable" };
+      return { success: true, waits: reply.body.waits };
+    } catch (_) {
+      return { success: false, reason: "unavailable" };
+    }
   });
   ipcMain.handle("browser:heartbeatTask", (event, raw) => externalWaits.report("heartbeat", raw, waitIpcDocument(event)));
   ipcMain.handle("browser:finishTask", (event, raw) => externalWaits.report("complete", raw, waitIpcDocument(event)));

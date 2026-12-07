@@ -194,3 +194,10 @@ document.getElementById('wait').onclick = async () => {
 本机缺钥时无法加密新文案，保留最小回执。后端网站没有用于加密新完成文案的对话密钥或任务公钥。等待凭据仍只用于该任务的状态和结果报告。
 
 本地隔离验收使用 `python backend/tests/external_wait_e2e_harness.py --electron --encrypted-notifications`，真实 Electron 与隔离服务端使用合成的本机密钥提供器。普通回执回归使用 `--electron`。
+
+### 当前对话中的站点控制
+
+支持恢复的 CoBrowser 提供 `siteWaitControl()` 和 `siteWaitControl(waitId)`。可信主进程
+从当前呈现窗口和顶层文档取得对话及来源。页面提供等待 ID 时，只能请求该范围内已由站点
+启用控制的等待提前结束。Flops 记录请求后，站点通过等待凭据查询 `finish_requested`，
+并通过既有 `complete` 报告真实结果。

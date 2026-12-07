@@ -233,6 +233,13 @@ if (process.isMainFrame) {
       try { return await ipcRenderer.invoke('browser:insertReference', raw); }
       catch (_) { return { success: false, reason: 'unavailable' }; }
     },
+    siteWaitControl: async waitId => {
+      if (waitId !== undefined && (typeof waitId !== 'string' || !/^xw_[a-f0-9]{32}$/.test(waitId))) {
+        return { success: false, reason: 'invalid_params' };
+      }
+      try { return await ipcRenderer.invoke('browser:siteWaitControl', waitId); }
+      catch (_) { return { success: false, reason: 'unavailable' }; }
+    },
     heartbeatTask: (waitId, options = {}) => reportTask('browser:heartbeatTask', waitId, options),
     finishTask: (waitId, options) => reportTask('browser:finishTask', waitId, options),
     waitForTask: async (params) => {
