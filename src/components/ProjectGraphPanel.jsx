@@ -1,3 +1,4 @@
+import WorkspaceLoading from "./WorkspaceLoading.jsx";
 import { LocateFixed } from 'lucide-react';
 import { createdTaskFields } from '../flowtask-core/utils/createdTaskFields.js';
 /**
@@ -309,9 +310,20 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         []
     );
 
+    const [graphBootstrap, setGraphBootstrap] = useState('loading');
+    const graphApi = useMemo(() => layout !== 'bottom' ? taskApi : {
+        ...taskApi,
+        fetchTasks(options, onResult) {
+            taskApi.fetchTasks(options, (tasks, error) => {
+                onResult(tasks);
+                setGraphBootstrap(status => !error || status === 'ready' ? 'ready' : 'error');
+            });
+        },
+    }, [layout]);
+
     const taskGraph = useTaskGraph({
         projectId,
-        api: taskApi,
+        api: graphApi,
         authenticated: Boolean(userId),
         userInfoId: userId || null,
         localOriginRef,
@@ -562,7 +574,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         <div className="ftc-root projects-tab-graph-root">
             <div
                 className="projects-tab-graph-canvas"
-                style={{ opacity: tasksLoading ? 0.4 : 1, position: 'relative' }}
+                style={{ opacity: tasksLoading && !(isBottomLayout && graphBootstrap === 'loading') ? 0.4 : 1, position: 'relative' }}
             >
                 <ViewportStoreProvider value={desktopViewportStore}>
                     <ReactFlowProvider>
@@ -603,6 +615,12 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                         />
                     </ReactFlowProvider>
                 </ViewportStoreProvider>
+                {isBottomLayout && graphBootstrap === 'loading' ? (
+                    <WorkspaceLoading variant="graph" label="正在加载项目画布" />
+                ) : null}
+                {isBottomLayout && graphBootstrap === 'error' ? (
+                    <div className="workspace-loading-error" role="alert">无法加载项目任务</div>
+                ) : null}
             </div>
             {visibleRemoteCollabSessions.length > 0 ? (
                 <RemoteCollabPresenceBar

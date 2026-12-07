@@ -1,3 +1,4 @@
+import WorkspaceLoading from "./WorkspaceLoading.jsx";
 import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import { ZOOM_LADDER, ZOOM_DEFAULT, nextZoom, normalizeZoom } from "../lib/cobrowserZoom.mjs";
 import ExternalReferenceCard from "./ExternalReferenceCard";
@@ -313,6 +314,7 @@ function OrdinaryCobrowserPane({
   // An empty array before the first successful shared-list response is unknown,
   // not evidence that this workspace has no v2 identities.
   const [sharedTabsFetchedFor, setSharedTabsFetchedFor] = useState("");
+  const [sharedBootstrapFailure, setSharedBootstrapFailure] = useState("");
   const [sharedSelection, setSharedSelection] = useState({ shared_tab_id: "", revision: 0 });
   const [sharedChoice, setSharedChoice] = useState(null);
   const [sharedPreview, setSharedPreview] = useState("");
@@ -366,9 +368,17 @@ function OrdinaryCobrowserPane({
       return rows;
     } catch { return null; }
   }, [session?.server_base_url, session?.access_token, conversationId]);
+  const canFetchSharedTabs = Boolean(session?.server_base_url && session?.access_token && conversationId);
   useEffect(() => {
-    void fetchSharedTabs();
-  }, [fetchSharedTabs]);
+    let active = true;
+    setSharedBootstrapFailure("");
+    if (canFetchSharedTabs) {
+      void fetchSharedTabs().then(rows => {
+        if (active && rows === null) setSharedBootstrapFailure(conversationId);
+      });
+    }
+    return () => { active = false; };
+  }, [canFetchSharedTabs, conversationId, fetchSharedTabs]);
 
   // The user-wide inbox SSE is the existing real-time channel for document
   // and code workspace selections. GET is bootstrap/reconnect reconciliation.
@@ -4614,6 +4624,8 @@ function OrdinaryCobrowserPane({
             ) : hasNavigationStatus(activeTab?.navigation) ? null : relayError && relayConnected ? (
               <div className="cobrowser-remote-empty" role="status"><p>网站状态可达，但画面暂时不可用</p>
                 <p className="cobrowser-remote-empty-hint">投屏暂时无法提供画面，正在重试。这不等于网站加载失败。</p></div>
+            ) : !relayConnected && !relayError && !relaySlow ? (
+              <WorkspaceLoading variant="browser" label={`正在连接「${crossDeviceName}」的浏览器`} />
             ) : !relayConnected ? (
               <div className="cobrowser-remote-empty">
                 <RotateCw size={22} strokeWidth={1.5} className="cobrowser-connecting-spin" aria-hidden />
@@ -4660,6 +4672,14 @@ function OrdinaryCobrowserPane({
                       : "顶部标签和云端选中项仍然有效；本机执行端上线后会恢复这台设备已有的网页实体。")
                   : "这里只同步标签身份、网址和预览；未明确在本机打开前，不会加载网站或发送网页请求。"}</p>
               </div>
+            ) : tabs.length === 0 && sharedTabs.length === 0 && canFetchSharedTabs &&
+                sharedTabsFetchedFor !== conversationId && sharedBootstrapFailure === conversationId ? (
+              <div className="cobrowser-remote-empty" data-native-viewport-surface="empty" role="status">
+                <p>无法读取此对话的标签页</p>
+              </div>
+            ) : tabs.length === 0 && sharedTabs.length === 0 && canFetchSharedTabs &&
+                sharedTabsFetchedFor !== conversationId && !cmdError ? (
+              <WorkspaceLoading variant="browser" label="正在读取此对话的标签页" />
             ) : tabs.length === 0 && sharedTabsFetchedFor === conversationId && sharedTabs.length === 0 ? (
               <div className="cobrowser-remote-empty" data-native-viewport-surface="empty">
                 <Globe size={22} strokeWidth={1.5} aria-hidden />

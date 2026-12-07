@@ -1,3 +1,4 @@
+import WorkspaceLoading from "./WorkspaceLoading.jsx";
 import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -28,11 +29,10 @@ function useUserProjects() {
   const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     setError(null);
     (async () => {
       try {
-        const list = await fetchUserProjects();
+        const list = await fetchUserProjects({ throwOnError: true });
         if (!cancelled) setProjects(Array.isArray(list) ? list : []);
       } catch (e) {
         if (!cancelled) setError(e?.message || String(e));
@@ -476,9 +476,7 @@ function CoplannerProjectPicker({ projects, loading, error, onSelectProject }) {
             {error}
           </p>
         ) : loading && !sorted.length ? (
-          <p className="coplanner-picker__empty" aria-live="polite">
-            正在加载项目…
-          </p>
+          <WorkspaceLoading variant="projects" label="正在加载项目" />
         ) : sorted.length === 0 ? (
           <p className="coplanner-picker__empty">暂无项目。</p>
         ) : (

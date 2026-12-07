@@ -90,7 +90,10 @@ const fetchTasks = ({ projectId, onlyMine = false } = {}, onResult = () => {}) =
     if (projectId) query.project_id = projectId;
 
     fetch(url('/tasks') + buildQuery(query), { headers: buildAuthHeaders() })
-        .then((r) => r.json())
+        .then((r) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.json();
+        })
         .then((data) => {
             // 网关把上游裸数组包了一层：{ tasks: [...] }
             const list = Array.isArray(data) ? data : (Array.isArray(data?.tasks) ? data.tasks : []);
@@ -98,7 +101,7 @@ const fetchTasks = ({ projectId, onlyMine = false } = {}, onResult = () => {}) =
         })
         .catch((err) => {
             console.error('[flowtaskCoreInit] fetchTasks failed:', err);
-            onResult([]);
+            onResult([], err);
         });
 };
 
@@ -288,14 +291,15 @@ const fetchUserCandidates = async ({ fallbackUserOptions = [], signal } = {}) =>
     return fallback();
 };
 
-const fetchUserProjects = async () => {
+const fetchUserProjects = async ({ throwOnError = false } = {}) => {
     if (!serverBase()) return [];
     try {
         const res = await fetch(url('/projects'), { headers: buildAuthHeaders() });
-        if (!res.ok) return [];
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         return Array.isArray(data) ? data : (Array.isArray(data?.projects) ? data.projects : []);
     } catch (err) {
+        if (throwOnError) throw err;
         console.warn('[flowtaskCoreInit] fetchUserProjects failed:', err);
         return [];
     }
