@@ -396,7 +396,10 @@ async function cleanupWait(path, payload, context) {
     } catch (_) {}
   }
 }
-const { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification, getWaitWakeWires } = require('./externalWaitNotificationCrypto');
+const {
+  canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification,
+  getWaitWakeWires, createWaitCompletionKey,
+} = require('./externalWaitNotificationCrypto');
 async function waitNotificationPolicy(context, auth) {
   if (!auth.base || !auth.token) return undefined;
   try {
@@ -478,6 +481,7 @@ const externalWaits = createExternalWaitRequests({
       request_id: parsed.requestId, title: '网站任务',
       lease_seconds: parsed.leaseSeconds, max_duration_seconds: parsed.maxDurationSeconds };
     let notificationPolicy;
+    let completionSealPubkey;
     if (parsed.notification !== undefined) {
       // Agent sealing checks the current binding, lock state, and key in Core.
       // Keep the main-process check for policies that don't use that seal.
@@ -492,6 +496,20 @@ const externalWaits = createExternalWaitRequests({
       if (Object.keys(fields).length) {
         notificationPolicy = currentPolicy;
         Object.assign(payload, fields, { notification_consent: true });
+        if (parsed.mode === 'backend' && context.session === waitSession &&
+            (currentPolicy === 'encrypted' || currentPolicy?.startsWith('protected-agent:'))) {
+          const agentId = currentPolicy.startsWith('protected-agent:')
+            ? currentPolicy.slice('protected-agent:'.length) : undefined;
+          const completionKey = await createWaitCompletionKey(
+            context.conversationId, context.origin, parsed.requestId, agentId,
+          );
+          if (!stillPending()) return { ok: false };
+          if (completionKey) {
+            payload.notification_completion_pubkey = completionKey.pubkey;
+            payload.notification_completion_key_ciphertext = completionKey.keyCiphertext;
+            completionSealPubkey = completionKey.pubkey;
+          }
+        }
       }
     }
     if (parsed.mode === 'frontend' && context.session === waitSession) {
@@ -517,7 +535,8 @@ const externalWaits = createExternalWaitRequests({
         heartbeatIntervalMs: body.heartbeat_interval_ms, notificationPolicy };
     }
     return { ok: true, waitId: body.wait_id, claimCode: body.claim_code, claimExpiresAt: body.claim_expires_at,
-      endpoint: `${base}/api/external-waits` };
+      endpoint: `${base}/api/external-waits`,
+      ...(completionSealPubkey ? { notificationSealPubkey: completionSealPubkey } : {}) };
   },
   update: async (waitId, operation, payload, binding) => {
     const auth = waitTransport();
@@ -6920,7 +6939,7 @@ const WEB_API_JS = (nonce) => `(function () {
       return window.__flopsReferenceBridge[method](waitId, options).catch(function () { return { success: false, reason: 'unavailable' }; });
     } catch (e) { return Promise.resolve({ success: false, reason: 'invalid_params' }); }
   }
-  var api = Object.freeze({ version: 1, waitNotificationVersion: 1, waitEncryptedNotificationVersion: 1, showDocument: showDocument, insertReference: insertReference, waitForTask: waitForTask,
+  var api = Object.freeze({ version: 1, waitNotificationVersion: 1, waitEncryptedNotificationVersion: 1, waitBackendSealedNotificationVersion: 1, showDocument: showDocument, insertReference: insertReference, waitForTask: waitForTask,
     heartbeatTask: function (waitId, options) { return reportTask('heartbeatTask', waitId, options); },
     finishTask: function (waitId, options) { return reportTask('finishTask', waitId, options); },
     siteWaitControl: function (waitId) { return reportTask('siteWaitControl', waitId); } });

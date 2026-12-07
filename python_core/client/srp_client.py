@@ -13,7 +13,7 @@ from __future__ import annotations
 import base64
 import hmac
 import secrets
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple, cast
 
 from argon2.low_level import Type, hash_secret_raw
 from cryptography.exceptions import InvalidTag
@@ -679,6 +679,7 @@ def project_wait_task_event_local(
     event: Dict[str, Any],
     *,
     conversation_id: str,
+    user_id: str = "",
     k_conv: Optional[bytes] = None,
     agent_credentials: Optional[Tuple[Tuple[str, str, str], bytes]] = None,
     locked: bool = False,
@@ -695,7 +696,12 @@ def project_wait_task_event_local(
     out.pop("core_projection", None)
     agent_ct = event.get("notification_agent_ciphertext")
     conv_ct = event.get("notification_ciphertext")
-    if not isinstance(agent_ct, str) and not isinstance(conv_ct, str):
+    sealed_backend = event.get("notification_sealed")
+    key_ct = event.get("notification_key_ciphertext")
+    has_agent_ct = isinstance(agent_ct, str) and bool(agent_ct)
+    has_conv_ct = isinstance(conv_ct, str) and bool(conv_ct)
+    has_sealed = isinstance(sealed_backend, dict) and isinstance(key_ct, str) and bool(key_ct)
+    if not has_agent_ct and not has_conv_ct and not has_sealed:
         return out
 
     origin = event.get("origin")
@@ -704,9 +710,9 @@ def project_wait_task_event_local(
     notif_cid = event.get("notification_conversation_id")
     server_run_status = event.get("protected_run_status")
     run_status = server_run_status if isinstance(server_run_status, str) and server_run_status else None
+    aid = event.get("notification_agent_id")
 
-    if isinstance(agent_ct, str) and agent_ct:
-        aid = event.get("notification_agent_id")
+    if has_agent_ct or (has_sealed and isinstance(aid, str) and aid):
         wait_id = event.get("wait_id")
         if run_status == "authorization_failed":
             out["core_projection"] = {
@@ -720,12 +726,19 @@ def project_wait_task_event_local(
             return out
         if (not isinstance(aid, str) or not aid or not isinstance(origin, str) or not origin
                 or phase not in ("registered", "terminal") or not isinstance(binding_id, str) or not binding_id
-                or notif_cid != conversation_id or len(agent_ct) > 14_000):
+                or notif_cid != conversation_id):
             out["core_projection"] = {
                 "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
             }
             return out
-        if isinstance(wait_id, str) and wait_id and (not wait_id.startswith("xw_") or (phase == "terminal" and wait_id != binding_id)):
+        if has_agent_ct and len(cast(str, agent_ct)) > 14_000:
+            out["core_projection"] = {
+                "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+            }
+            return out
+        if has_agent_ct and isinstance(wait_id, str) and wait_id and (
+            not wait_id.startswith("xw_") or (phase == "terminal" and wait_id != binding_id)
+        ):
             out["core_projection"] = {
                 "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
             }
@@ -741,6 +754,51 @@ def project_wait_task_event_local(
                 "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
             }
             return out
+        if has_sealed and not has_agent_ct:
+            from .wait_notification_hpke import open_completion_notification_raw
+
+            completion_id = event.get("completion_id")
+            outcome = event.get("outcome") or event.get("state")
+            result_ref = event.get("result_ref", "")
+            if (phase != "terminal" or not user_id
+                    or not isinstance(wait_id, str) or not wait_id.startswith("xw_")
+                    or not isinstance(completion_id, str) or not completion_id
+                    or not isinstance(outcome, str) or not outcome
+                    or not isinstance(result_ref, str)):
+                out["core_projection"] = {
+                    "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+                }
+                return out
+            try:
+                raw_notif = open_completion_notification_raw(
+                    sealed=cast(Dict[str, Any], sealed_backend),
+                    key_ciphertext_b64=cast(str, key_ct),
+                    key=agent_key,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    wait_id=wait_id,
+                    origin=origin,
+                    request_id=binding_id,
+                    completion_id=completion_id,
+                    outcome=outcome,
+                    result_ref=result_ref,
+                    agent_binding=current_binding,
+                )
+                display = sanitize_wait_notification_display(raw_notif, origin)
+                if display is None:
+                    out["core_projection"] = {
+                        "v": 1, "state": "unavailable", "run_status": run_status,
+                    }
+                    return out
+                out["core_projection"] = {
+                    "v": 1, "state": "opened", "notification": display, "run_status": run_status,
+                }
+                return out
+            except Exception:
+                out["core_projection"] = {
+                    "v": 1, "state": "authorization_failed", "run_status": "authorization_failed",
+                }
+                return out
         binding = {
             "conversationId": conversation_id, "agentId": aid,
             "origin": origin, "phase": phase, "id": binding_id,
@@ -749,7 +807,7 @@ def project_wait_task_event_local(
         scope_bytes = json.dumps(list(binding.values()), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         scoped_key = hmac.digest(legacy_key, scope_bytes, "sha256")
         try:
-            raw_ct = base64.b64decode(agent_ct, validate=True)
+            raw_ct = base64.b64decode(cast(str, agent_ct), validate=True)
             envelope = None
             scoped = True
             try:
@@ -796,13 +854,57 @@ def project_wait_task_event_local(
             }
             return out
 
-    # Encrypted conversation notification_ciphertext
+    # Encrypted conversation notification_ciphertext or backend HPKE notification_sealed
+    if run_status in ("notification_revoked", "authorization_failed"):
+        out["core_projection"] = {"v": 1, "state": "unavailable", "run_status": None}
+        return out
     if locked or k_conv is None:
         out["core_projection"] = {"v": 1, "state": "needs_unlock", "run_status": None}
         return out
     if (not isinstance(origin, str) or not origin or phase not in ("registered", "terminal")
             or not isinstance(binding_id, str) or not binding_id
-            or notif_cid != conversation_id or not isinstance(conv_ct, str) or len(conv_ct) > 14_000):
+            or notif_cid != conversation_id):
+        out["core_projection"] = {"v": 1, "state": "unavailable", "run_status": None}
+        return out
+    if has_sealed and not has_conv_ct:
+        from .wait_notification_hpke import open_completion_notification_raw
+
+        wait_id = event.get("wait_id")
+        completion_id = event.get("completion_id")
+        outcome = event.get("outcome") or event.get("state")
+        result_ref = event.get("result_ref", "")
+        if (phase != "terminal" or not user_id
+                or not isinstance(wait_id, str) or not wait_id.startswith("xw_")
+                or not isinstance(completion_id, str) or not completion_id
+                or not isinstance(outcome, str) or not outcome
+                or not isinstance(result_ref, str)):
+            out["core_projection"] = {"v": 1, "state": "unavailable", "run_status": None}
+            return out
+        try:
+            raw_notif = open_completion_notification_raw(
+                sealed=cast(Dict[str, Any], sealed_backend),
+                key_ciphertext_b64=cast(str, key_ct),
+                key=k_conv,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                wait_id=wait_id,
+                origin=origin,
+                request_id=binding_id,
+                completion_id=completion_id,
+                outcome=outcome,
+                result_ref=result_ref,
+                agent_binding=None,
+            )
+            display = sanitize_wait_notification_display(raw_notif, origin)
+            if display is None:
+                out["core_projection"] = {"v": 1, "state": "unavailable", "run_status": None}
+                return out
+            out["core_projection"] = {"v": 1, "state": "opened", "notification": display, "run_status": None}
+            return out
+        except Exception:
+            out["core_projection"] = {"v": 1, "state": "unavailable", "run_status": None}
+            return out
+    if not isinstance(conv_ct, str) or len(conv_ct) > 14_000:
         out["core_projection"] = {"v": 1, "state": "unavailable", "run_status": None}
         return out
     try:

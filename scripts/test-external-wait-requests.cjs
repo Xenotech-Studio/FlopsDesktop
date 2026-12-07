@@ -156,3 +156,17 @@ test('frontend updates bind to the approved tab, origin, document and session', 
   f.broker.abort('w1');
   assert.equal((await heartbeat(ctx())).reason, 'forbidden');
 });
+
+test('backend approval forwards optional notificationSealPubkey when provided', async () => {
+  const f = fixture({
+    result: {
+      ok: true, waitId: 'xw_seal', claimCode: 'fxc_seal', claimExpiresAt: '2026-12-07T00:00:00Z',
+      endpoint: 'https://flops.test/api/external-waits', notificationSealPubkey: 'A'.repeat(43),
+    },
+  });
+  const p = f.broker.request(raw({ requestId: 'seal-1' }), ctx());
+  assert.equal(f.act('approve').success, true);
+  const res = await p;
+  assert.equal(res.success, true);
+  assert.equal(res.notificationSealPubkey, 'A'.repeat(43));
+});

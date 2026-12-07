@@ -2067,10 +2067,17 @@ class RuntimeService:
                 continue
             ev = msg.get("task_event")
             if isinstance(ev, dict) and ev.get("kind") == "external_wait":
-                if isinstance(ev.get("notification_agent_ciphertext"), str) and ev.get("notification_agent_ciphertext"):
+                has_sealed = (
+                    isinstance(ev.get("notification_sealed"), dict)
+                    and isinstance(ev.get("notification_key_ciphertext"), str)
+                    and bool(ev.get("notification_key_ciphertext"))
+                )
+                if (isinstance(ev.get("notification_agent_ciphertext"), str) and ev.get("notification_agent_ciphertext")) or (
+                    has_sealed and isinstance(ev.get("notification_agent_id"), str) and ev.get("notification_agent_id")
+                ):
                     needs_agent = True
                     needs_any = True
-                elif isinstance(ev.get("notification_ciphertext"), str) and ev.get("notification_ciphertext"):
+                elif (isinstance(ev.get("notification_ciphertext"), str) and ev.get("notification_ciphertext")) or has_sealed:
                     needs_any = True
         if not needs_any:
             return messages
@@ -2113,6 +2120,7 @@ class RuntimeService:
                 projected_ev = project_wait_task_event_local(
                     msg["task_event"],
                     conversation_id=conversation_id,
+                    user_id=str(getattr(session, "user_id", "") or ""),
                     k_conv=kconv if not effective_locked else None,
                     agent_credentials=agent_creds if not effective_locked else None,
                     locked=effective_locked,
@@ -2319,14 +2327,22 @@ class RuntimeService:
                     creds_for_te = None
                     kconv_for_te = None
                     if auth_ok and has_uk:
-                        if isinstance(te.get("notification_agent_ciphertext"), str) and te.get("notification_agent_ciphertext"):
+                        has_sealed_te = (
+                            isinstance(te.get("notification_sealed"), dict)
+                            and isinstance(te.get("notification_key_ciphertext"), str)
+                            and bool(te.get("notification_key_ciphertext"))
+                        )
+                        if (isinstance(te.get("notification_agent_ciphertext"), str) and te.get("notification_agent_ciphertext")) or (
+                            has_sealed_te and isinstance(te.get("notification_agent_id"), str) and te.get("notification_agent_id")
+                        ):
                             creds_for_te = _ensure_agent_creds()
-                        elif isinstance(te.get("notification_ciphertext"), str) and te.get("notification_ciphertext"):
+                        elif (isinstance(te.get("notification_ciphertext"), str) and te.get("notification_ciphertext")) or has_sealed_te:
                             kconv_for_te = _ensure_kconv()
                     still_ok = self._session_matches(session) and self._current_auth_epoch() == start_epoch
                     projected_te = project_wait_task_event_local(
                         te,
                         conversation_id=conversation_id,
+                        user_id=str(getattr(session, "user_id", "") or ""),
                         k_conv=kconv_for_te if still_ok else None,
                         agent_credentials=creds_for_te if still_ok else None,
                         locked=(conv_locked or not still_ok),
@@ -4156,6 +4172,82 @@ class RuntimeService:
             if k_agent is not None:
                 out["k_agent_wire"] = wrap_kagent_for_wire(k_agent, pem)
             return out if self._session_matches(session) and self._current_auth_epoch() == start_epoch else {}
+        except Exception:
+            return {}
+
+    def create_wait_completion_key(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Generate a per-wait X25519 keypair and wrap skR under K_conv or K_agent inside Core."""
+        if not isinstance(payload, dict):
+            return {}
+        cid = payload.get("conversationId")
+        origin = payload.get("origin")
+        request_id = payload.get("requestId")
+        aid = payload.get("agentId")
+        if not all(isinstance(v, str) and v for v in (cid, origin, request_id)):
+            return {}
+        if aid is not None and (not isinstance(aid, str) or not aid):
+            return {}
+        session = self._load_session_or_raise()
+        uid = str(getattr(session, "user_id", "") or "")
+        if not uid or not session.k_user_base64 or not self._session_matches(session):
+            return {}
+        start_epoch = self._current_auth_epoch()
+        try:
+            meta = self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=cid,
+            )
+            if not isinstance(meta, dict) or meta.get("id") != cid or meta.get("locked_reason"):
+                return {}
+            from ...client.srp_client import derive_kagent_from_blob, derive_kconv_from_blob
+            from ...client.wait_notification_hpke import create_wrapped_completion_key
+
+            k_user = base64.b64decode(session.k_user_base64)
+            if aid is not None:
+                profile = meta.get("agent_profile")
+                if (meta.get("encrypted") is not False
+                        or meta.get("bound_agent_id") != aid
+                        or not isinstance(profile, dict)
+                        or profile.get("agent_id") != aid
+                        or profile.get("encrypted") is not True):
+                    return {}
+                blob = profile.get("k_agent_blob")
+                key_rev = profile.get("key_revision")
+                if not isinstance(blob, str) or not blob or not isinstance(key_rev, str) or not key_rev:
+                    return {}
+                agent_key = derive_kagent_from_blob(blob, k_user)
+                bind_rev = str(meta.get("agent_binding_revision") or "initial")
+                pubkey, key_ct = create_wrapped_completion_key(
+                    key=agent_key,
+                    user_id=uid,
+                    conversation_id=cid,
+                    origin=origin,
+                    request_id=request_id,
+                    agent_binding=(aid, bind_rev, key_rev),
+                )
+            else:
+                if meta.get("encrypted") is not True:
+                    return {}
+                kconv_blob = meta.get("k_conv_blob")
+                if isinstance(kconv_blob, str) and kconv_blob:
+                    k_conv = derive_kconv_from_blob(kconv_blob, k_user)
+                else:
+                    k_conv = self._resolve_kconv_for_conv(session, cid)
+                if not isinstance(k_conv, bytes) or len(k_conv) != 32:
+                    return {}
+                pubkey, key_ct = create_wrapped_completion_key(
+                    key=k_conv,
+                    user_id=uid,
+                    conversation_id=cid,
+                    origin=origin,
+                    request_id=request_id,
+                    agent_binding=None,
+                )
+            if not self._session_matches(session) or self._current_auth_epoch() != start_epoch:
+                return {}
+            return {"pubkey": pubkey, "key_ciphertext": key_ct}
         except Exception:
             return {}
 

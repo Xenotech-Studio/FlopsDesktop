@@ -145,7 +145,11 @@ export default function TaskEventCard({
   const receiptRevoked = revokeState === 'revoked' || revokeState === 'ended' ||
     ev.protected_run_status === 'authorization_failed' ||
     coreProjection?.state === 'authorization_failed';
-  const protectedReceipt = Boolean(isExternalWait && agentId && ev.notification_agent_ciphertext);
+  const hasSealedBackend = Boolean(
+    isExternalWait && ev.notification_sealed && typeof ev.notification_sealed === 'object' &&
+    typeof ev.notification_key_ciphertext === 'string' && ev.notification_key_ciphertext
+  );
+  const protectedReceipt = Boolean(isExternalWait && agentId && (ev.notification_agent_ciphertext || hasSealedBackend));
   const projectionAllowed = Boolean(
     coreProjection &&
     coreProjection.state === 'opened' &&
@@ -158,7 +162,7 @@ export default function TaskEventCard({
     ? waitNotificationDisplay(coreProjection.notification) : null;
   const protectedSummary = projectionAllowed && typeof coreProjection.summary === 'string' && coreProjection.summary
     ? coreProjection.summary : '';
-  const encryptedConvReceipt = Boolean(isExternalWait && !protectedReceipt && ev.notification_ciphertext);
+  const encryptedConvReceipt = Boolean(isExternalWait && !protectedReceipt && (ev.notification_ciphertext || hasSealedBackend));
   const runState = protectedReceipt
     ? (
       conversationLocked || coreProjection?.state === 'needs_unlock' ? 'needs_unlock'
@@ -175,7 +179,7 @@ export default function TaskEventCard({
     execution_failed: 'Agent 执行失败',
     stopped: 'Agent 已停止',
   }[runState];
-  const notification = (ev.notification_ciphertext || ev.notification_agent_ciphertext) ? decrypted :
+  const notification = (ev.notification_ciphertext || ev.notification_agent_ciphertext || hasSealedBackend) ? decrypted :
     isExternalWait && ev.notification && typeof ev.notification === 'object' ? ev.notification : null;
   const notificationTitle = typeof notification?.title === 'string' ? notification.title : '';
   const notificationSubtitle = typeof notification?.subtitle === 'string' ? notification.subtitle : '';

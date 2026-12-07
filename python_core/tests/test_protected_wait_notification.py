@@ -265,3 +265,157 @@ def test_open_agent_run_events_recovers_after_transient_meta_error():
     assert events[1]["task_event"]["core_projection"]["state"] == "opened"
     assert events[1]["task_event"]["core_projection"]["notification"]["title"] == "FLAKY_RECOVERED_TITLE"
     assert "SECRET_ONLY" not in str(events)
+
+
+def test_core_backend_sealed_completion_key_and_unseal_for_conv_and_agent():
+    from python_core.client.srp_client import _aes_gcm_encrypt, project_wait_task_event_local
+    from python_core.client.wait_notification_hpke import seal_completion_notification
+    from python_core.shared.service.runtime_service import RuntimeService
+
+    user_key = b"\x55" * 32
+    conv_key = b"\x66" * 32
+    agent_key = b"\x77" * 32
+    session = SimpleNamespace(
+        user_id="user-hpke",
+        server_base_url="https://flops.invalid",
+        access_token="token",
+        device_id="dev-hpke",
+        k_user_base64=base64.b64encode(user_key).decode("ascii"),
+    )
+    origin = "https://shop.example.test"
+    enc_meta = {
+        "id": "conv-enc-be", "encrypted": True,
+        "k_conv_blob": base64.b64encode(_aes_gcm_encrypt(conv_key, user_key)).decode("ascii"),
+    }
+    agent_meta = {
+        "id": "conv-ag-be", "encrypted": False, "bound_agent_id": "agent-hpke",
+        "agent_binding_revision": "bind-7",
+        "agent_profile": {
+            "agent_id": "agent-hpke", "encrypted": True, "key_revision": "kr-9",
+            "k_agent_blob": base64.b64encode(_aes_gcm_encrypt(agent_key, user_key)).decode("ascii"),
+        },
+    }
+    service = RuntimeService.__new__(RuntimeService)
+    service._load_session_or_raise = Mock(return_value=session)
+    service.store = Mock()
+    service.store.load.return_value = session
+    service.client_remote = Mock()
+
+    # 1. Encrypted conversation completion key + HPKE seal + Core unseal
+    service.client_remote.get_conversation_meta.return_value = enc_meta
+    created_conv = service.create_wait_completion_key({
+        "conversationId": "conv-enc-be", "origin": origin, "requestId": "req-conv-1",
+    })
+    assert "pubkey" in created_conv and "key_ciphertext" in created_conv
+    sealed_conv = seal_completion_notification(
+        pubkey_b64url=created_conv["pubkey"],
+        wait_id="xw_" + "1" * 32,
+        origin=origin,
+        completion_id="cid-conv",
+        outcome="succeeded",
+        result_ref="ref-conv",
+        notification={
+            "title": "加密会话动态完成",
+            "subtitle": "用时 12 秒",
+            "agentText": "ONLY_FOR_AGENT_CONV",
+            "url": origin + "/ok",
+        },
+    )
+    ev_conv = {
+        "kind": "external_wait", "phase": "terminal", "wait_id": "xw_" + "1" * 32,
+        "state": "succeeded", "outcome": "succeeded", "result_ref": "ref-conv",
+        "completion_id": "cid-conv", "origin": origin,
+        "notification_conversation_id": "conv-enc-be", "notification_binding_id": "req-conv-1",
+        "notification_sealed": {**sealed_conv, "pubkey": created_conv["pubkey"]},
+        "notification_key_ciphertext": created_conv["key_ciphertext"],
+    }
+    proj_conv = project_wait_task_event_local(
+        ev_conv, conversation_id="conv-enc-be", user_id="user-hpke",
+        k_conv=conv_key, locked=False, has_user_key=True,
+    )
+    assert proj_conv["core_projection"] == {
+        "v": 1, "state": "opened",
+        "notification": {"title": "加密会话动态完成", "subtitle": "用时 12 秒", "url": origin + "/ok"},
+        "run_status": None,
+    }
+    assert "ONLY_FOR_AGENT_CONV" not in str(proj_conv)
+    # Locked / key loss / tampered outcome / revoked all fail closed
+    assert project_wait_task_event_local(
+        ev_conv, conversation_id="conv-enc-be", user_id="user-hpke",
+        k_conv=None, locked=True, has_user_key=False,
+    )["core_projection"]["state"] == "needs_unlock"
+    assert project_wait_task_event_local(
+        ev_conv, conversation_id="conv-enc-be", user_id="user-hpke",
+        k_conv=b"\x99" * 32, locked=False, has_user_key=True,
+    )["core_projection"]["state"] == "unavailable"
+    assert project_wait_task_event_local(
+        {**ev_conv, "outcome": "failed"}, conversation_id="conv-enc-be", user_id="user-hpke",
+        k_conv=conv_key, locked=False, has_user_key=True,
+    )["core_projection"]["state"] == "unavailable"
+    assert project_wait_task_event_local(
+        {**ev_conv, "protected_run_status": "notification_revoked"}, conversation_id="conv-enc-be",
+        user_id="user-hpke", k_conv=conv_key, locked=False, has_user_key=True,
+    )["core_projection"]["state"] == "unavailable"
+
+    # 2. Bound encrypted Agent completion key + HPKE seal + Core unseal + rebind/rotation rejection
+    service.client_remote.get_conversation_meta.return_value = agent_meta
+    created_ag = service.create_wait_completion_key({
+        "conversationId": "conv-ag-be", "origin": origin, "requestId": "req-ag-1", "agentId": "agent-hpke",
+    })
+    assert "pubkey" in created_ag and "key_ciphertext" in created_ag
+    sealed_ag = seal_completion_notification(
+        pubkey_b64url=created_ag["pubkey"],
+        wait_id="xw_" + "2" * 32,
+        origin=origin,
+        completion_id="cid-ag",
+        outcome="failed",
+        result_ref="ref-ag",
+        notification={
+            "title": "加密Agent动态失败",
+            "subtitle": "提前结束失败演示",
+            "agentText": "ONLY_FOR_AGENT_PROTECTED",
+        },
+    )
+    ev_ag = {
+        "kind": "external_wait", "phase": "terminal", "wait_id": "xw_" + "2" * 32,
+        "state": "failed", "outcome": "failed", "result_ref": "ref-ag",
+        "completion_id": "cid-ag", "origin": origin,
+        "notification_agent_id": "agent-hpke",
+        "notification_conversation_id": "conv-ag-be", "notification_binding_id": "req-ag-1",
+        "notification_sealed": {**sealed_ag, "pubkey": created_ag["pubkey"]},
+        "notification_key_ciphertext": created_ag["key_ciphertext"],
+    }
+    proj_ag = project_wait_task_event_local(
+        ev_ag, conversation_id="conv-ag-be", user_id="user-hpke",
+        agent_credentials=(("agent-hpke", "bind-7", "kr-9"), agent_key),
+        locked=False, has_user_key=True,
+    )
+    assert proj_ag["core_projection"] == {
+        "v": 1, "state": "opened",
+        "notification": {"title": "加密Agent动态失败", "subtitle": "提前结束失败演示"},
+        "run_status": None,
+    }
+    assert "ONLY_FOR_AGENT_PROTECTED" not in str(proj_ag)
+    # Rebind / key rotation / wrong user -> authorization_failed
+    assert project_wait_task_event_local(
+        ev_ag, conversation_id="conv-ag-be", user_id="user-hpke",
+        agent_credentials=(("agent-hpke", "bind-8", "kr-9"), agent_key),
+        locked=False, has_user_key=True,
+    )["core_projection"]["state"] == "authorization_failed"
+    assert project_wait_task_event_local(
+        ev_ag, conversation_id="conv-ag-be", user_id="user-hpke",
+        agent_credentials=(("agent-hpke", "bind-7", "kr-10"), agent_key),
+        locked=False, has_user_key=True,
+    )["core_projection"]["state"] == "authorization_failed"
+    assert project_wait_task_event_local(
+        ev_ag, conversation_id="conv-ag-be", user_id="other-user",
+        agent_credentials=(("agent-hpke", "bind-7", "kr-9"), agent_key),
+        locked=False, has_user_key=True,
+    )["core_projection"]["state"] == "authorization_failed"
+    # Minimal legacy receipt without notification_sealed stays untouched
+    legacy = {"kind": "external_wait", "phase": "terminal", "state": "succeeded", "origin": origin}
+    assert "core_projection" not in project_wait_task_event_local(
+        legacy, conversation_id="conv-ag-be", user_id="user-hpke",
+        agent_credentials=(("agent-hpke", "bind-7", "kr-9"), agent_key),
+        locked=False, has_user_key=True,
+    )

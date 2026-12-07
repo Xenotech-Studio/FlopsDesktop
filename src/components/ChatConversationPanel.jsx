@@ -1073,15 +1073,17 @@ function ChatConversationPanel({
     const nextState = reason === "lock" ? "needs_unlock" : "authorization_failed";
     const scrubEvent = (ev) => {
       if (!ev || typeof ev !== "object" || ev.kind !== "external_wait") return ev;
-      if (!ev.notification_agent_ciphertext && !ev.notification_ciphertext) return ev;
+      const isAgentSealed = Boolean(ev.notification_agent_ciphertext || (ev.notification_agent_id && ev.notification_sealed));
+      const isConvSealed = Boolean(ev.notification_ciphertext || (!ev.notification_agent_id && ev.notification_sealed));
+      if (!isAgentSealed && !isConvSealed) return ev;
       if (waitId && ev.wait_id !== waitId) return ev;
-      if (!waitId && reason === "rebind" && !ev.notification_agent_ciphertext) return ev;
+      if (!waitId && reason === "rebind" && !isAgentSealed) return ev;
       return {
         ...ev,
         core_projection: {
           v: 1,
           state: nextState,
-          run_status: ev.notification_agent_ciphertext ? nextState : null,
+          run_status: isAgentSealed ? nextState : null,
         },
       };
     };

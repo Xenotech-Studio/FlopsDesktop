@@ -86,13 +86,9 @@ export default function ExternalWaitCard({ browser, conversationId, windowId, ac
           {checking && <p role="status">正在检查当前对话的回执能力…</p>}
           {mainNeedsReload && <p role="status">当前 Desktop 主进程尚未加载回执核验。请重新打开 Desktop 后再试。</p>}
           {req.notificationPolicy === 'plain' && <p>当前对话支持网站的自定义登记和完成回执。</p>}
-          {req.notificationPolicy === 'encrypted' && <p>{req.mode === 'backend'
-            ? '当前对话已加密，支持加密登记文案。网站后端完成时仅显示通用回执。'
-            : '当前对话已加密，支持加密登记和完成文案。'}</p>}
+          {req.notificationPolicy === 'encrypted' && <p>当前对话已加密，支持加密登记和完成文案。</p>}
           {protectedAgent && req.notification.agentText && <p>解锁后可查看 Agent 对网站资料的摘要。</p>}
-          {protectedAgent && <p>{req.mode === 'backend'
-            ? '当前对话绑定了加密 Agent。登记文案将在回执卡内解锁显示。'
-            : '当前对话绑定了加密 Agent。登记和完成文案将在回执卡内解锁显示。'}</p>}
+          {protectedAgent && <p>当前对话绑定了加密 Agent。登记和完成文案将在回执卡内解锁显示。</p>}
           {req.notificationPolicy === 'protected-agent-unavailable' && <p>当前对话绑定了加密 Agent，暂无法安全封装网站文案。本次仅显示通用回执。</p>}
           {req.notificationPolicy === 'encrypted-unavailable' && <p>当前对话已加密，暂无法安全封装网站文案。本次仅显示通用回执。</p>}
           {req.notificationPolicy === 'unavailable' && <p>暂无法确认当前对话的保护状态。本次仅显示通用回执。</p>}

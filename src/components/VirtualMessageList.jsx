@@ -752,8 +752,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         const tmsg = messages[row.i];
         if (!tmsg || tmsg.role !== 'task_event') return null;
         const messageId = tmsg._msg_id;
+        const isProtectedAgentWait = Boolean(
+          tmsg.task_event?.notification_agent_ciphertext ||
+          (tmsg.task_event?.notification_agent_id && tmsg.task_event?.notification_sealed)
+        );
         const onReprocess =
-          !tmsg.task_event?.notification_agent_ciphertext && messageId && typeof requestReprocess === 'function' ? () => requestReprocess(messageId) : undefined;
+          !isProtectedAgentWait && messageId && typeof requestReprocess === 'function' ? () => requestReprocess(messageId) : undefined;
         return (
           <TaskEventCard
             conversationId={conversationId}

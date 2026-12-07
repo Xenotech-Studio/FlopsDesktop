@@ -57,4 +57,26 @@ async function getWaitWakeWires(conversationId) {
   }
 }
 
-module.exports = { canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification, getWaitWakeWires };
+async function createWaitCompletionKey(conversationId, origin, requestId, agentId = undefined) {
+  if (typeof conversationId !== 'string' || !conversationId || typeof origin !== 'string' || !origin ||
+      typeof requestId !== 'string' || !requestId) return undefined;
+  try {
+    const body = { conversationId, origin, requestId, ...(agentId ? { agentId } : {}) };
+    const reply = await requestRuntime('/core/chat/wait_notification/completion_key', {
+      method: 'POST', timeoutMs: 5000,
+      body: JSON.stringify(body),
+    });
+    if (typeof reply?.pubkey === 'string' && reply.pubkey &&
+        typeof reply?.key_ciphertext === 'string' && reply.key_ciphertext) {
+      return { pubkey: reply.pubkey, keyCiphertext: reply.key_ciphertext };
+    }
+    return undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
+module.exports = {
+  canSealWaitNotification, sealWaitNotification, sealAgentWaitNotification,
+  getWaitWakeWires, createWaitCompletionKey,
+};

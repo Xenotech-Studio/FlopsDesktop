@@ -166,7 +166,9 @@ function createExternalWaitRequests({ notify, isCurrent, authorize, update, prev
       return;
     }
     finish(e, { success: true, waitId: result.waitId, claimCode: result.claimCode,
-      claimExpiresAt: result.claimExpiresAt, endpoint: result.endpoint });
+      claimExpiresAt: result.claimExpiresAt, endpoint: result.endpoint,
+      ...(typeof result.notificationSealPubkey === 'string' && result.notificationSealPubkey
+        ? { notificationSealPubkey: result.notificationSealPubkey } : {}) });
   }
   function action(p) {
     const e = pending.get(p && p.id);

@@ -51,6 +51,7 @@ if (!REAL_CORE && (AGENT_RECEIPT || probeKey || !process.env.FLOPS_PROBE_SERVER)
     }
     if (route === '/core/chat/wait_notification/wire') return {};
     if (route === '/core/chat/wait_notification/open') return {};
+    if (route === '/core/chat/wait_notification/completion_key') return {};
     assert.equal(route, '/core/chat/kconv');
     const { conversation_id } = JSON.parse(options.body);
     assert.equal(conversation_id, process.env.FLOPS_PROBE_CONVERSATION || 'wait-probe-conv');
