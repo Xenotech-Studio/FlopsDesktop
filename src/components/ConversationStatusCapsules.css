@@ -4,6 +4,16 @@
   initial-value: 0;
 }
 
+.chat-body-main:has(> .conversation-status-capsules) {
+  --status-top-padding: 32px;
+  --status-chip-height: 32.6px;
+  --status-shadow-room: 14px;
+  --status-row-height: calc(var(--status-top-padding) + var(--status-chip-height) + var(--status-shadow-room));
+}
+.chat-body-main:has(> .conversation-status-capsules[data-workspace-expanded="false"]) {
+  --status-top-padding: 32px;
+}
+
 .conversation-status-capsules {
   display: none;
   position: absolute;
@@ -14,18 +24,22 @@
     calc(var(--status-content-left, 6px) - var(--status-edge-inset)),
     calc(var(--status-content-right, 6px) - var(--status-edge-inset))
   ));
-  inset: 0
-    max(var(--status-edge-inset), calc(var(--status-content-right, 6px) - var(--status-overhang)))
-    auto
-    max(var(--status-edge-inset), calc(var(--status-content-left, 6px) - var(--status-overhang)));
-  height: 50px;
-  box-sizing: border-box;
-  --status-top-padding: 8px;
-  overflow: clip;
+  --status-left: max(var(--status-edge-inset), calc(var(--status-content-left, 6px) - var(--status-overhang)));
+  --status-viewport-cutoff: 0px;
+  --status-right: max(
+    calc(var(--status-viewport-cutoff) + var(--status-edge-inset)),
+    calc(var(--status-content-right, 6px) - var(--status-overhang))
+  );
+  --status-ink-left: min(var(--status-left), var(--status-shadow-room));
+  --status-ink-right: min(calc(var(--status-right) - var(--status-viewport-cutoff)), var(--status-shadow-room));
+  inset: 0 calc(var(--status-right) - var(--status-ink-right)) auto calc(var(--status-left) - var(--status-ink-left));
+  height: var(--status-row-height);
+  pointer-events: none;
 }
 
 .conversation-status-capsule-track {
-  position: relative;
+  position: absolute;
+  inset: max(0px, calc(var(--status-top-padding) - var(--status-shadow-room))) 0 0;
   --reply-tuck-offset: 0px;
   --reply-enter-offset: 0px;
   --reply-tuck-scale-x: 1;
@@ -33,26 +47,20 @@
   --reply-enter-scale-x: 1;
   --reply-enter-scale-y: 1;
   display: flex;
-  height: 100%;
-  align-items: center;
-  padding-block-start: var(--status-top-padding);
+  align-items: flex-start;
+  box-sizing: border-box;
+  padding-block-start: min(var(--status-top-padding), var(--status-shadow-room));
+  padding-inline: var(--status-ink-left) var(--status-ink-right);
+  pointer-events: auto;
   gap: 6px;
   overflow-x: auto;
-}
-
-.conversation-status-capsules[data-workspace-expanded="false"] {
-  --status-top-padding: 16px;
-}
-
-.chat-body--cowriter .conversation-status-capsules {
-  height: calc(var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span));
 }
 
 .conversation-status-capsules:has(.conversation-status-capsule) {
   display: block;
 }
 
-.conversation-status-capsules[data-scroll-hidden="true"] {
+.conversation-status-capsules[data-scroll-hidden="true"] .conversation-status-capsule-track {
   pointer-events: none;
 }
 
@@ -61,16 +69,18 @@
   --status-fade-base-midpoint: 27.5px;
   --status-fade-edge: 15px;
   --status-fade-color: var(--dt-bg, var(--color-bg, #fff));
-  /* Interpolate the existing fade into the longer gradient without moving the scroll box. */
-  --chat-top-fade-height: calc(var(--status-fade-base-height) + (84px - var(--status-fade-base-height)) * var(--status-fade-progress));
+  /* Leave room for the pill and its shadow while keeping the faded boundary soft. */
+  --status-fade-pill-bottom: calc(var(--status-top-padding) + var(--status-chip-height));
+  --status-fade-visible-height: calc(var(--status-row-height) + 16px);
+  --chat-top-fade-height: calc(var(--status-fade-base-height) + (var(--status-fade-visible-height) - var(--status-fade-base-height)) * var(--status-fade-progress));
   --chat-top-fade-background: linear-gradient(
     to bottom,
     var(--status-fade-color) 0,
     var(--status-fade-color) var(--status-fade-edge),
     color-mix(in srgb, var(--status-fade-color) calc(55% + 29% * var(--status-fade-progress)), transparent)
-      calc(var(--status-fade-base-midpoint) + (44px - var(--status-fade-base-midpoint)) * var(--status-fade-progress)),
+      calc(var(--status-fade-base-midpoint) + (var(--status-top-padding) + var(--status-chip-height) / 2 - var(--status-fade-base-midpoint)) * var(--status-fade-progress)),
     color-mix(in srgb, var(--status-fade-color) calc(45% * var(--status-fade-progress)), transparent)
-      calc(var(--status-fade-base-height) + (64px - var(--status-fade-base-height)) * var(--status-fade-progress)),
+      calc(var(--status-fade-base-height) + (var(--status-fade-pill-bottom) - var(--status-fade-base-height)) * var(--status-fade-progress)),
     transparent 100%
   );
   transition: --status-fade-progress 220ms ease-out;
@@ -93,11 +103,7 @@
 }
 
 .chat-body-main:has(.conversation-status-capsules .conversation-status-capsule) .chat-area-scroll {
-  padding-top: 50px;
-}
-
-.chat-body--cowriter .chat-body-main:has(.conversation-status-capsules .conversation-status-capsule) .chat-area-scroll {
-  padding-top: calc(var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span));
+  padding-top: max(var(--status-fade-base-height), var(--status-row-height));
 }
 
 .conversation-status-tasks {
@@ -112,8 +118,9 @@
   display: inline-flex;
   flex: none;
   max-width: min(240px, 85%);
-  /* Keep each chip's travel out of the horizontal scroll range. */
+  /* Clip animated overflow without cutting off the chip's own soft shadow. */
   overflow: clip;
+  overflow-clip-margin: var(--status-shadow-room);
 }
 
 .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule {
@@ -131,11 +138,16 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32.6px;
+  height: var(--status-chip-height);
+  box-shadow: 0 3px 9px -4px rgb(0 0 0 / 17%), 0 8px 16px -8px rgb(0 0 0 / 22%);
   padding-block: 0;
   font-size: var(--conversation-tab-font-size);
   min-width: 0;
   max-width: 100%;
+}
+
+html[data-theme="dark"] .conversation-status-capsules .conversation-status-capsule {
+  box-shadow: 0 3px 9px -4px rgb(0 0 0 / 42%), 0 8px 16px -8px rgb(0 0 0 / 55%);
 }
 
 .conversation-status-capsule > svg {
@@ -182,5 +194,6 @@ html[data-theme="dark"] .conversation-status-capsule__runtime {
 }
 
 .conversation-status-capsules > .capsule-scroll-overflow {
-  inset-block-start: var(--status-top-padding);
+  inset-block: var(--status-top-padding) var(--status-shadow-room);
+  inset-inline: var(--status-ink-left) var(--status-ink-right);
 }

@@ -9140,13 +9140,18 @@ function ChatConversationPanel({
       if (!column.width || !messages.width) return;
       row.style.setProperty("--status-content-left", `${messages.left - column.left}px`);
       row.style.setProperty("--status-content-right", `${column.right - messages.right}px`);
+      row.style.setProperty("--status-viewport-cutoff", `${Math.max(0, column.right - document.documentElement.clientWidth)}px`);
     };
 
     alignCapsuleRow();
     const observer = new ResizeObserver(alignCapsuleRow);
     observer.observe(main);
     observer.observe(content);
-    return () => observer.disconnect();
+    window.addEventListener("resize", alignCapsuleRow);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", alignCapsuleRow);
+    };
   }, [isActive, leftPaneLayoutActive, panelId, statusCapsuleTarget]);
 
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
