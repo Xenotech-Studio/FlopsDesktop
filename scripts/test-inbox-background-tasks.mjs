@@ -7,7 +7,13 @@ import babel from "@babel/core";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { reduceInboxBackgroundTasks } from "../src/lib/inboxBackgroundTasks.js";
-import { CLOUD_KIND, cloudTaskEntries, cloudTaskPresentation } from "../src/flops-chat-ui/backgroundTasks.js";
+import {
+  CLOUD_KIND,
+  INBOX_FALLBACK_KIND,
+  cloudTaskEntries,
+  cloudTaskPresentation,
+  unmatchedInboxTaskEntries,
+} from "../src/flops-chat-ui/backgroundTasks.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -70,7 +76,9 @@ function loadProductionIndicators() {
   const pillModule = { exports: {} };
   const pillRequire = (id) => {
     if (id === "react") return React;
-    if (id === "./backgroundTasks.js") return { cloudTaskEntries, cloudTaskPresentation, CLOUD_KIND };
+    if (id === "./backgroundTasks.js") {
+      return { cloudTaskEntries, cloudTaskPresentation, unmatchedInboxTaskEntries, CLOUD_KIND, INBOX_FALLBACK_KIND };
+    }
     if (id === "./BackgroundTasksPill.css") return {};
     if (id === "./UsageHoverTooltip.jsx") {
       return { __esModule: true, default: ({ children }) => React.createElement(React.Fragment, null, children) };
@@ -296,6 +304,29 @@ test("unknown task_status and malformed snapshot fields never falsely clear runn
     task_id: "exec-1",
     status: "exited",
   });
+  assert.deepEqual(Object.keys(state.c1), ["flops:a"]);
+
+  // External-wait terminal states and executor reap/disconnect states must also clear running entries.
+  for (const terminalStatus of ["succeeded", "revoked", "expired", "timed_out", "disconnected", "interrupted", "completed", "superseded"]) {
+    const tid = `xw_${terminalStatus}`;
+    state = reduceInboxBackgroundTasks(state, {
+      type: "task_status",
+      conversation_id: "c1",
+      task_id: tid,
+      status: "running",
+      device_id: "",
+      description: "https://demo.example.com",
+    });
+    assert.ok(state.c1[tid], `expected ${tid} running`);
+    state = reduceInboxBackgroundTasks(state, {
+      type: "task_status",
+      conversation_id: "c1",
+      task_id: tid,
+      status: terminalStatus,
+      device_id: "",
+    });
+    assert.equal(state.c1[tid], undefined, `expected ${terminalStatus} to clear ${tid}`);
+  }
   assert.deepEqual(Object.keys(state.c1), ["flops:a"]);
 });
 

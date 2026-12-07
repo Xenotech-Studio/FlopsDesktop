@@ -1,4 +1,5 @@
 import { reduceBackgroundTasks } from "../flops-chat-ui/backgroundTasks.js";
+import { KNOWN_TASK_STATUSES } from "./inboxBackgroundTasks.js";
 
 const listeners = new Set();
 let account = null;
@@ -90,13 +91,14 @@ export function updateResumeInbox(event, scope) {
     publish();
   } else if (event.type === "task_status") {
     if (!id) return;
-    if (!event.task_id || !["running", "exited", "killed", "success", "done", "failed", "cancelled", "error"].includes(event.status)) {
+    const status = String(event.status ?? "").trim().toLowerCase();
+    if (!event.task_id || !KNOWN_TASK_STATUSES.has(status)) {
       unknown.add(id);
       publish();
       return;
     }
     const previous = tasks;
-    tasks = reduceBackgroundTasks(previous, event);
+    tasks = reduceBackgroundTasks(previous, { ...event, status });
     for (const cid of new Set([...Object.keys(previous), ...Object.keys(tasks)])) {
       if (Boolean(previous[cid]) !== Boolean(tasks[cid])) recordChange(cid);
     }

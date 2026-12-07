@@ -123,5 +123,13 @@ test("cloud_background null transitions evidence to unknown and recovers on subs
   assert.equal(evidence("c1"), null);
   update({ type: "cloud_background", cloud_tasks: {}, cloud_revision: "21" });
   assert.ok(evidence("c1"));
+  // External-wait terminal states & executor disconnected reap clear busy state instead of marking unknown.
+  for (const terminalStatus of ["succeeded", "expired", "timed_out", "revoked", "disconnected"]) {
+    const tid = `xw_${terminalStatus}`;
+    update({ type: "task_status", conversation_id: "c1", task_id: tid, status: "running" });
+    assert.equal(evidence("c1"), null);
+    update({ type: "task_status", conversation_id: "c1", task_id: tid, status: terminalStatus });
+    assert.ok(evidence("c1"), `expected ${terminalStatus} to restore evidence`);
+  }
   resetResumeInbox(null);
 });

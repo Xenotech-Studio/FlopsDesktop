@@ -1,14 +1,22 @@
 import { CLOUD_KIND, reduceBackgroundTasks } from "../flops-chat-ui/backgroundTasks.js";
 
 const CLOUD_REVISION_KEY = Symbol.for("flops.background.cloudRevision");
-const KNOWN_TASK_STATUSES = new Set([
+export const KNOWN_TASK_STATUSES = new Set([
   "running",
   "exited",
   "killed",
   "success",
+  "succeeded",
   "done",
+  "completed",
   "failed",
   "cancelled",
+  "revoked",
+  "expired",
+  "timed_out",
+  "disconnected",
+  "interrupted",
+  "superseded",
   "error",
 ]);
 
