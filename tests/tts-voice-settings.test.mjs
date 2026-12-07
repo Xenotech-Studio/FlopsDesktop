@@ -163,6 +163,7 @@ test("Desktop TtsVoiceSettings renders monochrome capsule speech-rate slider wit
   assert.match(jsx, /settings-speech-rate-checkpoints/);
   assert.match(jsx, /标称/);
   assert.match(jsx, /app-update-check-btn settings-speech-rate-save-btn/);
+  assert.doesNotMatch(jsx, /settings-speech-rate-value/);
   assert.doesNotMatch(jsx, /<datalist/);
 
   assert.match(appCss, /\.settings-speech-rate-track\s*\{[\s\S]*?height:\s*26px;[\s\S]*?border-radius:\s*999px;/);
@@ -171,12 +172,14 @@ test("Desktop TtsVoiceSettings renders monochrome capsule speech-rate slider wit
   assert.match(appCss, /\.settings-speech-rate-slider:has\(\.settings-speech-rate-input:focus-visible\)\s+\.settings-speech-rate-track/);
   assert.match(appCss, /\.settings-speech-rate-tick\s*\{[\s\S]*?calc\(13px \+ \(100% - 26px\) \* var\(--checkpoint-pos/);
   assert.match(appCss, /@container \(max-width:\s*400px\)/);
+  assert.doesNotMatch(appCss, /\.settings-speech-rate-value/);
 
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-row/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-track/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-fill\s*\{[\s\S]*?background:\s*var\(--chat-user-bubble-bg\);/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-checkpoint/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-slider:has\(\.settings-speech-rate-input:focus-visible\)/);
+  assert.doesNotMatch(darkCss, /\.settings-speech-rate-value/);
 });
 
 test("DesktopTtsPreviewPlayer builds wss preview URL, plays first chunk before done, and stops on switch", async () => {

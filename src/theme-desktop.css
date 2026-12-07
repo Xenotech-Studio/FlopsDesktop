@@ -2235,12 +2235,6 @@ html[data-theme="dark"] .settings-speech-rate-row {
   border-color: var(--dt-border);
 }
 
-html[data-theme="dark"] .settings-speech-rate-value {
-  background: var(--dt-muted);
-  border-color: var(--dt-border);
-  color: var(--dt-text);
-}
-
 html[data-theme="dark"] .settings-speech-rate-track {
   background: var(--dt-muted);
   border-color: var(--dt-border);

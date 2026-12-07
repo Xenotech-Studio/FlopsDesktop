@@ -165,8 +165,7 @@ export default function TtsVoiceSettings({ coreApi, session }) {
           >
             <div className="settings-speech-rate-main">
               <label className="settings-speech-rate-label" htmlFor="tts-speech-rate">
-                <span className="settings-speech-rate-title">朗读语速</span>{" "}
-                <span className="settings-speech-rate-value">{speechRate}</span>
+                <span className="settings-speech-rate-title">朗读语速</span>
               </label>
               <div className="settings-speech-rate-control">
                 <div

@@ -1194,22 +1194,6 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   white-space: nowrap;
 }
 
-.settings-speech-rate-value {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 38px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid #d4d4d4;
-  background: #ffffff;
-  color: #171717;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.3;
-  font-variant-numeric: tabular-nums;
-}
-
 .settings-speech-rate-control {
   flex: 1 1 160px;
   min-width: 140px;
