@@ -5,13 +5,13 @@
 }
 
 .chat-body-main:has(> .conversation-status-capsules) {
-  --status-top-padding: 32px;
+  --status-top-padding: 22px;
   --status-chip-height: 32.6px;
-  --status-shadow-room: 14px;
+  --status-shadow-room: 20px;
   --status-row-height: calc(var(--status-top-padding) + var(--status-chip-height) + var(--status-shadow-room));
 }
 .chat-body-main:has(> .conversation-status-capsules[data-workspace-expanded="false"]) {
-  --status-top-padding: 32px;
+  --status-top-padding: 22px;
 }
 
 .conversation-status-capsules {
@@ -51,7 +51,7 @@
   box-sizing: border-box;
   padding-block-start: min(var(--status-top-padding), var(--status-shadow-room));
   padding-inline: var(--status-ink-left) var(--status-ink-right);
-  pointer-events: auto;
+  pointer-events: none;
   gap: 6px;
   overflow-x: auto;
 }
@@ -60,8 +60,9 @@
   display: block;
 }
 
-.conversation-status-capsules[data-scroll-hidden="true"] .conversation-status-capsule-track {
-  pointer-events: none;
+/* Only the chips receive pointer input; extra shadow space passes through. */
+.conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule-slot {
+  pointer-events: auto;
 }
 
 .chat-body-main:has(> .conversation-status-capsules .conversation-status-capsule) {
@@ -139,7 +140,7 @@
   align-items: center;
   gap: 6px;
   height: var(--status-chip-height);
-  box-shadow: 0 3px 9px -4px rgb(0 0 0 / 17%), 0 8px 16px -8px rgb(0 0 0 / 22%);
+  box-shadow: 0 3px 11px -5px rgb(0 0 0 / 16%), 0 10px 24px -10px rgb(0 0 0 / 19%);
   padding-block: 0;
   font-size: var(--conversation-tab-font-size);
   min-width: 0;
@@ -147,7 +148,7 @@
 }
 
 html[data-theme="dark"] .conversation-status-capsules .conversation-status-capsule {
-  box-shadow: 0 3px 9px -4px rgb(0 0 0 / 42%), 0 8px 16px -8px rgb(0 0 0 / 55%);
+  box-shadow: 0 3px 11px -5px rgb(0 0 0 / 38%), 0 10px 24px -10px rgb(0 0 0 / 47%);
 }
 
 .conversation-status-capsule > svg {
