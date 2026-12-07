@@ -301,6 +301,9 @@ test('original trackpadTabSwipeV1 preference and hook remain untouched, no Ctrl 
   assert.match(chatTabSrc, /useCommandWheelTabPreview\(/);
   assert.doesNotMatch(chatTabSrc, /useCtrlWheelTabPreview/);
   const cssSrc = fs.readFileSync(path.join(__dirname, '../src/components/trackpad-tab-swipe.css'), 'utf8');
-  assert.match(cssSrc, /outline:\s*2px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.7[28]\)/i);
+  assert.match(cssSrc, /outline:\s*2px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.78\)/i);
+  assert.match(cssSrc, /outline:\s*2px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.56\)/i);
+  assert.match(cssSrc, /outline:\s*2px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.72\)/i);
+  assert.match(cssSrc, /outline:\s*2px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.48\)/i);
   assert.doesNotMatch(cssSrc, /--accent-color|#5784ed/i);
 });

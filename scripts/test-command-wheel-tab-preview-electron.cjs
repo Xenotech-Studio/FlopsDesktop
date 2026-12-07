@@ -226,11 +226,11 @@ app.whenReady().then(async () => {
     assert.equal(hl?.id, 'A', 'scrolling back to active tab A must ALSO highlight A');
     assert.equal(hl?.isActive, true);
     assert.equal(hl?.outlineStyle, 'solid', 'active tab return highlight must render solid outline');
-    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.72)', 'dark theme active tab return outline must be softened neutral white');
+    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.48)', 'dark theme active tab return outline must be slightly dimmer neutral white than other tabs');
     await win.webContents.executeJavaScript('document.documentElement.removeAttribute("data-theme")');
     await wait(20);
     hl = await getHighlight();
-    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.78)', 'light theme active tab return outline must be softened neutral white');
+    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.56)', 'light theme active tab return outline must be slightly dimmer neutral white than other tabs');
 
     win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Meta' });
     await wait(40);

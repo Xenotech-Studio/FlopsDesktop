@@ -1,5 +1,4 @@
-.conversation-tab[data-trackpad-preview],
-.conversation-tab.is-active[data-trackpad-preview] {
+.conversation-tab[data-trackpad-preview] {
   outline: 2px solid rgba(255, 255, 255, 0.78);
   outline-offset: -2px;
 }
@@ -11,12 +10,19 @@
 }
 
 .conversation-tab.is-active[data-trackpad-preview] {
+  outline: 2px solid rgba(255, 255, 255, 0.56);
+  outline-offset: -2px;
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.24), 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
-html[data-theme="dark"] button.conversation-tab[data-trackpad-preview],
-html[data-theme="dark"] button.conversation-tab.is-active[data-trackpad-preview] {
+html[data-theme="dark"] button.conversation-tab[data-trackpad-preview] {
   outline: 2px solid rgba(255, 255, 255, 0.72);
+  outline-offset: -2px;
+  box-shadow: none;
+}
+
+html[data-theme="dark"] button.conversation-tab.is-active[data-trackpad-preview] {
+  outline: 2px solid rgba(255, 255, 255, 0.48);
   outline-offset: -2px;
   box-shadow: none;
 }
