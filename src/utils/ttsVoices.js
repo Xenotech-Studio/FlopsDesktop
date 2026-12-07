@@ -13,8 +13,24 @@ export const TTS_SPEECH_RATE_PREF_KEY = "tts_speech_rate";
 export const TTS_SPEECH_RATE_MIN = -50;
 export const TTS_SPEECH_RATE_MAX = 100;
 
+// 火山引擎豆包 TTS V3 audio_params.speech_rate 官方参数区间 [-50, 100]（默认 0）：
+// 官方标称 -50 为 0.5 倍速、0 为 1 倍速、100 为 2 倍速，50 为线性中点标称 1.5 倍速。
+// 以下刻度仅按官方参数语义标注为标称倍速参考，不代表精确实测音频时长倍率。
+export const TTS_SPEECH_RATE_CHECKPOINTS = Object.freeze([
+  Object.freeze({ value: -50, label: "0.5倍", nominalMultiplier: "0.5" }),
+  Object.freeze({ value: 0, label: "1倍", nominalMultiplier: "1" }),
+  Object.freeze({ value: 50, label: "1.5倍", nominalMultiplier: "1.5" }),
+  Object.freeze({ value: 100, label: "2倍", nominalMultiplier: "2" }),
+]);
+
 export function isTtsSpeechRate(value) {
   return Number.isInteger(value) && value >= TTS_SPEECH_RATE_MIN && value <= TTS_SPEECH_RATE_MAX;
+}
+
+export function speechRateToProgress(value) {
+  const span = TTS_SPEECH_RATE_MAX - TTS_SPEECH_RATE_MIN;
+  if (!Number.isFinite(value) || span <= 0) return 0;
+  return Math.min(1, Math.max(0, (value - TTS_SPEECH_RATE_MIN) / span));
 }
 
 export const TTS_SPEAKER_PREF_KEY = "tts_speaker";

@@ -1154,13 +1154,19 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
 
 .settings-speech-rate-row {
   display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 9px 12px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px 9px;
   border-radius: 8px;
   border: 1px solid var(--color-border, #e5e7eb);
   background: var(--color-bg-muted, #f9fafb);
   transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.settings-speech-rate-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
 }
 
 .settings-speech-rate-row.is-disabled {
@@ -1169,6 +1175,7 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
 
 .settings-speech-rate-label {
   flex-shrink: 0;
+  min-height: 28px;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -1203,10 +1210,16 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   font-variant-numeric: tabular-nums;
 }
 
+.settings-speech-rate-control {
+  flex: 1 1 160px;
+  min-width: 140px;
+  display: flex;
+  flex-direction: column;
+}
+
 .settings-speech-rate-slider {
   position: relative;
-  flex: 1 1 140px;
-  min-width: 120px;
+  width: 100%;
   height: 28px;
   display: flex;
   align-items: center;
@@ -1230,7 +1243,22 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 
+.settings-speech-rate-track-dot {
+  position: absolute;
+  top: 50%;
+  left: calc(13px + (100% - 26px) * var(--checkpoint-pos, 0));
+  transform: translate(-50%, -50%);
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(23, 23, 23, 0.22);
+  pointer-events: none;
+  z-index: 0;
+}
+
 .settings-speech-rate-fill {
+  position: relative;
+  z-index: 1;
   display: block;
   height: 100%;
   width: calc(18px + (100% - 18px) * var(--rate-progress, 0));
@@ -1330,9 +1358,101 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   outline-offset: 2px;
 }
 
+.settings-speech-rate-ticks {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  margin-top: 3px;
+  pointer-events: none;
+}
+
+.settings-speech-rate-tick {
+  position: absolute;
+  top: 0;
+  left: calc(13px + (100% - 26px) * var(--checkpoint-pos, 0));
+  transform: translateX(-50%);
+  width: 1px;
+  height: 4px;
+  border-radius: 999px;
+  background: #c4c4c4;
+  transition: background 0.12s ease;
+}
+
+.settings-speech-rate-tick.is-active {
+  width: 1.5px;
+  background: #171717;
+}
+
+.settings-speech-rate-checkpoints {
+  position: relative;
+  width: 100%;
+  height: 18px;
+  margin-top: 2px;
+}
+
+.settings-speech-rate-checkpoint {
+  position: absolute;
+  top: 0;
+  left: calc(13px + (100% - 26px) * var(--checkpoint-pos, 0));
+  transform: translateX(-50%);
+  border: none;
+  background: transparent;
+  padding: 1px 4px;
+  margin: 0;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.3;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: #737373;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+
+.settings-speech-rate-checkpoint.is-start {
+  left: 0;
+  transform: none;
+  padding-left: 2px;
+}
+
+.settings-speech-rate-checkpoint.is-end {
+  left: auto;
+  right: 0;
+  transform: none;
+  padding-right: 2px;
+}
+
+.settings-speech-rate-checkpoint:hover:not(:disabled) {
+  color: #171717;
+  background: rgba(23, 23, 23, 0.06);
+}
+
+.settings-speech-rate-checkpoint.is-active {
+  color: #171717;
+  font-weight: 600;
+}
+
+.settings-speech-rate-checkpoint:focus-visible {
+  outline: 1.5px solid rgba(23, 23, 23, 0.45);
+  outline-offset: 1px;
+}
+
+.settings-speech-rate-checkpoint:disabled {
+  cursor: not-allowed;
+}
+
+.settings-speech-rate-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--color-text-subtle, #737373);
+}
+
 .settings-speech-rate-save-btn {
   flex-shrink: 0;
   min-width: 72px;
+  min-height: 28px;
 }
 
 .settings-speech-rate-save-btn:not(:disabled) {
@@ -1429,9 +1549,10 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   }
 }
 
-@container (max-width: 380px) {
-  .settings-speech-rate-row {
+@container (max-width: 400px) {
+  .settings-speech-rate-main {
     flex-wrap: wrap;
+    align-items: center;
     row-gap: 8px;
   }
 
@@ -1439,7 +1560,7 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
     margin-left: auto;
   }
 
-  .settings-speech-rate-slider {
+  .settings-speech-rate-control {
     order: 3;
     flex: 1 0 100%;
     min-width: 0;
@@ -1447,8 +1568,9 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
 }
 
 @media (max-width: 560px) {
-  .settings-speech-rate-row {
+  .settings-speech-rate-main {
     flex-wrap: wrap;
+    align-items: center;
     row-gap: 8px;
   }
 
@@ -1456,7 +1578,7 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
     margin-left: auto;
   }
 
-  .settings-speech-rate-slider {
+  .settings-speech-rate-control {
     order: 3;
     flex: 1 0 100%;
     min-width: 0;

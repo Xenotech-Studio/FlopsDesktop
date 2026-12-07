@@ -2247,6 +2247,10 @@ html[data-theme="dark"] .settings-speech-rate-track {
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
 }
 
+html[data-theme="dark"] .settings-speech-rate-track-dot {
+  background: rgba(255, 255, 255, 0.22);
+}
+
 /* 暗色与顶栏选中 Chat 胶囊(button.tab-button.is-active)复用同一底色变量与质感 */
 html[data-theme="dark"] .settings-speech-rate-fill {
   background: var(--chat-user-bubble-bg);
@@ -2274,6 +2278,35 @@ html[data-theme="dark"] .settings-speech-rate-slider:has(.settings-speech-rate-i
 
 html[data-theme="dark"] .settings-speech-rate-slider:has(.settings-speech-rate-input:focus-visible) .settings-speech-rate-track {
   outline-color: rgba(237, 237, 237, 0.5);
+}
+
+html[data-theme="dark"] .settings-speech-rate-tick {
+  background: #4f4f4f;
+}
+
+html[data-theme="dark"] .settings-speech-rate-tick.is-active {
+  background: var(--dt-text);
+}
+
+html[data-theme="dark"] .settings-speech-rate-checkpoint {
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .settings-speech-rate-checkpoint:hover:not(:disabled) {
+  color: var(--dt-text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+html[data-theme="dark"] .settings-speech-rate-checkpoint.is-active {
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .settings-speech-rate-checkpoint:focus-visible {
+  outline-color: rgba(237, 237, 237, 0.55);
+}
+
+html[data-theme="dark"] .settings-speech-rate-note {
+  color: var(--dt-text-dim);
 }
 
 html[data-theme="dark"] .settings-speech-rate-save-btn:not(:disabled) {

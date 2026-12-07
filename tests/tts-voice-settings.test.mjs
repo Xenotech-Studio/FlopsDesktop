@@ -7,11 +7,13 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_TTS_SPEAKER,
   TTS_SPEAKER_PREF_KEY,
+  TTS_SPEECH_RATE_CHECKPOINTS,
   VOICE_A_SPEAKER_ID,
   VOICE_B_SPEAKER_ID,
   fetchTtsVoicesState,
   normalizeTtsVoicesState,
   saveTtsSpeakerPreference,
+  speechRateToProgress,
 } from "../src/utils/ttsVoices.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -127,7 +129,21 @@ test("Desktop TtsVoiceSettings renders flat Voice A / B options with direct prev
   assert.doesNotMatch(src, /<optgroup/);
 });
 
-test("Desktop TtsVoiceSettings renders monochrome capsule speech-rate slider preserving semantics", () => {
+test("Desktop TtsVoiceSettings renders monochrome capsule speech-rate slider with nominal checkpoints", () => {
+  assert.deepEqual(
+    TTS_SPEECH_RATE_CHECKPOINTS.map((cp) => [cp.value, cp.label]),
+    [
+      [-50, "0.5倍"],
+      [0, "1倍"],
+      [50, "1.5倍"],
+      [100, "2倍"],
+    ],
+  );
+  assert.equal(speechRateToProgress(-50), 0);
+  assert.ok(Math.abs(speechRateToProgress(0) - 1 / 3) < 1e-9);
+  assert.ok(Math.abs(speechRateToProgress(50) - 2 / 3) < 1e-9);
+  assert.equal(speechRateToProgress(100), 1);
+
   const jsx = fs.readFileSync(path.join(__dirname, "../src/components/TtsVoiceSettings.jsx"), "utf8");
   const appCss = fs.readFileSync(path.join(__dirname, "../src/app.css"), "utf8");
   const darkCss = fs.readFileSync(path.join(__dirname, "../src/theme-desktop.css"), "utf8");
@@ -141,19 +157,25 @@ test("Desktop TtsVoiceSettings renders monochrome capsule speech-rate slider pre
   assert.match(jsx, /value=\{speechRate\}/);
   assert.match(jsx, /setDraftRate\(event\.currentTarget\.valueAsNumber\)/);
   assert.match(jsx, /--rate-progress/);
+  assert.match(jsx, /TTS_SPEECH_RATE_CHECKPOINTS/);
   assert.match(jsx, /settings-speech-rate-track/);
   assert.match(jsx, /settings-speech-rate-fill/);
+  assert.match(jsx, /settings-speech-rate-checkpoints/);
+  assert.match(jsx, /标称/);
   assert.match(jsx, /app-update-check-btn settings-speech-rate-save-btn/);
+  assert.doesNotMatch(jsx, /<datalist/);
 
   assert.match(appCss, /\.settings-speech-rate-track\s*\{[\s\S]*?height:\s*26px;[\s\S]*?border-radius:\s*999px;/);
   assert.match(appCss, /\.settings-speech-rate-fill\s*\{[\s\S]*?var\(--rate-progress[\s\S]*?border-radius:\s*999px;[\s\S]*?background:\s*#ffffff;/);
   assert.match(appCss, /\.settings-speech-rate-input::-webkit-slider-thumb\s*\{[\s\S]*?opacity:\s*0;/);
   assert.match(appCss, /\.settings-speech-rate-slider:has\(\.settings-speech-rate-input:focus-visible\)\s+\.settings-speech-rate-track/);
-  assert.match(appCss, /@container \(max-width:\s*380px\)/);
+  assert.match(appCss, /\.settings-speech-rate-tick\s*\{[\s\S]*?calc\(13px \+ \(100% - 26px\) \* var\(--checkpoint-pos/);
+  assert.match(appCss, /@container \(max-width:\s*400px\)/);
 
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-row/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-track/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-fill\s*\{[\s\S]*?background:\s*var\(--chat-user-bubble-bg\);/);
+  assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-checkpoint/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-slider:has\(\.settings-speech-rate-input:focus-visible\)/);
 });
 

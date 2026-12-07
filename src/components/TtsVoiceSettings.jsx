@@ -2,11 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   DEFAULT_TTS_SPEAKER,
   FALLBACK_TTS_VOICES,
+  TTS_SPEECH_RATE_CHECKPOINTS,
   fetchTtsVoicesState,
   findVoiceById,
   normalizeTtsVoicesState,
   saveTtsSpeakerPreference,
   saveTtsSpeechRatePreference,
+  speechRateToProgress,
   TTS_SPEECH_RATE_MIN,
   TTS_SPEECH_RATE_MAX,
 } from "../utils/ttsVoices.js";
@@ -145,11 +147,7 @@ export default function TtsVoiceSettings({ coreApi, session }) {
   );
 
   const speechRateDisabled = loading || saving || !canSync;
-  const speechRateSpan = TTS_SPEECH_RATE_MAX - TTS_SPEECH_RATE_MIN;
-  const speechRateProgress =
-    speechRate == null || speechRateSpan <= 0
-      ? 0
-      : Math.min(1, Math.max(0, (speechRate - TTS_SPEECH_RATE_MIN) / speechRateSpan));
+  const speechRateProgress = speechRate == null ? 0 : speechRateToProgress(speechRate);
 
   return (
     <section className="settings-card">
@@ -165,37 +163,100 @@ export default function TtsVoiceSettings({ coreApi, session }) {
           <div
             className={`settings-speech-rate-row${speechRateDisabled ? " is-disabled" : ""}`}
           >
-            <label className="settings-speech-rate-label" htmlFor="tts-speech-rate">
-              <span className="settings-speech-rate-title">朗读语速</span>{" "}
-              <span className="settings-speech-rate-value">{speechRate}</span>
-            </label>
-            <div
-              className="settings-speech-rate-slider"
-              style={{ "--rate-progress": String(speechRateProgress) }}
-            >
-              <span className="settings-speech-rate-track" aria-hidden="true">
-                <span className="settings-speech-rate-fill" />
-              </span>
-              <input
-                id="tts-speech-rate"
-                className="settings-speech-rate-input"
-                type="range"
-                min={TTS_SPEECH_RATE_MIN}
-                max={TTS_SPEECH_RATE_MAX}
-                step={1}
-                value={speechRate}
-                disabled={speechRateDisabled}
-                onChange={(event) => setDraftRate(event.currentTarget.valueAsNumber)}
-              />
+            <div className="settings-speech-rate-main">
+              <label className="settings-speech-rate-label" htmlFor="tts-speech-rate">
+                <span className="settings-speech-rate-title">朗读语速</span>{" "}
+                <span className="settings-speech-rate-value">{speechRate}</span>
+              </label>
+              <div className="settings-speech-rate-control">
+                <div
+                  className="settings-speech-rate-slider"
+                  style={{ "--rate-progress": String(speechRateProgress) }}
+                >
+                  <span className="settings-speech-rate-track" aria-hidden="true">
+                    {TTS_SPEECH_RATE_CHECKPOINTS.map((cp) => {
+                      const pos = speechRateToProgress(cp.value);
+                      if (pos <= 0 || pos >= 1) return null;
+                      return (
+                        <span
+                          key={cp.value}
+                          className="settings-speech-rate-track-dot"
+                          style={{ "--checkpoint-pos": String(pos) }}
+                        />
+                      );
+                    })}
+                    <span className="settings-speech-rate-fill" />
+                  </span>
+                  <input
+                    id="tts-speech-rate"
+                    className="settings-speech-rate-input"
+                    type="range"
+                    min={TTS_SPEECH_RATE_MIN}
+                    max={TTS_SPEECH_RATE_MAX}
+                    step={1}
+                    value={speechRate}
+                    disabled={speechRateDisabled}
+                    aria-describedby="tts-speech-rate-scale-note"
+                    onChange={(event) => setDraftRate(event.currentTarget.valueAsNumber)}
+                  />
+                </div>
+                <div className="settings-speech-rate-ticks" aria-hidden="true">
+                  {TTS_SPEECH_RATE_CHECKPOINTS.map((cp) => {
+                    const pos = speechRateToProgress(cp.value);
+                    const isExact = speechRate === cp.value;
+                    return (
+                      <span
+                        key={cp.value}
+                        className={`settings-speech-rate-tick${isExact ? " is-active" : ""}`}
+                        style={{ "--checkpoint-pos": String(pos) }}
+                      />
+                    );
+                  })}
+                </div>
+                <div
+                  className="settings-speech-rate-checkpoints"
+                  role="group"
+                  aria-label="语速标称倍速刻度"
+                >
+                  {TTS_SPEECH_RATE_CHECKPOINTS.map((cp, idx) => {
+                    const pos = speechRateToProgress(cp.value);
+                    const isExact = speechRate === cp.value;
+                    const edgeClass =
+                      idx === 0
+                        ? " is-start"
+                        : idx === TTS_SPEECH_RATE_CHECKPOINTS.length - 1
+                          ? " is-end"
+                          : "";
+                    return (
+                      <button
+                        key={cp.value}
+                        type="button"
+                        className={`settings-speech-rate-checkpoint${edgeClass}${isExact ? " is-active" : ""}`}
+                        style={{ "--checkpoint-pos": String(pos) }}
+                        disabled={speechRateDisabled}
+                        aria-pressed={isExact}
+                        aria-label={`设语速为标称 ${cp.label}（参数值 ${cp.value}）`}
+                        title={`标称 ${cp.label}（参数值 ${cp.value}，按官方参数标称语义）`}
+                        onClick={() => setDraftRate(cp.value)}
+                      >
+                        {cp.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="app-update-check-btn settings-speech-rate-save-btn"
+                onClick={handleSaveSpeechRate}
+                disabled={speechRateDisabled || speechRate === voiceState.speechRate}
+              >
+                保存语速
+              </button>
             </div>
-            <button
-              type="button"
-              className="app-update-check-btn settings-speech-rate-save-btn"
-              onClick={handleSaveSpeechRate}
-              disabled={speechRateDisabled || speechRate === voiceState.speechRate}
-            >
-              保存语速
-            </button>
+            <p id="tts-speech-rate-scale-note" className="settings-speech-rate-note">
+              0.5倍 / 1倍 / 1.5倍 / 2倍为豆包官方参数标称倍速刻度（对应 -50～100），支持连续微调。
+            </p>
           </div>
         </div>
       )}
