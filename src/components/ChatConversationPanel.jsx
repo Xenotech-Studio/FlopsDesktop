@@ -1159,6 +1159,8 @@ function ChatConversationPanel({
   const [inboxReloadNonce, setInboxReloadNonce] = useState(0);
   /** 服务端仍有进行中的 chat_v2 run 时，由 getConversation 填入，用于 subscribe_only 恢复 */
   const [v2ResumeRunId, setV2ResumeRunId] = useState(null);
+  /** 服务端权威标记：当前活跃 run 是否为同一轮续跑（resume_user_interaction / continue_agent） */
+  const [activeRunContinuesTurn, setActiveRunContinuesTurn] = useState(null);
   /** 同时仅允许一条用户消息处于编辑态：afterUserIndex，null 表示无 */
   const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   const v2ResumeInFlightRef = useRef(false);
@@ -5473,6 +5475,11 @@ function ChatConversationPanel({
         setPendingSafetyReview(conv?.pending_safety_review || null);
         const activeRunId = chatStreamRunId(conv?.active_chat_v2_run_id);
         serverActiveChatV2RunIdRef.current = activeRunId || null;
+        setActiveRunContinuesTurn(
+          activeRunId && typeof conv?.active_chat_v2_run_continues_turn === "boolean"
+            ? conv.active_chat_v2_run_continues_turn
+            : null,
+        );
         // 对账：这次 GET 是服务端真值。它说有活跃 run 而本面板没在跟（典型：上一轮 done 后服务端紧接着
         // 自起了待发队列 / 后台触发的新 run，其 inbox 信号恰落在本端收尾窗口里被忽略）→ 就地续订。
         // 以前这里只刷镜像不订阅，镜像一非空反而把后续 inbox 信号也吞掉，面板从此接不回去。
@@ -6837,6 +6844,7 @@ function ChatConversationPanel({
     setComposerStatus(EMPTY_COMPOSER_STATUS);
     setConversationDeleted(false);
     setV2ResumeRunId(null);
+    setActiveRunContinuesTurn(null);
     v2ResumeInFlightRef.current = false;
     // 切会话/重置：杀掉在跑的恢复轮询，否则旧 cid 的轮询会带着旧 panelId 继续打日志、且单飞标志卡死。
     if (pollResumeTimerRef.current) {
@@ -6909,6 +6917,7 @@ function ChatConversationPanel({
               setMessages([]);
               setConversationDeleted(true);
               setV2ResumeRunId(null);
+              setActiveRunContinuesTurn(null);
               return;
             }
             const conv = res?.conversation;
@@ -6922,6 +6931,11 @@ function ChatConversationPanel({
             setConversationExecutorDeviceNames(readConvExecutorDeviceNames(conv));
             const activeRidStr = chatStreamRunId(conv?.active_chat_v2_run_id) || null;
             serverActiveChatV2RunIdRef.current = activeRidStr;
+            setActiveRunContinuesTurn(
+              activeRidStr && typeof conv?.active_chat_v2_run_continues_turn === "boolean"
+                ? conv.active_chat_v2_run_continues_turn
+                : null,
+            );
             const rawMessages = conv?.messages && Array.isArray(conv.messages) ? conv.messages : [];
             setRawServerMessages(rawMessages);
             setUsageStats(conv?.usage_stats ?? null);
@@ -7254,6 +7268,7 @@ function ChatConversationPanel({
           setCurrentAssistantBlocks([]);
           setStreamStatus("");
           setV2ResumeRunId(null);
+          setActiveRunContinuesTurn(null);
           // [eot timer] 终点：翻 loading false 即开放输入、EOT 终点在此刻定，后台 GET 不再计入（详见 hydrateInBackground）。
           markEotStage("pre-loading-false");
           setLoading(false);
@@ -10643,6 +10658,7 @@ function ChatConversationPanel({
               onFocusCoplannerTask={onFocusCoplannerTask}
               userMessageRegenDisabled={userMessageRegenDisabled}
               streamingFromResume={Boolean(v2ResumeRunId && loading)}
+              activeRunContinuesTurn={activeRunContinuesTurn}
               currentAssistantBlocks={currentAssistantBlocks}
               liveInjections={liveInjections}
               onEditComposerBridgeReady={onEditComposerBridgeReady}

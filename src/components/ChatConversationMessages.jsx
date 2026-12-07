@@ -75,6 +75,7 @@ function arePropsEqual(prev, next) {
     prev.onFocusCoplannerTask === next.onFocusCoplannerTask &&
     prev.userMessageRegenDisabled === next.userMessageRegenDisabled &&
     prev.streamingFromResume === next.streamingFromResume &&
+    prev.activeRunContinuesTurn === next.activeRunContinuesTurn &&
     prev.currentAssistantBlocks === next.currentAssistantBlocks &&
     prev.onEditComposerBridgeReady === next.onEditComposerBridgeReady &&
     prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear &&
@@ -130,6 +131,7 @@ function ChatConversationMessagesInner({
   onFocusCoplannerTask,
   userMessageRegenDisabled,
   streamingFromResume = false,
+  activeRunContinuesTurn = null,
   currentAssistantBlocks = [],
   onEditComposerBridgeReady,
   onEditComposerBridgeClear,
@@ -422,6 +424,7 @@ function ChatConversationMessagesInner({
           loading={loading}
           streaming={loading}
           streamingFromResume={streamingFromResume}
+          activeRunContinuesTurn={activeRunContinuesTurn}
           currentAssistantBlocks={withoutPersistedInjections(currentAssistantEffective, messages)}
           streamBlocks={withoutPersistedInjections(streamBlocksEffective, messages)}
           liveInjections={liveInjections}

@@ -1,6 +1,7 @@
 import { historyCallIdentity } from "./llmCallGroups.js";
 import { injectionBlock, upsertInjection } from "./injectionIdentity.mjs";
 import { mergeDocumentBlocks } from "./mergeCallDocumentBlocks.js";
+import { isRawTaskEventInRunInjection } from "../flops-chat-ui/utils/assistantTurnBoundary.js";
 
 /** 从服务端存的 "Message metadata (not user speech): sent_at=...; ..." 系统消息里解析出 metadata，供下一条 user 使用 */
 export function parseMessageMetadataFromSystemContent(content) {
@@ -59,31 +60,9 @@ function taskEventToBlock(msg) {
   };
 }
 
-/** 穿插判定：arrival==='injection' 的 task_event 要并入当前 assistant turn 渲染。
- *  兼容旧受保护记录：旧版用 quiet injection 写入但后接独立 anchored assistant 回合时保留独立气泡。 */
-function rawTaskEventIsInjection(msg, nextMsg, assistantGroup) {
-  if (!rawUserMessageIsTaskEvent(msg) || msg.arrival !== "injection") return false;
-  if (msg.task_event?.notification_agent_ciphertext) {
-    if (nextMsg?.role === "assistant" && nextMsg.metadata?.background_event_anchor === msg._msg_id) {
-      return false;
-    }
-    const prevEntry = Array.isArray(assistantGroup)
-      ? assistantGroup.find((m) => {
-          const item = m && typeof m === "object" && m.msg ? m.msg : m;
-          return item?.role === "assistant" && item.run_id != null;
-        })
-      : null;
-    const prevRun = prevEntry ? (prevEntry.msg ? prevEntry.msg.run_id : prevEntry.run_id) : null;
-    if (nextMsg?.role === "assistant" && prevRun != null && nextMsg.run_id != null &&
-        String(nextMsg.run_id) !== String(prevRun)) {
-      return false;
-    }
-    if (!nextMsg) {
-      // Legacy standalone quiet receipt with no continuing assistant message in the same run
-      return false;
-    }
-  }
-  return true;
+/** 穿插判定：arrival==='injection' 的 task_event 仅在同一 run 续跑时并入当前 assistant turn 渲染。 */
+function rawTaskEventIsInjection(rawMessages, index, assistantGroup) {
+  return isRawTaskEventInRunInjection(rawMessages, index, assistantGroup);
 }
 
 /** P2 真实用户消息的「立刻穿插」：role=user、arrival=injection、非 task_event、非纯 meta */
@@ -330,7 +309,7 @@ export function rawMessagesToLocal(rawMessages) {
         continue;
       }
       if (rawUserMessageIsTaskEvent(msg)) {
-        if (rawTaskEventIsInjection(msg, arr[i + 1], assistantGroup) && assistantGroup.length > 0) {
+        if (rawTaskEventIsInjection(arr, i, assistantGroup) && assistantGroup.length > 0) {
           assistantGroup.push(msg);
           pendingMetadata = null;
           continue;
@@ -414,7 +393,7 @@ export function mapRawMessageIndexToLocalAssistantIndex(rawMessages) {
         continue;
       }
       if (rawUserMessageIsTaskEvent(msg)) {
-        if (rawTaskEventIsInjection(msg, arr[i + 1], assistantGroup) && assistantGroup.length > 0) {
+        if (rawTaskEventIsInjection(arr, i, assistantGroup) && assistantGroup.length > 0) {
           assistantGroup.push({ msg, rawIndex: i });
           pendingMetadata = null;
           continue;
@@ -436,6 +415,12 @@ export function mapRawMessageIndexToLocalAssistantIndex(rawMessages) {
       continue;
     }
     if (msg.role === "assistant" || msg.role === "tool") {
+      if (msg.role === "assistant" && assistantGroup.length > 0 && msg.run_id != null) {
+        const gr = assistantGroup.find((x) => x.msg.role === "assistant" && x.msg.run_id != null);
+        if (gr && String(gr.msg.run_id) !== String(msg.run_id)) {
+          flushAssistantGroup();
+        }
+      }
       assistantGroup.push({ msg, rawIndex: i });
       continue;
     }
@@ -483,7 +468,7 @@ export function mapRawMessageIndexToLocalBubbleIndex(rawMessages) {
         continue;
       }
       if (rawUserMessageIsTaskEvent(msg)) {
-        if (rawTaskEventIsInjection(msg, arr[i + 1], assistantGroup) && assistantGroup.length > 0) {
+        if (rawTaskEventIsInjection(arr, i, assistantGroup) && assistantGroup.length > 0) {
           assistantGroup.push({ msg, rawIndex: i });
           pendingMetadata = null;
           continue;
@@ -509,6 +494,12 @@ export function mapRawMessageIndexToLocalBubbleIndex(rawMessages) {
       continue;
     }
     if (msg.role === "assistant" || msg.role === "tool") {
+      if (msg.role === "assistant" && assistantGroup.length > 0 && msg.run_id != null) {
+        const gr = assistantGroup.find((x) => x.msg.role === "assistant" && x.msg.run_id != null);
+        if (gr && String(gr.msg.run_id) !== String(msg.run_id)) {
+          flushAssistantGroup();
+        }
+      }
       assistantGroup.push({ msg, rawIndex: i });
       continue;
     }
@@ -563,10 +554,16 @@ function extractAssistantGroupContainingRawIndex(arr, e) {
     }
     if (msg.role === "user") {
       if (
-        (rawTaskEventIsInjection(msg, arr[i + 1], assistantGroup) || rawUserMessageIsInjection(msg)) &&
+        (rawTaskEventIsInjection(arr, i, assistantGroup) || rawUserMessageIsInjection(msg)) &&
         assistantGroup.length > 0
       ) {
         assistantGroup.push({ msg, rawIndex: i });
+        continue;
+      }
+      if (rawUserMessageIsTaskEvent(msg)) {
+        if (assistantGroup.some((x) => x.rawIndex === e)) return assistantGroup;
+        assistantGroup = [];
+        pendingMetadata = null;
         continue;
       }
       if (rawUserMessageIsMetaOnly(msg)) {
@@ -579,6 +576,13 @@ function extractAssistantGroupContainingRawIndex(arr, e) {
       continue;
     }
     if (msg.role === "assistant" || msg.role === "tool") {
+      if (msg.role === "assistant" && assistantGroup.length > 0 && msg.run_id != null) {
+        const gr = assistantGroup.find((x) => x.msg.role === "assistant" && x.msg.run_id != null);
+        if (gr && String(gr.msg.run_id) !== String(msg.run_id)) {
+          if (assistantGroup.some((x) => x.rawIndex === e)) return assistantGroup;
+          assistantGroup = [];
+        }
+      }
       assistantGroup.push({ msg, rawIndex: i });
       continue;
     }

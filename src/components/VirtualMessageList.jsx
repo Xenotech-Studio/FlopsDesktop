@@ -4,7 +4,13 @@ import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
 import { Fragment, useMemo, useState, useEffect, useCallback, forwardRef, useImperativeHandle } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
-import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
+import {
+  MarkdownContent,
+  ContextCompressDivider,
+  UserMessageBubbleRow,
+  isStreamResumeContinuation,
+  resolveAssistantTurnState,
+} from '../flops-chat-ui';
 import MiniSlateComposer from './MiniSlateComposer.jsx';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 import { globalVoiceAudio } from '../utils/globalVoiceAudio.js';
@@ -105,6 +111,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   loading,
   streaming,
   streamingFromResume,
+  activeRunContinuesTurn = null,
   currentAssistantBlocks,
   streamBlocks,
   liveInjections,
@@ -231,19 +238,14 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     return -1;
   }, [virtualRows, mergeStreamIntoLastAssistant, streaming, lastAssistantMessageIndex]);
 
-  // B 续起流式续段：messages 尾部已是挂起那条 assistant（无 user 分隔）且正处于续起流式时，
-  // stream 占位行只是上一段的续跑，隐藏其 agent header「开始行」让它衔接（对齐 Web）。刷新恢复本轮
-  // 首段（尾部是 user）不命中，仍正常显示 header。
-  const streamIsResumeContinuation = (() => {
-    if (!streamingFromResume) return false;
-    for (let j = messages.length - 1; j >= 0; j -= 1) {
-      const r = messages[j]?.role;
-      if (r === 'tool') continue;
-      if (r === 'user' && messages[j]?.isMeta) continue;
-      return r === 'assistant';
-    }
-    return false;
-  })();
+  // B 续起流式续段：仅当活跃恢复流确为同一轮续跑（无 user / task_event 边界，且服务端未标为独立新轮）
+  // 时才隐藏 stream 行 agent header，避免后台触发新轮被误当成上一已完成回复的续段。
+  const streamIsResumeContinuation = isStreamResumeContinuation({
+    messages,
+    streaming,
+    streamingFromResume,
+    activeRunContinuesTurn,
+  });
 
   // 续起「问题卡重复两次」修复：挂起→点选项续起时，按 run 边界截断会保留属于挂起轮的「气泡 A」——
   // 它在 messages 里已渲染那张 ask_user_question 卡（用户点的就是它）；而续起 run 的
@@ -455,7 +457,23 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   function renderAssistantAtIdx(idx) {
     const msg = messages[idx];
     if (!msg || msg.role !== 'assistant') return null;
-    const isLastAssistantInThread = idx === lastAssistantMessageIndex;
+    const {
+      isLastAssistantInThread,
+      isContinuationAssistant,
+      pinContinueStream,
+      showEndToolbar,
+      lastTextBlockIdx,
+      toolbarInLastText,
+      copyableReplyText,
+    } = resolveAssistantTurnState({
+      messages,
+      idx,
+      lastAssistantMessageIndex,
+      streaming,
+      streamingFromResume,
+      mergeStreamIntoLastAssistant,
+      activeRunContinuesTurn,
+    });
     // 全局语音正在实时朗读本条消息（conv + run 双匹配）→ 回放按钮显示为播放中、点击可打断。
     const audioLiveStreaming =
       voicePlayback.playing &&
@@ -463,49 +481,6 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       msg.run_id != null &&
       String(voicePlayback.conversationId) === String(conversationId) &&
       String(voicePlayback.runId) === String(msg.run_id);
-    // 这条 assistant 含「交互点」工具卡（挂起等确认 / 提问卡）时，它不是「回复结束」那条——
-    // 不显示回复结束才该有的操作栏（复制 / 重新回复 / 继续 / 用量）。与 Web 口径一致。
-    const msgHasAwaitingTool =
-      Array.isArray(msg.blocks) &&
-      msg.blocks.some((b) => {
-        if (b?.type !== 'tool') return false;
-        // sensitive_review 挂起：tool 被标成 awaiting_confirmation
-        if (b?.status === 'awaiting_confirmation') return true;
-        // 工具授权（批量标题解密 / 档B对话访问）挂起：tool 被标成 awaiting_authorization，同样本轮未完成，
-        // 不该露回复结束操作栏（与 safety 挂起一致）。
-        if (b?.status === 'awaiting_authorization') return true;
-        // 点「允许/拒绝」后乐观置态（confirming=提交中 / rejected_by_user=已拒绝）：仍在「提交中→续跑完成」
-        // 途中，本轮尚未真正结束，操作栏须继续隐藏，否则提交瞬间会闪出复制/重新生成行。续跑完成后 block
-        // 会被置 completed，自然离开这两个态、操作栏挂到续段。
-        if (b?.status === 'confirming' || b?.status === 'rejected_by_user') return true;
-        // ask_user_question：含提问卡的这条 assistant 永远不是回复结束——
-        //   · 未答：正停下等用户选择，本轮没结束；
-        //   · 已答（result.status==='answered' 等终态）：答案会让本轮以「新 run」续跑，真正的回复结束在续段
-        //     那条 assistant 上，操作栏理应挂到续段、而非这张提问卡上。
-        // 故只要这条含 ask 卡就一律抑制，不再因「已答」放行（放行正是工具栏错挂到提问卡上/下方的根因）。
-        if (String(b?.tool_name || '') === 'ask_user_question') return true;
-        return false;
-      });
-
-    // B 续起：续起是独立新 run，落库成与挂起那条「相邻的另一条」assistant message（中间无 standalone
-    // user / task_event 分隔；tool result 与 isMeta user 不算轮边界）。把这种「同一轮的多 message 续段」
-    // 识别出来，避免被渲染成两轮：
-    //   前邻是 assistant → 本条是续段，隐藏重复的 agent header（与挂起轮拼成无缝一轮）；
-    //   后邻是 assistant（或正处于续起流式中、续段还没落库）→ 本条非轮末，隐藏回复结束才有的操作栏。
-    const _adjAssistantRole = (dir) => {
-      let j = idx + dir;
-      while (j >= 0 && j < messages.length) {
-        const r = messages[j]?.role;
-        if (r === 'tool') { j += dir; continue; }
-        if (r === 'user' && messages[j]?.isMeta) { j += dir; continue; }
-        return r || null;
-      }
-      return null;
-    };
-    const isContinuationAssistant = _adjAssistantRole(-1) === 'assistant';
-    const hasFollowingAssistantSameTurn =
-      _adjAssistantRole(1) === 'assistant' ||
-      (isLastAssistantInThread && streaming && streamingFromResume);
     const anchor = resolveRegenerateAnchor(messages, idx);
     const replyActionDisabled = !conversationId || loading || streaming || conversationFetchLoading;
     const regenDisabled = !anchor || replyActionDisabled;
@@ -513,19 +488,6 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     const canContinue = isLastAssistantInThread && canContinueAgentTail && typeof requestContinueAgent === 'function';
     const onRegenerateForThis = anchor ? () => requestRegenerate(anchor) : undefined;
     const canRegenerate = Boolean(anchor);
-    let lastTextBlockIdx = -1;
-    // 最后一个「实体内容块」（工具卡 / 文档块 / 穿插等，thinking 属折叠辅助不计入）。用于判断正文是否
-    // 以「文本之后的非文本块」收尾——若是，操作栏内嵌进靠前那个文本块会错排到末尾工具卡之前，须改到
-    // tool-cards-wrap 之后单独渲染。
-    let lastContentBlockIdx = -1;
-    if (msg.blocks && msg.blocks.length > 0) {
-      msg.blocks.forEach((b, i) => {
-        if (b.type === 'text') lastTextBlockIdx = i;
-        if (b?.type && b.type !== 'thinking') lastContentBlockIdx = i;
-      });
-    }
-    // 末段文本即正文末尾（其后无工具卡等）→ 操作栏内嵌到该文本块；否则拆到末尾单独承载。
-    const toolbarInLastText = lastTextBlockIdx >= 0 && lastTextBlockIdx === lastContentBlockIdx;
     const segmentTiny =
       showTokenUsageInChat && usageByAssistantIdx[idx]
         ? formatUsageTiny(usageByAssistantIdx[idx], { currencyMode: usageCurrencyDisplay })
@@ -545,15 +507,21 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       ccInside && Array.isArray(msg.blocks) && msg.blocks.length > 0
         ? Math.min(ccPl.insertBeforeBlockIndex, msg.blocks.length)
         : -1;
-    const pinContinueStream = mergeStreamIntoLastAssistant && isLastAssistantInThread;
-    const hideStreamToolbar = pinContinueStream;
-    const completedAtForTurn =
-      !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn
-        ? completedAtByAssistantIdx?.[idx] || null
-        : null;
+    const completedAtForTurn = showEndToolbar ? completedAtByAssistantIdx?.[idx] || null : null;
     const completedTimeNode = completedAtForTurn ? (
       <ReplyCompletedTime timestamp={completedAtForTurn} />
     ) : null;
+    const hasAudioSegments = Array.isArray(msg.metadata?.audio?.segments) && msg.metadata.audio.segments.length > 0;
+    const hasAudioAction = hasAudioSegments || Boolean(audioLiveStreaming);
+    const showEndUsage = Boolean(showTokenUsageInChat && isLastAssistantInThread && segmentTiny);
+    const hasAnyEndToolbarItem = Boolean(
+      copyableReplyText ||
+      (canRegenerate && typeof onRegenerateForThis === 'function') ||
+      canContinue ||
+      hasAudioAction ||
+      completedTimeNode ||
+      showEndUsage,
+    );
 
     return (
       <div
@@ -574,9 +542,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       ? {
                           onRegenerate: onRegenerateForThis,
                           disabled: regenDisabled,
-                          showCopyButton: !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn,
-                          showRegenerateButton: canRegenerate && !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn,
-                          showContinueAgentButton: showContinueAgentHere && !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn,
+                          showCopyButton: showEndToolbar,
+                          showRegenerateButton: canRegenerate && showEndToolbar,
+                          showContinueAgentButton: showContinueAgentHere && showEndToolbar,
                           onContinueAgent:
                             showContinueAgentHere && typeof requestContinueAgent === 'function'
                               ? requestContinueAgent
@@ -584,15 +552,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                           continueAgentDisabled: continueDisabled,
                           // 语音回放：与复制按钮同口径挂在「回复结束」那条的末段文本工具栏上。
                           // 传整个 audio 对象（含 encrypted 标记），加密对话由按钮内解密后再播。
-                          audio:
-                            !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn
-                              ? msg.metadata?.audio
-                              : undefined,
+                          audio: showEndToolbar ? msg.metadata?.audio : undefined,
                           // 实时流式朗读本条 → 按钮显示 ⏹ / 点击打断（与上面 audio 同口径挂末段文本工具栏）。
-                          audioLiveStreaming:
-                            !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn
-                              ? audioLiveStreaming
-                              : false,
+                          audioLiveStreaming: showEndToolbar ? audioLiveStreaming : false,
                           onAudioStopLive: handleStopLiveVoice,
                           toolbarAfterActions: completedTimeNode,
                         }
@@ -601,20 +563,16 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     block.type === 'text' &&
                     blockIdx === lastTextBlockIdx &&
                     toolbarInLastText &&
-                    isLastAssistantInThread &&
-                    !hideStreamToolbar &&
-                    !msgHasAwaitingTool &&
-                    !hasFollowingAssistantSameTurn
+                    showEndUsage &&
+                    showEndToolbar
                       ? segmentTiny || undefined
                       : undefined;
                   const usageHoverForBlock =
                     block.type === 'text' &&
                     blockIdx === lastTextBlockIdx &&
                     toolbarInLastText &&
-                    isLastAssistantInThread &&
-                    !hideStreamToolbar &&
-                    !msgHasAwaitingTool &&
-                    !hasFollowingAssistantSameTurn
+                    showEndUsage &&
+                    showEndToolbar
                       ? segmentUsageHoverBase || undefined
                       : undefined;
                   return (
@@ -651,87 +609,25 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   />
                 ) : null}
               </div>
-              {!toolbarInLastText &&
-              (canRegenerate || canContinue || completedTimeNode) &&
-              !pinContinueStream &&
-              !msgHasAwaitingTool &&
-              !hasFollowingAssistantSameTurn &&
-              !(showTokenUsageInChat && isLastAssistantInThread && segmentTiny) ? (
-                <div className="markdown-content-toolbar markdown-content-toolbar-end">
-                  {canRegenerate && onRegenerateForThis ? (
-                  <button
-                    type="button"
-                    className="markdown-regenerate-btn"
-                    onClick={onRegenerateForThis}
-                    disabled={regenDisabled}
-                    title="重新回答"
-                    aria-label="重新回答"
-                  >
-                    <svg
-                      width="16"
-                      height="16"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-                      <path d="M3 3v5h5" />
-                    </svg>
-                  </button>
-                  ) : null}
-                  {isLastAssistantInThread &&
-                  canContinueAgentTail &&
-                  typeof requestContinueAgent === 'function' ? (
-                    <button
-                      type="button"
-                      className="markdown-continue-agent-btn"
-                      onClick={requestContinueAgent}
-                      disabled={continueDisabled}
-                      title="继续生成"
-                      aria-label="继续生成"
-                    >
-                      <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <path d="M6 5l6 6 6-6" />
-                        <path d="M6 13l6 6 6-6" />
-                      </svg>
-                    </button>
-                  ) : null}
-                  {completedTimeNode}
-                </div>
-              ) : null}
-              {showTokenUsageInChat &&
-              isLastAssistantInThread &&
-              segmentTiny &&
-              !toolbarInLastText &&
-              !hasFollowingAssistantSameTurn &&
-              !pinContinueStream &&
-              !msgHasAwaitingTool ? (
+              {!toolbarInLastText && showEndToolbar && hasAnyEndToolbarItem ? (
                 <div className="assistant-text-block assistant-usage-toolbar-only">
                   <MarkdownContent
                     text=""
-                    showRegenerateButton={canRegenerate && !hideStreamToolbar}
+                    copyTextOverride={copyableReplyText}
+                    showCopyButton={Boolean(copyableReplyText)}
+                    showRegenerateButton={canRegenerate}
                     onRegenerate={onRegenerateForThis}
                     regenerateDisabled={regenDisabled}
-                    showContinueAgentButton={!!canContinueAgentTail && !hideStreamToolbar}
-                    onContinueAgent={canContinueAgentTail ? requestContinueAgent : undefined}
+                    showContinueAgentButton={Boolean(canContinue)}
+                    onContinueAgent={canContinue ? requestContinueAgent : undefined}
                     continueAgentDisabled={continueDisabled}
+                    audio={msg.metadata?.audio}
+                    audioConversationId={conversationId}
+                    audioLiveStreaming={audioLiveStreaming}
+                    onAudioStopLive={handleStopLiveVoice}
                     toolbarAfterActions={completedTimeNode}
-                    usageHint={!hideStreamToolbar ? segmentTiny || undefined : undefined}
-                    usageHoverTitle={!hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined}
+                    usageHint={showEndUsage ? segmentTiny || undefined : undefined}
+                    usageHoverTitle={showEndUsage ? segmentUsageHoverBase || undefined : undefined}
                   />
                 </div>
               ) : null}
@@ -748,25 +644,25 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                 <AssistantMarkdownWithRefs
                   deferredMarkdown={pinContinueStream ? false : undefined}
                   text={msg.content || ''}
-                  showCopyButton={!hideStreamToolbar}
-                  showRegenerateButton={canRegenerate && !hideStreamToolbar}
+                  showCopyButton={showEndToolbar && Boolean(copyableReplyText)}
+                  showRegenerateButton={canRegenerate && showEndToolbar}
                   onRegenerate={onRegenerateForThis}
                   regenerateDisabled={regenDisabled}
                   showContinueAgentButton={
-                    isLastAssistantInThread && canContinueAgentTail && !hideStreamToolbar
+                    isLastAssistantInThread && canContinueAgentTail && showEndToolbar
                   }
                   onContinueAgent={
                     isLastAssistantInThread && canContinueAgentTail ? requestContinueAgent : undefined
                   }
                   continueAgentDisabled={continueDisabled}
-                  audio={!hideStreamToolbar ? msg.metadata?.audio : undefined}
+                  audio={showEndToolbar ? msg.metadata?.audio : undefined}
                   audioConversationId={conversationId}
-                  audioLiveStreaming={!hideStreamToolbar && audioLiveStreaming}
+                  audioLiveStreaming={showEndToolbar && audioLiveStreaming}
                   onAudioStopLive={handleStopLiveVoice}
                   toolbarAfterActions={completedTimeNode}
-                  usageHint={isLastAssistantInThread && !hideStreamToolbar ? segmentTiny || undefined : undefined}
+                  usageHint={showEndUsage && showEndToolbar ? segmentTiny || undefined : undefined}
                   usageHoverTitle={
-                    isLastAssistantInThread && !hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined
+                    showEndUsage && showEndToolbar ? segmentUsageHoverBase || undefined : undefined
                   }
                 />
               </div>

@@ -1,4 +1,5 @@
 import { chatInstantEpoch, formatMessageTime } from "../flops-chat-ui/utils/formatMessageTime.js";
+import { isRawTaskEventInRunInjection } from "../flops-chat-ui/utils/assistantTurnBoundary.js";
 import { subscribeUserTimeZone } from "./timeZoneState.js";
 
 const TICK_INTERVAL_MS = 30_000;
@@ -51,9 +52,8 @@ function isRawTaskEvent(msg) {
   return Boolean(msg && msg.role === "user" && msg.kind === "task_event");
 }
 
-function isRawTaskEventInjection(msg) {
-  if (!isRawTaskEvent(msg)) return false;
-  return msg.arrival === "injection" || msg.task_event?.arrival === "injection";
+function isRawTaskEventInjection(rawMessages, index, assistantGroup) {
+  return isRawTaskEventInRunInjection(rawMessages, index, assistantGroup);
 }
 
 /**
@@ -72,7 +72,7 @@ function mapWindowRawOffsetToGroupStartKey(rawMessages) {
     const hasRenderable = assistantGroup.some(
       ({ msg }) =>
         msg.role === "assistant" ||
-        (msg.role === "user" && (isRawUserInjection(msg) || isRawTaskEventInjection(msg))),
+        (msg.role === "user" && (isRawUserInjection(msg) || isRawTaskEvent(msg))),
     );
     if (hasRenderable && groupStartRawIndex >= 0) {
       for (const { rawIndex } of assistantGroup) {
@@ -93,7 +93,7 @@ function mapWindowRawOffsetToGroupStartKey(rawMessages) {
         continue;
       }
       if (isRawTaskEvent(msg)) {
-        if (isRawTaskEventInjection(msg) && assistantGroup.length > 0) {
+        if (isRawTaskEventInjection(rawMessages, i, assistantGroup) && assistantGroup.length > 0) {
           assistantGroup.push({ msg, rawIndex: i });
           continue;
         }
