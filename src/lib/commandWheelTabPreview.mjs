@@ -1,6 +1,6 @@
 import { isConversationNavModifier } from '../utils/navModifiers.js';
 
-const STEP_DISTANCE = 40;
+const STEP_DISTANCE = 13.3;
 const LINE_PIXELS = 14;
 
 // Surfaces that own Command+wheel zoom or must not switch conversation tabs underneath.

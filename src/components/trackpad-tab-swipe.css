@@ -1,27 +1,27 @@
 .conversation-tab[data-trackpad-preview],
 .conversation-tab.is-active[data-trackpad-preview] {
-  outline: 2px solid #ffffff;
+  outline: 2px solid rgba(255, 255, 255, 0.78);
   outline-offset: -2px;
 }
 
 .conversation-tab[data-trackpad-preview]:not(.is-active) {
-  background-color: #ffffff;
-  color: #111111;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.22), 0 1px 3px rgba(0, 0, 0, 0.1);
+  background-color: #f8f8f8;
+  color: #171717;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.2), 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .conversation-tab.is-active[data-trackpad-preview] {
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.14);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.24), 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
 html[data-theme="dark"] button.conversation-tab[data-trackpad-preview],
 html[data-theme="dark"] button.conversation-tab.is-active[data-trackpad-preview] {
-  outline: 2px solid #ffffff;
+  outline: 2px solid rgba(255, 255, 255, 0.72);
   outline-offset: -2px;
   box-shadow: none;
 }
 
 html[data-theme="dark"] button.conversation-tab[data-trackpad-preview]:not(.is-active) {
-  background-color: color-mix(in srgb, #ffffff 16%, var(--dt-muted, #262626));
-  color: #ffffff;
+  background-color: color-mix(in srgb, #ffffff 10%, var(--dt-muted, #262626));
+  color: rgba(255, 255, 255, 0.88);
 }

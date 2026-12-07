@@ -190,23 +190,26 @@ app.whenReady().then(async () => {
     const pdfCenter = await centerOf('pdf-zone');
     const remoteCenter = await centerOf('remote-zone');
 
-    // 1. Hold Command + scroll down twice (A -> B -> C), scroll back twice (C -> B -> A with white highlight!), release Command (no commit).
+    // 1. Hold Command + continuous small scroll (14px -> B, 3x vs 40px) + discrete 120px notch (strictly 1 step -> C),
+    //    scroll back twice (C -> B -> A with white highlight!), release Command (no commit).
     win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Meta', modifiers: ['meta'] });
     await wait(25);
-    win.webContents.sendInputEvent({ type: 'mouseWheel', x: chatCenter.x, y: chatCenter.y, deltaY: -40, modifiers: ['meta'] });
+    win.webContents.sendInputEvent({ type: 'mouseWheel', x: chatCenter.x, y: chatCenter.y, deltaY: -7, modifiers: ['meta'] });
+    await wait(20);
+    win.webContents.sendInputEvent({ type: 'mouseWheel', x: chatCenter.x, y: chatCenter.y, deltaY: -7, modifiers: ['meta'] });
     await wait(35);
     let hl = await getHighlight();
-    assert.equal(hl?.id, 'B', 'single 40px Command+wheel step must highlight B');
+    assert.equal(hl?.id, 'B', '14px continuous Command+wheel scroll must highlight B at 13.3px threshold');
     assert.equal(hl?.outlineStyle, 'solid', 'preview tab must show solid outline');
-    assert.equal(hl?.outlineColor, 'rgb(255, 255, 255)', 'light theme inactive preview outline must be white');
-    assert.equal(hl?.backgroundColor, 'rgb(255, 255, 255)', 'light theme inactive preview fill must be white');
+    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.78)', 'light theme inactive preview outline must be softened neutral white');
+    assert.equal(hl?.backgroundColor, 'rgb(248, 248, 248)', 'light theme inactive preview fill must be softened neutral white');
 
-    // Verify dark theme white highlight on both inactive and active tabs
+    // Verify dark theme softened white highlight on both inactive and active tabs
     await win.webContents.executeJavaScript('document.documentElement.setAttribute("data-theme", "dark")');
     await wait(20);
     hl = await getHighlight();
     assert.equal(hl?.outlineStyle, 'solid', 'dark theme inactive preview must keep solid outline');
-    assert.equal(hl?.outlineColor, 'rgb(255, 255, 255)', 'dark theme inactive preview outline must be white');
+    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.72)', 'dark theme inactive preview outline must be softened neutral white');
 
     win.webContents.sendInputEvent({ type: 'mouseWheel', x: chatCenter.x, y: chatCenter.y, deltaY: -120, modifiers: ['meta'] });
     await wait(35);
@@ -223,11 +226,11 @@ app.whenReady().then(async () => {
     assert.equal(hl?.id, 'A', 'scrolling back to active tab A must ALSO highlight A');
     assert.equal(hl?.isActive, true);
     assert.equal(hl?.outlineStyle, 'solid', 'active tab return highlight must render solid outline');
-    assert.equal(hl?.outlineColor, 'rgb(255, 255, 255)', 'dark theme active tab return outline must be white');
+    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.72)', 'dark theme active tab return outline must be softened neutral white');
     await win.webContents.executeJavaScript('document.documentElement.removeAttribute("data-theme")');
     await wait(20);
     hl = await getHighlight();
-    assert.equal(hl?.outlineColor, 'rgb(255, 255, 255)', 'light theme active tab return outline must be white');
+    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.78)', 'light theme active tab return outline must be softened neutral white');
 
     win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Meta' });
     await wait(40);

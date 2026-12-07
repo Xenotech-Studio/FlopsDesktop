@@ -138,9 +138,9 @@ test('macOS Command + mouse wheel steps 1-to-1, highlights active tab on return,
   assert.deepEqual(f.commits, []);
   assert.deepEqual(f.previews, ['B', 'C', 'B', 'A', null]);
 
-  // Next session: line-mode wheel (deltaMode=1, 3 lines = 1 step) -> B -> C -> release Command confirms C
+  // Next session: line-mode wheel (deltaMode=1, 1 line or 3 lines = 1 step) -> B -> C -> release Command confirms C
   f.metaDown();
-  f.wheel(f.msg, { deltaY: 3, deltaMode: 1 });
+  f.wheel(f.msg, { deltaY: 1, deltaMode: 1 });
   assert.equal(f.highlightedTabId(), 'B');
   f.wheel(f.msg, { deltaY: 3, deltaMode: 1 });
   assert.equal(f.highlightedTabId(), 'C');
@@ -154,31 +154,34 @@ test('macOS Command + mouse wheel steps 1-to-1, highlights active tab on return,
 
 test('macOS Command + trackpad vertical and horizontal scroll previews smoothly, clamps at edges, and reverses immediately', async () => {
   const { attachCommandWheelTabPreview } = await load();
-  const f = createFixture({ activeKey: 'A', keys: ['A', 'B', 'C'] });
+  const f = createFixture({ activeKey: 'A', keys: ['A', 'B', 'C', 'D'] });
   const dispose = f.attach(attachCommandWheelTabPreview);
 
   f.metaDown();
-  // 30px is still below the 40px step threshold; reaching 40px steps immediately (+35% vs 54px)
+  // 12px is below the 13.3px threshold; 40px of continuous trackpad scroll steps 3 tabs (3x vs 40px baseline)
   for (let i = 0; i < 3; i++) {
-    assert.equal(f.wheel(f.msg, { deltaY: 10 }).defaultPrevented, true);
+    assert.equal(f.wheel(f.msg, { deltaY: 4 }).defaultPrevented, true);
   }
   assert.equal(f.highlightedTabId(), null);
 
-  f.wheel(f.msg, { deltaY: 10 });
+  f.wheel(f.msg, { deltaY: 4 }); // total 16px -> B (rem 2.7)
   assert.equal(f.highlightedTabId(), 'B');
 
-  for (let i = 0; i < 4; i++) f.wheel(f.msg, { deltaX: 10, deltaY: 1 });
+  for (let i = 0; i < 3; i++) f.wheel(f.msg, { deltaX: 4, deltaY: 1 }); // +12px -> C (rem 1.4)
   assert.equal(f.highlightedTabId(), 'C');
 
-  // Overscrolling past end C clamps at C and reverses immediately on 40px opposite scroll
+  for (let i = 0; i < 3; i++) f.wheel(f.msg, { deltaY: 4 }); // +12px (total 40px) -> D
+  assert.equal(f.highlightedTabId(), 'D');
+
+  // Overscrolling past end D clamps at D and reverses immediately on 13.3px+ opposite scroll
   f.wheel(f.msg, { deltaY: 120 });
   f.wheel(f.msg, { deltaY: 120 });
+  assert.equal(f.highlightedTabId(), 'D');
+  for (let i = 0; i < 4; i++) f.wheel(f.msg, { deltaY: -4 });
   assert.equal(f.highlightedTabId(), 'C');
-  for (let i = 0; i < 4; i++) f.wheel(f.msg, { deltaY: -10 });
-  assert.equal(f.highlightedTabId(), 'B');
 
   f.metaUp();
-  assert.deepEqual(f.commits, ['B']);
+  assert.deepEqual(f.commits, ['C']);
   assert.equal(f.highlightedTabId(), null);
 
   // Starting at edge A and scrolling up highlights A immediately once threshold crossed
@@ -188,7 +191,7 @@ test('macOS Command + trackpad vertical and horizontal scroll previews smoothly,
   assert.equal(f.highlightedTabId(), 'A');
   f.metaUp();
   assert.equal(f.highlightedTabId(), null);
-  assert.deepEqual(f.commits, ['B']);
+  assert.deepEqual(f.commits, ['C']);
 
   dispose();
 });
@@ -298,6 +301,6 @@ test('original trackpadTabSwipeV1 preference and hook remain untouched, no Ctrl 
   assert.match(chatTabSrc, /useCommandWheelTabPreview\(/);
   assert.doesNotMatch(chatTabSrc, /useCtrlWheelTabPreview/);
   const cssSrc = fs.readFileSync(path.join(__dirname, '../src/components/trackpad-tab-swipe.css'), 'utf8');
-  assert.match(cssSrc, /outline:\s*2px\s+solid\s+#ffffff/i);
+  assert.match(cssSrc, /outline:\s*2px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.7[28]\)/i);
   assert.doesNotMatch(cssSrc, /--accent-color|#5784ed/i);
 });
