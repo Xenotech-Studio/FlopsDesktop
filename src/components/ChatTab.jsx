@@ -1424,7 +1424,7 @@ export default function ChatTab({
                 isActive={isActive}
                 session={session}
                 coreApi={coreApi}
-                initialCowriterLayout={c.cowriter_layout || cowriterLayoutById?.[c.id]}
+                initialCowriterLayout={c.cowriter_layout !== undefined ? c.cowriter_layout : cowriterLayoutById?.[c.id]}
                 onConversationMetaUpdate={updateConversationMeta}
                 onError={onPanelError}
                 onRequestCloseTab={closeConversationTab}

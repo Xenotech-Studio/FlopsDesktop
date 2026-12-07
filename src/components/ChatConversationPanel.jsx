@@ -205,6 +205,8 @@ import {
   readCowriterChromeTextPreset,
 } from "../utils/cowriterEditorChromePreset.js";
 import { focusOptionsFromServerFocus, serverFocusBodyFromOptions } from "../lib/cowriterServerLayout.js";
+import { readCowriterDocItemSnapshot } from "../flowdoc/cowriterDocItemSnapshot.js";
+import { resolveBootWorkspaceHint } from "../utils/bootWorkspaceLayoutHint.js";
 import { lsGet, lsSet, lsSubscribe, LS_KEYS } from "../lib/localSettings.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
@@ -1058,7 +1060,9 @@ function ChatConversationPanel({
   const [toolCardViewMode, setToolCardViewMode] = useState({});
   const [stickyExpandVisibleByKey, setStickyExpandVisibleByKey] = useState({});
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
-  const [bootLoading, setBootLoading] = useState(false);
+  const [bootLoading, setBootLoading] = useState(() =>
+    Boolean(panelId && isActive && coreApi && typeof coreApi.getConversation === "function"),
+  );
   const [conversationDeleted, setConversationDeleted] = useState(false);
   const [receiptAccess, setReceiptAccess] = useState(null);
   const historyRequestGenRef = useRef(0);
@@ -2090,6 +2094,8 @@ function ChatConversationPanel({
   const cowriterLayoutSeqRef = useRef(0);
   /** 尚未拿到响应的本端布局写入笔数。见 patchLayoutTracked 的说明。 */
   const cowriterLayoutInFlightRef = useRef(0);
+  const onConversationMetaUpdateRef = useRef(onConversationMetaUpdate);
+  onConversationMetaUpdateRef.current = onConversationMetaUpdate;
   /**
    * **所有**本端布局落库的唯一出口：发请求 + 把服务端回的 seq 记进 cowriterLayoutSeqRef。
    *
@@ -2116,6 +2122,10 @@ function ChatConversationPanel({
       .then((res) => {
         const s = Math.floor(Number(res?.cowriter_layout_seq));
         if (Number.isFinite(s) && s > cowriterLayoutSeqRef.current) cowriterLayoutSeqRef.current = s;
+        const cid = String(body?.conversation_id || "").trim();
+        if (cid && res?.cowriter_layout && typeof res.cowriter_layout === "object") {
+          onConversationMetaUpdateRef.current?.(cid, { cowriter_layout: res.cowriter_layout });
+        }
         return res;
       })
       .catch((e) => {
@@ -3253,7 +3263,7 @@ function ChatConversationPanel({
     if (!el) return;
     const w = Math.round(el.getBoundingClientRect().width);
     if (w > 0) setChatBodyMainWidthPx(w);
-  }, [panelId, isActive, chatLayoutMode, cowriterOpenDocIds.length]);
+  }, [panelId, isActive, chatLayoutMode, cowriterOpenDocIds.length, bootLoading, initialCowriterLayout]);
 
   useEffect(() => {
     const el = chatBodyMainRef.current;
@@ -3446,6 +3456,9 @@ function ChatConversationPanel({
       cowriterLayoutApplyGenRef.current += 1;
       const myGen = cowriterLayoutApplyGenRef.current;
       if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+      if (!hydrate && panelIdRef.current) {
+        onConversationMetaUpdateRef.current?.(panelIdRef.current, { cowriter_layout: layout });
+      }
       const norm = (arr) => [
         ...new Set((Array.isArray(arr) ? arr : []).map((x) => String(x || "").trim()).filter(Boolean)),
       ];
@@ -3606,6 +3619,9 @@ function ChatConversationPanel({
     if (mode === "default") {
       cowriterLayoutApplyGenRef.current += 1;
       if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+      if (!hydrate && panelIdRef.current) {
+        onConversationMetaUpdateRef.current?.(panelIdRef.current, { cowriter_layout: layout });
+      }
       setChatLayoutMode("default");
       setCowriterOpenDocIds([]);
       setCowriterActiveDocId(null);
@@ -3619,6 +3635,9 @@ function ChatConversationPanel({
     if (mode === "coplanner" || mode === "cocoder") {
       cowriterLayoutApplyGenRef.current += 1;
       if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+      if (!hydrate && panelIdRef.current) {
+        onConversationMetaUpdateRef.current?.(panelIdRef.current, { cowriter_layout: layout });
+      }
       const setOpen = mode === "coplanner" ? setCoplannerOpenProjectIds : setCocoderOpenProjectIds;
       const setActive = mode === "coplanner" ? setCoplannerActiveProjectId : setCocoderActiveProjectId;
       const rawIds = Array.isArray(layout.project_ids) ? layout.project_ids : [];
@@ -3729,6 +3748,9 @@ function ChatConversationPanel({
       if (!hydrate && Number.isFinite(seq) && seq <= cowriterLayoutSeqRef.current) return;
 
       if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+      if (!hydrate && cid) {
+        onConversationMetaUpdateRef.current?.(cid, { cowriter_layout: layout });
+      }
 
       const staleActive = !hydrate && cowriterActiveDocIdRef.current !== activeAtStart;
       const { openDocIds, activeDocId, embeddedSubdocId, focusDocId } = resolved;
@@ -5494,6 +5516,9 @@ function ChatConversationPanel({
           memory_impressions: Array.isArray(conv.memory_impressions) ? conv.memory_impressions : [],
           // 对话级模型（后端 meta 字段，供顶栏 picker 显示当前对话所选模型；缺失则上层回退用户默认）
           model: typeof conv.model === "string" ? conv.model : "",
+          ...(Object.prototype.hasOwnProperty.call(conv, "cowriter_layout")
+            ? { cowriter_layout: conv.cowriter_layout && typeof conv.cowriter_layout === "object" ? conv.cowriter_layout : null }
+            : {}),
         });
         setRawServerMessages(raw);
         setUsageStats(conv.usage_stats ?? null);
@@ -6991,6 +7016,9 @@ function ChatConversationPanel({
               bound_agent_id: conv?.bound_agent_id || "",
               agent_profile: conv?.agent_profile || {},
               model: typeof conv?.model === "string" ? conv.model : "",
+              ...(conv && Object.prototype.hasOwnProperty.call(conv, "cowriter_layout")
+                ? { cowriter_layout: conv.cowriter_layout && typeof conv.cowriter_layout === "object" ? conv.cowriter_layout : null }
+                : {}),
             });
             bootActiveRid = activeRidStr;
             // 兜底（与 inbox 退避双保险）：若 boot 重拉到的 active run 正是已 parked 在「等用户」态的那个 run，
@@ -9089,8 +9117,39 @@ function ChatConversationPanel({
   }, [isActive, disableLeftPane, leftPaneVisible, workspaceMinimized, minimizeWorkspace,
     hasPaneSession, conversationDeleted, workspaceRestoreMode, switchLeftPaneMode]);
 
+  const effectiveCowriterDocKind =
+    cowriterDocKind ||
+    (cowriterVisible && cowriterActiveDocId
+      ? String(readCowriterDocItemSnapshot(cowriterActiveDocId)?.type || "")
+      : "");
+
   // 双语阅读放宽：仅在真实 cowriter 的 paper 文档区生效（切到非 paper 时即便标记残留也不放宽）
-  const cowriterPaneWideActive = cowriterVisible && cowriterDocWide && cowriterDocKind === "paper";
+  const cowriterPaneWideActive = cowriterVisible && cowriterDocWide && effectiveCowriterDocKind === "paper";
+
+  // 列表 meta / 上层已同步的 cowriter_layout（覆盖 cowriter / coplanner / cocoder / cobrowser）：
+  // mount（含 Cmd+R 刷新重挂载）即知道当前会话的协作模式、宽度桶与是否需要外置侧栏——无需等
+  // getConversation（含逐条解密）返回。未知或空布局返回 null，不凭空猜分栏。
+  const bootLayoutHint = useMemo(
+    () =>
+      resolveBootWorkspaceHint(initialCowriterLayout, {
+        readDocType: (docId) => readCowriterDocItemSnapshot(docId)?.type || "",
+      }),
+    [initialCowriterLayout],
+  );
+  const bootPaneSkeletonVisible =
+    !workspaceMinimized &&
+    bootLoading &&
+    Boolean(bootLayoutHint) &&
+    !conversationDeleted &&
+    !leftPaneVisible &&
+    !disableLeftPane &&
+    hasPaneSession;
+  // 仅支持外置目录侧栏的协作模式（cowriter / coplanner / cocoder）在 boot 骨架期允许铺 wide-tree；
+  // cobrowser 恒无外置目录列，故 bootDocSkeletonVisible 对 cobrowser 为 false。
+  const bootDocSkeletonVisible = bootPaneSkeletonVisible && Boolean(bootLayoutHint?.supportsWideTree);
+  // boot 协作外层骨架与真实左栏共用同一套布局数学（文档区宽/正文宽/wide-tree 判定/外置目录 padding），
+  // 这样骨架阶段就按实时测量算出真实分栏尺寸（含侧栏可见性），水合成真实协作面板时尺寸不跳。
+  const leftPaneLayoutActive = leftPaneVisible || bootPaneSkeletonVisible || cocoderVisible;
 
   // 左区宽度方案（三档、各自独立存储）：浏览器/项目(coplanner)=extra wide(cowriterXwidePaneWidth，不限宽 cap，默认最宽)；
   // Base(flowbase) 文档=宽版(同 flowbase cap + cowriterFlowbasePaneWidth)；代码=窄版(同普通文档 cap + cowriterPaneWidth)；
@@ -9100,14 +9159,15 @@ function ChatConversationPanel({
   // 从而与其完全一致（不再走已删除的双语专属 cap / 强制铺满路径）。xwide 不参与折算：浏览器/coplanner 恒 xwide。
   // cocoder：文件 tab=窄版；git tab（activeFileKey 是 git: key → cocoderActiveGitTab 真）并入宽版，
   // 与 cowriter Base(flowbase) 文档同口径——git graph 需要更宽的横向空间。
-  const leftPaneWidthKind =
-    leftPaneWidthBucket({
-      chatLayoutMode,
-      cowriterDocKind,
-      cowriterDocWide,
-      cocoderActiveGitTab,
-      cocoderActiveLensTab,
-    }) || (cocoderVisible ? "" : cowriterDocKind);
+  const leftPaneWidthKind = bootPaneSkeletonVisible
+    ? bootLayoutHint?.widthBucket || bootLayoutHint?.docKind || ""
+    : leftPaneWidthBucket({
+        chatLayoutMode,
+        cowriterDocKind: effectiveCowriterDocKind,
+        cowriterDocWide,
+        cocoderActiveGitTab,
+        cocoderActiveLensTab,
+      }) || (cocoderVisible ? "" : effectiveCowriterDocKind);
 
   // 侧栏 aria 标签（wide-tree 下头部渲染的是切换器而非标题文本，标题仅存活于 aria）
   const leftPaneSidebarAriaLabel = coplannerVisible
@@ -9115,32 +9175,6 @@ function ChatConversationPanel({
     : cocoderVisible
       ? "代码目录"
       : "外置文档目录";
-
-  // 列表 meta 里的 cowriter_layout（GET /api/conversations 已返回 layout_mode/doc_ids）：mount 即知道
-  // 这个对话是不是 cowriter、几个文档——无需等 getConversation（meta 和消息绑定、逐条解密慢）。据此在
-  // 首屏就摆出「文档骨架 + 消息骨架」的分栏，而不是只居中一个消息骨架，直到真实文档区水合替换。
-  const bootCowriterHint = useMemo(() => {
-    const l = initialCowriterLayout;
-    if (!l || typeof l !== "object") return false;
-    // 旧单槽格式：layout_mode!=default 且有文档
-    if (typeof l.layout_mode === "string" && l.layout_mode.trim() !== "") {
-      return l.layout_mode !== "default" && Array.isArray(l.doc_ids) && l.doc_ids.length > 0;
-    }
-    // 分桶格式：仅 active_mode=cowriter 且 cowriter 桶有文档才铺文档骨架
-    return !!(
-      String(l.active_mode || "") === "cowriter" &&
-      l.cowriter &&
-      typeof l.cowriter === "object" &&
-      Array.isArray(l.cowriter.doc_ids) &&
-      l.cowriter.doc_ids.length > 0
-    );
-  }, [initialCowriterLayout]);
-  const bootDocSkeletonVisible =
-    !workspaceMinimized && bootLoading && bootCowriterHint && !conversationDeleted && !leftPaneVisible && !disableLeftPane;
-  // boot 文档骨架与真实 cowriter 共用同一套布局数学（文档区宽/正文宽/wide-tree 判定/外置目录 padding），
-  // 这样骨架阶段就按实时测量算出真实分栏尺寸（含侧栏），水合成真实文档区时尺寸不跳。
-  // 三态泛化：任一左侧工作区可见（或 boot 骨架）都激活同一套分栏几何。
-  const leftPaneLayoutActive = leftPaneVisible || bootDocSkeletonVisible || cocoderVisible;
 
 
   useLayoutEffect(() => {
@@ -9263,9 +9297,9 @@ function ChatConversationPanel({
    * CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx（正文 max-width + 左右 inline pad）。
    */
   const cowriterWideTreeActive = useMemo(() => {
-    // 三态泛化：cowriter 为文档树，coplanner/cocoder 为占位侧栏；宽度几何对三者通用，
-    // 只要任一左区可见（或 cowriter boot 骨架）且行宽足够，就铺开侧栏列。
-    // cobrowser 例外：浏览器不需要外置目录侧栏，且自带模式切换器，永不铺 wide-tree 列。
+    // 三态泛化：cowriter 为文档树，coplanner/cocoder 为目录侧栏；宽度几何对三者通用，
+    // 只要任一支持外置侧栏的左区可见（或对应 boot 外层骨架）且行宽足够，就铺开侧栏列。
+    // cobrowser 例外：浏览器不需要外置目录侧栏，且自带模式切换器，永不铺 wide-tree 列（含 boot 骨架期）。
     if (cobrowserVisible) return false;
     if (!(leftPaneVisible || bootDocSkeletonVisible)) return false;
     if (cowriterExternalTreeResizing && cowriterWideTreeDragLockRef.current !== null) {
@@ -9318,9 +9352,9 @@ function ChatConversationPanel({
 
   useLayoutEffect(() => {
     if (!onActivePanelCowriterChange || !isActive) return;
-    // 顶栏左内边距对任一左侧工作区都适用（三态共用同一分栏 chrome）
-    onActivePanelCowriterChange(leftPaneVisible);
-  }, [isActive, leftPaneVisible, onActivePanelCowriterChange]);
+    // 顶栏左内边距对任一左侧工作区（含首屏 boot 外层骨架）都适用，刷新时不跳动
+    onActivePanelCowriterChange(leftPaneLayoutActive);
+  }, [isActive, leftPaneLayoutActive, onActivePanelCowriterChange]);
 
   /* ====================== B1 welcome chrome ====================== */
 
@@ -10179,17 +10213,25 @@ function ChatConversationPanel({
         </div>
       ) : null}
       {bootDocSkeletonVisible && cowriterWideTreeActive ? (
-        <div className="cowriter-external-tree-wrap" aria-label="外置文档目录">
+        <div
+          className="cowriter-external-tree-wrap"
+          data-boot-skeleton-tree={bootLayoutHint?.mode || undefined}
+          aria-label={bootLayoutHint?.sidebarAriaLabel || "外置文档目录"}
+        >
           <ChatSkeleton variant="tree" />
         </div>
       ) : null}
-      {bootDocSkeletonVisible ? (
+      {bootPaneSkeletonVisible ? (
         <div
           className="cowriter-doc-pane-shell"
+          data-boot-skeleton-mode={bootLayoutHint?.mode || undefined}
           data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
+          data-left-pane-mode={bootLayoutHint?.mode && bootLayoutHint.mode !== "cowriter" ? bootLayoutHint.mode : undefined}
+          data-cowriter-doc-kind={bootLayoutHint?.docKind || undefined}
+          data-cowriter-width-bucket={bootLayoutHint?.widthBucket === "xwide" ? "xwide" : undefined}
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
-          <ChatSkeleton variant="doc" />
+          <ChatSkeleton variant={bootLayoutHint?.skeletonVariant || "doc"} />
         </div>
       ) : null}
       {cowriterVisible || retainedWorkspace === "cowriter" ? (
@@ -10198,7 +10240,7 @@ function ChatConversationPanel({
             cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
           }`}
           data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
-          data-cowriter-doc-kind={cowriterDocKind}
+          data-cowriter-doc-kind={effectiveCowriterDocKind}
           data-cowriter-doc-wide={cowriterPaneWideActive ? "1" : undefined}
           style={{ display: cowriterVisible ? undefined : "none", width: `${cowriterPaneEffectiveWidthPx}px` }}
         >

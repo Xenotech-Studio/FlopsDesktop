@@ -88,12 +88,110 @@ html[data-theme="dark"] .chat-skeleton {
   height: 12px;
 }
 
+/* 协作分栏外层骨架（CoBrowser / CoPlanner / CoCoder）：复用同一组 shimmer 变量，首屏按真实宽桶占位 */
+.chat-skeleton--pane {
+  flex: 1;
+  min-height: 0;
+  gap: 16px;
+  padding: 18px 20px 20px;
+  box-sizing: border-box;
+}
+.chat-skeleton-pane-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.chat-skeleton-pane-pill {
+  height: 24px;
+  border-radius: 12px;
+  flex-shrink: 0;
+}
+.chat-skeleton-pane-pill--sm {
+  width: 72px;
+}
+.chat-skeleton-pane-pill--md {
+  width: 128px;
+}
+.chat-skeleton-pane-pill--url {
+  flex: 1;
+  max-width: 420px;
+}
+
+.chat-skeleton-browser-surface {
+  flex: 1;
+  min-height: 180px;
+  border-radius: 14px;
+  background-color: color-mix(in srgb, var(--sk-base) 65%, transparent);
+  padding: 22px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.chat-skeleton-browser-hero {
+  width: 100%;
+  height: clamp(72px, 16vh, 148px);
+  border-radius: 10px;
+}
+
+.chat-skeleton-planner-canvas {
+  flex: 1;
+  min-height: 180px;
+  border-radius: 14px;
+  background-color: color-mix(in srgb, var(--sk-base) 55%, transparent);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  box-sizing: border-box;
+}
+.chat-skeleton-planner-grid {
+  width: min(100%, 420px);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px 28px;
+  align-items: center;
+}
+.chat-skeleton-planner-node {
+  border-radius: 10px;
+  background-color: color-mix(in srgb, var(--sk-base) 90%, transparent);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.chat-skeleton-planner-node--right {
+  grid-column: 2;
+  grid-row: 1 / 3;
+}
+
+.chat-skeleton-code-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 8px 4px 0;
+}
+.chat-skeleton-code-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.chat-skeleton-code-gutter {
+  width: 18px;
+  height: 12px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+
 /* shimmer：底色 + 一条更亮的高光带横向扫过 */
 .chat-skeleton-pill,
 .chat-skeleton-line,
 .chat-skeleton-doc-title,
 .chat-skeleton-doc-meta,
-.chat-skeleton-doc-head {
+.chat-skeleton-doc-head,
+.chat-skeleton-pane-pill,
+.chat-skeleton-browser-hero,
+.chat-skeleton-code-gutter {
   background-image: linear-gradient(
     100deg,
     var(--sk-base) 28%,
@@ -127,7 +225,10 @@ html[data-theme="dark"] .chat-skeleton {
   .chat-skeleton-line,
   .chat-skeleton-doc-title,
   .chat-skeleton-doc-meta,
-  .chat-skeleton-doc-head {
+  .chat-skeleton-doc-head,
+  .chat-skeleton-pane-pill,
+  .chat-skeleton-browser-hero,
+  .chat-skeleton-code-gutter {
     animation: none;
     background-image: none;
   }

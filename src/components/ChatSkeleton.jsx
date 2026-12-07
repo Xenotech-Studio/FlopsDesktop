@@ -33,6 +33,20 @@ const DOC_PARAS = [
 /** 文档目录侧栏骨架：一列深浅不一、带缩进的条目，模拟文档树。 */
 const TREE_ITEMS = [92, 70, 78, 58, 84, 64, 74, 52, 88, 66];
 
+/** 代码区骨架：带行号槽与缩进的代码行剪影。 */
+const CODE_LINES = [
+  { indent: 0, width: 46 },
+  { indent: 1, width: 64 },
+  { indent: 2, width: 52 },
+  { indent: 2, width: 70 },
+  { indent: 1, width: 34 },
+  { indent: 0, width: 18 },
+  { indent: 0, width: 58 },
+  { indent: 1, width: 76 },
+  { indent: 2, width: 44 },
+  { indent: 1, width: 60 },
+];
+
 export default function ChatSkeleton({ variant = "boot", count }) {
   if (variant === "tree") {
     return (
@@ -44,6 +58,68 @@ export default function ChatSkeleton({ variant = "boot", count }) {
             style={{ width: `${w}%`, marginLeft: i % 3 === 2 ? "16px" : 0 }}
           />
         ))}
+      </div>
+    );
+  }
+  if (variant === "browser") {
+    return (
+      <div className="chat-skeleton chat-skeleton--pane chat-skeleton--browser" aria-hidden="true">
+        <div className="chat-skeleton-pane-bar">
+          <div className="chat-skeleton-pane-pill chat-skeleton-pane-pill--sm" />
+          <div className="chat-skeleton-pane-pill chat-skeleton-pane-pill--url" />
+        </div>
+        <div className="chat-skeleton-browser-surface">
+          <div className="chat-skeleton-browser-hero" />
+          <div className="chat-skeleton-line" style={{ width: "68%" }} />
+          <div className="chat-skeleton-line" style={{ width: "44%" }} />
+        </div>
+      </div>
+    );
+  }
+  if (variant === "planner") {
+    return (
+      <div className="chat-skeleton chat-skeleton--pane chat-skeleton--planner" aria-hidden="true">
+        <div className="chat-skeleton-pane-bar">
+          <div className="chat-skeleton-pane-pill chat-skeleton-pane-pill--md" />
+          <div className="chat-skeleton-pane-pill chat-skeleton-pane-pill--sm" />
+        </div>
+        <div className="chat-skeleton-planner-canvas">
+          <div className="chat-skeleton-planner-grid">
+            <div className="chat-skeleton-planner-node">
+              <div className="chat-skeleton-line" style={{ width: "74%" }} />
+              <div className="chat-skeleton-line" style={{ width: "48%" }} />
+            </div>
+            <div className="chat-skeleton-planner-node">
+              <div className="chat-skeleton-line" style={{ width: "66%" }} />
+              <div className="chat-skeleton-line" style={{ width: "56%" }} />
+            </div>
+            <div className="chat-skeleton-planner-node chat-skeleton-planner-node--right">
+              <div className="chat-skeleton-line" style={{ width: "78%" }} />
+              <div className="chat-skeleton-line" style={{ width: "42%" }} />
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (variant === "code") {
+    return (
+      <div className="chat-skeleton chat-skeleton--pane chat-skeleton--code" aria-hidden="true">
+        <div className="chat-skeleton-pane-bar">
+          <div className="chat-skeleton-pane-pill chat-skeleton-pane-pill--md" />
+          <div className="chat-skeleton-pane-pill chat-skeleton-pane-pill--sm" />
+        </div>
+        <div className="chat-skeleton-code-lines">
+          {CODE_LINES.map((row, i) => (
+            <div key={i} className="chat-skeleton-code-row">
+              <div className="chat-skeleton-code-gutter" />
+              <div
+                className="chat-skeleton-line"
+                style={{ width: `${row.width}%`, marginLeft: `${row.indent * 18}px` }}
+              />
+            </div>
+          ))}
+        </div>
       </div>
     );
   }

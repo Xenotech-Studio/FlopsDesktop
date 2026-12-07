@@ -46,6 +46,7 @@ import { buildAuthHeaders, setFlowtaskTimeZone } from "./flowtaskCoreInit.js";
 import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js";
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
+import { mergeCowriterLayoutUpdate } from "./utils/bootWorkspaceLayoutHint.js";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, lsSubscribe, LS_KEYS } from "./lib/localSettings.js";
 import * as composerPerfDebug from "./lib/composerPerfDebug.js";
 import { initComposerRendering } from "./lib/composerRendering.js";
@@ -1394,17 +1395,34 @@ function App() {
         }
       } else if (ev.type === "cowriter_layout" && ev.conversation_id != null) {
         /* 协同布局跨端跟随：别的端（手机划走马灯 / 另一台 Desktop 开关文档）改了布局，
-           服务端经 inbox 通道广播整桶过来。这里只做转发，应用逻辑仍归对应会话面板 ——
-           它有 seq 守卫（seq <= 已应用则丢），自己触发的回声会被挡掉。 */
+           服务端经 inbox 通道广播整桶过来。同步更新内存布局缓存供 Cmd+R 首屏外层骨架使用，
+           同时转发给对应会话面板应用（seq 守卫会挡掉自己的回声）。 */
         const id = String(ev.conversation_id).trim();
         if (!id) return;
+        const incomingLayout = ev.layout && typeof ev.layout === "object" ? ev.layout : null;
+        if (incomingLayout) {
+          setCowriterLayoutById((prev) => {
+            const nextLayout = mergeCowriterLayoutUpdate(prev[id], incomingLayout);
+            return prev[id] === nextLayout ? prev : { ...prev, [id]: nextLayout };
+          });
+          const prior = pinMetadataRef.current.get(id);
+          if (prior) {
+            pinMetadataRef.current.set(id, {
+              ...prior,
+              cowriter_layout: mergeCowriterLayoutUpdate(prior.cowriter_layout, incomingLayout),
+            });
+            const nextRows = refreshPinTabMetadata(conversationListRef.current, pinMetadataRef.current);
+            conversationListRef.current = nextRows;
+            setConversationListState(nextRows);
+          }
+        }
         try {
           window.dispatchEvent(
             new CustomEvent("flopsInboxCowriterLayout", {
               detail: {
                 conversationId: id,
                 seq: Math.floor(Number(ev.seq)) || 0,
-                layout: ev.layout && typeof ev.layout === "object" ? ev.layout : null,
+                layout: incomingLayout,
               },
             }),
           );
@@ -1547,8 +1565,23 @@ function App() {
   }, [conversationId, setConversationList]);
 
   const updateConversationMeta = useCallback((id, patch) => {
+    if (patch && Object.prototype.hasOwnProperty.call(patch, "cowriter_layout")) {
+      const incoming = patch.cowriter_layout;
+      setCowriterLayoutById((prev) => {
+        const nextLayout = mergeCowriterLayoutUpdate(prev[id], incoming);
+        return prev[id] === nextLayout ? prev : { ...prev, [id]: nextLayout };
+      });
+      setConversationList((prev) =>
+        prev.map((c) => {
+          if (c.id !== id) return c;
+          const nextLayout = mergeCowriterLayoutUpdate(c.cowriter_layout, incoming);
+          return { ...c, ...patch, cowriter_layout: nextLayout };
+        }),
+      );
+      return;
+    }
     setConversationList((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
-  }, []);
+  }, [setConversationList]);
 
   /** 顶部 tab 拖拽排序：把 fromId 移到 toId 之前/之后。conversationList 顺序即 tab 顺序，
    *  用户操作写 Pin；远端整桶更新复用相同顺序。 */
