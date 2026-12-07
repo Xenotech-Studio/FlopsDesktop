@@ -50,6 +50,7 @@ app.whenReady().then(async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-esc-preload-'));
   let win = null;
   let webView = null;
+  let exitCode = 1;
   try {
     const hostPreload = path.join(tmpDir, 'host-preload.cjs');
     fs.writeFileSync(hostPreload, `
@@ -358,8 +359,12 @@ app.whenReady().then(async () => {
       <button id="page-btn">Page Dialog</button>
       <script>
         window.__pageEsc = 0;
+        window.__consumeEsc = true;
         window.addEventListener('keydown', (e) => {
-          if (e.key === 'Escape' && !e.metaKey) window.__pageEsc++;
+          if (e.key === 'Escape' && !e.metaKey) {
+            window.__pageEsc++;
+            if (window.__consumeEsc) e.preventDefault();
+          }
         });
         document.getElementById('page-btn').focus();
       </script>`));
@@ -369,19 +374,32 @@ app.whenReady().then(async () => {
     const pageEsc = await webView.webContents.executeJavaScript('window.__pageEsc');
     st = await getState();
     assert.equal(pageEsc, 1, 'embedded webpage must receive plain Esc');
-    assert.equal(st.sidebarOpen, false, 'plain Esc inside embedded webpage must NOT open host sidebar');
+    assert.equal(st.sidebarOpen, false, 'consumed plain Esc inside embedded webpage must NOT open host sidebar');
 
+    // Unhandled plain Esc inside embedded webpage relays to host and opens sidebar
+    await webView.webContents.executeJavaScript('window.__consumeEsc = false');
+    await sendKey(webView.webContents, 'Escape');
+    st = await getState();
+    assert.equal(st.sidebarOpen, true, 'unhandled plain Esc inside embedded webpage must open host sidebar');
+    await sendKey(win.webContents, 'Escape');
+    st = await getState();
+    assert.equal(st.sidebarOpen, false);
+
+    webView.webContents.focus();
+    await wait(20);
     await sendKey(webView.webContents, '`', ['meta']);
     st = await getState();
     assert.equal(st.sidebarOpen, true, 'Command+Backquote inside embedded webpage must still open host sidebar');
 
     console.log('PASS test-mac-esc-sidebar-electron: all 9 macOS Electron Esc + Command+Backquote scenarios verified');
+    exitCode = 0;
+  } catch (err) {
+    console.error(err?.stack || err);
+    exitCode = 1;
   } finally {
+    if (webView && !webView.webContents.isDestroyed()) webView.webContents.close();
     if (win && !win.isDestroyed()) win.destroy();
     fs.rmSync(tmpDir, { recursive: true, force: true });
-    app.quit();
+    app.exit(exitCode);
   }
-}).catch((err) => {
-  console.error(err?.stack || err);
-  app.exit(1);
 });

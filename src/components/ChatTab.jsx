@@ -518,18 +518,34 @@ export default function ChatTab({
     };
   }, [setHistoryDropdownOpen, projectJumpEscConsumedRef]);
 
-  /** Esc / Command+` 关闭侧边栏后，把焦点还给打开前聚焦的元素（对话输入框/文档编辑器等）。
+  /** Esc / Command+` 关闭侧边栏后，把焦点还给打开前聚焦的元素（CoBrowser WebContentsView
+      或对话输入框/文档编辑器等）；若通过选中会话/项目关闭，则清掉旧的 CoBrowser 焦点记录。
       useEffect 在 DOM commit 后跑，此时侧边栏搜索框已卸载，focus 不会被它再抢走。 */
   useEffect(() => {
     if (historyDropdownOpen) return;
-    if (!sidebarRestorePendingRef.current) return;
+    const shouldRestore = sidebarRestorePendingRef.current;
     sidebarRestorePendingRef.current = false;
     const el = sidebarPrevFocusRef.current;
     sidebarPrevFocusRef.current = null;
-    if (el && typeof el.focus === 'function' && document.contains(el)) {
-      el.focus();
+    if (!shouldRestore) {
+      Promise.resolve(coreApi?.browser?.clearSidebarFocus?.()).catch(() => {});
+      return;
     }
-  }, [historyDropdownOpen]);
+    const restoreDomFocus = () => {
+      if (el && typeof el.focus === 'function' && document.contains(el)) {
+        el.focus();
+      }
+    };
+    const restoreWebView = coreApi?.browser?.restoreSidebarFocus;
+    if (typeof restoreWebView === 'function') {
+      Promise.resolve(restoreWebView()).then(
+        (res) => { if (!res?.restored) restoreDomFocus(); },
+        () => restoreDomFocus(),
+      );
+    } else {
+      restoreDomFocus();
+    }
+  }, [historyDropdownOpen, coreApi]);
 
   /** 顶部 tab 行：把竖直滚轮映射成横向滚动。
       Chromium/Electron 不会把 deltaY 自动转成横向滚动——只会沿祖先链找竖直可滚元素，
@@ -979,6 +995,7 @@ export default function ChatTab({
       <ConversationSidebar
         open={historyDropdownOpen}
         rootRef={historyDropdownRef}
+        coreApi={coreApi}
         cmdBadgeVisible={cmdBadgeVisible && isMac()}
         docsCmdHint={(() => {
           if (!isMac()) return "";

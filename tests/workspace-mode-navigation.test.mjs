@@ -96,10 +96,11 @@ test('page capture preserves editing and unrelated keys, and clears held hints',
   assert.equal(messages.length, before);
 });
 
-test('mac page capture reserves Command backquote/project digits, Command D, and Command Escape even in editors', () => {
+test('mac page capture reserves Command backquote/project digits, Command D, and Command Escape even in editors', async () => {
   const handlers = {}, messages = [];
   vm.runInNewContext(capture, { isCobrowser: true, process: { platform: 'darwin' },
-    ipcRenderer: { send: (_channel, data) => messages.push(data) }, document: {},
+    ipcRenderer: { send: (_channel, data) => messages.push(data) }, document: { querySelectorAll: () => [] },
+    setTimeout, clearTimeout,
     window: { addEventListener: (type, fn) => { handlers[type] = fn; } } });
   const base = { isTrusted: true, metaKey: true, ctrlKey: false, altKey: false, shiftKey: false,
     composedPath: () => [{tagName:'INPUT'}], preventDefault() { this.prevented = true; },
@@ -129,10 +130,25 @@ test('mac page capture reserves Command backquote/project digits, Command D, and
   handlers.keydown(shiftEsc);
   assert.equal(shiftEsc.prevented, undefined);
   assert.equal(messages.some((item) => item.code === 'Escape' && item.shiftKey), false);
-  const plainEsc = {...base, metaKey:false, key:'Escape', code:'Escape'};
-  handlers.keydown(plainEsc);
-  assert.equal(plainEsc.prevented, undefined);
+  // Plain Esc in editable INPUT or defaultPrevented page must NOT be relayed
+  const plainEscInInput = {...base, metaKey:false, key:'Escape', code:'Escape'};
+  handlers.keydown(plainEscInInput);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(plainEscInInput.prevented, undefined);
   assert.equal(messages.some((item) => item.code === 'Escape' && !item.metaKey), false);
+  const preventedPlainEsc = {...base, metaKey:false, key:'Escape', code:'Escape', composedPath: () => [{tagName:'DIV'}], defaultPrevented: true};
+  handlers.keydown(preventedPlainEsc);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(messages.some((item) => item.code === 'Escape' && !item.metaKey), false);
+  // Unhandled plain Esc on non-editable page relays keydown + keyup after macrotask
+  const unhandledPlainEsc = {...base, metaKey:false, key:'Escape', code:'Escape', composedPath: () => [{tagName:'DIV'}], defaultPrevented: false};
+  handlers.keydown(unhandledPlainEsc);
+  await new Promise((r) => setTimeout(r, 5));
+  handlers.keyup({...unhandledPlainEsc, type:'keyup'});
+  assert.deepEqual(messages.slice(-2).map((item) => [item.type, item.code, item.metaKey]), [
+    ['keydown', 'Escape', false],
+    ['keyup', 'Escape', false],
+  ]);
   const composingCount = messages.length;
   handlers.keydown({...prefix, isComposing:true});
   handlers.keydown({...prefix, keyCode:229});
@@ -155,13 +171,20 @@ test('page relay preserves raw event data and clears only its own held hints', a
   wc.ipc.emit('browser:navigation-key',{sender:{}},data); assert.equal(messages.length,0);
   wc.ipc.emit('browser:navigation-key',{sender:wc},data);
   assert.deepEqual(messages[0],{channel:'browser:navigation-key',data});
-  wc.ipc.emit('browser:navigation-key',{sender:wc},{type:'keydown',key:'Escape',code:'Escape',repeat:false,metaKey:false,altKey:false,ctrlKey:false,shiftKey:false});
+  // Modified Shift/Ctrl/Alt Escape stays blocked; plain Escape and Command+Escape are allowed
+  wc.ipc.emit('browser:navigation-key',{sender:wc},{type:'keydown',key:'Escape',code:'Escape',repeat:false,metaKey:false,altKey:false,ctrlKey:false,shiftKey:true});
+  wc.ipc.emit('browser:navigation-key',{sender:wc},{type:'keydown',key:'Escape',code:'Escape',repeat:false,metaKey:false,altKey:false,ctrlKey:true,shiftKey:false});
   assert.equal(messages.length,1);
-  wc.ipc.emit('browser:navigation-key',{sender:wc},{type:'keydown',key:'Escape',code:'Escape',repeat:false,metaKey:true,altKey:false,ctrlKey:false,shiftKey:false});
+  wc.ipc.emit('browser:navigation-key',{sender:wc},{type:'keydown',key:'Escape',code:'Escape',repeat:false,metaKey:false,altKey:false,ctrlKey:false,shiftKey:false});
   assert.equal(messages.length,2);
   assert.equal(messages[1].data.code,'Escape');
-  wc.emit('blur'); assert.deepEqual(messages[2].data,{type:'keyup',key:'Meta'});
-  wc.emit('destroyed'); assert.equal(messages.length,3);
+  assert.equal(messages[1].data.metaKey,false);
+  wc.ipc.emit('browser:navigation-key',{sender:wc},{type:'keydown',key:'Escape',code:'Escape',repeat:false,metaKey:true,altKey:false,ctrlKey:false,shiftKey:false});
+  assert.equal(messages.length,3);
+  assert.equal(messages[2].data.code,'Escape');
+  assert.equal(messages[2].data.metaKey,true);
+  wc.emit('blur'); assert.deepEqual(messages[3].data,{type:'keyup',key:'Meta'});
+  wc.emit('destroyed'); assert.equal(messages.length,4);
 });
 
 test('composer native focus capability belongs only to the shell and installs once', async () => {

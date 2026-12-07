@@ -41,6 +41,7 @@ const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPr
 const { registerNativeScroll } = require("./main/nativeScroll");
 const { registerNativeWorkspaceKeys } = require("./main/nativeWorkspaceKeys");
 const { installMacWorkspaceKeyRelay } = require("./main/macWorkspaceKeyRelay");
+const { installComposerFocus } = require("./main/pageNavigationRelay");
 let nativeScroll;
 let nativeWorkspaceKeys;
 
@@ -1207,6 +1208,7 @@ function createWindow(options = {}) {
 
   nativeScroll?.attach(mainWindow);
   nativeWorkspaceKeys?.attach(mainWindow);
+  installComposerFocus(() => mainWindow?.webContents);
 
   if (win32DeferredShow) {
     mainWindow.once("ready-to-show", () => {

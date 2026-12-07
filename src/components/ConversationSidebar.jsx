@@ -23,6 +23,12 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, FileText, Folder, MessageSquare, Pencil, Search, Trash2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
 import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
+import { hasVisibleAriaModal } from '../lib/escClaimRegistry.js';
+import {
+    isImeKeyEvent,
+    resolveSidebarHighlightIndex,
+    stepSidebarHighlightIndex,
+} from '../lib/sidebarSearchNav.mjs';
 import DeleteConversationModal from './DeleteConversationModal.jsx';
 import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
 import './conversation-sidebar.css';
@@ -132,6 +138,7 @@ const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented
 function ConversationSidebar({
     open,
     rootRef,
+    coreApi = null,
     session,
     historyList = [],
     conversationList = [],
@@ -178,8 +185,12 @@ function ConversationSidebar({
     /** 拖拽落夹后的乐观归属覆盖：{ [cid]: { pid, fid } }，叠在 historyList 上分组；
      *  historyList 刷新后与服务端值一致的条目自动清掉（见 reconcile effect），失败即回滚。 */
     const [placementOverrides, setPlacementOverrides] = useState({});
-    /** 键盘导航高亮索引（-1 = 无；鼠标交互一律不触发，仅靠箭头键驱动） */
+    /** 键盘导航高亮索引（-1 = 无；搜索态有结果时默认 0，默认态仅靠箭头键驱动） */
     const [highlightIndex, setHighlightIndex] = useState(-1);
+    const highlightedKeyRef = useRef(null);
+    const prevQueryRef = useRef('');
+    const composingRef = useRef(false);
+    const compositionEndedAtRef = useRef(0);
     const hideTimerRef = useRef(null);
     const keyNavTimerRef = useRef(null);
 
@@ -230,20 +241,58 @@ function ConversationSidebar({
         if (base) void loadProjects();
     }, [base, loadProjects]);
 
-    // 打开侧边栏时刷新项目列表（关闭时清搜索词 + 复位无限滚动游标，下次打开是干净状态）
+    // 打开侧边栏时刷新项目列表并回收原生 Electron 焦点（焦点在 CoBrowser WebContentsView
+    // 时仅调用 DOM .focus() 无法接管键盘输入）；关闭时清搜索词 + 复位无限滚动游标。
     useEffect(() => {
         if (!open) {
             setQuery('');
             setDisplayCount(30);
+            composingRef.current = false;
+            compositionEndedAtRef.current = 0;
             return;
         }
+        let alive = true;
         void loadProjects();
+        const focusSearchInput = () => {
+            if (!alive || hasVisibleAriaModal()) return;
+            const input = searchInputRef.current;
+            if (!input) return;
+            const root = rootRef?.current;
+            if (
+                root &&
+                document.activeElement &&
+                root.contains(document.activeElement) &&
+                document.activeElement !== bodyRef.current
+            ) {
+                return;
+            }
+            input.focus();
+        };
+        const claim = coreApi?.browser?.claimSidebarFocus;
+        if (typeof claim === 'function') {
+            Promise.resolve(claim()).then(
+                () => focusSearchInput(),
+                () => {
+                    coreApi?.browser?.focusChatComposer?.();
+                    focusSearchInput();
+                },
+            );
+        } else {
+            coreApi?.browser?.focusChatComposer?.();
+        }
+        focusSearchInput();
+        const onWindowFocus = () => focusSearchInput();
+        window.addEventListener('focus', onWindowFocus, { once: true });
         const t = setTimeout(() => {
-            searchInputRef.current?.focus();
+            focusSearchInput();
             bodyRef.current?.scrollTo(0, 0);
         }, 40);
-        return () => clearTimeout(t);
-    }, [open, loadProjects]);
+        return () => {
+            alive = false;
+            window.removeEventListener('focus', onWindowFocus);
+            clearTimeout(t);
+        };
+    }, [open, loadProjects, coreApi, rootRef]);
 
     /** 侧边栏打开时数字键 1-9 选择第 N 个项目（对齐 Cmd+数字切换对话）。
      *  与 index.js 的「按住 Esc + 数字」是两条独立路径，本路径不需要 Esc——单纯「侧边栏开着 + 按数字」
@@ -638,16 +687,31 @@ function ConversationSidebar({
 
     /** 当前高亮项的 key（-1 → null），下发给各行自判高亮 */
     const highlightKey = highlightIndex >= 0 ? (navItems[highlightIndex]?.key ?? null) : null;
+    highlightedKeyRef.current = highlightKey;
 
-    // 列表内容变化（切换搜索词 / 开关侧边栏）→ 复位高亮，避免索引悬空
+    // 列表内容/搜索词/异步刷新变化时统一校准高亮：
+    // · 搜索态有结果自动选中第 0 项（异步补齐且原高亮项仍在时保住该项，空结果复位 -1）
+    // · 默认态清空搜索或关闭侧栏复位 -1，列表缩短时夹回末项
     useEffect(() => {
-        setHighlightIndex(-1);
-    }, [query, open]);
-
-    // 列表缩短（折叠项目等）后把越界高亮夹回末项
-    useEffect(() => {
-        setHighlightIndex((i) => (i >= navItems.length ? navItems.length - 1 : i));
-    }, [navItems.length]);
+        const queryChanged = prevQueryRef.current !== query;
+        prevQueryRef.current = query;
+        if (!open) {
+            setHighlightIndex(-1);
+            highlightedKeyRef.current = null;
+            return;
+        }
+        setHighlightIndex((prevIndex) => {
+            const next = resolveSidebarHighlightIndex({
+                searching,
+                navItems,
+                prevIndex,
+                prevKey: highlightedKeyRef.current,
+                queryChanged,
+            });
+            highlightedKeyRef.current = next >= 0 ? (navItems[next]?.key ?? null) : null;
+            return next;
+        });
+    }, [query, open, searching, navItems]);
 
     // 高亮项滚入可视区（鼠标 hover 不会改 highlightIndex，故这里只为键盘移动服务）
     useEffect(() => {
@@ -692,37 +756,49 @@ function ConversationSidebar({
     }, []);
 
     /** 整个抽屉内的键盘导航：事件冒泡到 inner 统一处理，焦点在搜索框 / body 区域间切换。
-     *  ↓ 首次从搜索框进入列表第 0 项（搜索框失焦、焦点交给 body）后逐项下移；
-     *  ↑ 逐项上移，到顶回搜索框；Enter 选中当前高亮项；Esc 退出键盘导航回搜索框。 */
+     *  搜索态有结果时首项自动高亮，Enter 直接跳转，↓/↑ 从首项切换且焦点留在搜索框便于继续编辑；
+     *  默认态 ↓ 首次从搜索框进入列表第 0 项（焦点交给 body），↑ 到顶回搜索框；
+     *  IME 合成期间及 compositionend 50ms 窗口内绝不误触发跳转。 */
     const handleKeyDown = useCallback(
         (e) => {
             if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter' && e.key !== 'Escape' && e.key !== 'Tab') return;
+            const now = () => (typeof performance !== 'undefined' && performance.now()) || Date.now();
+            if (isImeKeyEvent(e, {
+                composing: composingRef.current,
+                compositionEndedAt: compositionEndedAtRef.current,
+                now,
+            })) {
+                const native = e.nativeEvent || e;
+                if (e.key === 'Enter' && !composingRef.current && !e.isComposing && !native.isComposing && native.keyCode !== 229) {
+                    compositionEndedAtRef.current = 0;
+                    e.preventDefault();
+                }
+                return;
+            }
             // 抑制后续鼠标移动 500ms——Mac 触控板在按键时可能产生微小光标移动触发 onMouseMove 清除高亮
             if (keyNavTimerRef.current) clearTimeout(keyNavTimerRef.current);
             keyNavTimerRef.current = setTimeout(() => { keyNavTimerRef.current = null; }, 500);
-            
-            if (e.key === 'ArrowDown') {
-                if (!navItems.length) return;
+
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                const step = stepSidebarHighlightIndex({
+                    key: e.key,
+                    searching,
+                    navItems,
+                    highlightIndex,
+                });
+                if (step.focusTarget === null) return;
                 e.preventDefault();
-                if (highlightIndex < 0) {
-                    bodyRef.current?.focus();
-                    setHighlightIndex(0);
-                } else {
-                    setHighlightIndex(Math.min(highlightIndex + 1, navItems.length - 1));
-                }
-            } else if (e.key === 'ArrowUp') {
-                if (highlightIndex < 0) return;
-                e.preventDefault();
-                if (highlightIndex === 0) {
-                    setHighlightIndex(-1);
-                    focusSearch();
-                } else {
-                    setHighlightIndex(highlightIndex - 1);
-                }
+                if (step.focusTarget === 'body') bodyRef.current?.focus();
+                else if (step.focusTarget === 'search') focusSearch();
+                setHighlightIndex(step.index);
+                highlightedKeyRef.current = step.index >= 0 ? (navItems[step.index]?.key ?? null) : null;
             } else if (e.key === 'Enter') {
-                if (highlightIndex >= 0 && highlightIndex < navItems.length) {
+                const targetIndex = highlightIndex >= 0
+                    ? highlightIndex
+                    : (searching && navItems.length > 0 ? 0 : -1);
+                if (targetIndex >= 0 && targetIndex < navItems.length) {
                     e.preventDefault();
-                    activateItem(navItems[highlightIndex]);
+                    activateItem(navItems[targetIndex]);
                 }
             } else if (e.key === 'Tab') {
                 if (highlightIndex >= 0 && highlightIndex < navItems.length) {
@@ -736,23 +812,32 @@ function ConversationSidebar({
                     }
                 }
             } else if (e.key === 'Escape') {
-                if (highlightIndex >= 0) {
+                if (searching) {
+                    // 搜索态优先清空搜索词回到完整列表，避免留下词条却丢掉首项高亮
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setQuery('');
+                    setHighlightIndex(-1);
+                    highlightedKeyRef.current = null;
+                    focusSearch();
+                } else if (highlightIndex >= 0) {
                     // 优先退出键盘导航（吞掉事件，不让全局 Esc 顺手收起侧栏）
                     e.preventDefault();
                     e.stopPropagation();
                     setHighlightIndex(-1);
+                    highlightedKeyRef.current = null;
                     focusSearch();
                 }
             }
         },
-        [navItems, highlightIndex, activateItem, focusSearch, toggleProject, toggleFolder],
+        [searching, navItems, highlightIndex, activateItem, focusSearch, toggleProject, toggleFolder],
     );
 
-    // 鼠标一动交还控制权：清掉键盘高亮（键盘导航 500ms 窗口期内不响应，防止触控板幽灵移动）
+    // 鼠标一动交还控制权：默认态清掉键盘高亮；搜索态保持当前首项/选中项，避免微动打断 Enter 直达
     const clearHighlight = useCallback(() => {
-        if (keyNavTimerRef.current) return;
+        if (keyNavTimerRef.current || searching) return;
         setHighlightIndex((i) => (i === -1 ? i : -1));
-    }, []);
+    }, [searching]);
 
     return (
         <>
@@ -773,6 +858,14 @@ function ConversationSidebar({
                             placeholder="搜索对话…"
                             value={query}
                             onChange={(e) => setQuery(e.target.value)}
+                            onCompositionStart={() => {
+                                composingRef.current = true;
+                            }}
+                            onCompositionEnd={() => {
+                                composingRef.current = false;
+                                compositionEndedAtRef.current =
+                                    (typeof performance !== 'undefined' && performance.now()) || Date.now();
+                            }}
                             autoComplete="off"
                             spellCheck={false}
                         />

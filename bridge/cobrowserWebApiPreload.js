@@ -19,16 +19,74 @@ if (isCobrowser) {
   const mac = process.platform === 'darwin';
   let held = false;
   let commandBackquoteHeld = false;
+  let plainEscArmed = false;
+  let pendingEscDown = null;
+  let plainEscTimer = null;
+  const clearPlainEsc = () => {
+    if (plainEscTimer != null) { clearTimeout(plainEscTimer); plainEscTimer = null; }
+    plainEscArmed = false;
+    pendingEscDown = null;
+  };
   const clear = () => {
     if (held) ipcRenderer.send('browser:navigation-key', { type: 'keyup', key: 'Meta' });
     held = false;
     commandBackquoteHeld = false;
+    clearPlainEsc();
+  };
+  const hasPageOverlay = () => {
+    if (document.fullscreenElement || document.webkitFullscreenElement) return true;
+    try {
+      const els = document.querySelectorAll('dialog[open], [aria-modal="true"]:not([aria-hidden="true"]), [popover]:popover-open');
+      for (const el of els) if (el.getClientRects?.().length) return true;
+    } catch {}
+    return false;
   };
   const editable = e => document.designMode === 'on' || e.composedPath().some(node =>
     node?.isContentEditable || /^(INPUT|TEXTAREA|SELECT|IFRAME|WEBVIEW)$/.test(node?.tagName || ''));
+  const flushPendingEsc = (withKeyUp) => {
+    const down = pendingEscDown;
+    if (plainEscTimer != null) { clearTimeout(plainEscTimer); plainEscTimer = null; }
+    pendingEscDown = null;
+    if (!down || down.defaultPrevented || hasPageOverlay()) return;
+    const payload = {
+      type: 'keydown', key: 'Escape', code: 'Escape', repeat: false,
+      metaKey: false, altKey: false, ctrlKey: false, shiftKey: false,
+    };
+    ipcRenderer.send('browser:navigation-key', payload);
+    if (withKeyUp) {
+      ipcRenderer.send('browser:navigation-key', { ...payload, type: 'keyup' });
+    } else {
+      plainEscArmed = true;
+    }
+  };
   for (const type of ['keydown', 'keyup']) window.addEventListener(type, e => {
     if (!e.isTrusted) return; // Sites cannot synthesize host navigation.
     if (e.isComposing || e.keyCode === 229) { clear(); return; }
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === 'Escape' || e.code === 'Escape')) {
+      if (type === 'keydown') {
+        clearPlainEsc();
+        if (!e.repeat && !editable(e) && !hasPageOverlay()) {
+          pendingEscDown = e;
+          // Flush on macrotask (after all site listeners including window bubble finish);
+          // if keyup arrives first (fast tap or throttled timer), keyup flushes directly
+          // while still seeing the final down.defaultPrevented from keydown dispatch.
+          plainEscTimer = setTimeout(() => flushPendingEsc(false), 0);
+        }
+        return;
+      }
+      if (pendingEscDown) {
+        flushPendingEsc(true);
+        return;
+      }
+      if (plainEscArmed) {
+        plainEscArmed = false;
+        ipcRenderer.send('browser:navigation-key', {
+          type: 'keyup', key: 'Escape', code: 'Escape', repeat: false,
+          metaKey: false, altKey: false, ctrlKey: false, shiftKey: false,
+        });
+        return;
+      }
+    }
     const chatScroll = mac && e.altKey && !e.metaKey && !e.ctrlKey &&
       ['ArrowUp', 'ArrowDown'].includes(e.key);
     const scrollRelease = held && type === 'keyup' && ['Alt', 'ArrowUp', 'ArrowDown'].includes(e.key);

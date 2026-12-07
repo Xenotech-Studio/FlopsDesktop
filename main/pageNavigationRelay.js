@@ -1,17 +1,109 @@
 const focusHosts = new WeakSet();
+const hostViews = new WeakMap();
+const hostActiveView = new WeakMap();
+const hostSavedFocus = new WeakMap();
+
+function registerManagedView(target, wc) {
+  let set = hostViews.get(target);
+  if (!set) {
+    set = new Set();
+    hostViews.set(target, set);
+  }
+  set.add(wc);
+  const onFocus = () => { hostActiveView.set(target, wc); };
+  wc.on?.('focus', onFocus);
+  wc.once?.('destroyed', () => {
+    wc.removeListener?.('focus', onFocus);
+    set.delete(wc);
+    if (hostActiveView.get(target) === wc) hostActiveView.delete(target);
+    if (hostSavedFocus.get(target) === wc) hostSavedFocus.delete(target);
+  });
+}
+
+function findFocusedManagedView(target) {
+  const set = hostViews.get(target);
+  if (set) {
+    for (const wc of set) {
+      try {
+        if (!wc.isDestroyed?.() && wc.isFocused?.()) return wc;
+      } catch {}
+    }
+  }
+  const active = hostActiveView.get(target);
+  if (active && !active.isDestroyed?.() && !target.isFocused?.()) {
+    return active;
+  }
+  try {
+    const { BrowserWindow } = require('electron');
+    const win = BrowserWindow?.fromWebContents?.(target);
+    for (const child of win?.contentView?.children || []) {
+      const wc = child?.webContents;
+      if (wc && wc !== target && !wc.isDestroyed?.() && wc.isFocused?.()) return wc;
+    }
+  } catch {}
+  return null;
+}
+
+function canRestoreManagedView(target, wc) {
+  if (!wc || wc.isDestroyed?.()) return false;
+  try {
+    const { BrowserWindow } = require('electron');
+    const win = BrowserWindow?.fromWebContents?.(target);
+    if (win && !win.isDestroyed?.()) {
+      const children = win.contentView?.children || [];
+      const match = children.find((v) => v?.webContents === wc);
+      if (match) {
+        if (typeof match.getVisible === 'function' && !match.getVisible()) return false;
+        const b = typeof match.getBounds === 'function' ? match.getBounds() : null;
+        if (b && (b.width <= 0 || b.height <= 0 || b.x <= -5000 || b.y <= -5000)) return false;
+      }
+    }
+  } catch {}
+  return true;
+}
+
 function installComposerFocus(host) {
   const target = host();
   if (!target?.ipc || focusHosts.has(target)) return;
   focusHosts.add(target);
+  target.on?.('focus', () => { hostActiveView.delete(target); });
   // Only the app shell can reclaim its own native view; pages have no capability.
   target.ipc.on('browser:focus-chat-composer', event => {
     if (event.sender === target && !target.isDestroyed() && !target.isFocused()) target.focus();
+  });
+  target.ipc.handle?.('browser:sidebar-focus', (event, action) => {
+    if (event.sender !== target || target.isDestroyed()) return { ok: false, restored: false, reclaimedFromWebView: false };
+    if (action === 'claim') {
+      const focusedWc = findFocusedManagedView(target);
+      if (focusedWc) hostSavedFocus.set(target, focusedWc);
+      else hostSavedFocus.delete(target);
+      if (focusedWc || !target.isFocused()) target.focus();
+      return { ok: true, reclaimedFromWebView: !!focusedWc };
+    }
+    if (action === 'restore') {
+      const saved = hostSavedFocus.get(target);
+      hostSavedFocus.delete(target);
+      if (saved && canRestoreManagedView(target, saved)) {
+        try {
+          saved.focus();
+          return { ok: true, restored: true };
+        } catch {}
+      }
+      return { ok: true, restored: false };
+    }
+    if (action === 'clear') {
+      hostSavedFocus.delete(target);
+      return { ok: true, restored: false };
+    }
+    return { ok: false, restored: false };
   });
 }
 
 // Bound to each managed page, never to arbitrary renderer IPC. No page-world API.
 function installPageNavigationRelay(wc, host) {
   installComposerFocus(host);
+  const initialHost = host();
+  if (initialHost) registerManagedView(initialHost, wc);
   let held = false;
   const send = data => {
     const target = host();
@@ -24,10 +116,12 @@ function installPageNavigationRelay(wc, host) {
     const modifier = ['Meta', 'Alt', 'Control', 'Shift'].includes(key);
     // Shape allowlist only. Modifier semantics live in navModifiers and its
     // isolated-preload mirror, not a third navigation implementation here.
+    const allowedEscape = (code === 'Escape' || key === 'Escape') &&
+      !data.ctrlKey && !data.altKey && !data.shiftKey;
     if (!modifier && !(/^(?:Digit|Numpad)[1-9]$/.test(code) || /^[1-9]$/.test(key) ||
       code === 'Backquote' || code === 'Comma' || code === 'Period' ||
       (data.metaKey && data.shiftKey && (code === 'Equal' || code === 'Minus')) ||
-      ((code === 'KeyD' || code === 'Escape' || key === 'Escape') && data.metaKey) ||
+      (code === 'KeyD' && data.metaKey) || allowedEscape ||
       ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(key))) return;
     held = !!(data.metaKey || data.altKey);
     send({ type: data.type, key, code, repeat: !!data.repeat,
@@ -66,16 +160,71 @@ function captureFrameNavigation(mac) {
   // Mirror of src/utils/navModifiers.js. Keep modifier/digit rules in sync.
   let held = false;
   let commandBackquoteHeld = false;
+  let plainEscArmed = false;
+  let pendingEscDown = null;
+  let plainEscTimer = null;
+  const clearPlainEsc = () => {
+    if (plainEscTimer != null) { clearTimeout(plainEscTimer); plainEscTimer = null; }
+    plainEscArmed = false;
+    pendingEscDown = null;
+  };
   const clear = () => {
     if (held) send('navigation', { type: 'keyup', key: 'Meta' });
     held = false;
     commandBackquoteHeld = false;
+    clearPlainEsc();
+  };
+  const hasPageOverlay = () => {
+    if (document.fullscreenElement || document.webkitFullscreenElement) return true;
+    try {
+      const els = document.querySelectorAll('dialog[open], [aria-modal="true"]:not([aria-hidden="true"]), [popover]:popover-open');
+      for (const el of els) if (el.getClientRects?.().length) return true;
+    } catch {}
+    return false;
   };
   const editable = e => document.designMode === 'on' || e.composedPath().some(node =>
     node?.isContentEditable || /^(INPUT|TEXTAREA|SELECT|IFRAME|WEBVIEW)$/.test(node?.tagName || ''));
+  const flushPendingEsc = (withKeyUp) => {
+    const down = pendingEscDown;
+    if (plainEscTimer != null) { clearTimeout(plainEscTimer); plainEscTimer = null; }
+    pendingEscDown = null;
+    if (!down || down.defaultPrevented || hasPageOverlay()) return;
+    const payload = {
+      type: 'keydown', key: 'Escape', code: 'Escape', repeat: false,
+      metaKey: false, altKey: false, ctrlKey: false, shiftKey: false,
+    };
+    send('navigation', payload);
+    if (withKeyUp) {
+      send('navigation', { ...payload, type: 'keyup' });
+    } else {
+      plainEscArmed = true;
+    }
+  };
   for (const type of ['keydown', 'keyup']) window.addEventListener(type, e => {
     if (!e.isTrusted) return; // Sites cannot synthesize host navigation.
     if (e.isComposing || e.keyCode === 229) { clear(); return; }
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === 'Escape' || e.code === 'Escape')) {
+      if (type === 'keydown') {
+        clearPlainEsc();
+        if (!e.repeat && !editable(e) && !hasPageOverlay()) {
+          pendingEscDown = e;
+          plainEscTimer = setTimeout(() => flushPendingEsc(false), 0);
+        }
+        return;
+      }
+      if (pendingEscDown) {
+        flushPendingEsc(true);
+        return;
+      }
+      if (plainEscArmed) {
+        plainEscArmed = false;
+        send('navigation', {
+          type: 'keyup', key: 'Escape', code: 'Escape', repeat: false,
+          metaKey: false, altKey: false, ctrlKey: false, shiftKey: false,
+        });
+        return;
+      }
+    }
     const chatScroll = mac && e.altKey && !e.metaKey && !e.ctrlKey &&
       ['ArrowUp', 'ArrowDown'].includes(e.key);
     const scrollRelease = held && type === 'keyup' && ['Alt', 'ArrowUp', 'ArrowDown'].includes(e.key);
@@ -137,4 +286,11 @@ async function installFrameNavigation(send, mac) {
     filter: [{ type: 'iframe', exclude: false }, { exclude: true }] });
   return script;
 }
-module.exports = { installPageNavigationRelay, installFrameNavigation, frameNavigationScript, NAVIGATION_WORLD, NAVIGATION_BINDING };
+module.exports = {
+  installComposerFocus,
+  installPageNavigationRelay,
+  installFrameNavigation,
+  frameNavigationScript,
+  NAVIGATION_WORLD,
+  NAVIGATION_BINDING,
+};
