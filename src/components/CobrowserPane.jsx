@@ -1,4 +1,3 @@
-import WorkspaceLoading from "./WorkspaceLoading.jsx";
 import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import { ZOOM_LADDER, ZOOM_DEFAULT, nextZoom, normalizeZoom } from "../lib/cobrowserZoom.mjs";
 import ExternalReferenceCard from "./ExternalReferenceCard";
@@ -4624,8 +4623,6 @@ function OrdinaryCobrowserPane({
             ) : hasNavigationStatus(activeTab?.navigation) ? null : relayError && relayConnected ? (
               <div className="cobrowser-remote-empty" role="status"><p>网站状态可达，但画面暂时不可用</p>
                 <p className="cobrowser-remote-empty-hint">投屏暂时无法提供画面，正在重试。这不等于网站加载失败。</p></div>
-            ) : !relayConnected && !relayError && !relaySlow ? (
-              <WorkspaceLoading variant="browser" label={`正在连接「${crossDeviceName}」的浏览器`} />
             ) : !relayConnected ? (
               <div className="cobrowser-remote-empty">
                 <RotateCw size={22} strokeWidth={1.5} className="cobrowser-connecting-spin" aria-hidden />
@@ -4677,9 +4674,6 @@ function OrdinaryCobrowserPane({
               <div className="cobrowser-remote-empty" data-native-viewport-surface="empty" role="status">
                 <p>无法读取此对话的标签页</p>
               </div>
-            ) : tabs.length === 0 && sharedTabs.length === 0 && canFetchSharedTabs &&
-                sharedTabsFetchedFor !== conversationId && !cmdError ? (
-              <WorkspaceLoading variant="browser" label="正在读取此对话的标签页" />
             ) : tabs.length === 0 && sharedTabsFetchedFor === conversationId && sharedTabs.length === 0 ? (
               <div className="cobrowser-remote-empty" data-native-viewport-surface="empty">
                 <Globe size={22} strokeWidth={1.5} aria-hidden />

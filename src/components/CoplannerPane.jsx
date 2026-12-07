@@ -1,4 +1,3 @@
-import WorkspaceLoading from "./WorkspaceLoading.jsx";
 import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -476,7 +475,9 @@ function CoplannerProjectPicker({ projects, loading, error, onSelectProject }) {
             {error}
           </p>
         ) : loading && !sorted.length ? (
-          <WorkspaceLoading variant="projects" label="正在加载项目" />
+          <p className="coplanner-picker__empty" aria-live="polite">
+            正在加载项目…
+          </p>
         ) : sorted.length === 0 ? (
           <p className="coplanner-picker__empty">暂无项目。</p>
         ) : (

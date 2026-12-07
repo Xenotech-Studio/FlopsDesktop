@@ -1,4 +1,3 @@
-import WorkspaceLoading from "./WorkspaceLoading.jsx";
 import { LocateFixed } from 'lucide-react';
 import { createdTaskFields } from '../flowtask-core/utils/createdTaskFields.js';
 /**
@@ -574,7 +573,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         <div className="ftc-root projects-tab-graph-root">
             <div
                 className="projects-tab-graph-canvas"
-                style={{ opacity: tasksLoading && !(isBottomLayout && graphBootstrap === 'loading') ? 0.4 : 1, position: 'relative' }}
+                style={{ opacity: tasksLoading ? 0.4 : 1, position: 'relative' }}
             >
                 <ViewportStoreProvider value={desktopViewportStore}>
                     <ReactFlowProvider>
@@ -615,11 +614,21 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                         />
                     </ReactFlowProvider>
                 </ViewportStoreProvider>
-                {isBottomLayout && graphBootstrap === 'loading' ? (
-                    <WorkspaceLoading variant="graph" label="正在加载项目画布" />
-                ) : null}
                 {isBottomLayout && graphBootstrap === 'error' ? (
-                    <div className="workspace-loading-error" role="alert">无法加载项目任务</div>
+                    <div
+                        className="coplanner-graph-load-error"
+                        role="alert"
+                        style={{
+                            position: 'absolute',
+                            inset: '48px 12px auto',
+                            textAlign: 'center',
+                            color: 'var(--color-text-secondary, #666)',
+                            fontSize: 13,
+                            pointerEvents: 'none',
+                        }}
+                    >
+                        无法加载项目任务
+                    </div>
                 ) : null}
             </div>
             {visibleRemoteCollabSessions.length > 0 ? (
