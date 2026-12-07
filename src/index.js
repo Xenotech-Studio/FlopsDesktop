@@ -53,6 +53,13 @@ import { initComposerRendering } from "./lib/composerRendering.js";
 import { decryptConvListTitles } from "./lib/convTitleDecrypt.js";
 import { createRuntimeInfoStore } from "./lib/runtimeInfoStore.js";
 import { cobrowserProxyAuthPayload } from "./lib/cobrowserProxyAuthSync.mjs";
+import {
+  applyInboxSnapshotToHold,
+  applyInboxUnreadToHold,
+  clearHold,
+  setHold,
+  shouldAutoClearActiveUnread,
+} from "./lib/manualUnreadHold.mjs";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
 installClientCompat();
@@ -293,6 +300,11 @@ function App() {
     publish: setPanelStreamingById,
   });
   const [panelUnreadById, setPanelUnreadById] = useState({});
+  /** 手动标未读保护表：当前正打开会话被手动标未读（含跨端 manual 推送）时暂缓自动已读，
+   *  切离/重点/起新 run/收到 unread=false 时释放。 */
+  const [manualUnreadHoldById, setManualUnreadHoldById] = useState({});
+  const manualUnreadHoldRef = useRef({});
+  const prevActiveConvForUnreadRef = useRef("");
   /** 各会话「运行中的后台任务」集合：{ [cid]: { [taskId]: taskMeta } }。数据源为 inbox 的 task_status
    *  推送（启动 SADD / 结束 SREM），inbox_snapshot.tasks 种子（带具体 task_id）。tab ⏳ 用它判「agent
    *  未跑但后台任务在跑」。taskMeta 保留 task_status 已给的描述、设备和首次见到的开始时间，供 tab
@@ -544,6 +556,37 @@ function App() {
       return rest;
     });
   }, []);
+
+  const releaseManualUnreadHold = useCallback((id) => {
+    const key = String(id || "").trim();
+    if (!key) return;
+    manualUnreadHoldRef.current = clearHold(manualUnreadHoldRef.current, key);
+    setManualUnreadHoldById((prev) => clearHold(prev, key));
+  }, []);
+
+  const markConversationUnread = useCallback(async (id) => {
+    const key = String(id || "").trim();
+    if (!key) return;
+    if (!coreApi || typeof coreApi.setConversationUnread !== "function") {
+      setError("当前版本暂不支持手动标为未读");
+      return;
+    }
+    const isActive = key === String(conversationIdRef.current || "").trim();
+    if (isActive) {
+      manualUnreadHoldRef.current = setHold(manualUnreadHoldRef.current, key);
+      setManualUnreadHoldById((prev) => setHold(prev, key));
+    }
+    setPanelUnreadById((prev) => (prev[key] === true ? prev : { ...prev, [key]: true }));
+    try {
+      await coreApi.setConversationUnread({ conversationId: key, unread: true });
+    } catch (e) {
+      if (isActive) {
+        releaseManualUnreadHold(key);
+      }
+      clearPanelUnread(key);
+      setError(e?.message || "标为未读失败，请重试");
+    }
+  }, [coreApi, clearPanelUnread, releaseManualUnreadHold]);
 
   const fallbackModelName = useMemo(() => {
     const candidates = [
@@ -1298,9 +1341,28 @@ function App() {
           void runStateRef.current.inbox(ev);
         }
         if (ev.unread && typeof ev.unread === "object") {
-          setPanelUnreadById(
-            Object.fromEntries(Object.entries(ev.unread).filter(([, v]) => v === true)),
+          const nextUnread = Object.fromEntries(Object.entries(ev.unread).filter(([, v]) => v === true));
+          const nextManualUnread =
+            ev.manual_unread && typeof ev.manual_unread === "object"
+              ? Object.fromEntries(Object.entries(ev.manual_unread).filter(([, v]) => v === true))
+              : null;
+          manualUnreadHoldRef.current = applyInboxSnapshotToHold(
+            manualUnreadHoldRef.current,
+            nextUnread,
+            nextManualUnread,
+            conversationIdRef.current,
+            chatVisibleRef.current,
           );
+          setManualUnreadHoldById((prev) =>
+            applyInboxSnapshotToHold(
+              prev,
+              nextUnread,
+              nextManualUnread,
+              conversationIdRef.current,
+              chatVisibleRef.current,
+            ),
+          );
+          setPanelUnreadById(nextUnread);
         }
         setPanelRunningTasksById(prev => reduceInboxBackgroundTasks(prev, ev));
       } else if (ev.type === "cloud_background") {
@@ -1363,6 +1425,9 @@ function App() {
       } else if (ev.type === "conversation_run" && ev.conversation_id != null) {
         const id = String(ev.conversation_id).trim();
         if (!id) return;
+        if (ev.running) {
+          releaseManualUnreadHold(id);
+        }
         try {
           // run_id 透传给面板：让挂起恢复能精确区分「已 parked 在等用户态的那个 run」与「别端真正新起的 run」，
           // 只对前者退避（不重订阅），避免 boot→subscribe→再挂起→inbox 死循环。
@@ -1464,6 +1529,15 @@ function App() {
       } else if (ev.type === "conversation_unread" && ev.conversation_id != null) {
         const id = String(ev.conversation_id).trim();
         if (id) {
+          manualUnreadHoldRef.current = applyInboxUnreadToHold(
+            manualUnreadHoldRef.current,
+            ev,
+            conversationIdRef.current,
+            chatVisibleRef.current,
+          );
+          setManualUnreadHoldById((prev) =>
+            applyInboxUnreadToHold(prev, ev, conversationIdRef.current, chatVisibleRef.current),
+          );
           setPanelUnreadById((prev) => {
             if (ev.unread) {
               if (prev[id] === true) return prev;
@@ -1513,25 +1587,53 @@ function App() {
     };
   }, [session, coreApi]);
 
-  // 「当前打开的会话即已读」统一收口：只要某会话成为活动会话、或它在活动期间收到未读（本端刚跑完，
-  // 或别端跑完而我正打开着它），就地灭点并通知服务端清 chat_v2_unread + 广播 unread=False（对齐 Web 单
-  // 未读标志语义，别端 / 侧栏的同一绿点一起灭）。panel 的 boot/hydrate/follow 加载已全部 markRead:false
-  // 不再代清未读，故未读的清除统一靠这里（活动会话）+ selectConversation（点 tab 的即时本地灭点）。
-  // 观察端的后台 tab（id !== conversationId）不命中，绿点照常保留，修掉「亮一下就灭」。
+  const chatVisible = activeTab === "chat" && !selectedProject && !docsOpen;
+  const chatVisibleRef = useRef(chatVisible);
+  chatVisibleRef.current = chatVisible;
+  const prevChatVisibleForUnreadRef = useRef(chatVisible);
+
+  // 切离曾被手动标未读的活跃会话（换 tab 或离开聊天页去文档/项目/设置）时释放保护态，
+  // 确保用户下一次切回该会话或返回聊天页时恢复正常自动已读。
+  useEffect(() => {
+    const cur = String(conversationId || "").trim();
+    const prev = prevActiveConvForUnreadRef.current;
+    prevActiveConvForUnreadRef.current = cur;
+    if (prev && prev !== cur && manualUnreadHoldRef.current[prev]) {
+      releaseManualUnreadHold(prev);
+    }
+  }, [conversationId, releaseManualUnreadHold]);
+
+  useEffect(() => {
+    const wasVisible = prevChatVisibleForUnreadRef.current;
+    prevChatVisibleForUnreadRef.current = chatVisible;
+    if (wasVisible && !chatVisible) {
+      const cur = String(conversationIdRef.current || "").trim();
+      if (cur && manualUnreadHoldRef.current[cur]) {
+        releaseManualUnreadHold(cur);
+      }
+    }
+  }, [chatVisible, releaseManualUnreadHold]);
+
+  // 「当前打开的会话即已读」统一收口：只要某会话在聊天页可见时成为活动会话、或它在可见期间收到未读
+  // （本端刚跑完，或别端跑完而我正看着它），就地灭点并通知服务端清 chat_v2_unread + 广播 unread=False
+  // （对齐 Web 单未读标志语义，别端 / 侧栏的同一绿点一起灭）。非聊天页（设置/文档/项目工作区）不触发，
+  // 避免用户没在看对话却把未读（尤其跨端手动未读）悄悄洗掉。
+  // 例外：manualUnreadHoldById[id] 为真表示刚在当前会话手动标了未读，暂缓自动清直至用户切离或重新点击。
   useEffect(() => {
     const id = String(conversationId || "").trim();
-    if (!id || !panelUnreadById[id]) return;
+    if (!shouldAutoClearActiveUnread(id, panelUnreadById, manualUnreadHoldById, chatVisible)) return;
     clearPanelUnread(id);
     if (coreApi && typeof coreApi.getConversation === "function") {
       void Promise.resolve(coreApi.getConversation(id, { messagesLimit: 1 })).catch(() => {});
     }
-  }, [conversationId, panelUnreadById, coreApi, clearPanelUnread]);
+  }, [conversationId, panelUnreadById, manualUnreadHoldById, chatVisible, coreApi, clearPanelUnread]);
 
   const selectConversation = useCallback((id) => {
     if (!id) return;
     setHistoryDropdownOpen(false);
     setConversationId(id);
-    // 本地立即灭点。
+    // 显式点击 tab（含再次点击当前手动标未读的 tab）：释放保护并本地立即灭点。
+    releaseManualUnreadHold(id);
     clearPanelUnread(id);
     // 真正「打开会话」才清服务端 chat_v2_unread（panel 的 boot/done 加载都改走 markRead:false 不再清，
     // 否则后台对齐会把别端刚点亮的绿点误灭）。仅当该会话确有未读时发一次轻量 GET（默认 markRead=true →
@@ -1539,7 +1641,7 @@ function App() {
     if (panelUnreadById?.[id] && coreApi && typeof coreApi.getConversation === "function") {
       void Promise.resolve(coreApi.getConversation(id, { messagesLimit: 1 })).catch(() => {});
     }
-  }, [coreApi, panelUnreadById, clearPanelUnread]);
+  }, [coreApi, panelUnreadById, clearPanelUnread, releaseManualUnreadHold]);
 
   /** 从历史或外部打开：保证在已打开列表中并选中（各 Panel 自行 getConversation）。
    *  已打开 → 只选中、不移动位置；未打开 → 插到**当前活跃对话的右边**（而非最左），
@@ -1618,6 +1720,7 @@ function App() {
 
   const closeConversationTab = useCallback((id) => {
     if (!id) return;
+    releaseManualUnreadHold(id);
     const prevList = conversationListRef.current;
     const currentIdx = prevList.findIndex((c) => c.id === id);
     const nextList = prevList.filter((c) => c.id !== id);
@@ -1640,7 +1743,7 @@ function App() {
       }
       return "";
     });
-  }, []);
+  }, [releaseManualUnreadHold]);
 
   /**
    * B1：欢迎面板首条消息发出后 server 回了 cid，由欢迎面板（panelId="" 模式）通过 onConversationCreated 上拋。
@@ -3089,8 +3192,10 @@ function App() {
               updateConversationMeta={updateConversationMeta}
               panelStreamingById={panelStreamingById}
               panelUnreadById={panelUnreadById}
+              manualUnreadHoldById={manualUnreadHoldById}
               panelRunningTasksById={panelRunningTasksById}
               clearPanelUnread={clearPanelUnread}
+              onMarkConversationUnread={markConversationUnread}
               onPanelStreamingChange={onPanelStreamingChange}
               onPanelError={setError}
               showTokenUsageInChat={showTokenUsageInChat}

@@ -438,6 +438,25 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def set_conversation_unread(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        unread: bool,
+    ) -> Dict[str, Any]:
+        """显式设置会话未读状态：POST /api/conversations/{id}/unread。"""
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{urllib.parse.quote(conversation_id, safe='')}/unread",
+            token=access_token,
+            payload={"unread": bool(unread)},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def compact_conversation(
         self,
         *,

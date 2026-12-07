@@ -413,6 +413,15 @@ def build_handler(
                     else:
                         _json_response(self, 400, {"ok": False, "error": "conversation id required"})
                     return
+                if path.startswith("/core/chat/conversations/") and path.endswith("/unread"):
+                    conv_id = urllib.parse.unquote(path[: -len("/unread")].rsplit("/", 1)[-1])
+                    if conv_id:
+                        merged = dict(payload) if isinstance(payload, dict) else {}
+                        merged["conversation_id"] = conv_id
+                        _json_response(self, 200, service.set_conversation_unread(merged))
+                    else:
+                        _json_response(self, 400, {"ok": False, "error": "conversation id required"})
+                    return
                 if path.startswith("/core/chat/conversations/") and path.endswith("/compact"):
                     conv_id = urllib.parse.unquote(path[: -len("/compact")].rsplit("/", 1)[-1])
                     if conv_id:

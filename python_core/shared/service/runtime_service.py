@@ -2827,6 +2827,24 @@ class RuntimeService:
         )
         return {"ok": True, **(result if isinstance(result, dict) else {})}
 
+    def set_conversation_unread(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """显式设置会话未读标记：POST /api/conversations/{id}/unread。"""
+        session = self._load_session_or_raise()
+        cid = str(payload.get("conversation_id") or "").strip()
+        if not cid:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        unread = payload.get("unread")
+        if not isinstance(unread, bool):
+            raise RuntimeErrorResponse(400, "unread must be boolean")
+        result = self.client_remote.set_conversation_unread(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=cid,
+            unread=unread,
+        )
+        return {"ok": True, **(result if isinstance(result, dict) else {})}
+
     def compact_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """手动立即触发当前对话上下文压缩：POST /api/conversations/{id}/compact。
         加密密钥由 Core 现场解包后用 transport.pub 包装，不向 renderer 暴露 K_conv/K_agent。

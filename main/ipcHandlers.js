@@ -656,6 +656,15 @@ function registerIpcHandlers(opts) {
       { method: "POST", body: JSON.stringify({ title }) },
     );
   });
+  ipcMain.handle("core:chat:setConversationUnread", async (_event, payload) => {
+    const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();
+    if (!cid) throw new Error("conversation_id is required");
+    if (typeof payload?.unread !== "boolean") throw new Error("unread must be boolean");
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/unread`,
+      { method: "POST", body: JSON.stringify({ unread: payload.unread }) },
+    );
+  });
   ipcMain.handle("core:chat:compactConversation", async (_event, payload) => {
     const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();
     if (!cid) throw new Error("conversation_id is required");

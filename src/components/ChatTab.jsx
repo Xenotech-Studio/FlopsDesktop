@@ -4,7 +4,8 @@ import { canonical, createSidebarShortcutController, formatBinding, isMac } from
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Trash2, Volume2 } from "lucide-react";
+import { Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Trash2, Volume2, Mail } from "lucide-react";
+import { shouldShowTabUnread } from "../lib/manualUnreadHold.mjs";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
@@ -73,8 +74,10 @@ export default function ChatTab({
   onPanelError,
   panelStreamingById,
   panelUnreadById,
+  manualUnreadHoldById,
   panelRunningTasksById,
   clearPanelUnread,
+  onMarkConversationUnread,
   onPanelStreamingChange,
   showTokenUsageInChat,
   usageCurrencyDisplay,
@@ -1083,13 +1086,16 @@ export default function ChatTab({
               const tabHasTasks =
                 !tabStreaming &&
                 Object.keys(panelRunningTasksById?.[c.id] || {}).length > 0;
-              // 正在查看的 tab 永不显示未读绿点（你看着的会话即已读）；服务端清未读由 index.js 的活动会话
-              // 守卫 effect / selectConversation 异步完成，这里先把视觉收口，避免清除往返期间的瞬时闪点。
-              const tabUnread =
-                !tabStreaming &&
-                !tabHasTasks &&
-                c.id !== conversationId &&
-                Boolean(panelUnreadById?.[c.id]);
+              // 正在查看的 tab 通常不显示未读绿勾，除非刚被手动标为未读（manualUnreadHoldById[c.id] 为真）；
+              // 服务端清未读由 index.js 的活动会话守卫 effect / selectConversation 异步完成。
+              const tabUnread = shouldShowTabUnread({
+                tabId: c.id,
+                activeConversationId: conversationId,
+                tabStreaming,
+                tabHasTasks,
+                unreadById: panelUnreadById,
+                holdById: manualUnreadHoldById,
+              });
               const tabCollapsed = Boolean(c.collapsed);
               const tabAudible = audibleConversations.has(String(c.id));
               const tabStatusLabel = tabStreaming
@@ -1252,6 +1258,23 @@ export default function ChatTab({
               在浏览器打开
             </button>
             <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
+            {onMarkConversationUnread &&
+            !panelUnreadById?.[tabContextMenu.id] &&
+            !panelStreamingById?.[tabContextMenu.id] ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const id = tabContextMenu.id;
+                  setTabContextMenu(null);
+                  void onMarkConversationUnread(id);
+                }}
+              >
+                <Mail className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                标为未读
+              </button>
+            ) : null}
             <button
               type="button"
               role="menuitem"
