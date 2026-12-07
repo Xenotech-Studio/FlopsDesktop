@@ -1,27 +1,32 @@
 # Cobrowser Web API：`window.flops`
 
-> 给**网页开发者 / 适配 agent** 看的对外规范：在 Flops 内建浏览器（Cobrowser）里打开的网页，如何请求宿主
-> 「在 Cocoder 里打开一个本地文件或文件夹」。读完本文即可开发，不需要了解 Flops 内部实现。
-> 实现以 `main/browserView.js`（注入脚本 `WEB_API_JS` / 处理器 `onShowDocumentRequest`）、
-> `src/components/CobrowserPane.jsx`（确认卡）为准；本文与实现同步维护。
+> 给**网页开发者**的对外规范：在 Flops 内建浏览器（CoBrowser）顶层页面中，网页可通过冻结对象 `window.flops` 调用宿主提供的三类能力：
 >
-> **English TL;DR** — Pages rendered inside the Flops built-in browser get a frozen `window.flops` object
-> (top frame only). `window.flops.showDocument({ uri | path, deviceId?, selection? })` asks the host to open that
-> local file/folder in the Cocoder workspace pane and resolves to `{ success, reason?, kind? }`. Shape mirrors LSP
-> `window/showDocument`. The user is asked to confirm (unless they granted the site permanently); the path must
-> lie inside a workspace root the user has opened in Cocoder. **Sites without a permanent grant receive every
-> negative result as `reason: "declined"`, delayed to ≥ 1.5 s** — error codes cannot be used to probe the local
-> filesystem. Details below (Chinese).
+> - [`showDocument`](/docs/build/cobrowser-web-api/show-document)：请求在 Cocoder 中打开本地文件或文件夹。
+> - [`insertReference`](/docs/build/cobrowser-web-api/insert-reference)：把网页资源作为引用插入当前对话草稿。
+> - [`waitForTask`](/docs/build/cobrowser-web-api/wait-for-task)（及 `heartbeatTask` / `finishTask` / `siteWaitControl`）：让 Flops 等待网页或网站后端的异步任务完成并回报对话。
+>
+> 读完本组文档即可接入，无需了解 Flops 内部实现；当前没有单独的官方 npm / PyPI SDK 包需要安装。
+>
+> **English TL;DR** — Top-level HTTP(S) HTML pages rendered inside Flops CoBrowser receive a frozen `window.flops`
+> object exposing `showDocument`, `insertReference`, and `waitForTask` (plus `heartbeatTask`, `finishTask`, and
+> `siteWaitControl`). All capabilities require explicit user consent; `waitForTask` always prompts per request and
+> supports both frontend heartbeats and offline-capable backend completion (including RFC 9180 HPKE-sealed dynamic
+> notifications for encrypted conversations and bound encrypted Agents). Details below (Chinese).
 
 ---
 
 ## 1. 一句话定位
 
-网页里放一个「在 IDE 中打开」的按钮：用户点了，Flops 切到左栏的 **Cocoder**（代码工作区），打开对应文件并定位到行，
-或者在目录树里定位并展开对应文件夹。典型场景：本地 dev server 渲染出的调试页 / 文档站 / 构建报告，想让用户一键跳回源码。
+当用户通过 Flops 内建浏览器（CoBrowser）访问你的网页时，你可以按需接入 `window.flops` 能力：
 
-形状对标 LSP 的 [`window/showDocument`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#window_showDocument)：
-`{ uri, selection }` → `{ success }`，多一个可选的 `deviceId`（Flops 是跨设备系统，见第 6 节）和一个 `reason`。
+| 能力 | 典型场景 | 详细规范 |
+| --- | --- | --- |
+| `showDocument` | 调试页、文档站或构建报告里放「在 IDE 中打开」按钮，在 Cocoder 打开对应文件并定位行号 | [API：跳转到本地文件](/docs/build/cobrowser-web-api/show-document) |
+| `insertReference` | 把网页里的对象（工单、节点、文档等）作为结构化引用插入当前对话草稿，供用户确认后发送 | [API：引用内容到对话](/docs/build/cobrowser-web-api/insert-reference) |
+| `waitForTask` | 让 Flops 持续等待网站前/后端耗时任务完成，支持自定义登记/完成文案与受保护会话端到端加密回执 | [API：等待网站任务](/docs/build/cobrowser-web-api/wait-for-task) |
+
+本文先说明 `window.flops` 的通用注入条件、能力检测与 `showDocument` 基础规范，并在文末汇总 `insertReference` 与 `waitForTask` 的接入入口。
 
 ---
 
@@ -29,16 +34,23 @@
 
 `window.flops` **只在下列条件同时满足时存在**：
 
-- 页面在 Flops 内建浏览器（Cobrowser）里打开——普通 Chrome / Safari 里没有这个对象；
+- 页面在 Flops 内建浏览器（CoBrowser）里打开——普通 Chrome / Safari 里没有这个对象；
 - 是**顶层 frame**——`<iframe>` 里 `window.flops` 恒为 `undefined`（明确不支持子 frame 发起）；
 - 页面是普通 HTML 文档——PDF 查看器、浏览器错误页等特殊文档里可能不存在。
 
 ```js
-const canShowDocument = typeof window.flops?.showDocument === "function";
+const flopsApi = window.flops;
+const canShowDocument = typeof flopsApi?.showDocument === "function";
+const canInsertReference = typeof flopsApi?.insertReference === "function";
+const canWaitForTask = typeof flopsApi?.waitForTask === "function";
 ```
 
-对象是冻结的：`window.flops = Object.freeze({ version: 1, showDocument, insertReference, waitForTask })`。`version` 目前为 `1`，
-以后有不兼容变更时递增；新增字段/新方法不会递增。
+对象是冻结的，当前暴露以下公开属性与方法：
+
+- 版本与扩展能力标记：`version`（当前为 `1`，不兼容变更时递增；新增方法或扩展标记不递增）、`waitNotificationVersion`（`1`）、`waitEncryptedNotificationVersion`（`1`）、`waitBackendSealedNotificationVersion`（`1`）。
+- 方法：`showDocument`、`insertReference`、`waitForTask`、`heartbeatTask`、`finishTask`、`siteWaitControl`。
+
+接入任一能力前请**分别检测对应方法和能力标记**，不要只判断 `Boolean(window.flops)`。
 
 **普通页面脚本避免顶层声明 `const flops` / `let flops`**：注入的 `window.flops` 属性不可配置，
 普通 `<script>` 的同名全局词法声明会触发 `SyntaxError: Identifier 'flops' has already been declared`，
@@ -264,18 +276,21 @@ Flops 里的一个本地资源 = **设备 id + 机内路径**。网页通常只�
 
 ---
 
-## 9. 版本
+## 9. 版本与能力演进
 
-| `window.flops.version` | 变更 |
-|---|---|
-| `1` | 首版：`showDocument`（本文） |
+| 能力标识 | 说明 |
+| --- | --- |
+| `window.flops.version === 1` | 基础对象，提供 `showDocument`、`insertReference`、`waitForTask` 等方法 |
+| `window.flops.waitNotificationVersion === 1` | `waitForTask` / `finishTask` 支持经用户授权的登记与完成自定义文案 |
+| `window.flops.waitEncryptedNotificationVersion === 1` | 受保护会话与绑定加密 Agent 的本机加密回执支持 |
+| `window.flops.waitBackendSealedNotificationVersion === 1` | 后端模式动态完成文案的 RFC 9180 HPKE 公钥密封与 `notificationSealPubkey` 防降级校验 |
 
 
-## insertReference：插入外部资源引用（v1，阶段 1）
+## insertReference：插入外部资源引用
 
-完整接口契约、精确 schema、错误码与跨端协调清单见 [insertReference v1](./insert-reference-v1.md)。
+完整接口契约、参数 schema 与错误码见 [API：引用内容到对话](/docs/build/cobrowser-web-api/insert-reference)。
 
-`requestId` 可省略，由主进程自动生成。普通 HTTP 页面可能没有 `crypto.randomUUID()`，
+`requestId` 可省略，由宿主自动生成。普通 HTTP 页面可能没有 `crypto.randomUUID()`，
 简单调用请直接省略该字段；需要用同一 ID 重试去重时，再显式提供符合接口契约的稳定 ID。
 
 ```js
@@ -288,14 +303,15 @@ if (typeof window.flops?.insertReference === 'function') {
 }
 ```
 
-网页传 provider + type，Flops 生成 `external:<provider>:<type>`，禁止传任意 kind/原始 FlowRef。
-仅同机 Cobrowser 顶层 HTTP/HTTPS 页面可用；独立 `insertReference` scope，历史 `*` 不覆盖。
-未授权来源显示确认卡；勾选“总是允许”保存当前显式 scope（`showDocument`、`insertReference`），不覆盖未来 API。已有 `insertReference` 授权的同来源不再弹卡，校验当前目标后直接插入 composer 草稿，**不发送消息、不自动读取**；撤销授权后恢复询问。
-`window.flops.version` 仍为 1；已解锁加密会话支持插入；缺钥、未解锁或 Core 未明确确认解锁时返回 `encrypted_unavailable`（保留旧错误码）。消息发送后，完整 refs 由接收对话的 `K_conv` 加密，网站无需加密。本地纯文本草稿的既有持久化不在此加密保证内。
-未知 provider 使用现有通用 FileText pill；访问/文档/图标声明可保存，但专用展示、点击与模型读取待跨端阶段 2。
+网页传 `provider` 与 `type`，Flops 规范化为外部引用类型，不接受任意内部类型。
+仅 CoBrowser 顶层 HTTP/HTTPS 页面可用，使用独立的 `insertReference` 授权范围；未授权来源显示确认卡，勾选「总是允许」只保存当前显式授权范围，不覆盖未来新增 API。
+已有 `insertReference` 授权的同来源不再弹卡，校验当前目标后直接插入对话输入框草稿，**不发送消息、不自动读取**；撤销授权后恢复询问。
+已解锁的加密会话支持插入；缺钥或未解锁时返回 `encrypted_unavailable`。消息发送后，完整引用随会话端到端加密保护，网站无需自行加密。
 
-## waitForTask：让 Flops 等待网站任务完成（v1）
+## waitForTask：让 Flops 等待网站任务完成
 
-`mode: "frontend"` 由原网页调用 `heartbeatTask` 和 `finishTask`，适用于网页仍能观察任务的场景。`mode: "backend"` 由网站后端凭认领码登记，即使关闭网页和 Desktop 也可续租并回报。
+- **`mode: "frontend"`**：由原网页调用 `heartbeatTask` 和 `finishTask`，适合网页打开期间即可持续观察任务的场景。
+- **`mode: "backend"`**：由网站后端凭一次性认领码兑换单次等待凭据，即使关闭网页、退出 Desktop 或 Core 离线仍可续租并回报完成；在受保护会话和绑定加密 Agent 中，站点后端可使用一次性 X25519 公钥按 RFC 9180 HPKE Base Mode 密封动态完成文案（`title`、`subtitle`、`agentText`、`url`），由客户端重连解锁后解封展示并唤醒 Agent。
+- 可配合 `client_finish: true` 与 `window.flops.siteWaitControl()` / `siteWaitControl(waitId)`，支持用户在当前对话内向站点请求提前结束。
 
-两种模式都需要用户逐次确认。结果回到点击时呈现标签页的对话。完整签名、后端协议与结果留存契约见 [waitForTask 接入指南](/docs/build/cobrowser-web-api/wait-for-task)。
+两种模式都需要用户**逐次确认**（常驻授权永不覆盖），结果回到确认时呈现标签页的对话。完整接口签名、后端协议、HPKE 公钥密封规范与可运行最小示例见 [API：等待网站任务](/docs/build/cobrowser-web-api/wait-for-task)。
