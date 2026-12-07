@@ -1,18 +1,21 @@
 import { useLayoutEffect, useRef } from "react";
-import { attachCtrlWheelTabPreview } from "../lib/ctrlWheelTabPreview.mjs";
+import { isMac } from "../shortcuts/core.mjs";
+import { attachCommandWheelTabPreview } from "../lib/commandWheelTabPreview.mjs";
 import "./trackpad-tab-swipe.css";
 
-export function useCtrlWheelTabPreview(active, { read, locate, commit }) {
+export function useCommandWheelTabPreview(active, { read, locate, commit }) {
   const latest = useRef({ read, locate, commit });
   useLayoutEffect(() => {
     latest.current = { read, locate, commit };
   }, [read, locate, commit]);
 
   useLayoutEffect(() => {
-    if (!active) return;
+    const mac = isMac();
+    if (!mac || !active) return;
     let highlighted = null;
-    return attachCtrlWheelTabPreview({
+    return attachCommandWheelTabPreview({
       view: window,
+      mac,
       read: () => latest.current.read(),
       commit: item => latest.current.commit(item),
       preview: item => {

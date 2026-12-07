@@ -14,7 +14,7 @@ import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import { conversationSwipeRegion } from "../lib/trackpadTabSwipe.mjs";
 import { useTrackpadTabSwipe } from "./useTrackpadTabSwipe.js";
-import { useCtrlWheelTabPreview } from "./useCtrlWheelTabPreview.js";
+import { useCommandWheelTabPreview } from "./useCommandWheelTabPreview.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
 import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
@@ -543,7 +543,7 @@ export default function ChatTab({
     const el = tabsWrapEl;
     if (!el) return undefined;
     const onWheel = (e) => {
-      if (e.ctrlKey) return; // 保留触控板双指缩放
+      if (e.ctrlKey || e.metaKey) return; // 保留触控板双指缩放与 macOS Command+滚轮预选对话
       if (el.scrollWidth <= el.clientWidth + 1) return; // 无横向溢出，放行
       // 横向主导（触控板横滑 / 支持横向的滚轮 / 系统已转成 deltaX 的 Shift+滚轮）交给浏览器原生横向滚动
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
@@ -944,7 +944,7 @@ export default function ChatTab({
     locate: locateConversationTab,
     commit: commitConversationTab,
   });
-  useCtrlWheelTabPreview(tabPreviewActive, {
+  useCommandWheelTabPreview(tabPreviewActive, {
     read: () => readConversationTabs(true),
     locate: locateConversationTab,
     commit: commitConversationTab,

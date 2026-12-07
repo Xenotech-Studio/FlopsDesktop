@@ -1,8 +1,10 @@
+import { isConversationNavModifier } from '../utils/navModifiers.js';
+
 const STEP_DISTANCE = 54;
 const LINE_PIXELS = 18;
 
-// Surfaces that own Ctrl+wheel zoom or must not switch conversation tabs underneath.
-export const CTRL_WHEEL_EXCLUDED = [
+// Surfaces that own Command+wheel zoom or must not switch conversation tabs underneath.
+export const COMMAND_WHEEL_EXCLUDED = [
   'iframe', 'webview', 'embed', 'object',
   '.cobrowser-viewport-wrap',
   '.paper-pdfjs-scroll',
@@ -12,8 +14,8 @@ export const CTRL_WHEEL_EXCLUDED = [
   '[inert]', '[aria-hidden="true"]', '[aria-modal="true"]', '[role="menu"]',
 ].join(',');
 
-export function allowsCtrlWheelTabPreview(target, root) {
-  return !!target && !!root?.contains?.(target) && !target.closest?.(CTRL_WHEEL_EXCLUDED);
+export function allowsCommandWheelTabPreview(target, root) {
+  return !!target && !!root?.contains?.(target) && !target.closest?.(COMMAND_WHEEL_EXCLUDED);
 }
 
 export function normalizeWheelStepDelta(event) {
@@ -24,19 +26,18 @@ export function normalizeWheelStepDelta(event) {
   const unit = event.deltaMode === 1 ? LINE_PIXELS : event.deltaMode === 2 ? STEP_DISTANCE : 1;
   const scaled = raw * unit;
   // Cap each single wheel event to one tab step so a discrete mouse notch
-  // (54/100/120px or 3 lines) advances exactly one conversation without skipping.
+  // (54/100/120px or 3 lines) advances one conversation without skipping.
   return Math.max(-STEP_DISTANCE, Math.min(STEP_DISTANCE, scaled));
 }
 
-// Physical Control key + mouse wheel or trackpad scroll continuously previews
-// conversation tabs (highlighting even when scrolling back to the active tab)
-// and confirms on Control release. Synthetic ctrlKey wheel events from trackpad
-// pinch-to-zoom have no preceding Control keydown and are ignored.
-export function attachCtrlWheelTabPreview({ view, read, preview, commit }) {
+// macOS-only: hold Command + mouse wheel or trackpad scroll to continuously
+// preview conversation tabs (same conversation layer as Command+1..9 and
+// Command+Arrows, highlighting even when returning to the active tab) and
+// confirm on Command release. Other platforms install nothing.
+export function attachCommandWheelTabPreview({ view, mac = false, read, preview, commit }) {
   const doc = view?.document;
-  if (!view || !doc) return () => {};
+  if (!mac || !view || !doc) return () => {};
 
-  let ctrlHeld = false;
   let session = null;
 
   function valid(current) {
@@ -48,42 +49,18 @@ export function attachCtrlWheelTabPreview({ view, read, preview, commit }) {
   }
 
   function cancel() {
-    if (session) {
-      if (session.candidate) preview(null);
-      session = null;
-    }
-  }
-
-  function resetAll() {
-    ctrlHeld = false;
-    cancel();
+    if (!session) return;
+    if (session.candidate) preview(null);
+    session = null;
   }
 
   function onKeyDown(event) {
-    if (event.key === 'Control') {
-      if (!event.metaKey && !event.altKey) {
-        ctrlHeld = true;
-      } else {
-        resetAll();
-      }
-      return;
-    }
-    if (!session) return;
-    if (event.key === 'Escape') {
-      event.preventDefault?.();
-      event.stopPropagation?.();
-      cancel();
-      return;
-    }
-    if (event.metaKey || event.altKey) {
-      cancel();
-    }
+    if (session && event.key !== 'Meta') cancel();
   }
 
   function onKeyUp(event) {
-    if (event.key !== 'Control') return;
-    ctrlHeld = false;
     if (!session) return;
+    if (event.key !== 'Meta' && event.metaKey) return;
     const { snapshot, candidate } = session;
     const shouldCommit = !!candidate && candidate.key !== snapshot.activeKey && valid(snapshot);
     cancel();
@@ -91,17 +68,11 @@ export function attachCtrlWheelTabPreview({ view, read, preview, commit }) {
   }
 
   function onWheel(event) {
-    if (!event.ctrlKey) {
-      if (ctrlHeld || session) resetAll();
-      return;
-    }
-    // Ignore trackpad pinch-to-zoom (synthetic ctrlKey without physical Control keydown)
-    // and multi-modifier chords.
-    if (!ctrlHeld || event.metaKey || event.altKey) {
+    if (!isConversationNavModifier(event, { isMac: true })) {
       cancel();
       return;
     }
-    // Yield to any local Ctrl+wheel zoom handler (PDF, Paper HTML, remote canvas, ReactFlow, modals).
+    // Yield to local Command+wheel zoom handlers (PDF, Paper HTML, remote canvas, modals).
     if (event.defaultPrevented) {
       cancel();
       return;
@@ -111,9 +82,9 @@ export function attachCtrlWheelTabPreview({ view, read, preview, commit }) {
       const snapshot = read();
       const startIndex = snapshot?.items?.findIndex(item => item.key === snapshot.activeKey) ?? -1;
       if (!snapshot || !(startIndex >= 0) || snapshot.items.length < 2 ||
-          !allowsCtrlWheelTabPreview(event.target, snapshot.root)) return;
+          !allowsCommandWheelTabPreview(event.target, snapshot.root)) return;
       session = { snapshot, index: startIndex, accum: 0, candidate: null };
-    } else if (!valid(session.snapshot) || !allowsCtrlWheelTabPreview(event.target, session.snapshot.root)) {
+    } else if (!valid(session.snapshot) || !allowsCommandWheelTabPreview(event.target, session.snapshot.root)) {
       cancel();
       return;
     }
@@ -150,17 +121,17 @@ export function attachCtrlWheelTabPreview({ view, read, preview, commit }) {
   view.addEventListener('keydown', onKeyDown, true);
   view.addEventListener('keyup', onKeyUp, true);
   view.addEventListener('wheel', onWheel, { capture: false, passive: false });
-  view.addEventListener('blur', resetAll);
-  doc.addEventListener('visibilitychange', resetAll);
+  view.addEventListener('blur', cancel);
+  doc.addEventListener('visibilitychange', cancel);
   doc.addEventListener('pointerdown', cancel, true);
 
   return () => {
     view.removeEventListener('keydown', onKeyDown, true);
     view.removeEventListener('keyup', onKeyUp, true);
     view.removeEventListener('wheel', onWheel, false);
-    view.removeEventListener('blur', resetAll);
-    doc.removeEventListener('visibilitychange', resetAll);
+    view.removeEventListener('blur', cancel);
+    doc.removeEventListener('visibilitychange', cancel);
     doc.removeEventListener('pointerdown', cancel, true);
-    resetAll();
+    cancel();
   };
 }

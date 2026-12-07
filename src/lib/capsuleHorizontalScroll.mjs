@@ -53,7 +53,7 @@ export function attachCapsuleHorizontalScroll(row, itemSelector) {
   row.addEventListener("scroll", scheduleOverflow, { passive: true });
 
   const onWheel = event => {
-    if (event.ctrlKey || row.scrollWidth <= row.clientWidth) return;
+    if (event.ctrlKey || event.metaKey || row.scrollWidth <= row.clientWidth) return;
     const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
     if (!delta) return;
     const unit = event.deltaMode === 1 ? LINE_PIXELS : event.deltaMode === 2 ? row.clientWidth : 1;
