@@ -1,3 +1,4 @@
+import { isPlyAttachment } from "../flowdoc-editor-core/plyAttachment.js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { uploadFileForChatApi } from "../apis/file_to_url.js";
 import { cloneMarkupStrokes } from "./pendingImageMarkupMath.js";
@@ -11,7 +12,7 @@ import { cloneMarkupStrokes } from "./pendingImageMarkupMath.js";
  */
 export function classifyChatAttachmentKind(file) {
   const t = String(file?.type || "");
-  if (t.startsWith("image/")) {
+  if (!isPlyAttachment(file?.name) && t.startsWith("image/")) {
     return "image";
   }
   return "file";
