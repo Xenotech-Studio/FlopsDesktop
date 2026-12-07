@@ -14,6 +14,7 @@ import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import { conversationSwipeRegion } from "../lib/trackpadTabSwipe.mjs";
 import { useTrackpadTabSwipe } from "./useTrackpadTabSwipe.js";
+import { useCtrlWheelTabPreview } from "./useCtrlWheelTabPreview.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
 import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
@@ -920,23 +921,33 @@ export default function ChatTab({
   }, [conversationId]);
 
   const swipeRootRef = useRef(null);
-  useTrackpadTabSwipe(!hidden && !workspaceActive && !overlayActive && !restoreError && !bootRestoring, {
-    read: () => {
-      const root = swipeRootRef.current;
-      if (!root || hasVisibleAriaModal()) return null;
-      return {
-        activeKey: conversationId,
-        items: conversationList.filter(({ id, collapsed }) => !collapsed || id === conversationId)
-          .map(({ id }) => ({ key: id })),
-        regionFor: target => conversationSwipeRegion(root, target),
-      };
-    },
-    locate: item => ({
-      element: swipeRootRef.current?.querySelector(
-        `.conversation-tabs [data-tab-id="${CSS.escape(item.key)}"]`,
-      ),
-    }),
-    commit: item => selectConversation(item.key),
+  const tabPreviewActive = !hidden && !workspaceActive && !overlayActive && !restoreError && !bootRestoring;
+  const readConversationTabs = (blockOnEscClaim = false) => {
+    const root = swipeRootRef.current;
+    if (!root || hasVisibleAriaModal() || (blockOnEscClaim && isEscClaimActive())) return null;
+    return {
+      activeKey: conversationId,
+      items: conversationList.filter(({ id, collapsed }) => !collapsed || id === conversationId)
+        .map(({ id }) => ({ key: id })),
+      regionFor: target => conversationSwipeRegion(root, target),
+      root,
+    };
+  };
+  const locateConversationTab = item => ({
+    element: swipeRootRef.current?.querySelector(
+      `.conversation-tabs [data-tab-id="${CSS.escape(item.key)}"]`,
+    ),
+  });
+  const commitConversationTab = item => selectConversation(item.key);
+  useTrackpadTabSwipe(tabPreviewActive, {
+    read: () => readConversationTabs(false),
+    locate: locateConversationTab,
+    commit: commitConversationTab,
+  });
+  useCtrlWheelTabPreview(tabPreviewActive, {
+    read: () => readConversationTabs(true),
+    locate: locateConversationTab,
+    commit: commitConversationTab,
   });
 
   if (restoreError || bootRestoring) {

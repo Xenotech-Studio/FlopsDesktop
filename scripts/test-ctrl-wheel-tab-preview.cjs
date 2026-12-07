@@ -1,0 +1,281 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+
+const load = () => import('../src/lib/ctrlWheelTabPreview.mjs');
+
+function createFixture({ activeKey = 'A', keys = ['A', 'B', 'C'] } = {}) {
+  const dom = new JSDOM(`<!doctype html>
+    <div id="root" class="chat-tab-layout">
+      <div class="conversation-tabs">
+        ${keys.map((k) => `<button class="conversation-tab${k === activeKey ? ' is-active' : ''}" data-tab-id="${k}">${k}</button>`).join('')}
+      </div>
+      <div id="chat-body" class="chat-body-main"><div id="msg">hello</div></div>
+      <div class="paper-pdfjs-scroll"><canvas id="pdf-canvas"></canvas></div>
+      <div class="paper-html-processed-scroll"><p id="paper-p">text</p></div>
+      <div class="cobrowser-viewport-wrap"><canvas id="remote-canvas"></canvas></div>
+      <div class="react-flow"><div id="rf-node"></div></div>
+      <aside class="conv-sidebar"><div id="sidebar-item"></div></aside>
+      <div id="modal" role="dialog" aria-modal="true"><button id="modal-btn">x</button></div>
+    </div>
+    <div id="outside">outside</div>
+  `);
+  const { window } = dom;
+  const { document, KeyboardEvent, WheelEvent, Event } = window;
+  const root = document.getElementById('root');
+  const msg = document.getElementById('msg');
+
+  let currentActive = activeKey;
+  let items = keys.map((key) => ({ key }));
+  const previews = [];
+  const commits = [];
+  let highlightedEl = null;
+
+  const setActive = (key) => {
+    currentActive = key;
+    document.querySelectorAll('.conversation-tab').forEach((el) => {
+      el.classList.toggle('is-active', el.getAttribute('data-tab-id') === key);
+    });
+  };
+
+  return {
+    window,
+    document,
+    root,
+    msg,
+    previews,
+    commits,
+    getActive: () => currentActive,
+    setActive,
+    setItems: (nextKeys) => { items = nextKeys.map((key) => ({ key })); },
+    highlightedTabId: () => document.querySelector('[data-trackpad-preview]')?.getAttribute('data-tab-id') ?? null,
+    attach(attachCtrlWheelTabPreview) {
+      return attachCtrlWheelTabPreview({
+        view: window,
+        read: () => ({ activeKey: currentActive, items: [...items], root }),
+        preview: (item) => {
+          previews.push(item?.key ?? null);
+          highlightedEl?.removeAttribute('data-trackpad-preview');
+          highlightedEl = item
+            ? document.querySelector(`.conversation-tabs [data-tab-id="${item.key}"]`)
+            : null;
+          if (highlightedEl) highlightedEl.setAttribute('data-trackpad-preview', '');
+        },
+        commit: (item) => {
+          commits.push(item.key);
+          setActive(item.key);
+        },
+      });
+    },
+    ctrlDown(extra = {}) {
+      const e = new KeyboardEvent('keydown', { key: 'Control', code: 'ControlLeft', ctrlKey: true, bubbles: true, cancelable: true, ...extra });
+      window.dispatchEvent(e);
+      return e;
+    },
+    ctrlUp(extra = {}) {
+      const e = new KeyboardEvent('keyup', { key: 'Control', code: 'ControlLeft', ctrlKey: false, bubbles: true, cancelable: true, ...extra });
+      window.dispatchEvent(e);
+      return e;
+    },
+    wheel(target, init = {}) {
+      const e = new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, ...init });
+      target.dispatchEvent(e);
+      return e;
+    },
+    keyDown(key, extra = {}) {
+      const e = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra });
+      window.dispatchEvent(e);
+      return e;
+    },
+    blur() { window.dispatchEvent(new Event('blur')); },
+    visibilityChange() { document.dispatchEvent(new Event('visibilitychange')); },
+    pointerDown(target = msg) { target.dispatchEvent(new Event('pointerdown', { bubbles: true })); },
+  };
+}
+
+test('discrete mouse wheel notches step 1-to-1, highlight active tab on return, and confirm on Ctrl release', async () => {
+  const { attachCtrlWheelTabPreview } = await load();
+  const f = createFixture({ activeKey: 'A', keys: ['A', 'B', 'C'] });
+  const dispose = f.attach(attachCtrlWheelTabPreview);
+
+  // Hold Ctrl and scroll down 2 notches (120px each): A -> B -> C (no skip!)
+  f.ctrlDown();
+  assert.equal(f.wheel(f.msg, { deltaY: 120 }).defaultPrevented, true);
+  assert.equal(f.highlightedTabId(), 'B');
+  assert.equal(f.wheel(f.msg, { deltaY: 120 }).defaultPrevented, true);
+  assert.equal(f.highlightedTabId(), 'C');
+  assert.deepEqual(f.commits, []);
+
+  // Scroll back 2 notches: C -> B -> A (current active tab A MUST be highlighted too!)
+  f.wheel(f.msg, { deltaY: -120 });
+  assert.equal(f.highlightedTabId(), 'B');
+  f.wheel(f.msg, { deltaY: -120 });
+  assert.equal(f.highlightedTabId(), 'A');
+  assert.equal(f.document.querySelector('[data-tab-id="A"]').classList.contains('is-active'), true);
+
+  // Release Ctrl while on current active tab A -> clears highlight, does NOT commit
+  f.ctrlUp();
+  assert.equal(f.highlightedTabId(), null);
+  assert.deepEqual(f.commits, []);
+  assert.deepEqual(f.previews, ['B', 'C', 'B', 'A', null]);
+
+  // Next session: Ctrl + line-mode wheel (deltaMode=1, 3 lines = 1 step) -> B -> C -> release Ctrl confirms C
+  f.ctrlDown();
+  f.wheel(f.msg, { deltaY: 3, deltaMode: 1 });
+  assert.equal(f.highlightedTabId(), 'B');
+  f.wheel(f.msg, { deltaY: 3, deltaMode: 1 });
+  assert.equal(f.highlightedTabId(), 'C');
+  f.ctrlUp();
+  assert.equal(f.highlightedTabId(), null);
+  assert.deepEqual(f.commits, ['C']);
+  assert.equal(f.getActive(), 'C');
+
+  dispose();
+});
+
+test('continuous trackpad vertical and horizontal scroll previews smoothly, clamps at edges, and reverses immediately', async () => {
+  const { attachCtrlWheelTabPreview } = await load();
+  const f = createFixture({ activeKey: 'A', keys: ['A', 'B', 'C'] });
+  const dispose = f.attach(attachCtrlWheelTabPreview);
+
+  f.ctrlDown();
+  // Sub-threshold trackpad events prevent default scroll without flashing a tab yet
+  for (let i = 0; i < 4; i++) {
+    assert.equal(f.wheel(f.msg, { deltaY: 10 }).defaultPrevented, true);
+  }
+  assert.equal(f.highlightedTabId(), null);
+
+  // Crossing 54px previews B
+  f.wheel(f.msg, { deltaY: 20 });
+  assert.equal(f.highlightedTabId(), 'B');
+
+  // Horizontal trackpad scroll (deltaX dominant) continues to C
+  for (let i = 0; i < 6; i++) f.wheel(f.msg, { deltaX: 10, deltaY: 1 });
+  assert.equal(f.highlightedTabId(), 'C');
+
+  // Overscrolling past end C clamps at C and reverses immediately on opposite scroll
+  f.wheel(f.msg, { deltaY: 120 });
+  f.wheel(f.msg, { deltaY: 120 });
+  assert.equal(f.highlightedTabId(), 'C');
+  for (let i = 0; i < 6; i++) f.wheel(f.msg, { deltaY: -10 });
+  assert.equal(f.highlightedTabId(), 'B');
+
+  // Release Ctrl confirms B
+  f.ctrlUp();
+  assert.deepEqual(f.commits, ['B']);
+  assert.equal(f.highlightedTabId(), null);
+
+  // Starting at edge A and scrolling up highlights A immediately once threshold crossed
+  f.setActive('A');
+  f.ctrlDown();
+  f.wheel(f.msg, { deltaY: -100 });
+  assert.equal(f.highlightedTabId(), 'A');
+  f.ctrlUp();
+  assert.equal(f.highlightedTabId(), null);
+  assert.deepEqual(f.commits, ['B']);
+
+  dispose();
+});
+
+test('blur, visibilitychange, pointerdown, Escape, stale tabs, and dispose cancel preview without committing', async () => {
+  const { attachCtrlWheelTabPreview } = await load();
+  const cancelCases = [
+    ['blur', (f) => f.blur()],
+    ['visibilitychange', (f) => f.visibilityChange()],
+    ['pointerdown', (f) => f.pointerDown()],
+    ['Escape', (f) => {
+      const ev = f.keyDown('Escape', { ctrlKey: true });
+      assert.equal(ev.defaultPrevented, true);
+    }],
+    ['stale items', (f) => { f.setItems(['A', 'B']); }],
+    ['stale activeKey', (f) => { f.setActive('B'); }],
+  ];
+
+  for (const [label, cancelFn] of cancelCases) {
+    const f = createFixture({ activeKey: 'A', keys: ['A', 'B', 'C'] });
+    const dispose = f.attach(attachCtrlWheelTabPreview);
+    f.ctrlDown();
+    f.wheel(f.msg, { deltaY: 120 });
+    assert.equal(f.highlightedTabId(), 'B', label);
+    cancelFn(f);
+    f.ctrlUp();
+    assert.equal(f.highlightedTabId(), null, `${label} must clear highlight`);
+    assert.deepEqual(f.commits, [], `${label} must not commit`);
+    dispose();
+  }
+
+  // Dispose while previewing clears highlight and detaches listeners
+  const f = createFixture({ activeKey: 'A', keys: ['A', 'B', 'C'] });
+  const dispose = f.attach(attachCtrlWheelTabPreview);
+  f.ctrlDown();
+  f.wheel(f.msg, { deltaY: 120 });
+  assert.equal(f.highlightedTabId(), 'B');
+  dispose();
+  assert.equal(f.highlightedTabId(), null);
+  f.ctrlUp();
+  assert.deepEqual(f.commits, []);
+});
+
+test('conflicts: trackpad pinch-to-zoom, local Ctrl+wheel zoom surfaces, modals, and unmodified wheels are never hijacked', async () => {
+  const { attachCtrlWheelTabPreview } = await load();
+  const f = createFixture({ activeKey: 'A', keys: ['A', 'B', 'C'] });
+  const dispose = f.attach(attachCtrlWheelTabPreview);
+
+  // 1. Trackpad pinch-to-zoom (synthetic ctrlKey=true without physical Control keydown)
+  const pinch = f.wheel(f.msg, { deltaY: -120, ctrlKey: true });
+  assert.equal(pinch.defaultPrevented, false, 'trackpad pinch-to-zoom must never be intercepted');
+  assert.equal(f.highlightedTabId(), null);
+
+  // 2. Excluded zoom surfaces & modals/sidebar/outside root
+  const excludedIds = ['pdf-canvas', 'paper-p', 'remote-canvas', 'rf-node', 'sidebar-item', 'modal-btn', 'outside'];
+  f.ctrlDown();
+  for (const id of excludedIds) {
+    const target = f.document.getElementById(id);
+    const ev = f.wheel(target, { deltaY: 120 });
+    assert.equal(ev.defaultPrevented, false, `excluded target #${id} must keep Ctrl+wheel`);
+    assert.equal(f.highlightedTabId(), null, `excluded target #${id} must not preview`);
+  }
+
+  // 3. Any local Ctrl+wheel zoom handler calling preventDefault() in target/bubble wins
+  let localZoomCalls = 0;
+  const localZoomEl = f.document.createElement('div');
+  f.msg.appendChild(localZoomEl);
+  localZoomEl.addEventListener('wheel', (e) => {
+    if (e.ctrlKey) {
+      localZoomCalls += 1;
+      e.preventDefault();
+    }
+  });
+  const localEv = f.wheel(localZoomEl, { deltaY: 120 });
+  assert.equal(localZoomCalls, 1);
+  assert.equal(localEv.defaultPrevented, true);
+  assert.equal(f.highlightedTabId(), null, 'local preventDefault zoom handler must win');
+
+  // 4. Multi-modifier Ctrl+Meta / Ctrl+Alt wheel must not preview
+  assert.equal(f.wheel(f.msg, { deltaY: 120, metaKey: true }).defaultPrevented, false);
+  assert.equal(f.wheel(f.msg, { deltaY: 120, altKey: true }).defaultPrevented, false);
+  assert.equal(f.highlightedTabId(), null);
+
+  // 5. Unmodified wheel clears any missed Ctrl hold state without committing
+  f.wheel(f.msg, { deltaY: 120 });
+  assert.equal(f.highlightedTabId(), 'B');
+  const normalWheel = f.wheel(f.msg, { deltaY: 120, ctrlKey: false });
+  assert.equal(normalWheel.defaultPrevented, false);
+  assert.equal(f.highlightedTabId(), null, 'unmodified wheel must cancel stale preview');
+  f.ctrlUp();
+  assert.deepEqual(f.commits, []);
+
+  dispose();
+});
+
+test('original trackpadTabSwipeV1 preference and hook remain untouched', () => {
+  const hookSrc = fs.readFileSync(path.join(__dirname, '../src/components/useTrackpadTabSwipe.js'), 'utf8');
+  assert.match(hookSrc, /lsGet\(LS_KEYS\.trackpadTabSwipeV1,\s*false\)\s*===\s*true/);
+  const chatTabSrc = fs.readFileSync(path.join(__dirname, '../src/components/ChatTab.jsx'), 'utf8');
+  assert.match(chatTabSrc, /useTrackpadTabSwipe\(/);
+  assert.match(chatTabSrc, /useCtrlWheelTabPreview\(/);
+});
