@@ -117,36 +117,30 @@ html[data-theme="dark"] .chat-skeleton {
   max-width: 420px;
 }
 
-/* CoBrowser 顶层骨架：素净的大卡片 + 贴近页面底色的低对比内凹抠空（不再在卡片上叠更亮/更重的条） */
+/* CoBrowser 顶层骨架：仅保留上方栏位占位 + 下方素净大卡片及自身低调流动光带，不在卡片内叠画网页内容块 */
 .chat-skeleton--browser {
-  --sk-browser-bg: #ffffff;
-  --sk-browser-card: rgba(15, 23, 42, 0.045);
-  --sk-browser-cutout: color-mix(in srgb, var(--sk-browser-bg) 88%, transparent);
-  --sk-browser-cutout-hi: color-mix(in srgb, var(--sk-browser-bg) 42%, transparent);
+  --sk-browser-card-base: rgba(15, 23, 42, 0.04);
+  --sk-browser-card-hi: rgba(15, 23, 42, 0.072);
 }
 
 html[data-theme="dark"] .chat-skeleton--browser {
-  --sk-browser-bg: var(--dt-bg, #161616);
-  --sk-browser-card: rgba(255, 255, 255, 0.042);
-  --sk-browser-cutout: color-mix(in srgb, var(--sk-browser-bg) 86%, transparent);
-  --sk-browser-cutout-hi: color-mix(in srgb, var(--sk-browser-bg) 42%, transparent);
+  --sk-browser-card-base: rgba(255, 255, 255, 0.036);
+  --sk-browser-card-hi: rgba(255, 255, 255, 0.064);
 }
 
 .chat-skeleton-browser-surface {
   flex: 1;
   min-height: 180px;
   border-radius: 14px;
-  background-color: var(--sk-browser-card);
-  padding: 24px;
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.chat-skeleton-browser-hero {
-  width: 100%;
-  height: clamp(64px, 14vh, 128px);
-  border-radius: 10px;
+  background-color: transparent;
+  background-image: linear-gradient(
+    100deg,
+    var(--sk-browser-card-base) 28%,
+    var(--sk-browser-card-hi) 48%,
+    var(--sk-browser-card-base) 68%
+  );
+  background-size: 220% 100%;
+  animation: chat-skeleton-shimmer 2s ease-in-out infinite;
 }
 
 .chat-skeleton-planner-canvas {
@@ -205,7 +199,6 @@ html[data-theme="dark"] .chat-skeleton--browser {
 .chat-skeleton-doc-meta,
 .chat-skeleton-doc-head,
 .chat-skeleton-pane-pill,
-.chat-skeleton-browser-hero,
 .chat-skeleton-code-gutter {
   background-image: linear-gradient(
     100deg,
@@ -216,28 +209,6 @@ html[data-theme="dark"] .chat-skeleton--browser {
   background-size: 220% 100%;
   background-color: var(--sk-base);
   animation: chat-skeleton-shimmer 1.5s ease-in-out infinite;
-}
-
-/* CoBrowser 卡片内形状：用接近页面底色的内凹抠空并带轻微流动光带，
-   暗色下严格暗于卡片、浅色下严格浅于卡片，避免双层叠加显得过重或比卡片更亮。
-   background-color 置 transparent，避免与半透明渐变双层叠乘削弱动效幅度。 */
-.chat-skeleton--browser .chat-skeleton-browser-hero,
-.chat-skeleton--browser .chat-skeleton-browser-surface .chat-skeleton-line {
-  background-color: transparent;
-  background-image: linear-gradient(
-    100deg,
-    var(--sk-browser-cutout) 26%,
-    var(--sk-browser-cutout-hi) 48%,
-    var(--sk-browser-cutout) 70%
-  );
-  background-size: 220% 100%;
-  animation: chat-skeleton-shimmer 1.8s ease-in-out infinite;
-}
-.chat-skeleton--browser .chat-skeleton-browser-surface .chat-skeleton-line:nth-of-type(2) {
-  animation-delay: 0.16s;
-}
-.chat-skeleton--browser .chat-skeleton-browser-surface .chat-skeleton-line:nth-of-type(3) {
-  animation-delay: 0.3s;
 }
 
 /* 每行错开起始相位，整片骨架像有一道光顺着流下来 */
@@ -264,15 +235,13 @@ html[data-theme="dark"] .chat-skeleton--browser {
   .chat-skeleton-doc-meta,
   .chat-skeleton-doc-head,
   .chat-skeleton-pane-pill,
-  .chat-skeleton-browser-hero,
   .chat-skeleton-code-gutter {
     animation: none;
     background-image: none;
   }
-  .chat-skeleton--browser .chat-skeleton-browser-hero,
-  .chat-skeleton--browser .chat-skeleton-browser-surface .chat-skeleton-line {
+  .chat-skeleton-browser-surface {
     animation: none;
     background-image: none;
-    background-color: var(--sk-browser-cutout);
+    background-color: var(--sk-browser-card-base);
   }
 }

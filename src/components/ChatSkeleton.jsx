@@ -68,11 +68,7 @@ export default function ChatSkeleton({ variant = "boot", count }) {
           <div className="chat-skeleton-pane-pill chat-skeleton-pane-pill--sm" />
           <div className="chat-skeleton-pane-pill chat-skeleton-pane-pill--url" />
         </div>
-        <div className="chat-skeleton-browser-surface">
-          <div className="chat-skeleton-browser-hero" />
-          <div className="chat-skeleton-line" style={{ width: "68%" }} />
-          <div className="chat-skeleton-line" style={{ width: "44%" }} />
-        </div>
+        <div className="chat-skeleton-browser-surface" />
       </div>
     );
   }
