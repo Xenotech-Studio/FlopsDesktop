@@ -1149,18 +1149,14 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
 
 .settings-speech-rate {
   container-type: inline-size;
-  margin-bottom: 10px;
+  margin-bottom: 14px;
 }
 
+/* 语速作为音色卡片内的普通一行内联内容，不独立成卡片 */
 .settings-speech-rate-row {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px 9px;
-  border-radius: 8px;
-  border: 1px solid var(--color-border, #e5e7eb);
-  background: var(--color-bg-muted, #f9fafb);
-  transition: border-color 0.12s ease, background 0.12s ease;
 }
 
 .settings-speech-rate-main {
@@ -1433,21 +1429,23 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   color: var(--color-text-subtle, #737373);
 }
 
-.settings-speech-rate-save-btn {
+.settings-speech-rate-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.settings-speech-rate-error-text {
+  margin: 0;
+  font-size: 12px;
+}
+
+.settings-speech-rate-retry-btn {
   flex-shrink: 0;
-  min-width: 72px;
-  min-height: 28px;
-}
-
-.settings-speech-rate-save-btn:not(:disabled) {
-  background: #ffffff;
-  border-color: #171717;
-  color: #111111;
-  font-weight: 500;
-}
-
-.settings-speech-rate-save-btn:not(:disabled):hover {
-  background: #f3f4f6;
+  padding: 2px 10px;
+  font-size: 12px;
 }
 
 .settings-voice-list {
@@ -1533,37 +1531,27 @@ html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
   }
 }
 
-@container (max-width: 400px) {
+@container (max-width: 340px) {
   .settings-speech-rate-main {
     flex-wrap: wrap;
     align-items: center;
-    row-gap: 8px;
-  }
-
-  .settings-speech-rate-save-btn {
-    margin-left: auto;
+    row-gap: 6px;
   }
 
   .settings-speech-rate-control {
-    order: 3;
     flex: 1 0 100%;
     min-width: 0;
   }
 }
 
-@media (max-width: 560px) {
+@media (max-width: 480px) {
   .settings-speech-rate-main {
     flex-wrap: wrap;
     align-items: center;
-    row-gap: 8px;
-  }
-
-  .settings-speech-rate-save-btn {
-    margin-left: auto;
+    row-gap: 6px;
   }
 
   .settings-speech-rate-control {
-    order: 3;
     flex: 1 0 100%;
     min-width: 0;
   }

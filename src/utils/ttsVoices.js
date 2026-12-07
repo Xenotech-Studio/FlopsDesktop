@@ -33,6 +33,171 @@ export function speechRateToProgress(value) {
   return Math.min(1, Math.max(0, (value - TTS_SPEECH_RATE_MIN) / span));
 }
 
+export const TTS_SPEECH_RATE_DEBOUNCE_MS = 240;
+
+/**
+ * 串行 + 最新值合并的语速自动保存控制器：
+ * - 单在途请求，防止网络响应乱序回写旧值与后端并发 409；
+ * - 连续拖动 debounce，松手/松键/失焦/点击刻度立即 flush；
+ * - 在途期间出现新值时不误报成功，完成后自动续发最新值；
+ * - 卸载时冲刷未发出的最新值，且跳过卸载后的 UI 状态回调。
+ */
+export function createSpeechRateAutoSaver({
+  saveImpl,
+  debounceMs = TTS_SPEECH_RATE_DEBOUNCE_MS,
+  onStateChange,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
+} = {}) {
+  let committedRate = null;
+  let desiredRate = null;
+  let inFlight = false;
+  let inFlightRate = null;
+  let epoch = 0;
+  let timerId = null;
+  let unmounted = false;
+  let lastError = "";
+  let failedRate = null;
+
+  const clearPendingTimer = () => {
+    if (timerId != null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+  };
+
+  const emit = (patch) => {
+    if (unmounted || typeof onStateChange !== "function") return;
+    onStateChange(patch);
+  };
+
+  const pump = () => {
+    if (inFlight) return;
+    if (!isTtsSpeechRate(desiredRate)) return;
+    if (desiredRate === committedRate && failedRate == null) return;
+
+    const targetRate = desiredRate;
+    const runEpoch = epoch;
+    inFlight = true;
+    inFlightRate = targetRate;
+    lastError = "";
+    failedRate = null;
+    emit({ status: "saving", committedRate, desiredRate: targetRate, error: "" });
+
+    Promise.resolve()
+      .then(() => saveImpl(targetRate))
+      .then(
+        () => {
+          inFlight = false;
+          inFlightRate = null;
+          if (runEpoch !== epoch) {
+            pump();
+            return;
+          }
+          committedRate = targetRate;
+          if (isTtsSpeechRate(desiredRate) && desiredRate !== committedRate) {
+            clearPendingTimer();
+            pump();
+            return;
+          }
+          lastError = "";
+          failedRate = null;
+          emit({ status: "saved", committedRate, desiredRate: committedRate, error: "" });
+        },
+        (err) => {
+          inFlight = false;
+          inFlightRate = null;
+          if (runEpoch !== epoch) {
+            pump();
+            return;
+          }
+          if (isTtsSpeechRate(desiredRate) && desiredRate !== targetRate) {
+            clearPendingTimer();
+            pump();
+            return;
+          }
+          const message = err?.message || "请重试";
+          lastError = message;
+          failedRate = targetRate;
+          emit({ status: "error", committedRate, desiredRate: targetRate, error: message });
+        },
+      );
+  };
+
+  return {
+    reset(serverRate) {
+      clearPendingTimer();
+      epoch += 1;
+      committedRate = isTtsSpeechRate(serverRate) ? serverRate : null;
+      desiredRate = committedRate;
+      lastError = "";
+      failedRate = null;
+      emit({ status: "idle", committedRate, desiredRate, error: "" });
+    },
+    schedule(nextRate, { immediate = false } = {}) {
+      if (!isTtsSpeechRate(nextRate)) return;
+      desiredRate = nextRate;
+      if (nextRate === committedRate && !inFlight) {
+        clearPendingTimer();
+        lastError = "";
+        failedRate = null;
+        emit({ status: "idle", committedRate, desiredRate: nextRate, error: "" });
+        return;
+      }
+      lastError = "";
+      failedRate = null;
+      clearPendingTimer();
+      if (immediate) {
+        pump();
+        return;
+      }
+      if (inFlight) {
+        emit({ status: "saving", committedRate, desiredRate: nextRate, error: "" });
+        return;
+      }
+      timerId = setTimer(() => {
+        timerId = null;
+        pump();
+      }, debounceMs);
+    },
+    flush() {
+      if (timerId != null) {
+        clearPendingTimer();
+        pump();
+        return;
+      }
+      if (!inFlight && isTtsSpeechRate(desiredRate) && desiredRate !== committedRate && failedRate == null) {
+        pump();
+      }
+    },
+    retry() {
+      if (!isTtsSpeechRate(desiredRate)) return;
+      if (desiredRate === committedRate && failedRate == null) return;
+      clearPendingTimer();
+      failedRate = null;
+      lastError = "";
+      pump();
+    },
+    flushOnUnmount() {
+      unmounted = true;
+      clearPendingTimer();
+      if (!inFlight && isTtsSpeechRate(desiredRate) && desiredRate !== committedRate && failedRate == null) {
+        pump();
+      }
+    },
+    getSnapshot() {
+      return {
+        committedRate,
+        desiredRate,
+        inFlight,
+        inFlightRate,
+        failedRate,
+        error: lastError,
+      };
+    },
+  };
+}
+
 export const TTS_SPEAKER_PREF_KEY = "tts_speaker";
 export const VOICE_A_SPEAKER_ID = "zh_female_cancan_uranus_bigtts";
 export const VOICE_B_SPEAKER_ID = "zh_male_m191_uranus_bigtts";

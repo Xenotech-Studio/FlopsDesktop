@@ -10,6 +10,7 @@ import {
   TTS_SPEECH_RATE_CHECKPOINTS,
   VOICE_A_SPEAKER_ID,
   VOICE_B_SPEAKER_ID,
+  createSpeechRateAutoSaver,
   fetchTtsVoicesState,
   normalizeTtsVoicesState,
   saveTtsSpeakerPreference,
@@ -129,7 +130,7 @@ test("Desktop TtsVoiceSettings renders flat Voice A / B options with direct prev
   assert.doesNotMatch(src, /<optgroup/);
 });
 
-test("Desktop TtsVoiceSettings renders monochrome capsule speech-rate slider with nominal checkpoints", () => {
+test("Desktop TtsVoiceSettings renders inline auto-saving capsule speech-rate slider with checkpoints", () => {
   assert.deepEqual(
     TTS_SPEECH_RATE_CHECKPOINTS.map((cp) => [cp.value, cp.label]),
     [
@@ -148,6 +149,7 @@ test("Desktop TtsVoiceSettings renders monochrome capsule speech-rate slider wit
   const appCss = fs.readFileSync(path.join(__dirname, "../src/app.css"), "utf8");
   const darkCss = fs.readFileSync(path.join(__dirname, "../src/theme-desktop.css"), "utf8");
 
+  assert.match(jsx, /<section className="settings-card">/);
   assert.match(jsx, /htmlFor="tts-speech-rate"/);
   assert.match(jsx, /id="tts-speech-rate"/);
   assert.match(jsx, /type="range"/);
@@ -155,31 +157,249 @@ test("Desktop TtsVoiceSettings renders monochrome capsule speech-rate slider wit
   assert.match(jsx, /max=\{TTS_SPEECH_RATE_MAX\}/);
   assert.match(jsx, /step=\{1\}/);
   assert.match(jsx, /value=\{speechRate\}/);
-  assert.match(jsx, /setDraftRate\(event\.currentTarget\.valueAsNumber\)/);
-  assert.match(jsx, /--rate-progress/);
+  assert.match(jsx, /createSpeechRateAutoSaver/);
+  assert.match(jsx, /onPointerUp=\{handleSpeechRateFlush\}/);
+  assert.match(jsx, /onTouchEnd=\{handleSpeechRateFlush\}/);
+  assert.match(jsx, /onKeyUp=\{handleSpeechRateFlush\}/);
+  assert.match(jsx, /onBlur=\{handleSpeechRateFlush\}/);
+  assert.match(jsx, /flushOnUnmount\(\)/);
+  assert.match(jsx, /settings-speech-rate-retry-btn/);
   assert.match(jsx, /TTS_SPEECH_RATE_CHECKPOINTS/);
   assert.match(jsx, /settings-speech-rate-track/);
   assert.match(jsx, /settings-speech-rate-fill/);
   assert.match(jsx, /settings-speech-rate-checkpoints/);
   assert.match(jsx, /标称/);
-  assert.match(jsx, /app-update-check-btn settings-speech-rate-save-btn/);
+  assert.doesNotMatch(jsx, /保存语速/);
+  assert.doesNotMatch(jsx, /settings-speech-rate-save-btn/);
   assert.doesNotMatch(jsx, /settings-speech-rate-value/);
   assert.doesNotMatch(jsx, /<datalist/);
 
+  const rowRule = appCss.match(/\.settings-speech-rate-row\s*\{([^}]*)\}/)?.[1] || "";
+  assert.doesNotMatch(rowRule, /border:|background:/);
   assert.match(appCss, /\.settings-speech-rate-track\s*\{[\s\S]*?height:\s*26px;[\s\S]*?border-radius:\s*999px;/);
   assert.match(appCss, /\.settings-speech-rate-fill\s*\{[\s\S]*?var\(--rate-progress[\s\S]*?border-radius:\s*999px;[\s\S]*?background:\s*#ffffff;/);
   assert.match(appCss, /\.settings-speech-rate-input::-webkit-slider-thumb\s*\{[\s\S]*?opacity:\s*0;/);
   assert.match(appCss, /\.settings-speech-rate-slider:has\(\.settings-speech-rate-input:focus-visible\)\s+\.settings-speech-rate-track/);
   assert.match(appCss, /\.settings-speech-rate-tick\s*\{[\s\S]*?calc\(13px \+ \(100% - 26px\) \* var\(--checkpoint-pos/);
-  assert.match(appCss, /@container \(max-width:\s*400px\)/);
+  assert.doesNotMatch(appCss, /\.settings-speech-rate-save-btn/);
   assert.doesNotMatch(appCss, /\.settings-speech-rate-value/);
 
-  assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-row/);
+  assert.doesNotMatch(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-row/);
+  assert.doesNotMatch(darkCss, /\.settings-speech-rate-save-btn/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-track/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-fill\s*\{[\s\S]*?background:\s*var\(--chat-user-bubble-bg\);/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-checkpoint/);
   assert.match(darkCss, /html\[data-theme="dark"\] \.settings-speech-rate-slider:has\(\.settings-speech-rate-input:focus-visible\)/);
   assert.doesNotMatch(darkCss, /\.settings-speech-rate-value/);
+});
+
+test("createSpeechRateAutoSaver serializes writes, coalesces rapid drags, handles failures/retry, reset, and unmount flush", async () => {
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+
+  // 1. Debounce coalesces continuous drag; flush sends only the latest value; returning to committed skips save
+  {
+    const timers = new Map();
+    let nextTimerId = 1;
+    const saved = [];
+    const events = [];
+    const saver = createSpeechRateAutoSaver({
+      debounceMs: 200,
+      setTimer: (fn) => {
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+      },
+      clearTimer: (id) => timers.delete(id),
+      saveImpl: async (val) => {
+        saved.push(val);
+      },
+      onStateChange: (e) => events.push(e),
+    });
+
+    saver.reset(0);
+    saver.schedule(10);
+    saver.schedule(20);
+    saver.schedule(0);
+    assert.equal(timers.size, 0);
+    assert.deepEqual(saved, []);
+
+    saver.schedule(12);
+    saver.schedule(28);
+    saver.schedule(35);
+    assert.equal(timers.size, 1);
+    assert.deepEqual(saved, []);
+
+    saver.flush();
+    await flushMicrotasks();
+    assert.deepEqual(saved, [35]);
+    assert.equal(events[events.length - 1].status, "saved");
+    assert.equal(events[events.length - 1].committedRate, 35);
+  }
+
+  // 2. Single in-flight coalescing: never fires concurrent out-of-order writes and never falsely reports saved early
+  {
+    const pending = [];
+    const events = [];
+    const saver = createSpeechRateAutoSaver({
+      saveImpl: (val) =>
+        new Promise((resolve, reject) => {
+          pending.push({ val, resolve, reject });
+        }),
+      onStateChange: (e) => events.push(e),
+    });
+
+    saver.reset(0);
+    saver.schedule(25, { immediate: true });
+    await flushMicrotasks();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].val, 25);
+
+    // Rapid updates while 25 is in-flight
+    saver.schedule(40);
+    saver.schedule(60);
+    saver.schedule(80, { immediate: true });
+    await flushMicrotasks();
+    assert.equal(pending.length, 1, "must serialize: only one in-flight save allowed");
+
+    // Resolve first request (25): must NOT emit saved yet; must immediately chain save for 80
+    pending[0].resolve();
+    await flushMicrotasks();
+    assert.equal(events.some((e) => e.status === "saved"), false, "must not report saved while 80 is pending");
+    assert.equal(pending.length, 2);
+    assert.equal(pending[1].val, 80);
+
+    pending[1].resolve();
+    await flushMicrotasks();
+    assert.equal(events[events.length - 1].status, "saved");
+    assert.equal(events[events.length - 1].committedRate, 80);
+  }
+
+  // 3. Stale failure superseded by newer value is ignored; latest failure surfaces error & retry succeeds
+  {
+    const pending = [];
+    const events = [];
+    const saver = createSpeechRateAutoSaver({
+      saveImpl: (val) =>
+        new Promise((resolve, reject) => {
+          pending.push({ val, resolve, reject });
+        }),
+      onStateChange: (e) => events.push(e),
+    });
+
+    saver.reset(0);
+    saver.schedule(20, { immediate: true });
+    await flushMicrotasks();
+    saver.schedule(50);
+    pending[0].reject(new Error("临时超时"));
+    await flushMicrotasks();
+    assert.equal(events.some((e) => e.status === "error"), false, "stale failure must not surface when newer value exists");
+    assert.equal(pending.length, 2);
+    assert.equal(pending[1].val, 50);
+
+    // Now fail latest (50)
+    pending[1].reject(new Error("网络断开"));
+    await flushMicrotasks();
+    assert.equal(events[events.length - 1].status, "error");
+    assert.equal(events[events.length - 1].error, "网络断开");
+    assert.equal(events[events.length - 1].committedRate, 0);
+
+    // Passive flush (e.g. blur) does not spam retries; explicit retry() saves 50
+    saver.flush();
+    await flushMicrotasks();
+    assert.equal(pending.length, 2);
+
+    saver.retry();
+    await flushMicrotasks();
+    assert.equal(pending.length, 3);
+    assert.equal(pending[2].val, 50);
+    pending[2].resolve();
+    await flushMicrotasks();
+    assert.equal(events[events.length - 1].status, "saved");
+    assert.equal(events[events.length - 1].committedRate, 50);
+  }
+
+  // 4. Unmount flushes pending debounced value AND chains final value behind in-flight without post-unmount UI callbacks
+  {
+    const timers = new Map();
+    let tid = 1;
+    const saved = [];
+    let uiCallbacksAfterUnmount = 0;
+    let isUnmounted = false;
+    const saver = createSpeechRateAutoSaver({
+      setTimer: (fn) => {
+        const id = tid++;
+        timers.set(id, fn);
+        return id;
+      },
+      clearTimer: (id) => timers.delete(id),
+      saveImpl: async (val) => {
+        saved.push(val);
+      },
+      onStateChange: () => {
+        if (isUnmounted) uiCallbacksAfterUnmount += 1;
+      },
+    });
+
+    saver.reset(0);
+    saver.schedule(75);
+    assert.equal(saved.length, 0);
+    isUnmounted = true;
+    saver.flushOnUnmount();
+    await flushMicrotasks();
+    assert.deepEqual(saved, [75]);
+    assert.equal(uiCallbacksAfterUnmount, 0);
+  }
+
+  {
+    const pending = [];
+    let uiCallbacksAfterUnmount = 0;
+    let isUnmounted = false;
+    const saver = createSpeechRateAutoSaver({
+      saveImpl: (val) =>
+        new Promise((resolve) => {
+          pending.push({ val, resolve });
+        }),
+      onStateChange: () => {
+        if (isUnmounted) uiCallbacksAfterUnmount += 1;
+      },
+    });
+    saver.reset(0);
+    saver.schedule(30, { immediate: true });
+    await flushMicrotasks();
+    saver.schedule(90);
+    isUnmounted = true;
+    saver.flushOnUnmount();
+    pending[0].resolve();
+    await flushMicrotasks();
+    assert.equal(pending.length, 2);
+    assert.equal(pending[1].val, 90);
+    pending[1].resolve();
+    await flushMicrotasks();
+    assert.equal(uiCallbacksAfterUnmount, 0);
+  }
+
+  // 5. Reset (session switch) ignores stale in-flight completion from prior session
+  {
+    const pending = [];
+    const events = [];
+    const saver = createSpeechRateAutoSaver({
+      saveImpl: (val) =>
+        new Promise((resolve) => {
+          pending.push({ val, resolve });
+        }),
+      onStateChange: (e) => events.push(e),
+    });
+    saver.reset(0);
+    saver.schedule(45, { immediate: true });
+    await flushMicrotasks();
+    saver.reset(-20);
+    pending[0].resolve();
+    await flushMicrotasks();
+    assert.equal(saver.getSnapshot().committedRate, -20);
+    assert.equal(events.some((e) => e.status === "saved"), false);
+  }
 });
 
 test("DesktopTtsPreviewPlayer builds wss preview URL, plays first chunk before done, and stops on switch", async () => {

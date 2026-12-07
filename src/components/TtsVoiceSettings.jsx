@@ -3,6 +3,7 @@ import {
   DEFAULT_TTS_SPEAKER,
   FALLBACK_TTS_VOICES,
   TTS_SPEECH_RATE_CHECKPOINTS,
+  createSpeechRateAutoSaver,
   fetchTtsVoicesState,
   findVoiceById,
   normalizeTtsVoicesState,
@@ -23,8 +24,10 @@ const INITIAL_STATE = normalizeTtsVoicesState({
 export default function TtsVoiceSettings({ coreApi, session }) {
   const [voiceState, setVoiceState] = useState(INITIAL_STATE);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const [voiceSaving, setVoiceSaving] = useState(false);
   const [draftRate, setDraftRate] = useState(null);
+  const [rateSaveStatus, setRateSaveStatus] = useState("idle");
+  const [rateSaveError, setRateSaveError] = useState("");
   const speechRate = draftRate ?? voiceState.speechRate;
   const previewRateRef = useRef(null);
   const [statusMsg, setStatusMsg] = useState("");
@@ -33,6 +36,37 @@ export default function TtsVoiceSettings({ coreApi, session }) {
   const [previewError, setPreviewError] = useState("");
   const mountedRef = useRef(true);
   const playerRef = useRef(null);
+  const canSync = Boolean(session?.access_token && session?.server_base_url);
+  const syncDepsRef = useRef({ session, coreApi, canSync });
+  syncDepsRef.current = { session, coreApi, canSync };
+  const rateAutoSaverRef = useRef(null);
+
+  if (rateAutoSaverRef.current == null) {
+    rateAutoSaverRef.current = createSpeechRateAutoSaver({
+      saveImpl: (nextRate) => {
+        const deps = syncDepsRef.current;
+        if (!deps.canSync) return Promise.reject(new Error("未登录或缺少服务地址"));
+        return saveTtsSpeechRatePreference(nextRate, {
+          session: deps.session,
+          coreApi: deps.coreApi,
+        });
+      },
+      onStateChange: (next) => {
+        if (!mountedRef.current) return;
+        setRateSaveStatus(next.status);
+        setRateSaveError(next.error || "");
+        if (next.status === "saving") {
+          setStatusMsg("");
+        } else if (next.status === "saved") {
+          setVoiceState((previous) => ({ ...previous, speechRate: next.committedRate }));
+          setDraftRate((current) => (current === next.committedRate ? null : current));
+          setStatusMsg("语速已保存，下轮朗读生效");
+        } else if (next.status === "error") {
+          setStatusMsg("");
+        }
+      },
+    });
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -45,26 +79,31 @@ export default function TtsVoiceSettings({ coreApi, session }) {
       },
     });
     playerRef.current = player;
+    const saver = rateAutoSaverRef.current;
     return () => {
       mountedRef.current = false;
+      saver?.flushOnUnmount();
       player.dispose();
       playerRef.current = null;
     };
   }, []);
 
-  const canSync = Boolean(session?.access_token && session?.server_base_url);
-
   const loadVoices = useCallback(async () => {
     if (!canSync) {
       setVoiceState(INITIAL_STATE);
+      rateAutoSaverRef.current?.reset(null);
       setLoading(false);
       return;
     }
     setLoading(true);
     setErrorMsg("");
+    setRateSaveError("");
     try {
       const next = await fetchTtsVoicesState({ session, coreApi });
-      if (mountedRef.current) setVoiceState(next);
+      if (mountedRef.current) {
+        setVoiceState(next);
+        rateAutoSaverRef.current?.reset(next.speechRate);
+      }
     } catch (err) {
       if (mountedRef.current) {
         setErrorMsg(err?.message || "音色列表加载失败");
@@ -86,14 +125,15 @@ export default function TtsVoiceSettings({ coreApi, session }) {
 
   const handleSelectVoice = useCallback(
     async (nextSpeaker) => {
-      if (saving || !canSync || nextSpeaker === voiceState.effectiveSpeaker) return;
-      const previous = voiceState;
-      setVoiceState({
-        ...previous,
+      if (voiceSaving || !canSync || nextSpeaker === voiceState.effectiveSpeaker) return;
+      const prevSelected = voiceState.selectedSpeaker;
+      const prevEffective = voiceState.effectiveSpeaker;
+      setVoiceState((current) => ({
+        ...current,
         selectedSpeaker: nextSpeaker,
-        effectiveSpeaker: nextSpeaker || previous.defaultSpeaker,
-      });
-      setSaving(true);
+        effectiveSpeaker: nextSpeaker || current.defaultSpeaker,
+      }));
+      setVoiceSaving(true);
       setStatusMsg("");
       setErrorMsg("");
       try {
@@ -101,34 +141,39 @@ export default function TtsVoiceSettings({ coreApi, session }) {
         if (mountedRef.current) setStatusMsg("已保存，下次朗读生效");
       } catch (err) {
         if (mountedRef.current) {
-          setVoiceState(previous);
+          setVoiceState((current) => ({
+            ...current,
+            selectedSpeaker: prevSelected,
+            effectiveSpeaker: prevEffective,
+          }));
           setErrorMsg(`保存失败：${err?.message || "请重试"}`);
         }
       } finally {
-        if (mountedRef.current) setSaving(false);
+        if (mountedRef.current) setVoiceSaving(false);
       }
     },
-    [voiceState, saving, canSync, session, coreApi],
+    [voiceState.effectiveSpeaker, voiceState.selectedSpeaker, voiceSaving, canSync, session, coreApi],
   );
 
-  const handleSaveSpeechRate = async () => {
-    if (!canSync || saving || speechRate == null) return;
-    setSaving(true);
-    setStatusMsg("");
-    setErrorMsg("");
-    try {
-      await saveTtsSpeechRatePreference(speechRate, { session, coreApi });
-      if (mountedRef.current) {
-        setVoiceState((previous) => ({ ...previous, speechRate }));
-        setDraftRate(null);
-        setStatusMsg("语速已保存，下轮朗读生效");
-      }
-    } catch (err) {
-      if (mountedRef.current) setErrorMsg(`语速保存失败：${err?.message || "请重试"}`);
-    } finally {
-      if (mountedRef.current) setSaving(false);
-    }
-  };
+  const handleSpeechRateChange = useCallback(
+    (nextRate, { immediate = false } = {}) => {
+      if (!canSync || loading || !Number.isInteger(nextRate)) return;
+      setDraftRate(nextRate);
+      setRateSaveError("");
+      rateAutoSaverRef.current?.schedule(nextRate, { immediate });
+    },
+    [canSync, loading],
+  );
+
+  const handleSpeechRateFlush = useCallback(() => {
+    if (!canSync || loading) return;
+    rateAutoSaverRef.current?.flush();
+  }, [canSync, loading]);
+
+  const handleRetrySpeechRate = useCallback(() => {
+    if (!canSync || loading) return;
+    rateAutoSaverRef.current?.retry();
+  }, [canSync, loading]);
 
   const handlePreviewToggle = useCallback(
     (speakerId) => {
@@ -146,7 +191,8 @@ export default function TtsVoiceSettings({ coreApi, session }) {
     [canSync, session, previewState.speaker, previewState.state, speechRate],
   );
 
-  const speechRateDisabled = loading || saving || !canSync;
+  const speechRateDisabled = loading || !canSync;
+  const isSaving = voiceSaving || rateSaveStatus === "saving";
   const speechRateProgress = speechRate == null ? 0 : speechRateToProgress(speechRate);
 
   return (
@@ -196,7 +242,11 @@ export default function TtsVoiceSettings({ coreApi, session }) {
                     value={speechRate}
                     disabled={speechRateDisabled}
                     aria-describedby="tts-speech-rate-scale-note"
-                    onChange={(event) => setDraftRate(event.currentTarget.valueAsNumber)}
+                    onChange={(event) => handleSpeechRateChange(event.currentTarget.valueAsNumber)}
+                    onPointerUp={handleSpeechRateFlush}
+                    onTouchEnd={handleSpeechRateFlush}
+                    onKeyUp={handleSpeechRateFlush}
+                    onBlur={handleSpeechRateFlush}
                   />
                 </div>
                 <div className="settings-speech-rate-ticks" aria-hidden="true">
@@ -236,7 +286,7 @@ export default function TtsVoiceSettings({ coreApi, session }) {
                         aria-pressed={isExact}
                         aria-label={`设语速为标称 ${cp.label}（参数值 ${cp.value}）`}
                         title={`标称 ${cp.label}（参数值 ${cp.value}，按官方参数标称语义）`}
-                        onClick={() => setDraftRate(cp.value)}
+                        onClick={() => handleSpeechRateChange(cp.value, { immediate: true })}
                       >
                         {cp.label}
                       </button>
@@ -244,18 +294,25 @@ export default function TtsVoiceSettings({ coreApi, session }) {
                   })}
                 </div>
               </div>
-              <button
-                type="button"
-                className="app-update-check-btn settings-speech-rate-save-btn"
-                onClick={handleSaveSpeechRate}
-                disabled={speechRateDisabled || speechRate === voiceState.speechRate}
-              >
-                保存语速
-              </button>
             </div>
             <p id="tts-speech-rate-scale-note" className="settings-speech-rate-note">
-              0.5倍 / 1倍 / 1.5倍 / 2倍为豆包官方参数标称倍速刻度（对应 -50～100），支持连续微调。
+              0.5倍 / 1倍 / 1.5倍 / 2倍为豆包官方参数标称倍速刻度（对应 -50～100），拖动或点刻度自动保存。
             </p>
+            {rateSaveError ? (
+              <div role="alert" className="settings-speech-rate-error">
+                <span className="settings-error settings-speech-rate-error-text">
+                  语速保存失败：{rateSaveError}
+                </span>
+                <button
+                  type="button"
+                  className="app-update-check-btn settings-speech-rate-retry-btn"
+                  disabled={speechRateDisabled || rateSaveStatus === "saving"}
+                  onClick={handleRetrySpeechRate}
+                >
+                  重试
+                </button>
+              </div>
+            ) : null}
           </div>
         </div>
       )}
@@ -275,7 +332,7 @@ export default function TtsVoiceSettings({ coreApi, session }) {
                   name="desktop-tts-voice"
                   value={v.id}
                   checked={isSelected}
-                  disabled={loading || saving || !canSync}
+                  disabled={loading || voiceSaving || !canSync}
                   onChange={() => handleSelectVoice(v.id)}
                 />
                 <span className="settings-voice-option-label">{v.name}</span>
@@ -294,7 +351,7 @@ export default function TtsVoiceSettings({ coreApi, session }) {
       </div>
       <p className="settings-card-footnote">
         当前生效：<strong>{effectiveVoice ? effectiveVoice.name : "音色 A"}</strong>
-        {saving ? " · 保存中…" : statusMsg ? ` · ${statusMsg}` : ""}
+        {isSaving ? " · 保存中…" : statusMsg ? ` · ${statusMsg}` : ""}
       </p>
       {voiceState.configured === false ? (
         <p className="settings-card-footnote">
