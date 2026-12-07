@@ -117,6 +117,97 @@ export const isCommandBackquotePress = (e, mac = isMac()) =>
   e?.code === "Backquote" && !!e?.metaKey && !e?.ctrlKey && !e?.altKey;
 export const isCommandBackquoteRelease = (e, mac = isMac()) =>
   mac && (e?.code === "Backquote" || e?.key === "Meta");
+export const isPlainEscapePress = (e) =>
+  !e?.defaultPrevented &&
+  !e?.isComposing &&
+  e?.keyCode !== 229 &&
+  !e?.repeat &&
+  e?.key === "Escape" &&
+  !e?.metaKey &&
+  !e?.ctrlKey &&
+  !e?.altKey &&
+  !e?.shiftKey;
+export const isEscapeRelease = (e) => e?.key === "Escape";
+export function createSidebarShortcutController({
+  mac = isMac(),
+  isOpen,
+  isBlocked,
+  isProjectJumpConsumed = () => false,
+  onOpen,
+  onClose,
+  onDoubleEscClose,
+  onArm,
+  now = Date.now,
+}) {
+  let escHeld = false;
+  let commandBackquoteHeld = false;
+  let lastEscOpenAt = 0;
+  // Snapshot modal/claim state at capture time for plain Escape. If an
+  // aria-modal dialog without delayed useEscClaim unmounts synchronously in a
+  // target/document handler before window bubble, we still yield on that press.
+  const blockedEvents = new WeakSet();
+
+  const onCaptureKeyDown = (e) => {
+    if (e?.key === "Escape" && !e?.metaKey && !e?.ctrlKey && !e?.altKey && !e?.shiftKey) {
+      if (isBlocked?.()) blockedEvents.add(e);
+    }
+    if (!mac || !isCommandBackquotePress(e, true)) return;
+    if (isBlocked?.()) return;
+    e.preventDefault?.();
+    e.stopPropagation?.();
+    commandBackquoteHeld = true;
+    if (!isOpen?.()) onArm?.(e);
+  };
+
+  const onCaptureKeyUp = (e) => {
+    if (!mac || !isCommandBackquoteRelease(e, true)) return;
+    if (!commandBackquoteHeld) return;
+    commandBackquoteHeld = false;
+    if (isProjectJumpConsumed?.()) return;
+    if (isOpen?.()) onClose?.();
+    else {
+      lastEscOpenAt = 0;
+      onOpen?.();
+    }
+  };
+
+  const onBubbleKeyDown = (e) => {
+    if (!isPlainEscapePress(e)) return;
+    if (blockedEvents.has(e) || isBlocked?.()) return;
+    if (isOpen?.()) {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      onClose?.();
+      if (now() - lastEscOpenAt < 500) onDoubleEscClose?.();
+      return;
+    }
+    e.preventDefault?.();
+    e.stopPropagation?.();
+    escHeld = true;
+    onArm?.(e);
+  };
+
+  const onBubbleKeyUp = (e) => {
+    if (!isEscapeRelease(e) || !escHeld) return;
+    escHeld = false;
+    if (!mac && isProjectJumpConsumed?.()) return;
+    onOpen?.();
+    lastEscOpenAt = now();
+  };
+
+  const clear = () => {
+    escHeld = false;
+    commandBackquoteHeld = false;
+  };
+
+  return {
+    onCaptureKeyDown,
+    onCaptureKeyUp,
+    onBubbleKeyDown,
+    onBubbleKeyUp,
+    clear,
+  };
+}
 export const isMacCatalogDrawerShortcut = (e, mac = isMac()) =>
   mac && !e?.isComposing && e?.keyCode !== 229 && !e?.repeat &&
   !!e?.altKey && !e?.metaKey && !e?.ctrlKey &&

@@ -12,6 +12,9 @@ import {
   defaultBindingFor,
   isCommandBackquotePress,
   isCommandBackquoteRelease,
+  isPlainEscapePress,
+  isEscapeRelease,
+  createSidebarShortcutController,
   isMacCatalogDrawerShortcut,
 } from "../main/shortcuts.mjs";
 
@@ -423,4 +426,253 @@ test('Mac Option workspace aliases (digits, horizontal arrows, and Comma/Period 
     d.register('chat.refresh', () => assert.fail('alias double consumed: ' + override));
     assert.equal(d.dispatch(ev), false, override);
   }
+});
+
+test("isPlainEscapePress rejects modified, composing, repeated, and defaultPrevented Escape events", () => {
+  assert.equal(isPlainEscapePress({ key: "Escape", code: "Escape" }), true);
+  assert.equal(isPlainEscapePress({ key: "Escape", code: "CapsLock" }), true);
+  assert.equal(isPlainEscapePress({ key: "Escape", code: "Escape", defaultPrevented: true }), false);
+  assert.equal(isPlainEscapePress({ key: "Escape", code: "Escape", isComposing: true }), false);
+  assert.equal(isPlainEscapePress({ key: "Escape", code: "Escape", keyCode: 229 }), false);
+  assert.equal(isPlainEscapePress({ key: "Escape", code: "Escape", repeat: true }), false);
+  assert.equal(isPlainEscapePress({ key: "Escape", code: "Escape", metaKey: true }), false);
+  assert.equal(isPlainEscapePress({ key: "Escape", code: "Escape", ctrlKey: true }), false);
+  assert.equal(isPlainEscapePress({ key: "Escape", code: "Escape", altKey: true }), false);
+  assert.equal(isPlainEscapePress({ key: "Escape", code: "Escape", shiftKey: true }), false);
+  assert.equal(isPlainEscapePress({ key: "CapsLock", code: "Escape" }), false);
+  assert.equal(isEscapeRelease({ key: "Escape" }), true);
+  assert.equal(isEscapeRelease({ key: "Meta" }), false);
+});
+
+test("macOS sidebar controller supports single-press Esc (Windows semantics) while keeping Command+Backquote and project jump", async () => {
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM(`<!doctype html>
+    <div id="composer" contenteditable="true" tabindex="0"></div>
+    <div id="sidebar"><div id="sidebar-inner" tabindex="0"></div></div>
+    <div id="editor"><input id="find-input" /></div>
+    <div class="xterm"><textarea id="xterm-ta"></textarea></div>
+    <div id="modal-host"></div>
+  `);
+  const { window } = dom;
+  const { document, KeyboardEvent } = window;
+
+  let time = 1000;
+  let open = false;
+  let claimActive = false;
+  let projectJumpConsumed = false;
+  let clearWorkspaceCalls = 0;
+  let executorOpens = 0;
+  const armedElements = [];
+
+  const hasVisibleAriaModal = () => !!document.querySelector('[aria-modal="true"]:not([aria-hidden="true"])');
+
+  const executorAction = actions.find((a) => a.id === "settings.executor.open");
+  const dispatcher = createDispatcher({
+    mac: true,
+    getBinding: (id) => (id === executorAction.id ? defaultBindingFor(executorAction, true) : ""),
+  });
+  dispatcher.register(executorAction.id, () => { executorOpens += 1; });
+
+  const controller = createSidebarShortcutController({
+    mac: true,
+    isOpen: () => open,
+    isBlocked: () => claimActive || hasVisibleAriaModal(),
+    isProjectJumpConsumed: () => projectJumpConsumed,
+    onArm: () => armedElements.push(document.activeElement?.id || ""),
+    onOpen: () => { open = true; },
+    onClose: () => { open = false; },
+    onDoubleEscClose: () => { clearWorkspaceCalls += 1; },
+    now: () => time,
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (!claimActive && !hasVisibleAriaModal()) dispatcher.dispatch(e);
+    if (isCommandBackquotePress(e, true)) projectJumpConsumed = false;
+  }, true);
+  window.addEventListener("keydown", controller.onCaptureKeyDown, true);
+  window.addEventListener("keyup", controller.onCaptureKeyUp, true);
+  window.addEventListener("keydown", controller.onBubbleKeyDown, false);
+  window.addEventListener("keyup", controller.onBubbleKeyUp, false);
+  window.addEventListener("blur", controller.clear);
+
+  const pressKey = (target, init) => {
+    const down = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+    target.dispatchEvent(down);
+    const up = new KeyboardEvent("keyup", { bubbles: true, cancelable: true, ...init });
+    target.dispatchEvent(up);
+    return { down, up };
+  };
+
+  // 1. Plain Esc from idle composer opens on keyup, closes immediately on keydown (>500ms no clearWorkspace).
+  const composer = document.getElementById("composer");
+  composer.focus();
+  const downOpen = new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true });
+  composer.dispatchEvent(downOpen);
+  assert.equal(open, false, "plain Esc must wait for keyup to open");
+  assert.deepEqual(armedElements, ["composer"]);
+  composer.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+  assert.equal(open, true, "plain Esc keyup opens sidebar on macOS");
+
+  time += 600;
+  composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+  assert.equal(open, false, "plain Esc keydown closes open sidebar immediately");
+  assert.equal(clearWorkspaceCalls, 0);
+  composer.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+  assert.equal(open, false, "closing Esc keyup must not reopen sidebar");
+
+  // 2. Double-tap Esc within 500ms clears workspace (Windows Esc semantics).
+  pressKey(composer, { key: "Escape", code: "Escape" });
+  assert.equal(open, true);
+  time += 250;
+  pressKey(composer, { key: "Escape", code: "Escape" });
+  assert.equal(open, false);
+  assert.equal(clearWorkspaceCalls, 1);
+
+  // 3. IME composition & repeat must not toggle sidebar.
+  pressKey(composer, { key: "Escape", code: "Escape", isComposing: true });
+  assert.equal(open, false);
+  const ime229 = new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(ime229, "keyCode", { value: 229 });
+  composer.dispatchEvent(ime229);
+  composer.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+  assert.equal(open, false);
+  pressKey(composer, { key: "Escape", code: "Escape", repeat: true });
+  assert.equal(open, false);
+
+  // 4. Command+Escape opens Executor and never opens sidebar.
+  pressKey(composer, { key: "Escape", code: "Escape", metaKey: true });
+  assert.equal(executorOpens, 1);
+  assert.equal(open, false);
+
+  // 5. useEscClaim blocks plain Esc (modal closes without opening sidebar).
+  claimActive = true;
+  pressKey(composer, { key: "Escape", code: "Escape" });
+  assert.equal(open, false);
+  claimActive = false;
+
+  // 6. aria-modal dialog without useEscClaim that unmounts synchronously on Esc bubble without preventDefault.
+  const modalHost = document.getElementById("modal-host");
+  const modal = document.createElement("div");
+  modal.setAttribute("role", "dialog");
+  modal.setAttribute("aria-modal", "true");
+  const modalBtn = document.createElement("button");
+  modal.appendChild(modalBtn);
+  modalHost.appendChild(modal);
+  let modalClosed = 0;
+  modal.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      modalClosed += 1;
+      modal.remove(); // synchronous unmount BEFORE window bubble, no preventDefault()
+    }
+  });
+  pressKey(modalBtn, { key: "Escape", code: "Escape" });
+  assert.equal(modalClosed, 1);
+  assert.equal(open, false, "synchronously unmounted aria-modal must not leak Esc to sidebar");
+
+  // 7. Local input/editor handler calling preventDefault (Find bar / EditableTitle / Composer Tab preview).
+  const findInput = document.getElementById("find-input");
+  let findClosed = 0;
+  findInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      findClosed += 1;
+      e.preventDefault();
+    }
+  });
+  pressKey(findInput, { key: "Escape", code: "Escape" });
+  assert.equal(findClosed, 1);
+  assert.equal(open, false, "defaultPrevented Escape in editor/input must not open sidebar");
+
+  // 8. xterm capture listener consumes Esc for PTY, while Command+Backquote still toggles sidebar.
+  const xtermTa = document.getElementById("xterm-ta");
+  let xtermEscCount = 0;
+  xtermTa.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      xtermEscCount += 1;
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+  pressKey(xtermTa, { key: "Escape", code: "Escape" });
+  assert.equal(xtermEscCount, 1);
+  assert.equal(open, false, "xterm Esc must go to PTY and not open sidebar");
+  pressKey(xtermTa, { key: "`", code: "Backquote", metaKey: true });
+  assert.equal(open, true, "Command+Backquote still opens sidebar from xterm");
+
+  // 9. Open sidebar keyboard highlight consumes first Esc without closing sidebar; second Esc closes it.
+  const sidebarInner = document.getElementById("sidebar-inner");
+  let highlightActive = true;
+  sidebarInner.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && highlightActive) {
+      highlightActive = false;
+      e.preventDefault();
+    }
+  });
+  pressKey(sidebarInner, { key: "Escape", code: "Escape" });
+  assert.equal(highlightActive, false);
+  assert.equal(open, true, "first Esc exits sidebar list highlight without closing sidebar");
+  pressKey(sidebarInner, { key: "Escape", code: "Escape" });
+  assert.equal(open, false, "second Esc closes sidebar");
+  assert.equal(clearWorkspaceCalls, 1, "Esc closing a Command+Backquote-opened sidebar must not trigger double-Esc clear");
+
+  // 10. ShortcutSettings recording (window capture listener stopping propagation) blocks plain Esc.
+  let recordingCancelled = 0;
+  const onRecordKey = (e) => {
+    if (e.key === "Escape") {
+      recordingCancelled += 1;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  };
+  window.addEventListener("keydown", onRecordKey, true);
+  pressKey(composer, { key: "Escape", code: "Escape" });
+  window.removeEventListener("keydown", onRecordKey, true);
+  assert.equal(recordingCancelled, 1);
+  assert.equal(open, false, "shortcut recording Esc must not open sidebar");
+
+  // 11. Command+Backquote hold + project digit leaves projectJumpConsumed=true;
+  //     releasing Command+Backquote does NOT open sidebar, and a following plain Esc STILL opens sidebar.
+  composer.dispatchEvent(new KeyboardEvent("keydown", { key: "·", code: "Backquote", metaKey: true, bubbles: true, cancelable: true }));
+  projectJumpConsumed = true;
+  composer.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", code: "MetaLeft", metaKey: false, bubbles: true, cancelable: true }));
+  assert.equal(open, false, "Command+Backquote+digit must not toggle sidebar");
+  pressKey(composer, { key: "Escape", code: "Escape" });
+  assert.equal(open, true, "plain Esc after Command+Backquote+digit must still open sidebar");
+
+  // 12. Closing via Command+Backquote with Shift (~) works and window blur cancels held Esc.
+  pressKey(composer, { key: "~", code: "Backquote", metaKey: true, shiftKey: true });
+  assert.equal(open, false, "Command+Shift+Backquote closes sidebar");
+  composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+  window.dispatchEvent(new window.Event("blur"));
+  composer.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+  assert.equal(open, false, "blur must cancel held Esc so orphan keyup cannot open sidebar");
+});
+
+test("Windows sidebar controller preserves EscapeHold project jump suppression", () => {
+  let open = false;
+  let consumed = false;
+  const c = createSidebarShortcutController({
+    mac: false,
+    isOpen: () => open,
+    isBlocked: () => false,
+    isProjectJumpConsumed: () => consumed,
+    onOpen: () => { open = true; },
+    onClose: () => { open = false; },
+  });
+  const mk = (extra = {}) => ({ key: "Escape", code: "Escape", preventDefault() {}, stopPropagation() {}, ...extra });
+  c.onBubbleKeyDown(mk());
+  consumed = true;
+  c.onBubbleKeyUp(mk());
+  assert.equal(open, false, "Windows EscapeHold+digit must suppress sidebar open on keyup");
+  consumed = false;
+  c.onBubbleKeyDown(mk());
+  c.onBubbleKeyUp(mk());
+  assert.equal(open, true, "Windows plain Esc opens sidebar");
+});
+
+test("DeleteConversationModal claims Esc and marks dialog aria-modal", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/components/DeleteConversationModal.jsx", import.meta.url), "utf8");
+  assert.match(src, /useEscClaim\(open\)/);
+  assert.match(src, /aria-modal="true"/);
+  assert.match(src, /e\.preventDefault\(\)/);
 });

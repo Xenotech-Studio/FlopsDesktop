@@ -129,6 +129,10 @@ test('mac page capture reserves Command backquote/project digits, Command D, and
   handlers.keydown(shiftEsc);
   assert.equal(shiftEsc.prevented, undefined);
   assert.equal(messages.some((item) => item.code === 'Escape' && item.shiftKey), false);
+  const plainEsc = {...base, metaKey:false, key:'Escape', code:'Escape'};
+  handlers.keydown(plainEsc);
+  assert.equal(plainEsc.prevented, undefined);
+  assert.equal(messages.some((item) => item.code === 'Escape' && !item.metaKey), false);
   const composingCount = messages.length;
   handlers.keydown({...prefix, isComposing:true});
   handlers.keydown({...prefix, keyCode:229});

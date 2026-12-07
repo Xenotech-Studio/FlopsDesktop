@@ -1,6 +1,6 @@
 import { useAgentLoopDebug } from "../hooks/useAgentLoopDebug.js";
 import { dispatcher, useShortcut, useShortcutScope, useKeymap } from '../shortcuts/store.js';
-import { canonical, formatBinding, isCommandBackquotePress, isCommandBackquoteRelease, isMac } from '../shortcuts/core.mjs';
+import { canonical, createSidebarShortcutController, formatBinding, isMac } from '../shortcuts/core.mjs';
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -476,64 +476,48 @@ export default function ChatTab({
      其余浮层各自认领（useEscClaim）或带 aria-modal 由 DOM 兜底覆盖。 */
   useEscClaim(!!conversationInfoModalId);
 
-  /** macOS Command+` 切换侧栏。若按住物理 ` 再按数字，则只切项目、不额外切侧栏。
-   *  单按动作延后到物理键或 Command 任一先松开时；窗口失焦会取消，避免残留态误触发。 */
-  const escHeldRef = useRef(false);
-  const lastEscOpenTimeRef = useRef(0);
+  /** 全局侧栏开关：全平台支持单按 Esc（Windows 语义：冒泡阶段监听、尊重 defaultPrevented/IME/
+   *  useEscClaim/aria-modal；关着时 keyup 打开，开着时 keydown 立刻收起且 500ms 内双击清空项目/
+   *  Docs 工作区）；macOS 同时保留捕获阶段的 Command+物理 ` 切换与按住加数字 1-9 直切项目。 */
+  const historyDropdownOpenRef = useRef(historyDropdownOpen);
+  historyDropdownOpenRef.current = historyDropdownOpen;
+  const onClearWorkspaceRef = useRef(onClearWorkspace);
+  onClearWorkspaceRef.current = onClearWorkspace;
   useEffect(() => {
-    const onDown = (e) => {
-      if (!isMac()) {
-        if (e.key !== 'Escape') return;
-        if (isEscClaimActive() || hasVisibleAriaModal()) return;
-        if (historyDropdownOpen) {
-          e.preventDefault();
-          e.stopPropagation();
-          sidebarRestorePendingRef.current = true;
-          setHistoryDropdownOpen(false);
-          if (Date.now() - lastEscOpenTimeRef.current < 500) onClearWorkspace?.();
-          return;
-        }
-      } else {
-        if (!isCommandBackquotePress(e)) return;
-        if (isEscClaimActive() || hasVisibleAriaModal()) return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      escHeldRef.current = true;
-      sidebarPrevFocusRef.current = document.activeElement;
-    };
-    const onUp = (e) => {
-      if (!isMac()) {
-        if (e.key !== 'Escape') return;
-      } else {
-        if (!isCommandBackquoteRelease(e)) return;
-      }
-      if (escHeldRef.current) {
-        escHeldRef.current = false;
-        if (!projectJumpEscConsumedRef?.current) {
-          if (historyDropdownOpen) {
-            sidebarRestorePendingRef.current = true;
-            setHistoryDropdownOpen(false);
-          } else {
-            setHistoryDropdownOpen(true);
-            if (!isMac()) lastEscOpenTimeRef.current = Date.now();
-          }
-        }
-      }
-    };
-    const onBlur = () => { escHeldRef.current = false; };
-    const captureMacPhysicalKey = isMac();
-    window.addEventListener('keydown', onDown, captureMacPhysicalKey);
-    window.addEventListener('keyup', onUp, captureMacPhysicalKey);
-    window.addEventListener('blur', onBlur);
+    const controller = createSidebarShortcutController({
+      mac: isMac(),
+      isOpen: () => historyDropdownOpenRef.current,
+      isBlocked: () => isEscClaimActive() || hasVisibleAriaModal(),
+      isProjectJumpConsumed: () => !!projectJumpEscConsumedRef?.current,
+      onArm: () => {
+        sidebarPrevFocusRef.current = document.activeElement;
+      },
+      onOpen: () => {
+        setHistoryDropdownOpen(true);
+      },
+      onClose: () => {
+        sidebarRestorePendingRef.current = true;
+        setHistoryDropdownOpen(false);
+      },
+      onDoubleEscClose: () => {
+        onClearWorkspaceRef.current?.();
+      },
+    });
+    window.addEventListener('keydown', controller.onCaptureKeyDown, true);
+    window.addEventListener('keyup', controller.onCaptureKeyUp, true);
+    window.addEventListener('keydown', controller.onBubbleKeyDown, false);
+    window.addEventListener('keyup', controller.onBubbleKeyUp, false);
+    window.addEventListener('blur', controller.clear);
     return () => {
-      window.removeEventListener('keydown', onDown, captureMacPhysicalKey);
-      window.removeEventListener('keyup', onUp, captureMacPhysicalKey);
-      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('keydown', controller.onCaptureKeyDown, true);
+      window.removeEventListener('keyup', controller.onCaptureKeyUp, true);
+      window.removeEventListener('keydown', controller.onBubbleKeyDown, false);
+      window.removeEventListener('keyup', controller.onBubbleKeyUp, false);
+      window.removeEventListener('blur', controller.clear);
     };
-  }, [historyDropdownOpen, setHistoryDropdownOpen]);
+  }, [setHistoryDropdownOpen, projectJumpEscConsumedRef]);
 
-  /** Command+` 关闭侧边栏后，把焦点还给打开前聚焦的元素（对话输入框/文档编辑器等）。
+  /** Esc / Command+` 关闭侧边栏后，把焦点还给打开前聚焦的元素（对话输入框/文档编辑器等）。
       useEffect 在 DOM commit 后跑，此时侧边栏搜索框已卸载，focus 不会被它再抢走。 */
   useEffect(() => {
     if (historyDropdownOpen) return;
