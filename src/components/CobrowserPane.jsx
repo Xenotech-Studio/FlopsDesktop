@@ -3027,6 +3027,18 @@ function OrdinaryCobrowserPane({
     if (browser) void browser.setVisible(false, conversationId, "pane", "effect-cleanup").catch(() => {});
   }, [browser, conversationId]);
 
+  // 页面真正卸载（整页刷新/导航/关闭）时 React unmount cleanup 不会运行：在 pagehide 主动发出隐藏提示，
+  // 并由主进程主框架导航/失效监听兜底，避免原生 WebContentsView 滞留在重载或骨架屏前方。
+  useEffect(() => {
+    if (!browser || typeof window === "undefined") return undefined;
+    const onPageHide = () => {
+      void browser.setVisible(false, conversationId, "pane", "pagehide").catch(() => {});
+      void browser.command("view.setPanePresence", { visible: false }, conversationId).catch(() => {});
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, [browser, conversationId]);
+
   // 分栏自身在屏态与视口矩形（与网页视图让位解耦）：chrome 菜单（代理/⋮/收藏）只看分栏本身是否在屏。
   useEffect(() => {
     if (!browser) return;

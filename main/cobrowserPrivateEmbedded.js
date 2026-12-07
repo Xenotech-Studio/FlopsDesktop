@@ -77,6 +77,21 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     // partition; never reuse it, even if one native cleanup promise fails.
     await Promise.allSettled(['clearStorageData', 'clearCache', 'clearAuthCache', 'closeAllConnections'].map(name => Promise.resolve().then(() => g.session[name]())));
   }
+  function resetHostPresentation(host) {
+    if (!host) return;
+    let touched = false;
+    for (const s of surfaces.values()) {
+      if (s.host !== host) continue;
+      if (s.visible || s.pageVisible || s.owner) touched = true;
+      s.visible = false;
+      s.pageVisible = false;
+      if (s.owner) {
+        s.retired.add(s.owner);
+        s.owner = null;
+      }
+    }
+    if (touched) changed();
+  }
   function observe(host) {
     if (observed.has(host)) return;
     observed.add(host);
@@ -97,9 +112,15 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
       for (const [cid, s] of surfaces) if (s.host === host) { surfaces.delete(cid); void dispose(cid); }
       changed();
     });
-    host.webContents.once('render-process-gone', () => {
-      for (const s of surfaces.values()) if (s.host === host) s.visible = false;
-      changed(); // Hide on shell crash; no private pixels on a stale geometry lease.
+    const resetOnReload = details => {
+      const d = details && typeof details === 'object' ? details : {};
+      if (d.isMainFrame === false || d.isSameDocument) return;
+      resetHostPresentation(host); // Hide on shell reload/navigation; keep private tabs alive for re-bind.
+    };
+    host.webContents.on('did-start-navigation', resetOnReload);
+    host.webContents.on('did-navigate', () => resetHostPresentation(host));
+    host.webContents.on('render-process-gone', () => {
+      resetHostPresentation(host); // Hide on shell crash; no private pixels on a stale geometry lease.
     });
   }
   async function ensure(cid, owner) {
@@ -297,6 +318,6 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     } catch { return unavailable; }
   });
   // Internal presentation controls only; never export IDs/views/lookup to a bridge.
-  return { openFor, blocksOrdinary, reconcile };
+  return { openFor, blocksOrdinary, reconcile, resetHostPresentation };
 }
 module.exports = { createEmbeddedPrivateBrowser };

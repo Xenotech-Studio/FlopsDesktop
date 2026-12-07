@@ -9087,9 +9087,9 @@ function ChatConversationPanel({
   // cocoder 不再空占位：必须有真实根目录才可见（进入时先弹添加弹窗，加了根才显示分栏）。
   const cocoderVisible =
     !workspaceMinimized && chatLayoutMode === "cocoder" && !conversationDeleted && hasPaneSession && cocoderRoots.length > 0;
-  // cobrowser：mode 命中即可见（标签由主进程分组，不需前端“打开项”前置）。
+  // cobrowser：mode 命中且已完成顶层 bootLoading 才挂载（boot 骨架期不提前露出原生 WebContentsView）。
   const cobrowserVisible =
-    !workspaceMinimized && chatLayoutMode === "cobrowser" && !conversationDeleted && hasPaneSession;
+    !bootLoading && !workspaceMinimized && chatLayoutMode === "cobrowser" && !conversationDeleted && hasPaneSession;
 
   // 多态互斥：任一 mode 命中即左侧分栏可见（几何数学对各态通用，仅内容组件不同）
   // Keep the folded editor mounted to preserve its in-memory content and viewport.

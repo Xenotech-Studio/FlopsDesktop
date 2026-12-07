@@ -1204,6 +1204,7 @@ function configure(options) {
   // 外壳侧的 F12（焦点在 React UI 上时）。此刻主窗口可能还没建出来——那就等第一个网页
   // 建出来时再挂（createWindow 里也会调一次），两处都是幂等的。
   ensureShellDevToolsShortcut();
+  ensureMainWindowLifecycleHooks();
   // 系统主题一变，中缝那条线要跟着 devtools 顶栏改色。
   watchThemeForSeamLine();
   // 代理情景：读盘 + 挂 407 认证钩子 + 把上次那个情景应用回本分区（重启保持）。
@@ -2847,6 +2848,112 @@ function toggleWindowDevTools(win) {
  *  用 before-input-event 而不是 globalShortcut：后者是全局抢占，应用没聚焦时也吃掉 F12，
  *  对一个这么常用的键太霸道。范式与 floatBall.js 里那两处转发一致。 */
 const shellDevToolsHooked = new WeakSet();
+const mainLifecycleHooked = new WeakSet();
+const mainNavigationState = { active: false, wc: null, departingFrame: null };
+
+function clearMainNavigationState(wc) {
+  if (!wc || mainNavigationState.wc === wc) {
+    mainNavigationState.active = false;
+    mainNavigationState.wc = null;
+    mainNavigationState.departingFrame = null;
+  }
+}
+
+/**
+ * 主窗口顶层文档重载/导航/渲染进程失效时，只收起主窗口上的原生展示态（不销毁/不重载网页，
+ * 不动登录态、音频、跨机投屏与后台 agent 租约 —— applyBounds 会按需把远端/agent 窗口迁到 castHost）。
+ */
+function resetMainWindowPresentation(reason, { expectedWc = null } = {}) {
+  const mainWin = getMainWindow();
+  const currentWc = mainWin && !mainWin.isDestroyed() ? mainWin.webContents : null;
+  if (expectedWc && currentWc && currentWc !== expectedWc) return;
+  let hadPresentation = false;
+  for (const [, conv] of convs) {
+    if (conv.visible || conv.visibleOwners?.size || conv.paneVisible || conv.uiRefs || conv.waitCardYieldWindowId) {
+      hadPresentation = true;
+    }
+    if (conv.visibleOwners) conv.visibleOwners.clear();
+    conv.visible = false;
+    conv.paneVisible = false;
+    conv.uiRefs = 0;
+    conv.waitCardYieldWindowId = null;
+  }
+  if (passwordTabSurface.active || passwordTabSurface.visible) hadPresentation = true;
+  passwordTabSurface.gkey = null;
+  passwordTabSurface.active = false;
+  passwordTabSurface.visible = false;
+  passwordTabSurface.bounds = null;
+  passwordTabSurface.corners = null;
+  passwordTabSurface.targetWindowId = null;
+  if (chromeView.visible) hadPresentation = true;
+  try { hideChromeView(reason); } catch (_e) {}
+  try { embeddedPrivateBrowser?.resetHostPresentation?.(mainWin); } catch (_e) {}
+  if (hadPresentation) logView("main-presentation-reset", { reason });
+  applyBounds();
+}
+
+function ensureMainWindowLifecycleHooks() {
+  const mainWin = getMainWindow();
+  const wc = mainWin && mainWin.webContents;
+  if (!wc || wc.isDestroyed() || mainLifecycleHooked.has(wc)) return;
+  mainLifecycleHooked.add(wc);
+  try {
+    wc.on("did-start-navigation", (details) => {
+      const d = details && typeof details === "object" ? details : {};
+      if (d.isMainFrame === false || d.isSameDocument) return;
+      mainNavigationState.active = true;
+      mainNavigationState.wc = wc;
+      try { mainNavigationState.departingFrame = wc.mainFrame || null; } catch (_e) { mainNavigationState.departingFrame = null; }
+      resetMainWindowPresentation("main-did-start-navigation", { expectedWc: wc });
+    });
+    wc.on("did-navigate", () => {
+      clearMainNavigationState(wc);
+      // 再次幂等复位：兜住 did-start-navigation 到提交之间旧文档可能已发出的末班展示态，确保新文档从零起步。
+      resetMainWindowPresentation("main-did-navigate", { expectedWc: wc });
+    });
+    wc.on("did-fail-load", (_e, _code, _desc, _url, isMainFrame) => {
+      if (isMainFrame !== false) clearMainNavigationState(wc);
+    });
+    wc.on("did-stop-loading", () => {
+      try {
+        if (!wc.isDestroyed() && !wc.isLoadingMainFrame()) clearMainNavigationState(wc);
+      } catch (_e) {
+        clearMainNavigationState(wc);
+      }
+    });
+    wc.on("render-process-gone", () => {
+      clearMainNavigationState(wc);
+      resetMainWindowPresentation("main-renderer-gone", { expectedWc: wc });
+    });
+    wc.on("destroyed", () => {
+      clearMainNavigationState(wc);
+      resetMainWindowPresentation("main-destroyed", { expectedWc: wc });
+    });
+  } catch (_e) {}
+}
+
+function isStaleMainPresentationIpc(event, command, args) {
+  const mainWc = getMainWindow()?.webContents;
+  if (!event || !mainWc || event.sender !== mainWc) return false;
+  const a = args && typeof args === "object" ? args : {};
+  const isShowingPresentation =
+    (command === "view.setVisible" && Boolean(a.visible)) ||
+    (command === "view.setPanePresence" && Boolean(a.visible)) ||
+    command === "view.setBounds" ||
+    command === "conversation.attachUI";
+  if (!isShowingPresentation) return false;
+  try {
+    if (event.senderFrame && event.senderFrame !== mainWc.mainFrame) return true;
+  } catch (_e) {
+    return true;
+  }
+  return Boolean(
+    mainNavigationState.active &&
+    mainNavigationState.wc === mainWc &&
+    (!mainNavigationState.departingFrame || event.senderFrame === mainNavigationState.departingFrame),
+  );
+}
+
 function ensureShellDevToolsShortcut() {
   const mainWin = getMainWindow();
   const wc = mainWin && mainWin.webContents;
@@ -8904,6 +9011,7 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, zoom: cobrowserZoom };
     }
     case "view.setVisible": {
+      ensureMainWindowLifecycleHooks();
       // owner 缺省归到 "default"，老调用方（不传 owner）行为不变。
       const owner = String(a.owner || "default");
       if (owner === "pane") {
@@ -8923,6 +9031,7 @@ async function runCommand(command, a, gkey, ctx) {
     }
 
     case "view.setPanePresence": {
+      ensureMainWindowLifecycleHooks();
       conv.paneVisible = !!a.visible;
       if (a.bounds && hasArea(a.bounds)) conv.paneBounds = roundRect(a.bounds);
       if (!conv.paneVisible && chromeView.visible && chromeView.gkey === gkey) {
@@ -9002,6 +9111,7 @@ async function runCommand(command, a, gkey, ctx) {
     // UI 消费者引用计数：只表示「此刻有没有人在看」，用于 GC 不回收正在用的资源。
     // 不再记录 hadUI —— 「有没有人看过」不该影响资源寿命。
     case "conversation.attachUI": {
+      ensureMainWindowLifecycleHooks();
       conv.uiRefs = (conv.uiRefs || 0) + 1;
       return { ok: true, uiRefs: conv.uiRefs };
     }
@@ -10777,10 +10887,16 @@ function registerIpcHandlers(ipcMain) {
     try { return payload?.action === "list" ? externalRequests.list() : externalRequests.action(payload); }
     catch (_) { return { success: false, reason: "unavailable" }; }
   });
-  ipcMain.handle("browser:command", async (_e, payload) => {
+  ipcMain.handle("browser:command", async (event, payload) => {
     const p = payload && typeof payload === "object" ? payload : {};
+    const cmd = String(p.command || "");
+    const args = p.args || {};
+    ensureMainWindowLifecycleHooks();
+    if (isStaleMainPresentationIpc(event, cmd, args)) {
+      return { ok: true, result: { ok: true, visible: false, stale: true } };
+    }
     try {
-      const result = await execCommand(String(p.command || ""), p.args || {}, {
+      const result = await execCommand(cmd, args, {
         origin: "user",
         conversationId: p.conversationId,
       });
@@ -10828,7 +10944,17 @@ function registerIpcHandlers(ipcMain) {
   });
   ipcMain.handle('cobrowserManagement:passwordSurface', (event, payload = {}) => {
     if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false, error: 'forbidden' };
+    ensureMainWindowLifecycleHooks();
     const action = String(payload?.action || '');
+    if (
+      action === 'layout' &&
+      payload?.visible === true &&
+      mainNavigationState.active &&
+      mainNavigationState.wc === event.sender &&
+      (!mainNavigationState.departingFrame || event.senderFrame === mainNavigationState.departingFrame)
+    ) {
+      return { ok: true, stale: true };
+    }
     if (action === 'close') {
       passwordTabSurface.gkey = null;
       passwordTabSurface.active = false;
