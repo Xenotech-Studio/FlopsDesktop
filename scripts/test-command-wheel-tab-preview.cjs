@@ -117,7 +117,9 @@ test('macOS Command + mouse wheel steps 1-to-1, highlights active tab on return,
   const dispose = f.attach(attachCommandWheelTabPreview);
 
   f.metaDown();
-  assert.equal(f.wheel(f.msg, { deltaY: 120 }).defaultPrevented, true);
+  // One slow macOS discrete mouse notch (40px) steps exactly one tab (A -> B);
+  // a large 120px notch is capped to one step (B -> C, never skips).
+  assert.equal(f.wheel(f.msg, { deltaY: 40 }).defaultPrevented, true);
   assert.equal(f.highlightedTabId(), 'B');
   assert.equal(f.wheel(f.msg, { deltaY: 120 }).defaultPrevented, true);
   assert.equal(f.highlightedTabId(), 'C');
@@ -156,22 +158,23 @@ test('macOS Command + trackpad vertical and horizontal scroll previews smoothly,
   const dispose = f.attach(attachCommandWheelTabPreview);
 
   f.metaDown();
-  for (let i = 0; i < 4; i++) {
+  // 30px is still below the 40px step threshold; reaching 40px steps immediately (+35% vs 54px)
+  for (let i = 0; i < 3; i++) {
     assert.equal(f.wheel(f.msg, { deltaY: 10 }).defaultPrevented, true);
   }
   assert.equal(f.highlightedTabId(), null);
 
-  f.wheel(f.msg, { deltaY: 20 });
+  f.wheel(f.msg, { deltaY: 10 });
   assert.equal(f.highlightedTabId(), 'B');
 
-  for (let i = 0; i < 6; i++) f.wheel(f.msg, { deltaX: 10, deltaY: 1 });
+  for (let i = 0; i < 4; i++) f.wheel(f.msg, { deltaX: 10, deltaY: 1 });
   assert.equal(f.highlightedTabId(), 'C');
 
-  // Overscrolling past end C clamps at C and reverses immediately
+  // Overscrolling past end C clamps at C and reverses immediately on 40px opposite scroll
   f.wheel(f.msg, { deltaY: 120 });
   f.wheel(f.msg, { deltaY: 120 });
   assert.equal(f.highlightedTabId(), 'C');
-  for (let i = 0; i < 6; i++) f.wheel(f.msg, { deltaY: -10 });
+  for (let i = 0; i < 4; i++) f.wheel(f.msg, { deltaY: -10 });
   assert.equal(f.highlightedTabId(), 'B');
 
   f.metaUp();
@@ -287,11 +290,14 @@ test('conflicts: Ctrl+wheel, pinch-to-zoom, Command+Shift/Option, excluded zoom 
   dispose();
 });
 
-test('original trackpadTabSwipeV1 preference and hook remain untouched, and no Ctrl tab preview remains', () => {
+test('original trackpadTabSwipeV1 preference and hook remain untouched, no Ctrl tab preview remains, and preview CSS uses white', () => {
   const hookSrc = fs.readFileSync(path.join(__dirname, '../src/components/useTrackpadTabSwipe.js'), 'utf8');
   assert.match(hookSrc, /lsGet\(LS_KEYS\.trackpadTabSwipeV1,\s*false\)\s*===\s*true/);
   const chatTabSrc = fs.readFileSync(path.join(__dirname, '../src/components/ChatTab.jsx'), 'utf8');
   assert.match(chatTabSrc, /useTrackpadTabSwipe\(/);
   assert.match(chatTabSrc, /useCommandWheelTabPreview\(/);
   assert.doesNotMatch(chatTabSrc, /useCtrlWheelTabPreview/);
+  const cssSrc = fs.readFileSync(path.join(__dirname, '../src/components/trackpad-tab-swipe.css'), 'utf8');
+  assert.match(cssSrc, /outline:\s*2px\s+solid\s+#ffffff/i);
+  assert.doesNotMatch(cssSrc, /--accent-color|#5784ed/i);
 });

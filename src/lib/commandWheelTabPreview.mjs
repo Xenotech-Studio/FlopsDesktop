@@ -1,7 +1,7 @@
 import { isConversationNavModifier } from '../utils/navModifiers.js';
 
-const STEP_DISTANCE = 54;
-const LINE_PIXELS = 18;
+const STEP_DISTANCE = 40;
+const LINE_PIXELS = 14;
 
 // Surfaces that own Command+wheel zoom or must not switch conversation tabs underneath.
 export const COMMAND_WHEEL_EXCLUDED = [
@@ -26,7 +26,7 @@ export function normalizeWheelStepDelta(event) {
   const unit = event.deltaMode === 1 ? LINE_PIXELS : event.deltaMode === 2 ? STEP_DISTANCE : 1;
   const scaled = raw * unit;
   // Cap each single wheel event to one tab step so a discrete mouse notch
-  // (54/100/120px or 3 lines) advances one conversation without skipping.
+  // (40/100/120px or 3 lines) advances one conversation without skipping.
   return Math.max(-STEP_DISTANCE, Math.min(STEP_DISTANCE, scaled));
 }
 

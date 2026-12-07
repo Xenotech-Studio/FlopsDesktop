@@ -1,9 +1,27 @@
 .conversation-tab[data-trackpad-preview],
 .conversation-tab.is-active[data-trackpad-preview] {
-  outline: 2px solid var(--accent-color, #5784ed);
+  outline: 2px solid #ffffff;
   outline-offset: -2px;
 }
 
 .conversation-tab[data-trackpad-preview]:not(.is-active) {
-  background-color: color-mix(in srgb, var(--accent-color, #5784ed) 20%, var(--color-bg, #fff));
+  background-color: #ffffff;
+  color: #111111;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.22), 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+.conversation-tab.is-active[data-trackpad-preview] {
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.14);
+}
+
+html[data-theme="dark"] button.conversation-tab[data-trackpad-preview],
+html[data-theme="dark"] button.conversation-tab.is-active[data-trackpad-preview] {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+  box-shadow: none;
+}
+
+html[data-theme="dark"] button.conversation-tab[data-trackpad-preview]:not(.is-active) {
+  background-color: color-mix(in srgb, #ffffff 16%, var(--dt-muted, #262626));
+  color: #ffffff;
 }
