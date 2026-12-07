@@ -336,6 +336,7 @@ export function useNativeViewportPresence(anchorRef, { active = true, refreshKey
     // 但它们几乎总是由点击/按键打开的，所以在输入之后补一次探测。
     const onInput = () => schedule();
     document.addEventListener("pointerdown", onInput, true);
+    document.addEventListener("click", onInput, true);
     document.addEventListener("keydown", onInput, true);
     document.addEventListener("focusin", onInput, true);
 
@@ -354,6 +355,7 @@ export function useNativeViewportPresence(anchorRef, { active = true, refreshKey
       window.removeEventListener("resize", onWin);
       window.removeEventListener("scroll", onWin, true);
       document.removeEventListener("pointerdown", onInput, true);
+      document.removeEventListener("click", onInput, true);
       document.removeEventListener("keydown", onInput, true);
       document.removeEventListener("focusin", onInput, true);
       if (rafRef.current) cancelAnimationFrame(rafRef.current);

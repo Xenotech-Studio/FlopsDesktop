@@ -754,6 +754,9 @@ export default function ChatTab({
     };
   }, [tabContextMenu, tabContextMenuRef]);
   useBrowserOcclusionClaim(contextMenuOverlapsCobrowser);
+  /** 「在新对话续聊」二次确认弹窗打开期间主动认领内建浏览器遮挡，防止原生 WebContentsView 盖住弹窗；
+   *  与上面右键菜单各自持有一条独立 claimId，多浮层叠加关闭时互不提前释放。 */
+  useBrowserOcclusionClaim(branchConfirmOpen);
 
   /** 当前激活的对话对象（驱动 header ⋯ 菜单 + 诊断弹框 + 续聊）。 */
   const activeConversation =
@@ -1661,20 +1664,25 @@ export default function ChatTab({
         userId={session?.user_id || ""}
         coreApi={coreApi}
       />
-      <BranchConfirmModal
-        open={branchConfirmOpen}
-        title={activeConversation?.title || ""}
-        messageCount={
-          typeof activeConversation?.message_count === "number"
-            ? activeConversation.message_count
-            : null
-        }
-        onCancel={() => {
-          if (!branchForking) setBranchConfirmOpen(false);
-        }}
-        onConfirm={handleContinueConversation}
-        busy={branchForking}
-      />
+      {branchConfirmOpen && typeof document !== "undefined"
+        ? createPortal(
+            <BranchConfirmModal
+              open={branchConfirmOpen}
+              title={activeConversation?.title || ""}
+              messageCount={
+                typeof activeConversation?.message_count === "number"
+                  ? activeConversation.message_count
+                  : null
+              }
+              onCancel={() => {
+                if (!branchForking) setBranchConfirmOpen(false);
+              }}
+              onConfirm={handleContinueConversation}
+              busy={branchForking}
+            />,
+            document.body,
+          )
+        : null}
       <RenameConversationModal
         open={!!renameTarget}
         initialValue={renameTarget?.title || ""}

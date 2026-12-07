@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
+import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 // 客户端消息加密原语 → chat-ui(K_conv/K_agent cache、AES primitive、derive helpers)。
 import {
   base64ToBytes,
@@ -84,6 +86,7 @@ async function _fetchKConvBytes(coreApi, convId) {
  */
 export default function ConversationDiagModal({ open, onClose, conversation, userId, coreApi }) {
   useEscClaim(open);
+  useBrowserOcclusionClaim(open);
   const [includeAgent, setIncludeAgent] = useState(false);
   const [includeRecommendations, setIncludeRecommendations] = useState(false);
   const [copying, setCopying] = useState(false);
@@ -187,9 +190,9 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
   }, [convId, kConvBytes, coreApi, isEncrypted, boundAgentId, includeAgent, kAgent, userId,
     includeRecommendations, copying, exportController]);
 
-  if (!open) return null;
+  if (!open || typeof document === "undefined") return null;
 
-  return (
+  return createPortal(
     <div className="conv-diag-modal-backdrop" role="presentation" {...backdropDismiss(onClose)}>
       <div
         className="conv-diag-modal"
@@ -257,6 +260,7 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
