@@ -16,6 +16,7 @@ import { isSensitiveCallbackUrl } from "../../main/cobrowserSharedNavigation.js"
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreHorizontal, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig, Volume2, VolumeX, Cable, History, Database, ShieldCheck, Settings } from "lucide-react";
+import { dispatchCobrowserReload } from "../utils/cobrowserReload.mjs";
 import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
 import { closeInternalTab, isSafeHttpUrl, openOrReuseInternalTab, parseInternalTabUrl } from "../lib/cobrowserInternalTabs.mjs";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
@@ -667,6 +668,9 @@ function OrdinaryCobrowserPane({
   const [followAgent, setFollowAgentState] = useState(true);
   const [activityLog, setActivityLog] = useState([]);
   const [agentBusy, setAgentBusy] = useState(false);
+  const [reloadPressed, setReloadPressed] = useState(false);
+  const reloadFeedbackTimerRef = useRef(null);
+  useEffect(() => () => clearTimeout(reloadFeedbackTimerRef.current), []);
 
   // Device-local browser management tabs (flops://passwords, flops://history,
   // flops://data, flops://permissions). Never synced to serverWindows/sharedTabs
@@ -3959,8 +3963,8 @@ function OrdinaryCobrowserPane({
     (action, extra = {}) => {
       if (activeInternalTab) {
         if (action === "reload") {
-          if (activeInternalTab.kind === "passwords") void managementBridge?.passwordSurface?.({ action: "refresh" });
-          else setInternalRefreshNonce((n) => n + 1);
+          if (activeInternalTab.kind === "passwords") return managementBridge?.passwordSurface?.({ action: "refresh" });
+          setInternalRefreshNonce((n) => n + 1);
         }
         return;
       }
@@ -3968,10 +3972,30 @@ function OrdinaryCobrowserPane({
         if (action === "reload") void fetchSharedTabs();
         return;
       }
-      sendCmd("navigate", { action, wait: false, ...extra });
+      if (action === "reload") {
+        return dispatchCobrowserReload({
+          browser,
+          conversationId,
+          localDeviceId,
+          targetDeviceId,
+          relay: sendCmd,
+          hard: !!extra.ignore_cache,
+        });
+      }
+      return sendCmd("navigate", { action, wait: false, ...extra });
     },
-    [activeInternalTab, managementBridge, sendCmd, showingSharedChoice, fetchSharedTabs],
+    [activeInternalTab, managementBridge, browser, conversationId, localDeviceId, targetDeviceId, sendCmd, showingSharedChoice, fetchSharedTabs],
   );
+
+  const pressReload = useCallback((hard) => {
+    clearTimeout(reloadFeedbackTimerRef.current);
+    setReloadPressed(true);
+    const done = () => {
+      clearTimeout(reloadFeedbackTimerRef.current);
+      reloadFeedbackTimerRef.current = setTimeout(() => setReloadPressed(false), 180);
+    };
+    Promise.resolve(navAction("reload", hard ? { ignore_cache: true } : {})).then(done, done);
+  }, [navAction]);
 
   /** 切「视图跟随 agent」。乐观置位 —— 主进程广播（含落盘后的权威值）随后会回填。 */
   const onToggleFollow = useCallback(() => {
@@ -4327,10 +4351,11 @@ function OrdinaryCobrowserPane({
             键盘 ⌘R / ⇧⌘R 由主进程 before-input-event 直接落在网页 view 上，不经这里。 */}
         <button
           type="button"
-          className="browser-nav-btn"
-          onClick={(e) => navAction("reload", e.shiftKey ? { ignore_cache: true } : {})}
+          className={`browser-nav-btn cobrowser-reload-btn${reloadPressed ? " is-pressed" : ""}`}
+          onClick={(e) => pressReload(e.shiftKey)}
           title={RELOAD_HINT}
           aria-label="刷新"
+          aria-pressed={reloadPressed ? "true" : "false"}
         >
           <RotateCw size={16} />
         </button>

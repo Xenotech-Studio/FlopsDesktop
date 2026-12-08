@@ -9370,6 +9370,27 @@ html[data-theme] .cobrowser-bar .cobrowser-tab-rail > .cowriter-doc-tabs-scroll-
 html[data-theme="dark"] .cobrowser-addressbar .browser-nav-btn:hover:not(:disabled) {
   background: color-mix(in srgb, color-mix(in srgb, var(--color-bg) 72%, var(--color-border)), #fff 12%);
 }
+.cobrowser-addressbar .cobrowser-reload-btn {
+  transition: background-color 120ms ease, color 120ms ease, transform 100ms ease;
+}
+.cobrowser-addressbar .cobrowser-reload-btn.is-pressed {
+  background: color-mix(in srgb, var(--color-bg-muted, #f3f4f6), #000 18%);
+  color: var(--color-text, #262626);
+  transform: scale(0.9);
+}
+.cobrowser-addressbar .cobrowser-reload-btn.is-pressed svg {
+  animation: cobrowser-reload-feedback 360ms cubic-bezier(.4, 0, .2, 1) 1;
+}
+html[data-theme="dark"] .cobrowser-addressbar .cobrowser-reload-btn.is-pressed {
+  background: color-mix(in srgb, color-mix(in srgb, var(--color-bg) 72%, var(--color-border)), #fff 18%);
+}
+@keyframes cobrowser-reload-feedback {
+  to { transform: rotate(180deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cobrowser-addressbar .cobrowser-reload-btn,
+  .cobrowser-addressbar .cobrowser-reload-btn.is-pressed svg { transition: none; animation: none; }
+}
 
 /* 地址输入：全圆角胶囊 + 胶囊 token 高 + 灰底轨道观感；聚焦**只加一圈中性 outline**——
    底色不变、无晕影、不是蓝色聚焦环。地址栏是常驻控件，一天要聚焦几十次：换底会让整条栏
