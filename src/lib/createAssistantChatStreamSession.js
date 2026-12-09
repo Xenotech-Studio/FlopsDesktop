@@ -87,6 +87,12 @@ export function createAssistantChatStreamSession({
    *  等「新回复」链路传入；恢复/订阅回放不传 → 不朗读历史。喂的正是渲染进气泡的那段文本。 */
   onTextDelta,
 }) {
+  const clearBrowserControlVisual = () => {
+    try { void window.electronAPI?.browser?.command?.("agent.visual.clear", {}, panelId); } catch {}
+  };
+  const noteToolStart = (name) => {
+    if (name && !String(name).startsWith("local_browser_")) clearBrowserControlVisual();
+  };
   const activityToken = {};
   let compactionRunning = false;
   let compactionHeartbeatTimer = null;
@@ -579,6 +585,7 @@ export function createAssistantChatStreamSession({
     if (eventPayload.type === "tool_call_executing") {
       const idx = eventPayload.index ?? 0;
       const i = findLastToolBlockByIndex(idx);
+      noteToolStart(eventPayload.name || eventPayload.tool_name || (i >= 0 && localAssistantBlocks[i].tool_name));
       if (i >= 0) {
         localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "running" };
         setStreamStatus("tool_running");
@@ -595,6 +602,7 @@ export function createAssistantChatStreamSession({
       }
     }
     if (eventPayload.type === "tool_start") {
+      noteToolStart(eventPayload.tool_name);
       leavePrefill();
       setStreamStatus("tool_running");
       if (typeof eventPayload.index === "number") {
@@ -846,6 +854,7 @@ export function createAssistantChatStreamSession({
       suspendedAwaitingUser = true;
     }
     if (eventPayload.done === true) {
+      clearBrowserControlVisual();
       streamDone = true;
       activity('done');
       // [eot timer] 末两个实质 token 间隔（LLM 流尾停顿）：done 早于 loading→false 触发的 reportEotUiReady，
@@ -871,7 +880,10 @@ export function createAssistantChatStreamSession({
 
   return {
     onEvent,
-    onDisconnect: () => setCompactionRunning(false),
+    onDisconnect: () => {
+      clearBrowserControlVisual();
+      setCompactionRunning(false);
+    },
     async applyStopDocSnapshot() {
       if (stopDocSavePromise) {
         const snapshotId = await stopDocSavePromise;
@@ -896,6 +908,9 @@ export function createAssistantChatStreamSession({
     getLocalAssistantBlocks: () => localAssistantBlocks,
     /** 收尾/取消/卸载时调用：丢弃尚未派发的合帧更新并使本 session 之后的 syncBlocks 不再派发，
      *  防止迟到的 rAF 把调用方随后清空/替换的流式 UI 状态又重新点亮（串话）。 */
-    cancelPendingSync,
+    cancelPendingSync: () => {
+      clearBrowserControlVisual();
+      cancelPendingSync();
+    },
   };
 }

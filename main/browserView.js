@@ -9256,13 +9256,36 @@ function assertRefFresh(win, rawRef) {
   throw new Error(`invalid ref: ${rawRef}（须为 read/query 返回的 ref，形如 "g3:17"）`);
 }
 
-async function rectForRef(win, ref) {
+async function rectForRef(win, ref, { scroll = true } = {}) {
   const sel = refSelectorLiteral(ref);
   const js = `(() => {
     const el = ${sel};
     if (!el) return null;
-    el.scrollIntoView({ block: 'center', inline: 'center' });
-    const r = el.getBoundingClientRect();
+    const viewport = { left: 0, top: 0, right: document.documentElement.clientWidth, bottom: document.documentElement.clientHeight };
+    const intersects = (r, box = viewport) => r.right > box.left && r.bottom > box.top && r.left < box.right && r.top < box.bottom;
+    const canScroll = (v) => v === 'auto' || v === 'scroll';
+    let r = el.getBoundingClientRect();
+    // Never perturb an already visible target. scrollIntoView may set offsets on
+    // overflow:hidden React Flow ancestors which Chromium normalizes on mousemove.
+    if (${scroll ? "true" : "false"} && !intersects(r)) {
+      let node = el.parentElement;
+      while (node && node !== document.body && node !== document.documentElement) {
+        const cs = getComputedStyle(node), nr = node.getBoundingClientRect();
+        let dx = 0, dy = 0;
+        if (canScroll(cs.overflowX) && node.scrollWidth > node.clientWidth) {
+          if (r.left < nr.left) dx = r.left - nr.left; else if (r.right > nr.right) dx = r.right - nr.right;
+        }
+        if (canScroll(cs.overflowY) && node.scrollHeight > node.clientHeight) {
+          if (r.top < nr.top) dy = r.top - nr.top; else if (r.bottom > nr.bottom) dy = r.bottom - nr.bottom;
+        }
+        if (dx || dy) { node.scrollBy({ left: dx, top: dy, behavior: 'instant' }); r = el.getBoundingClientRect(); }
+        node = node.parentElement;
+      }
+      let dx = 0, dy = 0;
+      if (r.left < 0) dx = r.left; else if (r.right > viewport.right) dx = r.right - viewport.right;
+      if (r.top < 0) dy = r.top; else if (r.bottom > viewport.bottom) dy = r.bottom - viewport.bottom;
+      if (dx || dy) { window.scrollBy({ left: dx, top: dy, behavior: 'instant' }); r = el.getBoundingClientRect(); }
+    }
     const st = window.getComputedStyle(el);
     const visible = r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity) !== 0;
     // 回显用：click 成功后把「实际点中的是这个元素」交给 agent 事后核对（clicked_label/href）。
@@ -9270,13 +9293,22 @@ async function rectForRef(win, ref) {
     try { label = (el.getAttribute('aria-label') || el.value || el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120); } catch (e) {}
     let href = '';
     try { href = el.tagName === 'A' ? (el.href || el.getAttribute('href') || '') : ''; } catch (e) {}
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, visible, tag: el.tagName.toLowerCase(), label: label, href: href };
+    const candidates = [[.5,.5],[.25,.25],[.75,.25],[.25,.75],[.75,.75]];
+    let point = null;
+    for (const c of candidates) {
+      const x = r.left + r.width*c[0], y = r.top + r.height*c[1];
+      if (x < 0 || y < 0 || x >= viewport.right || y >= viewport.bottom) continue;
+      const hit = document.elementFromPoint(x, y);
+      if (hit && (hit === el || el.contains(hit))) { point = { x, y }; break; }
+    }
+    return { x: point && point.x, y: point && point.y, hit: !!point, w: r.width, h: r.height,
+      visible: visible && intersects(r), tag: el.tagName.toLowerCase(), label: label, href: href };
   })()`;
   // 有上限：渲染器没响应时不该无声地拖到 bridge 超时（见 waitForPaintFrame 注释）。
   return jsInWinBounded(win, js, 5000);
 }
 
-/** agent 点击/输入时对目标 ref 注入瞬态高亮（outline+pulse）+ 平滑 scrollIntoView。 */
+/** agent 点击/输入时只加瞬态高亮；滚动由 rectForRef 的安全 nearest 策略负责。 */
 async function highlightRef(win, ref) {
   try {
     const sel = refSelectorLiteral(ref);
@@ -9285,7 +9317,6 @@ async function highlightRef(win, ref) {
       `(() => {
         const el = ${sel};
         if (!el) return false;
-        try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' }); } catch (e) {}
         const prev = el.getAttribute('style');
         const mark = 'outline:2px solid #4f8cff;outline-offset:2px;box-shadow:0 0 0 4px rgba(79,140,255,0.35);transition:outline-color .3s,box-shadow .3s;';
         el.setAttribute('style', (prev ? prev + ';' : '') + mark);
@@ -9364,13 +9395,54 @@ async function shieldPassThrough(win) {
   } catch (_e) {}
 }
 
+const AGENT_VISUAL_ID = '__flops_agent_control_visual__';
+
+async function setAgentControlVisual(win, active, point = null) {
+  if (!win) return;
+  win._agentControlVisual = active ? { point } : null;
+  try {
+    await jsInWinBounded(win, `(() => {
+      const id = ${JSON.stringify(AGENT_VISUAL_ID)};
+      let root = document.getElementById(id);
+      if (!${active ? "true" : "false"}) { if (root) root.remove(); return true; }
+      if (!root) {
+        root = document.createElement('div');
+        root.id = id; root.setAttribute('aria-hidden', 'true');
+        root.style.cssText = 'position:fixed;inset:0;z-index:2147483646;pointer-events:none!important;user-select:none!important;contain:layout style paint;';
+        root.innerHTML = '<div data-border></div><div data-cursor></div>';
+        root.querySelector('[data-border]').style.cssText =
+          'position:absolute;inset:2px;border:2px solid rgba(84,156,255,.95);border-radius:8px;box-shadow:inset 0 0 18px rgba(67,139,255,.38),0 0 12px rgba(67,139,255,.35);';
+        const cursor = root.querySelector('[data-cursor]');
+        cursor.style.cssText = 'position:absolute;width:22px;height:28px;display:none;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45));transform:translate(-2px,-2px);';
+        cursor.innerHTML = '<svg width="22" height="28" viewBox="0 0 22 28" aria-hidden="true"><path d="M2 2v20l5.2-5.1 3.8 8.2 4.2-2-3.8-8.1H19z" fill="#4f8cff" stroke="white" stroke-width="1.7" stroke-linejoin="round"/></svg>';
+        (document.body || document.documentElement).appendChild(root);
+      }
+      const cursor = root.querySelector('[data-cursor]');
+      const p = ${JSON.stringify(point)};
+      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+        cursor.style.display='block'; cursor.style.left=p.x+'px'; cursor.style.top=p.y+'px';
+      } else cursor.style.display='none';
+      return true;
+    })()`);
+  } catch (_e) {}
+}
+
+async function clearAgentControlVisuals(gkey) {
+  const conv = convs.get(groupKeyOf(gkey));
+  if (!conv) return;
+  await Promise.all((conv.windowIds || []).map((id) => setAgentControlVisual(getWindow(id), false)));
+}
+
 async function clickRef(win, ref) {
-  const sel = refSelectorLiteral(ref);
+  // The user-input shield is above the page; trusted hit-testing must see through
+  // it for the whole measure/move/press transaction.
+  await shieldPassThrough(win);
   const rect = await rectForRef(win, ref);
   if (!rect) throw new Error(`element not found for ref=${ref}（先调用 read 获取最新 ref）`);
   if (!(rect.w > 0 && rect.h > 0) || !rect.visible) {
     return { ok: false, error: '目标元素无有效尺寸/不可见，可能点到的是隐藏副本，请重新 query 或加 visible_only' };
   }
+  if (!rect.hit) return { ok: false, error: '目标被覆盖或没有可命中的可见区域，未派发点击', ref };
   // 回显：把「实际点中的元素」带回给 agent 事后核对（配合 ref 代数校验，双保险防错点）。
   const echo = {};
   if (rect.tag) echo.clicked_tag = rect.tag;
@@ -9378,21 +9450,36 @@ async function clickRef(win, ref) {
   if (rect.href) echo.clicked_href = rect.href;
   if (ensureDebugger(win)) {
     try {
-      await shieldPassThrough(win);
-      await cdpBounded(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
-      await cdpBounded(win, "Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+      const moved = await cdpBounded(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+      if (moved?.__error || moved?.__timeout) return { ok: false, error: '鼠标移动未获执行端确认，未派发点击', ref };
+      let verified = await rectForRef(win, ref, { scroll: false });
+      if (!verified || !verified.visible || !verified.hit) {
+        return { ok: false, error: '鼠标移动后目标位置变化或被覆盖，未派发点击', ref };
+      }
+      if (Math.abs(verified.x - rect.x) > .5 || Math.abs(verified.y - rect.y) > .5) {
+        const removed = await cdpBounded(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: verified.x, y: verified.y });
+        if (removed?.__error || removed?.__timeout) return { ok: false, error: '目标移动后无法重新定位，未派发点击', ref };
+        verified = await rectForRef(win, ref, { scroll: false });
+        if (!verified || !verified.visible || !verified.hit) {
+          return { ok: false, error: '目标坐标未稳定，未派发点击', ref };
+        }
+      }
+      await setAgentControlVisual(win, true, { x: verified.x, y: verified.y });
+      const down = await cdpBounded(win, "Input.dispatchMouseEvent", { type: "mousePressed", x: verified.x, y: verified.y, button: "left", clickCount: 1 });
+      if (down?.__error || down?.__timeout) return { ok: false, error: '鼠标按下未获执行端确认，点击结果未知', ref };
       const up = await cdpBounded(win, "Input.dispatchMouseEvent", {
-        type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1,
+        type: "mouseReleased", x: verified.x, y: verified.y, button: "left", clickCount: 1,
       });
+      if (up?.__error) return { ok: false, error: `鼠标释放失败，点击结果未知：${up.__error}`, ref };
       // 超时**不是失败**：鼠标事件已经派发出去了，页面处理器也已经跑起来了（否则不会冻住）。
       // 绝不能因此回落到下面的 JS click —— 那会把同一个按钮点第二次。
-      return { ok: true, ref, via: "cdp", blocked: !!(up && up.__timeout), ...echo };
-    } catch (_e) {
-      // 落到 JS click
+      return { ok: true, ref, via: "cdp", hit_verified: true, interaction_dispatched: true,
+        business_effect_confirmed: false, blocked: !!(up && up.__timeout), ...echo };
+    } catch (e) {
+      return { ok: false, error: `可信点击派发失败：${String(e?.message || e)}`, ref };
     }
   }
-  await jsInWin(win, `(() => { const el = ${sel}; if (el) el.click(); return !!el; })()`);
-  return { ok: true, ref, via: "js", ...echo };
+  return { ok: false, error: '无法建立可信输入通道，未使用脚本伪造点击', ref };
 }
 
 /** 等页面走完一帧再返回。
@@ -9436,6 +9523,7 @@ async function hoverRef(win, ref) {
       await shieldPassThrough(win);
       // 只移动，不 press —— 按下去就变成 click 了，那是另一个工具的事。
       await cdp(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+      await setAgentControlVisual(win, true, { x: rect.x, y: rect.y });
       await waitForPaintFrame(win);
       return { ok: true, ref, x: rect.x, y: rect.y, via: "cdp" };
     } catch (_e) {
@@ -9658,6 +9746,9 @@ async function runCommand(command, a, gkey, ctx) {
     if (navigationFailure(target?.navigation?.snapshot())) return { ok: false, error: 'navigation_failed', navigation: target.navigation.snapshot() };
   }
   switch (command) {
+    case "agent.visual.clear":
+      await clearAgentControlVisuals(gkey);
+      return { ok: true };
     // Local presentation transaction: metadata still decides deletion/unsharing.
     // Retain the old page off-screen until ACK so a failed close is reversible.
     case "view.closeTransition": {
@@ -11180,6 +11271,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     command === "view.viewportStill" ||
     command === "control.setFollow" ||
     command === "control.get" ||
+    command === "agent.visual.clear" ||
     command === "group.destroy" ||
     command === "conversation.clearStorage" ||
     command === "conversation.attachUI" ||
@@ -11200,6 +11292,9 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     command === "env.identify";
 
   if (origin !== "agent" || isControlOrMeta) {
+    if (origin !== "agent" && (command === "tab.activate" || command === "conversation.activate" || command === "navigate")) {
+      await clearAgentControlVisuals(gkey);
+    }
     return runCommand(command, a, gkey, cx);
   }
 
@@ -11235,6 +11330,12 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     targetWin._memoryUserInteraction = true;
     noteMemoryUse(targetWin);
   }
+
+  // One conversation may address several tabs, but only the currently touched
+  // tab may carry its control indicator. The marker stays after this command;
+  // the run lifecycle (or the next non-browser tool) clears it explicitly.
+  await clearAgentControlVisuals(gkey);
+  if (targetWin) await setAgentControlVisual(targetWin, true, null);
 
   // 「agent 正在动手」的时间窗（含 1.5s 余温），供 setWindowOpenHandler 给站点自发的弹窗归因。
   // 放在这里而不是只包住 mutating：window.open 也可能由一次 navigate/get_state 后的异步脚本发起。

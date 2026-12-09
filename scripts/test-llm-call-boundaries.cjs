@@ -28,11 +28,13 @@ const noop = () => {};
 const file = path.join(base, "src/lib/createAssistantChatStreamSession.js");
 function harness(extraOptions = {}) {
   let frame, rendered, text, status;
+  const browserCommands = [];
   function load(filename) {
     const module = { exports: {} };
     const code = babel.transformSync(fs.readFileSync(filename, 'utf8'), { filename, babelrc: false, configFile: false,
       presets: [['@babel/preset-env', { targets: { node: 'current' } }]] }).code;
     vm.runInNewContext(code, { module, exports: module.exports, console: { warn: noop }, setTimeout, clearTimeout,
+      window: { electronAPI: { browser: { command: (...args) => browserCommands.push(args) } } },
       requestAnimationFrame: cb => { frame = cb; return 1; }, cancelAnimationFrame: () => { frame = null; },
       require: name => (name.endsWith('injectionIdentity.mjs') || name.endsWith('providerActivity.mjs')) ? load(path.resolve(path.dirname(filename), name))
         : new Proxy({ mergeDocumentBlocks: blocks => blocks }, { get: (obj, key) => obj[key] || noop }),
@@ -40,11 +42,26 @@ function harness(extraOptions = {}) {
     return module.exports;
   }
   const factory = load(file).createAssistantChatStreamSession;
-  const session = factory({ ...extraOptions, panelId: 'test', coreApi: {}, setStreamStatus: v => { status = v; },
+  const session = factory({ panelId: 'test', coreApi: {}, ...extraOptions, setStreamStatus: v => { status = v; },
     setCurrentAssistantBlocks: v => { rendered = v; }, setStreamingText: v => { text = v; } });
   return { session, emit: event => session.onEvent(event), blocks: () => session.getLocalAssistantBlocks(),
-    flush: () => { const cb = frame; frame = null; cb?.(); return { rendered, text, status }; }, status: () => status };
+    flush: () => { const cb = frame; frame = null; cb?.(); return { rendered, text, status }; }, status: () => status,
+    browserCommands };
 }
+
+test('browser control visual follows run lifecycle and does not cross conversations', () => {
+  const a = harness({ panelId: 'conversation-a' });
+  const b = harness({ panelId: 'conversation-b' });
+  a.emit({ type:'tool_start', tool_name:'local_browser_click' });
+  assert.equal(a.browserCommands.length, 0, 'browser tools keep the indicator active');
+  a.emit({ type:'tool_start', tool_name:'local_read_file' });
+  assert.equal(JSON.stringify(a.browserCommands[0]), JSON.stringify(['agent.visual.clear', {}, 'conversation-a']));
+  assert.equal(b.browserCommands.length, 0, 'another conversation is isolated');
+  b.emit({ done:true });
+  assert.equal(JSON.stringify(b.browserCommands[0]), JSON.stringify(['agent.visual.clear', {}, 'conversation-b']));
+  a.session.onDisconnect();
+  assert.equal(a.browserCommands.length, 2, 'disconnect and cancellation clear stale visuals');
+});
 
 const msg = (step, text, tools = []) => ({ role: 'assistant', run_id: 'fixture-run', _msg_id: `m${step}-${text}`,
   content: text, reasoning_content: `thought-${step}`, reasoning_seconds: step,

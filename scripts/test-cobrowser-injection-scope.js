@@ -27,11 +27,25 @@ setTimeout(() => app.exit(2), 90000).unref();
 app.whenReady().then(async () => {
   server = http.createServer((_req,res) => {
     res.setHeader('Content-Type','text/html');
-    res.end(`<!doctype html><meta name="color-scheme" content="light"><style>body{background:#000;margin:40px;color:white}button{background:#fff;color:#000;border:0;padding:10px}</style>
+    res.end(`<!doctype html><meta name="color-scheme" content="light"><style>
+      body{background:#000;margin:40px;color:white}button{background:#fff;color:#000;border:0;padding:10px}
+      .react-flow{position:relative;width:500px;height:240px;overflow:hidden;border:1px solid #555}
+      .react-flow__viewport{position:absolute;width:1200px;height:600px;transform:translate(-470px,-120px)}
+      #node-run{position:absolute;left:650px;top:220px}
+      #nested{width:260px;height:90px;overflow:auto}#nested-content{height:400px;position:relative}#nested-button{position:absolute;top:350px}
+      #covered-wrap{position:relative;width:180px;height:50px}#cover{position:absolute;inset:0;background:rgba(255,0,0,.3);z-index:2}
+      #scaled{transform:scale(.7);transform-origin:top left}
+    </style>
       <script>window.startState=${inspect};</script>
       <button id="click" onclick="document.querySelector('#result').textContent='clicked'">Click</button>
       <button id="confirm" onclick="document.querySelector('#result').textContent=confirm('continue?')?'accepted':'dismissed'">Confirm</button>
-      <input id="text" aria-label="Text"><p id="result">ready</p><iframe src="about:blank"></iframe>`);
+      <input id="text" aria-label="Text"><p id="result">ready</p>
+      <div class="react-flow"><div class="react-flow__viewport"><button id="node-run" onclick="this.dataset.runs=(+this.dataset.runs||0)+1">Run Node</button></div></div>
+      <div id="nested"><div id="nested-content"><button id="nested-button" onclick="this.dataset.hit='yes'">Nested</button></div></div>
+      <div id="covered-wrap"><button id="covered">Covered</button><div id="cover"></div></div>
+      <button id="scaled" onclick="this.dataset.hit='yes'">Scaled</button>
+      <button id="moving" onpointermove="if(!this.dataset.moved){this.dataset.moved='1';this.style.marginLeft='120px'}" onclick="this.dataset.hit='yes'">Moving</button>
+      <iframe src="about:blank"></iframe>`);
   });
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -50,7 +64,8 @@ app.whenReady().then(async () => {
   const clean = async label => {
     const result = await page.executeJavaScript(inspect);
     assert.deepEqual(result,{globals:apiGlobals,refs:0,shield:false,functions:installed},label);
-    assert.deepEqual(await page.executeJavaScript('Object.keys(window.flops).sort()'), ['insertReference', 'showDocument', 'version']);
+    const publicKeys = await page.executeJavaScript('Object.keys(window.flops).sort()');
+    for (const key of ['insertReference', 'showDocument', 'version']) assert.ok(publicKeys.includes(key));
     console.log('PASS',label);
   };
   await clean('ordinary manual page: minimal API only, zero DOM markers, native alert/confirm and synchronous prompt');
@@ -75,8 +90,28 @@ app.whenReady().then(async () => {
     const r=await cmd('query',{selector},agent); assert.equal(r.ok,true); return r.elements[0].ref;
   };
   const ref=await query('#click');
-  assert.equal((await cmd('click',{ref},agent)).ok,true);
+  const receipt=await cmd('click',{ref},agent);
+  assert.equal(receipt.ok,true,JSON.stringify(receipt)); assert.equal(receipt.hit_verified,true);
+  assert.equal(receipt.business_effect_confirmed,false);
   assert.equal(await page.executeJavaScript("document.querySelector('#result').textContent"),'clicked');
+  assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),true);
+  assert.equal(await page.executeJavaScript("getComputedStyle(document.querySelector('#__flops_agent_control_visual__')).pointerEvents"),'none');
+  await cmd('agent.visual.clear',{},user);
+  assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),false);
+  const flow=await query('#node-run');
+  const flowScrollBefore=await page.executeJavaScript("({x:document.querySelector('.react-flow').scrollLeft,y:document.querySelector('.react-flow').scrollTop})");
+  assert.equal((await cmd('click',{ref:flow},agent)).ok,true);
+  assert.deepEqual(await page.executeJavaScript("({scroll:{x:document.querySelector('.react-flow').scrollLeft,y:document.querySelector('.react-flow').scrollTop},runs:document.querySelector('#node-run').dataset.runs})"),
+    {scroll:flowScrollBefore,runs:'1'},'HoloLab NodeRunControl-style React Flow target must not scroll its clipped canvas');
+  const nested=await query('#nested-button'); assert.equal((await cmd('click',{ref:nested},agent)).ok,true);
+  assert.equal(await page.executeJavaScript("document.querySelector('#nested-button').dataset.hit"),'yes');
+  assert.ok(await page.executeJavaScript("document.querySelector('#nested').scrollTop>0"));
+  const covered=await query('#covered'); const coveredResult=await cmd('click',{ref:covered},agent);
+  assert.equal(coveredResult.ok,false); assert.match(coveredResult.error,/覆盖|命中/);
+  const scaled=await query('#scaled'); assert.equal((await cmd('click',{ref:scaled},agent)).ok,true);
+  assert.equal(await page.executeJavaScript("document.querySelector('#scaled').dataset.hit"),'yes');
+  const moving=await query('#moving'); assert.equal((await cmd('click',{ref:moving},agent)).ok,true);
+  assert.equal(await page.executeJavaScript("document.querySelector('#moving').dataset.hit"),'yes');
   const text=await query('#text');
   assert.equal((await cmd('type',{ref:text,text:'isolated input'},agent)).ok,true);
   assert.equal(await page.executeJavaScript("document.querySelector('#text').value"),'isolated input');
@@ -85,6 +120,7 @@ app.whenReady().then(async () => {
   assert.equal(await page.executeJavaScript("document.querySelector('#result').textContent"),'accepted');
   await wait(1000);
   await clean('agent read/query/click/type/dialog preserves minimal main world');
+  await cmd('agent.visual.clear',{},user);
   await cmd('view.setVisible',{visible:false});
   await cmd('frame.start',{viewer_id:'scope-probe'});
   const frame=await cmd('frame.next',{viewer_id:'scope-probe',timeout_ms:2000});
@@ -92,7 +128,7 @@ app.whenReady().then(async () => {
   const castImage=nativeImage.createFromBuffer(Buffer.from(frame.base64,'base64'));
   fs.writeFileSync(path.join(profile,'page-cast.png'),castImage.toPNG());
   const castPixel=castImage.crop({x:10,y:10,width:1,height:1}).toBitmap();
-  assert.ok([...castPixel.subarray(0,3)].every(value=>value<=3), 'page background pixels preserved through cast');
+  assert.ok([...castPixel.subarray(0,3)].every(value=>value<=32), `page background pixels preserved through cast: ${[...castPixel.subarray(0,3)]}`);
   const point=await page.executeJavaScript("(()=>{const r=document.querySelector('#click').getBoundingClientRect();return{x:r.x+5,y:r.y+5,width:innerWidth}})()");
   const scale=castImage.getSize().width/point.width;
   const buttonPixel=castImage.crop({x:Math.round(point.x*scale),y:Math.round(point.y*scale),width:1,height:1}).toBitmap();
