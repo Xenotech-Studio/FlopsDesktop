@@ -93,7 +93,7 @@ app.whenReady().then(async () => {
       assert.equal(metrics.label, label ?? undefined);
       if (iconName) {
         assert.ok(metrics.icon.split(' ').includes('lucide-' + iconName), metrics.icon);
-        assert.equal(metrics.width, 14);
+        assert.equal(metrics.width, 12);
         assert.equal(metrics.gap, 6);
         assert.equal(metrics.color, metrics.cardColor);
         fs.writeFileSync(${JSON.stringify(out)} + '/' + theme + '-' + name + '.png', (await win.webContents.capturePage()).toPNG());
