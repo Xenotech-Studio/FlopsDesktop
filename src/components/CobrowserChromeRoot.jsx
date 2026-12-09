@@ -195,7 +195,6 @@ const CSS = `
 .cbchrome-dock-btn { width: 29px; height: 26px; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-more-text); font: inherit; font-size: 11px; cursor: pointer; }
 .cbchrome-dock-btn:hover { background: var(--cbchrome-more-ctrl-hover); }
 .cbchrome-dock-btn.is-on { background: var(--cbchrome-bg); box-shadow: 0 1px 3px rgba(0,0,0,.14); font-weight: 600; }
-.cbchrome-devtools-hint { padding: 0 8px 4px 30px; color: var(--cbchrome-muted); font-size: 10px; line-height: 14px; }
 .cbchrome-bookmark { box-sizing: border-box; width: calc(100% - 2 * var(--cbchrome-pad, 28px)); min-width: 0; max-height: calc(100% - 2 * var(--cbchrome-pad, 28px)); overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 16px; }
 .cbchrome-bookmark > * { flex-shrink: 0; }
 .cbchrome-bookmark .cbchrome-input { height: 32px; min-height: 32px; }
@@ -1048,7 +1047,6 @@ export default function CobrowserChromeRoot() {
             ))}
           </span>
         </div>
-        <div className="cbchrome-devtools-hint">F12 开关；开发者工具 ⋮ 可停靠；拖动分界线调整尺寸</div>
         <button type="button" role="menuitem" className="cbchrome-item" onClick={() => void setDevtoolsDock(devtools.open ? "close" : devtools.dock || "right")}>
           <X size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
           <span className="cbchrome-item-label">{devtools.open ? "关闭开发者工具" : "打开开发者工具"}</span>

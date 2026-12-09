@@ -205,11 +205,10 @@ app.whenReady().then(async () => {
   if (!enhanced) {
     const clickMenuDock = async dock => {
       const menuButtonIsHitTestable = () => firstDevtools.executeJavaScript(`(() => {
-        const el = window.__flopsMenuDockRow?.querySelector('[data-flops-dock="${dock}"]');
+        const el = window.__flopsDockHitOverlay?.querySelector('[data-flops-dock-hit="${dock}"]');
         if (!el?.isConnected) return false;
         const rect = el.getBoundingClientRect();
-        const root = el.getRootNode();
-        return (root.elementsFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2) || [])
+        return document.elementsFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
           .some(hit => hit === el || el.contains(hit));
       })()`);
       if (!await menuButtonIsHitTestable()) {
@@ -217,29 +216,27 @@ app.whenReady().then(async () => {
         await until(menuButtonIsHitTestable, 3000, `visible menu ${dock}`);
       }
       const point = await firstDevtools.executeJavaScript(`(() => {
-        const buttons = window.__flopsMenuDockRow.querySelectorAll('[data-flops-dock]');
-        const el = [...buttons].find(button => button.dataset.flopsDock === ${JSON.stringify(dock)});
+        const el = window.__flopsDockHitOverlay.querySelector('[data-flops-dock-hit="${dock}"]');
         const rect = el.getBoundingClientRect();
         const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-        const root = el.getRootNode();
-        const hit = root.elementFromPoint?.(x, y) || document.elementFromPoint(x, y);
-        return { x, y, hitDock: hit?.closest?.('[data-flops-dock]')?.dataset?.flopsDock || null,
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, hitDock: hit?.closest?.('[data-flops-dock-hit]')?.dataset?.flopsDockHit || null,
           hitTag: hit?.tagName || null, hitClass: String(hit?.className || ''),
-          root: root.nodeName, stack: (root.elementsFromPoint?.(x, y) || document.elementsFromPoint(x, y)).slice(0, 6).map(el => ({ tag: el.tagName,
-            cls: String(el.className || ''), dock: el.closest?.('[data-flops-dock]')?.dataset?.flopsDock || null })) };
+          root: hit?.getRootNode()?.nodeName, stack: document.elementsFromPoint(x, y).slice(0, 6).map(el => ({ tag: el.tagName,
+            cls: String(el.className || ''), dock: el.closest?.('[data-flops-dock-hit]')?.dataset?.flopsDockHit || null })) };
       })()`);
       assert.equal(point.hitDock, dock, `real hit-test reaches ${dock} button (${JSON.stringify(point)})`);
       // Dispatch the event phase that real users exercise. element.click() skips pointer hit-testing
       // and let the original non-interactive row pass; hidden macOS windows cannot receive trusted
       // native input without foregrounding them, which this isolated probe deliberately avoids.
       await firstDevtools.executeJavaScript(`(() => {
-        const el = window.__flopsMenuDockRow.querySelector('[data-flops-dock="${dock}"]');
+        const el = window.__flopsDockHitOverlay.querySelector('[data-flops-dock-hit="${dock}"]');
         return el.dispatchEvent(new PointerEvent('pointerdown', {
           button: 0, buttons: 1, bubbles: true, composed: true, cancelable: true,
         }));
       })()`);
-      assert.equal(await firstDevtools.executeJavaScript('Boolean(window.__flopsDockPointerAt)'), true,
-        `real pointer event reached Dock side bridge for ${dock}`);
+      assert.equal(await firstDevtools.executeJavaScript('Boolean(window.__flopsDockHitAt)'), true,
+        `top-level pointer event reached Dock side bridge for ${dock}`);
       if (dock === 'undock') {
         await until(() => !shell.contentView.children.some(view => view.webContents?.id === firstDevtoolsId), 3000, 'menu undock window');
       } else {

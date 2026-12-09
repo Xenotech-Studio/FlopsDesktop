@@ -2613,6 +2613,42 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
       outer.appendChild(custom);
       menu.insertBefore(outer, agentItem || menu.firstChild);
       window.__flopsInstallDockPointerRoot?.(menu.getRootNode());
+      // SoftContextMenu 会在它自己的封装根里消费真实鼠标事件；直接塞进去的 DOM 能画出来，
+      // 却不是它 action model 的一部分。把四个透明命中面放到 DevTools 顶层文档，严格覆盖
+      // 图标矩形，让真实输入不再先经过 SoftContextMenu。视觉、焦点和 aria 仍由原行承担。
+      try {
+        window.__flopsDockHitOverlay?.remove();
+        const overlay = document.createElement("div");
+        overlay.id = "__flops-devtools-dock-hit-overlay";
+        overlay.setAttribute("aria-hidden", "true");
+        overlay.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none";
+        for (const button of buttons) {
+          const rect = button.getBoundingClientRect();
+          const hit = document.createElement("button");
+          hit.type = "button";
+          hit.tabIndex = -1;
+          hit.dataset.flopsDockHit = button.dataset.flopsDock;
+          hit.setAttribute("aria-hidden", "true");
+          hit.style.cssText = "position:fixed;pointer-events:auto;opacity:0;margin:0;padding:0;border:0;cursor:pointer;" +
+            "left:" + rect.left + "px;top:" + rect.top + "px;width:" + rect.width + "px;height:" + rect.height + "px";
+          hit.addEventListener("pointerdown", (event) => {
+            if (event.button !== 0) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            window.__flopsDockHitAt = Date.now();
+            emit("host-dock", hit.dataset.flopsDockHit);
+            overlay.remove();
+            try {
+              menu.dispatchEvent(new KeyboardEvent("keydown", {
+                key: "Escape", code: "Escape", bubbles: true, composed: true,
+              }));
+            } catch (e) {}
+          }, true);
+          overlay.appendChild(hit);
+        }
+        document.body.appendChild(overlay);
+        window.__flopsDockHitOverlay = overlay;
+      } catch (e) {}
       window.__flopsMenuDockRow = outer;
       window.__flopsMenuRoot = menu;
       paintDock(outer);
@@ -2660,6 +2696,15 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     };
     window.__flopsInstallDockPointerRoot(document);
     window.__flopsInstallDockPointerRoot(window.__flopsMenuRoot?.getRootNode());
+    document.addEventListener("pointerdown", (event) => {
+      const overlay = window.__flopsDockHitOverlay;
+      if (!overlay?.isConnected) return;
+      const path = event.composedPath ? event.composedPath() : [];
+      if (!path.includes(overlay)) setTimeout(() => overlay.remove(), 0);
+    }, true);
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") window.__flopsDockHitOverlay?.remove();
+    }, true);
   }
   if (!window.__flopsDockKeyNavigation) {
     window.__flopsDockKeyNavigation = true;
@@ -2707,6 +2752,9 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
           paintDock(node);
           setTimeout(() => { patchMainMenu(node); paintDock(node); }, 60); // 菜单内容异步填充，补一拍
         }
+      }
+      if (window.__flopsDockHitOverlay?.isConnected && !window.__flopsMenuDockRow?.isConnected) {
+        window.__flopsDockHitOverlay.remove();
       }
     }).observe(document.body, { childList: true });
   } catch (e) {}

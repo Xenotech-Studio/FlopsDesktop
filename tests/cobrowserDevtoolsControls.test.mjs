@@ -13,7 +13,7 @@ test('ordinary DevTools keeps the standard Electron connection and exposes app-o
   for (const dock of ['left', 'right', 'bottom', 'undock']) {
     assert.match(chromeRoot, new RegExp(`id: "${dock}"`));
   }
-  assert.match(chromeRoot, /F12 开关；开发者工具 ⋮ 可停靠；拖动分界线调整尺寸/);
+  assert.doesNotMatch(chromeRoot, /cbchrome-devtools-hint|F12 开关；开发者工具 ⋮ 可停靠/);
   assert.match(chromeRoot, /关闭开发者工具/);
   assert.match(browserView, /__flops-devtools-host-controls/);
   assert.match(browserView, /__flops-devtools-dock-row/);
@@ -21,6 +21,8 @@ test('ordinary DevTools keeps the standard Electron connection and exposes app-o
   assert.match(browserView, /soft-context-menu/);
   assert.match(browserView, /pointer-events:auto!important/);
   assert.match(browserView, /__flopsInstallDockPointerRoot/);
+  assert.match(browserView, /__flops-devtools-dock-hit-overlay/);
+  assert.match(browserView, /dataset\.flopsDockHit/);
   assert.match(browserView, /addEventListener\("pointerdown", onDockPointerDown, true\)/);
   assert.match(browserView, /side === "undocked" \|\| side === "undock"/);
   assert.doesNotMatch(browserView, /__flops-devtools-dock-menu/);
