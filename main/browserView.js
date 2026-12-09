@@ -1729,7 +1729,8 @@ function isWindowDevToolsOpen(win) {
 // "根本没跟主页面联动"。
 //
 // 现代 devtools 是 ESM、内部对象（DockController 等）不挂全局，也没法在运行时把 canDock 打开。
-// 所以形态切换只能留在外壳侧（⋮ 菜单那组：右/左/下/独立窗口 + 打开/关闭），功能等价。
+// 所以普通模式把形态切换留在应用外壳侧（⋮ 菜单那组：右/左/下/独立窗口 + 打开/关闭）；
+// 面板本体仍是 Electron 标准 DevTools，不需要为此开进程级调试端口。
 // **能连上页面的 devtools 才是 devtools**，这条取舍没有第二种选法。
 
 // ── 中缝拖拽条 ────────────────────────────────────────────────────────────────
@@ -3284,7 +3285,7 @@ function destroyCornerMasks() {
  *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
-const CHROME_MENU_BASE_H = 336; // 缩放 + 3 段分隔 + 9 项菜单（对齐顶部对话 tab 右键菜单 13px / 30px 行高）
+const CHROME_MENU_BASE_H = 414; // 缩放 + DevTools 停靠/尺寸提示 + 4 段分隔 + 10 项菜单
 // 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
@@ -3873,6 +3874,7 @@ function sendChromePresent() {
     ...(needBookmarks ? { cachedBookmarks: bookmarkManager.readCache() } : {}),
     settingsPage: chromeView.settingsPage || "",
     activePage,
+    devtools: activeWin ? { open: isWindowDevToolsOpen(activeWin), dock: normalizeDock(activeWin._devtoolsDock) } : { open: false, dock: "right" },
   };
   if (chromeView.ready) {
     try {
@@ -11117,6 +11119,34 @@ function registerIpcHandlers(ipcMain) {
       return { ok: false };
     }
     return { ok: true };
+  });
+
+  // 普通模式 DevTools 的应用侧外壳。面板连接仍走 Electron 官方
+  // setDevToolsWebContents + openDevTools；这里只搬动已有 WebContentsView，不开 CDP 端口。
+  ipcMain.handle("cobrowserChrome:setDevtoolsDock", (event, payload) => {
+    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      return { ok: false, error: "forbidden" };
+    }
+    const dock = String(payload?.dock || "").trim();
+    if (!["left", "right", "bottom", "undock", "close"].includes(dock)) {
+      return { ok: false, error: "invalid dock" };
+    }
+    const win = activeWindowOf(chromeView.gkey || "");
+    if (!win) return { ok: false, error: "no active browser tab" };
+    try {
+      if (dock === "close") {
+        closeWindowDevTools(win);
+      } else if (!isWindowDevToolsOpen(win)) {
+        win._devtoolsDock = normalizeDock(dock);
+        openWindowDevTools(win);
+      } else {
+        setWindowDevToolsDock(win, dock);
+      }
+      sendChromePresent();
+      return { ok: true, open: isWindowDevToolsOpen(win), dock: normalizeDock(win._devtoolsDock) };
+    } catch (_err) {
+      return { ok: false, error: "devtools unavailable" };
+    }
   });
 
   ipcMain.handle("cobrowserChrome:dismiss", () => {

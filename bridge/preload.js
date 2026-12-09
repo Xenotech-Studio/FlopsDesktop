@@ -585,8 +585,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
 // ── window.cobrowserChrome：内建浏览器「chrome view」自有 UI 的桥 ───────────────
 // 只给加载在 #/cobrowser-chrome 路由里的那个独立 WebContentsView 用（主窗口不消费）。
 // 主进程 → chrome：present（该渲染什么：menu/settings + zoom + groupKey）、zoom（读数变更）；
-// chrome → 主进程：setMode（菜单→设置，把 view 放大到整块视口）、dismiss（收起 view）。
-// （开发者工具那一组入口已撤：F12 开关 + devtools 自带 Dock side 菜单已经够用。）
+// chrome → 主进程：setMode（菜单→设置，把 view 放大到整块视口）、
+// setDevtoolsDock（标准 Electron DevTools 的应用侧停靠外壳）、dismiss（收起 view）。
 // 缩放/设置数据仍复用 window.flopsCore 现有 API，不在这里重复。
 // Only the local main-frame shell is accepted by the private controller. This
 // capability has no browser:command, HTTP bridge or cross-device relay counterpart.
@@ -630,6 +630,7 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
   setProxyMode: (mode) => ipcRenderer.invoke("cobrowserChrome:setProxyMode", { mode }),
   setManualProxySource: (sourceId) => ipcRenderer.invoke("cobrowserChrome:setManualProxySource", { sourceId }),
   addProxyConditions: payload => ipcRenderer.invoke('cobrowserChrome:addProxyConditions', payload),
+  setDevtoolsDock: (dock) => ipcRenderer.invoke("cobrowserChrome:setDevtoolsDock", { dock }),
   dismiss: () => ipcRenderer.invoke("cobrowserChrome:dismiss"),
 });
 

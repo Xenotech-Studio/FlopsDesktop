@@ -211,9 +211,10 @@ app.whenReady().then(async () => {
 
   if (menuRendered && process.argv.includes('--strict')) {
     assert.ok(stateAfterMenu.url.includes('cobrowser-chrome.html'), `expected standalone cobrowser-chrome.html, got ${stateAfterMenu.url}`);
-    assert.equal(stateAfterMenu.itemCount, 9, 'expected 9 menu items across 3 sections');
-    assert.equal(stateAfterMenu.separatorCount, 3, 'expected 3 separators (below zoom + between 3 sections)');
+    assert.equal(stateAfterMenu.itemCount, 10, 'expected DevTools toggle plus 9 management menu items');
+    assert.equal(stateAfterMenu.separatorCount, 4, 'expected separators below zoom, DevTools, and management sections');
     assert.deepEqual(stateAfterMenu.sectionGroups, [
+      ['打开开发者工具'],
       ['当前网站数据', '新建无痕标签…'],
       ['密码管理', '端口转发…', '收藏夹'],
       ['设置', '浏览数据管理', '浏览历史', '网站权限'],
@@ -225,7 +226,10 @@ app.whenReady().then(async () => {
     assert.ok(stateAfterMenu.zoomRow.iconW === 14 && stateAfterMenu.zoomRow.iconH === 14, '显示比例 icon must be 14x14');
     assert.equal(stateAfterMenu.zoomRow.truncated, false, '显示比例 label must not truncate');
     assert.ok(stateAfterMenu.menuW <= 240.5, `menu width ${stateAfterMenu.menuW} must fit CHROME_MENU_W=240`);
-    assert.ok(stateAfterMenu.menuH <= 336.5, `menu height ${stateAfterMenu.menuH} must fit CHROME_MENU_BASE_H=336`);
+    assert.ok(stateAfterMenu.menuH <= 414.5, `menu height ${stateAfterMenu.menuH} must fit CHROME_MENU_BASE_H=414`);
+    const dockLabels = await chromeWc.executeJavaScript(`Array.from(document.querySelectorAll('.cbchrome-dock-btn')).map(b => ({ text: b.textContent.trim(), pressed: b.getAttribute('aria-pressed'), title: b.title }))`);
+    assert.deepEqual(dockLabels.map(x => x.text), ['左', '右', '下', '窗'], 'ordinary mode exposes all four DevTools placements');
+    assert.equal(dockLabels.some(x => x.pressed === 'true'), false, 'closed DevTools has no selected placement');
     const baseIconLeft = stateAfterMenu.zoomRow.iconLeft;
     const baseLabelLeft = stateAfterMenu.zoomRow.labelLeft;
     for (const it of stateAfterMenu.items) {

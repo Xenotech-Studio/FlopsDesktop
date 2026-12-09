@@ -13,6 +13,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Wrench,
   VenetianMask,
   X,
   ZoomIn,
@@ -188,6 +189,13 @@ const CSS = `
   opacity: .4;
   cursor: default;
 }
+.cbchrome-devtools { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 4px 3px 8px; }
+.cbchrome-devtools-label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: var(--cbchrome-more-text); font-size: 13px; line-height: 18px; }
+.cbchrome-dock { display: flex; flex: 0 0 auto; gap: 2px; padding: 2px; border-radius: 999px; background: var(--cbchrome-more-ctrl-bg); }
+.cbchrome-dock-btn { width: 29px; height: 26px; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-more-text); font: inherit; font-size: 11px; cursor: pointer; }
+.cbchrome-dock-btn:hover { background: var(--cbchrome-more-ctrl-hover); }
+.cbchrome-dock-btn.is-on { background: var(--cbchrome-bg); box-shadow: 0 1px 3px rgba(0,0,0,.14); font-weight: 600; }
+.cbchrome-devtools-hint { padding: 0 8px 4px 30px; color: var(--cbchrome-muted); font-size: 10px; line-height: 14px; }
 .cbchrome-bookmark { box-sizing: border-box; width: calc(100% - 2 * var(--cbchrome-pad, 28px)); min-width: 0; max-height: calc(100% - 2 * var(--cbchrome-pad, 28px)); overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 16px; }
 .cbchrome-bookmark > * { flex-shrink: 0; }
 .cbchrome-bookmark .cbchrome-input { height: 32px; min-height: 32px; }
@@ -604,6 +612,13 @@ export default function CobrowserChromeRoot() {
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
   const pct = useMemo(() => `${Math.round(zoom * 100)}%`, [zoom]);
+  const devtools = present?.devtools || { open: false, dock: "right" };
+  const setDevtoolsDock = useCallback(async (dock) => {
+    try {
+      await bridge?.setDevtoolsDock?.(dock);
+    } catch (_e) {}
+    if (dock === "close") dismiss();
+  }, [bridge, dismiss]);
 
   const [bookmarks, setBookmarks] = useState([]);
   const [bookmarkLoading, setBookmarkLoading] = useState(false);
@@ -974,8 +989,8 @@ export default function CobrowserChromeRoot() {
     );
   }
 
-  // menu 模式：胶囊菜单（− 100% + 步进 + 管理标签页 + 设置…）。开发者工具那一组已撤 —— F12 就够了，
-  // 形态切换现在由 devtools 自己顶栏里那组 Dock side 按钮接管（意图经 console 桥回传，见 browserView）。
+  // menu 模式：标准 Electron DevTools 负责面板与页面连接，这里只提供应用自己的
+  // 停靠/独立窗口外壳。因此普通模式不需要开进程级 remote-debugging-port。
   return (
     <>
       {styleTag}
@@ -1013,6 +1028,31 @@ export default function CobrowserChromeRoot() {
             </button>
           </span>
         </div>
+        <div className="cbchrome-sep" role="separator" />
+        <div className="cbchrome-devtools">
+          <span className="cbchrome-devtools-label">
+            <Wrench size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+            <span className="cbchrome-item-label">开发者工具</span>
+          </span>
+          <span className="cbchrome-dock" role="group" aria-label="开发者工具停靠位置">
+            {[
+              { id: "left", label: "左", title: "停靠到网页左侧" },
+              { id: "right", label: "右", title: "停靠到网页右侧" },
+              { id: "bottom", label: "下", title: "停靠到网页下方" },
+              { id: "undock", label: "窗", title: "在独立窗口中打开" },
+            ].map((item) => (
+              <button key={item.id} type="button" className={`cbchrome-dock-btn${devtools.open && devtools.dock === item.id ? " is-on" : ""}`}
+                aria-pressed={devtools.open && devtools.dock === item.id} title={item.title} onClick={() => void setDevtoolsDock(item.id)}>
+                {item.label}
+              </button>
+            ))}
+          </span>
+        </div>
+        <div className="cbchrome-devtools-hint">F12 开关；拖动面板分界线调整尺寸</div>
+        <button type="button" role="menuitem" className="cbchrome-item" onClick={() => void setDevtoolsDock(devtools.open ? "close" : devtools.dock || "right")}>
+          <X size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
+          <span className="cbchrome-item-label">{devtools.open ? "关闭开发者工具" : "打开开发者工具"}</span>
+        </button>
         <div className="cbchrome-sep" role="separator" />
         <button type="button" role="menuitem" className="cbchrome-item" disabled={!activeHttpOrigin} title={activeHttpOrigin ? `查看 ${activeHttpOrigin} 的网站数据` : "当前标签页不是普通网站"} onClick={() => openManagementTab('settings', { subpage: 'data', origin: activeHttpOrigin })}>
           <Cookie size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
