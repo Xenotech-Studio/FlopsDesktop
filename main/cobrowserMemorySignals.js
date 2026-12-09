@@ -6,8 +6,14 @@ const MEMORY_SIGNAL_BINDING = '__flopsMemorySaverSignal';
 function captureMemorySignals() {
   if (window.__flopsMemorySaverSignalsInstalled) return;
   window.__flopsMemorySaverSignalsInstalled = true;
-  const send = kind => {
-    try { window.__flopsMemorySaverSignal(JSON.stringify({ kind })); } catch {}
+  const send = (kind, detail = {}) => {
+    try {
+      window.__flopsMemorySaverSignal(JSON.stringify({
+        kind,
+        top: window === window.top,
+        ...detail,
+      }));
+    } catch {}
   };
   const editable = event => {
     if (document.designMode === 'on') return true;
@@ -16,16 +22,37 @@ function captureMemorySignals() {
   };
   for (const type of ['beforeinput', 'input', 'change']) {
     window.addEventListener(type, event => {
-      if (event.isTrusted && editable(event)) send('user-edit');
+      if (event.isTrusted && editable(event)) {
+        send('user-edit');
+        send('user-interaction');
+      }
     }, true);
   }
-  // Mouse-only controls and canvas editors can change state without a key or
-  // beforeinput event. Treat their trusted pointer gesture as an edit risk.
-  window.addEventListener('pointerdown', event => {
-    if (!event.isTrusted) return;
-    const canvas = event.composedPath().some(node => node?.tagName === 'CANVAS');
-    if (canvas || editable(event)) send('user-edit');
-  }, true);
+  // An arbitrary trusted gesture can mutate framework memory without touching
+  // an editable element, title, favicon or beforeunload.  Once any interaction
+  // occurs the document is not provably restorable and stays resident.
+  for (const type of [
+    'pointerdown', 'mousedown', 'touchstart', 'keydown', 'wheel',
+    'dragstart', 'drop', 'submit', 'reset', 'contextmenu',
+  ]) {
+    window.addEventListener(type, event => {
+      if (event.isTrusted) send('user-interaction', { eventType: type });
+    }, { capture: true, passive: true });
+  }
+
+  // A script can remove its own element after creating SPA state. Observe
+  // insertion rather than relying only on document.scripts at sweep time.
+  const scriptIn = node => node?.nodeType === Node.ELEMENT_NODE &&
+    (node.tagName === 'SCRIPT' || node.querySelector?.('script'));
+  if (document.scripts.length) send('dynamic-content', { source: 'existing-script' });
+  const observer = new MutationObserver(records => {
+    if (records.some(record => [...record.addedNodes].some(scriptIn))) {
+      send('dynamic-content', { source: 'script-inserted' });
+      observer.disconnect();
+    }
+  });
+  observer.observe(document, { childList: true, subtree: true });
+  send('ready');
 }
 
 function memorySignalScript() {

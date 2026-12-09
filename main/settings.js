@@ -18,7 +18,8 @@ const COBROWSER_FOLLOW_FILENAME = "cobrowser-follow.json";
 
 const APPEARANCE_MODES = ["system", "light", "dark"];
 const COBROWSER_MEMORY_SAVER_MODES = ["off", "aggressive", "medium", "conservative"];
-const COBROWSER_MEMORY_SAVER_DEFAULT = "medium";
+// Safety default: Electron cannot prove arbitrary SPA state is restorable.
+const COBROWSER_MEMORY_SAVER_DEFAULT = "off";
 
 function normalizeAppearanceMode(value) {
   const v = typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -473,6 +474,7 @@ function readWindowCloseSetting() {
         cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
         cobrowserDevtoolsEnhanced: false,
         cobrowserMemorySaverMode: COBROWSER_MEMORY_SAVER_DEFAULT,
+        cobrowserMemorySaverExplicit: false,
         cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
         cobrowserProxy: COBROWSER_PROXY_DEFAULT,
         cobrowserProxyButton: COBROWSER_PROXY_BUTTON_DEFAULT,
@@ -499,7 +501,13 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsWidth: normalizeDevtoolsSize(data.cobrowserDevtoolsWidth, DEVTOOLS_WIDTH_DEFAULT),
       cobrowserDevtoolsHeight: normalizeDevtoolsSize(data.cobrowserDevtoolsHeight, DEVTOOLS_HEIGHT_DEFAULT),
       cobrowserDevtoolsEnhanced: normalizeDevtoolsEnhanced(data.cobrowserDevtoolsEnhanced),
-      cobrowserMemorySaverMode: normalizeCobrowserMemorySaverMode(data.cobrowserMemorySaverMode),
+      // The first implementation could persist its unsafe medium default when
+      // any unrelated setting was written. Only a choice made after the safety
+      // migration marker exists may re-enable automatic reclamation.
+      cobrowserMemorySaverMode: data.cobrowserMemorySaverExplicit === true
+        ? normalizeCobrowserMemorySaverMode(data.cobrowserMemorySaverMode)
+        : COBROWSER_MEMORY_SAVER_DEFAULT,
+      cobrowserMemorySaverExplicit: data.cobrowserMemorySaverExplicit === true,
       cobrowserDeviceSkin: normalizeDeviceSkin(data.cobrowserDeviceSkin),
       cobrowserProxy: normalizeCobrowserProxy(data.cobrowserProxy),
       cobrowserProxyButton: data.cobrowserProxyButton === true,
@@ -531,6 +539,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
       cobrowserDevtoolsEnhanced: false,
       cobrowserMemorySaverMode: COBROWSER_MEMORY_SAVER_DEFAULT,
+      cobrowserMemorySaverExplicit: false,
       cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
       cobrowserProxy: COBROWSER_PROXY_DEFAULT,
       cobrowserProxyButton: COBROWSER_PROXY_BUTTON_DEFAULT,

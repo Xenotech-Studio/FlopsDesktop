@@ -39,6 +39,7 @@ const {
   nativeTheme,
   desktopCapturer,
   safeStorage,
+  powerMonitor,
 } = require("electron");
 const { safeType } = require('./cobrowserTyping');
 const { AsyncLocalStorage } = require('node:async_hooks');
@@ -51,6 +52,8 @@ const { validateNavigateArgs } = require('./cobrowserNavigateValidation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installPageNavigationRelay, installFrameNavigation, NAVIGATION_BINDING } = require('./pageNavigationRelay');
 const { installMemorySaverSignals, MEMORY_SIGNAL_BINDING } = require('./cobrowserMemorySignals');
+const { createMemoryLiveClock } = require('./cobrowserMemoryLiveClock');
+const { MemoryReleaseCoordinator, closeWebContentsSafely } = require('./cobrowserMemoryRelease');
 const { installMacWorkspaceKeyRelay } = require('./macWorkspaceKeyRelay');
 const {
   DEFAULT_MODE: MEMORY_SAVER_DEFAULT_MODE,
@@ -1247,6 +1250,12 @@ const memorySaverStatus = {
   lastEligibleCount: 0,
 };
 let memorySaverSweepInFlight = false;
+const memoryLiveClock = createMemoryLiveClock();
+const memoryReleaseCoordinator = new MemoryReleaseCoordinator();
+
+function memoryLiveNow() {
+  return memoryLiveClock.now();
+}
 
 function currentMemorySaverMode() {
   try {
@@ -1266,12 +1275,12 @@ function memoryHistoryFor(id) {
   return history;
 }
 
-function noteMemoryUse(win, at = nowMs()) {
+function noteMemoryUse(win, at = memoryLiveNow()) {
   if (!win) return;
   win._memoryLastUsedAt = Math.max(Number(win._memoryLastUsedAt || 0), Number(at || 0));
 }
 
-function noteMemoryVisibility(win, visible, at = nowMs()) {
+function noteMemoryVisibility(win, visible, at = memoryLiveNow()) {
   if (!win) return;
   const wasVisible = win._memoryVisible === true;
   win._memoryVisible = visible === true;
@@ -1283,16 +1292,21 @@ function noteMemoryVisibility(win, visible, at = nowMs()) {
     win._memoryBackgroundSince = 0;
     noteMemoryUse(win, at);
   } else if (wasVisible || !Number(win._memoryBackgroundSince || 0)) {
-    win._memoryBackgroundSince = Number(at || nowMs());
+    win._memoryBackgroundSince = Number(at || memoryLiveNow());
   }
 }
 
 function resetDocumentMemorySignals(win) {
   if (!win) return;
   win._memoryUserEdits = false;
+  win._memoryUserInteraction = false;
+  win._memoryDynamicContent = false;
   win._memoryBackgroundActivity = false;
   win._memoryMediaPlaying = 0;
-  win._memoryInspectionFailed = false;
+  win._memoryDocumentSignalsReady = false;
+  // Registration failure persists until a confirmed document-start install.
+  // A late injection cannot prove what happened earlier in the document.
+  win._memoryInspectionFailed = !win._memorySignalsInstalled;
 }
 
 function getMainWindow() {
@@ -5461,17 +5475,21 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // Electron exposes no Chrome PageNode/DiscardEligibilityPolicy. Keep the
     // product-observable subset beside the local session and fail closed when
     // a signal cannot be established.
-    _memoryLastUsedAt: nowMs(),
-    _memoryBackgroundSince: nowMs(),
+    _memoryLastUsedAt: memoryLiveNow(),
+    _memoryBackgroundSince: memoryLiveNow(),
     _memoryVisible: false,
     _memoryUserEdits: false,
+    _memoryUserInteraction: false,
+    _memoryDynamicContent: false,
     _memoryBackgroundActivity: false,
     _memoryLastAudibleAt: 0,
     _memoryMediaPlaying: 0,
     _memoryActiveDownloads: 0,
     _memoryAgentOperations: 0,
     _memoryReleasing: false,
-    _memoryInspectionFailed: false,
+    _memorySignalsInstalled: false,
+    _memoryDocumentSignalsReady: false,
+    _memoryInspectionFailed: true,
     /** 服务端**确认收下**这条记录的时刻（flushSync 拿到 ACK 才写）。0 = 从未同步成功。
      *
      *  只为一件事存在：reconcileEntities 的准入门。「meta 里没有它」对一个从没上报成功过的窗口
@@ -5625,7 +5643,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       audibleTimer = null;
       if (wc.isDestroyed() || windows.get(id) !== win) return;
       if (audibleNow) {
-        win._memoryLastAudibleAt = nowMs();
+        win._memoryLastAudibleAt = memoryLiveNow();
         noteMemoryUse(win);
       }
       if (win._audioConversationId) {
@@ -5773,6 +5791,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       // 会话没了，addScriptToEvaluateOnNewDocument 的注册也随之作废：之后的新文档只能靠
       // did-navigate 兜底补注入（见 injectNewDocumentScriptsLate），把「已注册」标记清掉让它接管。
       win._newDocScriptsAt = 0;
+      win._memorySignalsInstalled = false;
+      win._memoryDocumentSignalsReady = false;
+      win._memoryInspectionFailed = true;
       // Dialog ownership is independent of CDP; keep pending native replies.
       abortDialogWaiters(win.id); // asynchronous showDocument requests only
     });
@@ -5963,6 +5984,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   win.recordHistory = recordHistory && !!wc.session.getStoragePath();
   const humanInput = (event, input) => {
     noteMemoryUse(win);
+    // Electron observes top-level keyboard/mouse input even if the isolated
+    // binding is unavailable. Treat both human and automated page input as
+    // potentially stateful; Agent activity can leave SPA state behind too.
+    win._memoryUserInteraction = true;
     if (!agentJustActed(convs.get(groupKeyOf(win.ownerConversationId)))) win._historySource = 'user';
     // One-shot only: link-click/Enter can publish its immediate destination,
     // but the automatic redirect sequence which follows cannot overwrite it.
@@ -6011,7 +6036,6 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     scheduleSharedTitlePublish(win);
   });
   wc.on("did-navigate", onNav);
-  wc.on("did-navigate", () => resetDocumentMemorySignals(win));
   // 顶层换了文档：发起 showDocument 的那个页面已经不在了，挂着的请求按中止放行（查看端的卡也随之消失）。
   // 只挂 did-navigate（新文档），同文档的 hash 导航不算。
   wc.on("did-navigate", () => abortShowDocument(win, "navigated"));
@@ -6023,6 +6047,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-start-navigation", (details) => {
     const d = details && typeof details === "object" ? details : {};
     if (d.isMainFrame === false || d.isSameDocument) return;
+    resetDocumentMemorySignals(win);
     win._waitNavigating = true;
     externalWaits.abort(win.id);
     if (classifyExternalUrl(d.url).kind !== 'web') return;
@@ -6128,6 +6153,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.on("did-navigate-in-page", (_e, navUrl, isMainFrame) => {
     if (isMainFrame) {
+      // Same-document navigation is SPA/history state that a URL reload cannot
+      // prove it will reconstruct, even when it was triggered programmatically.
+      win._memoryDynamicContent = true;
       win._sharedTitleNoMatch = null;
       if (win._redirectAlias && exactNavUrl(navUrl) !== exactNavUrl(win._redirectAlias.landingUrl)) {
         win._redirectAlias = null;
@@ -6326,7 +6354,19 @@ function newDocumentScripts(win) {
 async function installNewDocumentScripts(win) {
   const results = [];
   results.push(await installFrameNavigation((method, params) => cdpBounded(win, method, params, 2000), process.platform === 'darwin'));
-  results.push(await installMemorySaverSignals((method, params) => cdpBounded(win, method, params, 2000)));
+  try {
+    const memoryResult = await installMemorySaverSignals((method, params) => cdpBounded(win, method, params, 2000));
+    results.push(memoryResult);
+    win._memorySignalsInstalled = true;
+    // Reattaching to an already running document is not retroactive proof.
+    // The next main-frame navigation will start with a confirmed registration.
+    if (!win._bootstrapDone) win._memoryInspectionFailed = false;
+  } catch (error) {
+    win._memorySignalsInstalled = false;
+    win._memoryDocumentSignalsReady = false;
+    win._memoryInspectionFailed = true;
+    results.push({ __error: String(error?.message || error) });
+  }
   // The top-frame sandbox preload installs utilities in Electron world 1001.
   // Subframes retain Blink APIs; navigation capture runs in its own isolated world.
   results.push(await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", {
@@ -6337,7 +6377,7 @@ async function installNewDocumentScripts(win) {
     console.warn(
       `[browser] addScriptToEvaluateOnNewDocument on ${win.id}: ${failed.length}/${results.length} not confirmed ` +
         `(${failed.map((r) => (r && (r.__error || (r.__timeout ? "timeout" : "no identifier"))) || "empty").join("; ")}); ` +
-        `falling back to late injection on did-navigate`,
+        `late injection cannot make memory reclamation eligible`,
     );
     return false;
   }
@@ -7019,7 +7059,13 @@ async function inspectMemoryCandidate(win) {
   try {
     const page = await Promise.race([
       wc.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{
-        code: `({ contentType: String(document.contentType || ''), pictureInPicture: !!document.pictureInPictureElement })`,
+        code: `({
+          contentType: String(document.contentType || ''),
+          pictureInPicture: !!document.pictureInPictureElement,
+          scriptCount: document.scripts.length,
+          hasInteractiveSurface: !!document.querySelector('form,input,textarea,select,button,canvas,audio,video,embed,object,details,dialog,[contenteditable],[draggable="true"],[onclick],[onchange],[onsubmit]'),
+          hasHistoryState: history.state != null,
+        })`,
       }]),
       new Promise((_, reject) => setTimeout(() => reject(new Error('page inspection timeout')), 1500)),
     ]);
@@ -7037,10 +7083,18 @@ async function inspectMemoryCandidate(win) {
     if (listeners?.__error || listeners?.__timeout || !Array.isArray(listeners?.listeners)) {
       return { inspectionFailed: true };
     }
+    if (!Number.isInteger(page?.scriptCount) ||
+        typeof page?.hasInteractiveSurface !== 'boolean' ||
+        typeof page?.hasHistoryState !== 'boolean' ||
+        typeof page?.contentType !== 'string') {
+      return { inspectionFailed: true };
+    }
     return {
       inspectionFailed: false,
       pdf: String(page?.contentType || '').toLowerCase() === 'application/pdf',
       pictureInPicture: page?.pictureInPicture === true,
+      dynamicDocument: Number(page?.scriptCount || 0) > 0 ||
+        page?.hasInteractiveSurface === true || page?.hasHistoryState === true,
       beforeUnloadHandler: runtime?.result?.value?.hasBeforeUnload === true ||
         listeners.listeners.some((listener) => listener?.type === 'beforeunload'),
     };
@@ -7057,6 +7111,7 @@ function snapshotMemoryCandidate(win, inspection = {}) {
   let audible = !!win?.audible;
   let captureOrDeviceRisk = false;
   let devtoolsOpen = false;
+  let hasSubframes = true;
   try {
     url = wc.getURL() || win.url || '';
     visible = visible || (typeof win.view.getVisible === 'function' && win.view.getVisible());
@@ -7064,6 +7119,7 @@ function snapshotMemoryCandidate(win, inspection = {}) {
     audible = audible || (wc.isCurrentlyAudible() && !wc.isAudioMuted());
     captureOrDeviceRisk = typeof wc.isBeingCaptured !== 'function' || wc.isBeingCaptured();
     devtoolsOpen = isWindowDevToolsOpen(win) || wc.isDevToolsOpened();
+    hasSubframes = !wc.mainFrame || wc.mainFrame.framesInSubtree.length !== 1;
   } catch (_e) {
     return { id: win?.id, localEntity: true, inspectionFailed: true };
   }
@@ -7104,13 +7160,17 @@ function snapshotMemoryCandidate(win, inspection = {}) {
     fullscreen: htmlFullscreen.present(win),
     devtoolsOpen,
     userEdits: !!win._memoryUserEdits,
+    userInteraction: !!win._memoryUserInteraction,
+    dynamicDocument: !!win._memoryDynamicContent || inspection.dynamicDocument === true,
+    hasSubframes,
+    signalsReady: win._memoryDocumentSignalsReady === true,
     backgroundActivity: !!win._memoryBackgroundActivity,
     permissionRisk: memoryPermissionRisk(win),
     pdf: inspection.pdf === true || /\.pdf(?:$|[?#])/i.test(url),
     pictureInPicture: inspection.pictureInPicture === true,
     invalidUrl,
     internalPage,
-    inspectionFailed: inspection.inspectionFailed === true,
+    inspectionFailed: !!win._memoryInspectionFailed || inspection.inspectionFailed === true,
     beforeUnloadHandler: inspection.beforeUnloadHandler === true,
     backgroundSince: Number(win._memoryBackgroundSince || 0),
     lastUsedAt: Number(win._memoryLastUsedAt || 0),
@@ -7119,66 +7179,48 @@ function snapshotMemoryCandidate(win, inspection = {}) {
   };
 }
 
-async function safelyCloseMemoryCandidate(win) {
-  const wc = win?.view?.webContents;
-  if (!wc || wc.isDestroyed()) return false;
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (closed) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      wc.removeListener('will-prevent-unload', onPrevent);
-      wc.removeListener('destroyed', onDestroyed);
-      resolve(closed);
-    };
-    const onPrevent = () => finish(false);
-    const onDestroyed = () => finish(true);
-    const timer = setTimeout(() => finish(wc.isDestroyed()), 2500);
-    wc.once('will-prevent-unload', onPrevent);
-    wc.once('destroyed', onDestroyed);
-    try { wc.close({ waitForBeforeUnload: true }); } catch (_e) { finish(false); }
-  });
-}
-
 async function releaseMemoryCandidate(candidate) {
   const win = candidate?.win;
-  if (!win || windows.get(win.id) !== win || win._memoryReleasing) return false;
-  win._memoryReleasing = true;
-  try {
-    const url = win.view.webContents.getURL() || win.url || win.requestedUrl || '';
-    const title = win.view.webContents.getTitle() || win.title || '';
-    rememberRestoreInfo(win.id, {
-      url,
-      title,
-      ownerConvId: win.ownerConversationId,
-      faviconUrls: win.faviconUrls || [],
-    });
-    if (!win.sharedTabId) {
-      const syncStartedAt = nowMs();
-      markWindowDirty(win.id);
-      await flushSync();
-      if (windows.get(win.id) !== win || Number(win._syncedAt || 0) < syncStartedAt) {
-        // URL/identity was not durably acknowledged; keeping the renderer is
-        // cheaper than restoring the wrong page later.
-        if (windows.get(win.id) === win) markWindowDirty(win.id);
-        return false;
+  if (!win || windows.get(win.id) !== win) return false;
+  return memoryReleaseCoordinator.run(win.id, async () => {
+    if (windows.get(win.id) !== win || win._memoryReleasing) return false;
+    win._memoryReleasing = true;
+    try {
+      const url = win.view.webContents.getURL() || win.url || win.requestedUrl || '';
+      const title = win.view.webContents.getTitle() || win.title || '';
+      rememberRestoreInfo(win.id, {
+        url,
+        title,
+        ownerConvId: win.ownerConversationId,
+        faviconUrls: win.faviconUrls || [],
+      });
+      if (!win.sharedTabId) {
+        const syncStartedAt = nowMs();
+        markWindowDirty(win.id);
+        await flushSync();
+        if (windows.get(win.id) !== win || Number(win._syncedAt || 0) < syncStartedAt) {
+          // URL/identity was not durably acknowledged; keeping the renderer is
+          // cheaper than restoring the wrong page later.
+          if (windows.get(win.id) === win) markWindowDirty(win.id);
+          return false;
+        }
       }
+      const liveNow = memoryLiveNow();
+      const latest = snapshotMemoryCandidate(win, await inspectMemoryCandidate(win));
+      if (memorySaverProtectionReasons(latest, { now: liveNow, mode: currentMemorySaverMode() }).length) return false;
+      const closed = await closeWebContentsSafely(win.view.webContents);
+      if (!closed || windows.get(win.id) !== win) return false;
+      const history = memoryHistoryFor(win.id);
+      history.lastReleasedAt = nowMs();
+      destroyWindow(win.id, { forget: false, alreadyClosed: true });
+      memorySaverStatus.releasedCount += 1;
+      memorySaverStatus.lastReleasedAt = history.lastReleasedAt;
+      memorySaverStatus.lastReleasedId = win.id;
+      return true;
+    } finally {
+      if (windows.get(win.id) === win) win._memoryReleasing = false;
     }
-    const latest = snapshotMemoryCandidate(win, await inspectMemoryCandidate(win));
-    if (memorySaverProtectionReasons(latest, { now: nowMs(), mode: currentMemorySaverMode() }).length) return false;
-    const closed = await safelyCloseMemoryCandidate(win);
-    if (!closed || windows.get(win.id) !== win) return false;
-    const history = memoryHistoryFor(win.id);
-    history.lastReleasedAt = nowMs();
-    destroyWindow(win.id, { forget: false, alreadyClosed: true });
-    memorySaverStatus.releasedCount += 1;
-    memorySaverStatus.lastReleasedAt = history.lastReleasedAt;
-    memorySaverStatus.lastReleasedId = win.id;
-    return true;
-  } finally {
-    if (windows.get(win.id) === win) win._memoryReleasing = false;
-  }
+  });
 }
 
 async function memorySaverSweep() {
@@ -7188,9 +7230,10 @@ async function memorySaverSweep() {
   memorySaverSweepInFlight = true;
   memorySaverStatus.lastSweepAt = nowMs();
   try {
+    const liveNow = memoryLiveNow();
     const cheap = [...windows.values()].map((win) => snapshotMemoryCandidate(win));
     const ordered = cheap
-      .filter((candidate) => !memorySaverProtectionReasons(candidate, { now: nowMs(), mode }).length)
+      .filter((candidate) => !memorySaverProtectionReasons(candidate, { now: liveNow, mode }).length)
       .sort((a, b) => Number(a.lastUsedAt || 0) - Number(b.lastUsedAt || 0));
     const inspected = [];
     for (const candidate of ordered) {
@@ -7198,9 +7241,9 @@ async function memorySaverSweep() {
       if (!win) continue;
       inspected.push(snapshotMemoryCandidate(win, await inspectMemoryCandidate(win)));
     }
-    const selected = selectDiscardCandidate(inspected, { now: nowMs(), mode });
+    const selected = selectDiscardCandidate(inspected, { now: liveNow, mode });
     memorySaverStatus.lastEligibleCount = inspected.filter((candidate) =>
-      !memorySaverProtectionReasons(candidate, { now: nowMs(), mode }).length).length;
+      !memorySaverProtectionReasons(candidate, { now: liveNow, mode }).length).length;
     return selected ? releaseMemoryCandidate(selected) : false;
   } finally {
     memorySaverSweepInFlight = false;
@@ -7234,11 +7277,30 @@ function gcSweep() {
 const MAINTENANCE_TICK_MS = 60 * 1000;
 const GC_SWEEP_EVERY_TICKS = 5;
 let maintenanceTicks = 0;
+let memoryPowerHooksInstalled = false;
+const onMemoryPowerSuspend = () => memoryLiveClock.suspend();
+const onMemoryPowerResume = () => memoryLiveClock.resume();
+
+function installMemoryPowerHooks() {
+  if (memoryPowerHooksInstalled) return;
+  powerMonitor.on('suspend', onMemoryPowerSuspend);
+  powerMonitor.on('resume', onMemoryPowerResume);
+  memoryPowerHooksInstalled = true;
+}
+
+function removeMemoryPowerHooks() {
+  if (!memoryPowerHooksInstalled) return;
+  powerMonitor.removeListener('suspend', onMemoryPowerSuspend);
+  powerMonitor.removeListener('resume', onMemoryPowerResume);
+  memoryPowerHooksInstalled = false;
+}
 
 function startMaintenanceTimer() {
   if (maintenanceTimer) return;
+  installMemoryPowerHooks();
   maintenanceTicks = 0;
   maintenanceTimer = setInterval(() => {
+    memoryLiveNow();
     maintenanceTicks += 1;
     // 对账是 async 的，但这里刻意不 await：它自带超时与失败即跳过，没有需要串行的后续。
     try {
@@ -7261,6 +7323,7 @@ function stopMaintenanceTimer() {
     clearInterval(maintenanceTimer);
     maintenanceTimer = null;
   }
+  removeMemoryPowerHooks();
 }
 
 function normalizeUrl(input) {
@@ -8144,10 +8207,12 @@ function ensureDebugger(win) {
       dbg.on("message", (_event, method, params) => {
         if (method === 'Target.attachedToTarget' && params?.targetInfo?.type === 'iframe') {
           const send = (name, args) => dbg.sendCommand(name, args, params.sessionId);
-          void Promise.all([
-            installFrameNavigation(send, process.platform === 'darwin'),
-            installMemorySaverSignals(send),
-          ]).catch(error => { if (!win.view.webContents.isDestroyed()) console.warn('[browser] iframe utilities unavailable:', error.message); });
+          void installFrameNavigation(send, process.platform === 'darwin')
+            .catch(error => { if (!win.view.webContents.isDestroyed()) console.warn('[browser] iframe navigation utility unavailable:', error.message); });
+          void installMemorySaverSignals(send).catch(error => {
+            win._memoryInspectionFailed = true;
+            if (!win.view.webContents.isDestroyed()) console.warn('[browser] iframe memory signals unavailable:', error.message);
+          });
           return;
         }
         if (method === 'Runtime.bindingCalled' && params?.name === NAVIGATION_BINDING) {
@@ -8161,9 +8226,17 @@ function ensureDebugger(win) {
         if (method === 'Runtime.bindingCalled' && params?.name === MEMORY_SIGNAL_BINDING) {
           try {
             const payload = JSON.parse(params.payload);
-            if (payload.kind === 'user-edit') {
+            if (payload.kind === 'ready' && payload.top === true && win._memorySignalsInstalled && !win._memoryInspectionFailed) {
+              win._memoryDocumentSignalsReady = true;
+            } else if (payload.kind === 'user-edit') {
               win._memoryUserEdits = true;
+              win._memoryUserInteraction = true;
               noteMemoryUse(win);
+            } else if (payload.kind === 'user-interaction') {
+              win._memoryUserInteraction = true;
+              noteMemoryUse(win);
+            } else if (payload.kind === 'dynamic-content') {
+              win._memoryDynamicContent = true;
             }
           } catch {}
           return;
@@ -10905,6 +10978,9 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
   cx.targetWin = targetWin;
   if (targetWin) {
     targetWin._memoryAgentOperations = Number(targetWin._memoryAgentOperations || 0) + 1;
+    // An Agent command can mutate framework memory through script or input in
+    // ways that are not observable as a form edit. Keep the resulting document.
+    targetWin._memoryUserInteraction = true;
     noteMemoryUse(targetWin);
   }
 
@@ -11177,7 +11253,10 @@ function registerIpcHandlers(ipcMain) {
   });
   ipcMain.handle('core:settings:setCobrowserMemorySaver', (_event, payload) => {
     const mode = settings.normalizeCobrowserMemorySaverMode(payload?.mode);
-    settings.writeWindowCloseSetting({ cobrowserMemorySaverMode: mode });
+    settings.writeWindowCloseSetting({
+      cobrowserMemorySaverMode: mode,
+      cobrowserMemorySaverExplicit: true,
+    });
     if (mode !== 'off') void memorySaverSweep();
     const config = memorySaverModeConfig(mode);
     return {

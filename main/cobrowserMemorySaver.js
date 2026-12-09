@@ -11,7 +11,11 @@ const MODE_CONFIG = Object.freeze({
   conservative: Object.freeze({ timeoutMs: 6 * 60 * 60 * 1000, maxRevisits: 5 }),
 });
 
-const DEFAULT_MODE = 'medium';
+// Electron does not expose Chromium's complete discard eligibility state.  A
+// missing/old preference must therefore never opt a user into destructive
+// reloads.  Explicitly selected modes remain available for the very small set
+// of documents whose restorable state can be established below.
+const DEFAULT_MODE = 'off';
 const AUDIO_GRACE_MS = 60 * 1000;
 
 function normalizeMode(value) {
@@ -23,13 +27,16 @@ function modeConfig(value) {
   return MODE_CONFIG[normalizeMode(value)];
 }
 
-function protectionReasons(candidate, { now = Date.now(), mode = DEFAULT_MODE } = {}) {
+function protectionReasons(candidate, options = {}) {
+  const now = Number(options.now);
+  const mode = options.mode ?? DEFAULT_MODE;
   const normalizedMode = normalizeMode(mode);
   const config = MODE_CONFIG[normalizedMode];
   const reasons = [];
   const add = (condition, reason) => { if (condition) reasons.push(reason); };
 
   add(normalizedMode === 'off', 'disabled');
+  add(!Number.isFinite(now), 'live-time-unavailable');
   add(!candidate || candidate.localEntity === false, 'not-local-entity');
   if (!candidate) return reasons;
 
@@ -52,6 +59,10 @@ function protectionReasons(candidate, { now = Date.now(), mode = DEFAULT_MODE } 
   add(candidate.fullscreen, 'fullscreen');
   add(candidate.devtoolsOpen, 'devtools');
   add(candidate.userEdits, 'user-edits');
+  add(candidate.userInteraction, 'user-interaction');
+  add(candidate.dynamicDocument, 'dynamic-document');
+  add(candidate.hasSubframes, 'subframes');
+  add(candidate.signalsReady !== true, 'signals-unready');
   add(candidate.backgroundActivity, 'background-activity');
   add(candidate.permissionRisk, 'permission-risk');
   add(candidate.pdf, 'pdf');
@@ -65,7 +76,7 @@ function protectionReasons(candidate, { now = Date.now(), mode = DEFAULT_MODE } 
   const lastUsedAt = Number(candidate.lastUsedAt || 0);
   add(!backgroundSince, 'background-time-unknown');
   add(!lastUsedAt, 'last-use-unknown');
-  if (Number.isFinite(config.timeoutMs)) {
+  if (Number.isFinite(now) && Number.isFinite(config.timeoutMs)) {
     add(backgroundSince > 0 && now - backgroundSince < config.timeoutMs, 'recently-visible');
     add(lastUsedAt > 0 && now - lastUsedAt < config.timeoutMs, 'recently-used');
     add(Number(candidate.revisits || 0) > config.maxRevisits, 'frequently-revisited');

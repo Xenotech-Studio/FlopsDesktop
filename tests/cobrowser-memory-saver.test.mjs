@@ -11,6 +11,8 @@ const {
   rankCandidates,
   selectDiscardCandidate,
 } = require('../main/cobrowserMemorySaver.js');
+const { createMemoryLiveClock } = require('../main/cobrowserMemoryLiveClock.js');
+const { MemoryReleaseCoordinator } = require('../main/cobrowserMemoryRelease.js');
 
 const HOUR = 60 * 60 * 1000;
 const now = 20 * HOUR;
@@ -22,6 +24,7 @@ const eligible = (id, overrides = {}) => ({
   lastUsedAt: now - 8 * HOUR,
   createdAt: now - 12 * HOUR,
   revisits: 0,
+  signalsReady: true,
   ...overrides,
 });
 
@@ -29,7 +32,7 @@ test('uses Chromium 156 proactive timeout and revisit inputs without inventing n
   assert.deepEqual(MODE_CONFIG.aggressive, { timeoutMs: 2 * HOUR, maxRevisits: 15 });
   assert.deepEqual(MODE_CONFIG.medium, { timeoutMs: 4 * HOUR, maxRevisits: 15 });
   assert.deepEqual(MODE_CONFIG.conservative, { timeoutMs: 6 * HOUR, maxRevisits: 5 });
-  assert.equal(normalizeMode('unknown'), 'medium');
+  assert.equal(normalizeMode('unknown'), 'off');
 });
 
 test('selects one least-recently-used eligible background tab deterministically', () => {
@@ -48,6 +51,7 @@ test('requires both enough time in background and enough time since last use', (
   assert.deepEqual(protectionReasons(eligible('visible-recent', { backgroundSince: now - 3 * HOUR }), { now, mode: 'medium' }), ['recently-visible']);
   assert.deepEqual(protectionReasons(eligible('used-recent', { lastUsedAt: now - 3 * HOUR }), { now, mode: 'medium' }), ['recently-used']);
   assert.deepEqual(protectionReasons(eligible('frequent', { revisits: 16 }), { now, mode: 'medium' }), ['frequently-revisited']);
+  assert.ok(protectionReasons(eligible('clockless'), { mode: 'medium' }).includes('live-time-unavailable'));
 });
 
 test('protects user-visible, active, media, download, agent, edit and uncertain states', () => {
@@ -56,6 +60,7 @@ test('protects user-visible, active, media, download, agent, edit and uncertain 
     audible: 'audible', mediaPlaying: 'media-playing', captureOrDeviceRisk: 'capture-or-device',
     streaming: 'streaming', pendingDialog: 'dialog', pendingShowDocument: 'pending-show-document',
     fullscreen: 'fullscreen', devtoolsOpen: 'devtools', userEdits: 'user-edits', backgroundActivity: 'background-activity',
+    userInteraction: 'user-interaction', dynamicDocument: 'dynamic-document', hasSubframes: 'subframes',
     permissionRisk: 'permission-risk', pdf: 'pdf', pictureInPicture: 'picture-in-picture',
     invalidUrl: 'invalid-url', internalPage: 'internal-page', inspectionFailed: 'inspection-failed',
     beforeUnloadHandler: 'beforeunload-handler', localOnly: 'local-only', defaultPage: 'default-page',
@@ -65,6 +70,40 @@ test('protects user-visible, active, media, download, agent, edit and uncertain 
   }
   assert.ok(protectionReasons(eligible('download', { activeDownloads: 1 }), { now, mode: 'medium' }).includes('download'));
   assert.ok(protectionReasons(eligible('recent-audio', { lastAudibleAt: now - 30_000 }), { now, mode: 'medium' }).includes('recently-audible'));
+  assert.ok(protectionReasons(eligible('signals', { signalsReady: false }), { now, mode: 'medium' }).includes('signals-unready'));
+});
+
+test('live clock excludes explicit suspend and fails closed on an unexplained long gap', () => {
+  let wall = 1_000;
+  const clock = createMemoryLiveClock({ wallNow: () => wall, maxSampleGapMs: 90_000 });
+  wall += 60_000;
+  assert.equal(clock.now(), 60_000);
+  clock.suspend();
+  wall += 8 * HOUR;
+  assert.equal(clock.now(), 60_000);
+  clock.resume();
+  wall += 60_000;
+  assert.equal(clock.now(), 120_000);
+  wall += 8 * HOUR;
+  assert.equal(clock.now(), 120_000, 'missed suspend event must not count a long wall-clock gap');
+});
+
+test('release coordinator executes one operation per identity and clears after completion', async () => {
+  const coordinator = new MemoryReleaseCoordinator();
+  let finish;
+  let calls = 0;
+  const first = coordinator.run('tab-1', async () => {
+    calls += 1;
+    await new Promise(resolve => { finish = resolve; });
+    return true;
+  });
+  await Promise.resolve();
+  assert.equal(await coordinator.run('tab-1', () => { calls += 1; return true; }), false);
+  assert.equal(coordinator.has('tab-1'), true);
+  finish();
+  assert.equal(await first, true);
+  assert.equal(coordinator.has('tab-1'), false);
+  assert.equal(calls, 1);
 });
 
 test('never considers remote-only shared metadata or an unpersisted local identity', () => {
@@ -72,19 +111,29 @@ test('never considers remote-only shared metadata or an unpersisted local identi
   assert.ok(protectionReasons(eligible('unsynced', { identityPersisted: false }), { now, mode: 'medium' }).includes('identity-not-persisted'));
 });
 
-test('release/restore wiring preserves identity and blocks duplicate or racing work', () => {
+test('safe defaults and signal failures are wired fail-closed', () => {
+  const source = readFileSync(new URL('../main/browserView.js', import.meta.url), 'utf8');
+  const settingsSource = readFileSync(new URL('../main/settings.js', import.meta.url), 'utf8');
+  assert.match(settingsSource, /COBROWSER_MEMORY_SAVER_DEFAULT = "off"/);
+  assert.match(settingsSource, /data\.cobrowserMemorySaverExplicit === true/);
+  assert.match(source, /cobrowserMemorySaverExplicit: true/);
+  assert.match(source, /_memoryInspectionFailed: true/);
+  assert.match(source, /win\._memoryInspectionFailed = true;[\s\S]*iframe memory signals unavailable/);
+  assert.match(source, /signalsReady: win\._memoryDocumentSignalsReady === true/);
+  assert.match(source, /dynamicDocument: !!win\._memoryDynamicContent \|\| inspection\.dynamicDocument === true/);
+});
+
+test('release/restore wiring preserves identity and revalidates before close', () => {
   const source = readFileSync(new URL('../main/browserView.js', import.meta.url), 'utf8');
   const releaseStart = source.indexOf('async function releaseMemoryCandidate');
   const releaseEnd = source.indexOf('async function memorySaverSweep', releaseStart);
   const release = source.slice(releaseStart, releaseEnd);
-  const safeCloseStart = source.indexOf('async function safelyCloseMemoryCandidate');
-  const safeClose = source.slice(safeCloseStart, releaseStart);
   assert.match(release, /rememberRestoreInfo\(win\.id/);
   assert.match(release, /destroyWindow\(win\.id, \{ forget: false, alreadyClosed: true \}\)/);
-  assert.match(safeClose, /waitForBeforeUnload: true/);
+  assert.match(release, /closeWebContentsSafely/);
   assert.match(release, /_syncedAt/);
   assert.match(source, /if \(memorySaverSweepInFlight\) return false/);
-  assert.match(source, /if \(!win \|\| windows\.get\(win\.id\) !== win \|\| win\._memoryReleasing\) return false/);
+  assert.match(source, /memoryReleaseCoordinator\.run\(win\.id/);
   assert.match(source, /if \(alive\) \{ repairBlankSession\(alive, info\); return alive; \}/);
   assert.match(source, /const win = createWindow\(\{ ownerConvId: info\.ownerConvId, url: info\.url, passive, id: objId/);
 });

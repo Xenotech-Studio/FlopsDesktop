@@ -217,7 +217,7 @@ export default function CobrowserSettingsModal({
   const devtoolsNeedsRestart = devtoolsDraft !== devtoolsApplied;
 
   const memorySaverSupported = !!coreApi && typeof coreApi.getCobrowserMemorySaver === "function";
-  const [memorySaver, setMemorySaver] = useState({ mode: "medium", timeoutMs: 4 * 60 * 60 * 1000, releasedCount: 0, liveSessions: 0 });
+  const [memorySaver, setMemorySaver] = useState({ mode: "off", timeoutMs: 0, releasedCount: 0, liveSessions: 0 });
   const [memorySaverBusy, setMemorySaverBusy] = useState(false);
 
   useEffect(() => {
@@ -480,6 +480,7 @@ export default function CobrowserSettingsModal({
             <p className="cobrowser-settings-desc">
               仅回收本机已经打开、长期处于后台且最近没有使用的网页实体；切回时以同一标签身份、网址和本机浏览会话重新加载。
               远端设备上的实体不会被关闭，尚未在本机打开的共享标签也不会因此加载或发起网络请求。
+              默认关闭：重新加载无法恢复任意网页的内存状态。
             </p>
             {memorySaverSupported ? (
               <>
@@ -502,8 +503,9 @@ export default function CobrowserSettingsModal({
                   本次运行已安全回收 {Number(memorySaver.releasedCount || 0)} 个。修改后立即生效，无需重启。
                 </p>
                 <p className="cobrowser-settings-hint cobrowser-settings-warn">
-                  正在显示或使用、播放音视频、下载、被 Agent 操作、投屏/捕获、打开开发者工具、含表单编辑或其它无法可靠确认安全的页面都会保留。
-                  Electron 没有公开 Chrome 的标签丢弃接口与完整资格状态，因此这里复用 Flops 的本机会话释放/恢复，并采用更保守的保护，不等同于 Chrome Memory Saver。
+                  只有从文档创建起监控完整、没有脚本、子页面、交互控件或任何用户交互，并通过释放前复查的静态网页才可能回收。
+                  SPA、表单、播放音视频、下载、被 Agent 操作、投屏/捕获、打开开发者工具，以及任何无法证明可安全重载的页面都会保留。
+                  Electron 没有公开 Chrome 的标签丢弃接口与完整资格状态；此功能不等同于 Chrome Memory Saver。
                 </p>
               </>
             ) : (
