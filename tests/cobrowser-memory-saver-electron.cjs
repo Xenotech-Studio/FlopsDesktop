@@ -68,6 +68,8 @@ async function main() {
     response.setHeader('Content-Type', 'text/html');
     if (request.url === '/static') {
       response.end('<!doctype html><p id="static">restorable static document</p>');
+    } else if (request.url === '/form') {
+      response.end('<!doctype html><label>Draft <input id="draft" value=""></label><script>window.formReady = true;</script>');
     } else if (request.url === '/guarded') {
       response.end(`<!doctype html><script>
         window.unloadGuard = event => { event.preventDefault(); event.returnValue = ''; };
@@ -119,6 +121,19 @@ async function main() {
     await waitFor(() => signals.filter(x => x.kind === 'ready' && x.top === true).length > readyBeforeNavigation, 'new-document ready signal');
     assert.equal(await wc.executeJavaScript('typeof window.unsaved'), 'undefined', 'reload cannot restore SPA memory');
     assert.equal(wc.mainFrame.framesInSubtree.length, 1, 'static document must have only its main frame');
+
+    const editsBeforeForm = signals.filter(x => x.kind === 'user-edit' && x.top === true).length;
+    const readyBeforeForm = signals.filter(x => x.kind === 'ready' && x.top === true).length;
+    await wc.loadURL(`${base}/form`);
+    await waitFor(() => signals.filter(x => x.kind === 'ready' && x.top === true).length > readyBeforeForm, 'form ready signal');
+    wc.focus();
+    await wc.debugger.sendCommand('Page.bringToFront');
+    await wc.executeJavaScript("document.querySelector('#draft').focus()");
+    await wc.debugger.sendCommand('Input.insertText', { text: 'unsaved draft' });
+    await waitFor(() => signals.filter(x => x.kind === 'user-edit' && x.top === true).length > editsBeforeForm,
+      'trusted form edit signal');
+    assert.equal(await wc.executeJavaScript("document.querySelector('#draft').value"), 'unsaved draft',
+      'real trusted input must remain available to the protection layer');
 
     await assert.rejects(
       installMemorySaverSignals(async () => ({ __error: 'injected failure' })),

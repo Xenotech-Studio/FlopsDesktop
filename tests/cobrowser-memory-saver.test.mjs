@@ -13,6 +13,10 @@ const {
 } = require('../main/cobrowserMemorySaver.js');
 const { createMemoryLiveClock } = require('../main/cobrowserMemoryLiveClock.js');
 const { MemoryReleaseCoordinator } = require('../main/cobrowserMemoryRelease.js');
+const {
+  normalizeMemorySaverTrustedOrigin,
+  normalizeMemorySaverTrustedOrigins,
+} = require('../main/settings.js');
 
 const HOUR = 60 * 60 * 1000;
 const now = 20 * HOUR;
@@ -73,6 +77,30 @@ test('protects user-visible, active, media, download, agent, edit and uncertain 
   assert.ok(protectionReasons(eligible('signals', { signalsReady: false }), { now, mode: 'medium' }).includes('signals-unready'));
 });
 
+test('exact-origin trust admits dynamic interaction risk but never user edits or other protections', () => {
+  const trusted = eligible('trusted-spa', {
+    dynamicDocument: true,
+    userInteraction: true,
+    trustedDynamicOrigin: true,
+  });
+  assert.deepEqual(protectionReasons(trusted, { now, mode: 'medium' }), []);
+  assert.ok(protectionReasons({ ...trusted, userEdits: true }, { now, mode: 'medium' }).includes('user-edits'));
+  assert.ok(protectionReasons({ ...trusted, agentOperating: true }, { now, mode: 'medium' }).includes('agent-operating'));
+  assert.ok(protectionReasons({ ...trusted, activeDownloads: 1 }, { now, mode: 'medium' }).includes('download'));
+  assert.ok(protectionReasons({ ...trusted, hasSubframes: true }, { now, mode: 'medium' }).includes('subframes'));
+});
+
+test('dynamic trust is normalized to exact HTTP(S) origins without wildcard or credentials', () => {
+  assert.equal(normalizeMemorySaverTrustedOrigin('https://example.test/path?q=1'), 'https://example.test');
+  assert.equal(normalizeMemorySaverTrustedOrigin('http://example.test:8080/a'), 'http://example.test:8080');
+  assert.equal(normalizeMemorySaverTrustedOrigin('https://user:pass@example.test'), '');
+  assert.equal(normalizeMemorySaverTrustedOrigin('https://*.example.test'), '');
+  assert.equal(normalizeMemorySaverTrustedOrigin('file:///tmp/page'), '');
+  assert.deepEqual(normalizeMemorySaverTrustedOrigins([
+    'https://example.test/a', 'https://example.test/b', 'http://localhost:3000', 'bad',
+  ]), ['https://example.test', 'http://localhost:3000']);
+});
+
 test('live clock excludes explicit suspend and fails closed on an unexplained long gap', () => {
   let wall = 1_000;
   const clock = createMemoryLiveClock({ wallNow: () => wall, maxSampleGapMs: 90_000 });
@@ -116,6 +144,7 @@ test('safe defaults and signal failures are wired fail-closed', () => {
   const settingsSource = readFileSync(new URL('../main/settings.js', import.meta.url), 'utf8');
   assert.match(settingsSource, /COBROWSER_MEMORY_SAVER_DEFAULT = "off"/);
   assert.match(settingsSource, /data\.cobrowserMemorySaverExplicit === true/);
+  assert.match(settingsSource, /normalizeMemorySaverTrustedOrigins/);
   assert.match(source, /cobrowserMemorySaverExplicit: true/);
   assert.match(source, /_memoryInspectionFailed: true/);
   assert.match(source, /win\._memoryInspectionFailed = true;[\s\S]*iframe memory signals unavailable/);

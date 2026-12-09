@@ -1265,6 +1265,43 @@ function currentMemorySaverMode() {
   }
 }
 
+function currentMemorySaverTrustedOrigins() {
+  try {
+    return new Set(settings.normalizeMemorySaverTrustedOrigins(
+      settings.readWindowCloseSetting().cobrowserMemorySaverTrustedOrigins,
+    ));
+  } catch (_e) {
+    return new Set();
+  }
+}
+
+function currentMemorySaverPageOrigin() {
+  try {
+    const win = presentedWindow();
+    const url = win?.view?.webContents?.getURL() || '';
+    return settings.normalizeMemorySaverTrustedOrigin(url);
+  } catch (_e) {
+    return '';
+  }
+}
+
+function memorySaverPublicState() {
+  const mode = currentMemorySaverMode();
+  const config = memorySaverModeConfig(mode);
+  const trustedOrigins = [...currentMemorySaverTrustedOrigins()];
+  const currentOrigin = currentMemorySaverPageOrigin();
+  return {
+    mode,
+    timeoutMs: Number.isFinite(config.timeoutMs) ? config.timeoutMs : 0,
+    maxRevisits: config.maxRevisits,
+    liveSessions: windows.size,
+    trustedOrigins,
+    currentOrigin,
+    currentOriginTrusted: !!currentOrigin && trustedOrigins.includes(currentOrigin),
+    ...memorySaverStatus,
+  };
+}
+
 function memoryHistoryFor(id) {
   const key = String(id || "");
   let history = memorySaverHistory.get(key);
@@ -7162,6 +7199,18 @@ async function inspectMemoryCandidate(win) {
           scriptCount: document.scripts.length,
           hasInteractiveSurface: !!document.querySelector('form,input,textarea,select,button,canvas,audio,video,embed,object,details,dialog,[contenteditable],[draggable="true"],[onclick],[onchange],[onsubmit]'),
           hasHistoryState: history.state != null,
+          hasModifiedFormState: [...document.querySelectorAll('input,textarea,select')].some(control => {
+            if (control instanceof HTMLInputElement) {
+              if (control.type === 'file') return !!control.files?.length;
+              if (control.type === 'checkbox' || control.type === 'radio') return control.checked !== control.defaultChecked;
+              return control.value !== control.defaultValue;
+            }
+            if (control instanceof HTMLTextAreaElement) return control.value !== control.defaultValue;
+            if (control instanceof HTMLSelectElement) {
+              return [...control.options].some(option => option.selected !== option.defaultSelected);
+            }
+            return true;
+          }),
         })`,
       }]),
       new Promise((_, reject) => setTimeout(() => reject(new Error('page inspection timeout')), 1500)),
@@ -7183,6 +7232,7 @@ async function inspectMemoryCandidate(win) {
     if (!Number.isInteger(page?.scriptCount) ||
         typeof page?.hasInteractiveSurface !== 'boolean' ||
         typeof page?.hasHistoryState !== 'boolean' ||
+        typeof page?.hasModifiedFormState !== 'boolean' ||
         typeof page?.contentType !== 'string') {
       return { inspectionFailed: true };
     }
@@ -7190,6 +7240,7 @@ async function inspectMemoryCandidate(win) {
       inspectionFailed: false,
       pdf: String(page?.contentType || '').toLowerCase() === 'application/pdf',
       pictureInPicture: page?.pictureInPicture === true,
+      userEdits: page?.hasModifiedFormState === true,
       dynamicDocument: Number(page?.scriptCount || 0) > 0 ||
         page?.hasInteractiveSurface === true || page?.hasHistoryState === true,
       beforeUnloadHandler: runtime?.result?.value?.hasBeforeUnload === true ||
@@ -7232,6 +7283,9 @@ function snapshotMemoryCandidate(win, inspection = {}, { ignoreCurrentRelease = 
     conv.activeWindowId === win.id || conv.agentWindowId === win.id && Number(conv._agentCmdInFlight || 0) > 0);
   const history = memoryHistoryFor(win.id);
   const currentPublicUrl = publicPageUrl(url);
+  let currentOrigin = '';
+  try { currentOrigin = new URL(currentPublicUrl).origin; } catch (_e) {}
+  const trustedDynamicOrigin = !!currentOrigin && currentMemorySaverTrustedOrigins().has(currentOrigin);
   const sharedPersisted = !!win.sharedTabId && !!win.instanceId && !!win.sharedCanonicalUrl &&
     exactNavUrl(currentPublicUrl) === exactNavUrl(publicPageUrl(win.sharedCanonicalUrl));
   return {
@@ -7259,9 +7313,10 @@ function snapshotMemoryCandidate(win, inspection = {}, { ignoreCurrentRelease = 
     pendingShowDocument: !!win.pendingShowDocument,
     fullscreen: htmlFullscreen.present(win),
     devtoolsOpen,
-    userEdits: !!win._memoryUserEdits,
+    userEdits: !!win._memoryUserEdits || inspection.userEdits === true,
     userInteraction: !!win._memoryUserInteraction,
     dynamicDocument: !!win._memoryDynamicContent || inspection.dynamicDocument === true,
+    trustedDynamicOrigin,
     hasSubframes,
     signalsReady: win._memoryDocumentSignalsReady === true,
     // Initial title/favicon publication is ordinary navigation fallout, not a
@@ -11345,31 +11400,20 @@ function destroyAll() {
 // ── 渲染层 IPC ───────────────────────────────────────────────────────────────
 function registerIpcHandlers(ipcMain) {
   ipcMain.handle('core:settings:getCobrowserMemorySaver', () => {
-    const mode = currentMemorySaverMode();
-    const config = memorySaverModeConfig(mode);
-    return {
-      mode,
-      timeoutMs: Number.isFinite(config.timeoutMs) ? config.timeoutMs : 0,
-      maxRevisits: config.maxRevisits,
-      liveSessions: windows.size,
-      ...memorySaverStatus,
-    };
+    return memorySaverPublicState();
   });
   ipcMain.handle('core:settings:setCobrowserMemorySaver', (_event, payload) => {
     const mode = settings.normalizeCobrowserMemorySaverMode(payload?.mode);
+    const trustedOrigins = payload?.trustedOrigins == null
+      ? [...currentMemorySaverTrustedOrigins()]
+      : settings.normalizeMemorySaverTrustedOrigins(payload.trustedOrigins);
     settings.writeWindowCloseSetting({
       cobrowserMemorySaverMode: mode,
       cobrowserMemorySaverExplicit: true,
+      cobrowserMemorySaverTrustedOrigins: trustedOrigins,
     });
     if (mode !== 'off') void memorySaverSweep();
-    const config = memorySaverModeConfig(mode);
-    return {
-      mode,
-      timeoutMs: Number.isFinite(config.timeoutMs) ? config.timeoutMs : 0,
-      maxRevisits: config.maxRevisits,
-      liveSessions: windows.size,
-      ...memorySaverStatus,
-    };
+    return memorySaverPublicState();
   });
   ipcMain.on('browser:presentation-diagnostics-available', event => {
     event.returnValue = viewLog.enabled();

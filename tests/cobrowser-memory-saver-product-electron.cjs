@@ -16,7 +16,7 @@ process.env.FLOPS_MEMORY_SAVER_E2E = '1';
 const waitFor = async (predicate, label, ms = 12000) => {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    if (predicate()) return;
+    if (await predicate()) return;
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   throw new Error(`${label} timed out`);
@@ -52,12 +52,17 @@ async function main() {
       response.end('<!doctype html><p id="static">restorable static document</p>');
       return;
     }
+    if (request.url === '/form') {
+      response.end('<!doctype html><label>Draft <input id="draft" value=""></label><script>window.formReady = true;</script>');
+      return;
+    }
     response.end(`<!doctype html><button>change</button><script>
       window.unsaved = 0;
       document.querySelector('button').addEventListener('click', () => { window.unsaved += 1; });
     </script>`);
   });
   const base = `http://127.0.0.1:${server.address().port}`;
+  settings.writeWindowCloseSetting({ cobrowserMemorySaverTrustedOrigins: [new URL(base).origin] });
   const host = new BrowserWindow({ show: false, width: 800, height: 600 });
   await host.loadURL('data:text/html,<main>isolated product host</main>');
   browserView.configure({ getMainWindow: () => host });
@@ -82,6 +87,12 @@ async function main() {
     mountHidden(win);
     await withTimeout(win._bootstrap, `${label} bootstrap`);
     await waitFor(() => win._memoryDocumentSignalsReady && !win.documentLoading, `${label} signals`);
+    win.view.setVisible(false);
+    win._memoryBackgroundSince = -8 * 60 * 60 * 1000;
+    win._memoryLastUsedAt = -8 * 60 * 60 * 1000;
+    win._memoryBackgroundActivityAt = -8 * 60 * 60 * 1000;
+  };
+  const ageInBackground = win => {
     win.view.setVisible(false);
     win._memoryBackgroundSince = -8 * 60 * 60 * 1000;
     win._memoryLastUsedAt = -8 * 60 * 60 * 1000;
@@ -123,20 +134,63 @@ async function main() {
     };
     await race('memory-agent-race', win => { win._memoryAgentOperations += 1; }, 'Agent');
     await race('memory-download-race', win => { win._memoryActiveDownloads += 1; }, 'download');
+    await race('memory-media-race', win => { win.view.webContents.emit('media-started-playing'); }, 'media playback');
     await race('memory-active-race', win => { api.setActive(conversationId, win.id); }, 'activation');
     api.setActive(conversationId, null);
 
-    const unsafe = api.createSession('memory-unsaved', {
+    const trustedSpaInfo = {
       ...sharedInfo,
       url: `${base}/spa`,
       sharedCanonicalUrl: `${base}/spa`,
-      sharedTabId: 'shared-unsaved',
-      instanceId: 'local-unsaved',
+      sharedTabId: 'shared-trusted-spa',
+      instanceId: 'local-trusted-spa',
+    };
+    const trustedSpa = api.createSession('memory-trusted-spa', trustedSpaInfo);
+    await ready(trustedSpa, 'trusted SPA');
+    const spaContentsId = trustedSpa.view.webContents.id;
+    await trustedSpa.view.webContents.executeJavaScript("document.querySelector('button').click()");
+    assert.equal(await trustedSpa.view.webContents.executeJavaScript('window.unsaved'), 1,
+      'dynamic page must contain arbitrary in-memory state before product release');
+    ageInBackground(trustedSpa);
+    assert.deepEqual(await api.protectionReasons(trustedSpa.id), [], 'exact-origin trust must admit non-editing SPA interaction risk');
+    assert.equal(await api.release(trustedSpa.id), true, 'trusted SPA must use the real product release path');
+    assert.equal(webContents.fromId(spaContentsId), undefined);
+    const restoredSpa = await api.restore('memory-trusted-spa', trustedSpaInfo, conversationId);
+    mountHidden(restoredSpa);
+    await withTimeout(restoredSpa._bootstrap, 'trusted SPA restore bootstrap');
+    await waitFor(() => restoredSpa.view.webContents.getURL() === `${base}/spa`, 'trusted SPA restored URL');
+    assert.equal(await restoredSpa.view.webContents.executeJavaScript('window.unsaved'), 0,
+      'trusted-site consent accepts loss of arbitrary in-memory SPA state');
+
+    const untrustedUrl = `http://localhost:${server.address().port}/spa`;
+    const untrusted = api.createSession('memory-untrusted-spa', {
+      ...sharedInfo,
+      url: untrustedUrl,
+      sharedCanonicalUrl: untrustedUrl,
+      sharedTabId: 'shared-untrusted-spa',
+      instanceId: 'local-untrusted-spa',
     });
-    await ready(unsafe, 'unsafe scripted page');
-    await unsafe.view.webContents.executeJavaScript('window.unsaved = 7');
-    assert.equal(await api.release(unsafe.id), false, 'unprovable scripted state must remain protected');
-    assert.equal(await unsafe.view.webContents.executeJavaScript('window.unsaved'), 7);
+    await ready(untrusted, 'untrusted SPA');
+    assert.ok((await api.protectionReasons(untrusted.id)).includes('dynamic-document'));
+    assert.equal(await api.release(untrusted.id), false, 'trust must not cross to another exact origin');
+
+    const formInfo = {
+      ...sharedInfo,
+      url: `${base}/form`,
+      sharedCanonicalUrl: `${base}/form`,
+      sharedTabId: 'shared-form',
+      instanceId: 'local-form',
+    };
+    const inspectedForm = api.createSession('memory-inspected-form', {
+      ...formInfo,
+      sharedTabId: 'shared-inspected-form',
+      instanceId: 'local-inspected-form',
+    });
+    await ready(inspectedForm, 'inspected form');
+    await inspectedForm.view.webContents.executeJavaScript("document.querySelector('#draft').value = 'programmatic draft'");
+    assert.equal(inspectedForm._memoryUserEdits, false, 'programmatic mutation must exercise final DOM inspection');
+    assert.equal(await api.release(inspectedForm.id), false, 'non-default form value must fail closed without an input event');
+    assert.equal(await inspectedForm.view.webContents.executeJavaScript("document.querySelector('#draft').value"), 'programmatic draft');
 
     assert.equal(host.isVisible(), false, 'product host must remain invisible');
     assert.ok(BrowserWindow.getAllWindows().every(win => !win.isVisible()), 'probe must never show a native window');

@@ -59,8 +59,13 @@ function protectionReasons(candidate, options = {}) {
   add(candidate.fullscreen, 'fullscreen');
   add(candidate.devtoolsOpen, 'devtools');
   add(candidate.userEdits, 'user-edits');
-  add(candidate.userInteraction, 'user-interaction');
-  add(candidate.dynamicDocument, 'dynamic-document');
+  // Chromium does not reject every scripted or previously clicked page. It
+  // protects detected edits and other live state, accepting that arbitrary JS
+  // memory can be lost. Electron lacks the equivalent PageNode signals, so
+  // dynamic/interaction risk is bypassed only for an exact origin the user has
+  // explicitly trusted; form/user edits remain protected even there.
+  add(candidate.userInteraction && !candidate.trustedDynamicOrigin, 'user-interaction');
+  add(candidate.dynamicDocument && !candidate.trustedDynamicOrigin, 'dynamic-document');
   add(candidate.hasSubframes, 'subframes');
   add(candidate.signalsReady !== true, 'signals-unready');
   add(candidate.backgroundActivity, 'background-activity');

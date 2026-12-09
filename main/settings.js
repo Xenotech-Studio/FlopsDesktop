@@ -31,6 +31,30 @@ function normalizeCobrowserMemorySaverMode(value) {
   return COBROWSER_MEMORY_SAVER_MODES.includes(mode) ? mode : COBROWSER_MEMORY_SAVER_DEFAULT;
 }
 
+// Dynamic-page reclamation is a separate, higher-risk opt-in. Trust is exact
+// origin only: no wildcards, inherited subdomains, paths, credentials or
+// non-web schemes. A redirect therefore has to match its own saved origin.
+function normalizeMemorySaverTrustedOrigin(value) {
+  const raw = String(value == null ? "" : value).trim();
+  if (!raw || raw.includes("*")) return "";
+  try {
+    const url = new URL(raw);
+    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) return "";
+    return url.origin;
+  } catch (_error) {
+    return "";
+  }
+}
+
+function normalizeMemorySaverTrustedOrigins(value) {
+  const result = [];
+  for (const item of Array.isArray(value) ? value : []) {
+    const origin = normalizeMemorySaverTrustedOrigin(item);
+    if (origin && !result.includes(origin)) result.push(origin);
+  }
+  return result;
+}
+
 // 内建浏览器（Cobrowser）网页显示比例（webContents.setZoomFactor）。全局一份：cobrowser 窗口
 // 跨对话共享同一持久化分区，每对话/每窗口存会互相冲突。缺省 1.0（100%）。
 // 档位、上下限与归一化统一由 cobrowserZoom 提供，和两个渲染端菜单共用。
@@ -475,6 +499,7 @@ function readWindowCloseSetting() {
         cobrowserDevtoolsEnhanced: false,
         cobrowserMemorySaverMode: COBROWSER_MEMORY_SAVER_DEFAULT,
         cobrowserMemorySaverExplicit: false,
+        cobrowserMemorySaverTrustedOrigins: [],
         cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
         cobrowserProxy: COBROWSER_PROXY_DEFAULT,
         cobrowserProxyButton: COBROWSER_PROXY_BUTTON_DEFAULT,
@@ -508,6 +533,7 @@ function readWindowCloseSetting() {
         ? normalizeCobrowserMemorySaverMode(data.cobrowserMemorySaverMode)
         : COBROWSER_MEMORY_SAVER_DEFAULT,
       cobrowserMemorySaverExplicit: data.cobrowserMemorySaverExplicit === true,
+      cobrowserMemorySaverTrustedOrigins: normalizeMemorySaverTrustedOrigins(data.cobrowserMemorySaverTrustedOrigins),
       cobrowserDeviceSkin: normalizeDeviceSkin(data.cobrowserDeviceSkin),
       cobrowserProxy: normalizeCobrowserProxy(data.cobrowserProxy),
       cobrowserProxyButton: data.cobrowserProxyButton === true,
@@ -540,6 +566,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsEnhanced: false,
       cobrowserMemorySaverMode: COBROWSER_MEMORY_SAVER_DEFAULT,
       cobrowserMemorySaverExplicit: false,
+      cobrowserMemorySaverTrustedOrigins: [],
       cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
       cobrowserProxy: COBROWSER_PROXY_DEFAULT,
       cobrowserProxyButton: COBROWSER_PROXY_BUTTON_DEFAULT,
@@ -559,6 +586,7 @@ function writeWindowCloseSetting(value) {
     const p = getSettingsPath();
     const data = { ...readWindowCloseSetting(), ...value };
     data.cobrowserWebApiGrants = normalizeWebApiGrants(data.cobrowserWebApiGrants);
+    data.cobrowserMemorySaverTrustedOrigins = normalizeMemorySaverTrustedOrigins(data.cobrowserMemorySaverTrustedOrigins);
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(data, null, 2), "utf8");
   } catch (_error) {
@@ -575,6 +603,8 @@ module.exports = {
   COBROWSER_MEMORY_SAVER_MODES,
   COBROWSER_MEMORY_SAVER_DEFAULT,
   normalizeCobrowserMemorySaverMode,
+  normalizeMemorySaverTrustedOrigin,
+  normalizeMemorySaverTrustedOrigins,
   COBROWSER_ZOOM_MIN,
   COBROWSER_ZOOM_MAX,
   COBROWSER_ZOOM_DEFAULT,
