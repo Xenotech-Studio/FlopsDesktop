@@ -87,7 +87,10 @@ export default function ConversationTabHoverCard({ conversation, tasks, unread, 
       <div className="conversation-tab-hover-title">
         <span className="conversation-tab-hover-title-text">{title}</span>
         {hasEncryptionStatus ? (
-          <EncryptionIcon className="conversation-tab-hover-encryption" size={12} strokeWidth={2.25} aria-hidden="true" />
+          <span className="conversation-tab-hover-encryption" aria-hidden="true">
+            <EncryptionIcon size={12} strokeWidth={2.25} />
+            {encrypted ? "已加密" : "未加密"}
+          </span>
         ) : null}
       </div>
       {overall || latest ? (

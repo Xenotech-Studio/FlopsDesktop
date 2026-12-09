@@ -76,7 +76,8 @@ app.whenReady().then(async () => {
         window.renderCase(\${JSON.stringify(conversation)});
         const card = document.querySelector('.conversation-tab-hover-card');
         const title = card.querySelector('.conversation-tab-hover-title-text');
-        const icon = card.querySelector('.conversation-tab-hover-encryption');
+        const status = card.querySelector('.conversation-tab-hover-encryption');
+        const icon = status?.querySelector('svg');
         return {
           ellipsis: getComputedStyle(title).textOverflow,
           clipped: title.scrollWidth > title.clientWidth,
@@ -85,7 +86,10 @@ app.whenReady().then(async () => {
           strokeWidth: icon?.getAttribute('stroke-width'),
           centerOffset: icon && (icon.getBoundingClientRect().top + icon.getBoundingClientRect().bottom
             - title.getBoundingClientRect().top - title.getBoundingClientRect().bottom) / 2,
-          gap: icon && icon.getBoundingClientRect().left - title.getBoundingClientRect().right,
+          gap: status && status.getBoundingClientRect().left - title.getBoundingClientRect().right,
+          statusText: status?.textContent.trim(),
+          statusHeight: status?.getBoundingClientRect().height,
+          statusColor: status && getComputedStyle(status).color,
           color: icon && getComputedStyle(icon).stroke,
           cardColor: getComputedStyle(card).color,
           label: card.getAttribute('aria-label').split('，')[1],
@@ -100,11 +104,15 @@ app.whenReady().then(async () => {
         assert.equal(metrics.strokeWidth, '2.25');
         assert.ok(Math.abs(metrics.centerOffset + 1) < 0.1);
         assert.equal(metrics.gap, 6);
+        assert.equal(metrics.statusText, state.encrypted ? '已加密' : '未加密');
+        assert.equal(metrics.statusHeight, 12);
+        assert.equal(metrics.color, metrics.statusColor);
         assert.equal(metrics.color, metrics.cardColor);
         await new Promise(resolve => setTimeout(resolve, 100));
         fs.writeFileSync(${JSON.stringify(out)} + '/' + theme + '-' + name + '.png', (await win.webContents.capturePage()).toPNG());
       } else {
         assert.equal(metrics.icon, undefined);
+        assert.equal(metrics.statusText, undefined);
       }
     }
   }
