@@ -520,7 +520,7 @@ export default function CobrowserSettingsModal({
             <h3 className="cobrowser-settings-section-title">开发者工具增强模式</h3>
             <p className="cobrowser-settings-desc">
               <strong>普通模式已可完整使用 F12</strong>：Elements、Console、Network 等面板走 Electron 标准连接，
-              面板顶栏可直接选择左/右/下停靠、独立窗口或关闭，浏览器地址栏的 ⋮ 菜单保留备用入口；尺寸可拖动分界线调整。
+              开发者工具自身的 ⋮ 菜单可直接选择左/右/下停靠或独立窗口，顶栏可关闭；浏览器地址栏的 ⋮ 菜单保留备用入口，尺寸可拖动分界线调整。
               开启本实验选项只是改用 Chrome 自带的 Dock 外壳，不增加调试面板功能。
             </p>
             {devtoolsSupported ? (
@@ -542,7 +542,7 @@ export default function CobrowserSettingsModal({
                   （端口号由系统随机分配）。网页那一侧已经堵死——只放行开发者工具自己的来源，你浏览的任何网站都连不上它。
                   但<strong>本机上以你的身份运行的其它程序可以连上这个端口，从而完全控制内建浏览器</strong>：读取
                   cookie 与登录态、执行任意脚本、截屏。如果这台机器上可能跑着来路不明的程序，就别开它——
-                  日常调试请保持关闭，使用开发者工具顶栏的停靠与关闭控件。
+                  日常调试请保持关闭，使用开发者工具 ⋮ 菜单里的停靠控件和顶栏关闭键。
                 </p>
               </>
             ) : (

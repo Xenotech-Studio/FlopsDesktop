@@ -1048,7 +1048,7 @@ export default function CobrowserChromeRoot() {
             ))}
           </span>
         </div>
-        <div className="cbchrome-devtools-hint">F12 开关；面板顶栏可停靠/关闭；拖动分界线调整尺寸</div>
+        <div className="cbchrome-devtools-hint">F12 开关；开发者工具 ⋮ 可停靠；拖动分界线调整尺寸</div>
         <button type="button" role="menuitem" className="cbchrome-item" onClick={() => void setDevtoolsDock(devtools.open ? "close" : devtools.dock || "right")}>
           <X size={14} strokeWidth={2} className="cbchrome-icon" aria-hidden="true" />
           <span className="cbchrome-item-label">{devtools.open ? "关闭开发者工具" : "打开开发者工具"}</span>

@@ -13,10 +13,14 @@ test('ordinary DevTools keeps the standard Electron connection and exposes app-o
   for (const dock of ['left', 'right', 'bottom', 'undock']) {
     assert.match(chromeRoot, new RegExp(`id: "${dock}"`));
   }
-  assert.match(chromeRoot, /F12 开关；面板顶栏可停靠\/关闭；拖动分界线调整尺寸/);
+  assert.match(chromeRoot, /F12 开关；开发者工具 ⋮ 可停靠；拖动分界线调整尺寸/);
   assert.match(chromeRoot, /关闭开发者工具/);
   assert.match(browserView, /__flops-devtools-host-controls/);
-  assert.match(browserView, /__flops-devtools-dock-menu/);
+  assert.match(browserView, /__flops-devtools-dock-row/);
+  assert.match(browserView, /get-devtools-mcp/);
+  assert.match(browserView, /soft-context-menu/);
+  assert.match(browserView, /side === "undocked" \|\| side === "undock"/);
+  assert.doesNotMatch(browserView, /__flops-devtools-dock-menu/);
   assert.match(browserView, /wireDevToolsDockBridge\(win, view\);/);
   assert.match(browserView, /wc\.getURL\(\)\.includes\("ws="\)/);
 });
@@ -35,7 +39,7 @@ test('DevTools control IPC is local-main-frame only and targets the visible conv
 
 test('settings explain that enhanced mode is optional and carries the local CDP risk', () => {
   assert.match(settingsModal, /普通模式已可完整使用 F12/);
-  assert.match(settingsModal, /面板顶栏可直接选择左\/右\/下停靠、独立窗口或关闭/);
+  assert.match(settingsModal, /开发者工具自身的 ⋮ 菜单可直接选择左\/右\/下停靠或独立窗口/);
   assert.match(settingsModal, /不增加调试面板功能/);
   assert.match(settingsModal, /本机上以你的身份运行的其它程序可以连上这个端口/);
 });

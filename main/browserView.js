@@ -2318,14 +2318,14 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     // 工具栏那颗关闭键。**不透传原方法**：它关不掉我们这个 view，真正的关闭由主进程负责。
     if (typeof host.closeWindow === "function") host.closeWindow = () => { emit("close", "1"); };
   }
-  // ── 顶栏宿主控件：devtools 自己不装 Dock / Close，我们在同一工具栏补齐 ─────────────
+  // ── 顶栏关闭键：普通模式没有 Chromium 宿主的 Close，我们只补这一颗 ──────────────
   // 插在 .tabbed-pane-header 的末尾：那是个 display:flex 的行，三个孩子分别是
   // 左工具栏(0 0 auto) / 标签区(1 1 auto) / 右工具栏(0 0 auto)，追加一个 flex:0 0 auto 的按钮
   // 就自然落在最右、标签区自己让位（实测 390 宽的面板里按钮落在 x=362、26x26，没有溢出）。
   // 颜色一律走 devtools 自己的设计变量，明暗主题都跟着它走；变量没了才回落到写死的灰。
   // 点击不走 InspectorFrontendHost.closeWindow（外部宿主下它关不掉我们这个 view，实测），
   // 而是复用上面那条 console 回传通道，由主进程调 closeWindowDevTools。
-  const mountHostControls = () => {
+  const mountCloseControl = () => {
     const findHeader = (root, d) => {
       if (!root || d > 6) return null;
       let els = []; try { els = root.querySelectorAll("*"); } catch (e) { return null; }
@@ -2353,29 +2353,10 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
       'background:transparent;cursor:pointer;color:var(--sys-color-on-surface-subtle,#5f6368)}' +
       '#__flops-devtools-host-controls>button:hover{background:var(--sys-color-state-hover-on-subtle,rgba(31,31,31,.06))}' +
       '#__flops-devtools-host-controls>button:active{background:var(--sys-color-state-ripple-neutral-on-subtle,rgba(31,31,31,.12))}' +
-      '#__flops-devtools-host-controls svg{width:16px;height:16px;display:block}' +
-      '#__flops-devtools-dock-menu{position:fixed;right:30px;top:30px;z-index:2147483647;padding:4px;' +
-      'display:none;grid-template-columns:repeat(4,30px);gap:2px;border:1px solid var(--sys-color-divider,#dadce0);' +
-      'border-radius:6px;background:var(--sys-color-cdt-base-container,#fff);box-shadow:0 2px 8px rgba(0,0,0,.22)}' +
-      '#__flops-devtools-dock-menu[data-open="1"]{display:grid}' +
-      '#__flops-devtools-dock-menu button{width:30px;height:28px;padding:0;display:inline-flex;align-items:center;' +
-      'justify-content:center;border:0;border-radius:4px;background:transparent;cursor:pointer;' +
-      'color:var(--sys-color-on-surface-subtle,#5f6368)}' +
-      '#__flops-devtools-dock-menu button:hover,#__flops-devtools-dock-menu button[data-active="1"]{' +
-      'background:var(--sys-color-state-hover-on-subtle,rgba(31,31,31,.08));color:var(--sys-color-primary,#1a73e8)}';
+      '#__flops-devtools-host-controls svg{width:16px;height:16px;display:block}';
     const controls = document.createElement("div");
     controls.id = "__flops-devtools-host-controls";
     window.__flopsHostControls = controls;
-    const hasNativeDock = new URLSearchParams(location.search).get("can_dock") === "true";
-    const dockBtn = document.createElement("button");
-    dockBtn.id = "__flops-devtools-dock";
-    dockBtn.title = "Dock DevTools";
-    dockBtn.setAttribute("aria-label", "Dock DevTools");
-    dockBtn.setAttribute("aria-haspopup", "menu");
-    dockBtn.innerHTML =
-      '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4">' +
-      '<rect x="2.5" y="3" width="12" height="13" rx="1.5"/><path d="M10.5 3v13"/>' +
-      '<path d="M16 7l1.8 2 1.8-2" stroke-width="1.3"/></svg>';
     const closeBtn = document.createElement("button");
     closeBtn.id = "__flops-close-devtools";
     closeBtn.title = "Close DevTools";
@@ -2383,38 +2364,8 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     closeBtn.innerHTML =
       '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">' +
       '<path d="M5 5l10 10M15 5L5 15"/></svg>';
-    const menu = document.createElement("div");
-    menu.id = "__flops-devtools-dock-menu";
-    window.__flopsHostDockMenu = hasNativeDock ? null : menu;
-    menu.setAttribute("role", "menu");
-    const icons = {
-      left: '<rect x="2.5" y="3" width="15" height="14" rx="1.5"/><path d="M8 3v14"/>',
-      bottom: '<rect x="2.5" y="3" width="15" height="14" rx="1.5"/><path d="M2.5 11h15"/>',
-      right: '<rect x="2.5" y="3" width="15" height="14" rx="1.5"/><path d="M12 3v14"/>',
-      undock: '<rect x="3" y="6" width="10" height="10" rx="1.5"/><path d="M7 6V3h10v10h-4"/>',
-    };
-    for (const side of ["left", "bottom", "right", "undock"]) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.dataset.dock = side;
-      b.title = side === "undock" ? "Undock into separate window" : "Dock to " + side;
-      b.setAttribute("aria-label", b.title);
-      b.setAttribute("role", "menuitem");
-      b.innerHTML = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4">' + icons[side] + '</svg>';
-      b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); menu.dataset.open = "0"; emit("host-dock", side); });
-      menu.appendChild(b);
-    }
-    dockBtn.addEventListener("click", (e) => {
-      e.preventDefault(); e.stopPropagation();
-      menu.dataset.open = menu.dataset.open === "1" ? "0" : "1";
-    });
     closeBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); emit("close", "1"); });
-    document.addEventListener("pointerdown", (e) => {
-      if (menu.dataset.open === "1" && !(e.composedPath ? e.composedPath() : []).includes(controls)) menu.dataset.open = "0";
-    }, true);
-    if (!hasNativeDock) controls.appendChild(dockBtn);
     controls.appendChild(closeBtn);
-    if (!hasNativeDock) controls.appendChild(menu);
     header.appendChild(st);
     header.appendChild(controls);
     return true;
@@ -2477,7 +2428,7 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
   (() => {
     let left = [0, 200, 600, 1500, 3000];
     const tick = () => { if (!left.length) return; const ms = left.shift();
-      setTimeout(() => { const a = mountHostControls(); const b = wireDevice(); if (!a || !b) tick(); }, ms); };
+      setTimeout(() => { const a = mountCloseControl(); const b = wireDevice(); if (!a || !b) tick(); }, ms); };
     tick();
   })();
   // ── Dock side 那四颗图标的高亮：改 DOM，不碰前端状态机（原因见外面那段长注释）──────
@@ -2506,6 +2457,145 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     visit(from || document, 0);
     return out;
   };
+  // ── 普通模式把应用宿主 Dock side 放进 DevTools 自己的 ⋮ soft menu ─────────
+  // Electron 45 的菜单结构不是公开 API，所以只在同时识别出 role=menu、soft-context-menu 与
+  // get-devtools-mcp/main.toggle-drawer 版本锚点时动手；任何结构变化都直接返回 false，不移除、
+  // 不包裹 DevTools 原节点。此时浏览器地址栏 ⋮ 的停靠入口仍可用，是刻意保留的降级路径。
+  const patchMainMenu = (from) => {
+    try {
+      const all = []; const seen = new Set();
+      const visit = (root, d) => {
+        if (!root || d > 8 || seen.has(root)) return;
+        seen.add(root);
+        if (root.nodeType === 1) all.push(root);
+        if (root.shadowRoot) visit(root.shadowRoot, d + 1);
+        for (const el of root.querySelectorAll ? root.querySelectorAll("*") : []) {
+          all.push(el);
+          if (el.shadowRoot) visit(el.shadowRoot, d + 1);
+        }
+      };
+      visit(from || document, 0);
+      const agentItem = all.find((el) => String(el.getAttribute?.("jslog") || "").includes("get-devtools-mcp"));
+      const knownAction = all.find((el) => String(el.getAttribute?.("jslog") || "").includes("main.toggle-drawer"));
+      const anchor = agentItem || knownAction;
+      const menu = anchor && anchor.parentElement;
+      if (!menu || menu.getAttribute("role") !== "menu" || !menu.classList.contains("soft-context-menu")) return false;
+
+      // 当前 Electron 45 的推广项只打开安装说明，不改变任何 Agent 权限。按稳定的 jslog context
+      // 隐藏而不按英文文案匹配，避免语言切换误伤；未来标识变化就不隐藏，也不影响菜单本身。
+      if (agentItem) {
+        agentItem.hidden = true;
+        agentItem.setAttribute("aria-hidden", "true");
+        agentItem.tabIndex = -1;
+        window.__flopsAgentPromoHidden = true;
+      }
+
+      // 增强模式已经有 Chromium 原生 Dock side，绝不重复插入；只做推广项隐藏和真实态高亮。
+      if (dockButtons(menu).length >= 4) {
+        window.__flopsMenuDockRow = null;
+        window.__flopsMenuRoot = menu;
+        return true;
+      }
+      if (menu.querySelector("#__flops-devtools-dock-row")) return true;
+
+      const outer = document.createElement("div");
+      outer.id = "__flops-devtools-dock-row";
+      outer.className = "soft-context-menu-item force-white-icons";
+      outer.setAttribute("role", "menuitem");
+      outer.setAttribute("aria-label", "Dock side");
+      outer.tabIndex = -1;
+      const custom = document.createElement("div");
+      custom.className = "soft-context-menu-custom-item";
+      const row = document.createElement("div");
+      row.className = "flex-auto flex-centered location-menu";
+      row.setAttribute("role", "group");
+      row.setAttribute("aria-label", "Dock side");
+      row.setAttribute("jslog", "Item; context: dock-side; track: keydown: ArrowDown|ArrowLeft|ArrowRight");
+      const title = document.createElement("span");
+      title.className = "dockside-title";
+      title.textContent = "Dock side";
+      const style = document.createElement("style");
+      style.textContent =
+        '#__flops-devtools-dock-row .__flops-dock-toolbar{display:inline-flex;align-items:center;margin-left:auto}' +
+        '#__flops-devtools-dock-row .__flops-dock-button{width:28px;height:28px;padding:0;display:inline-flex;' +
+        'align-items:center;justify-content:center;border:0;border-radius:4px;background:transparent;cursor:pointer;' +
+        'color:var(--sys-color-on-surface-subtle,#5f6368)}' +
+        '#__flops-devtools-dock-row .__flops-dock-button:hover{' +
+        'background:var(--sys-color-state-hover-on-subtle,rgba(31,31,31,.06))}' +
+        '#__flops-devtools-dock-row .__flops-dock-button[data-active="1"]{' +
+        'background:var(--sys-color-tonal-container,#d3e3fd);color:var(--sys-color-primary,#0b57d0)}' +
+        '#__flops-devtools-dock-row .__flops-dock-button svg{width:18px;height:18px;display:block}';
+      const toolbar = document.createElement("div");
+      toolbar.className = "__flops-dock-toolbar";
+      toolbar.setAttribute("role", "toolbar");
+      toolbar.setAttribute("aria-label", "Dock side");
+      const choices = [
+        ["undock", '<rect x="3" y="6" width="10" height="10" rx="1.5"/><path d="M7 6V3h10v10h-4"/>', "Undock into separate window"],
+        ["left", '<rect x="2.5" y="3" width="15" height="14" rx="1.5"/><path d="M8 3v14"/>', "Dock to left"],
+        ["bottom", '<rect x="2.5" y="3" width="15" height="14" rx="1.5"/><path d="M2.5 11h15"/>', "Dock to bottom"],
+        ["right", '<rect x="2.5" y="3" width="15" height="14" rx="1.5"/><path d="M12 3v14"/>', "Dock to right"],
+      ];
+      const buttons = [];
+      const closeSoftMenu = () => {
+        try { menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, composed: true })); }
+        catch (e) {}
+      };
+      for (const [side, icon, label] of choices) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "__flops-dock-button";
+        button.dataset.flopsDock = side;
+        button.title = label;
+        button.setAttribute("aria-label", label);
+        button.setAttribute("aria-pressed", "false");
+        button.setAttribute("jslog", "Toggle; track: click; context: current-dock-state-" + side);
+        button.innerHTML = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4">' + icon + '</svg>';
+        button.addEventListener("click", (event) => {
+          event.preventDefault(); event.stopPropagation();
+          closeSoftMenu();
+          emit("host-dock", side);
+        });
+        toolbar.appendChild(button);
+        buttons.push(button);
+      }
+      row.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        const active = buttons.findIndex((button) => button.matches(":focus-within") || button === document.activeElement);
+        const delta = event.key === "ArrowLeft" ? -1 : 1;
+        const next = Math.max(0, Math.min(buttons.length - 1, (active < 0 ? 0 : active) + delta));
+        try { buttons[next].focus(); } catch (e) {}
+        event.preventDefault(); event.stopPropagation();
+      });
+      row.appendChild(title);
+      row.appendChild(toolbar);
+      custom.appendChild(style);
+      custom.appendChild(row);
+      outer.appendChild(custom);
+      menu.insertBefore(outer, agentItem || menu.firstChild);
+      window.__flopsMenuDockRow = outer;
+      window.__flopsMenuRoot = menu;
+      paintDock(outer);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+  window.__flopsPatchMainMenu = patchMainMenu;
+  if (!window.__flopsDockKeyNavigation) {
+    window.__flopsDockKeyNavigation = true;
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      const row = window.__flopsMenuDockRow;
+      const path = event.composedPath ? event.composedPath() : [];
+      if (!row?.isConnected || !path.includes(row)) return;
+      const buttons = [...row.querySelectorAll("[data-flops-dock]")];
+      const active = buttons.findIndex((button) => button.matches(":focus"));
+      const delta = event.key === "ArrowLeft" ? -1 : 1;
+      const next = Math.max(0, Math.min(buttons.length - 1, (active < 0 ? 0 : active) + delta));
+      try { buttons[next]?.focus(); } catch (e) {}
+      event.preventDefault(); event.stopImmediatePropagation();
+    }, true);
+  }
   const paintDock = (from) => {
     const want = String(window.__flopsRealDock || "");
     if (!want) return 0;
@@ -2514,12 +2604,14 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
       const j = b.getAttribute("jslog") || "";
       const i = j.indexOf("current-dock-state-");
       const side = j.slice(i + "current-dock-state-".length).split(/[^a-z]/)[0];
-      try { b.toggled = side === want; n++; } catch (e) {}
+      try {
+        const active = side === want;
+        b.toggled = active;
+        if (b.dataset && b.dataset.flopsDock) b.dataset.active = active ? "1" : "0";
+        if (b.hasAttribute?.("aria-pressed")) b.setAttribute("aria-pressed", active ? "true" : "false");
+        n++;
+      } catch (e) {}
     }
-    try {
-      const menu = window.__flopsHostDockMenu;
-      if (menu) for (const b of menu.querySelectorAll("button[data-dock]")) b.dataset.active = b.dataset.dock === want ? "1" : "0";
-    } catch (e) {}
     return n;
   };
   window.__flopsPaintDock = paintDock;
@@ -2531,8 +2623,9 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
       for (const rec of records) {
         for (const node of rec.addedNodes || []) {
           if (!node || node.nodeType !== 1) continue;
+          patchMainMenu(node);
           paintDock(node);
-          setTimeout(() => paintDock(node), 60); // 内容是异步填的，补一拍
+          setTimeout(() => { patchMainMenu(node); paintDock(node); }, 60); // 菜单内容异步填充，补一拍
         }
       }
     }).observe(document.body, { childList: true });
@@ -2597,7 +2690,7 @@ function onDevToolsDockIntent(win, kind, value) {
   }
   if (kind !== "host-dock" && nowMs() - (win._devtoolsBridgeAt || 0) < DEVTOOLS_DOCK_SETTLE_MS) return; // 见 DEVTOOLS_DOCK_SETTLE_MS
   const side = String(value || "").trim();
-  const dock = side === "undocked" ? "undock" : side === "left" || side === "bottom" || side === "right" ? side : "";
+  const dock = side === "undocked" || side === "undock" ? "undock" : side === "left" || side === "bottom" || side === "right" ? side : "";
   if (!dock || dock === normalizeDock(win._devtoolsDock)) return;
   setWindowDevToolsDock(win, dock);
   // **换完必须让前端重载一次。** 它一旦自己进了停靠态，就会在自己的 root 里给"被调试页面"

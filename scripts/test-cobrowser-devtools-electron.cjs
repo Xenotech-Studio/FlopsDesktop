@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { app, BrowserWindow, ipcMain, webContents } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeTheme, webContents } = require('electron');
 
 const profile = app.commandLine.getSwitchValue('user-data-dir');
 const profileReal = (() => { try { return require('node:fs').realpathSync(profile); } catch { return profile; } })();
@@ -15,6 +15,7 @@ assert.ok(profile.startsWith('/tmp/flops-probe-') || profileReal.startsWith('/pr
 app.setPath('userData', profile);
 app.setPath('sessionData', profile);
 const enhanced = process.argv.includes('--enhanced');
+const dark = process.argv.includes('--dark');
 if (enhanced) {
   app.commandLine.appendSwitch('remote-debugging-port', '0');
   app.commandLine.appendSwitch('remote-allow-origins', 'devtools://devtools');
@@ -32,8 +33,13 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(fn, timeout = 12000, label = 'timeout') {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
-    const value = await fn();
-    if (value) return value;
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch (_error) {
+      // Moving one WebContentsView between the docked shell and the undocked BrowserWindow can
+      // transiently replace its render frame; retry the observable state, not the stale frame.
+    }
     await wait(30);
   }
   throw new Error(label);
@@ -46,6 +52,7 @@ app.on('window-all-closed', () => {});
 setTimeout(() => { console.error('devtools probe deadline'); app.exit(2); }, 90000).unref();
 
 app.whenReady().then(async () => {
+  nativeTheme.themeSource = dark ? 'dark' : 'light';
   assert.equal(process.versions.electron, '45.0.0');
   assert.equal(app.commandLine.hasSwitch('remote-debugging-port'), enhanced);
   server = http.createServer((req, res) => {
@@ -94,8 +101,7 @@ app.whenReady().then(async () => {
   const firstDevtools = devtoolsContents()[0];
   const enhancedFrontendConnected = devtoolsContents()[0].getURL().includes('ws=');
 
-  // This is a rendered-frontend acceptance check, not just a model/static assertion: both host
-  // controls must occupy visible pixels in the real Electron 45 DevTools toolbar.
+  // Rendered-frontend acceptance: the extra Dock dropdown is gone from the toolbar; Close remains.
   const toolbarControls = await until(() => firstDevtools.executeJavaScript(`(() => {
     const visit = root => {
       if (!root) return null;
@@ -112,8 +118,7 @@ app.whenReady().then(async () => {
     return close ? { dock: dock ? {x:dock.x,y:dock.y,width:dock.width,height:dock.height} : null,
       close: {x:close.x,y:close.y,width:close.width,height:close.height} } : null;
   })()`), 8000, 'visible DevTools toolbar host controls');
-  if (enhanced) assert.equal(toolbarControls.dock, null, 'enhanced frontend retains its native dock control');
-  else assert.ok(toolbarControls.dock.width >= 24 && toolbarControls.dock.height >= 24);
+  assert.equal(toolbarControls.dock, null, 'no app-owned Dock dropdown remains in the DevTools toolbar');
   assert.ok(toolbarControls.close.width >= 24 && toolbarControls.close.height >= 24);
   const toolbarScreenshot = path.join(profile, 'devtools-toolbar.png');
   // Hidden WebContentsView.capturePage() has no display surface on macOS. Capture the same
@@ -130,31 +135,99 @@ app.whenReady().then(async () => {
 
   const devtoolsView = shell.contentView.children.find(view => view.webContents?.id === firstDevtoolsId);
   assert.ok(devtoolsView, 'docked DevTools view is attached to the shell');
-  let menuScreenshot = null;
+  const openMainMenu = `(() => {
+    const seen = new Set();
+    const visit = root => {
+      if (!root || seen.has(root)) return null; seen.add(root);
+      for (const el of root.querySelectorAll?.('*') || []) {
+        const cls = String(el.className || ''); const log = String(el.getAttribute?.('jslog') || '');
+        if (cls.includes('main-menu') || log.includes('main-menu')) return el;
+        const hit = el.shadowRoot && visit(el.shadowRoot); if (hit) return hit;
+      }
+      return null;
+    };
+    const button = visit(document); if (!button) return false; button.click(); return true;
+  })()`;
+  assert.equal(await firstDevtools.executeJavaScript(openMainMenu), true);
+  const menuState = await until(() => firstDevtools.executeJavaScript(`(() => {
+    const seen = new Set(), all = [];
+    const visit = root => { if (!root || seen.has(root)) return; seen.add(root);
+      for (const el of root.querySelectorAll?.('*') || []) { all.push(el); if (el.shadowRoot) visit(el.shadowRoot); } };
+    visit(document);
+    const dock = all.filter(el => String(el.getAttribute?.('jslog') || '').includes('current-dock-state-'));
+    const agent = all.find(el => String(el.getAttribute?.('jslog') || '').includes('get-devtools-mcp'));
+    if (dock.length < 4 || !agent) return null;
+    const row = window.__flopsMenuDockRow;
+    const toolbar = row?.querySelector('[role="toolbar"]');
+    return { custom: Boolean(row),
+      items: dock.map(el => String(el.getAttribute('jslog')).match(/current-dock-state-([a-z]+)/)?.[1]).filter(Boolean),
+      agentHidden: agent.hidden && agent.getAttribute('aria-hidden') === 'true',
+      agentDisplay: getComputedStyle(agent).display,
+      accessibility: row ? { rowRole: row.getAttribute('role'), rowLabel: row.getAttribute('aria-label'),
+        toolbarRole: toolbar?.getAttribute('role'), toolbarLabel: toolbar?.getAttribute('aria-label'),
+        buttonLabels: dock.map(el => el.getAttribute('aria-label')), pressed: dock.map(el => el.getAttribute('aria-pressed')) } : null };
+  })()`), 5000, 'patched DevTools main menu');
+  assert.deepEqual(menuState.items, ['undock', 'left', 'bottom', 'right']);
+  assert.equal(menuState.custom, !enhanced, 'ordinary mode injects; enhanced mode reuses native Dock side');
+  assert.equal(menuState.agentHidden, true);
+  assert.equal(menuState.agentDisplay, 'none');
   if (!enhanced) {
-    await firstDevtools.executeJavaScript(`(() => {
-      const menu = window.__flopsHostDockMenu;
-      menu.parentElement.querySelector('#__flops-devtools-dock').click();
-      return true;
+    assert.deepEqual(menuState.accessibility, { rowRole: 'menuitem', rowLabel: 'Dock side',
+      toolbarRole: 'toolbar', toolbarLabel: 'Dock side',
+      buttonLabels: ['Undock into separate window', 'Dock to left', 'Dock to bottom', 'Dock to right'],
+      pressed: ['false', 'false', 'false', 'true'] });
+    const keyboard = await firstDevtools.executeJavaScript(`(() => {
+      const row = window.__flopsMenuDockRow; const buttons = [...row.querySelectorAll('[data-flops-dock]')];
+      buttons[0].focus(); row.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true, composed:true}));
+      return buttons[1].matches(':focus') || row.getRootNode().activeElement === buttons[1];
     })()`);
-    const menuState = await firstDevtools.executeJavaScript(`({ open: window.__flopsHostDockMenu.dataset.open,
-      display: getComputedStyle(window.__flopsHostDockMenu).display,
-      items: [...window.__flopsHostDockMenu.querySelectorAll('button[data-dock]')].map(b => b.dataset.dock) })`);
-    assert.deepEqual(menuState, { open: '1', display: 'grid', items: ['left', 'bottom', 'right', 'undock'] });
-    menuScreenshot = path.join(profile, 'devtools-dock-menu.png');
-    firstDevtools.debugger.attach('1.3');
-    const menuShot = await firstDevtools.debugger.sendCommand('Page.captureScreenshot', { format: 'png' });
-    firstDevtools.debugger.detach();
-    fs.writeFileSync(menuScreenshot, Buffer.from(menuShot.data, 'base64'));
-    await firstDevtools.executeJavaScript(`window.__flopsHostDockMenu.querySelector('button[data-dock="left"]').click()`);
-    await until(() => devtoolsView.getBounds().x === bounds.x, 3000, 'toolbar dock-left action');
+    assert.equal(keyboard, true, 'Dock side supports arrow-key navigation');
   }
-
-  for (const dock of ['bottom', 'undock', 'right']) {
-    result = await setDock(dock);
-    assert.equal(result.ok, true);
-    assert.equal(result.dock, dock);
-    assert.equal(result.open, true);
+  const mismatchSafety = await firstDevtools.executeJavaScript(`(() => {
+    const fake = document.createElement('div'); fake.className = 'future-devtools-menu'; fake.setAttribute('role', 'menu');
+    const promo = document.createElement('div'); promo.setAttribute('jslog', 'Action; context: get-devtools-mcp');
+    fake.appendChild(promo);
+    const patched = window.__flopsPatchMainMenu(fake);
+    return { patched, childKept: promo.parentElement === fake, hidden: promo.hidden };
+  })()`);
+  assert.deepEqual(mismatchSafety, { patched: false, childKept: true, hidden: false },
+    'unknown future menu structure is left untouched');
+  const menuScreenshot = path.join(profile, 'devtools-dock-menu.png');
+  firstDevtools.debugger.attach('1.3');
+  const menuShot = await firstDevtools.debugger.sendCommand('Page.captureScreenshot', { format: 'png' });
+  firstDevtools.debugger.detach();
+  fs.writeFileSync(menuScreenshot, Buffer.from(menuShot.data, 'base64'));
+  if (!enhanced) {
+    const clickMenuDock = async dock => {
+      if (!await firstDevtools.executeJavaScript('Boolean(window.__flopsMenuDockRow?.isConnected)')) {
+        assert.equal(await firstDevtools.executeJavaScript(openMainMenu), true);
+        await until(() => firstDevtools.executeJavaScript('Boolean(window.__flopsMenuDockRow?.isConnected)'), 3000, `menu ${dock}`);
+      }
+      await firstDevtools.executeJavaScript(`(() => {
+        const buttons = window.__flopsMenuDockRow.querySelectorAll('[data-flops-dock]');
+        [...buttons].find(el => el.dataset.flopsDock === ${JSON.stringify(dock)}).click();
+      })()`);
+      if (dock === 'undock') {
+        await until(() => !shell.contentView.children.some(view => view.webContents?.id === firstDevtoolsId), 3000, 'menu undock window');
+      } else {
+        await until(() => firstDevtools.executeJavaScript(`window.__flopsRealDock === ${JSON.stringify(dock)}`), 3000, `menu dock ${dock}`);
+      }
+      await until(() => firstDevtools.executeJavaScript('!window.__flopsMenuDockRow?.isConnected'), 3000, `menu closes after ${dock}`);
+    };
+    for (const dock of ['left', 'bottom', 'right', 'undock']) await clickMenuDock(dock);
+    // Browser ⋮ remains the fail-safe if a future Chromium menu structure is not recognized.
+    result = await setDock('right');
+    assert.deepEqual({ ok: result.ok, open: result.open, dock: result.dock }, { ok: true, open: true, dock: 'right' });
+    await until(() => shell.contentView.children.some(view => view.webContents?.id === firstDevtoolsId), 3000, 'fallback redocks view');
+    await wait(120);
+    assert.equal(devtoolsView.getBounds().x > bounds.x, true, 'final right dock layout');
+  } else {
+    for (const dock of ['left', 'bottom', 'undock', 'right']) {
+      result = await setDock(dock);
+      assert.equal(result.ok, true);
+      assert.equal(result.dock, dock);
+      assert.equal(result.open, true);
+    }
   }
   assert.equal(devtoolsContents()[0].id, firstDevtoolsId, 'dock changes reuse the same DevTools frontend');
 
@@ -170,7 +243,7 @@ app.whenReady().then(async () => {
   await until(() => devtoolsView.getBounds().width < before.width, 3000, 'splitter resize');
   await splitter.executeJavaScript('window.cobrowserSplitter.end(); true;');
 
-  await firstDevtools.executeJavaScript(`window.__flopsHostControls.querySelector('#__flops-close-devtools').click()`);
+  await firstDevtools.executeJavaScript(`setTimeout(() => window.__flopsHostControls.querySelector('#__flops-close-devtools').click(), 0); true`);
   await until(() => devtoolsContents().length === 0, 5000, 'close DevTools');
 
   // F12 reopens the same target without enhanced mode.
@@ -209,7 +282,7 @@ app.whenReady().then(async () => {
     assert.ok(exposedTargets.some(target => target.url === `${base}/b`));
   }
 
-  console.log(JSON.stringify({ electron: process.versions.electron, chromium: process.versions.chrome, enhanced,
+  console.log(JSON.stringify({ electron: process.versions.electron, chromium: process.versions.chrome, enhanced, theme: dark ? 'dark' : 'light',
     ordinaryPageInteraction: true, f12: true, closeReopen: true, toolbarControls, toolbarScreenshot, menuScreenshot,
     docks: ['left', 'right', 'bottom', 'undock'],
     splitterResize: true, multiTarget: true, agentReadCompatible: true,
