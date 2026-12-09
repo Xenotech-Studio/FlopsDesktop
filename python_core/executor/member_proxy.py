@@ -5,7 +5,6 @@ The listener is deliberately not an OS user boundary. Credentials stay in Core.
 from __future__ import annotations
 
 import ipaddress
-import http.client
 import json
 import re
 import secrets
@@ -155,7 +154,9 @@ def _wait_relay_ready(client, ws, on_close):
 
 
 def _relay_url(base: str) -> str:
-    parsed = urlsplit(base)
+    from ..shared.network_policy import public_https_url
+
+    parsed = urlsplit(public_https_url(base))
     if not parsed.hostname or parsed.username or parsed.password:
         raise ProxyError("invalid server address")
     host = parsed.hostname.lower()
@@ -175,10 +176,13 @@ def _relay_url(base: str) -> str:
 
 def member_status(session):
     """Fetch authoritative status without redirects, ambient proxies or caching."""
+    from ..shared.network_policy import direct_http_connection
+
     parsed = urlsplit(_relay_url(session.server_base_url))
-    conn_type = http.client.HTTPSConnection if parsed.scheme == "wss" else http.client.HTTPConnection
-    conn = conn_type(parsed.hostname, parsed.port, timeout=10)
+    base = urlunsplit(("https" if parsed.scheme == "wss" else "http", parsed.netloc, "", "", ""))
+    conn = None
     try:
+        conn = direct_http_connection(base, timeout=10)
         conn.request("GET", "/api/member-proxy/v1/status", headers={"Authorization": "Bearer " + session.access_token})
         response = conn.getresponse()
         if response.status == 401:
@@ -197,7 +201,8 @@ def member_status(session):
     except Exception:
         raise ProxyError("member proxy status unavailable") from None
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def _target(header: bytes) -> str:
@@ -628,11 +633,13 @@ class MemberProxy:
             url = _relay_url(session.server_base_url)
             parsed_url = urlsplit(url)
             options = {"timeout": 10, "suppress_origin": True, "enable_multithread": True, "redirect_limit": 0}
-            if self._direct_relay or parsed_url.hostname in ("localhost", "127.0.0.1", "::1"):
-                from ..portfwd.manager import _direct_socket
-                options["socket"] = _direct_socket(parsed_url.scheme, parsed_url.hostname, parsed_url.port)
+            from ..shared.network_policy import connect_websocket
             handshake_stage = TerminalEvent.TUNNEL_WSS_FAILED
-            ws = websocket.create_connection(url, **options)
+            ws = connect_websocket(
+                url,
+                always_direct=self._direct_relay or parsed_url.hostname in ("localhost", "127.0.0.1", "::1"),
+                **options,
+            )
             if _client_gone(client):
                 return
             if ws.getstatus() != 101:

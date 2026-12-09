@@ -73,11 +73,22 @@ function registerIpcHandlers(opts) {
     }
   };
   const codingAgentRequest = payload => portForwardControl.requestCodingAgent(payload, 26000, runtime.getRuntimeLaunchTarget());
+  businessNetwork.configureGateway(async () => {
+    const reply = await portForwardControl.requestCodingAgent(
+      { op: "desktop_network.gateway" }, 5000, runtime.getRuntimeLaunchTarget(),
+    );
+    return reply.ok ? reply.result : null;
+  });
+  ipcMain.handle("core:desktop-network:gateway", event => {
+    if (!trustedAppPage(event)) throw new Error("Desktop gateway requires the main app");
+    return businessNetwork.desktopGateway();
+  });
   const agyLogin = require("./agyLogin").createAgyLogin({
     request: codingAgentRequest, getHost: getMainWindow,
   });
   ipcMain.handle("core:coding-agents:control", (event, payload) => {
-    if (!trustedAppPage(event) || payload?.op?.startsWith?.("coding_agents.login_")) {
+    if (!trustedAppPage(event) || !payload?.op?.startsWith?.("coding_agents.") ||
+        payload.op.startsWith("coding_agents.login_")) {
       return { ok: false, error: "forbidden" };
     }
     return codingAgentRequest(payload);

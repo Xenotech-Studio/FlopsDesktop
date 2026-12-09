@@ -23,15 +23,13 @@ import threading
 import time
 import zipfile
 import zlib
-import ssl
 import http.client
-from http.client import HTTPConnection, HTTPSConnection
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlparse, urljoin
 from urllib.request import ProxyHandler, Request, build_opener
-from ..network_policy import open_business
+from ..network_policy import direct_http_connection, open_business
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Set, Tuple
 
 import sys; print("CORE_LOADED_RUNTIME_SERVICE", file=sys.stderr, flush=True)
@@ -409,23 +407,15 @@ def _http_post_bytes_streaming(
     host = parsed.hostname or ""
     if not host:
         raise ValueError("URL missing host")
-    scheme = (parsed.scheme or "http").lower()
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
-    port = parsed.port
-    if port is None:
-        port = 443 if scheme == "https" else 80
     body_len = len(body)
     h_lower = {str(k).lower(): str(v) for k, v in headers.items()}
     if "content-length" not in h_lower:
         h_lower["content-length"] = str(body_len)
 
-    if scheme == "https":
-        ctx = ssl.create_default_context()
-        conn = HTTPSConnection(host, port, timeout=timeout, context=ctx)
-    else:
-        conn = HTTPConnection(host, port, timeout=timeout)
+    conn = direct_http_connection(url, timeout=timeout)
     try:
         conn.putrequest("POST", path)
         for hk, hv in h_lower.items():
@@ -477,21 +467,13 @@ def _http_post_chunks_streaming(
     host = parsed.hostname or ""
     if not host:
         raise ValueError("URL missing host")
-    scheme = (parsed.scheme or "http").lower()
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
-    port = parsed.port
-    if port is None:
-        port = 443 if scheme == "https" else 80
     h_lower = {str(k).lower(): str(v) for k, v in headers.items()}
     h_lower["content-length"] = str(int(content_length))
 
-    if scheme == "https":
-        ctx = ssl.create_default_context()
-        conn = HTTPSConnection(host, port, timeout=timeout, context=ctx)
-    else:
-        conn = HTTPConnection(host, port, timeout=timeout)
+    conn = direct_http_connection(url, timeout=timeout)
     try:
         conn.putrequest("POST", path)
         for hk, hv in h_lower.items():
@@ -544,8 +526,6 @@ def _forward_f2u_cos_progress_sse(
         host = (pu.hostname or "").strip()
         if not host:
             return
-        use_ssl = (pu.scheme or "http").lower() == "https"
-        port = int(pu.port) if pu.port else (443 if use_ssl else 80)
         path_q = (pu.path or "/") + (("?" + pu.query) if pu.query else "")
         headers = {
             "Authorization": f"Bearer {access_token}",
@@ -564,12 +544,7 @@ def _forward_f2u_cos_progress_sse(
                         pass
                     conn = None
                 resp = None
-                if use_ssl:
-                    conn = http.client.HTTPSConnection(
-                        host, port, timeout=300, context=ssl.create_default_context()
-                    )
-                else:
-                    conn = http.client.HTTPConnection(host, port, timeout=300)
+                conn = direct_http_connection(full, timeout=300)
                 conn.request("GET", path_q, headers=headers)
                 resp = conn.getresponse()
                 status = int(resp.status)

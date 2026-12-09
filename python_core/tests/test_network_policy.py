@@ -98,9 +98,9 @@ def test_default_save_restart_redirect_and_device_attribution(network):
     ClientRemote().upload_flowdoc_snapshot(base_url=base, access_token='fixture-only',
         doc_id='fixture', snapshot_bytes=b'snapshot', device_id='fixture-device')
     assert ('post', '/api/flowdoc/doc/fixture/snapshot', 'fixture-device', b'snapshot') in hits
-    assert policy.websocket_options() == {'http_no_proxy': ['*']}
+    assert policy.relay_enabled() is True
     restarted.save(False)
-    assert policy.websocket_options() == {'http_no_proxy': ['*']}
+    assert policy.relay_enabled() is True
     policy.NetworkPreferences(prefs.path)
     with policy.open_business(base + '/restored') as response:
         assert json.load(response)['proxy']
@@ -190,7 +190,7 @@ def test_real_websocket_proxy_and_direct(network):
         assert before == 1
         prefs.save(True)
         policy.NetworkPreferences(prefs.path)
-        conn = websocket.create_connection(url, timeout=2, **{**options, **policy.websocket_options()})
+        conn = policy.connect_websocket(url, timeout=2, **options)
         conn.close()
         assert len([h for h in hits if h[0] == 'ws-proxy']) == before
         assert len([h for h in hits if h[0] == 'ws-target']) == 2

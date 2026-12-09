@@ -142,9 +142,17 @@ function uploadOne() {
   console.log("Upload CLI headless:", tarballPath, "variant=", variant, "version=", cliVersion);
   try {
     await uploadOne();
-    const betaCmd = `curl -fsSL '${baseUrl}/api/cli/install' | bash -s -- --beta`;
     console.log("Upload OK — current state: BETA (uploaded but unpublished).");
-    console.log(`  Beta testers can install with:\n    ${betaCmd}`);
+    try {
+      const response = await fetch(`${baseUrl}/api/cli/info`, { signal: AbortSignal.timeout(5000) });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const info = await response.json();
+      const command = process.platform === "win32"
+        ? info.install_pwsh_one_liner_beta : info.install_shell_one_liner_beta;
+      if (command) console.log(`  Beta testers can install with:\n    ${command}`);
+    } catch (error) {
+      console.warn(`  Could not read the install command: ${error.message}`);
+    }
     console.log("  Stable users will not see this version until you publish in Flops Web Admin → CLI 版本.");
   } catch (e) {
     console.error("Upload failed:", e.message || e);

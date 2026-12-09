@@ -17,16 +17,7 @@ from typing import Any, Dict, Optional
 
 from .config import RuntimeErrorResponse
 from .device_attribution import origin_headers
-from .network_policy import require_ready
-
-
-# Core→Server 一律直连，绕开本机代理。根因实锤：开发机常开本地代理（如 Clash，http_proxy/https_proxy=
-# http://127.0.0.1:7890），urllib 默认 opener 会读环境代理变量，把对 flops.xenotech.studio 的 GET 用
-# 绝对 URI 形式（GET http://host/path）经代理转发——实测代理给同一请求加了 0.8~2s（401/403 都慢），而 curl
-# 不读 http_proxy 走直连只 35ms。POST 偶尔快只是代理连接恰好热/命中规则的假象。flops API 是公网纯 HTTP
-# 直连可达，本地代理不该拦截它 → 用 ProxyHandler({}) 建一个「无代理」opener，全部走它。实测直连 58ms（≈curl）。
-# 注：_request_json_timed 用裸 http.client.HTTPConnection 本就直连主机、不经代理，与此一致。
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+from .network_policy import open_business, require_ready, relay_enabled
 
 
 # 诊断开关触发文件：存在即让 request_json 走 http.client 拆 connect/send/ttfb/body 四段计时打 stderr。
@@ -51,7 +42,7 @@ def _request_json_timed(
     url: str,
     data: Optional[bytes],
     headers: Dict[str, str],
-    timeout: int,
+    timeout: float,
 ) -> Any:
     """诊断专用：用 http.client 手动建连，拆出 TCP connect / 发送 / 首字节(TTFB) / 收包 四段耗时。
     语义与 urllib 路径对齐（同 method/headers/body，>=400 抛 RuntimeErrorResponse）。仅 timing 开关开时调用。"""
@@ -128,8 +119,9 @@ def request_json(
     token: Optional[str] = None,
     query: Optional[Dict[str, str]] = None,
     extra_headers: Optional[Dict[str, str]] = None,
-    timeout: int = 90,
+    timeout: float = 90,
     response_headers: Optional[tuple[str, ...]] = None,
+    always_direct: bool = True,
 ) -> Any:
     """Send a JSON request to the remote server; returns parsed JSON or raises RuntimeErrorResponse."""
     require_ready()
@@ -156,7 +148,7 @@ def request_json(
         try:
             return _request_json_once(
                 method=method, url=url, data=data, headers=headers, timeout=timeout,
-                response_headers=response_headers,
+                response_headers=response_headers, always_direct=always_direct,
             )
         except http.client.IncompleteRead as exc:
             if attempt + 1 == attempts:
@@ -171,17 +163,16 @@ def _request_json_once(
     url: str,
     data: Optional[bytes],
     headers: Dict[str, str],
-    timeout: int,
+    timeout: float,
     response_headers: Optional[tuple[str, ...]],
+    always_direct: bool,
 ) -> Any:
-    if _http_timing_enabled():
+    if always_direct and _http_timing_enabled() and not relay_enabled():
         # 诊断路径：拆 connect/send/ttfb/body 打 stderr。仅当触发文件 /tmp/flops-http-timing 存在时。
         return _request_json_timed(method=method, url=url, data=data, headers=headers, timeout=timeout)
-    # 走 _DIRECT_OPENER（无代理），不要用 urllib.request.urlopen（默认 opener 会读 http_proxy 经本机代理转发，
-    # 实测把每个 /meta GET 拖到 ~2s；见模块顶 _DIRECT_OPENER 注释）。
     request = urllib.request.Request(url=url, data=data, headers=headers, method=method)
     try:
-        with _DIRECT_OPENER.open(request, timeout=timeout) as response:
+        with open_business(request, timeout=timeout, always_direct=always_direct) as response:
             raw = response.read().decode("utf-8")
             result = {} if not raw else json.loads(raw)
             if response_headers and isinstance(result, dict):
@@ -215,7 +206,7 @@ def request_multipart(
     extra_fields: Optional[Dict[str, str]] = None,
     token: Optional[str] = None,
     extra_headers: Optional[Dict[str, str]] = None,
-    timeout: int = 300,
+    timeout: float = 300,
 ) -> Any:
     """POST multipart/form-data 上传单个文件 + 可选额外字段；返回解析后的 JSON。
     自己拼 body 避免引入 requests 依赖，PyInstaller 打包更轻。
@@ -249,7 +240,7 @@ def request_multipart(
         headers.update(extra_headers)
     request = urllib.request.Request(url=url, data=bytes(body), headers=origin_headers(headers), method="POST")
     try:
-        with _DIRECT_OPENER.open(request, timeout=timeout) as response:  # 无代理直连，见 _DIRECT_OPENER 注释
+        with open_business(request, timeout=timeout, always_direct=True) as response:
             raw = response.read().decode("utf-8")
             if not raw:
                 return {}

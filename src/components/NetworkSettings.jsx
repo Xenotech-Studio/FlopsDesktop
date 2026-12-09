@@ -44,7 +44,7 @@ export default function NetworkSettings() {
         <span className="settings-scope-badge settings-scope-badge--desktop">仅桌面</span>
       </div>
       <p className="settings-card-desc">
-        开启后，业务连接忽略系统代理与代理环境变量。浏览器内网页仍使用自己的代理设置。保存不会中断聊天或传输，重启桌面程序和 Core 后生效。
+        开启后，业务连接绕过系统代理。Core 连不上 Flops 主站时会尝试 HTTPS 中继。浏览器内网页仍使用自己的代理设置。保存后重启桌面程序和 Core 生效。
       </p>
       <div className="settings-pref-row settings-pref-row--single">
         <label className="settings-toggle-row">

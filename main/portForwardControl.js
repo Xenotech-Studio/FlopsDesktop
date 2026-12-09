@@ -65,6 +65,7 @@ function request(raw, timeoutMs = 5000, launchTarget = null) {
 
 function requestCodingAgent(raw, timeoutMs = 26000, launchTarget = null) {
   const allowed = {
+    "desktop_network.gateway": [],
     "coding_agents.list": [],
     "coding_agents.interrupt": ["agent_id", "display_id"],
     "coding_agents.list_running": ["agent_id"],
@@ -79,7 +80,7 @@ function requestCodingAgent(raw, timeoutMs = 26000, launchTarget = null) {
     "coding_agents.login_exchange": ["login_id", "text", "cols", "rows"],
     "coding_agents.login_close": ["login_id"],
   };
-  if (!["darwin", "win32"].includes(process.platform)) return Promise.resolve({ ok: false, error: "unsupported_platform" });
+  if (!["darwin", "win32"].includes(process.platform) && raw?.op !== "desktop_network.gateway") return Promise.resolve({ ok: false, error: "unsupported_platform" });
   if (!Object.hasOwn(allowed, raw?.op)) return Promise.resolve({ ok: false, error: "unsupported_operation" });
   const payload = Object.fromEntries([["op", raw.op], ...allowed[raw.op].map(key => [key, raw[key]])]);
   if (process.platform === "win32") return requestWindows(payload, launchTarget, timeoutMs, true);

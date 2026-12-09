@@ -1,6 +1,7 @@
 # Flops Desktop 本地 runtime 依赖（Executor WebSocket 连接 server 需要）
 # 安装: pip install -r python_core/requirements.txt（在 FlopsDesktop 目录下）
 websocket-client>=1.6.0
+websockets>=13.1,<16
 # SRP-6a + envelope（client/srp_client.py；与 backend/user_system/{srp_helper,envelope}.py 字节互通）
 # 2.0 改了 str/bytes 语义与 SRPContext 签名，升级前须先跑跨版本登录互通验证。
 srptools>=1.0.1,<2

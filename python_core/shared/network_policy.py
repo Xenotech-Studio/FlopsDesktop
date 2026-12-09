@@ -1,10 +1,16 @@
 """Core-owned network preference. Saving never changes this process's routing."""
 from __future__ import annotations
 
+import errno
+import http.client
 import json
 import os
+import socket
+import ssl
 import tempfile
 import threading
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -18,18 +24,181 @@ def require_ready():
         raise RuntimeError(_error)
 
 
-def open_business(request, *, timeout=90):
-    if _error:
-        raise RuntimeError(_error)
-    if _effective:
+_PRIMARY = "flops.xenotech.studio"
+_RELAY = "flops-relay.xenotech.studio"
+_CONNECT_TIMEOUT = 5
+_TCP_ERRORS = {
+    errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH,
+    errno.ETIMEDOUT, errno.ECONNRESET, errno.ECONNABORTED,
+    10051, 10054, 10060, 10061, 10065,  # Winsock
+}
+
+
+class PrimaryConnectError(OSError):
+    pass
+
+
+def _connect_failed(exc):
+    return isinstance(exc, (socket.gaierror, TimeoutError)) or exc.errno in _TCP_ERRORS
+
+
+def _public_urls(url, scheme):
+    parsed = urllib.parse.urlsplit(url)
+    insecure = {"https": "http", "wss": "ws"}[scheme]
+    if not (
+        parsed.scheme == scheme and parsed.netloc.lower() in (_PRIMARY, _PRIMARY + ":443")
+        or parsed.scheme == insecure and parsed.netloc.lower() in (_PRIMARY, _PRIMARY + ":80")
+    ):
+        return url, None
+    primary = parsed._replace(scheme=scheme, netloc=_PRIMARY)
+    return primary.geturl(), primary._replace(netloc=_RELAY).geturl()
+
+
+def public_https_url(url: str) -> str:
+    return _public_urls(url, "https")[0]
+
+
+class _PrimaryHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        timeout = self.timeout
+        self.timeout = min(timeout, _CONNECT_TIMEOUT)
+        try:
+            super().connect()
+        except OSError as exc:
+            self.close()
+            if not isinstance(exc, ssl.SSLError) and _connect_failed(exc):
+                raise PrimaryConnectError(str(exc)) from exc
+            raise
+        finally:
+            self.timeout = timeout
+        self.sock.settimeout(timeout)
+
+
+def direct_http_connection(url: str, *, timeout: float) -> http.client.HTTPConnection:
+    """Open the production transport before a caller writes any request bytes."""
+    require_ready()
+    primary, relay = _public_urls(url, "https") if _effective else (url, None)
+    parsed = urllib.parse.urlsplit(primary)
+    if relay:
+        conn = _PrimaryHTTPSConnection(parsed.hostname, parsed.port, timeout=timeout)
+        try:
+            conn.connect()
+            return conn
+        except PrimaryConnectError:
+            conn.close()
+        parsed = urllib.parse.urlsplit(relay)
+    if parsed.scheme == "https":
+        return http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout)
+    return http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        if getattr(request, "_flops_primary", False):
+            return self.do_open(_PrimaryHTTPSConnection, request)
+        return super().https_open(request)
+
+
+class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlsplit(newurl)
+        if target.scheme != "https":
+            raise urllib.error.HTTPError(req.full_url, code, "Insecure redirect", headers, fp)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and target.netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            for name in ("Authorization", "Cookie", "Host"):
+                redirected.remove_header(name)
+        return redirected
+
+
+_public_direct = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _PublicHTTPSHandler(), _PublicRedirectHandler(),
+)
+
+
+def relay_enabled():
+    return _effective
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_public_no_redirect = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _PublicHTTPSHandler(), _NoRedirect(),
+)
+
+
+def open_business(request, *, timeout=90, always_direct=False, allow_redirects=True):
+    require_ready()
+    if not _effective:
+        opener = _direct.open if always_direct else urllib.request.urlopen
+        return opener(request, timeout=timeout)
+
+    url = request.full_url if isinstance(request, urllib.request.Request) else request
+    primary, relay = _public_urls(url, "https")
+    if relay is None:
         return _direct.open(request, timeout=timeout)
-    return urllib.request.urlopen(request, timeout=timeout)
+    def routed_request(target, is_primary):
+        if isinstance(request, urllib.request.Request):
+            headers = {key: value for key, value in request.header_items() if key.lower() != "host"}
+            routed = urllib.request.Request(target, request.data, headers, method=request.get_method())
+        else:
+            routed = urllib.request.Request(target)
+        routed._flops_primary = is_primary
+        return routed
+
+    opener = _public_direct if allow_redirects else _public_no_redirect
+    try:
+        return opener.open(routed_request(primary, True), timeout=timeout)
+    except urllib.error.URLError as exc:
+        if not isinstance(exc.reason, PrimaryConnectError):
+            raise
+    return opener.open(routed_request(relay, False), timeout=timeout)
 
 
-def websocket_options() -> dict:
-    if _error:
-        raise RuntimeError(_error)
-    return {"http_no_proxy": ["*"]} if _effective else {}
+def _direct_ws_socket(parsed, timeout, connect_timeout):
+    secure = parsed.scheme == "wss"
+    sock = socket.create_connection(
+        (parsed.hostname, parsed.port or (443 if secure else 80)), connect_timeout,
+    )
+    try:
+        if secure:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
+        sock.settimeout(timeout)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def connect_websocket(url, *, timeout, always_direct=False, **options):
+    import websocket
+
+    require_ready()
+    if not (_effective or always_direct):
+        return websocket.create_connection(url, timeout=timeout, **options)
+    target, relay = _public_urls(url, "wss") if _effective else (url, None)
+    try:
+        sock = _direct_ws_socket(
+            urllib.parse.urlsplit(target), timeout, min(timeout, _CONNECT_TIMEOUT) if relay else timeout,
+        )
+    except OSError as exc:
+        if relay is None or isinstance(exc, ssl.SSLError) or not _connect_failed(exc):
+            raise
+        target = relay
+        sock = _direct_ws_socket(urllib.parse.urlsplit(target), timeout, timeout)
+    try:
+        options["redirect_limit"] = 0
+        ws = websocket.create_connection(target, timeout=timeout, socket=sock, **options)
+        if ws.getstatus() != 101:
+            sock.close()
+            raise websocket.WebSocketException("WebSocket upgrade rejected")
+        return ws
+    except BaseException:
+        sock.close()
+        raise
 
 
 class NetworkPreferences:

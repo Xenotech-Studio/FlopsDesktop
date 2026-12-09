@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from ..config import CONFIG_FILE, DEFAULT_RUNTIME_HOST, DEFAULT_RUNTIME_PORT, RuntimeErrorResponse, SESSION_FILE
+from ..http import request_json
 from ..storage import AppConfigStore, SessionStore
 from . import runtime_lock
 from .runtime_service import RuntimeService
@@ -96,6 +97,24 @@ def build_handler(
                     return
                 if path == "/core/network/preferences":
                     _json_response(self, 200, service.network_preferences.status())
+                    return
+                if path in ("/core/releases/cli/compatibility", "/core/releases/cli/meta"):
+                    qs = urllib.parse.parse_qs(parsed_url.query)
+                    if path.endswith("/meta"):
+                        variant = qs.get("variant", [""])[0]
+                        if variant not in ("linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "windows-x64"):
+                            raise RuntimeErrorResponse(400, "Invalid CLI variant")
+                        remote_path = f"/api/cli/meta/{variant}"
+                        headers = None
+                    else:
+                        remote_path = "/api/client/compatibility"
+                        headers = {"X-Client-Platform": "cli",
+                                   "X-Client-Version": self.headers.get("X-Client-Version", "")}
+                    data = request_json(
+                        method="GET", base_url="https://flops.xenotech.studio",
+                        path=remote_path, timeout=2.5, extra_headers=headers, always_direct=False,
+                    )
+                    _json_response(self, 200, data)
                     return
                 if path == "/core/auth/session":
                     _json_response(self, 200, service.session())
@@ -894,7 +913,14 @@ def run_server(host: str, port: int) -> None:
     service.coding_agents.prepare_claude_bridge()
     service.start_executor_presence_loop()
     portfwd = _start_port_forwarding(service, port)
-    coding_control = _start_coding_agent_control(service)
+    desktop_gateway = None
+    if service.network_preferences.effective:
+        try:
+            from .desktop_gateway import DesktopGateway
+            desktop_gateway = DesktopGateway()
+        except (OSError, ImportError) as exc:
+            print(f"[runtime] Desktop gateway unavailable: {type(exc).__name__}", file=sys.stderr)
+    coding_control = _start_coding_agent_control(service, desktop_gateway)
     service.coding_agents.install_profile_current = lambda: (
         coding_control is not None and coding_control.owns_endpoint()
         and runtime_lock.read_lock() == profile_identity
@@ -917,6 +943,8 @@ def run_server(host: str, port: int) -> None:
         # 终止进程，连 atexit 都不跑）。
         if coding_control is not None:
             coding_control.stop()
+        if desktop_gateway is not None:
+            desktop_gateway.stop()
         if portfwd is not None:
             portfwd[1].stop()
             portfwd[0].shutdown()
@@ -930,13 +958,19 @@ def run_server(host: str, port: int) -> None:
         print("[runtime] 已停止（后台任务与终端会话已清理）。", file=sys.stderr)
 
 
-def _start_coding_agent_control(service: RuntimeService):
+def _start_coding_agent_control(service: RuntimeService, desktop_gateway=None):
     if sys.platform not in ("darwin", "win32", "linux"):
         return None
     from ...portfwd import ControlServer
     try:
-        control = ControlServer(None, SESSION_FILE.parent, namespace="coding-agents",
-                                dispatch=service.coding_agents.handle)
+        def dispatch(request):
+            if request.get("op") == "desktop_network.gateway":
+                if not service.network_preferences.effective:
+                    return {"enabled": False}
+                return desktop_gateway.descriptor() if desktop_gateway else {"enabled": True}
+            return service.coding_agents.handle(request)
+
+        control = ControlServer(None, SESSION_FILE.parent, namespace="coding-agents", dispatch=dispatch)
         if control.start():
             return control
         print(f"[runtime] Coding-agent control channel unavailable: {control.error}", file=sys.stderr)

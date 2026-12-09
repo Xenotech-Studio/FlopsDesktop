@@ -279,12 +279,11 @@ class ExecutorRemote:
                     capabilities = get_capabilities()
                 core_ver = read_core_version_string().strip()
                 ws_url = _ws_url_from_base(base_url)
-                from ..shared.network_policy import websocket_options
-                ws = websocket.create_connection(
+                from ..shared.network_policy import connect_websocket
+                ws = connect_websocket(
                     ws_url,
                     timeout=15,
                     enable_multithread=True,
-                    **websocket_options(),
                 )
             except Exception as e:
                 print(f"[executor] WebSocket connect failed: {e}", file=sys.stderr)

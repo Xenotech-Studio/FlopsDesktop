@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, List, Optional, Union
 from urllib.parse import urlparse, urlunparse
 
+from ..shared import network_policy
 from . import owner, policy
 from .wire import DEFAULT_WINDOW, MAX_DATA_PAYLOAD, PROTOCOL_VERSION, SESSION_PATH, decode_data, encode_data
 
@@ -68,7 +69,7 @@ def resolve_relay_url(session: SessionInfo, config_file: Optional[str]) -> str:
         except (OSError, ValueError):
             pass
     if not raw:
-        base = urlparse(session.get("server_base_url") or "")
+        base = urlparse(network_policy.public_https_url(session.get("server_base_url") or ""))
         raw = urlunparse((
             {"https": "wss", "http": "ws"}.get(base.scheme, base.scheme), base.netloc, SESSION_PATH, "", "", ""))
     url = urlparse(raw)
@@ -81,7 +82,7 @@ def resolve_relay_url(session: SessionInfo, config_file: Optional[str]) -> str:
 
 
 def _control_url(session: SessionInfo) -> str:
-    base = urlparse(session.get("server_base_url") or "")
+    base = urlparse(network_policy.public_https_url(session.get("server_base_url") or ""))
     url = urlunparse(({"https": "wss", "http": "ws"}.get(base.scheme, base.scheme),
                       base.netloc, "/api/ws/port-control", "", "", ""))
     parsed = urlparse(url)
@@ -91,19 +92,6 @@ def _control_url(session: SessionInfo) -> str:
     if parsed.scheme == "ws" and host and _is_loopback_host(host):
         return url
     raise PortFwdError("control_insecure", "device control requires wss://")
-
-
-def _direct_socket(scheme: str, host: str, port: Optional[int]) -> socket.socket:
-    import ssl
-
-    sock = socket.create_connection((host, port or (443 if scheme == "wss" else 80)), timeout=SOCKET_TIMEOUT_S)
-    if scheme != "wss":
-        return sock
-    try:
-        return ssl.create_default_context().wrap_socket(sock, server_hostname=host)  # 默认即校验证书与主机名
-    except Exception:
-        sock.close()
-        raise
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -300,8 +288,6 @@ class FwdStream:
 
 class RelayConnection:
     def __init__(self, mgr: "PortForwardManager", url: str, session: SessionInfo) -> None:
-        import websocket  # websocket-client：Core 已有依赖（执行端 WS 同款）
-
         self.mgr = mgr
         self.url = url
         self.closed = False
@@ -309,17 +295,12 @@ class RelayConnection:
         self._next_req = 1
         self._pending: Dict[int, Dict[str, Any]] = {}
         self._pending_ev: Dict[int, threading.Event] = {}
-        from ..shared import network_policy
 
         # suppress_origin：中继拒绝任何带 Origin 的握手（只有浏览器页面会带）。
         opts: Dict[str, Any] = {"timeout": SOCKET_TIMEOUT_S, "suppress_origin": True, "enable_multithread": True}
         parsed = urlparse(url)
         host = parsed.hostname or ""
-        if _is_loopback_host(host) or network_policy.websocket_options():
-            # 回环中继、或 Core 网络偏好为「直连」时自己建连再交给 websocket-client：1.9 版只有显式给了
-            # 代理主机才认 http_no_proxy，否则环境变量里的 HTTP(S)_PROXY 连 127.0.0.1 也会被套上。
-            opts["socket"] = _direct_socket(parsed.scheme, host, parsed.port)
-        self.ws = websocket.create_connection(url, **opts)
+        self.ws = network_policy.connect_websocket(url, always_direct=_is_loopback_host(host), **opts)
         try:
             self.ws.send(json.dumps({"type": "hello", "v": PROTOCOL_VERSION,
                                      "access_token": session["access_token"],
@@ -666,15 +647,11 @@ class PortForwardManager:
         session = self._session_loader()
         if session is None:
             raise PortFwdError("not_logged_in")
-        import websocket
-        from ..shared import network_policy
 
         url = _control_url(session)
         parsed = urlparse(url)
         opts: Dict[str, Any] = {"timeout": REQUEST_TIMEOUT_S, "suppress_origin": True}
-        if _is_loopback_host(parsed.hostname or "") or network_policy.websocket_options():
-            opts["socket"] = _direct_socket(parsed.scheme, parsed.hostname or "", parsed.port)
-        ws = websocket.create_connection(url, **opts)
+        ws = network_policy.connect_websocket(url, always_direct=_is_loopback_host(parsed.hostname or ""), **opts)
         try:
             ws.send(json.dumps({"access_token": session["access_token"], "device_id": device_id.strip(),
                                 "op": op, **fields}, separators=(",", ":")))

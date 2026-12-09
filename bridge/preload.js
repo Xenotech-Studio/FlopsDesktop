@@ -69,6 +69,7 @@ ipcRenderer.on("app:quick-open-command", async (_event, command) => {
 });
 
 contextBridge.exposeInMainWorld("flopsCore", {
+  desktopGateway: () => ipcRenderer.invoke("core:desktop-network:gateway"),
   codingAgents: {
     diagnosticSummary: () => ipcRenderer.invoke("core:coding-agents:control", { op: "coding_agents.diagnostic_summary" }),
     login: (action, payload) => ipcRenderer.invoke("core:coding-agents:login", action, payload),

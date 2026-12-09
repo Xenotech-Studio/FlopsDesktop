@@ -140,13 +140,12 @@ def _fetch_latest_cli_meta(timeout: float = 5.0) -> Optional[Dict[str, Any]]:
     variant = _current_cli_variant()
     url = f"{server}/api/cli/meta/{variant}"
     try:
-        req = urllib.request.Request(url=url, method="GET")
-        with _business_open(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                return None
-            raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw)
-            return data if isinstance(data, dict) else None
+        if server == DEFAULT_SERVER_URL.rstrip("/"):
+            data = _request(f"/core/releases/cli/meta?variant={quote(variant)}", timeout=timeout)
+        else:
+            with _business_open(urllib.request.Request(url), timeout=timeout) as resp:
+                data = json.load(resp)
+        return data if isinstance(data, dict) else None
     except Exception:
         return None
 
@@ -181,17 +180,12 @@ def _print_cli_version_hint_if_outdated() -> None:
     """启动时打 server 的 /api/client/compatibility 比较 cli 版本——过低就提示一行升级。
     不阻断 CLI；网络异常 / 字段缺失全部静默退化。"""
     try:
-        url = DEFAULT_SERVER_URL.rstrip("/") + "/api/client/compatibility"
         req = urllib.request.Request(
-            url,
-            headers={
-                "X-Client-Platform": "cli",
-                "X-Client-Version": _local_cli_version(),
-            },
-            method="GET",
+            RUNTIME_BASE_URL + "/core/releases/cli/compatibility",
+            headers={"X-Client-Version": _local_cli_version()},
         )
-        with _business_open(req, timeout=2.5) as resp:
-            data = json.loads(resp.read().decode("utf-8") or "{}")
+        with _LOCAL_OPENER.open(req, timeout=5.5) as resp:
+            data = json.load(resp)
     except Exception:
         return
     table = (data or {}).get("min_supported_versions") or {}
@@ -303,7 +297,7 @@ def _request(
     path: str,
     method: str = "GET",
     payload: Optional[Dict[str, Any]] = None,
-    timeout: int = 120,
+    timeout: float = 120,
 ) -> Dict[str, Any]:
     # Local Core management (health/identity, shutdown) must work against an older
     # Core that predates network preferences, or `flops stop` could never stop it.
@@ -823,44 +817,66 @@ def _cli_install_url(server: str, channel: str = "stable", version: str = "") ->
     return f"{server.rstrip('/')}/api/cli/install{suffix}"
 
 
-def _upgrade_command_line(server: str, channel: str = "stable", version: str = "") -> str:
-    """按平台生成「一行升级」命令（既展示给用户，也用于实际执行）。
-
-    Windows 走 PowerShell：``irm ... | Out-String | iex``。两个坑：
-    - 不能交给 cmd.exe（它不认单引号，curl 会拿到带引号的 URL 直接报
-      ``URL rejected: Port number was not a decimal number``），系统也没有 bash；
-    - 必须是纯内存管道。下到临时文件再执行会被杀软（如火绒）当成「投放器」
-      拦成 ``WinError 5``。
-    """
-    url = _cli_install_url(server, channel, version)
-    if sys.platform.startswith("win"):
-        return f"irm '{url}' | Out-String | iex"
-    cmd = f"curl -fsSL '{url}' | bash"
-    if channel == "beta" and not version:
-        cmd += " -s -- --beta"
-    return cmd
+class _InstallerRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Installer URL redirected", headers, fp)
 
 
-def _run_upgrade_command(cmd: str) -> int:
-    """执行升级命令并返回**真实**退出码。
+def _download_upgrade_script(url: str) -> bytes:
+    from urllib.parse import urlsplit, urlunsplit
+    import errno
+    import socket
+    import ssl
 
-    Windows 显式走 powershell（原因见 ``_upgrade_command_line``）。
-    Unix 加 ``pipefail``：否则 ``curl | bash`` 里 curl 失败会被管道末端的 bash
-    吞掉（bash 读到空输入照样退出 0），把失败的升级误报成成功。
-    """
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.username is not None:
+        raise ValueError("Flops installer requires an HTTPS URL")
+    opener = urllib.request.build_opener(_InstallerRedirect())
+
+    def fetch(target: str) -> bytes:
+        with opener.open(target, timeout=15) as response:
+            body = response.read(256 * 1024 + 1)
+            length = response.getheader("Content-Length")
+            if response.status != 200 or not body.strip() or len(body) > 256 * 1024:
+                raise ValueError("Unexpected Flops installer response")
+            if length is not None and len(body) != int(length):
+                raise ConnectionError("Incomplete Flops installer download")
+            return body
+
     try:
-        if sys.platform.startswith("win"):
-            head = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "
-            return subprocess.call(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", head + cmd],
-                stdin=subprocess.DEVNULL,
-            )
-        if shutil.which("bash"):
-            return subprocess.call(["bash", "-c", f"set -o pipefail; {cmd}"], stdin=subprocess.DEVNULL)
-        return subprocess.call(["sh", "-c", cmd], stdin=subprocess.DEVNULL)
-    except FileNotFoundError as exc:
-        print(f"[update] 无法执行升级命令（找不到 {exc.filename or 'shell'}）。", file=sys.stderr)
-        return 1
+        return fetch(url)
+    except urllib.error.HTTPError:
+        raise
+    except (OSError, urllib.error.URLError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        retryable = isinstance(reason, (socket.gaierror, TimeoutError, ConnectionError)) or (
+            isinstance(reason, OSError) and reason.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, 10051, 10065)
+        )
+        if parsed.netloc not in ("flops.xenotech.studio", "flops.xenotech.studio:443") or (
+            isinstance(reason, ssl.SSLError) or not retryable
+        ):
+            raise
+        print("[update] 主站连接失败，尝试 Flops 中继。", file=sys.stderr)
+        return fetch(urlunsplit(parsed._replace(netloc="flops-relay.xenotech.studio")))
+
+
+def _run_upgrade_script(script: bytes, *, beta: bool) -> int:
+    if sys.platform.startswith("win"):
+        import base64
+
+        command = (
+            "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "
+            "$s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd())); "
+            "& ([ScriptBlock]::Create($s))"
+        )
+        return subprocess.run(
+            ["powershell", "-NoProfile", "-Command", command],
+            input=base64.b64encode(script),
+        ).returncode
+    args = ["bash", "-s", "--"]
+    if beta:
+        args.append("--beta")
+    return subprocess.run(args, input=script).returncode
 
 
 def run_upgrade(channel: str = "stable", version: str = "") -> int:
@@ -873,23 +889,22 @@ def run_upgrade(channel: str = "stable", version: str = "") -> int:
     - channel="beta":装最新 beta(已上传未发布)。
     - version="X.Y.Z":装该确切版本(published 或 beta 均可),优先级高于 channel。
     """
-    try:
-        policy = _load_network_policy()
-    except Exception as exc:
-        print(f"[update] 网络设置不可用：{exc}。请显式启动或升级 Core。", file=sys.stderr)
-        return 1
-    if policy["core_effective"]:
-        print("[update] 外部 shell 安装脚本沿用 shell 自身网络设置，不受业务直连开关控制。", file=sys.stderr)
     server = (os.environ.get("FLOPS_SERVER_URL") or "").strip().rstrip("/") or DEFAULT_SERVER_URL.rstrip("/")
     version = (version or "").strip()
     label = f"version {version}" if version else ("beta" if channel == "beta" else "stable")
-    cmd = _upgrade_command_line(server, channel, version)
+    url = _cli_install_url(server, channel, version)
     print(f"[update] ({label}) 拉取并执行 install 脚本 ...", file=sys.stderr)
-    rc = _run_upgrade_command(cmd)
+    try:
+        rc = _run_upgrade_script(
+            _download_upgrade_script(url), beta=channel == "beta" and not version,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"[update] 安装失败：{exc}", file=sys.stderr)
+        return 1
     if rc == 0:
         print("[update] 完成。请重新运行 `flops` 进入新版本。", file=sys.stderr)
     else:
-        print(f"[update] 失败(exit {rc})。可手动执行: {cmd}", file=sys.stderr)
+        print(f"[update] 失败(exit {rc})。可查看 {server}/api/cli/info 的安装命令。", file=sys.stderr)
     return rc
 
 
@@ -946,14 +961,7 @@ def _maybe_prompt_self_update(*, interactive: bool) -> None:
         return
     if _semver_tuple(latest) <= _semver_tuple(local):
         return
-    _hint_server = (
-        (os.environ.get("FLOPS_SERVER_URL") or "").strip().rstrip("/") or DEFAULT_SERVER_URL.rstrip("/")
-    )
-    print(
-        f"[update] 检测到 cli 新版 {latest}(当前 {local})。一行升级:"
-        f"\n         {_upgrade_command_line(_hint_server)}",
-        file=sys.stderr,
-    )
+    print(f"[update] 检测到 cli 新版 {latest}(当前 {local})。运行 flops update 升级。", file=sys.stderr)
     if not interactive:
         return
     if _env_truthy("FLOPS_CLI_NO_UPDATE_PROMPT"):
@@ -2449,7 +2457,7 @@ def _parse_bool_text(raw: str) -> Optional[bool]:
     return None
 
 
-def _request_get(path: str, query: Optional[Dict[str, str]] = None, timeout: int = 120) -> Any:
+def _request_get(path: str, query: Optional[Dict[str, str]] = None, timeout: float = 120) -> Any:
     qflat = {k: str(v) for k, v in (query or {}).items() if v is not None and str(v).strip() != ""}
     if qflat:
         path = f"{path}?{urlencode(qflat)}"

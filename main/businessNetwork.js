@@ -8,6 +8,9 @@ let initializing = null;
 let directSession;
 let gated = false;
 let applyError = null;
+let loadGateway;
+let gatewayRequest;
+const GATEWAY_PATH = /^\/api\/(?:conversations(?:\/[^?#]*)?|cobrowser\/(?:(?:waits|windows|shared_tabs)(?:\/[^?#]*)?|executor_windows))$/;
 
 function installStartupGate() {
   if (gated) return;
@@ -74,12 +77,50 @@ async function save(forceDirect) {
   });
   return status();
 }
-function businessFetch(url, options) {
+function configureGateway(loader) {
+  loadGateway = loader;
+  gatewayRequest = undefined;
+}
+
+async function desktopGateway() {
   requireReady();
-  return effective ? directSession.fetch(url, { ...options, credentials: 'omit' }) : fetch(url, options);
+  if (!effective) return { enabled: false };
+  if (!loadGateway) return { enabled: true };
+  if (!gatewayRequest) {
+    gatewayRequest = Promise.resolve().then(loadGateway).then(value => {
+      if (value?.enabled && /^[A-Za-z0-9_-]{43}$/.test(value.ticket || '') &&
+          [value.httpPort, value.wsPort].every(port => Number.isInteger(port) && port > 0 && port < 65536)) {
+        return value;
+      }
+      gatewayRequest = undefined;
+      return { enabled: true };
+    }, () => {
+      gatewayRequest = undefined;
+      return { enabled: true };
+    });
+  }
+  return gatewayRequest;
+}
+
+async function businessFetch(url, options) {
+  requireReady();
+  if (!effective) return fetch(url, options);
+  const target = new URL(url);
+  const directOptions = { ...options, credentials: 'omit' };
+  if (!['https://flops.xenotech.studio', 'http://flops.xenotech.studio'].includes(target.origin) ||
+      target.username || target.password || !GATEWAY_PATH.test(target.pathname)) {
+    return directSession.fetch(url, directOptions);
+  }
+  const gateway = await desktopGateway();
+  if (!gateway.ticket) throw new Error('Flops Desktop gateway is unavailable in this Core version');
+  const headers = new Headers(options?.headers);
+  headers.set('X-Flops-Desktop-Gateway', gateway.ticket);
+  return directSession.fetch(`http://127.0.0.1:${gateway.httpPort}${target.pathname}${target.search}`, {
+    ...directOptions, headers, redirect: 'error',
+  });
 }
 function requestOptions() {
   requireReady();
   return effective ? { agent: false } : {};
 }
-module.exports = { installStartupGate, initialize, status, save, requireReady, businessFetch, requestOptions };
+module.exports = { installStartupGate, initialize, status, save, requireReady, businessFetch, requestOptions, configureGateway, desktopGateway };

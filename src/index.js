@@ -5,6 +5,7 @@ import { reduceInboxBackgroundTasks } from './lib/inboxBackgroundTasks.js';
 import { dispatcher, useShortcut, useShortcutHost } from './shortcuts/store.js';
 import { conversationCollapseMutation, isCommandBackquotePress, isCommandBackquoteRelease, isMac } from './shortcuts/core.mjs';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { startDesktopNetwork } from "./lib/desktopNetwork.mjs";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, FileText, Folder, MessagesSquare } from "lucide-react";
@@ -3449,5 +3450,6 @@ if (floatBallRoute === "ball") {
 } else {
   // Desktop 安全网：把残余的 `<a download>` 下载改走主进程（原生保存 + 关窗不中断）。
   installDownloadInterceptor();
-  root.render(<App />);
+  void startDesktopNetwork().catch(error => console.error("Desktop network setup failed", error))
+    .finally(() => root.render(<App />));
 }

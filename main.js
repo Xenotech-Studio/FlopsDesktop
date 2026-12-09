@@ -129,7 +129,7 @@ const floatBall = require("./main/floatBall");
 const quickOpenGlobal = require("./main/quickOpenGlobalShortcut");
 const { UI_LAYOUT_LOCAL_STORAGE_KEYS } = require("./main/uiLayoutCacheKeys");
 
-const DEFAULT_SERVER_URL = "http://flops.xenotech.studio";
+const DEFAULT_SERVER_URL = "https://flops.xenotech.studio";
 const _updateBase = (process.env.FLOPS_SERVER_URL || DEFAULT_SERVER_URL).replace(/\/$/, "");
 /** Intel Mac 使用独立 feed，以便拉取 x64 的 latest-mac.yml（Apple 芯片仍为 /api/desktop-update）。 */
 const _desktopUpdateFeedBase =

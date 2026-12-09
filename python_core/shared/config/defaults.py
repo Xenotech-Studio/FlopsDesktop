@@ -6,7 +6,7 @@ import platform
 from pathlib import Path
 from typing import Any, List
 
-DEFAULT_REMOTE_BASE_URL = "http://flops.xenotech.studio/"
+DEFAULT_REMOTE_BASE_URL = "https://flops.xenotech.studio/"
 # FlowDrive / flowdriveserver 的 HTTP API 根路径（含 /api；与 FlowDrive 前端 VITE_API_BASE_URL 对齐）
 DEFAULT_FLOWDRIVE_API_BASE = "https://drive.xenotech.studio/api"
 DEFAULT_RUNTIME_HOST = "127.0.0.1"
