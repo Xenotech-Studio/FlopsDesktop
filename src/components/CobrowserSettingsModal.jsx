@@ -10,7 +10,7 @@ import CobrowserPermissionsPanel from "./CobrowserPermissionsPanel.jsx";
 // 这里照它的做法：?raw 拿到文本，渲染时自己 <style> 进去。见 CobrowserSettingsModal.css 的文件头。
 import settingsCss from "./CobrowserSettingsModal.css?raw";
 import { createPortal } from "react-dom";
-import { Database, History, Lock, Network, ShieldCheck, Wrench, X } from "lucide-react";
+import { Database, Gauge, History, Lock, Network, ShieldCheck, Wrench, X } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
 
@@ -44,12 +44,14 @@ function normalizeTrustedInsecureOrigin(value) {
  */
 const MODAL_PAGES = [
   { id: "proxy", label: "代理", Icon: Network },
+  { id: "performance", label: "性能", Icon: Gauge },
   { id: "security", label: "安全上下文", Icon: Lock },
   { id: "devtools", label: "开发者工具", Icon: Wrench },
 ];
 
 const TAB_PAGES = [
   { id: "proxy", label: "代理", Icon: Network },
+  { id: "performance", label: "性能", Icon: Gauge },
   { id: "data", label: "浏览数据管理", Icon: Database },
   { id: "history", label: "浏览历史", Icon: History },
   { id: "permissions", label: "网站权限", Icon: ShieldCheck },
@@ -213,6 +215,35 @@ export default function CobrowserSettingsModal({
   const [devtoolsApplied, setDevtoolsApplied] = useState(false);
   const [devtoolsBusy, setDevtoolsBusy] = useState(false);
   const devtoolsNeedsRestart = devtoolsDraft !== devtoolsApplied;
+
+  const memorySaverSupported = !!coreApi && typeof coreApi.getCobrowserMemorySaver === "function";
+  const [memorySaver, setMemorySaver] = useState({ mode: "medium", timeoutMs: 4 * 60 * 60 * 1000, releasedCount: 0, liveSessions: 0 });
+  const [memorySaverBusy, setMemorySaverBusy] = useState(false);
+
+  useEffect(() => {
+    if (!memorySaverSupported) return undefined;
+    let alive = true;
+    void coreApi.getCobrowserMemorySaver().then((value) => {
+      if (alive && value) setMemorySaver(value);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [coreApi, memorySaverSupported, refreshNonce]);
+
+  const onMemorySaverMode = async (mode) => {
+    setMemorySaver((current) => ({ ...current, mode }));
+    setMemorySaverBusy(true);
+    try {
+      const next = await coreApi.setCobrowserMemorySaver({ mode });
+      if (next) setMemorySaver(next);
+    } catch {
+      try {
+        const current = await coreApi.getCobrowserMemorySaver();
+        if (current) setMemorySaver(current);
+      } catch {}
+    } finally {
+      setMemorySaverBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!devtoolsSupported) return undefined;
@@ -437,6 +468,44 @@ export default function CobrowserSettingsModal({
                   ))}
                 </ul>
               )
+            ) : (
+              <p className="cobrowser-settings-hint">当前环境不支持修改该设置（需在 FlopsDesktop 应用内运行）。</p>
+            )}
+          </section>
+          ) : null}
+
+          {page === "performance" ? (
+          <section className="cobrowser-settings-section">
+            <h3 className="cobrowser-settings-section-title">后台标签内存节省</h3>
+            <p className="cobrowser-settings-desc">
+              仅回收本机已经打开、长期处于后台且最近没有使用的网页实体；切回时以同一标签身份、网址和本机浏览会话重新加载。
+              远端设备上的实体不会被关闭，尚未在本机打开的共享标签也不会因此加载或发起网络请求。
+            </p>
+            {memorySaverSupported ? (
+              <>
+                <label className="cobrowser-settings-field">
+                  <span>回收强度</span>
+                  <select
+                    value={memorySaver.mode}
+                    disabled={memorySaverBusy}
+                    onChange={(event) => void onMemorySaverMode(event.target.value)}
+                    aria-label="后台标签内存节省强度"
+                  >
+                    <option value="off">关闭</option>
+                    <option value="aggressive">积极（后台 2 小时）</option>
+                    <option value="medium">平衡（后台 4 小时）</option>
+                    <option value="conservative">保守（后台 6 小时）</option>
+                  </select>
+                </label>
+                <p className="cobrowser-settings-hint">
+                  每 5 分钟最多回收一个最久未用的合格标签。当前有 {Number(memorySaver.liveSessions || 0)} 个本机网页实体；
+                  本次运行已安全回收 {Number(memorySaver.releasedCount || 0)} 个。修改后立即生效，无需重启。
+                </p>
+                <p className="cobrowser-settings-hint cobrowser-settings-warn">
+                  正在显示或使用、播放音视频、下载、被 Agent 操作、投屏/捕获、打开开发者工具、含表单编辑或其它无法可靠确认安全的页面都会保留。
+                  Electron 没有公开 Chrome 的标签丢弃接口与完整资格状态，因此这里复用 Flops 的本机会话释放/恢复，并采用更保守的保护，不等同于 Chrome Memory Saver。
+                </p>
+              </>
             ) : (
               <p className="cobrowser-settings-hint">当前环境不支持修改该设置（需在 FlopsDesktop 应用内运行）。</p>
             )}

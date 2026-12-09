@@ -17,10 +17,17 @@ const LOCAL_SETTINGS_FILENAME = "local-settings.json";
 const COBROWSER_FOLLOW_FILENAME = "cobrowser-follow.json";
 
 const APPEARANCE_MODES = ["system", "light", "dark"];
+const COBROWSER_MEMORY_SAVER_MODES = ["off", "aggressive", "medium", "conservative"];
+const COBROWSER_MEMORY_SAVER_DEFAULT = "medium";
 
 function normalizeAppearanceMode(value) {
   const v = typeof value === "string" ? value.trim().toLowerCase() : "";
   return APPEARANCE_MODES.includes(v) ? v : "system";
+}
+
+function normalizeCobrowserMemorySaverMode(value) {
+  const mode = String(value == null ? "" : value).trim().toLowerCase();
+  return COBROWSER_MEMORY_SAVER_MODES.includes(mode) ? mode : COBROWSER_MEMORY_SAVER_DEFAULT;
 }
 
 // 内建浏览器（Cobrowser）网页显示比例（webContents.setZoomFactor）。全局一份：cobrowser 窗口
@@ -465,6 +472,7 @@ function readWindowCloseSetting() {
         cobrowserDevtoolsWidth: DEVTOOLS_WIDTH_DEFAULT,
         cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
         cobrowserDevtoolsEnhanced: false,
+        cobrowserMemorySaverMode: COBROWSER_MEMORY_SAVER_DEFAULT,
         cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
         cobrowserProxy: COBROWSER_PROXY_DEFAULT,
         cobrowserProxyButton: COBROWSER_PROXY_BUTTON_DEFAULT,
@@ -491,6 +499,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsWidth: normalizeDevtoolsSize(data.cobrowserDevtoolsWidth, DEVTOOLS_WIDTH_DEFAULT),
       cobrowserDevtoolsHeight: normalizeDevtoolsSize(data.cobrowserDevtoolsHeight, DEVTOOLS_HEIGHT_DEFAULT),
       cobrowserDevtoolsEnhanced: normalizeDevtoolsEnhanced(data.cobrowserDevtoolsEnhanced),
+      cobrowserMemorySaverMode: normalizeCobrowserMemorySaverMode(data.cobrowserMemorySaverMode),
       cobrowserDeviceSkin: normalizeDeviceSkin(data.cobrowserDeviceSkin),
       cobrowserProxy: normalizeCobrowserProxy(data.cobrowserProxy),
       cobrowserProxyButton: data.cobrowserProxyButton === true,
@@ -521,6 +530,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsWidth: DEVTOOLS_WIDTH_DEFAULT,
       cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
       cobrowserDevtoolsEnhanced: false,
+      cobrowserMemorySaverMode: COBROWSER_MEMORY_SAVER_DEFAULT,
       cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
       cobrowserProxy: COBROWSER_PROXY_DEFAULT,
       cobrowserProxyButton: COBROWSER_PROXY_BUTTON_DEFAULT,
@@ -553,6 +563,9 @@ module.exports = {
   COMPOSER_DRAFTS_FILENAME,
   APPEARANCE_MODES,
   normalizeAppearanceMode,
+  COBROWSER_MEMORY_SAVER_MODES,
+  COBROWSER_MEMORY_SAVER_DEFAULT,
+  normalizeCobrowserMemorySaverMode,
   COBROWSER_ZOOM_MIN,
   COBROWSER_ZOOM_MAX,
   COBROWSER_ZOOM_DEFAULT,

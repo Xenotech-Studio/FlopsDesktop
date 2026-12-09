@@ -306,6 +306,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getAppearance: () => ipcRenderer.invoke("core:settings:getAppearance"),
   setAppearance: (payload) => ipcRenderer.invoke("core:settings:setAppearance", payload),
   getCobrowserZoom: () => ipcRenderer.invoke("core:settings:getCobrowserZoom"),
+  getCobrowserMemorySaver: () => ipcRenderer.invoke("core:settings:getCobrowserMemorySaver"),
+  setCobrowserMemorySaver: (payload) => ipcRenderer.invoke("core:settings:setCobrowserMemorySaver", payload),
   /** 内建浏览器「安全上下文白名单」（http origin 数组）。
    *  返回 { origins（存盘的）, applied（本次启动生效的）, needsRestart }——这个开关是启动参数，改完要重启。 */
   // 开发者工具增强模式（本机 CDP 调试端口；默认关，改了要重启）。

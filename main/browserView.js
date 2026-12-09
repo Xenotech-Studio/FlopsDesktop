@@ -50,7 +50,15 @@ const { SHARED_GESTURE_TTL_MS, isSensitiveCallbackUrl, isFreshGestureBudget } = 
 const { validateNavigateArgs } = require('./cobrowserNavigateValidation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installPageNavigationRelay, installFrameNavigation, NAVIGATION_BINDING } = require('./pageNavigationRelay');
+const { installMemorySaverSignals, MEMORY_SIGNAL_BINDING } = require('./cobrowserMemorySignals');
 const { installMacWorkspaceKeyRelay } = require('./macWorkspaceKeyRelay');
+const {
+  DEFAULT_MODE: MEMORY_SAVER_DEFAULT_MODE,
+  modeConfig: memorySaverModeConfig,
+  normalizeMode: normalizeMemorySaverMode,
+  protectionReasons: memorySaverProtectionReasons,
+  selectDiscardCandidate,
+} = require('./cobrowserMemorySaver');
 const historyContext = new AsyncLocalStorage();
 let browserHistory = null; // Resolve userData after main.js has set the application name.
 let historyLifecycleInstalled = false;
@@ -281,7 +289,7 @@ const proxyRefresh = require('./cobrowserProxyRefresh').createProxyRefresh({
   },
 });
 const INTERNAL_MANAGEMENT_HOSTS = new Set(["passwords", "settings", "history", "data", "permissions"]);
-const INTERNAL_SETTINGS_SUBPAGES = new Set(["", "proxy", "data", "history", "permissions", "security", "devtools"]);
+const INTERNAL_SETTINGS_SUBPAGES = new Set(["", "proxy", "performance", "data", "history", "permissions", "security", "devtools"]);
 const LEGACY_SETTINGS_SUBPAGES = new Set(["history", "data", "permissions"]);
 function isInternalManagementUrl(rawUrl) {
   const s = String(rawUrl || "").trim();
@@ -1225,6 +1233,66 @@ function configure(options) {
 
 function nowMs() {
   return Date.now();
+}
+
+// Per-object history survives release/recreate inside this main-process run.
+// It is intentionally local: freeing a WebContentsView must not mutate another
+// device's shared-tab instance or turn transient runtime state into server data.
+const memorySaverHistory = new Map();
+const memorySaverStatus = {
+  releasedCount: 0,
+  lastReleasedAt: 0,
+  lastReleasedId: "",
+  lastSweepAt: 0,
+  lastEligibleCount: 0,
+};
+let memorySaverSweepInFlight = false;
+
+function currentMemorySaverMode() {
+  try {
+    return normalizeMemorySaverMode(settings.readWindowCloseSetting().cobrowserMemorySaverMode);
+  } catch (_e) {
+    return MEMORY_SAVER_DEFAULT_MODE;
+  }
+}
+
+function memoryHistoryFor(id) {
+  const key = String(id || "");
+  let history = memorySaverHistory.get(key);
+  if (!history) {
+    history = { revisits: 0, lastReleasedAt: 0, lastRestoredAt: 0 };
+    memorySaverHistory.set(key, history);
+  }
+  return history;
+}
+
+function noteMemoryUse(win, at = nowMs()) {
+  if (!win) return;
+  win._memoryLastUsedAt = Math.max(Number(win._memoryLastUsedAt || 0), Number(at || 0));
+}
+
+function noteMemoryVisibility(win, visible, at = nowMs()) {
+  if (!win) return;
+  const wasVisible = win._memoryVisible === true;
+  win._memoryVisible = visible === true;
+  if (visible) {
+    if (!wasVisible && Number(win._memoryBackgroundSince || 0) > 0) {
+      const history = memoryHistoryFor(win.id);
+      history.revisits += 1;
+    }
+    win._memoryBackgroundSince = 0;
+    noteMemoryUse(win, at);
+  } else if (wasVisible || !Number(win._memoryBackgroundSince || 0)) {
+    win._memoryBackgroundSince = Number(at || nowMs());
+  }
+}
+
+function resetDocumentMemorySignals(win) {
+  if (!win) return;
+  win._memoryUserEdits = false;
+  win._memoryBackgroundActivity = false;
+  win._memoryMediaPlaying = 0;
+  win._memoryInspectionFailed = false;
 }
 
 function getMainWindow() {
@@ -4150,6 +4218,7 @@ function applyBounds() {
     if (navigationOverlay(win.navigation?.snapshot())) { pageFirstPaint.cancel(win); continue; }
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
+    noteMemoryVisibility(win, onscreen && !privatePresented);
     const page = onscreen ? devtoolsLayout(roundRect(conv.bounds), win).page : null;
     pageFirstPaint.prepare(win, onscreen ? roundRect(deviceFrameRect(page, win)) : hiddenBoundsFor(win), onscreen);
   }
@@ -5326,6 +5395,20 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     _awaitingSharedClaim: !!suppressLegacySync,
     _localOnly: !!localOnly,
     createdAt: nowMs(),
+    // Electron exposes no Chrome PageNode/DiscardEligibilityPolicy. Keep the
+    // product-observable subset beside the local session and fail closed when
+    // a signal cannot be established.
+    _memoryLastUsedAt: nowMs(),
+    _memoryBackgroundSince: nowMs(),
+    _memoryVisible: false,
+    _memoryUserEdits: false,
+    _memoryBackgroundActivity: false,
+    _memoryLastAudibleAt: 0,
+    _memoryMediaPlaying: 0,
+    _memoryActiveDownloads: 0,
+    _memoryAgentOperations: 0,
+    _memoryReleasing: false,
+    _memoryInspectionFailed: false,
     /** 服务端**确认收下**这条记录的时刻（flushSync 拿到 ACK 才写）。0 = 从未同步成功。
      *
      *  只为一件事存在：reconcileEntities 的准入门。「meta 里没有它」对一个从没上报成功过的窗口
@@ -5409,6 +5492,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     throw error;
   }
   windows.set(id, win);
+  const memoryHistory = memoryHistoryFor(id);
+  if (memoryHistory.lastReleasedAt > memoryHistory.lastRestoredAt) {
+    memoryHistory.lastRestoredAt = nowMs();
+  }
   pageFirstPaint.track(win);
   htmlFullscreen.track(win);
   proxyRefresh.track(win, { url: String(url || ''), post: !!navigationOptions?.postData });
@@ -5474,6 +5561,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const applyAudioState = () => {
       audibleTimer = null;
       if (wc.isDestroyed() || windows.get(id) !== win) return;
+      if (audibleNow) {
+        win._memoryLastAudibleAt = nowMs();
+        noteMemoryUse(win);
+      }
       if (win._audioConversationId) {
         conversationAudioRegistry.report({
           sourceId: `cobrowser:${id}`,
@@ -5500,6 +5591,13 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // changes must not reassign the source or substitute a later sample.
     scheduleAudioState(Boolean(event?.audible) && !wc.isAudioMuted());
   });
+  wc.on('media-started-playing', () => {
+    win._memoryMediaPlaying = Math.max(1, Number(win._memoryMediaPlaying || 0) + 1);
+    noteMemoryUse(win);
+  });
+  wc.on('media-paused', () => {
+    win._memoryMediaPlaying = Math.max(0, Number(win._memoryMediaPlaying || 0) - 1);
+  });
   // Adopted window.open guests may already be audible before listeners attach.
   scheduleAudioState(win.audible);
   dictationTabAudio.register(wc, (muted) => {
@@ -5513,6 +5611,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     win._audioConversationId = null;
   });
   wc.on('page-favicon-updated', async (_event, urls) => {
+    if (win._bootstrapDone && !win._memoryVisible && !win.documentLoading) {
+      win._memoryBackgroundActivity = true;
+    }
     const seq = win._navSeq;
     const pageUrl = wc.getURL();
     const request = win._faviconRequest = (win._faviconRequest || 0) + 1;
@@ -5798,6 +5899,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // Future private sessions set this false BEFORE navigation/binding.
   win.recordHistory = recordHistory && !!wc.session.getStoragePath();
   const humanInput = (event, input) => {
+    noteMemoryUse(win);
     if (!agentJustActed(convs.get(groupKeyOf(win.ownerConversationId)))) win._historySource = 'user';
     // One-shot only: link-click/Enter can publish its immediate destination,
     // but the automatic redirect sequence which follows cannot overwrite it.
@@ -5838,8 +5940,15 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   bindHistory(wc, { store: browserHistory, tab: win.id, source: () => win._historySource,
     allowed: () => win.recordHistory !== false && !isDefaultPageWindow(win) && win.navigation.historyAllowed() });
-  wc.on("page-title-updated", (_event) => { onNav(); scheduleSharedTitlePublish(win); });
+  wc.on("page-title-updated", (_event) => {
+    if (win._bootstrapDone && !win._memoryVisible && !win.documentLoading) {
+      win._memoryBackgroundActivity = true;
+    }
+    onNav();
+    scheduleSharedTitlePublish(win);
+  });
   wc.on("did-navigate", onNav);
+  wc.on("did-navigate", () => resetDocumentMemorySignals(win));
   // 顶层换了文档：发起 showDocument 的那个页面已经不在了，挂着的请求按中止放行（查看端的卡也随之消失）。
   // 只挂 did-navigate（新文档），同文档的 hash 导航不算。
   wc.on("did-navigate", () => abortShowDocument(win, "navigated"));
@@ -6154,6 +6263,7 @@ function newDocumentScripts(win) {
 async function installNewDocumentScripts(win) {
   const results = [];
   results.push(await installFrameNavigation((method, params) => cdpBounded(win, method, params, 2000), process.platform === 'darwin'));
+  results.push(await installMemorySaverSignals((method, params) => cdpBounded(win, method, params, 2000)));
   // The top-frame sandbox preload installs utilities in Electron world 1001.
   // Subframes retain Blink APIs; navigation capture runs in its own isolated world.
   results.push(await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", {
@@ -6612,7 +6722,7 @@ function detachWindowFromConv(cid, wid) {
  *   - forget=true（用户显式关闭标签 / unshare 掉最后一个引用）→ 连服务端记录一起删；
  *   - forget=false（应用退出、idle-GC 回收、面板卸载）→ 只回收本机原生资源，**服务端记录保留**。
  *  默认 false：应用退出走的是 destroyAll → 若默认删记录，退出即清空，"重启可恢复"就是空话。 */
-function destroyWindow(wid, { forget = false } = {}) {
+function destroyWindow(wid, { forget = false, alreadyClosed = false } = {}) {
   const win = getWindow(wid);
   if (!win) return false;
   conversationAudioRegistry.release(`cobrowser:${wid}`);
@@ -6645,9 +6755,11 @@ function destroyWindow(wid, { forget = false } = {}) {
     castHosted.delete(wid);
     win._castHosted = false;
   } catch (error) { logView("detach-failed", { wid, error: String(error?.message || error) }); }
-  try {
-    win.view.webContents.close();
-  } catch (_e) {}
+  if (!alreadyClosed) {
+    try {
+      win.view.webContents.close();
+    } catch (_e) {}
+  }
   windows.delete(wid);
   // 从所有引用它的对话里摘除，修活动，广播。
   //
@@ -6820,6 +6932,218 @@ function destroyConversationResources(cid) {
   return true;
 }
 
+function memoryPermissionRisk(win) {
+  try {
+    const wc = win.view.webContents;
+    const page = new URL(wc.getURL());
+    const list = browserPermissions.list();
+    if ((list.requests || []).some((request) => Number(request.wcId) === Number(wc.id))) return true;
+    const protectedTypes = new Set(['camera', 'microphone', 'screen', 'notifications', 'geolocation']);
+    return (list.records || []).some((record) => {
+      if (record.value !== 'allow' || !protectedTypes.has(record.type)) return false;
+      try { return new URL(record.topSite).hostname === page.hostname; } catch { return false; }
+    });
+  } catch (_e) {
+    // Permission state is a Chrome protection input. If it cannot be read,
+    // conservatively keep the page alive.
+    return true;
+  }
+}
+
+async function inspectMemoryCandidate(win) {
+  const wc = win?.view?.webContents;
+  if (!wc || wc.isDestroyed()) return { inspectionFailed: true };
+  try {
+    const page = await Promise.race([
+      wc.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{
+        code: `({ contentType: String(document.contentType || ''), pictureInPicture: !!document.pictureInPictureElement })`,
+      }]),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('page inspection timeout')), 1500)),
+    ]);
+    const runtime = await cdpBounded(win, 'Runtime.evaluate', {
+      expression: `({ hasBeforeUnload: typeof window.onbeforeunload === 'function' })`,
+      returnByValue: true,
+    }, 1500);
+    const windowObject = await cdpBounded(win, 'Runtime.evaluate', { expression: 'window' }, 1500);
+    if (runtime?.__error || runtime?.__timeout || windowObject?.__error || windowObject?.__timeout || !windowObject?.result?.objectId) {
+      return { inspectionFailed: true };
+    }
+    const listeners = await cdpBounded(win, 'DOMDebugger.getEventListeners', {
+      objectId: windowObject.result.objectId,
+    }, 1500);
+    if (listeners?.__error || listeners?.__timeout || !Array.isArray(listeners?.listeners)) {
+      return { inspectionFailed: true };
+    }
+    return {
+      inspectionFailed: false,
+      pdf: String(page?.contentType || '').toLowerCase() === 'application/pdf',
+      pictureInPicture: page?.pictureInPicture === true,
+      beforeUnloadHandler: runtime?.result?.value?.hasBeforeUnload === true ||
+        listeners.listeners.some((listener) => listener?.type === 'beforeunload'),
+    };
+  } catch (_e) {
+    return { inspectionFailed: true };
+  }
+}
+
+function snapshotMemoryCandidate(win, inspection = {}) {
+  const wc = win?.view?.webContents;
+  let url = '';
+  let visible = !!win?._memoryVisible || !!win?._shown;
+  let loading = !!win?.documentLoading;
+  let audible = !!win?.audible;
+  let captureOrDeviceRisk = false;
+  let devtoolsOpen = false;
+  try {
+    url = wc.getURL() || win.url || '';
+    visible = visible || (typeof win.view.getVisible === 'function' && win.view.getVisible());
+    loading = loading || wc.isLoading() || wc.isLoadingMainFrame();
+    audible = audible || (wc.isCurrentlyAudible() && !wc.isAudioMuted());
+    captureOrDeviceRisk = typeof wc.isBeingCaptured !== 'function' || wc.isBeingCaptured();
+    devtoolsOpen = isWindowDevToolsOpen(win) || wc.isDevToolsOpened();
+  } catch (_e) {
+    return { id: win?.id, localEntity: true, inspectionFailed: true };
+  }
+  let invalidUrl = false;
+  let internalPage = false;
+  try {
+    const parsed = new URL(url);
+    internalPage = !['http:', 'https:'].includes(parsed.protocol);
+  } catch (_e) {
+    invalidUrl = true;
+  }
+  const active = [...convs.values()].some((conv) =>
+    conv.activeWindowId === win.id || conv.agentWindowId === win.id && Number(conv._agentCmdInFlight || 0) > 0);
+  const history = memoryHistoryFor(win.id);
+  const currentPublicUrl = publicPageUrl(url);
+  const sharedPersisted = !!win.sharedTabId && !!win.instanceId && !!win.sharedCanonicalUrl &&
+    exactNavUrl(currentPublicUrl) === exactNavUrl(publicPageUrl(win.sharedCanonicalUrl));
+  return {
+    id: win.id,
+    win,
+    localEntity: true,
+    identityPersisted: win.sharedTabId ? sharedPersisted : syncableWindow(win) && Number(win._syncedAt || 0) > 0,
+    localOnly: !!win._localOnly,
+    defaultPage: isDefaultPageWindow(win),
+    releasing: !!win._memoryReleasing,
+    visible,
+    active,
+    agentOperating: Number(win._memoryAgentOperations || 0) > 0,
+    loading,
+    audible,
+    lastAudibleAt: Number(win._memoryLastAudibleAt || 0),
+    mediaPlaying: Number(win._memoryMediaPlaying || 0) > 0,
+    activeDownloads: Number(win._memoryActiveDownloads || 0),
+    captureOrDeviceRisk,
+    streaming: !!win._frameStream || !!win._castHosted,
+    pendingDialog: !!win.pendingDialog,
+    pendingShowDocument: !!win.pendingShowDocument,
+    fullscreen: htmlFullscreen.present(win),
+    devtoolsOpen,
+    userEdits: !!win._memoryUserEdits,
+    backgroundActivity: !!win._memoryBackgroundActivity,
+    permissionRisk: memoryPermissionRisk(win),
+    pdf: inspection.pdf === true || /\.pdf(?:$|[?#])/i.test(url),
+    pictureInPicture: inspection.pictureInPicture === true,
+    invalidUrl,
+    internalPage,
+    inspectionFailed: inspection.inspectionFailed === true,
+    beforeUnloadHandler: inspection.beforeUnloadHandler === true,
+    backgroundSince: Number(win._memoryBackgroundSince || 0),
+    lastUsedAt: Number(win._memoryLastUsedAt || 0),
+    revisits: Number(history.revisits || 0),
+    createdAt: Number(win.createdAt || 0),
+  };
+}
+
+async function safelyCloseMemoryCandidate(win) {
+  const wc = win?.view?.webContents;
+  if (!wc || wc.isDestroyed()) return false;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (closed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      wc.removeListener('will-prevent-unload', onPrevent);
+      wc.removeListener('destroyed', onDestroyed);
+      resolve(closed);
+    };
+    const onPrevent = () => finish(false);
+    const onDestroyed = () => finish(true);
+    const timer = setTimeout(() => finish(wc.isDestroyed()), 2500);
+    wc.once('will-prevent-unload', onPrevent);
+    wc.once('destroyed', onDestroyed);
+    try { wc.close({ waitForBeforeUnload: true }); } catch (_e) { finish(false); }
+  });
+}
+
+async function releaseMemoryCandidate(candidate) {
+  const win = candidate?.win;
+  if (!win || windows.get(win.id) !== win || win._memoryReleasing) return false;
+  win._memoryReleasing = true;
+  try {
+    const url = win.view.webContents.getURL() || win.url || win.requestedUrl || '';
+    const title = win.view.webContents.getTitle() || win.title || '';
+    rememberRestoreInfo(win.id, {
+      url,
+      title,
+      ownerConvId: win.ownerConversationId,
+      faviconUrls: win.faviconUrls || [],
+    });
+    if (!win.sharedTabId) {
+      const syncStartedAt = nowMs();
+      markWindowDirty(win.id);
+      await flushSync();
+      if (windows.get(win.id) !== win || Number(win._syncedAt || 0) < syncStartedAt) {
+        // URL/identity was not durably acknowledged; keeping the renderer is
+        // cheaper than restoring the wrong page later.
+        if (windows.get(win.id) === win) markWindowDirty(win.id);
+        return false;
+      }
+    }
+    const latest = snapshotMemoryCandidate(win, await inspectMemoryCandidate(win));
+    if (memorySaverProtectionReasons(latest, { now: nowMs(), mode: currentMemorySaverMode() }).length) return false;
+    const closed = await safelyCloseMemoryCandidate(win);
+    if (!closed || windows.get(win.id) !== win) return false;
+    const history = memoryHistoryFor(win.id);
+    history.lastReleasedAt = nowMs();
+    destroyWindow(win.id, { forget: false, alreadyClosed: true });
+    memorySaverStatus.releasedCount += 1;
+    memorySaverStatus.lastReleasedAt = history.lastReleasedAt;
+    memorySaverStatus.lastReleasedId = win.id;
+    return true;
+  } finally {
+    if (windows.get(win.id) === win) win._memoryReleasing = false;
+  }
+}
+
+async function memorySaverSweep() {
+  if (memorySaverSweepInFlight) return false;
+  const mode = currentMemorySaverMode();
+  if (mode === 'off') return false;
+  memorySaverSweepInFlight = true;
+  memorySaverStatus.lastSweepAt = nowMs();
+  try {
+    const cheap = [...windows.values()].map((win) => snapshotMemoryCandidate(win));
+    const ordered = cheap
+      .filter((candidate) => !memorySaverProtectionReasons(candidate, { now: nowMs(), mode }).length)
+      .sort((a, b) => Number(a.lastUsedAt || 0) - Number(b.lastUsedAt || 0));
+    const inspected = [];
+    for (const candidate of ordered) {
+      const win = windows.get(candidate.id);
+      if (!win) continue;
+      inspected.push(snapshotMemoryCandidate(win, await inspectMemoryCandidate(win)));
+    }
+    const selected = selectDiscardCandidate(inspected, { now: nowMs(), mode });
+    memorySaverStatus.lastEligibleCount = inspected.filter((candidate) =>
+      !memorySaverProtectionReasons(candidate, { now: nowMs(), mode }).length).length;
+    return selected ? releaseMemoryCandidate(selected) : false;
+  } finally {
+    memorySaverSweepInFlight = false;
+  }
+}
+
 // idle-TTL GC：回收无 UI 消费者且空闲超时的孤儿对话。
 function gcSweep() {
   const now = nowMs();
@@ -6860,6 +7184,9 @@ function startMaintenanceTimer() {
     if (maintenanceTicks % GC_SWEEP_EVERY_TICKS === 0) {
       try {
         gcSweep();
+      } catch (_e) {}
+      try {
+        void memorySaverSweep();
       } catch (_e) {}
     }
   }, MAINTENANCE_TICK_MS);
@@ -7180,7 +7507,11 @@ function ensureDownloadHandler() {
     let srcWin = null;
     try {
       srcWin = windowByWebContents(wc);
-      if (srcWin) gkey = presentingConvKeyForWindow(srcWin.id) || groupKeyOf(srcWin.ownerConversationId);
+      if (srcWin) {
+        gkey = presentingConvKeyForWindow(srcWin.id) || groupKeyOf(srcWin.ownerConversationId);
+        srcWin._memoryActiveDownloads = Number(srcWin._memoryActiveDownloads || 0) + 1;
+        noteMemoryUse(srcWin);
+      }
     } catch (_e) {}
 
     const id = `bdl-${crypto.randomBytes(8).toString("hex")}`;
@@ -7226,6 +7557,7 @@ function ensureDownloadHandler() {
     });
 
     item.once("done", (_e2, state) => {
+      if (srcWin) srcWin._memoryActiveDownloads = Math.max(0, Number(srcWin._memoryActiveDownloads || 0) - 1);
       let receivedBytes = 0;
       try {
         receivedBytes = Number(item.getReceivedBytes()) || 0;
@@ -7748,8 +8080,11 @@ function ensureDebugger(win) {
       win._dialogHooked = true;
       dbg.on("message", (_event, method, params) => {
         if (method === 'Target.attachedToTarget' && params?.targetInfo?.type === 'iframe') {
-          void installFrameNavigation((name, args) => dbg.sendCommand(name, args, params.sessionId), process.platform === 'darwin')
-            .catch(error => { if (!win.view.webContents.isDestroyed()) console.warn('[browser] iframe shortcuts unavailable:', error.message); });
+          const send = (name, args) => dbg.sendCommand(name, args, params.sessionId);
+          void Promise.all([
+            installFrameNavigation(send, process.platform === 'darwin'),
+            installMemorySaverSignals(send),
+          ]).catch(error => { if (!win.view.webContents.isDestroyed()) console.warn('[browser] iframe utilities unavailable:', error.message); });
           return;
         }
         if (method === 'Runtime.bindingCalled' && params?.name === NAVIGATION_BINDING) {
@@ -7757,6 +8092,16 @@ function ensureDebugger(win) {
             const payload = JSON.parse(params.payload);
             if (payload.kind === 'navigation') win._relayPageNavigation?.(payload.data);
             else if (payload.kind === 'zoom') win._zoomShortcut?.(payload.data);
+          } catch {}
+          return;
+        }
+        if (method === 'Runtime.bindingCalled' && params?.name === MEMORY_SIGNAL_BINDING) {
+          try {
+            const payload = JSON.parse(params.payload);
+            if (payload.kind === 'user-edit') {
+              win._memoryUserEdits = true;
+              noteMemoryUse(win);
+            }
           } catch {}
           return;
         }
@@ -10495,6 +10840,10 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     targetWin = r.win;
   }
   cx.targetWin = targetWin;
+  if (targetWin) {
+    targetWin._memoryAgentOperations = Number(targetWin._memoryAgentOperations || 0) + 1;
+    noteMemoryUse(targetWin);
+  }
 
   // 「agent 正在动手」的时间窗（含 1.5s 余温），供 setWindowOpenHandler 给站点自发的弹窗归因。
   // 放在这里而不是只包住 mutating：window.open 也可能由一次 navigate/get_state 后的异步脚本发起。
@@ -10551,6 +10900,10 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
       else await teardown();
     }
     conv._agentCmdInFlight = Math.max(0, (conv._agentCmdInFlight || 0) - 1);
+    if (targetWin) {
+      targetWin._memoryAgentOperations = Math.max(0, Number(targetWin._memoryAgentOperations || 0) - 1);
+      noteMemoryUse(targetWin);
+    }
     if (!conv._agentCmdInFlight) for (const wid of conv.windowIds) {
       const w = getWindow(wid);
       if (w) restoreDialogs(w);
@@ -10748,6 +11101,30 @@ function destroyAll() {
 
 // ── 渲染层 IPC ───────────────────────────────────────────────────────────────
 function registerIpcHandlers(ipcMain) {
+  ipcMain.handle('core:settings:getCobrowserMemorySaver', () => {
+    const mode = currentMemorySaverMode();
+    const config = memorySaverModeConfig(mode);
+    return {
+      mode,
+      timeoutMs: Number.isFinite(config.timeoutMs) ? config.timeoutMs : 0,
+      maxRevisits: config.maxRevisits,
+      liveSessions: windows.size,
+      ...memorySaverStatus,
+    };
+  });
+  ipcMain.handle('core:settings:setCobrowserMemorySaver', (_event, payload) => {
+    const mode = settings.normalizeCobrowserMemorySaverMode(payload?.mode);
+    settings.writeWindowCloseSetting({ cobrowserMemorySaverMode: mode });
+    if (mode !== 'off') void memorySaverSweep();
+    const config = memorySaverModeConfig(mode);
+    return {
+      mode,
+      timeoutMs: Number.isFinite(config.timeoutMs) ? config.timeoutMs : 0,
+      maxRevisits: config.maxRevisits,
+      liveSessions: windows.size,
+      ...memorySaverStatus,
+    };
+  });
   ipcMain.on('browser:presentation-diagnostics-available', event => {
     event.returnValue = viewLog.enabled();
   });

@@ -1,0 +1,102 @@
+'use strict';
+
+// Chromium 156 MemorySaverModePolicy uses these proactive timeouts and revisit
+// ceilings.  This module only mirrors the scheduling inputs that Electron lets
+// the product observe; eligibility remains deliberately stricter because
+// Electron does not expose Chrome's DiscardEligibilityPolicy/PageLiveState.
+const MODE_CONFIG = Object.freeze({
+  off: Object.freeze({ timeoutMs: Infinity, maxRevisits: -1 }),
+  aggressive: Object.freeze({ timeoutMs: 2 * 60 * 60 * 1000, maxRevisits: 15 }),
+  medium: Object.freeze({ timeoutMs: 4 * 60 * 60 * 1000, maxRevisits: 15 }),
+  conservative: Object.freeze({ timeoutMs: 6 * 60 * 60 * 1000, maxRevisits: 5 }),
+});
+
+const DEFAULT_MODE = 'medium';
+const AUDIO_GRACE_MS = 60 * 1000;
+
+function normalizeMode(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(MODE_CONFIG, mode) ? mode : DEFAULT_MODE;
+}
+
+function modeConfig(value) {
+  return MODE_CONFIG[normalizeMode(value)];
+}
+
+function protectionReasons(candidate, { now = Date.now(), mode = DEFAULT_MODE } = {}) {
+  const normalizedMode = normalizeMode(mode);
+  const config = MODE_CONFIG[normalizedMode];
+  const reasons = [];
+  const add = (condition, reason) => { if (condition) reasons.push(reason); };
+
+  add(normalizedMode === 'off', 'disabled');
+  add(!candidate || candidate.localEntity === false, 'not-local-entity');
+  if (!candidate) return reasons;
+
+  add(candidate.releasing, 'release-in-flight');
+  add(candidate.identityPersisted === false, 'identity-not-persisted');
+  add(candidate.localOnly, 'local-only');
+  add(candidate.defaultPage, 'default-page');
+  add(candidate.visible, 'visible');
+  add(candidate.active, 'active');
+  add(candidate.agentOperating, 'agent-operating');
+  add(candidate.loading, 'loading');
+  add(candidate.audible, 'audible');
+  add(Number(candidate.lastAudibleAt || 0) > 0 && now - Number(candidate.lastAudibleAt) < AUDIO_GRACE_MS, 'recently-audible');
+  add(candidate.mediaPlaying, 'media-playing');
+  add(Number(candidate.activeDownloads || 0) > 0, 'download');
+  add(candidate.captureOrDeviceRisk, 'capture-or-device');
+  add(candidate.streaming, 'streaming');
+  add(candidate.pendingDialog, 'dialog');
+  add(candidate.pendingShowDocument, 'pending-show-document');
+  add(candidate.fullscreen, 'fullscreen');
+  add(candidate.devtoolsOpen, 'devtools');
+  add(candidate.userEdits, 'user-edits');
+  add(candidate.backgroundActivity, 'background-activity');
+  add(candidate.permissionRisk, 'permission-risk');
+  add(candidate.pdf, 'pdf');
+  add(candidate.pictureInPicture, 'picture-in-picture');
+  add(candidate.invalidUrl, 'invalid-url');
+  add(candidate.internalPage, 'internal-page');
+  add(candidate.inspectionFailed, 'inspection-failed');
+  add(candidate.beforeUnloadHandler, 'beforeunload-handler');
+
+  const backgroundSince = Number(candidate.backgroundSince || 0);
+  const lastUsedAt = Number(candidate.lastUsedAt || 0);
+  add(!backgroundSince, 'background-time-unknown');
+  add(!lastUsedAt, 'last-use-unknown');
+  if (Number.isFinite(config.timeoutMs)) {
+    add(backgroundSince > 0 && now - backgroundSince < config.timeoutMs, 'recently-visible');
+    add(lastUsedAt > 0 && now - lastUsedAt < config.timeoutMs, 'recently-used');
+    add(Number(candidate.revisits || 0) > config.maxRevisits, 'frequently-revisited');
+  }
+  return [...new Set(reasons)];
+}
+
+function rankCandidates(candidates, options = {}) {
+  const eligible = [];
+  for (const candidate of candidates || []) {
+    const reasons = protectionReasons(candidate, options);
+    if (!reasons.length) eligible.push(candidate);
+  }
+  return eligible.sort((a, b) =>
+    Number(a.lastUsedAt || 0) - Number(b.lastUsedAt || 0) ||
+    Number(a.backgroundSince || 0) - Number(b.backgroundSince || 0) ||
+    Number(a.createdAt || 0) - Number(b.createdAt || 0) ||
+    String(a.id || '').localeCompare(String(b.id || '')));
+}
+
+function selectDiscardCandidate(candidates, options = {}) {
+  return rankCandidates(candidates, options)[0] || null;
+}
+
+module.exports = {
+  AUDIO_GRACE_MS,
+  DEFAULT_MODE,
+  MODE_CONFIG,
+  modeConfig,
+  normalizeMode,
+  protectionReasons,
+  rankCandidates,
+  selectDiscardCandidate,
+};

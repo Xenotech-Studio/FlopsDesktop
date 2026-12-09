@@ -129,6 +129,19 @@ html[data-theme="dark"] .cobrowser-settings-close:hover {
   line-height: 1.6;
   color: var(--color-text-muted, #737373);
 }
+.cobrowser-settings-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: var(--color-text-strong, #171717);
+}
+.cobrowser-settings-field select {
+  min-width: 180px;
+  margin: 0;
+}
 
 .cobrowser-settings-input {
   display: block;
