@@ -64,8 +64,8 @@ app.whenReady().then(async () => {
   assert.ok(edge.right <= 792 && edge.bottom <= 592, JSON.stringify(edge));
   for (const theme of ['light', 'dark']) {
     const states = [
-      ['encrypted', {encrypted: true, locked_reason: 'missing_key'}, 'lock', '端到端加密'],
-      ['plain', {encrypted: false}, 'lock-open', '未端到端加密'],
+      ['encrypted', {encrypted: true, locked_reason: 'missing_key'}, 'shield-check', '端到端加密'],
+      ['plain', {encrypted: false}, 'shield-off', '未端到端加密'],
       ['missing', {}, null, null],
       ['malformed', {encrypted: 'false'}, null, null],
     ];

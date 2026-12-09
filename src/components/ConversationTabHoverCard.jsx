@@ -1,6 +1,6 @@
 import { CLOUD_KIND, cloudTaskPresentation } from '../flops-chat-ui/backgroundTasks.js';
 import React, { useLayoutEffect, useRef, useState } from "react";
-import { Lock, LockOpen } from "lucide-react";
+import { ShieldCheck, ShieldOff } from "lucide-react";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
 import { formatUserDateTime, parseUserInstantEpoch } from "../utils/userTime.js";
@@ -74,7 +74,7 @@ export default function ConversationTabHoverCard({ conversation, tasks, unread, 
   const title = conversation?.title || "新对话";
   const encrypted = conversation?.encrypted;
   const hasEncryptionStatus = typeof encrypted === "boolean";
-  const EncryptionIcon = encrypted ? Lock : LockOpen;
+  const EncryptionIcon = encrypted ? ShieldCheck : ShieldOff;
   const encryptionLabel = encrypted ? "端到端加密" : "未端到端加密";
   return (
     <section
