@@ -19,6 +19,9 @@ test('ordinary DevTools keeps the standard Electron connection and exposes app-o
   assert.match(browserView, /__flops-devtools-dock-row/);
   assert.match(browserView, /get-devtools-mcp/);
   assert.match(browserView, /soft-context-menu/);
+  assert.match(browserView, /pointer-events:auto!important/);
+  assert.match(browserView, /__flopsInstallDockPointerRoot/);
+  assert.match(browserView, /addEventListener\("pointerdown", onDockPointerDown, true\)/);
   assert.match(browserView, /side === "undocked" \|\| side === "undock"/);
   assert.doesNotMatch(browserView, /__flops-devtools-dock-menu/);
   assert.match(browserView, /wireDevToolsDockBridge\(win, view\);/);

@@ -2553,6 +2553,9 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
       title.textContent = "Dock side";
       const style = document.createElement("style");
       style.textContent =
+        '#__flops-devtools-dock-row,#__flops-devtools-dock-row .soft-context-menu-custom-item,' +
+        '#__flops-devtools-dock-row .location-menu,#__flops-devtools-dock-row .__flops-dock-toolbar,' +
+        '#__flops-devtools-dock-row .__flops-dock-button{pointer-events:auto!important}' +
         '#__flops-devtools-dock-row .__flops-dock-toolbar{display:inline-flex;align-items:center;margin-left:auto}' +
         '#__flops-devtools-dock-row .__flops-dock-button{width:28px;height:28px;padding:0;display:inline-flex;' +
         'align-items:center;justify-content:center;border:0;border-radius:4px;background:transparent;cursor:pointer;' +
@@ -2609,6 +2612,7 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
       custom.appendChild(row);
       outer.appendChild(custom);
       menu.insertBefore(outer, agentItem || menu.firstChild);
+      window.__flopsInstallDockPointerRoot?.(menu.getRootNode());
       window.__flopsMenuDockRow = outer;
       window.__flopsMenuRoot = menu;
       paintDock(outer);
@@ -2618,6 +2622,45 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     }
   };
   window.__flopsPatchMainMenu = patchMainMenu;
+  if (!window.__flopsDockPointerNavigation) {
+    window.__flopsDockPointerNavigation = true;
+    // SoftContextMenu 会在 pointerdown 阶段先关闭菜单；若只等 button.click，真实鼠标的
+    // mouseup 到来时自定义行已经被移除。程序调用 element.click() 不经过这条路径，曾让
+    // 回归探针误通过。只在我们自己的按钮命中时于 document capture 最早处理，其他原生
+    // 菜单项完全不受影响。console-message 是同步发出的宿主意图，随后再让菜单正常收起。
+    const onDockPointerDown = (event) => {
+      if (event.button !== 0) return;
+      const path = event.composedPath ? event.composedPath() : [];
+      const button = path.find((node) => node?.dataset?.flopsDock);
+      const row = window.__flopsMenuDockRow;
+      if (!button || !row?.isConnected || !path.includes(row)) return;
+      const side = String(button.dataset.flopsDock || "");
+      if (!/^(undock|left|bottom|right)$/.test(side)) return;
+      const now = Date.now();
+      if (window.__flopsDockPointerSide === side && window.__flopsDockPointerAt
+          && now - window.__flopsDockPointerAt < 250) return;
+      window.__flopsDockPointerSide = side;
+      window.__flopsDockPointerAt = now;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      emit("host-dock", side);
+      try {
+        window.__flopsMenuRoot?.dispatchEvent(new KeyboardEvent("keydown", {
+          key: "Escape", code: "Escape", bubbles: true, composed: true,
+        }));
+      } catch (e) {}
+    };
+    // CDP/assistive input can produce either sequence; de-duplicate the paired pointer/mouse events.
+    const roots = new WeakSet();
+    window.__flopsInstallDockPointerRoot = (root) => {
+      if (!root?.addEventListener || roots.has(root)) return;
+      roots.add(root);
+      root.addEventListener("pointerdown", onDockPointerDown, true);
+      root.addEventListener("mousedown", onDockPointerDown, true);
+    };
+    window.__flopsInstallDockPointerRoot(document);
+    window.__flopsInstallDockPointerRoot(window.__flopsMenuRoot?.getRootNode());
+  }
   if (!window.__flopsDockKeyNavigation) {
     window.__flopsDockKeyNavigation = true;
     document.addEventListener("keydown", (event) => {

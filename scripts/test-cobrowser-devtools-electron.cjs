@@ -141,7 +141,10 @@ app.whenReady().then(async () => {
       if (!root || seen.has(root)) return null; seen.add(root);
       for (const el of root.querySelectorAll?.('*') || []) {
         const cls = String(el.className || ''); const log = String(el.getAttribute?.('jslog') || '');
-        if (cls.includes('main-menu') || log.includes('main-menu')) return el;
+        const label = String(el.getAttribute?.('aria-label') || el.getAttribute?.('title') || '');
+        if ((cls.includes('main-menu') || log.includes('main-menu') || label.includes('Customize and control DevTools'))
+            && el.matches?.('devtools-button,button') && typeof el.click === 'function'
+            && el.getBoundingClientRect().width > 0) return el;
         const hit = el.shadowRoot && visit(el.shadowRoot); if (hit) return hit;
       }
       return null;
@@ -193,24 +196,58 @@ app.whenReady().then(async () => {
   assert.deepEqual(mismatchSafety, { patched: false, childKept: true, hidden: false },
     'unknown future menu structure is left untouched');
   const menuScreenshot = path.join(profile, 'devtools-dock-menu.png');
-  firstDevtools.debugger.attach('1.3');
-  const menuShot = await firstDevtools.debugger.sendCommand('Page.captureScreenshot', { format: 'png' });
-  firstDevtools.debugger.detach();
-  fs.writeFileSync(menuScreenshot, Buffer.from(menuShot.data, 'base64'));
+  const captureMenu = async () => {
+    firstDevtools.debugger.attach('1.3');
+    const menuShot = await firstDevtools.debugger.sendCommand('Page.captureScreenshot', { format: 'png' });
+    firstDevtools.debugger.detach();
+    fs.writeFileSync(menuScreenshot, Buffer.from(menuShot.data, 'base64'));
+  };
   if (!enhanced) {
     const clickMenuDock = async dock => {
-      if (!await firstDevtools.executeJavaScript('Boolean(window.__flopsMenuDockRow?.isConnected)')) {
-        assert.equal(await firstDevtools.executeJavaScript(openMainMenu), true);
-        await until(() => firstDevtools.executeJavaScript('Boolean(window.__flopsMenuDockRow?.isConnected)'), 3000, `menu ${dock}`);
-      }
-      await firstDevtools.executeJavaScript(`(() => {
-        const buttons = window.__flopsMenuDockRow.querySelectorAll('[data-flops-dock]');
-        [...buttons].find(el => el.dataset.flopsDock === ${JSON.stringify(dock)}).click();
+      const menuButtonIsHitTestable = () => firstDevtools.executeJavaScript(`(() => {
+        const el = window.__flopsMenuDockRow?.querySelector('[data-flops-dock="${dock}"]');
+        if (!el?.isConnected) return false;
+        const rect = el.getBoundingClientRect();
+        const root = el.getRootNode();
+        return (root.elementsFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2) || [])
+          .some(hit => hit === el || el.contains(hit));
       })()`);
+      if (!await menuButtonIsHitTestable()) {
+        assert.equal(await firstDevtools.executeJavaScript(openMainMenu), true);
+        await until(menuButtonIsHitTestable, 3000, `visible menu ${dock}`);
+      }
+      const point = await firstDevtools.executeJavaScript(`(() => {
+        const buttons = window.__flopsMenuDockRow.querySelectorAll('[data-flops-dock]');
+        const el = [...buttons].find(button => button.dataset.flopsDock === ${JSON.stringify(dock)});
+        const rect = el.getBoundingClientRect();
+        const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+        const root = el.getRootNode();
+        const hit = root.elementFromPoint?.(x, y) || document.elementFromPoint(x, y);
+        return { x, y, hitDock: hit?.closest?.('[data-flops-dock]')?.dataset?.flopsDock || null,
+          hitTag: hit?.tagName || null, hitClass: String(hit?.className || ''),
+          root: root.nodeName, stack: (root.elementsFromPoint?.(x, y) || document.elementsFromPoint(x, y)).slice(0, 6).map(el => ({ tag: el.tagName,
+            cls: String(el.className || ''), dock: el.closest?.('[data-flops-dock]')?.dataset?.flopsDock || null })) };
+      })()`);
+      assert.equal(point.hitDock, dock, `real hit-test reaches ${dock} button (${JSON.stringify(point)})`);
+      // Dispatch the event phase that real users exercise. element.click() skips pointer hit-testing
+      // and let the original non-interactive row pass; hidden macOS windows cannot receive trusted
+      // native input without foregrounding them, which this isolated probe deliberately avoids.
+      await firstDevtools.executeJavaScript(`(() => {
+        const el = window.__flopsMenuDockRow.querySelector('[data-flops-dock="${dock}"]');
+        return el.dispatchEvent(new PointerEvent('pointerdown', {
+          button: 0, buttons: 1, bubbles: true, composed: true, cancelable: true,
+        }));
+      })()`);
+      assert.equal(await firstDevtools.executeJavaScript('Boolean(window.__flopsDockPointerAt)'), true,
+        `real pointer event reached Dock side bridge for ${dock}`);
       if (dock === 'undock') {
         await until(() => !shell.contentView.children.some(view => view.webContents?.id === firstDevtoolsId), 3000, 'menu undock window');
       } else {
         await until(() => firstDevtools.executeJavaScript(`window.__flopsRealDock === ${JSON.stringify(dock)}`), 3000, `menu dock ${dock}`);
+        const dockBounds = devtoolsView.getBounds();
+        if (dock === 'left') assert.equal(dockBounds.x, bounds.x, 'left click changes actual view layout');
+        if (dock === 'bottom') assert.equal(dockBounds.y > bounds.y, true, 'bottom click changes actual view layout');
+        if (dock === 'right') assert.equal(dockBounds.x > bounds.x, true, 'right click changes actual view layout');
       }
       await until(() => firstDevtools.executeJavaScript('!window.__flopsMenuDockRow?.isConnected'), 3000, `menu closes after ${dock}`);
     };
@@ -221,7 +258,11 @@ app.whenReady().then(async () => {
     await until(() => shell.contentView.children.some(view => view.webContents?.id === firstDevtoolsId), 3000, 'fallback redocks view');
     await wait(120);
     assert.equal(devtoolsView.getBounds().x > bounds.x, true, 'final right dock layout');
+    assert.equal(await firstDevtools.executeJavaScript(openMainMenu), true);
+    await until(() => firstDevtools.executeJavaScript('Boolean(window.__flopsMenuDockRow?.isConnected)'), 3000, 'menu for screenshot');
+    await captureMenu();
   } else {
+    await captureMenu();
     for (const dock of ['left', 'bottom', 'undock', 'right']) {
       result = await setDock(dock);
       assert.equal(result.ok, true);
