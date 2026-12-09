@@ -3957,10 +3957,21 @@ button.context-ring-extreme-btn--disabled {
   pointer-events: none;
 }
 .conversation-tab-hover-title {
-  overflow-wrap: anywhere;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 13px;
   font-weight: 600;
   line-height: 1.35;
+}
+.conversation-tab-hover-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conversation-tab-hover-encryption {
+  flex: none;
 }
 .conversation-tab-hover-meta {
   display: flex;

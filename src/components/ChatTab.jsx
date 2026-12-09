@@ -1194,7 +1194,9 @@ export default function ChatTab({
         {tabHoverCard && hoveredConversation && typeof document !== "undefined"
           ? createPortal(
               <ConversationTabHoverCard
+                key={hoveredConversation.id}
                 conversation={hoveredConversation}
+                coreApi={coreApi}
                 tasks={hoveredTaskDetails?.source === hoveredTasks ? hoveredTaskDetails.tasks : hoveredTasks}
                 unread={Boolean(panelUnreadById?.[hoveredConversation.id])}
                 streaming={Boolean(panelStreamingById?.[hoveredConversation.id])}

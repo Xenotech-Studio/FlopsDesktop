@@ -14,9 +14,14 @@ import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import Card from ${JSON.stringify(path.join(root, 'src/components/ConversationTabHoverCard.jsx'))};
 import ${JSON.stringify(path.join(root, 'src/app.css'))};
+import ${JSON.stringify(path.join(root, 'src/theme-desktop.css'))};
 const root = createRoot(document.getElementById('root'));
-window.renderCase = (conversation, edge = false) => {
-  flushSync(() => root.render(<Card conversation={conversation} tasks={[]} now={Date.now()}
+window.renderCase = (conversation, edge = false, meta = {}) => {
+  const coreApi = {getConversationMeta: async (id) => {
+    if (meta.error) throw new Error('metadata unavailable');
+    return {ok: !meta.failed, conversation: {id, encrypted: meta.encrypted, locked_reason: meta.lockedReason}};
+  }};
+  flushSync(() => root.render(<Card key={conversation.id} conversation={conversation} coreApi={coreApi} tasks={[]} now={Date.now()}
     style={{left: edge ? 790 : 24, top: edge ? 590 : 64}} />));
 };
 `);
@@ -59,6 +64,50 @@ app.whenReady().then(async () => {
     resolve({right:r.right,bottom:r.bottom});
   }))\`);
   assert.ok(edge.right <= 792 && edge.bottom <= 592, JSON.stringify(edge));
+  for (const theme of ['light', 'dark']) {
+    const states = [
+      ['encrypted', {encrypted: true, lockedReason: 'missing_key'}, 'lock', '端到端加密'],
+      ['plain', {encrypted: false}, 'lock-open', '未端到端加密'],
+      ['missing', {}, null, null],
+      ['malformed', {encrypted: 'false'}, null, null],
+      ['rejected', {error: true}, null, null],
+      ['failed', {failed: true, encrypted: false}, null, null],
+    ];
+    for (const [name, meta, iconName, label] of states) {
+      const conversation = {id: theme + '-' + name, title: '很长的对话标题'.repeat(30), encrypted: !meta.encrypted};
+      const args = JSON.stringify([conversation, false, meta]);
+      const metrics = await win.webContents.executeJavaScript(\`(async () => {
+        document.documentElement.dataset.theme = '\${theme}';
+        window.renderCase(...\${args});
+        await new Promise(resolve => setTimeout(resolve, 60));
+        const card = document.querySelector('.conversation-tab-hover-card');
+        const title = card.querySelector('.conversation-tab-hover-title-text');
+        const icon = card.querySelector('.conversation-tab-hover-encryption');
+        return {
+          ellipsis: getComputedStyle(title).textOverflow,
+          clipped: title.scrollWidth > title.clientWidth,
+          icon: icon?.getAttribute('class'),
+          width: icon?.getBoundingClientRect().width,
+          gap: icon && icon.getBoundingClientRect().left - title.getBoundingClientRect().right,
+          color: icon && getComputedStyle(icon).stroke,
+          cardColor: getComputedStyle(card).color,
+          label: card.getAttribute('aria-label').split('，')[1],
+        };
+      })()\`);
+      assert.equal(metrics.ellipsis, 'ellipsis');
+      assert.equal(metrics.clipped, true);
+      assert.equal(metrics.label, label ?? undefined);
+      if (iconName) {
+        assert.ok(metrics.icon.split(' ').includes('lucide-' + iconName), metrics.icon);
+        assert.equal(metrics.width, 14);
+        assert.equal(metrics.gap, 6);
+        assert.equal(metrics.color, metrics.cardColor);
+        fs.writeFileSync(${JSON.stringify(out)} + '/' + theme + '-' + name + '.png', (await win.webContents.capturePage()).toPNG());
+      } else {
+        assert.equal(metrics.icon, undefined);
+      }
+    }
+  }
   console.log(JSON.stringify({out:${JSON.stringify(out)}, results, edge}, null, 2));
   app.exit(0);
 }).catch(e => {console.error(e);app.exit(1);});
@@ -69,6 +118,6 @@ webpack({mode:'development', entry:path.join(out,'entry.jsx'), output:{path:out,
     {test:/\.css$/,use:['style-loader','css-loader']}]}, devtool:false}, (error, stats) => {
   if (error || stats.hasErrors()) { console.error(error || stats.toString()); process.exitCode=1; return; }
   const env = {...process.env}; delete env.ELECTRON_RUN_AS_NODE;
-  const run = spawnSync(require('electron'), [path.join(out,'electron.cjs')], {env,stdio:'inherit'});
+  const run = spawnSync(require('electron'), [path.join(out,'electron.cjs'), `--user-data-dir=${path.join(out, 'profile')}`], {env,stdio:'inherit'});
   process.exitCode = run.status ?? 1;
 });

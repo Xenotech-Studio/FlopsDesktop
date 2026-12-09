@@ -1,5 +1,6 @@
 import { CLOUD_KIND, cloudTaskPresentation } from '../flops-chat-ui/backgroundTasks.js';
-import React, { useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Lock, LockOpen } from "lucide-react";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
 import { formatUserDateTime, parseUserInstantEpoch } from "../utils/userTime.js";
@@ -25,8 +26,24 @@ function formatTaskElapsed(startedAt, now) {
   return `已运行 ${hours} 小时${remainingMinutes ? ` ${remainingMinutes} 分钟` : ""}`;
 }
 
-export default function ConversationTabHoverCard({ conversation, tasks, unread, streaming, now, style }) {
+export default function ConversationTabHoverCard({ conversation, coreApi, tasks, unread, streaming, now, style }) {
   const cardRef = useRef(null);
+  const [encrypted, setEncrypted] = useState(null);
+  const conversationId = conversation?.id;
+  useEffect(() => {
+    if (!conversationId || !coreApi?.getConversationMeta) return undefined;
+    let cancelled = false;
+    setEncrypted(null);
+    coreApi.getConversationMeta(conversationId).then((result) => {
+      const value = result?.conversation?.encrypted;
+      if (!cancelled && result?.ok === true && typeof value === "boolean") {
+        setEncrypted(value);
+      }
+    }).catch(() => {
+      // 元数据不可用时保持未知。
+    });
+    return () => { cancelled = true; };
+  }, [coreApi, conversationId]);
   // 卡片本身 pointer-events:none（见 ChatTab.jsx 注释），nativeViewportVisibility 的
   // elementsFromPoint 探测天生看不见它——压没压在内建浏览器上改由这里主动量、主动认领
   // （见 browserOcclusionRegistry.js）。无重叠时 overlapsCobrowser 恒 false，零成本。
@@ -70,15 +87,23 @@ export default function ConversationTabHoverCard({ conversation, tasks, unread, 
   // 概括字段解密失败时保留服务端哨兵：别把密文占位符原样糊用户脸上，退化到 preview。
   if (overall === "[encrypted summary_overall]") overall = "";
   if (latest === "[encrypted summary_latest]") latest = "";
+  const title = conversation?.title || "新对话";
+  const EncryptionIcon = encrypted ? Lock : LockOpen;
+  const encryptionLabel = encrypted ? "端到端加密" : "未端到端加密";
   return (
     <section
       ref={cardRef}
       role="tooltip"
       className="conversation-tab-hover-card"
       style={style}
-      aria-label={`${conversation?.title || "新对话"}详情`}
+      aria-label={encrypted === null ? `${title}详情` : `${title}详情，${encryptionLabel}`}
     >
-      <div className="conversation-tab-hover-title">{conversation?.title || "新对话"}</div>
+      <div className="conversation-tab-hover-title">
+        <span className="conversation-tab-hover-title-text">{title}</span>
+        {encrypted !== null ? (
+          <EncryptionIcon className="conversation-tab-hover-encryption" size={14} aria-hidden="true" />
+        ) : null}
+      </div>
       {overall || latest ? (
         <div className="conversation-tab-hover-summary">
           {overall ? <div className="conversation-tab-hover-summary-overall">{overall}</div> : null}
