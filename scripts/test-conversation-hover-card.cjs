@@ -16,11 +16,9 @@ import Card from ${JSON.stringify(path.join(root, 'src/components/ConversationTa
 import ${JSON.stringify(path.join(root, 'src/app.css'))};
 import ${JSON.stringify(path.join(root, 'src/theme-desktop.css'))};
 const root = createRoot(document.getElementById('root'));
-window.renderCase = (conversation, edge = false, meta = {}) => {
-  const coreApi = {getConversationMeta: async (id) => {
-    if (meta.error) throw new Error('metadata unavailable');
-    return {ok: !meta.failed, conversation: {id, encrypted: meta.encrypted, locked_reason: meta.lockedReason}};
-  }};
+window.metaRequests = 0;
+const coreApi = {getConversationMeta: async () => { window.metaRequests++; }};
+window.renderCase = (conversation, edge = false) => {
   flushSync(() => root.render(<Card key={conversation.id} conversation={conversation} coreApi={coreApi} tasks={[]} now={Date.now()}
     style={{left: edge ? 790 : 24, top: edge ? 590 : 64}} />));
 };
@@ -66,20 +64,16 @@ app.whenReady().then(async () => {
   assert.ok(edge.right <= 792 && edge.bottom <= 592, JSON.stringify(edge));
   for (const theme of ['light', 'dark']) {
     const states = [
-      ['encrypted', {encrypted: true, lockedReason: 'missing_key'}, 'lock', '端到端加密'],
+      ['encrypted', {encrypted: true, locked_reason: 'missing_key'}, 'lock', '端到端加密'],
       ['plain', {encrypted: false}, 'lock-open', '未端到端加密'],
       ['missing', {}, null, null],
       ['malformed', {encrypted: 'false'}, null, null],
-      ['rejected', {error: true}, null, null],
-      ['failed', {failed: true, encrypted: false}, null, null],
     ];
-    for (const [name, meta, iconName, label] of states) {
-      const conversation = {id: theme + '-' + name, title: '很长的对话标题'.repeat(30), encrypted: !meta.encrypted};
-      const args = JSON.stringify([conversation, false, meta]);
-      const metrics = await win.webContents.executeJavaScript(\`(async () => {
+    for (const [name, state, iconName, label] of states) {
+      const conversation = {id: theme + '-' + name, title: '很长的对话标题'.repeat(30), ...state};
+      const metrics = await win.webContents.executeJavaScript(\`(() => {
         document.documentElement.dataset.theme = '\${theme}';
-        window.renderCase(...\${args});
-        await new Promise(resolve => setTimeout(resolve, 60));
+        window.renderCase(\${JSON.stringify(conversation)});
         const card = document.querySelector('.conversation-tab-hover-card');
         const title = card.querySelector('.conversation-tab-hover-title-text');
         const icon = card.querySelector('.conversation-tab-hover-encryption');
@@ -108,6 +102,18 @@ app.whenReady().then(async () => {
       }
     }
   }
+  const snapshots = await win.webContents.executeJavaScript(\`[
+    {id:'restoring', title:'恢复中'},
+    {id:'restoring', title:'恢复中', encrypted:true},
+    {id:'restoring', title:'恢复中', encrypted:false},
+    {id:'other', title:'其他', encrypted:true},
+    {id:'unknown', title:'未知'},
+  ].map(conversation => {
+    window.renderCase(conversation);
+    return document.querySelector('.conversation-tab-hover-card').getAttribute('aria-label');
+  })\`);
+  assert.deepEqual(snapshots, ['恢复中详情', '恢复中详情，端到端加密', '恢复中详情，未端到端加密', '其他详情，端到端加密', '未知详情']);
+  assert.equal(await win.webContents.executeJavaScript('window.metaRequests'), 0);
   console.log(JSON.stringify({out:${JSON.stringify(out)}, results, edge}, null, 2));
   app.exit(0);
 }).catch(e => {console.error(e);app.exit(1);});

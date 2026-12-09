@@ -5638,6 +5638,7 @@ function ChatConversationPanel({
           title: conv.title || "新对话",
           updated_at: conv.updated_at || "",
           created_at: conv.created_at || "",
+          encrypted: conv.encrypted,
           message_count: conversationMessageCountForMeta(conv),
           bound_agent_id: conv.bound_agent_id || "",
           agent_profile: conv.agent_profile || {},
@@ -7141,6 +7142,7 @@ function ChatConversationPanel({
             onConversationMetaUpdate?.(panelId, {
               title: conv?.title || "新对话",
               updated_at: conv?.updated_at || "",
+              encrypted: conv?.encrypted,
               bound_agent_id: conv?.bound_agent_id || "",
               agent_profile: conv?.agent_profile || {},
               model: typeof conv?.model === "string" ? conv.model : "",

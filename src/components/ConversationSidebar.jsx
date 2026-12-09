@@ -726,6 +726,7 @@ function ConversationSidebar({
             onOpenConversation?.(String(conv.id), {
                 title: conv.title || '新对话',
                 updated_at: conv.updated_at || '',
+                encrypted: conv.encrypted,
             });
         },
         [onOpenConversation],

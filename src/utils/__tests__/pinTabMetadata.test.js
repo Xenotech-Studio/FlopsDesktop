@@ -1,7 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPinSync } from '../conversationPins.js';
-import { refreshPinTabMetadata } from '../pinTabMetadata.js';
+import { mergePinTabMetadata, refreshPinTabMetadata } from '../pinTabMetadata.js';
+
+test('only an explicit boolean changes cached conversation encryption', () => {
+    const unknown = { id: 'a' };
+    assert.deepEqual(mergePinTabMetadata(unknown, { encrypted: null }), unknown);
+    const encrypted = mergePinTabMetadata(unknown, { encrypted: true });
+    assert.equal(encrypted.encrypted, true);
+    const plain = mergePinTabMetadata(encrypted, { encrypted: false });
+    assert.equal(plain.encrypted, false);
+    for (const patch of [{}, { encrypted: undefined }, { encrypted: null }, { encrypted: 'false' }]) {
+        assert.equal(mergePinTabMetadata(plain, patch).encrypted, false);
+        assert.equal(mergePinTabMetadata(encrypted, patch).encrypted, true);
+    }
+    assert.equal(refreshPinTabMetadata([unknown], new Map([['a', plain]]))[0].encrypted, false);
+    assert.equal(refreshPinTabMetadata([plain], new Map([['a', unknown]]))[0].encrypted, false);
+});
 
 test('history refresh cannot undo synchronized collapse or expansion with stale cache', async () => {
   for (const initial of [false, true]) {

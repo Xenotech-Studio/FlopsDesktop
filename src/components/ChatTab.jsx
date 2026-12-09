@@ -782,7 +782,7 @@ export default function ChatTab({
       const newId = String(newConv?.id || "").trim();
       if (newId) {
         setBranchConfirmOpen(false);
-        openOrSelectConversation(newId, { title: newConv.title, updated_at: newConv.updated_at });
+        openOrSelectConversation(newId, newConv);
       } else {
         if (typeof onPanelError === "function") onPanelError("续聊失败：未返回新对话");
       }
@@ -1196,7 +1196,6 @@ export default function ChatTab({
               <ConversationTabHoverCard
                 key={hoveredConversation.id}
                 conversation={hoveredConversation}
-                coreApi={coreApi}
                 tasks={hoveredTaskDetails?.source === hoveredTasks ? hoveredTaskDetails.tasks : hoveredTasks}
                 unread={Boolean(panelUnreadById?.[hoveredConversation.id])}
                 streaming={Boolean(panelStreamingById?.[hoveredConversation.id])}

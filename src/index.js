@@ -45,7 +45,7 @@ import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js"
 import { buildAuthHeaders, setFlowtaskTimeZone } from "./flowtaskCoreInit.js";
 import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js";
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
-import { refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
+import { mergePinTabMetadata, refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
 import { mergeCowriterLayoutUpdate } from "./utils/bootWorkspaceLayoutHint.js";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, lsSubscribe, LS_KEYS } from "./lib/localSettings.js";
 import * as composerPerfDebug from "./lib/composerPerfDebug.js";
@@ -1164,6 +1164,7 @@ function App() {
           id: c.id,
           title: c.title || "新对话",
           updated_at: c.updated_at,
+          encrypted: c.encrypted,
           // 侧栏「项目/文件夹」分组用：归属字段随列表透传（null = 未归属）。
           // Core 列表已在 Python 侧解密 title，侧栏项目分组直接用这份数据，不再直连网关拉取。
           flowtask_project_id: c.flowtask_project_id ?? null,
@@ -1173,8 +1174,10 @@ function App() {
           locked_reason: c.locked_reason ?? null,
         })),
       );
-      list.forEach(c => pinMetadataRef.current.set(c.id, { ...pinMetadataRef.current.get(c.id), ...c }));
-      setConversationListState(previous => refreshPinTabMetadata(previous, pinMetadataRef.current));
+      list.forEach(c => pinMetadataRef.current.set(c.id, mergePinTabMetadata(pinMetadataRef.current.get(c.id), c)));
+      const rows = refreshPinTabMetadata(conversationListRef.current, pinMetadataRef.current);
+      conversationListRef.current = rows;
+      setConversationListState(rows);
       // 列表已经渲染出去了，mint 在后台补做，不 await（它要打好几趟网络）
       void autoMintPreMintChildren(list);
     } catch (_e) {
@@ -1452,8 +1455,9 @@ function App() {
         const patch = ev.summary && typeof ev.summary === "object" ? ev.summary : null;
         if (id && patch) {
           const prior = pinMetadataRef.current.get(id) || { id };
-          const [nextMeta] = decryptConvListTitles([{ ...prior, ...patch, id }]);
-          pinMetadataRef.current.set(id, nextMeta || { ...prior, ...patch, id });
+          const merged = mergePinTabMetadata(prior, { ...patch, id });
+          const [nextMeta] = decryptConvListTitles([merged]);
+          pinMetadataRef.current.set(id, nextMeta || merged);
           const next = refreshPinTabMetadata(conversationListRef.current, pinMetadataRef.current);
           conversationListRef.current = next;
           setConversationListState(next);
@@ -1654,10 +1658,21 @@ function App() {
     const anchorId = conversationId; // 插入锚点=点开这一刻的当前活跃对话（setConversationId 之前捕获）
     setConversationId(id);
     setConversationList((prev) => {
-      if (prev.some((c) => c.id === id)) return prev; // 已打开：位置不动
-      const title = seed?.title || "新对话";
-      const updated_at = seed?.updated_at || "";
-      const newTab = { id, title, updated_at };
+      const existing = prev.find((c) => c.id === id);
+      if (existing) {
+        const encrypted = seed?.encrypted;
+        return typeof encrypted === "boolean" && encrypted !== existing.encrypted
+          ? prev.map((c) => c === existing ? { ...c, encrypted } : c)
+          : prev;
+      }
+      const cached = pinMetadataRef.current.get(id);
+      const newTab = mergePinTabMetadata(cached, {
+        id,
+        title: seed?.title || cached?.title || "新对话",
+        updated_at: seed?.updated_at || cached?.updated_at || "",
+        encrypted: seed?.encrypted,
+        collapsed: false,
+      });
       const anchorIdx = prev.findIndex((c) => c.id === anchorId);
       if (anchorIdx < 0) return [newTab, ...prev]; // 无锚点：回落到最前
       const next = prev.slice();
@@ -1677,12 +1692,12 @@ function App() {
         prev.map((c) => {
           if (c.id !== id) return c;
           const nextLayout = mergeCowriterLayoutUpdate(c.cowriter_layout, incoming);
-          return { ...c, ...patch, cowriter_layout: nextLayout };
+          return mergePinTabMetadata(c, { ...patch, cowriter_layout: nextLayout });
         }),
       );
       return;
     }
-    setConversationList((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+    setConversationList((prev) => prev.map((c) => (c.id === id ? mergePinTabMetadata(c, patch) : c)));
   }, [setConversationList]);
 
   /** 顶部 tab 拖拽排序：把 fromId 移到 toId 之前/之后。conversationList 顺序即 tab 顺序，
@@ -1758,12 +1773,13 @@ function App() {
     setConversationList((prev) => {
       if (prev.some((c) => c.id === id)) return prev;
       return [
-        {
+        mergePinTabMetadata(pinMetadataRef.current.get(id), {
           id,
           title: "新对话",
           updated_at: new Date().toISOString(),
+          collapsed: false,
           ...(boundAgentId ? { bound_agent_id: boundAgentId } : {}),
-        },
+        }),
         ...prev,
       ];
     });
@@ -2105,13 +2121,15 @@ function App() {
         setConversationList((prev) => {
           if (prev.some((c) => c.id === newId)) return prev;
           return [
-            {
+            mergePinTabMetadata(pinMetadataRef.current.get(newId), {
               id: newId,
               title: "新对话",
               updated_at: new Date().toISOString(),
+              collapsed: false,
+              encrypted: result.conversation.encrypted,
               ...(newBoundAgentId ? { bound_agent_id: newBoundAgentId } : {}),
               ...(newAgentProfile ? { agent_profile: newAgentProfile } : {}),
-            },
+            }),
             ...prev,
           ];
         });
