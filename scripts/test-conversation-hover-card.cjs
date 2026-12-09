@@ -82,6 +82,9 @@ app.whenReady().then(async () => {
           clipped: title.scrollWidth > title.clientWidth,
           icon: icon?.getAttribute('class'),
           width: icon?.getBoundingClientRect().width,
+          strokeWidth: icon?.getAttribute('stroke-width'),
+          centerOffset: icon && (icon.getBoundingClientRect().top + icon.getBoundingClientRect().bottom
+            - title.getBoundingClientRect().top - title.getBoundingClientRect().bottom) / 2,
           gap: icon && icon.getBoundingClientRect().left - title.getBoundingClientRect().right,
           color: icon && getComputedStyle(icon).stroke,
           cardColor: getComputedStyle(card).color,
@@ -94,8 +97,11 @@ app.whenReady().then(async () => {
       if (iconName) {
         assert.ok(metrics.icon.split(' ').includes('lucide-' + iconName), metrics.icon);
         assert.equal(metrics.width, 12);
+        assert.equal(metrics.strokeWidth, '2.25');
+        assert.ok(Math.abs(metrics.centerOffset) < 1);
         assert.equal(metrics.gap, 6);
         assert.equal(metrics.color, metrics.cardColor);
+        await new Promise(resolve => setTimeout(resolve, 100));
         fs.writeFileSync(${JSON.stringify(out)} + '/' + theme + '-' + name + '.png', (await win.webContents.capturePage()).toPNG());
       } else {
         assert.equal(metrics.icon, undefined);
