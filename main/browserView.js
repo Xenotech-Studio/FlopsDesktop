@@ -1302,6 +1302,7 @@ function resetDocumentMemorySignals(win) {
   win._memoryUserInteraction = false;
   win._memoryDynamicContent = false;
   win._memoryBackgroundActivity = false;
+  win._memoryBackgroundActivityAt = 0;
   win._memoryMediaPlaying = 0;
   win._memoryDocumentSignalsReady = false;
   // Registration failure persists until a confirmed document-start install.
@@ -5482,6 +5483,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     _memoryUserInteraction: false,
     _memoryDynamicContent: false,
     _memoryBackgroundActivity: false,
+    _memoryBackgroundActivityAt: 0,
     _memoryLastAudibleAt: 0,
     _memoryMediaPlaying: 0,
     _memoryActiveDownloads: 0,
@@ -5694,6 +5696,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on('page-favicon-updated', async (_event, urls) => {
     if (win._bootstrapDone && !win._memoryVisible && !win.documentLoading) {
       win._memoryBackgroundActivity = true;
+      win._memoryBackgroundActivityAt = memoryLiveNow();
     }
     const seq = win._navSeq;
     const pageUrl = wc.getURL();
@@ -6031,6 +6034,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("page-title-updated", (_event) => {
     if (win._bootstrapDone && !win._memoryVisible && !win.documentLoading) {
       win._memoryBackgroundActivity = true;
+      win._memoryBackgroundActivityAt = memoryLiveNow();
     }
     onNav();
     scheduleSharedTitlePublish(win);
@@ -7103,7 +7107,7 @@ async function inspectMemoryCandidate(win) {
   }
 }
 
-function snapshotMemoryCandidate(win, inspection = {}) {
+function snapshotMemoryCandidate(win, inspection = {}, { ignoreCurrentRelease = false } = {}) {
   const wc = win?.view?.webContents;
   let url = '';
   let visible = !!win?._memoryVisible || !!win?._shown;
@@ -7144,7 +7148,10 @@ function snapshotMemoryCandidate(win, inspection = {}) {
     identityPersisted: win.sharedTabId ? sharedPersisted : syncableWindow(win) && Number(win._syncedAt || 0) > 0,
     localOnly: !!win._localOnly,
     defaultPage: isDefaultPageWindow(win),
-    releasing: !!win._memoryReleasing,
+    // The release path takes this lock before its final safety inspection. That
+    // inspection must ignore its own lock while every other caller still sees
+    // release-in-flight and is rejected by the coordinator/entry guard.
+    releasing: !ignoreCurrentRelease && !!win._memoryReleasing,
     visible,
     active,
     agentOperating: Number(win._memoryAgentOperations || 0) > 0,
@@ -7164,7 +7171,11 @@ function snapshotMemoryCandidate(win, inspection = {}) {
     dynamicDocument: !!win._memoryDynamicContent || inspection.dynamicDocument === true,
     hasSubframes,
     signalsReady: win._memoryDocumentSignalsReady === true,
-    backgroundActivity: !!win._memoryBackgroundActivity,
+    // Initial title/favicon publication is ordinary navigation fallout, not a
+    // reason to pin a proven-static document forever. Keep a quiet-period
+    // guard; interaction/script/edit signals remain document-lifetime guards.
+    backgroundActivity: !!win._memoryBackgroundActivity &&
+      memoryLiveNow() - Number(win._memoryBackgroundActivityAt || 0) < 60 * 1000,
     permissionRisk: memoryPermissionRisk(win),
     pdf: inspection.pdf === true || /\.pdf(?:$|[?#])/i.test(url),
     pictureInPicture: inspection.pictureInPicture === true,
@@ -7206,7 +7217,7 @@ async function releaseMemoryCandidate(candidate) {
         }
       }
       const liveNow = memoryLiveNow();
-      const latest = snapshotMemoryCandidate(win, await inspectMemoryCandidate(win));
+      const latest = snapshotMemoryCandidate(win, await inspectMemoryCandidate(win), { ignoreCurrentRelease: true });
       if (memorySaverProtectionReasons(latest, { now: liveNow, mode: currentMemorySaverMode() }).length) return false;
       const closed = await closeWebContentsSafely(win.view.webContents);
       if (!closed || windows.get(win.id) !== win) return false;
@@ -11725,6 +11736,37 @@ function registerIpcHandlers(ipcMain) {
   });
 }
 
+// Keep production internals private. The isolated Electron probe opts in to
+// this narrow surface so it exercises the same create/release/restore chain
+// instead of a parallel test implementation.
+const memorySaverTestApi = process.env.FLOPS_MEMORY_SAVER_E2E === '1' ? Object.freeze({
+  createSession(id, info) {
+    const win = ensureSession(id, info);
+    if (info.attach !== false) attachWindowToConv(info.ownerConvId, win.id, { active: !!info.active });
+    return win;
+  },
+  getSession(id) {
+    return getWindow(normalizeObjectId(id));
+  },
+  release(id) {
+    const win = getWindow(normalizeObjectId(id));
+    return releaseMemoryCandidate(win ? { id: win.id, win } : null);
+  },
+  restore(id, info, conversationId) {
+    return restoreSession(id, info, conversationId);
+  },
+  async protectionReasons(id) {
+    const win = getWindow(normalizeObjectId(id));
+    if (!win) return ['missing'];
+    const candidate = snapshotMemoryCandidate(win, await inspectMemoryCandidate(win));
+    return memorySaverProtectionReasons(candidate, { now: memoryLiveNow(), mode: currentMemorySaverMode() });
+  },
+  setActive(conversationId, id) {
+    const conv = getConv(groupKeyOf(conversationId));
+    conv.activeWindowId = id == null ? null : normalizeObjectId(id);
+  },
+}) : undefined;
+
 module.exports = {
   setDictationMuted: (muted) => dictationTabAudio.setActive(muted),
   configure,
@@ -11744,4 +11786,5 @@ module.exports = {
    *  main.js 的「隐藏所有窗口到后台」「有没有可见窗口」要排除它：hide 掉它等于掐断远端画面，
    *  把它算进"可见窗口"又会让托盘逻辑以为用户还开着界面。 */
   isCastHostWindow,
+  ...(memorySaverTestApi ? { __memorySaverTest: memorySaverTestApi } : {}),
 };

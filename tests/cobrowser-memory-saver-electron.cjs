@@ -3,7 +3,13 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
 const { app, BaseWindow, BrowserWindow, WebContentsView } = require('electron');
+const probeProfile = path.join(os.tmpdir(), `flops-memory-fix-probe-${crypto.randomUUID()}`);
+fs.mkdirSync(probeProfile, { recursive: false });
+app.setPath('userData', probeProfile);
 const { installMemorySaverSignals, MEMORY_SIGNAL_BINDING } = require('../main/cobrowserMemorySignals');
 const { MemoryReleaseCoordinator, closeWebContentsSafely } = require('../main/cobrowserMemoryRelease');
 const settings = require('../main/settings');
@@ -22,7 +28,10 @@ const listen = (host, handler) => new Promise((resolve, reject) => {
   server.once('error', reject);
   server.listen(0, host, () => resolve(server));
 });
-const closeServer = server => new Promise(resolve => server.close(resolve));
+const closeServer = server => new Promise(resolve => {
+  server.closeAllConnections?.();
+  server.close(resolve);
+});
 
 async function installSignals(wc, received) {
   const dbg = wc.debugger;
@@ -91,16 +100,17 @@ async function main() {
     const signals = [];
     await installSignals(wc, signals);
 
+    const spaTopReadyBefore = signals.filter(x => x.kind === 'ready' && x.top === true).length;
     await wc.loadURL(`${base}/spa`);
-    await waitFor(() => signals.some(x => x.kind === 'ready' && x.top === true), 'top-frame ready signal');
+    await waitFor(() => signals.filter(x => x.kind === 'ready' && x.top === true).length > spaTopReadyBefore, 'top-frame ready signal');
     await waitFor(() => signals.some(x => x.kind === 'ready' && x.top === false), 'child-frame ready signal');
     await waitFor(() => signals.some(x => x.kind === 'dynamic-content'), 'script insertion signal');
     assert.ok(wc.mainFrame.framesInSubtree.length >= 2, 'subframe must be visible to conservative eligibility checks');
 
     wc.focus();
     await wc.debugger.sendCommand('Page.bringToFront');
-    wc.sendInputEvent({ type: 'mouseDown', x: 40, y: 40, button: 'left', clickCount: 1 });
-    wc.sendInputEvent({ type: 'mouseUp', x: 40, y: 40, button: 'left', clickCount: 1 });
+    await wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x: 40, y: 40, button: 'left', clickCount: 1 });
+    await wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 40, y: 40, button: 'left', clickCount: 1 });
     await waitFor(() => signals.some(x => x.kind === 'user-interaction' && x.top === true), 'trusted SPA interaction signal');
     assert.equal(await wc.executeJavaScript('window.unsaved'), 1, 'trusted click must mutate unsaved SPA memory');
 
@@ -158,6 +168,7 @@ async function main() {
     assert.equal(restoredA.webContents.getURL(), `${base}/static`);
     await closeWebContentsSafely(restoredA.webContents);
     restoredView = null;
+
     assert.equal(hiddenHost.isVisible(), false, 'isolated host must remain hidden');
     assert.equal(BrowserWindow.getAllWindows().length, 0, 'probe must not create a BrowserWindow');
   } finally {
@@ -172,3 +183,7 @@ async function main() {
 main()
   .then(() => { console.log('windowless Electron memory-saver interaction/race probe passed'); app.quit(); })
   .catch(error => { console.error(error); app.exit(1); });
+
+app.once('quit', () => {
+  try { fs.rmSync(probeProfile, { recursive: true, force: true }); } catch (_error) {}
+});
