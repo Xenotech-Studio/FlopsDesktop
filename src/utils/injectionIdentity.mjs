@@ -57,7 +57,10 @@ export function upsertInjection(blocks, value) {
 }
 
 export function injectionBlocks(messages) {
-  return messages.flatMap(m => Array.isArray(m?.blocks) ? m.blocks.filter(b => b?.type === 'user_injection') : []);
+  return messages.flatMap(message => {
+    if (message?.role === 'user' && message.arrival === 'injection') return [message];
+    return Array.isArray(message?.blocks) ? message.blocks.filter(b => b?.type === 'user_injection') : [];
+  });
 }
 
 export function reconcileInjections(pending, blocks) {

@@ -1,3 +1,4 @@
+import { UserInjectionContent } from "../flops-chat-ui/UserMessageContent.jsx";
 import { ToolCallDetailsContext } from "../flops-chat-ui/ToolBlock/toolCallDetailsContext.js";
 import { injectionText, withoutPersistedInjections } from "../utils/injectionIdentity.mjs";
 import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
@@ -279,7 +280,9 @@ function ChatConversationMessagesInner({
             <span className="user-injection-tag" role="img" aria-label="穿插" title="穿插">
               <ListPlus size={14} aria-hidden="true" />
             </span>
-            <span className="user-injection-text">{text}</span>
+            <div className="user-injection-text">
+              <UserInjectionContent content={block.content} metadata={block.metadata} fallback={text} />
+            </div>
           </div>
         );
       }

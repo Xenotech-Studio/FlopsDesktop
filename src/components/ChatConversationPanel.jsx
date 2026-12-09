@@ -8884,7 +8884,10 @@ function ChatConversationPanel({
       // 穿插会触发 AI 新回复：无条件贴底跟随（同 send_queue_trigger 续发的贴底修复）
       forceSnapOnceRef.current = true;
       // 钉子带上完整 content（含图片段）：块渲染器自己抽 text 显示，text 字段留给去重比对
-      if (injText) setLiveInjections((p) => [...p, { id: itemId, content: injContent, text: injText }]);
+      const metadata = found?.metadata ?? { flops_refs: found?.refs };
+      if (injText || metadata.flops_refs?.length) {
+        setLiveInjections((p) => [...p, { id: itemId, content: injContent, text: injText, metadata }]);
+      }
       try {
         await coreApi.injectSendQueueItem({ conversationId: id, itemId });
       } catch {
@@ -8952,8 +8955,8 @@ function ChatConversationPanel({
     const tempId = `tmp-${Date.now()}`;
     // 穿插会触发 AI 新回复：无条件贴底跟随（同 send_queue_trigger 续发的贴底修复）
     forceSnapOnceRef.current = true;
-    if (queuedText) {
-      setLiveInjections((p) => [...p, { id: tempId, content: outbound, text: queuedText }]);
+    if (queuedText || refsSnapshot.length > 0) {
+      setLiveInjections((p) => [...p, { id: tempId, content: outbound, text: queuedText, metadata: { flops_refs: refsSnapshot } }]);
     }
     composerRef.current?.clear?.();
     refDataByKeyRef.current = new Map();

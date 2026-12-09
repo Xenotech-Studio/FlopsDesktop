@@ -82,3 +82,15 @@ test('nested text, pills, image and locked reference metadata remain readable', 
  assert.equal(injectionBlocks(rawMessagesToLocal([{role:'assistant',content:'answer'},
    {...media,role:'user',arrival:'injection'}])).length,1);
 });
+
+test('a reloaded reference-only steering bubble wins over the live injection', () => {
+  const input = {
+    role: 'user', arrival: 'injection', _msg_id: 'ref-message', content: '',
+    metadata: { flops_refs: [{ kind: 'browser_tab_full' }], client_msg_id: 'ref-input' },
+  };
+  const history = rawMessagesToLocal([input]);
+  const live = upsertInjection([], input);
+  assert.equal(history.length, 1);
+  assert.equal(live.length, 1);
+  assert.deepEqual(withoutPersistedInjections(live, history), []);
+});

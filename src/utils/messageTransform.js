@@ -218,7 +218,7 @@ export function coalesceAssistantTurn(messages) {
     } else if (msg.role === "user" && msg.kind === "task_event") {
       blocks.push(taskEventToBlock(msg));
       i++;
-    } else if (msg.role === "user" && msg.arrival === "injection") {
+    } else if (rawUserMessageIsInjection(msg)) {
       blocks.splice(0, blocks.length, ...upsertInjection(blocks, userInjectionToBlock(msg)));
       i++;
     } else {
@@ -640,7 +640,7 @@ function buildPreMergeBlocksWithRawStarts(group) {
       blocks.push(taskEventToBlock(msg));
       starts.push(rawIdx);
       i++;
-    } else if (msg.role === "user" && msg.arrival === "injection") {
+    } else if (rawUserMessageIsInjection(msg)) {
       blocks.splice(0, blocks.length, ...upsertInjection(blocks, userInjectionToBlock(msg)));
       starts.push(rawIdx);
       i++;
