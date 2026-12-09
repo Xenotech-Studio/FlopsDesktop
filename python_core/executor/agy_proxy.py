@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .coding_agent_proxy import BYPASS_KEYS, MEMBER_NO_PROXY
 from .proxy_json import read_object
 
 FILENAME = "flops-agy-use-settings.json"
@@ -18,8 +19,8 @@ def settings_path(home: Path | None = None) -> Path:
     return (home or Path.home()) / ".gemini" / "antigravity-cli" / FILENAME
 
 
-def load_proxy(home: Path | None = None, *, member_proxy=None) -> str:
-    """Return a validated proxy or direct-connect marker (empty string).
+def _proxy_route(home: Path | None = None, *, member_proxy=None) -> tuple[str, bool]:
+    """Return the proxy origin and whether it is the member bridge.
 
     This intentionally never creates, edits, or reads Antigravity's
     ``settings.json``. Socks is rejected until it has an AGY-supported,
@@ -30,10 +31,10 @@ def load_proxy(home: Path | None = None, *, member_proxy=None) -> str:
     if member_proxy is not None:
         selected = member_proxy(False)
         if selected:
-            return selected
+            return selected, True
     path = settings_path(home)
     if not path.exists():
-        return ""
+        return "", False
     try:
         data = read_object(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
@@ -49,13 +50,17 @@ def load_proxy(home: Path | None = None, *, member_proxy=None) -> str:
             if member_proxy is None:
                 raise AgyProxyConfigError("member proxy is unavailable")
             raise AgyProxyConfigError("membership required")
-        return ""
+        return "", False
     if not isinstance(value, str):
         raise AgyProxyConfigError("AGY local proxy must be a string")
     parsed = urlparse(value)
     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         raise AgyProxyConfigError("AGY local proxy must be an http:// or https:// proxy origin")
-    return value
+    return value, False
+
+
+def load_proxy(home: Path | None = None, *, member_proxy=None) -> str:
+    return _proxy_route(home, member_proxy=member_proxy)[0]
 
 
 def child_env(base: dict[str, str], home: Path | None = None, *, member_proxy=None) -> dict[str, str]:
@@ -63,7 +68,9 @@ def child_env(base: dict[str, str], home: Path | None = None, *, member_proxy=No
     env = dict(base)
     for key in _PROXY_KEYS:
         env.pop(key, None)
-    proxy = load_proxy(home, member_proxy=member_proxy)
+    proxy, member = _proxy_route(home, member_proxy=member_proxy)
     if proxy:
         env.update({"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy})
+    if member:
+        env.update(dict.fromkeys(BYPASS_KEYS, MEMBER_NO_PROXY))
     return env

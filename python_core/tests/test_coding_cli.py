@@ -717,7 +717,7 @@ def test_linux_member_policy_and_failed_probe_never_spawn(core, monkeypatch, cap
         "env": {"KEEP": "untouched", "FLOPS_CODING_AGENT_PROXY_MODE": "member"},
     }
     policy = service.settings.launch("claude", home, service.bridge)
-    assert policy.sandbox_port is None
+    assert "sandbox-exec" not in policy.command("cli")
     assert policy.environment({"NO_PROXY": "*", "ALL_PROXY": "example.invalid"}) == {
         "CLAUDE_CONFIG_DIR": str(config.parent),
         **policy.values,

@@ -20,6 +20,12 @@ HTTP_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 ALL_KEYS = ("ALL_PROXY", "all_proxy")
 BYPASS_KEYS = ("NO_PROXY", "no_proxy")
 PROXY_KEYS = HTTP_KEYS + ALL_KEYS + BYPASS_KEYS
+# A routing hint for proxy-aware tools. Raw sockets use the device's routes.
+MEMBER_NO_PROXY = ",".join((
+    "localhost", "127.0.0.1", "::1", "[::1]", "127.0.0.0/8",
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    "fc00::/7", "fe80::/10", ".local", ".home.arpa",
+))
 MARKER = "FLOPS_CODING_AGENT_PROXY_MODE"
 DOTENV_MARKER = "# " + MARKER + "="
 CLAUDE_BRIDGE_PORT = 17891
@@ -392,7 +398,6 @@ class LaunchPolicy:
     mode: str
     values: dict
     config_root: tuple[str, str] | None = None
-    sandbox_port: int | None = None
     codex_options: tuple[str, ...] = ()
     windows_no_profile: bool = False
 
@@ -419,11 +424,8 @@ class LaunchPolicy:
         values = dict(self.values)
         if self.config_root:
             values.update([self.config_root])
-        prefix = ["/usr/bin/env", *(arg for key in self.removed_keys for arg in ("-u", key)),
-                  *(f"{key}={value}" for key, value in values.items())]
-        if self.sandbox_port is not None:
-            prefix.extend(member_sandbox(self.sandbox_port))
-        return prefix
+        return ["/usr/bin/env", *(arg for key in self.removed_keys for arg in ("-u", key)),
+                *(f"{key}={value}" for key, value in values.items())]
 
     def environment(self, base):
         env = {key: value for key, value in base.items() if key.upper() not in self.removed_keys}
@@ -517,18 +519,17 @@ class AgentProxySettings:
         if any(snapshot.proxy_values(ALL_KEYS)):
             raise AgentConfigError("proxy_conflict", "The CLI can reload ALL_PROXY from native settings.")
         values = {}
-        port = None
         if mode == "member":
             if any(snapshot.proxy_values(BYPASS_KEYS)):
                 raise AgentConfigError("proxy_conflict", "An existing native NO_PROXY can bypass the member bridge.")
             port = bridge(agent)
             url = f"http://127.0.0.1:{port}"
+            values.update(dict.fromkeys(BYPASS_KEYS, MEMBER_NO_PROXY))
         if url:
             values.update({key: url for key in HTTP_KEYS})
             if agent == "cursor":
                 values["NODE_USE_ENV_PROXY"] = "1"
         key, root = self._root(agent)
         return LaunchPolicy(mode, values, (key, str(root)) if key else None,
-                            port if sys.platform == "darwin" else None,
-                            WINDOWS_CODEX_PROXY_OPTIONS if windows_member and agent == "codex" else (),
-                            windows_member)
+                            codex_options=WINDOWS_CODEX_PROXY_OPTIONS if windows_member and agent == "codex" else (),
+                            windows_no_profile=windows_member)

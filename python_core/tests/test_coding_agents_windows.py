@@ -194,12 +194,15 @@ def test_windows_member_policy_is_bound_to_selected_route_and_account(isolated, 
         return service.settings.launch(agent, home, service.bridge)
 
     policy = launch()
-    assert policy.sandbox_port is None and policy.windows_no_profile
+    assert policy.windows_no_profile
     assert bool(policy.codex_options) == (agent == "codex")
     env = policy.environment({"hTtPs_PrOxY": "ambient", "nO_pRoXy": "*", "ALL_PROXY": "ambient", "AUTH": "keep"})
     assert env["AUTH"] == "keep" and env["HTTPS_PROXY"] == "http://127.0.0.1:18000"
     assert not {"hTtPs_PrOxY", "nO_pRoXy", "ALL_PROXY"} & env.keys()
-    assert "Remove-Item Env:NO_PROXY" in policy.command("& cli")
+    assert env["NO_PROXY"] == coding_agent_proxy.MEMBER_NO_PROXY
+    command = policy.command("& cli")
+    assert "Remove-Item Env:NO_PROXY" in command
+    assert "$env:NO_PROXY =" in command
     assert "sandbox-exec" not in policy.command("& cli")
     if agent == "cursor":
         assert env["NODE_USE_ENV_PROXY"] == "1"

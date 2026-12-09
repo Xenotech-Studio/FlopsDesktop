@@ -489,10 +489,14 @@ function CodingAgentRow({ api, item, accountKey }) {
                 <p className="executor-hint-line">保存后，Claude 的代理配置会指向 Flops 本机会员桥。代理请求需要 Core 在运行。</p>
               )}
               {mode === "member" && config.bridge_enforcement === "process_proxy" && (
-                <p className="executor-hint-line">Flops 会为受管进程设置会员代理。CLI 自行发起的直连不受系统级拦截。</p>
+                <p className="executor-hint-line">
+                  {config.member_local_bypass
+                    ? "Flops 为新进程设置会员代理。支持代理例外的工具可直连本机和局域网。CLI 直连不受 Flops 系统级拦截。"
+                    : "Flops 会为受管进程设置会员代理。CLI 自行发起的直连不受系统级拦截。"}
+                </p>
               )}
               {mode === "member" && config.bridge_enforcement === "process_proxy" &&
-                (agent === "claude" || agent === "codex") && (
+                window.flopsCore?.platform === "win32" && (agent === "claude" || agent === "codex") && (
                   <p className="executor-hint-line">Windows 试用功能，仅适用于 Flops 发起的新进程。请使用现有 CLI 账号授权。</p>
               )}
               {agent === "cursor" && mode === "member" && (

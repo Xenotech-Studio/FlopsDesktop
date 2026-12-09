@@ -1,6 +1,7 @@
 import pytest
 
 from python_core.executor import agy_proxy
+from python_core.executor.coding_agent_proxy import MEMBER_NO_PROXY
 
 
 def _path(monkeypatch, tmp_path):
@@ -42,6 +43,7 @@ def test_member_proxy_overrides_local_selection(monkeypatch, tmp_path, text):
     p.write_text(text)
     env = agy_proxy.child_env({}, member_proxy=lambda required: "http://127.0.0.1:17890")
     assert env["HTTPS_PROXY"] == "http://127.0.0.1:17890"
+    assert env["NO_PROXY"] == env["no_proxy"] == MEMBER_NO_PROXY
 
 
 @pytest.mark.parametrize("text,expected", [

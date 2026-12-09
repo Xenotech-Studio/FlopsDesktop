@@ -185,8 +185,7 @@ class CodingAgents:
         exe = PROBES[agent][1]()
         if not exe:
             return "cli_missing", None
-        # AGY admission depends on the launch capabilities above, not its
-        # version. Managed launches still enforce the same proxy sandbox.
+        # AGY admission does not depend on the reported CLI version.
         if agent == "agy":
             return None, None
         try:
@@ -421,9 +420,8 @@ class CodingAgents:
                 return agy_child_env(os.environ, member_proxy=self._agy_member_proxy), [], None
             except AgyProxyConfigError:
                 raise AgentConfigError("login_proxy_unavailable", "AGY proxy is unavailable.") from None
-        prefix = [] if policy.sandbox_port is None else member_sandbox(policy.sandbox_port)
         listener = self.verify_launch("agy", policy)
-        return policy.environment(os.environ), prefix, listener
+        return policy.environment(os.environ), [], listener
 
     def _agent_terminal(self, agent, executable, login_id, trace=None, *, cwd=None, size=None, authorize=None):
         options = {"diagnostics": trace} if trace is not None else {}
@@ -449,8 +447,6 @@ class CodingAgents:
             env = policy.environment(env)
             if agent == "codex":
                 argv.extend(policy.codex_options)
-            if policy.sandbox_port is not None:
-                argv = [*member_sandbox(policy.sandbox_port), *argv]
         prechecked(listener)
         return AgentTerminal(argv, env, login_id, **options), listener
 
@@ -505,8 +501,8 @@ class CodingAgents:
                 and snapshot.claude_bridge_written != (sys.platform == "darwin"),
                 "eligibility": eligibility, "bridge_supported": supports_member,
                 "bridge_unsupported_reason": unsupported_reason, "cli_version": cli_version,
-                "bridge_enforcement": ("sandbox" if sys.platform == "darwin" else "process_proxy")
-                if supports_member else None,
+                "bridge_enforcement": "process_proxy" if supports_member else None,
+                "member_local_bypass": supports_member,
                 "bridge_state": ("unknown" if eligibility in ("unknown", "signed_out") else
                                  "configured" if configured else "unconfigured"),
                 "applies_to": "new_processes"}

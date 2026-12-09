@@ -16,7 +16,8 @@ import pytest
 
 from python_core.executor import coding_agent_install, coding_agents
 from python_core.executor.coding_agent_proxy import (
-    ALL_KEYS, HTTP_KEYS, MARKER, AgentConfigError, AgentProxySettings, LaunchPolicy, member_sandbox, proxy_url,
+    ALL_KEYS, HTTP_KEYS, MARKER, MEMBER_NO_PROXY, AgentConfigError, AgentProxySettings, LaunchPolicy,
+    member_sandbox, proxy_url,
 )
 from python_core.executor.codex_app_server import ProtocolError
 from python_core.portfwd import ControlServer
@@ -144,6 +145,27 @@ def test_direct_command_after_login_environment(settings):
     env = subprocess.check_output(["/bin/sh", "-c", shell], text=True)
     assert not any(line.startswith(tuple(key + "=" for key in HTTP_KEYS + ALL_KEYS)) for line in env.splitlines())
     assert "NO_PROXY=localhost" in env.splitlines()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS managed launch")
+@pytest.mark.parametrize("agent", ["codex", "claude", "cursor", "agy"])
+def test_member_launch_keeps_bridge_and_local_bypass_after_shell_startup(settings, agent):
+    snapshot = settings.read(agent)
+    settings.save(agent, "member", None, snapshot.revision)
+    policy = settings.launch(agent, None, lambda _: 17891)
+    saved = snapshot.path.read_bytes()
+
+    command = (
+        "export HTTP_PROXY=http://wrong.invalid ALL_PROXY=http://wrong.invalid NO_PROXY='*'; "
+        + policy.command("/usr/bin/env")
+    )
+    output = subprocess.check_output(["/bin/sh", "-c", command], text=True)
+    env = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    assert all(env[key] == "http://127.0.0.1:17891" for key in HTTP_KEYS)
+    assert env["NO_PROXY"] == env["no_proxy"] == MEMBER_NO_PROXY
+    assert "ALL_PROXY" not in env
+    assert "sandbox-exec" not in command
+    assert snapshot.path.read_bytes() == saved
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="member bridge policy uses the macOS network sandbox")
@@ -667,7 +689,7 @@ def test_cursor_preview_requires_vendor_build_format_and_supported_platform(sett
         assert config["bridge_unsupported_reason"] == "cli_build" and config["cli_version"] is None
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS AGY sandbox")
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS AGY member policy")
 def test_agy_member_bridge_does_not_probe_or_gate_version(settings, monkeypatch):
     service = coding_agents.CodingAgents(lambda: [], lambda: None)
     service.settings = settings
@@ -682,7 +704,10 @@ def test_agy_member_bridge_does_not_probe_or_gate_version(settings, monkeypatch)
     service._require_member("agy")
     policy = settings.save("agy", "member", None, settings.read("agy").revision)
     assert policy
-    assert settings.launch("agy", None, lambda _: 19854).sandbox_port == 19854
+    launch = settings.launch("agy", None, lambda _: 19854)
+    assert launch.values["HTTPS_PROXY"] == "http://127.0.0.1:19854"
+    assert launch.values["NO_PROXY"] == MEMBER_NO_PROXY
+    assert "sandbox-exec" not in launch.command("agy")
 
     monkeypatch.setattr(service, "_eligibility", lambda: ("eligible", False))
     with pytest.raises(AgentConfigError) as error:

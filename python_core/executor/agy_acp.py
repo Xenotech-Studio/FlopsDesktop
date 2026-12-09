@@ -33,9 +33,6 @@ class Acp:
         argv = acp_argv(executable)
         if launch_policy:
             env = launch_policy.environment(env)
-            if launch_policy.sandbox_port is not None:
-                from .coding_agent_proxy import member_sandbox
-                argv = member_sandbox(launch_policy.sandbox_port) + argv
         from .running_agent_sessions import close_unused_writer, current_launch, startup_checkpoint
 
         launch = current_launch()

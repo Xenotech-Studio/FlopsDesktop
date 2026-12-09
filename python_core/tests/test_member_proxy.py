@@ -1020,7 +1020,7 @@ def test_windows_agy_member_bridge_synthetic_relay(relay, monkeypatch, tmp_path)
                             lambda self, _agent: {"state": "unavailable", "reason": "tls_failed"})
             rejected(lambda: runtime._coding_launch("agy", str(tmp_path)), "bridge_probe_failed")
         policy = runtime._coding_launch("agy", str(tmp_path))
-        assert policy.sandbox_port is None
+        assert "sandbox-exec" not in policy.command("cli")
         ambient = {k: v for k, v in os.environ.items() if k.lower() not in coding_agent_proxy.PROXY_KEYS}
         ambient.update({"hTTp_PrOxy": "http://wrong.invalid", "All_Proxy": "http://wrong.invalid",
                         "No_Proxy": "*", "FLOPS_FIXTURE": "keep"})
@@ -1029,7 +1029,9 @@ def test_windows_agy_member_bridge_synthetic_relay(relay, monkeypatch, tmp_path)
 import http.client, json, os, sys
 from urllib.parse import urlsplit
 assert os.environ['FLOPS_FIXTURE'] == 'keep'
-assert not any(key.lower() in ('no_proxy', 'all_proxy') for key in os.environ)
+assert os.environ['NO_PROXY'] == os.environ.get('no_proxy', os.environ['NO_PROXY'])
+assert 'localhost' in os.environ['NO_PROXY'].split(',')
+assert not any(key.lower() == 'all_proxy' for key in os.environ)
 url = urlsplit(os.environ['HTTPS_PROXY'])
 assert url.hostname == '127.0.0.1' and os.environ['HTTP_PROXY'] == os.environ['HTTPS_PROXY']
 def probe():
