@@ -55,8 +55,19 @@ async function main() {
   assert.equal(process.versions.chrome, '156.0.8078.48');
   assert.equal(BrowserWindow.getAllWindows().length, 0, 'probe must not create a BrowserWindow');
 
-  fs.writeFileSync(settings.getSettingsPath(), JSON.stringify({ cobrowserMemorySaverMode: 'medium' }));
-  assert.equal(settings.readWindowCloseSetting().cobrowserMemorySaverMode, 'off', 'legacy implicit default must migrate off');
+  const fresh = settings.readWindowCloseSetting();
+  assert.equal(fresh.cobrowserMemorySaverMode, 'medium', 'new installs must default to balanced');
+  assert.equal(fresh.cobrowserMemorySaverExplicit, false);
+  assert.deepEqual(fresh.cobrowserMemorySaverTrustedOrigins, [], 'default enablement must not trust dynamic origins');
+  fs.writeFileSync(settings.getSettingsPath(), JSON.stringify({ cobrowserMemorySaverMode: 'off' }));
+  const legacyImplicit = settings.readWindowCloseSetting();
+  assert.equal(legacyImplicit.cobrowserMemorySaverMode, 'medium', 'unmarked legacy values must migrate to balanced');
+  assert.equal(legacyImplicit.cobrowserMemorySaverExplicit, false);
+  settings.writeWindowCloseSetting({ cobrowserMemorySaverMode: 'off', cobrowserMemorySaverExplicit: true });
+  assert.equal(settings.readWindowCloseSetting().cobrowserMemorySaverMode, 'off', 'an explicit off choice must survive migration');
+  settings.writeWindowCloseSetting({ appearance: 'dark' });
+  assert.equal(settings.readWindowCloseSetting().cobrowserMemorySaverMode, 'off', 'unrelated writes must preserve explicit off');
+  assert.equal(settings.readWindowCloseSetting().cobrowserMemorySaverExplicit, true);
   settings.writeWindowCloseSetting({ cobrowserMemorySaverMode: 'medium', cobrowserMemorySaverExplicit: true });
   assert.equal(settings.readWindowCloseSetting().cobrowserMemorySaverMode, 'medium', 'post-fix explicit selection may enable a mode');
 

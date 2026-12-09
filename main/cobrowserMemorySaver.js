@@ -11,11 +11,10 @@ const MODE_CONFIG = Object.freeze({
   conservative: Object.freeze({ timeoutMs: 6 * 60 * 60 * 1000, maxRevisits: 5 }),
 });
 
-// Electron does not expose Chromium's complete discard eligibility state.  A
-// missing/old preference must therefore never opt a user into destructive
-// reloads.  Explicitly selected modes remain available for the very small set
-// of documents whose restorable state can be established below.
-const DEFAULT_MODE = 'off';
+// Balanced is the product default, but it does not make arbitrary dynamic
+// pages eligible: the strict protections below remain, and scripted pages need
+// a separate exact-origin trust decision before they can be reclaimed.
+const DEFAULT_MODE = 'medium';
 const AUDIO_GRACE_MS = 60 * 1000;
 
 function normalizeMode(value) {

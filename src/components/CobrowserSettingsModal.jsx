@@ -231,7 +231,7 @@ export default function CobrowserSettingsModal({
   const memorySaverSupported = !!coreApi && typeof coreApi.getCobrowserMemorySaver === "function";
   const [memorySaver, setMemorySaver] = useState({
     mode: "off", timeoutMs: 0, releasedCount: 0, liveSessions: 0,
-    trustedOrigins: [], currentOrigin: "", currentOriginTrusted: false,
+    explicit: false, trustedOrigins: [], currentOrigin: "", currentOriginTrusted: false,
   });
   const [memorySaverBusy, setMemorySaverBusy] = useState(false);
 
@@ -244,11 +244,15 @@ export default function CobrowserSettingsModal({
     return () => { alive = false; };
   }, [coreApi, memorySaverSupported, refreshNonce]);
 
-  const updateMemorySaver = async ({ mode = memorySaver.mode, trustedOrigins = memorySaver.trustedOrigins } = {}) => {
+  const updateMemorySaver = async ({
+    mode = memorySaver.mode,
+    trustedOrigins = memorySaver.trustedOrigins,
+    modeExplicit = false,
+  } = {}) => {
     setMemorySaver((current) => ({ ...current, mode, trustedOrigins }));
     setMemorySaverBusy(true);
     try {
-      const next = await coreApi.setCobrowserMemorySaver({ mode, trustedOrigins });
+      const next = await coreApi.setCobrowserMemorySaver({ mode, trustedOrigins, modeExplicit });
       if (next) setMemorySaver(next);
     } catch {
       try {
@@ -259,7 +263,7 @@ export default function CobrowserSettingsModal({
       setMemorySaverBusy(false);
     }
   };
-  const onMemorySaverMode = (mode) => updateMemorySaver({ mode });
+  const onMemorySaverMode = (mode) => updateMemorySaver({ mode, modeExplicit: true });
   // A site-scoped settings surface names its target explicitly. Fall back to
   // the main-process presented tab only for the generic settings surface.
   const memorySaverCurrentOrigin = normalizeMemorySaverOrigin(currentOrigin || memorySaver.currentOrigin);
@@ -508,7 +512,7 @@ export default function CobrowserSettingsModal({
             <p className="cobrowser-settings-desc">
               仅回收本机已经打开、长期处于后台且最近没有使用的网页实体；切回时以同一标签身份、网址和本机浏览会话重新加载。
               远端设备上的实体不会被关闭，尚未在本机打开的共享标签也不会因此加载或发起网络请求。
-              默认关闭：重新加载无法恢复任意网页的内存状态。
+              默认使用平衡档（后台 4 小时）。回收强度和动态站点信任都只保存在本机；重新加载无法恢复任意网页的内存状态。
             </p>
             {memorySaverSupported ? (
               <>
@@ -529,6 +533,9 @@ export default function CobrowserSettingsModal({
                 <p className="cobrowser-settings-hint">
                   每 5 分钟最多回收一个最久未用的合格标签。当前有 {Number(memorySaver.liveSessions || 0)} 个本机网页实体；
                   本次运行已安全回收 {Number(memorySaver.releasedCount || 0)} 个。修改后立即生效，无需重启。
+                  {memorySaver.explicit
+                    ? " 当前档位是你在本机明确选择的设置。"
+                    : " 当前使用本机默认的平衡档；选择任一档位后会记住该选择。"}
                 </p>
                 {memorySaverCurrentOrigin ? (
                   <div className="cobrowser-settings-actions">

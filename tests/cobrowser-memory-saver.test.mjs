@@ -14,6 +14,7 @@ const {
 const { createMemoryLiveClock } = require('../main/cobrowserMemoryLiveClock.js');
 const { MemoryReleaseCoordinator } = require('../main/cobrowserMemoryRelease.js');
 const {
+  resolveCobrowserMemorySaverPreference,
   normalizeMemorySaverTrustedOrigin,
   normalizeMemorySaverTrustedOrigins,
 } = require('../main/settings.js');
@@ -36,7 +37,24 @@ test('uses Chromium 156 proactive timeout and revisit inputs without inventing n
   assert.deepEqual(MODE_CONFIG.aggressive, { timeoutMs: 2 * HOUR, maxRevisits: 15 });
   assert.deepEqual(MODE_CONFIG.medium, { timeoutMs: 4 * HOUR, maxRevisits: 15 });
   assert.deepEqual(MODE_CONFIG.conservative, { timeoutMs: 6 * HOUR, maxRevisits: 5 });
-  assert.equal(normalizeMode('unknown'), 'off');
+  assert.equal(normalizeMode('unknown'), 'medium');
+});
+
+test('defaults new and unmarked legacy settings to balanced but preserves explicit off', () => {
+  assert.deepEqual(resolveCobrowserMemorySaverPreference(undefined), { mode: 'medium', explicit: false });
+  assert.deepEqual(resolveCobrowserMemorySaverPreference({}), { mode: 'medium', explicit: false });
+  assert.deepEqual(resolveCobrowserMemorySaverPreference({
+    cobrowserMemorySaverMode: 'off',
+    cobrowserMemorySaverExplicit: false,
+  }), { mode: 'medium', explicit: false });
+  assert.deepEqual(resolveCobrowserMemorySaverPreference({
+    cobrowserMemorySaverMode: 'off',
+    cobrowserMemorySaverExplicit: true,
+  }), { mode: 'off', explicit: true });
+  assert.deepEqual(resolveCobrowserMemorySaverPreference({
+    cobrowserMemorySaverMode: 'conservative',
+    cobrowserMemorySaverExplicit: true,
+  }), { mode: 'conservative', explicit: true });
 });
 
 test('selects one least-recently-used eligible background tab deterministically', () => {
@@ -139,17 +157,26 @@ test('never considers remote-only shared metadata or an unpersisted local identi
   assert.ok(protectionReasons(eligible('unsynced', { identityPersisted: false }), { now, mode: 'medium' }).includes('identity-not-persisted'));
 });
 
-test('safe defaults and signal failures are wired fail-closed', () => {
+test('balanced default remains separated from dynamic trust and signal failures stay fail-closed', () => {
   const source = readFileSync(new URL('../main/browserView.js', import.meta.url), 'utf8');
   const settingsSource = readFileSync(new URL('../main/settings.js', import.meta.url), 'utf8');
-  assert.match(settingsSource, /COBROWSER_MEMORY_SAVER_DEFAULT = "off"/);
-  assert.match(settingsSource, /data\.cobrowserMemorySaverExplicit === true/);
+  assert.match(settingsSource, /COBROWSER_MEMORY_SAVER_DEFAULT = "medium"/);
+  assert.match(settingsSource, /resolveCobrowserMemorySaverPreference/);
   assert.match(settingsSource, /normalizeMemorySaverTrustedOrigins/);
-  assert.match(source, /cobrowserMemorySaverExplicit: true/);
+  assert.match(source, /payload\?\.modeExplicit === true/);
   assert.match(source, /_memoryInspectionFailed: true/);
   assert.match(source, /win\._memoryInspectionFailed = true;[\s\S]*iframe memory signals unavailable/);
   assert.match(source, /signalsReady: win\._memoryDocumentSignalsReady === true/);
   assert.match(source, /dynamicDocument: !!win\._memoryDynamicContent \|\| inspection\.dynamicDocument === true/);
+});
+
+test('settings UI explains the local balanced default and only mode changes become explicit', () => {
+  const ui = readFileSync(new URL('../src/components/CobrowserSettingsModal.jsx', import.meta.url), 'utf8');
+  assert.match(ui, /默认使用平衡档（后台 4 小时）/);
+  assert.match(ui, /回收强度和动态站点信任都只保存在本机/);
+  assert.match(ui, /onMemorySaverMode = \(mode\) => updateMemorySaver\(\{ mode, modeExplicit: true \}\)/);
+  assert.match(ui, /setMemorySaverOriginTrust[\s\S]*updateMemorySaver\(\{ trustedOrigins \}\)/);
+  assert.match(ui, /尚未信任任何动态站点；脚本页和交互页不会自动回收/);
 });
 
 test('release/restore wiring preserves identity and revalidates before close', () => {

@@ -1286,12 +1286,14 @@ function currentMemorySaverPageOrigin() {
 }
 
 function memorySaverPublicState() {
+  const preference = settings.readWindowCloseSetting();
   const mode = currentMemorySaverMode();
   const config = memorySaverModeConfig(mode);
   const trustedOrigins = [...currentMemorySaverTrustedOrigins()];
   const currentOrigin = currentMemorySaverPageOrigin();
   return {
     mode,
+    explicit: preference.cobrowserMemorySaverExplicit === true,
     timeoutMs: Number.isFinite(config.timeoutMs) ? config.timeoutMs : 0,
     maxRevisits: config.maxRevisits,
     liveSessions: windows.size,
@@ -11494,13 +11496,17 @@ function registerIpcHandlers(ipcMain) {
     return memorySaverPublicState();
   });
   ipcMain.handle('core:settings:setCobrowserMemorySaver', (_event, payload) => {
-    const mode = settings.normalizeCobrowserMemorySaverMode(payload?.mode);
+    const current = settings.readWindowCloseSetting();
+    const mode = payload?.mode == null
+      ? current.cobrowserMemorySaverMode
+      : settings.normalizeCobrowserMemorySaverMode(payload.mode);
+    const explicit = current.cobrowserMemorySaverExplicit === true || payload?.modeExplicit === true;
     const trustedOrigins = payload?.trustedOrigins == null
       ? [...currentMemorySaverTrustedOrigins()]
       : settings.normalizeMemorySaverTrustedOrigins(payload.trustedOrigins);
     settings.writeWindowCloseSetting({
       cobrowserMemorySaverMode: mode,
-      cobrowserMemorySaverExplicit: true,
+      cobrowserMemorySaverExplicit: explicit,
       cobrowserMemorySaverTrustedOrigins: trustedOrigins,
     });
     if (mode !== 'off') void memorySaverSweep();

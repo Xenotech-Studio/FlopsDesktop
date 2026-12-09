@@ -18,8 +18,9 @@ const COBROWSER_FOLLOW_FILENAME = "cobrowser-follow.json";
 
 const APPEARANCE_MODES = ["system", "light", "dark"];
 const COBROWSER_MEMORY_SAVER_MODES = ["off", "aggressive", "medium", "conservative"];
-// Safety default: Electron cannot prove arbitrary SPA state is restorable.
-const COBROWSER_MEMORY_SAVER_DEFAULT = "off";
+// Static/proven-restorable pages use the balanced Chrome-derived timeout by
+// default. Dynamic pages still require a separate exact-origin trust decision.
+const COBROWSER_MEMORY_SAVER_DEFAULT = "medium";
 
 function normalizeAppearanceMode(value) {
   const v = typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -29,6 +30,20 @@ function normalizeAppearanceMode(value) {
 function normalizeCobrowserMemorySaverMode(value) {
   const mode = String(value == null ? "" : value).trim().toLowerCase();
   return COBROWSER_MEMORY_SAVER_MODES.includes(mode) ? mode : COBROWSER_MEMORY_SAVER_DEFAULT;
+}
+
+function resolveCobrowserMemorySaverPreference(data) {
+  const source = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  const explicit = source.cobrowserMemorySaverExplicit === true;
+  return {
+    // The explicit marker is the only reliable evidence of a user choice.
+    // Older unmarked values may have been written as an implementation default
+    // or by an unrelated settings write, so they migrate to today's default.
+    mode: explicit
+      ? normalizeCobrowserMemorySaverMode(source.cobrowserMemorySaverMode)
+      : COBROWSER_MEMORY_SAVER_DEFAULT,
+    explicit,
+  };
 }
 
 // Dynamic-page reclamation is a separate, higher-risk opt-in. Trust is exact
@@ -513,6 +528,7 @@ function readWindowCloseSetting() {
       };
     const raw = fs.readFileSync(p, "utf8");
     const data = JSON.parse(raw);
+    const memorySaver = resolveCobrowserMemorySaverPreference(data);
     return {
       destroyWindowOnClose: typeof data.destroyWindowOnClose === "boolean" ? data.destroyWindowOnClose : true,
       showModelPriceInDropdown: data.showModelPriceInDropdown !== false,
@@ -526,13 +542,8 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsWidth: normalizeDevtoolsSize(data.cobrowserDevtoolsWidth, DEVTOOLS_WIDTH_DEFAULT),
       cobrowserDevtoolsHeight: normalizeDevtoolsSize(data.cobrowserDevtoolsHeight, DEVTOOLS_HEIGHT_DEFAULT),
       cobrowserDevtoolsEnhanced: normalizeDevtoolsEnhanced(data.cobrowserDevtoolsEnhanced),
-      // The first implementation could persist its unsafe medium default when
-      // any unrelated setting was written. Only a choice made after the safety
-      // migration marker exists may re-enable automatic reclamation.
-      cobrowserMemorySaverMode: data.cobrowserMemorySaverExplicit === true
-        ? normalizeCobrowserMemorySaverMode(data.cobrowserMemorySaverMode)
-        : COBROWSER_MEMORY_SAVER_DEFAULT,
-      cobrowserMemorySaverExplicit: data.cobrowserMemorySaverExplicit === true,
+      cobrowserMemorySaverMode: memorySaver.mode,
+      cobrowserMemorySaverExplicit: memorySaver.explicit,
       cobrowserMemorySaverTrustedOrigins: normalizeMemorySaverTrustedOrigins(data.cobrowserMemorySaverTrustedOrigins),
       cobrowserDeviceSkin: normalizeDeviceSkin(data.cobrowserDeviceSkin),
       cobrowserProxy: normalizeCobrowserProxy(data.cobrowserProxy),
@@ -603,6 +614,7 @@ module.exports = {
   COBROWSER_MEMORY_SAVER_MODES,
   COBROWSER_MEMORY_SAVER_DEFAULT,
   normalizeCobrowserMemorySaverMode,
+  resolveCobrowserMemorySaverPreference,
   normalizeMemorySaverTrustedOrigin,
   normalizeMemorySaverTrustedOrigins,
   COBROWSER_ZOOM_MIN,
