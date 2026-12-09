@@ -3972,6 +3972,7 @@ button.context-ring-extreme-btn--disabled {
 }
 .conversation-tab-hover-encryption {
   flex: none;
+  transform: translateY(-1px);
 }
 .conversation-tab-hover-meta {
   display: flex;
