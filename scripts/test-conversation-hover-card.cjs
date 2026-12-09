@@ -92,6 +92,7 @@ app.whenReady().then(async () => {
           statusColor: status && getComputedStyle(status).color,
           color: icon && getComputedStyle(icon).stroke,
           cardColor: getComputedStyle(card).color,
+          metaColor: getComputedStyle(card.querySelector('.conversation-tab-hover-meta')).color,
           label: card.getAttribute('aria-label').split('，')[1],
         };
       })()\`);
@@ -107,7 +108,8 @@ app.whenReady().then(async () => {
         assert.equal(metrics.statusText, state.encrypted ? '已加密' : '未加密');
         assert.equal(metrics.statusHeight, 12);
         assert.equal(metrics.color, metrics.statusColor);
-        assert.equal(metrics.color, metrics.cardColor);
+        assert.equal(metrics.color, metrics.metaColor);
+        assert.notEqual(metrics.color, metrics.cardColor);
         await new Promise(resolve => setTimeout(resolve, 100));
         fs.writeFileSync(${JSON.stringify(out)} + '/' + theme + '-' + name + '.png', (await win.webContents.capturePage()).toPNG());
       } else {

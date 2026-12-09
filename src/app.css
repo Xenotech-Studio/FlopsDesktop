@@ -3972,6 +3972,7 @@ button.context-ring-extreme-btn--disabled {
 }
 .conversation-tab-hover-encryption {
   flex: none;
+  color: var(--color-text-muted, #737373);
   display: inline-flex;
   align-items: center;
   gap: 3px;

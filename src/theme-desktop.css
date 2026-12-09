@@ -426,6 +426,7 @@ html[data-theme="dark"] .conversation-tab-hover-card {
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
 }
 
+html[data-theme="dark"] .conversation-tab-hover-encryption,
 html[data-theme="dark"] .conversation-tab-hover-meta,
 html[data-theme="dark"] .conversation-tab-hover-task-meta,
 html[data-theme="dark"] .conversation-tab-hover-tasks-heading {
