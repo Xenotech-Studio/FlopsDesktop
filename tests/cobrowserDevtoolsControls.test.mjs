@@ -27,7 +27,7 @@ test('ordinary DevTools keeps the standard Electron connection and exposes app-o
   assert.match(browserView, /side === "undocked" \|\| side === "undock"/);
   assert.doesNotMatch(browserView, /__flops-devtools-dock-menu/);
   assert.match(browserView, /wireDevToolsDockBridge\(win, view\);/);
-  assert.match(browserView, /wc\.getURL\(\)\.includes\("ws="\)/);
+  assert.doesNotMatch(browserView, /DevToolsActivePort|loadEnhancedDevTools|remote-debugging/);
 });
 
 test('DevTools control IPC is local-main-frame only and targets the visible conversation tab', () => {
@@ -42,9 +42,7 @@ test('DevTools control IPC is local-main-frame only and targets the visible conv
   assert.doesNotMatch(block, /remote-debugging-port|loadEnhancedDevTools/);
 });
 
-test('settings explain that enhanced mode is optional and carries the local CDP risk', () => {
-  assert.match(settingsModal, /普通模式已可完整使用 F12/);
-  assert.match(settingsModal, /开发者工具自身的 ⋮ 菜单可直接选择左\/右\/下停靠或独立窗口/);
-  assert.match(settingsModal, /不增加调试面板功能/);
-  assert.match(settingsModal, /本机上以你的身份运行的其它程序可以连上这个端口/);
+test('enhanced DevTools setting and bridge APIs are removed', () => {
+  assert.doesNotMatch(settingsModal, /开发者工具增强模式|CobrowserDevtoolsEnhanced|远程调试/);
+  assert.doesNotMatch(preload, /CobrowserDevtoolsEnhanced/);
 });

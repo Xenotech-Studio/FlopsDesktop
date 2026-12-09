@@ -299,7 +299,6 @@ for line in sys.stdin:
     'core:settings:getCobrowserZoom': 1,
     'core:settings:getCobrowserWebApiGrants': [],
     'core:settings:getCobrowserTrustedInsecureOrigins': [],
-    'core:settings:getCobrowserDevtoolsEnhanced': false,
     'core:ports:control': { ok: true, result: { exports: [], imports: [] } },
   })) ipcMain.handle(channel, () => value);
 

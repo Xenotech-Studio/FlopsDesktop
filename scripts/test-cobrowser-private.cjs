@@ -27,10 +27,6 @@ test('popup remains in its conversation partition', async () => {
   assert.equal(popup.action, 'allow'); popup.createWindow({});
   assert.equal(f.pages[1].options.webPreferences.session, f.sessions[0]);
 });
-test('enhanced mode warns without disabling private browsing', async () => {
-  const f = fixture({ enhanced: true }); await f.call('bind'); await f.call('new');
-  assert(f.state().enhanced); assert.equal(f.state().tabs.length, 1);
-});
 test('host close disposes every associated conversation, idempotently', async () => {
   const f = fixture(); await f.call('bind'); await f.call('new');
   await f.call('bind', { conversationId: 'b', owner: 'b' }); await f.call('new', { conversationId: 'b', owner: 'b' });

@@ -30,7 +30,7 @@ app.whenReady().then(async () => {
   const command = (name, args = {}) => browser.execCommand(name, args, { origin: 'user', conversationId: 'proxy-menu-probe' });
   const shell = new BrowserWindow({ show: false, width: 1000, height: 750, webPreferences: { sandbox: true, preload: path.resolve(__dirname, '../bridge/preload.js') } });
   ipcMain.on('localSettings:hydrate', event => { event.returnValue = {}; }); ipcMain.handle('app:getVersion', () => 'probe');
-  for (const [name, value] of [['getCobrowserZoom', 1], ['getCobrowserWebApiGrants', []], ['getCobrowserTrustedInsecureOrigins', []], ['getCobrowserDevtoolsEnhanced', false]]) ipcMain.handle(`core:settings:${name}`, () => value);
+  for (const [name, value] of [['getCobrowserZoom', 1], ['getCobrowserWebApiGrants', []], ['getCobrowserTrustedInsecureOrigins', []]]) ipcMain.handle(`core:settings:${name}`, () => value);
   browser.configure({ getMainWindow: () => shell, appRoot }); browser.registerIpcHandlers(ipcMain);
   await shell.loadURL('about:blank'); shell.showInactive();
   await command('env.identify', { executorId: 'proxy-probe', serverBaseUrl: `http://127.0.0.1:${port}`, accessToken: 'isolated' });

@@ -20,7 +20,6 @@ ipcMain.handle('app:getVersion', () => 'bookmark-ui-probe');
 ipcMain.handle('core:settings:getCobrowserZoom', () => 1);
 ipcMain.handle('core:settings:getCobrowserWebApiGrants', () => []);
 ipcMain.handle('core:settings:getCobrowserTrustedInsecureOrigins', () => []);
-ipcMain.handle('core:settings:getCobrowserDevtoolsEnhanced', () => false);
 app.on('window-all-closed', () => {});
 setTimeout(() => { console.error('FAIL timeout'); app.exit(2); }, 240000).unref();
 async function click(wc, selector) {

@@ -300,7 +300,6 @@ async function runCoordinator() {
       ["getCobrowserZoom", 1],
       ["getCobrowserWebApiGrants", []],
       ["getCobrowserTrustedInsecureOrigins", []],
-      ["getCobrowserDevtoolsEnhanced", false],
     ]) {
       ipcMain.handle(`core:settings:${name}`, () => value);
     }

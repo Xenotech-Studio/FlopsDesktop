@@ -99,7 +99,7 @@ html[data-theme="dark"] .cobrowser-settings-close:hover {
   font-weight: 600;
   color: var(--color-text-strong, #171717);
 }
-/* 布尔开关行（开发者工具增强模式）。本节只有一个勾选框，不需要草稿态与保存按钮，
+/* 布尔开关行。本节只有一个勾选框，不需要草稿态与保存按钮，
    所以样式也只要一行可点的标签。 */
 .cobrowser-settings-check {
   display: flex;

@@ -311,9 +311,6 @@ contextBridge.exposeInMainWorld("flopsCore", {
   setCobrowserMemorySaver: (payload) => ipcRenderer.invoke("core:settings:setCobrowserMemorySaver", payload),
   /** 内建浏览器「安全上下文白名单」（http origin 数组）。
    *  返回 { origins（存盘的）, applied（本次启动生效的）, needsRestart }——这个开关是启动参数，改完要重启。 */
-  // 开发者工具增强模式（本机 CDP 调试端口；默认关，改了要重启）。
-  getCobrowserDevtoolsEnhanced: () => ipcRenderer.invoke("core:settings:getCobrowserDevtoolsEnhanced"),
-  setCobrowserDevtoolsEnhanced: (payload) => ipcRenderer.invoke("core:settings:setCobrowserDevtoolsEnhanced", payload),
   getCobrowserTrustedInsecureOrigins: () => ipcRenderer.invoke("core:settings:getCobrowserTrustedInsecureOrigins"),
   /** 网页调用外壳 API（window.flops.showDocument）的永久授权表：[{ origin, scopes, at }]。
    *  grant({origin, scope}) 追加一条（scope = "showDocument" | "*"），revoke({origin}) 撤销整个 origin。 */

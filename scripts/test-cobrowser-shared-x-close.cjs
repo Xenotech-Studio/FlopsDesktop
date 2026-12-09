@@ -267,7 +267,6 @@ if (!process.env.PROBE_XCLOSE_CLIENT) {
     'core:settings:getCobrowserZoom': 1,
     'core:settings:getCobrowserWebApiGrants': [],
     'core:settings:getCobrowserTrustedInsecureOrigins': [],
-    'core:settings:getCobrowserDevtoolsEnhanced': false,
   })) ipcMain.handle(channel, () => value);
   app.on('window-all-closed', () => {});
   setTimeout(() => app.exit(2), 120000).unref();

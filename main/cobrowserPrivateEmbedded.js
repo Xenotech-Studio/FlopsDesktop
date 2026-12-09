@@ -10,7 +10,7 @@ const { navigationAddress } = require('./cobrowserNavigationProjection');
 // Local presentation only. NEVER register these views in browserView windows/convs,
 // metadata, history, icons, relay, capture or CDP helpers. This is an application
 // boundary, NOT an OS sandbox against arbitrary same-user commands / global CDP.
-function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy, presentationChanged, externalAppRequests, dialogRuntimeVersion = process.versions.electron }) {
+function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentationChanged, externalAppRequests, dialogRuntimeVersion = process.versions.electron }) {
   const { WebContentsView, session, ipcMain, dialog } = electron;
   const groups = new Map(), surfaces = new Map(), queues = new Map(), observed = new WeakSet();
   let revision = 0;
@@ -22,7 +22,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
   const trusted = e => validHost(getHost()) && e.sender === getHost().webContents && e.senderFrame === e.sender.mainFrame;
   function snapshot(cid) {
     const g = groups.get(cid);
-    return { conversationId: cid, revision, selected: !!g?.selected, enhanced: enhanced(), error: g?.error || '',
+    return { conversationId: cid, revision, selected: !!g?.selected, error: g?.error || '',
       active: g?.active || null, tabs: g ? [...g.tabs.values()].map(t => ({ id: t.id, title: t.title,
         url: navigationAddress(t.navigation?.snapshot(), t.url),
         navigation: t.navigation?.snapshot() || null, pendingDialog: t.dialogs?.pending || null,

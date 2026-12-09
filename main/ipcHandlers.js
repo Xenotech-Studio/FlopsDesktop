@@ -282,19 +282,6 @@ function registerIpcHandlers(opts) {
     settings.writeWindowCloseSetting({ cobrowserWebApiGrants: grants });
     return { grants };
   });
-  // 开发者工具增强模式（本机 CDP 调试端口）。与白名单同款三元组：存盘值 / 本次启动生效值 /
-  // 要不要重启 —— 命令行开关没有热切的可能，必须让用户看得见这个差。
-  ipcMain.handle("core:settings:getCobrowserDevtoolsEnhanced", () => {
-    const enabled = settings.readWindowCloseSetting().cobrowserDevtoolsEnhanced === true;
-    const applied = settings.getAppliedDevtoolsEnhanced();
-    return { enabled, applied, needsRestart: enabled !== applied };
-  });
-  ipcMain.handle("core:settings:setCobrowserDevtoolsEnhanced", (_event, payload) => {
-    const enabled = !!(payload && payload.enabled);
-    settings.writeWindowCloseSetting({ cobrowserDevtoolsEnhanced: enabled });
-    const applied = settings.getAppliedDevtoolsEnhanced();
-    return { enabled, applied, needsRestart: enabled !== applied };
-  });
   ipcMain.handle("core:settings:getShowModelPriceInDropdown", () => {
     const s = settings.readWindowCloseSetting();
     return { showModelPriceInDropdown: s.showModelPriceInDropdown !== false };

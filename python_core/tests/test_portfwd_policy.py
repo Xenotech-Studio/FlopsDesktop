@@ -84,18 +84,11 @@ def test_internal_ports_blocked(child_http: int):
     assert exc.value.code == "forbidden_port"
 
 
-def test_core_internal_ports_include_core_and_devtools(tmp_path, monkeypatch):
-    monkeypatch.setenv("APPDATA", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    monkeypatch.setattr(policy.Path, "home", staticmethod(lambda: tmp_path))
-    (tmp_path / "FlopsDesktop").mkdir()
-    (tmp_path / "FlopsDesktop" / "DevToolsActivePort").write_text("45678\n/devtools/browser/x\n")
-    (tmp_path / "Library" / "Application Support" / "FlopsDesktop").mkdir(parents=True)
-    (tmp_path / "Library" / "Application Support" / "FlopsDesktop" / "DevToolsActivePort").write_text("45678\n")
+def test_core_internal_ports_include_core_and_browser_bridge(monkeypatch):
     monkeypatch.setenv("FLOPS_BROWSER_BRIDGE_URL", "http://127.0.0.1:53017")
     monkeypatch.setenv("FLOPS_BROWSER_BRIDGE_TOKEN", "x" * 64)
     ports = policy.core_internal_ports(18300)
-    assert {18300, 45678, 53017} <= ports
+    assert ports == {18300, 53017}
 
 
 def test_not_listening_rejected():

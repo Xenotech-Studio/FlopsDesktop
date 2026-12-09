@@ -53,6 +53,7 @@ const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installPageNavigationRelay, installFrameNavigation, NAVIGATION_BINDING } = require('./pageNavigationRelay');
 const { installMemorySaverSignals, MEMORY_SIGNAL_BINDING } = require('./cobrowserMemorySignals');
 const { createMemoryLiveClock } = require('./cobrowserMemoryLiveClock');
+const { attachConsoleLog, queryConsoleLog } = require('./cobrowserConsoleLog');
 const { MemoryReleaseCoordinator, closeWebContentsSafely } = require('./cobrowserMemoryRelease');
 const { installMacWorkspaceKeyRelay } = require('./macWorkspaceKeyRelay');
 const {
@@ -2249,71 +2250,9 @@ function setWindowDevToolsDock(win, dock) {
   return true;
 }
 
-// ── 增强模式：devtools 走 CDP WebSocket 直连，于是 URL 归我们拼（can_dock=true）────────────
-//
-// 默认那条路（setDevToolsWebContents + openDevTools）用的是 Electron 的**进程内桥**，桥绑在
-// Electron 自己发起的那次导航上，而它拼的 URL 里 can_dock 恒为空 —— 想改 URL 就得重新导航，
-// 一导航桥就断（实测：Elements 树整棵空，UI 在、数据全无）。这是个死循环。
-//
-// 增强模式换一条连线：devtools 前端本来就支持 `?ws=`（远程调试的标准用法），连接由**前端自己
-// 发起**，与 Electron 装不装桥无关。于是 URL 随我们拼、can_dock=true 从第一帧就在、不需要重载。
-// 前提是启动时开了本机 CDP 端口（见 main.js 那段与设置项 cobrowserDevtoolsEnhanced）。
-//
-// 实测（Electron 38 / Chromium 140，随机端口 + remote-allow-origins=devtools://devtools）：
-//   Elements 树 = 被调试页面的真实 DOM ✓   Dock side 五项齐全 ✓   labels 71（空壳只有 45）
-let devtoolsPortCache = 0;
-/** Chromium 用 --remote-debugging-port=0 挑的那个随机端口，写在 userData/DevToolsActivePort
- *  第一行。**现读不缓存失败结果**：文件是启动早期写的，首次读可能赶在写之前。 */
-function readDevToolsPort() {
-  if (devtoolsPortCache > 0) return devtoolsPortCache;
-  try {
-    const p = path.join(app.getPath("userData"), "DevToolsActivePort");
-    const n = Number(String(fs.readFileSync(p, "utf8")).split("\n")[0].trim());
-    if (Number.isFinite(n) && n > 0) devtoolsPortCache = n;
-  } catch (_e) {}
-  return devtoolsPortCache;
-}
-
-function devtoolsEnhancedActive() {
-  try {
-    return settings.getAppliedDevtoolsEnhanced() === true && readDevToolsPort() > 0;
-  } catch (_e) {
-    return false;
-  }
-}
-
-/** 拿这个网页在 CDP 里的 targetId（拼 ws://…/devtools/page/<id> 用）。
- *  走已有的 debugger 会话问 Target.getTargetInfo —— 精确到"就是这个 webContents"，
- *  比按 URL 去 /json/list 里猜稳（同一 URL 开两个标签时那种猜法会张冠李戴）。 */
-async function resolvePageTargetId(win) {
-  try {
-    if (!ensureDebugger(win)) return "";
-    const info = await cdp(win, "Target.getTargetInfo");
-    const id = info && info.targetInfo && info.targetInfo.targetId;
-    return id ? String(id) : "";
-  } catch (_e) {
-    return "";
-  }
-}
-
-/** 增强模式下把 devtools 前端加载进我们自己的 view。成功返回 true。
- *  **不碰 setDevToolsWebContents / openDevTools** —— 那是进程内桥那条路的东西，这里纯 loadURL。 */
-async function loadEnhancedDevTools(win, view) {
-  const port = readDevToolsPort();
-  if (!port) return false;
-  const targetId = await resolvePageTargetId(win);
-  if (!targetId) return false;
-  const wsParam = `127.0.0.1:${port}/devtools/page/${targetId}`;
-  const url = `devtools://devtools/bundled/devtools_app.html?can_dock=true&ws=${encodeURIComponent(wsParam)}`;
-  const wc = view && view.webContents;
-  if (!wc || wc.isDestroyed()) return false;
-  await wc.loadURL(url);
-  return true;
-}
-
 // ── devtools 自带 Dock side / Close 的意图回传 ────────────────────────────────
 //
-// 增强模式下前端真的长出了那组按钮，但**切换动作它自己做不到** —— dock 是宿主的事，它只能
+// Chromium 前端若长出原生按钮，**切换动作它自己做不到** —— dock 是宿主的事，它只能
 // "请求"。实测它的请求方式有两条，都接住（换边未必重新调 setIsDocked，所以 currentDockState
 // 那条才是主判据）：
 //   · InspectorFrontendHost.setIsDocked([bool, null])
@@ -2529,7 +2468,7 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
         window.__flopsAgentPromoHidden = true;
       }
 
-      // 增强模式已经有 Chromium 原生 Dock side，绝不重复插入；只做推广项隐藏和真实态高亮。
+      // 若 Chromium 未来恢复原生 Dock side，绝不重复插入；只做推广项隐藏和真实态高亮。
       if (dockButtons(menu).length >= 4) {
         window.__flopsMenuDockRow = null;
         window.__flopsMenuRoot = menu;
@@ -2774,21 +2713,6 @@ function wireDevToolsDockBridge(win, view) {
   // 新文档上补一次「真实形态」，否则那四颗图标的高亮要等到下一次换边才对得上。
   syncDevToolsDockState(win);
   syncDevToolsDeviceState(win);
-  // 一次性修复：历史版本把停靠态写进了持久化，前端会照着它进停靠布局、给网页留白。
-  // 改回 undocked 并重载一次 —— ws 连接写在 URL 里，重载后前端自己重连（实测安全）。
-  if (devtoolsEnhancedActive() && !view._flopsDockRepaired) {
-    view._flopsDockRepaired = true;
-    void wc
-      .executeJavaScript(
-        `(() => { try { const v = localStorage.getItem("currentDockState");
-          if (v && String(JSON.parse(v)) !== "undocked") { localStorage.setItem("currentDockState", JSON.stringify("undocked")); return true; }
-        } catch (e) {} return false; })()`,
-      )
-      .then((needsReload) => {
-        if (needsReload && !wc.isDestroyed()) wc.reload();
-      })
-      .catch(() => {});
-  }
   if (view._flopsDockBridged) return;
   view._flopsDockBridged = true;
   wc.on("console-message", (...args) => {
@@ -2926,38 +2850,13 @@ function openWindowDevTools(win) {
     mainWin.contentView.addChildView(view);
     // 先摆到屏外：bounds 由随后的 applyBounds 统一给（单一出口，这里不自作主张）。
     view.setBounds({ x: HIDDEN_ORIGIN.x, y: HIDDEN_ORIGIN.y, width: DEVTOOLS_DEFAULT_WIDTH, height: 480 });
-    if (devtoolsEnhancedActive()) {
-      // 增强模式：自己拼 URL、自己加载（异步：要先问出 targetId）。失败就地回落进程内桥那条路，
-      // 用户至少还有一个能用的 devtools。
-      const target = view;
-      void loadEnhancedDevTools(win, target)
-        .then((ok) => {
-          if (ok) {
-            wireDevToolsDockBridge(win, target);
-            return;
-          }
-          throw new Error("enhanced devtools unavailable");
-        })
-        .catch((e) => {
-          try {
-            console.warn("[cobrowser] devtools 增强模式不可用，回落进程内桥：", (e && e.message) || e);
-          } catch (_e2) {}
-          try {
-            if (win._devtoolsView === target && !wc.isDestroyed()) {
-              wc.setDevToolsWebContents(target.webContents);
-              wc.openDevTools({ mode: "detach" });
-            }
-          } catch (_e2) {}
-        });
-    } else {
-      wc.setDevToolsWebContents(view.webContents);
-      // 宿主已被换成我们的 view，这句只是"打开"；mode 在这条路上不起作用，给 detach 是为了
-      // 不让 Electron 再去动主窗口的布局。
-      wc.openDevTools({ mode: "detach" });
-      // Electron 的普通进程内桥不会给 URL 加 can_dock，Chromium 因而不画原生宿主控件；
-      // 注入同顶栏的应用宿主控件，不改 URL、不重载前端，调试连接保持为标准 Electron 路径。
-      wireDevToolsDockBridge(win, view);
-    }
+    wc.setDevToolsWebContents(view.webContents);
+    // 宿主已被换成我们的 view，这句只是"打开"；mode 在这条路上不起作用，给 detach 是为了
+    // 不让 Electron 再去动主窗口的布局。
+    wc.openDevTools({ mode: "detach" });
+    // 普通进程内桥不会给 URL 加 can_dock，Chromium 因而不画原生宿主控件；注入同顶栏的
+    // 应用宿主控件，不改 URL、不重载前端，调试连接保持为标准 Electron 路径。
+    wireDevToolsDockBridge(win, view);
     win._devtoolsView = view;
     // 形态与尺寸沿用上次的选择（落盘在 settings，全局一份 —— 见 settings.js 那段注释）。
     const prefs = readDevtoolsPrefs();
@@ -5766,6 +5665,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     _devtoolsDetached: false,
   };
   const wc = view.webContents;
+  // Starts at ordinary window-session creation, before the requested page is
+  // bootstrapped. Private views are created by a separate module and never pass here.
+  attachConsoleLog(win);
   const externalApps = installExternalAppNavigation(wc, { getHost: getMainWindow,
     getNavigation: () => win.navigation,
     getPresentation: () => { const conv = presentingConvForWindow(win.id);
@@ -9738,7 +9640,7 @@ async function runCommand(command, a, gkey, ctx) {
   if (isAgent) conv.lastAgentAt = nowMs();
   // Ordinary-only lookup, no private registry. Never operate on the stale
   // previous document underneath an error surface.
-  if (['read','query','click','hover','type','press_key','scroll','wait.change',
+  if (['read','console','query','click','hover','type','press_key','scroll','wait.change',
     'input.click','input.move','input.scroll','input.key','input.type'].includes(command)) {
     const explicit = a.window_id || a.windowId;
     const target = explicit ? (ctx.targetWin?.id === normalizeObjectId(explicit) ? ctx.targetWin : null)
@@ -10594,6 +10496,20 @@ async function runCommand(command, a, gkey, ctx) {
       }
       encodeSnapshotRefs(gen, snap); // elements[].ref → "g<gen>:<n>"
       return { ok: true, id: win.id, window_id: globalWindowId(win.id), ...snap };
+    }
+    case "console": {
+      // Host-side event buffer only: no executeJavaScript/CDP command is used.
+      // resolveWindow enforces the same owner/shared-with conversation boundary as read.
+      const resolved = await resolveWindow(gkey, a.window_id, { origin: ctx.origin });
+      if (resolved.error) return { ok: false, error: resolved.error };
+      const win = resolved.win;
+      if (isAgent) win.lastAgentAt = nowMs();
+      return {
+        id: win.id,
+        window_id: globalWindowId(win.id),
+        url: publicPageUrl(win.view.webContents.getURL()),
+        ...queryConsoleLog(win, a),
+      };
     }
     // ── 网页 showDocument 请求的两条查看端命令（人的手势，本机 / 远端都经中继到达）──────────
     // 在**本机**解析一条路径：realpath + stat + 与给定根列表（同为本机路径）做 realpath 后的包含判定。
@@ -11633,7 +11549,6 @@ function registerIpcHandlers(ipcMain) {
   });
   embeddedPrivateBrowser = require('./cobrowserPrivateEmbedded').createEmbeddedPrivateBrowser({
     electron: require('electron'), getHost: getMainWindow,
-    enhanced: () => settings.getAppliedDevtoolsEnhanced() === true || app.commandLine.hasSwitch('remote-debugging-port') || app.commandLine.hasSwitch('remote-debugging-pipe'),
     applyProxy: ses => cobrowserProxy.applyToTemporarySession(ses),
     presentationChanged: () => { if (embeddedPrivateBrowser?.blocksOrdinary()) hideChromeView('private-presentation'); applyBounds(); },
   });

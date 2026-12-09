@@ -219,15 +219,6 @@ export default function CobrowserSettingsModal({
   const dirty = !sameList(parsed.ok, saved);
   const needsRestart = loaded && sameList(parsed.ok, saved) && !sameList(saved, applied);
 
-  // ── 开发者工具增强模式（本机 CDP 调试端口）──────────────────────────────────
-  // 与白名单同构：存盘值 / 本次启动生效值 / 要不要重启。开关是即时保存的（没有草稿态），
-  // 因为它就一个布尔值，"保存"按钮反而多余。
-  const devtoolsSupported = !!coreApi && typeof coreApi.getCobrowserDevtoolsEnhanced === "function";
-  const [devtoolsDraft, setDevtoolsDraft] = useState(false);
-  const [devtoolsApplied, setDevtoolsApplied] = useState(false);
-  const [devtoolsBusy, setDevtoolsBusy] = useState(false);
-  const devtoolsNeedsRestart = devtoolsDraft !== devtoolsApplied;
-
   const memorySaverSupported = !!coreApi && typeof coreApi.getCobrowserMemorySaver === "function";
   const [memorySaver, setMemorySaver] = useState({
     mode: "off", timeoutMs: 0, releasedCount: 0, liveSessions: 0,
@@ -275,40 +266,6 @@ export default function CobrowserSettingsModal({
       ? [...new Set([...existing, normalized])]
       : existing.filter((item) => item !== normalized);
     void updateMemorySaver({ trustedOrigins });
-  };
-
-  useEffect(() => {
-    if (!devtoolsSupported) return undefined;
-    let alive = true;
-    void (async () => {
-      try {
-        const res = await coreApi.getCobrowserDevtoolsEnhanced();
-        if (!alive || !res) return;
-        setDevtoolsDraft(res.enabled === true);
-        setDevtoolsApplied(res.applied === true);
-      } catch {
-        /* 读不到就按未开启显示 */
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [coreApi, devtoolsSupported]);
-
-  const onToggleDevtools = async (next) => {
-    setDevtoolsDraft(next); // 乐观：勾选框要跟手
-    setDevtoolsBusy(true);
-    try {
-      const res = await coreApi.setCobrowserDevtoolsEnhanced({ enabled: next });
-      if (res) {
-        setDevtoolsDraft(res.enabled === true);
-        setDevtoolsApplied(res.applied === true);
-      }
-    } catch {
-      setDevtoolsDraft(!next); // 写失败就弹回去，别显示成已开
-    } finally {
-      setDevtoolsBusy(false);
-    }
   };
 
   const onSave = async () => {
@@ -585,42 +542,6 @@ export default function CobrowserSettingsModal({
           </section>
           ) : null}
 
-          {/* 开发者工具增强模式：本机 CDP 调试端口。与白名单同款「存盘值 / 本次生效值 / 要不要重启」三元组。 */}
-          {page === "devtools" ? (
-          <section className="cobrowser-settings-section">
-            <h3 className="cobrowser-settings-section-title">开发者工具增强模式</h3>
-            <p className="cobrowser-settings-desc">
-              <strong>普通模式已可完整使用 F12</strong>：Elements、Console、Network 等面板走 Electron 标准连接，
-              开发者工具自身的 ⋮ 菜单可直接选择左/右/下停靠或独立窗口，顶栏可关闭；浏览器地址栏的 ⋮ 菜单保留备用入口，尺寸可拖动分界线调整。
-              开启本实验选项只是改用 Chrome 自带的 Dock 外壳，不增加调试面板功能。
-            </p>
-            {devtoolsSupported ? (
-              <>
-                <label className="cobrowser-settings-check">
-                  <input
-                    type="checkbox"
-                    checked={devtoolsDraft}
-                    disabled={devtoolsBusy}
-                    onChange={(e) => void onToggleDevtools(e.target.checked)}
-                  />
-                  <span>启用开发者工具增强模式</span>
-                </label>
-                {devtoolsNeedsRestart ? (
-                  <p className="cobrowser-settings-hint cobrowser-settings-restart">已保存，重启 Flops 后生效。</p>
-                ) : null}
-                <p className="cobrowser-settings-hint cobrowser-settings-warn">
-                  <strong>风险须知</strong>：它的实现方式是在启动时打开一个<strong>仅监听本机</strong>的调试端口
-                  （端口号由系统随机分配）。网页那一侧已经堵死——只放行开发者工具自己的来源，你浏览的任何网站都连不上它。
-                  但<strong>本机上以你的身份运行的其它程序可以连上这个端口，从而完全控制内建浏览器</strong>：读取
-                  cookie 与登录态、执行任意脚本、截屏。如果这台机器上可能跑着来路不明的程序，就别开它——
-                  日常调试请保持关闭，使用开发者工具 ⋮ 菜单里的停靠控件和顶栏关闭键。
-                </p>
-              </>
-            ) : (
-              <p className="cobrowser-settings-hint">当前环境不支持修改该设置（需在 FlopsDesktop 应用内运行）。</p>
-            )}
-          </section>
-          ) : null}
           </div>
         </div>
   );

@@ -989,7 +989,7 @@ export default function CobrowserChromeRoot() {
   }
 
   // menu 模式：标准 Electron DevTools 负责面板与页面连接，这里只提供应用自己的
-  // 停靠/独立窗口外壳。因此普通模式不需要开进程级 remote-debugging-port。
+  // 停靠/独立窗口外壳；调试连接始终使用 Electron 进程内桥。
   return (
     <>
       {styleTag}

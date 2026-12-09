@@ -3,7 +3,7 @@
 准入（``check_exportable``，导出时；拨号后另核对实际连上的进程）：
   1. 1024–65535：特权端口不是开发服务。
   2. 不是远程管理 / 调试的知名端口（RDP、WinRM、VNC、Chromium/Node 调试、OAuth 回调）。
-  3. 不是 Core 自己的内部端口：Core API、浏览器桥、CDP（DevToolsActivePort）、本 Core 的导入监听；
+  3. 不是 Core 自己的内部端口：Core API、浏览器桥、本 Core 的导入监听；
      Windows 上监听者 PID 就是 Core 自己也一律拒。
   4. 有监听，且所有监听者都属于当前 OS 用户。
   5. 不是调试协议端点（``/json/version`` 自报 Protocol-Version / webSocketDebuggerUrl）。
@@ -15,8 +15,7 @@ import json
 import os
 import socket
 import sys
-from pathlib import Path
-from typing import Iterable, Optional, Set
+from typing import Optional, Set
 from urllib.parse import urlparse
 
 from . import owner
@@ -34,19 +33,6 @@ class PortPolicyError(Exception):
         self.message = message
 
 
-def _devtools_port_files() -> Iterable[Path]:
-    """Electron userData/DevToolsActivePort（main.js 开了 remote-debugging-port=0 时 Chromium 写入）。"""
-    home = Path.home()
-    if sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
-    elif sys.platform == "darwin":
-        base = home / "Library" / "Application Support"
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
-    for name in ("FlopsDesktop", "flops-desktop", "Electron"):
-        yield base / name / "DevToolsActivePort"
-
-
 def core_internal_ports(core_port: int) -> Set[int]:
     ports: Set[int] = {core_port}
     try:
@@ -57,13 +43,6 @@ def core_internal_ports(core_port: int) -> Set[int]:
             ports.add(int(bridge.port))
     except Exception:
         pass
-    for path in _devtools_port_files():
-        try:
-            first = path.read_text(encoding="utf-8").splitlines()[0].strip()
-            if first.isdigit():
-                ports.add(int(first))
-        except (OSError, IndexError):
-            continue
     return ports
 
 

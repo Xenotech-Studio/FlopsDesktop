@@ -56,7 +56,7 @@ ipcMain.handle('core:ports:control', (_event, payload) => {
 });
 for (const [channel, value] of Object.entries({ 'app:getVersion': 'probe', 'core:settings:getCobrowserZoom': 1,
   'core:settings:getCobrowserWebApiGrants': [], 'core:settings:getCobrowserTrustedInsecureOrigins': [],
-  'core:settings:getCobrowserDevtoolsEnhanced': false })) ipcMain.handle(channel, () => value);
+})) ipcMain.handle(channel, () => value);
 app.on('window-all-closed', () => {});
 setTimeout(() => app.exit(2), process.env.PROBE_REAL_SITES || process.env.PROBE_V2_CLIENT ? 240000 : 120000).unref();
 let shell, server, base, serial = 0;

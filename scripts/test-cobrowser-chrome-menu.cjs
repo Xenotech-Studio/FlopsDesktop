@@ -32,7 +32,6 @@ ipcMain.handle('app:getVersion', () => 'chrome-menu-probe');
 ipcMain.handle('core:settings:getCobrowserZoom', () => ({ zoom: 1 }));
 ipcMain.handle('core:settings:getCobrowserWebApiGrants', () => ({ grants: [] }));
 ipcMain.handle('core:settings:getCobrowserTrustedInsecureOrigins', () => ({ origins: [], applied: [] }));
-ipcMain.handle('core:settings:getCobrowserDevtoolsEnhanced', () => ({ enabled: false, applied: false }));
 
 app.on('window-all-closed', () => {});
 setTimeout(() => { console.error('FAIL timeout'); app.exit(2); }, 60000).unref();

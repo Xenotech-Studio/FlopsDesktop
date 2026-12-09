@@ -1442,6 +1442,9 @@ class RuntimeService:
             # Separate from executor.browser: older Desktop builds can use the
             # classic bridge but must never be chosen for shared-tab v2.
             caps.append("executor.browser.shared_tabs.v2")
+            # Host-side, bounded, read-only page console buffer. Keep a separate
+            # capability so servers never route the tool to older Desktop builds.
+            caps.append("executor.browser.console.v1")
             # 「等待画面变化」（local_browser_wait_change / _cancel）单列一位，**不复用
             # executor.browser**：老桌面端一样上报 executor.browser，但 browserView 的
             # runCommand 里没有 wait.change / wait.cancel 分支，core 也没有
@@ -9568,6 +9571,17 @@ class RuntimeService:
             return call_browser(
                 "read",
                 {"max_chars": a.get("max_chars"), "max_elements": a.get("max_elements"), "window_id": a.get("window_id")},
+                conversation_id=cid,
+            )
+        if tool_name == "local_browser_console":
+            return call_browser(
+                "console",
+                {
+                    "window_id": a.get("window_id"),
+                    "levels": a.get("levels"),
+                    "since_seq": a.get("since_seq"),
+                    "limit": a.get("limit"),
+                },
                 conversation_id=cid,
             )
         if tool_name == "local_browser_click":
