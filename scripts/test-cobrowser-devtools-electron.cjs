@@ -2,6 +2,7 @@
 // Electron 45 regression probe for ordinary/enhanced CoBrowser DevTools.
 // Always run with: electron this-file --user-data-dir=/tmp/flops-probe-<unique> [--enhanced]
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
@@ -90,14 +91,66 @@ app.whenReady().then(async () => {
   assert.deepEqual({ ok: result.ok, open: result.open, dock: result.dock }, { ok: true, open: true, dock: 'right' });
   await until(() => devtoolsContents().length === 1, 12000, 'first DevTools frontend');
   const firstDevtoolsId = devtoolsContents()[0].id;
+  const firstDevtools = devtoolsContents()[0];
   const enhancedFrontendConnected = devtoolsContents()[0].getURL().includes('ws=');
+
+  // This is a rendered-frontend acceptance check, not just a model/static assertion: both host
+  // controls must occupy visible pixels in the real Electron 45 DevTools toolbar.
+  const toolbarControls = await until(() => firstDevtools.executeJavaScript(`(() => {
+    const visit = root => {
+      if (!root) return null;
+      const direct = root.querySelector?.('#__flops-devtools-host-controls');
+      if (direct) return direct;
+      for (const el of root.querySelectorAll?.('*') || []) {
+        const hit = el.shadowRoot && visit(el.shadowRoot); if (hit) return hit;
+      }
+      return null;
+    };
+    const controls = visit(document); if (!controls) return null;
+    const dock = controls.querySelector('#__flops-devtools-dock')?.getBoundingClientRect();
+    const close = controls.querySelector('#__flops-close-devtools')?.getBoundingClientRect();
+    return close ? { dock: dock ? {x:dock.x,y:dock.y,width:dock.width,height:dock.height} : null,
+      close: {x:close.x,y:close.y,width:close.width,height:close.height} } : null;
+  })()`), 8000, 'visible DevTools toolbar host controls');
+  if (enhanced) assert.equal(toolbarControls.dock, null, 'enhanced frontend retains its native dock control');
+  else assert.ok(toolbarControls.dock.width >= 24 && toolbarControls.dock.height >= 24);
+  assert.ok(toolbarControls.close.width >= 24 && toolbarControls.close.height >= 24);
+  const toolbarScreenshot = path.join(profile, 'devtools-toolbar.png');
+  // Hidden WebContentsView.capturePage() has no display surface on macOS. Capture the same
+  // compositor through Electron's in-process debugger instead; this opens no remote port/window.
+  firstDevtools.debugger.attach('1.3');
+  const shot = await firstDevtools.debugger.sendCommand('Page.captureScreenshot', { format: 'png' });
+  firstDevtools.debugger.detach();
+  fs.writeFileSync(toolbarScreenshot, Buffer.from(shot.data, 'base64'));
 
   const readA = await cmd('read', { window_id: a.id }, agentCtx);
   assert.equal(readA.ok, true);
   assert.match(JSON.stringify(readA), /DEVTOOLS_TARGET_A/);
   assert.equal(pageA.debugger.isAttached(), true, 'agent/product debugger stays attached while DevTools is open');
 
-  for (const dock of ['left', 'bottom', 'undock', 'right']) {
+  const devtoolsView = shell.contentView.children.find(view => view.webContents?.id === firstDevtoolsId);
+  assert.ok(devtoolsView, 'docked DevTools view is attached to the shell');
+  let menuScreenshot = null;
+  if (!enhanced) {
+    await firstDevtools.executeJavaScript(`(() => {
+      const menu = window.__flopsHostDockMenu;
+      menu.parentElement.querySelector('#__flops-devtools-dock').click();
+      return true;
+    })()`);
+    const menuState = await firstDevtools.executeJavaScript(`({ open: window.__flopsHostDockMenu.dataset.open,
+      display: getComputedStyle(window.__flopsHostDockMenu).display,
+      items: [...window.__flopsHostDockMenu.querySelectorAll('button[data-dock]')].map(b => b.dataset.dock) })`);
+    assert.deepEqual(menuState, { open: '1', display: 'grid', items: ['left', 'bottom', 'right', 'undock'] });
+    menuScreenshot = path.join(profile, 'devtools-dock-menu.png');
+    firstDevtools.debugger.attach('1.3');
+    const menuShot = await firstDevtools.debugger.sendCommand('Page.captureScreenshot', { format: 'png' });
+    firstDevtools.debugger.detach();
+    fs.writeFileSync(menuScreenshot, Buffer.from(menuShot.data, 'base64'));
+    await firstDevtools.executeJavaScript(`window.__flopsHostDockMenu.querySelector('button[data-dock="left"]').click()`);
+    await until(() => devtoolsView.getBounds().x === bounds.x, 3000, 'toolbar dock-left action');
+  }
+
+  for (const dock of ['bottom', 'undock', 'right']) {
     result = await setDock(dock);
     assert.equal(result.ok, true);
     assert.equal(result.dock, dock);
@@ -106,8 +159,6 @@ app.whenReady().then(async () => {
   assert.equal(devtoolsContents()[0].id, firstDevtoolsId, 'dock changes reuse the same DevTools frontend');
 
   // The existing splitter remains the size control in ordinary mode.
-  const devtoolsView = shell.contentView.children.find(view => view.webContents?.id === firstDevtoolsId);
-  assert.ok(devtoolsView, 'docked DevTools view is attached to the shell');
   const splitter = await until(() => webContents.getAllWebContents().find(wc => wc.getURL().includes('cobrowser-splitter.html')), 5000, 'splitter frontend');
   await until(() => splitter.executeJavaScript('Boolean(window.cobrowserSplitter)'), 3000, 'splitter bridge');
   const before = devtoolsView.getBounds();
@@ -119,8 +170,7 @@ app.whenReady().then(async () => {
   await until(() => devtoolsView.getBounds().width < before.width, 3000, 'splitter resize');
   await splitter.executeJavaScript('window.cobrowserSplitter.end(); true;');
 
-  result = await setDock('close');
-  assert.equal(result.ok, true);
+  await firstDevtools.executeJavaScript(`window.__flopsHostControls.querySelector('#__flops-close-devtools').click()`);
   await until(() => devtoolsContents().length === 0, 5000, 'close DevTools');
 
   // F12 reopens the same target without enhanced mode.
@@ -160,7 +210,8 @@ app.whenReady().then(async () => {
   }
 
   console.log(JSON.stringify({ electron: process.versions.electron, chromium: process.versions.chrome, enhanced,
-    ordinaryPageInteraction: true, f12: true, closeReopen: true, docks: ['left', 'right', 'bottom', 'undock'],
+    ordinaryPageInteraction: true, f12: true, closeReopen: true, toolbarControls, toolbarScreenshot, menuScreenshot,
+    docks: ['left', 'right', 'bottom', 'undock'],
     splitterResize: true, multiTarget: true, agentReadCompatible: true,
     enhancedFrontendConnected,
     exposedTargetCount: exposedTargets?.length ?? 0 }, null, 2));

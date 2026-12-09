@@ -1797,8 +1797,9 @@ function isWindowDevToolsOpen(win) {
 // "根本没跟主页面联动"。
 //
 // 现代 devtools 是 ESM、内部对象（DockController 等）不挂全局，也没法在运行时把 canDock 打开。
-// 所以普通模式把形态切换留在应用外壳侧（⋮ 菜单那组：右/左/下/独立窗口 + 打开/关闭）；
-// 面板本体仍是 Electron 标准 DevTools，不需要为此开进程级调试端口。
+// 所以普通模式不能冒充 Chromium 原生宿主控件；我们在 DevTools 同一顶栏补一组明确标成应用宿主的
+// Dock / Close 控件（底层仍调用 setWindowDevToolsDock / closeWindowDevTools），外壳 ⋮ 只作备用入口。
+// 面板本体与调试连接仍是 Electron 标准 DevTools，不需要为此开进程级调试端口。
 // **能连上页面的 devtools 才是 devtools**，这条取舍没有第二种选法。
 
 // ── 中缝拖拽条 ────────────────────────────────────────────────────────────────
@@ -2302,14 +2303,14 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     // 工具栏那颗关闭键。**不透传原方法**：它关不掉我们这个 view，真正的关闭由主进程负责。
     if (typeof host.closeWindow === "function") host.closeWindow = () => { emit("close", "1"); };
   }
-  // ── 顶栏那颗关闭 ✕：devtools 自己不装（can_dock 这条路上宿主被认成"外部"），我们补一颗 ──
+  // ── 顶栏宿主控件：devtools 自己不装 Dock / Close，我们在同一工具栏补齐 ─────────────
   // 插在 .tabbed-pane-header 的末尾：那是个 display:flex 的行，三个孩子分别是
   // 左工具栏(0 0 auto) / 标签区(1 1 auto) / 右工具栏(0 0 auto)，追加一个 flex:0 0 auto 的按钮
   // 就自然落在最右、标签区自己让位（实测 390 宽的面板里按钮落在 x=362、26x26，没有溢出）。
   // 颜色一律走 devtools 自己的设计变量，明暗主题都跟着它走；变量没了才回落到写死的灰。
   // 点击不走 InspectorFrontendHost.closeWindow（外部宿主下它关不掉我们这个 view，实测），
   // 而是复用上面那条 console 回传通道，由主进程调 closeWindowDevTools。
-  const mountClose = () => {
+  const mountHostControls = () => {
     const findHeader = (root, d) => {
       if (!root || d > 6) return null;
       let els = []; try { els = root.querySelectorAll("*"); } catch (e) { return null; }
@@ -2327,25 +2328,80 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     const header = findHeader(document, 0);
     if (!header) return false;
     const root = header.getRootNode();
-    if (root.querySelector && root.querySelector("#__flops-close-devtools")) return true;
+    if (root.querySelector && root.querySelector("#__flops-devtools-host-controls")) return true;
     const st = document.createElement("style");
     st.textContent =
-      '#__flops-close-devtools{flex:0 0 auto;width:26px;height:26px;margin:0 2px 0 0;padding:0;' +
+      '#__flops-devtools-host-controls{position:relative;flex:0 0 auto;height:26px;margin:0 2px 0 0;' +
+      'display:inline-flex;align-items:center;gap:0}' +
+      '#__flops-devtools-host-controls>button{width:26px;height:26px;padding:0;' +
       'display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:4px;' +
       'background:transparent;cursor:pointer;color:var(--sys-color-on-surface-subtle,#5f6368)}' +
-      '#__flops-close-devtools:hover{background:var(--sys-color-state-hover-on-subtle,rgba(31,31,31,.06))}' +
-      '#__flops-close-devtools:active{background:var(--sys-color-state-ripple-neutral-on-subtle,rgba(31,31,31,.12))}' +
-      '#__flops-close-devtools svg{width:16px;height:16px;display:block}';
-    const btn = document.createElement("button");
-    btn.id = "__flops-close-devtools";
-    btn.title = "Close DevTools";
-    btn.setAttribute("aria-label", "Close DevTools");
-    btn.innerHTML =
+      '#__flops-devtools-host-controls>button:hover{background:var(--sys-color-state-hover-on-subtle,rgba(31,31,31,.06))}' +
+      '#__flops-devtools-host-controls>button:active{background:var(--sys-color-state-ripple-neutral-on-subtle,rgba(31,31,31,.12))}' +
+      '#__flops-devtools-host-controls svg{width:16px;height:16px;display:block}' +
+      '#__flops-devtools-dock-menu{position:fixed;right:30px;top:30px;z-index:2147483647;padding:4px;' +
+      'display:none;grid-template-columns:repeat(4,30px);gap:2px;border:1px solid var(--sys-color-divider,#dadce0);' +
+      'border-radius:6px;background:var(--sys-color-cdt-base-container,#fff);box-shadow:0 2px 8px rgba(0,0,0,.22)}' +
+      '#__flops-devtools-dock-menu[data-open="1"]{display:grid}' +
+      '#__flops-devtools-dock-menu button{width:30px;height:28px;padding:0;display:inline-flex;align-items:center;' +
+      'justify-content:center;border:0;border-radius:4px;background:transparent;cursor:pointer;' +
+      'color:var(--sys-color-on-surface-subtle,#5f6368)}' +
+      '#__flops-devtools-dock-menu button:hover,#__flops-devtools-dock-menu button[data-active="1"]{' +
+      'background:var(--sys-color-state-hover-on-subtle,rgba(31,31,31,.08));color:var(--sys-color-primary,#1a73e8)}';
+    const controls = document.createElement("div");
+    controls.id = "__flops-devtools-host-controls";
+    window.__flopsHostControls = controls;
+    const hasNativeDock = new URLSearchParams(location.search).get("can_dock") === "true";
+    const dockBtn = document.createElement("button");
+    dockBtn.id = "__flops-devtools-dock";
+    dockBtn.title = "Dock DevTools";
+    dockBtn.setAttribute("aria-label", "Dock DevTools");
+    dockBtn.setAttribute("aria-haspopup", "menu");
+    dockBtn.innerHTML =
+      '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4">' +
+      '<rect x="2.5" y="3" width="12" height="13" rx="1.5"/><path d="M10.5 3v13"/>' +
+      '<path d="M16 7l1.8 2 1.8-2" stroke-width="1.3"/></svg>';
+    const closeBtn = document.createElement("button");
+    closeBtn.id = "__flops-close-devtools";
+    closeBtn.title = "Close DevTools";
+    closeBtn.setAttribute("aria-label", "Close DevTools");
+    closeBtn.innerHTML =
       '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">' +
       '<path d="M5 5l10 10M15 5L5 15"/></svg>';
-    btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); emit("close", "1"); });
+    const menu = document.createElement("div");
+    menu.id = "__flops-devtools-dock-menu";
+    window.__flopsHostDockMenu = hasNativeDock ? null : menu;
+    menu.setAttribute("role", "menu");
+    const icons = {
+      left: '<rect x="2.5" y="3" width="15" height="14" rx="1.5"/><path d="M8 3v14"/>',
+      bottom: '<rect x="2.5" y="3" width="15" height="14" rx="1.5"/><path d="M2.5 11h15"/>',
+      right: '<rect x="2.5" y="3" width="15" height="14" rx="1.5"/><path d="M12 3v14"/>',
+      undock: '<rect x="3" y="6" width="10" height="10" rx="1.5"/><path d="M7 6V3h10v10h-4"/>',
+    };
+    for (const side of ["left", "bottom", "right", "undock"]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.dock = side;
+      b.title = side === "undock" ? "Undock into separate window" : "Dock to " + side;
+      b.setAttribute("aria-label", b.title);
+      b.setAttribute("role", "menuitem");
+      b.innerHTML = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4">' + icons[side] + '</svg>';
+      b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); menu.dataset.open = "0"; emit("host-dock", side); });
+      menu.appendChild(b);
+    }
+    dockBtn.addEventListener("click", (e) => {
+      e.preventDefault(); e.stopPropagation();
+      menu.dataset.open = menu.dataset.open === "1" ? "0" : "1";
+    });
+    closeBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); emit("close", "1"); });
+    document.addEventListener("pointerdown", (e) => {
+      if (menu.dataset.open === "1" && !(e.composedPath ? e.composedPath() : []).includes(controls)) menu.dataset.open = "0";
+    }, true);
+    if (!hasNativeDock) controls.appendChild(dockBtn);
+    controls.appendChild(closeBtn);
+    if (!hasNativeDock) controls.appendChild(menu);
     header.appendChild(st);
-    header.appendChild(btn);
+    header.appendChild(controls);
     return true;
   };
   // ── 左上角那颗「切换设备工具栏」：接管它 ──────────────────────────────────
@@ -2406,7 +2462,7 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
   (() => {
     let left = [0, 200, 600, 1500, 3000];
     const tick = () => { if (!left.length) return; const ms = left.shift();
-      setTimeout(() => { const a = mountClose(); const b = wireDevice(); if (!a || !b) tick(); }, ms); };
+      setTimeout(() => { const a = mountHostControls(); const b = wireDevice(); if (!a || !b) tick(); }, ms); };
     tick();
   })();
   // ── Dock side 那四颗图标的高亮：改 DOM，不碰前端状态机（原因见外面那段长注释）──────
@@ -2445,6 +2501,10 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
       const side = j.slice(i + "current-dock-state-".length).split(/[^a-z]/)[0];
       try { b.toggled = side === want; n++; } catch (e) {}
     }
+    try {
+      const menu = window.__flopsHostDockMenu;
+      if (menu) for (const b of menu.querySelectorAll("button[data-dock]")) b.dataset.active = b.dataset.dock === want ? "1" : "0";
+    } catch (e) {}
     return n;
   };
   window.__flopsPaintDock = paintDock;
@@ -2478,7 +2538,7 @@ function wireDevToolsDockBridge(win, view) {
   syncDevToolsDeviceState(win);
   // 一次性修复：历史版本把停靠态写进了持久化，前端会照着它进停靠布局、给网页留白。
   // 改回 undocked 并重载一次 —— ws 连接写在 URL 里，重载后前端自己重连（实测安全）。
-  if (!view._flopsDockRepaired) {
+  if (devtoolsEnhancedActive() && !view._flopsDockRepaired) {
     view._flopsDockRepaired = true;
     void wc
       .executeJavaScript(
@@ -2520,7 +2580,7 @@ function onDevToolsDockIntent(win, kind, value) {
     void setDeviceEmulation(win, !win._deviceEmulation);
     return;
   }
-  if (nowMs() - (win._devtoolsBridgeAt || 0) < DEVTOOLS_DOCK_SETTLE_MS) return; // 见 DEVTOOLS_DOCK_SETTLE_MS
+  if (kind !== "host-dock" && nowMs() - (win._devtoolsBridgeAt || 0) < DEVTOOLS_DOCK_SETTLE_MS) return; // 见 DEVTOOLS_DOCK_SETTLE_MS
   const side = String(value || "").trim();
   const dock = side === "undocked" ? "undock" : side === "left" || side === "bottom" || side === "right" ? side : "";
   if (!dock || dock === normalizeDock(win._devtoolsDock)) return;
@@ -2530,7 +2590,7 @@ function onDevToolsDockIntent(win, kind, value) {
   // 重载后它回到 undocked、重新铺满我们分给它的矩形；ws 连接写在 URL 里，重载不断线（实测）。
   // 只有**前端发起**的换边需要这一下（F12 直接开的那次它没进过停靠布局，自然不用重载）。
   const wc = win._devtoolsView && win._devtoolsView.webContents;
-  if (wc && !wc.isDestroyed()) {
+  if (wc && !wc.isDestroyed() && wc.getURL().includes("ws=")) {
     syncDevToolsDockState(win); // 先把持久值钉回 undocked，再重载才有意义
     setTimeout(() => {
       try {
@@ -2656,6 +2716,9 @@ function openWindowDevTools(win) {
       // 宿主已被换成我们的 view，这句只是"打开"；mode 在这条路上不起作用，给 detach 是为了
       // 不让 Electron 再去动主窗口的布局。
       wc.openDevTools({ mode: "detach" });
+      // Electron 的普通进程内桥不会给 URL 加 can_dock，Chromium 因而不画原生宿主控件；
+      // 注入同顶栏的应用宿主控件，不改 URL、不重载前端，调试连接保持为标准 Electron 路径。
+      wireDevToolsDockBridge(win, view);
     }
     win._devtoolsView = view;
     // 形态与尺寸沿用上次的选择（落盘在 settings，全局一份 —— 见 settings.js 那段注释）。
