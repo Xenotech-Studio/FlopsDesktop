@@ -644,6 +644,16 @@ class DiskScanRegistry:
                 out["view_path_missing"] = True
             if state.error:
                 out["error"] = state.error
+            volume_path = view_node.path if not view_missing and view_node.kind == "dir" else None
+        if volume_path is not None:
+            try:
+                # The OS reports the containing volume even for a nested directory.
+                # Query the selected path so mount points and Windows mounted folders work.
+                usage = shutil.disk_usage(volume_path)
+                if 0 <= usage.used <= usage.total and usage.total > 0:
+                    out["volume_usage"] = {"used_bytes": usage.used, "total_bytes": usage.total}
+            except OSError:
+                pass  # An unmounted or inaccessible volume must not break the scan view.
         return out
 
     def stop(self, scan_id: str) -> Dict[str, Any]:
