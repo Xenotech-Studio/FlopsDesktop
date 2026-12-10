@@ -279,7 +279,7 @@ function ChatConversationMessagesInner({
         const images = extractInjectionImages(block.content, block.metadata);
         if (!text && !images.length) return null;
         return (
-          <div key={`${keyPrefix}-userinj-${blockIdx}`} className={images.length ? "user-injection-inline user-injection-inline--images" : "user-injection-inline"}>
+          <div key={`${keyPrefix}-userinj-${blockIdx}`} className={`user-injection-inline${images.length || block.metadata?.flops_refs?.length ? " user-injection-inline--compact" : ""}${images.length ? " user-injection-inline--images" : ""}`}>
             <span className="user-injection-tag" role="img" aria-label="穿插" title="穿插">
               <ListPlus size={14} aria-hidden="true" />
             </span>
