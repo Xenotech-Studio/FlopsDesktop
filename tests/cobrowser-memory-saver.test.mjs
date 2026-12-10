@@ -10,6 +10,8 @@ const {
   protectionReasons,
   rankCandidates,
   selectDiscardCandidate,
+  sweepIntervalMs,
+  sweepIntervalTicks,
 } = require('../main/cobrowserMemorySaver.js');
 const { createMemoryLiveClock } = require('../main/cobrowserMemoryLiveClock.js');
 const { MemoryReleaseCoordinator } = require('../main/cobrowserMemoryRelease.js');
@@ -20,6 +22,7 @@ const {
 } = require('../main/settings.js');
 
 const HOUR = 60 * 60 * 1000;
+const MINUTE = 60 * 1000;
 const now = 20 * HOUR;
 const eligible = (id, overrides = {}) => ({
   id,
@@ -33,11 +36,34 @@ const eligible = (id, overrides = {}) => ({
   ...overrides,
 });
 
-test('uses Chromium 156 proactive timeout and revisit inputs without inventing new modes', () => {
+test('keeps Chromium 156 production inputs and isolates the three-minute acceptance mode', () => {
+  assert.deepEqual(MODE_CONFIG.test, { timeoutMs: 3 * MINUTE, maxRevisits: 15 });
   assert.deepEqual(MODE_CONFIG.aggressive, { timeoutMs: 2 * HOUR, maxRevisits: 15 });
   assert.deepEqual(MODE_CONFIG.medium, { timeoutMs: 4 * HOUR, maxRevisits: 15 });
   assert.deepEqual(MODE_CONFIG.conservative, { timeoutMs: 6 * HOUR, maxRevisits: 5 });
   assert.equal(normalizeMode('unknown'), 'medium');
+  assert.equal(sweepIntervalMs('test'), MINUTE);
+  assert.equal(sweepIntervalMs('medium'), 5 * MINUTE);
+  assert.equal(sweepIntervalMs('aggressive'), 5 * MINUTE);
+  assert.equal(sweepIntervalTicks('test', MINUTE), 1);
+  assert.equal(sweepIntervalTicks('medium', MINUTE), 5);
+  assert.equal(sweepIntervalTicks('test', 30_000), 2);
+});
+
+test('test mode requires both three minutes in background and three minutes since last use', () => {
+  const threshold = eligible('threshold', {
+    backgroundSince: now - 3 * MINUTE,
+    lastUsedAt: now - 3 * MINUTE,
+  });
+  assert.deepEqual(protectionReasons(threshold, { now, mode: 'test' }), []);
+  assert.ok(protectionReasons({ ...threshold, backgroundSince: now - 3 * MINUTE + 1 },
+    { now, mode: 'test' }).includes('recently-visible'));
+  assert.ok(protectionReasons({ ...threshold, lastUsedAt: now - 3 * MINUTE + 1 },
+    { now, mode: 'test' }).includes('recently-used'));
+  assert.ok(protectionReasons({ ...threshold, userEdits: true },
+    { now, mode: 'test' }).includes('user-edits'));
+  assert.ok(protectionReasons({ ...threshold, mediaPlaying: true },
+    { now, mode: 'test' }).includes('media-playing'));
 });
 
 test('defaults new and unmarked legacy settings to balanced but preserves explicit off', () => {
@@ -164,6 +190,8 @@ test('balanced default remains separated from dynamic trust and signal failures 
   assert.match(settingsSource, /resolveCobrowserMemorySaverPreference/);
   assert.match(settingsSource, /normalizeMemorySaverTrustedOrigins/);
   assert.match(source, /payload\?\.modeExplicit === true/);
+  assert.match(source, /if \(mode !== 'off'\) void memorySaverSweep\(\)/);
+  assert.match(source, /memorySaverSweepIntervalTicks\([\s\S]*currentMemorySaverMode\(\), MAINTENANCE_TICK_MS\)/);
   assert.match(source, /_memoryInspectionFailed: true/);
   assert.match(source, /win\._memoryInspectionFailed = true;[\s\S]*iframe memory signals unavailable/);
   assert.match(source, /signalsReady: win\._memoryDocumentSignalsReady === true/);
@@ -173,6 +201,7 @@ test('balanced default remains separated from dynamic trust and signal failures 
 test('settings UI explains the local balanced default and only mode changes become explicit', () => {
   const ui = readFileSync(new URL('../src/components/CobrowserSettingsModal.jsx', import.meta.url), 'utf8');
   assert.match(ui, /默认使用平衡档（后台 4 小时）/);
+  assert.match(ui, /<option value="test">测试（3 分钟）<\/option>/);
   assert.match(ui, /回收强度和动态站点信任都只保存在本机/);
   assert.match(ui, /onMemorySaverMode = \(mode\) => updateMemorySaver\(\{ mode, modeExplicit: true \}\)/);
   assert.match(ui, /setMemorySaverOriginTrust[\s\S]*updateMemorySaver\(\{ trustedOrigins \}\)/);

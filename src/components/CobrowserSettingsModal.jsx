@@ -482,13 +482,17 @@ export default function CobrowserSettingsModal({
                     aria-label="后台标签内存节省强度"
                   >
                     <option value="off">关闭</option>
+                    <option value="test">测试（3 分钟）</option>
                     <option value="aggressive">积极（后台 2 小时）</option>
                     <option value="medium">平衡（后台 4 小时）</option>
                     <option value="conservative">保守（后台 6 小时）</option>
                   </select>
                 </label>
                 <p className="cobrowser-settings-hint">
-                  每 5 分钟最多回收一个最久未用的合格标签。当前有 {Number(memorySaver.liveSessions || 0)} 个本机网页实体；
+                  {memorySaver.mode === "test"
+                    ? "测试档每分钟扫描一次，达到 3 分钟闲置后通常会在 0–60 秒内回收一个最久未用的合格标签。"
+                    : "每 5 分钟最多回收一个最久未用的合格标签。"}
+                  当前有 {Number(memorySaver.liveSessions || 0)} 个本机网页实体；
                   本次运行已安全回收 {Number(memorySaver.releasedCount || 0)} 个。修改后立即生效，无需重启。
                   {memorySaver.explicit
                     ? " 当前档位是你在本机明确选择的设置。"

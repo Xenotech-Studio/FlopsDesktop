@@ -70,6 +70,9 @@ async function main() {
   assert.equal(settings.readWindowCloseSetting().cobrowserMemorySaverExplicit, true);
   settings.writeWindowCloseSetting({ cobrowserMemorySaverMode: 'medium', cobrowserMemorySaverExplicit: true });
   assert.equal(settings.readWindowCloseSetting().cobrowserMemorySaverMode, 'medium', 'post-fix explicit selection may enable a mode');
+  settings.writeWindowCloseSetting({ cobrowserMemorySaverMode: 'test', cobrowserMemorySaverExplicit: true });
+  assert.equal(settings.readWindowCloseSetting().cobrowserMemorySaverMode, 'test', 'acceptance mode must persist as an explicit choice');
+  settings.writeWindowCloseSetting({ cobrowserMemorySaverMode: 'medium', cobrowserMemorySaverExplicit: true });
 
   const frameServer = await listen('127.0.0.2', (_request, response) => {
     response.end('<!doctype html><p>frame</p>');

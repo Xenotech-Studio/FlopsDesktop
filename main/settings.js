@@ -17,7 +17,7 @@ const LOCAL_SETTINGS_FILENAME = "local-settings.json";
 const COBROWSER_FOLLOW_FILENAME = "cobrowser-follow.json";
 
 const APPEARANCE_MODES = ["system", "light", "dark"];
-const COBROWSER_MEMORY_SAVER_MODES = ["off", "aggressive", "medium", "conservative"];
+const COBROWSER_MEMORY_SAVER_MODES = ["off", "test", "aggressive", "medium", "conservative"];
 // Static/proven-restorable pages use the balanced Chrome-derived timeout by
 // default. Dynamic pages still require a separate exact-origin trust decision.
 const COBROWSER_MEMORY_SAVER_DEFAULT = "medium";

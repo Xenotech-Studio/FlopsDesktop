@@ -41,7 +41,7 @@ async function main() {
   assert.equal(process.versions.chrome, '156.0.8078.48');
 
   const settings = require('../main/settings');
-  settings.writeWindowCloseSetting({ cobrowserMemorySaverMode: 'medium', cobrowserMemorySaverExplicit: true });
+  settings.writeWindowCloseSetting({ cobrowserMemorySaverMode: 'test', cobrowserMemorySaverExplicit: true });
   const browserView = require('../main/browserView');
   const api = browserView.__memorySaverTest;
   assert.ok(api, 'product test API must require explicit opt-in');
@@ -88,15 +88,15 @@ async function main() {
     await withTimeout(win._bootstrap, `${label} bootstrap`);
     await waitFor(() => win._memoryDocumentSignalsReady && !win.documentLoading, `${label} signals`);
     win.view.setVisible(false);
-    win._memoryBackgroundSince = -8 * 60 * 60 * 1000;
-    win._memoryLastUsedAt = -8 * 60 * 60 * 1000;
-    win._memoryBackgroundActivityAt = -8 * 60 * 60 * 1000;
+    win._memoryBackgroundSince = -4 * 60 * 1000;
+    win._memoryLastUsedAt = -4 * 60 * 1000;
+    win._memoryBackgroundActivityAt = -4 * 60 * 1000;
   };
   const ageInBackground = win => {
     win.view.setVisible(false);
-    win._memoryBackgroundSince = -8 * 60 * 60 * 1000;
-    win._memoryLastUsedAt = -8 * 60 * 60 * 1000;
-    win._memoryBackgroundActivityAt = -8 * 60 * 60 * 1000;
+    win._memoryBackgroundSince = -4 * 60 * 1000;
+    win._memoryLastUsedAt = -4 * 60 * 1000;
+    win._memoryBackgroundActivityAt = -4 * 60 * 1000;
   };
 
   try {

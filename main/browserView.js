@@ -62,6 +62,8 @@ const {
   normalizeMode: normalizeMemorySaverMode,
   protectionReasons: memorySaverProtectionReasons,
   selectDiscardCandidate,
+  sweepIntervalMs: memorySaverSweepIntervalMs,
+  sweepIntervalTicks: memorySaverSweepIntervalTicks,
 } = require('./cobrowserMemorySaver');
 const historyContext = new AsyncLocalStorage();
 let browserHistory = null; // Resolve userData after main.js has set the application name.
@@ -1297,6 +1299,7 @@ function memorySaverPublicState() {
     explicit: preference.cobrowserMemorySaverExplicit === true,
     timeoutMs: Number.isFinite(config.timeoutMs) ? config.timeoutMs : 0,
     maxRevisits: config.maxRevisits,
+    sweepIntervalMs: memorySaverSweepIntervalMs(mode),
     liveSessions: windows.size,
     trustedOrigins,
     currentOrigin,
@@ -7426,6 +7429,7 @@ function gcSweep() {
  *     正常关标签时 UI 会立刻补一条 window.reap，实体当场就没了；这一拍管的是漏掉的那些
  *     （执行端当时离线、UI 那条 best-effort 请求失败、别的设备关的标签）。
  *   - 每 5 拍（5 分钟）：gcSweep（idle-TTL 回收孤儿对话），周期与改造前一致。
+ *   - 内存节省：生产档仍每 5 拍扫描；测试档每拍扫描，使 3 分钟门槛最多再等 1 分钟。
  *
  *  合成一个定时器而不是两个：这两件事都是"闲时维护"，分开只是多一个要记得 start/stop 的句柄。 */
 const MAINTENANCE_TICK_MS = 60 * 1000;
@@ -7464,6 +7468,10 @@ function startMaintenanceTimer() {
       try {
         gcSweep();
       } catch (_e) {}
+    }
+    const memorySweepEveryTicks = memorySaverSweepIntervalTicks(
+      currentMemorySaverMode(), MAINTENANCE_TICK_MS);
+    if (maintenanceTicks % memorySweepEveryTicks === 0) {
       try {
         void memorySaverSweep();
       } catch (_e) {}

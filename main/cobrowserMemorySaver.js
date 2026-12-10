@@ -6,6 +6,9 @@
 // Electron does not expose Chrome's DiscardEligibilityPolicy/PageLiveState.
 const MODE_CONFIG = Object.freeze({
   off: Object.freeze({ timeoutMs: Infinity, maxRevisits: -1 }),
+  // Product acceptance mode only; unlike the production modes below, this is
+  // not a Chromium MemorySaverModePolicy preset.
+  test: Object.freeze({ timeoutMs: 3 * 60 * 1000, maxRevisits: 15 }),
   aggressive: Object.freeze({ timeoutMs: 2 * 60 * 60 * 1000, maxRevisits: 15 }),
   medium: Object.freeze({ timeoutMs: 4 * 60 * 60 * 1000, maxRevisits: 15 }),
   conservative: Object.freeze({ timeoutMs: 6 * 60 * 60 * 1000, maxRevisits: 5 }),
@@ -16,6 +19,8 @@ const MODE_CONFIG = Object.freeze({
 // a separate exact-origin trust decision before they can be reclaimed.
 const DEFAULT_MODE = 'medium';
 const AUDIO_GRACE_MS = 60 * 1000;
+const DEFAULT_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+const TEST_SWEEP_INTERVAL_MS = 60 * 1000;
 
 function normalizeMode(value) {
   const mode = String(value || '').trim().toLowerCase();
@@ -24,6 +29,16 @@ function normalizeMode(value) {
 
 function modeConfig(value) {
   return MODE_CONFIG[normalizeMode(value)];
+}
+
+function sweepIntervalMs(value) {
+  return normalizeMode(value) === 'test' ? TEST_SWEEP_INTERVAL_MS : DEFAULT_SWEEP_INTERVAL_MS;
+}
+
+function sweepIntervalTicks(value, tickMs) {
+  const tick = Number(tickMs);
+  if (!Number.isFinite(tick) || tick <= 0) return Infinity;
+  return Math.max(1, Math.ceil(sweepIntervalMs(value) / tick));
 }
 
 function protectionReasons(candidate, options = {}) {
@@ -108,10 +123,14 @@ function selectDiscardCandidate(candidates, options = {}) {
 module.exports = {
   AUDIO_GRACE_MS,
   DEFAULT_MODE,
+  DEFAULT_SWEEP_INTERVAL_MS,
   MODE_CONFIG,
+  TEST_SWEEP_INTERVAL_MS,
   modeConfig,
   normalizeMode,
   protectionReasons,
   rankCandidates,
   selectDiscardCandidate,
+  sweepIntervalMs,
+  sweepIntervalTicks,
 };
