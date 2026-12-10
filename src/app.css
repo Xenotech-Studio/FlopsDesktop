@@ -8509,21 +8509,10 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   margin: 2px 0;
   display: flex;
   gap: 8px;
-  align-items: flex-start;
   font-size: 13px;
-  /* Match the collapsed tool card’s 18.5px content box and 5px block padding. */
-  line-height: 18.5px;
-  padding: 5px 12px;
   border-radius: 8px;
   border: 1px solid color-mix(in srgb, var(--color-border, #d4d4d4) 70%, transparent);
   background: color-mix(in srgb, var(--color-text, #171717) 5%, var(--color-bg, #ffffff));
-}
-.user-injection-tag {
-  display: inline-flex;
-  flex-shrink: 0;
-  align-self: flex-start;
-  margin-top: 1px;
-  color: var(--color-text-muted);
 }
 .user-injection-text {
   flex: 1 1 auto;
