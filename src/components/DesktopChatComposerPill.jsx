@@ -34,6 +34,7 @@ function DesktopChatComposerPill({
   canSend,
   disabled = false,
   textareaDisabled,
+  hideEditorContent = false,
   attachmentInputRef,
   onAttachmentSelected,
   getAuthHeaders,
@@ -231,7 +232,7 @@ function DesktopChatComposerPill({
   const dictationActive = dictationState !== "idle";
 
   const handleComposerSend = useCallback(() => {
-    if (composerRef.current?.hasPendingRefs?.()) return;
+    if (disabled || composerRef.current?.hasPendingRefs?.()) return;
     if (dictationLocked) {
       // 锁定（连续免手）：发送不结束听写。先让提交读走当前灰字，再重置当前 ASR 段——
       // 提交会清空 composer，flush 丢弃当前段并清锚点，后续语音开新段续写到新对话/新草稿。
@@ -252,6 +253,7 @@ function DesktopChatComposerPill({
     if (!canSend) return;
     formRef.current?.requestSubmit();
   }, [
+    disabled,
     loading,
     canSend,
     isEmpty,
@@ -584,7 +586,7 @@ function DesktopChatComposerPill({
           onOpenCobrowser={onOpenCobrowser}
           composerRef={composerRef}
         />
-        <div className="composer-input-wrap">
+        <div className="composer-input-wrap" style={hideEditorContent ? { visibility: "hidden" } : undefined}>
           <MiniSlateComposer
             ref={composerRef}
             disabled={textareaDisabledFinal}
@@ -868,7 +870,7 @@ function DesktopChatComposerPill({
         <button
           type="button"
           onClick={isStopMode ? onStop : handleComposerSend}
-          disabled={isStopMode ? false : hasPendingRefs || (loading ? isEmpty : !canSend)}
+          disabled={disabled || (!isStopMode && (hasPendingRefs || (loading ? isEmpty : !canSend)))}
           className={`send-button${isStopMode ? " is-stop" : ""}`}
           aria-label={isStopMode ? "Stop" : "Send"}
         >

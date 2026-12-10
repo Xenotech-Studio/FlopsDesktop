@@ -1145,6 +1145,14 @@ function ChatConversationPanel({
         Boolean(session.k_user_base64),
       ])
     : "";
+  const composerScope = session && panelId
+    ? JSON.stringify([session.server_base_url, session.user_id, panelId])
+    : null;
+  const composerAuthScope = composerScope ? JSON.stringify([authSessionFingerprint, composerScope]) : null;
+  const [composerMetaAccess, setComposerMetaAccess] = useState(null);
+  const [composerHistoryAccess, setComposerHistoryAccess] = useState(null);
+  const [composerBootFailure, setComposerBootFailure] = useState(null);
+  const [composerDraftScope, setComposerDraftScope] = useState(null);
   const prevAuthSessionRef = useRef(authSessionFingerprint);
   useEffect(() => {
     if (prevAuthSessionRef.current === authSessionFingerprint) return;
@@ -1393,7 +1401,8 @@ function ChatConversationPanel({
       window.clearTimeout(draftWriteTimerRef.current);
       draftWriteTimerRef.current = null;
     }
-    if (!panelId || !draftPersistEnabledRef.current || protectedRecommendationDraftRef.current) return;
+    if (!panelId || !draftPersistEnabledRef.current || !draftChangedAtRef.current ||
+        protectedRecommendationDraftRef.current) return;
     const draft = empty ? null : createComposerDraft({
       document: latestComposerDocumentRef.current,
       refs: Array.from(refDataByKeyRef.current.values()),
@@ -1404,8 +1413,8 @@ function ChatConversationPanel({
   }, [panelId, coreApi]);
 
   const scheduleComposerDraft = useCallback(() => {
+    if (!panelId || !draftPersistEnabledRef.current || !composerAccessRef.current.edit) return;
     draftChangedAtRef.current = Math.max(Date.now(), draftChangedAtRef.current + 1);
-    if (!panelId || !draftPersistEnabledRef.current) return;
     // 清空（含只剩空段落）立即删盘。其他内容由防抖回调统一整理。
     const empty = !pendingAttachmentsForDraftRef.current.length &&
       latestComposerDocumentRef.current.every(paragraph =>
@@ -1500,6 +1509,20 @@ function ChatConversationPanel({
    * boot effect 用此 ref 跳过"刚刚自己创建的会话"的 GET（已经在内存里、还在 stream 中，重新 hydrate 会盖掉乐观状态）。
    */
   const assignedCidRef = useRef("");
+  const assignedConversationAuthRef = useRef("");
+  const composerHistoryReady = Boolean(composerScope &&
+    (composerHistoryAccess === composerAuthScope ||
+      (assignedCidRef.current === panelId && assignedConversationAuthRef.current === authSessionFingerprint)));
+  const composerConversationAccessible = Boolean(session && !conversationDeleted &&
+    (!panelId || (composerScope && composerBootFailure !== composerAuthScope &&
+      !(receiptAccess?.conversationId === panelId && receiptAccess.locked) &&
+      (composerHistoryReady || composerMetaAccess === composerAuthScope))));
+  const composerCanEdit = composerConversationAccessible &&
+    (!panelId || !coreApi?.getComposerDraft || composerDraftScope === composerScope);
+  const composerCanAct = composerCanEdit && (!panelId || (composerHistoryReady && !bootLoading));
+  const composerAccessRef = useRef(null);
+  composerAccessRef.current = { edit: composerCanEdit, act: composerCanAct, scope: composerScope };
+
   /** B1：welcome 模式专用 refs（动画 stage、agent 摆动包裹、焦点 tick 防重复） */
   const emptyStageRef = useRef(null);
   const welcomeAgentShakeWrapRef = useRef(null);
@@ -1826,8 +1849,10 @@ function ChatConversationPanel({
   });
 
   useEffect(() => {
-    pendingAttachmentsForDraftRef.current = pendingAttachments;
-    scheduleComposerDraft();
+    if (pendingAttachmentsForDraftRef.current !== pendingAttachments) {
+      pendingAttachmentsForDraftRef.current = pendingAttachments;
+      scheduleComposerDraft();
+    }
   }, [pendingAttachments, scheduleComposerDraft]);
 
   /* 粘贴 / 拖拽图片·文件作为附件（与 FlopsWeb Chat.jsx 一致）。 */
@@ -1987,7 +2012,7 @@ function ChatConversationPanel({
       const zone = dropZoneFromEvent(e);
       setDropZone(null);
       setDropZoneForbidden(false);
-      if (conversationDeleted) return;
+      if (!composerAccessRef.current.act) return;
       const entries = buildDropEntries(e);
       if (entries.length === 0) return;
       if (zone === "ref") {
@@ -1999,7 +2024,7 @@ function ChatConversationPanel({
         if (files.length > 0) handleAttachmentFiles(files);
       }
     },
-    [conversationDeleted, handleAttachmentFiles, insertLocalPathRefsFromEntries, showDropFolderHint],
+    [handleAttachmentFiles, insertLocalPathRefsFromEntries, showDropFolderHint],
   );
   /*
    * 粘贴：剪贴板只有 Files（截图 / Copy Image）时阻止默认，防止 Slate 塞空 fragment；
@@ -2007,17 +2032,20 @@ function ChatConversationPanel({
    */
   const onChatPagePaste = useCallback(
     (e) => {
-      if (conversationDeleted) return;
       const cd = e.clipboardData;
       if (!cd) return;
       const files = cd.files;
       if (!files || files.length === 0) return;
+      if (!composerAccessRef.current.act) {
+        e.preventDefault();
+        return;
+      }
       const hasText = (cd.getData?.("text/plain") || "").length > 0;
       const hasHtml = (cd.getData?.("text/html") || "").length > 0;
       if (!hasText && !hasHtml) e.preventDefault();
       handleAttachmentFiles(files);
     },
-    [conversationDeleted, handleAttachmentFiles],
+    [handleAttachmentFiles],
   );
   /* 离开窗口 / 拖拽中断时清掉 overlay，避免 dragleave 计数残留卡住遮罩 */
   useEffect(() => {
@@ -6599,6 +6627,7 @@ function ChatConversationPanel({
       if (widgetEchoSeenNoncesRef.current.size > 64) widgetEchoSeenNoncesRef.current.clear();
       const text = String(d.text || "").trim().slice(0, WIDGET_ECHO_MAX_TEXT);
       if (!text) return;
+      if (!composerAccessRef.current.act) { ack(nonce, "dropped"); return; }
       const outbound = formatWidgetEcho(d.title, text);
       if (loadingRef.current) {
         // 忙态：入待发队列。软上限挡住「图卡狂点把队列灌满」，超出直接丢并回执给卡片提示。
@@ -6863,7 +6892,7 @@ function ChatConversationPanel({
     if (!ordinaryOptions?.includes(option) || dismissedRecommendationRef.current === key ||
       (isResume ? !isResumeCurrent(option) : !activeRecommendations || (Number.isFinite(activeRecommendations.expiresAt) && activeRecommendations.expiresAt * 1000 <= Date.now())) ||
       !isActiveRef.current || loadingRef.current ||
-      bootLoadingRef.current || panelIdRef.current !== panelId ||
+      !composerAccessRef.current.act || panelIdRef.current !== panelId ||
       agentSwitchBusyRef.current || scrollComposingRef.current || !composer || composer.hasPendingRefs() ||
       pendingAttachmentsForDraftRef.current.length ||
       (!composer.isEmpty() && !(isEditableRecommendationPreview({ linked, composerText: composer.getText() }) && linked?.key === selectedRecommendation?.key))) return false;
@@ -6909,11 +6938,11 @@ function ChatConversationPanel({
     dictationState, dictationLocked, flushDictationForSend, cancelLocalDictation]);
 
   const canSend = useMemo(() => {
-    if (!session || loading || composerStatus.hasPendingRefs) return false;
+    if (!composerCanAct || loading || composerStatus.hasPendingRefs) return false;
     const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
     if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
     return Boolean(!composerStatus.isEmpty || hasReady);
-  }, [session, loading, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs]);
+  }, [composerCanAct, loading, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs]);
 
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -7030,16 +7059,31 @@ function ChatConversationPanel({
     // 顶部消费 inbox 重载标记(无论后续是否 early-return 都清掉,避免残留影响下次普通重载的截断)
     const isInboxReload = inboxReloadRef.current;
     inboxReloadRef.current = false;
-    if (loadedRef.current) return () => {};
-    if (!panelId || !coreApi || typeof coreApi.getConversation !== "function") return () => {};
+    if (loadedRef.current && prevAuthSessionRef.current === authSessionFingerprint &&
+        composerHistoryAccess === composerAuthScope) return () => {};
+    if (!session || !panelId || !coreApi || typeof coreApi.getConversation !== "function") return () => {};
     // #3 后台 tab 懒 boot：未激活且从未 boot 过的面板，推迟到首次被切到（isActive 变 true）。
     // 面板仍保持挂载，但不在开 app / 多 tab 恢复时一起拉 conversation + 挂文档，避免几十个请求齐发。
     // 切到该 tab 时 isActive 翻 true → 本 effect 依赖变化重跑 → 此时 boot。
     if (!isActive) return () => {};
     /* B1: 刚由本面板 send 创建的会话，messages 已带乐观 user + 进行中流式；server GET 会拿不到 user 还在 dedup 的瞬态，直接跳过 */
-    if (assignedCidRef.current && assignedCidRef.current === panelId) {
+    if (assignedCidRef.current === panelId && assignedConversationAuthRef.current === authSessionFingerprint) {
       loadedRef.current = true;
+      setBootLoading(false);
       return () => {};
+    }
+
+    let historySettled = false;
+    setComposerBootFailure(null);
+    setComposerHistoryAccess(null);
+    setComposerMetaAccess(null);
+    if (coreApi.getConversationMeta) {
+      void coreApi.getConversationMeta(panelId).then(({ conversation }) => {
+        if (!cancelled && !historySettled && composerAccessRef.current.scope === composerScope &&
+            conversation?.id === panelId && !conversation.locked_reason) {
+          setComposerMetaAccess(composerAuthScope);
+        }
+      }).catch(() => {});
     }
 
     /** 本次 boot 的 GET 拉到的 active run（收尾时与加载期间吞掉的 inbox 信号比对） */
@@ -7076,6 +7120,7 @@ function ChatConversationPanel({
               return;
             }
             const conv = res?.conversation;
+            if (conv?.id !== panelId) throw new Error("对话标识不匹配");
             storeResumeSnapshot(panelId, resumeTicket, conv);
             setReceiptAccess({ conversationId: panelId, agentId: conv?.bound_agent_id, locked: Boolean(conv?.locked_reason) });
             captureConversationBoundProject(conv);
@@ -7116,6 +7161,8 @@ function ChatConversationPanel({
             setPendingSafetyReview(conv?.pending_safety_review || null);
             localMessages = applyPendingUserInteractionToLocal(localMessages, conv, panelId);
             setMessages(localMessages);
+            historySettled = true;
+            if (!activeRidStr) setComposerHistoryAccess(composerAuthScope);
             // 消息已就绪即可显示，不再等 CoWriter 布局水合（那是又一次远程往返，~1s）。
             // 提前清 bootLoading：聊天先出来，文档面板由下方 hydrate 完成后再渐进挂上。
             // 不提前标 loadedRef.current（仍在 finally 里设），避免 hydrate 期间被 inbox 重载打断后状态不一致。
@@ -7140,6 +7187,7 @@ function ChatConversationPanel({
                 setCowriterActiveDocId(norm.active);
               }
             }
+            if (cancelled || reqGen !== historyRequestGenRef.current) return;
             onConversationMetaUpdate?.(panelId, {
               title: conv?.title || "新对话",
               updated_at: conv?.updated_at || "",
@@ -7158,6 +7206,7 @@ function ChatConversationPanel({
               activeRidStr && activeRidStr === resumedAwaitingRunIdRef.current ? null : activeRidStr,
             );
             v2ResumeInFlightRef.current = false;
+            setComposerHistoryAccess(composerAuthScope);
             return;
           } catch (e) {
             if (cancelled) return;
@@ -7178,6 +7227,11 @@ function ChatConversationPanel({
         }
       } finally {
         if (!cancelled) {
+          if (!historySettled) {
+            historySettled = true;
+            setComposerBootFailure(composerAuthScope);
+            setComposerMetaAccess(null);
+          }
           setBootLoading(false);
           loadedRef.current = true;
           // boot 期间吞掉的 inbox 续起信号：boot 的 GET 可能发出得比那个 run 起跑还早、拉不到它（此时
@@ -7195,7 +7249,7 @@ function ChatConversationPanel({
     return () => {
       cancelled = true;
     };
-  }, [panelId, coreApi, isActive, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce, contextUsage.acceptGet, getResumeEvidence, storeResumeSnapshot]);
+  }, [panelId, coreApi, isActive, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce, contextUsage.acceptGet, getResumeEvidence, storeResumeSnapshot, authSessionFingerprint, composerScope, composerAuthScope]);
 
   /**
    * inbox 实时:别端发消息 / 后台任务在本会话起了 run（index.js 的常驻 inbox 流派发 flopsInboxConversationRun）。
@@ -7976,6 +8030,7 @@ function ChatConversationPanel({
 
   async function handleSendMessage(event, opts) {
     event?.preventDefault?.();
+    if (!composerAccessRef.current.act || composerAccessRef.current.scope !== composerScope) return;
     if (agentSwitchBusyRef.current) {
       setAgentSwitchNotice("正在切换 agent，请稍后再发送。");
       return;
@@ -8191,6 +8246,7 @@ function ChatConversationPanel({
           if (cidFromEvent && !assignedCidRef.current) {
             adoptThinkingStrength(cidFromEvent);
             assignedCidRef.current = cidFromEvent;
+            assignedConversationAuthRef.current = authSessionFingerprint;
             setDirectInputs(current => current.map(item => item.id === clientMessageId
               ? { ...item, conversation_id: cidFromEvent } : item));
             try {
@@ -8352,6 +8408,7 @@ function ChatConversationPanel({
   }
 
   async function handleRegenerate(request, { confirmNonLatestRegenerate = false, optimisticState = null } = {}) {
+    if (!composerAccessRef.current.act) return;
     if (agentSwitchBusyRef.current) {
       setAgentSwitchNotice("正在切换 agent，请稍后再发送。");
       return;
@@ -8542,6 +8599,7 @@ function ChatConversationPanel({
   /** 继续生成：服务端静默续写，不增可见 user，流式并入最后一条 assistant，完成后拉 canonical 对齐。
    *  对照 web Chat.jsx 的 sendMessage({ continueAgent: true })。 */
   async function handleContinueAgent() {
+    if (!composerAccessRef.current.act) return;
     if (agentSwitchBusyRef.current) {
       setAgentSwitchNotice("正在切换 agent，请稍后再发送。");
       return;
@@ -8773,6 +8831,7 @@ function ChatConversationPanel({
    *  不带附件与引用。无该字段时行为不变（含被直接当事件回调用、收到 Event 对象的情形）。 */
   const queueSubmitPendingRef = useRef(false);
   const enqueueMessage = useCallback(async (opts) => {
+    if (!composerAccessRef.current.act) return;
     const id = String(panelId || "").trim();
     if (queueSubmitPendingRef.current) return;
     if (!id || !coreApi?.enqueueSendQueue) return;
@@ -8849,6 +8908,7 @@ function ChatConversationPanel({
   const enqueueMessageRef = useRef(enqueueMessage);
   enqueueMessageRef.current = enqueueMessage;
   const retryPendingInput = useCallback(async (item) => {
+    if (!composerAccessRef.current.act || panelId !== panelIdRef.current) return;
     try {
       await coreApi.enqueueSendQueue({ conversation_id: panelId, client_msg_id: item.id,
         message: item.content, flops_refs: item.refs || [] });
@@ -8875,6 +8935,7 @@ function ChatConversationPanel({
   /** 把某条待发改为「立刻穿插」：移出队列 → 注入当前活跃 run（乐观钉在流式末尾）。 */
   const injectQueueItem = useCallback(
     async (itemId) => {
+      if (!composerAccessRef.current.act) return;
       const id = String(panelId || "").trim();
       if (!id || !itemId || String(itemId).startsWith("tmp-") || !coreApi?.injectSendQueueItem) return;
       // 同步从 ref 取内容（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到内容）
@@ -8924,6 +8985,7 @@ function ChatConversationPanel({
   /** streaming 期间 Windows Alt+Enter / macOS Command+Enter：把 composer 内容 enqueue 入队后立刻 inject 穿插进当前 run，
    *  而非普通 Enter 的「入队等续发」。乐观直接钉在流式末尾（不走待发队列 UI）。 */
   const enqueueAndInject = useCallback(async () => {
+    if (!composerAccessRef.current.act) return;
     const id = String(panelId || "").trim();
     if (!id || !coreApi?.enqueueSendQueue || !coreApi?.injectSendQueueItem) return;
     const rawComposerText = composerRef.current?.getText() || "";
@@ -9050,7 +9112,7 @@ function ChatConversationPanel({
   const claimSendQueueHead = useCallback(
     async (cid) => {
       const id = String(cid || panelId || "").trim();
-      if (!id || !coreApi?.enqueueSendQueue) return null;
+      if (!composerAccessRef.current.act || id !== panelIdRef.current || !coreApi?.enqueueSendQueue) return null;
       try {
         await coreApi.enqueueSendQueue({ conversation_id: id, drain_only: true });
       } catch {
@@ -9061,8 +9123,8 @@ function ChatConversationPanel({
     [coreApi, panelId],
   );
   useEffect(() => {
-    if (!loading && sendQueue.length > 0) void claimSendQueueHead(panelId);
-  }, [loading, sendQueue.length, panelId, claimSendQueueHead]);
+    if (composerCanAct && !loading && sendQueue.length > 0) void claimSendQueueHead(panelId);
+  }, [composerCanAct, loading, sendQueue.length, panelId, claimSendQueueHead]);
   // 打开对话 / 流式起止时同步待发队列（消费由服务端在回合收尾做，这里拉最新态）
   useEffect(() => {
     if (String(panelId || "").trim()) fetchSendQueue(panelId);
@@ -9109,7 +9171,7 @@ function ChatConversationPanel({
   // 自动续发的条目）时，待 loading 落定后认领队首、用 override 起一条新 run 发出；其余条目由新 run 的
   // 回合边界 _try_continue_with_send_queue 依序续发。取消/挂起/报错路径不置位（队列保持）。
   useEffect(() => {
-    if (loading) return; // 流式中不动作
+    if (!composerCanAct || loading) return;
     if (!pendingAutoFireQueueRef.current) return; // done 中没置位则不动作
     pendingAutoFireQueueRef.current = false;
     const cid = String(panelId || "").trim();
@@ -9142,7 +9204,7 @@ function ChatConversationPanel({
     return () => {
       alive = false;
     };
-  }, [loading, claimSendQueueHead, panelId]);
+  }, [composerCanAct, loading, claimSendQueueHead, panelId]);
 
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
@@ -9619,16 +9681,7 @@ function ChatConversationPanel({
     };
   }, [welcomeFocusTick, showWelcomeChrome, welcomeHistoryDropdownOpen]);
 
-  /** 切换对话（点击 tab / Cmd+←→）或新对话 mount 时自动 focus 输入框。
-   *  composer 真正可编辑的时刻 = bootLoading false（true 时 disabled→MiniSlate readOnly→
-   *  contentEditable=false，ReactEditor.focus 落不下光标且静默 no-op）。两条 focus 触发边：
-   *    1) 激活边 isActive false→true：切回来 / 已 boot 过的常驻面板（bootLoading 不翻动），靠 wasActiveRef。
-   *    2) 加载完成边 bootLoading true→false：新对话首次加载，composer 此刻才从 readOnly 变可编辑。
-   *  ⚠ bootLoading 初值是 false（:513），新对话 mount 的第一帧 bootLoading 仍是 false，
-   *  async load 才把它推 true→false。若只把 bootLoading 当布尔门，会在 mount 那帧就把 needFocus 消耗掉、
-   *  随后 setBootLoading(true) 让 composer 变 readOnly、焦点作废，而 true→false 时 wasActiveRef 已 true 不再补。
-   *  故加载完成边独立于 wasActiveRef，专补这种被初值 false 骗过去的场景。
-   *  setTimeout(0) 兜一帧确保父层 chat-panel-layer 的 inert 已撤、focus 不被吞。 */
+  // Focus after draft restoration or when returning to the active panel.
   const wasActiveRef = useRef(null);
   useLayoutEffect(() => {
     const wrap = composerWrapRef.current;
@@ -9728,11 +9781,11 @@ function ChatConversationPanel({
     inputPresentation.retries.length,
   ]);
 
-  const prevBootLoadingRef = useRef(bootLoading);
+  const prevComposerEditableRef = useRef(false);
   const prevComposerFocusTickleRef = useRef(composerFocusTickle);
   useEffect(() => {
-    const bootJustFinished = prevBootLoadingRef.current === true && bootLoading === false;
-    prevBootLoadingRef.current = bootLoading;
+    const composerJustEnabled = !prevComposerEditableRef.current && composerCanEdit;
+    prevComposerEditableRef.current = composerCanEdit;
 
     // 退出 workspace 信号边：父层每次退出 workspace（project→null / docs→false）把 tickle +1。
     // 本面板 isActive 仅随 conversationId 翻，workspace 是兄弟覆盖层、覆盖期间 isActive 恒不变，
@@ -9747,55 +9800,43 @@ function ChatConversationPanel({
     const activationEdge = wasActiveRef.current !== true;
     wasActiveRef.current = true;
 
-    if (bootLoading) return; // composer 还 readOnly，等 bootLoading 翻 false 的那次重跑（bootJustFinished）再 focus
-    if (!activationEdge && !bootJustFinished && !tickleEdge) return;
+    if (!composerCanEdit) return;
+    if (!activationEdge && !composerJustEnabled && !tickleEdge) return;
 
     const focusComposer = () => { composerRef.current?.focus?.(); };
     focusComposer();
     const t = window.setTimeout(focusComposer, 0);
     return () => window.clearTimeout(t);
-  }, [isActive, showWelcomeChrome, bootLoading, composerFocusTickle]);
+  }, [isActive, showWelcomeChrome, composerCanEdit, composerFocusTickle]);
 
-  /**
-   * 草稿恢复：本面板激活后即经 coreApi IPC 取纯文本灌回 composer。
-   * 每个常驻面板只恢复一次（draftRestoredRef），之后切走/切回 composer 自持其内容。
-   * 不等 bootLoading：composer 始终随 !conversationDeleted 挂载（bootLoading 只把它置
-   * readOnly），而 setPlainText 是命令式 replaceEditorChildren，readOnly 不挡。所以早在 boot
-   * 期间就发起读盘并灌入——IPC 往返与 boot 完全重叠，草稿不再"等 boot 翻 false 后才闪现"。
-   * 读盘 settle 后才打开写盘开关（draftPersistEnabledRef），在此之前挡掉挂载时的空 reportChange 删盘。
-   * 读盘是异步 IPC：cancelled 守卫避免组件卸载后回灌；getText 检查保护期间用户已敲内容。
-   */
+  // Start the local read after access is established, even if history is still loading.
+  // Keep the editor read-only until the read completes so a late draft cannot replace input.
   useEffect(() => {
-    if (draftRestoredRef.current) return;
-    if (!panelId || !isActive) return;
-    if (!coreApi?.getComposerDraft) return;
-    draftRestoredRef.current = true;
+    if (draftRestoredRef.current || !composerConversationAccessible || !panelId ||
+        !isActive || !coreApi?.getComposerDraft) return;
     let cancelled = false;
-    coreApi
-      .getComposerDraft(panelId)
-      .then((rawDraft) => {
-        if (cancelled) return;
-        const draft = restoreComposerDraft(rawDraft);
-        if (!draft || isComposerDraftEmpty(draft)) return;
-        // 异步读盘期间用户已敲了内容则不覆盖
-        if ((composerRef.current?.getText?.() || "").trim().length > 0) return;
-        const refs = new Map(draft.refs.map(ref => [ref.key, ref]));
-        refDataByKeyRef.current = refs;
+    coreApi.getComposerDraft(panelId).then((rawDraft) => {
+      if (cancelled || composerAccessRef.current.scope !== composerScope) return;
+      const draft = restoreComposerDraft(rawDraft);
+      if (draft && !isComposerDraftEmpty(draft) &&
+          !composerRef.current?.getText?.().trim()) {
+        refDataByKeyRef.current = new Map(draft.refs.map(ref => [ref.key, ref]));
         latestComposerDocumentRef.current = draft.document;
         pendingAttachmentsForDraftRef.current = draft.attachments;
         replacePendingAttachments(draft.attachments);
         composerRef.current?.setDraftDocument?.(draft.document);
-      })
-      .catch(() => {})
-      .finally(() => {
-        // 本次被打断（切走/卸载）则允许下次激活重试；否则打开写盘开关
-        if (cancelled) draftRestoredRef.current = false;
-        else draftPersistEnabledRef.current = true;
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [panelId, isActive, coreApi, replacePendingAttachments]);
+      }
+      draftRestoredRef.current = true;
+      draftPersistEnabledRef.current = true;
+      setComposerDraftScope(composerScope);
+    }).catch(() => {
+      if (!cancelled && composerAccessRef.current.scope === composerScope) {
+        // A failed read is not an empty draft. Permit typing without replacing disk data.
+        setComposerDraftScope(composerScope);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [composerConversationAccessible, composerScope, panelId, isActive, coreApi, replacePendingAttachments]);
 
   /** 切走当前对话（isActive true→false）：立刻 flush 一次草稿。 */
   const wasActiveForDraftRef = useRef(isActive);
@@ -10897,7 +10938,7 @@ function ChatConversationPanel({
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
+                  disabled={!composerCanAct || loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
                   发送未确认，重试</button>)}
                 {inputPresentation.queue.length > 0 ? (
                   <div className="send-queue" aria-label="待发消息队列">
@@ -10914,9 +10955,9 @@ function ChatConversationPanel({
                           <SendQueueItemMeta refs={it.refs} attachments={it.attachments} />
                         </div>
                         <div className="send-queue-actions">
-                          {it.local_pending ? <button type="button" onClick={() => retryPendingInput(it)}>未确认，重试</button> : null}
+                          {it.local_pending ? <button type="button" disabled={!composerCanAct} onClick={() => retryPendingInput(it)}>未确认，重试</button> : null}
                           {it.state === "processing" ? <span role="status">正在接收</span> : null}
-                          {it.waiting_key ? <button type="button" onClick={() => claimSendQueueHead(panelId)}>供钥并继续</button> : null}
+                          {it.waiting_key ? <button type="button" disabled={!composerCanAct} onClick={() => claimSendQueueHead(panelId)}>供钥并继续</button> : null}
                           <button
                             type="button"
                             className="send-queue-btn send-queue-btn--icon"
@@ -10959,6 +11000,7 @@ function ChatConversationPanel({
                             <button
                               type="button"
                               className="send-queue-btn send-queue-btn--icon"
+                              disabled={!composerCanAct}
                               onClick={() => injectQueueItem(it.id)}
                               title="立刻穿插：注入当前回复，agent 马上看到"
                               aria-label="立刻穿插到当前回复"
@@ -10994,10 +11036,10 @@ function ChatConversationPanel({
                   </div>
                 ) : null}
                 <PendingImageAttachmentsRow
-                  items={pendingAttachments}
-                  onRemove={handleRemoveAttachment}
-                  onAnnotateImage={handleUpdateAnnotatedAttachment}
-                  active={isActive}
+                  items={composerCanEdit ? pendingAttachments : []}
+                  onRemove={composerCanAct ? handleRemoveAttachment : undefined}
+                  onAnnotateImage={composerCanAct ? handleUpdateAnnotatedAttachment : undefined}
+                  active={isActive && composerCanAct}
                 />
                 <ReplyRecommendations
                   options={ordinaryOptions}
@@ -11009,16 +11051,20 @@ function ChatConversationPanel({
                 <DesktopChatComposerPill
                   composerRef={composerRef}
                   recommendationPreview={Boolean(selectedOption)}
-                  textareaDisabled={bootLoading}
+                  textareaDisabled={!composerCanEdit}
+                  hideEditorContent={Boolean(composerDraftScope && !composerCanEdit)}
                   onComposerChange={handleComposerChange}
                   onSubmit={stableSendForComposer}
                   onComposerKeyDown={handleComposerKeyDown}
                   onStop={stableStopForComposer}
                   loading={loading}
                   canSend={canSend}
-                  disabled={bootLoading}
+                  disabled={!composerCanAct}
                   attachmentInputRef={attachmentInputRef}
-                  onAttachmentSelected={handleAttachmentSelected}
+                  onAttachmentSelected={(event) => {
+                    if (composerAccessRef.current.act) handleAttachmentSelected(event);
+                    else event.target.value = "";
+                  }}
                   getAuthHeaders={getAuthHeaders}
                   token={session?.access_token || ""}
                   serverBaseUrl={session?.server_base_url || ""}
@@ -11031,7 +11077,7 @@ function ChatConversationPanel({
                   onOpenCoplanner={disableLeftPane ? null : handleOpenCoplannerFromComposer}
                   onOpenCocoder={disableLeftPane ? null : handleOpenCocoderFromComposer}
                   onOpenCobrowser={disableLeftPane ? null : handleOpenCobrowserFromComposer}
-                  onPasteText={onComposerPasteText}
+                  onPasteText={composerCanAct ? onComposerPasteText : undefined}
                   placeholder={
                     composerStatus.hasSkill
                       ? "追加内容（可选）…"
