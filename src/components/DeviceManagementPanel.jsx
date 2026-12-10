@@ -4,6 +4,7 @@ import { fetchDesktopApi } from "../lib/clientCompat.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { formatUserDateTime } from "../utils/userTime.js";
 import "./DeviceManagementPanel.css";
+import { peekUserInfo, requestUserInfo } from "../flowtaskCoreInit.js";
 
 const REFRESH_INTERVAL_MS = 5000;
 
@@ -122,6 +123,8 @@ export default function DeviceManagementPanel({
   return (
     <DeviceManagementView
       loadDevices={loadDevices}
+      peekUserInfo={peekUserInfo}
+      requestUserInfo={requestUserInfo}
       renameDevice={handleRenameDevice}
       listShares={shareSupported ? listShares : undefined}
       grantShare={shareSupported ? grantShare : undefined}

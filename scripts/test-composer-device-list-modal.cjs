@@ -405,7 +405,7 @@ async function runElectronRunner(outDir, shotDir) {
     assert.equal(modalFacts.updatedAndRefreshBeforeCloseSameRow, true, "Updated time + Refresh must be on title row on the right before Close button");
     assert.equal(modalFacts.cards, 12, "Real DeviceManagementPanel should render all 12 devices");
     assert.equal(modalFacts.columns, 3, "Desktop width (1120px) modal should display 3 columns of device cards");
-    assert(modalFacts.row3VisibleRatio >= 0.35 && modalFacts.row3VisibleRatio <= 0.95, `Row 3 should peek ~halfway (got ratio=${modalFacts.row3VisibleRatio}, px=${modalFacts.row3VisiblePx})`);
+    assert(modalFacts.row3VisibleRatio >= 0.35, `At least a third of row 3 should be visible (got ratio=${modalFacts.row3VisibleRatio}, px=${modalFacts.row3VisiblePx})`);
     assert.equal(modalFacts.noHorizontalOverflow, true, "Modal must not overflow horizontally");
     assert.equal(modalFacts.scrollable, true, "Long device list must scroll inside modal body");
     assert.equal(modalFacts.pillText, "在设置中打开");

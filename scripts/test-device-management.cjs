@@ -39,6 +39,12 @@ function loadDesktopComponents({ escClaims }) {
         DeviceShareModal: dm.DeviceShareModal,
       };
     }
+    if (file.endsWith("/flowtaskCoreInit.js")) {
+      return {
+        peekUserInfo: () => null,
+        requestUserInfo: (id, callback) => callback(id === "owner9" ? { nickname: "设备主人" } : null),
+      };
+    }
     if (file.endsWith("/lib/escClaimRegistry.js")) {
       return {
         useEscClaim(active) {
@@ -347,12 +353,19 @@ test("Desktop DeviceManagementPanel: card body does not open modal; inline renam
   const dialog = () => document.querySelector('[role="dialog"]');
   const backdrop = () => document.querySelector(".device-share-modal-backdrop");
 
-  // Shared card strips duplicate " · shared" suffix, shows notice on card, has NO rename button & NO share row
+  // Shared card strips duplicate " · shared" suffix, shows owner nickname and risk help, has NO rename button & NO share row
   const sharedCard = findCard("Team Mac");
   assert.ok(sharedCard);
   assert.doesNotMatch(sharedCard.querySelector(".device-card-name").textContent, /· shared/);
   assert.match(sharedCard.textContent, /shared/);
-  assert.match(sharedCard.querySelector('[role="note"]').textContent, /机器主人 owner9 可见输出/);
+  assert.equal(sharedCard.querySelector(".device-shared-source-label").textContent, "共享自设备主人");
+  assert.equal(document.querySelector('[role="tooltip"]'), null);
+  const riskHelp = sharedCard.querySelector('[role="button"][aria-expanded]');
+  assert.ok(riskHelp);
+  await act(async () => riskHelp.click());
+  assert.equal(document.querySelector('[role="tooltip"]').textContent, "共享提示：机器主人 owner9 可见输出。");
+  await act(async () => riskHelp.click());
+  assert.equal(document.querySelector('[role="tooltip"]'), null);
   assert.equal(sharedCard.querySelector(".device-card-name-edit-btn"), null);
   assert.equal(sharedCard.querySelector("button.device-fold-trigger"), null);
   assert.equal(sharedCard.querySelectorAll("details.device-fold").length, 2);
