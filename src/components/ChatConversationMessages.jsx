@@ -1,3 +1,5 @@
+import UserMessageImages from "../flops-chat-ui/UserMessageImages.jsx";
+import { extractInjectionImages } from "../flops-chat-ui/userMessageMedia.js";
 import { UserInjectionContent } from "../flops-chat-ui/UserMessageContent.jsx";
 import { ToolCallDetailsContext } from "../flops-chat-ui/ToolBlock/toolCallDetailsContext.js";
 import { injectionText, withoutPersistedInjections } from "../utils/injectionIdentity.mjs";
@@ -274,15 +276,17 @@ function ChatConversationMessagesInner({
       }
       if (block.type === "user_injection") {
         const text = injectionText(block);
-        if (!text) return null;
+        const images = extractInjectionImages(block.content, block.metadata);
+        if (!text && !images.length) return null;
         return (
-          <div key={`${keyPrefix}-userinj-${blockIdx}`} className="user-injection-inline">
+          <div key={`${keyPrefix}-userinj-${blockIdx}`} className={images.length ? "user-injection-inline user-injection-inline--images" : "user-injection-inline"}>
             <span className="user-injection-tag" role="img" aria-label="穿插" title="穿插">
               <ListPlus size={14} aria-hidden="true" />
             </span>
             <div className="user-injection-text">
-              <UserInjectionContent content={block.content} metadata={block.metadata} fallback={text} />
+              <UserInjectionContent content={block.content} metadata={block.metadata} fallback={text} showImages={false} />
             </div>
+            {images.length > 0 && <UserMessageImages images={images} compact />}
           </div>
         );
       }

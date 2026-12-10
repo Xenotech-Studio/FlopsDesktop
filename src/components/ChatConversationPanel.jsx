@@ -1,3 +1,4 @@
+import { extractInjectionImages } from "../flops-chat-ui/userMessageMedia.js";
 import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import { useStatusCapsuleMotion, WorkspaceStatusCapsule } from "./ConversationStatusCapsules.jsx";
 import { normalizeCocoderLayout } from "../cocoder-ui-core/lib/cocoderIdentity.js";
@@ -8885,7 +8886,7 @@ function ChatConversationPanel({
       forceSnapOnceRef.current = true;
       // 钉子带上完整 content（含图片段）：块渲染器自己抽 text 显示，text 字段留给去重比对
       const metadata = found?.metadata ?? { flops_refs: found?.refs };
-      if (injText || metadata.flops_refs?.length) {
+      if (injText || metadata.flops_refs?.length || extractInjectionImages(injContent, metadata).length) {
         setLiveInjections((p) => [...p, { id: itemId, content: injContent, text: injText, metadata }]);
       }
       try {
