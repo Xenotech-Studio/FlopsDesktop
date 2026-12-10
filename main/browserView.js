@@ -9306,6 +9306,11 @@ async function shieldPassThrough(win) {
 }
 
 const AGENT_VISUAL_ID = '__flops_agent_control_visual__';
+const AGENT_VISUAL_COMMANDS = new Set([
+  'navigate', 'click', 'hover', 'type', 'press_key', 'scroll', 'dialog.handle',
+  'tab.new', 'tab.activate', 'tab.close',
+  'input.click', 'input.move', 'input.scroll', 'input.key', 'input.type',
+]);
 
 async function setAgentControlVisual(win, active, point = null, runId = undefined) {
   if (!win) return;
@@ -11269,9 +11274,11 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
   // One conversation may address several tabs, but only the currently touched
   // tab may carry its control indicator. The marker stays after this command;
   // the run lifecycle (or the next non-browser tool) clears it explicitly.
-  const visualRunId = String(a.agent_run_id || targetWin?._agentControlVisual?.runId || '');
-  await clearAgentControlVisuals(gkey);
-  if (targetWin) await setAgentControlVisual(targetWin, true, null, visualRunId);
+  if (AGENT_VISUAL_COMMANDS.has(command)) {
+    const visualRunId = String(a.agent_run_id || targetWin?._agentControlVisual?.runId || '');
+    await clearAgentControlVisuals(gkey);
+    if (targetWin) await setAgentControlVisual(targetWin, true, null, visualRunId);
+  }
 
   // 「agent 正在动手」的时间窗（含 1.5s 余温），供 setWindowOpenHandler 给站点自发的弹窗归因。
   // 放在这里而不是只包住 mutating：window.open 也可能由一次 navigate/get_state 后的异步脚本发起。

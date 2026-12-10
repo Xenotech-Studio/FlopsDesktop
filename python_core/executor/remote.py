@@ -235,7 +235,7 @@ class ExecutorRemote:
         on_portfwd_control: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         get_connection_config: Optional[Callable[[], Dict[str, Any]]] = None,
         on_state: Optional[Callable[[Dict[str, Any]], None]] = None,
-        on_browser_visual_clear: Optional[Callable[[str, str, str], None]] = None,
+        on_browser_visual_clear: Optional[Callable[[str, str, str], Any]] = None,
     ) -> None:
         """
         在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(..., send_meta, conversation_id)，
@@ -754,15 +754,26 @@ class ExecutorRemote:
                                 pass
                         continue
                     if data.get("type") == "browser_visual_clear":
+                        clear_ok = False
                         if on_browser_visual_clear:
                             try:
-                                on_browser_visual_clear(
+                                clear_result = on_browser_visual_clear(
                                     str(data.get("conversation_id") or ""),
                                     str(data.get("run_id") or ""),
                                     str(data.get("reason") or ""),
                                 )
+                                clear_ok = bool(clear_result.get("ok")) if isinstance(clear_result, dict) else clear_result is True
                             except Exception:
                                 pass
+                        try:
+                            with ws_send_lock:
+                                ws.send(json.dumps({
+                                    "type": "browser_visual_clear_ack",
+                                    "clear_id": str(data.get("clear_id") or ""),
+                                    "ok": clear_ok,
+                                }))
+                        except Exception:
+                            pass
                         continue
                     if data.get("type") == "tool_result_ack":
                         # Phase 5.B：server 确认收到 result，从 outbox 删条目（同一 task_id 不再重发）。

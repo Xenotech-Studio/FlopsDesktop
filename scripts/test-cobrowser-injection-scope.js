@@ -108,6 +108,10 @@ app.whenReady().then(async () => {
   await cmd('agent.visual.clear',{run_id:'run-current'},agent);
   assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),false,
     'matching terminal cleanup clears the real page visual');
+  assert.equal((await cmd('screenshot',{},agent)).ok,true);
+  await cmd('read',{},agent); await cmd('query',{selector:'#click'},agent);
+  assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),false,
+    'screenshot/read/query are observational and must not reactivate the control visual');
   const flow=await query('#node-run');
   const flowScrollBefore=await page.executeJavaScript("({x:document.querySelector('.react-flow').scrollLeft,y:document.querySelector('.react-flow').scrollTop})");
   assert.equal((await cmd('click',{ref:flow},agent)).ok,true);
