@@ -23,8 +23,26 @@ class BrowserTypingTest(unittest.TestCase):
         scope = {'Dict': typing.Dict, 'Any': typing.Any,
                  'browser_bridge_available': lambda: True, 'call_browser': call_browser}
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), scope)
-        self.run_tool = lambda args: scope['_run_local_browser_tool'](
-            None, 'local_browser_type', args, conversation_id='isolated-test')
+        self.run_named = lambda name, args: scope['_run_local_browser_tool'](
+            None, name, args, conversation_id='isolated-test')
+        self.run_tool = lambda args: self.run_named('local_browser_type', args)
+
+    def test_observational_page_tools_bind_visual_to_the_current_run(self):
+        for tool, command in (
+            ('local_browser_read', 'read'),
+            ('local_browser_query', 'query'),
+            ('local_browser_console', 'console'),
+            ('local_browser_screenshot', 'screenshot'),
+            ('local_browser_wait_change', 'wait.change'),
+        ):
+            with self.subTest(tool=tool):
+                self.calls.clear()
+                self.run_named(tool, {'_agent_run_id': 'run-observe', 'selector': '#target'})
+                self.assertGreaterEqual(len(self.calls), 2)
+                self.assertEqual(self.calls[0][0], 'agent.visual.begin')
+                self.assertEqual(self.calls[0][1], {'run_id': 'run-observe'})
+                self.assertEqual(self.calls[0][2]['conversation_id'], 'isolated-test')
+                self.assertEqual(self.calls[1][0], command)
 
     def test_invalid_text_never_reaches_browser(self):
         for args in ({}, {'text': ''}, {'text': None}, {'text': 4},

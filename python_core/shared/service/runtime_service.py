@@ -9506,9 +9506,10 @@ class RuntimeService:
         if not browser_bridge_available():
             return {"ok": False, "error": "内建浏览器不可用：请在 FlopsDesktop 应用内运行执行端。"}
         visual_tools = {
-            "local_browser_navigate", "local_browser_click", "local_browser_handle_dialog",
-            "local_browser_hover", "local_browser_type", "local_browser_scroll",
-            "local_browser_press_key",
+            "local_browser_navigate", "local_browser_read", "local_browser_console",
+            "local_browser_query", "local_browser_screenshot", "local_browser_wait_change",
+            "local_browser_click", "local_browser_handle_dialog", "local_browser_hover",
+            "local_browser_type", "local_browser_scroll", "local_browser_press_key",
         }
         visual_tool = tool_name in visual_tools
         if tool_name == "local_browser_tabs" and str(a.get("op") or "list") != "list":
