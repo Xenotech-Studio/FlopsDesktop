@@ -1,7 +1,7 @@
 import { extractInjectionAttachments } from "../flops-chat-ui/userMessageMedia.js";
 import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import { useStatusCapsuleMotion, WorkspaceStatusCapsule } from "./ConversationStatusCapsules.jsx";
-import { normalizeCocoderLayout } from "../cocoder-ui-core/lib/cocoderIdentity.js";
+import { normalizeCocoderLayout, performanceTabDevice, performanceTabKey } from "../cocoder-ui-core/lib/cocoderIdentity.js";
 import { mergeDocumentBlocks } from "../utils/mergeCallDocumentBlocks.js";
 import { injectionBlocks, reconcileInjections, upsertTriggerTaskEventMessage } from "../utils/injectionIdentity.mjs";
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../utils/inputPresentation.mjs';
@@ -2591,7 +2591,7 @@ function ChatConversationPanel({
    *  active tab 是 git 窗口时返回 null——文件查看器让位给 git 视图（叠层覆盖 body）。 */
   const cocoderActiveFile = useMemo(
     () =>
-      cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) && !isLensTabKey(cocoderActiveFileKey)
+      cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) && !isLensTabKey(cocoderActiveFileKey) && !performanceTabDevice(cocoderActiveFileKey)
         ? parseRootId(cocoderActiveFileKey)
         : null,
     [cocoderActiveFileKey],
@@ -2614,6 +2614,8 @@ function ChatConversationPanel({
       cocoderOpenFileKeys
         .filter((k) => String(k).includes(":"))
         .map((k) => {
+          const performanceDevice = performanceTabDevice(k);
+          if (performanceDevice) return { key: k, kind: "performance", deviceId: performanceDevice, path: "", name: "性能监控" };
           if (isGitTabKey(k)) {
             const g = parseGitTabKey(k) || { deviceId: "", path: "" };
             return { key: k, kind: "git", deviceId: g.deviceId, path: g.path, name: pathBasename(g.path) || g.path || "Git" };
@@ -4538,6 +4540,7 @@ function ChatConversationPanel({
       // 该根下已打开的文件（含 git 窗口 tab）一并关闭（根移除后无从访问）。
       const { deviceId: rmDev, path: rmPath } = parseRootId(id);
       const underRemoved = (fileKey) => {
+        if (performanceTabDevice(fileKey)) return false;
         const parsed = isGitTabKey(fileKey)
           ? parseGitTabKey(fileKey)
           : isLensTabKey(fileKey)
@@ -4705,7 +4708,7 @@ function ChatConversationPanel({
       // active tab 可能是 git 窗口 / 磁盘透镜：其 key 也编码了真实 deviceId，走对应 parse 取回（勿用 parseRootId 会拿到 "git"/"lens"）。
       if (activeKey)
         dev =
-          (isGitTabKey(activeKey)
+          performanceTabDevice(activeKey) || (isGitTabKey(activeKey)
             ? parseGitTabKey(activeKey)?.deviceId
             : isLensTabKey(activeKey)
               ? parseLensTabKey(activeKey)?.deviceId
@@ -4777,6 +4780,16 @@ function ChatConversationPanel({
    *  key 换成已确认态。已开的 tab（待确认或已确认，两种态都要认）直接复用切换、不重新弹窗/
    *  不建重复 tab——这是「关闭 tab 再重开」与「同一 tab 内再次右键同目录」的分野：前者 key
    *  已经随关闭被清出列表，故下面两个 includes 都会落空，走「新开」分支重新弹窗。 */
+  const openCocoderPerformance = useCallback((deviceId) => {
+    if (!deviceId) return;
+    const key = performanceTabKey(deviceId);
+    const previous = cocoderOpenFileKeysRef.current;
+    const open = previous.includes(key) ? previous : [...previous, key];
+    setCocoderOpenFileKeys(open);
+    setCocoderActiveFileKey(key);
+    persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, open, key);
+  }, [persistCocoderLayout]);
+
   const openCocoderDiskLens = useCallback(
     (deviceId, path) => {
       const dev = String(deviceId || "").trim();
@@ -10362,6 +10375,7 @@ function ChatConversationPanel({
               onToggleSafeMode={toggleCocoderSafeMode}
               onOpenTerminal={openCocoderTerminal}
               onOpenGitGraph={openCocoderGitGraph}
+              onOpenPerformance={openCocoderPerformance}
               onOpenDiskLens={openCocoderDiskLens}
               headerSlot={cocoderTreeHeader}
             />
@@ -10611,6 +10625,7 @@ function ChatConversationPanel({
             onOpenGitGraph={openCocoderGitGraph}
             gitView={isActive ? cocoderActiveGitTab : null}
             onCloseGitView={closeCocoderGitGraph}
+            onOpenPerformance={openCocoderPerformance}
             onOpenDiskLens={openCocoderDiskLens}
             lensView={isActive ? cocoderActiveLensTab : null}
             onCloseDiskLens={closeCocoderDiskLens}

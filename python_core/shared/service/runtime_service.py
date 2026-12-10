@@ -62,6 +62,7 @@ from ...executor.bg_task_registry import get_registry as get_bg_task_registry, d
 from ...executor.git_query import GitQueryService
 from ...executor.terminal import get_terminal_manager
 from ...executor.disk_scan import DiskScanRegistry
+from ...executor.performance import PerformanceSampler
 from ..subprocess_stream import windows_subprocess_kwargs
 from ..skill_invoke_prepare import (
     build_flops_skill_invoke_visibility_preamble,
@@ -1278,6 +1279,7 @@ class RuntimeService:
         # 磁盘透镜（Disk Lens）扫描生命周期：scan_id -> 扫描状态，本执行端进程内存维护，
         # 重启即丢——与 bg_task_registry 同一套"看不见即不在"的取舍，见 disk_scan.py 顶部注释。
         self._disk_scans = DiskScanRegistry()
+        self._performance_sampler = PerformanceSampler()
         self._portfwd_manager: Optional[Any] = None
 
     def set_portfwd_manager(self, manager: Any) -> None:
@@ -1395,6 +1397,7 @@ class RuntimeService:
             # 老执行端有列目录/读文件却没有扫描线程注册表，复用旧位会让 UI 以为能开磁盘透镜，
             # 点开就撞 "Unknown local tool"。
             "executor.files.disk_scan",
+            "executor.performance.window.v1",
         ]
         # terminal.py 在所有平台上都有（含 read_scrollback/list_sessions），总是可用的。
         caps.append("executor.terminal")
@@ -9953,6 +9956,8 @@ class RuntimeService:
             return self.read_workspace_text(arguments)
         if tool_name == "local_stat_file":
             return self.stat_workspace_file(arguments)
+        if tool_name == "local_performance_read_window":
+            return self._performance_sampler.read_window(arguments)
         if tool_name == "local_disk_scan_start":
             _ = stream_sender, meta_sender, task
             a = arguments if isinstance(arguments, dict) else {}
@@ -10397,6 +10402,8 @@ class RuntimeService:
         if self._executor_thread and self._executor_thread.is_alive():
             return
 
+        self._performance_sampler.start()
+
         # 装了 WSL 就起保活线程，让默认 distro 不因空闲下电（与 executor 在线同生命周期）
         try:
             self._start_wsl_keepalive()
@@ -10544,6 +10551,7 @@ class RuntimeService:
         self._git_queries.warmup()
 
     def stop_executor_presence_loop(self) -> None:
+        self._performance_sampler.stop()
         with self._member_proxy_lock:
             self._stop_event.set()
             member_proxy = self._member_proxy
