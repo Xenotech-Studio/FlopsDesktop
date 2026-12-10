@@ -50,6 +50,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .disk_volume import volume_identity
+
 _TOP_N_DEFAULT = 200
 _TOP_N_MAX = 1000
 # 前端默认渲染 3 层嵌套矩形（对齐 SpaceSniffer 的「文件夹里直接画出子元素」），所以缺省就给到 3；
@@ -651,7 +653,13 @@ class DiskScanRegistry:
                 # Query the selected path so mount points and Windows mounted folders work.
                 usage = shutil.disk_usage(volume_path)
                 if 0 <= usage.used <= usage.total and usage.total > 0:
-                    out["volume_usage"] = {"used_bytes": usage.used, "total_bytes": usage.total}
+                    volume: Dict[str, Any] = {"used_bytes": usage.used, "total_bytes": usage.total}
+                    label, mount_point = volume_identity(volume_path)
+                    if label:
+                        volume["label"] = label
+                    if mount_point:
+                        volume["mount_point"] = mount_point
+                    out["volume_usage"] = volume
             except OSError:
                 pass  # An unmounted or inaccessible volume must not break the scan view.
         return out
