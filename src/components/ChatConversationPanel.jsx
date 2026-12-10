@@ -10354,8 +10354,8 @@ function ChatConversationPanel({
               onRevealed={clearCocoderTreeReveal}
               onOpenFile={openCocoderFile}
               onOpenFileAtLine={openCocoderRef}
-              onInsertDirRef={insertCocoderDirRef}
-              onInsertFileRef={insertCocoderFileRef}
+              onInsertDirRef={composerCanEdit ? insertCocoderDirRef : null}
+              onInsertFileRef={composerCanEdit ? insertCocoderFileRef : null}
               onRemoveRoot={removeCocoderRoot}
               onOpenPortForward={openCocoderPortForward}
               safeMode={cocoderSafeMode}
@@ -10595,8 +10595,8 @@ function ChatConversationPanel({
             onInsertSelectionRef={insertCocoderSelectionRef}
             mdDefaultView={cocoderMdDefaultView}
             onMdViewModeChange={handleCocoderMdViewModeChange}
-            onInsertDirRef={insertCocoderDirRef}
-            onInsertFileRef={insertCocoderFileRef}
+            onInsertDirRef={composerCanEdit ? insertCocoderDirRef : null}
+            onInsertFileRef={composerCanEdit ? insertCocoderFileRef : null}
             onInsertRef={insertReadyRef}
             onBeginRef={beginComposerRef}
             safeMode={cocoderSafeMode}
