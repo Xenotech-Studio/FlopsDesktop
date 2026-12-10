@@ -9299,9 +9299,10 @@ async function shieldPassThrough(win) {
 
 const AGENT_VISUAL_ID = '__flops_agent_control_visual__';
 
-async function setAgentControlVisual(win, active, point = null) {
+async function setAgentControlVisual(win, active, point = null, runId = undefined) {
   if (!win) return;
-  win._agentControlVisual = active ? { point } : null;
+  const previousRunId = win._agentControlVisual?.runId || '';
+  win._agentControlVisual = active ? { point, runId: runId === undefined ? previousRunId : String(runId || '') } : null;
   try {
     await jsInWinBounded(win, `(() => {
       const id = ${JSON.stringify(AGENT_VISUAL_ID)};
@@ -9329,10 +9330,14 @@ async function setAgentControlVisual(win, active, point = null) {
   } catch (_e) {}
 }
 
-async function clearAgentControlVisuals(gkey) {
+async function clearAgentControlVisuals(gkey, runId = '') {
   const conv = convs.get(groupKeyOf(gkey));
   if (!conv) return;
-  await Promise.all((conv.windowIds || []).map((id) => setAgentControlVisual(getWindow(id), false)));
+  await Promise.all((conv.windowIds || []).map((id) => {
+    const win = getWindow(id);
+    if (runId && win?._agentControlVisual?.runId !== runId) return Promise.resolve();
+    return setAgentControlVisual(win, false);
+  }));
 }
 
 async function clickRef(win, ref) {
@@ -9649,8 +9654,13 @@ async function runCommand(command, a, gkey, ctx) {
   }
   switch (command) {
     case "agent.visual.clear":
-      await clearAgentControlVisuals(gkey);
+      await clearAgentControlVisuals(gkey, String(a.run_id || ''));
       return { ok: true };
+    case "agent.visual.begin": {
+      const win = ctx.targetWin || agentWindowOf(gkey);
+      if (win) await setAgentControlVisual(win, true, null, String(a.run_id || ''));
+      return { ok: true };
+    }
     // Local presentation transaction: metadata still decides deletion/unsharing.
     // Retain the old page off-screen until ACK so a failed close is reversible.
     case "view.closeTransition": {
@@ -11188,6 +11198,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     command === "control.setFollow" ||
     command === "control.get" ||
     command === "agent.visual.clear" ||
+    command === "agent.visual.begin" ||
     command === "group.destroy" ||
     command === "conversation.clearStorage" ||
     command === "conversation.attachUI" ||
@@ -11250,8 +11261,9 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
   // One conversation may address several tabs, but only the currently touched
   // tab may carry its control indicator. The marker stays after this command;
   // the run lifecycle (or the next non-browser tool) clears it explicitly.
+  const visualRunId = String(a.agent_run_id || targetWin?._agentControlVisual?.runId || '');
   await clearAgentControlVisuals(gkey);
-  if (targetWin) await setAgentControlVisual(targetWin, true, null);
+  if (targetWin) await setAgentControlVisual(targetWin, true, null, visualRunId);
 
   // 「agent 正在动手」的时间窗（含 1.5s 余温），供 setWindowOpenHandler 给站点自发的弹窗归因。
   // 放在这里而不是只包住 mutating：window.open 也可能由一次 navigate/get_state 后的异步脚本发起。

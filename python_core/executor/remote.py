@@ -235,6 +235,7 @@ class ExecutorRemote:
         on_portfwd_control: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         get_connection_config: Optional[Callable[[], Dict[str, Any]]] = None,
         on_state: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_browser_visual_clear: Optional[Callable[[str, str, str], None]] = None,
     ) -> None:
         """
         在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(..., send_meta, conversation_id)，
@@ -752,6 +753,17 @@ class ExecutorRemote:
                             except Exception:
                                 pass
                         continue
+                    if data.get("type") == "browser_visual_clear":
+                        if on_browser_visual_clear:
+                            try:
+                                on_browser_visual_clear(
+                                    str(data.get("conversation_id") or ""),
+                                    str(data.get("run_id") or ""),
+                                    str(data.get("reason") or ""),
+                                )
+                            except Exception:
+                                pass
+                        continue
                     if data.get("type") == "tool_result_ack":
                         # Phase 5.B：server 确认收到 result，从 outbox 删条目（同一 task_id 不再重发）。
                         atid = str(data.get("task_id") or "").strip()
@@ -845,6 +857,9 @@ class ExecutorRemote:
                     if not isinstance(arguments, dict):
                         arguments = {}
                     conv_id = str(data.get("conversation_id") or "").strip()
+                    agent_run_id = str(data.get("run_id") or "").strip()
+                    if agent_run_id and tool_name.startswith("local_browser_"):
+                        arguments = {**arguments, "_agent_run_id": agent_run_id}
                     # 加密对话的后台任务：server 随 run_tool 下发 K_user-包裹的 k_conv_blob /
                     # k_agent_blob，executor 据此（用本机 K_user）在 task_finished 时算出 k_conv_wire
                     # 供服务端自主起 run。塞进 arguments 私字段，随 background 分支流到 spawn。

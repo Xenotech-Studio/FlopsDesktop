@@ -98,6 +98,16 @@ app.whenReady().then(async () => {
   assert.equal(await page.executeJavaScript("getComputedStyle(document.querySelector('#__flops_agent_control_visual__')).pointerEvents"),'none');
   await cmd('agent.visual.clear',{},user);
   assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),false);
+  await cmd('agent.visual.begin',{run_id:'run-old'},agent);
+  await cmd('read',{},agent);
+  await cmd('agent.visual.begin',{run_id:'run-current'},agent);
+  await cmd('read',{},agent);
+  await cmd('agent.visual.clear',{run_id:'run-old'},agent);
+  assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),true,
+    'late cleanup from an old run must not clear the current run visual');
+  await cmd('agent.visual.clear',{run_id:'run-current'},agent);
+  assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),false,
+    'matching terminal cleanup clears the real page visual');
   const flow=await query('#node-run');
   const flowScrollBefore=await page.executeJavaScript("({x:document.querySelector('.react-flow').scrollLeft,y:document.querySelector('.react-flow').scrollTop})");
   assert.equal((await cmd('click',{ref:flow},agent)).ok,true);

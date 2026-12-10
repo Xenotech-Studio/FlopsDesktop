@@ -9479,6 +9479,7 @@ class RuntimeService:
         """
         a = arguments if isinstance(arguments, dict) else {}
         cid = str(conversation_id or "")
+        agent_run_id = str(a.get("_agent_run_id") or "").strip()
         # 加密对话的密钥 blob：server 随**每条** local_browser_* 的 run_tool 下发（见 server.py
         # 的 _needs_key_blobs），executor/remote.py 统一注入成 _k_conv_blob/_k_agent_blob 私字段。
         # 这里按对话缓存下来 —— 因为下载是**异步副作用**：点击这次 run_tool 早就返回了，
@@ -9501,6 +9502,8 @@ class RuntimeService:
             pass
         if not browser_bridge_available():
             return {"ok": False, "error": "内建浏览器不可用：请在 FlopsDesktop 应用内运行执行端。"}
+        if agent_run_id:
+            call_browser("agent.visual.begin", {"run_id": agent_run_id}, conversation_id=cid, origin="agent")
 
         if tool_name == "local_browser_screenshot":
             res = call_browser(
@@ -10504,6 +10507,9 @@ class RuntimeService:
                         on_portfwd_control=self._handle_portfwd_control,
                         get_connection_config=self._executor_connection_config,
                         on_state=self._update_executor_connection_state,
+                        on_browser_visual_clear=lambda conversation_id, run_id, _reason: call_browser(
+                            "agent.visual.clear", {"run_id": run_id}, conversation_id=conversation_id, origin="agent"
+                        ),
                     )
                 except Exception as e:
                     import sys
