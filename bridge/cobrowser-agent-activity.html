@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Flops Agent Activity</title><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"><style>
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;pointer-events:none}
+#card{position:absolute;inset:auto 0 0 0;padding:8px;border:1px solid rgba(15,23,42,.12);border-radius:12px;background:rgba(255,255,255,.9);box-shadow:0 8px 28px rgba(15,23,42,.18);backdrop-filter:blur(18px);color:#334155}
+.dark #card{border-color:rgba(255,255,255,.13);background:rgba(24,24,27,.88);box-shadow:0 8px 28px rgba(0,0,0,.36);color:#d4d4d8}
+.title{padding:0 4px 5px;color:#64748b;font-size:10px;font-weight:600;letter-spacing:.04em}.dark .title{color:#a1a1aa}
+.row{display:flex;align-items:center;gap:6px;min-height:22px;padding:2px 4px;border-radius:6px}.row.start{color:#0f172a}.dark .row.start{color:#fafafa}
+.label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}.ref{color:#2563eb}.dark .ref{color:#60a5fa}.phase{margin-left:auto;flex:none;opacity:.7}.fail{color:#dc2626}.dark .fail{color:#f87171}
+</style></head><body><div id="card"><div class="title">AGENT 操作记录</div><div id="items"></div></div><script>
+window.renderAgentActivity=(payload)=>{document.documentElement.classList.toggle('dark',!!payload.dark);const root=document.getElementById('items');root.replaceChildren();for(const item of payload.items||[]){const row=document.createElement('div');row.className='row '+(item.phase==='start'?'start':'')+(item.ok===false?' fail':'');const label=document.createElement('span');label.className='label';label.textContent=item.label||item.command||'';row.append(label);if(item.ref!=null){const ref=document.createElement('span');ref.className='ref';ref.textContent='#'+item.ref;row.append(ref)}const phase=document.createElement('span');phase.className='phase';phase.textContent=item.phase==='start'?'开始':item.ok===false?'失败':'完成';row.append(phase);root.append(row)}};
+</script></body></html>

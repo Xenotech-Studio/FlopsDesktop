@@ -4577,6 +4577,7 @@ function applyBounds() {
   applyDeviceShellBounds(deviceShellArea, deviceShellRect, deviceShellWin);
   // 贴片压在网页 view 之上、其余覆盖层之下（遮罩/中缝/设备栏/chrome 随后各自再提一次）。
   applyScreenOverlays(overlayPlan);
+  syncAgentActivityOverlay();
   applySplitterBounds(seamRect, seamAxis, seamFull, seamSide);
   applyDeviceBarBounds(deviceBarRect);
   // Chrome menus belong to the visible CoBrowser pane even when no live page is
@@ -4740,11 +4741,98 @@ function broadcastWindowConvs(wid) {
 
 /** 广播 agent 操作事件（协同可视化）：command/label/ref/tabId/phase(start|end)。 */
 function broadcastActivity(gkey, payload) {
+  const conv = convs.get(groupKeyOf(gkey));
+  if (conv) {
+    const item = {
+      command: String(payload.command || ''), label: String(payload.label || payload.command || ''),
+      phase: payload.phase === 'start' ? 'start' : 'end',
+      ref: payload.ref == null ? null : String(payload.ref), ok: payload.ok !== false, ts: Date.now(),
+    };
+    conv._agentActivityLog = [item, ...(conv._agentActivityLog || [])].slice(0, 30);
+    syncAgentActivityOverlay();
+  }
   const win = getMainWindow();
   if (!win) return;
   try {
     win.webContents.send("browser:agent-activity", { groupKey: gkey, ...payload });
   } catch (_e) {}
+}
+
+// The activity log belongs to the native browser surface, not the Desktop
+// renderer's flex layout. This transparent child window floats above the
+// WebContentsView and is entirely mouse-through. It never enters the untrusted
+// website's DOM, JavaScript world, storage or process.
+const agentActivityOverlay = { win: null, gkey: '', signature: '' };
+
+function ensureAgentActivityOverlay() {
+  const mainWin = getMainWindow();
+  if (!mainWin || mainWin.isDestroyed()) return null;
+  if (agentActivityOverlay.win && !agentActivityOverlay.win.isDestroyed()) return agentActivityOverlay.win;
+  const overlay = new BrowserWindow({
+    parent: mainWin, title: 'Flops Agent Activity', show: false, width: 320, height: 180, frame: false, transparent: true,
+    focusable: false, resizable: false, movable: false, minimizable: false, maximizable: false,
+    fullscreenable: false, skipTaskbar: true, hasShadow: false,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+  });
+  overlay.setIgnoreMouseEvents(true, { forward: true });
+  overlay.webContents.once('did-finish-load', () => {
+    agentActivityOverlay.signature = '';
+    syncAgentActivityOverlay();
+  });
+  void overlay.loadFile(path.join(chromeAppRoot(), 'bridge', 'cobrowser-agent-activity.html'));
+  overlay.on('closed', () => {
+    if (agentActivityOverlay.win === overlay) Object.assign(agentActivityOverlay, { win: null, gkey: '', signature: '' });
+  });
+  agentActivityOverlay.win = overlay;
+  return overlay;
+}
+
+function hideAgentActivityOverlay() {
+  const overlay = agentActivityOverlay.win;
+  if (overlay && !overlay.isDestroyed()) overlay.hide();
+  agentActivityOverlay.gkey = '';
+}
+
+function clearAgentActivity(gkey, runId = '') {
+  const key = groupKeyOf(gkey);
+  const conv = convs.get(key);
+  if (!conv || (runId && conv._agentActivityRunId && conv._agentActivityRunId !== runId)) return;
+  conv._agentActivityLog = [];
+  conv._agentActivityRunId = '';
+  if (agentActivityOverlay.gkey === key) hideAgentActivityOverlay();
+}
+
+function syncAgentActivityOverlay() {
+  const mainWin = getMainWindow();
+  if (!mainWin || mainWin.isDestroyed() || mainWin.isMinimized()) return hideAgentActivityOverlay();
+  let selected = null;
+  for (const [gkey, conv] of convs) {
+    const rect = conv.paneVisible ? (conv.paneBounds || conv.bounds) : (conv.visible ? conv.bounds : null);
+    const page = conv.activeWindowId ? getWindow(conv.activeWindowId) : null;
+    const actuallyPresented = page && presentingConvForWindow(page.id) === conv && page.view.getVisible();
+    if (actuallyPresented && hasArea(rect) && Array.isArray(conv._agentActivityLog) && conv._agentActivityLog.length) {
+      selected = { gkey, conv, rect: roundRect(rect) };
+    }
+  }
+  if (!selected) return hideAgentActivityOverlay();
+  const overlay = ensureAgentActivityOverlay();
+  if (!overlay) return;
+  const items = selected.conv._agentActivityLog.slice(0, 6);
+  const width = Math.min(320, Math.max(220, selected.rect.width - 24));
+  const height = Math.min(180, 30 + items.length * 24);
+  const content = mainWin.getContentBounds();
+  overlay.setBounds({
+    x: Math.round(content.x + selected.rect.x + selected.rect.width - width - 12),
+    y: Math.round(content.y + selected.rect.y + selected.rect.height - height - 12), width, height,
+  }, false);
+  const payload = { items, dark: nativeTheme.shouldUseDarkColors };
+  const signature = JSON.stringify(payload);
+  if (signature !== agentActivityOverlay.signature) {
+    agentActivityOverlay.signature = signature;
+    void overlay.webContents.executeJavaScript(`window.renderAgentActivity(${signature})`).catch(() => {});
+  }
+  agentActivityOverlay.gkey = selected.gkey;
+  if (!overlay.isVisible()) overlay.showInactive();
 }
 
 // ── 服务端同步（跨设备可见 + 重启可恢复）──────────────────────────────────────
@@ -9316,6 +9404,9 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
   if (!win) return;
   const previousRunId = win._agentControlVisual?.runId || '';
   win._agentControlVisual = active ? { point, runId: runId === undefined ? previousRunId : String(runId || '') } : null;
+  const corners = presentingConvForWindow(win.id)?.corners || null;
+  const bottomLeftRadius = Math.max(0, Number(corners?.bl) || 0);
+  const bottomRightRadius = Math.max(0, Number(corners?.br) || 0);
   try {
     await jsInWinBounded(win, `(() => {
       const id = ${JSON.stringify(AGENT_VISUAL_ID)};
@@ -9327,12 +9418,14 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
         root.style.cssText = 'position:fixed;inset:0;z-index:2147483646;pointer-events:none!important;user-select:none!important;contain:layout style paint;';
         root.innerHTML = '<div data-border></div><div data-cursor></div>';
         root.querySelector('[data-border]').style.cssText =
-          'position:absolute;inset:2px;border:2px solid rgba(84,156,255,.95);border-radius:8px;box-shadow:inset 0 0 18px rgba(67,139,255,.38),0 0 12px rgba(67,139,255,.35);';
+          'position:absolute;inset:2px;border:2px solid rgba(84,156,255,.95);border-radius:0;box-shadow:inset 0 0 18px rgba(67,139,255,.38),0 0 12px rgba(67,139,255,.35);';
         const cursor = root.querySelector('[data-cursor]');
         cursor.style.cssText = 'position:absolute;width:22px;height:28px;display:none;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45));transform:translate(-2px,-2px);';
         cursor.innerHTML = '<svg width="22" height="28" viewBox="0 0 22 28" aria-hidden="true"><path d="M2 2v20l5.2-5.1 3.8 8.2 4.2-2-3.8-8.1H19z" fill="#4f8cff" stroke="white" stroke-width="1.7" stroke-linejoin="round"/></svg>';
         (document.body || document.documentElement).appendChild(root);
       }
+      root.querySelector('[data-border]').style.borderRadius =
+        '0 0 ${bottomRightRadius}px ${bottomLeftRadius}px';
       const cursor = root.querySelector('[data-cursor]');
       const p = ${JSON.stringify(point)};
       if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
@@ -9343,7 +9436,7 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
   } catch (_e) {}
 }
 
-async function clearAgentControlVisuals(gkey, runId = '') {
+async function clearAgentControlVisuals(gkey, runId = '', clearActivity = true) {
   const conv = convs.get(groupKeyOf(gkey));
   if (!conv) return;
   await Promise.all((conv.windowIds || []).map((id) => {
@@ -9351,6 +9444,7 @@ async function clearAgentControlVisuals(gkey, runId = '') {
     if (runId && win?._agentControlVisual?.runId !== runId) return Promise.resolve();
     return setAgentControlVisual(win, false);
   }));
+  if (clearActivity) clearAgentActivity(gkey, runId);
 }
 
 async function clickRef(win, ref) {
@@ -9672,6 +9766,8 @@ async function runCommand(command, a, gkey, ctx) {
     case "agent.visual.begin": {
       const win = ctx.targetWin || agentWindowOf(gkey);
       if (win) await setAgentControlVisual(win, true, null, String(a.run_id || ''));
+      const conv = getConv(gkey);
+      conv._agentActivityRunId = String(a.run_id || '');
       return { ok: true };
     }
     // Local presentation transaction: metadata still decides deletion/unsharing.
@@ -9740,6 +9836,12 @@ async function runCommand(command, a, gkey, ctx) {
               shadow: String(a.corners.shadow || ""),
             }
           : null;
+      const visualWin = conv.activeWindowId ? getWindow(conv.activeWindowId) : null;
+      if (visualWin?._agentControlVisual) {
+        await setAgentControlVisual(
+          visualWin, true, visualWin._agentControlVisual.point, visualWin._agentControlVisual.runId,
+        );
+      }
       applyBounds();
       return { ok: true };
     }
@@ -11276,7 +11378,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
   // the run lifecycle (or the next non-browser tool) clears it explicitly.
   if (AGENT_VISUAL_COMMANDS.has(command)) {
     const visualRunId = String(a.agent_run_id || targetWin?._agentControlVisual?.runId || '');
-    await clearAgentControlVisuals(gkey);
+    await clearAgentControlVisuals(gkey, '', false);
     if (targetWin) await setAgentControlVisual(targetWin, true, null, visualRunId);
   }
 

@@ -5101,18 +5101,6 @@ function OrdinaryCobrowserPane({
           )
         : null}
 
-      {/* 操作日志（协同可视化）：最近若干条 agent 操作 */}
-      {activityLog.length > 0 ? (
-        <div className="cobrowser-activity-log" aria-label="Agent 操作日志">
-          {activityLog.slice(0, 6).map((it, i) => (
-            <div key={`${it.ts}-${i}`} className={`cobrowser-activity-item${it.phase === "start" ? " is-start" : ""}`}>
-              <span className="cobrowser-activity-label">{it.label}</span>
-              {it.ref != null ? <span className="cobrowser-activity-ref">#{it.ref}</span> : null}
-              <span className="cobrowser-activity-phase">{it.phase === "start" ? "开始" : it.ok === false ? "失败" : "完成"}</span>
-            </div>
-          ))}
-        </div>
-      ) : null}
     </aside>
   );
 }

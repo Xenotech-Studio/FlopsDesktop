@@ -55,7 +55,7 @@ app.whenReady().then(async () => {
   const native = (await control.webContents.executeJavaScript(inspect)).functions;
   control.destroy();
   browser.configure({getMainWindow:()=>shell,appRoot:path.resolve(__dirname,'..')});
-  await cmd('view.setBounds',{x:0,y:0,width:900,height:650}); await cmd('view.setVisible',{visible:true});
+  await cmd('view.setBounds',{x:0,y:0,width:900,height:650,corners:{bl:18,br:24,color:'#000',shadow:''}}); await cmd('view.setVisible',{visible:true});
   const nav = await cmd('navigate',{new_tab:true,url:base+'/normal'});
   const page = webContents.getAllWebContents().find(w=>w.getURL()===base+'/normal');
   const installed = (await page.executeJavaScript(inspect)).functions;
@@ -96,8 +96,21 @@ app.whenReady().then(async () => {
   assert.equal(await page.executeJavaScript("document.querySelector('#result').textContent"),'clicked');
   assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),true);
   assert.equal(await page.executeJavaScript("getComputedStyle(document.querySelector('#__flops_agent_control_visual__')).pointerEvents"),'none');
+  assert.equal(await page.executeJavaScript("document.querySelector('#__flops_agent_control_visual__ [data-border]').style.borderRadius"),'0px 0px 24px 18px',
+    'control border follows the native viewport: square top corners and real bottom radii');
+  const visualShot=await page.debugger.sendCommand('Page.captureScreenshot',{format:'png',fromSurface:false});
+  fs.writeFileSync(path.join(profile,'agent-control-visual.png'),Buffer.from(visualShot.data,'base64'));
+  await until(async()=>BrowserWindow.getAllWindows().some(w=>w.getTitle()==='Flops Agent Activity' && w.isVisible()));
+  const activityOverlay=BrowserWindow.getAllWindows().find(w=>w.getTitle()==='Flops Agent Activity');
+  assert.equal(activityOverlay.isFocusable(),false); assert.equal(activityOverlay.isAlwaysOnTop(),false);
+  assert.ok((await activityOverlay.webContents.executeJavaScript("document.querySelectorAll('.row').length"))>=2,
+    'native browser overlay renders authoritative start/end activity records');
+  fs.writeFileSync(path.join(profile,'agent-activity-overlay.png'),(await activityOverlay.webContents.capturePage()).toPNG());
+  await cmd('view.setVisible',{visible:false}); assert.equal(activityOverlay.isVisible(),false,'overlay hides with its browser surface');
+  await cmd('view.setVisible',{visible:true}); await until(async()=>activityOverlay.isVisible());
   await cmd('agent.visual.clear',{},user);
   assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),false);
+  assert.equal(activityOverlay.isVisible(),false,'run cleanup hides the native activity overlay');
   await cmd('agent.visual.begin',{run_id:'run-old'},agent);
   await cmd('read',{},agent);
   await cmd('agent.visual.begin',{run_id:'run-current'},agent);
