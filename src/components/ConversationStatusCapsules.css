@@ -164,12 +164,16 @@ html[data-theme="dark"] .conversation-status-capsules .conversation-status-capsu
   flex: none;
   /* Mirror the whole swing while the SVG keeps its original rotation pivot. */
   scale: -1 1;
-  translate: -4.75px -1px;
+  translate: calc(-4.75px + var(--status-subagent-hammer-offset, 0px)) -1px;
+}
+
+.conversation-status-capsule__task-icon[data-subagent] {
+  --status-subagent-hammer-offset: 1px;
 }
 
 .conversation-status-capsule__task-icon:has(> .ftc-agenda-task__hammer) {
   /* Center the ink across the animation cycle rather than the SVG box. */
-  translate: -4.25px -1px;
+  translate: calc(-4.25px + var(--status-subagent-hammer-offset, 0px)) -1px;
 }
 
 .conversation-status-capsule__label {

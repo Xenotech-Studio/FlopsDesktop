@@ -63,10 +63,14 @@ const workspaceModes = {
   cobrowser: { label: "CoBrowser", Icon: Globe },
 };
 
-function StatusCapsule({ label, title = label, onClick, working, runtime }) {
+function StatusCapsule({ label, title = label, onClick, working, runtime, subagent }) {
   const content = (
     <>
-      <span className="ftc-root conversation-status-capsule__task-icon" aria-hidden>
+      <span
+        className="ftc-root conversation-status-capsule__task-icon"
+        data-subagent={subagent || undefined}
+        aria-hidden
+      >
         <Hammer size={12} className={working ? "ftc-agenda-task__hammer" : undefined} />
       </span>
       <span className="conversation-status-capsule__label">{label}</span>
@@ -159,6 +163,7 @@ export function TaskStatusCapsules({ entries, openTask, onOpenSubagentView, visi
     return (
       <StatusCapsule
         key={`${deviceId || "cloud"}:${task.task_id}`}
+        subagent={subagent}
         working={!cloudStatus || task.status === "running"}
         runtime={runtimes[index]?.label}
         label={label}
