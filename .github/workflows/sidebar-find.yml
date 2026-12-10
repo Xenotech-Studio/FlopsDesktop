@@ -1,0 +1,27 @@
+name: Sidebar Find on desktop
+on:
+  push:
+    paths:
+      - .github/workflows/sidebar-find.yml
+      - main/shortcuts.mjs
+      - scripts/test-cobrowser-esc-focus-and-search-electron.cjs
+      - src/components/ChatTab.jsx
+      - src/components/ConversationSidebar.jsx
+
+jobs:
+  electron:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: corepack enable
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: node node_modules/electron/install.js
+      - run: node scripts/test-cobrowser-esc-focus-and-search-electron.cjs

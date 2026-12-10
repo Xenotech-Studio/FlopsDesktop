@@ -1,6 +1,6 @@
 import { useAgentLoopDebug } from "../hooks/useAgentLoopDebug.js";
 import { dispatcher, useShortcut, useShortcutScope, useKeymap } from '../shortcuts/store.js';
-import { canonical, createSidebarShortcutController, formatBinding, isMac } from '../shortcuts/core.mjs';
+import { canonical, createSidebarShortcutController, formatBinding, isMac, mountSidebarFindShortcut } from '../shortcuts/core.mjs';
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -384,10 +384,8 @@ export default function ChatTab({
     setHistoryDropdownOpen(false);
   }, [setHistoryDropdownOpen]);
 
-  /* 纯 Esc 开关侧边栏的 round trip：侧边栏打开时会 focus() 自己的搜索框，抢走
-     对话输入框/文档编辑器的焦点。这里在 Esc 打开瞬间存下原焦点元素，并在 Esc 关闭
-     时标记需要恢复——只认 Esc 关这条路径，点项目行进 workspace 等其它关闭不触发，
-     避免和导航场景抢焦点。 */
+  /* 快捷键打开侧边栏时保存原焦点，供 Esc / Command+` 关闭时恢复。 */
+  const sidebarSearchRef = useRef(null);
   const sidebarPrevFocusRef = useRef(null);
   const sidebarRestorePendingRef = useRef(false);
 
@@ -483,15 +481,18 @@ export default function ChatTab({
   /** 全局侧栏开关：全平台支持单按 Esc（Windows 语义：冒泡阶段监听、尊重 defaultPrevented/IME/
    *  useEscClaim/aria-modal；关着时 keyup 打开，开着时 keydown 立刻收起且 500ms 内双击清空项目/
    *  Docs 工作区）；macOS 同时保留捕获阶段的 Command+物理 ` 切换与按住加数字 1-9 直切项目。 */
+  const chatHiddenRef = useRef(hidden);
+  chatHiddenRef.current = hidden;
   const historyDropdownOpenRef = useRef(historyDropdownOpen);
   historyDropdownOpenRef.current = historyDropdownOpen;
   const onClearWorkspaceRef = useRef(onClearWorkspace);
   onClearWorkspaceRef.current = onClearWorkspace;
   useEffect(() => {
+    const isBlocked = () => isEscClaimActive() || hasVisibleAriaModal();
     const controller = createSidebarShortcutController({
       mac: isMac(),
       isOpen: () => historyDropdownOpenRef.current,
-      isBlocked: () => isEscClaimActive() || hasVisibleAriaModal(),
+      isBlocked,
       isProjectJumpConsumed: () => !!projectJumpEscConsumedRef?.current,
       onArm: () => {
         sidebarPrevFocusRef.current = document.activeElement;
@@ -507,19 +508,29 @@ export default function ChatTab({
         onClearWorkspaceRef.current?.();
       },
     });
+    const unmountFind = mountSidebarFindShortcut(window, {
+      platform: coreApi?.platform,
+      isBlocked: () => chatHiddenRef.current || !sidebarSearchRef.current ||
+        isBlocked() || !!document.querySelector("dialog:modal"),
+      onFind: () => {
+        if (historyDropdownOpenRef.current) sidebarSearchRef.current?.focus();
+        else controller.openForFind();
+      },
+    });
     window.addEventListener('keydown', controller.onCaptureKeyDown, true);
     window.addEventListener('keyup', controller.onCaptureKeyUp, true);
     window.addEventListener('keydown', controller.onBubbleKeyDown, false);
     window.addEventListener('keyup', controller.onBubbleKeyUp, false);
     window.addEventListener('blur', controller.clear);
     return () => {
+      unmountFind();
       window.removeEventListener('keydown', controller.onCaptureKeyDown, true);
       window.removeEventListener('keyup', controller.onCaptureKeyUp, true);
       window.removeEventListener('keydown', controller.onBubbleKeyDown, false);
       window.removeEventListener('keyup', controller.onBubbleKeyUp, false);
       window.removeEventListener('blur', controller.clear);
     };
-  }, [setHistoryDropdownOpen, projectJumpEscConsumedRef]);
+  }, [setHistoryDropdownOpen, projectJumpEscConsumedRef, coreApi?.platform]);
 
   /** Esc / Command+` 关闭侧边栏后，把焦点还给打开前聚焦的元素（CoBrowser WebContentsView
       或对话输入框/文档编辑器等）；若通过选中会话/项目关闭，则清掉旧的 CoBrowser 焦点记录。
@@ -998,6 +1009,7 @@ export default function ChatTab({
       <ConversationSidebar
         open={historyDropdownOpen}
         rootRef={historyDropdownRef}
+        searchInputRef={sidebarSearchRef}
         coreApi={coreApi}
         cmdBadgeVisible={cmdBadgeVisible && isMac()}
         docsCmdHint={(() => {

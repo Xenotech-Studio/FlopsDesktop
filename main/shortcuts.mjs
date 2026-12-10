@@ -200,12 +200,56 @@ export function createSidebarShortcutController({
     commandBackquoteHeld = false;
   };
 
+  const openForFind = () => {
+    if (isOpen?.()) return;
+    lastEscOpenAt = 0;
+    onArm?.();
+    onOpen?.();
+  };
+
   return {
+    openForFind,
     onCaptureKeyDown,
     onCaptureKeyUp,
     onBubbleKeyDown,
     onBubbleKeyUp,
     clear,
+  };
+}
+export function mountSidebarFindShortcut(target, { platform, isBlocked, onFind }) {
+  if (platform !== "darwin" && platform !== "win32") return () => {};
+  const mac = platform === "darwin";
+  let composing = false;
+  const eligibleEvents = new WeakSet();
+  const startComposition = () => { composing = true; };
+  const endComposition = () => { composing = false; };
+
+  const onBubbleKeyDown = (event) => {
+    if (!eligibleEvents.delete(event) || event.defaultPrevented || isBlocked()) return;
+    event.preventDefault();
+    if (!event.repeat) onFind();
+  };
+  const onCaptureKeyDown = (event) => {
+    if (event.key?.toLowerCase() !== "f" || event.altKey || event.shiftKey ||
+        (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) ||
+        composing || event.isComposing || event.keyCode === 229 || isBlocked()) return;
+    eligibleEvents.add(event);
+    // Run after existing bubble handlers, including workspace Find handlers
+    // registered on window.
+    target.removeEventListener("keydown", onBubbleKeyDown);
+    target.addEventListener("keydown", onBubbleKeyDown);
+  };
+
+  target.addEventListener("keydown", onCaptureKeyDown, true);
+  target.addEventListener("compositionstart", startComposition, true);
+  target.addEventListener("compositionend", endComposition, true);
+  target.addEventListener("blur", endComposition);
+  return () => {
+    target.removeEventListener("keydown", onCaptureKeyDown, true);
+    target.removeEventListener("keydown", onBubbleKeyDown);
+    target.removeEventListener("compositionstart", startComposition, true);
+    target.removeEventListener("compositionend", endComposition, true);
+    target.removeEventListener("blur", endComposition);
   };
 }
 export const isMacCatalogDrawerShortcut = (e, mac = isMac()) =>

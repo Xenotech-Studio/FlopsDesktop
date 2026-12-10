@@ -138,6 +138,7 @@ const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented
 function ConversationSidebar({
     open,
     rootRef,
+    searchInputRef,
     coreApi = null,
     session,
     historyList = [],
@@ -208,7 +209,6 @@ function ConversationSidebar({
     }, []);
 
     const base = serverBaseOf(session);
-    const searchInputRef = useRef(null);
     const bodyRef = useRef(null);
 
     // session 变化时同步进 flowtaskCoreInit 单例，buildAuthHeaders 随之读到最新 token

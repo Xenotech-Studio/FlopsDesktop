@@ -1,6 +1,6 @@
 'use strict';
 
-// Real macOS Electron end-to-end test for:
+// Electron integration test for sidebar Find, plus existing CoBrowser routing:
 // 1. CoBrowser WebContentsView native focus handoff on Esc / Command+Backquote
 //    opening the global sidebar (search input receives real typed input, NOT webpage)
 //    and restoring native focus back to CoBrowser WebContentsView on Esc / Command+Backquote close.
@@ -22,11 +22,7 @@ const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 
 if (!process.versions.electron) {
-  if (process.platform !== 'darwin') {
-    console.log('SKIP: macOS-only Electron CoBrowser Esc focus & search test');
-    process.exit(0);
-  }
-  const electronBin = path.join(root, 'node_modules', '.bin', 'electron');
+  const electronBin = require('electron');
   const probeUserData = path.join(os.tmpdir(), `flops-probe-cb-esc-${crypto.randomUUID()}`);
   try {
     const res = spawnSync(
@@ -45,6 +41,10 @@ if (!process.versions.electron) {
 
 const { app, BrowserWindow, WebContentsView, ipcMain } = require('electron');
 const { installComposerFocus, installPageNavigationRelay } = require('../main/pageNavigationRelay');
+
+const platform = process.env.FLOPS_PROBE_KEY_PLATFORM || process.platform;
+const mac = platform === 'darwin';
+const findModifiers = [mac ? 'meta' : 'control'];
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -98,6 +98,7 @@ app.whenReady().then(async () => {
       <html>
       <body>
         <textarea id="composer"></textarea>
+        <dialog id="host-dialog"><input /></dialog>
         <aside id="sidebar" aria-hidden="true" inert>
           <div id="sidebar-inner">
             <input id="sidebar-search" type="search" />
@@ -105,7 +106,7 @@ app.whenReady().then(async () => {
           </div>
         </aside>
         <script type="module">
-          import { createSidebarShortcutController } from ${JSON.stringify(shortcutsUrl)};
+          import { createSidebarShortcutController, mountSidebarFindShortcut } from ${JSON.stringify(shortcutsUrl)};
           import {
             isImeKeyEvent,
             resolveSidebarHighlightIndex,
@@ -263,7 +264,7 @@ app.whenReady().then(async () => {
           });
 
           const controller = createSidebarShortcutController({
-            mac: true,
+            mac: ${mac},
             isOpen: () => state.open,
             isBlocked: () => false,
             onArm: () => { prevFocusEl = document.activeElement; },
@@ -273,6 +274,19 @@ app.whenReady().then(async () => {
               setOpen(false, { restore: true });
               restorePending = false;
             },
+          });
+          mountSidebarFindShortcut(window, {
+            platform: ${JSON.stringify(platform)},
+            isBlocked: () => !!document.querySelector('dialog:modal'),
+            onFind: () => state.open ? searchEl.focus() : controller.openForFind(),
+          });
+          const composer = document.getElementById('composer');
+          window.__hostFindOwner = '';
+          composer.addEventListener('keydown', (e) => {
+            if (e.key.toLowerCase() === 'f' && window.__hostFindOwner === 'editor') e.preventDefault();
+          });
+          window.addEventListener('keydown', (e) => {
+            if (e.key.toLowerCase() === 'f' && window.__hostFindOwner === 'window') e.preventDefault();
           });
           window.addEventListener('keydown', controller.onCaptureKeyDown, true);
           window.addEventListener('keyup', controller.onCaptureKeyUp, true);
@@ -307,8 +321,12 @@ app.whenReady().then(async () => {
           window.__pageTyped = '';
           window.__pageConsumeEsc = false;
           window.__pageEscSeen = 0;
+          window.__pageFindSeen = 0;
           window.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && !e.metaKey) {
+            if (e.key.toLowerCase() === 'f' && (e.metaKey || e.ctrlKey)) {
+              window.__pageFindSeen++;
+              e.preventDefault();
+            } else if (e.key === 'Escape' && !e.metaKey) {
               window.__pageEscSeen++;
               if (window.__pageConsumeEsc) e.preventDefault();
             } else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey) {
@@ -345,6 +363,23 @@ app.whenReady().then(async () => {
       wc.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
       await wait(45);
     };
+    const sendBackquote = async (wc) => {
+      wc.debugger.attach('1.3');
+      try {
+        for (const type of ['rawKeyDown', 'keyUp']) {
+          await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+            type,
+            key: '`',
+            code: 'Backquote',
+            windowsVirtualKeyCode: 192,
+            modifiers: 4,
+          });
+        }
+      } finally {
+        wc.debugger.detach();
+      }
+      await wait(45);
+    };
     const typeText = async (wc, text) => {
       for (const ch of text) {
         wc.sendInputEvent({ type: 'keyDown', keyCode: ch });
@@ -359,6 +394,47 @@ app.whenReady().then(async () => {
     const getHighlightedId = () => win.webContents.executeJavaScript('document.querySelector("[data-kb-highlight]")?.dataset?.id || null');
     const hostHasFocus = () => win.webContents.executeJavaScript('document.hasFocus()');
     const pageHasFocus = () => webView.webContents.executeJavaScript('document.hasFocus()');
+
+    if (mac || platform === 'win32') {
+      const runInHost = (js) => win.webContents.executeJavaScript(js);
+      win.webContents.focus();
+      await runInHost('document.getElementById("composer").focus()');
+      await sendKey(win.webContents, 'F', [mac ? 'control' : 'meta']);
+      assert.equal((await getState()).open, false, 'the other platform modifier must not open Find');
+      for (const owner of ['editor', 'window']) {
+        await runInHost(`window.__hostFindOwner = ${JSON.stringify(owner)}`);
+        await sendKey(win.webContents, 'F', findModifiers);
+        assert.equal((await getState()).open, false, `${owner} Find must take priority`);
+      }
+      await runInHost('window.__hostFindOwner = ""; document.getElementById("host-dialog").showModal()');
+      await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal((await getState()).open, false, 'modal must retain focus');
+      await runInHost('document.getElementById("host-dialog").close()');
+      await runInHost('document.getElementById("composer").focus(); document.activeElement.dispatchEvent(new CompositionEvent("compositionstart"))');
+      await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal((await getState()).open, false, 'Find must yield during IME composition');
+      await runInHost('document.activeElement.dispatchEvent(new CompositionEvent("compositionend"))');
+      await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal((await getState()).open, true, 'Find must open sidebar');
+      assert.equal(await getHostActiveId(), 'sidebar-search');
+      await typeText(win.webContents, 'beta');
+      await runInHost('document.getElementById("composer").focus()');
+      await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal(await getHostActiveId(), 'sidebar-search', 'repeat Find must refocus search');
+      assert.equal((await getState()).query, 'beta');
+      await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal((await getState()).query, 'beta');
+      await sendKey(win.webContents, 'Escape');
+      await sendKey(win.webContents, 'Escape');
+      assert.equal((await getState()).open, false);
+      assert.equal(await getHostActiveId(), 'composer', 'Esc must restore the original focus');
+
+      webView.webContents.focus();
+      await sendKey(webView.webContents, 'F', findModifiers);
+      assert.equal(await webView.webContents.executeJavaScript('window.__pageFindSeen'), 1);
+      assert.equal((await getState()).open, false, 'CoBrowser retains page Find');
+      assert.equal(await pageHasFocus(), true);
+    }
 
     // --- 1. Webpage-consumed Esc, <dialog open>, aria-modal, and editable <input> stay in webpage ---
     webView.webContents.focus();
@@ -454,17 +530,25 @@ app.whenReady().then(async () => {
     assert.equal((await getState()).open, false, 'second Esc must close sidebar');
     assert.equal(await pageHasFocus(), true, 'closing sidebar via Esc must restore native focus to CoBrowser WebContentsView');
 
-    await sendKey(webView.webContents, '`', ['meta']);
-    await wait(50);
-    assert.equal((await getState()).open, true, 'Command+Backquote from CoBrowser must open sidebar');
-    assert.equal(await hostHasFocus(), true, 'Command+Backquote opening sidebar must reclaim native focus');
-    assert.equal(await getHostActiveId(), 'sidebar-search');
-    await sendKey(win.webContents, '`', ['meta']);
-    await wait(50);
-    assert.equal((await getState()).open, false, 'Command+Backquote must close sidebar');
-    assert.equal(await pageHasFocus(), true, 'closing sidebar via Command+Backquote must restore focus to CoBrowser WebContentsView');
+    if (process.platform === 'darwin') {
+      await sendKey(webView.webContents, '`', ['meta']);
+      await wait(50);
+      assert.equal((await getState()).open, true, 'Command+Backquote from CoBrowser must open sidebar');
+      assert.equal(await hostHasFocus(), true, 'Command+Backquote opening sidebar must reclaim native focus');
+      assert.equal(await getHostActiveId(), 'sidebar-search');
+      await sendKey(win.webContents, '`', ['meta']);
+      await wait(50);
+      assert.equal((await getState()).open, false, 'Command+Backquote must close sidebar');
+      assert.equal(await pageHasFocus(), true, 'closing sidebar via Command+Backquote must restore focus to CoBrowser WebContentsView');
+    } else if (mac) {
+      win.webContents.focus();
+      await sendBackquote(win.webContents);
+      assert.equal((await getState()).open, true, 'physical Backquote must open sidebar');
+      await sendBackquote(win.webContents);
+      assert.equal((await getState()).open, false, 'physical Backquote must close sidebar');
+    }
 
-    console.log('PASS test-cobrowser-esc-focus-and-search-electron: all CoBrowser WebContentsView focus, Esc routing, and search keyboard scenarios verified');
+    console.log('PASS test-cobrowser-esc-focus-and-search-electron: Find priority, CoBrowser focus, Esc, and sidebar search verified');
     exitCode = 0;
   } catch (err) {
     console.error(err?.stack || err);
