@@ -1,3 +1,4 @@
+import { extractInjectionImages } from "../flops-chat-ui/userMessageMedia.js";
 import LlmCallBoundary from "./LlmCallBoundary.jsx";
 import { injectionBlocks, reconcileInjections } from "../utils/injectionIdentity.mjs";
 import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
@@ -429,6 +430,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   function renderUserAtIdx(idx) {
     const msg = messages[idx];
     if (!msg || msg.role !== 'user') return null;
+    if (msg.arrival === 'injection' && extractInjectionImages(msg.content, msg.metadata).length) {
+      return renderBlock({ ...msg, type: 'user_injection' }, idx, 'standalone-injection');
+    }
     const resolvedAnchor = resolveRegenerateAnchor(messages, idx);
     // Editing must replace this user, never a preceding reply or event.
     const anchor = resolvedAnchor?.userMessageId === msg._msg_id ? resolvedAnchor : null;
