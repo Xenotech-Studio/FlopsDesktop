@@ -4744,11 +4744,16 @@ function broadcastActivity(gkey, payload) {
   const conv = convs.get(groupKeyOf(gkey));
   if (conv) {
     const item = {
+      id: String(payload.id || ''),
       command: String(payload.command || ''), label: String(payload.label || payload.command || ''),
       phase: payload.phase === 'start' ? 'start' : 'end',
       ref: payload.ref == null ? null : String(payload.ref), ok: payload.ok !== false, ts: Date.now(),
     };
-    conv._agentActivityLog = [item, ...(conv._agentActivityLog || [])].slice(0, 30);
+    const log = conv._agentActivityLog || [];
+    const existing = item.id ? log.findIndex(entry => entry.id === item.id) : -1;
+    conv._agentActivityLog = (existing >= 0
+      ? log.map((entry, index) => index === existing ? item : entry)
+      : [item, ...log]).slice(0, 30);
     syncAgentActivityOverlay();
   }
   const win = getMainWindow();
@@ -4819,10 +4824,10 @@ function syncAgentActivityOverlay() {
   if (!overlay) return;
   const items = selected.conv._agentActivityLog.slice(0, 6);
   const width = Math.min(320, Math.max(220, selected.rect.width - 24));
-  const height = Math.min(180, 30 + items.length * 24);
+  const height = Math.min(228, Math.max(34, items.length * 36));
   const content = mainWin.getContentBounds();
   overlay.setBounds({
-    x: Math.round(content.x + selected.rect.x + selected.rect.width - width - 12),
+    x: Math.round(content.x + selected.rect.x + 12),
     y: Math.round(content.y + selected.rect.y + selected.rect.height - height - 12), width, height,
   }, false);
   const payload = { items, dark: nativeTheme.shouldUseDarkColors };
@@ -9395,7 +9400,8 @@ async function shieldPassThrough(win) {
 
 const AGENT_VISUAL_ID = '__flops_agent_control_visual__';
 const AGENT_VISUAL_COMMANDS = new Set([
-  'navigate', 'click', 'hover', 'type', 'press_key', 'scroll', 'dialog.handle',
+  'navigate', 'read', 'query', 'screenshot', 'console', 'wait.change',
+  'click', 'hover', 'type', 'press_key', 'scroll', 'dialog.handle',
   'tab.new', 'tab.activate', 'tab.close',
   'input.click', 'input.move', 'input.scroll', 'input.key', 'input.type',
 ]);
@@ -11358,7 +11364,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
   // 那就成了「给 A 上护盾、去 B 点击」：护盾形同虚设，解除时还解错窗口。
   // 解析出来经 cx 下传，保证护盾与 case 拿到的是**同一个对象**，而不是各解析一次。
   let targetWin = activeBefore;
-  if (mutating && a.window_id) {
+  if (AGENT_VISUAL_COMMANDS.has(command) && a.window_id) {
     const r = await resolveWindow(gkey, a.window_id, { origin });
     // 提前失败：窗口不存在 / 越界时不该先把 controlHolder 翻成 agent、广播一轮再报错。
     if (r.error) return { ok: false, error: r.error };
@@ -11376,7 +11382,8 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
   // One conversation may address several tabs, but only the currently touched
   // tab may carry its control indicator. The marker stays after this command;
   // the run lifecycle (or the next non-browser tool) clears it explicitly.
-  if (AGENT_VISUAL_COMMANDS.has(command)) {
+  const hasPageVisualTarget = AGENT_VISUAL_COMMANDS.has(command) && !!targetWin;
+  if (hasPageVisualTarget) {
     const visualRunId = String(a.agent_run_id || targetWin?._agentControlVisual?.runId || '');
     await clearAgentControlVisuals(gkey, '', false);
     if (targetWin) await setAgentControlVisual(targetWin, true, null, visualRunId);
@@ -11391,7 +11398,9 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     conv.controlHolder = "agent";
     broadcastConvState(gkey);
   }
+  const activityId = crypto.randomBytes(8).toString('hex');
   broadcastActivity(gkey, {
+    id: activityId,
     command,
     label,
     ref: a.ref ?? null,
@@ -11521,6 +11530,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
       }
     }
     broadcastActivity(gkey, {
+      id: activityId,
       command,
       label,
       ref: a.ref ?? null,
