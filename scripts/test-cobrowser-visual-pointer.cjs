@@ -79,15 +79,19 @@ app.whenReady().then(async () => {
   const clickStarted = Date.now();
   const click = await cmd('click', { window_id: firstId, ref: query.elements[0].ref, agent_run_id: 'run-a' }, agent);
   assert.equal(click.ok, true, JSON.stringify(click));
-  assert.ok(Date.now() - clickStarted >= 400, 'long click positioning uses the default ~500ms smooth move');
+  const clickElapsed = Date.now() - clickStarted;
+  assert.ok(clickElapsed >= 180 && clickElapsed < 550, `click positioning uses browser-owned ~250ms timing: ${clickElapsed}`);
   const afterClick = await first.executeJavaScript(visualState);
   assert.equal(await first.executeJavaScript('window.clicks'), 1);
-  assert.ok(afterClick.moves > 10, 'click positioning dispatches a smooth mouse path');
-  const clickDeltas = await first.executeJavaScript(`moveLog.slice(1).map((point,index)=>Math.hypot(
-    point.x-moveLog[index].x,point.y-moveLog[index].y))`);
+  assert.ok(afterClick.moves >= 5, 'click positioning dispatches a smooth mouse path');
+  const clickDeltas = await first.executeJavaScript(`[
+    Math.hypot(moveLog[0].x-${initial.x},moveLog[0].y-${initial.y}),
+    ...moveLog.slice(1).map((point,index)=>Math.hypot(point.x-moveLog[index].x,point.y-moveLog[index].y)),
+    Math.hypot(150-moveLog.at(-1).x,104-moveLog.at(-1).y),
+  ]`);
   const peakDelta = Math.max(...clickDeltas);
   assert.ok(clickDeltas[0] < peakDelta * .6 && clickDeltas.at(-1) < peakDelta * .6,
-    'smoothstep positioning starts and ends slower than its middle');
+    `piecewise timing starts and ends slower than its constant-speed middle: ${JSON.stringify(clickDeltas)}`);
   assert.notDeepEqual([afterClick.x, afterClick.y], [initial.x, initial.y]);
 
   await cmd('read', { window_id: firstId, agent_run_id: 'run-a' }, agent);
@@ -101,7 +105,8 @@ app.whenReady().then(async () => {
   const typeStarted = Date.now();
   const typed = await cmd('type', { window_id: firstId, ref: fieldQuery.elements[0].ref, text: 'smooth', agent_run_id: 'run-a' }, agent);
   assert.equal(typed.ok, true, JSON.stringify(typed));
-  assert.ok(Date.now() - typeStarted >= 200, 'shorter input positioning is proportionally shorter than 500ms');
+  const typeElapsed = Date.now() - typeStarted;
+  assert.ok(typeElapsed >= 180 && typeElapsed < 550, `input positioning is independently timed near 250ms: ${typeElapsed}`);
   assert.equal(await first.executeJavaScript('field.value'), 'smooth');
   const targetAgain = await cmd('query', { window_id: firstId, selector: '#target', agent_run_id: 'run-a' }, agent);
   const hover = await cmd('hover', { window_id: firstId, ref: targetAgain.elements[0].ref, agent_run_id: 'run-a' }, agent);

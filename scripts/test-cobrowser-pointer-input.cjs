@@ -71,7 +71,7 @@ app.whenReady().then(async () => {
     modifiers: [], window_id: windowId,
   }, agent);
   assert.equal(nestedWheel.dispatch_status, 'completed', JSON.stringify(nestedWheel));
-  assert.ok(Date.now() - nestedStarted >= 800, 'default wheel includes smooth pointer positioning and a ~500ms wheel gesture');
+  assert.ok(Date.now() - nestedStarted >= 550, 'wheel includes browser-timed pointer positioning and gesture');
   await wait(100);
   assert.ok(await page.executeJavaScript('nested.scrollTop > 0'), 'wheel scrolls the nested target under its coordinates');
   assert.equal(await page.executeJavaScript('scrollY'), 0, 'nested wheel does not fake a window.scrollTo');
@@ -82,19 +82,38 @@ app.whenReady().then(async () => {
     modifiers: ['Shift'], window_id: windowId,
   }, agent);
   assert.equal(canvasWheel.dispatch_status, 'completed', JSON.stringify(canvasWheel));
+  await wait(50);
   const wheel = await page.executeJavaScript('wheelLog');
   assert.ok(wheel.length > 5, JSON.stringify(wheel));
   assert.ok(wheel.every(event => event.shift), 'modifiers stay held for every wheel slice');
-  assert.ok(Math.abs(wheel.reduce((sum,event)=>sum+event.x,0)-35)<1e-6);
-  assert.ok(Math.abs(wheel.reduce((sum,event)=>sum+event.y,0)+70)<1e-6, 'wheel slices integrate to the exact requested total');
-  assert.ok(wheel.at(-1).t-wheel[0].t >= 400, 'default wheel spans about 500ms');
+  const wheelSum = { x: wheel.reduce((sum,event)=>sum+event.x,0), y: wheel.reduce((sum,event)=>sum+event.y,0) };
+  assert.ok(Math.abs(wheelSum.x-35)<1e-5, JSON.stringify({ wheelSum, wheel }));
+  assert.ok(Math.abs(wheelSum.y+70)<1e-5, `wheel slices integrate to the exact requested total within renderer float precision: ${JSON.stringify({ wheelSum, wheel })}`);
+  assert.ok(canvasWheel.target_duration_ms >= 400 && canvasWheel.target_duration_ms <= 600, JSON.stringify(canvasWheel));
+  assert.ok(canvasWheel.duration_ms >= 380 && canvasWheel.duration_ms < 850, JSON.stringify(canvasWheel));
+  assert.ok(wheel.at(-1).t-wheel[0].t >= 350, 'wheel spans the browser-owned random duration');
   await page.executeJavaScript('wheelLog=[]');
-  const quickWheel = await cmd('scroll', {
+  const legacyDurationWheel = await cmd('scroll', {
     mode: 'coordinates', x: 360, y: 90, delta_x: 0, delta_y: 12,
     duration_ms: 120, window_id: windowId,
   }, agent);
-  assert.equal(quickWheel.dispatch_status, 'completed', JSON.stringify(quickWheel));
-  assert.ok(quickWheel.duration_ms >= 90 && quickWheel.duration_ms < 350, JSON.stringify(quickWheel));
+  assert.equal(legacyDurationWheel.dispatch_status, 'completed', JSON.stringify(legacyDurationWheel));
+  assert.ok(legacyDurationWheel.target_duration_ms >= 400 && legacyDurationWheel.target_duration_ms <= 600,
+    'historical duration_ms cannot bypass browser-owned timing');
+  const timingSamples = [legacyDurationWheel.target_duration_ms];
+  for (let sample = 0; sample < 11; sample += 1) {
+    const receipt = await cmd('scroll', {
+      mode: 'coordinates', x: 360, y: 90, delta_x: 0, delta_y: sample % 2 ? -1 : 1,
+      duration_ms: sample, window_id: windowId,
+    }, agent);
+    assert.equal(receipt.dispatch_status, 'completed', JSON.stringify(receipt));
+    assert.ok(receipt.duration_ms >= 380 && receipt.duration_ms < 850, JSON.stringify(receipt));
+    timingSamples.push(receipt.target_duration_ms);
+  }
+  const timingMean = timingSamples.reduce((sum, value) => sum + value, 0) / timingSamples.length;
+  assert.ok(timingSamples.every(value => value >= 400 && value <= 600), JSON.stringify(timingSamples));
+  assert.ok(new Set(timingSamples).size > 4, 'gesture timings are independently randomized');
+  assert.ok(timingMean >= 450 && timingMean <= 550, `gesture timing mean ${timingMean}`);
 
   await page.executeJavaScript('moveLog=[]');
   const nodeDrag = await cmd('drag', {
@@ -105,19 +124,26 @@ app.whenReady().then(async () => {
   assert.equal(nodeDrag.released, true);
   assert.deepEqual(await page.executeJavaScript('({left:node.offsetLeft,top:node.offsetTop,ups:mouseUps})'), { left: 150, top: 300, ups: 1 });
   const nodeMoves = await page.executeJavaScript('moveLog.filter(event=>event.buttons===1)');
-  assert.ok(nodeMoves.length > 20, 'drag path is split into smooth held-button moves');
-  assert.ok(nodeMoves.at(-1).t-nodeMoves[0].t >= 850, 'default drag spans about one second');
-  const dragDeltas = nodeMoves.slice(1).map((point,index)=>Math.hypot(point.x-nodeMoves[index].x,point.y-nodeMoves[index].y));
+  assert.ok(nodeMoves.length >= 6, 'drag path is split into smooth held-button moves');
+  assert.ok(nodeDrag.target_duration_ms >= 400 && nodeDrag.target_duration_ms <= 600, JSON.stringify(nodeDrag));
+  assert.ok(nodeDrag.duration_ms >= 380 && nodeDrag.duration_ms < 850, JSON.stringify(nodeDrag));
+  const dragDeltas = [
+    Math.hypot(nodeMoves[0].x - 120, nodeMoves[0].y - 290),
+    ...nodeMoves.slice(1).map((point,index)=>Math.hypot(point.x-nodeMoves[index].x,point.y-nodeMoves[index].y)),
+    Math.hypot(190 - nodeMoves.at(-1).x, 330 - nodeMoves.at(-1).y),
+  ];
   const dragPeak = Math.max(...dragDeltas);
-  assert.ok(dragDeltas[0] < dragPeak*.7 && dragDeltas.at(-1) < dragPeak*.7,
-    'drag easing starts and ends slower than its middle');
+  const edgeDelta = Math.max(dragDeltas[0], dragDeltas.at(-1));
+  assert.ok(edgeDelta < dragPeak * .85,
+    `drag easing starts and ends slower than its middle: ${JSON.stringify(dragDeltas)}`);
 
-  const panDrag = await cmd('drag', {
+  const legacyDurationDrag = await cmd('drag', {
     path: [{ x: 400, y: 350 }, { x: 430, y: 365 }, { x: 470, y: 390 }],
     duration_ms: 120, button: 'left', modifiers: [], window_id: windowId,
   }, agent);
-  assert.equal(panDrag.dispatch_status, 'completed', JSON.stringify(panDrag));
-  assert.ok(panDrag.duration_ms >= 90 && panDrag.duration_ms < 350, JSON.stringify(panDrag));
+  assert.equal(legacyDurationDrag.dispatch_status, 'completed', JSON.stringify(legacyDurationDrag));
+  assert.ok(legacyDurationDrag.target_duration_ms >= 400 && legacyDurationDrag.target_duration_ms <= 600,
+    'historical drag duration_ms cannot bypass browser-owned timing');
   assert.equal(await page.executeJavaScript('pan.dataset.transform'), '70,40', 'React Flow-style background receives real pan drag events');
 
   const beforeReject = await page.executeJavaScript('mouseUps');
@@ -126,10 +152,11 @@ app.whenReady().then(async () => {
   }, agent);
   assert.equal(rejected.dispatch_status, 'not_dispatched', JSON.stringify(rejected));
   assert.equal(await page.executeJavaScript('mouseUps'), beforeReject, 'invalid paths are rejected before mouse down');
-  const badDuration = await cmd('drag', {
+  const ignoredDuration = await cmd('drag', {
     path: [{ x: 10, y: 10 }, { x: 20, y: 20 }], duration_ms: 5001, window_id: windowId,
   }, agent);
-  assert.equal(badDuration.dispatch_status, 'not_dispatched');
+  assert.equal(ignoredDuration.dispatch_status, 'completed', JSON.stringify(ignoredDuration));
+  assert.ok(ignoredDuration.target_duration_ms >= 400 && ignoredDuration.target_duration_ms <= 600);
 
   await page.executeJavaScript('window.interruptDrag=true');
   const interrupted = await cmd('drag', {
@@ -145,7 +172,7 @@ app.whenReady().then(async () => {
     path: [{ x: 120, y: 290 }, { x: 180, y: 310 }, { x: 240, y: 330 }],
     duration_ms: 1000, button: 'left', window_id: windowId,
   }, agent);
-  setTimeout(() => reloaded.sendInputEvent({ type: 'mouseMove', x: 260, y: 350 }), 750);
+  setTimeout(() => reloaded.sendInputEvent({ type: 'mouseMove', x: 260, y: 350 }), 350);
   const takenOver = await takeover;
   assert.equal(takenOver.dispatch_status, 'partial', JSON.stringify(takenOver));
   assert.equal(takenOver.released, true, 'physical/remote user input interrupts the agent drag and releases its button');

@@ -9473,20 +9473,34 @@ async function clearAgentControlVisuals(gkey, runId = '', clearActivity = true) 
   if (clearActivity) clearAgentActivity(gkey, runId);
 }
 
-const AGENT_MOVE_DEFAULT_MS = 500;
-const AGENT_DRAG_DEFAULT_MS = 1000;
-const AGENT_WHEEL_DEFAULT_MS = 500;
-const AGENT_GESTURE_MAX_MS = 5000;
-const AGENT_MOVE_FULL_DISTANCE = 320;
+const AGENT_MOVE_TIMING = Object.freeze({ mean: 250, sigma: 25, min: 200, max: 300 });
+const AGENT_GESTURE_TIMING = Object.freeze({ mean: 500, sigma: 50, min: 400, max: 600 });
+const AGENT_INPUT_FRAME_MS = 16;
 
-function validGestureDuration(value, fallback) {
-  if (value == null) return fallback;
-  return Number.isInteger(value) && value >= 0 && value <= AGENT_GESTURE_MAX_MS ? value : null;
+// Browser-owned entropy: callers never provide a seed or duration. Rejection sampling
+// keeps the normal shape inside the user's explicit safety band instead of piling the
+// discarded tails onto the two limits.
+function randomUnitOpen() {
+  return (crypto.randomBytes(6).readUIntBE(0, 6) + 1) / (0x1000000000000 + 1);
 }
 
-function easeInOut(t) {
+function randomTruncatedNormalMs(spec) {
+  for (;;) {
+    const z = Math.sqrt(-2 * Math.log(randomUnitOpen())) * Math.cos(2 * Math.PI * randomUnitOpen());
+    const value = Math.round(spec.mean + spec.sigma * z);
+    if (value >= spec.min && value <= spec.max) return value;
+  }
+}
+
+// Velocity ramps linearly over the first/last 10% and is constant in between.
+// The integrated area is normalized to one, so velocity is continuous and the
+// final progress is exact even when wall-clock scheduling skips overdue frames.
+function easedTimelineProgress(t) {
   const x = Math.max(0, Math.min(1, t));
-  return x * x * (3 - 2 * x);
+  if (x < .1) return x * x / .18;
+  if (x <= .9) return (x - .05) / .9;
+  const tail = 1 - x;
+  return 1 - tail * tail / .18;
 }
 
 function routeMetrics(points) {
@@ -9547,24 +9561,28 @@ async function smoothMouseRoute(win, route, options = {}) {
   const start = options.start || await visualPixelPoint(win);
   const points = [start, ...route.map((point) => ({ x: Number(point.x), y: Number(point.y) }))];
   const metrics = routeMetrics(points);
-  const requested = validGestureDuration(options.durationMs, AGENT_MOVE_DEFAULT_MS);
-  if (requested == null) return { ok: false, error: `duration_ms must be an integer from 0 to ${AGENT_GESTURE_MAX_MS}` };
-  const duration = options.adaptive === false
-    ? requested
-    : Math.round(requested * Math.min(1, metrics.total / AGENT_MOVE_FULL_DISTANCE));
-  const steps = duration > 0 ? Math.max(1, Math.ceil(duration / 16)) : 1;
+  if (!metrics.total) {
+    const end = points[points.length - 1];
+    return { ok: true, x: end.x, y: end.y, dispatched: 0, duration_ms: 0, target_duration_ms: 0 };
+  }
+  const duration = randomTruncatedNormalMs(options.gesture ? AGENT_GESTURE_TIMING : AGENT_MOVE_TIMING);
   const startedAt = Date.now();
   let dispatched = 0;
   let last = start;
-  for (let i = 1; i <= steps; i += 1) {
+  let completed = false;
+  while (!completed) {
     if (windows.get(win.id) !== win || Number(win._humanInputEpoch || 0) !== humanInputEpoch ||
         navigationFailure(win.navigation?.snapshot()) ||
         sequence !== win.navigation?.snapshot().sequence) {
       return { ok: false, error: 'page changed or user took control during mouse movement', dispatched, interrupted: true, x: last.x, y: last.y };
     }
-    const due = startedAt + duration * i / steps;
+    const elapsed = Date.now() - startedAt;
+    const frame = Math.floor(elapsed / AGENT_INPUT_FRAME_MS) + 1;
+    const due = Math.min(startedAt + duration, startedAt + frame * AGENT_INPUT_FRAME_MS);
     if (due > Date.now()) await waitMs(due - Date.now());
-    const point = routePoint(points, metrics, easeInOut(i / steps));
+    const timeline = Math.min(1, (Date.now() - startedAt) / duration);
+    completed = timeline >= 1;
+    const point = routePoint(points, metrics, easedTimelineProgress(timeline));
     const sent = await agentMouseEvent(win, {
       type: 'mouseMoved', x: point.x, y: point.y,
       button: options.button, buttons: options.buttons || 0, modifiers: options.modifiers || 0,
@@ -9576,11 +9594,12 @@ async function smoothMouseRoute(win, route, options = {}) {
     await setAgentControlVisual(win, true, point);
   }
   const end = points[points.length - 1];
-  return { ok: true, x: end.x, y: end.y, dispatched, duration_ms: Date.now() - startedAt };
+  return { ok: true, x: end.x, y: end.y, dispatched, duration_ms: Date.now() - startedAt,
+    target_duration_ms: duration };
 }
 
 async function smoothMouseMove(win, point) {
-  return smoothMouseRoute(win, [point], { durationMs: AGENT_MOVE_DEFAULT_MS });
+  return smoothMouseRoute(win, [point]);
 }
 
 async function clickRef(win, ref) {
@@ -9819,10 +9838,9 @@ async function wheelAtPoint(win, args) {
     return { ok: false, error: 'invalid modifiers; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
   }
   const sequence = win.navigation?.snapshot().sequence;
-  const duration = validGestureDuration(args.duration_ms, AGENT_WHEEL_DEFAULT_MS);
-  if (duration == null) {
-    return { ok: false, error: `duration_ms must be an integer from 0 to ${AGENT_GESTURE_MAX_MS}`, dispatch_status: 'not_dispatched', business_effect_confirmed: false };
-  }
+  // Historical duration_ms is intentionally ignored. Gesture timing belongs to
+  // this browser process and cannot be selected or seeded by an Agent.
+  const duration = randomTruncatedNormalMs(AGENT_GESTURE_TIMING);
   if (!await ensureDebuggerReady(win) || navigationFailure(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) {
     return { ok: false, error: 'page changed before wheel dispatch', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
   }
@@ -9834,34 +9852,40 @@ async function wheelAtPoint(win, args) {
   if (!rechecked.ok || sequence !== win.navigation?.snapshot().sequence) {
     return { ok: false, error: 'page or viewport changed after mouse positioning; wheel not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
   }
-  const steps = duration > 0 ? Math.max(1, Math.ceil(duration / 16)) : 1;
   const startedAt = Date.now();
   const humanInputEpoch = Number(win._humanInputEpoch || 0);
   let sentX = 0;
   let sentY = 0;
-  for (let i = 1; i <= steps; i += 1) {
+  let dispatchedSteps = 0;
+  let completed = false;
+  while (!completed) {
     if (Number(win._humanInputEpoch || 0) !== humanInputEpoch || navigationFailure(win.navigation?.snapshot()) ||
         sequence !== win.navigation?.snapshot().sequence) {
-      return { ok: false, error: 'page changed or user took control during wheel gesture', dispatch_status: i > 1 ? 'partial' : 'not_dispatched', dispatched_steps: i - 1, business_effect_confirmed: false };
+      return { ok: false, error: 'page changed or user took control during wheel gesture', dispatch_status: dispatchedSteps ? 'partial' : 'not_dispatched', dispatched_steps: dispatchedSteps, business_effect_confirmed: false };
     }
-    const due = startedAt + duration * i / steps;
+    const elapsed = Date.now() - startedAt;
+    const frame = Math.floor(elapsed / AGENT_INPUT_FRAME_MS) + 1;
+    const due = Math.min(startedAt + duration, startedAt + frame * AGENT_INPUT_FRAME_MS);
     if (due > Date.now()) await waitMs(due - Date.now());
-    const progress = easeInOut(i / steps);
-    const nextX = i === steps ? deltaX : deltaX * progress;
-    const nextY = i === steps ? deltaY : deltaY * progress;
+    const timeline = Math.min(1, (Date.now() - startedAt) / duration);
+    completed = timeline >= 1;
+    const progress = easedTimelineProgress(timeline);
+    const nextX = completed ? deltaX : deltaX * progress;
+    const nextY = completed ? deltaY : deltaY * progress;
     const stepX = nextX - sentX;
     const stepY = nextY - sentY;
     const sent = await agentMouseEvent(win, wheelEventParams({
       x: point.x, y: point.y, deltaX: stepX, deltaY: stepY, modifiers,
     }));
-    if (sent?.__error) return { ok: false, error: sent.__error, dispatch_status: i > 1 ? 'partial' : 'not_dispatched', dispatched_steps: i - 1, business_effect_confirmed: false };
-    if (sent?.__timeout) return { ok: false, error: 'wheel acknowledgement timed out; effect unknown, do not retry without reading', dispatch_status: 'unknown', dispatched_steps: i, business_effect_confirmed: false };
+    if (sent?.__error) return { ok: false, error: sent.__error, dispatch_status: dispatchedSteps ? 'partial' : 'not_dispatched', dispatched_steps: dispatchedSteps, business_effect_confirmed: false };
+    dispatchedSteps += 1;
+    if (sent?.__timeout) return { ok: false, error: 'wheel acknowledgement timed out; effect unknown, do not retry without reading', dispatch_status: 'unknown', dispatched_steps: dispatchedSteps, business_effect_confirmed: false };
     sentX = nextX;
     sentY = nextY;
   }
-  return { ok: true, dispatch_status: 'completed', dispatched: true, dispatched_steps: steps,
+  return { ok: true, dispatch_status: 'completed', dispatched: true, dispatched_steps: dispatchedSteps,
     duration_ms: Date.now() - startedAt, x: point.x, y: point.y, delta_x: sentX, delta_y: sentY,
-    business_effect_confirmed: false };
+    target_duration_ms: duration, business_effect_confirmed: false };
 }
 
 async function dragViewportPath(win, args) {
@@ -9879,8 +9903,6 @@ async function dragViewportPath(win, args) {
   const modifiers = cdpModifierBits(args.modifiers);
   if (!Number.isFinite(modifiers)) return { ok: false, error: 'invalid modifiers; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
   const buttonBits = { left: 1, right: 2, middle: 4 }[button];
-  const duration = validGestureDuration(args.duration_ms, AGENT_DRAG_DEFAULT_MS);
-  if (duration == null) return { ok: false, error: `duration_ms must be an integer from 0 to ${AGENT_GESTURE_MAX_MS}`, dispatch_status: 'not_dispatched', business_effect_confirmed: false };
   const sequence = win.navigation?.snapshot().sequence;
   if (!await ensureDebuggerReady(win) || navigationFailure(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) {
     return { ok: false, error: 'page changed before drag dispatch', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
@@ -9890,6 +9912,7 @@ async function dragViewportPath(win, args) {
   let released = false;
   let dispatchedMoves = 0;
   let gestureDurationMs = 0;
+  let gestureTargetDurationMs = 0;
   let uncertain = false;
   let failure = '';
   const first = checked.points[0];
@@ -9916,10 +9939,11 @@ async function dragViewportPath(win, args) {
     }
     if (!failure && !uncertain && pressed) {
       const dragged = await smoothMouseRoute(win, checked.points.slice(1), {
-        start: first, durationMs: duration, adaptive: false, button, buttons: buttonBits, modifiers,
+        start: first, gesture: true, button, buttons: buttonBits, modifiers,
       });
       dispatchedMoves = dragged.dispatched || 0;
       gestureDurationMs = dragged.duration_ms || 0;
+      gestureTargetDurationMs = dragged.target_duration_ms || 0;
       last = { x: dragged.x ?? first.x, y: dragged.y ?? first.y };
       if (!dragged.ok) {
         failure = dragged.error;
@@ -9942,7 +9966,8 @@ async function dragViewportPath(win, args) {
   if (failure) return { ok: false, error: failure, dispatch_status: pressed || dispatchedMoves ? 'partial' : 'not_dispatched', released, dispatched_moves: dispatchedMoves, business_effect_confirmed: false };
   if (uncertain) return { ok: false, error: 'drag acknowledgement timed out; effect unknown, do not retry without reading', dispatch_status: 'unknown', released, dispatched_moves: dispatchedMoves, business_effect_confirmed: false };
   return { ok: true, dispatch_status: 'completed', released: true, dispatched_moves: dispatchedMoves,
-    duration_ms: gestureDurationMs, business_effect_confirmed: false, x: last.x, y: last.y };
+    duration_ms: gestureDurationMs, target_duration_ms: gestureTargetDurationMs,
+    business_effect_confirmed: false, x: last.x, y: last.y };
 }
 
 async function capturePng(win) {

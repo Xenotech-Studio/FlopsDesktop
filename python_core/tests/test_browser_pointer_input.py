@@ -46,7 +46,7 @@ class BrowserPointerInputTest(unittest.TestCase):
         self.assertEqual(args["mode"], "coordinates")
         self.assertEqual(args["delta_x"], -4)
         self.assertEqual(args["modifiers"], ["Shift"])
-        self.assertEqual(args["duration_ms"], 500)
+        self.assertNotIn("duration_ms", args)
         before = len(self.calls)
         for bad in (
             {**valid, "direction": "down"},
@@ -54,12 +54,12 @@ class BrowserPointerInputTest(unittest.TestCase):
             {**valid, "x": -1},
             {**valid, "x": float("nan")},
             {**valid, "modifiers": ["Command"]},
-            {**valid, "duration_ms": -1},
-            {**valid, "duration_ms": 5001},
         ):
             with self.subTest(bad=bad):
                 self.assertFalse(self.run("local_browser_scroll", bad)["ok"])
         self.assertEqual(len(self.calls), before)
+        self.assertTrue(self.run("local_browser_scroll", {**valid, "duration_ms": 1})["ok"])
+        self.assertNotIn("duration_ms", self.calls[-1][1])
 
     def test_drag_validates_complete_path_before_dispatch(self):
         valid = {"path": [{"x": 10, "y": 20}, {"x": 30, "y": 40}],
@@ -69,19 +69,20 @@ class BrowserPointerInputTest(unittest.TestCase):
         self.assertEqual(command, "drag")
         self.assertEqual(args["path"], valid["path"])
         self.assertEqual(args["button"], "left")
-        self.assertEqual(args["duration_ms"], 1000)
+        self.assertNotIn("duration_ms", args)
         before = len(self.calls)
         for bad in (
             {"path": [{"x": 1, "y": 2}]},
             {"path": [{"x": 1, "y": 2}, {"x": -1, "y": 2}]},
             {**valid, "button": "primary"},
             {**valid, "modifiers": "Shift"},
-            {**valid, "duration_ms": 1.5},
             {**valid, "path": [{"x": 1, "y": 2}, {"x": 1, "y": 2}]},
         ):
             with self.subTest(bad=bad):
                 self.assertFalse(self.run("local_browser_drag", bad)["ok"])
         self.assertEqual(len(self.calls), before)
+        self.assertTrue(self.run("local_browser_drag", {**valid, "duration_ms": 5000})["ok"])
+        self.assertNotIn("duration_ms", self.calls[-1][1])
 
 
 if __name__ == "__main__":
