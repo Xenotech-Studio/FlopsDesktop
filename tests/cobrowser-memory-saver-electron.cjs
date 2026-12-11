@@ -121,14 +121,14 @@ async function main() {
     await waitFor(() => signals.filter(x => x.kind === 'ready' && x.top === true).length > spaTopReadyBefore, 'top-frame ready signal');
     await waitFor(() => signals.some(x => x.kind === 'ready' && x.top === false), 'child-frame ready signal');
     await waitFor(() => signals.some(x => x.kind === 'dynamic-content'), 'script insertion signal');
-    assert.ok(wc.mainFrame.framesInSubtree.length >= 2, 'subframe must be visible to conservative eligibility checks');
+    assert.ok(wc.mainFrame.framesInSubtree.length >= 2, 'subframe must be visible to product eligibility checks');
 
     wc.focus();
     await wc.debugger.sendCommand('Page.bringToFront');
     await wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x: 40, y: 40, button: 'left', clickCount: 1 });
     await wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 40, y: 40, button: 'left', clickCount: 1 });
-    await waitFor(() => signals.some(x => x.kind === 'user-interaction' && x.top === true), 'trusted SPA interaction signal');
-    assert.equal(await wc.executeJavaScript('window.unsaved'), 1, 'trusted click must mutate unsaved SPA memory');
+    await waitFor(() => signals.some(x => x.kind === 'user-interaction' && x.top === true), 'SPA interaction signal');
+    assert.equal(await wc.executeJavaScript('window.unsaved'), 1, 'click must mutate unsaved SPA memory');
 
     const readyBeforeNavigation = signals.filter(x => x.kind === 'ready' && x.top === true).length;
     await wc.loadURL(`${base}/static`);
@@ -145,9 +145,11 @@ async function main() {
     await wc.executeJavaScript("document.querySelector('#draft').focus()");
     await wc.debugger.sendCommand('Input.insertText', { text: 'unsaved draft' });
     await waitFor(() => signals.filter(x => x.kind === 'user-edit' && x.top === true).length > editsBeforeForm,
-      'trusted form edit signal');
+      'form edit signal');
+    assert.ok(signals.some(x => x.kind === 'form-interaction' && x.top === true),
+      'form interaction must be observable independently of arbitrary page gestures');
     assert.equal(await wc.executeJavaScript("document.querySelector('#draft').value"), 'unsaved draft',
-      'real trusted input must remain available to the protection layer');
+      'real input must remain available to the protection layer');
 
     await assert.rejects(
       installMemorySaverSignals(async () => ({ __error: 'injected failure' })),

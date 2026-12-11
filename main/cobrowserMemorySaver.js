@@ -14,9 +14,10 @@ const MODE_CONFIG = Object.freeze({
   conservative: Object.freeze({ timeoutMs: 6 * 60 * 60 * 1000, maxRevisits: 5 }),
 });
 
-// Balanced is the product default, but it does not make arbitrary dynamic
-// pages eligible: the strict protections below remain, and scripted pages need
-// a separate exact-origin trust decision before they can be reclaimed.
+// Balanced is the product default. Eligibility follows Chromium's observable
+// protections instead of treating scripts, ordinary gestures, or subframes as
+// disqualifying by themselves. Electron cannot restore arbitrary JS heap state,
+// so the settings surface must explain that reload boundary plainly.
 const DEFAULT_MODE = 'medium';
 const AUDIO_GRACE_MS = 60 * 1000;
 const DEFAULT_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -72,15 +73,12 @@ function protectionReasons(candidate, options = {}) {
   add(candidate.pendingShowDocument, 'pending-show-document');
   add(candidate.fullscreen, 'fullscreen');
   add(candidate.devtoolsOpen, 'devtools');
+  add(candidate.formInteraction, 'form-interaction');
   add(candidate.userEdits, 'user-edits');
-  // Chromium does not reject every scripted or previously clicked page. It
-  // protects detected edits and other live state, accepting that arbitrary JS
-  // memory can be lost. Electron lacks the equivalent PageNode signals, so
-  // dynamic/interaction risk is bypassed only for an exact origin the user has
-  // explicitly trusted; form/user edits remain protected even there.
-  add(candidate.userInteraction && !candidate.trustedDynamicOrigin, 'user-interaction');
-  add(candidate.dynamicDocument && !candidate.trustedDynamicOrigin, 'dynamic-document');
-  add(candidate.hasSubframes, 'subframes');
+  // Chromium 156 does not reject a page merely because it has JavaScript, was
+  // clicked, or contains a child frame. Keep those fields for diagnostics, but
+  // gate on the observable loss-sensitive states above and fail closed when
+  // the document-start signal chain is incomplete.
   add(candidate.signalsReady !== true, 'signals-unready');
   add(candidate.backgroundActivity, 'background-activity');
   add(candidate.permissionRisk, 'permission-risk');

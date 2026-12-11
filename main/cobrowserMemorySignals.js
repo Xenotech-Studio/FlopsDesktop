@@ -20,10 +20,16 @@ function captureMemorySignals() {
     return event.composedPath().some(node => node?.isContentEditable ||
       /^(INPUT|TEXTAREA|SELECT)$/.test(node?.tagName || ''));
   };
+  const formRelated = event => {
+    if (document.designMode === 'on') return true;
+    return event.composedPath().some(node => node?.isContentEditable ||
+      /^(FORM|INPUT|TEXTAREA|SELECT)$/.test(node?.tagName || ''));
+  };
   for (const type of ['beforeinput', 'input', 'change']) {
     window.addEventListener(type, event => {
       if (event.isTrusted && editable(event)) {
         send('user-edit');
+        send('form-interaction');
         send('user-interaction');
       }
     }, true);
@@ -36,7 +42,10 @@ function captureMemorySignals() {
     'dragstart', 'drop', 'submit', 'reset', 'contextmenu',
   ]) {
     window.addEventListener(type, event => {
-      if (event.isTrusted) send('user-interaction', { eventType: type });
+      if (event.isTrusted) {
+        send('user-interaction', { eventType: type });
+        if (formRelated(event)) send('form-interaction', { eventType: type });
+      }
     }, { capture: true, passive: true });
   }
 

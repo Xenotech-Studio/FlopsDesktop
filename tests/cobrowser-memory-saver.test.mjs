@@ -107,8 +107,8 @@ test('protects user-visible, active, media, download, agent, edit and uncertain 
     visible: 'visible', active: 'active', agentOperating: 'agent-operating', loading: 'loading',
     audible: 'audible', mediaPlaying: 'media-playing', captureOrDeviceRisk: 'capture-or-device',
     streaming: 'streaming', pendingDialog: 'dialog', pendingShowDocument: 'pending-show-document',
-    fullscreen: 'fullscreen', devtoolsOpen: 'devtools', userEdits: 'user-edits', backgroundActivity: 'background-activity',
-    userInteraction: 'user-interaction', dynamicDocument: 'dynamic-document', hasSubframes: 'subframes',
+    fullscreen: 'fullscreen', devtoolsOpen: 'devtools', formInteraction: 'form-interaction',
+    userEdits: 'user-edits', backgroundActivity: 'background-activity',
     permissionRisk: 'permission-risk', pdf: 'pdf', pictureInPicture: 'picture-in-picture',
     invalidUrl: 'invalid-url', internalPage: 'internal-page', inspectionFailed: 'inspection-failed',
     beforeUnloadHandler: 'beforeunload-handler', localOnly: 'local-only', defaultPage: 'default-page',
@@ -121,17 +121,17 @@ test('protects user-visible, active, media, download, agent, edit and uncertain 
   assert.ok(protectionReasons(eligible('signals', { signalsReady: false }), { now, mode: 'medium' }).includes('signals-unready'));
 });
 
-test('exact-origin trust admits dynamic interaction risk but never user edits or other protections', () => {
-  const trusted = eligible('trusted-spa', {
+test('Chrome-like eligibility admits scripts, ordinary interaction and subframes but never form or live-state risk', () => {
+  const dynamic = eligible('dynamic-spa', {
     dynamicDocument: true,
     userInteraction: true,
-    trustedDynamicOrigin: true,
+    hasSubframes: true,
   });
-  assert.deepEqual(protectionReasons(trusted, { now, mode: 'medium' }), []);
-  assert.ok(protectionReasons({ ...trusted, userEdits: true }, { now, mode: 'medium' }).includes('user-edits'));
-  assert.ok(protectionReasons({ ...trusted, agentOperating: true }, { now, mode: 'medium' }).includes('agent-operating'));
-  assert.ok(protectionReasons({ ...trusted, activeDownloads: 1 }, { now, mode: 'medium' }).includes('download'));
-  assert.ok(protectionReasons({ ...trusted, hasSubframes: true }, { now, mode: 'medium' }).includes('subframes'));
+  assert.deepEqual(protectionReasons(dynamic, { now, mode: 'medium' }), []);
+  assert.ok(protectionReasons({ ...dynamic, formInteraction: true }, { now, mode: 'medium' }).includes('form-interaction'));
+  assert.ok(protectionReasons({ ...dynamic, userEdits: true }, { now, mode: 'medium' }).includes('user-edits'));
+  assert.ok(protectionReasons({ ...dynamic, agentOperating: true }, { now, mode: 'medium' }).includes('agent-operating'));
+  assert.ok(protectionReasons({ ...dynamic, activeDownloads: 1 }, { now, mode: 'medium' }).includes('download'));
 });
 
 test('dynamic trust is normalized to exact HTTP(S) origins without wildcard or credentials', () => {
@@ -183,7 +183,7 @@ test('never considers remote-only shared metadata or an unpersisted local identi
   assert.ok(protectionReasons(eligible('unsynced', { identityPersisted: false }), { now, mode: 'medium' }).includes('identity-not-persisted'));
 });
 
-test('balanced default remains separated from dynamic trust and signal failures stay fail-closed', () => {
+test('balanced default uses Chrome-like observable protections and signal failures stay fail-closed', () => {
   const source = readFileSync(new URL('../main/browserView.js', import.meta.url), 'utf8');
   const settingsSource = readFileSync(new URL('../main/settings.js', import.meta.url), 'utf8');
   assert.match(settingsSource, /COBROWSER_MEMORY_SAVER_DEFAULT = "medium"/);
@@ -196,16 +196,20 @@ test('balanced default remains separated from dynamic trust and signal failures 
   assert.match(source, /win\._memoryInspectionFailed = true;[\s\S]*iframe memory signals unavailable/);
   assert.match(source, /signalsReady: win\._memoryDocumentSignalsReady === true/);
   assert.match(source, /dynamicDocument: !!win\._memoryDynamicContent \|\| inspection\.dynamicDocument === true/);
+  assert.match(source, /formInteraction: !!win\._memoryFormInteraction/);
+  assert.doesNotMatch(readFileSync(new URL('../main/cobrowserMemorySaver.js', import.meta.url), 'utf8'),
+    /add\(candidate\.(?:userInteraction|dynamicDocument|hasSubframes)/);
 });
 
 test('settings UI explains the local balanced default and only mode changes become explicit', () => {
   const ui = readFileSync(new URL('../src/components/CobrowserSettingsModal.jsx', import.meta.url), 'utf8');
   assert.match(ui, /默认使用平衡档（后台 4 小时）/);
   assert.match(ui, /<option value="test">测试（3 分钟）<\/option>/);
-  assert.match(ui, /回收强度和动态站点信任都只保存在本机/);
+  assert.match(ui, /动态网页和含 iframe 的网页按 Chrome 相近的可观测保护规则判断/);
   assert.match(ui, /onMemorySaverMode = \(mode\) => updateMemorySaver\(\{ mode, modeExplicit: true \}\)/);
-  assert.match(ui, /setMemorySaverOriginTrust[\s\S]*updateMemorySaver\(\{ trustedOrigins \}\)/);
-  assert.match(ui, /尚未信任任何动态站点；脚本页和交互页不会自动回收/);
+  assert.match(ui, /setInterval\(refreshMemorySaver, 5000\)/);
+  assert.match(ui, /lastProtectionCounts/);
+  assert.doesNotMatch(ui, /信任当前站点并允许回收动态页/);
 });
 
 test('release/restore wiring preserves identity and revalidates before close', () => {

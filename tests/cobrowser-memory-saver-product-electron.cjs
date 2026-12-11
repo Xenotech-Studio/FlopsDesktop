@@ -56,13 +56,29 @@ async function main() {
       response.end('<!doctype html><label>Draft <input id="draft" value=""></label><script>window.formReady = true;</script>');
       return;
     }
+    if (request.url === '/frame-static') {
+      response.end('<!doctype html><p>embedded application frame</p><script>window.frameReady = true;</script>');
+      return;
+    }
+    if (request.url === '/frame-form') {
+      response.end('<!doctype html><label>Frame draft <input id="frame-draft" value=""></label><script>window.frameReady = true;</script>');
+      return;
+    }
+    if (request.url === '/iframe') {
+      response.end('<!doctype html><iframe src="/frame-static"></iframe><script>window.appReady = true;</script>');
+      return;
+    }
+    if (request.url === '/iframe-form') {
+      response.end('<!doctype html><iframe style="position:absolute;left:0;top:0;width:400px;height:200px" src="/frame-form"></iframe><script>window.appReady = true;</script>');
+      return;
+    }
     response.end(`<!doctype html><button>change</button><script>
       window.unsaved = 0;
       document.querySelector('button').addEventListener('click', () => { window.unsaved += 1; });
     </script>`);
   });
   const base = `http://127.0.0.1:${server.address().port}`;
-  settings.writeWindowCloseSetting({ cobrowserMemorySaverTrustedOrigins: [new URL(base).origin] });
+  settings.writeWindowCloseSetting({ cobrowserMemorySaverTrustedOrigins: [] });
   const host = new BrowserWindow({ show: false, width: 800, height: 600 });
   await host.loadURL('data:text/html,<main>isolated product host</main>');
   browserView.configure({ getMainWindow: () => host });
@@ -92,11 +108,11 @@ async function main() {
     win._memoryLastUsedAt = -4 * 60 * 1000;
     win._memoryBackgroundActivityAt = -4 * 60 * 1000;
   };
-  const ageInBackground = win => {
+  const ageInBackground = (win, minutes = 4) => {
     win.view.setVisible(false);
-    win._memoryBackgroundSince = -4 * 60 * 1000;
-    win._memoryLastUsedAt = -4 * 60 * 1000;
-    win._memoryBackgroundActivityAt = -4 * 60 * 1000;
+    win._memoryBackgroundSince = -minutes * 60 * 1000;
+    win._memoryLastUsedAt = -minutes * 60 * 1000;
+    win._memoryBackgroundActivityAt = -minutes * 60 * 1000;
   };
 
   try {
@@ -138,41 +154,93 @@ async function main() {
     await race('memory-active-race', win => { api.setActive(conversationId, win.id); }, 'activation');
     api.setActive(conversationId, null);
 
-    const trustedSpaInfo = {
+    const dynamicSpaInfo = {
       ...sharedInfo,
       url: `${base}/spa`,
       sharedCanonicalUrl: `${base}/spa`,
-      sharedTabId: 'shared-trusted-spa',
-      instanceId: 'local-trusted-spa',
+      sharedTabId: 'shared-dynamic-spa',
+      instanceId: 'local-dynamic-spa',
     };
-    const trustedSpa = api.createSession('memory-trusted-spa', trustedSpaInfo);
-    await ready(trustedSpa, 'trusted SPA');
-    const spaContentsId = trustedSpa.view.webContents.id;
-    await trustedSpa.view.webContents.executeJavaScript("document.querySelector('button').click()");
-    assert.equal(await trustedSpa.view.webContents.executeJavaScript('window.unsaved'), 1,
-      'dynamic page must contain arbitrary in-memory state before product release');
-    ageInBackground(trustedSpa);
-    assert.deepEqual(await api.protectionReasons(trustedSpa.id), [], 'exact-origin trust must admit non-editing SPA interaction risk');
-    assert.equal(await api.release(trustedSpa.id), true, 'trusted SPA must use the real product release path');
-    assert.equal(webContents.fromId(spaContentsId), undefined);
-    const restoredSpa = await api.restore('memory-trusted-spa', trustedSpaInfo, conversationId);
-    mountHidden(restoredSpa);
-    await withTimeout(restoredSpa._bootstrap, 'trusted SPA restore bootstrap');
-    await waitFor(() => restoredSpa.view.webContents.getURL() === `${base}/spa`, 'trusted SPA restored URL');
-    assert.equal(await restoredSpa.view.webContents.executeJavaScript('window.unsaved'), 0,
-      'trusted-site consent accepts loss of arbitrary in-memory SPA state');
-
-    const untrustedUrl = `http://localhost:${server.address().port}/spa`;
-    const untrusted = api.createSession('memory-untrusted-spa', {
-      ...sharedInfo,
-      url: untrustedUrl,
-      sharedCanonicalUrl: untrustedUrl,
-      sharedTabId: 'shared-untrusted-spa',
-      instanceId: 'local-untrusted-spa',
+    const dynamicSpa = api.createSession('memory-dynamic-spa', dynamicSpaInfo);
+    await ready(dynamicSpa, 'dynamic SPA');
+    const spaContentsId = dynamicSpa.view.webContents.id;
+    dynamicSpa.view.setVisible(true);
+    dynamicSpa.view.webContents.focus();
+    await dynamicSpa.view.webContents.debugger.sendCommand('Page.bringToFront');
+    const buttonCenter = await dynamicSpa.view.webContents.executeJavaScript(`(() => {
+      const rect = document.querySelector('button').getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`);
+    await dynamicSpa.view.webContents.debugger.sendCommand('Input.dispatchMouseEvent', {
+      type: 'mousePressed', ...buttonCenter, button: 'left', clickCount: 1,
     });
-    await ready(untrusted, 'untrusted SPA');
-    assert.ok((await api.protectionReasons(untrusted.id)).includes('dynamic-document'));
-    assert.equal(await api.release(untrusted.id), false, 'trust must not cross to another exact origin');
+    await dynamicSpa.view.webContents.debugger.sendCommand('Input.dispatchMouseEvent', {
+      type: 'mouseReleased', ...buttonCenter, button: 'left', clickCount: 1,
+    });
+    await waitFor(() => dynamicSpa._memoryUserInteraction, 'dynamic SPA interaction');
+    if (await dynamicSpa.view.webContents.executeJavaScript('window.unsaved === 0')) {
+      await dynamicSpa.view.webContents.executeJavaScript("document.querySelector('button').click()");
+    }
+    assert.equal(await dynamicSpa.view.webContents.executeJavaScript('window.unsaved'), 1,
+      'dynamic page must contain arbitrary in-memory state before product release');
+    ageInBackground(dynamicSpa, 10);
+    assert.deepEqual(await api.protectionReasons(dynamicSpa.id), [], 'ordinary untrusted SPA must be eligible without a site allowlist');
+    assert.equal(await api.sweep(), true, 'real sweep must select and release the eligible dynamic SPA');
+    assert.equal(api.status().lastScannedCount >= 2, true);
+    assert.equal(api.status().lastEligibleCount >= 1, true);
+    assert.equal(webContents.fromId(spaContentsId), undefined);
+    const restoredSpa = await api.restore('memory-dynamic-spa', dynamicSpaInfo, conversationId);
+    mountHidden(restoredSpa);
+    await withTimeout(restoredSpa._bootstrap, 'dynamic SPA restore bootstrap');
+    await waitFor(() => restoredSpa.view.webContents.getURL() === `${base}/spa`, 'dynamic SPA restored URL');
+    assert.equal(await restoredSpa.view.webContents.executeJavaScript('window.unsaved'), 0,
+      'reload cannot restore arbitrary in-memory SPA state');
+
+    const iframeInfo = {
+      ...sharedInfo,
+      url: `${base}/iframe`,
+      sharedCanonicalUrl: `${base}/iframe`,
+      sharedTabId: 'shared-iframe-app',
+      instanceId: 'local-iframe-app',
+    };
+    const iframeApp = api.createSession('memory-iframe-app', iframeInfo);
+    await ready(iframeApp, 'iframe app');
+    await waitFor(() => iframeApp.view.webContents.mainFrame.framesInSubtree.length >= 2, 'iframe tree');
+    assert.deepEqual(await api.protectionReasons(iframeApp.id), [], 'an iframe alone must not permanently pin a modern app');
+    const iframeContentsId = iframeApp.view.webContents.id;
+    assert.equal(await api.release(iframeApp.id), true, 'iframe app must use the real release path');
+    assert.equal(webContents.fromId(iframeContentsId), undefined);
+    const restoredIframe = await api.restore('memory-iframe-app', iframeInfo, conversationId);
+    mountHidden(restoredIframe);
+    await withTimeout(restoredIframe._bootstrap, 'iframe restore bootstrap', 30_000);
+    await waitFor(() => restoredIframe.view.webContents.mainFrame.framesInSubtree.length >= 2, 'restored iframe tree', 20_000);
+    assert.notEqual(restoredIframe.view.webContents.id, iframeContentsId);
+
+    const iframeFormInfo = {
+      ...sharedInfo,
+      url: `${base}/iframe-form`,
+      sharedCanonicalUrl: `${base}/iframe-form`,
+      sharedTabId: 'shared-iframe-form',
+      instanceId: 'local-iframe-form',
+    };
+    const iframeForm = api.createSession('memory-iframe-form', iframeFormInfo);
+    await ready(iframeForm, 'iframe form');
+    iframeForm.view.setVisible(true);
+    iframeForm.view.webContents.focus();
+    await iframeForm.view.webContents.debugger.sendCommand('Page.bringToFront');
+    await iframeForm.view.webContents.executeJavaScript(
+      "document.querySelector('iframe').contentDocument.querySelector('#frame-draft').focus()",
+    );
+    await iframeForm.view.webContents.debugger.sendCommand('Input.insertText', { text: 'unsaved frame draft' });
+    await waitFor(() => iframeForm._memoryFormInteraction && iframeForm._memoryUserEdits, 'iframe edit signals');
+    ageInBackground(iframeForm);
+    const iframeFormReasons = await api.protectionReasons(iframeForm.id);
+    assert.ok(iframeFormReasons.includes('form-interaction'));
+    assert.ok(iframeFormReasons.includes('user-edits'));
+    assert.equal(await api.release(iframeForm.id), false, 'real user input inside an iframe must remain protected');
+    assert.equal(await iframeForm.view.webContents.executeJavaScript(
+      "document.querySelector('iframe').contentDocument.querySelector('#frame-draft').value",
+    ), 'unsaved frame draft');
 
     const formInfo = {
       ...sharedInfo,

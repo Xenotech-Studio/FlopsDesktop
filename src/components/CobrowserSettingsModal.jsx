@@ -31,16 +31,37 @@ function normalizeTrustedInsecureOrigin(value) {
   return u.origin;
 }
 
-function normalizeMemorySaverOrigin(value) {
-  const raw = String(value == null ? "" : value).trim();
-  if (!raw || raw.includes("*")) return "";
-  try {
-    const url = new URL(raw);
-    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) return "";
-    return url.origin;
-  } catch {
-    return "";
-  }
+const MEMORY_PROTECTION_LABELS = Object.freeze({
+  visible: "正在显示",
+  active: "活动标签",
+  "agent-operating": "Agent 正在操作",
+  loading: "正在加载",
+  audible: "正在发声",
+  "recently-audible": "最近发声",
+  "media-playing": "媒体播放",
+  download: "正在下载",
+  "capture-or-device": "捕获或外设",
+  streaming: "正在投屏",
+  dialog: "待处理弹窗",
+  devtools: "开发者工具",
+  "form-interaction": "表单交互",
+  "user-edits": "未保存编辑",
+  "signals-unready": "保护信号未就绪",
+  "inspection-failed": "安全复查失败",
+  "recently-visible": "后台时间不足",
+  "recently-used": "最近仍在使用",
+  "frequently-revisited": "频繁切回",
+  "identity-not-persisted": "身份尚未同步",
+  "permission-risk": "权限状态",
+});
+
+function memoryProtectionSummary(counts) {
+  return Object.entries(counts || {})
+    .filter(([, count]) => Number(count) > 0)
+    .sort((a, b) => Number(b[1]) - Number(a[1]) || a[0].localeCompare(b[0]))
+    .slice(0, 4)
+    .map(([reason, count]) => `${MEMORY_PROTECTION_LABELS[reason] || reason} ${count}`)
+    .join("、");
 }
 
 /**
@@ -222,28 +243,32 @@ export default function CobrowserSettingsModal({
   const memorySaverSupported = !!coreApi && typeof coreApi.getCobrowserMemorySaver === "function";
   const [memorySaver, setMemorySaver] = useState({
     mode: "off", timeoutMs: 0, releasedCount: 0, liveSessions: 0,
-    explicit: false, trustedOrigins: [], currentOrigin: "", currentOriginTrusted: false,
+    explicit: false, lastSweepAt: 0, lastScannedCount: 0, lastEligibleCount: 0,
+    lastProtectionCounts: {},
   });
   const [memorySaverBusy, setMemorySaverBusy] = useState(false);
 
   useEffect(() => {
     if (!memorySaverSupported) return undefined;
     let alive = true;
-    void coreApi.getCobrowserMemorySaver().then((value) => {
-      if (alive && value) setMemorySaver(value);
-    }).catch(() => {});
-    return () => { alive = false; };
+    const refreshMemorySaver = () => {
+      void coreApi.getCobrowserMemorySaver().then((value) => {
+        if (alive && value) setMemorySaver(value);
+      }).catch(() => {});
+    };
+    refreshMemorySaver();
+    const timer = setInterval(refreshMemorySaver, 5000);
+    return () => { alive = false; clearInterval(timer); };
   }, [coreApi, memorySaverSupported, refreshNonce]);
 
   const updateMemorySaver = async ({
     mode = memorySaver.mode,
-    trustedOrigins = memorySaver.trustedOrigins,
     modeExplicit = false,
   } = {}) => {
-    setMemorySaver((current) => ({ ...current, mode, trustedOrigins }));
+    setMemorySaver((current) => ({ ...current, mode }));
     setMemorySaverBusy(true);
     try {
-      const next = await coreApi.setCobrowserMemorySaver({ mode, trustedOrigins, modeExplicit });
+      const next = await coreApi.setCobrowserMemorySaver({ mode, modeExplicit });
       if (next) setMemorySaver(next);
     } catch {
       try {
@@ -255,18 +280,6 @@ export default function CobrowserSettingsModal({
     }
   };
   const onMemorySaverMode = (mode) => updateMemorySaver({ mode, modeExplicit: true });
-  // A site-scoped settings surface names its target explicitly. Fall back to
-  // the main-process presented tab only for the generic settings surface.
-  const memorySaverCurrentOrigin = normalizeMemorySaverOrigin(currentOrigin || memorySaver.currentOrigin);
-  const setMemorySaverOriginTrust = (origin, trusted) => {
-    const normalized = normalizeMemorySaverOrigin(origin);
-    if (!normalized) return;
-    const existing = Array.isArray(memorySaver.trustedOrigins) ? memorySaver.trustedOrigins : [];
-    const trustedOrigins = trusted
-      ? [...new Set([...existing, normalized])]
-      : existing.filter((item) => item !== normalized);
-    void updateMemorySaver({ trustedOrigins });
-  };
 
   const onSave = async () => {
     if (!supported || busy) return;
@@ -469,7 +482,7 @@ export default function CobrowserSettingsModal({
             <p className="cobrowser-settings-desc">
               仅回收本机已经打开、长期处于后台且最近没有使用的网页实体；切回时以同一标签身份、网址和本机浏览会话重新加载。
               远端设备上的实体不会被关闭，尚未在本机打开的共享标签也不会因此加载或发起网络请求。
-              默认使用平衡档（后台 4 小时）。回收强度和动态站点信任都只保存在本机；重新加载无法恢复任意网页的内存状态。
+              默认使用平衡档（后台 4 小时）。动态网页和含 iframe 的网页按 Chrome 相近的可观测保护规则判断，不再要求逐站点授权；重新加载无法恢复任意网页的 JavaScript 内存状态。
             </p>
             {memorySaverSupported ? (
               <>
@@ -493,51 +506,23 @@ export default function CobrowserSettingsModal({
                     ? "测试档每分钟扫描一次，达到 3 分钟闲置后通常会在 0–60 秒内回收一个最久未用的合格标签。"
                     : "每 5 分钟最多回收一个最久未用的合格标签。"}
                   当前有 {Number(memorySaver.liveSessions || 0)} 个本机网页实体；
-                  本次运行已安全回收 {Number(memorySaver.releasedCount || 0)} 个。修改后立即生效，无需重启。
+                  本次运行已回收 {Number(memorySaver.releasedCount || 0)} 个。状态每 5 秒更新；修改后立即生效，无需重启。
                   {memorySaver.explicit
                     ? " 当前档位是你在本机明确选择的设置。"
                     : " 当前使用本机默认的平衡档；选择任一档位后会记住该选择。"}
                 </p>
-                {memorySaverCurrentOrigin ? (
-                  <div className="cobrowser-settings-actions">
-                    <button
-                      type="button"
-                      className="cbset-btn"
-                      disabled={memorySaverBusy}
-                      onClick={() => setMemorySaverOriginTrust(
-                        memorySaverCurrentOrigin,
-                        !(memorySaver.trustedOrigins || []).includes(memorySaverCurrentOrigin),
-                      )}
-                    >
-                      {(memorySaver.trustedOrigins || []).includes(memorySaverCurrentOrigin)
-                        ? "撤销当前站点的动态页信任"
-                        : "信任当前站点并允许回收动态页"}
-                    </button>
-                    <code className="settings-code-inline">{memorySaverCurrentOrigin}</code>
-                  </div>
-                ) : null}
-                {(memorySaver.trustedOrigins || []).length ? (
-                  <ul className="cbset-grants">
-                    {memorySaver.trustedOrigins.map((origin) => (
-                      <li key={origin} className="cbset-grant">
-                        <code className="settings-code-inline cbset-grant-origin">{origin}</code>
-                        <button
-                          type="button"
-                          className="cbset-btn"
-                          disabled={memorySaverBusy}
-                          onClick={() => setMemorySaverOriginTrust(origin, false)}
-                        >撤销</button>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="cobrowser-settings-hint">尚未信任任何动态站点；脚本页和交互页不会自动回收。</p>
-                )}
+                <p className="cobrowser-settings-hint">
+                  {Number(memorySaver.lastSweepAt || 0) > 0
+                    ? `最近一次扫描检查 ${Number(memorySaver.lastScannedCount || 0)} 个实体，其中 ${Number(memorySaver.lastEligibleCount || 0)} 个合格。`
+                    : "尚未完成本次运行的首次扫描。"}
+                  {memoryProtectionSummary(memorySaver.lastProtectionCounts)
+                    ? ` 主要保护原因：${memoryProtectionSummary(memorySaver.lastProtectionCounts)}。`
+                    : ""}
+                </p>
                 <p className="cobrowser-settings-hint cobrowser-settings-warn">
-                  未信任站点仍只有通过完整监控和释放前复查的静态页面才可能回收。信任是精确 origin、仅限本机，且仍需先明确开启上方回收模式；不会继承到子域、重定向站点或 iframe。
-                  信任动态站点表示你接受重新加载会丢失任意 JavaScript 内存，例如 SPA 中只存在于内存的筛选、展开状态、画布内容或按钮产生但未持久化的修改。
-                  普通 input/textarea/select 的可信输入事件及与默认值不同的当前值、contenteditable 输入、活动 Agent、音视频、下载、投屏/捕获和开发者工具仍会阻止回收；
-                  但 Electron 无法等价获得 Chrome 的 HadUserEdits/PageLiveState，也无法可靠识别自定义编辑器、canvas、WebAssembly、闭包或 Agent 已完成操作后仍只存在于页面内存的状态。只信任你确认可安全重载的站点。
+                  回收等同于稍后重新加载页面：SPA 中只存在于内存的筛选、展开状态、画布内容、WebAssembly 状态或按钮产生但未持久化的修改可能丢失。
+                  普通 input/textarea/select 和 contenteditable 的真实表单交互、与默认值不同的当前表单值、beforeunload、活动 Agent、音视频、下载、投屏/捕获和开发者工具会阻止回收；信号注入或释放前安全复查失败时也会保守保留。
+                  Electron 无法等价获得 Chrome 的 HadUserEdits/PageLiveState，因此不能可靠识别任意自定义编辑器、canvas、闭包或 Agent 已完成操作后仍只存在于页面内存的状态。
                 </p>
               </>
             ) : (

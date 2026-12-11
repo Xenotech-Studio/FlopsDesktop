@@ -1252,7 +1252,9 @@ const memorySaverStatus = {
   lastReleasedAt: 0,
   lastReleasedId: "",
   lastSweepAt: 0,
+  lastScannedCount: 0,
   lastEligibleCount: 0,
+  lastProtectionCounts: {},
 };
 let memorySaverSweepInFlight = false;
 const memoryLiveClock = createMemoryLiveClock();
@@ -1344,6 +1346,7 @@ function noteMemoryVisibility(win, visible, at = memoryLiveNow()) {
 function resetDocumentMemorySignals(win) {
   if (!win) return;
   win._memoryUserEdits = false;
+  win._memoryFormInteraction = false;
   win._memoryUserInteraction = false;
   win._memoryDynamicContent = false;
   win._memoryBackgroundActivity = false;
@@ -5700,6 +5703,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     _memoryBackgroundSince: memoryLiveNow(),
     _memoryVisible: false,
     _memoryUserEdits: false,
+    _memoryFormInteraction: false,
     _memoryUserInteraction: false,
     _memoryDynamicContent: false,
     _memoryBackgroundActivity: false,
@@ -7411,6 +7415,7 @@ function snapshotMemoryCandidate(win, inspection = {}, { ignoreCurrentRelease = 
     pendingShowDocument: !!win.pendingShowDocument,
     fullscreen: htmlFullscreen.present(win),
     devtoolsOpen,
+    formInteraction: !!win._memoryFormInteraction,
     userEdits: !!win._memoryUserEdits || inspection.userEdits === true,
     userInteraction: !!win._memoryUserInteraction,
     dynamicDocument: !!win._memoryDynamicContent || inspection.dynamicDocument === true,
@@ -7489,8 +7494,11 @@ async function memorySaverSweep() {
   try {
     const liveNow = memoryLiveNow();
     const cheap = [...windows.values()].map((win) => snapshotMemoryCandidate(win));
+    memorySaverStatus.lastScannedCount = cheap.length;
+    const cheapReasons = new Map(cheap.map((candidate) => [candidate.id,
+      memorySaverProtectionReasons(candidate, { now: liveNow, mode })]));
     const ordered = cheap
-      .filter((candidate) => !memorySaverProtectionReasons(candidate, { now: liveNow, mode }).length)
+      .filter((candidate) => !cheapReasons.get(candidate.id).length)
       .sort((a, b) => Number(a.lastUsedAt || 0) - Number(b.lastUsedAt || 0));
     const inspected = [];
     for (const candidate of ordered) {
@@ -7498,9 +7506,20 @@ async function memorySaverSweep() {
       if (!win) continue;
       inspected.push(snapshotMemoryCandidate(win, await inspectMemoryCandidate(win)));
     }
+    const finalById = new Map(inspected.map((candidate) => [candidate.id, candidate]));
+    const finalReasons = cheap.map((candidate) => {
+      const finalCandidate = finalById.get(candidate.id);
+      return finalCandidate
+        ? memorySaverProtectionReasons(finalCandidate, { now: liveNow, mode })
+        : cheapReasons.get(candidate.id);
+    });
     const selected = selectDiscardCandidate(inspected, { now: liveNow, mode });
-    memorySaverStatus.lastEligibleCount = inspected.filter((candidate) =>
-      !memorySaverProtectionReasons(candidate, { now: liveNow, mode }).length).length;
+    memorySaverStatus.lastEligibleCount = finalReasons.filter((reasons) => !reasons.length).length;
+    const protectionCounts = {};
+    for (const reasons of finalReasons) {
+      for (const reason of reasons) protectionCounts[reason] = Number(protectionCounts[reason] || 0) + 1;
+    }
+    memorySaverStatus.lastProtectionCounts = protectionCounts;
     return selected ? releaseMemoryCandidate(selected) : false;
   } finally {
     memorySaverSweepInFlight = false;
@@ -8492,6 +8511,11 @@ function ensureDebugger(win) {
               win._memoryDocumentSignalsReady = true;
             } else if (payload.kind === 'user-edit') {
               win._memoryUserEdits = true;
+              win._memoryFormInteraction = true;
+              win._memoryUserInteraction = true;
+              noteMemoryUse(win);
+            } else if (payload.kind === 'form-interaction') {
+              win._memoryFormInteraction = true;
               win._memoryUserInteraction = true;
               noteMemoryUse(win);
             } else if (payload.kind === 'user-interaction') {
@@ -12523,6 +12547,12 @@ const memorySaverTestApi = process.env.FLOPS_MEMORY_SAVER_E2E === '1' ? Object.f
   release(id) {
     const win = getWindow(normalizeObjectId(id));
     return releaseMemoryCandidate(win ? { id: win.id, win } : null);
+  },
+  sweep() {
+    return memorySaverSweep();
+  },
+  status() {
+    return memorySaverPublicState();
   },
   restore(id, info, conversationId) {
     return restoreSession(id, info, conversationId);
