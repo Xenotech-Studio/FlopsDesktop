@@ -6210,6 +6210,13 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   win.recordHistory = recordHistory && !!wc.session.getStoragePath();
   const humanInput = (event, input) => {
     noteMemoryUse(win);
+    const type = String(input?.type || event?.type || '');
+    const key = String(input?.key || '');
+    const expected = win._agentExpectedMouse;
+    const expectedAgentMouse = expected && type === expected.type &&
+      Number.isFinite(input?.x) && Number.isFinite(input?.y) &&
+      Math.abs(Number(input.x) - expected.x) < .5 && Math.abs(Number(input.y) - expected.y) < .5;
+    if (!expectedAgentMouse) win._humanInputEpoch = Number(win._humanInputEpoch || 0) + 1;
     // Electron observes top-level keyboard/mouse input even if the isolated
     // binding is unavailable. Treat both human and automated page input as
     // potentially stateful; Agent activity can leave SPA state behind too.
@@ -6217,8 +6224,6 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     if (!agentJustActed(convs.get(groupKeyOf(win.ownerConversationId)))) win._historySource = 'user';
     // One-shot only: link-click/Enter can publish its immediate destination,
     // but the automatic redirect sequence which follows cannot overwrite it.
-    const type = String(input?.type || event?.type || '');
-    const key = String(input?.key || '');
     if (type === 'keyDown' && key === 'Meta') win._humanMetaDown = true;
     if (type === 'keyUp' && key === 'Meta') win._humanMetaDown = false;
     if (type === 'keyDown' && key === 'Control') win._humanControlDown = true;
@@ -9468,6 +9473,116 @@ async function clearAgentControlVisuals(gkey, runId = '', clearActivity = true) 
   if (clearActivity) clearAgentActivity(gkey, runId);
 }
 
+const AGENT_MOVE_DEFAULT_MS = 500;
+const AGENT_DRAG_DEFAULT_MS = 1000;
+const AGENT_WHEEL_DEFAULT_MS = 500;
+const AGENT_GESTURE_MAX_MS = 5000;
+const AGENT_MOVE_FULL_DISTANCE = 320;
+
+function validGestureDuration(value, fallback) {
+  if (value == null) return fallback;
+  return Number.isInteger(value) && value >= 0 && value <= AGENT_GESTURE_MAX_MS ? value : null;
+}
+
+function easeInOut(t) {
+  const x = Math.max(0, Math.min(1, t));
+  return x * x * (3 - 2 * x);
+}
+
+function routeMetrics(points) {
+  const lengths = [];
+  let total = 0;
+  for (let i = 1; i < points.length; i += 1) {
+    const length = Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+    lengths.push(length);
+    total += length;
+  }
+  return { lengths, total };
+}
+
+function routePoint(points, metrics, progress) {
+  if (!metrics.total) return points[points.length - 1];
+  let remaining = metrics.total * Math.max(0, Math.min(1, progress));
+  for (let i = 0; i < metrics.lengths.length; i += 1) {
+    const length = metrics.lengths[i];
+    if (remaining <= length || i === metrics.lengths.length - 1) {
+      const ratio = length ? remaining / length : 1;
+      return {
+        x: points[i].x + (points[i + 1].x - points[i].x) * ratio,
+        y: points[i].y + (points[i + 1].y - points[i].y) * ratio,
+      };
+    }
+    remaining -= length;
+  }
+  return points[points.length - 1];
+}
+
+async function visualPixelPoint(win) {
+  const viewport = await jsInWinBounded(win, `({ width: innerWidth, height: innerHeight })`);
+  const point = win._agentControlVisual?.point;
+  if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) return { x: point.x, y: point.y };
+  if (point && Number.isFinite(point.relativeX) && Number.isFinite(point.relativeY) && viewport) {
+    return { x: Number(viewport.width) * point.relativeX, y: Number(viewport.height) * point.relativeY };
+  }
+  return { x: Number(viewport?.width || 1) * .6, y: Number(viewport?.height || 1) * .6 };
+}
+
+async function agentMouseEvent(win, params, timeoutMs = 1500) {
+  const eventTypes = { mouseMoved: 'mouseMove', mousePressed: 'mouseDown', mouseReleased: 'mouseUp', mouseWheel: 'mouseWheel' };
+  win._agentExpectedMouse = {
+    type: eventTypes[params.type] || params.type,
+    x: Number(params.x),
+    y: Number(params.y),
+  };
+  try {
+    return await cdpBounded(win, 'Input.dispatchMouseEvent', params, timeoutMs);
+  } finally {
+    win._agentExpectedMouse = null;
+  }
+}
+
+async function smoothMouseRoute(win, route, options = {}) {
+  const sequence = win.navigation?.snapshot().sequence;
+  const humanInputEpoch = Number(win._humanInputEpoch || 0);
+  const start = options.start || await visualPixelPoint(win);
+  const points = [start, ...route.map((point) => ({ x: Number(point.x), y: Number(point.y) }))];
+  const metrics = routeMetrics(points);
+  const requested = validGestureDuration(options.durationMs, AGENT_MOVE_DEFAULT_MS);
+  if (requested == null) return { ok: false, error: `duration_ms must be an integer from 0 to ${AGENT_GESTURE_MAX_MS}` };
+  const duration = options.adaptive === false
+    ? requested
+    : Math.round(requested * Math.min(1, metrics.total / AGENT_MOVE_FULL_DISTANCE));
+  const steps = duration > 0 ? Math.max(1, Math.ceil(duration / 16)) : 1;
+  const startedAt = Date.now();
+  let dispatched = 0;
+  let last = start;
+  for (let i = 1; i <= steps; i += 1) {
+    if (windows.get(win.id) !== win || Number(win._humanInputEpoch || 0) !== humanInputEpoch ||
+        navigationFailure(win.navigation?.snapshot()) ||
+        sequence !== win.navigation?.snapshot().sequence) {
+      return { ok: false, error: 'page changed or user took control during mouse movement', dispatched, interrupted: true, x: last.x, y: last.y };
+    }
+    const due = startedAt + duration * i / steps;
+    if (due > Date.now()) await waitMs(due - Date.now());
+    const point = routePoint(points, metrics, easeInOut(i / steps));
+    const sent = await agentMouseEvent(win, {
+      type: 'mouseMoved', x: point.x, y: point.y,
+      button: options.button, buttons: options.buttons || 0, modifiers: options.modifiers || 0,
+    });
+    if (sent?.__error) return { ok: false, error: sent.__error, dispatched, x: last.x, y: last.y };
+    if (sent?.__timeout) return { ok: false, error: 'mouse movement acknowledgement timed out', dispatched, unknown: true, x: point.x, y: point.y };
+    dispatched += 1;
+    last = point;
+    await setAgentControlVisual(win, true, point);
+  }
+  const end = points[points.length - 1];
+  return { ok: true, x: end.x, y: end.y, dispatched, duration_ms: Date.now() - startedAt };
+}
+
+async function smoothMouseMove(win, point) {
+  return smoothMouseRoute(win, [point], { durationMs: AGENT_MOVE_DEFAULT_MS });
+}
+
 async function clickRef(win, ref) {
   // The user-input shield is above the page; trusted hit-testing must see through
   // it for the whole measure/move/press transaction.
@@ -9485,24 +9600,24 @@ async function clickRef(win, ref) {
   if (rect.href) echo.clicked_href = rect.href;
   if (ensureDebugger(win)) {
     try {
-      const moved = await cdpBounded(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
-      if (moved?.__error || moved?.__timeout) return { ok: false, error: '鼠标移动未获执行端确认，未派发点击', ref };
+      const moved = await smoothMouseMove(win, { x: rect.x, y: rect.y });
+      if (!moved.ok) return { ok: false, error: `${moved.error}，未派发点击`, ref };
       let verified = await rectForRef(win, ref, { scroll: false });
       if (!verified || !verified.visible || !verified.hit) {
         return { ok: false, error: '鼠标移动后目标位置变化或被覆盖，未派发点击', ref };
       }
       if (Math.abs(verified.x - rect.x) > .5 || Math.abs(verified.y - rect.y) > .5) {
-        const removed = await cdpBounded(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: verified.x, y: verified.y });
-        if (removed?.__error || removed?.__timeout) return { ok: false, error: '目标移动后无法重新定位，未派发点击', ref };
+        const relocated = await smoothMouseMove(win, { x: verified.x, y: verified.y });
+        if (!relocated.ok) return { ok: false, error: '目标移动后无法重新定位，未派发点击', ref };
         verified = await rectForRef(win, ref, { scroll: false });
         if (!verified || !verified.visible || !verified.hit) {
           return { ok: false, error: '目标坐标未稳定，未派发点击', ref };
         }
       }
       await setAgentControlVisual(win, true, { x: verified.x, y: verified.y });
-      const down = await cdpBounded(win, "Input.dispatchMouseEvent", { type: "mousePressed", x: verified.x, y: verified.y, button: "left", clickCount: 1 });
+      const down = await agentMouseEvent(win, { type: "mousePressed", x: verified.x, y: verified.y, button: "left", clickCount: 1 });
       if (down?.__error || down?.__timeout) return { ok: false, error: '鼠标按下未获执行端确认，点击结果未知', ref };
-      const up = await cdpBounded(win, "Input.dispatchMouseEvent", {
+      const up = await agentMouseEvent(win, {
         type: "mouseReleased", x: verified.x, y: verified.y, button: "left", clickCount: 1,
       });
       if (up?.__error) return { ok: false, error: `鼠标释放失败，点击结果未知：${up.__error}`, ref };
@@ -9556,11 +9671,24 @@ async function hoverRef(win, ref) {
   if (ensureDebugger(win)) {
     try {
       await shieldPassThrough(win);
-      // 只移动，不 press —— 按下去就变成 click 了，那是另一个工具的事。
-      await cdp(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
-      await setAgentControlVisual(win, true, { x: rect.x, y: rect.y });
+      // 只移动，不 press —— 路径会产生真实 hover，这是平滑定位的预期副作用。
+      const moved = await smoothMouseMove(win, { x: rect.x, y: rect.y });
+      if (!moved.ok) return { ok: false, error: moved.error, ref };
+      const verified = await rectForRef(win, ref, { scroll: false });
+      if (!verified || !verified.visible || !verified.hit) {
+        return { ok: false, error: '鼠标移动后目标位置变化或被覆盖，未完成悬停', ref };
+      }
+      if (Math.abs(verified.x - rect.x) > .5 || Math.abs(verified.y - rect.y) > .5) {
+        const relocated = await smoothMouseMove(win, { x: verified.x, y: verified.y });
+        if (!relocated.ok) return { ok: false, error: relocated.error, ref };
+        const stable = await rectForRef(win, ref, { scroll: false });
+        if (!stable || !stable.visible || !stable.hit) {
+          return { ok: false, error: '悬停目标坐标未稳定，未完成悬停', ref };
+        }
+      }
       await waitForPaintFrame(win);
-      return { ok: true, ref, x: rect.x, y: rect.y, via: "cdp" };
+      const point = win._agentControlVisual?.point || { x: verified.x, y: verified.y };
+      return { ok: true, ref, x: point.x, y: point.y, via: "cdp" };
     } catch (_e) {
       // 落到 JS 派发
     }
@@ -9691,18 +9819,49 @@ async function wheelAtPoint(win, args) {
     return { ok: false, error: 'invalid modifiers; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
   }
   const sequence = win.navigation?.snapshot().sequence;
+  const duration = validGestureDuration(args.duration_ms, AGENT_WHEEL_DEFAULT_MS);
+  if (duration == null) {
+    return { ok: false, error: `duration_ms must be an integer from 0 to ${AGENT_GESTURE_MAX_MS}`, dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  }
   if (!await ensureDebuggerReady(win) || navigationFailure(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) {
     return { ok: false, error: 'page changed before wheel dispatch', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
   }
   await shieldPassThrough(win);
   const point = checked.points[0];
-  await setAgentControlVisual(win, true, point);
-  const sent = await cdpBounded(win, 'Input.dispatchMouseEvent', wheelEventParams({
-    x: point.x, y: point.y, deltaX, deltaY, modifiers,
-  }));
-  if (sent?.__error) return { ok: false, error: sent.__error, dispatch_status: 'not_dispatched', business_effect_confirmed: false };
-  if (sent?.__timeout) return { ok: false, error: 'wheel acknowledgement timed out; effect unknown, do not retry without reading', dispatch_status: 'unknown', business_effect_confirmed: false };
-  return { ok: true, dispatch_status: 'completed', dispatched: true, x: point.x, y: point.y, delta_x: deltaX, delta_y: deltaY, business_effect_confirmed: false };
+  const positioned = await smoothMouseMove(win, point);
+  if (!positioned.ok) return { ok: false, error: positioned.error, dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  const rechecked = await validateViewportPoints(win, [point]);
+  if (!rechecked.ok || sequence !== win.navigation?.snapshot().sequence) {
+    return { ok: false, error: 'page or viewport changed after mouse positioning; wheel not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  }
+  const steps = duration > 0 ? Math.max(1, Math.ceil(duration / 16)) : 1;
+  const startedAt = Date.now();
+  const humanInputEpoch = Number(win._humanInputEpoch || 0);
+  let sentX = 0;
+  let sentY = 0;
+  for (let i = 1; i <= steps; i += 1) {
+    if (Number(win._humanInputEpoch || 0) !== humanInputEpoch || navigationFailure(win.navigation?.snapshot()) ||
+        sequence !== win.navigation?.snapshot().sequence) {
+      return { ok: false, error: 'page changed or user took control during wheel gesture', dispatch_status: i > 1 ? 'partial' : 'not_dispatched', dispatched_steps: i - 1, business_effect_confirmed: false };
+    }
+    const due = startedAt + duration * i / steps;
+    if (due > Date.now()) await waitMs(due - Date.now());
+    const progress = easeInOut(i / steps);
+    const nextX = i === steps ? deltaX : deltaX * progress;
+    const nextY = i === steps ? deltaY : deltaY * progress;
+    const stepX = nextX - sentX;
+    const stepY = nextY - sentY;
+    const sent = await agentMouseEvent(win, wheelEventParams({
+      x: point.x, y: point.y, deltaX: stepX, deltaY: stepY, modifiers,
+    }));
+    if (sent?.__error) return { ok: false, error: sent.__error, dispatch_status: i > 1 ? 'partial' : 'not_dispatched', dispatched_steps: i - 1, business_effect_confirmed: false };
+    if (sent?.__timeout) return { ok: false, error: 'wheel acknowledgement timed out; effect unknown, do not retry without reading', dispatch_status: 'unknown', dispatched_steps: i, business_effect_confirmed: false };
+    sentX = nextX;
+    sentY = nextY;
+  }
+  return { ok: true, dispatch_status: 'completed', dispatched: true, dispatched_steps: steps,
+    duration_ms: Date.now() - startedAt, x: point.x, y: point.y, delta_x: sentX, delta_y: sentY,
+    business_effect_confirmed: false };
 }
 
 async function dragViewportPath(win, args) {
@@ -9712,11 +9871,16 @@ async function dragViewportPath(win, args) {
   }
   const checked = await validateViewportPoints(win, rawPath);
   if (!checked.ok) return { ...checked, business_effect_confirmed: false };
+  if (!routeMetrics(checked.points).total) {
+    return { ok: false, error: 'drag path must move between distinct points; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  }
   const button = ['left', 'middle', 'right'].includes(args.button) ? args.button : (args.button == null ? 'left' : '');
   if (!button) return { ok: false, error: 'invalid drag button; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
   const modifiers = cdpModifierBits(args.modifiers);
   if (!Number.isFinite(modifiers)) return { ok: false, error: 'invalid modifiers; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
   const buttonBits = { left: 1, right: 2, middle: 4 }[button];
+  const duration = validGestureDuration(args.duration_ms, AGENT_DRAG_DEFAULT_MS);
+  if (duration == null) return { ok: false, error: `duration_ms must be an integer from 0 to ${AGENT_GESTURE_MAX_MS}`, dispatch_status: 'not_dispatched', business_effect_confirmed: false };
   const sequence = win.navigation?.snapshot().sequence;
   if (!await ensureDebuggerReady(win) || navigationFailure(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) {
     return { ok: false, error: 'page changed before drag dispatch', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
@@ -9725,37 +9889,45 @@ async function dragViewportPath(win, args) {
   let pressed = false;
   let released = false;
   let dispatchedMoves = 0;
+  let gestureDurationMs = 0;
   let uncertain = false;
   let failure = '';
   const first = checked.points[0];
   let last = first;
   try {
-    const moved = await cdpBounded(win, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...first, modifiers, buttons: 0 });
-    if (moved?.__error) failure = moved.__error;
-    else if (moved?.__timeout) uncertain = true;
+    const moved = await smoothMouseMove(win, first);
+    if (!moved.ok) {
+      failure = moved.error;
+      uncertain = !!moved.unknown;
+    }
     if (!failure && !uncertain) {
-      await setAgentControlVisual(win, true, first);
-      const down = await cdpBounded(win, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...first, button, buttons: buttonBits, clickCount: 1, modifiers });
+      const rechecked = await validateViewportPoints(win, checked.points);
+      if (!rechecked.ok || sequence !== win.navigation?.snapshot().sequence) {
+        failure = 'page or viewport changed after mouse positioning';
+      }
+    }
+    if (!failure && !uncertain) {
+      const down = await agentMouseEvent(win, { type: 'mousePressed', ...first, button, buttons: buttonBits, clickCount: 1, modifiers });
       if (down?.__error) failure = down.__error;
       else {
         pressed = true;
         if (down?.__timeout) uncertain = true;
       }
     }
-    for (const point of (!failure && !uncertain && pressed ? checked.points.slice(1) : [])) {
-      if (navigationFailure(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) {
-        failure = 'page changed during drag';
-        break;
+    if (!failure && !uncertain && pressed) {
+      const dragged = await smoothMouseRoute(win, checked.points.slice(1), {
+        start: first, durationMs: duration, adaptive: false, button, buttons: buttonBits, modifiers,
+      });
+      dispatchedMoves = dragged.dispatched || 0;
+      gestureDurationMs = dragged.duration_ms || 0;
+      last = { x: dragged.x ?? first.x, y: dragged.y ?? first.y };
+      if (!dragged.ok) {
+        failure = dragged.error;
+        uncertain = !!dragged.unknown;
       }
-      last = point;
-      const movedStep = await cdpBounded(win, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...point, button, buttons: buttonBits, modifiers });
-      if (movedStep?.__error) { failure = movedStep.__error; break; }
-      dispatchedMoves += 1;
-      await setAgentControlVisual(win, true, point);
-      if (movedStep?.__timeout) { uncertain = true; break; }
     }
     if (!failure && !uncertain) {
-      const up = await cdpBounded(win, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...last, button, buttons: 0, clickCount: 1, modifiers });
+      const up = await agentMouseEvent(win, { type: 'mouseReleased', ...last, button, buttons: 0, clickCount: 1, modifiers });
       if (up?.__error) failure = up.__error;
       else if (up?.__timeout) uncertain = true;
       else released = true;
@@ -9763,13 +9935,14 @@ async function dragViewportPath(win, args) {
   } finally {
     if (pressed && !released) {
       // Best effort only. Never replay the path: drag is non-idempotent.
-      const cleanup = await cdpBounded(win, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...last, button, buttons: 0, clickCount: 1, modifiers }, 750);
+      const cleanup = await agentMouseEvent(win, { type: 'mouseReleased', ...last, button, buttons: 0, clickCount: 1, modifiers }, 750);
       released = !cleanup?.__error && !cleanup?.__timeout;
     }
   }
   if (failure) return { ok: false, error: failure, dispatch_status: pressed || dispatchedMoves ? 'partial' : 'not_dispatched', released, dispatched_moves: dispatchedMoves, business_effect_confirmed: false };
   if (uncertain) return { ok: false, error: 'drag acknowledgement timed out; effect unknown, do not retry without reading', dispatch_status: 'unknown', released, dispatched_moves: dispatchedMoves, business_effect_confirmed: false };
-  return { ok: true, dispatch_status: 'completed', released: true, dispatched_moves: dispatchedMoves, business_effect_confirmed: false, x: last.x, y: last.y };
+  return { ok: true, dispatch_status: 'completed', released: true, dispatched_moves: dispatchedMoves,
+    duration_ms: gestureDurationMs, business_effect_confirmed: false, x: last.x, y: last.y };
 }
 
 async function capturePng(win) {
@@ -10950,9 +11123,30 @@ async function runCommand(command, a, gkey, ctx) {
         win.lastAgentAt = nowMs();
         await highlightRef(win, refN);
       }
-      const typed = await withDialogPolicy(win, a.on_dialog, () =>
-        typeInto(win, refN, a.text, a.clear, !!a.submit, a.action),
-      );
+      const typed = await withDialogPolicy(win, a.on_dialog, async () => {
+        if (refN != null) {
+          await shieldPassThrough(win);
+          const before = await rectForRef(win, refN);
+          if (!before || !before.visible || !before.hit) {
+            return { ok: false, error: '输入目标不可见或被覆盖，未派发输入', ref: refN };
+          }
+          const moved = await smoothMouseMove(win, { x: before.x, y: before.y });
+          if (!moved.ok) return { ok: false, error: `${moved.error}，未派发输入`, ref: refN };
+          const verified = await rectForRef(win, refN, { scroll: false });
+          if (!verified || !verified.visible || !verified.hit) {
+            return { ok: false, error: '鼠标移动后输入目标位置变化或被覆盖，未派发输入', ref: refN };
+          }
+          if (Math.abs(verified.x - before.x) > .5 || Math.abs(verified.y - before.y) > .5) {
+            const relocated = await smoothMouseMove(win, { x: verified.x, y: verified.y });
+            if (!relocated.ok) return { ok: false, error: '输入目标移动后无法重新定位，未派发输入', ref: refN };
+            const stable = await rectForRef(win, refN, { scroll: false });
+            if (!stable || !stable.visible || !stable.hit) {
+              return { ok: false, error: '输入目标坐标未稳定，未派发输入', ref: refN };
+            }
+          }
+        }
+        return typeInto(win, refN, a.text, a.clear, !!a.submit, a.action);
+      });
       // submit=true 会触发表单提交，同样可能弹 confirm（「确认提交？」）。
       await settleDialog(win);
       return withDialogState(win, typed, takeOverriddenDialog(win));

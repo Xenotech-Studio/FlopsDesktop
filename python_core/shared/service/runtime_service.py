@@ -9653,7 +9653,7 @@ class RuntimeService:
                 args["text"] = text
             return call_browser("type", args, conversation_id=cid)
         if tool_name == "local_browser_scroll":
-            coordinate_keys = {"x", "y", "delta_x", "delta_y", "modifiers"}
+            coordinate_keys = {"x", "y", "delta_x", "delta_y", "modifiers", "duration_ms"}
             coordinate_mode = a.get("mode") == "coordinates" or any(key in a for key in coordinate_keys)
             if coordinate_mode:
                 if a.get("mode") not in (None, "coordinates") or "direction" in a or "amount" in a:
@@ -9667,10 +9667,14 @@ class RuntimeService:
                 allowed_modifiers = {"Alt", "Control", "Meta", "Shift"}
                 if not isinstance(modifiers, list) or any(value not in allowed_modifiers for value in modifiers):
                     return {"ok": False, "error": "modifiers must be an array containing only Alt/Control/Meta/Shift"}
+                duration_ms = a.get("duration_ms", 500)
+                if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or not 0 <= duration_ms <= 5000:
+                    return {"ok": False, "error": "duration_ms must be an integer from 0 to 5000"}
                 return call_browser(
                     "scroll",
                     {
                         "mode": "coordinates", **values, "modifiers": modifiers,
+                        "duration_ms": duration_ms,
                         "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id"),
                     },
                     conversation_id=cid,
@@ -9694,6 +9698,8 @@ class RuntimeService:
                         or x < 0 or y < 0):
                     return {"ok": False, "error": "each path point must contain non-negative finite x/y numbers"}
                 normalized_path.append({"x": x, "y": y})
+            if all(point == normalized_path[0] for point in normalized_path[1:]):
+                return {"ok": False, "error": "path must move between distinct points"}
             button = a.get("button", "left")
             if button not in ("left", "middle", "right"):
                 return {"ok": False, "error": "button must be left, middle, or right"}
@@ -9701,10 +9707,14 @@ class RuntimeService:
             allowed_modifiers = {"Alt", "Control", "Meta", "Shift"}
             if not isinstance(modifiers, list) or any(value not in allowed_modifiers for value in modifiers):
                 return {"ok": False, "error": "modifiers must be an array containing only Alt/Control/Meta/Shift"}
+            duration_ms = a.get("duration_ms", 1000)
+            if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or not 0 <= duration_ms <= 5000:
+                return {"ok": False, "error": "duration_ms must be an integer from 0 to 5000"}
             return call_browser(
                 "drag",
                 {
                     "path": normalized_path, "button": button, "modifiers": modifiers,
+                    "duration_ms": duration_ms,
                     "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id"),
                 },
                 conversation_id=cid,

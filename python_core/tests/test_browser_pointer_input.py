@@ -46,6 +46,7 @@ class BrowserPointerInputTest(unittest.TestCase):
         self.assertEqual(args["mode"], "coordinates")
         self.assertEqual(args["delta_x"], -4)
         self.assertEqual(args["modifiers"], ["Shift"])
+        self.assertEqual(args["duration_ms"], 500)
         before = len(self.calls)
         for bad in (
             {**valid, "direction": "down"},
@@ -53,6 +54,8 @@ class BrowserPointerInputTest(unittest.TestCase):
             {**valid, "x": -1},
             {**valid, "x": float("nan")},
             {**valid, "modifiers": ["Command"]},
+            {**valid, "duration_ms": -1},
+            {**valid, "duration_ms": 5001},
         ):
             with self.subTest(bad=bad):
                 self.assertFalse(self.run("local_browser_scroll", bad)["ok"])
@@ -66,12 +69,15 @@ class BrowserPointerInputTest(unittest.TestCase):
         self.assertEqual(command, "drag")
         self.assertEqual(args["path"], valid["path"])
         self.assertEqual(args["button"], "left")
+        self.assertEqual(args["duration_ms"], 1000)
         before = len(self.calls)
         for bad in (
             {"path": [{"x": 1, "y": 2}]},
             {"path": [{"x": 1, "y": 2}, {"x": -1, "y": 2}]},
             {**valid, "button": "primary"},
             {**valid, "modifiers": "Shift"},
+            {**valid, "duration_ms": 1.5},
+            {**valid, "path": [{"x": 1, "y": 2}, {"x": 1, "y": 2}]},
         ):
             with self.subTest(bad=bad):
                 self.assertFalse(self.run("local_browser_drag", bad)["ok"])

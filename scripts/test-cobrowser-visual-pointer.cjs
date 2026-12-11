@@ -37,11 +37,12 @@ setTimeout(() => app.exit(2), 60000).unref();
 app.whenReady().then(async () => {
   server = http.createServer((_req, res) => {
     res.setHeader('Content-Type', 'text/html');
-    res.end(`<!doctype html><style>body{margin:0}button{position:absolute;left:90px;top:80px;width:120px;height:48px}</style>
+    res.end(`<!doctype html><style>body{margin:0}button{position:absolute;left:90px;top:80px;width:120px;height:48px}input{position:absolute;left:320px;top:90px;width:140px;height:36px}</style>
       <button id="target" onclick="window.clicks=(window.clicks||0)+1">target</button>
+      <input id="field" aria-label="field">
       <script>
-        window.moves=0; window.overs=0;
-        addEventListener('mousemove',()=>moves++); addEventListener('mouseover',()=>overs++);
+        window.moves=0; window.overs=0; window.moveLog=[];
+        addEventListener('mousemove',e=>{moves++;moveLog.push({x:e.clientX,y:e.clientY,t:performance.now()})}); addEventListener('mouseover',()=>overs++);
       </script>`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -75,10 +76,18 @@ app.whenReady().then(async () => {
 
   const query = await cmd('query', { window_id: firstId, selector: '#target', agent_run_id: 'run-a' }, agent);
   assert.equal(query.ok, true, JSON.stringify(query));
+  const clickStarted = Date.now();
   const click = await cmd('click', { window_id: firstId, ref: query.elements[0].ref, agent_run_id: 'run-a' }, agent);
   assert.equal(click.ok, true, JSON.stringify(click));
+  assert.ok(Date.now() - clickStarted >= 400, 'long click positioning uses the default ~500ms smooth move');
   const afterClick = await first.executeJavaScript(visualState);
   assert.equal(await first.executeJavaScript('window.clicks'), 1);
+  assert.ok(afterClick.moves > 10, 'click positioning dispatches a smooth mouse path');
+  const clickDeltas = await first.executeJavaScript(`moveLog.slice(1).map((point,index)=>Math.hypot(
+    point.x-moveLog[index].x,point.y-moveLog[index].y))`);
+  const peakDelta = Math.max(...clickDeltas);
+  assert.ok(clickDeltas[0] < peakDelta * .6 && clickDeltas.at(-1) < peakDelta * .6,
+    'smoothstep positioning starts and ends slower than its middle');
   assert.notDeepEqual([afterClick.x, afterClick.y], [initial.x, initial.y]);
 
   await cmd('read', { window_id: firstId, agent_run_id: 'run-a' }, agent);
@@ -87,6 +96,16 @@ app.whenReady().then(async () => {
   assert.deepEqual([afterReads.x, afterReads.y], [afterClick.x, afterClick.y], 'reads retain the last real pointer position');
   assert.equal(afterReads.moves, afterClick.moves, 'reads do not dispatch another mousemove');
   assert.equal(afterReads.overs, afterClick.overs, 'reads do not dispatch another hover');
+
+  const fieldQuery = await cmd('query', { window_id: firstId, selector: '#field', agent_run_id: 'run-a' }, agent);
+  const typeStarted = Date.now();
+  const typed = await cmd('type', { window_id: firstId, ref: fieldQuery.elements[0].ref, text: 'smooth', agent_run_id: 'run-a' }, agent);
+  assert.equal(typed.ok, true, JSON.stringify(typed));
+  assert.ok(Date.now() - typeStarted >= 200, 'shorter input positioning is proportionally shorter than 500ms');
+  assert.equal(await first.executeJavaScript('field.value'), 'smooth');
+  const targetAgain = await cmd('query', { window_id: firstId, selector: '#target', agent_run_id: 'run-a' }, agent);
+  const hover = await cmd('hover', { window_id: firstId, ref: targetAgain.elements[0].ref, agent_run_id: 'run-a' }, agent);
+  assert.equal(hover.ok, true, JSON.stringify(hover));
 
   const secondNav = await cmd('navigate', { new_tab: true, url: `${base}/second` });
   assert.equal(secondNav.ok, true, JSON.stringify(secondNav));
