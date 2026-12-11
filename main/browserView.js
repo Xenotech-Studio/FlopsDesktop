@@ -4753,6 +4753,8 @@ function broadcastActivity(gkey, payload) {
       command: String(payload.command || ''), label: String(payload.label || payload.command || ''),
       phase: payload.phase === 'start' ? 'start' : 'end',
       ref: payload.ref == null ? null : String(payload.ref), ok: payload.ok !== false, ts: Date.now(),
+      tabId: String(payload.tabId || ''),
+      runId: String(payload.runId || conv._agentActivityRunId || ''),
     };
     const log = conv._agentActivityLog || [];
     const existing = item.id ? log.findIndex(entry => entry.id === item.id) : -1;
@@ -4772,7 +4774,16 @@ function broadcastActivity(gkey, payload) {
 // renderer's flex layout. This transparent child window floats above the
 // WebContentsView and is entirely mouse-through. It never enters the untrusted
 // website's DOM, JavaScript world, storage or process.
-const agentActivityOverlay = { win: null, gkey: '', signature: '' };
+const AGENT_ACTIVITY_BRIDGE_MARK = '__FLOPS_AGENT_ACTIVITY__:';
+const agentActivityOverlay = { win: null, gkey: '', signature: '', interactive: false };
+
+function setAgentActivityOverlayInteractive(interactive) {
+  const overlay = agentActivityOverlay.win;
+  const next = interactive === true;
+  if (!overlay || overlay.isDestroyed() || agentActivityOverlay.interactive === next) return;
+  agentActivityOverlay.interactive = next;
+  overlay.setIgnoreMouseEvents(!next, { forward: true });
+}
 
 function ensureAgentActivityOverlay() {
   const mainWin = getMainWindow();
@@ -4785,13 +4796,23 @@ function ensureAgentActivityOverlay() {
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   });
   overlay.setIgnoreMouseEvents(true, { forward: true });
+  overlay.webContents.on('console-message', (...args) => {
+    const message = typeof args[1] === 'string' ? args[1] : args[2] || args[0]?.message || '';
+    const text = String(message || '');
+    if (!text.startsWith(AGENT_ACTIVITY_BRIDGE_MARK) || agentActivityOverlay.win !== overlay) return;
+    const intent = text.slice(AGENT_ACTIVITY_BRIDGE_MARK.length);
+    if (intent === 'interactive:1') setAgentActivityOverlayInteractive(true);
+    else if (intent === 'interactive:0') setAgentActivityOverlayInteractive(false);
+    else if (intent === 'clear' && agentActivityOverlay.gkey) clearAgentActivityDisplay(agentActivityOverlay.gkey);
+  });
   overlay.webContents.once('did-finish-load', () => {
     agentActivityOverlay.signature = '';
     syncAgentActivityOverlay();
   });
   void overlay.loadFile(path.join(chromeAppRoot(), 'bridge', 'cobrowser-agent-activity.html'));
   overlay.on('closed', () => {
-    if (agentActivityOverlay.win === overlay) Object.assign(agentActivityOverlay, { win: null, gkey: '', signature: '' });
+    if (agentActivityOverlay.win === overlay) Object.assign(agentActivityOverlay,
+      { win: null, gkey: '', signature: '', interactive: false });
   });
   agentActivityOverlay.win = overlay;
   return overlay;
@@ -4799,8 +4820,27 @@ function ensureAgentActivityOverlay() {
 
 function hideAgentActivityOverlay() {
   const overlay = agentActivityOverlay.win;
+  setAgentActivityOverlayInteractive(false);
   if (overlay && !overlay.isDestroyed()) overlay.hide();
   agentActivityOverlay.gkey = '';
+}
+
+function clearAgentActivityDisplay(gkey) {
+  const key = groupKeyOf(gkey);
+  const conv = convs.get(key);
+  if (!conv) return;
+  const tabId = String(conv.activeWindowId || '');
+  const runId = String(conv._agentActivityRunId || '');
+  conv._agentActivityLog = (conv._agentActivityLog || []).filter((item) =>
+    String(item.tabId || '') !== tabId || (runId && String(item.runId || '') !== runId));
+  if (agentActivityOverlay.gkey === key) hideAgentActivityOverlay();
+}
+
+function visibleAgentActivityItems(conv, page) {
+  const tabId = String(page?.id || '');
+  const runId = String(conv?._agentActivityRunId || '');
+  return (conv?._agentActivityLog || []).filter((item) =>
+    String(item.tabId || '') === tabId && (!runId || String(item.runId || '') === runId));
 }
 
 function clearAgentActivity(gkey, runId = '') {
@@ -4820,16 +4860,19 @@ function syncAgentActivityOverlay() {
     const rect = conv.paneVisible ? (conv.paneBounds || conv.bounds) : (conv.visible ? conv.bounds : null);
     const page = conv.activeWindowId ? getWindow(conv.activeWindowId) : null;
     const actuallyPresented = page && presentingConvForWindow(page.id) === conv && page.view.getVisible();
-    if (actuallyPresented && hasArea(rect) && Array.isArray(conv._agentActivityLog) && conv._agentActivityLog.length) {
-      selected = { gkey, conv, rect: roundRect(rect) };
+    const items = actuallyPresented ? visibleAgentActivityItems(conv, page) : [];
+    if (actuallyPresented && hasArea(rect) && items.length) {
+      selected = { gkey, conv, rect: roundRect(rect), items };
     }
   }
   if (!selected) return hideAgentActivityOverlay();
   const overlay = ensureAgentActivityOverlay();
   if (!overlay) return;
-  const items = selected.conv._agentActivityLog.slice(0, 6);
+  const items = selected.items.slice(0, 6);
   const width = Math.min(320, Math.max(220, selected.rect.width - 24));
-  const height = Math.min(228, Math.max(34, items.length * 36));
+  // Reserve the bottom action row inside this tightly scoped native window.
+  // It stays fully mouse-through until a forwarded move actually hits a bubble.
+  const height = Math.min(270, Math.max(76, items.length * 36 + 42));
   const content = mainWin.getContentBounds();
   overlay.setBounds({
     x: Math.round(content.x + selected.rect.x + 12),
@@ -9465,7 +9508,7 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
           'position:absolute;inset:2px;border:2px solid rgba(84,156,255,.95);border-radius:0;box-shadow:inset 0 0 18px rgba(67,139,255,.38),0 0 12px rgba(67,139,255,.35);';
         const cursor = root.querySelector('[data-cursor]');
         cursor.style.cssText = 'position:absolute;width:22px;height:28px;display:none;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45));transform:translate(-2px,-2px);';
-        cursor.innerHTML = '<svg width="22" height="28" viewBox="0 0 22 28" aria-hidden="true"><path d="M2 2v20l5.2-5.1 3.8 8.2 4.2-2-3.8-8.1H19z" fill="#4f8cff" stroke="white" stroke-width="1.7" stroke-linejoin="round"/></svg>';
+        cursor.innerHTML = '<svg width="22" height="28" viewBox="0 0 22 28" aria-hidden="true" style="overflow:visible"><path d="M2.15 2.05C2.52 1.72 3.05 1.72 3.55 1.98L19.92 10.25C21.36 10.98 21.27 12.63 19.76 13.18L13.22 15.58L10.83 25.19C10.43 26.79 8.42 27.08 7.66 25.62L1.89 3.61C1.58 3.02 1.68 2.47 2.15 2.05Z" fill="#4f8cff" stroke="white" stroke-width="1.7" stroke-linejoin="round"/><path d="M3.36 3.14L13.22 15.58L19.7 11.72" fill="none" stroke="rgba(255,255,255,.94)" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>';
         (document.body || document.documentElement).appendChild(root);
       }
       root.querySelector('[data-border]').style.borderRadius =
@@ -9477,8 +9520,18 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
       const y = p && Number.isFinite(p.y) ? p.y
         : p && Number.isFinite(p.relativeY) ? innerHeight * p.relativeY : NaN;
       if (Number.isFinite(x) && Number.isFinite(y)) {
-        const safeX = Math.max(2, Math.min(Math.max(2, innerWidth - 22), x));
-        const safeY = Math.max(2, Math.min(Math.max(2, innerHeight - 28), y));
+        // The SVG's rounded nose is at (2,2) and translate(-2,-2) anchors it
+        // exactly on the trusted CDP coordinate. Near an edge the body mirrors
+        // inward, so the visible hotspot never drifts from the hit.
+        const safeX = Math.max(2, Math.min(Math.max(2, innerWidth - 2), x));
+        const safeY = Math.max(2, Math.min(Math.max(2, innerHeight - 2), y));
+        const glyph = cursor.querySelector('svg');
+        if (glyph) {
+          const flipX = safeX > innerWidth - 20 ? -1 : 1;
+          const flipY = safeY > innerHeight - 26 ? -1 : 1;
+          glyph.style.transformOrigin = '2px 2px';
+          glyph.style.transform = 'scale('+flipX+','+flipY+')';
+        }
         cursor.style.display='block'; cursor.style.left=safeX+'px'; cursor.style.top=safeY+'px';
       } else cursor.style.display='none';
       return true;
@@ -11747,7 +11800,10 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
 
   if (origin !== "agent" || isControlOrMeta) {
     if (origin !== "agent" && (command === "tab.activate" || command === "conversation.activate" || command === "navigate")) {
-      await clearAgentControlVisuals(gkey);
+      // A manual tab switch removes the old tab's border/pointer, but its
+      // display-only activity bubbles stay scoped to that tab and can return
+      // when the user comes back. Run/tool cleanup still clears them normally.
+      await clearAgentControlVisuals(gkey, '', command !== "tab.activate");
     }
     return runCommand(command, a, gkey, cx);
   }

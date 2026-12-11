@@ -24,6 +24,7 @@ const visualState = `(() => {
     y: cursor ? parseFloat(cursor.style.top) : null,
     width: innerWidth,
     height: innerHeight,
+    glyphTransform: cursor?.querySelector('svg')?.style.transform || '',
     moves: window.moves || 0,
     overs: window.overs || 0,
   };
@@ -128,8 +129,9 @@ app.whenReady().then(async () => {
   await cmd('view.setBounds', { x: 0, y: 0, width: 40, height: 38, corners: { bl: 8, br: 8 } });
   await cmd('read', { window_id: secondId, agent_run_id: 'run-a' }, agent);
   const bounded = await second.executeJavaScript(visualState);
-  assert.ok(bounded.x >= 2 && bounded.x <= Math.max(2, bounded.width - 22), JSON.stringify(bounded));
-  assert.ok(bounded.y >= 2 && bounded.y <= Math.max(2, bounded.height - 28), JSON.stringify(bounded));
+  assert.ok(bounded.x >= 2 && bounded.x <= Math.max(2, bounded.width - 2), JSON.stringify(bounded));
+  assert.ok(bounded.y >= 2 && bounded.y <= Math.max(2, bounded.height - 2), JSON.stringify(bounded));
+  assert.match(bounded.glyphTransform,/-1/,'edge pointer mirrors inward without moving its trusted hotspot');
 
   await cmd('agent.visual.begin', { run_id: 'run-b', window_id: secondId }, agent);
   await cmd('read', { window_id: secondId, agent_run_id: 'run-b' }, agent);

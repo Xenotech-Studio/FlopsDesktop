@@ -96,13 +96,19 @@ app.whenReady().then(async () => {
   assert.equal(await page.executeJavaScript("document.querySelector('#result').textContent"),'clicked');
   assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),true);
   assert.equal(await page.executeJavaScript("getComputedStyle(document.querySelector('#__flops_agent_control_visual__')).pointerEvents"),'none');
+  const cursorVisual=await page.executeJavaScript(`(()=>{const cursor=document.querySelector('#__flops_agent_control_visual__ [data-cursor]');const path=cursor.querySelector('path');return{pointerEvents:getComputedStyle(cursor.parentElement).pointerEvents,transform:cursor.style.transform,viewBox:cursor.querySelector('svg').getAttribute('viewBox'),path:path.getAttribute('d'),left:parseFloat(cursor.style.left),top:parseFloat(cursor.style.top)}})()`);
+  assert.equal(cursorVisual.pointerEvents,'none'); assert.equal(cursorVisual.transform,'translate(-2px, -2px)');
+  assert.equal(cursorVisual.viewBox,'0 0 22 28'); assert.match(cursorVisual.path,/C2\.52 1\.72/,'rounded paper-plane path replaces the handled arrow');
   assert.equal(await page.executeJavaScript("document.querySelector('#__flops_agent_control_visual__ [data-border]').style.borderRadius"),'0px 0px 24px 18px',
     'control border follows the native viewport: square top corners and real bottom radii');
   const visualShot=await page.debugger.sendCommand('Page.captureScreenshot',{format:'png',fromSurface:false});
   fs.writeFileSync(path.join(profile,'agent-control-visual.png'),Buffer.from(visualShot.data,'base64'));
+  fs.writeFileSync(path.join(profile,'agent-control-visual-native.png'),(await page.capturePage()).toPNG());
   await until(async()=>BrowserWindow.getAllWindows().some(w=>w.getTitle()==='Flops Agent Activity' && w.isVisible()));
   const activityOverlay=BrowserWindow.getAllWindows().find(w=>w.getTitle()==='Flops Agent Activity');
   assert.equal(activityOverlay.isFocusable(),false); assert.equal(activityOverlay.isAlwaysOnTop(),false);
+  const ignoreMouseCalls=[]; const realSetIgnoreMouseEvents=activityOverlay.setIgnoreMouseEvents.bind(activityOverlay);
+  activityOverlay.setIgnoreMouseEvents=(...args)=>{ignoreMouseCalls.push(args);return realSetIgnoreMouseEvents(...args)};
   const activityRows=await activityOverlay.webContents.executeJavaScript("[...document.querySelectorAll('.row')].map(row=>row.textContent)");
   assert.equal(activityRows.length,3,'read, query and click each render exactly one activity bubble');
   assert.ok(activityRows.some(text=>text.includes('读取页面')) && activityRows.some(text=>text.includes('查询元素')) && activityRows.some(text=>text.includes('点击')));
@@ -110,6 +116,35 @@ app.whenReady().then(async () => {
   assert.equal(await activityOverlay.webContents.executeJavaScript("!!document.querySelector('#card')"),false,
     'activity bubbles have no shared fixed-height card');
   fs.writeFileSync(path.join(profile,'agent-activity-overlay.png'),(await activityOverlay.webContents.capturePage()).toPNG());
+  const activityStyle=await activityOverlay.webContents.executeJavaScript(`(()=>{const row=document.querySelector('.row'),style=getComputedStyle(row);return{background:style.backgroundColor,color:style.color,pointerEvents:style.pointerEvents,reduced:matchMedia('(prefers-reduced-motion: reduce)').matches}})()`);
+  assert.match(activityStyle.background,/rgba?\(84, 156, 255/); assert.equal(activityStyle.color,'rgb(255, 255, 255)');
+  assert.equal(activityStyle.pointerEvents,'auto');
+  const peerNav=await cmd('navigate',{new_tab:true,url:base+'/peer'},user);
+  await cmd('read',{window_id:peerNav.id},agent);
+  await cmd('tab.activate',{id:nav.id},user); await cmd('read',{window_id:nav.id},agent);
+  const freshClick=await cmd('query',{selector:'#click',window_id:nav.id},agent);
+  await cmd('click',{ref:freshClick.elements[0].ref,window_id:nav.id},agent);
+  await until(async()=>activityOverlay.isVisible() && (await activityOverlay.webContents.executeJavaScript("document.querySelectorAll('.row').length"))>=3);
+  const firstRow=await activityOverlay.webContents.executeJavaScript("document.querySelector('.row').getBoundingClientRect().toJSON()");
+  activityOverlay.webContents.sendInputEvent({type:'mouseMove',x:Math.round(firstRow.x+12),y:Math.round(firstRow.y+12)});
+  await until(()=>activityOverlay.webContents.executeJavaScript("document.documentElement.classList.contains('interactive')"));
+  await until(()=>ignoreMouseCalls.some(call=>call[0]===false));
+  await wait(500);
+  const clearState=await activityOverlay.webContents.executeJavaScript(`(()=>{const button=document.querySelector('#clear'),stack=document.querySelector('#stack');return{opacity:getComputedStyle(button).opacity,pointerEvents:getComputedStyle(button).pointerEvents,stackTransform:getComputedStyle(stack).transform}})()`);
+  assert.equal(clearState.opacity,'1'); assert.equal(clearState.pointerEvents,'auto'); assert.notEqual(clearState.stackTransform,'none');
+  fs.writeFileSync(path.join(profile,'agent-activity-hover.png'),(await activityOverlay.webContents.capturePage()).toPNG());
+  const clearRect=await activityOverlay.webContents.executeJavaScript("document.querySelector('#clear').getBoundingClientRect().toJSON()");
+  activityOverlay.webContents.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,x:Math.round(clearRect.x+clearRect.width/2),y:Math.round(clearRect.y+clearRect.height/2)});
+  activityOverlay.webContents.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,x:Math.round(clearRect.x+clearRect.width/2),y:Math.round(clearRect.y+clearRect.height/2)});
+  await until(async()=>!activityOverlay.isVisible());
+  assert.ok(ignoreMouseCalls.some(call=>call[0]===true),'leaving/clearing restores native whole-window click-through');
+  assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),true,
+    'clearing the current display log does not clear the control border or pointer');
+  await cmd('tab.activate',{id:peerNav.id},user); await until(async()=>activityOverlay.isVisible());
+  const peerRows=await activityOverlay.webContents.executeJavaScript("[...document.querySelectorAll('.row')].map(row=>row.textContent)");
+  assert.ok(peerRows.some(text=>text.includes('读取页面')),'clearing one tab preserves another tab display log');
+  await cmd('tab.activate',{id:nav.id},user); await until(async()=>!activityOverlay.isVisible());
+  await cmd('read',{window_id:nav.id},agent); await until(async()=>activityOverlay.isVisible());
   await cmd('view.setVisible',{visible:false}); assert.equal(activityOverlay.isVisible(),false,'overlay hides with its browser surface');
   await cmd('view.setVisible',{visible:true}); await until(async()=>activityOverlay.isVisible());
   await cmd('agent.visual.clear',{},user);
@@ -143,6 +178,9 @@ app.whenReady().then(async () => {
   assert.equal(coveredResult.ok,false); assert.match(coveredResult.error,/覆盖|命中/);
   const scaled=await query('#scaled'); assert.equal((await cmd('click',{ref:scaled},agent)).ok,true);
   assert.equal(await page.executeJavaScript("document.querySelector('#scaled').dataset.hit"),'yes');
+  const scaledHotspot=await page.executeJavaScript(`(()=>{const cursor=document.querySelector('#__flops_agent_control_visual__ [data-cursor]'),x=parseFloat(cursor.style.left),y=parseFloat(cursor.style.top),hit=document.elementFromPoint(x,y);return{cursorX:x,cursorY:y,hit:hit?.id||hit?.tagName||''}})()`);
+  assert.equal(scaledHotspot.hit,'scaled',
+    `paper-plane nose stays on the trusted hit point for a CSS-scaled target: ${JSON.stringify(scaledHotspot)}`);
   const moving=await query('#moving'); assert.equal((await cmd('click',{ref:moving},agent)).ok,true);
   assert.equal(await page.executeJavaScript("document.querySelector('#moving').dataset.hit"),'yes');
   const text=await query('#text');
