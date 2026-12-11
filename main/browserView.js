@@ -1159,6 +1159,7 @@ const MUTATING_COMMANDS = new Set([
   "type",
   "press_key",
   "scroll",
+  "drag",
   "tab.new",
   "tab.close",
   "tab.activate",
@@ -1177,6 +1178,7 @@ const COMMAND_LABELS = {
   type: "输入",
   press_key: "按键",
   scroll: "滚动",
+  drag: "拖拽",
   screenshot: "截图",
   "tab.new": "新建窗口",
   "tab.close": "关闭窗口",
@@ -9399,9 +9401,10 @@ async function shieldPassThrough(win) {
 }
 
 const AGENT_VISUAL_ID = '__flops_agent_control_visual__';
+const AGENT_VISUAL_DEFAULT_POINT = Object.freeze({ relativeX: 0.6, relativeY: 0.6 });
 const AGENT_VISUAL_COMMANDS = new Set([
   'navigate', 'read', 'query', 'screenshot', 'console', 'wait.change',
-  'click', 'hover', 'type', 'press_key', 'scroll', 'dialog.handle',
+  'click', 'hover', 'type', 'press_key', 'scroll', 'drag', 'dialog.handle',
   'tab.new', 'tab.activate', 'tab.close',
   'input.click', 'input.move', 'input.scroll', 'input.key', 'input.type',
 ]);
@@ -9409,7 +9412,13 @@ const AGENT_VISUAL_COMMANDS = new Set([
 async function setAgentControlVisual(win, active, point = null, runId = undefined) {
   if (!win) return;
   const previousRunId = win._agentControlVisual?.runId || '';
-  win._agentControlVisual = active ? { point, runId: runId === undefined ? previousRunId : String(runId || '') } : null;
+  // Reads enter browser-control state without sending input. Keep the last real
+  // pointer position for this tab, or draw a viewport-relative marker the first
+  // time. This is display state only: no CDP mouse event reaches the page.
+  const visualPoint = active
+    ? (point || win._agentControlVisual?.point || AGENT_VISUAL_DEFAULT_POINT)
+    : null;
+  win._agentControlVisual = active ? { point: visualPoint, runId: runId === undefined ? previousRunId : String(runId || '') } : null;
   const corners = presentingConvForWindow(win.id)?.corners || null;
   const bottomLeftRadius = Math.max(0, Number(corners?.bl) || 0);
   const bottomRightRadius = Math.max(0, Number(corners?.br) || 0);
@@ -9433,9 +9442,15 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
       root.querySelector('[data-border]').style.borderRadius =
         '0 0 ${bottomRightRadius}px ${bottomLeftRadius}px';
       const cursor = root.querySelector('[data-cursor]');
-      const p = ${JSON.stringify(point)};
-      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-        cursor.style.display='block'; cursor.style.left=p.x+'px'; cursor.style.top=p.y+'px';
+      const p = ${JSON.stringify(visualPoint)};
+      const x = p && Number.isFinite(p.x) ? p.x
+        : p && Number.isFinite(p.relativeX) ? innerWidth * p.relativeX : NaN;
+      const y = p && Number.isFinite(p.y) ? p.y
+        : p && Number.isFinite(p.relativeY) ? innerHeight * p.relativeY : NaN;
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        const safeX = Math.max(2, Math.min(Math.max(2, innerWidth - 22), x));
+        const safeY = Math.max(2, Math.min(Math.max(2, innerHeight - 28), y));
+        cursor.style.display='block'; cursor.style.left=safeX+'px'; cursor.style.top=safeY+'px';
       } else cursor.style.display='none';
       return true;
     })()`);
@@ -9622,6 +9637,141 @@ async function scrollWin(win, direction, amount) {
   return { ok: true, scroll: info };
 }
 
+const CDP_MODIFIER_BITS = Object.freeze({ alt: 1, control: 2, meta: 4, shift: 8 });
+function cdpModifierBits(value) {
+  if (value == null) return 0;
+  if (!Array.isArray(value)) return NaN;
+  let bits = 0;
+  for (const raw of value) {
+    const key = String(raw || '').trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(CDP_MODIFIER_BITS, key)) return NaN;
+    bits |= CDP_MODIFIER_BITS[key];
+  }
+  return bits;
+}
+
+async function validateViewportPoints(win, points) {
+  if (!Array.isArray(points) || !points.length || points.some((p) =>
+    !p || !Number.isFinite(Number(p.x)) || !Number.isFinite(Number(p.y)))) {
+    return { ok: false, error: 'invalid viewport coordinates; input not dispatched', dispatch_status: 'not_dispatched' };
+  }
+  const viewport = await jsInWinBounded(win, `({ width: innerWidth, height: innerHeight })`);
+  const width = Number(viewport?.width);
+  const height = Number(viewport?.height);
+  if (!(width > 0 && height > 0)) {
+    return { ok: false, error: 'page viewport unavailable; input not dispatched', dispatch_status: 'not_dispatched' };
+  }
+  const normalized = points.map((p) => ({ x: Number(p.x), y: Number(p.y) }));
+  const outside = normalized.find((p) => p.x < 0 || p.y < 0 || p.x >= width || p.y >= height);
+  if (outside) {
+    return {
+      ok: false,
+      error: `viewport coordinate out of bounds (${outside.x}, ${outside.y}) for ${width}x${height}; input not dispatched`,
+      dispatch_status: 'not_dispatched',
+      viewport: { width, height },
+    };
+  }
+  return { ok: true, points: normalized, viewport: { width, height } };
+}
+
+function wheelEventParams({ x, y, deltaX, deltaY, modifiers = 0 }) {
+  return { type: 'mouseWheel', x, y, deltaX, deltaY, modifiers };
+}
+
+async function wheelAtPoint(win, args) {
+  const checked = await validateViewportPoints(win, [{ x: args.x, y: args.y }]);
+  if (!checked.ok) return { ...checked, business_effect_confirmed: false };
+  const deltaX = Number(args.delta_x);
+  const deltaY = Number(args.delta_y);
+  if ((!Number.isFinite(deltaX) || !Number.isFinite(deltaY)) || (deltaX === 0 && deltaY === 0)) {
+    return { ok: false, error: 'coordinate wheel requires a non-zero finite delta_x or delta_y; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  }
+  const modifiers = cdpModifierBits(args.modifiers);
+  if (!Number.isFinite(modifiers)) {
+    return { ok: false, error: 'invalid modifiers; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  }
+  const sequence = win.navigation?.snapshot().sequence;
+  if (!await ensureDebuggerReady(win) || navigationFailure(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) {
+    return { ok: false, error: 'page changed before wheel dispatch', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  }
+  await shieldPassThrough(win);
+  const point = checked.points[0];
+  await setAgentControlVisual(win, true, point);
+  const sent = await cdpBounded(win, 'Input.dispatchMouseEvent', wheelEventParams({
+    x: point.x, y: point.y, deltaX, deltaY, modifiers,
+  }));
+  if (sent?.__error) return { ok: false, error: sent.__error, dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  if (sent?.__timeout) return { ok: false, error: 'wheel acknowledgement timed out; effect unknown, do not retry without reading', dispatch_status: 'unknown', business_effect_confirmed: false };
+  return { ok: true, dispatch_status: 'completed', dispatched: true, x: point.x, y: point.y, delta_x: deltaX, delta_y: deltaY, business_effect_confirmed: false };
+}
+
+async function dragViewportPath(win, args) {
+  const rawPath = args.path;
+  if (!Array.isArray(rawPath) || rawPath.length < 2 || rawPath.length > 200) {
+    return { ok: false, error: 'drag path must contain 2..200 viewport points; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  }
+  const checked = await validateViewportPoints(win, rawPath);
+  if (!checked.ok) return { ...checked, business_effect_confirmed: false };
+  const button = ['left', 'middle', 'right'].includes(args.button) ? args.button : (args.button == null ? 'left' : '');
+  if (!button) return { ok: false, error: 'invalid drag button; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  const modifiers = cdpModifierBits(args.modifiers);
+  if (!Number.isFinite(modifiers)) return { ok: false, error: 'invalid modifiers; input not dispatched', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  const buttonBits = { left: 1, right: 2, middle: 4 }[button];
+  const sequence = win.navigation?.snapshot().sequence;
+  if (!await ensureDebuggerReady(win) || navigationFailure(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) {
+    return { ok: false, error: 'page changed before drag dispatch', dispatch_status: 'not_dispatched', business_effect_confirmed: false };
+  }
+  await shieldPassThrough(win);
+  let pressed = false;
+  let released = false;
+  let dispatchedMoves = 0;
+  let uncertain = false;
+  let failure = '';
+  const first = checked.points[0];
+  let last = first;
+  try {
+    const moved = await cdpBounded(win, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...first, modifiers, buttons: 0 });
+    if (moved?.__error) failure = moved.__error;
+    else if (moved?.__timeout) uncertain = true;
+    if (!failure && !uncertain) {
+      await setAgentControlVisual(win, true, first);
+      const down = await cdpBounded(win, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...first, button, buttons: buttonBits, clickCount: 1, modifiers });
+      if (down?.__error) failure = down.__error;
+      else {
+        pressed = true;
+        if (down?.__timeout) uncertain = true;
+      }
+    }
+    for (const point of (!failure && !uncertain && pressed ? checked.points.slice(1) : [])) {
+      if (navigationFailure(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) {
+        failure = 'page changed during drag';
+        break;
+      }
+      last = point;
+      const movedStep = await cdpBounded(win, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...point, button, buttons: buttonBits, modifiers });
+      if (movedStep?.__error) { failure = movedStep.__error; break; }
+      dispatchedMoves += 1;
+      await setAgentControlVisual(win, true, point);
+      if (movedStep?.__timeout) { uncertain = true; break; }
+    }
+    if (!failure && !uncertain) {
+      const up = await cdpBounded(win, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...last, button, buttons: 0, clickCount: 1, modifiers });
+      if (up?.__error) failure = up.__error;
+      else if (up?.__timeout) uncertain = true;
+      else released = true;
+    }
+  } finally {
+    if (pressed && !released) {
+      // Best effort only. Never replay the path: drag is non-idempotent.
+      const cleanup = await cdpBounded(win, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...last, button, buttons: 0, clickCount: 1, modifiers }, 750);
+      released = !cleanup?.__error && !cleanup?.__timeout;
+    }
+  }
+  if (failure) return { ok: false, error: failure, dispatch_status: pressed || dispatchedMoves ? 'partial' : 'not_dispatched', released, dispatched_moves: dispatchedMoves, business_effect_confirmed: false };
+  if (uncertain) return { ok: false, error: 'drag acknowledgement timed out; effect unknown, do not retry without reading', dispatch_status: 'unknown', released, dispatched_moves: dispatchedMoves, business_effect_confirmed: false };
+  return { ok: true, dispatch_status: 'completed', released: true, dispatched_moves: dispatchedMoves, business_effect_confirmed: false, x: last.x, y: last.y };
+}
+
 async function capturePng(win) {
   if (!win || windows.get(win.id) !== win) throw Error('window unavailable');
   const sequence = win.navigation?.snapshot().sequence;
@@ -9758,7 +9908,7 @@ async function runCommand(command, a, gkey, ctx) {
   if (isAgent) conv.lastAgentAt = nowMs();
   // Ordinary-only lookup, no private registry. Never operate on the stale
   // previous document underneath an error surface.
-  if (['read','console','query','click','hover','type','press_key','scroll','wait.change',
+  if (['read','console','query','click','hover','type','press_key','scroll','drag','wait.change',
     'input.click','input.move','input.scroll','input.key','input.type'].includes(command)) {
     const explicit = a.window_id || a.windowId;
     const target = explicit ? (ctx.targetWin?.id === normalizeObjectId(explicit) ? ctx.targetWin : null)
@@ -10837,7 +10987,20 @@ async function runCommand(command, a, gkey, ctx) {
       const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
       if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       if (isAgent) win.lastAgentAt = nowMs();
+      if (a.mode === 'coordinates') {
+        const result = await withDialogPolicy(win, a.on_dialog, () => wheelAtPoint(win, a));
+        await settleDialog(win);
+        return withDialogState(win, result, takeOverriddenDialog(win));
+      }
       return scrollWin(win, String(a.direction || "down"), a.amount);
+    }
+    case "drag": {
+      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
+      if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
+      if (isAgent) win.lastAgentAt = nowMs();
+      const result = await withDialogPolicy(win, a.on_dialog, () => dragViewportPath(win, a));
+      await settleDialog(win);
+      return withDialogState(win, result, takeOverriddenDialog(win));
     }
     case "screenshot": {
       // window_id 缺省＝**agent 自己的工作窗口**（人调用时是视图窗口）；传了就按它定位，
@@ -11145,13 +11308,13 @@ async function runCommand(command, a, gkey, ctx) {
       if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
       if (!await prepareRemoteDialogInput(win)) return { ok: false, error: "dialog interception unavailable; input not dispatched" };
       try {
-        await cdp(win, "Input.dispatchMouseEvent", {
-          type: "mouseWheel",
+        await cdp(win, "Input.dispatchMouseEvent", wheelEventParams({
           x: Number(a.x) || 0,
           y: Number(a.y) || 0,
           deltaX: Number(a.dx) || 0,
           deltaY: Number(a.dy) || 0,
-        });
+          modifiers: Number(a.modifiers) || 0,
+        }));
         return { ok: true };
       } catch (e) {
         return { ok: false, error: String((e && e.message) || e) };
@@ -11385,8 +11548,9 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
   const hasPageVisualTarget = AGENT_VISUAL_COMMANDS.has(command) && !!targetWin;
   if (hasPageVisualTarget) {
     const visualRunId = String(a.agent_run_id || targetWin?._agentControlVisual?.runId || '');
+    const visualPoint = targetWin?._agentControlVisual?.point || null;
     await clearAgentControlVisuals(gkey, '', false);
-    if (targetWin) await setAgentControlVisual(targetWin, true, null, visualRunId);
+    if (targetWin) await setAgentControlVisual(targetWin, true, visualPoint, visualRunId);
   }
 
   // 「agent 正在动手」的时间窗（含 1.5s 余温），供 setWindowOpenHandler 给站点自发的弹窗归因。

@@ -10,6 +10,7 @@ import base64
 import difflib
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -9509,7 +9510,7 @@ class RuntimeService:
             "local_browser_navigate", "local_browser_read", "local_browser_console",
             "local_browser_query", "local_browser_screenshot", "local_browser_wait_change",
             "local_browser_click", "local_browser_handle_dialog", "local_browser_hover",
-            "local_browser_type", "local_browser_scroll", "local_browser_press_key",
+            "local_browser_type", "local_browser_scroll", "local_browser_drag", "local_browser_press_key",
         }
         visual_tool = tool_name in visual_tools
         if tool_name == "local_browser_tabs" and str(a.get("op") or "list") != "list":
@@ -9648,9 +9649,60 @@ class RuntimeService:
                 args["text"] = text
             return call_browser("type", args, conversation_id=cid)
         if tool_name == "local_browser_scroll":
+            coordinate_keys = {"x", "y", "delta_x", "delta_y", "modifiers"}
+            coordinate_mode = a.get("mode") == "coordinates" or any(key in a for key in coordinate_keys)
+            if coordinate_mode:
+                if a.get("mode") not in (None, "coordinates") or "direction" in a or "amount" in a:
+                    return {"ok": False, "error": "coordinate wheel mode is mutually exclusive with direction/amount"}
+                values = {key: a.get(key, 0) for key in ("x", "y", "delta_x", "delta_y")}
+                if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in values.values()):
+                    return {"ok": False, "error": "x/y/delta_x/delta_y must be finite numbers"}
+                if values["x"] < 0 or values["y"] < 0 or (values["delta_x"] == 0 and values["delta_y"] == 0):
+                    return {"ok": False, "error": "coordinate wheel requires non-negative x/y and a non-zero delta"}
+                modifiers = a.get("modifiers", [])
+                allowed_modifiers = {"Alt", "Control", "Meta", "Shift"}
+                if not isinstance(modifiers, list) or any(value not in allowed_modifiers for value in modifiers):
+                    return {"ok": False, "error": "modifiers must be an array containing only Alt/Control/Meta/Shift"}
+                return call_browser(
+                    "scroll",
+                    {
+                        "mode": "coordinates", **values, "modifiers": modifiers,
+                        "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id"),
+                    },
+                    conversation_id=cid,
+                )
             return call_browser(
                 "scroll",
                 {"direction": a.get("direction") or "down", "amount": a.get("amount"), "window_id": a.get("window_id")},
+                conversation_id=cid,
+            )
+        if tool_name == "local_browser_drag":
+            path = a.get("path")
+            if not isinstance(path, list) or not 2 <= len(path) <= 200:
+                return {"ok": False, "error": "path must contain 2..200 viewport points"}
+            normalized_path = []
+            for point in path:
+                if not isinstance(point, dict):
+                    return {"ok": False, "error": "each path point must contain finite x/y numbers"}
+                x, y = point.get("x"), point.get("y")
+                if (isinstance(x, bool) or isinstance(y, bool) or not isinstance(x, (int, float))
+                        or not isinstance(y, (int, float)) or not math.isfinite(x) or not math.isfinite(y)
+                        or x < 0 or y < 0):
+                    return {"ok": False, "error": "each path point must contain non-negative finite x/y numbers"}
+                normalized_path.append({"x": x, "y": y})
+            button = a.get("button", "left")
+            if button not in ("left", "middle", "right"):
+                return {"ok": False, "error": "button must be left, middle, or right"}
+            modifiers = a.get("modifiers", [])
+            allowed_modifiers = {"Alt", "Control", "Meta", "Shift"}
+            if not isinstance(modifiers, list) or any(value not in allowed_modifiers for value in modifiers):
+                return {"ok": False, "error": "modifiers must be an array containing only Alt/Control/Meta/Shift"}
+            return call_browser(
+                "drag",
+                {
+                    "path": normalized_path, "button": button, "modifiers": modifiers,
+                    "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id"),
+                },
                 conversation_id=cid,
             )
         if tool_name == "local_browser_press_key":
