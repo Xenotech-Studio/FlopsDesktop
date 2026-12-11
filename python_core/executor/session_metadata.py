@@ -203,7 +203,8 @@ def titled_run(kind):
                         "delivery": {"status": "not_delivered"}}
             result = fn(self, payload, *args, **kwargs)
             if (kind == "codex" and payload.get("_codex_control_v1")) or (
-                    kind == "claude" and payload.get("_claude_control_v1")):
+                    kind == "claude" and payload.get("_claude_control_v1")) or (
+                    kind == "agy" and payload.get("_agy_acp_control_v1")):
                 return result  # the session controller manages rename and message idempotency
             sid = result.get("session_id")
             if sid and not payload.get("background"):

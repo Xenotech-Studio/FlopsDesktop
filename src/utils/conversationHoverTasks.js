@@ -1,3 +1,5 @@
+import { isInternalTransportDescription, taskCapsuleLabel } from "../lib/taskCapsulePresentation.mjs";
+
 /** inbox 快照只有任务 ID；备注需与 composer 一样从执行端 registry 查询。 */
 export async function loadConversationHoverTasks(coreApi, conversationId, tasks) {
   if (!tasks.length || typeof coreApi?.localExecutorBgTasks !== "function") return tasks;
@@ -34,9 +36,19 @@ export async function loadConversationHoverTasks(coreApi, conversationId, tasks)
     const matches = devicesByTaskId.get(rawId);
     const deviceId = task.deviceId || (matches?.length === 1 ? matches[0] : "");
     const detail = detailsByDevice.get(deviceId)?.get(rawId);
+    const hasDetailText = Boolean(
+      detail && (
+        detail.kind === "subagent"
+        || String(detail.title || "").trim()
+        || String(detail.description || "").trim()
+      ),
+    );
+    const fallbackDescription = isInternalTransportDescription(task.description)
+      ? "Antigravity CLI"
+      : task.description;
     return {
       ...task,
-      description: String(detail?.description || "").trim() || task.description,
+      description: hasDetailText ? taskCapsuleLabel(detail) : fallbackDescription,
       startedAt: detail?.started_at || task.startedAt,
     };
   });

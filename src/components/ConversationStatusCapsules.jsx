@@ -6,6 +6,7 @@ import {
   prefersReducedMotion,
 } from "./ReplyRecommendations.jsx";
 import { attachCapsuleHorizontalScroll } from "../lib/capsuleHorizontalScroll.mjs";
+import { taskCapsuleLabel, taskCapsuleTooltip } from "../lib/taskCapsulePresentation.mjs";
 import { taskCapsuleRuntime } from "../lib/taskCapsuleRuntime.mjs";
 import { WORKSPACE_FLAT_MODES } from "../utils/workspaceFlatTabs.js";
 import "../flowtask-core/components/TaskAgenda/TaskAgenda.css";
@@ -133,11 +134,8 @@ export function TaskStatusCapsules({ entries, openTask, onOpenSubagentView, visi
   return entries.map((entry, index) => {
     const { task, deviceId, cloudStatus } = entry;
     const subagent = task.kind === "subagent" || Boolean(task.agent_type);
-    const label = String(task.title || task.description || task.command || "").trim()
-      || (subagent ? "子 Agent" : "后台任务");
-    const title = cloudStatus
-      ? [label, cloudStatus.label, cloudStatus.detail].filter(Boolean).join(" · ")
-      : label;
+    const label = taskCapsuleLabel(task);
+    const title = taskCapsuleTooltip(task, cloudStatus);
 
     let onClick;
     if (cloudStatus) {

@@ -9931,6 +9931,27 @@ class RuntimeService:
                 limit=limit_val,
                 offset=offset_val,
             )
+            title_cache: Dict[tuple, Dict[str, Any]] = {}
+            for row in page.get("tasks") or []:
+                if not isinstance(row, dict) or row.get("kind") != "subagent":
+                    continue
+                sa_kind = str(row.get("subagent_kind") or "").strip().lower()
+                sa_sid = str(row.get("session_id") or "").strip()
+                if not sa_kind or not sa_sid:
+                    continue
+                cache_key = (sa_kind, sa_sid)
+                if cache_key not in title_cache:
+                    title_cache[cache_key] = read_explicit_title(sa_kind, sa_sid)
+                explicit = title_cache[cache_key]
+                if explicit.get("title"):
+                    row["title"] = explicit["title"]
+                    row["title_source"] = explicit.get("title_source") or "flops.explicit_title"
+                    row["title_status"] = explicit.get("title_status") or "available"
+                    if sa_kind == "agy" and str(row.get("description") or "").strip().lower() in (
+                        "antigravity acp",
+                        "antigravity acp recovery",
+                    ):
+                        row["description"] = explicit["title"]
             return {"ok": True, **page}
         if tool_name == "local_task_stop":
             tid = (arguments or {}).get("task_id") if isinstance(arguments, dict) else None

@@ -19,6 +19,34 @@ from . import agy_cli
 from .agy_acp import Acp
 from .codex_app_server import ProtocolError
 from .codex_ledger import Ledger
+from .session_metadata import read_explicit_title, save_explicit_title, validate_title_payload
+
+_TITLE_SUMMARY_KEYS = ("title", "title_source", "title_status", "title_native_source", "title_update")
+
+
+def _agy_task_description(title_fields: dict[str, Any] | None) -> str:
+    title = str((title_fields or {}).get("title") or "").strip()
+    return title or "Antigravity CLI"
+
+
+def _merge_title_fields(
+    target: dict[str, Any],
+    sid: str,
+    saved: Any = None,
+    *,
+    owner_fields: Any = None,
+    read_store: bool = True,
+) -> dict[str, Any]:
+    saved_dict = saved if isinstance(saved, dict) else {}
+    owner_dict = owner_fields if isinstance(owner_fields, dict) else {}
+    latest = read_explicit_title("agy", sid) if (read_store and sid) else {}
+    source = latest if latest.get("title") else (owner_dict if owner_dict.get("title") else saved_dict)
+    for key in ("title", "title_source", "title_status", "title_native_source"):
+        if key in source and source[key] is not None:
+            target[key] = source[key]
+    if saved_dict.get("title_update"):
+        target["title_update"] = saved_dict["title_update"]
+    return target
 
 def _fp(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -84,6 +112,7 @@ class _Owner:
         self.rounds: list[dict[str, Any]] = []
         self.sequence = 0
         self.latest_task_id = ""
+        self.title_fields: dict[str, Any] = {}
         self._last_meta_at = 0.0
         self._last_persist_at = 0.0
         self.rpc = manager.factory(manager.executable, cwd, self.event, env=manager.env_factory())
@@ -303,7 +332,7 @@ class AgySessions:
         }
         if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
             out["turn_sequence"] = seq
-        return out
+        return _merge_title_fields(out, str(sub.get("session_id") or ""), sub.get("title_fields"))
 
     def _persist_recovered_completion(self, sub: dict[str, Any]) -> bool:
         """Create one durable terminal event for a pre-restart managed task.
@@ -318,11 +347,13 @@ class AgySessions:
         result = dict(sub.get("completed_result") or {})
         context = sub.get("context") if isinstance(sub.get("context"), dict) else {}
         seq = sub.get("sequence")
+        title_fields = _merge_title_fields({}, str(sub.get("session_id") or ""), sub.get("title_fields"))
         extra: dict[str, Any] = {
             "subagent_kind": "agy",
             "subagent_track": sub.get("track") or "none",
             "session_id": sub.get("session_id") or "",
             "agy_control": True,
+            **{k: v for k, v in title_fields.items() if k in _TITLE_SUMMARY_KEYS},
         }
         if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
             extra["turn_sequence"] = seq
@@ -332,7 +363,7 @@ class AgySessions:
                 cwd=str(sub.get("cwd") or context.get("cwd") or ""),
                 conversation_id=str(context.get("conversation_id") or ""),
                 user_id=str(context.get("user_id") or ""), device_id=str(context.get("device_id") or ""),
-                description="Antigravity ACP recovery", emit_started=False,
+                description=_agy_task_description(title_fields), emit_started=False,
                 extra=extra,
             )
             fields = {k: v for k, v in result.items() if k != "agent_blocks"}
@@ -491,7 +522,11 @@ class AgySessions:
             out["background_tools_pending"] = True
         if terminal and agent_blocks is not None:
             out["agent_blocks"] = agent_blocks
-        return out
+        return _merge_title_fields(
+            out, owner.sid, sub.get("title_fields"),
+            owner_fields=getattr(owner, "title_fields", None),
+            read_store=False,
+        )
 
     def _settle(
         self,
@@ -583,11 +618,19 @@ class AgySessions:
                 self.ledger.put(sub["key"], sub)
 
     def run(self, payload: dict[str, Any], context: dict[str, Any], *, task_id: str, cwd: str, stream=None, meta=None) -> dict[str, Any]:
-        prompt, mid, sid = str(payload.get("prompt") or ""), str(payload.get("message_id") or task_id), str(payload.get("resume_session_id") or "")
+        mid = str(payload.get("message_id") or task_id)
+        title_error = validate_title_payload(payload)
+        if title_error:
+            return failure(ProtocolError("invalid_arguments", title_error), mid)
+        prompt, sid = str(payload.get("prompt") or ""), str(payload.get("resume_session_id") or "")
         new_session = not sid
         if not prompt.strip(): return failure(ProtocolError("invalid_prompt", "prompt is required"), mid)
         key = "message:" + _fp([context.get("user_id"), context.get("conversation_id"), sid, mid])
-        fingerprint = _fp({"prompt":prompt,"cwd":cwd,"model":payload.get("model") or "","track":payload.get("_subagent_track")})
+        fingerprint = _fp({
+            "prompt": prompt, "cwd": cwd, "model": payload.get("model") or "",
+            "track": payload.get("_subagent_track"),
+            **{k: payload[k] for k in ("title", "update_title") if k in payload},
+        })
         launch = current_launch()
         try:
             with self.lock:
@@ -595,13 +638,20 @@ class AgySessions:
                 previous = self.ledger.get(key)
                 if previous:
                     if previous.get("fingerprint") != fingerprint: raise ProtocolError("message_id_conflict", "message_id was already used with different input")
-                    if previous.get("completed_result"): return {**previous["completed_result"], "deduplicated":True}
+                    if previous.get("completed_result"):
+                        return _merge_title_fields({**previous["completed_result"], "deduplicated": True},
+                                                   str(previous.get("session_id") or ""), previous.get("title_fields"))
+                    if previous.get("status") == "rejected" and previous.get("error_result"):
+                        return {**previous["error_result"], "deduplicated": True}
                     if previous.get("status") == "accepted":
-                        return {"ok": True, "success": True, "agent_type": "agy", "agy_control": True,
-                                "task_id": previous.get("task_id"), "session_id": previous.get("session_id"),
-                                "message_id": mid, "delivery": previous.get("delivery"), "background": previous.get("background"),
-                                "execution_status": "running", "deduplicated": True,
-                                "note": "先前消息已由本地 ACP controller 接受；不会重复写入。"}
+                        return _merge_title_fields(
+                            {"ok": True, "success": True, "agent_type": "agy", "agy_control": True,
+                             "task_id": previous.get("task_id"), "session_id": previous.get("session_id"),
+                             "message_id": mid, "delivery": previous.get("delivery"), "background": previous.get("background"),
+                             "execution_status": "running", "deduplicated": True,
+                             "note": "先前消息已由本地 ACP controller 接受；不会重复写入。"},
+                            str(previous.get("session_id") or ""), previous.get("title_fields"),
+                        )
                     return {**failure(ProtocolError("agy_delivery_unknown", "Prior ACP submission is unresolved; it will not be resent", sent=True), mid), "deduplicated":True,
                             "session_id":previous.get("session_id"), "delivery":previous.get("delivery", {"status":"unknown"})}
                 if sid and payload.get("_legacy_exec_busy"): raise ProtocolError("legacy_exec_session_not_steerable", "A legacy headless writer is running; no second ACP writer was started")
@@ -634,6 +684,22 @@ class AgySessions:
                             agy_cli.persist_agy_session(Path(cwd), str(payload.get("cwd") or "."), owner.sid, prompt, model=owner.model)
                         except OSError:
                             pass
+                title_fields = read_explicit_title("agy", owner.sid)
+                requested_title = payload.get("update_title" if sid else "title")
+                if requested_title is not None:
+                    try:
+                        title_fields = save_explicit_title("agy", owner.sid, requested_title, "")
+                        title_fields["title_update"] = {"status": "applied", "native_source": ""}
+                    except Exception as exc:
+                        result = {
+                            **failure(ProtocolError("title_update_failed", str(exc)), mid),
+                            "session_id": owner.sid,
+                            "title_update": {"status": "failed", "native_status": "unconfirmed"},
+                        }
+                        self.ledger.put(key, {"fingerprint": fingerprint, "status": "rejected", "error_result": result})
+                        return result
+                if title_fields:
+                    owner.title_fields = {k: v for k, v in title_fields.items() if k != "title_update"}
                 track = payload.get("_subagent_track") or ("none" if payload.get("background") else "sync")
                 startup_checkpoint(launch, seal=True,
                                    cleanup=(lambda: discard_unused_owner(self, owner, owner.rpc)) if spawned else None)
@@ -645,6 +711,7 @@ class AgySessions:
                     next_seq = owner.sequence + 1
                     sub = {"key":key,"fingerprint":fingerprint,"task_id":task_id,"message_id":mid,"session_id":owner.sid,"cwd":cwd,
                            "background":bool(payload.get("background")),"track":track,"status":"preparing","context":context,
+                           "title_fields":title_fields,
                            "sequence":next_seq,"message_start":len(owner.messages),
                            "delivery":{"status":"not_delivered","phase":"preparation","submission_mode":submission_mode}}
                     self.ledger.put(key, sub)
@@ -659,6 +726,8 @@ class AgySessions:
                                 delivery={"status":"unknown","rpc_request_id":exc.rpc_id,"submission_mode":submission_mode},
                             )
                             self.ledger.put(key, sub)
+                        if title_fields:
+                            return {**failure(exc, mid), "session_id": owner.sid, **title_fields}
                         raise
                     except Exception:
                         self.ledger.delete(key)
@@ -690,6 +759,7 @@ class AgySessions:
                         })
                     owner.subs[task_id] = sub
                     self.callbacks[task_id] = {"stream": stream, "meta": meta}
+                    prior_active = list(owner.active_subs)
                     owner.active_subs.add(task_id)
                     if launch is not None:
                         launch.running(owner.sid, is_active=lambda: not owner.closed and task_id in owner.active_subs)
@@ -699,15 +769,29 @@ class AgySessions:
                         "queue_handling":"set_for_new_session" if new_session else "unchanged_for_continue",
                         "accepted_at":time.time()})
                     self.ledger.put(key, sub)
+                    bg_title_fields = {k: v for k, v in title_fields.items() if k in _TITLE_SUMMARY_KEYS}
+                    task_desc = _agy_task_description(title_fields)
+                    if requested_title is not None and prior_active and hasattr(self.registry, "update_task_fields"):
+                        for prev_tid in prior_active:
+                            if prev_tid != task_id:
+                                try:
+                                    self.registry.update_task_fields(
+                                        prev_tid,
+                                        {**bg_title_fields, "description": task_desc},
+                                        reemit_started=not sub["background"],
+                                    )
+                                except Exception:
+                                    pass
                     if sub["background"]:
                         self.registry.register_managed(task_id=task_id, pid=owner.rpc.pid, cancel=lambda: False, cwd=cwd,
                             display_launch_id=launch.id if launch is not None else "",
                             conversation_id=str(context.get("conversation_id") or ""), user_id=str(context.get("user_id") or ""),
                             device_id=str(context.get("device_id") or ""), k_conv_blob=str(payload.get("_k_conv_blob") or ""),
-                            k_agent_blob=str(payload.get("_k_agent_blob") or ""), description="Antigravity ACP",
+                            k_agent_blob=str(payload.get("_k_agent_blob") or ""), description=task_desc,
                             extra={"subagent_kind":"agy","subagent_track":track,"session_id":owner.sid,
                                    "agy_control":True,"turn_sequence":owner.sequence,
-                                   "prompt_preview":prompt.strip()[:120],"agent_cwd":owner.cwd,"model":owner.model or None})
+                                   "prompt_preview":prompt.strip()[:120],"agent_cwd":owner.cwd,"model":owner.model or None,
+                                   **bg_title_fields})
                     owner._persist_view(force=True)
                 def settled() -> None:
                     rpc_reply: Any = None

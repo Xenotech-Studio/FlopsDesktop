@@ -957,3 +957,254 @@ def test_startup_cancel_during_acp_session_creation_never_sends_prompt(tmp_path)
         assert result.result(5) == {"cancelled": True}
     [rpc] = owners
     assert rpc.closed and rpc.pending == {} and manager.owners == {}
+
+
+def test_agy_acp_background_title_create_rename_dedup_and_local_task_list(monkeypatch, tmp_path):
+    """End-to-end AGY ACP title lifecycle through real BgTaskRegistry, @titled_run, and local_task_list."""
+    import time
+    from python_core.executor import bg_task_registry, result_outbox, session_metadata as titles
+    from python_core.shared.service import runtime_service as rs_mod
+    from python_core.shared.service.runtime_service import RuntimeService
+    from python_core.shared.storage import AppConfigStore, SessionStore
+
+    monkeypatch.setenv("FLOPS_SUBAGENT_TITLE_DIR", str(tmp_path / "titles"))
+    monkeypatch.setenv("FLOPS_AGY_ACP_STATE_DIR", str(tmp_path / "acp-state"))
+    outbox = result_outbox.ResultOutbox(tmp_path / "outbox.sqlite")
+    monkeypatch.setattr(result_outbox, "get_outbox", lambda: outbox)
+    registry = bg_task_registry.BgTaskRegistry()
+    emitted = []
+    registry.set_async_event_sender(lambda ev: emitted.append(dict(ev)))
+    monkeypatch.setattr(rs_mod, "get_bg_task_registry", lambda: registry)
+
+    manager = AgySessions("agy", registry, tmp_path / "state", env={}, factory=FakeAcp,
+                          settings_updater=lambda: None)
+    service = RuntimeService(SessionStore(tmp_path / "session.json"), AppConfigStore(tmp_path / "config.json"))
+    service._agy_sessions = manager
+    monkeypatch.setattr("python_core.executor.agy_cli.resolve_agy_cli", lambda: "agy")
+    monkeypatch.setattr(service, "_resolve_subagent_cwd", lambda _cwd: tmp_path)
+
+    ctx = {"user_id": "test-user", "conversation_id": "test-conv", "device_id": "test-dev"}
+    # 1) Create background AGY ACP session via real @titled_run("agy") entry point.
+    started = service.run_agy_agent(
+        {
+            "_agy_acp_control_v1": True,
+            "_subagent_title_v1": True,
+            "prompt": "first agy prompt",
+            "title": "AGY 初始标题",
+            "background": True,
+            "_subagent_track": "notify",
+            "message_id": "msg-start-1",
+            "cwd": str(tmp_path),
+        },
+        task_context=ctx,
+        task_id="t-agy-1",
+    )
+    assert started["ok"] is True
+    assert started["session_id"] == "s1"
+    assert started["title"] == "AGY 初始标题"
+    assert started["title_source"] == "flops.explicit_title"
+    assert started["title_status"] == "available"
+    assert started["title_update"] == {"status": "applied", "native_source": ""}
+
+    # Persisted durably in subagent-titles.sqlite and readable by metadata endpoint.
+    meta = titles.read_session_metadata("agy", "s1")
+    assert meta["title"] == "AGY 初始标题"
+    assert meta["title_source"] == "flops.explicit_title"
+
+    # Emitted task_started and local_task_list both carry the explicit title (never "Antigravity ACP").
+    started_events = [e for e in emitted if e.get("type") == "task_started" and e.get("task_id") == "t-agy-1"]
+    assert started_events
+    assert started_events[-1]["title"] == "AGY 初始标题"
+    assert started_events[-1]["title_source"] == "flops.explicit_title"
+    assert started_events[-1]["description"] == "AGY 初始标题"
+
+    listed = service._run_local_tool_task("local_task_list", {"running_only": True})
+    assert listed["ok"] is True
+    by_tid = {t["task_id"]: t for t in listed["tasks"]}
+    assert by_tid["t-agy-1"]["title"] == "AGY 初始标题"
+    assert by_tid["t-agy-1"]["description"] == "AGY 初始标题"
+
+    # 2) Busy continue with update_title updates DB, new task, and active prior task.
+    renamed = service.run_agy_agent(
+        {
+            "_agy_acp_control_v1": True,
+            "_subagent_title_v1": True,
+            "prompt": "second busy prompt",
+            "resume_session_id": "s1",
+            "update_title": "AGY 更新标题",
+            "background": True,
+            "_subagent_track": "notify",
+            "message_id": "msg-cont-2",
+            "cwd": str(tmp_path),
+        },
+        task_context=ctx,
+        task_id="t-agy-2",
+    )
+    assert renamed["ok"] is True
+    assert renamed["title"] == "AGY 更新标题"
+    assert renamed["title_update"] == {"status": "applied", "native_source": ""}
+    assert titles.read_explicit_title("agy", "s1")["title"] == "AGY 更新标题"
+
+    listed_after_rename = service._run_local_tool_task("local_task_list", {"running_only": True})
+    by_tid2 = {t["task_id"]: t for t in listed_after_rename["tasks"]}
+    assert by_tid2["t-agy-2"]["title"] == "AGY 更新标题"
+    assert by_tid2["t-agy-2"]["description"] == "AGY 更新标题"
+    assert by_tid2["t-agy-1"]["title"] == "AGY 更新标题"
+
+    # 3) Idempotent dedup preserves title; conflicting title on same message_id fails cleanly.
+    dup = service.run_agy_agent(
+        {
+            "_agy_acp_control_v1": True,
+            "_subagent_title_v1": True,
+            "prompt": "second busy prompt",
+            "resume_session_id": "s1",
+            "update_title": "AGY 更新标题",
+            "background": True,
+            "_subagent_track": "notify",
+            "message_id": "msg-cont-2",
+            "cwd": str(tmp_path),
+        },
+        task_context=ctx,
+        task_id="t-agy-2-dup",
+    )
+    assert dup["deduplicated"] is True
+    assert dup["title"] == "AGY 更新标题"
+
+    conflict = service.run_agy_agent(
+        {
+            "_agy_acp_control_v1": True,
+            "_subagent_title_v1": True,
+            "prompt": "second busy prompt",
+            "resume_session_id": "s1",
+            "update_title": "AGY 冲突标题",
+            "background": True,
+            "_subagent_track": "notify",
+            "message_id": "msg-cont-2",
+            "cwd": str(tmp_path),
+        },
+        task_context=ctx,
+        task_id="t-agy-2-conflict",
+    )
+    assert conflict["ok"] is False
+    assert conflict["error_code"] == "message_id_conflict"
+
+    # 4) Settle latest prompt and confirm task_finished carries the updated title.
+    owner = manager.owners["s1"]
+    owner.event("session/update", {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}})
+    futs = list(owner.rpc.pending.values())
+    futs[0].set_result({"result": {"stopReason": "cancelled"}})
+    futs[1].set_result({"result": {"stopReason": "end_turn"}})
+    for _ in range(50):
+        if any(e.get("type") == "task_finished" and e.get("task_id") == "t-agy-2" for e in emitted):
+            break
+        time.sleep(0.01)
+    finished_events = [e for e in emitted if e.get("type") == "task_finished" and e.get("task_id") == "t-agy-2"]
+    assert finished_events
+    assert finished_events[-1]["title"] == "AGY 更新标题"
+    assert finished_events[-1]["title_source"] == "flops.explicit_title"
+
+
+def test_agy_acp_title_validation_storage_failure_and_unknown_title_fallback(monkeypatch, tmp_path):
+    """Validation, storage failure, send-after-rename failure, and untitled legacy fallback."""
+    from python_core.executor import agy_sessions, bg_task_registry, session_metadata as titles
+    from python_core.executor.codex_app_server import ProtocolError
+    from python_core.shared.service.runtime_service import RuntimeService
+    from python_core.shared.storage import AppConfigStore, SessionStore
+
+    monkeypatch.setenv("FLOPS_SUBAGENT_TITLE_DIR", str(tmp_path / "titles"))
+    spawn_calls = []
+
+    class CountingAcp(FakeAcp):
+        def __init__(self, *args, **kwargs):
+            spawn_calls.append(True)
+            super().__init__(*args, **kwargs)
+
+    # 1) Invalid title payloads fail before spawning ACP.
+    mgr = AgySessions("agy", Registry(), tmp_path / "s1", env={}, factory=CountingAcp, settings_updater=lambda: None)
+    for bad in (
+        {"_subagent_title_v1": True, "prompt": "work"},
+        {"_subagent_title_v1": True, "prompt": "work", "title": "   "},
+        {"_subagent_title_v1": True, "prompt": "work", "resume_session_id": "s1", "title": "forbidden"},
+        {"_subagent_title_v1": True, "prompt": "work", "update_title": "forbidden-on-start"},
+    ):
+        res = mgr.run(bad, {}, task_id="bad", cwd=str(tmp_path))
+        assert res["ok"] is False
+        assert res["error_code"] == "invalid_arguments"
+        assert res["delivery"]["status"] == "not_delivered"
+    assert spawn_calls == []
+
+    # 2) save_explicit_title failure rejects without sending prompt and deduplicates retry.
+    def boom(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(agy_sessions, "save_explicit_title", boom)
+    failed = mgr.run(
+        {"_subagent_title_v1": True, "prompt": "work", "title": "无法落盘", "background": True, "message_id": "m-fail"},
+        {}, task_id="t-fail", cwd=str(tmp_path),
+    )
+    assert failed["ok"] is False
+    assert failed["error_code"] == "title_update_failed"
+    assert failed["title_update"]["status"] == "failed"
+    assert failed["delivery"]["status"] == "not_delivered"
+    assert mgr.owners["s1"].rpc.pending == {}
+    dedup_failed = mgr.run(
+        {"_subagent_title_v1": True, "prompt": "work", "title": "无法落盘", "background": True, "message_id": "m-fail"},
+        {}, task_id="t-fail-2", cwd=str(tmp_path),
+    )
+    assert dedup_failed["deduplicated"] is True
+    assert dedup_failed["error_code"] == "title_update_failed"
+
+    # 3) Rename succeeds, then prompt send fails -> report both title applied and delivery error.
+    monkeypatch.setattr(agy_sessions, "save_explicit_title", titles.save_explicit_title)
+    owner = mgr.owners["s1"]
+    owner.rpc.send = lambda *_a, **_k: (_ for _ in ()).throw(ProtocolError("agy_delivery_unknown", "write failed", sent=True, rpc_id=7))
+    send_failed = mgr.run(
+        {"_subagent_title_v1": True, "prompt": "work", "resume_session_id": "s1", "update_title": "已改名", "background": True, "message_id": "m-send-fail"},
+        {}, task_id="t-send-fail", cwd=str(tmp_path),
+    )
+    assert send_failed["ok"] is False
+    assert send_failed["title"] == "已改名"
+    assert send_failed["title_update"]["status"] == "applied"
+    assert titles.read_explicit_title("agy", "s1")["title"] == "已改名"
+
+    # 4) Legacy untitled AGY ACP run never fabricates title from prompt and uses "Antigravity CLI" (never "Antigravity ACP").
+    reg_legacy = Registry()
+    legacy_mgr = AgySessions("agy", reg_legacy, tmp_path / "legacy", env={}, factory=FakeAcp, settings_updater=lambda: None)
+    # Use distinct session_id so it has no title in SQLite.
+    class UntitledAcp(FakeAcp):
+        def call(self, method, params, *, timeout=20):
+            if method == "session/new":
+                return {"sessionId": "untitled-s1"}, 2
+            return super().call(method, params, timeout=timeout)
+
+    legacy_mgr.factory = UntitledAcp
+    legacy_res = legacy_mgr.run({"prompt": "secret prompt body must not become title", "background": True},
+                                {"user_id": "u", "conversation_id": "c", "device_id": "d"},
+                                task_id="t-untitled", cwd=str(tmp_path))
+    assert legacy_res["ok"] is True
+    assert "title" not in legacy_res
+    assert reg_legacy.registered[-1]["description"] == "Antigravity CLI"
+    assert "title" not in reg_legacy.registered[-1]["extra"]
+
+    # Recovery of untitled task also falls back to "Antigravity CLI" (never "Antigravity ACP recovery").
+    legacy_mgr.ledger.close()
+    rec_reg = Registry()
+    recovered = _restarting_manager(tmp_path / "legacy", rec_reg, lambda _pid: None)
+    assert rec_reg.registered[-1]["description"] == "Antigravity CLI"
+    recovered.ledger.close()
+
+    # 5) local_task_list enriches a pre-existing running AGY task that had legacy "Antigravity ACP" description.
+    from python_core.shared.service import runtime_service as rs_mod
+    real_reg = bg_task_registry.BgTaskRegistry()
+    monkeypatch.setattr(rs_mod, "get_bg_task_registry", lambda: real_reg)
+    real_reg.register_managed(
+        task_id="t-old-core", pid=0, cancel=lambda: False, cwd=str(tmp_path),
+        conversation_id="c", user_id="u", device_id="d",
+        description="Antigravity ACP", emit_started=False,
+        extra={"subagent_kind": "agy", "session_id": "s1", "agy_control": True},
+    )
+    service = RuntimeService(SessionStore(tmp_path / "session2.json"), AppConfigStore(tmp_path / "config2.json"))
+    page = service._run_local_tool_task("local_task_list", {"running_only": True})
+    row = next(t for t in page["tasks"] if t["task_id"] == "t-old-core")
+    assert row["title"] == "已改名"
+    assert row["description"] == "已改名"
