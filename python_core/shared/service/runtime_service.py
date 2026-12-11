@@ -1443,6 +1443,10 @@ class RuntimeService:
         # 探活带 8s 结果缓存 + 0.5s 超时，能力是随心跳反复上报的，不会因此变慢。
         if bridge_health_ok():
             caps.append("executor.browser")
+            # Coordinate wheel and drag are a separate protocol generation.
+            # The server gates them so older browser bridges keep receiving only
+            # the direction/amount scroll contract they understand.
+            caps.append("executor.browser.pointer.v1")
             # Separate from executor.browser: older Desktop builds can use the
             # classic bridge but must never be chosen for shared-tab v2.
             caps.append("executor.browser.shared_tabs.v2")
