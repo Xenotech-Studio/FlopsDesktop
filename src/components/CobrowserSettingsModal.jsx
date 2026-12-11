@@ -33,7 +33,8 @@ function normalizeTrustedInsecureOrigin(value) {
 
 const MEMORY_PROTECTION_LABELS = Object.freeze({
   visible: "正在显示",
-  active: "活动标签",
+  active: "当前实际呈现标签",
+  "default-page": "默认新标签页",
   "agent-operating": "Agent 正在操作",
   loading: "正在加载",
   audible: "正在发声",
@@ -48,10 +49,31 @@ const MEMORY_PROTECTION_LABELS = Object.freeze({
   "user-edits": "未保存编辑",
   "signals-unready": "保护信号未就绪",
   "inspection-failed": "安全复查失败",
+  "inspection-failed:signals-not-installed": "保护信号尚未安装",
+  "inspection-failed:current-document-unverified": "当前文档信号尚未确认",
+  "inspection-failed:interaction-before-signals": "信号就绪前已有交互",
+  "inspection-failed:top-signal-install-failed": "顶层保护信号安装失败",
+  "inspection-failed:frame-signal-install-failed": "子框架保护信号安装失败",
+  "inspection-failed:debugger-detached": "安全检查通道已断开",
+  "inspection-failed:dom-inspection-timeout": "页面状态复查超时",
+  "inspection-failed:dom-inspection-error": "页面状态复查失败",
+  "inspection-failed:runtime-evaluate-timeout": "运行时复查超时",
+  "inspection-failed:runtime-evaluate-error": "运行时复查失败",
+  "inspection-failed:window-object-timeout": "窗口状态复查超时",
+  "inspection-failed:window-object-error": "窗口状态复查失败",
+  "inspection-failed:event-listeners-timeout": "离开保护复查超时",
+  "inspection-failed:event-listeners-error": "离开保护复查失败",
+  "inspection-failed:invalid-inspection-result": "页面状态返回异常",
+  "inspection-failed:webcontents-unavailable": "网页实体不可用",
   "recently-visible": "后台时间不足",
   "recently-used": "最近仍在使用",
   "frequently-revisited": "频繁切回",
   "identity-not-persisted": "身份尚未同步",
+  "identity-not-persisted:sync-ack-pending": "本机标签等待同步确认",
+  "identity-not-persisted:shared-instance-missing": "共享标签缺少本机实例身份",
+  "identity-not-persisted:shared-canonical-missing": "共享标签缺少恢复网址",
+  "identity-not-persisted:shared-url-not-canonical": "共享标签当前网址尚未确认",
+  "identity-not-persisted:not-syncable": "标签身份无法同步",
   "permission-risk": "权限状态",
 });
 
@@ -60,7 +82,12 @@ function memoryProtectionSummary(counts) {
     .filter(([, count]) => Number(count) > 0)
     .sort((a, b) => Number(b[1]) - Number(a[1]) || a[0].localeCompare(b[0]))
     .slice(0, 4)
-    .map(([reason, count]) => `${MEMORY_PROTECTION_LABELS[reason] || reason} ${count}`)
+    .map(([reason, count]) => {
+      const fallback = reason.startsWith("inspection-failed:")
+        ? "安全复查失败"
+        : reason.startsWith("identity-not-persisted:") ? "身份尚未同步" : reason;
+      return `${MEMORY_PROTECTION_LABELS[reason] || fallback} ${count}`;
+    })
     .join("、");
 }
 

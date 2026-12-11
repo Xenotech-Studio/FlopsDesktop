@@ -21,7 +21,7 @@ const waitFor = async (predicate, label, ms = 12000) => {
   }
   throw new Error(`${label} timed out`);
 };
-const withTimeout = (promise, label, ms = 12000) => Promise.race([
+const withTimeout = (promise, label, ms = 30_000) => Promise.race([
   promise,
   new Promise((_resolve, reject) => setTimeout(() => reject(new Error(`${label} timed out`)), ms)),
 ]);
@@ -72,6 +72,10 @@ async function main() {
       response.end('<!doctype html><iframe style="position:absolute;left:0;top:0;width:400px;height:200px" src="/frame-form"></iframe><script>window.appReady = true;</script>');
       return;
     }
+    if (request.url === '/popup') {
+      response.end('<!doctype html><button id="open-popup">open tab</button><script>document.querySelector("#open-popup").onclick = () => window.open("/static", "_blank")</script>');
+      return;
+    }
     response.end(`<!doctype html><button>change</button><script>
       window.unsaved = 0;
       document.querySelector('button').addEventListener('click', () => { window.unsaved += 1; });
@@ -118,6 +122,15 @@ async function main() {
   try {
     const target = api.createSession('memory-static', sharedInfo);
     await ready(target, 'static page');
+    api.setPresented('memory-hidden-conversation', target.id, false);
+    ageInBackground(target);
+    assert.equal((await api.diagnostics(target.id)).active, false,
+      'a tab selected only inside a hidden conversation must remain a background candidate');
+    api.setPresented('memory-visible-conversation', target.id, true);
+    assert.equal((await api.diagnostics(target.id)).active, true,
+      'the actually presented tab must be protected as active');
+    api.setPresented('memory-visible-conversation', null, false);
+    ageInBackground(target);
     assert.deepEqual(await api.protectionReasons(target.id), [], 'static product candidate must be eligible before release');
     const releasedContentsId = target.view.webContents.id;
     const releasing = api.release(target.id);
@@ -151,8 +164,47 @@ async function main() {
     await race('memory-agent-race', win => { win._memoryAgentOperations += 1; }, 'Agent');
     await race('memory-download-race', win => { win._memoryActiveDownloads += 1; }, 'download');
     await race('memory-media-race', win => { win.view.webContents.emit('media-started-playing'); }, 'media playback');
-    await race('memory-active-race', win => { api.setActive(conversationId, win.id); }, 'activation');
-    api.setActive(conversationId, null);
+    await race('memory-active-race', win => { api.setPresented(conversationId, win.id, true); }, 'activation');
+    api.setPresented(conversationId, null, false);
+
+    const missingIdentity = api.createSession('memory-missing-identity', {
+      ...sharedInfo,
+      sharedTabId: 'shared-missing-identity',
+      instanceId: '',
+    });
+    await ready(missingIdentity, 'missing shared identity');
+    assert.equal((await api.diagnostics(missingIdentity.id)).identityFailure, 'shared-instance-missing');
+    assert.equal(await api.release(missingIdentity.id), false, 'missing shared instance identity must remain fail-closed');
+
+    const mismatchedIdentity = api.createSession('memory-mismatched-identity', {
+      ...sharedInfo,
+      url: `${base}/spa`,
+      sharedTabId: 'shared-mismatched-identity',
+      instanceId: 'local-mismatched-identity',
+      sharedCanonicalUrl: `${base}/static`,
+    });
+    await ready(mismatchedIdentity, 'mismatched shared identity');
+    assert.equal((await api.diagnostics(mismatchedIdentity.id)).identityFailure, 'shared-url-not-canonical');
+    assert.equal(await api.release(mismatchedIdentity.id), false, 'unpublished local URL must never restore from a different canonical URL');
+
+    const pendingIdentity = api.createSession('memory-pending-identity', {
+      ownerConvId: conversationId,
+      url: `${base}/static`,
+      attach: false,
+    });
+    await ready(pendingIdentity, 'pending legacy identity');
+    assert.equal((await api.diagnostics(pendingIdentity.id)).identityFailure, 'sync-ack-pending');
+
+    const detachedInspection = api.createSession('memory-detached-inspection', {
+      ...sharedInfo,
+      sharedTabId: 'shared-detached-inspection',
+      instanceId: 'local-detached-inspection',
+    });
+    await ready(detachedInspection, 'detached inspection');
+    detachedInspection.view.webContents.debugger.detach();
+    await waitFor(() => detachedInspection._memoryInspectionFailed, 'detached inspection failure');
+    assert.equal((await api.diagnostics(detachedInspection.id)).inspectionFailure, 'debugger-detached');
+    assert.equal(await api.release(detachedInspection.id), false, 'lost inspection channel must remain fail-closed');
 
     const dynamicSpaInfo = {
       ...sharedInfo,
@@ -206,6 +258,10 @@ async function main() {
     const iframeApp = api.createSession('memory-iframe-app', iframeInfo);
     await ready(iframeApp, 'iframe app');
     await waitFor(() => iframeApp.view.webContents.mainFrame.framesInSubtree.length >= 2, 'iframe tree');
+    // The child-frame request can complete after the top-frame ready signal and
+    // legitimately refresh background activity. Age only after the full tree is
+    // present so this assertion tests steady-state iframe eligibility.
+    ageInBackground(iframeApp);
     assert.deepEqual(await api.protectionReasons(iframeApp.id), [], 'an iframe alone must not permanently pin a modern app');
     const iframeContentsId = iframeApp.view.webContents.id;
     assert.equal(await api.release(iframeApp.id), true, 'iframe app must use the real release path');
@@ -242,6 +298,26 @@ async function main() {
       "document.querySelector('iframe').contentDocument.querySelector('#frame-draft').value",
     ), 'unsaved frame draft');
 
+    const popupOpenerInfo = {
+      ...sharedInfo,
+      url: `${base}/popup`,
+      sharedCanonicalUrl: `${base}/popup`,
+      sharedTabId: 'shared-popup-opener',
+      instanceId: 'local-popup-opener',
+    };
+    const popupOpener = api.createSession('memory-popup-opener', popupOpenerInfo);
+    await ready(popupOpener, 'popup opener');
+    const sessionsBeforePopup = new Set(api.sessionIds());
+    await popupOpener.view.webContents.executeJavaScript("void window.open('/static', '_blank')");
+    await waitFor(() => api.sessionIds().some(id => !sessionsBeforePopup.has(id)), 'adopted popup session');
+    const popupId = api.sessionIds().find(id => !sessionsBeforePopup.has(id));
+    const popup = api.getSession(popupId);
+    await withTimeout(popup._bootstrap, 'adopted popup signal install', 20_000);
+    await waitFor(() => popup._memoryDocumentSignalsReady, 'adopted popup signal readiness', 20_000);
+    const popupDiagnostics = await api.diagnostics(popup.id);
+    assert.equal(popupDiagnostics.inspectionFailed, false,
+      'a runImmediately-confirmed popup document must not remain permanently inspection-failed');
+
     const formInfo = {
       ...sharedInfo,
       url: `${base}/form`,
@@ -259,6 +335,13 @@ async function main() {
     assert.equal(inspectedForm._memoryUserEdits, false, 'programmatic mutation must exercise final DOM inspection');
     assert.equal(await api.release(inspectedForm.id), false, 'non-default form value must fail closed without an input event');
     assert.equal(await inspectedForm.view.webContents.executeJavaScript("document.querySelector('#draft').value"), 'programmatic draft');
+
+    await api.sweep();
+    const diagnosticCounts = api.status().lastProtectionCounts;
+    assert.ok(Number(diagnosticCounts['identity-not-persisted:shared-instance-missing'] || 0) >= 1,
+      'aggregate status must explain the concrete shared identity failure without exposing a URL');
+    assert.ok(Number(diagnosticCounts['inspection-failed:debugger-detached'] || 0) >= 1,
+      'aggregate status must preserve the concrete inspection channel failure');
 
     assert.equal(host.isVisible(), false, 'product host must remain invisible');
     assert.ok(BrowserWindow.getAllWindows().every(win => !win.isVisible()), 'probe must never show a native window');

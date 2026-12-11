@@ -197,6 +197,12 @@ test('balanced default uses Chrome-like observable protections and signal failur
   assert.match(source, /signalsReady: win\._memoryDocumentSignalsReady === true/);
   assert.match(source, /dynamicDocument: !!win\._memoryDynamicContent \|\| inspection\.dynamicDocument === true/);
   assert.match(source, /formInteraction: !!win\._memoryFormInteraction/);
+  assert.match(source, /const active = !!presentingConvForWindow\(win\.id\)/);
+  assert.doesNotMatch(source, /conv\.activeWindowId === win\.id \|\| conv\.agentWindowId === win\.id/);
+  assert.match(source, /function memoryIdentityState[\s\S]*isDefaultPageWindow\(win\)[\s\S]*persisted: true/);
+  assert.match(source, /identityFailure: identity\.failure/);
+  assert.match(source, /setMemoryInspectionFailure\(win, 'debugger-detached'\)/);
+  assert.match(source, /inspectionFailure: win\._memoryInspectionFailed/);
   assert.doesNotMatch(readFileSync(new URL('../main/cobrowserMemorySaver.js', import.meta.url), 'utf8'),
     /add\(candidate\.(?:userInteraction|dynamicDocument|hasSubframes)/);
 });
@@ -209,6 +215,9 @@ test('settings UI explains the local balanced default and only mode changes beco
   assert.match(ui, /onMemorySaverMode = \(mode\) => updateMemorySaver\(\{ mode, modeExplicit: true \}\)/);
   assert.match(ui, /setInterval\(refreshMemorySaver, 5000\)/);
   assert.match(ui, /lastProtectionCounts/);
+  assert.match(ui, /"default-page": "默认新标签页"/);
+  assert.match(ui, /"inspection-failed:debugger-detached": "安全检查通道已断开"/);
+  assert.match(ui, /"identity-not-persisted:shared-url-not-canonical": "共享标签当前网址尚未确认"/);
   assert.doesNotMatch(ui, /信任当前站点并允许回收动态页/);
 });
 
