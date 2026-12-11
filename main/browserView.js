@@ -53,7 +53,7 @@ const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installPageNavigationRelay, installFrameNavigation, NAVIGATION_BINDING } = require('./pageNavigationRelay');
 const { installMemorySaverSignals, MEMORY_SIGNAL_BINDING } = require('./cobrowserMemorySignals');
 const { createMemoryLiveClock } = require('./cobrowserMemoryLiveClock');
-const { attachConsoleLog, queryConsoleLog } = require('./cobrowserConsoleLog');
+const { attachConsoleLog, operateConsoleLog } = require('./cobrowserConsoleLog');
 const { MemoryReleaseCoordinator, closeWebContentsSafely } = require('./cobrowserMemoryRelease');
 const { installMacWorkspaceKeyRelay } = require('./macWorkspaceKeyRelay');
 const {
@@ -10987,7 +10987,7 @@ async function runCommand(command, a, gkey, ctx) {
         id: win.id,
         window_id: globalWindowId(win.id),
         url: publicPageUrl(win.view.webContents.getURL()),
-        ...queryConsoleLog(win, a),
+        ...operateConsoleLog(win, a),
       };
     }
     // ── 网页 showDocument 请求的两条查看端命令（人的手势，本机 / 远端都经中继到达）──────────

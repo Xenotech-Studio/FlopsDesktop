@@ -1,7 +1,11 @@
 # CoBrowser Console 日志只读工具安全边界
 
-`local_browser_console` 只查询 FlopsDesktop 已打开的普通 CoBrowser 网页窗口。它用于让当前 Agent
-诊断页面已有的 Console 输出，不是通用调试或脚本入口。
+`local_browser_console` 只查询或显式清空 FlopsDesktop 已打开的普通 CoBrowser 网页窗口日志。它用于
+让当前 Agent 诊断页面已有的 Console 输出，不是通用调试或脚本入口。`action` 缺省为 `query`，旧调用
+保持原义；只有明确传 `action=clear` 才会清空。
+
+扩展后的工具要求执行端能力 `executor.browser.console.v2`；新执行端同时保留上报 v1。服务端不会把含
+`clear` 的新 schema 路由给只实现 v1 的旧执行端，避免旧端把清空请求误当成普通查询。
 
 ## 授权与隔离
 
@@ -20,6 +24,20 @@
   `oldest_seq` / `next_seq` / `dropped_entries`。
 - 单次最多返回 100 条、64 KiB（默认 50 条），用 `truncated` 明示结果是否还有截断。
 - `document_seq` 区分同一窗口内的顶层文档导航；`since_seq` 支持增量读取。
+- 查询的 `document_scope` 缺省为 `all`；`current` 固定到查询开始时的当前文档代次，`specified` 必须
+  同时给出非负整数 `document_seq`。筛选不改变采集或缓冲内容。
+
+## 清空、游标与并发
+
+- `clear` 仍先走 `resolveWindow`，只能清空当前对话有权访问的一个普通窗口；不能批量清空、不能接触
+  无痕窗口，也不会关闭、导航、激活或切换标签页。
+- 清空作用于该窗口的整个 Console 缓冲，故拒绝 `levels`、`since_seq`、`limit`、`document_scope` 和
+  `document_seq`，避免“看似只清筛选结果”的歧义。
+- Electron 主进程事件循环按顺序处理采集和清空。返回的 `cleared_through_seq` 是清空动作实际处理前
+  已分配的最大序号；随后到达的日志从返回的 `next_seq` 继续。`capture_id` 和 `seq` 不重置，旧游标
+  不会与清空后的记录碰撞；`clear_generation`、`cleared_at` 和累计数明确清空历史。
+- `dropped_entries` 只累计环形缓冲溢出，不把显式清空混入其中；清空条数单独由 `cleared_entries` /
+  `cleared_entries_total` 报告。清空仍只改内存，不产生持久化审计副本或敏感日志备份。
 
 ## 类型与敏感信息
 

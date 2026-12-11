@@ -1453,6 +1453,10 @@ class RuntimeService:
             # Host-side, bounded, read-only page console buffer. Keep a separate
             # capability so servers never route the tool to older Desktop builds.
             caps.append("executor.browser.console.v1")
+            # v2 adds explicit clear plus document-generation filters. Keep v1
+            # advertised for server compatibility, but gate the expanded tool
+            # schema on v2 so an older executor cannot misread clear as query.
+            caps.append("executor.browser.console.v2")
             # 「等待画面变化」（local_browser_wait_change / _cancel）单列一位，**不复用
             # executor.browser**：老桌面端一样上报 executor.browser，但 browserView 的
             # runCommand 里没有 wait.change / wait.cancel 分支，core 也没有
@@ -9598,9 +9602,12 @@ class RuntimeService:
                 "console",
                 {
                     "window_id": a.get("window_id"),
+                    "action": a.get("action"),
                     "levels": a.get("levels"),
                     "since_seq": a.get("since_seq"),
                     "limit": a.get("limit"),
+                    "document_scope": a.get("document_scope"),
+                    "document_seq": a.get("document_seq"),
                 },
                 conversation_id=cid,
             )

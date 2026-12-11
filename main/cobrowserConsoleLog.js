@@ -57,6 +57,10 @@ function attachConsoleLog(win) {
     startedAt: Date.now(),
     nextSeq: 1,
     dropped: 0,
+    clearGeneration: 0,
+    clearedEntries: 0,
+    lastClearedAt: null,
+    clearedThroughSeq: 0,
     bytes: 0,
     entries: [],
   };
@@ -95,10 +99,27 @@ function queryConsoleLog(win, input = {}) {
   if (invalid.length) return { ok: false, error: "invalid_console_level", allowed_levels: [...LEVELS] };
   const requested = rawLevels.map(levelName);
   const levels = requested.length ? new Set(requested) : null;
+  const documentScope = input.document_scope == null ? "all" : String(input.document_scope);
+  if (!new Set(["all", "current", "specified"]).has(documentScope)) {
+    return { ok: false, error: "invalid_document_scope", allowed_document_scopes: ["all", "current", "specified"] };
+  }
+  const hasDocumentSeq = input.document_seq != null;
+  const rawDocumentSeq = Number(input.document_seq);
+  if (documentScope === "specified" && (!hasDocumentSeq || !Number.isInteger(rawDocumentSeq) || rawDocumentSeq < 0)) {
+    return { ok: false, error: "document_seq_required" };
+  }
+  if (documentScope !== "specified" && hasDocumentSeq) {
+    return { ok: false, error: "document_seq_requires_specified_scope" };
+  }
+  const currentDocumentSeq = Number(win._navSeq || 0);
+  const selectedDocumentSeq = documentScope === "current" ? currentDocumentSeq
+    : documentScope === "specified" ? rawDocumentSeq : null;
   const since = Math.max(0, Number.isFinite(Number(input.since_seq)) ? Math.floor(Number(input.since_seq)) : 0);
   const limit = Math.max(1, Math.min(MAX_RESULT_ENTRIES,
     Number.isFinite(Number(input.limit)) ? Math.floor(Number(input.limit)) : 50));
-  const matches = state.entries.filter((item) => item.seq > since && (!levels || levels.has(item.level)));
+  const matches = state.entries.filter((item) => item.seq > since
+    && (!levels || levels.has(item.level))
+    && (selectedDocumentSeq == null || item.document_seq === selectedDocumentSeq));
   const output = [];
   let outputBytes = 0;
   for (const stored of matches.slice(-limit)) {
@@ -113,19 +134,65 @@ function queryConsoleLog(win, input = {}) {
     capture_id: state.captureId,
     capture_started_at: state.startedAt,
     capture_scope: "ordinary_window_memory_only",
-    current_document_seq: Number(win._navSeq || 0),
+    current_document_seq: currentDocumentSeq,
+    document_scope: documentScope,
+    ...(selectedDocumentSeq == null ? {} : { selected_document_seq: selectedDocumentSeq }),
     oldest_seq: state.entries[0]?.seq || state.nextSeq,
     next_seq: state.nextSeq,
     dropped_entries: state.dropped,
+    clear_generation: state.clearGeneration,
+    cleared_entries_total: state.clearedEntries,
+    last_cleared_at: state.lastClearedAt,
+    cleared_through_seq: state.clearedThroughSeq,
     returned_entries: output.length,
     truncated: matches.length > output.length,
     entries: output,
   };
 }
 
+function clearConsoleLog(win, input = {}) {
+  const state = win?._consoleLog;
+  if (!state) return { ok: false, error: "console_capture_unavailable" };
+  const queryOnly = ["levels", "since_seq", "limit", "document_scope", "document_seq"]
+    .filter((key) => input[key] != null);
+  if (queryOnly.length) return { ok: false, error: "clear_does_not_accept_query_filters", invalid_arguments: queryOnly };
+  const clearedEntries = state.entries.length;
+  const clearedThroughSeq = state.nextSeq - 1;
+  state.entries.length = 0;
+  state.bytes = 0;
+  state.clearGeneration += 1;
+  state.clearedEntries += clearedEntries;
+  state.lastClearedAt = Date.now();
+  state.clearedThroughSeq = clearedThroughSeq;
+  return {
+    ok: true,
+    action: "clear",
+    capture_id: state.captureId,
+    capture_started_at: state.startedAt,
+    capture_scope: "ordinary_window_memory_only",
+    current_document_seq: Number(win._navSeq || 0),
+    clear_generation: state.clearGeneration,
+    cleared_at: state.lastClearedAt,
+    cleared_entries: clearedEntries,
+    cleared_entries_total: state.clearedEntries,
+    cleared_through_seq: clearedThroughSeq,
+    next_seq: state.nextSeq,
+    dropped_entries: state.dropped,
+  };
+}
+
+function operateConsoleLog(win, input = {}) {
+  const action = input.action == null ? "query" : String(input.action);
+  if (action === "query") return queryConsoleLog(win, input);
+  if (action === "clear") return clearConsoleLog(win, input);
+  return { ok: false, error: "invalid_console_action", allowed_actions: ["query", "clear"] };
+}
+
 module.exports = {
   attachConsoleLog,
   queryConsoleLog,
+  clearConsoleLog,
+  operateConsoleLog,
   MAX_ENTRIES,
   MAX_BUFFER_BYTES,
   MAX_MESSAGE_CHARS,
