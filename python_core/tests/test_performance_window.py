@@ -1,6 +1,30 @@
 import time
 
-from python_core.executor.performance import PerformanceSampler
+from python_core.executor import performance
+from python_core.executor.performance import PerformanceSampler, _cpu_info
+
+
+def test_cpu_metadata_keeps_missing_counts_optional(monkeypatch):
+    import psutil
+
+    def unavailable(logical=True):
+        if logical:
+            return 20
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(psutil, "cpu_count", unavailable)
+    info = _cpu_info()
+    assert info["physical_cores"] is None
+    assert info["logical_processors"] == 20
+
+
+def test_macos_metadata_reports_only_detected_counts(monkeypatch):
+    import psutil
+
+    monkeypatch.setattr(performance.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(performance.subprocess, "check_output", lambda *args, **kwargs: "Apple M2\n")
+    monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: 8)
+    assert _cpu_info() == {"name": "Apple M2", "physical_cores": 8, "logical_processors": 8}
 
 
 def test_window_uses_sequence_and_never_returns_expired_samples():

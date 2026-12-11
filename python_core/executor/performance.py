@@ -2,6 +2,7 @@
 from collections import deque
 import csv
 import math
+import platform
 import shutil
 import subprocess
 import threading
@@ -10,6 +11,40 @@ import uuid
 
 INTERVAL = 3
 RETENTION = 30
+
+
+def _cpu_info():
+    """Read stable machine metadata once; missing information stays missing."""
+    import psutil
+
+    name = None
+    try:
+        if platform.system() == "Windows":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                name = winreg.QueryValueEx(key, "ProcessorNameString")[0]
+        elif platform.system() == "Darwin":
+            name = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"],
+                                           text=True, timeout=2).strip()
+        elif platform.system() == "Linux":
+            with open("/proc/cpuinfo", encoding="utf-8") as source:
+                for line in source:
+                    key, sep, value = line.partition(":")
+                    if sep and key.strip().lower() == "model name":
+                        name = value.strip()
+                        break
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        pass
+    def count(logical):
+        try:
+            value = psutil.cpu_count(logical=logical)
+            return value if isinstance(value, int) and value > 0 else None
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    return {"name": str(name).strip()[:256] if name else None,
+            "physical_cores": count(False), "logical_processors": count(True)}
 
 
 def _utc_ms():
@@ -83,6 +118,7 @@ class PerformanceSampler:
     def _sample(self):
         import psutil
 
+        cpu_info = _cpu_info()
         psutil.cpu_percent()
         deadline = time.monotonic()
         seq = 0
@@ -101,6 +137,7 @@ class PerformanceSampler:
                 self._samples.append((now, {
                     "seq": seq, "sampled_utc_ms": _utc_ms(),
                     "cpu_percent": cpu if seq > 1 else None,
+                    "cpu_info": cpu_info,
                     "memory_total_bytes": memory.total,
                     "memory_available_bytes": memory.available,
                     "gpu_sampled_utc_ms": gpu_at, "gpus": cards,
