@@ -108,9 +108,9 @@ function queryConsoleLog(win, input = {}) {
   if (documentScope === "specified" && (!hasDocumentSeq || !Number.isInteger(rawDocumentSeq) || rawDocumentSeq < 0)) {
     return { ok: false, error: "document_seq_required" };
   }
-  if (documentScope !== "specified" && hasDocumentSeq) {
-    return { ok: false, error: "document_seq_requires_specified_scope" };
-  }
+  // Strict tool gateways may materialize nullable/optional fields as scalar
+  // defaults. document_seq has meaning only for the explicit specified scope;
+  // ignore it for all/current instead of treating gateway filler as user intent.
   const currentDocumentSeq = Number(win._navSeq || 0);
   const selectedDocumentSeq = documentScope === "current" ? currentDocumentSeq
     : documentScope === "specified" ? rawDocumentSeq : null;
@@ -153,9 +153,9 @@ function queryConsoleLog(win, input = {}) {
 function clearConsoleLog(win, input = {}) {
   const state = win?._consoleLog;
   if (!state) return { ok: false, error: "console_capture_unavailable" };
-  const queryOnly = ["levels", "since_seq", "limit", "document_scope", "document_seq"]
-    .filter((key) => input[key] != null);
-  if (queryOnly.length) return { ok: false, error: "clear_does_not_accept_query_filters", invalid_arguments: queryOnly };
+  // Clear is deliberately whole-buffer. Ignore query-only fields because some
+  // strict model gateways fill every declared property even when it is nullable;
+  // accepting those fillers must not make the explicit clear action unusable.
   const clearedEntries = state.entries.length;
   const clearedThroughSeq = state.nextSeq - 1;
   state.entries.length = 0;

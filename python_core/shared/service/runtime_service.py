@@ -9598,17 +9598,29 @@ class RuntimeService:
                 conversation_id=cid,
             )
         if tool_name == "local_browser_console":
+            action = str(a.get("action") or "query")
+            console_args: Dict[str, Any] = {
+                "window_id": a.get("window_id"),
+                "action": action,
+            }
+            # Responses/strict tool gateways may materialize every optional
+            # property with null, [] or 0. Forward only fields meaningful to
+            # this action/scope so gateway filler cannot turn clear/current
+            # into an invalid request at the Desktop boundary.
+            if action != "clear":
+                if a.get("levels"):
+                    console_args["levels"] = a.get("levels")
+                if a.get("since_seq") is not None:
+                    console_args["since_seq"] = a.get("since_seq")
+                if a.get("limit") is not None:
+                    console_args["limit"] = a.get("limit")
+                document_scope = str(a.get("document_scope") or "all")
+                console_args["document_scope"] = document_scope
+                if document_scope == "specified":
+                    console_args["document_seq"] = a.get("document_seq")
             return call_browser(
                 "console",
-                {
-                    "window_id": a.get("window_id"),
-                    "action": a.get("action"),
-                    "levels": a.get("levels"),
-                    "since_seq": a.get("since_seq"),
-                    "limit": a.get("limit"),
-                    "document_scope": a.get("document_scope"),
-                    "document_seq": a.get("document_seq"),
-                },
+                console_args,
                 conversation_id=cid,
             )
         if tool_name == "local_browser_click":

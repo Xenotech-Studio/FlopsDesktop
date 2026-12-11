@@ -59,7 +59,7 @@ test('filters all, current, and specified document generations without changing 
   assert.deepEqual(current.entries.map(e => e.message), ['document-two']);
   assert.deepEqual(queryConsoleLog(win, { document_scope: 'specified', document_seq: 1 }).entries.map(e => e.message), ['document-one']);
   assert.equal(queryConsoleLog(win, { document_scope: 'specified' }).error, 'document_seq_required');
-  assert.equal(queryConsoleLog(win, { document_seq: 1 }).error, 'document_seq_requires_specified_scope');
+  assert.deepEqual(queryConsoleLog(win, { document_scope: 'current', document_seq: 0 }).entries.map(e => e.message), ['document-two']);
   assert.equal(queryConsoleLog(win, { document_scope: 'future' }).error, 'invalid_document_scope');
 });
 
@@ -84,10 +84,15 @@ test('explicit clear preserves the monotonic cursor and reports atomic clear bou
   assert.equal(after.dropped_entries, 0, 'explicit clears are not overflow drops');
 });
 
-test('clear rejects query filters and invalid actions without mutating the buffer', () => {
+test('clear ignores strict-gateway query fillers and invalid actions do not mutate the buffer', () => {
   const { win, wc } = fixture();
   wc.emit('console-message', {}, 1, 'keep', 1, 'inline');
-  assert.equal(clearConsoleLog(win, { levels: ['info'] }).error, 'clear_does_not_accept_query_filters');
+  const cleared = clearConsoleLog(win, {
+    levels: [], since_seq: 0, limit: 1, document_scope: 'all', document_seq: 0,
+  });
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.cleared_entries, 1);
+  wc.emit('console-message', {}, 1, 'keep-again', 2, 'inline');
   assert.equal(operateConsoleLog(win, { action: 'remove' }).error, 'invalid_console_action');
-  assert.deepEqual(queryConsoleLog(win).entries.map(e => e.message), ['keep']);
+  assert.deepEqual(queryConsoleLog(win).entries.map(e => e.message), ['keep-again']);
 });

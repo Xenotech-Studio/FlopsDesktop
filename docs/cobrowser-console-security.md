@@ -31,8 +31,10 @@
 
 - `clear` 仍先走 `resolveWindow`，只能清空当前对话有权访问的一个普通窗口；不能批量清空、不能接触
   无痕窗口，也不会关闭、导航、激活或切换标签页。
-- 清空作用于该窗口的整个 Console 缓冲，故拒绝 `levels`、`since_seq`、`limit`、`document_scope` 和
-  `document_seq`，避免“看似只清筛选结果”的歧义。
+- 清空始终作用于该窗口的整个 Console 缓冲。模型的严格工具网关可能把 schema 中的可选字段补成
+  `null`、空数组或数值默认值；路由会按 `action=clear` 忽略所有查询字段，避免这些填充值阻断清空。
+- 同理，`document_seq` 只在 `document_scope=specified` 时消费；`all` / `current` 会忽略网关填入的
+  `document_seq`。模型 schema 将所有可选字段显式声明为 nullable，缺失和 `null` 语义一致。
 - Electron 主进程事件循环按顺序处理采集和清空。返回的 `cleared_through_seq` 是清空动作实际处理前
   已分配的最大序号；随后到达的日志从返回的 `next_seq` 继续。`capture_id` 和 `seq` 不重置，旧游标
   不会与清空后的记录碰撞；`clear_generation`、`cleared_at` 和累计数明确清空历史。
