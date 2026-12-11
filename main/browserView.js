@@ -4884,7 +4884,7 @@ function syncAgentActivityOverlay() {
   const overlay = ensureAgentActivityOverlay();
   if (!overlay) return;
   const items = selected.items.slice(0, 6);
-  const width = Math.min(320, Math.max(220, selected.rect.width - 24));
+  const width = Math.min(selected.rect.width, Math.min(340, Math.max(120, selected.rect.width - 24)));
   // Reserve the bottom action row inside this tightly scoped native window.
   // It stays fully mouse-through until a forwarded move actually hits a bubble.
   const height = Math.min(270, Math.max(76, items.length * 36 + 42));
@@ -9599,8 +9599,8 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
         root.querySelector('[data-border]').style.cssText =
           'position:absolute;inset:2px;border:2px solid rgba(84,156,255,.95);border-radius:0;box-shadow:inset 0 0 18px rgba(67,139,255,.38),0 0 12px rgba(67,139,255,.35);';
         const cursor = root.querySelector('[data-cursor]');
-        cursor.style.cssText = 'position:absolute;width:22px;height:28px;display:none;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45));transform:translate(-2px,-2px);';
-        cursor.innerHTML = '<svg width="22" height="28" viewBox="0 0 22 28" aria-hidden="true" style="overflow:visible"><path d="M2.15 2.05C2.52 1.72 3.05 1.72 3.55 1.98L19.92 10.25C21.36 10.98 21.27 12.63 19.76 13.18L13.22 15.58L10.83 25.19C10.43 26.79 8.42 27.08 7.66 25.62L1.89 3.61C1.58 3.02 1.68 2.47 2.15 2.05Z" fill="#4f8cff" stroke="white" stroke-width="1.7" stroke-linejoin="round"/><path d="M3.36 3.14L13.22 15.58L19.7 11.72" fill="none" stroke="rgba(255,255,255,.94)" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+        cursor.style.cssText = 'position:absolute;width:25px;height:25px;display:none;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45));transform:translate(-2px,-2px);';
+        cursor.innerHTML = '<svg width="25" height="25" viewBox="0 0 25 25" aria-hidden="true" style="overflow:visible"><path d="M2 2L23 10.5L13.5 13.5L10.5 23Z" fill="#4f8cff" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/><path d="M3 3L13.5 13.5" fill="none" stroke="rgba(255,255,255,.92)" stroke-width="1.25" stroke-linecap="round"/></svg>';
         (document.body || document.documentElement).appendChild(root);
       }
       root.querySelector('[data-border]').style.borderRadius =
@@ -9612,15 +9612,15 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
       const y = p && Number.isFinite(p.y) ? p.y
         : p && Number.isFinite(p.relativeY) ? innerHeight * p.relativeY : NaN;
       if (Number.isFinite(x) && Number.isFinite(y)) {
-        // The SVG's rounded nose is at (2,2) and translate(-2,-2) anchors it
-        // exactly on the trusted CDP coordinate. Near an edge the body mirrors
-        // inward, so the visible hotspot never drifts from the hit.
+        // The SVG's symmetric paper-plane nose is at (2,2) and translate(-2,-2)
+        // anchors it exactly on the trusted CDP coordinate. Near an edge the
+        // body mirrors inward across (2,2), so the visible hotspot never drifts.
         const safeX = Math.max(2, Math.min(Math.max(2, innerWidth - 2), x));
         const safeY = Math.max(2, Math.min(Math.max(2, innerHeight - 2), y));
         const glyph = cursor.querySelector('svg');
         if (glyph) {
-          const flipX = safeX > innerWidth - 20 ? -1 : 1;
-          const flipY = safeY > innerHeight - 26 ? -1 : 1;
+          const flipX = safeX > innerWidth - 24 ? -1 : 1;
+          const flipY = safeY > innerHeight - 24 ? -1 : 1;
           glyph.style.transformOrigin = '2px 2px';
           glyph.style.transform = 'scale('+flipX+','+flipY+')';
         }

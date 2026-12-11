@@ -1,11 +1,14 @@
 // Isolated, no-dialog lifecycle test for the CoBrowser control border/cursor.
 const { app, BrowserWindow, webContents } = require('electron');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 
-const profile = app.commandLine.getSwitchValue('user-data-dir');
-assert.ok(profile?.startsWith('/tmp/flops-probe-'));
+const rawProfile = app.commandLine.getSwitchValue('user-data-dir');
+assert.ok(rawProfile && (rawProfile.startsWith('/tmp/flops-probe-') || /[\\/]flops-probe-/.test(rawProfile)));
+const profile = path.resolve(rawProfile);
+fs.mkdirSync(profile, { recursive: true });
 app.setPath('userData', profile);
 app.setPath('sessionData', profile);
 
