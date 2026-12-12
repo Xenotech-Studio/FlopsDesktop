@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.2.64",
+    "date": "2026-12-12",
+    "changes": [
+      "修复 Antigravity (AGY) ACP 子 agent 标题持久化与传播：显式标题同步写入任务记录、重启恢复结果及后台任务列表摘要，避免回退为通用占位描述。",
+      "新增本机性能有界窗口采样能力（local_performance_read_window / executor.performance.window.v1），按固定周期采样 CPU、内存及 NVIDIA GPU 指标并上报 CPU 型号与核心数。",
+      "扩展内建浏览器 Core 转发网关（配合 FlopsDesktop 桌面端浏览器桥使用）：支持控制台日志按文档代次筛选与清空（executor.browser.console.v2，容错可选空参数），支持坐标滚轮与拖拽手势（executor.browser.pointer.v1 / local_browser_drag），并将页面读取类操作纳入视觉运行指示。"
+    ]
+  },
+  {
     "version": "0.2.63",
     "date": "2026-12-09",
     "changes": [
