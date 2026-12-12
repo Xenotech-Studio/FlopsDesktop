@@ -29,14 +29,15 @@ import ${JSON.stringify(path.join(desktop, "src/app.css"))};
 import ${JSON.stringify(path.join(desktop, "src/theme-desktop.css"))};
 import {
   DeviceManagementView,
-  PIN_PERFORMANCE_WIDGET_EVENT,
   TopBarWidgets,
   TopBarWidgetsProvider,
   useTopBarWidgets,
 } from ${JSON.stringify(path.join(desktop, "src/flops-chat-ui/index.js"))};
+import CocoderPerformanceView from ${JSON.stringify(path.join(desktop, "src/cocoder-ui-core/components/CocoderPerformanceView.jsx"))};
 
 let seq = 0;
 const sessions = new Map();
+window.__sessions = sessions;
 window.__perfLog = [];
 window.__deviceStates = {
   "dev-mac": "live",
@@ -64,8 +65,8 @@ window.fetch = async (url, options = {}) => {
     const now = Date.now();
     const gpus = body.device_id === "dev-gpu"
       ? [
-          { id: "gpu-0", name: "RTX 4090 #0", util_percent: 64, used_bytes: 12 * 1073741824, total_bytes: 24 * 1073741824 },
-          { id: "gpu-1", name: "RTX 4090 #1", util_percent: 38, used_bytes: 6 * 1073741824, total_bytes: 24 * 1073741824 },
+          { id: "gpu-0", name: "NVIDIA H20", util_percent: 64, used_bytes: 48 * 1073741824, total_bytes: 96 * 1073741824 },
+          { id: "gpu-1", name: "NVIDIA H20", util_percent: 38, used_bytes: 24 * 1073741824, total_bytes: 96 * 1073741824 },
         ]
       : [];
     const samples = mode === "offline"
@@ -178,19 +179,22 @@ function InnerApp() {
               />
             </div>
           ) : (
-            <div style={{ flex: 1, padding: 24 }}>
-              <div data-testid="zero-conv-welcome">无对话欢迎页</div>
-              {cocoderOpen ? (
-                <div data-testid="cocoder-perf-mock">
-                  <button
-                    type="button"
-                    data-testid="cocoder-pin-btn"
-                    onClick={() => window.dispatchEvent(new CustomEvent(PIN_PERFORMANCE_WIDGET_EVENT, { detail: { deviceId: "dev-gpu", deviceName: "GPU Server" } }))}
-                  >
-                    挂为小组件
-                  </button>
+            <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 16px" }}>
+                <div data-testid="zero-conv-welcome">无对话欢迎页</div>
+                {cocoderOpen ? (
                   <button type="button" data-testid="cocoder-close-btn" onClick={() => setCocoderOpen(false)}>关闭监控页</button>
-                </div>
+                ) : null}
+              </div>
+              {cocoderOpen ? (
+                <CocoderPerformanceView
+                  session={{ server_base_url: "http://localhost", access_token: "tok" }}
+                  deviceId="dev-gpu"
+                  deviceName="GPU Server"
+                  visible
+                  onPinWidget={widgets?.enablePerformanceWidget}
+                  isWidgetPinned={widgets?.isPerformanceWidgetEnabled?.("dev-gpu")}
+                />
               ) : null}
             </div>
           )}
@@ -252,16 +256,77 @@ function probe(htmlFile, outDir) {
       await wait('document.querySelectorAll(".topbar-perf-pill").length === 1');
       await wait('document.querySelector(".topbar-perf-pill").textContent.includes("CPU")');
 
-      // 2. Entry 2: Switch to zero-conversation Chat welcome view & pin GPU Server via decoupled quick-entry event, then close CoCoder panel
+      // 2. Entry 2: Switch to zero-conversation Chat welcome view hosting REAL CocoderPerformanceView (with H20 ×2 multi-GPU group)
       await run('document.querySelector(".tabs .tab-button").click()');
-      await wait('!!document.querySelector("[data-testid=cocoder-pin-btn]")');
-      await run('document.querySelector("[data-testid=cocoder-pin-btn]").click()');
+      await wait('!!document.querySelector(".cocoder-performance__pin-widget") && document.querySelector(".cocoder-performance__gpu-group-title")?.textContent.includes("NVIDIA H20 ×2")');
+
+      // Real visual comparison: unselected top tab pill bg vs CoCoder capsule dropdown triggers in BOTH light & dark themes
+      for (const theme of ["light", "dark"]) {
+        await run(`document.documentElement.dataset.theme = ${JSON.stringify(theme)};`);
+        await new Promise((r) => setTimeout(r, 120));
+        const cmp = await run(`(() => {
+          const pageBg = getComputedStyle(document.querySelector(".cocoder-performance")).backgroundColor;
+          const probe = document.createElement("div");
+          probe.style.background = ${JSON.stringify(theme === "dark" ? "color-mix(in srgb, var(--color-bg) 72%, var(--color-border))" : "var(--color-bg-muted, #f3f4f6)")};
+          document.body.appendChild(probe);
+          const tabBg = getComputedStyle(probe).backgroundColor;
+          probe.remove();
+          const triggers = [...document.querySelectorAll(".cocoder-performance__interval-trigger")].map((el) => {
+            const s = getComputedStyle(el);
+            return { bg: s.backgroundColor, radius: s.borderRadius, bw: [s.borderTopWidth, s.borderRightWidth, s.borderBottomWidth, s.borderLeftWidth] };
+          });
+          return { pageBg, tabBg, triggers };
+        })()`);
+        assert.equal(cmp.triggers.length, 2);
+        for (const t of cmp.triggers) {
+          assert.equal(t.bg, cmp.tabBg, `Theme ${theme}: dropdown pill bg ${t.bg} must match unselected top tab ${cmp.tabBg}`);
+          assert.notEqual(t.bg, cmp.pageBg, `Theme ${theme}: dropdown pill bg must lift above page bg`);
+          assert.equal(t.radius, "999px");
+          assert.deepEqual(t.bw, ["0px", "0px", "0px", "0px"]);
+        }
+      }
+      await run('document.documentElement.dataset.theme = "light";');
+
+      // Click REAL "挂为小组件" quick-entry inside CocoderPerformanceView -> spawns a SECOND independent server session for dev-gpu
+      await run('document.querySelector(".cocoder-performance__pin-widget").click()');
       await wait('document.querySelectorAll(".topbar-perf-pill").length === 2');
       await wait('document.querySelectorAll(".topbar-perf-pill")[1].textContent.includes("GPU 64%")');
-      // Close CoCoder panel -> both widgets stay mounted and running
+      assert.equal(await run('document.querySelector(".cocoder-performance__pin-widget").getAttribute("aria-pressed")'), "true");
+      const gpuSessionsBefore = await run('[...window.__sessions.values()].filter(s => s.device_id === "dev-gpu").map(s => ({ sid: s.session_id, interval_s: s.interval_s, retention_s: s.retention_s }))');
+      assert.equal(gpuSessionsBefore.length, 2, "CoCoder and widget must hold 2 independent server sessions for the same device");
+      assert.notEqual(gpuSessionsBefore[0].sid, gpuSessionsBefore[1].sid);
+
+      // Adjust CoCoder's own interval (10s) & window retention (1m=60s) -> must NOT mutate widget's session
+      await run('document.querySelector(\'[aria-label^="采样间隔"]\').click()');
+      await wait('!!document.querySelector(\'[aria-label="选择采样间隔"]\')');
+      await run('[...document.querySelectorAll(\'[aria-label="选择采样间隔"] [role="menuitemradio"]\')].find(x => x.textContent.trim() === "10 秒").click()');
+      await wait('document.querySelector(\'[aria-label^="采样间隔"]\').textContent.includes("10 秒")');
+      await run('document.querySelector(\'[aria-label^="显示窗口"]\').click()');
+      await wait('!!document.querySelector(\'[aria-label="选择显示窗口"]\')');
+      await run('[...document.querySelectorAll(\'[aria-label="选择显示窗口"] [role="menuitemradio"]\')].find(x => x.textContent.trim() === "1 分钟").click()');
+      await wait('document.querySelector(\'[aria-label^="显示窗口"]\').textContent.includes("1 分钟")');
+
+      const gpuSessionsMid = await run('[...window.__sessions.values()].filter(s => s.device_id === "dev-gpu").map(s => ({ sid: s.session_id, interval_s: s.interval_s, retention_s: s.retention_s }))');
+      assert.deepEqual(
+        gpuSessionsMid.map((s) => [s.interval_s, s.retention_s]).sort(),
+        [[10, 60], [5, 600]].sort(),
+        "Changing CoCoder interval/retention must not change widget's independent session",
+      );
+
+      // Capture real side-by-side light screenshot (top bar + widget + CoCoder multi-GPU + capsule dropdowns)
+      await run('document.documentElement.className = "electron-macos-inset-titlebar"; document.querySelector("[data-testid=win-caption]").style.display = "none";');
+      await new Promise((r) => setTimeout(r, 150));
+      fs.writeFileSync(path.join(outDir, "cocoder-and-widget-light.png"), (await win.webContents.capturePage()).toPNG());
+      await run('document.querySelector("[data-testid=win-caption]").style.display = "";');
+
+      // Close CoCoder panel -> releases ONLY CoCoder's session; widget's session stays alive & running
       await run('document.querySelector("[data-testid=cocoder-close-btn]").click()');
-      await wait('document.querySelector("[data-testid=cocoder-perf-mock]") === null');
+      await wait('document.querySelector(".cocoder-performance") === null');
+      await wait('[...window.__sessions.values()].filter(s => s.device_id === "dev-gpu").length === 1');
       assert.equal(await run('document.querySelectorAll(".topbar-perf-pill").length'), 2);
+      const remainingGpuSession = await run('[...window.__sessions.values()].find(s => s.device_id === "dev-gpu")');
+      assert.equal(remainingGpuSession.interval_s, 5);
+      assert.equal(remainingGpuSession.retention_s, 600);
 
       // 3. Layout check on Windows frameless (avoid 138px caption controls) & macOS inset titlebar
       await run('document.documentElement.className = "electron-frameless-win";');
@@ -285,8 +350,8 @@ function probe(htmlFile, outDir) {
       await run('document.querySelectorAll(".topbar-perf-pill")[1].click()');
       await wait('!!document.querySelector(".topbar-perf-popover")');
       const popText = await run('document.querySelector(".topbar-perf-popover").textContent');
-      assert.match(popText, /RTX 4090 #0/);
-      assert.match(popText, /RTX 4090 #1/);
+      assert.match(popText, /NVIDIA H20/);
+      assert.match(popText, /GPU \(2\)/);
       assert.equal(popText.includes("打开 Cocoder") || popText.includes("跳转"), false);
 
       // Update widget's own interval_s & retention_s via PATCH
