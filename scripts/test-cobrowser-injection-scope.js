@@ -102,7 +102,7 @@ app.whenReady().then(async () => {
   assert.equal(cursorVisual.pointerEvents,'none'); assert.equal(cursorVisual.transform,'translate(-2px, -2px)');
   assert.equal(cursorVisual.viewBox,'0 0 25 25');
   assert.equal(cursorVisual.pathCount,1,'solid single-path rounded pointer has no internal crease or divider line');
-  assert.equal(cursorVisual.path,'M3.31 2.13 L19.7 9.03 Q23.2 10.5 19.73 12.04 L17.69 12.94 Q14.4 14.4 12.94 17.69 L12.04 19.73 Q10.5 23.2 9.03 19.7 L2.13 3.31 Q1.28 1.28 3.31 2.13Z','symmetric rounded quadrilateral pointer with apex anchored at (2,2)');
+  assert.equal(cursorVisual.path,'M4.13 2.03 L18.03 6.81 Q22.67 8.41 18.68 11.26 L18.26 11.56 Q14.35 14.35 11.56 18.26 L11.26 18.68 Q8.41 22.67 6.81 18.03 L2.03 4.13 Q0.92 0.92 4.13 2.03Z','symmetric rounded quadrilateral pointer with apex anchored at (2,2)');
   assert.equal(cursorVisual.fill,'#4f8cff'); assert.equal(cursorVisual.stroke,'#ffffff');
   assert.equal(await page.executeJavaScript("document.querySelector('#__flops_agent_control_visual__ [data-border]').style.borderRadius"),'0px 0px 24px 18px',
     'control border follows the native viewport: square top corners and real bottom radii');

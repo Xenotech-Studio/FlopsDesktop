@@ -9658,7 +9658,7 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
           'position:absolute;inset:2px;border:2px solid rgba(84,156,255,.95);border-radius:0;box-shadow:inset 0 0 18px rgba(67,139,255,.38),0 0 12px rgba(67,139,255,.35);';
         const cursor = root.querySelector('[data-cursor]');
         cursor.style.cssText = 'position:absolute;width:25px;height:25px;display:none;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45));transform:translate(-2px,-2px);';
-        cursor.innerHTML = '<svg width="25" height="25" viewBox="0 0 25 25" aria-hidden="true" style="overflow:visible"><path d="M3.31 2.13 L19.7 9.03 Q23.2 10.5 19.73 12.04 L17.69 12.94 Q14.4 14.4 12.94 17.69 L12.04 19.73 Q10.5 23.2 9.03 19.7 L2.13 3.31 Q1.28 1.28 3.31 2.13Z" fill="#4f8cff" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/></svg>';
+        cursor.innerHTML = '<svg width="25" height="25" viewBox="0 0 25 25" aria-hidden="true" style="overflow:visible"><path d="M4.13 2.03 L18.03 6.81 Q22.67 8.41 18.68 11.26 L18.26 11.56 Q14.35 14.35 11.56 18.26 L11.26 18.68 Q8.41 22.67 6.81 18.03 L2.03 4.13 Q0.92 0.92 4.13 2.03Z" fill="#4f8cff" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/></svg>';
         (document.body || document.documentElement).appendChild(root);
       }
       root.querySelector('[data-border]').style.borderRadius =
