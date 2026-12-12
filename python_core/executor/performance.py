@@ -9,8 +9,11 @@ import threading
 import time
 import uuid
 
+from .performance_volumes import VolumeSampler
+
 INTERVAL = 3
 RETENTION = 30
+DISK_INTERVAL = 15
 
 
 def _cpu_info():
@@ -87,12 +90,14 @@ def _gpus():
 
 
 class PerformanceSampler:
-    def __init__(self):
+    def __init__(self, volume_sampler=None):
         self.boot_id = uuid.uuid4().hex
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._samples = deque(maxlen=10)
         self._gpu = (None, [])
+        self._disks = (None, [])
+        self._volume_sampler = volume_sampler or VolumeSampler()
         self._threads = []
 
     def start(self):
@@ -100,7 +105,7 @@ class PerformanceSampler:
             if self._threads:
                 return
             self._stop.clear()
-            for target in (self._sample, self._sample_gpu):
+            for target in (self._sample, self._sample_gpu, self._sample_disks):
                 thread = threading.Thread(target=target, name=target.__name__, daemon=True)
                 self._threads.append(thread)
                 thread.start()
@@ -114,6 +119,13 @@ class PerformanceSampler:
             with self._lock:
                 self._gpu = (_utc_ms(), cards)
             self._stop.wait(9 if cards else 30)
+
+    def _sample_disks(self):
+        while not self._stop.is_set():
+            volumes = self._volume_sampler.sample()
+            with self._lock:
+                self._disks = (_utc_ms(), volumes)
+            self._stop.wait(DISK_INTERVAL)
 
     def _sample(self):
         import psutil
@@ -134,6 +146,7 @@ class PerformanceSampler:
                 continue
             with self._lock:
                 gpu_at, cards = self._gpu
+                disks_at, disks = self._disks
                 self._samples.append((now, {
                     "seq": seq, "sampled_utc_ms": _utc_ms(),
                     "cpu_percent": cpu if seq > 1 else None,
@@ -141,6 +154,7 @@ class PerformanceSampler:
                     "memory_total_bytes": memory.total,
                     "memory_available_bytes": memory.available,
                     "gpu_sampled_utc_ms": gpu_at, "gpus": cards,
+                    "disks_sampled_utc_ms": disks_at, "disks": disks,
                 }))
 
     def read_window(self, arguments):
