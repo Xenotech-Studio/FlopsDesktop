@@ -1552,8 +1552,8 @@ function ChatConversationPanel({
     },
     currentEncrypted: async () => Boolean(panelId && (await coreApi.getConversationMeta(panelId)).conversation?.encrypted),
     resolve: ref => coreApi.resolveConversationRef({ conversation_id: panelId, ref }),
-    open: id => onOpenConversation?.(id),
-  }), [coreApi, panelId, onOpenConversation, subagentMetadataCapability]);
+    open: id => handleOpenSubagentView({ sessionId: id, agentType: "flops" }),
+  }), [coreApi, panelId, handleOpenSubagentView, subagentMetadataCapability]);
   const { beginRef: beginComposerRef, insertRef: insertRefIntoComposer } = useComposerReferences({
     composerRef, recordsRef: refDataByKeyRef, scope: panelId, formatTitle: truncateMentionTitle,
   });
@@ -11285,7 +11285,7 @@ function ChatConversationPanel({
       loading={loading}
     />
     <SubagentViewModal
-      isOpen={subagentViewOpen}
+      isOpen={subagentViewOpen && isActive}
       onClose={() => setSubagentViewOpen(false)}
       targetSessionId={subagentViewTarget}
       title={subagentViewTitle}
@@ -11294,7 +11294,14 @@ function ChatConversationPanel({
       cwd={subagentViewCwd}
       parentConversationId={panelId}
       coreApi={coreApi}
-      onOpenConversation={onOpenConversation}
+      onOpenConversation={
+        onOpenConversation
+          ? (cid) => {
+              setSubagentViewOpen(false);
+              onOpenConversation(cid);
+            }
+          : undefined
+      }
     />
     </CocoderWorkspaceContext.Provider>
     </CocoderRefContext.Provider>
