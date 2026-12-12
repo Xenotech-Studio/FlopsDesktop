@@ -396,22 +396,71 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   border-radius: 999px;
 }
 
-/* Electron：Chat/Executer/设置 上移叠在顶栏拖拽区上（tab 可点；用户接受遮挡拖拽条） */
+/* Electron：顶栏（中间灵动岛 + 右上角小组件槽位）上移叠在顶栏拖拽区上 */
+.app-top-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0 12px;
+  flex-shrink: 0;
+}
+.app-top-bar__start {
+  min-width: 0;
+}
+.app-top-bar__center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+}
+.app-top-bar__end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+html.electron-frameless-win .app-content > .tabs,
+html.electron-frameless-win .app-content > .main-mode-bar,
+html.electron-frameless-win .app-content > .app-top-bar,
+html.electron-macos-inset-titlebar .app-content > .tabs,
+html.electron-macos-inset-titlebar .app-content > .main-mode-bar,
+html.electron-macos-inset-titlebar .app-content > .app-top-bar {
+  position: relative;
+  z-index: 2;
+}
 html.electron-frameless-win .app-content > .tabs,
 html.electron-frameless-win .app-content > .main-mode-bar,
 html.electron-macos-inset-titlebar .app-content > .tabs,
-html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
-  position: relative;
-  z-index: 2;
+html.electron-macos-inset-titlebar .app-content > .main-mode-bar,
+html.electron-frameless-win .app-top-bar__center,
+html.electron-macos-inset-titlebar .app-top-bar__center,
+html.electron-frameless-win .app-top-bar__end,
+html.electron-macos-inset-titlebar .app-top-bar__end {
   -webkit-app-region: no-drag;
 }
 html.electron-frameless-win .app-content > .tabs,
-html.electron-frameless-win .app-content > .main-mode-bar {
+html.electron-frameless-win .app-content > .main-mode-bar,
+html.electron-frameless-win .app-content > .app-top-bar {
   margin-top: -20px;
 }
+html.electron-frameless-win .app-content > .app-top-bar {
+  /* 避让右侧 3 × 46px 无边框窗口按钮，避免右上角小组件与最小化/最大化/关闭重叠 */
+  padding-right: 146px;
+}
 html.electron-macos-inset-titlebar .app-content > .tabs,
-html.electron-macos-inset-titlebar .app-content > .main-mode-bar {
+html.electron-macos-inset-titlebar .app-content > .main-mode-bar,
+html.electron-macos-inset-titlebar .app-content > .app-top-bar {
   margin-top: -25px;
+}
+html.electron-macos-inset-titlebar .app-content > .app-top-bar {
+  /* 左侧预留 macOS 交通灯安全区 */
+  padding-left: 76px;
 }
 
 .tab-button {
@@ -10575,9 +10624,22 @@ html[data-theme="dark"] .subscription-usage-ring img { filter: invert(1); }
 @media (max-width: 360px) {
   .tabs > .tab-button { width: auto; min-width: 72px; padding-inline: 12px; }
 }
+@media (max-width: 680px) {
+  .app-top-bar {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    row-gap: 4px;
+  }
+  .app-top-bar__start { display: none; }
+  .app-top-bar__end { width: 100%; justify-content: flex-end; }
+  html.electron-frameless-win .app-content > .app-top-bar { padding-right: 12px; }
+  html.electron-macos-inset-titlebar .app-content > .app-top-bar { padding-left: 12px; }
+}
 /* At narrow widths, keep the switch below native window controls instead of overlapping them. */
 @media (max-width: 480px) {
   html.electron-macos-inset-titlebar .app-content > .main-mode-bar,
-  html.electron-frameless-win .app-content > .main-mode-bar { margin-top: 2px; }
+  html.electron-frameless-win .app-content > .main-mode-bar,
+  html.electron-macos-inset-titlebar .app-content > .app-top-bar,
+  html.electron-frameless-win .app-content > .app-top-bar { margin-top: 2px; }
 }
 .cobrowser-instance-close-row{display:flex;align-items:center;gap:8px;width:100%;min-width:0;height:32px;padding:0 7px 0 10px;border-radius:5px;box-sizing:border-box;color:var(--text-primary);font-size:12px}.cobrowser-instance-close-row>span{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cobrowser-instance-close-row:hover{background:var(--color-bg-muted,rgba(127,127,127,.1))}.cobrowser-instance-close-row__button{display:grid;place-items:center;flex:0 0 24px;width:24px;height:24px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--text-secondary);cursor:pointer}.cobrowser-instance-close-row__button:hover,.cobrowser-instance-close-row__button:focus-visible{background:var(--color-bg-hover,rgba(127,127,127,.18));color:var(--text-primary);outline:none}.cobrowser-port-forward-indicator{margin-right:0}

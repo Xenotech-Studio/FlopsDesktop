@@ -1,5 +1,6 @@
 import React, { useCallback, useState } from "react";
 import DeviceManagementView from "../flops-chat-ui/DeviceManagementView.jsx";
+import { useTopBarWidgets } from "../flops-chat-ui";
 import { fetchDesktopApi } from "../lib/clientCompat.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { formatUserDateTime } from "../utils/userTime.js";
@@ -47,6 +48,7 @@ export default function DeviceManagementPanel({
 }) {
   const [shareModalOpen, setShareModalOpen] = useState(false);
   useEscClaim(shareModalOpen);
+  const topBarWidgets = useTopBarWidgets();
 
   const shareSupported =
     typeof coreApi?.localExecutorShares === "function" &&
@@ -140,6 +142,8 @@ export default function DeviceManagementPanel({
       hideNote={hideNote}
       hideToolbar={hideToolbar}
       onSummaryChange={onSummaryChange}
+      isPerformanceWidgetActive={topBarWidgets?.isPerformanceWidgetEnabled}
+      onTogglePerformanceWidget={topBarWidgets?.togglePerformanceWidget}
       embedded
     />
   );

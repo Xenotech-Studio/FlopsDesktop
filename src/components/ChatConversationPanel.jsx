@@ -49,6 +49,7 @@ import {
   latestTaskJump,
   readCoplannerFocusWatermark,
   writeCoplannerFocusWatermark,
+  useTopBarWidgets,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import ProtectedReplyThread from "./ProtectedReplyThread.jsx";
@@ -2402,6 +2403,7 @@ function ChatConversationPanel({
   /** 目录树展开集合（nodeKey 字符串列表，格式 deviceId\0absPath）：跟 openFiles/activeFile 同级随会话持久化。 */
   const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
+  const topBarWidgets = useTopBarWidgets();
   // 弹窗打开期间主动认领 CoBrowser 原生视图遮挡，避免在浏览器模式下点聊天代码引用时原生 WebContentsView 盖住工作区选择弹窗。
   useBrowserOcclusionClaim(isActive && (cocoderAddOpen || !!cocoderWorkspacePick));
   // 在线执行端列表轮询下沉 cocoder-ui-core（state + 6s poll + 手动重试都在 hook 内）。
@@ -10600,6 +10602,8 @@ function ChatConversationPanel({
             onReorderFiles={reorderCocoderFiles}
             onRemoveRoot={removeCocoderRoot}
             onOpenPortForward={openCocoderPortForward}
+            onPinPerformanceWidget={topBarWidgets?.enablePerformanceWidget}
+            isPerformanceWidgetPinned={topBarWidgets?.isPerformanceWidgetEnabled}
             endControls={(
               <div className="cowriter-doc-close-slot">
                 {cocoderPortIndicator}

@@ -28,6 +28,8 @@ import { refreshModelCatalogue } from "./utils/refreshModelCatalogue.mjs";
 import ChatTab from "./components/ChatTab.jsx";
 import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
+import { TopBarWidgetsProvider, TopBarWidgets } from "./flops-chat-ui";
+import { useEscClaim } from "./lib/escClaimRegistry.js";
 import QuickOpenVoiceHost from "./lib/QuickOpenVoiceHost.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { dispatchInboxHistoryEvent, runInboxStreamLoop } from "./lib/streamInbox.js";
@@ -2945,9 +2947,13 @@ function App() {
     }
   }, [effectiveSelectedModel, conversationId, conversationList, selectedModel, coreApi, setConversationList]);
 
+  const [topBarWidgetPopoverOpen, setTopBarWidgetPopoverOpen] = useState(false);
+  useEscClaim(topBarWidgetPopoverOpen);
+
   return (
     <RemoteMicProvider session={session}>
     <LocalDictationProvider session={session}>
+    <TopBarWidgetsProvider session={session} getAuthHeaders={buildAuthHeaders}>
     <QuickOpenVoiceHost coreApi={coreApi}
       chatActive={Boolean(session) && activeTab === "chat" && !selectedProject && !docsOpen}
       target={conversationId || ""} onOpen={handleQuickOpenNewChat} />
@@ -2998,7 +3004,10 @@ function App() {
         {showMacCaptionDrag ? <div className="window-macos-drag-strip" aria-hidden="true" /> : null}
         <div className={`app-content${session ? "" : " app-content--prelogin"}`}>
           {session ? (
-            selectedProject && activeTab === "chat" ? (
+            <div className="app-top-bar">
+              <div className="app-top-bar__start" aria-hidden="true" />
+              <div className="app-top-bar__center">
+                {selectedProject && activeTab === "chat" ? (
               // 选中项目时：全局顶栏替换为「项目名胶囊 + 关闭叉 | 项目子 tab」
               <div className="tabs tabs--project">
                 <div className="project-nav-chip-wrap" ref={projectChipRef}>
@@ -3159,7 +3168,12 @@ function App() {
                   <SubscriptionUsageRing session={session} getAuthHeaders={buildAuthHeaders} refreshKey={modelContextConfig} />
                 </div>
               </div>
-            )
+            )}
+              </div>
+              <div className="app-top-bar__end">
+                <TopBarWidgets slot="top-right" onPopoverOpenChange={setTopBarWidgetPopoverOpen} />
+              </div>
+            </div>
           ) : null}
 
           {session && error ? <p className="error-message">{error}</p> : null}
@@ -3416,6 +3430,7 @@ function App() {
       {/* 档 B 对话访问授权 / 批量标题解密授权卡：已改真挂起 + 对话流内嵌（在 ChatConversationPanel
           消息流尾部渲染），不再挂 App 顶层全屏弹窗。 */}
     </div>
+    </TopBarWidgetsProvider>
     </LocalDictationProvider>
     </RemoteMicProvider>
   );
