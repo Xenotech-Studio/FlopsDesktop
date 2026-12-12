@@ -11,6 +11,11 @@ if (isCobrowser) {
 }
 // Top-frame capabilities; subframes retain Blink APIs and use isolated key capture.
 const policy = isCobrowser && process.isMainFrame ? ipcRenderer.sendSync('browser:popupScripts') : null;
+// Sync page zoom before <head>/first-paint so Electron's isolated zoom mode never flashes 100% on reload/navigation.
+if (typeof policy?.zoomFactor === 'number' && Number.isFinite(policy.zoomFactor) && policy.zoomFactor > 0
+    && typeof webFrame.setZoomFactor === 'function') {
+  webFrame.setZoomFactor(policy.zoomFactor);
+}
 if (policy?.isolated) void webFrame.executeJavaScriptInIsolatedWorld(1001, [{ code: policy.isolated }]).catch(() => {});
 if (policy?.source) void webFrame.executeJavaScript(policy.source).catch(() => {});
 // BEGIN PAGE NAVIGATION

@@ -2999,6 +2999,7 @@ function syncDeviceMetrics(win) {
   const key = `${m.width}x${m.height}@${m.dpr}z${Math.round(m.zoom * 1000)}`;
   if (win._deviceMetricsKey === key) return;
   win._deviceMetricsKey = key;
+  win._deviceAppliedScale = m.zoom;
   void cdp(win, "Emulation.setDeviceMetricsOverride", {
     width: m.width,
     height: m.height,
@@ -3041,6 +3042,7 @@ async function setDeviceEmulation(win, on) {
       await cdp(win, "Emulation.setEmitTouchEventsForMouse", { enabled: true, configuration: "mobile" }).catch(() => {});
       await cdp(win, "Emulation.setUserAgentOverride", { userAgent: d.ua });
     } else {
+      win._deviceAppliedScale = 1;
       await cdp(win, "Emulation.clearDeviceMetricsOverride");
       await cdp(win, "Emulation.setTouchEmulationEnabled", { enabled: false });
       await cdp(win, "Emulation.setEmitTouchEventsForMouse", { enabled: false, configuration: "desktop" }).catch(() => {});
@@ -5665,6 +5667,8 @@ function browserPagePreferences() {
     additionalArguments: ["--flops-cobrowser", DIALOG_FLAG],
     // 全机共用一个持久化分区：登录一次，这台机器上所有对话的窗口都认。
     partition: BROWSER_PARTITION,
+    // 新建窗口首帧即带用户当前缩放，避免 isolated 模式下首次加载先 100% 再跳回用户缩放。
+    zoomFactor: cobrowserZoom,
   };
 }
 
@@ -6077,7 +6081,15 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     if (!presentingConvForWindow(win.id) && !win._frameStream) sources.push(DEFER_PLAYBACK_JS);
     // Discovery is public; method execution retains its own origin/scope checks.
     const webApi = top && !!originOfUrl(event.senderFrame.url);
-    event.returnValue = { isolated: newDocumentScripts(win).join(";\n"), source: sources.join(";\n"), webApi: webApi ? WEB_API_JS(win._dialogNonce) : "" };
+    const zoomFactor = win._deviceEmulation
+      ? 1
+      : (typeof cobrowserZoom === "number" && Number.isFinite(cobrowserZoom) && cobrowserZoom > 0 ? cobrowserZoom : 1);
+    event.returnValue = {
+      isolated: newDocumentScripts(win).join(";\n"),
+      source: sources.join(";\n"),
+      webApi: webApi ? WEB_API_JS(win._dialogNonce) : "",
+      zoomFactor,
+    };
   });
   try {
     wc.debugger.on("detach", () => {
@@ -6283,15 +6295,13 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     if (!win._memorySignalsReadyObserved) win._memoryInputBeforeSignalReady = true;
     const type = String(input?.type || event?.type || '');
     const key = String(input?.key || '');
-    const expected = win._agentExpectedMouse;
-    const expectedAgentMouse = expected && type === expected.type &&
-      Number.isFinite(input?.x) && Number.isFinite(input?.y) &&
-      Math.abs(Number(input.x) - expected.x) < .5 && Math.abs(Number(input.y) - expected.y) < .5;
-    if (!expectedAgentMouse) win._humanInputEpoch = Number(win._humanInputEpoch || 0) + 1;
+    const expectedAgentMouse = matchesExpectedAgentMouse(win._agentExpectedMouse, type, input);
     // Electron observes top-level keyboard/mouse input even if the isolated
     // binding is unavailable. Treat both human and automated page input as
     // potentially stateful; Agent activity can leave SPA state behind too.
     win._memoryUserInteraction = true;
+    if (expectedAgentMouse) return;
+    win._humanInputEpoch = Number(win._humanInputEpoch || 0) + 1;
     if (!agentJustActed(convs.get(groupKeyOf(win.ownerConversationId)))) win._historySource = 'user';
     // One-shot only: link-click/Enter can publish its immediate destination,
     // but the automatic redirect sequence which follows cannot overwrite it.
@@ -6350,6 +6360,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-start-navigation", (details) => {
     const d = details && typeof details === "object" ? details : {};
     if (d.isMainFrame === false || d.isSameDocument) return;
+    win._lastVisualViewportScale = 1;
+    applyZoom(win);
     resetDocumentMemorySignals(win);
     win._waitNavigating = true;
     externalWaits.abort(win.id);
@@ -9476,10 +9488,13 @@ async function rectForRef(win, ref, { scroll = true } = {}) {
       if (hit && (hit === el || el.contains(hit))) { point = { x, y }; break; }
     }
     return { x: point && point.x, y: point && point.y, hit: !!point, w: r.width, h: r.height,
-      visible: visible && intersects(r), tag: el.tagName.toLowerCase(), label: label, href: href };
+      visible: visible && intersects(r), tag: el.tagName.toLowerCase(), label: label, href: href,
+      vvs: Number(window.visualViewport?.scale) || 1 };
   })()`;
   // 有上限：渲染器没响应时不该无声地拖到 bridge 超时（见 waitForPaintFrame 注释）。
-  return jsInWinBounded(win, js, 5000);
+  const measured = await jsInWinBounded(win, js, 5000);
+  if (Number(measured?.vvs) > 0) win._lastVisualViewportScale = Number(measured.vvs);
+  return measured;
 }
 
 /** agent 点击/输入时只加瞬态高亮；滚动由 rectForRef 的安全 nearest 策略负责。 */
@@ -9833,26 +9848,74 @@ function routePoint(points, metrics, progress) {
 }
 
 async function visualPixelPoint(win) {
-  const viewport = await jsInWinBounded(win, `({ width: innerWidth, height: innerHeight })`);
+  const viewport = await jsInWinBounded(win, `({ width: innerWidth, height: innerHeight, vvs: Number(visualViewport?.scale) || 1 })`);
+  if (Number(viewport?.vvs) > 0) win._lastVisualViewportScale = Number(viewport.vvs);
+  const width = Number(viewport?.width);
+  const height = Number(viewport?.height);
+  const clampPoint = (x, y) => {
+    if (width > 0 && height > 0) {
+      return {
+        x: Math.max(0, Math.min(Math.max(0, width - 1), x)),
+        y: Math.max(0, Math.min(Math.max(0, height - 1), y)),
+      };
+    }
+    return { x, y };
+  };
   const point = win._agentControlVisual?.point;
-  if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) return { x: point.x, y: point.y };
+  if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) return clampPoint(point.x, point.y);
   if (point && Number.isFinite(point.relativeX) && Number.isFinite(point.relativeY) && viewport) {
-    return { x: Number(viewport.width) * point.relativeX, y: Number(viewport.height) * point.relativeY };
+    return clampPoint(width * point.relativeX, height * point.relativeY);
   }
-  return { x: Number(viewport?.width || 1) * .6, y: Number(viewport?.height || 1) * .6 };
+  return clampPoint(Number(viewport?.width || 1) * .6, Number(viewport?.height || 1) * .6);
+}
+
+function agentMouseCoordinateScales(win) {
+  const emulationScale = win?._deviceEmulation && Number(win._deviceAppliedScale) > 0
+    ? Number(win._deviceAppliedScale) : 1;
+  let zoomFactor = 1;
+  try {
+    const zf = Number(win?.view?.webContents?.getZoomFactor?.());
+    if (Number.isFinite(zf) && zf > 0) zoomFactor = zf;
+  } catch (_e) {}
+  const visualViewportScale = Number(win?._lastVisualViewportScale) > 0
+    ? Number(win._lastVisualViewportScale) : 1;
+  return { emulationScale, zoomFactor, visualViewportScale, dipScale: zoomFactor * visualViewportScale };
+}
+
+function matchesExpectedAgentMouse(expected, type, input) {
+  if (!expected || !Number.isFinite(input?.x) || !Number.isFinite(input?.y)) return false;
+  const dx = Math.abs(Number(input.x) - expected.x);
+  const dy = Math.abs(Number(input.y) - expected.y);
+  if (dx > 1.5 || dy > 1.5) return false;
+  if (type === expected.type && !expected.matched) {
+    expected.matched = true;
+    return true;
+  }
+  // Chromium may synthesize companion mouseEnter/mouseLeave at the exact widget
+  // point beside an agent mouseMoved without any human input.
+  if (expected.type === 'mouseMove' && (type === 'mouseEnter' || type === 'mouseLeave')) {
+    return true;
+  }
+  return false;
 }
 
 async function agentMouseEvent(win, params, timeoutMs = 1500) {
   const eventTypes = { mouseMoved: 'mouseMove', mousePressed: 'mouseDown', mouseReleased: 'mouseUp', mouseWheel: 'mouseWheel' };
-  win._agentExpectedMouse = {
-    type: eventTypes[params.type] || params.type,
-    x: Number(params.x),
-    y: Number(params.y),
+  const { emulationScale, dipScale } = agentMouseCoordinateScales(win);
+  const cdpParams = emulationScale !== 1 && Number.isFinite(Number(params.x)) && Number.isFinite(Number(params.y))
+    ? { ...params, x: Number(params.x) * emulationScale, y: Number(params.y) * emulationScale }
+    : params;
+  const expected = {
+    type: eventTypes[cdpParams.type] || cdpParams.type,
+    x: Number(cdpParams.x) * dipScale,
+    y: Number(cdpParams.y) * dipScale,
+    matched: false,
   };
+  win._agentExpectedMouse = expected;
   try {
-    return await cdpBounded(win, 'Input.dispatchMouseEvent', params, timeoutMs);
+    return await cdpBounded(win, 'Input.dispatchMouseEvent', cdpParams, timeoutMs);
   } finally {
-    win._agentExpectedMouse = null;
+    if (win._agentExpectedMouse === expected) win._agentExpectedMouse = null;
   }
 }
 
@@ -10103,7 +10166,8 @@ async function validateViewportPoints(win, points) {
     !p || !Number.isFinite(Number(p.x)) || !Number.isFinite(Number(p.y)))) {
     return { ok: false, error: 'invalid viewport coordinates; input not dispatched', dispatch_status: 'not_dispatched' };
   }
-  const viewport = await jsInWinBounded(win, `({ width: innerWidth, height: innerHeight })`);
+  const viewport = await jsInWinBounded(win, `({ width: innerWidth, height: innerHeight, vvs: Number(visualViewport?.scale) || 1 })`);
+  if (Number(viewport?.vvs) > 0) win._lastVisualViewportScale = Number(viewport.vvs);
   const width = Number(viewport?.width);
   const height = Number(viewport?.height);
   if (!(width > 0 && height > 0)) {
