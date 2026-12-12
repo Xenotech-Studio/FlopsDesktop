@@ -78,6 +78,7 @@
 .reply-recommendations[data-dragging="true"],
 .reply-recommendations[data-dragging="true"] button,
 .conversation-status-capsule-track[data-dragging="true"],
+.conversation-status-capsule-track[data-dragging="true"] .conversation-status-capsule,
 .conversation-status-capsule-track[data-dragging="true"] button {
   cursor: grabbing;
 }

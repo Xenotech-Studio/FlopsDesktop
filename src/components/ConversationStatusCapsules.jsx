@@ -93,28 +93,83 @@ function StatusCapsule({ label, title = label, onClick, working, runtime, subage
   );
 }
 
-export function WorkspaceStatusCapsule({ modes, restoreMode, onRestore }) {
+export function WorkspaceStatusCapsule({ modes = [], restoreMode, onRestore, onSelectMode }) {
   const openModes = WORKSPACE_FLAT_MODES.filter(mode => modes.includes(mode));
   const target = openModes.includes(restoreMode) ? restoreMode : openModes[0];
   if (!target) return null;
 
   const title = `恢复 ${workspaceModes[target].label}`;
   const modeLabels = openModes.map(mode => workspaceModes[mode].label).join("、");
+  const activateRestore = () => onRestore?.(target);
+  const activateMode = mode => (onSelectMode || onRestore)?.(mode);
+
+  const handleContainerClick = event => {
+    if (event.target instanceof Element && event.target.closest("button")) return;
+    activateRestore();
+  };
+
+  const handleRestoreClick = event => {
+    event.stopPropagation();
+    activateRestore();
+  };
+
+  const handleModeClick = (event, mode) => {
+    event.stopPropagation();
+    activateMode(mode);
+  };
+
+  const handleKeyDown = event => {
+    if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    const buttons = Array.from(event.currentTarget.querySelectorAll("button"));
+    const index = buttons.indexOf(event.target);
+    if (index < 0 || buttons.length === 0) return;
+    const nextIndex =
+      event.key === "Home" ? 0
+      : event.key === "End" ? buttons.length - 1
+      : event.key === "ArrowLeft" ? Math.max(0, index - 1)
+      : Math.min(buttons.length - 1, index + 1);
+    event.preventDefault();
+    if (nextIndex !== index) buttons[nextIndex].focus();
+  };
+
   return (
     <div className="conversation-status-capsule-slot">
-      <button
-        type="button"
+      <div
         className="reply-recommendations__option conversation-status-capsule conversation-status-capsule--workspace"
+        role="group"
         title={title}
         aria-label={`${title}。已打开的工作区：${modeLabels}`}
-        onClick={() => onRestore(target)}
+        onClick={handleContainerClick}
+        onKeyDown={handleKeyDown}
       >
-        <ChevronLeft size={14} aria-hidden />
+        <button
+          type="button"
+          className="conversation-status-capsule__restore"
+          title={title}
+          aria-label={title}
+          onClick={handleRestoreClick}
+        >
+          <ChevronLeft size={14} aria-hidden />
+        </button>
         {openModes.map(mode => {
-          const { Icon } = workspaceModes[mode];
-          return <Icon key={mode} className="conversation-status-capsule__mode-icon" size={14} aria-hidden />;
+          const { label, Icon } = workspaceModes[mode];
+          const modeTitle = `打开 ${label}`;
+          return (
+            <button
+              key={mode}
+              type="button"
+              className="conversation-status-capsule__mode-btn"
+              data-status-workspace-mode={mode}
+              title={modeTitle}
+              aria-label={modeTitle}
+              onClick={event => handleModeClick(event, mode)}
+            >
+              <Icon className="conversation-status-capsule__mode-icon" size={14} aria-hidden />
+            </button>
+          );
         })}
-      </button>
+      </div>
     </div>
   );
 }

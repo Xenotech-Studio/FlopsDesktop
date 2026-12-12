@@ -124,6 +124,10 @@
   overflow-clip-margin: var(--status-shadow-room);
 }
 
+.conversation-status-capsule-slot:has(> .conversation-status-capsule--workspace) {
+  max-width: none;
+}
+
 .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule {
   transition-delay: var(--status-entry-delay);
   --reply-entrance-delay: var(--status-entry-delay);
@@ -132,6 +136,10 @@
 @media (prefers-reduced-motion: reduce) {
   .conversation-status-capsules[data-scroll-hidden="false"] .conversation-status-capsule {
     transition-delay: 0ms;
+  }
+
+  .conversation-status-capsule__mode-btn {
+    transition: none;
   }
 }
 
@@ -155,8 +163,55 @@ html[data-theme="dark"] .conversation-status-capsules .conversation-status-capsu
   flex: none;
 }
 
-.conversation-status-capsule--workspace > svg:first-child {
+.conversation-status-capsule__restore,
+.conversation-status-capsule__mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  padding: 5px 2px;
+  margin: -5px -2px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.conversation-status-capsule__restore > svg,
+.conversation-status-capsule__mode-icon {
+  display: block;
+  flex: none;
+}
+
+.conversation-status-capsule__restore {
+  color: inherit;
   translate: -5px;
+}
+
+.conversation-status-capsule__restore:focus-visible {
+  outline: none;
+}
+
+.conversation-status-capsule--workspace:has(> .conversation-status-capsule__restore:focus-visible) {
+  outline: 1px solid currentColor;
+  outline-offset: -2px;
+}
+
+.conversation-status-capsule__mode-btn {
+  color: var(--color-text-subtle);
+  transition: color 120ms ease;
+}
+
+.conversation-status-capsule__mode-btn:hover,
+.conversation-status-capsule__mode-btn:focus-visible {
+  color: var(--reply-option-text);
+}
+
+.conversation-status-capsule__mode-btn:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: -1px;
 }
 
 .conversation-status-capsule__task-icon {
@@ -192,10 +247,6 @@ html[data-theme="dark"] .conversation-status-capsules .conversation-status-capsu
 
 html[data-theme="dark"] .conversation-status-capsule__runtime {
   color: color-mix(in srgb, var(--reply-option-text) 88%, var(--color-text-subtle));
-}
-
-.conversation-status-capsule__mode-icon {
-  color: var(--color-text-subtle);
 }
 
 .conversation-status-capsules > .capsule-scroll-overflow {
