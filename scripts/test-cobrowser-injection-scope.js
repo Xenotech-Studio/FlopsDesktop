@@ -98,11 +98,12 @@ app.whenReady().then(async () => {
   assert.equal(await page.executeJavaScript("document.querySelector('#result').textContent"),'clicked');
   assert.equal(await page.executeJavaScript("!!document.getElementById('__flops_agent_control_visual__')"),true);
   assert.equal(await page.executeJavaScript("getComputedStyle(document.querySelector('#__flops_agent_control_visual__')).pointerEvents"),'none');
-  const cursorVisual=await page.executeJavaScript(`(()=>{const cursor=document.querySelector('#__flops_agent_control_visual__ [data-cursor]');const paths=[...cursor.querySelectorAll('path')].map(p=>p.getAttribute('d'));return{pointerEvents:getComputedStyle(cursor.parentElement).pointerEvents,transform:cursor.style.transform,viewBox:cursor.querySelector('svg').getAttribute('viewBox'),path:paths[0],crease:paths[1],left:parseFloat(cursor.style.left),top:parseFloat(cursor.style.top)}})()`);
+  const cursorVisual=await page.executeJavaScript(`(()=>{const cursor=document.querySelector('#__flops_agent_control_visual__ [data-cursor]');const paths=[...cursor.querySelectorAll('path')];return{pointerEvents:getComputedStyle(cursor.parentElement).pointerEvents,transform:cursor.style.transform,viewBox:cursor.querySelector('svg').getAttribute('viewBox'),pathCount:paths.length,path:paths[0]?.getAttribute('d'),fill:paths[0]?.getAttribute('fill'),stroke:paths[0]?.getAttribute('stroke'),left:parseFloat(cursor.style.left),top:parseFloat(cursor.style.top)}})()`);
   assert.equal(cursorVisual.pointerEvents,'none'); assert.equal(cursorVisual.transform,'translate(-2px, -2px)');
   assert.equal(cursorVisual.viewBox,'0 0 25 25');
-  assert.equal(cursorVisual.path,'M2 2L23 10.5L13.5 13.5L10.5 23Z','symmetric geometric paper-plane path replaces the asymmetric arrow');
-  assert.equal(cursorVisual.crease,'M3 3L13.5 13.5','center fold line bisects the two symmetric triangular wings');
+  assert.equal(cursorVisual.pathCount,1,'solid single-path rounded pointer has no internal crease or divider line');
+  assert.equal(cursorVisual.path,'M3.31 2.13 L19.7 9.03 Q23.2 10.5 19.73 12.04 L17.69 12.94 Q14.4 14.4 12.94 17.69 L12.04 19.73 Q10.5 23.2 9.03 19.7 L2.13 3.31 Q1.28 1.28 3.31 2.13Z','symmetric rounded quadrilateral pointer with apex anchored at (2,2)');
+  assert.equal(cursorVisual.fill,'#4f8cff'); assert.equal(cursorVisual.stroke,'#ffffff');
   assert.equal(await page.executeJavaScript("document.querySelector('#__flops_agent_control_visual__ [data-border]').style.borderRadius"),'0px 0px 24px 18px',
     'control border follows the native viewport: square top corners and real bottom radii');
   const visualShot=await page.debugger.sendCommand('Page.captureScreenshot',{format:'png',fromSurface:false});
@@ -202,7 +203,7 @@ app.whenReady().then(async () => {
   assert.equal(await page.executeJavaScript("document.querySelector('#scaled').dataset.hit"),'yes');
   const scaledHotspot=await page.executeJavaScript(`(()=>{const cursor=document.querySelector('#__flops_agent_control_visual__ [data-cursor]'),x=parseFloat(cursor.style.left),y=parseFloat(cursor.style.top),hit=document.elementFromPoint(x,y);return{cursorX:x,cursorY:y,hit:hit?.id||hit?.tagName||''}})()`);
   assert.equal(scaledHotspot.hit,'scaled',
-    `paper-plane nose stays on the trusted hit point for a CSS-scaled target: ${JSON.stringify(scaledHotspot)}`);
+    `rounded pointer nose stays on the trusted hit point for a CSS-scaled target: ${JSON.stringify(scaledHotspot)}`);
   const moving=await query('#moving'); assert.equal((await cmd('click',{ref:moving},agent)).ok,true);
   assert.equal(await page.executeJavaScript("document.querySelector('#moving').dataset.hit"),'yes');
   const text=await query('#text');
