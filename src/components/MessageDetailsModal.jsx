@@ -5,6 +5,7 @@ import { useEscClaim } from '../lib/escClaimRegistry.js';
 import { backdropDismiss } from '../utils/backdropDismiss.js';
 import { formatUserDateTime } from '../utils/userTime.js';
 import { readReplyRecommendationHistory } from '../lib/replyRecommendationHistory.js';
+import { isProgrammaticLlmCall, programmaticLlmCallLabel } from '../flops-chat-ui/refAutoOpenPackages.js';
 import './MessageDetailsModal.css';
 
 /** 消息文本：assistant 用 content 字符串；user content 可能是多模态数组（取 text 部分 + 标注图片数）。 */
@@ -30,6 +31,7 @@ const fmtInt = (n) => isTokenCount(n) ? n.toLocaleString('en-US') : '未知';
 
 /** Per-call exact input/cache counts are authoritative; legacy rounded rates are not. */
 function cacheHitPct(call) {
+  if (isProgrammaticLlmCall(call)) return '—';
   if (!isTokenCount(call.cached_tokens) || !isTokenCount(call.prompt_tokens) || call.prompt_tokens <= 0) return '未知';
   const percent = (call.cached_tokens / call.prompt_tokens) * 100;
   if (!Number.isFinite(percent)) return '未知';
@@ -60,14 +62,18 @@ export function CallCard({ call, index, total, reasoningSeconds, title, summary 
       <p className="message-details-empty">{summary}</p>
     </div>
   );
-  const hasRequestParams = call.api_base || call.temperature != null || call.max_tokens != null || call.thinking || call.tools_count != null || call.extra_headers != null;
+  const programmatic = isProgrammaticLlmCall(call);
+  const fmtMetric = (n) => (programmatic ? '—' : fmtInt(n));
+  const hasRequestParams = !programmatic && (call.api_base || call.temperature != null || call.max_tokens != null || call.thinking || call.tools_count != null || call.extra_headers != null);
   return (
     <div className="message-details-call">
       <div className="message-details-call-head">
         <span className="message-details-call-title">
-          {title || call.usage_scope || (total > 1 ? `第 ${call.step ?? index + 1} 次调用` : 'LLM 调用')}
+          {title || call.usage_scope || (programmatic
+            ? (total > 1 ? `第 ${call.step ?? index + 1} 步 · ${programmaticLlmCallLabel(call)}` : programmaticLlmCallLabel(call))
+            : (total > 1 ? `第 ${call.step ?? index + 1} 次调用` : 'LLM 调用'))}
         </span>
-        {call.model ? <span className="message-details-model">{call.model}</span> : null}
+        {!programmatic && call.model ? <span className="message-details-model">{call.model}</span> : null}
       </div>
       <dl className="message-details-kv">
         {summary ? <div><dt>结果</dt><dd>{summary}</dd></div> : null}
@@ -75,20 +81,20 @@ export function CallCard({ call, index, total, reasoningSeconds, title, summary 
           <div><dt>费用</dt><dd>{formatReportedCost(call)}</dd></div>
           {[['x_search_calls','搜索调用'],['x_posts_fetched','帖子'],['x_users_fetched','用户资料']].map(([key,label]) => <div key={key}><dt>{label}</dt><dd>{fmtInt(call[key])}</dd></div>)}
         </>}
-        <div><dt>输入 tokens</dt><dd>{fmtInt(call.prompt_tokens)}</dd></div>
-        <div><dt>输出 tokens</dt><dd>{fmtInt(call.completion_tokens)}</dd></div>
-        <div><dt>合计 tokens</dt><dd>{fmtInt(call.total_tokens)}</dd></div>
-        <div><dt>缓存命中 tokens</dt><dd>{fmtInt(call.cached_tokens)}</dd></div>
-        <div><dt>cache 命中率</dt><dd>{cacheHitPct(call)}</dd></div>
-        <div><dt>缓存写入 tokens</dt><dd>{fmtInt(call.cache_creation_input_tokens)}</dd></div>
-        {call.finish_reason ? (
+        <div><dt>输入 tokens</dt><dd>{fmtMetric(call.prompt_tokens)}</dd></div>
+        <div><dt>输出 tokens</dt><dd>{fmtMetric(call.completion_tokens)}</dd></div>
+        <div><dt>合计 tokens</dt><dd>{fmtMetric(call.total_tokens)}</dd></div>
+        <div><dt>缓存命中 tokens</dt><dd>{fmtMetric(call.cached_tokens)}</dd></div>
+        <div><dt>cache 命中率</dt><dd>{programmatic ? '—' : cacheHitPct(call)}</dd></div>
+        <div><dt>缓存写入 tokens</dt><dd>{fmtMetric(call.cache_creation_input_tokens)}</dd></div>
+        {!programmatic && call.finish_reason ? (
           <div><dt>结束原因</dt><dd className="message-details-mono">{call.finish_reason}</dd></div>
         ) : null}
-        {typeof call.time_to_first_token_ms === 'number' ? (
+        {!programmatic && typeof call.time_to_first_token_ms === 'number' ? (
           <div><dt>首 token 延迟</dt><dd>{call.time_to_first_token_ms} ms</dd></div>
         ) : null}
-        {title && typeof call.duration_ms === 'number' ? (
-          <div><dt>调用耗时</dt><dd>{call.duration_ms} ms</dd></div>
+        {(title || programmatic) && typeof call.duration_ms === 'number' ? (
+          <div><dt>{programmatic ? '执行耗时' : '调用耗时'}</dt><dd>{call.duration_ms} ms</dd></div>
         ) : null}
         {(() => {
           const thinkMs = typeof call.thinking_time_ms === 'number' ? call.thinking_time_ms
@@ -238,7 +244,8 @@ export default function MessageDetailsModal({ open, onClose, message, conversati
   const reasoning = callBlocks(message).length ? details.reasoning : single ? '' : message.reasoning_content;
   const reasoningSeconds = callBlocks(message).length ? details.seconds : single ? null : message.reasoning_seconds;
   const calls = callBlocks(message).length ? details.calls : single ? [] : (message.llmCalls || []);
-  const agg = !single && calls.length > 1 ? aggregate(calls) : null;
+  const llmOnlyCalls = calls.filter((c) => !isProgrammaticLlmCall(c));
+  const agg = !single && llmOnlyCalls.length > 1 ? aggregate(llmOnlyCalls) : null;
   const meta = message.metadata && typeof message.metadata === 'object' ? message.metadata : null;
   const history = !single && recommendation?.conversationId === conversationId && recommendation?.runId === runId
     ? recommendation : null;

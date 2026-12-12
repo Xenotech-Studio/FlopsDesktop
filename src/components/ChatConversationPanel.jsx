@@ -50,6 +50,9 @@ import {
   readCoplannerFocusWatermark,
   writeCoplannerFocusWatermark,
   useTopBarWidgets,
+  ComposerAutoOpenPackagesHint,
+  resolvePendingAutoOpenPackages,
+  applyToolPackageNavResultToOpened,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import ProtectedReplyThread from "./ProtectedReplyThread.jsx";
@@ -1487,15 +1490,44 @@ function ChatConversationPanel({
       const { isEmpty } = snap;
       const hasPendingRefs = snap.pendingRefCount > 0;
       const hasSkill = Boolean(snap.skillSlug);
+      const nextRefKeys = Array.isArray(snap.refKeys) ? snap.refKeys : [];
       setComposerStatus(previous =>
         previous.isEmpty === isEmpty && previous.hasPendingRefs === hasPendingRefs && previous.hasSkill === hasSkill
           ? previous
           : { isEmpty, hasPendingRefs, hasSkill });
+      setComposerRefState(previous => {
+        const sameKeys =
+          previous.refKeys.length === nextRefKeys.length &&
+          previous.refKeys.every((k, idx) => k === nextRefKeys[idx]);
+        if (sameKeys && previous.pendingRefCount === (snap.pendingRefCount || 0)) return previous;
+        return { refKeys: nextRefKeys, pendingRefCount: snap.pendingRefCount || 0 };
+      });
     },
     [resolveOrdinaryRecommendationMatch, scheduleComposerDraft],
   );
 
   const refDataByKeyRef = useRef(new Map());
+  const [composerRefState, setComposerRefState] = useState({ refKeys: [], pendingRefCount: 0 });
+  const [openedToolPackages, setOpenedToolPackages] = useState([]);
+  const [skillOverlayPackages, setSkillOverlayPackages] = useState([]);
+  const syncOpenedToolPackagesFromConv = useCallback((conv) => {
+    setOpenedToolPackages(Array.isArray(conv?.opened_tool_packages) ? conv.opened_tool_packages : []);
+    setSkillOverlayPackages(Array.isArray(conv?.skill_tool_package_overlay) ? conv.skill_tool_package_overlay : []);
+  }, []);
+  const syncOpenedToolPackagesFromToolResult = useCallback((toolName, result) => {
+    setOpenedToolPackages((prev) => applyToolPackageNavResultToOpened(prev, toolName, result));
+  }, []);
+  const pendingAutoOpenPackages = useMemo(() => {
+    const keys = composerRefState.refKeys;
+    if (!keys.length) return [];
+    const refs = keys
+      .map((k) => refDataByKeyRef.current.get(k))
+      .filter((r) => r && typeof r === "object");
+    return resolvePendingAutoOpenPackages(refs, {
+      openedPackages: openedToolPackages,
+      overlayPackages: skillOverlayPackages,
+    });
+  }, [composerRefState, openedToolPackages, skillOverlayPackages]);
   const editComposerBridgeRef = useRef(null);
   const onEditComposerBridgeReady = useCallback((bridge) => {
     editComposerBridgeRef.current = bridge;
@@ -5661,6 +5693,7 @@ function ChatConversationPanel({
         }
         applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
         setConversationAttachments(Array.isArray(conv.attachments) ? conv.attachments : []);
+        syncOpenedToolPackagesFromConv(conv);
         setConversationMentionedDevices(Array.isArray(conv.mentioned_devices) ? conv.mentioned_devices : []);
         setConversationDefaultDeviceId(readConvDefaultDeviceId(conv));
         setConversationExecutorDeviceNames(readConvExecutorDeviceNames(conv));
@@ -7041,6 +7074,9 @@ function ChatConversationPanel({
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
     setComposerStatus(EMPTY_COMPOSER_STATUS);
+    setComposerRefState({ refKeys: [], pendingRefCount: 0 });
+    setOpenedToolPackages([]);
+    setSkillOverlayPackages([]);
     setConversationDeleted(false);
     setV2ResumeRunId(null);
     setActiveRunContinuesTurn(null);
@@ -7141,6 +7177,7 @@ function ChatConversationPanel({
             captureConversationBoundProject(conv);
             applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
             setConversationAttachments(Array.isArray(conv?.attachments) ? conv.attachments : []);
+            syncOpenedToolPackagesFromConv(conv);
             setConversationMentionedDevices(Array.isArray(conv?.mentioned_devices) ? conv.mentioned_devices : []);
             setConversationDefaultDeviceId(readConvDefaultDeviceId(conv));
             setConversationExecutorDeviceNames(readConvExecutorDeviceNames(conv));
@@ -7422,6 +7459,7 @@ function ChatConversationPanel({
         onCompactionActivity,
         contextUsageRunId: v2ResumeRunId,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
+        onToolPackageResult: syncOpenedToolPackagesFromToolResult,
         onHistoryRevision: (event) => resumeStreamCbRef.current.hydrate({
           truncateForActiveV2: event.before_output === true || !isInboxResume,
           replayRunId: event.before_output === true ? v2ResumeRunId : null,
@@ -8241,6 +8279,7 @@ function ChatConversationPanel({
         onContextUsageEnd: contextUsage.finish,
         onCompactionActivity,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
+        onToolPackageResult: syncOpenedToolPackagesFromToolResult,
         onHistoryRevision: (event) => hydrateFromServerConversation({
           truncateForActiveV2: true,
           replayRunId: event.before_output === true ? currentStreamSessionRef.current?.getRunId() : null,
@@ -8530,6 +8569,7 @@ function ChatConversationPanel({
         onContextUsageEnd: contextUsage.finish,
         onCompactionActivity,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
+        onToolPackageResult: syncOpenedToolPackagesFromToolResult,
         onHistoryRevision: (event) => hydrateFromServerConversation({
           truncateForActiveV2: true,
           replayRunId: event.before_output === true ? currentStreamSessionRef.current?.getRunId() : null,
@@ -8669,6 +8709,7 @@ function ChatConversationPanel({
         onContextUsageEnd: contextUsage.finish,
         onCompactionActivity,
         onResumedToolResult: completeSuspendedBlockByToolCallId,
+        onToolPackageResult: syncOpenedToolPackagesFromToolResult,
         onHistoryRevision: (event) => hydrateFromServerConversation({
           truncateForActiveV2: true,
           replayRunId: event.before_output === true ? currentStreamSessionRef.current?.getRunId() : null,
@@ -10199,6 +10240,10 @@ function ChatConversationPanel({
             active={isActive}
             className="attachment-row-empty"
           />
+          <ComposerAutoOpenPackagesHint
+            packages={pendingAutoOpenPackages}
+            className="composer-auto-open-hint--empty"
+          />
           <div className="composer-empty-row">
             <DesktopChatComposerPill
               composerRef={composerRef}
@@ -11067,6 +11112,7 @@ function ChatConversationPanel({
                   generating={recommendationsGenerating}
                   onSelect={option => applyReplyRecommendation(option, true)}
                 />
+                <ComposerAutoOpenPackagesHint packages={pendingAutoOpenPackages} />
                 <DesktopChatComposerPill
                   composerRef={composerRef}
                   recommendationPreview={Boolean(selectedOption)}

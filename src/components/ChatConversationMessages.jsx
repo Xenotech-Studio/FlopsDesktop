@@ -301,7 +301,12 @@ function ChatConversationMessagesInner({
         if (isToolPackageNav(block.tool_name)) {
           return (
             <div key={`${keyPrefix}-tool-nav-${blockIdx}`} className="tool-package-nav-line" onContextMenu={onBlockContextMenu}>
-              <ToolPackageNavLineContent name={block.tool_name} args={block.arguments} />
+              <ToolPackageNavLineContent
+                name={block.tool_name}
+                args={block.arguments}
+                result={block.result}
+                status={block.status}
+              />
             </div>
           );
         }

@@ -70,6 +70,8 @@ export function createAssistantChatStreamSession({
    *  持久化 messages 里「那条挂起/提交中的工具卡」按 tool_call_id 精确置 completed（挂起工具卡在 messages
    *  里、不在本 session 的 localAssistantBlocks，故必须回调上层 patch）。 */
   onResumedToolResult,
+  /** open_tool_packages / close_tool_packages 的 tool_result 到达时同步会话已开工具包镜像 */
+  onToolPackageResult,
   /** SSE cowriter_layout：服务端 FlowDoc 工具已更新会话 CoWriter 布局（不入消息表） */
   onCowriterLayout,
   /** P2 SSE user_injection：用户「立刻穿插」消息流式推来，内联进当前工作块；回调让上层撤掉乐观钉 */
@@ -786,6 +788,9 @@ export function createAssistantChatStreamSession({
         }
       } else {
         upsertToolBlock(eventPayload.tool_name, { status: "completed", result: eventPayload.result });
+      }
+      if (eventPayload.tool_name === "open_tool_packages" || eventPayload.tool_name === "close_tool_packages") {
+        onToolPackageResult?.(eventPayload.tool_name, eventPayload.result);
       }
       dispatchCowriterAnchorSubdocsRefreshForToolResult(eventPayload.tool_name, eventPayload.result);
       // Agent 跑了 git 写操作（commit/push/checkout…）→ 刷新开着的对应 Git Graph 面板；
