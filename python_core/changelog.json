@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.2.65",
+    "date": "2026-12-12",
+    "changes": [
+      "本机性能采样（local_performance_read_window）新增跨平台有效挂载磁盘卷指标（disks / disks_sampled_utc_ms）：基于 Linux /proc/self/mountinfo、macOS dontbrowse/local 与内部命名空间过滤（排除 APFS 辅助卷、Recovery 与 CoreSimulator 镜像）及 Windows 本地固定/就绪可移动驱动器，按设备身份去重、独立后台线程加超时冷却防挂起，异常不可得如实上报 null。",
+      "修复内建浏览器显式窗口 Agent 视觉与 run_id 绑定及真实清空确认。"
+    ]
+  },
+  {
     "version": "0.2.64",
     "date": "2026-12-12",
     "changes": [
