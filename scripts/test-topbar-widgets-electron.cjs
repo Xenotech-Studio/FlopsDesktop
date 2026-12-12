@@ -69,17 +69,20 @@ window.fetch = async (url, options = {}) => {
           { id: "gpu-1", name: "NVIDIA H20", util_percent: 38, used_bytes: 24 * 1073741824, total_bytes: 96 * 1073741824 },
         ]
       : [];
+    const offsetsMs = body.device_id === "dev-gpu"
+      ? [-600000, -300000, -120000, -60000, -30000, 0]
+      : [-6000, -3000, 0];
     const samples = mode === "offline"
       ? []
-      : [0, 3000, 6000].map((dt, idx) => ({
+      : offsetsMs.map((offset, idx) => ({
           cursor: idx + 1,
           seq: idx + 1,
-          sampled_utc_ms: now - 6000 + dt,
-          cpu_percent: body.device_id === "dev-gpu" ? 55 + idx * 3 : 24 + idx * 4,
+          sampled_utc_ms: now + offset,
+          cpu_percent: body.device_id === "dev-gpu" ? 45 + idx * 3 : 24 + idx * 4,
           cpu_info: { name: body.device_id === "dev-gpu" ? "AMD EPYC 9654" : "Apple M3 Max", physical_cores: 14, logical_processors: 14 },
           memory_total_bytes: 36 * 1073741824,
-          memory_available_bytes: (18 - idx) * 1073741824,
-          gpu_sampled_utc_ms: now,
+          memory_available_bytes: (18 - Math.min(idx, 5)) * 1073741824,
+          gpu_sampled_utc_ms: now + offset,
           gpus,
         }));
     const rec = {
@@ -287,6 +290,8 @@ function probe(htmlFile, outDir) {
       }
       await run('document.documentElement.dataset.theme = "light";');
 
+      // Verify CoCoder defaults to 5-minute display window while requesting 10-minute server retention baseline (600s)
+      assert.match(await run('document.querySelector(\'[aria-label^="显示窗口"]\').textContent'), /5 分钟/);
       // Click REAL "挂为小组件" quick-entry inside CocoderPerformanceView -> spawns a SECOND independent server session for dev-gpu
       await run('document.querySelector(".cocoder-performance__pin-widget").click()');
       await wait('document.querySelectorAll(".topbar-perf-pill").length === 2');
@@ -296,20 +301,20 @@ function probe(htmlFile, outDir) {
       assert.equal(gpuSessionsBefore.length, 2, "CoCoder and widget must hold 2 independent server sessions for the same device");
       assert.notEqual(gpuSessionsBefore[0].sid, gpuSessionsBefore[1].sid);
 
-      // Adjust CoCoder's own interval (10s) & window retention (1m=60s) -> must NOT mutate widget's session
+      // Adjust CoCoder's own interval (10s) & window (30m -> expands CoCoder server retention to 1800s) -> must NOT mutate widget's session
       await run('document.querySelector(\'[aria-label^="采样间隔"]\').click()');
       await wait('!!document.querySelector(\'[aria-label="选择采样间隔"]\')');
       await run('[...document.querySelectorAll(\'[aria-label="选择采样间隔"] [role="menuitemradio"]\')].find(x => x.textContent.trim() === "10 秒").click()');
       await wait('document.querySelector(\'[aria-label^="采样间隔"]\').textContent.includes("10 秒")');
       await run('document.querySelector(\'[aria-label^="显示窗口"]\').click()');
       await wait('!!document.querySelector(\'[aria-label="选择显示窗口"]\')');
-      await run('[...document.querySelectorAll(\'[aria-label="选择显示窗口"] [role="menuitemradio"]\')].find(x => x.textContent.trim() === "1 分钟").click()');
-      await wait('document.querySelector(\'[aria-label^="显示窗口"]\').textContent.includes("1 分钟")');
+      await run('[...document.querySelectorAll(\'[aria-label="选择显示窗口"] [role="menuitemradio"]\')].find(x => x.textContent.trim() === "30 分钟").click()');
+      await wait('document.querySelector(\'[aria-label^="显示窗口"]\').textContent.includes("30 分钟")');
 
       const gpuSessionsMid = await run('[...window.__sessions.values()].filter(s => s.device_id === "dev-gpu").map(s => ({ sid: s.session_id, interval_s: s.interval_s, retention_s: s.retention_s }))');
       assert.deepEqual(
         gpuSessionsMid.map((s) => [s.interval_s, s.retention_s]).sort(),
-        [[10, 60], [5, 600]].sort(),
+        [[10, 1800], [5, 600]].sort(),
         "Changing CoCoder interval/retention must not change widget's independent session",
       );
 
@@ -346,15 +351,20 @@ function probe(htmlFile, outDir) {
         assert(Math.abs((p.top + p.bottom) / 2 - (winLayout.tabs.top + winLayout.tabs.bottom) / 2) <= 4, "Widget must align vertically with top tab bar");
       }
 
-      // 4. Open popover for GPU Server, verify independent PATCH interval_s & retention_s, no CoCoder jump links
+      // 4. Open popover for GPU Server, verify fixed 1-minute chart window (only 3 latest points out of 10-min history), independent PATCH interval_s, no CoCoder jump links
       await run('document.querySelectorAll(".topbar-perf-pill")[1].click()');
       await wait('!!document.querySelector(".topbar-perf-popover")');
       const popText = await run('document.querySelector(".topbar-perf-popover").textContent');
       assert.match(popText, /NVIDIA H20/);
       assert.match(popText, /GPU \(2\)/);
+      assert.match(popText, /最近 1 分钟/);
+      assert.equal(await run('document.querySelector(\'[aria-label="小组件保留窗口"]\')'), null, "Widget popover display window is fixed at 1 minute");
+      assert.equal(await run('document.querySelector(".topbar-perf-widget__spark").getAttribute("data-window-ms")'), "60000");
+      const gpuSparkPoints = await run('document.querySelector(".topbar-perf-widget__spark polyline").getAttribute("points").trim().split(/\\s+/).map(p => Number(p.split(",")[0]))');
+      assert.deepEqual(gpuSparkPoints, [2, 100, 198], "Widget sparkline must plot only the last 1 minute (-60s, -30s, 0s) even when 10-min history exists");
       assert.equal(popText.includes("打开 Cocoder") || popText.includes("跳转"), false);
 
-      // Update widget's own interval_s & retention_s via PATCH
+      // Update widget's own interval_s via PATCH (server retention stays 600s, never hard-capped to 60s)
       await run(`(() => {
         const sel = document.querySelector('[aria-label="小组件采样间隔"]');
         const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
@@ -362,13 +372,7 @@ function probe(htmlFile, outDir) {
         sel.dispatchEvent(new Event("change", { bubbles: true }));
       })()`);
       await wait('window.__perfLog.some(e => e.method === "PATCH" && e.body?.interval_s === 15)');
-      await run(`(() => {
-        const sel = document.querySelector('[aria-label="小组件保留窗口"]');
-        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
-        setter.call(sel, "180");
-        sel.dispatchEvent(new Event("change", { bubbles: true }));
-      })()`);
-      await wait('window.__perfLog.some(e => e.method === "PATCH" && e.body?.retention_s === 180)');
+      assert.equal(await run('[...window.__sessions.values()].find(s => s.device_id === "dev-gpu").retention_s'), 600);
 
       // Light & Dark screenshots (macOS hides win-caption-row)
       await run('document.documentElement.dataset.theme = "light"; document.documentElement.className = "electron-macos-inset-titlebar"; document.querySelector("[data-testid=win-caption]").style.display = "none";');
@@ -393,7 +397,15 @@ function probe(htmlFile, outDir) {
       await wait('document.querySelectorAll(".topbar-perf-pill").length === 1');
       await wait('window.__perfLog.some(e => e.method === "DELETE")');
 
-      // 7. Offline & unsupported devices show honest states (DeviceManagementView sorts online before offline: [0]=Mac, [1]=GPU, [2]=Legacy Core, [3]=Offline Box)
+      // 7. Short history (< 1 min) on Mac Studio shows honest hint & right-aligned points; offline/unsupported show honest states
+      await run('document.querySelectorAll(".topbar-perf-pill")[0].click()');
+      await wait('!!document.querySelector(".topbar-perf-popover")');
+      assert.match(await run('document.querySelector(".topbar-perf-popover").textContent'), /已采集不足 1 分钟/);
+      const macSparkX = await run('document.querySelector(".topbar-perf-widget__spark polyline").getAttribute("points").trim().split(/\\s+/).map(p => Number(p.split(",")[0]))');
+      assert(macSparkX[0] > 170 && macSparkX[macSparkX.length - 1] === 198, "6s history must plot on the right edge of 1-minute axis without fabricating data");
+      await run('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))');
+      await wait('document.querySelector(".topbar-perf-popover") === null');
+
       await run('document.querySelectorAll(".tabs .tab-button")[1].click()');
       await wait('document.querySelectorAll(".device-fold-widget-trigger").length === 4');
       await run('document.querySelectorAll(".device-fold-widget-trigger")[2].click()'); // Legacy Core (409)
@@ -401,6 +413,9 @@ function probe(htmlFile, outDir) {
       await wait('document.querySelectorAll(".topbar-perf-pill").length === 3');
       await wait('document.querySelectorAll(".topbar-perf-pill")[1].textContent.includes("异常")');
       await wait('document.querySelectorAll(".topbar-perf-pill")[2].textContent.includes("离线")');
+      await run('document.querySelectorAll(".topbar-perf-pill")[2].click()');
+      await wait('!!document.querySelector(".topbar-perf-popover")');
+      assert.match(await run('document.querySelector(".topbar-perf-popover").textContent'), /暂无数据/);
 
       console.log("PASS top-bar widgets Electron E2E; screenshots:", outDir);
       app.exit(0);
