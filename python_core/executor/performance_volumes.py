@@ -63,7 +63,7 @@ _LINUX_IGNORED_DEV_PREFIXES = (
     "/dev/loop", "/dev/ram", "/dev/zram", "/dev/sr", "/dev/fd",
 )
 
-# macOS local filesystem types (when not marked nobrowse).
+# macOS local filesystem types (when browsable and local).
 _DARWIN_LOCAL_FS_TYPES = frozenset({
     "apfs", "hfs", "hfs+", "hfsplus", "exfat", "msdos", "ntfs", "lifs", "ufs", "zfs",
 })
@@ -72,6 +72,22 @@ _DARWIN_EXCLUDED_FS_TYPES = frozenset({
     "smbfs", "afpfs", "nfs", "webdav", "autofs", "devfs", "nullfs", "fdesc",
     "volfs", "mtmfs", "cd9660", "udf", "osxfuse", "macfuse",
 })
+
+# Apple internal APFS helper, Cryptex, Recovery, Time Machine, and Simulator
+# runtime image mount namespaces (never user data disks; "/" represents the
+# system APFS container).
+_DARWIN_INTERNAL_MOUNT_PREFIXES = (
+    "/System/Volumes",
+    "/System/Cryptexes",
+    "/Library/Developer/CoreSimulator",
+    "/Volumes/Recovery",
+    "/Volumes/.timemachine",
+    "/private/preboot",
+    "/private/var/vm",
+    "/dev",
+    "/net",
+    "/home",
+)
 
 # Win32 GetDriveTypeW constants.
 _DRIVE_REMOVABLE = 2
@@ -280,10 +296,22 @@ def _filter_darwin_partitions(
         is_root = mountpoint == "/"
 
         if not is_root:
-            # macOS marks all internal APFS helper volumes (VM, Preboot, Update,
-            # Data, Recovery, Cryptexes, Time Machine snapshots) with nobrowse.
-            if "nobrowse" in opts:
+            # macOS kernel sets MNT_DONTBROWSE on internal APFS helpers (Preboot,
+            # Update, VM, Hardware, iSCPreboot, xarts, Data), Recovery, Cryptex,
+            # Time Machine, and Simulator volumes. Note: psutil emits "dontbrowse"
+            # (whereas mount(8) prints "nobrowse"), so check both.
+            if "dontbrowse" in opts or "nobrowse" in opts:
                 continue
+            # Require MNT_LOCAL when mount options are present to exclude remote
+            # or virtual non-local mounts regardless of filesystem name.
+            if opts and "local" not in opts:
+                continue
+            if _is_under_prefix(mountpoint, _DARWIN_INTERNAL_MOUNT_PREFIXES):
+                continue
+            if mountpoint.startswith("/Volumes/"):
+                vol_seg = mountpoint[len("/Volumes/"):].split("/", 1)[0]
+                if vol_seg.startswith(".") or vol_seg.startswith("com.apple.TimeMachine"):
+                    continue
             if fs_type in _DARWIN_EXCLUDED_FS_TYPES or fs_type.startswith("fuse"):
                 continue
             if fs_type and fs_type not in _DARWIN_LOCAL_FS_TYPES:

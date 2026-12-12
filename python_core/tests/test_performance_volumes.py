@@ -83,35 +83,60 @@ def test_linux_container_overlay_root_kept_without_leaking_host_file_binds():
     ]
 
 
-def test_darwin_filter_excludes_nobrowse_apfs_helpers_and_network_shares():
+def test_darwin_filter_excludes_dontbrowse_apfs_helpers_simulators_recovery_and_network_shares():
+    # Match real psutil.disk_partitions() opts on macOS: psutil emits "dontbrowse"
+    # (NOT "nobrowse") for MNT_DONTBROWSE, and "local" for MNT_LOCAL.
     parts = [
         _Part("/dev/disk3s1s1", "/", "apfs", "ro,local,rootfs,dovolfs,journaled,multilabel"),
-        _Part("/dev/disk3s5", "/System/Volumes/Data", "apfs", "rw,local,dovolfs,dontbrowse,nobrowse"),
-        _Part("/dev/disk3s6", "/System/Volumes/VM", "apfs", "rw,local,nobrowse"),
-        _Part("/dev/disk3s2", "/System/Volumes/Preboot", "apfs", "rw,local,nobrowse"),
-        _Part("/dev/disk3s4", "/System/Volumes/Update", "apfs", "rw,local,nobrowse"),
-        _Part("devfs", "/dev", "devfs", "rw,local,nobrowse"),
+        _Part("/dev/disk3s5", "/System/Volumes/Data", "apfs", "rw,local,dovolfs,dontbrowse,journaled"),
+        _Part("/dev/disk3s6", "/System/Volumes/VM", "apfs", "rw,local,dontbrowse,noexec,nosuid"),
+        _Part("/dev/disk3s2", "/System/Volumes/Preboot", "apfs", "rw,local,dontbrowse,journaled"),
+        _Part("/dev/disk3s4", "/System/Volumes/Update", "apfs", "rw,local,dontbrowse,journaled"),
+        _Part("/dev/disk1s2", "/System/Volumes/xarts", "apfs", "rw,local,dontbrowse"),
+        _Part("/dev/disk1s1", "/System/Volumes/iSCPreboot", "apfs", "rw,local,dontbrowse"),
+        _Part("/dev/disk1s3", "/System/Volumes/Hardware", "apfs", "rw,local,dontbrowse"),
+        _Part("/dev/disk3s3", "/Volumes/Recovery", "apfs", "rw,local,dontbrowse"),
+        # Simulator runtime disk images (even if dontbrowse were absent)
+        _Part("/dev/disk8s1", "/Library/Developer/CoreSimulator/Volumes/iOS_22A3351", "apfs", "ro,local,nodev,nosuid"),
+        _Part("/dev/disk9s1", "/Library/Developer/CoreSimulator/Cryptex/images/bundle/SimRuntime", "apfs", "ro,local,dontbrowse"),
+        _Part("/dev/disk10s1", "/System/Cryptexes/OS", "apfs", "ro,local,dontbrowse"),
+        _Part("/dev/disk11s1", "/Volumes/.timemachine/2026-12-12", "apfs", "ro,local,dontbrowse"),
+        _Part("devfs", "/dev", "devfs", "rw,local,dontbrowse"),
+        # Network / remote mounts (no "local" flag + excluded fstype)
         _Part("//nas/share", "/Volumes/NAS", "smbfs", "rw,nodev,nosuid"),
         _Part("10.0.0.1:/export", "/Volumes/RemoteNFS", "nfs", "rw"),
-        _Part("/dev/disk5s1", "/Volumes/WorkSSD", "apfs", "rw,local,nodev,nosuid"),
+        _Part("cloud:bucket", "/Volumes/CloudMount", "apfs", "rw,nodev,nosuid"),
+        # Real user local/external volumes (including read-only external NTFS)
+        _Part("/dev/disk5s1", "/Volumes/WorkSSD", "apfs", "rw,local,nodev,nosuid,journaled"),
         _Part("/dev/disk6s1", "/Volumes/USBExFAT", "lifs", "rw,local,nodev,nosuid"),
+        _Part("/dev/disk7s1", "/Volumes/WinNTFS", "ntfs", "ro,local,nodev,nosuid"),
     ]
     st_map = {
         "/": _Stat(stat.S_IFDIR | 0o755, 100),
         "/Volumes/WorkSSD": _Stat(stat.S_IFDIR | 0o755, 200),
         "/Volumes/USBExFAT": _Stat(stat.S_IFDIR | 0o755, 300),
+        "/Volumes/WinNTFS": _Stat(stat.S_IFDIR | 0o755, 400),
+        "/Library/Developer/CoreSimulator/Volumes/iOS_22A3351": _Stat(stat.S_IFDIR | 0o755, 500),
+        "/Volumes/Recovery": _Stat(stat.S_IFDIR | 0o755, 600),
+        "/Volumes/CloudMount": _Stat(stat.S_IFDIR | 0o755, 700),
     }
-    labels = {"/": ("Macintosh HD", "/"), "/Volumes/WorkSSD": ("WorkSSD", "/Volumes/WorkSSD"), "/Volumes/USBExFAT": ("USBExFAT", "/Volumes/USBExFAT")}
+    labels = {
+        "/": ("Macintosh HD", "/"),
+        "/Volumes/WorkSSD": ("WorkSSD", "/Volumes/WorkSSD"),
+        "/Volumes/USBExFAT": ("USBExFAT", "/Volumes/USBExFAT"),
+        "/Volumes/WinNTFS": ("WinNTFS", "/Volumes/WinNTFS"),
+    }
     vols = _filter_darwin_partitions(
         parts,
         identity_fn=lambda p: labels.get(p, (None, None)),
         stat_fn=lambda p: st_map[p],
     )
     by_mount = {v.mountpoint: v for v in vols}
-    assert set(by_mount.keys()) == {"/", "/Volumes/WorkSSD", "/Volumes/USBExFAT"}
+    assert set(by_mount.keys()) == {"/", "/Volumes/WorkSSD", "/Volumes/USBExFAT", "/Volumes/WinNTFS"}
     assert by_mount["/"].name == "Macintosh HD"
     assert by_mount["/"].is_system is True
     assert by_mount["/Volumes/WorkSSD"].id == "mount:/Volumes/WorkSSD"
+    assert by_mount["/Volumes/WinNTFS"].fs_type == "ntfs"
 
 
 def test_windows_filter_keeps_fixed_and_ready_removable_and_excludes_remote_and_cdrom():
