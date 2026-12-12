@@ -755,21 +755,36 @@ class ExecutorRemote:
                         continue
                     if data.get("type") == "browser_visual_clear":
                         clear_ok = False
+                        clear_err = ""
+                        clear_id = str(data.get("clear_id") or "")
+                        clear_run_id = str(data.get("run_id") or "")
                         if on_browser_visual_clear:
                             try:
                                 clear_result = on_browser_visual_clear(
                                     str(data.get("conversation_id") or ""),
-                                    str(data.get("run_id") or ""),
+                                    clear_run_id,
                                     str(data.get("reason") or ""),
                                 )
-                                clear_ok = bool(clear_result.get("ok")) if isinstance(clear_result, dict) else clear_result is True
-                            except Exception:
-                                pass
+                                if isinstance(clear_result, dict):
+                                    clear_ok = clear_result.get("ok") is True
+                                    if not clear_ok:
+                                        clear_err = str(clear_result.get("error") or "clear_failed")
+                                else:
+                                    clear_ok = clear_result is True
+                            except Exception as exc:
+                                clear_err = f"{type(exc).__name__}: {exc}"
+                        else:
+                            clear_err = "handler_unmounted"
+                        if not clear_ok:
+                            print(
+                                f"[executor] browser_visual_clear failed clear_id={clear_id} run_id={clear_run_id} err={clear_err}",
+                                file=sys.stderr,
+                            )
                         try:
                             with ws_send_lock:
                                 ws.send(json.dumps({
                                     "type": "browser_visual_clear_ack",
-                                    "clear_id": str(data.get("clear_id") or ""),
+                                    "clear_id": clear_id,
                                     "ok": clear_ok,
                                 }))
                         except Exception:

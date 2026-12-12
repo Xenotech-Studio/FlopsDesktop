@@ -143,7 +143,95 @@ app.whenReady().then(async () => {
   await cmd('agent.visual.clear', { run_id: 'run-b' }, agent);
   assert.equal((await second.executeJavaScript(visualState)).root, false, 'run completion/cancel cleanup removes cursor and border');
 
+  // Restore full viewport size for dual-tab explicit window_id, shared-tab, legacy, and failure-ACK regressions.
+  await cmd('view.setBounds', { x: 0, y: 0, width: 760, height: 560, corners: { bl: 20, br: 20 } });
+  await cmd('tab.activate', { id: firstId }, user);
+
+  // 1) Explicit window_id with agentWindowId on firstId, omitting agent_run_id on read (legacy Core path)
+  //    plus switching to another tool (clear) and re-entering the same run, then run_done.
+  const beginExplicit = await cmd('agent.visual.begin', { run_id: 'run-explicit', window_id: secondId }, agent);
+  assert.equal(beginExplicit.ok, true);
+  assert.equal((await first.executeJavaScript(visualState)).root, false, 'explicit begin must not paint agentWindow firstId');
+  assert.equal((await second.executeJavaScript(visualState)).root, true, 'explicit begin binds directly to window_id secondId');
+  await cmd('read', { window_id: secondId }, agent);
+  const clearOtherTool = await cmd('agent.visual.clear', { run_id: 'run-explicit', reason: 'other_tool' }, agent);
+  assert.equal(clearOtherTool.ok, true);
+  assert.equal((await second.executeJavaScript(visualState)).root, false, 'switching to non-browser tool clears explicit-window visual');
+  // Re-enter the same run on secondId, then finish the run.
+  await cmd('agent.visual.begin', { run_id: 'run-explicit', window_id: secondId }, agent);
+  await cmd('read', { window_id: secondId, agent_run_id: 'run-explicit' }, agent);
+  assert.equal((await second.executeJavaScript(visualState)).root, true, 'same run can re-enter browser control after other_tool clear');
+  const clearRunDone = await cmd('agent.visual.clear', { run_id: 'run-explicit', reason: 'run_done' }, agent);
+  assert.equal(clearRunDone.ok, true);
+  assert.equal((await second.executeJavaScript(visualState)).root, false, 'run_done clears re-entered visual');
+
+  // 1b) Legacy Core compatibility: begin WITHOUT window_id (paints agentWindow firstId) +
+  //     read WITH explicit window_id=secondId and WITHOUT agent_run_id -> inherits conv runId and clears cleanly!
+  await cmd('tab.activate', { id: firstId }, user);
+  await cmd('agent.visual.begin', { run_id: 'run-legacy-compat' }, agent);
+  await cmd('read', { window_id: secondId }, agent);
+  assert.equal((await first.executeJavaScript(visualState)).root, false, 'switching explicit tab clears old tab visual');
+  assert.equal((await second.executeJavaScript(visualState)).root, true, 'explicit tab receives visual');
+  const clearLegacyCompat = await cmd('agent.visual.clear', { run_id: 'run-legacy-compat' }, agent);
+  assert.equal(clearLegacyCompat.ok, true);
+  assert.equal((await second.executeJavaScript(visualState)).root, false, 'legacy Core (begin without window_id + read without agent_run_id) still clears cleanly');
+
+  // 2) Legacy empty-runId state cannot be cleared by a retired/older run when a newer run or untagged visual exists.
+  await cmd('read', { window_id: secondId }, agent); // untagged visual painted AFTER run-explicit retired
+  assert.equal((await second.executeJavaScript(visualState)).root, true);
+  const replayOldClear = await cmd('agent.visual.clear', { run_id: 'run-explicit' }, agent);
+  assert.equal(replayOldClear.ok, true);
+  assert.equal((await second.executeJavaScript(visualState)).root, true, 'replayed clear of retired run must not wipe newer untagged visual');
+  await cmd('agent.visual.clear', {}, user);
+  assert.equal((await second.executeJavaScript(visualState)).root, false);
+
+  // 3) Shared tab isolation between two conversations + cleanup after unsharing.
+  const peerConv = { origin: 'user', conversationId: 'visual-pointer-peer' };
+  const peerAgent = { ...peerConv, origin: 'agent' };
+  await cmd('window.share', { windowId: secondId, conversationId: peerConv.conversationId, active: true }, user);
+  await cmd('agent.visual.begin', { run_id: 'run-peer', window_id: secondId }, peerAgent);
+  await cmd('read', { window_id: secondId, agent_run_id: 'run-peer' }, peerAgent);
+  assert.equal((await second.executeJavaScript(visualState)).root, true);
+  // First conversation operates on firstId and clears its own run: MUST NOT wipe peer's visual on shared secondId.
+  await cmd('agent.visual.begin', { run_id: 'run-first', window_id: firstId }, agent);
+  await cmd('read', { window_id: firstId, agent_run_id: 'run-first' }, agent);
+  await cmd('agent.visual.clear', { run_id: 'run-first' }, agent);
+  assert.equal((await first.executeJavaScript(visualState)).root, false);
+  assert.equal((await second.executeJavaScript(visualState)).root, true, 'other conversation clearing its own run must not clear peer shared-tab visual');
+  // Unshare secondId from peerConv while peer's visual is still active, then end peer's run -> detached window still clears.
+  await cmd('window.unshare', { windowId: secondId, conversationId: peerConv.conversationId }, peerConv);
+  const clearUnshared = await cmd('agent.visual.clear', { run_id: 'run-peer' }, peerAgent);
+  assert.equal(clearUnshared.ok, true);
+  assert.equal((await second.executeJavaScript(visualState)).root, false, 'run cleanup still clears a tab unshared before run end');
+
+  // 4) Genuine DOM clear failure must return ok=false (no false ACK) and preserve state for retry.
+  await cmd('agent.visual.begin', { run_id: 'run-fail-ack', window_id: secondId }, agent);
+  await cmd('read', { window_id: secondId, agent_run_id: 'run-fail-ack' }, agent);
+  assert.equal((await second.executeJavaScript(visualState)).root, true);
+  const origExecIso = second.executeJavaScriptInIsolatedWorld.bind(second);
+  let failOnce = true;
+  second.executeJavaScriptInIsolatedWorld = (...execArgs) => {
+    if (failOnce) {
+      failOnce = false;
+      return Promise.reject(new Error('simulated renderer stall'));
+    }
+    return origExecIso(...execArgs);
+  };
+  let failedClear;
+  try {
+    failedClear = await cmd('agent.visual.clear', { run_id: 'run-fail-ack' }, agent);
+  } finally {
+    second.executeJavaScriptInIsolatedWorld = origExecIso;
+  }
+  assert.equal(failedClear.ok, false, `DOM clear failure must not return false ACK: ${JSON.stringify(failedClear)}`);
+  assert.ok(Array.isArray(failedClear.failedWindowIds) && failedClear.failedWindowIds.length === 1);
+  assert.equal((await second.executeJavaScript(visualState)).root, true, 'visual DOM remains present after failed clear');
+  const retryClear = await cmd('agent.visual.clear', { run_id: 'run-fail-ack' }, agent);
+  assert.equal(retryClear.ok, true, `retry after transient failure must succeed: ${JSON.stringify(retryClear)}`);
+  assert.equal((await second.executeJavaScript(visualState)).root, false, 'retry removes visual cleanly');
+
   console.log('PASS CoBrowser visual pointer lifecycle and isolation');
+  await cmd('group.destroy', {}, peerConv);
   await cmd('group.destroy');
   shell.destroy();
   server.closeAllConnections();

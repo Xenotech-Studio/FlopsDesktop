@@ -748,3 +748,86 @@ def test_real_tls_concurrent_tool_sends_and_server_pings(tmp_path, monkeypatch):
         stop.set()
         server.shutdown()
         ob.close()
+
+
+def test_browser_visual_clear_auth_ok_first_and_no_false_ack(tmp_path, monkeypatch):
+    """After auth_ok, flushed browser_visual_clear must only ACK ok=True on genuine True result."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.delenv("http_proxy", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+
+    ob = result_outbox.ResultOutbox(tmp_path / "outbox.db")
+    acks = []
+    seen_clears = []
+    stop = threading.Event()
+    outcomes = {
+        "c-fail-dict": {"ok": False, "error": "visual_dom_clear_failed"},
+        "c-truthy-nonbool": {"ok": "yes"},
+        "c-raise": RuntimeError("bridge down"),
+        "c-ok": {"ok": True, "cleared": 1},
+    }
+
+    def handler(ws):
+        auth = json.loads(ws.recv())
+        # Strict contract: auth_ok MUST precede queued browser_visual_clear frames.
+        ws.send(json.dumps({"type": "auth_ok", "device_id": auth["device_id"]}))
+        for clear_id in ("c-fail-dict", "c-truthy-nonbool", "c-raise", "c-ok"):
+            ws.send(json.dumps({
+                "type": "browser_visual_clear",
+                "clear_id": clear_id,
+                "run_id": f"run-{clear_id}",
+                "conversation_id": "conv-clear-test",
+                "reason": "run_done",
+            }))
+        for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("type") == "browser_visual_clear_ack":
+                acks.append(msg)
+                if len(acks) >= 4:
+                    break
+
+    def on_browser_visual_clear(conv_id, run_id, reason):
+        seen_clears.append((conv_id, run_id, reason))
+        cid = run_id.removeprefix("run-")
+        outcome = outcomes[cid]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    server = serve(handler, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.socket.getsockname()[1]}"
+    executor = remote.ExecutorRemote()
+    try:
+        with patch.object(remote, "get_outbox", return_value=ob):
+            t = threading.Thread(
+                target=lambda: executor.run_ws_loop(
+                    base_url=base,
+                    access_token="tok",
+                    user_id="u1",
+                    device_id="dev_clear_ack",
+                    device_name="ClearAck",
+                    workspace_root=str(tmp_path),
+                    capabilities=[],
+                    on_run_tool=lambda *a, **kw: {"ok": True},
+                    on_browser_visual_clear=on_browser_visual_clear,
+                    stop_event=stop,
+                ),
+                daemon=True,
+            )
+            t.start()
+            _wait_for(lambda: len(acks) == 4, timeout=10.0)
+            by_id = {item["clear_id"]: item["ok"] for item in acks}
+            assert by_id == {
+                "c-fail-dict": False,
+                "c-truthy-nonbool": False,
+                "c-raise": False,
+                "c-ok": True,
+            }
+            assert len(seen_clears) == 4
+    finally:
+        stop.set()
+        server.shutdown()
+        ob.close()

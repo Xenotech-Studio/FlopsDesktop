@@ -43,6 +43,30 @@ class BrowserTypingTest(unittest.TestCase):
                 self.assertEqual(self.calls[0][1], {'run_id': 'run-observe'})
                 self.assertEqual(self.calls[0][2]['conversation_id'], 'isolated-test')
                 self.assertEqual(self.calls[1][0], command)
+                self.assertEqual(self.calls[1][1].get('agent_run_id'), 'run-observe')
+
+    def test_explicit_window_and_run_id_forwarded_to_begin_and_tool_commands(self):
+        cases = (
+            ('local_browser_read', {'window_id': 'win-b', '_agent_run_id': 'run-1'}, 'read', 'win-b'),
+            ('local_browser_query', {'window_id': 'win-b', 'selector': '#x', '_agent_run_id': 'run-1'}, 'query', 'win-b'),
+            ('local_browser_click', {'window_id': 'win-b', 'ref': 'g1:1', '_agent_run_id': 'run-1'}, 'click', 'win-b'),
+            ('local_browser_hover', {'window_id': 'win-b', 'ref': 'g1:1', '_agent_run_id': 'run-1'}, 'hover', 'win-b'),
+            ('local_browser_type', {'window_id': 'win-b', 'ref': 'g1:1', 'text': 'hi', '_agent_run_id': 'run-1'}, 'type', 'win-b'),
+            ('local_browser_press_key', {'window_id': 'win-b', 'key': 'Enter', '_agent_run_id': 'run-1'}, 'press_key', 'win-b'),
+            ('local_browser_scroll', {'window_id': 'win-b', 'direction': 'down', '_agent_run_id': 'run-1'}, 'scroll', 'win-b'),
+            ('local_browser_navigate', {'window_id': 'win-b', 'url': 'https://example.com', '_agent_run_id': 'run-1'}, 'navigate', 'win-b'),
+            ('local_browser_screenshot', {'tab_id': 'win-shot', '_agent_run_id': 'run-1'}, 'screenshot', 'win-shot'),
+            ('local_browser_tabs', {'op': 'select', 'id': 'win-tab', '_agent_run_id': 'run-1'}, 'tab.activate', 'win-tab'),
+        )
+        for tool, args, expected_cmd, expected_win in cases:
+            with self.subTest(tool=tool):
+                self.calls.clear()
+                self.run_named(tool, args)
+                self.assertGreaterEqual(len(self.calls), 2)
+                self.assertEqual(self.calls[0][0], 'agent.visual.begin')
+                self.assertEqual(self.calls[0][1], {'run_id': 'run-1', 'window_id': expected_win})
+                self.assertEqual(self.calls[1][0], expected_cmd)
+                self.assertEqual(self.calls[1][1].get('agent_run_id'), 'run-1')
 
     def test_invalid_text_never_reaches_browser(self):
         for args in ({}, {'text': ''}, {'text': None}, {'text': 4},

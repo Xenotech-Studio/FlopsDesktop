@@ -4861,7 +4861,12 @@ function visibleAgentActivityItems(conv, page) {
 function clearAgentActivity(gkey, runId = '') {
   const key = groupKeyOf(gkey);
   const conv = convs.get(key);
-  if (!conv || (runId && conv._agentActivityRunId && conv._agentActivityRunId !== runId)) return;
+  if (!conv) return;
+  if (runId) {
+    if (conv._agentActivityRunId && conv._agentActivityRunId !== runId) return;
+    if (conv._agentVisualRunId && conv._agentVisualRunId !== runId) return;
+    if (!conv._agentActivityRunId && conv._agentVisualRetiredRuns?.has(runId)) return;
+  }
   conv._agentActivityLog = [];
   conv._agentActivityRunId = '';
   if (agentActivityOverlay.gkey === key) hideAgentActivityOverlay();
@@ -9573,24 +9578,77 @@ const AGENT_VISUAL_COMMANDS = new Set([
   'input.click', 'input.move', 'input.scroll', 'input.key', 'input.type',
 ]);
 
-async function setAgentControlVisual(win, active, point = null, runId = undefined) {
-  if (!win) return;
+const MAX_RETIRED_VISUAL_RUNS = 64;
+
+function recordRetiredVisualRun(conv, runId) {
+  if (!conv || !runId) return;
+  conv._agentVisualRetiredRuns ||= new Set();
+  conv._agentVisualRetiredRuns.delete(runId);
+  conv._agentVisualRetiredRuns.add(runId);
+  while (conv._agentVisualRetiredRuns.size > MAX_RETIRED_VISUAL_RUNS) {
+    const oldest = conv._agentVisualRetiredRuns.values().next().value;
+    conv._agentVisualRetiredRuns.delete(oldest);
+  }
+}
+
+function activateVisualRun(conv, runId) {
+  if (!conv || !runId) return;
+  const prev = String(conv._agentVisualRunId || '');
+  if (prev && prev !== runId) recordRetiredVisualRun(conv, prev);
+  conv._agentVisualRetiredRuns?.delete(runId);
+  conv._agentVisualRunId = runId;
+  conv._agentActivityRunId = runId;
+  conv._agentVisualEpoch = (conv._agentVisualEpoch || 0) + 1;
+}
+
+async function setAgentControlVisual(win, active, point = null, runId = undefined, convKey = undefined) {
+  if (!win) return { ok: true, cleared: !active };
+  if (!active) {
+    const goneBefore = windows.get(win.id) !== win || !win.view?.webContents || win.view.webContents.isDestroyed() || navigationFailure(win.navigation?.snapshot());
+    if (goneBefore) {
+      win._agentControlVisual = null;
+      return { ok: true, cleared: true };
+    }
+    let removed = false;
+    try {
+      const res = await jsInWinBounded(win, `(() => {
+        const id = ${JSON.stringify(AGENT_VISUAL_ID)};
+        const root = document.getElementById(id);
+        if (root) root.remove();
+        return !document.getElementById(id);
+      })()`);
+      removed = res === true;
+    } catch (_e) {
+      removed = false;
+    }
+    if (!removed) {
+      const goneAfter = windows.get(win.id) !== win || !win.view?.webContents || win.view.webContents.isDestroyed() || navigationFailure(win.navigation?.snapshot());
+      if (goneAfter) {
+        win._agentControlVisual = null;
+        return { ok: true, cleared: true };
+      }
+      // Keep _agentControlVisual intact on genuine DOM clear failure so retries can re-attempt it.
+      return { ok: false, cleared: false, windowId: win.id, error: 'visual_dom_clear_failed' };
+    }
+    win._agentControlVisual = null;
+    return { ok: true, cleared: true };
+  }
   const previousRunId = win._agentControlVisual?.runId || '';
+  const previousConvKey = win._agentControlVisual?.convKey || '';
   // Reads enter browser-control state without sending input. Keep the last real
   // pointer position for this tab, or draw a viewport-relative marker the first
   // time. This is display state only: no CDP mouse event reaches the page.
-  const visualPoint = active
-    ? (point || win._agentControlVisual?.point || AGENT_VISUAL_DEFAULT_POINT)
-    : null;
-  win._agentControlVisual = active ? { point: visualPoint, runId: runId === undefined ? previousRunId : String(runId || '') } : null;
+  const visualPoint = point || win._agentControlVisual?.point || AGENT_VISUAL_DEFAULT_POINT;
+  const nextRunId = runId === undefined ? previousRunId : String(runId || '');
+  const nextConvKey = convKey === undefined ? previousConvKey : String(convKey || '');
+  win._agentControlVisual = { point: visualPoint, runId: nextRunId, convKey: nextConvKey };
   const corners = presentingConvForWindow(win.id)?.corners || null;
   const bottomLeftRadius = Math.max(0, Number(corners?.bl) || 0);
   const bottomRightRadius = Math.max(0, Number(corners?.br) || 0);
   try {
-    await jsInWinBounded(win, `(() => {
+    const res = await jsInWinBounded(win, `(() => {
       const id = ${JSON.stringify(AGENT_VISUAL_ID)};
       let root = document.getElementById(id);
-      if (!${active ? "true" : "false"}) { if (root) root.remove(); return true; }
       if (!root) {
         root = document.createElement('div');
         root.id = id; root.setAttribute('aria-hidden', 'true');
@@ -9628,18 +9686,92 @@ async function setAgentControlVisual(win, active, point = null, runId = undefine
       } else cursor.style.display='none';
       return true;
     })()`);
-  } catch (_e) {}
+    return { ok: res === true };
+  } catch (_e) {
+    return { ok: false, error: 'visual_dom_set_failed' };
+  }
 }
 
-async function clearAgentControlVisuals(gkey, runId = '', clearActivity = true) {
-  const conv = convs.get(groupKeyOf(gkey));
-  if (!conv) return;
-  await Promise.all((conv.windowIds || []).map((id) => {
-    const win = getWindow(id);
-    if (runId && win?._agentControlVisual?.runId !== runId) return Promise.resolve();
-    return setAgentControlVisual(win, false);
-  }));
+function classifyWindowVisualClear(win, key, conv, runId = '') {
+  const vis = win?._agentControlVisual;
+  if (!vis) return 'skip';
+  const visConv = String(vis.convKey || '');
+  if (visConv && visConv !== key) return 'skip';
+  if (!runId) return 'clear';
+  const visRun = String(vis.runId || '');
+  if (visRun) return visRun === runId ? 'clear' : 'skip';
+  // Empty-runId legacy state: clear ONLY when we can prove this exact runId owns
+  // the conversation, has not been retired/superseded, and no command is in flight.
+  if (!conv) return 'skip';
+  if (conv._agentVisualRetiredRuns?.has(runId)) return 'skip';
+  const convVisualRun = String(conv._agentVisualRunId || '');
+  const convActivityRun = String(conv._agentActivityRunId || '');
+  if (convVisualRun !== runId) return 'skip';
+  if (convActivityRun && convActivityRun !== runId) return 'skip';
+  if ((conv._agentCmdInFlight || 0) > 0) return 'defer_in_flight';
+  return 'clear';
+}
+
+async function clearAgentControlVisuals(gkey, runId = '', clearActivity = true, opts = {}) {
+  const key = groupKeyOf(gkey);
+  const conv = convs.get(key);
+  const excludeWin = opts?.excludeWin || null;
+  const preserveRunState = opts?.preserveRunState === true;
+  const candidates = new Set();
+  for (const id of (conv?.windowIds || [])) {
+    const w = getWindow(id);
+    if (w) candidates.add(w);
+  }
+  // Include any live window still tagged with this conversation (e.g. recently unshared/detached).
+  for (const w of windows.values()) {
+    if (w?._agentControlVisual?.convKey === key) candidates.add(w);
+  }
+  const toClear = [];
+  const failedWindowIds = [];
+  let skippedCount = 0;
+  let deferredInFlight = false;
+  for (const win of candidates) {
+    if (excludeWin && win === excludeWin) continue;
+    const action = classifyWindowVisualClear(win, key, conv, runId);
+    if (action === 'clear') toClear.push(win);
+    else if (action === 'defer_in_flight') {
+      deferredInFlight = true;
+      failedWindowIds.push(win.id);
+    } else if (win._agentControlVisual) {
+      skippedCount += 1;
+    }
+  }
+  const results = await Promise.all(toClear.map((win) => setAgentControlVisual(win, false)));
+  let clearedCount = 0;
+  for (let i = 0; i < results.length; i += 1) {
+    const r = results[i];
+    if (r && r.ok) clearedCount += 1;
+    else failedWindowIds.push(toClear[i].id);
+  }
+  if (failedWindowIds.length > 0) {
+    return {
+      ok: false,
+      clearedCount,
+      skippedCount,
+      failedWindowIds,
+      error: deferredInFlight ? 'visual_clear_deferred_in_flight' : 'visual_dom_clear_failed',
+    };
+  }
+  if (conv && !preserveRunState) {
+    if (runId) {
+      if (!conv._agentVisualRunId || conv._agentVisualRunId === runId) {
+        recordRetiredVisualRun(conv, runId);
+        if (conv._agentVisualRunId === runId) conv._agentVisualRunId = '';
+        conv._agentVisualEpoch = (conv._agentVisualEpoch || 0) + 1;
+      }
+    } else if (clearActivity && conv._agentVisualRunId) {
+      recordRetiredVisualRun(conv, conv._agentVisualRunId);
+      conv._agentVisualRunId = '';
+      conv._agentVisualEpoch = (conv._agentVisualEpoch || 0) + 1;
+    }
+  }
   if (clearActivity) clearAgentActivity(gkey, runId);
+  return { ok: true, clearedCount, skippedCount, failedWindowIds: [] };
 }
 
 const AGENT_MOVE_TIMING = Object.freeze({ mean: 250, sigma: 25, min: 200, max: 300 });
@@ -10283,15 +10415,29 @@ async function runCommand(command, a, gkey, ctx) {
     if (navigationFailure(target?.navigation?.snapshot())) return { ok: false, error: 'navigation_failed', navigation: target.navigation.snapshot() };
   }
   switch (command) {
-    case "agent.visual.clear":
-      await clearAgentControlVisuals(gkey, String(a.run_id || ''));
-      return { ok: true };
+    case "agent.visual.clear": {
+      const cleared = await clearAgentControlVisuals(gkey, String(a.run_id || ''));
+      return cleared.ok
+        ? { ok: true, cleared: cleared.clearedCount, skipped: cleared.skippedCount }
+        : { ok: false, error: cleared.error || 'visual_clear_failed', failedWindowIds: cleared.failedWindowIds || [] };
+    }
     case "agent.visual.begin": {
-      const win = ctx.targetWin || agentWindowOf(gkey);
-      if (win) await setAgentControlVisual(win, true, null, String(a.run_id || ''));
       const conv = getConv(gkey);
-      conv._agentActivityRunId = String(a.run_id || '');
-      return { ok: true };
+      const runId = String(a.run_id || '');
+      const explicit = a.window_id || a.windowId || a.tab_id || a.id;
+      let win = ctx.targetWin || null;
+      if (!win && explicit) {
+        const r = await resolveWindow(gkey, explicit, { origin: ctx.origin });
+        if (r.error) return { ok: false, error: r.error };
+        win = r.win;
+      }
+      if (!win) win = agentWindowOf(gkey);
+      if (runId) activateVisualRun(conv, runId);
+      if (win) {
+        await clearAgentControlVisuals(gkey, '', false, { excludeWin: win, preserveRunState: true });
+        await setAgentControlVisual(win, true, null, runId, gkey);
+      }
+      return { ok: true, window_id: win ? globalWindowId(win.id) : null };
     }
     // Local presentation transaction: metadata still decides deletion/unsharing.
     // Retain the old page off-screen until ACK so a failed close is reversible.
@@ -10362,7 +10508,11 @@ async function runCommand(command, a, gkey, ctx) {
       const visualWin = conv.activeWindowId ? getWindow(conv.activeWindowId) : null;
       if (visualWin?._agentControlVisual) {
         await setAgentControlVisual(
-          visualWin, true, visualWin._agentControlVisual.point, visualWin._agentControlVisual.runId,
+          visualWin,
+          true,
+          visualWin._agentControlVisual.point,
+          visualWin._agentControlVisual.runId,
+          visualWin._agentControlVisual.convKey,
         );
       }
       applyBounds();
@@ -11918,8 +12068,9 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
   // 那就成了「给 A 上护盾、去 B 点击」：护盾形同虚设，解除时还解错窗口。
   // 解析出来经 cx 下传，保证护盾与 case 拿到的是**同一个对象**，而不是各解析一次。
   let targetWin = activeBefore;
-  if (AGENT_VISUAL_COMMANDS.has(command) && a.window_id) {
-    const r = await resolveWindow(gkey, a.window_id, { origin });
+  const explicitVisualTarget = a.window_id || ((command === 'screenshot' || command === 'tab.activate') ? a.id : null);
+  if (AGENT_VISUAL_COMMANDS.has(command) && explicitVisualTarget) {
+    const r = await resolveWindow(gkey, explicitVisualTarget, { origin });
     // 提前失败：窗口不存在 / 越界时不该先把 controlHolder 翻成 agent、广播一轮再报错。
     if (r.error) return { ok: false, error: r.error };
     targetWin = r.win;
@@ -11936,12 +12087,23 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
   // One conversation may address several tabs, but only the currently touched
   // tab may carry its control indicator. The marker stays after this command;
   // the run lifecycle (or the next non-browser tool) clears it explicitly.
+  const explicitRunId = String(a.agent_run_id || a.run_id || '');
+  if (AGENT_VISUAL_COMMANDS.has(command) && explicitRunId) {
+    activateVisualRun(conv, explicitRunId);
+  }
   const hasPageVisualTarget = AGENT_VISUAL_COMMANDS.has(command) && !!targetWin;
+  const resolvedVisualRunId = String(
+    explicitRunId
+    || conv._agentVisualRunId
+    || (!targetWin?._agentControlVisual?.convKey || targetWin._agentControlVisual.convKey === gkey
+        ? targetWin?._agentControlVisual?.runId
+        : '')
+    || ''
+  );
   if (hasPageVisualTarget) {
-    const visualRunId = String(a.agent_run_id || targetWin?._agentControlVisual?.runId || '');
     const visualPoint = targetWin?._agentControlVisual?.point || null;
-    await clearAgentControlVisuals(gkey, '', false);
-    if (targetWin) await setAgentControlVisual(targetWin, true, visualPoint, visualRunId);
+    await clearAgentControlVisuals(gkey, '', false, { excludeWin: targetWin, preserveRunState: true });
+    if (targetWin) await setAgentControlVisual(targetWin, true, visualPoint, resolvedVisualRunId, gkey);
   }
 
   // 「agent 正在动手」的时间窗（含 1.5s 余温），供 setWindowOpenHandler 给站点自发的弹窗归因。
@@ -11962,6 +12124,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
     // 用**目标**窗口而不是活动窗口：agent 操作非活动标签时，面板至少知道它在动哪一个。
     tabId: targetWin ? targetWin.id : null,
     phase: "start",
+    runId: resolvedVisualRunId,
   });
 
   // 护盾的意义是**挡住人的手** —— 不让用户在 agent 操作期间点到页面。而 presentingConvForWindow
@@ -12084,6 +12247,17 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
         broadcastConvState(gkey);
       }
     }
+    if (AGENT_VISUAL_COMMANDS.has(command) && !errored && result && result.ok !== false) {
+      const postWin =
+        (result.id ? getWindow(normalizeObjectId(result.id)) : null) ||
+        (command === 'tab.activate' || command === 'tab.new' ? agentWindowOf(gkey) : null);
+      const runRetiredDuringCmd = !!(resolvedVisualRunId && conv._agentVisualRetiredRuns?.has(resolvedVisualRunId));
+      if (postWin && postWin !== targetWin && !runRetiredDuringCmd) {
+        const visualPoint = postWin._agentControlVisual?.point || null;
+        await clearAgentControlVisuals(gkey, '', false, { excludeWin: postWin, preserveRunState: true });
+        await setAgentControlVisual(postWin, true, visualPoint, resolvedVisualRunId, gkey);
+      }
+    }
     broadcastActivity(gkey, {
       id: activityId,
       command,
@@ -12093,6 +12267,7 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
       tabId: targetWin ? targetWin.id : activeAfter ? activeAfter.id : activeBefore ? activeBefore.id : null,
       phase: "end",
       ok: !errored && !!(result && result.ok !== false),
+      runId: resolvedVisualRunId,
     });
   }
   if (errored) throw errored;

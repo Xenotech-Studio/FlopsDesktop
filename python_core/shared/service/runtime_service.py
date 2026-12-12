@@ -9524,12 +9524,23 @@ class RuntimeService:
         if tool_name == "local_browser_tabs" and str(a.get("op") or "list") != "list":
             visual_tool = True
         if agent_run_id and visual_tool:
-            call_browser("agent.visual.begin", {"run_id": agent_run_id}, conversation_id=cid, origin="agent")
+            begin_args: Dict[str, Any] = {"run_id": agent_run_id}
+            begin_target = a.get("window_id")
+            if not begin_target and tool_name == "local_browser_screenshot":
+                begin_target = a.get("tab_id")
+            elif not begin_target and tool_name == "local_browser_tabs" and str(a.get("op") or "list").strip() == "select":
+                begin_target = a.get("id")
+            if begin_target:
+                begin_args["window_id"] = begin_target
+            call_browser("agent.visual.begin", begin_args, conversation_id=cid, origin="agent")
+
+        def _with_run(payload: Dict[str, Any]) -> Dict[str, Any]:
+            return {**payload, "agent_run_id": agent_run_id} if agent_run_id else payload
 
         if tool_name == "local_browser_screenshot":
             res = call_browser(
                 "screenshot",
-                {"id": a.get("tab_id"), "window_id": a.get("window_id")},
+                _with_run({"id": a.get("tab_id"), "window_id": a.get("window_id")}),
                 timeout=30.0,
                 conversation_id=cid,
             )
@@ -9583,18 +9594,18 @@ class RuntimeService:
                 return {"ok": False, "error": "new_tab 与 window_id 互斥：要在指定窗口里导航就别传 new_tab"}
             return call_browser(
                 "navigate",
-                {
+                _with_run({
                     "url": url_str or None,
                     "action": action_str or None,
                     "new_tab": new_tab,
                     "window_id": window_id_val,
-                },
+                }),
                 conversation_id=cid,
             )
         if tool_name == "local_browser_read":
             return call_browser(
                 "read",
-                {"max_chars": a.get("max_chars"), "max_elements": a.get("max_elements"), "window_id": a.get("window_id")},
+                _with_run({"max_chars": a.get("max_chars"), "max_elements": a.get("max_elements"), "window_id": a.get("window_id")}),
                 conversation_id=cid,
             )
         if tool_name == "local_browser_console":
@@ -9620,35 +9631,41 @@ class RuntimeService:
                     console_args["document_seq"] = a.get("document_seq")
             return call_browser(
                 "console",
-                console_args,
+                _with_run(console_args),
                 conversation_id=cid,
             )
         if tool_name == "local_browser_click":
             # on_dialog：这一步若触发页面确认框怎么答（覆盖层同步应答，不产生原生框）
             return call_browser(
-                "click", {"ref": a.get("ref"), "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id")}, conversation_id=cid
+                "click",
+                _with_run({"ref": a.get("ref"), "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id")}),
+                conversation_id=cid,
             )
         if tool_name == "local_browser_handle_dialog":
             # 应答页面弹出的 alert/confirm。accept 缺省视为「确定」。
             return call_browser(
                 "dialog.handle",
-                {"accept": a.get("accept", True), "promptText": a.get("prompt_text")},
+                _with_run({"accept": a.get("accept", True), "promptText": a.get("prompt_text")}),
                 conversation_id=cid,
             )
         if tool_name == "local_browser_query":
             # 按 selector / 文本查任意元素并当场分配 ref —— 把「寻址」从 read 的可交互判定里解耦。
             return call_browser(
                 "query",
-                {
+                _with_run({
                     "selector": a.get("selector"), "text": a.get("text"), "limit": a.get("limit"),
                     "visible_only": a.get("visible_only", False), "within": a.get("within"),
                     "window_id": a.get("window_id"),
-                },
+                }),
                 conversation_id=cid,
             )
         if tool_name == "local_browser_hover":
             # 只把鼠标移上去、不按下：用于触发「hover 才显形」的行内按钮 / 下拉菜单 / tooltip。
-            return call_browser("hover", {"ref": a.get("ref"), "window_id": a.get("window_id")}, conversation_id=cid)
+            return call_browser(
+                "hover",
+                _with_run({"ref": a.get("ref"), "window_id": a.get("window_id")}),
+                conversation_id=cid,
+            )
         if tool_name == "local_browser_type":
             action = a.get("action", "type")
             text = a.get("text")
@@ -9670,7 +9687,7 @@ class RuntimeService:
             }
             if "text" in a:
                 args["text"] = text
-            return call_browser("type", args, conversation_id=cid)
+            return call_browser("type", _with_run(args), conversation_id=cid)
         if tool_name == "local_browser_scroll":
             coordinate_keys = {"x", "y", "delta_x", "delta_y", "modifiers"}
             coordinate_mode = a.get("mode") == "coordinates" or any(key in a for key in coordinate_keys)
@@ -9688,15 +9705,15 @@ class RuntimeService:
                     return {"ok": False, "error": "modifiers must be an array containing only Alt/Control/Meta/Shift"}
                 return call_browser(
                     "scroll",
-                    {
+                    _with_run({
                         "mode": "coordinates", **values, "modifiers": modifiers,
                         "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id"),
-                    },
+                    }),
                     conversation_id=cid,
                 )
             return call_browser(
                 "scroll",
-                {"direction": a.get("direction") or "down", "amount": a.get("amount"), "window_id": a.get("window_id")},
+                _with_run({"direction": a.get("direction") or "down", "amount": a.get("amount"), "window_id": a.get("window_id")}),
                 conversation_id=cid,
             )
         if tool_name == "local_browser_drag":
@@ -9724,14 +9741,18 @@ class RuntimeService:
                 return {"ok": False, "error": "modifiers must be an array containing only Alt/Control/Meta/Shift"}
             return call_browser(
                 "drag",
-                {
+                _with_run({
                     "path": normalized_path, "button": button, "modifiers": modifiers,
                     "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id"),
-                },
+                }),
                 conversation_id=cid,
             )
         if tool_name == "local_browser_press_key":
-            return call_browser("press_key", {"key": a.get("key") or "Enter", "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id")}, conversation_id=cid)
+            return call_browser(
+                "press_key",
+                _with_run({"key": a.get("key") or "Enter", "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id")}),
+                conversation_id=cid,
+            )
         if tool_name == "local_browser_tabs":
             op = str(a.get("op") or "list").strip()
             cmd = {
@@ -9742,7 +9763,8 @@ class RuntimeService:
             }.get(op)
             if not cmd:
                 return {"ok": False, "error": f"unknown tabs op: {op}"}
-            return call_browser(cmd, {"id": a.get("id"), "url": a.get("url")}, conversation_id=cid)
+            tab_args: Dict[str, Any] = {"id": a.get("id"), "url": a.get("url")}
+            return call_browser(cmd, _with_run(tab_args) if op != "list" else tab_args, conversation_id=cid)
         if tool_name == "local_browser_shared_tabs":
             op = str(a.get("op") or "list").strip()
             return call_browser(
@@ -9781,7 +9803,7 @@ class RuntimeService:
             # 后台式立刻返回，用短超时即可。
             return call_browser(
                 "wait.change",
-                args,
+                _with_run(args),
                 timeout=20.0 if bg else float(secs) + 15.0,
                 conversation_id=cid,
             )
@@ -10622,7 +10644,11 @@ class RuntimeService:
                         get_connection_config=self._executor_connection_config,
                         on_state=self._update_executor_connection_state,
                         on_browser_visual_clear=lambda conversation_id, run_id, _reason: call_browser(
-                            "agent.visual.clear", {"run_id": run_id}, conversation_id=conversation_id, origin="agent"
+                            "agent.visual.clear",
+                            {"run_id": run_id, "reason": _reason},
+                            timeout=15.0,
+                            conversation_id=conversation_id,
+                            origin="agent",
                         ),
                     )
                 except Exception as e:
