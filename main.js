@@ -25,6 +25,7 @@ const execFileAsync = require("node:util").promisify(execFile);
 const fs = require("fs");
 const path = require("path");
 const businessNetwork = require('./main/businessNetwork');
+const trayMenuHelper = require("./main/trayMenu");
 const autoUpdater = require("electron-updater").autoUpdater;
 
 const { registerSystemVolume } = require("./main/systemVolume");
@@ -934,82 +935,117 @@ function destroyTray() {
     tray = null;
   }
   trayMenu = null;
-}
-
-function rebuildTrayMenu(isRuntimeRunning) {
-  const floatBallOn = settings.readWindowCloseSetting().floatBallEnabled === true;
-  trayMenu = Menu.buildFromTemplate([
-    {
-      label: "Open FlopsDesktop",
-      click: () => showMainWindow(),
-    },
-    {
-      label: "显示悬浮球",
-      type: "checkbox",
-      checked: floatBallOn,
-      click: (item) => {
-        floatBall.setEnabled(Boolean(item.checked));
-      },
-    },
-    {
-      label: "重新加载悬浮球",
-      enabled: floatBallOn,
-      click: () => {
-        floatBall.reloadFloatBallWindow();
-      },
-    },
-    { type: "separator" },
-    {
-      label: "Restart Core Service",
-      enabled: isRuntimeRunning,
-      click: async () => {
-        await runtime.restartCoreServiceFromUi();
-        await refreshRuntimeIndicator();
-      },
-    },
-    { type: "separator" },
-    {
-      label: "Quit Flops",
-      click: async () => {
-        flushMainWindowState();
-        isForceQuitRequested = true;
-        isQuitting = true;
-        await runtime.stopCoreServiceFromUi();
-        app.quit();
-      },
-    },
-  ]);
+  trayIconToken = null;
+  trayMenuToken = null;
 }
 
 // 托盘当前已应用的状态。轮询每 2 秒调一次这里，若无条件 setImage + rebuildTrayMenu，
 // Windows 上会持续触发外壳 UI 重绘，表现为整个应用窗口周期性掉帧。
-// 只在状态（运行中 / 悬浮球开关）真正变化时才重建图标与菜单。
-let trayStateToken = null;
+// 图标与菜单状态分开缓存：仅网络增强/悬浮球状态变化时只重建菜单，不重绘图标。
+let trayIconToken = null;
+let trayMenuToken = null;
+let lastRuntimeRunning = false;
 
-function ensureTrayVisible(isRuntimeRunning) {
+function showTrayDialog(options) {
+  const parent = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
+  if (!parent && process.platform === "darwin" && typeof app.focus === "function") {
+    try {
+      app.focus({ steal: true });
+    } catch (_e) {}
+  }
+  return parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options);
+}
+
+const trayNetworkController = trayMenuHelper.createTrayNetworkController({
+  getStatus: () => businessNetwork.status(),
+  initialize: () => businessNetwork.initialize(),
+  save: (value) => businessNetwork.save(value),
+  restartForNetwork,
+  isRuntimeRunning: () => lastRuntimeRunning,
+  showMessageBox: showTrayDialog,
+  onStateChange: ({ forceMenuRebuild } = {}) => {
+    if (forceMenuRebuild) trayMenuToken = null;
+    if (tray) ensureTrayVisible(true, { coreReachable: lastRuntimeRunning });
+  },
+});
+
+function rebuildTrayMenu(isRuntimeRunning) {
   const floatBallOn = settings.readWindowCloseSetting().floatBallEnabled === true;
-  const token = `${isRuntimeRunning ? "running" : "stopped"}|fb=${floatBallOn ? 1 : 0}`;
-  if (trayStateToken === token) return;
-  trayStateToken = token;
+  const networkState = businessNetwork.status();
+  trayMenu = Menu.buildFromTemplate(
+    trayMenuHelper.buildTrayMenuTemplate({
+      isRuntimeRunning,
+      floatBallOn,
+      networkState,
+      busy: trayNetworkController.getBusy(),
+      actions: {
+        showMainWindow,
+        setFloatBallEnabled: (enabled) => floatBall.setEnabled(enabled),
+        reloadFloatBallWindow: () => floatBall.reloadFloatBallWindow(),
+        toggleNetworkEnhancement: (nextValue) => trayNetworkController.toggleNetworkEnhancement(nextValue),
+        confirmAndRestartNetworkEnhancement: () => trayNetworkController.confirmAndRestartNetworkEnhancement(),
+        inspectNetworkUnavailable: () => trayNetworkController.inspectNetworkUnavailable(),
+        restartCoreService: async () => {
+          await runtime.restartCoreServiceFromUi();
+          await refreshRuntimeIndicator();
+        },
+        quitApp: async () => {
+          flushMainWindowState();
+          isForceQuitRequested = true;
+          isQuitting = true;
+          await runtime.stopCoreServiceFromUi();
+          app.quit();
+        },
+      },
+    }),
+  );
+  trayMenuHelper.applyTrayMenuForPlatform({ tray, menu: trayMenu });
+}
 
-  if (!isRuntimeRunning) {
-    destroyTray();
+function ensureTrayVisible(keepTrayVisible, { coreReachable = keepTrayVisible } = {}) {
+  const runtimeRunning = Boolean(coreReachable);
+  lastRuntimeRunning = runtimeRunning;
+  const floatBallOn = settings.readWindowCloseSetting().floatBallEnabled === true;
+  const networkState = businessNetwork.status();
+  const iconToken = keepTrayVisible ? (runtimeRunning ? "running" : "degraded") : "hidden";
+  const menuToken = trayMenuHelper.buildTrayMenuToken({
+    isRuntimeRunning: runtimeRunning,
+    floatBallOn,
+    networkState,
+    busy: trayNetworkController.getBusy(),
+  });
+
+  if (!keepTrayVisible) {
+    if (tray || trayIconToken !== iconToken || trayMenuToken !== menuToken) {
+      destroyTray();
+    }
+    trayIconToken = iconToken;
+    trayMenuToken = menuToken;
     return;
   }
+
+  let iconChanged = false;
   if (!tray) {
-    tray = new Tray(makeTrayImage(isRuntimeRunning));
+    tray = new Tray(makeTrayImage(runtimeRunning));
     tray.setTitle("");
     tray.on("click", () => showMainWindow());
     tray.on("right-click", () => {
       if (trayMenu) tray.popUpContextMenu(trayMenu);
     });
     refreshTrayIconForSystemTheme();
-  } else {
-    tray.setImage(makeTrayImage(isRuntimeRunning));
+    iconChanged = true;
+  } else if (trayIconToken !== iconToken) {
+    tray.setImage(makeTrayImage(runtimeRunning));
     tray.setTitle("");
+    iconChanged = true;
   }
-  tray.setToolTip(`Flops Core: ${isRuntimeRunning ? "running" : "stopped"}`);
-  rebuildTrayMenu(isRuntimeRunning);
+  trayIconToken = iconToken;
+
+  if (iconChanged || trayMenuToken !== menuToken || !trayMenu) {
+    trayMenuToken = menuToken;
+    tray.setToolTip(trayMenuHelper.buildTrayTooltip(runtimeRunning, networkState));
+    rebuildTrayMenu(runtimeRunning);
+  }
 }
 
 let trayThemeRefreshRunning = false;
@@ -1041,6 +1077,9 @@ nativeTheme.on("updated", onNativeThemeUpdated);
 
 async function refreshRuntimeIndicator() {
   const running = await runtime.isRuntimeReachable();
+  if (running && businessNetwork.status().gui_effective !== null) {
+    await businessNetwork.initialize();
+  }
   // 投屏宿主排除在外：它常驻桌面之外、只为让被远端观看的网页保持合成，不代表"用户开着界面"。
   const hasVisibleWindows = BrowserWindow.getAllWindows().some(
     (win) => !win.isDestroyed() && win.isVisible() && !browserView.isCastHostWindow(win),
@@ -1049,29 +1088,29 @@ async function refreshRuntimeIndicator() {
 
   if (running) {
     runtimeDownConsecutiveCount = 0;
-    ensureTrayVisible(true);
+    ensureTrayVisible(true, { coreReachable: true });
     return;
   }
   if (hasVisibleWindows) {
     runtimeDownConsecutiveCount = 0;
-    ensureTrayVisible(false);
+    ensureTrayVisible(false, { coreReachable: false });
     return;
   }
   if (hasMainWindow) {
     runtimeDownConsecutiveCount = 0;
-    ensureTrayVisible(true);
+    ensureTrayVisible(true, { coreReachable: false });
     return;
   }
   if (isQuitting) return;
 
   runtimeDownConsecutiveCount += 1;
   if (runtimeDownConsecutiveCount >= RUNTIME_DOWN_QUIT_THRESHOLD) {
-    ensureTrayVisible(false);
+    ensureTrayVisible(false, { coreReachable: false });
     isForceQuitRequested = true;
     app.quit();
     return;
   }
-  ensureTrayVisible(true);
+  ensureTrayVisible(true, { coreReachable: false });
 }
 
 function createWindow(options = {}) {
@@ -1429,6 +1468,9 @@ app.whenReady().then(async () => {
       runQuitAndInstallUpdate,
       relaunchApp,
       restartForNetwork,
+      onTrayMenuStale: () => {
+        if (tray) ensureTrayVisible(true, { coreReachable: lastRuntimeRunning });
+      },
       updateBaseUrl: _updateBase,
       shell,
       reregisterGlobalQuickOpenShortcut,
@@ -1467,6 +1509,9 @@ app.whenReady().then(async () => {
     runQuitAndInstallUpdate,
     relaunchApp,
     restartForNetwork,
+    onTrayMenuStale: () => {
+      if (tray) ensureTrayVisible(true, { coreReachable: lastRuntimeRunning });
+    },
     updateBaseUrl: _updateBase,
     shell,
     reregisterGlobalQuickOpenShortcut,

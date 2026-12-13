@@ -38,10 +38,19 @@ function registerIpcHandlers(opts) {
     }
     return opts.restartForNetwork();
   });
-  ipcMain.handle('core:network:get', () => businessNetwork.initialize());
-  ipcMain.handle('core:network:set', (_event, value) => businessNetwork.save(value));
+  ipcMain.handle('core:network:get', async () => {
+    const state = await businessNetwork.initialize();
+    opts.onTrayMenuStale?.();
+    return state;
+  });
+  ipcMain.handle('core:network:set', async (_event, value) => {
+    const state = await businessNetwork.save(value);
+    opts.onTrayMenuStale?.();
+    return state;
+  });
   ipcMain.handle('core:network:continue', async () => {
     const state = await businessNetwork.initialize();
+    opts.onTrayMenuStale?.();
     if (state.gui_effective === null) return state;
     const win = getMainWindow();
     if (win && win.webContents.getURL().includes('network-unavailable.html')) {
