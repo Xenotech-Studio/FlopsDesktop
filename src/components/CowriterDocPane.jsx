@@ -1192,6 +1192,7 @@ function CowriterConnectedDocSession({
               onPickSelectionAsChatRef({
                 ...payload,
                 hostDocId: id,
+                hostDocType: docKind === 'paper' ? 'paper' : undefined,
                 hostTitle: richDocTreeTitle || '',
               })
           : null;

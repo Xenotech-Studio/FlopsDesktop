@@ -6481,6 +6481,7 @@ function ChatConversationPanel({
       // 切成 cowriter 布局（那还会把 layout_mode/doc_ids 落库，污染这条会话在别处的形态）。
       if (payload?.activate !== false) onActivateCowriterFromDoc(id);
       const name = String(payload?.title || "").trim() || id;
+      const dt = typeof payload?.docType === "string" ? payload.docType.trim().toLowerCase() : "";
       const refPayload = {
         key: `flowdoc_full:${id}`,
         kind: "flowdoc_full",
@@ -6488,7 +6489,10 @@ function ChatConversationPanel({
         content_md: "",
         char_count: 0,
         captured_at: Math.floor(Date.now() / 1000),
-        source: { doc_id: id },
+        source: {
+          doc_id: id,
+          ...(dt ? { doc_type: dt } : {}),
+        },
         mention_text: `@${truncateMentionTitle(name)}`,
       };
       const bridge = editComposerBridgeRef.current;
@@ -6571,6 +6575,7 @@ function ChatConversationPanel({
         const id = String(refDesc.docId || "").trim();
         if (!id) return;
         const name = String(refDesc.title || "").trim() || id;
+        const dt = typeof refDesc.docType === "string" ? refDesc.docType.trim().toLowerCase() : "";
         insertRefIntoComposer({
           key: `flowdoc_full:${id}`,
           kind: "flowdoc_full",
@@ -6578,7 +6583,10 @@ function ChatConversationPanel({
           content_md: "",
           char_count: 0,
           captured_at: Math.floor(Date.now() / 1000),
-          source: { doc_id: id },
+          source: {
+            doc_id: id,
+            ...(dt ? { doc_type: dt } : {}),
+          },
           mention_text: `@${truncateMentionTitle(name)}`,
         });
         requestAnimationFrame(() => composerRef.current?.focus?.());
@@ -6627,6 +6635,7 @@ function ChatConversationPanel({
       onActivateCowriterFromDoc(docId);
       (async () => {
         let label = "";
+        let docType = "";
         try {
           const tm = new DocTreeManager({
             getAuthHeaders,
@@ -6635,10 +6644,11 @@ function ChatConversationPanel({
           });
           const item = await tm.getItem(docId);
           label = String(item?.name || "").trim();
+          docType = String(item?.type || "").trim();
         } catch {
           /* 离线 / 无权限：用 docId 兜底，仍能插入 pill */
         }
-        handlePickFlowDocRef({ docId, title: label });
+        handlePickFlowDocRef({ docId, title: label, docType });
       })();
       return true;
     },
@@ -6765,14 +6775,16 @@ function ChatConversationPanel({
 
   const handlePickSelectionAsChatRef = useCallback(
     (payload) => {
-      const { docId, title, selectionMd, lineStart, lineEnd, hostDocId, hostTitle } = payload || {};
+      const { docId, title, selectionMd, lineStart, lineEnd, docType, hostDocId, hostDocType, hostTitle } = payload || {};
       const id = typeof docId === "string" ? docId.trim() : "";
       const md = typeof selectionMd === "string" ? selectionMd : "";
       if (!id || !md.trim()) return;
       const titleStr = String(title || id);
       const titleShort = truncateMentionTitle(titleStr);
       const lineSuffix = formatMentionLineRange(lineStart, lineEnd);
+      const dt = typeof docType === "string" ? docType.trim().toLowerCase() : "";
       const hostId = typeof hostDocId === "string" ? hostDocId.trim() : "";
+      const hostDt = typeof hostDocType === "string" ? hostDocType.trim().toLowerCase() : "";
       const hostTitleStr = typeof hostTitle === "string" ? hostTitle.trim() : "";
       const mention = lineSuffix ? `@${titleShort} ${lineSuffix}` : `@${titleShort}·摘录`;
       const head = md.slice(0, 24).replace(/\s+/g, " ");
@@ -6789,9 +6801,11 @@ function ChatConversationPanel({
         captured_at: Math.floor(Date.now() / 1000),
         source: {
           doc_id: id,
+          ...(dt ? { doc_type: dt } : {}),
           ...(Number.isInteger(lineStart) && lineStart > 0 ? { line_start: lineStart } : {}),
           ...(Number.isInteger(lineEnd) && lineEnd > 0 ? { line_end: lineEnd } : {}),
           ...(hostId ? { host_doc_id: hostId } : {}),
+          ...(hostId && hostDt ? { host_doc_type: hostDt } : {}),
           ...(hostId && hostTitleStr ? { host_title: hostTitleStr } : {}),
         },
         mention_text: mention,
@@ -10615,7 +10629,7 @@ function ChatConversationPanel({
             onTreeResizeStart={onCowriterInlineTreeResizeStart}
             onPickSelectionAsChatRef={handlePickSelectionAsChatRef}
             onPickDocAsChatRef={(docId, opts) =>
-              handlePickFlowDocRef({ docId, title: opts?.label || "" })
+              handlePickFlowDocRef({ docId, title: opts?.label || "", docType: opts?.docType || "" })
             }
             onDocWideChange={setCowriterDocWide}
             paneActive={isActive && cowriterVisible}
