@@ -419,6 +419,49 @@ test("runtimeClient preserves Core login_diagnostic across HTTP error and preloa
     assert.equal(built.stage, "srp_challenge_request");
     assert.equal(built.tls.verify_code, 20);
     assert.ok(built.desktop_stack_frames.some((f) => f.startsWith("bridge/runtimeClient.js:")));
+
+    const { types: utilTypes } = require("node:util");
+    // Renderer unwraps the plain IPC error envelope after contextBridge cloning
+    const envelope = {
+      __flopsLoginError: true,
+      message: caught.message,
+      loginDiagnostic: built,
+    };
+    let unwrappedErr = null;
+    try {
+      rendererDiag.unwrapLoginResult(envelope);
+    } catch (err) {
+      unwrappedErr = err;
+    }
+    assert.ok(utilTypes.isNativeError(unwrappedErr));
+    assert.equal(unwrappedErr.name, "Error");
+    assert.equal(unwrappedErr.message, caught.message);
+    assert.equal(unwrappedErr.loginDiagnostic?.stage, "srp_challenge_request");
+    assert.equal(unwrappedErr.loginDiagnostic?.tls?.verify_code, 20);
+    const rendered = rendererDiag.buildRendererLoginDiagnostic({
+      error: unwrappedErr,
+      serviceUrl: "https://flops.xenotech.studio",
+      platform: "win32",
+      desktopVersion: "0.6.0",
+    });
+    assert.equal(rendered.stage, "srp_challenge_request");
+    assert.equal(rendered.error_category, "tls");
+    assert.equal(rendered.tls.verify_code, 20);
+
+    // Non-error success result passes through untouched
+    const okPayload = { ok: true, session: { access_token: "tok" } };
+    assert.deepEqual(rendererDiag.unwrapLoginResult(okPayload), okPayload);
+
+    // Malformed envelope with non-object loginDiagnostic still throws safely
+    let malformedErr = null;
+    try {
+      rendererDiag.unwrapLoginResult({ __flopsLoginError: true, message: "bad", loginDiagnostic: "invalid" });
+    } catch (err) {
+      malformedErr = err;
+    }
+    assert.ok(utilTypes.isNativeError(malformedErr));
+    assert.equal(malformedErr.name, "Error");
+    assert.equal(malformedErr.loginDiagnostic, null);
   } finally {
     if (prevUrl === undefined) delete process.env.FLOPS_RUNTIME_URL;
     else process.env.FLOPS_RUNTIME_URL = prevUrl;

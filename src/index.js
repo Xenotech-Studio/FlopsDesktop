@@ -43,7 +43,7 @@ import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
-import { buildRendererLoginDiagnostic } from "./utils/loginDiagnostic.js";
+import { buildRendererLoginDiagnostic, unwrapLoginResult } from "./utils/loginDiagnostic.js";
 import { installClientCompat, setDesktopApiContext, readOriginDeviceId } from "./lib/clientCompat.js";
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import { buildAuthHeaders, setFlowtaskTimeZone } from "./flowtaskCoreInit.js";
@@ -2077,12 +2077,14 @@ function App() {
         bridgeUnavailable = true;
         throw new Error("Core bridge is not available");
       }
-      const result = await coreApi.login({
-        user_id: userId.trim(),
-        password,
-        server_base_url: DEFAULT_SERVER_URL,
-        device_name: "FlopsDesktopGUI",
-      });
+      const result = unwrapLoginResult(
+        await coreApi.login({
+          user_id: userId.trim(),
+          password,
+          server_base_url: DEFAULT_SERVER_URL,
+          device_name: "FlopsDesktopGUI",
+        }),
+      );
       const deviceId = await readOriginDeviceId();
       if (deviceId && result.session) result.session = { ...result.session, device_id: deviceId };
       setSession(result.session);

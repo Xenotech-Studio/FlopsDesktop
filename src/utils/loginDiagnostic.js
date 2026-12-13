@@ -375,6 +375,18 @@ export function sanitizeLoginDiagnostic(raw, fallback = {}) {
   };
 }
 
+export function unwrapLoginResult(result) {
+  if (result && typeof result === "object" && result.__flopsLoginError === true) {
+    const err = new Error(typeof result.message === "string" ? result.message : "");
+    err.loginDiagnostic =
+      result.loginDiagnostic && typeof result.loginDiagnostic === "object"
+        ? result.loginDiagnostic
+        : null;
+    throw err;
+  }
+  return result;
+}
+
 export function buildRendererLoginDiagnostic({
   error,
   serviceUrl = null,

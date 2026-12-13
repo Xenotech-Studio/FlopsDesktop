@@ -282,15 +282,10 @@ contextBridge.exposeInMainWorld("flopsCore", {
       return () => ipcRenderer.removeListener("browser:agent-activity", listener);
     },
   },
-  login: async (payload) => {
-    const result = await ipcRenderer.invoke("core:auth:login", payload);
-    if (result && result.__flopsLoginError === true) {
-      const err = new Error(typeof result.message === "string" ? result.message : "");
-      err.loginDiagnostic = result.loginDiagnostic || null;
-      throw err;
-    }
-    return result;
-  },
+  // Return the plain structured IPC result across contextBridge; throwing an Error
+  // from an isolated preload strips custom properties such as err.loginDiagnostic.
+  // The renderer unwraps `{ __flopsLoginError: true, message, loginDiagnostic }`.
+  login: (payload) => ipcRenderer.invoke("core:auth:login", payload),
   logout: () => ipcRenderer.invoke("core:auth:logout"),
   session: () => ipcRenderer.invoke("core:auth:session"),
   validate: () => ipcRenderer.invoke("core:auth:validate"),
