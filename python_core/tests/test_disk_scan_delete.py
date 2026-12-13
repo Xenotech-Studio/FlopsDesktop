@@ -18,14 +18,23 @@ from __future__ import annotations
 import os
 import shutil
 import stat as stat_module
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Any, Dict, Optional
+from unittest import mock
 
-from python_core.executor.disk_scan import DiskScanRegistry, _Node, _ParallelWalker, _ScanState
+from python_core.executor.disk_scan import (
+    _WIN_ATTR_SPARSE_FILE,
+    DiskScanRegistry,
+    _Node,
+    _ParallelWalker,
+    _ScanState,
+)
 
 
 def _usage(st: "os.stat_result") -> int:
@@ -207,17 +216,21 @@ class TestDeleteTreeSurgery(unittest.TestCase):
         self._assert_tree_matches_disk()
 
     def test_already_gone_on_disk_still_detaches(self):
-        """磁盘上已经被别处删掉了：不算失败，照旧把节点从树上摘掉让视图追上。"""
+        """磁盘上已经被别处删掉了：不算失败，照旧把节点从树上摘掉让视图追上，但不伪报释放空间。"""
         target = os.path.join(self.root, "keep", "b.bin")
-        freed = _find(self.state.root_node, ["keep", "b.bin"]).size
+        removed = _find(self.state.root_node, ["keep", "b.bin"]).size
         before_root = self.state.root_node.size
         os.unlink(target)  # 绕过被测接口，模拟「别的进程删的」
 
         res = self.reg.delete_path(self.scan_id, target)
         self.assertTrue(res.get("ok"), res)
         self.assertTrue(res.get("already_gone"))
+        self.assertEqual(res.get("removed_bytes"), removed)
+        self.assertIsNone(res.get("estimated_freed_bytes"))
+        self.assertIsNone(res.get("freed_bytes"))
+        self.assertEqual(res.get("freed_status"), "already_gone")
         self.assertIsNone(_find(self.state.root_node, ["keep", "b.bin"]))
-        self.assertEqual(self.state.root_node.size, before_root - freed)
+        self.assertEqual(self.state.root_node.size, before_root - removed)
         self._assert_tree_matches_disk()
 
     def test_snapshot_generation_advances(self):
@@ -398,15 +411,11 @@ class TestDeleteDuringScan(unittest.TestCase):
         finally:
             self.reg.stop(scan_id)
 
-    def test_delete_incomplete_dir_reports_partial_freed_bytes(self):
-        """删「仍在扫描、但已经有部分数据」的目录：freed_bytes 必须是正数（真实已知量），
-        不能像旧实现那样恒为 0——旧记账模型子树没整棵扫完就不把 size 记进父账，未完成目录
-        删除时只能报 0；新实现实时冒泡，此刻父账里确实已经含着这部分字节，删除必须如实
-        报出来，且删完树的账仍要自洽（不多不少、不重复计数）。
-
-        手动单步驱动展开（同 test_disk_scan_parallel 的 test_size_never_lags_behind_children_
-        mid_scan），不经线程池：在小 fixture 上跟后台 walker 线程抢时间窗口天然不可靠
-        （扫描几毫秒就整棵跑完，根本逮不到「t0 还没扫完但已有部分数据」这一拍）。
+    def test_delete_incomplete_dir_reports_removed_bytes_and_unknown_freed(self):
+        """删「仍在扫描、但已经有部分数据」的目录：
+        - removed_bytes 必须是正数（树里已经扣掉的已知部分，且树账仍自洽）；
+        - 但扫描未完成无法确定实际释放量（既可能还有未扫到的文件，也可能含硬链接），
+          因此 estimated_freed_bytes / freed_bytes 必须为 None，freed_status 为 unknown。
         """
         scan_id = "manual-incomplete-delete"
         state = _ScanState(scan_id, self.root, {})
@@ -429,7 +438,11 @@ class TestDeleteDuringScan(unittest.TestCase):
             res = self.reg.delete_path(scan_id, os.path.join(self.root, "t0"))
             self.assertTrue(res.get("ok"), res)
             self.assertEqual(res.get("kind"), "dir")
-            self.assertGreater(res.get("freed_bytes"), 0, "未完成目录的 freed_bytes 不该恒为 0")
+            self.assertGreater(res.get("removed_bytes"), 0, "未完成目录的 removed_bytes 应反映已从树扣减的已知部分")
+            self.assertIsNone(res.get("estimated_freed_bytes"))
+            self.assertIsNone(res.get("freed_bytes"))
+            self.assertEqual(res.get("freed_status"), "unknown")
+            self.assertEqual(res.get("freed_reason"), "incomplete_scan")
 
             self.assertIsNone(_find(state.root_node, ["t0"]))
             stack = [state.root_node]
@@ -487,6 +500,243 @@ class TestDeleteDuringScan(unittest.TestCase):
             snap = _wait_done(self.reg, scan_id)
             self.assertEqual(snap["status"], "done")
             self.assertEqual(state.root_node.size, _du(self.root))
+        finally:
+            self.reg.stop(scan_id)
+
+
+class TestDeleteHardlinksAndUncertainty(unittest.TestCase):
+    """硬链接删除手术与不确定释放量诚实上报测试（Unix 与 Windows NTFS 通用）。"""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="flops-diskdel-hl-")
+        self.reg = DiskScanRegistry()
+
+    def tearDown(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def test_delete_dir_with_external_hardlink_reports_only_unique_reclaimable(self):
+        """复现真实场景：目录含外部硬链接共享大文件 + 少量独占文件，删除只预计释放独占部分。"""
+        ext = os.path.join(self.base, "external")
+        scan_root = os.path.join(self.base, "workspace")
+        target = os.path.join(scan_root, "victim")
+        os.makedirs(ext)
+        os.makedirs(target)
+
+        shared_ext = os.path.join(ext, "shared.bin")
+        shared_in = os.path.join(target, "shared.bin")
+        unique_in = os.path.join(target, "unique.bin")
+        _write(shared_ext, b"S" * (2 * 1024 * 1024))
+        os.link(shared_ext, shared_in)
+        _write(unique_in, b"U" * (64 * 1024))
+
+        shared_bytes = _usage(os.lstat(shared_ext))
+        unique_bytes = _usage(os.lstat(unique_in))
+
+        scan_id, snap = _scan_to_completion(self.reg, scan_root, {"workers": 4, "eagerParallel": True})
+        try:
+            victim_snap = next(c for c in snap["root"]["children"] if c["name"] == "victim")
+            self.assertEqual(victim_snap["size"], shared_bytes + unique_bytes)
+            self.assertEqual(victim_snap["reclaimableStatus"], "estimated")
+            self.assertEqual(victim_snap["reclaimableSize"], unique_bytes)
+            self.assertEqual(victim_snap["sharedHardlinkSize"], shared_bytes)
+
+            res = self.reg.delete_path(scan_id, target)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["removed_bytes"], shared_bytes + unique_bytes)
+            self.assertEqual(res["estimated_freed_bytes"], unique_bytes)
+            self.assertEqual(res["freed_bytes"], unique_bytes)
+            self.assertEqual(res["freed_status"], "estimated")
+            self.assertEqual(res["freed_reason"], "partial_hardlink")
+            self.assertEqual(res["shared_hardlink_bytes"], shared_bytes)
+            self.assertTrue(os.path.isfile(shared_ext))
+            self.assertEqual(os.lstat(shared_ext).st_nlink, 1)
+            self.assertEqual(self.reg._scans[scan_id].root_node.size, 0)
+            self.assertEqual(self.reg._scans[scan_id].root_node.reclaimable_size, 0)
+        finally:
+            self.reg.stop(scan_id)
+
+    def test_delete_sibling_hardlink_dir_keeps_parent_dedup_and_promotes_survivor(self):
+        """同扫描根下 dirA 与 dirB 共享硬链接：
+        - 删前 parent 去重为 1 份且可释放 1 份，dirA/dirB 各自可释放 0；
+        - 删 dirA 后：预计释放 0，parent 大小保持 1 份，dirB 及其文件自动晋升为可释放 1 份；
+        - 再删 dirB 后：预计释放 1 份，parent 归零。
+        """
+        dir_a = os.path.join(self.base, "dirA")
+        dir_b = os.path.join(self.base, "dirB")
+        os.makedirs(dir_a)
+        os.makedirs(dir_b)
+        fa = os.path.join(dir_a, "data.bin")
+        fb = os.path.join(dir_b, "data.bin")
+        _write(fa, b"D" * (512 * 1024))
+        os.link(fa, fb)
+        b = _usage(os.lstat(fa))
+
+        scan_id, _ = _scan_to_completion(self.reg, self.base, {"workers": 4, "eagerParallel": True})
+        state = self.reg._scans[scan_id]
+        try:
+            self.assertEqual(state.root_node.size, b)
+            self.assertEqual(state.root_node.reclaimable_size, b)
+            self.assertEqual(state.root_node.children["dirA"].size, b)
+            self.assertEqual(state.root_node.children["dirA"].reclaimable_size, 0)
+            self.assertEqual(state.root_node.children["dirB"].size, b)
+            self.assertEqual(state.root_node.children["dirB"].reclaimable_size, 0)
+
+            res_a = self.reg.delete_path(scan_id, dir_a)
+            self.assertTrue(res_a["ok"], res_a)
+            self.assertEqual(res_a["removed_bytes"], b)
+            self.assertEqual(res_a["estimated_freed_bytes"], 0)
+            self.assertEqual(res_a["freed_status"], "estimated")
+            self.assertEqual(res_a["freed_reason"], "shared_hardlink")
+            self.assertEqual(res_a["shared_hardlink_bytes"], b)
+
+            # parent 去重占用不变，存活的 dirB 与 dirB/data.bin 晋升为可释放
+            self.assertEqual(state.root_node.size, b)
+            self.assertEqual(state.root_node.reclaimable_size, b)
+            node_b = state.root_node.children["dirB"]
+            self.assertEqual(node_b.size, b)
+            self.assertEqual(node_b.reclaimable_size, b)
+            self.assertEqual(node_b.children["data.bin"].reclaimable_size, b)
+
+            res_b = self.reg.delete_path(scan_id, dir_b)
+            self.assertTrue(res_b["ok"], res_b)
+            self.assertEqual(res_b["estimated_freed_bytes"], b)
+            self.assertEqual(res_b["freed_status"], "estimated")
+            self.assertNotIn("freed_reason", res_b)
+            self.assertEqual(state.root_node.size, 0)
+            self.assertEqual(state.root_node.reclaimable_size, 0)
+            self.assertEqual(len(state.inodes), 0)
+        finally:
+            self.reg.stop(scan_id)
+
+    def test_delete_single_file_detects_post_scan_concurrent_hardlink(self):
+        """扫完后外部并发新建了硬链接：删单文件时实时 lstat 发现 st_nlink > 1，不能伪报释放。"""
+        scan_root = os.path.join(self.base, "root")
+        ext = os.path.join(self.base, "ext")
+        os.makedirs(scan_root)
+        os.makedirs(ext)
+        f = os.path.join(scan_root, "solo.bin")
+        _write(f, b"Z" * (128 * 1024))
+        b = _usage(os.lstat(f))
+
+        scan_id, _ = _scan_to_completion(self.reg, scan_root, {"workers": 2, "eagerParallel": True})
+        try:
+            # 扫描完成后在目录外新建硬链接
+            os.link(f, os.path.join(ext, "late-link.bin"))
+            res = self.reg.delete_path(scan_id, f)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["removed_bytes"], b)
+            self.assertEqual(res["estimated_freed_bytes"], 0)
+            self.assertEqual(res["freed_status"], "estimated")
+            self.assertEqual(res["freed_reason"], "shared_hardlink")
+            self.assertEqual(res["shared_hardlink_bytes"], b)
+        finally:
+            self.reg.stop(scan_id)
+
+    def test_unsupported_platform_degrades_reclaimable_and_delete_to_unknown(self):
+        """关闭硬链接统计（hardlink_accounting=False）时：快照与删除均诚实上报 unknown，不伪造释放量。"""
+        f = os.path.join(self.base, "sub", "item.bin")
+        _write(f, b"W" * (64 * 1024))
+        scan_id = "win-degrade"
+        state = _ScanState(scan_id, self.base, {}, hardlink_accounting=False)
+        self.reg._scans[scan_id] = state
+        _ParallelWalker(state, True, None, 1).run()
+        state.status = "done"
+        try:
+            snap = self.reg.snapshot(scan_id)
+            self.assertFalse(snap["hardlinkAccounting"])
+            self.assertEqual(snap["root"]["reclaimableStatus"], "unknown")
+            self.assertEqual(snap["root"]["reclaimableReason"], "unsupported_platform")
+            self.assertNotIn("reclaimableSize", snap["root"])
+
+            res = self.reg.delete_path(scan_id, os.path.join(self.base, "sub"))
+            self.assertTrue(res["ok"], res)
+            self.assertGreater(res["removed_bytes"], 0)
+            self.assertIsNone(res["estimated_freed_bytes"])
+            self.assertIsNone(res["freed_bytes"])
+            self.assertEqual(res["freed_status"], "unknown")
+            self.assertEqual(res["freed_reason"], "unsupported_platform")
+        finally:
+            self.reg.stop(scan_id)
+
+    def test_windows_logical_delete_reports_logical_basis_and_degrades_on_sparse_or_missing_meta(self):
+        """模拟 Windows 逻辑口径删除：
+        - 正常单文件返回 size_basis="logical" + estimated；
+        - 稀疏/云端占位文件返回 unknown (non_physical_logical)；
+        - 被锁回退 st_nlink==0 文件返回 unknown (metadata_unavailable)。
+        """
+        f_normal = os.path.join(self.base, "normal.bin")
+        f_sparse = os.path.join(self.base, "sparse.bin")
+        f_locked = os.path.join(self.base, "locked.bin")
+        for p in (f_normal, f_sparse, f_locked):
+            _write(p, b"X" * 8192)
+
+        scan_id = "win-del-sim"
+        state = _ScanState(scan_id, self.base, {}, hardlink_accounting=True, is_windows=True, size_basis="logical")
+        self.reg._scans[scan_id] = state
+        for name, p in (("normal.bin", f_normal), ("sparse.bin", f_sparse), ("locked.bin", f_locked)):
+            n = _Node(name, p, "file")
+            n.size = 8192
+            n.reclaimable_size = 8192
+            n.parent = state.root_node
+            state.root_node.children[name] = n
+            state.root_node.size += 8192
+            state.root_node.reclaimable_size += 8192
+        state.root_node.complete = True
+        state.status = "done"
+
+        def fake_lstat(path):
+            if path == f_normal:
+                return SimpleNamespace(st_mode=stat_module.S_IFREG | 0o644, st_size=8192, st_dev=1, st_ino=10, st_nlink=1, st_file_attributes=0x20, st_reparse_tag=0)
+            if path == f_sparse:
+                return SimpleNamespace(st_mode=stat_module.S_IFREG | 0o644, st_size=8192, st_dev=1, st_ino=11, st_nlink=1, st_file_attributes=_WIN_ATTR_SPARSE_FILE, st_reparse_tag=0)
+            return SimpleNamespace(st_mode=stat_module.S_IFREG | 0o644, st_size=8192, st_dev=0, st_ino=0, st_nlink=0, st_file_attributes=0x20, st_reparse_tag=0)
+
+        try:
+            with mock.patch("os.lstat", side_effect=fake_lstat):
+                r_norm = self.reg.delete_path(scan_id, f_normal)
+                self.assertTrue(r_norm["ok"], r_norm)
+                self.assertEqual(r_norm["size_basis"], "logical")
+                self.assertEqual(r_norm["freed_status"], "estimated")
+                self.assertEqual(r_norm["estimated_freed_bytes"], 8192)
+
+                r_sparse = self.reg.delete_path(scan_id, f_sparse)
+                self.assertTrue(r_sparse["ok"], r_sparse)
+                self.assertEqual(r_sparse["size_basis"], "logical")
+                self.assertEqual(r_sparse["freed_status"], "unknown")
+                self.assertEqual(r_sparse["freed_reason"], "non_physical_logical")
+                self.assertIsNone(r_sparse["estimated_freed_bytes"])
+
+                r_locked = self.reg.delete_path(scan_id, f_locked)
+                self.assertTrue(r_locked["ok"], r_locked)
+                self.assertEqual(r_locked["freed_status"], "unknown")
+                self.assertEqual(r_locked["freed_reason"], "metadata_unavailable")
+                self.assertIsNone(r_locked["estimated_freed_bytes"])
+        finally:
+            self.reg.stop(scan_id)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 真机 NTFS junction 联接测试")
+    def test_windows_real_ntfs_junction_not_traversed_and_delete_preserves_target(self):
+        """Windows 真机验证：mklink /J 目录联接不重复计总，删除联接只删联接点不伤目标目录。"""
+        target = os.path.join(self.base, "real_target")
+        scan_root = os.path.join(self.base, "scan_root")
+        os.makedirs(target)
+        os.makedirs(scan_root)
+        precious = os.path.join(target, "precious.bin")
+        _write(precious, b"P" * (256 * 1024))
+        junction = os.path.join(scan_root, "junc_to_target")
+        subprocess.check_call(["cmd", "/c", "mklink", "/J", junction, target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        scan_id, snap = _scan_to_completion(self.reg, scan_root, {"workers": 2})
+        try:
+            j_node = next(c for c in snap["root"]["children"] if c["name"] == "junc_to_target")
+            self.assertEqual(j_node["kind"], "symlink")
+            self.assertEqual(j_node["size"], 0)
+            self.assertEqual(snap["root"]["size"], 0)
+
+            res = self.reg.delete_path(scan_id, junction)
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(os.path.lexists(junction))
+            self.assertTrue(os.path.isfile(precious), "删除 NTFS junction 时误删了目标文件！")
         finally:
             self.reg.stop(scan_id)
 

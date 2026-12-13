@@ -23,13 +23,22 @@ import shutil
 import unittest
 from typing import Any, Dict, Optional
 
+from types import SimpleNamespace
 from python_core.executor.disk_scan import (
+    _COVERED_UPGRADE_THRESHOLD,
     _MIN_RENDER_FRACTION,
     _PROBE_MIN_ENTRIES,
     _SNAPSHOT_NODE_BUDGET,
+    _WIN_ATTR_COMPRESSED,
+    _WIN_ATTR_RECALL_ON_DATA_ACCESS,
+    _WIN_ATTR_REPARSE_POINT,
+    _WIN_ATTR_SPARSE_FILE,
+    _WIN_REPARSE_TAG_MOUNT_POINT,
     _Node,
     _ParallelWalker,
     _ScanState,
+    _make_child_node,
+    _register_hardlink_locked,
     _serialize_view,
     _walker_target,
     DiskScanRegistry,
@@ -451,6 +460,345 @@ class TestSnapshotSerialization(unittest.TestCase):
         self.assertNotIn("children", out["children"][0])
         self.assertEqual(out["children"][0]["otherSize"], 512)
         self.assertLess(512, root.size * _MIN_RENDER_FRACTION)
+
+
+class TestHardlinksSparseAndNestedErrors(unittest.TestCase):
+    """硬链接目录去重/可释放估算（跨平台 Unix + Windows NTFS）、稀疏文件与深层错误冒泡防裁剪测试。"""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="flops-diskscan-hl-")
+
+    def tearDown(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def test_hardlinks_dedup_and_reclaimable_parallel_order_independent(self):
+        """覆盖目录内多链接、跨子目录链接、目录外共享链接、高扇出链接（>= _COVERED_UPGRADE_THRESHOLD）：
+        验证 1 线程与 8 线程结果逐字节一致，且任意子目录去重占用与可释放量均精确（Unix 与 Windows NTFS 通用）。
+        """
+        ext = os.path.join(self.base, "external")
+        root = os.path.join(self.base, "scan_root")
+        os.makedirs(ext)
+        os.makedirs(os.path.join(root, "same_dir"))
+        os.makedirs(os.path.join(root, "cross_a"))
+        os.makedirs(os.path.join(root, "cross_b"))
+        os.makedirs(os.path.join(root, "ext_shared"))
+        os.makedirs(os.path.join(root, "fanout"))
+
+        # 1. 目录内 2 个硬链接（全部在 same_dir 内）
+        f_same1 = os.path.join(root, "same_dir", "a.bin")
+        f_same2 = os.path.join(root, "same_dir", "b.bin")
+        with open(f_same1, "wb") as fh:
+            fh.write(b"1" * (256 * 1024))
+        os.link(f_same1, f_same2)
+        b_same = _usage(os.lstat(f_same1))
+
+        # 2. 跨子目录 2 个硬链接（cross_a 与 cross_b 各 1 个，全部在 root 内）
+        f_ca = os.path.join(root, "cross_a", "c.bin")
+        f_cb = os.path.join(root, "cross_b", "c.bin")
+        with open(f_ca, "wb") as fh:
+            fh.write(b"2" * (512 * 1024))
+        os.link(f_ca, f_cb)
+        b_cross = _usage(os.lstat(f_ca))
+
+        # 3. 3 路硬链接：ext_shared 内 2 个 + external 目录外 1 个，外加 1 个独占文件
+        f_ext_out = os.path.join(ext, "outer.bin")
+        f_ext_in1 = os.path.join(root, "ext_shared", "in1.bin")
+        f_ext_in2 = os.path.join(root, "ext_shared", "in2.bin")
+        f_ext_uniq = os.path.join(root, "ext_shared", "uniq.bin")
+        with open(f_ext_out, "wb") as fh:
+            fh.write(b"3" * (1024 * 1024))
+        os.link(f_ext_out, f_ext_in1)
+        os.link(f_ext_out, f_ext_in2)
+        with open(f_ext_uniq, "wb") as fh:
+            fh.write(b"4" * (32 * 1024))
+        b_ext_shared = _usage(os.lstat(f_ext_out))
+        b_ext_uniq = _usage(os.lstat(f_ext_uniq))
+
+        # 4. 高扇出硬链接（触发 _COVERED_UPGRADE_THRESHOLD 懒建 covered 集）
+        f_fan0 = os.path.join(root, "fanout", "d0", "f.bin")
+        os.makedirs(os.path.dirname(f_fan0))
+        with open(f_fan0, "wb") as fh:
+            fh.write(b"5" * (128 * 1024))
+        for i in range(1, _COVERED_UPGRADE_THRESHOLD + 4):
+            sub = os.path.join(root, "fanout", f"d{i}")
+            os.makedirs(sub)
+            os.link(f_fan0, os.path.join(sub, "f.bin"))
+        b_fan = _usage(os.lstat(f_fan0))
+
+        reg = DiskScanRegistry()
+        sid1, snap1 = _scan_to_completion(reg, root, {"workers": 1})
+        sid8, snap8 = _scan_to_completion(reg, root, {"workers": 8, "eagerParallel": True})
+        try:
+            self.assertEqual(snap1["root"], snap8["root"])
+            expected_basis = "logical" if sys.platform == "win32" else "allocated_blocks"
+            self.assertEqual(snap1["sizeBasis"], expected_basis)
+            self.assertTrue(snap1["hardlinkAccounting"])
+
+            kids = {c["name"]: c for c in snap1["root"]["children"]}
+
+            # same_dir：2 个链接去重为 1 份，且都在目录内故全部可释放；单文件自身可释放为 0
+            self.assertEqual(kids["same_dir"]["size"], b_same)
+            self.assertEqual(kids["same_dir"]["reclaimableSize"], b_same)
+            self.assertNotIn("sharedHardlinkSize", kids["same_dir"])
+            for fchild in kids["same_dir"]["children"]:
+                self.assertEqual(fchild["size"], b_same)
+                self.assertEqual(fchild["reclaimableSize"], 0)
+                self.assertEqual(fchild["sharedHardlinkSize"], b_same)
+
+            # cross_a / cross_b：各自去重占用 1 份，各自可释放 0（另一份在兄弟目录），root 汇总只计 1 份且可释放
+            self.assertEqual(kids["cross_a"]["size"], b_cross)
+            self.assertEqual(kids["cross_a"]["reclaimableSize"], 0)
+            self.assertEqual(kids["cross_a"]["sharedHardlinkSize"], b_cross)
+            self.assertEqual(kids["cross_b"]["size"], b_cross)
+            self.assertEqual(kids["cross_b"]["reclaimableSize"], 0)
+
+            # ext_shared：内部 2 个链接去重为 1 份 + 独占文件；因目录外还有 1 个链接，仅独占部分可释放
+            self.assertEqual(kids["ext_shared"]["size"], b_ext_shared + b_ext_uniq)
+            self.assertEqual(kids["ext_shared"]["reclaimableSize"], b_ext_uniq)
+            self.assertEqual(kids["ext_shared"]["sharedHardlinkSize"], b_ext_shared)
+
+            # fanout：12 个链接全部在 fanout 下，去重为 1 份且可释放 1 份
+            self.assertEqual(kids["fanout"]["size"], b_fan)
+            self.assertEqual(kids["fanout"]["reclaimableSize"], b_fan)
+
+            # scan_root 总账：4 类全部去重，且外部共享部分不计入 root 的 reclaimableSize
+            expected_root_size = b_same + b_cross + b_ext_shared + b_ext_uniq + b_fan
+            expected_root_reclaimable = b_same + b_cross + b_ext_uniq + b_fan
+            self.assertEqual(snap1["root"]["size"], expected_root_size)
+            self.assertEqual(snap1["root"]["reclaimableSize"], expected_root_reclaimable)
+            self.assertEqual(snap1["root"]["sharedHardlinkSize"], b_ext_shared)
+        finally:
+            reg.stop(sid1)
+            reg.stop(sid8)
+
+    @unittest.skipIf(sys.platform == "win32", "Unix 稀疏文件按 st_blocks*512 统计")
+    def test_unix_sparse_file_uses_allocated_blocks(self):
+        """Unix 稀疏文件（逻辑 10 MiB，仅分配首块）按已分配块统计。"""
+        root = os.path.join(self.base, "sparse_root")
+        os.makedirs(root)
+        f_sparse = os.path.join(root, "sparse.bin")
+        with open(f_sparse, "wb") as fh:
+            fh.write(b"S" * 4096)
+            fh.truncate(10 * 1024 * 1024)
+        st_sparse = os.lstat(f_sparse)
+        b_sparse = _usage(st_sparse)
+        self.assertLess(b_sparse, st_sparse.st_size)
+
+        reg = DiskScanRegistry()
+        sid, snap = _scan_to_completion(reg, root, {"workers": 2})
+        try:
+            child = snap["root"]["children"][0]
+            self.assertEqual(child["size"], b_sparse)
+            self.assertEqual(child["reclaimableSize"], b_sparse)
+        finally:
+            reg.stop(sid)
+
+    @unittest.skipIf(sys.platform == "win32", "chmod 000 在 Windows 上挡不住遍历")
+    def test_nested_permission_error_survives_snapshot_pruning(self):
+        """深层不可读目录在 _serialize_view 里会被 min_size 裁掉，但 errorCount 必须冒泡到根与父目录，
+        且 reclaimableStatus 降级为 unknown（scan_errors），不能误显统计完整。
+        """
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root 用户读得动 chmod 000 的目录")
+        root = os.path.join(self.base, "perm_root")
+        sub = os.path.join(root, "sub")
+        locked = os.path.join(sub, "locked")
+        os.makedirs(locked)
+        with open(os.path.join(root, "big.bin"), "wb") as fh:
+            fh.write(b"B" * (1024 * 1024))  # 让 root.size >> 20000 触发 depth>0 的 min_size 裁剪
+        with open(os.path.join(sub, "small.bin"), "wb") as fh:
+            fh.write(b"S" * (64 * 1024))
+        with open(os.path.join(locked, "hidden.bin"), "wb") as fh:
+            fh.write(b"H" * (512 * 1024))
+        os.chmod(locked, 0o000)
+        try:
+            reg = DiskScanRegistry()
+            sid, snap = _scan_to_completion(reg, root, {"workers": 4, "eagerParallel": True})
+            try:
+                sub_snap = next(c for c in snap["root"]["children"] if c["name"] == "sub")
+                # locked 确实被裁剪掉了（不在序列化 children 里）
+                self.assertNotIn("locked", [c["name"] for c in sub_snap.get("children", [])])
+                # 但 errorCount 完整保留并冒泡到了 sub 和 root
+                self.assertEqual(sub_snap.get("errorCount"), 1)
+                self.assertEqual(snap["root"].get("errorCount"), 1)
+                self.assertEqual(snap["root"]["reclaimableStatus"], "unknown")
+                self.assertEqual(snap["root"]["reclaimableReason"], "scan_errors")
+                self.assertNotIn("reclaimableSize", snap["root"])
+            finally:
+                reg.stop(sid)
+        finally:
+            os.chmod(locked, 0o700)
+
+    def test_concurrent_nlink_drift_marks_reclaimable_unknown(self):
+        """扫描期间同一 inode 观测到 st_nlink 漂移时，撤销 reclaim_lca 并标 concurrent_change。"""
+        state = _ScanState("drift", "/r", {}, hardlink_accounting=True)
+        root = state.root_node
+        f1 = _Node("f1", "/r/f1", "file")
+        f1.size = 4096
+        f1.hardlink_leaf_count = 1
+        f1.parent = root
+        root.children["f1"] = f1
+        root.hardlink_leaf_count += 1
+        _register_hardlink_locked(state, f1, (1, 999), nlink=2)
+
+        f2 = _Node("f2", "/r/f2", "file")
+        f2.size = 4096
+        f2.hardlink_leaf_count = 1
+        f2.parent = root
+        root.children["f2"] = f2
+        root.hardlink_leaf_count += 1
+        # 第二次看到同一 inode 时 st_nlink 从 2 漂移成 3
+        _register_hardlink_locked(state, f2, (1, 999), nlink=3)
+        root.complete = True
+
+        out = _serialize_view(root, top_n=200, max_depth=3, hardlink_accounting=True)
+        self.assertEqual(out["size"], 4096)
+        self.assertEqual(out["reclaimableStatus"], "unknown")
+        self.assertEqual(out["reclaimableReason"], "concurrent_change")
+        self.assertNotIn("reclaimableSize", out)
+
+    def test_fatal_error_and_stopped_scan_never_emit_reclaimable(self):
+        """扫描失败或中途停止时，绝不对外吐出精确/预计可释放量。"""
+        root = _Node("r", "/r", "dir")
+        f = _Node("a.bin", "/r/a.bin", "file")
+        f.size = 8192
+        f.reclaimable_size = 8192
+        f.parent = root
+        root.children["a.bin"] = f
+        root.size = 8192
+        root.reclaimable_size = 8192
+
+        # 扫描出错（即使节点已 complete）：仍不可信，报 scan_error
+        root.complete = True
+        out_err = _serialize_view(root, top_n=200, max_depth=3, hardlink_accounting=True, scan_status="error")
+        self.assertEqual(out_err["reclaimableStatus"], "unknown")
+        self.assertEqual(out_err["reclaimableReason"], "scan_error")
+        self.assertNotIn("reclaimableSize", out_err)
+
+        # 扫描中途停止（未 complete）：报 scan_stopped 而不是 scanning
+        root.complete = False
+        out_stop = _serialize_view(root, top_n=200, max_depth=3, hardlink_accounting=True, scan_status="stopped")
+        self.assertEqual(out_stop["reclaimableStatus"], "unknown")
+        self.assertEqual(out_stop["reclaimableReason"], "scan_stopped")
+        self.assertNotIn("reclaimableSize", out_stop)
+
+
+class TestWindowsHardlinkAndFallbackSemantics(unittest.TestCase):
+    """在任意平台验证 Windows 的 DirEntry.stat vs os.lstat 真实行为、被锁文件回退、
+    稀疏/压缩/云端占位属性降级，以及 NTFS 目录联接（junction）与跨卷挂载点处理。
+    """
+
+    @staticmethod
+    def _fake_entry(name: str, path: str, entry_st: Any) -> Any:
+        return SimpleNamespace(name=name, path=path, stat=lambda follow_symlinks=False: entry_st)
+
+    @staticmethod
+    def _win_stat(
+        mode: int,
+        size: int = 0,
+        dev: int = 0,
+        ino: int = 0,
+        nlink: int = 0,
+        attrs: int = 0,
+        reparse_tag: int = 0,
+    ) -> Any:
+        # Windows os.stat_result 没有 st_blocks
+        return SimpleNamespace(
+            st_mode=mode,
+            st_size=size,
+            st_mtime=1.0,
+            st_dev=dev,
+            st_ino=ino,
+            st_nlink=nlink,
+            st_file_attributes=attrs,
+            st_reparse_tag=reparse_tag,
+        )
+
+    def test_win_file_uses_lstat_for_hardlinks_and_normal_subdir_ignores_zero_dev(self):
+        # DirEntry.stat() 在 Windows 上对文件和目录都返回 st_dev=0, st_ino=0, st_nlink=0
+        dir_entry = self._fake_entry("sub", "C:\\r\\sub", self._win_stat(stat_module.S_IFDIR | 0o755))
+        dir_node, _, _ = _make_child_node(dir_entry, stay_on_device=True, root_dev=0x1234, hardlink_accounting=True, is_windows=True)
+        self.assertEqual(dir_node.kind, "dir", "Windows 普通子目录 DirEntry.stat().st_dev==0 不能被误判为跨设备")
+
+        f_entry = self._fake_entry("hl.bin", "C:\\r\\hl.bin", self._win_stat(stat_module.S_IFREG | 0o644, size=1048576))
+        lstat_res = self._win_stat(stat_module.S_IFREG | 0o644, size=1048576, dev=0x1234, ino=777, nlink=2, attrs=0x20)
+        f_node, ino_key, nlink = _make_child_node(
+            f_entry,
+            stay_on_device=True,
+            root_dev=0x1234,
+            hardlink_accounting=True,
+            is_windows=True,
+            lstat_fn=lambda p: lstat_res,
+        )
+        self.assertEqual(f_node.kind, "file")
+        self.assertEqual(f_node.size, 1048576)
+        self.assertEqual(f_node.reclaimable_size, 0)
+        self.assertEqual(ino_key, (0x1234, 777))
+        self.assertEqual(nlink, 2)
+
+    def test_win_locked_file_and_permission_denied_degrade_to_metadata_unavailable(self):
+        # 1. CPython os.lstat 对被锁文件回退 FindFirstFileW → st_nlink=0, st_ino=0, st_dev=0
+        f_entry = self._fake_entry("pagefile.sys", "C:\\pagefile.sys", self._win_stat(stat_module.S_IFREG | 0o644, size=4096))
+        fallback_st = self._win_stat(stat_module.S_IFREG | 0o644, size=4096, dev=0, ino=0, nlink=0)
+        n1, key1, _ = _make_child_node(
+            f_entry, True, 0x1234, True, is_windows=True, lstat_fn=lambda p: fallback_st
+        )
+        self.assertEqual(n1.kind, "file")
+        self.assertEqual(n1.size, 4096)
+        self.assertIsNone(key1)
+        self.assertEqual(n1.metadata_unavailable_count, 1)
+        out1 = _serialize_view(n1, 200, 3, hardlink_accounting=True)
+        self.assertEqual(out1["reclaimableStatus"], "unknown")
+        self.assertEqual(out1["reclaimableReason"], "metadata_unavailable")
+
+        # 2. os.lstat 直接抛 PermissionError → 保留逻辑 size，但标 metadata_unavailable
+        def raise_perm(_p):
+            raise PermissionError("Access is denied")
+
+        n2, key2, _ = _make_child_node(f_entry, True, 0x1234, True, is_windows=True, lstat_fn=raise_perm)
+        self.assertEqual(n2.kind, "file")
+        self.assertEqual(n2.size, 4096)
+        self.assertIsNone(key2)
+        self.assertEqual(n2.metadata_unavailable_count, 1)
+
+    def test_win_sparse_compressed_and_cloud_placeholder_degrade_to_non_physical_logical(self):
+        for attr in (_WIN_ATTR_SPARSE_FILE, _WIN_ATTR_COMPRESSED, _WIN_ATTR_RECALL_ON_DATA_ACCESS):
+            f_entry = self._fake_entry("cloud.vhdx", "C:\\r\\cloud.vhdx", self._win_stat(stat_module.S_IFREG | 0o644, size=10_000_000))
+            st_attr = self._win_stat(stat_module.S_IFREG | 0o644, size=10_000_000, dev=0x1234, ino=888, nlink=1, attrs=attr)
+            node, key, _ = _make_child_node(f_entry, True, 0x1234, True, is_windows=True, lstat_fn=lambda p, s=st_attr: s)
+            self.assertEqual(node.size, 10_000_000)
+            self.assertEqual(node.reclaimable_size, 0)
+            self.assertEqual(node.non_physical_count, 1)
+            self.assertIsNone(key)
+            out = _serialize_view(node, 200, 3, hardlink_accounting=True)
+            self.assertEqual(out["reclaimableStatus"], "unknown")
+            self.assertEqual(out["reclaimableReason"], "non_physical_logical")
+            self.assertNotIn("reclaimableSize", out)
+
+    def test_win_junction_not_traversed_and_cross_volume_mount_skipped(self):
+        j_st = self._win_stat(
+            stat_module.S_IFDIR | 0o755,
+            attrs=_WIN_ATTR_REPARSE_POINT,
+            reparse_tag=_WIN_REPARSE_TAG_MOUNT_POINT,
+        )
+        j_entry = self._fake_entry("junc", "C:\\r\\junc", j_st)
+
+        # 同卷 junction：标为 symlink 叶子（不递归、size=0）
+        same_vol_target = self._win_stat(stat_module.S_IFDIR | 0o755, dev=0x1234)
+        j_node, _, _ = _make_child_node(
+            j_entry, True, 0x1234, True, is_windows=True, stat_fn=lambda p: same_vol_target
+        )
+        self.assertEqual(j_node.kind, "symlink")
+        self.assertEqual(j_node.size, 0)
+        self.assertTrue(j_node.complete)
+
+        # 跨卷挂载目录：stay_on_device 时标为 cross-device error 节点
+        other_vol_target = self._win_stat(stat_module.S_IFDIR | 0o755, dev=0x9999)
+        m_node, _, _ = _make_child_node(
+            j_entry, True, 0x1234, True, is_windows=True, stat_fn=lambda p: other_vol_target
+        )
+        self.assertEqual(m_node.kind, "error")
+        self.assertIn("cross-device", m_node.error or "")
 
 
 if __name__ == "__main__":
