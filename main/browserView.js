@@ -767,23 +767,35 @@ const castHosted = new Set();
 
 function ensureCastHostWindow() {
   if (castHostWin && !castHostWin.isDestroyed()) return castHostWin;
+  const isMac = process.platform === "darwin";
   castHostWin = new BrowserWindow({
     x: CAST_HOST_POS.x,
     y: CAST_HOST_POS.y,
     width: DEFAULT_HIDDEN_SIZE.width,
     height: DEFAULT_HIDDEN_SIZE.height,
     // show 必须为真（hide/最小化都会断掉合成），但不要抢焦点、不进任务栏/窗口菜单。
+    // macOS AppKit 会把 showInactive 拉回主屏，并把 setPosition(-12000, 0) clamp 到屏左缘露出 ~40px；
+    // 在 macOS 启用 opacity: 0 + hiddenInMissionControl: true（跨平台加 hasShadow: false / 禁最大化最小化全屏），
+    // 实测 Page.startScreencast 满速、Page.captureScreenshot / capturePage 与 CDP 键鼠命中均正常，且全程不可见无露边。
     show: false,
     focusable: false,
     skipTaskbar: true,
     frame: false,
     transparent: false,
+    hasShadow: false,
+    fullscreenable: false,
+    minimizable: false,
+    maximizable: false,
+    ...(isMac ? { opacity: 0, hiddenInMissionControl: true } : {}),
     webPreferences: { offscreen: false, backgroundThrottling: false },
   });
   try {
     castHostWin.setIgnoreMouseEvents(true);
-    if (process.platform === "darwin" && typeof castHostWin.excludedFromShownWindowsMenu === "boolean") {
-      castHostWin.excludedFromShownWindowsMenu = true;
+    if (isMac) {
+      if (typeof castHostWin.setOpacity === "function") castHostWin.setOpacity(0);
+      if (typeof castHostWin.excludedFromShownWindowsMenu === "boolean") {
+        castHostWin.excludedFromShownWindowsMenu = true;
+      }
     }
   } catch (_e) {}
   // showInactive 而不是 show：前者不激活、不抢前台，但窗口是"可见"的，合成照跑。
@@ -6265,7 +6277,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     openFromNewtab(win, nextUrl);
   });
 
-  const onNav = () => {
+  const onNav = ({ skipZoom = false } = {}) => {
     if (navigationFailure(win.navigation?.snapshot())) { broadcastWindowConvs(id); return; }
     try {
       const nextUrl = publicPageUrl(wc.getURL() || "");
@@ -6277,9 +6289,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
         rememberRestoreInfo(win.id, { url: win.url, title: win.title, ownerConvId: win.ownerConversationId, faviconUrls: win.faviconUrls });
       }
     } catch (_e) {}
-    // 每次导航都重设 zoom：Electron 的 zoom 按 origin 存，跨 origin 会回默认（100%），
-    // 不在这里反复应用的话，用户设了 75%、点个外链跳到别的站又变回 100%。
-    applyZoom(win);
+    // 每次导航提交后重设 zoom：Electron 的 zoom 按 origin 存，跨 origin 会回默认（100%）。
+    // 注意：不能在导航尚未提交的 did-start-loading / did-start-navigation 期间调 setZoomFactor ——
+    // Electron 45 合成器在 pending 导航期收到 setZoomFactor 会把当前可见旧页面瞬间弹回 100% 直到新文档首绘；
+    // 文档首帧缩放由 webPreferences.zoomFactor + preload webFrame.setZoomFactor 同步锁住，提交后由这里兜底。
+    if (!skipZoom) applyZoom(win);
     // 设备模拟同理，而且还多一层：devtools 前端连着同一个 target，它自己那套设备模式是关的，
     // 页面一重载它就会把 metrics 覆盖清掉（实测：重载后 dpr 从 3 掉回 2）。所以每次导航补一遍。
     if (win._deviceEmulation) reapplyDeviceEmulation(win);
@@ -6345,10 +6359,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       win._memoryBackgroundActivity = true;
       win._memoryBackgroundActivityAt = memoryLiveNow();
     }
-    onNav();
+    onNav({ skipZoom: true });
     scheduleSharedTitlePublish(win);
   });
-  wc.on("did-navigate", onNav);
+  wc.on("did-navigate", () => onNav());
   // 顶层换了文档：发起 showDocument 的那个页面已经不在了，挂着的请求按中止放行（查看端的卡也随之消失）。
   // 只挂 did-navigate（新文档），同文档的 hash 导航不算。
   wc.on("did-navigate", () => abortShowDocument(win, "navigated"));
@@ -6361,7 +6375,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const d = details && typeof details === "object" ? details : {};
     if (d.isMainFrame === false || d.isSameDocument) return;
     win._lastVisualViewportScale = 1;
-    applyZoom(win);
+    // 不在此处调 applyZoom(win)：导航提交前调 setZoomFactor 会触发合成器短暂弹回 100%（见 onNav 注释）。
     resetDocumentMemorySignals(win);
     win._waitNavigating = true;
     externalWaits.abort(win.id);
@@ -6498,7 +6512,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-navigate-in-page", () => wc.send("browser:requestIcons"));
   wc.on("did-start-loading", () => {
     win.documentLoading = win._bootstrapDone ? !!win.navigation.snapshot().loading : wc.isLoadingMainFrame();
-    onNav();
+    onNav({ skipZoom: true });
   });
   wc.on("did-stop-loading", () => { if (!wc.isLoadingMainFrame()) win._waitNavigating = false; win.documentLoading = !!win.navigation.snapshot().loading; onNav(); });
   wc.on("did-finish-load", () => { win.documentLoading = !!win.navigation.snapshot().loading; onNav(); scheduleSharedTitlePublish(win); });

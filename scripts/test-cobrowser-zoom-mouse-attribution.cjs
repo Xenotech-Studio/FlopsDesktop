@@ -76,7 +76,13 @@ app.whenReady().then(async () => {
   const u1 = `http://127.0.0.1:${port}`;
   const u2 = `http://localhost:${port}`;
 
-  shell = new BrowserWindow({ show: false, x: -12000, width: 900, height: 700, webPreferences: { backgroundThrottling: false } });
+  shell = new BrowserWindow({
+    show: false, x: -12000, y: 0, width: 900, height: 700,
+    frame: false, hasShadow: false, focusable: false, skipTaskbar: true,
+    ...(process.platform === 'darwin' ? { opacity: 0, hiddenInMissionControl: true } : {}),
+    webPreferences: { backgroundThrottling: false },
+  });
+  shell.setIgnoreMouseEvents(true);
   await shell.loadURL('about:blank');
   shell.showInactive();
   shell.setPosition(-12000, 0);
