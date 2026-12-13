@@ -16,7 +16,14 @@ import {
   buildSlateDocumentFromUserMessageContent,
   refPillJumpFields,
 } from "../flops-chat-ui/composerHydrateFromUserMessage.js";
+import { TAB_DRAG_MIMES, tabDragSession } from "../flops-chat-ui/tabDragSession.js";
+import {
+  resolveComposerDropPoint,
+  measureComposerDropCaret,
+} from "../flops-chat-ui/composerDropCaret.js";
 import { setImeComposing as reportImeComposing, noteComposerOnChange } from "../lib/composerPerfDebug.js";
+
+let composerDropInstanceSeq = 1;
 
 /**
  * 聊天输入框：替代 <textarea> 的最小富文本编辑器，支持两种 inline-void pill：
@@ -510,7 +517,7 @@ function isEventDuringImeComposition(reactKeyboardEvent, imeComposingRef) {
 }
 
 const MiniSlateComposer = forwardRef(function MiniSlateComposer(
-  { disabled = false, placeholder = "", onChange, onSend, onKeyDown: onKeyDownProp, onPasteText, recommendationPreview = false, plainTextOnly = false },
+  { disabled = false, placeholder = "", onChange, onSend, onKeyDown: onKeyDownProp, onPasteText, onDropTabRef, recommendationPreview = false, plainTextOnly = false },
   ref,
 ) {
   const editor = useMemo(() => withInlinesAndVoids(withReact(withHistory(createEditor()))), []);
@@ -518,6 +525,119 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
   const imeComposingRef = useRef(false);
   const [initialValue] = useState(() => EMPTY_VALUE);
   const dictationAnchorRef = useRef(null);
+  const composerDropIdRef = useRef(`composer-drop-${composerDropInstanceSeq++}`);
+  const dropPointRef = useRef(null);
+  const [dropCaretRect, setDropCaretRect] = useState(null);
+
+  const clearDropCaret = useCallback(() => {
+    dropPointRef.current = null;
+    setDropCaretRect(null);
+  }, []);
+
+  useEffect(() => {
+    const id = composerDropIdRef.current;
+    return () => {
+      tabDragSession.deactivateComposer(id);
+    };
+  }, []);
+
+  const canAcceptTabDrop = !disabled && !plainTextOnly && typeof onDropTabRef === "function";
+
+  const resolveDropHost = useCallback((el) => {
+    const base = el || editableContainerRef.current;
+    return base?.closest?.(".composer-pill") || base || null;
+  }, []);
+
+  const handleTabDragOver = useCallback(
+    (e, containerEl = null) => {
+      if (!canAcceptTabDrop || !tabDragSession.canDropIntoComposer()) return false;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.dataTransfer) {
+        try {
+          e.dataTransfer.dropEffect = "copy";
+        } catch {
+          /* ignore read-only DataTransfer */
+        }
+      }
+      const fieldEl = editableContainerRef.current;
+      let editableEl = null;
+      try {
+        editableEl = ReactEditor.toDOMNode(editor, editor);
+      } catch {
+        editableEl = fieldEl;
+      }
+      if (!editableEl || !fieldEl) return true;
+      const point = resolveComposerDropPoint(editor, ReactEditor, editableEl, e.clientX, e.clientY);
+      if (!point) return true;
+      dropPointRef.current = point;
+      const rect = measureComposerDropCaret(editor, ReactEditor, editableEl, fieldEl, point);
+      tabDragSession.activateComposer(composerDropIdRef.current, {
+        containerEl: resolveDropHost(containerEl || fieldEl),
+        onForceClear: clearDropCaret,
+      });
+      setDropCaretRect((prev) =>
+        prev && rect && prev.left === rect.left && prev.top === rect.top && prev.height === rect.height
+          ? prev
+          : rect,
+      );
+      return true;
+    },
+    [canAcceptTabDrop, editor, clearDropCaret, resolveDropHost],
+  );
+
+  const handleTabDragLeave = useCallback(
+    (e, containerEl = null) => {
+      const host = resolveDropHost(containerEl || e?.currentTarget);
+      const rt = e?.relatedTarget;
+      if (rt && host && typeof host.contains === "function" && host.contains(rt)) return;
+      tabDragSession.deactivateComposer(composerDropIdRef.current);
+    },
+    [resolveDropHost],
+  );
+
+  const isKnownTabDragEvent = useCallback((e) => {
+    const types = e?.dataTransfer?.types;
+    if (!types) return false;
+    const list = Array.from(types);
+    return Object.values(TAB_DRAG_MIMES).some((m) => list.includes(m));
+  }, []);
+
+  const handleTabDrop = useCallback(
+    (e) => {
+      if (!canAcceptTabDrop || !tabDragSession.canDropIntoComposer()) {
+        if (isKnownTabDragEvent(e)) {
+          e.preventDefault();
+          return true;
+        }
+        return false;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      let editableEl = null;
+      try {
+        editableEl = ReactEditor.toDOMNode(editor, editor);
+      } catch {
+        editableEl = editableContainerRef.current;
+      }
+      const point =
+        dropPointRef.current ||
+        (editableEl ? resolveComposerDropPoint(editor, ReactEditor, editableEl, e.clientX, e.clientY) : null);
+      const refDescriptor = tabDragSession.consumeForComposer(composerDropIdRef.current);
+      clearDropCaret();
+      if (!refDescriptor) return true;
+      if (point) {
+        try {
+          Transforms.select(editor, point);
+        } catch {
+          /* fallback to current selection / end inside insertRefPillAtSelection */
+        }
+      }
+      onDropTabRef(refDescriptor);
+      return true;
+    },
+    [canAcceptTabDrop, editor, clearDropCaret, onDropTabRef, isKnownTabDragEvent],
+  );
 
   /**
    * isMultiline 由 ResizeObserver 缓存，reportChange（每键都调）只读这个 ref，不再每键做
@@ -706,8 +826,11 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         replaceEditorChildren(editor, doc);
         reportChange();
       },
+      handleTabDragOver,
+      handleTabDragLeave,
+      handleTabDrop,
     }),
-    [editor, reportChange, refLifecycle],
+    [editor, reportChange, refLifecycle, handleTabDragOver, handleTabDragLeave, handleTabDrop],
   );
 
   const onSlateChange = useCallback(() => {
@@ -770,7 +893,13 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
   return (
     <Slate editor={editor} initialValue={initialValue} onChange={onSlateChange}>
       {refNotice ? <div className="composer-ref-notice" role="status">{refNotice}</div> : null}
-      <div ref={editableContainerRef} className="composer-field composer-field--slate">
+      <div
+        ref={editableContainerRef}
+        className="composer-field composer-field--slate"
+        onDragOver={(e) => handleTabDragOver(e, editableContainerRef.current)}
+        onDragLeave={(e) => handleTabDragLeave(e, editableContainerRef.current)}
+        onDrop={handleTabDrop}
+      >
         <Editable
           readOnly={disabled}
           placeholder={placeholder}
@@ -790,11 +919,25 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
+          onDragOver={(e) => handleTabDragOver(e, editableContainerRef.current)}
+          onDrop={handleTabDrop}
           spellCheck={false}
           autoCorrect="off"
           suppressContentEditableWarning
           style={{ outline: "none", minHeight: 24, lineHeight: "22px" }}
         />
+        {dropCaretRect ? (
+          <span
+            className="composer-drop-caret"
+            data-composer-drop-caret="true"
+            style={{
+              left: dropCaretRect.left,
+              top: dropCaretRect.top,
+              height: dropCaretRect.height,
+            }}
+            aria-hidden="true"
+          />
+        ) : null}
       </div>
     </Slate>
   );

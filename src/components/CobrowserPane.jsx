@@ -33,6 +33,12 @@ import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPa
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
 import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, orderedSharedTabs, presentationSharedTabs, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, shouldCloseCobrowserPaneAfterPrivateTabClose, shouldCloseCobrowserPaneAfterTabClose, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
 import { CocoderPortIndicator, openPortForwardDialog } from "./CocoderPorts.jsx";
+import {
+  TAB_DRAG_MIMES,
+  applyTabReorder,
+  computeTabReorderSlot,
+  tabDragSession,
+} from "../flops-chat-ui/index.js";
 
 let relayTimingSequence = 0;
 
@@ -92,8 +98,8 @@ function pickFallbackTab(closed, list, closingGids) {
   for (let k = i + 1; k < list.length; k++) if (usable(list[k])) return list[k];
   return null;
 }
-/** 标签拖拽的自定义 MIME：只认本组件发起的拖拽，页面级的文件拖入不受影响。 */
-const TAB_DRAG_MIME = "application/x-flops-cobrowser-tab";
+/** 标签拖拽的自定义 MIME：与共享 tabDragSession 同源，只认本组件发起的拖拽。 */
+const TAB_DRAG_MIME = TAB_DRAG_MIMES.BROWSER;
 const GLOBAL_GROUP = "__global__";
 
 /** 归一化命令返回值，取出「字段体」。
@@ -1126,91 +1132,140 @@ function OrdinaryCobrowserPane({
     return () => el.removeEventListener("wheel", onWheel);
   }, []);
 
-  /** 指针落在第几条缝里（0 = 最左，n = 最右），以及该画在哪个 x 上。 */
-  const dropTargetFromEvent = useCallback((e) => {
-    const track = tabsTrackRef.current;
-    if (!track) return null;
-    const els = Array.from(track.querySelectorAll(".browser-tab"));
-    if (!els.length) return null;
-    const trackLeft = track.getBoundingClientRect().left;
-    for (let i = 0; i < els.length; i += 1) {
-      const r = els[i].getBoundingClientRect();
-      if (e.clientX < r.left + r.width / 2) return { index: i, left: Math.max(0, r.left - trackLeft - 1.5) };
+  const dragTabIdRef = useRef(null);
+  const tabDragSessionIdRef = useRef(null);
+  const persistOrderRef = useRef(persistOrder);
+  persistOrderRef.current = persistOrder;
+  const persistSharedOrderRef = useRef(persistSharedOrder);
+  persistSharedOrderRef.current = persistSharedOrder;
+
+  useEffect(() => () => {
+    if (tabDragSessionIdRef.current != null) {
+      tabDragSession.endSession(tabDragSessionIdRef.current);
+      tabDragSessionIdRef.current = null;
     }
-    const last = els[els.length - 1].getBoundingClientRect();
-    return { index: els.length, left: last.right - trackLeft - 3 };
   }, []);
+
+  const buildBrowserTabRefDescriptor = useCallback(
+    (tab, fallbackExecutorId = "") => {
+      if (!tab) return null;
+      const execId = String(tab.executorId || fallbackExecutorId || "").trim();
+      const wid = String(tab.globalId || (execId && tab.id ? `${execId}:${tab.id}` : "")).trim();
+      if (!wid) return null;
+      const url = String(tab.url || "").trim();
+      const title = String(tab.title || "").trim() || url || "浏览器标签页";
+      return {
+        kind: "browser_tab_full",
+        windowId: wid,
+        executorId: execId,
+        url,
+        title,
+      };
+    },
+    [],
+  );
+
+  const startBrowserTabDrag = useCallback(
+    (e, dragId, refDescriptor) => {
+      const id = String(dragId || "").trim();
+      if (!id) return;
+      e.dataTransfer.setData(TAB_DRAG_MIME, id);
+      e.dataTransfer.effectAllowed = refDescriptor ? "copyMove" : "move";
+      dragTabIdRef.current = id;
+      setDragTabId(id);
+      const sessionId = tabDragSession.startSession({
+        sourceKind: "browser",
+        mime: TAB_DRAG_MIME,
+        dragItemId: id,
+        refDescriptor: refDescriptor || null,
+        onCommitReorder: (slot) => {
+          if (!slot || typeof slot.index !== "number") return;
+          const sharedId = id.startsWith("shared:") ? id.slice(7) : "";
+          if (sharedId) {
+            const list = sharedTabsRef.current || [];
+            const fromIdx = list.findIndex((row) => row.shared_tab_id === sharedId);
+            const next = applyTabReorder(list.map((row) => row.shared_tab_id), fromIdx, slot.index);
+            if (next.length === list.length && next.some((v, idx) => v !== list[idx]?.shared_tab_id)) {
+              void persistSharedOrderRef.current(next);
+            }
+            return;
+          }
+          const list = allTabsRef.current || [];
+          const fromIdx = list.findIndex((t) => t.globalId === id);
+          const next = applyTabReorder(list.map((t) => t.globalId), fromIdx, slot.index);
+          if (next.length === list.length && next.some((v, idx) => v !== list[idx]?.globalId)) {
+            void persistOrderRef.current(next);
+          }
+        },
+        onSyncVisual: () => {
+          const visible = tabDragSession.getVisibleReorderTarget(sessionId);
+          setDropLeft(visible ? visible.left : null);
+        },
+        onEnd: () => {
+          if (tabDragSessionIdRef.current === sessionId) {
+            tabDragSessionIdRef.current = null;
+          }
+          dragTabIdRef.current = null;
+          setDragTabId(null);
+          setDropLeft(null);
+        },
+      });
+      tabDragSessionIdRef.current = sessionId;
+    },
+    [],
+  );
 
   const clearDrag = useCallback(() => {
-    setDragTabId(null);
-    setDropLeft(null);
+    const sessionId = tabDragSessionIdRef.current;
+    if (sessionId != null) {
+      tabDragSession.endSession(sessionId);
+    } else {
+      dragTabIdRef.current = null;
+      setDragTabId(null);
+      setDropLeft(null);
+    }
   }, []);
 
-  // 只认本组件 dragstart 发起的拖拽（dragTabId 已置好）；外部文件拖入原样冒泡给页面级处理。
-  const onTabsDragOver = useCallback(
-    (e) => {
-      if (!dragTabId) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const target = dropTargetFromEvent(e);
-      const sharedId = dragTabId?.startsWith("shared:") ? dragTabId.slice(7) : "";
-      const source = sharedId ? sharedTabsRef.current : allTabsRef.current;
-      const fromIdx = source.findIndex((t) => sharedId ? t.shared_tab_id === sharedId : t.globalId === dragTabId);
-      const targetIndex = sharedId
-        ? Math.min(target?.index ?? 0, sharedTabsRef.current.length)
-        : Math.max(0, (target?.index ?? 0) - sharedTabsRef.current.length);
-      // 插回原位（自身左缝/右缝）不画线，drop 侧同样忽略 —— 免得"拖了但没动"还闪一条指示线。
-      const noop = !target || (fromIdx >= 0 && (targetIndex === fromIdx || targetIndex === fromIdx + 1));
-      setDropLeft(noop ? null : target.left);
-    },
-    [dragTabId, dropTargetFromEvent],
-  );
-
-  const onTabsDragLeave = useCallback((e) => {
-    // dragleave 在子元素之间移动也会触发：relatedTarget 仍在 track 内就不清指示线。
-    const rt = e.relatedTarget;
-    if (rt && e.currentTarget.contains(rt)) return;
-    setDropLeft(null);
+  // 只认本组件 dragstart 发起的拖拽；外部文件拖入原样冒泡给页面级处理。
+  const onTabsDragOver = useCallback((e) => {
+    const sessionId = tabDragSessionIdRef.current;
+    const currentDragId = dragTabIdRef.current;
+    if (sessionId == null || !currentDragId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "move";
+    const track = tabsTrackRef.current;
+    if (!track) return;
+    const trackLeft = track.getBoundingClientRect().left;
+    const sharedId = currentDragId.startsWith("shared:") ? currentDragId.slice(7) : "";
+    const els = Array.from(
+      track.querySelectorAll(sharedId ? ".browser-tab--shared" : ".browser-tab:not(.browser-tab--shared)"),
+    );
+    if (!els.length) return;
+    const source = sharedId ? sharedTabsRef.current : allTabsRef.current;
+    const fromIndex = source.findIndex((t) =>
+      sharedId ? t.shared_tab_id === sharedId : t.globalId === currentDragId,
+    );
+    const slot = computeTabReorderSlot({
+      rects: els.map((el) => el.getBoundingClientRect()),
+      fromIndex,
+      clientX: e.clientX,
+      trackLeft,
+      indicatorWidth: 3,
+    });
+    tabDragSession.setReorderTarget(sessionId, slot);
   }, []);
 
-  const onTabsDrop = useCallback(
-    (e) => {
-      const gid = e.dataTransfer.getData(TAB_DRAG_MIME) || dragTabId;
-      if (!gid) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const sharedId = gid.startsWith("shared:") ? gid.slice(7) : "";
-      const list = sharedId ? sharedTabsRef.current : allTabsRef.current;
-      if (sharedId) {
-        const fromIdx = list.findIndex((row) => row.shared_tab_id === sharedId);
-        const sharedEls = Array.from(tabsTrackRef.current?.querySelectorAll(".browser-tab--shared") || []);
-        let toIdx = sharedEls.length;
-        for (let index = 0; index < sharedEls.length; index += 1) {
-          const rect = sharedEls[index].getBoundingClientRect();
-          if (e.clientX < rect.left + rect.width / 2) { toIdx = index; break; }
-        }
-        clearDrag();
-        if (fromIdx < 0 || toIdx === fromIdx || toIdx === fromIdx + 1) return;
-        const next = list.map((row) => row.shared_tab_id);
-        next.splice(fromIdx, 1);
-        next.splice(toIdx > fromIdx ? toIdx - 1 : toIdx, 0, sharedId);
-        void persistSharedOrder(next);
-        return;
-      }
-      const fromIdx = list.findIndex((t) => t.globalId === gid);
-      const rawToIdx = dropTargetFromEvent(e)?.index ?? null;
-      const toIdx = rawToIdx == null ? null : Math.max(0, rawToIdx - sharedTabsRef.current.length);
-      clearDrag();
-      if (fromIdx < 0 || toIdx === null) return;
-      if (toIdx === fromIdx || toIdx === fromIdx + 1) return;
-      const next = list.map((t) => t.globalId);
-      next.splice(fromIdx, 1);
-      // 移除源之后，落点在源右侧的话下标要左移一格。
-      next.splice(toIdx > fromIdx ? toIdx - 1 : toIdx, 0, gid);
-      void persistOrder(next);
-    },
-    [dragTabId, dropTargetFromEvent, clearDrag, persistOrder, persistSharedOrder],
-  );
+  // 离开轨道不清空已激活的排序落点；松手在窗内非 composer 区仍按白线落位。
+  const onTabsDragLeave = useCallback(() => {}, []);
+
+  const onTabsDrop = useCallback((e) => {
+    const sessionId = tabDragSessionIdRef.current;
+    if (sessionId == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    tabDragSession.commitReorder(sessionId);
+  }, []);
 
   // ── 标签右键菜单 ────────────────────────────────────────────────────────────
   const [tabMenu, setTabMenu] = useState(null); // { tab | shared, placement: { top, left } }
@@ -4117,9 +4172,18 @@ function OrdinaryCobrowserPane({
                   draggable={!shared.optimistic}
                   onDragStart={(e) => {
                     const id = `shared:${shared.shared_tab_id}`;
-                    e.dataTransfer.setData(TAB_DRAG_MIME, id);
-                    e.dataTransfer.effectAllowed = "move";
-                    setDragTabId(id);
+                    const liveLocal = tabs.find((tab) => tab?.sharedTabId === shared.shared_tab_id) || null;
+                    const refDesc = onInsertRef && liveLocal
+                      ? buildBrowserTabRefDescriptor(
+                          {
+                            ...liveLocal,
+                            title: liveLocal.title || shared.title || shared.canonical_url,
+                            url: liveLocal.url || shared.canonical_url,
+                          },
+                          targetDeviceId || localDeviceId,
+                        )
+                      : null;
+                    startBrowserTabDrag(e, id, refDesc);
                   }}
                   onDragEnd={clearDrag}
                   onClick={() => selectSharedTab(shared)}
@@ -4209,9 +4273,10 @@ function OrdinaryCobrowserPane({
                     }
                     draggable
                     onDragStart={(e) => {
-                      e.dataTransfer.setData(TAB_DRAG_MIME, t.globalId);
-                      e.dataTransfer.effectAllowed = "move";
-                      setDragTabId(t.globalId);
+                      const refDesc = onInsertRef
+                        ? buildBrowserTabRefDescriptor(t, targetDeviceId || localDeviceId)
+                        : null;
+                      startBrowserTabDrag(e, t.globalId, refDesc);
                     }}
                     onDragEnd={clearDrag}
                     onClick={() => onTabClick(t)}

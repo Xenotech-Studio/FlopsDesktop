@@ -3630,6 +3630,7 @@ button.context-ring-extreme-btn--disabled {
 }
 
 .conversation-tabs {
+  position: relative;
   display: flex;
   gap: 4px;
   align-items: center;
@@ -3667,29 +3668,20 @@ button.context-ring-extreme-btn--disabled {
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
-/* 拖拽排序：源 tab 半透明；放置目标用内侧竖线指示插入到其前/后（tab 有 overflow:hidden，
-   故指示线用内部 ::before/::after at left/right:0，不会被裁剪） */
+/* 拖拽排序：源 tab 半透明；独立插入位指示线挂 .conversation-tabs 相对定位，
+   位置与落点同源，居中在 tab 缝隙上且不受单 tab 边界/缝隙丢事件影响 */
 .conversation-tab.is-dragging {
   opacity: 0.4;
 }
-.conversation-tab.drag-over-before::before,
-.conversation-tab.drag-over-after::after {
-  content: "";
+.conversation-tab-drop-indicator {
   position: absolute;
   top: 4px;
   bottom: 4px;
   width: 2px;
   border-radius: 1px;
   background: var(--color-text);
-  z-index: 2;
+  z-index: 3;
   pointer-events: none;
-}
-/* gap:4px → 线宽 2px 落在缝隙正中：左/右各 -3px 使线居中于 ±2px（A 的 after 与 B 的 before 同点） */
-.conversation-tab.drag-over-before::before {
-  left: -3px;
-}
-.conversation-tab.drag-over-after::after {
-  right: -3px;
 }
 
 /* 折叠态：tab 收成一条没有内容的窄条——不显示标题/状态图标/关闭钮，点击即展开（不切对话），

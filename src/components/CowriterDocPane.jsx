@@ -31,7 +31,13 @@ import WebPageEditor from '../flowdoc-editor-core/WebPageEditor.jsx';
 import DocumentBlockEditor from '../flowdoc-editor-core/DocumentBlockEditor.jsx';
 import { FastapiWSProvider } from '../flowdoc-editor-core/SyncProvider.js';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
-import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle } from '../flops-chat-ui';
+import {
+  formatFlowDocCardHeaderTitle,
+  useFlowDocItemTitle,
+  TAB_DRAG_MIMES,
+  computeTabReorderSlot,
+  tabDragSession,
+} from '../flops-chat-ui';
 import { FlowBaseView, setFlowBaseAuthProvider, setFlowBaseApiBaseUrl } from '../flowdoc-editor-core/flowbase';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
 import FeishuSyncModal from './FeishuSyncModal.jsx';
@@ -54,9 +60,8 @@ import {
 /** FlowDoc 网页访问域（与 FlopsWeb VITE_FLOWDOC_WEB_ORIGIN 默认值一致），用于 tab 右键菜单外链 */
 const FLOWDOC_WEB_ORIGIN = 'https://doc.xenotech.studio';
 
-/** 拖拽重排 tab 用的自定义 dataTransfer 类型：页面级附件 drop 与 FlowDoc 文档树的行拖拽都不认它，
- *  互不冲突（与 Cocoder 的 application/x-cocoder-tab 同思路、类型独立不混用）。 */
-const COWRITER_TAB_DRAG_MIME = 'application/x-cowriter-doc-tab';
+/** 拖拽重排 / 拖入 composer 引用共用的自定义 dataTransfer 类型（与共享 tabDragSession 同源）。 */
+const COWRITER_TAB_DRAG_MIME = TAB_DRAG_MIMES.FLOWDOC;
 
 /**
  * 论文图片全屏预览顶部避让偏移（px）：让开 macOS hiddenInset 标题栏可拖区（红绿灯）。
@@ -232,15 +237,23 @@ function CowriterDocTabSegment({
     return formatFlowDocCardHeaderTitle(resolvedName, docId) || docId || '—';
   }, [labelOverride, resolvedName, docId]);
 
+  const refTitle = useMemo(() => {
+    const o = typeof labelOverride === 'string' ? labelOverride.trim() : '';
+    if (o) return o;
+    const n = typeof resolvedName === 'string' ? resolvedName.trim() : '';
+    return n || docId || '';
+  }, [labelOverride, resolvedName, docId]);
+  const canRef = !isCowriterCreateDraftDocId(docId);
+
   const handleContextMenu = useCallback(
     (e) => {
       if (typeof onContextMenu !== 'function') return;
       e.preventDefault();
       e.stopPropagation();
       const rect = e.currentTarget.getBoundingClientRect();
-      onContextMenu(docId, { rect, label });
+      onContextMenu(docId, { rect, label: refTitle || label });
     },
-    [onContextMenu, docId, label],
+    [onContextMenu, docId, label, refTitle],
   );
 
   const draggable = typeof onDragStart === 'function';
@@ -257,8 +270,8 @@ function CowriterDocTabSegment({
         draggable
           ? (e) => {
               e.dataTransfer.setData(COWRITER_TAB_DRAG_MIME, docId);
-              e.dataTransfer.effectAllowed = 'move';
-              onDragStart(docId);
+              e.dataTransfer.effectAllowed = canRef ? 'copyMove' : 'move';
+              onDragStart(docId, { title: refTitle, canRef });
             }
           : undefined
       }
@@ -2417,10 +2430,14 @@ export default function CowriterDocPane({
     return () => el.removeEventListener('wheel', onWheel);
   }, [ids.length, tabsScrollOverflowing]);
 
-  // ── tab 拖拽重排（对标 CocoderPane 同款方案；状态与 Cocoder tab / FlowDoc 树行拖拽完全隔离）──
-  // dragTabDocId 记录拖动源（dragover 期 dataTransfer 处于保护模式读不到 data，靠本地状态判「插回原位」）；
-  // dropIndicatorLeft 是插入指示线在 track 内容坐标系的 left（null=无指示线）。
+  // ── tab 拖拽重排 + 拖入 composer 引用（共享 tabDragSession 状态机）──
   const reorderEnabled = typeof onReorderDocs === 'function';
+  const idsRef = useRef(ids);
+  idsRef.current = ids;
+  const onReorderDocsRef = useRef(onReorderDocs);
+  onReorderDocsRef.current = onReorderDocs;
+  const dragTabDocIdRef = useRef(null);
+  const tabDragSessionIdRef = useRef(null);
   const [dragTabDocId, setDragTabDocId] = useState(null);
   const [dropIndicatorLeft, setDropIndicatorLeft] = useState(null);
 
@@ -2455,77 +2472,110 @@ export default function CowriterDocPane({
     },
     [stopTabAutoScroll],
   );
-  useEffect(() => stopTabAutoScroll, [stopTabAutoScroll]);
-
-  const handleTabDragStart = useCallback((docId) => setDragTabDocId(docId), []);
-  const clearTabDrag = useCallback(() => {
-    setDragTabDocId(null);
-    setDropIndicatorLeft(null);
+  useEffect(() => () => {
     stopTabAutoScroll();
+    if (tabDragSessionIdRef.current != null) {
+      tabDragSession.endSession(tabDragSessionIdRef.current);
+      tabDragSessionIdRef.current = null;
+    }
   }, [stopTabAutoScroll]);
 
-  // 指针 X → 插入位：落在首个「中点在指针右侧」的 tab 前面；所有中点都在左侧 = 插末尾。
-  // left 是 2px 指示线在 track 内容坐标系的位置（tab rect 与 track rect 同帧相减，滚动无关），
-  // 居中在缝隙上；首缝 clamp 进 0、末缝整条收进末 tab 右缘内，免被轨道胶囊圆角裁掉。
-  const tabDropTargetFromEvent = useCallback((e) => {
-    const track = tabsTrackRef.current;
-    if (!track) return null;
-    const tabs = Array.from(track.querySelectorAll('[data-cowriter-doc-tab]'));
-    if (!tabs.length) return null;
-    const trackLeft = track.getBoundingClientRect().left;
-    for (let i = 0; i < tabs.length; i += 1) {
-      const r = tabs[i].getBoundingClientRect();
-      if (e.clientX < r.left + r.width / 2) {
-        return { index: i, left: Math.max(0, r.left - trackLeft - 1) };
-      }
+  const handleTabDragStart = useCallback(
+    (docId, meta = null) => {
+      const id = String(docId || '').trim();
+      if (!id) return;
+      dragTabDocIdRef.current = id;
+      setDragTabDocId(id);
+      const canRef = meta ? Boolean(meta.canRef) : !isCowriterCreateDraftDocId(id);
+      const refTitle = String(meta?.title || '').trim() || id;
+      const sessionId = tabDragSession.startSession({
+        sourceKind: 'flowdoc',
+        mime: COWRITER_TAB_DRAG_MIME,
+        dragItemId: id,
+        refDescriptor: canRef ? { kind: 'flowdoc_full', docId: id, title: refTitle } : null,
+        onCommitReorder: (slot) => {
+          if (!slot || typeof slot.index !== 'number') return;
+          const fromIdx = idsRef.current.indexOf(id);
+          if (fromIdx < 0 || slot.index === fromIdx || slot.index === fromIdx + 1) return;
+          onReorderDocsRef.current?.(fromIdx, slot.index);
+        },
+        onSyncVisual: () => {
+          const visible = tabDragSession.getVisibleReorderTarget(sessionId);
+          setDropIndicatorLeft(visible ? visible.left : null);
+        },
+        onEnd: () => {
+          if (tabDragSessionIdRef.current === sessionId) {
+            tabDragSessionIdRef.current = null;
+          }
+          dragTabDocIdRef.current = null;
+          setDragTabDocId(null);
+          setDropIndicatorLeft(null);
+          stopTabAutoScroll();
+        },
+      });
+      tabDragSessionIdRef.current = sessionId;
+    },
+    [stopTabAutoScroll],
+  );
+  const clearTabDrag = useCallback(() => {
+    const sessionId = tabDragSessionIdRef.current;
+    if (sessionId != null) {
+      tabDragSession.endSession(sessionId);
+    } else {
+      dragTabDocIdRef.current = null;
+      setDragTabDocId(null);
+      setDropIndicatorLeft(null);
+      stopTabAutoScroll();
     }
-    const last = tabs[tabs.length - 1].getBoundingClientRect();
-    return { index: tabs.length, left: last.right - trackLeft - 2 };
-  }, []);
+  }, [stopTabAutoScroll]);
 
-  // 仅认本组件 dragstart 发起的拖拽（dragTabDocId 已同步置好）；外部文件拖入 / 文档树的行拖拽
-  // 不带该状态，原样冒泡给页面级处理，互不干扰（也不会动 flowdoc 树的选中高亮）。
+  // 仅认本组件 dragstart 发起的拖拽；外部文件拖入 / 文档树的行拖拽不带本 sessionId，原样冒泡。
   const onTabsDragOver = useCallback(
     (e) => {
-      if (!dragTabDocId) return;
+      const sessionId = tabDragSessionIdRef.current;
+      if (sessionId == null || !reorderEnabled) return;
       e.preventDefault();
       e.stopPropagation();
       e.dataTransfer.dropEffect = 'move';
-      const target = tabDropTargetFromEvent(e);
-      // 插回自己原位（自身左缝/右缝）：不画指示线，drop 侧同样忽略
-      const fromIdx = ids.indexOf(dragTabDocId);
-      const noop = !target || (fromIdx >= 0 && (target.index === fromIdx || target.index === fromIdx + 1));
-      setDropIndicatorLeft(noop ? null : target.left);
+      const track = tabsTrackRef.current;
+      if (!track) return;
+      const tabs = Array.from(track.querySelectorAll('[data-cowriter-doc-tab]'));
+      if (!tabs.length) return;
+      const rects = tabs.map((el) => el.getBoundingClientRect());
+      const fromIndex = idsRef.current.indexOf(dragTabDocIdRef.current);
+      const slot = computeTabReorderSlot({
+        rects,
+        fromIndex,
+        clientX: e.clientX,
+        trackLeft: track.getBoundingClientRect().left,
+        indicatorWidth: 2,
+      });
+      tabDragSession.setReorderTarget(sessionId, slot);
       updateTabAutoScroll(e.clientX);
     },
-    [dragTabDocId, tabDropTargetFromEvent, ids, updateTabAutoScroll],
+    [reorderEnabled, updateTabAutoScroll],
   );
-  // dragleave 在子元素间移动也会触发：relatedTarget 仍在 track 内就不清指示线
+  // 离开轨道不清空已激活的排序落点，仅停自动滚动；松手在窗内非 composer 区仍按白线落位。
   const onTabsDragLeave = useCallback(
     (e) => {
       const rt = e.relatedTarget;
       if (rt && e.currentTarget.contains(rt)) return;
-      setDropIndicatorLeft(null);
       stopTabAutoScroll();
     },
     [stopTabAutoScroll],
   );
   const onTabsDrop = useCallback(
     (e) => {
-      const docId = e.dataTransfer.getData(COWRITER_TAB_DRAG_MIME) || dragTabDocId;
-      if (!docId) return;
+      const sessionId = tabDragSessionIdRef.current;
+      if (sessionId == null || !reorderEnabled) return;
       e.preventDefault();
       e.stopPropagation();
-      const fromIdx = ids.indexOf(docId);
-      const toIdx = tabDropTargetFromEvent(e)?.index ?? null;
-      clearTabDrag();
-      if (fromIdx < 0 || toIdx === null) return;
-      if (toIdx === fromIdx || toIdx === fromIdx + 1) return;
-      onReorderDocs?.(fromIdx, toIdx);
+      tabDragSession.commitReorder(sessionId);
     },
-    [dragTabDocId, ids, tabDropTargetFromEvent, clearTabDrag, onReorderDocs],
+    [reorderEnabled],
   );
 
+  const tabDragEnabled = reorderEnabled || typeof onPickDocAsChatRef === 'function';
   const docTabsTrack = (
     <div
       className={`cowriter-doc-tabs-track${reorderEnabled ? ' cowriter-doc-tabs-track--reorderable' : ''}`}
@@ -2568,8 +2618,8 @@ export default function CowriterDocPane({
               isPreview={docId === previewDocId}
               onPromote={onPromoteDoc}
               isDragSource={docId === dragTabDocId}
-              onDragStart={reorderEnabled ? handleTabDragStart : null}
-              onDragEnd={reorderEnabled ? clearTabDrag : null}
+              onDragStart={tabDragEnabled ? handleTabDragStart : null}
+              onDragEnd={tabDragEnabled ? clearTabDrag : null}
             />
           ))
         : null}

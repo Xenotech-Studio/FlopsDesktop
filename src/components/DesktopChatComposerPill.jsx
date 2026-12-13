@@ -47,6 +47,7 @@ function DesktopChatComposerPill({
   onOpenCocoder,
   onOpenCobrowser,
   onPasteText,
+  onDropTabRef,
   placeholder = "Type a message",
   showStopButton = true,
   className,
@@ -565,7 +566,12 @@ function DesktopChatComposerPill({
 
   return (
     <form ref={formRef} onSubmit={onSubmit} className={className || "chat-composer-inline-form"}>
-      <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
+      <div
+        className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}
+        onDragOver={(e) => composerRef.current?.handleTabDragOver?.(e, e.currentTarget)}
+        onDragLeave={(e) => composerRef.current?.handleTabDragLeave?.(e, e.currentTarget)}
+        onDrop={(e) => composerRef.current?.handleTabDrop?.(e)}
+      >
         <input
           ref={attachmentInputRef}
           type="file"
@@ -595,6 +601,7 @@ function DesktopChatComposerPill({
             onSend={handleComposerSend}
             onKeyDown={handleComposerKeyDownWithSlash}
             onPasteText={onPasteText}
+            onDropTabRef={onDropTabRef}
             recommendationPreview={recommendationPreview}
             plainTextOnly={plainTextOnly}
           />

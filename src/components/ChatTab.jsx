@@ -22,7 +22,12 @@ import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
 import VoiceToggleButton from "./VoiceToggleButton.jsx";
 import { globalVoiceAudio } from "../utils/globalVoiceAudio.js";
 import ConversationDiagModal from "./ConversationDiagModal.jsx";
-import { BranchConfirmModal } from "../flops-chat-ui/index.js";
+import {
+  BranchConfirmModal,
+  TAB_DRAG_MIMES,
+  computeTabReorderSlot,
+  tabDragSession,
+} from "../flops-chat-ui/index.js";
 import RenameConversationModal from "./RenameConversationModal.jsx";
 import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 import ProjectChatDock from "./ProjectChatDock.jsx";
@@ -591,79 +596,155 @@ export default function ChatTab({
     return () => el.removeEventListener("wheel", onWheel);
   }, [tabsWrapEl]);
 
-  /** 顶部 tab 拖拽排序（原生 HTML5 DnD，与 SettingsTab Agent 排序同款）。 */
+  /** 顶部 tab 拖拽排序 + 拖入 composer 引用（共享 tabDragSession 状态机）：
+   *  - 排序指示线与落点同源（均为 session.lastValidReorder），整条轨道含缝隙/尾空白统一按几何判定；
+   *  - 离开轨道不丢最近有效落点，松手在窗内非 composer 区仍按白线位置落位；
+   *  - 拖入 composer 激活光标时隐藏顶部白线，离开 composer 立刻恢复原白线，在 composer 内松手只插引用不重排。 */
+  const conversationListRef = useRef(conversationList);
+  conversationListRef.current = conversationList;
+  const tabsTrackRef = useRef(null);
   const tabDragIdRef = useRef(null);
+  const tabDragSessionIdRef = useRef(null);
   const [tabDragId, setTabDragId] = useState(null); // 拖拽源 tab（置半透明）
-  const [tabDropTarget, setTabDropTarget] = useState(null); // { id, after } 插入指示
-  const handleTabDragStart = useCallback((e, id) => {
-    tabDragIdRef.current = id;
-    setTabDragId(id);
-    e.dataTransfer.setData("text/plain", id);
-    e.dataTransfer.effectAllowed = "move";
+  const [tabDropIndicatorLeft, setTabDropIndicatorLeft] = useState(null); // 独立插入指示线 left（px）
+
+  const tabAutoScrollRef = useRef({ timer: null, dir: 0 });
+  const stopTabAutoScroll = useCallback(() => {
+    const s = tabAutoScrollRef.current;
+    if (s.timer) clearInterval(s.timer);
+    s.timer = null;
+    s.dir = 0;
   }, []);
+  const updateTabAutoScroll = useCallback(
+    (clientX) => {
+      const scrollEl = tabsWrapEl;
+      let dir = 0;
+      if (scrollEl && scrollEl.scrollWidth > scrollEl.clientWidth + 1) {
+        const rect = scrollEl.getBoundingClientRect();
+        if (clientX < rect.left + 36) dir = -1;
+        else if (clientX > rect.right - 36) dir = 1;
+      }
+      const s = tabAutoScrollRef.current;
+      if (dir === s.dir) return;
+      stopTabAutoScroll();
+      if (!dir) return;
+      s.dir = dir;
+      s.timer = setInterval(() => {
+        if (scrollEl) scrollEl.scrollLeft += dir * 8;
+      }, 16);
+    },
+    [tabsWrapEl, stopTabAutoScroll],
+  );
+  useEffect(() => () => {
+    stopTabAutoScroll();
+    if (tabDragSessionIdRef.current != null) {
+      tabDragSession.endSession(tabDragSessionIdRef.current);
+      tabDragSessionIdRef.current = null;
+    }
+  }, [stopTabAutoScroll]);
+
+  const handleTabDragStart = useCallback(
+    (e, conv) => {
+      const id = String(conv?.id || "").trim();
+      if (!id) return;
+      tabDragIdRef.current = id;
+      setTabDragId(id);
+      e.dataTransfer.setData(TAB_DRAG_MIMES.CONVERSATION, id);
+      e.dataTransfer.effectAllowed = "copyMove";
+      const sessionId = tabDragSession.startSession({
+        sourceKind: "conversation",
+        mime: TAB_DRAG_MIMES.CONVERSATION,
+        dragItemId: id,
+        refDescriptor: {
+          kind: "conversation_full",
+          conversationId: id,
+          title: String(conv?.title || ""),
+          encrypted: Boolean(conv?.encrypted),
+        },
+        onCommitReorder: (slot) => {
+          const list = conversationListRef.current || [];
+          if (!slot || typeof slot.index !== "number" || !list.length) return;
+          const insertIndex = Math.max(0, Math.min(slot.index, list.length));
+          if (insertIndex < list.length) {
+            reorderConversationTab?.(id, list[insertIndex].id, false);
+          } else {
+            reorderConversationTab?.(id, list[list.length - 1].id, true);
+          }
+        },
+        onSyncVisual: () => {
+          const visible = tabDragSession.getVisibleReorderTarget(sessionId);
+          setTabDropIndicatorLeft(visible ? visible.left : null);
+        },
+        onEnd: () => {
+          if (tabDragSessionIdRef.current === sessionId) {
+            tabDragSessionIdRef.current = null;
+          }
+          tabDragIdRef.current = null;
+          setTabDragId(null);
+          setTabDropIndicatorLeft(null);
+          stopTabAutoScroll();
+        },
+      });
+      tabDragSessionIdRef.current = sessionId;
+    },
+    [reorderConversationTab, stopTabAutoScroll],
+  );
+
   const handleTabDragEnd = useCallback(() => {
-    tabDragIdRef.current = null;
-    setTabDragId(null);
-    setTabDropTarget(null);
-  }, []);
-  const handleTabDragOver = useCallback((e, id) => {
-    if (!tabDragIdRef.current) return; // 只接受 tab 间拖拽，忽略外部拖入（文件等）
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "move";
-    const r = e.currentTarget.getBoundingClientRect();
-    const after = e.clientX > r.left + r.width / 2;
-    setTabDropTarget((prev) => (prev && prev.id === id && prev.after === after ? prev : { id, after }));
-  }, []);
-  const handleTabDrop = useCallback(
-    (e, id) => {
-      if (!tabDragIdRef.current && !e.dataTransfer.getData("text/plain")) return;
-      e.preventDefault();
-      const fromId = (tabDragIdRef.current || e.dataTransfer.getData("text/plain") || "").trim();
-      const placeAfter = tabDropTarget && tabDropTarget.id === id ? tabDropTarget.after : false;
+    const sessionId = tabDragSessionIdRef.current;
+    if (sessionId != null) {
+      tabDragSession.endSession(sessionId);
+    } else {
       tabDragIdRef.current = null;
       setTabDragId(null);
-      setTabDropTarget(null);
-      if (fromId) reorderConversationTab?.(fromId, id, placeAfter);
-    },
-    [tabDropTarget, reorderConversationTab],
-  );
-  /* 拖到最右侧 tab 之外（tabs 右边的空白区）时无 tab 收事件 → 落位失败。这里在滚动容器
-     （.conversation-tabs-wrap，空白区归它；.conversation-tabs 是 shrink-wrap 的 flex item，
-     宽度只到内容边界收不到空白区的事件）上兜底：只在光标越过最后一个 tab 右边缘时接管，
-     悬停在具体 tab 上时各 tab 自己的 onDragOver 先触发、这里几何判定直接返回，互不干扰。 */
-  const readLastTab = useCallback((wrapEl) => {
-    const el = wrapEl?.querySelector(".conversation-tabs")?.lastElementChild || null;
-    const id = String(el?.dataset?.tabId || "").trim();
-    return id ? { el, id } : null;
-  }, []);
-  const handleTabsTailDragOver = useCallback(
+      setTabDropIndicatorLeft(null);
+      stopTabAutoScroll();
+    }
+  }, [stopTabAutoScroll]);
+
+  const handleTabsTrackDragOver = useCallback(
     (e) => {
-      if (!tabDragIdRef.current) return; // 只接受 tab 间拖拽，忽略外部拖入（文件等）
-      const last = readLastTab(e.currentTarget);
-      if (!last || e.clientX <= last.el.getBoundingClientRect().right) return;
+      const sessionId = tabDragSessionIdRef.current;
+      if (sessionId == null) return; // 只接受本顶栏 tab 拖拽，忽略外部文件/其他区域 tab
       e.preventDefault();
+      e.stopPropagation();
       e.dataTransfer.dropEffect = "move";
-      setTabDropTarget((prev) =>
-        prev && prev.id === last.id && prev.after ? prev : { id: last.id, after: true },
-      );
+      const track = tabsTrackRef.current;
+      if (!track) return;
+      const tabEls = Array.from(track.querySelectorAll(".conversation-tab"));
+      if (!tabEls.length) return;
+      const rects = tabEls.map((el) => el.getBoundingClientRect());
+      const fromIndex = tabEls.findIndex((el) => el.dataset.tabId === tabDragIdRef.current);
+      const slot = computeTabReorderSlot({
+        rects,
+        fromIndex,
+        clientX: e.clientX,
+        trackLeft: track.getBoundingClientRect().left,
+        indicatorWidth: 2,
+      });
+      tabDragSession.setReorderTarget(sessionId, slot);
+      updateTabAutoScroll(e.clientX);
     },
-    [readLastTab],
+    [updateTabAutoScroll],
   );
-  const handleTabsTailDrop = useCallback(
+
+  const handleTabsTrackDragLeave = useCallback(
     (e) => {
-      // 落在某个 tab 上时它的 onDrop 先跑并清掉 ref，冒泡到这里即被此守卫拦下
-      if (!tabDragIdRef.current) return;
-      const last = readLastTab(e.currentTarget);
-      if (!last || e.clientX <= last.el.getBoundingClientRect().right) return;
-      e.preventDefault();
-      const fromId = String(tabDragIdRef.current || "").trim();
-      tabDragIdRef.current = null;
-      setTabDragId(null);
-      setTabDropTarget(null);
-      if (fromId) reorderConversationTab?.(fromId, last.id, true);
+      const rt = e.relatedTarget;
+      if (rt && e.currentTarget.contains(rt)) return;
+      // 离开轨道不清空已激活的排序落点，仅停自动滚动
+      stopTabAutoScroll();
     },
-    [readLastTab, reorderConversationTab],
+    [stopTabAutoScroll],
   );
+
+  const handleTabsTrackDrop = useCallback((e) => {
+    const sessionId = tabDragSessionIdRef.current;
+    if (sessionId == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    tabDragSession.commitReorder(sessionId);
+  }, []);
 
   /** 顶部 tab hover 详情卡：延迟打开，扫过 tab 行时不闪；卡片本身 pointer-events:none，
    * 所以离开 tab 就立刻收起，绝不挡住下面正文的点击。 */
@@ -1087,10 +1168,11 @@ export default function ChatTab({
         <div
           className="conversation-tabs-wrap"
           ref={setTabsWrapEl}
-          onDragOver={handleTabsTailDragOver}
-          onDrop={handleTabsTailDrop}
+          onDragOver={handleTabsTrackDragOver}
+          onDragLeave={handleTabsTrackDragLeave}
+          onDrop={handleTabsTrackDrop}
         >
-          <div className="conversation-tabs">
+          <div className="conversation-tabs" ref={tabsTrackRef}>
             {conversationList.map((c) => {
               const tabStreaming = Boolean(panelStreamingById?.[c.id]);
               // 有未完成后台任务：agent 未在流式回答（否则 spinner 已覆盖），但该会话仍有未完成的后台任务（包括等待解锁）。
@@ -1122,7 +1204,7 @@ export default function ChatTab({
                 key={c.id}
                 type="button"
                 data-tab-id={c.id}
-                className={`conversation-tab${tabCollapsed ? " is-collapsed" : ""}${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
+                className={`conversation-tab${tabCollapsed ? " is-collapsed" : ""}${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}`}
                 /* 折叠态点击=就地展开（不切对话）：窄条上没有标题可读，先还原成正常 tab 再决定切不切 */
                 onClick={() => (tabCollapsed ? toggleConversationTabCollapsed?.(c.id) : selectConversation(c.id))}
                 onMouseEnter={(e) => scheduleTabHoverCard(e, c.id)}
@@ -1136,11 +1218,9 @@ export default function ChatTab({
                 draggable
                 onDragStart={(e) => {
                   hideTabHoverCard();
-                  handleTabDragStart(e, c.id);
+                  handleTabDragStart(e, c);
                 }}
                 onDragEnd={handleTabDragEnd}
-                onDragOver={(e) => handleTabDragOver(e, c.id)}
-                onDrop={(e) => handleTabDrop(e, c.id)}
                 aria-label={tabCollapsed ? `${c.title}（已折叠，点击展开）` : c.title}
                 aria-description={[tabStatusLabel, tabAudible ? "正在播放声音" : ""].filter(Boolean).join("，") || undefined}
               >
@@ -1201,6 +1281,13 @@ export default function ChatTab({
               </button>
             );
             })}
+            {tabDropIndicatorLeft !== null ? (
+              <div
+                className="conversation-tab-drop-indicator"
+                style={{ left: tabDropIndicatorLeft }}
+                aria-hidden="true"
+              />
+            ) : null}
           </div>
         </div>
         {tabHoverCard && hoveredConversation && typeof document !== "undefined"

@@ -11,7 +11,7 @@ import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget } 
 import { insertExternalReferenceIntoComposer } from "../utils/insertExternalReference";
 import '../flops-chat-ui/conversationReferences.css';
 import { ConversationReferencesProvider } from "../flops-chat-ui/ConversationReferences.jsx";
-import { useComposerReferences, useConversationReferencePaste } from '../flops-chat-ui/useComposerReferences.js';
+import { useComposerReferences, useConversationReferencePaste, useInsertConversationReference } from '../flops-chat-ui/useComposerReferences.js';
 import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
@@ -6548,9 +6548,76 @@ function ChatConversationPanel({
    * 粘贴 FlowDoc 访问链接 → 转引用 pill + 顺手开 cowriter（与 FlopsWeb onComposerPasteText 一致）。
    * 返回 true 表示已消费（composer 阻止默认粘贴）。
    */
+  const insertConversationRef = useInsertConversationReference({
+    api: conversationRefsApi, beginRef: beginComposerRef, recordsRef: refDataByKeyRef,
+  });
   const pasteConversationReference = useConversationReferencePaste({
     api: conversationRefsApi, beginRef: beginComposerRef, recordsRef: refDataByKeyRef,
   });
+  /**
+   * 顶部对话 / 文档 / 网页 / 代码标签拖入聊天 composer：在精确插入光标处落入对应既有引用类型，
+   * 复用既有身份与权限语义（不做正文拷贝或纯文本降级）。
+   */
+  const handleDropTabRef = useCallback(
+    (refDesc) => {
+      if (!refDesc || !composerAccessRef.current.act) return;
+      if (refDesc.kind === "conversation_full") {
+        const cid = String(refDesc.conversationId || "").trim();
+        if (!cid) return;
+        insertConversationRef(cid, null);
+        return;
+      }
+      if (refDesc.kind === "flowdoc_full") {
+        const id = String(refDesc.docId || "").trim();
+        if (!id) return;
+        const name = String(refDesc.title || "").trim() || id;
+        insertRefIntoComposer({
+          key: `flowdoc_full:${id}`,
+          kind: "flowdoc_full",
+          title: name,
+          content_md: "",
+          char_count: 0,
+          captured_at: Math.floor(Date.now() / 1000),
+          source: { doc_id: id },
+          mention_text: `@${truncateMentionTitle(name)}`,
+        });
+        requestAnimationFrame(() => composerRef.current?.focus?.());
+        return;
+      }
+      if (refDesc.kind === "browser_tab_full") {
+        const wid = String(refDesc.windowId || "").trim();
+        if (!wid) return;
+        const url = String(refDesc.url || "").trim();
+        const title = String(refDesc.title || "").trim() || url || "浏览器标签页";
+        insertReadyRef({
+          key: `browser_tab_full:${wid}`,
+          kind: "browser_tab_full",
+          title,
+          mention_text: `@${truncateMentionTitle(title)}`,
+          content_md: "",
+          char_count: 0,
+          captured_at: Math.floor(Date.now() / 1000),
+          source: {
+            window_id: wid,
+            executor_id: String(refDesc.executorId || ""),
+            url,
+            title,
+          },
+        });
+        return;
+      }
+      if (refDesc.kind === "local_file_full") {
+        const p = String(refDesc.path || "").trim();
+        if (!p) return;
+        insertCocoderFileRef({
+          deviceId: refDesc.deviceId,
+          path: p,
+          name: refDesc.name,
+        });
+      }
+    },
+    [insertConversationRef, insertRefIntoComposer, insertReadyRef, insertCocoderFileRef],
+  );
   const onComposerPasteText = useCallback(
     (text) => {
       if (pasteConversationReference(text)) return true;
@@ -11160,6 +11227,7 @@ function ChatConversationPanel({
                   onOpenCocoder={disableLeftPane ? null : handleOpenCocoderFromComposer}
                   onOpenCobrowser={disableLeftPane ? null : handleOpenCobrowserFromComposer}
                   onPasteText={composerCanAct ? onComposerPasteText : undefined}
+                  onDropTabRef={composerCanAct ? handleDropTabRef : undefined}
                   placeholder={
                     composerStatus.hasSkill
                       ? "追加内容（可选）…"
