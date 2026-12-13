@@ -40,7 +40,9 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_REQUEST_T
     return await localCoreFetch(url, { ...options, signal });
   } catch (error) {
     if (error && error.name === "AbortError" && !(externalSignal && externalSignal.aborted)) {
-      throw new Error(`Runtime request timed out after ${timeoutMs}ms: ${url}`);
+      const timeoutError = new Error(`Runtime request timed out after ${timeoutMs}ms: ${url}`);
+      timeoutError.code = "ETIMEDOUT";
+      throw timeoutError;
     }
     throw error;
   } finally {
@@ -52,10 +54,13 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_REQUEST_T
  * HTTP 响应带回的错误：附上 status；回包是 Core 格式的 JSON 错误（有 error 字段）时再标 coreError，
  * 调用方据此区分「Core 活着、请求本身失败」和「连不上 Core / 端口上是别的进程」（后者才需要自动拉起）。
  */
-function runtimeHttpError(message, status, coreError) {
+function runtimeHttpError(message, status, coreError, loginDiagnostic = null) {
   const error = new Error(message);
   error.status = status;
   error.coreError = coreError;
+  if (loginDiagnostic && typeof loginDiagnostic === "object") {
+    error.loginDiagnostic = loginDiagnostic;
+  }
   return error;
 }
 
@@ -89,10 +94,15 @@ async function requestRuntime(path, options = {}) {
   }
 
   if (!response.ok) {
-    throw runtimeHttpError(payload.error || `Runtime request failed: ${response.status}`, response.status, !!payload?.error);
+    throw runtimeHttpError(
+      payload.error || `Runtime request failed: ${response.status}`,
+      response.status,
+      !!payload?.error,
+      payload?.login_diagnostic || null,
+    );
   }
   if (payload && typeof payload === "object" && payload.error) {
-    throw runtimeHttpError(payload.error, response.status, true);
+    throw runtimeHttpError(payload.error, response.status, true, payload.login_diagnostic || null);
   }
 
   if (Array.isArray(responseHeaders) && responseHeaders.length > 0 && payload && typeof payload === "object") {

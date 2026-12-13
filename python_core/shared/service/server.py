@@ -590,7 +590,30 @@ def build_handler(
                     _json_response(self, 200, service.oauth_action(path.rsplit("/", 1)[1], payload))
                     return
                 if path == "/core/auth/login":
-                    _json_response(self, 200, service.login(payload))
+                    try:
+                        _json_response(self, 200, service.login(payload))
+                    except RuntimeErrorResponse as exc:
+                        from ..config import DEFAULT_REMOTE_BASE_URL
+                        from ..login_diagnostics import build_login_diagnostic
+                        from ..network_policy import relay_enabled
+                        diag = build_login_diagnostic(
+                            exc,
+                            service_url=(payload.get("server_base_url") if isinstance(payload, dict) else None) or DEFAULT_REMOTE_BASE_URL,
+                            network_preferences=getattr(service, "network_preferences", None),
+                            relay_enabled_value=relay_enabled(),
+                        )
+                        _json_response(self, exc.status_code, {"ok": False, "error": exc.detail, "login_diagnostic": diag})
+                    except Exception as exc:  # pragma: no cover
+                        from ..config import DEFAULT_REMOTE_BASE_URL
+                        from ..login_diagnostics import build_login_diagnostic
+                        from ..network_policy import relay_enabled
+                        diag = build_login_diagnostic(
+                            exc,
+                            service_url=(payload.get("server_base_url") if isinstance(payload, dict) else None) or DEFAULT_REMOTE_BASE_URL,
+                            network_preferences=getattr(service, "network_preferences", None),
+                            relay_enabled_value=relay_enabled(),
+                        )
+                        _json_response(self, 500, {"ok": False, "error": str(exc), "login_diagnostic": diag})
                     return
                 if path == "/core/auth/logout":
                     _json_response(self, 200, service.logout())

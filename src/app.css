@@ -579,6 +579,72 @@ html.electron-macos-inset-titlebar .app-content > .app-top-bar {
   border: 1px solid #fecaca;
 }
 
+.login-alert-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.login-diag-link {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  opacity: 0.9;
+}
+
+.login-diag-link:hover {
+  opacity: 1;
+}
+
+.login-diag-link:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.login-diag-feedback {
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+.login-diag-fallback {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.login-diag-fallback-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.login-diag-fallback-text {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid #fca5a5;
+  background: rgba(255, 255, 255, 0.85);
+  color: #7f1d1d;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  resize: vertical;
+}
+
 /* 登录表单：略收紧行距 */
 .login-form-grid.form-grid {
   max-width: none;

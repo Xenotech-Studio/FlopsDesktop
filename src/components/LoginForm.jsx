@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { copyDiagnosticText, formatLoginDiagnosticText } from "../utils/loginDiagnostic.js";
 
 export default function LoginForm({
   userId,
@@ -8,8 +9,50 @@ export default function LoginForm({
   loading,
   onSubmit,
   loginError,
+  loginDiagnostic = null,
 }) {
   const err = typeof loginError === "string" ? loginError.trim() : "";
+  const [copyState, setCopyState] = useState("idle");
+  const [fallbackText, setFallbackText] = useState("");
+  const resetTimerRef = useRef(null);
+
+  useEffect(() => {
+    setCopyState("idle");
+    setFallbackText("");
+    if (resetTimerRef.current) {
+      clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
+  }, [err, loginDiagnostic]);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current) {
+        clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  async function handleCopyDiagnostic() {
+    const text = formatLoginDiagnosticText(loginDiagnostic);
+    const result = await copyDiagnosticText(text);
+    if (resetTimerRef.current) {
+      clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
+    if (result.ok) {
+      setFallbackText("");
+      setCopyState("copied");
+      resetTimerRef.current = setTimeout(() => {
+        setCopyState("idle");
+        resetTimerRef.current = null;
+      }, 3000);
+    } else {
+      setFallbackText(text);
+      setCopyState("failed");
+    }
+  }
 
   return (
     <div className="login-screen">
@@ -19,8 +62,43 @@ export default function LoginForm({
         </header>
 
         {err ? (
-          <div id="login-alert-text" className="login-alert login-alert--error" role="alert">
-            {err}
+          <div className="login-alert login-alert--error" role="alert">
+            <div id="login-alert-text" className="login-alert-message">
+              {err}
+            </div>
+            <div className="login-alert-actions">
+              <button
+                type="button"
+                className="login-diag-link"
+                onClick={() => void handleCopyDiagnostic()}
+              >
+                {copyState === "copied"
+                  ? "已复制诊断信息"
+                  : copyState === "failed"
+                    ? "重新复制诊断信息"
+                    : "复制诊断信息给开发者"}
+              </button>
+              {copyState === "copied" ? (
+                <span className="login-diag-feedback" role="status">
+                  不含账号、密码或凭据
+                </span>
+              ) : null}
+            </div>
+            {copyState === "failed" ? (
+              <div className="login-diag-fallback">
+                <p className="login-diag-fallback-hint" role="status">
+                  剪贴板不可用，请手动全选复制以下诊断信息：
+                </p>
+                <textarea
+                  className="login-diag-fallback-text"
+                  readOnly
+                  rows={6}
+                  value={fallbackText}
+                  onFocus={(e) => e.target.select()}
+                  aria-label="登录诊断信息"
+                />
+              </div>
+            ) : null}
           </div>
         ) : null}
 

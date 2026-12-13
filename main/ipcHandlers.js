@@ -1,4 +1,5 @@
 const businessNetwork = require('./businessNetwork');
+const { buildMainLoginDiagnostic } = require('./loginDiagnostics');
 const fs = require("fs");
 const http = require("http");
 const https = require("https");
@@ -118,12 +119,30 @@ function registerIpcHandlers(opts) {
     if (details?.type === "GPU") gpuProcessGoneCount += 1;
   });
 
-  ipcMain.handle("core:auth:login", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/core/auth/login", {
-      method: "POST",
-      body: JSON.stringify(payload || {}),
-    }),
-  );
+  ipcMain.handle("core:auth:login", async (_event, payload) => {
+    try {
+      return await requestRuntimeWithAutoStart("/core/auth/login", {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
+      });
+    } catch (error) {
+      let appVersion = null;
+      try {
+        appVersion = typeof app?.getVersion === "function" ? app.getVersion() : null;
+      } catch (_e) {}
+      const loginDiagnostic = buildMainLoginDiagnostic({
+        error,
+        serviceUrl: payload && typeof payload === "object" ? payload.server_base_url : null,
+        networkStatus: businessNetwork.status(),
+        appVersion,
+      });
+      return {
+        __flopsLoginError: true,
+        message: typeof error?.message === "string" ? error.message : String(error ?? ""),
+        loginDiagnostic,
+      };
+    }
+  });
 
   ipcMain.handle("core:auth:logout", async () =>
     requestRuntimeWithAutoStart("/core/auth/logout", {

@@ -43,6 +43,7 @@ import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
+import { buildRendererLoginDiagnostic } from "./utils/loginDiagnostic.js";
 import { installClientCompat, setDesktopApiContext, readOriginDeviceId } from "./lib/clientCompat.js";
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import { buildAuthHeaders, setFlowtaskTimeZone } from "./flowtaskCoreInit.js";
@@ -246,6 +247,7 @@ function App() {
   const [sessionHydrated, setSessionHydrated] = useState(false);
   const [conversationId, setConversationId] = useState("");
   const [error, setError] = useState("");
+  const [loginDiagnostic, setLoginDiagnostic] = useState(null);
   const [loading, setLoading] = useState(false);
   const [runtimeInfoStore] = useState(createRuntimeInfoStore);
   const runtimeInfo = useSyncExternalStore(runtimeInfoStore.subscribe, runtimeInfoStore.getSummary);
@@ -2067,9 +2069,12 @@ function App() {
   async function handleLogin(event) {
     event.preventDefault();
     setError("");
+    setLoginDiagnostic(null);
     setLoading(true);
+    let bridgeUnavailable = false;
     try {
       if (!coreApi || typeof coreApi.login !== "function") {
+        bridgeUnavailable = true;
         throw new Error("Core bridge is not available");
       }
       const result = await coreApi.login({
@@ -2091,8 +2096,18 @@ function App() {
       } catch {}
       setPassword("");
       setConversationId("");
+      setLoginDiagnostic(null);
       await refreshRuntimeInfo();
     } catch (e) {
+      setLoginDiagnostic(
+        buildRendererLoginDiagnostic({
+          error: e,
+          serviceUrl: DEFAULT_SERVER_URL,
+          platform: coreApi?.platform || null,
+          desktopVersion: appVersion || null,
+          bridgeUnavailable,
+        }),
+      );
       setError(loginErrorMessage(e));
     } finally {
       setLoading(false);
@@ -3187,6 +3202,7 @@ function App() {
               loading={loading}
               onSubmit={handleLogin}
               loginError={error}
+              loginDiagnostic={loginDiagnostic}
             />
           ) : null}
 

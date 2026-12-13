@@ -1504,8 +1504,14 @@ class RuntimeService:
         device_name = str(payload.get("device_name") or config["device_name"]).strip()
         device_id = config["device_id"]
 
+        from ..login_diagnostics import tag_login_stage
+
         if not user_id or not password:
-            raise RuntimeErrorResponse(400, "user_id and password are required")
+            raise tag_login_stage(
+                RuntimeErrorResponse(400, "user_id and password are required"),
+                "core_input_validation",
+                protocol_code="missing_credentials",
+            )
 
         result = self.client_remote.login(
             base_url=server_base_url,
@@ -1516,7 +1522,11 @@ class RuntimeService:
         )
         access_token = result.get("access_token")
         if not access_token:
-            raise RuntimeErrorResponse(502, "Remote login response missing access_token")
+            raise tag_login_stage(
+                RuntimeErrorResponse(502, "Remote login response missing access_token"),
+                "core_session_validate",
+                protocol_code="missing_access_token",
+            )
 
         # K_user 由 srp_client 在 srp_login 里 materialize 完后塞在 result["k_user_base64"]
         k_user_b64 = result.get("k_user_base64") if isinstance(result, dict) else None
@@ -1528,7 +1538,11 @@ class RuntimeService:
             k_user_base64=str(k_user_b64 or ""),
         )
         self._oauth.cancel_active()
-        self.store.save(session)
+        try:
+            self.store.save(session)
+        except Exception as exc:
+            tag_login_stage(exc, "core_session_save")
+            raise
         # 执行端上线由 WebSocket 长连接负责，start_executor_presence_loop 会建连并 auth
 
         user_info = result.get("user", {})

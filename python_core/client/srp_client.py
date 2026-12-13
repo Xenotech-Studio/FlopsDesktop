@@ -947,46 +947,68 @@ def srp_login(
     device_id: str,
 ) -> Dict[str, Any]:
     """两步握手 + M2 互验证。返回 server 的 /api/srp/login/proof 响应（含 access_token、user、M2）。"""
-    ch = request_json(
-        method="POST",
-        base_url=base_url,
-        path="/api/srp/login/challenge",
-        payload={"id": user_id},
-        extra_headers={"X-Flops-Device-Id": device_id},
-    )
+    from ..shared.login_diagnostics import tag_login_stage
+
+    try:
+        ch = request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/srp/login/challenge",
+            payload={"id": user_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+    except Exception as exc:
+        tag_login_stage(exc, "srp_challenge_request")
+        raise
     salt_hex = ch.get("salt")
     B_hex = ch.get("B")
     session_id = ch.get("session_id")
     if not salt_hex or not B_hex or not session_id:
-        raise RuntimeErrorResponse(502, "SRP challenge response missing fields")
+        raise tag_login_stage(
+            RuntimeErrorResponse(502, "SRP challenge response missing fields"),
+            "srp_challenge_validate",
+            protocol_code="srp_challenge_missing_fields",
+        )
 
-    srp_pw = _derive_srp_password(password, salt_hex)
-    ctx = SRPContext(
-        user_id, srp_pw,
-        prime=SRP_PRIME, generator=SRP_GEN, hash_func=SRP_HASH,
-        bits_random=SRP_BITS_RANDOM, bits_salt=SRP_BITS_SALT,
-    )
-    cli = SRPClientSession(ctx)
-    cli.process(B_hex, salt_hex)
-    A_hex = cli.public if isinstance(cli.public, str) else cli.public.decode("ascii")
-    M1 = cli.key_proof.decode("ascii") if isinstance(cli.key_proof, bytes) else cli.key_proof
+    try:
+        srp_pw = _derive_srp_password(password, salt_hex)
+        ctx = SRPContext(
+            user_id, srp_pw,
+            prime=SRP_PRIME, generator=SRP_GEN, hash_func=SRP_HASH,
+            bits_random=SRP_BITS_RANDOM, bits_salt=SRP_BITS_SALT,
+        )
+        cli = SRPClientSession(ctx)
+        cli.process(B_hex, salt_hex)
+        A_hex = cli.public if isinstance(cli.public, str) else cli.public.decode("ascii")
+        M1 = cli.key_proof.decode("ascii") if isinstance(cli.key_proof, bytes) else cli.key_proof
+    except Exception as exc:
+        tag_login_stage(exc, "srp_client_derive")
+        raise
 
-    data = request_json(
-        method="POST",
-        base_url=base_url,
-        path="/api/srp/login/proof",
-        payload={
-            "session_id": session_id,
-            "A": A_hex,
-            "M1": M1,
-            "device_name": device_name,
-        },
-        extra_headers={"X-Flops-Device-Id": device_id},
-    )
+    try:
+        data = request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/srp/login/proof",
+            payload={
+                "session_id": session_id,
+                "A": A_hex,
+                "M1": M1,
+                "device_name": device_name,
+            },
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+    except Exception as exc:
+        tag_login_stage(exc, "srp_proof_request")
+        raise
 
     M2_hex = data.get("M2")
     if not M2_hex:
-        raise RuntimeErrorResponse(502, "SRP proof response missing M2")
+        raise tag_login_stage(
+            RuntimeErrorResponse(502, "SRP proof response missing M2"),
+            "srp_m2_verify",
+            protocol_code="srp_proof_missing_m2",
+        )
     # srptools 1.x 与 2.0 的 verify_proof 对 bytes/str 语义不同；
     # 2.0 打进包后，传入 hex bytes 会导致所有登录 M2 校验失败。
     # 统一为 hex 字符串后自行做常量时间比较，兼容两版。
@@ -995,7 +1017,11 @@ def srp_login(
         expected_m2 = expected_m2.decode("ascii")
     received_m2 = M2_hex.decode("ascii") if isinstance(M2_hex, bytes) else M2_hex
     if not hmac.compare_digest(received_m2.strip().lower(), expected_m2.lower()):
-        raise RuntimeErrorResponse(502, "Server proof (M2) verification failed")
+        raise tag_login_stage(
+            RuntimeErrorResponse(502, "Server proof (M2) verification failed"),
+            "srp_m2_verify",
+            protocol_code="srp_m2_mismatch",
+        )
 
     # K_user 生命周期（Phase 1）：与 Web SDK / Mobile 行为一致。
     # 任何 K_user 异常都不影响登录主流程，只是 result 里不带 k_user_base64

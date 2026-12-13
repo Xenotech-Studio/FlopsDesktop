@@ -4,10 +4,26 @@
  * @returns {string}
  */
 export default function loginErrorMessage(err) {
+  const diag = err && typeof err === "object" && err.loginDiagnostic && typeof err.loginDiagnostic === "object"
+    ? err.loginDiagnostic
+    : null;
+  if (diag?.error_category === "tls") {
+    return "TLS 安全连接校验失败，无法连接到服务器。";
+  }
+
   const raw = typeof err?.message === "string" ? err.message.trim() : String(err ?? "").trim();
   if (!raw) return "登录失败，请稍后重试。";
 
   const lowered = raw.toLowerCase();
+
+  if (diag && (diag.error_category === "dns" || diag.error_category === "network") &&
+      typeof diag.stage === "string" && diag.stage.startsWith("srp_")) {
+    return "无法连接到 Flops 服务器，请检查网络或尝试托盘右键开启「网络增强」。";
+  }
+
+  if (diag?.error_category === "timeout" && typeof diag.stage === "string" && diag.stage.startsWith("srp_")) {
+    return "连接 Flops 服务器超时，请检查网络后重试。";
+  }
 
   /** 凭据错误（与无权限区分开） */
   if (
