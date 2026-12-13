@@ -46,6 +46,7 @@ function arePropsEqual(prev, next) {
     prev.nonVirtual === next.nonVirtual &&
     prev.loading === next.loading &&
     prev.streamingText === next.streamingText &&
+    prev.trailingThinkingText === next.trailingThinkingText &&
     prev.autoCompacting === next.autoCompacting &&
     prev.streamBlocksForUi === next.streamBlocksForUi &&
     prev.liveInjections === next.liveInjections &&
@@ -102,6 +103,7 @@ function ChatConversationMessagesInner({
   nonVirtual,
   loading,
   streamingText,
+  trailingThinkingText = null,
   autoCompacting,
   streamBlocksForUi,
   liveInjections,
@@ -442,6 +444,7 @@ function ChatConversationMessagesInner({
           liveInjections={liveInjections}
           streamStatusLabel={autoCompacting ? null : streamStatusLabel}
           autoCompacting={autoCompacting}
+          trailingThinkingText={trailingThinkingText}
           assistantBubbleName="Flops"
           editingUserAfterIndex={editingUserAfterIndex}
           setEditingUserAfterIndex={setEditingUserAfterIndex}

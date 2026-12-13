@@ -261,7 +261,15 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, s
             onEvent(parsed);
             return; // Not a run-buffer event: do not advance its replay cursor.
           }
-          if (typeof parsed._replay_from === "number" && Number.isFinite(parsed._replay_from)) {
+          const isLiveFrame =
+            typeof parsed._replay_from === "number" && Number.isFinite(parsed._replay_from);
+          const replayed =
+            Boolean(payload.subscribe_only) &&
+            !isLiveFrame &&
+            parsed.type !== "conversation" &&
+            parsed.type !== "v2_buffer_cursor" &&
+            parsed.type !== "v2_reload_pending";
+          if (isLiveFrame) {
             replayFrom = parsed._replay_from;
           } else if (
             parsed.type === "v2_buffer_cursor" &&
@@ -276,8 +284,8 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, s
           // A historical start can outlive its worker after a server reload.
           // Resumed subscriptions render activity only from live heartbeats.
           if (!(payload.subscribe_only && parsed.type === "context_compaction_activity"
-              && parsed.running === true && !Number.isFinite(parsed._replay_from))) {
-            returnEvent = onEvent(parsed);
+              && parsed.running === true && !isLiveFrame)) {
+            returnEvent = onEvent(parsed, { replayed });
           }
           // 流终结判定：done:true，或本轮挂起等用户（suspended_awaiting_user）。后者 server 不一定
           // 附带 done:true——run 已 parked 等用户输入，再不会有新输出，但 SSE 会被服务端关闭。若不在此

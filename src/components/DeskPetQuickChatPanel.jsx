@@ -224,7 +224,7 @@ export default function DeskPetQuickChatPanel({
             if (ev && ev.type === "safety_confirmation_required") {
               throw new Error("需要在主窗口完成安全确认后才能继续。");
             }
-            if (typeof ev?.content === "string" && ev.content.length > 0) {
+            if (typeof ev?.content === "string" && ev.content.length > 0 && !ev.type) {
               accumulated += ev.content;
               setAssistantText(accumulated);
             }

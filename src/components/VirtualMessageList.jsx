@@ -7,6 +7,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
 import {
   MarkdownContent,
+  ThinkingHeartbeatSlot,
   ContextCompressDivider,
   UserMessageBubbleRow,
   isStreamResumeContinuation,
@@ -118,6 +119,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   liveInjections,
   streamStatusLabel,
   autoCompacting,
+  trailingThinkingText = null,
   assistantBubbleName,
   editingUserAfterIndex,
   setEditingUserAfterIndex,
@@ -185,6 +187,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       <MarkdownContent deferredMarkdown={false} text="Compressing Context ..." />
     </div>
   ) : null;
+  const waitingPlaceholder = compactionPlaceholder || (
+    trailingThinkingText ? <ThinkingHeartbeatSlot text={trailingThinkingText} /> : null
+  );
 
   const virtualRows = useMemo(() => {
     if (conversationFetchLoading) return [];
@@ -674,7 +679,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           )}
           {pinContinueStream ? (
             <div className="assistant-continue-stream" aria-live="polite">
-              {streamBlocksForRender.length > 0 || compactionPlaceholder ? (
+              {streamBlocksForRender.length > 0 || waitingPlaceholder ? (
                 <div className="tool-cards-wrap">
                   {streamBlocksForRender.map((block, blockIdx) =>
                     renderCallBlock({ role: 'assistant', blocks: currentAssistantBlocks }, streamBlocksForRender,
@@ -692,7 +697,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       block.llm_call ? e => openMenuAt(e, { role: 'assistant', blocks: currentAssistantBlocks, _llmCallId: block.llm_call.id }) : undefined,
                     ),
                   )}
-                  {compactionPlaceholder}
+                  {waitingPlaceholder}
                 </div>
               ) : (
                 <div className="assistant-text-block assistant-continue-hint">
@@ -809,7 +814,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   {assistantBubbleName}{streamStatusLabel ? ` (${streamStatusLabel})` : null}
                 </span>
               ) : null}
-              {streamBlocksForRender.length > 0 || compactionPlaceholder ? (
+              {streamBlocksForRender.length > 0 || waitingPlaceholder ? (
                 <div className="tool-cards-wrap">
                   {streamBlocksForRender.map((block, blockIdx) =>
                     renderCallBlock({ role: 'assistant', blocks: currentAssistantBlocks }, streamBlocksForRender,
@@ -827,7 +832,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       block.llm_call ? e => openMenuAt(e, { role: 'assistant', blocks: currentAssistantBlocks, _llmCallId: block.llm_call.id }) : undefined,
                     ),
                   )}
-                  {compactionPlaceholder}
+                  {waitingPlaceholder}
                 </div>
               ) : (
                 <div className="assistant-text-block">

@@ -6,6 +6,7 @@ import {
   mergeToolResultChunk,
   mergeFinalToolResultPreserveAttachmentTransfer,
 } from "../flops-chat-ui/utils/toolResultPatch.js";
+import { createThinkingHeartbeatController } from "../flops-chat-ui/utils/thinkingHeartbeatState.js";
 import { mergeToolBlockResultForSafetyEvent } from "./mergeToolBlockResultForSafetyEvent.js";
 import { dispatchCowriterAnchorSubdocsRefreshForToolResult } from "../utils/cowriterSubdocActivation.js";
 import { dispatchGitGraphRefreshForToolResult } from "../utils/gitWriteToolWatch.js";
@@ -55,6 +56,8 @@ export function createAssistantChatStreamSession({
   setStreamStatus,
   setCurrentAssistantBlocks,
   setStreamingText,
+  setTrailingThinkingText,
+  isResume = false,
   /** Phase 4 reload-pending banner：可选；不传则忽略 */
   setReloadPending,
   allowConversationTitle = false,
@@ -144,6 +147,7 @@ export function createAssistantChatStreamSession({
   const cancelPendingSync = () => {
     if (!disposed) activity('release');
     setCompactionRunning(false);
+    thinkingHeartbeat.dispose();
     if (flushHandle != null) {
       cancelRaf(flushHandle);
       flushHandle = null;
@@ -165,9 +169,12 @@ export function createAssistantChatStreamSession({
   let runId = contextUsageRunId;
   let usageConversationId = panelId;
   let localAssistantBlocks = [];
-  // 只在当前助手流还没有任何实质块时接受服务端 prefill 文本。旧服务器不发
-  // prefill_progress 时，这个状态不参与渲染，既有静态 Thinking… 回退保持不变。
-  let prefillActive = true;
+  const thinkingHeartbeat = createThinkingHeartbeatController({
+    onChange: (text) => {
+      if (!disposed) setTrailingThinkingText?.(text);
+    },
+  });
+  thinkingHeartbeat.beginRun({ resume: Boolean(isResume) });
   let saveDocDebounceTimer = null;
   let stopDocSavePromise = null;
   /** 本 step 起点（最近一次 step_complete 之后 blocks 长度）；v2_step_rollback 时回滚到此处。
@@ -238,14 +245,6 @@ export function createAssistantChatStreamSession({
     }
   };
 
-  const leavePrefill = () => {
-    prefillActive = false;
-  };
-
-  const restorePrefillIfBlank = () => {
-    prefillActive = localAssistantBlocks.length === 0 && !finalText;
-  };
-
   const upsertToolBlock = (toolName, patch) => {
     const normalizedName = String(toolName || "unknown_tool");
     let updated = false;
@@ -306,7 +305,7 @@ export function createAssistantChatStreamSession({
     syncBlocks();
   };
 
-  function onEvent(eventPayload) {
+  function onEvent(eventPayload, meta = {}) {
     if (disposed) return;
     if (eventPayload.type === "context_compaction_activity") {
       if (!streamDone && !suspendedAwaitingUser && typeof eventPayload.running === "boolean") {
@@ -318,6 +317,7 @@ export function createAssistantChatStreamSession({
         || ["error", "cancelled", "suspended_awaiting_user", "v2_reload_pending"].includes(eventPayload.type)) {
       setCompactionRunning(false);
     }
+    thinkingHeartbeat.onEvent(eventPayload, meta);
     const identity = eventPayload?.llm_call;
     if (identity && typeof identity.request_id === 'string' && identity.request_id
         && typeof identity.run_id === 'string' && identity.run_id
@@ -332,7 +332,10 @@ export function createAssistantChatStreamSession({
         wireCall = { id, run_id: identity.run_id, step: identity.step, attempt: identity.attempt, confirmed: true, streaming: true };
       }
     }
-    if (eventPayload.type === 'llm_call_start') return;
+    if (eventPayload.type === 'llm_call_start') {
+      if (!meta?.replayed) setStreamStatus("thinking");
+      return;
+    }
     if (eventPayload.type === 'llm_call_end') {
       closeOpenThinking();
       const meta = eventPayload.metadata?.llm;
@@ -411,19 +414,13 @@ export function createAssistantChatStreamSession({
       return;
     }
     if (eventPayload.type === "prefill_progress") {
-      // 文本由服务器决定；客户端只负责在尚未出现正文 / thinking / 工具卡的
-      // prefill 空槽里显示它。乱序或迟到的 pulse 绝不能覆盖真实流内容。
-      const text = typeof eventPayload.text === "string" ? eventPayload.text : "";
-      if (prefillActive && localAssistantBlocks.length === 0 && !finalText && text) {
-        setStreamingText(text);
-      }
+      // Handled by thinkingHeartbeat (per-round 1s delay + trailing slot); never writes into blocks/streamingText.
       return;
     }
     if (eventPayload.type === "thinking") {
       setStreamStatus("thinking");
     }
     if (eventPayload.type === "thinking_delta") {
-      leavePrefill();
       markFirstThinking();
       // [eot timer] 起点候选：reasoning delta 也算「有实质内容的 token」，覆盖记录末 token 时刻。
       markEotLastToken();
@@ -451,7 +448,6 @@ export function createAssistantChatStreamSession({
         localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
         syncBlocks();
       }
-      restorePrefillIfBlank();
     }
     if (eventPayload.type === "llm_attempt_reset") {
       // Steer discards only this attempt's reasoning. Accepted injections and all
@@ -484,7 +480,6 @@ export function createAssistantChatStreamSession({
         localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
         syncBlocks();
       }
-      restorePrefillIfBlank();
       setStreamStatus("llm_retrying");
       return;
     }
@@ -553,7 +548,6 @@ export function createAssistantChatStreamSession({
       }
     }
     if (eventPayload.type === "tool_call_start") {
-      leavePrefill();
       closeOpenThinking();
       const idx = eventPayload.index ?? 0;
       upsertToolBlockByIndex(idx, eventPayload.name, {
@@ -564,7 +558,6 @@ export function createAssistantChatStreamSession({
       });
     }
     if (eventPayload.type === "tool_call_delta") {
-      leavePrefill();
       const idx = eventPayload.index ?? 0;
       const i = findLastToolBlockByIndex(idx);
       if (i >= 0) {
@@ -576,7 +569,6 @@ export function createAssistantChatStreamSession({
       }
     }
     if (eventPayload.type === "tool_call_ready") {
-      leavePrefill();
       const idx = eventPayload.index ?? 0;
       upsertToolBlockByIndex(idx, eventPayload.name, {
         tool_name: eventPayload.name || "",
@@ -605,7 +597,6 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "tool_start") {
       noteToolStart(eventPayload.tool_name);
-      leavePrefill();
       setStreamStatus("tool_running");
       if (typeof eventPayload.index === "number") {
         upsertToolBlockByIndex(eventPayload.index, eventPayload.tool_name, {
@@ -823,7 +814,6 @@ export function createAssistantChatStreamSession({
     // 且这些 if 非互斥、上面分支不 return——少了 !type 守卫，它们的 content 会被这里二次
     // append 成正文文本（task_event 表现为「卡片 + 原文 JSON 复述」）。与 Web 的 else-if 互斥链对齐。
     if (typeof eventPayload.content === "string" && eventPayload.content.length > 0 && !eventPayload.type) {
-      leavePrefill();
       reportFirstAssistantText();
       // [eot timer] 起点候选：每个正文 content delta 覆盖记录末 token 时刻；流结束后即最后一个实质 token。
       markEotLastToken();
@@ -888,6 +878,7 @@ export function createAssistantChatStreamSession({
     onDisconnect: () => {
       clearBrowserControlVisual();
       setCompactionRunning(false);
+      thinkingHeartbeat.dispose();
     },
     async applyStopDocSnapshot() {
       if (stopDocSavePromise) {

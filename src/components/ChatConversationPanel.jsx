@@ -1001,6 +1001,7 @@ function ChatConversationPanel({
   const [composerStatus, setComposerStatus] = useState(EMPTY_COMPOSER_STATUS);
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState("");
+  const [trailingThinkingText, setTrailingThinkingText] = useState(null);
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
 
   /* —— 服务端驱动 TTS —— 架构：整个 app 一条 /api/ws/audio/global（由 ChatTab 统一连接 + 上报
@@ -7416,9 +7417,8 @@ function ChatConversationPanel({
     (async () => {
       resumeStreamCbRef.current.onError?.("");
       setLoading(true);
-      // 预填与心跳期同一文案：走 streamingText → currentAssistantEffective 那条现成渲染路径，
-      // 气泡内正常文字样式显示，避免另立一套占位组件跟心跳态视觉不一致（见 handleSendMessage 同款）。
-      setStreamingText("Thinking ...");
+      setStreamingText("");
+      setTrailingThinkingText(null);
       setCurrentAssistantBlocks([]);
       setStreamStatus("thinking");
       const session = createAssistantChatStreamSession({
@@ -7428,6 +7428,8 @@ function ChatConversationPanel({
         onConversationMetaUpdate: (...a) => resumeStreamCbRef.current.onConversationMetaUpdate?.(...a),
         setStreamStatus,
         setCurrentAssistantBlocks,
+        setTrailingThinkingText,
+        isResume: true,
         onUserInjection: (event) => {
           setLiveInjections((p) => reconcileInjections(p, [event]));
         },
@@ -7531,6 +7533,7 @@ function ChatConversationPanel({
           // 仍需 isInboxResume 重新生效；本 run 已 done 不会再被订阅，故只在自然结束清。
           if (inboxResumeRunIdRef.current === v2ResumeRunId) inboxResumeRunIdRef.current = null;
           setStreamingText("");
+          setTrailingThinkingText(null);
           setCurrentAssistantBlocks([]);
           setStreamStatus("");
           setV2ResumeRunId(null);
@@ -8223,9 +8226,8 @@ function ChatConversationPanel({
     });
     onError?.("");
     setLoading(true);
-    // 预填与心跳期同一文案：走 streamingText → currentAssistantEffective 那条现成渲染路径，
-    // 气泡内正常文字样式显示，静默期与服务端 prefill_progress 心跳视觉完全一致、无跳变。
-    setStreamingText("Thinking ...");
+    setStreamingText("");
+    setTrailingThinkingText(null);
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
     // 发送是用户主动行为：本次消息变化无条件贴底（loading 此刻已 true，否则会落到「距底<100」的流式
@@ -8271,6 +8273,7 @@ function ChatConversationPanel({
         },
         onDone: markSendQueuePendingFromDone,
         setStreamingText,
+        setTrailingThinkingText,
         setReloadPending,
         allowConversationTitle: true,
         onUsageEvent: mergeUsageFromStreamEvent,
@@ -8367,6 +8370,7 @@ function ChatConversationPanel({
         ]);
       }
       setStreamingText("");
+      setTrailingThinkingText(null);
       setCurrentAssistantBlocks([]);
       setStreamStatus("");
       // 后台对齐 canonical（不 await、不堵输入）。挂起态保留本地 awaiting 卡，跳过 hydrate。
@@ -8391,6 +8395,7 @@ function ChatConversationPanel({
         // 服务端排队等待当前 run 收束；本次直发的可见位置仍保留在对话流，
         // 并立刻按服务端真值对账把面板接回正在跑的 run（输入框随之进入排队态）。
         setStreamingText("");
+        setTrailingThinkingText(null);
         setCurrentAssistantBlocks([]);
         setStreamStatus("");
         onError?.("");
@@ -8438,11 +8443,13 @@ function ChatConversationPanel({
         onError?.("");
         setMessages((prev) => [...prev, { role: "error", content: message }]);
         setStreamingText("");
+        setTrailingThinkingText(null);
         setCurrentAssistantBlocks([]);
         setStreamStatus("");
       }
     } finally {
       session?.cancelPendingSync?.();
+      setTrailingThinkingText(null);
       if (currentStreamSessionRef.current === session) currentStreamSessionRef.current = null;
       currentStreamAbortRef.current = null;
       manualStopRef.current = false;
@@ -8524,8 +8531,8 @@ function ChatConversationPanel({
     }
     onError?.("");
     setLoading(true);
-    // 预填与心跳期同一文案（见 handleSendMessage 同款注释）。
-    setStreamingText("Thinking ...");
+    setStreamingText("");
+    setTrailingThinkingText(null);
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
 
@@ -8540,6 +8547,7 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
+        setTrailingThinkingText,
         onUserInjection: (event) => {
           setLiveInjections((p) => reconcileInjections(p, [event]));
         },
@@ -8610,6 +8618,7 @@ function ChatConversationPanel({
         ]);
       }
       setStreamingText("");
+      setTrailingThinkingText(null);
       setCurrentAssistantBlocks([]);
       setStreamStatus("");
       // 后台对齐 canonical（不 await、不堵输入）。
@@ -8636,11 +8645,13 @@ function ChatConversationPanel({
         onError?.("");
         setMessages((prev) => [...prev, { role: "error", content: errMsg }]);
         setStreamingText("");
+        setTrailingThinkingText(null);
         setCurrentAssistantBlocks([]);
         setStreamStatus("");
       }
     } finally {
       session?.cancelPendingSync?.();
+      setTrailingThinkingText(null);
       if (currentStreamSessionRef.current === session) currentStreamSessionRef.current = null;
       currentStreamAbortRef.current = null;
       manualStopRef.current = false;
@@ -8663,8 +8674,8 @@ function ChatConversationPanel({
     onError?.("");
     setLoading(true);
     setStreamingContinuesLastAssistant(true);
-    // 预填与心跳期同一文案（见 handleSendMessage 同款注释）。
-    setStreamingText("Thinking ...");
+    setStreamingText("");
+    setTrailingThinkingText(null);
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
     forceSnapOnceRef.current = true;
@@ -8680,6 +8691,7 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
+        setTrailingThinkingText,
         onUserInjection: (event) => {
           setLiveInjections((p) => reconcileInjections(p, [event]));
         },
@@ -8763,6 +8775,7 @@ function ChatConversationPanel({
         ]);
       }
       setStreamingText("");
+      setTrailingThinkingText(null);
       setCurrentAssistantBlocks([]);
       setStreamStatus("");
       // 后台对齐 canonical（不 await、不堵输入）。挂起态保留本地 awaiting 卡，跳过 hydrate。
@@ -8775,11 +8788,13 @@ function ChatConversationPanel({
         onError?.("");
         setMessages((prev) => [...prev, { role: "error", content: message }]);
         setStreamingText("");
+        setTrailingThinkingText(null);
         setCurrentAssistantBlocks([]);
         setStreamStatus("");
       }
     } finally {
       session?.cancelPendingSync?.();
+      setTrailingThinkingText(null);
       if (currentStreamSessionRef.current === session) currentStreamSessionRef.current = null;
       currentStreamAbortRef.current = null;
       manualStopRef.current = false;
@@ -8843,6 +8858,7 @@ function ChatConversationPanel({
       setLoading(false);
       setStreamStatus("");
       setStreamingText("");
+      setTrailingThinkingText(null);
       setCurrentAssistantBlocks([]);
       // [stop timer] 终点：状态 setter 全部派发、UI 恢复可操作 → 打印点击→UI就绪时间线。
       reportStopReady();
@@ -10932,6 +10948,7 @@ function ChatConversationPanel({
               nonVirtual={USE_NON_VIRTUAL}
               loading={loading}
               streamingText={streamingText}
+              trailingThinkingText={trailingThinkingText}
               autoCompacting={autoCompacting}
               streamBlocksForUi={streamBlocksForUi}
               streamStatus={streamStatus}
