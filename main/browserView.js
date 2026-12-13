@@ -1446,6 +1446,10 @@ function getConv(gkey) {
           return true;
         }
       })(),
+      /** 当前本机视图 activeWindowId 的驱动来源（'user' | 'follow'）及单调序号。
+       *  仅供渲染层对齐「跟随 Agent 本机画面 ↔ 标签选中 ↔ 地址栏」，绝不覆盖跨设备共享选中态。 */
+      _presentationSource: "user",
+      _presentationSeq: 0,
       /** agent 命令在飞的计数 + 最后一次结束时刻 —— 给 window.open 做归因用（见 agentJustActed）。 */
       _agentCmdInFlight: 0,
       _agentCmdEndedAt: 0,
@@ -4744,6 +4748,8 @@ function convWindowsPayload(conv) {
     // Memory-only relay of a server mutation response, not a second authority.
     // Inbox/GET values share the revision domain and supersede it naturally.
     sharedSelection: conv._sharedSelection || null,
+    presentationSource: conv._presentationSource === "follow" ? "follow" : "user",
+    presentationSeq: Number(conv._presentationSeq || 0),
   };
 }
 
@@ -7086,9 +7092,14 @@ function attachWindowToConv(cid, wid, { active = false, origin = "user", insertA
   if (!conv._closingIds?.has(wid) && (active || !conv.activeWindowId)) {
     if (origin === "agent") {
       conv.agentWindowId = wid;
-      if (!conv.activeWindowId) conv.activeWindowId = wid;
+      if (!conv.activeWindowId) {
+        conv.activeWindowId = wid;
+        conv._presentationSource = "follow";
+        conv._presentationSeq = (conv._presentationSeq || 0) + 1;
+      }
     } else {
       conv.activeWindowId = wid;
+      conv._presentationSource = "user";
       // 人的手势也把 agent 的默认目标带过去（旧行为：那时两者本就是同一个字段）—— 于是用户
       // 打开一个标签再说「读一下这一页」时，不带 window_id 的命令落在他看的那一页上。
       // **但 agent 正在动手时不动它**（agentJustActed）：否则用户中途点一下别的标签，就能把
@@ -7140,7 +7151,10 @@ function detachWindowFromConv(cid, wid) {
     const wasActive = conv.activeWindowId === wid;
     const nextActive = wasActive ? fallbackActiveWindowId(conv, wid) : null;
     conv.windowIds = conv.windowIds.filter((x) => x !== wid);
-    if (wasActive) conv.activeWindowId = nextActive;
+    if (wasActive) {
+      conv.activeWindowId = nextActive;
+      if (!nextActive) conv._presentationSource = "user";
+    }
     // agent 指针置 null 即回落视图那一个（agentWindowOf / ensureAgentWindow 都按 null 回落）。
     // 比替它猜一个稳：agent 的下一条命令会自己解析出该用哪个窗口。
     if (conv.agentWindowId === wid) conv.agentWindowId = null;
@@ -7216,7 +7230,10 @@ function destroyWindow(wid, { forget = false, alreadyClosed = false } = {}) {
       const wasActive = conv.activeWindowId === wid;
       const nextActive = wasActive ? fallbackActiveWindowId(conv, wid) : null;
       conv.windowIds = conv.windowIds.filter((x) => x !== wid);
-      if (wasActive) conv.activeWindowId = nextActive;
+      if (wasActive) {
+        conv.activeWindowId = nextActive;
+        if (!nextActive) conv._presentationSource = "user";
+      }
       if (conv.agentWindowId === wid) conv.agentWindowId = null; // 回落视图指针，见 detachWindowFromConv
       affected.push(cid);
     }
@@ -10762,6 +10779,8 @@ async function runCommand(command, a, gkey, ctx) {
       // 用户点"跟随"表达的就是"我现在要看 agent 在看什么"。
       if (conv.followAgent && conv.agentWindowId && !conv._closingIds?.has(conv.agentWindowId) && conv.windowIds.includes(conv.agentWindowId)) {
         conv.activeWindowId = conv.agentWindowId;
+        conv._presentationSource = "follow";
+        conv._presentationSeq = (conv._presentationSeq || 0) + 1;
         applyBounds();
       }
       broadcastConvState(gkey);
@@ -11063,6 +11082,7 @@ async function runCommand(command, a, gkey, ctx) {
           conv.agentWindowId = tid;
         } else {
           conv.activeWindowId = tid;
+          conv._presentationSource = "user";
           // 人选了哪个标签，agent 的默认目标就跟着走（旧行为）—— 但 agent 正在动手时不动它，
           // 理由同 attachWindowToConv 里那段注释（别把它进行中的操作甩到另一个窗口上）。
           if (!a.preserveAgent && (!agentJustActed(conv) || !conv.agentWindowId)) conv.agentWindowId = tid;
@@ -12319,9 +12339,12 @@ async function execCommandWithoutMaintenance(command, args, ctx) {
         (a.window_id && targetWin ? targetWin.id : null) ||
         conv.agentWindowId ||
         (targetWin ? targetWin.id : null);
-      if (touched && !conv._closingIds?.has(touched) && conv.activeWindowId !== touched && conv.windowIds.includes(touched)) {
+      if (touched && !conv._closingIds?.has(touched) && conv.windowIds.includes(touched)) {
+        const viewChanged = conv.activeWindowId !== touched;
         conv.activeWindowId = touched;
-        applyBounds();
+        conv._presentationSource = "follow";
+        conv._presentationSeq = (conv._presentationSeq || 0) + 1;
+        if (viewChanged) applyBounds();
         broadcastConvState(gkey);
       }
     }

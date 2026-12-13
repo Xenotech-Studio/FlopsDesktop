@@ -31,7 +31,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, useViewportSurfacePresence, probeAnchor, probeSurfaceVisible } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, orderedSharedTabs, presentationSharedTabs, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, shouldCloseCobrowserPaneAfterPrivateTabClose, shouldCloseCobrowserPaneAfterTabClose, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
+import { acceptSharedTabSelection, canvasPointToPage, containedFrameRect, createSharedOpenGate, hasSharedTabV2Capability, orderedSharedTabs, presentationSharedTabs, resolveEffectivePresentation, sharedCloseTargets, sharedDeleteBatches, sharedTabSelection, shouldCloseCobrowserPaneAfterPrivateTabClose, shouldCloseCobrowserPaneAfterTabClose, tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs } from "./sharedTabLogic.mjs";
 import { CocoderPortIndicator, openPortForwardDialog } from "./CocoderPorts.jsx";
 import {
   TAB_DRAG_MIMES,
@@ -322,6 +322,13 @@ function OrdinaryCobrowserPane({
   const [sharedTabsFetchedFor, setSharedTabsFetchedFor] = useState("");
   const [sharedBootstrapFailure, setSharedBootstrapFailure] = useState("");
   const [sharedSelection, setSharedSelection] = useState({ shared_tab_id: "", revision: 0 });
+  const sharedSelectionRef = useRef({ shared_tab_id: "", revision: 0 });
+  sharedSelectionRef.current = sharedSelection;
+  const [presentationSource, setPresentationSource] = useState("user");
+  const [presentationSeq, setPresentationSeq] = useState(0);
+  const [dismissedFollowSeq, setDismissedFollowSeq] = useState(0);
+  const presentationSeqRef = useRef(0);
+  presentationSeqRef.current = presentationSeq;
   const [sharedChoice, setSharedChoice] = useState(null);
   const [sharedPreview, setSharedPreview] = useState("");
   const [sharedDeleteConfirm, setSharedDeleteConfirm] = useState(null);
@@ -349,8 +356,23 @@ function OrdinaryCobrowserPane({
     locallyClosedSharedTabsRef.current.clear();
     if (sharedDeleteJobRef.current) sharedDeleteJobRef.current.cancelled = true;
     sharedOrderRevisionRef.current = 0;
+    sharedSelectionRef.current = { shared_tab_id: "", revision: 0 };
+    presentationSeqRef.current = 0;
+    setPresentationSource("user"); setPresentationSeq(0); setDismissedFollowSeq(0);
     setSharedTabs([]); setSharedOrderRevision(0); setPendingSharedOrder(null); setSharedTabsFetchedFor(""); setSharedSelection({ shared_tab_id: "", revision: 0 }); setSharedChoice(null); setSharedDeleteConfirm(null); setSharedBatchDeleteConfirm(null); setSharedDeleteJob(null); setSharedPreview("");
   }, [conversationId]);
+  const dismissFollowPresentation = useCallback(() => {
+    setDismissedFollowSeq((prev) => Math.max(prev, presentationSeqRef.current));
+    appliedSharedSelectionRef.current = "";
+  }, []);
+  const applyPresentationMeta = useCallback((payload) => {
+    if (!payload || typeof payload !== "object") return;
+    if (typeof payload.presentationSource === "string") setPresentationSource(payload.presentationSource);
+    if (typeof payload.presentationSeq === "number" && Number.isFinite(payload.presentationSeq)) {
+      presentationSeqRef.current = payload.presentationSeq;
+      setPresentationSeq(payload.presentationSeq);
+    }
+  }, []);
   const fetchSharedTabs = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
@@ -369,11 +391,17 @@ function OrdinaryCobrowserPane({
       }
       setSharedTabsFetchedFor(cid);
       if (data?.shared_selection && typeof data.shared_selection === "object") {
-        setSharedSelection((old) => acceptSharedTabSelection(old, data.shared_selection));
+        const prev = sharedSelectionRef.current;
+        const accepted = acceptSharedTabSelection(prev, data.shared_selection);
+        if (Number(prev?.revision || 0) > 0 && Number(accepted?.revision || 0) > Number(prev?.revision || 0)) {
+          dismissFollowPresentation();
+        }
+        sharedSelectionRef.current = accepted;
+        setSharedSelection(accepted);
       }
       return rows;
     } catch { return null; }
-  }, [session?.server_base_url, session?.access_token, conversationId]);
+  }, [session?.server_base_url, session?.access_token, conversationId, dismissFollowPresentation]);
   const canFetchSharedTabs = Boolean(session?.server_base_url && session?.access_token && conversationId);
   useEffect(() => {
     let active = true;
@@ -392,7 +420,13 @@ function OrdinaryCobrowserPane({
     const onSelection = (event) => {
       const detail = event?.detail || {};
       if (String(detail.conversationId || "") !== String(conversationId || "")) return;
-      setSharedSelection((old) => acceptSharedTabSelection(old, detail.selection));
+      const prev = sharedSelectionRef.current;
+      const accepted = acceptSharedTabSelection(prev, detail.selection);
+      if (Number(accepted?.revision || 0) > Number(prev?.revision || 0)) {
+        dismissFollowPresentation();
+      }
+      sharedSelectionRef.current = accepted;
+      setSharedSelection(accepted);
       // Selection and metadata are separate records, so either inbox ordering
       // must converge without waiting for the normal list refresh.
       void fetchSharedTabs();
@@ -409,7 +443,7 @@ function OrdinaryCobrowserPane({
       window.removeEventListener("flopsInboxCobrowserSharedTabsChanged", onSharedTabsChanged);
       window.removeEventListener("flopsInboxReconnected", onInboxReconnected);
     };
-  }, [conversationId, fetchSharedTabs]);
+  }, [conversationId, fetchSharedTabs, dismissFollowPresentation]);
 
   const updateSharedSelection = useCallback((sharedTabId, requestedBaseRevision = sharedSelection.revision) => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
@@ -702,33 +736,44 @@ function OrdinaryCobrowserPane({
 
   const activeTab = tabs.find((t) => t.id === activeId) || null;
   const activePendingSharedClaim = !!activeTab?.awaitingSharedClaim;
-  const selectedSharedTab = useMemo(
-    () => (sharedSelection.shared_tab_id
-      ? sharedTabs.find((row) => row.shared_tab_id === sharedSelection.shared_tab_id) || null
-      : null),
-    [sharedTabs, sharedSelection.shared_tab_id],
+  const effectivePresentation = useMemo(
+    () => resolveEffectivePresentation({
+      activeInternalTab,
+      activeId,
+      activeTab,
+      tabs,
+      sharedTabs,
+      sharedSelection,
+      presentationSource,
+      presentationSeq,
+      dismissedFollowSeq,
+      sharedChoice,
+      localDeviceId,
+      homeUrl: HOME_URL,
+    }),
+    [activeInternalTab, activeId, activeTab, tabs, sharedTabs, sharedSelection, presentationSource, presentationSeq, dismissedFollowSeq, sharedChoice, localDeviceId],
   );
-  const selectedSharedLocalTab = selectedSharedTab
-    ? tabs.find((t) => t?.sharedTabId === selectedSharedTab.shared_tab_id &&
-      (String(selectedSharedTab.canonical_url || "").replace(/\/$/, "") === HOME_URL || t?.special !== "newtab")) || null
-    : null;
+  const followPresenting = effectivePresentation.followPresenting;
+  const effectiveSharedSelectionId = effectivePresentation.effectiveSharedSelectionId;
+  const selectedSharedTab = effectivePresentation.selectedSharedTab;
+  const selectedSharedLocalTab = effectivePresentation.selectedSharedLocalTab;
   const selectedSharedHasLocalInstance = !!selectedSharedTab?.instances?.some(
     (row) => row?.device_id === localDeviceId,
   );
-  const showingSharedChoice = !!(
-    sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId)
-  );
+  const showingSharedChoice = effectivePresentation.showingSharedChoice;
   // Mirror canonical_url into the address bar whenever the selected shared
   // identity has no live website entity here (preview-choice / locally closed).
-  const addressTab = activeInternalTab
-    ? { url: activeInternalTab.url, navigation: null }
-    : selectedSharedTab
-      ? (showingSharedChoice || !selectedSharedLocalTab
-          ? { url: selectedSharedTab.canonical_url || "", navigation: null }
-          : selectedSharedLocalTab)
-      : activeTab;
+  const addressTab = followPresenting
+    ? activeTab
+    : activeInternalTab
+      ? { url: activeInternalTab.url, navigation: null }
+      : selectedSharedTab
+        ? (showingSharedChoice || !selectedSharedLocalTab
+            ? { url: selectedSharedTab.canonical_url || "", navigation: null }
+            : selectedSharedLocalTab)
+        : activeTab;
   const addressInput = useBrowserAddress(
-    JSON.stringify([conversationId, targetDeviceId, activeInternalTab ? `${activeInternalTab.id}:${activeInternalTab.url}` : (selectedSharedTab?.shared_tab_id || activeId)]),
+    JSON.stringify([conversationId, targetDeviceId, activeInternalTab ? `${activeInternalTab.id}:${activeInternalTab.url}` : (followPresenting ? `follow:${activeId}` : (selectedSharedTab?.shared_tab_id || activeId))]),
     addressTab,
   );
   const address = addressInput.value;
@@ -1978,6 +2023,7 @@ function OrdinaryCobrowserPane({
   const onTabClick = useCallback(
     (t) => {
       setActiveInternalTabId(null);
+      dismissFollowPresentation();
       clearSharedSelection();
       if (t.special === "newtab" && !localCanHostBrowser) {
         setCmdError("默认页由本机独立显示；本机浏览器执行端不可用，请在桌面端启动本机执行端。");
@@ -2000,7 +2046,7 @@ function OrdinaryCobrowserPane({
         ownerConversationId: t.ownerConversationId,
       });
     },
-    [sendCmd, onGhostClick, localDeviceId, localCanHostBrowser, clearSharedSelection],
+    [sendCmd, onGhostClick, localDeviceId, localCanHostBrowser, dismissFollowPresentation, clearSharedSelection],
   );
 
   // A remote executor can select its own replica. Viewing that state must not share its input/page.
@@ -2530,10 +2576,12 @@ function OrdinaryCobrowserPane({
 
   const selectSharedTab = useCallback((shared) => {
     setActiveInternalTabId(null);
+    dismissFollowPresentation();
     updateSharedSelection(shared.shared_tab_id);
-  }, [updateSharedSelection]);
+  }, [dismissFollowPresentation, updateSharedSelection]);
 
   useEffect(() => {
+    if (followPresenting) { setSharedChoice(null); return; }
     const shared = sharedTabs.find((row) => row.shared_tab_id === sharedSelection.shared_tab_id);
     if (!shared) { appliedSharedSelectionRef.current = ""; setSharedChoice(null); return; }
     // "仅关闭本机" is an explicit presentation choice.  Server snapshots can
@@ -2619,7 +2667,7 @@ function OrdinaryCobrowserPane({
       }
     }
   }, [sharedTabs, sharedSelection.shared_tab_id, sharedSelection.revision,
-      localDeviceId, localCanHostSharedTabs, isCross, crossDeviceId, tabs, sendCmd, sendCmdTo, openSharedTabHere]);
+      localDeviceId, localCanHostSharedTabs, isCross, crossDeviceId, tabs, sendCmd, sendCmdTo, openSharedTabHere, followPresenting]);
 
   // Retire any background device-neutral newtab placeholder once its shared
   // identity has moved to a real website on another device without a local
@@ -2895,10 +2943,11 @@ function OrdinaryCobrowserPane({
         setAgentActiveId(r.agentActiveId || null);
         if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
         if (typeof r.followAgent === "boolean") setFollowAgentState(r.followAgent);
+        applyPresentationMeta(r);
         // 导航态不在这里写：它由 activeTab 派生（见上面的声明），r.tabs 一落地就跟着更新了。
       }
     } catch (_e) {}
-  }, [sendCmd, conversationId, targetDeviceId]);
+  }, [sendCmd, conversationId, targetDeviceId, applyPresentationMeta]);
 
   // ref 镜像：closeTabs 声明在 refreshState 之前（关标签后要主动收敛一次视图态），
   // 依赖数组在渲染期求值，直接引用会撞 TDZ；且 refreshState 的身份每轮都变，进依赖数组会
@@ -2926,9 +2975,10 @@ function OrdinaryCobrowserPane({
       setAgentActiveId(data.agentActiveId || null);
       if (typeof data.controlHolder === "string") setControlHolder(data.controlHolder);
       if (typeof data.followAgent === "boolean") setFollowAgentState(data.followAgent);
+      applyPresentationMeta(data);
     });
     return off;
-  }, [browser, myGroupKey, isCross, conversationId, targetDeviceId]);
+  }, [browser, myGroupKey, isCross, conversationId, targetDeviceId, applyPresentationMeta]);
 
   // Opt-in local diagnostics only. The preload omits this capability unless
   // the main process was explicitly started with the diagnostics switch.
@@ -2937,9 +2987,9 @@ function OrdinaryCobrowserPane({
     browser.reportPresentationState({
       conversationId,
       activeWindowId: activeId || null,
-      sharedId: sharedSelection.shared_tab_id || null,
+      sharedId: effectiveSharedSelectionId || null,
     });
-  }, [browser, isCross, conversationId, activeId, sharedSelection.shared_tab_id]);
+  }, [browser, isCross, conversationId, activeId, effectiveSharedSelectionId]);
 
   // 查看目标（哪台执行端）变化时：先丢弃上一台的标签，**紧接着按新目标重新读一次**。
   //
@@ -2956,6 +3006,10 @@ function OrdinaryCobrowserPane({
     setTabs([]);
     setActiveId(null);
     setAgentActiveId(null);
+    presentationSeqRef.current = 0;
+    setPresentationSource("user");
+    setPresentationSeq(0);
+    setDismissedFollowSeq(0);
     setRemoteEmpty(false);
     // followAgent **刻意不清**：它是 per-对话的偏好，不属于某台执行端的标签快照。清成默认值
     // 只会让开关在切设备时闪一下（关 → 跟随 → 关），而紧随其后的 get_state 本就会把真值带回来。
@@ -3344,6 +3398,7 @@ function OrdinaryCobrowserPane({
             setTabs(previous => mergeNavigationTabs(previous, result.tabs));
             setActiveId(result.activeId || null);
             setAgentActiveId(result.agentActiveId || null);
+            applyPresentationMeta(result);
             const active = result.tabs.find(t => t.id === result.activeId);
             if (active && !olderNavigation(receivedNavigation.get(active.id), active.navigation)) {
               if (active.navigation) receivedNavigation.set(active.id, active.navigation);
@@ -3428,6 +3483,7 @@ function OrdinaryCobrowserPane({
       }
       if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
       if (typeof r.followAgent === "boolean") setFollowAgentState(r.followAgent);
+      applyPresentationMeta(r);
       if (Array.isArray(r.tabs)) {
         setTabs(previous => mergeNavigationTabs(previous, r.tabs));
         setActiveId(r.activeId || null);
@@ -4056,8 +4112,18 @@ function OrdinaryCobrowserPane({
   const onToggleFollow = useCallback(() => {
     const next = !followAgent;
     setFollowAgentState(next);
-    void sendCmd("control.setFollow", { follow: next });
-  }, [followAgent, sendCmd]);
+    void sendCmd("control.setFollow", { follow: next }).then((raw) => {
+      const r = cmdPayload(raw);
+      if (!r || r.ok === false) return;
+      if (typeof r.followAgent === "boolean") setFollowAgentState(r.followAgent);
+      if (Array.isArray(r.tabs)) {
+        setTabs((previous) => mergeNavigationTabs(previous, r.tabs));
+        setActiveId(r.activeId || null);
+        setAgentActiveId(r.agentActiveId || null);
+      }
+      applyPresentationMeta(r);
+    }).catch(() => {});
+  }, [followAgent, sendCmd, applyPresentationMeta]);
 
   /** agent 此刻在**别的**标签上干活（跟随关掉时的常态）。用于把状态药丸说清楚。 */
   const agentElsewhere = !!agentActiveId && !!activeId && agentActiveId !== activeId;
@@ -4167,7 +4233,7 @@ function OrdinaryCobrowserPane({
                 // Mac, not of the shared cloud identity. A peer may own and
                 // play the same identity without making this machine audible.
                 const localAudioTab = localTab;
-                return <div key={shared.presentationKey || shared.shared_tab_id} className={`browser-tab browser-tab--shared${dragTabId === `shared:${shared.shared_tab_id}` ? " browser-tab--dragging" : ""}${!activeInternalTab && !activePendingSharedClaim && tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
+                return <div key={shared.presentationKey || shared.shared_tab_id} className={`browser-tab browser-tab--shared${dragTabId === `shared:${shared.shared_tab_id}` ? " browser-tab--dragging" : ""}${!activeInternalTab && !activePendingSharedClaim && tabIsSelected({ sharedSelectionId: effectiveSharedSelectionId, sharedTabId: shared.shared_tab_id }) ? " is-active" : ""}`}
                   data-cobrowser-tab={shared.shared_tab_id}
                   draggable={!shared.optimistic}
                   onDragStart={(e) => {
@@ -4230,7 +4296,7 @@ function OrdinaryCobrowserPane({
                 // 虚线（未加载）与选中是两个正交的视觉通道，本来就该能同时出现。
                 const selected = !activeInternalTab && (t.awaitingSharedClaim
                   ? t.isCurrentDevice && t.localId === activeId
-                  : tabIsSelected({ sharedSelectionId: sharedSelection.shared_tab_id, localId: t.localId, activeId, currentDevice: t.isCurrentDevice }));
+                  : tabIsSelected({ sharedSelectionId: effectiveSharedSelectionId, localId: t.localId, activeId, currentDevice: t.isCurrentDevice }));
                 // 「本地快通路」按**本机**判，不是按当前查看的执行端判：能走近路的定义就是
                 // 「这个窗口长在我这台机器的主进程里」。
                 const nearby = t.special === "newtab" || (!!localDeviceId && t.executorId === localDeviceId);

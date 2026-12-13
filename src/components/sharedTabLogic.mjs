@@ -250,6 +250,81 @@ export function tabIsSelected({ sharedSelectionId, sharedTabId, localId, activeI
   return sharedTabId ? sharedSelectionId === sharedTabId : !sharedSelectionId && !!currentDevice && localId === activeId;
 }
 
+/** Resolve the single coherent presentation source (tab highlight, address bar,
+ *  and shared-choice visibility) so a device-local follow-agent view never
+ *  splits apart from the native WebContentsView, while never mutating the
+ *  cross-device workspace `sharedSelection`. */
+export function resolveEffectivePresentation({
+  activeInternalTab = null,
+  activeId = null,
+  activeTab = null,
+  tabs = [],
+  sharedTabs = [],
+  sharedSelection = null,
+  presentationSource = "user",
+  presentationSeq = 0,
+  dismissedFollowSeq = 0,
+  sharedChoice = null,
+  localDeviceId = "",
+  homeUrl = "flops://newtab",
+} = {}) {
+  const normalizedHome = String(homeUrl || "flops://newtab").replace(/\/$/, "");
+  const liveTabs = Array.isArray(tabs) ? tabs : [];
+  const allShared = Array.isArray(sharedTabs) ? sharedTabs : [];
+  const seq = Number(presentationSeq || 0);
+  const dismissed = Number(dismissedFollowSeq || 0);
+  const resolvedActiveTab = activeTab || (activeId ? liveTabs.find((t) => t?.id === activeId) || null : null);
+  const followPresenting = !activeInternalTab
+    && !resolvedActiveTab?.awaitingSharedClaim
+    && presentationSource === "follow"
+    && seq > dismissed
+    && !!activeId
+    && !!resolvedActiveTab;
+
+  if (followPresenting) {
+    const activeSharedId = String(resolvedActiveTab.sharedTabId || "");
+    const selectedSharedTab = activeSharedId
+      ? (allShared.find((row) => row?.shared_tab_id === activeSharedId) || null)
+      : null;
+    return {
+      followPresenting: true,
+      effectiveSharedSelectionId: activeSharedId,
+      selectedSharedTab,
+      selectedSharedLocalTab: activeSharedId ? resolvedActiveTab : null,
+      showingSharedChoice: false,
+      addressTab: resolvedActiveTab,
+    };
+  }
+
+  const sharedSelectionId = String(sharedSelection?.shared_tab_id || "");
+  const selectedSharedTab = sharedSelectionId
+    ? (allShared.find((row) => row?.shared_tab_id === sharedSelectionId) || null)
+    : null;
+  const selectedSharedLocalTab = selectedSharedTab
+    ? (liveTabs.find((t) => t?.sharedTabId === selectedSharedTab.shared_tab_id &&
+        (String(selectedSharedTab.canonical_url || "").replace(/\/$/, "") === normalizedHome || t?.special !== "newtab")) || null)
+    : null;
+  const showingSharedChoice = !!(
+    sharedChoice && !(sharedChoice.instances || []).some((row) => row?.device_id === localDeviceId)
+  );
+  const addressTab = activeInternalTab
+    ? { url: activeInternalTab.url, navigation: null }
+    : selectedSharedTab
+      ? (showingSharedChoice || !selectedSharedLocalTab
+          ? { url: selectedSharedTab.canonical_url || "", navigation: null }
+          : selectedSharedLocalTab)
+      : resolvedActiveTab;
+
+  return {
+    followPresenting: false,
+    effectiveSharedSelectionId: sharedSelectionId,
+    selectedSharedTab,
+    selectedSharedLocalTab,
+    showingSharedChoice,
+    addressTab,
+  };
+}
+
 export function acceptSharedTabSelection(current, incoming) {
   const old = current && typeof current === 'object' ? current : { shared_tab_id: '', revision: 0 };
   const next = incoming && typeof incoming === 'object' ? incoming : null;

@@ -4,7 +4,7 @@ import {
   conversationLinkOpenRequest,
   acceptSharedTabSelection, adoptLegacySharedInstance, canvasPointToPage, consumeSharedNavigationBudget, createSharedOpenGate,
   containedFrameRect, hasSharedTabV2Capability, mayEnterSharedPath,
-  needsSharedDeleteConfirmation, orderedSharedTabs, presentationSharedTabs, sharedTabSelection,
+  needsSharedDeleteConfirmation, orderedSharedTabs, presentationSharedTabs, resolveEffectivePresentation, sharedTabSelection,
   sharedCloseTargets, sharedDeleteBatches,
   tabIsSelected, visibleCloseFallback, workspaceHasVisibleTabs,
 } from '../src/components/sharedTabLogic.mjs';
@@ -189,4 +189,80 @@ test('gesture budget expires so delayed background navigations cannot inherit an
   assert.equal(isFreshGestureBudget(true, 1000, 1000 + SHARED_GESTURE_TTL_MS), true);
   assert.equal(isFreshGestureBudget(true, 1000, 1000 + SHARED_GESTURE_TTL_MS + 1), false);
   assert.equal(isFreshGestureBudget(false, 1000, 1050), false);
+});
+
+test('follow-agent presentation aligns highlight and address bar across ordinary, shared, adoption, and remote choice without mutating global sharedSelection', () => {
+  const sharedTabs = [
+    { shared_tab_id: 'sh-k4d', canonical_url: 'http://117.50.215.206:8828/w/k4d', instances: [{ device_id: 'mac' }] },
+    { shared_tab_id: 'sh-ex', canonical_url: 'https://www.iana.org/help/example-domains', instances: [{ device_id: 'mac' }] },
+    { shared_tab_id: 'sh-remote', canonical_url: 'https://remote.example/only-win', instances: [{ device_id: 'win' }] },
+  ];
+  const k4dWin = { id: 'win-k4d', sharedTabId: 'sh-k4d', url: 'http://117.50.215.206:8828/w/k4d' };
+  const exOrdinary = { id: 'win-ex', sharedTabId: '', url: 'https://www.iana.org/help/example-domains' };
+  const exAdopted = { id: 'win-ex', sharedTabId: 'sh-ex', url: 'https://www.iana.org/help/example-domains' };
+  const globalSel = { shared_tab_id: 'sh-k4d', revision: 5 };
+
+  // 1) Shared K4D globally selected, Agent follows into newly-opened ordinary Example Domains
+  const pOrd = resolveEffectivePresentation({
+    activeId: 'win-ex', activeTab: exOrdinary, tabs: [k4dWin, exOrdinary], sharedTabs,
+    sharedSelection: globalSel, presentationSource: 'follow', presentationSeq: 1, dismissedFollowSeq: 0, localDeviceId: 'mac',
+  });
+  assert.equal(pOrd.followPresenting, true);
+  assert.equal(pOrd.effectiveSharedSelectionId, '');
+  assert.equal(pOrd.addressTab.url, exOrdinary.url);
+  assert.equal(tabIsSelected({ sharedSelectionId: pOrd.effectiveSharedSelectionId, sharedTabId: 'sh-k4d' }), false);
+  assert.equal(tabIsSelected({ sharedSelectionId: pOrd.effectiveSharedSelectionId, localId: 'win-ex', activeId: 'win-ex', currentDevice: true }), true);
+  assert.equal(globalSel.shared_tab_id, 'sh-k4d'); // global sharedSelection never mutated
+
+  // 2) Same tab adopted into sh-ex while global sharedSelection still stays sh-k4d
+  const pAdopted = resolveEffectivePresentation({
+    activeId: 'win-ex', activeTab: exAdopted, tabs: [k4dWin, exAdopted], sharedTabs,
+    sharedSelection: globalSel, presentationSource: 'follow', presentationSeq: 1, dismissedFollowSeq: 0, localDeviceId: 'mac',
+  });
+  assert.equal(pAdopted.followPresenting, true);
+  assert.equal(pAdopted.effectiveSharedSelectionId, 'sh-ex');
+  assert.equal(pAdopted.addressTab.url, exAdopted.url);
+  assert.equal(tabIsSelected({ sharedSelectionId: pAdopted.effectiveSharedSelectionId, sharedTabId: 'sh-k4d' }), false);
+  assert.equal(tabIsSelected({ sharedSelectionId: pAdopted.effectiveSharedSelectionId, sharedTabId: 'sh-ex' }), true);
+
+  // 3) Ordinary selected globally (sharedSelection=''), Agent follows into existing Shared tab sh-ex
+  const pOrdToShared = resolveEffectivePresentation({
+    activeId: 'win-ex', activeTab: exAdopted, tabs: [k4dWin, exAdopted], sharedTabs,
+    sharedSelection: { shared_tab_id: '', revision: 2 }, presentationSource: 'follow', presentationSeq: 2, dismissedFollowSeq: 0, localDeviceId: 'mac',
+  });
+  assert.equal(pOrdToShared.followPresenting, true);
+  assert.equal(pOrdToShared.effectiveSharedSelectionId, 'sh-ex');
+  assert.equal(tabIsSelected({ sharedSelectionId: pOrdToShared.effectiveSharedSelectionId, sharedTabId: 'sh-ex' }), true);
+
+  // 4) Remote-only preview-choice card is suppressed while follow presents a live local window,
+  //    and restored immediately when user clicks or a newer cross-device revision dismisses follow.
+  const pOverChoice = resolveEffectivePresentation({
+    activeId: 'win-ex', activeTab: exAdopted, tabs: [k4dWin, exAdopted], sharedTabs,
+    sharedSelection: { shared_tab_id: 'sh-remote', revision: 6 }, presentationSource: 'follow', presentationSeq: 3, dismissedFollowSeq: 2,
+    sharedChoice: sharedTabs[2], localDeviceId: 'mac',
+  });
+  assert.equal(pOverChoice.followPresenting, true);
+  assert.equal(pOverChoice.showingSharedChoice, false);
+  assert.equal(pOverChoice.addressTab.url, exAdopted.url);
+
+  const pDismissed = resolveEffectivePresentation({
+    activeId: 'win-ex', activeTab: exAdopted, tabs: [k4dWin, exAdopted], sharedTabs,
+    sharedSelection: { shared_tab_id: 'sh-remote', revision: 7 }, presentationSource: 'follow', presentationSeq: 3, dismissedFollowSeq: 3,
+    sharedChoice: sharedTabs[2], localDeviceId: 'mac',
+  });
+  assert.equal(pDismissed.followPresenting, false);
+  assert.equal(pDismissed.showingSharedChoice, true);
+  assert.equal(pDismissed.effectiveSharedSelectionId, 'sh-remote');
+  assert.equal(pDismissed.addressTab.url, 'https://remote.example/only-win');
+  assert.equal(tabIsSelected({ sharedSelectionId: pDismissed.effectiveSharedSelectionId, sharedTabId: 'sh-remote' }), true);
+  assert.equal(tabIsSelected({ sharedSelectionId: pDismissed.effectiveSharedSelectionId, sharedTabId: 'sh-ex' }), false);
+
+  // 5) Internal management tab still takes precedence over follow presentation
+  const pInternal = resolveEffectivePresentation({
+    activeInternalTab: { id: 'internal:passwords', url: 'flops://passwords' },
+    activeId: 'win-ex', activeTab: exAdopted, tabs: [k4dWin, exAdopted], sharedTabs,
+    sharedSelection: globalSel, presentationSource: 'follow', presentationSeq: 4, dismissedFollowSeq: 0, localDeviceId: 'mac',
+  });
+  assert.equal(pInternal.followPresenting, false);
+  assert.equal(pInternal.addressTab.url, 'flops://passwords');
 });
