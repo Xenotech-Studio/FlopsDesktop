@@ -334,14 +334,381 @@ test("LoginForm renders copy link button on failure, copies on click only, and h
         }),
       ),
     );
+    assert.equal(document.querySelector(".login-diag-id-value")?.textContent, "不可用");
+    assert.equal(document.querySelector(".login-remediation-link"), null);
     await React.act(async () => document.querySelector(".login-diag-link").click());
     assert.equal(document.querySelector(".login-diag-link").textContent, "重新复制诊断信息");
     const textarea = document.querySelector(".login-diag-fallback-text");
     assert.ok(textarea);
+    assert.match(textarea.value, /诊断 ID: 不可用/);
     assert.match(textarea.value, /失败阶段: 不可用/);
     assert.match(textarea.value, /TLS 诊断: 不可用/);
     assert.equal(textarea.value.includes("alice@example.com"), false);
     assert.equal(textarea.value.includes("MySecretPassword!1"), false);
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    global.window = prev.window;
+    global.document = prev.document;
+    if (prevNavDesc) Object.defineProperty(global, "navigator", prevNavDesc);
+    else delete global.navigator;
+    global.IS_REACT_ACT_ENVIRONMENT = prev.act;
+  }
+});
+
+test("formatLoginDiagnosticId and isWindowsTlsSelfSignedInChainError enforce strict gating and privacy", () => {
+  const EXPECTED_CMD =
+    "$c = [Net.Sockets.TcpClient]::new('flops.xenotech.studio',443); $s = [Net.Security.SslStream]::new($c.GetStream(),$false,({param($a,$b,$chain,$errors) Write-Host \"Subject:\" $b.Subject; Write-Host \"Issuer:\" $b.Issuer; Write-Host \"Thumbprint:\" ([Security.Cryptography.X509Certificates.X509Certificate2]::new($b)).Thumbprint; Write-Host \"Errors:\" $errors; return $false})); try {$s.AuthenticateAsClient('flops.xenotech.studio')} catch {}; $s.Dispose(); $c.Dispose()";
+  assert.equal(rendererDiag.WINDOWS_TLS_CODE19_REMEDIATION_COMMAND, EXPECTED_CMD);
+
+  const winCode19 = mainDiag.buildMainLoginDiagnostic({
+    error: Object.assign(new Error("alice@example.com SuperSecretPass!99"), {
+      status: 502,
+      loginDiagnostic: {
+        service_origin: "https://flops.xenotech.studio",
+        core_version: "0.2.67",
+        stage: "srp_challenge_request",
+        error_category: "tls",
+        error_type: "RuntimeErrorResponse",
+        cause_chain: ["RuntimeErrorResponse", "URLError", "SSLCertVerificationError"],
+        http_status: 502,
+        tls: {
+          verify_code: 19,
+          verify_code_name: "X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN",
+          reason: "CERTIFICATE_VERIFY_FAILED",
+          library: "SSL",
+        },
+      },
+    }),
+    serviceUrl: "https://flops.xenotech.studio",
+    appVersion: "0.6.0",
+    platform: "win32",
+    arch: "x64",
+    osRelease: "10.0.22631",
+  });
+
+  // Positive: stable ID + exact Windows TLS verify_code 19 match
+  assert.equal(rendererDiag.formatLoginDiagnosticId(winCode19), "FLOPS-LOGIN-TLS-SRP_CHAL-V19");
+  assert.equal(rendererDiag.isWindowsTlsSelfSignedInChainError(winCode19), true);
+
+  // Stability across different timestamps
+  const winCode19Later = { ...winCode19, timestamp_utc: "2026-12-14T00:00:00.000Z" };
+  assert.equal(
+    rendererDiag.formatLoginDiagnosticId(winCode19Later),
+    rendererDiag.formatLoginDiagnosticId(winCode19),
+  );
+
+  // Other diagnostic IDs + unavailable
+  assert.equal(rendererDiag.formatLoginDiagnosticId(null), null);
+  assert.equal(rendererDiag.formatLoginDiagnosticId(undefined), null);
+  assert.equal(rendererDiag.formatLoginDiagnosticId({}), null);
+  assert.equal(
+    rendererDiag.formatLoginDiagnosticId({
+      stage: "srp_proof_request",
+      error_category: "auth",
+      protocol_code: "http_403",
+      http_status: 403,
+    }),
+    "FLOPS-LOGIN-AUTH-SRP_PROOF-HTTP_403",
+  );
+  assert.equal(
+    rendererDiag.formatLoginDiagnosticId({
+      stage: "core_connect",
+      error_category: "core_unavailable",
+      errno_name: "ECONNREFUSED",
+    }),
+    "FLOPS-LOGIN-CORE-CORE_CONN-ECONNREFUSED",
+  );
+  assert.equal(
+    rendererDiag.formatLoginDiagnosticId({
+      stage: "ipc_invoke",
+      error_category: "client",
+      error_type: "Error",
+    }),
+    "FLOPS-LOGIN-CLIENT-IPC-ERROR",
+  );
+
+  // Negatives for isWindowsTlsSelfSignedInChainError:
+  // 1) Non-Windows (macOS / Linux / missing platform)
+  assert.equal(
+    rendererDiag.isWindowsTlsSelfSignedInChainError({
+      ...winCode19,
+      environment: { ...winCode19.environment, platform: "darwin" },
+    }),
+    false,
+  );
+  assert.equal(
+    rendererDiag.isWindowsTlsSelfSignedInChainError({
+      ...winCode19,
+      environment: { ...winCode19.environment, platform: "linux" },
+    }),
+    false,
+  );
+  assert.equal(
+    rendererDiag.isWindowsTlsSelfSignedInChainError({
+      ...winCode19,
+      environment: { ...winCode19.environment, platform: null },
+    }),
+    false,
+  );
+
+  // 2) Non-TLS category even with win32 + code 19
+  for (const cat of ["auth", "network", "dns", "timeout", "client", "core_unavailable", "unknown", null]) {
+    assert.equal(
+      rendererDiag.isWindowsTlsSelfSignedInChainError({ ...winCode19, error_category: cat }),
+      false,
+      `non-tls category ${cat} must not match`,
+    );
+  }
+
+  // 3) Other TLS verify_code (20, 18, 10, null)
+  for (const [code, name] of [
+    [20, "X509_V_ERR_UNABLE_TO_GET_LOCAL_ISSUER_CERT"],
+    [18, "X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT"],
+    [10, "X509_V_ERR_CERT_HAS_EXPIRED"],
+    [null, "X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN"],
+  ]) {
+    assert.equal(
+      rendererDiag.isWindowsTlsSelfSignedInChainError({
+        ...winCode19,
+        tls: { ...winCode19.tls, verify_code: code, verify_code_name: name },
+      }),
+      false,
+      `verify_code=${code} must not match`,
+    );
+  }
+
+  // 4) Missing or conflicting TLS fields
+  assert.equal(rendererDiag.isWindowsTlsSelfSignedInChainError(null), false);
+  assert.equal(rendererDiag.isWindowsTlsSelfSignedInChainError({ ...winCode19, tls: null }), false);
+  assert.equal(
+    rendererDiag.isWindowsTlsSelfSignedInChainError({
+      ...winCode19,
+      tls: { ...winCode19.tls, verify_code_name: null },
+    }),
+    false,
+  );
+  assert.equal(
+    rendererDiag.isWindowsTlsSelfSignedInChainError({
+      ...winCode19,
+      tls: { ...winCode19.tls, verify_code_name: "X509_V_ERR_UNABLE_TO_GET_LOCAL_ISSUER_CERT" },
+    }),
+    false,
+  );
+  assert.equal(
+    rendererDiag.isWindowsTlsSelfSignedInChainError({
+      ...winCode19,
+      tls: { ...winCode19.tls, reason: "WRONG_VERSION_NUMBER" },
+    }),
+    false,
+  );
+});
+
+test("LoginForm shows diagnostic ID and opens Windows TLS code 19 remediation modal only on exact match", async () => {
+  const dom = new JSDOM('<main id="root"></main>', { url: "http://localhost/" });
+  const prevNavDesc = Object.getOwnPropertyDescriptor(global, "navigator");
+  const prev = {
+    window: global.window,
+    document: global.document,
+    act: global.IS_REACT_ACT_ENVIRONMENT,
+  };
+  global.window = dom.window;
+  global.document = dom.window.document;
+  Object.defineProperty(global, "navigator", { configurable: true, value: dom.window.navigator });
+  global.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const copiedTexts = [];
+  let shouldClipboardFail = false;
+  Object.defineProperty(dom.window.navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text) => {
+        if (shouldClipboardFail) throw new Error("clipboard blocked");
+        copiedTexts.push(text);
+      },
+    },
+  });
+  dom.window.document.execCommand = () => false;
+
+  const LoginForm = loadEsm(path.resolve(__dirname, "../src/components/LoginForm.jsx")).default;
+  const root = createRoot(document.getElementById("root"));
+
+  const winTls19Diag = mainDiag.buildMainLoginDiagnostic({
+    error: Object.assign(new Error("TLS code 19"), {
+      status: 502,
+      loginDiagnostic: {
+        service_origin: "https://flops.xenotech.studio",
+        core_version: "0.2.67",
+        stage: "srp_challenge_request",
+        error_category: "tls",
+        error_type: "RuntimeErrorResponse",
+        cause_chain: ["RuntimeErrorResponse", "URLError", "SSLCertVerificationError"],
+        http_status: 502,
+        tls: {
+          verify_code: 19,
+          verify_code_name: "X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN",
+          reason: "CERTIFICATE_VERIFY_FAILED",
+          library: "SSL",
+        },
+      },
+    }),
+    serviceUrl: "https://flops.xenotech.studio",
+    appVersion: "0.6.0",
+    platform: "win32",
+    arch: "x64",
+    osRelease: "10.0.22631",
+  });
+
+  try {
+    // Positive: Windows + TLS + verify_code 19 -> shows ID + both link buttons
+    await React.act(async () =>
+      root.render(
+        React.createElement(LoginForm, {
+          userId: "alice@example.com",
+          onUserIdChange: () => {},
+          password: "MySecretPassword!1",
+          onPasswordChange: () => {},
+          loading: false,
+          onSubmit: (e) => e.preventDefault(),
+          loginError: "TLS 安全连接校验失败，无法连接到服务器。",
+          loginDiagnostic: winTls19Diag,
+        }),
+      ),
+    );
+    assert.equal(document.querySelector(".login-diag-id-value")?.textContent, "FLOPS-LOGIN-TLS-SRP_CHAL-V19");
+    const diagBtn = document.querySelector(".login-diag-link");
+    const remBtn = document.querySelector(".login-remediation-link");
+    assert.ok(diagBtn);
+    assert.ok(remBtn);
+    assert.equal(remBtn.textContent, "尝试解决方法");
+    assert.equal(document.querySelector('[role="dialog"]'), null);
+
+    // Existing copy diagnostic button still works and includes diagnostic ID
+    await React.act(async () => diagBtn.click());
+    assert.equal(copiedTexts.length, 1);
+    assert.match(copiedTexts[0], /诊断 ID: FLOPS-LOGIN-TLS-SRP_CHAL-V19/);
+    assert.match(copiedTexts[0], /verify_code=19 \(X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN\)/);
+
+    // Clicking 「尝试解决方法」 opens second-layer modal
+    await React.act(async () => remBtn.click());
+    const dialog = document.querySelector('[role="dialog"]');
+    assert.ok(dialog);
+    assert.match(dialog.textContent, /尝试性排查操作，不能保证成功/);
+    assert.match(dialog.textContent, /根证书/);
+    assert.match(dialog.textContent, /不会自动运行/);
+    assert.match(dialog.textContent, /flops\.xenotech\.studio/);
+    assert.match(dialog.textContent, /不要求输入密码/);
+    assert.match(dialog.textContent, /不会关闭客户端的 TLS/);
+    assert.equal(
+      dialog.querySelector(".login-remediation-cmd code")?.textContent,
+      rendererDiag.WINDOWS_TLS_CODE19_REMEDIATION_COMMAND,
+    );
+
+    // Copy PowerShell command button copies exact command & gives feedback
+    const copyCmdBtn = dialog.querySelector(".login-remediation-copy-btn");
+    assert.ok(copyCmdBtn);
+    await React.act(async () => copyCmdBtn.click());
+    assert.equal(copiedTexts.length, 2);
+    assert.equal(copiedTexts[1], rendererDiag.WINDOWS_TLS_CODE19_REMEDIATION_COMMAND);
+    assert.equal(copyCmdBtn.textContent, "已复制 PowerShell 命令");
+    assert.ok(dialog.querySelector(".login-remediation-copy-feedback"));
+
+    // Clipboard failure renders manual fallback textarea with exact command
+    shouldClipboardFail = true;
+    await React.act(async () => copyCmdBtn.click());
+    assert.equal(copyCmdBtn.textContent, "重新复制 PowerShell 命令");
+    const cmdFallback = dialog.querySelector(".login-remediation-fallback-text");
+    assert.ok(cmdFallback);
+    assert.equal(cmdFallback.value, rendererDiag.WINDOWS_TLS_CODE19_REMEDIATION_COMMAND);
+    shouldClipboardFail = false;
+
+    // Close via Escape key
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    assert.equal(document.querySelector('[role="dialog"]'), null);
+
+    // Reopen and close via bottom close button
+    await React.act(async () => document.querySelector(".login-remediation-link").click());
+    assert.ok(document.querySelector('[role="dialog"]'));
+    await React.act(async () => document.querySelector(".login-remediation-close-btn").click());
+    assert.equal(document.querySelector('[role="dialog"]'), null);
+
+    // Reopen and close via backdrop click
+    await React.act(async () => document.querySelector(".login-remediation-link").click());
+    assert.ok(document.querySelector('[role="dialog"]'));
+    await React.act(async () => document.querySelector(".login-remediation-backdrop").click());
+    assert.equal(document.querySelector('[role="dialog"]'), null);
+
+    // Negatives: code 20 on Windows, code 19 on macOS, auth error on Windows, missing fields -> no remediation link
+    const negativeCases = [
+      {
+        label: "win-tls-20",
+        diag: {
+          ...winTls19Diag,
+          tls: {
+            verify_code: 20,
+            verify_code_name: "X509_V_ERR_UNABLE_TO_GET_LOCAL_ISSUER_CERT",
+            reason: "CERTIFICATE_VERIFY_FAILED",
+            library: "SSL",
+          },
+        },
+        expectedId: "FLOPS-LOGIN-TLS-SRP_CHAL-V20",
+      },
+      {
+        label: "mac-tls-19",
+        diag: {
+          ...winTls19Diag,
+          environment: { ...winTls19Diag.environment, platform: "darwin" },
+        },
+        expectedId: "FLOPS-LOGIN-TLS-SRP_CHAL-V19",
+      },
+      {
+        label: "win-auth-403",
+        diag: {
+          ...winTls19Diag,
+          stage: "srp_proof_request",
+          error_category: "auth",
+          http_status: 403,
+          protocol_code: "http_403",
+          tls: null,
+        },
+        expectedId: "FLOPS-LOGIN-AUTH-SRP_PROOF-HTTP_403",
+      },
+      {
+        label: "win-missing-tls-name",
+        diag: {
+          ...winTls19Diag,
+          tls: { ...winTls19Diag.tls, verify_code_name: null },
+        },
+        expectedId: "FLOPS-LOGIN-TLS-SRP_CHAL-V19",
+      },
+      {
+        label: "missing-diagnostic",
+        diag: null,
+        expectedId: "不可用",
+      },
+    ];
+
+    for (const tc of negativeCases) {
+      await React.act(async () =>
+        root.render(
+          React.createElement(LoginForm, {
+            userId: "alice@example.com",
+            onUserIdChange: () => {},
+            password: "MySecretPassword!1",
+            onPasswordChange: () => {},
+            loading: false,
+            onSubmit: (e) => e.preventDefault(),
+            loginError: "登录失败",
+            loginDiagnostic: tc.diag,
+          }),
+        ),
+      );
+      assert.equal(document.querySelector(".login-diag-id-value")?.textContent, tc.expectedId, tc.label);
+      assert.equal(document.querySelector(".login-remediation-link"), null, `${tc.label} must not show remediation link`);
+      assert.equal(document.querySelector('[role="dialog"]'), null, `${tc.label} must not show modal`);
+    }
   } finally {
     await React.act(async () => root.unmount());
     dom.window.close();

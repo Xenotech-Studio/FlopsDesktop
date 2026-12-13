@@ -194,6 +194,43 @@ const ALLOWED_PROTOCOL_CODES = new Set([
 const ALLOWED_PLATFORMS = new Set(["win32", "darwin", "linux"]);
 const ALLOWED_ARCHS = new Set(["x64", "arm64", "ia32", "x86_64", "AMD64", "aarch64", "i386", "i686"]);
 
+const CATEGORY_ID_CODES = Object.freeze({
+  tls: "TLS",
+  dns: "DNS",
+  timeout: "TIMEOUT",
+  network: "NET",
+  auth: "AUTH",
+  http: "HTTP",
+  protocol: "PROTO",
+  core_unavailable: "CORE",
+  client: "CLIENT",
+  internal: "INT",
+  unknown: "UNK",
+});
+
+const STAGE_ID_CODES = Object.freeze({
+  renderer_bridge: "BRIDGE",
+  ipc_invoke: "IPC",
+  network_policy_gate: "NETGATE",
+  core_connect: "CORE_CONN",
+  core_autostart: "CORE_START",
+  core_http: "CORE_HTTP",
+  core_input_validation: "INPUT",
+  core_network_policy: "CORE_NET",
+  srp_challenge_request: "SRP_CHAL",
+  srp_challenge_validate: "SRP_CHAL_VAL",
+  srp_client_derive: "SRP_DERIVE",
+  srp_proof_request: "SRP_PROOF",
+  srp_m2_verify: "SRP_M2",
+  core_session_validate: "SESS_VAL",
+  core_session_save: "SESS_SAVE",
+  core_login_unknown: "CORE_UNK",
+  unknown: "UNK",
+});
+
+export const WINDOWS_TLS_CODE19_REMEDIATION_COMMAND =
+  "$c = [Net.Sockets.TcpClient]::new('flops.xenotech.studio',443); $s = [Net.Security.SslStream]::new($c.GetStream(),$false,({param($a,$b,$chain,$errors) Write-Host \"Subject:\" $b.Subject; Write-Host \"Issuer:\" $b.Issuer; Write-Host \"Thumbprint:\" ([Security.Cryptography.X509Certificates.X509Certificate2]::new($b)).Thumbprint; Write-Host \"Errors:\" $errors; return $false})); try {$s.AuthenticateAsClient('flops.xenotech.studio')} catch {}; $s.Dispose(); $c.Dispose()";
+
 const SAFE_VERSION_RE = /^[0-9A-Za-z._+-]{1,40}$/;
 const SAFE_HOST_RE = /^[A-Za-z0-9.-]{1,253}$/;
 const SAFE_ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
@@ -447,8 +484,48 @@ function fmtBool(value) {
   return "不可用";
 }
 
+export function formatLoginDiagnosticId(rawDiagnostic) {
+  if (!rawDiagnostic || typeof rawDiagnostic !== "object") return null;
+  const d = sanitizeLoginDiagnostic(rawDiagnostic, { now: null });
+  if (!d.error_category && !d.stage) return null;
+
+  const catCode = (d.error_category && CATEGORY_ID_CODES[d.error_category]) || "UNK";
+  const stageCode = (d.stage && STAGE_ID_CODES[d.stage]) || "UNK";
+
+  let detailCode = null;
+  if (d.error_category === "tls" && d.tls?.verify_code !== null && d.tls?.verify_code !== undefined) {
+    detailCode = `V${d.tls.verify_code}`;
+  } else if (d.error_category === "tls" && d.tls?.reason) {
+    detailCode = d.tls.reason;
+  } else if (d.protocol_code) {
+    detailCode = d.protocol_code.toUpperCase();
+  } else if (d.http_status !== null) {
+    detailCode = `HTTP_${d.http_status}`;
+  } else if (d.errno_name) {
+    detailCode = d.errno_name;
+  } else if (d.error_type) {
+    detailCode = d.error_type.toUpperCase();
+  }
+
+  return detailCode
+    ? `FLOPS-LOGIN-${catCode}-${stageCode}-${detailCode}`
+    : `FLOPS-LOGIN-${catCode}-${stageCode}`;
+}
+
+export function isWindowsTlsSelfSignedInChainError(rawDiagnostic) {
+  if (!rawDiagnostic || typeof rawDiagnostic !== "object") return false;
+  const d = sanitizeLoginDiagnostic(rawDiagnostic, { now: null });
+  if (d.environment.platform !== "win32") return false;
+  if (d.error_category !== "tls") return false;
+  if (!d.tls || d.tls.verify_code !== 19) return false;
+  if (d.tls.verify_code_name !== "X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN") return false;
+  if (d.tls.reason !== null && d.tls.reason !== "CERTIFICATE_VERIFY_FAILED") return false;
+  return true;
+}
+
 export function formatLoginDiagnosticText(rawDiagnostic) {
   const d = sanitizeLoginDiagnostic(rawDiagnostic, { now: null });
+  const diagId = formatLoginDiagnosticId(d);
   const envParts = [fmtVal(d.environment.platform), fmtVal(d.environment.arch)];
   const osPart = d.environment.os_release ? ` (OS ${d.environment.os_release})` : " (OS 不可用)";
   const tlsLine = d.tls
@@ -475,6 +552,7 @@ export function formatLoginDiagnosticText(rawDiagnostic) {
 
   const lines = [
     `Flops Desktop 登录诊断信息 (${d.schema})`,
+    `诊断 ID: ${fmtVal(diagId)}`,
     `时间 (UTC): ${fmtVal(d.timestamp_utc)}`,
     `服务地址: ${fmtVal(d.service_origin)}`,
     `客户端版本: Desktop ${fmtVal(d.versions.desktop)} | Electron ${fmtVal(d.versions.electron)} | Core ${fmtVal(d.versions.core)} | Python ${fmtVal(d.versions.python)}`,

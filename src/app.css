@@ -579,11 +579,28 @@ html.electron-macos-inset-titlebar .app-content > .app-top-bar {
   border: 1px solid #fecaca;
 }
 
+.login-diag-id {
+  margin-top: 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  opacity: 0.9;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.login-diag-id-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  word-break: break-all;
+}
+
 .login-alert-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 8px 12px;
   margin-top: 6px;
 }
 
@@ -643,6 +660,118 @@ html.electron-macos-inset-titlebar .app-content > .app-top-bar {
   font-size: 11px;
   line-height: 1.4;
   resize: vertical;
+}
+
+.login-remediation-modal {
+  max-width: 520px;
+  max-height: 85vh;
+  overflow-y: auto;
+  text-align: left;
+}
+
+.login-remediation-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.login-remediation-title {
+  margin: 0;
+}
+
+.login-remediation-close-icon {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 18px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.login-remediation-close-icon:hover {
+  background: var(--color-bg-muted);
+  color: var(--color-text-strong);
+}
+
+.login-remediation-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-text);
+}
+
+.login-remediation-note {
+  margin: 0;
+}
+
+.login-remediation-cmd {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.login-remediation-copy-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.login-remediation-copy-feedback {
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.login-remediation-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.login-remediation-fallback-text {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg-muted);
+  color: var(--color-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.login-remediation-steps {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.login-remediation-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
 }
 
 /* 登录表单：略收紧行距 */

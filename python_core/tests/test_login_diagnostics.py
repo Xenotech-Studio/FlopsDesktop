@@ -75,6 +75,36 @@ def test_tls_diagnostic_uses_allowlist_and_excludes_private_cert_and_credentials
         assert canary not in serialized, f"canary leaked: {canary}"
 
 
+def test_tls_verify_code_19_self_signed_cert_in_chain():
+    ssl_err = ssl.SSLCertVerificationError(
+        1,
+        "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate in certificate chain (_ssl.c:1000)",
+    )
+    ssl_err.verify_code = 19
+    ssl_err.verify_message = "self-signed certificate in certificate chain"
+    ssl_err.reason = "CERTIFICATE_VERIFY_FAILED"
+    ssl_err.library = "SSL"
+
+    wrapped = RuntimeErrorResponse(502, "Cannot connect: SuperSecretPass!99 alice@example.com")
+    wrapped.__cause__ = urllib.error.URLError(ssl_err)
+    tag_login_stage(wrapped, "srp_challenge_request")
+
+    diag = build_login_diagnostic(wrapped, service_url="https://flops.xenotech.studio")
+    assert diag["stage"] == "srp_challenge_request"
+    assert diag["error_category"] == "tls"
+    assert diag["http_status"] == 502
+    assert diag["cause_chain"] == ["RuntimeErrorResponse", "URLError", "SSLCertVerificationError"]
+    assert diag["tls"] == {
+        "verify_code": 19,
+        "verify_code_name": "X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN",
+        "reason": "CERTIFICATE_VERIFY_FAILED",
+        "library": "SSL",
+    }
+    serialized = json.dumps(diag, ensure_ascii=False)
+    assert "SuperSecretPass!99" not in serialized
+    assert "alice@example.com" not in serialized
+
+
 def test_network_dns_timeout_and_primary_connect_diagnostics():
     dns_err = socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution for private.host")
     wrapped_dns = RuntimeErrorResponse(502, "Cannot connect")

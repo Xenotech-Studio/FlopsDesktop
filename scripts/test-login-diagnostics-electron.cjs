@@ -108,7 +108,8 @@ app.whenReady().then(async () => {
             return;
           }
 
-          if (loginMode === "tls") {
+          if (loginMode === "tls" || loginMode === "tls_19") {
+            const isCode19 = loginMode === "tls_19";
             res.writeHead(502, { "Content-Type": "application/json" });
             res.end(
               JSON.stringify({
@@ -134,8 +135,10 @@ app.whenReady().then(async () => {
                   ],
                   http_status: 502,
                   tls: {
-                    verify_code: 20,
-                    verify_code_name: "X509_V_ERR_UNABLE_TO_GET_LOCAL_ISSUER_CERT",
+                    verify_code: isCode19 ? 19 : 20,
+                    verify_code_name: isCode19
+                      ? "X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN"
+                      : "X509_V_ERR_UNABLE_TO_GET_LOCAL_ISSUER_CERT",
                     reason: "CERTIFICATE_VERIFY_FAILED",
                     library: "SSL",
                     raw_pem: "-----BEGIN CERTIFICATE-----SECRET_PEM",
@@ -295,7 +298,13 @@ app.whenReady().then(async () => {
 
     const runRendererLogin = async (payload) =>
       win.webContents.executeJavaScript(`(async () => {
-        const { unwrapLoginResult, buildRendererLoginDiagnostic, formatLoginDiagnosticText } = await import(${JSON.stringify(diagModuleUrl)});
+        const {
+          unwrapLoginResult,
+          buildRendererLoginDiagnostic,
+          formatLoginDiagnosticId,
+          formatLoginDiagnosticText,
+          isWindowsTlsSelfSignedInChainError,
+        } = await import(${JSON.stringify(diagModuleUrl)});
         const { default: loginErrorMessage } = await import(${JSON.stringify(msgModuleUrl)});
         const appVersion = await window.flopsCore.getAppVersion();
         try {
@@ -315,6 +324,12 @@ app.whenReady().then(async () => {
             hasLoginDiagnosticOnError: Boolean(e && typeof e === "object" && e.loginDiagnostic),
             uiErrorText: loginErrorMessage(e),
             diag,
+            diagId: formatLoginDiagnosticId(diag),
+            remediationEligible: isWindowsTlsSelfSignedInChainError(diag),
+            remediationEligibleIfWin32: isWindowsTlsSelfSignedInChainError({
+              ...diag,
+              environment: { ...diag.environment, platform: "win32" },
+            }),
             formattedText: formatLoginDiagnosticText(diag),
           };
         }
@@ -377,6 +392,10 @@ app.whenReady().then(async () => {
     ]);
     assert.ok(tlsRes.diag.desktop_stack_frames.some((f) => f.startsWith("bridge/runtimeClient.js:")));
     assert.equal(tlsRes.uiErrorText, "TLS 安全连接校验失败，无法连接到服务器。");
+    assert.equal(tlsRes.diagId, "FLOPS-LOGIN-TLS-SRP_CHAL-V20");
+    assert.equal(tlsRes.remediationEligible, false);
+    assert.equal(tlsRes.remediationEligibleIfWin32, false, "verify_code 20 must not trigger code 19 remediation");
+    assert.match(tlsRes.formattedText, /诊断 ID: FLOPS-LOGIN-TLS-SRP_CHAL-V20/);
     assert.match(tlsRes.formattedText, /失败阶段: srp_challenge_request/);
     assert.match(tlsRes.formattedText, /verify_code=20 \(X509_V_ERR_UNABLE_TO_GET_LOCAL_ISSUER_CERT\)/);
     assert.match(tlsRes.formattedText, /网络增强: 已保存=关闭 \| GUI生效=关闭 \| Core生效=关闭 \| 中继启用=关闭/);
@@ -398,8 +417,39 @@ app.whenReady().then(async () => {
       assert.equal(tlsRes.formattedText.includes(secret), false, `formattedText leaked ${secret}`);
       assert.equal(diagJson.includes(secret), false, `diag JSON leaked ${secret}`);
       assert.equal(tlsRes.uiErrorText.includes(secret), false, `uiErrorText leaked ${secret}`);
+      assert.equal(String(tlsRes.diagId).includes(secret), false, `diagId leaked ${secret}`);
     }
     report.checks.push("tls_context_isolation_and_allowlist");
+
+    // 2b) TLS verify_code 19 (SELF_SIGNED_CERT_IN_CHAIN) across real contextIsolation
+    loginMode = "tls_19";
+    const tls19Res = await runRendererLogin({
+      user_id: "alice@example.com",
+      password: "SuperSecretPass!99",
+      server_base_url: "https://flops.xenotech.studio",
+      device_name: "FlopsDesktopGUI",
+    });
+    assert.equal(tls19Res.ok, false);
+    assert.equal(tls19Res.hasLoginDiagnosticOnError, true);
+    assert.equal(tls19Res.diag.stage, "srp_challenge_request");
+    assert.equal(tls19Res.diag.error_category, "tls");
+    assert.deepEqual(tls19Res.diag.tls, {
+      verify_code: 19,
+      verify_code_name: "X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN",
+      reason: "CERTIFICATE_VERIFY_FAILED",
+      library: "SSL",
+    });
+    assert.equal(tls19Res.diagId, "FLOPS-LOGIN-TLS-SRP_CHAL-V19");
+    assert.equal(tls19Res.remediationEligible, process.platform === "win32");
+    assert.equal(tls19Res.remediationEligibleIfWin32, true);
+    assert.equal(tls19Res.uiErrorText, "TLS 安全连接校验失败，无法连接到服务器。");
+    assert.match(tls19Res.formattedText, /诊断 ID: FLOPS-LOGIN-TLS-SRP_CHAL-V19/);
+    assert.match(tls19Res.formattedText, /verify_code=19 \(X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN\)/);
+    for (const secret of forbiddenSecrets) {
+      assert.equal(tls19Res.formattedText.includes(secret), false, `tls19 formattedText leaked ${secret}`);
+      assert.equal(String(tls19Res.diagId).includes(secret), false, `tls19 diagId leaked ${secret}`);
+    }
+    report.checks.push("tls_code19_context_isolation_and_gating");
 
     // 3) Auth failure (HTTP 403 Authentication failed) across real contextIsolation
     loginMode = "auth_403";
@@ -418,6 +468,9 @@ app.whenReady().then(async () => {
     assert.equal(authRes.diag.versions.electron, process.versions.electron);
     assert.equal(authRes.diag.versions.core, "0.2.67");
     assert.equal(authRes.uiErrorText, "用户 ID 或密码不正确。");
+    assert.equal(authRes.diagId, "FLOPS-LOGIN-AUTH-SRP_PROOF-HTTP_403");
+    assert.equal(authRes.remediationEligible, false);
+    assert.equal(authRes.remediationEligibleIfWin32, false);
     assert.equal(authRes.formattedText.includes("alice@example.com"), false);
     assert.equal(authRes.formattedText.includes("WrongPassword!42"), false);
     assert.equal(authRes.formattedText.includes("DO_NOT_EMIT"), false);
@@ -440,6 +493,9 @@ app.whenReady().then(async () => {
     assert.equal(refusedRes.diag.versions.electron, process.versions.electron);
     assert.equal(refusedRes.diag.network_enhancement.gui_effective, false);
     assert.equal(refusedRes.uiErrorText, "无法连接本机 Flops Core，请先启动或稍后重试。");
+    assert.equal(refusedRes.diagId, "FLOPS-LOGIN-CORE-CORE_CONN-ECONNREFUSED");
+    assert.equal(refusedRes.remediationEligible, false);
+    assert.equal(refusedRes.remediationEligibleIfWin32, false);
     assert.equal(refusedRes.formattedText.includes("SuperSecretPass!99"), false);
     report.checks.push("core_econnrefused_context_isolation");
 
@@ -480,6 +536,9 @@ app.whenReady().then(async () => {
     assert.equal(ipcFailRes.diag.stage, "ipc_invoke");
     assert.equal(ipcFailRes.diag.error_category, "client");
     assert.equal(ipcFailRes.diag.error_type, "Error");
+    assert.equal(ipcFailRes.diagId, "FLOPS-LOGIN-CLIENT-IPC-ERROR");
+    assert.equal(ipcFailRes.remediationEligible, false);
+    assert.equal(ipcFailRes.remediationEligibleIfWin32, false);
     assert.equal(ipcFailRes.formattedText.includes("alice@example.com"), false);
     assert.equal(ipcFailRes.formattedText.includes("SuperSecretPass!99"), false);
     report.checks.push("ipc_direct_rejection_fallback");
