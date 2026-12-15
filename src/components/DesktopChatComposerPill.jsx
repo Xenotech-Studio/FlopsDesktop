@@ -19,7 +19,13 @@ import {
 
 const MIC_LONG_PRESS_MS = 200;
 const MIC_SLIDE_DEADZONE = 6;
-const EMPTY_COMPOSER_UI = { isEmpty: true, isMultiline: false, hasPendingRefs: false, slashQuery: null };
+const EMPTY_COMPOSER_UI = {
+  isEmpty: true,
+  isMultiline: false,
+  hasPendingRefs: false,
+  slashQuery: null,
+  replaceEpoch: 0,
+};
 
 /**
  * 桌面端 composer：与 FlopsWeb 对齐的 Slate 内联 ref/skill pill + 加号菜单 + 发送。
@@ -59,12 +65,42 @@ function DesktopChatComposerPill({
   conversationId,
 }) {
   const formRef = useRef(null);
+  const internalComposerRef = useRef(null);
+  const assignComposerRef = useCallback(
+    (instance) => {
+      internalComposerRef.current = instance;
+      if (typeof composerRef === "function") {
+        composerRef(instance);
+      } else if (composerRef && typeof composerRef === "object") {
+        composerRef.current = instance;
+      }
+    },
+    [composerRef],
+  );
   const textareaDisabledFinal = typeof textareaDisabled === "boolean" ? textareaDisabled : disabled;
   const [composerUi, setComposerUi] = useState(EMPTY_COMPOSER_UI);
-  const { isEmpty, isMultiline, hasPendingRefs, slashQuery } = composerUi;
-  const composerStacked = useComposerStackedForSlate({ isEmpty, isMultiline });
+  const { isEmpty, isMultiline, hasPendingRefs, slashQuery, replaceEpoch } = composerUi;
+  const handleReverifySingleLine = useCallback(() => {
+    internalComposerRef.current?.syncMultilineLayout?.();
+  }, []);
+  const composerStacked = useComposerStackedForSlate({
+    isEmpty,
+    isMultiline,
+    resetKey: conversationId,
+    replaceEpoch,
+    onReverifySingleLine: handleReverifySingleLine,
+  });
+  const handleComposerMultilineChange = useCallback((nextIsMultiline) => {
+    const normalized = Boolean(nextIsMultiline);
+    setComposerUi((previous) =>
+      previous.isMultiline === normalized
+        ? previous
+        : { ...previous, isMultiline: normalized },
+    );
+  }, []);
   const handleComposerChange = useCallback((snapshot) => {
     const { isEmpty, isMultiline, skillSlug, text } = snapshot;
+    const nextReplaceEpoch = Number.isFinite(snapshot.replaceEpoch) ? snapshot.replaceEpoch : 0;
     const hasPendingRefs = snapshot.pendingRefCount > 0;
     const slash = !skillSlug && text.startsWith("/")
       ? text.split("\n", 1)[0].match(/^\/([^\s]*)$/)
@@ -72,9 +108,10 @@ function DesktopChatComposerPill({
     const slashQuery = slash?.[1] ?? null;
     setComposerUi(previous =>
       previous.isEmpty === isEmpty && previous.isMultiline === isMultiline &&
-      previous.hasPendingRefs === hasPendingRefs && previous.slashQuery === slashQuery
+      previous.hasPendingRefs === hasPendingRefs && previous.slashQuery === slashQuery &&
+      previous.replaceEpoch === nextReplaceEpoch
         ? previous
-        : { isEmpty, isMultiline, hasPendingRefs, slashQuery });
+        : { isEmpty, isMultiline, hasPendingRefs, slashQuery, replaceEpoch: nextReplaceEpoch });
     onComposerChange?.(snapshot);
   }, [onComposerChange]);
 
@@ -625,10 +662,11 @@ function DesktopChatComposerPill({
         />
         <div className="composer-input-wrap" style={hideEditorContent ? { visibility: "hidden" } : undefined}>
           <MiniSlateComposer
-            ref={composerRef}
+            ref={assignComposerRef}
             disabled={textareaDisabledFinal}
             placeholder={placeholder}
             onChange={handleComposerChange}
+            onMultilineChange={handleComposerMultilineChange}
             onSend={handleComposerSend}
             onKeyDown={handleComposerKeyDownWithSlash}
             onPasteText={onPasteText}

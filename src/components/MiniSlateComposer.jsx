@@ -5,12 +5,13 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { createEditor, Editor, Element, Node, Point, Range, Text, Transforms } from "slate";
-import { Editable, ReactEditor, Slate, withReact } from "slate-react";
+import { Editable, ReactEditor, Slate, useSlate, withReact } from "slate-react";
 import { withHistory } from "slate-history";
 import {
   buildSlateDocumentFromUserMessageContent,
@@ -22,6 +23,10 @@ import {
   measureComposerDropCaret,
 } from "../flops-chat-ui/composerDropCaret.js";
 import { setImeComposing as reportImeComposing, noteComposerOnChange } from "../lib/composerPerfDebug.js";
+import {
+  hasMultipleSlateParagraphs,
+  measureComposerMultilineFromDom,
+} from "../utils/composerMultilineLayout.mjs";
 
 let composerDropInstanceSeq = 1;
 
@@ -387,21 +392,29 @@ function replaceEditorChildren(editor, paragraphNodes) {
   Transforms.select(editor, Editor.end(editor, []));
 }
 
-/** 内容区高度超过约 1.5 倍行高则视为多行（含自动折行），用于药丸圆角策略；与 fitComposerTextarea 的
- *  MULTILINE_INNER_TO_LINE_RATIO 同一比例，两处各自维护是因为服务的是两套不同 DOM（textarea vs contenteditable）。 */
-const MULTILINE_INNER_TO_LINE_RATIO = 1.48;
+function getEditableDomNode(editor, containerEl) {
+  try {
+    return ReactEditor.toDOMNode(editor, editor);
+  } catch {
+    return containerEl?.querySelector?.('[data-slate-editor="true"]') || null;
+  }
+}
 
-/** 兜底同步测量：仅在 ResizeObserver 尚未给出首个结果时用一次（见 isMultilineRef）。会强制同步布局，
- *  不能放在每键都会触发的 reportChange 热路径里当常态调用。 */
-function measureIsMultilineSync(domEl) {
-  if (!domEl) return false;
-  const cs = getComputedStyle(domEl);
-  const lh = parseFloat(cs.lineHeight);
-  const linePx = Number.isFinite(lh) && lh > 0 ? lh : 22;
-  const pt = parseFloat(cs.paddingTop) || 0;
-  const pb = parseFloat(cs.paddingBottom) || 0;
-  const inner = Math.max(0, domEl.scrollHeight - pt - pb);
-  return inner > linePx * MULTILINE_INNER_TO_LINE_RATIO;
+/**
+ * 挂在 <Slate> 内部、紧跟 <Editable> 后的零 DOM 同步探针：
+ * - 普通打字时 pendingMeasureRef.current 为 false，O(1) 直接返回，不做任何同步布局读取；
+ * - 仅在程序灌入/替换内容（草稿恢复、历史消息编辑、推荐/续写应用、粘贴、插入 pill 等）后，
+ *   于 React 把新 Slate 节点提交到 DOM 的同一帧绘制前（useLayoutEffect）测量真实换行状态并
+ *   通知宿主，确保首次绘制即为正确的单/多行布局且无单行闪屏。
+ */
+function SlateMultilineSync({ pendingMeasureRef, onSyncMeasure }) {
+  useSlate();
+  useLayoutEffect(() => {
+    if (!pendingMeasureRef.current) return;
+    pendingMeasureRef.current = false;
+    onSyncMeasure();
+  });
+  return null;
 }
 
 const DefaultElement = (props) => {
@@ -517,7 +530,7 @@ function isEventDuringImeComposition(reactKeyboardEvent, imeComposingRef) {
 }
 
 const MiniSlateComposer = forwardRef(function MiniSlateComposer(
-  { disabled = false, placeholder = "", onChange, onSend, onKeyDown: onKeyDownProp, onPasteText, onDropTabRef, recommendationPreview = false, plainTextOnly = false },
+  { disabled = false, placeholder = "", onChange, onMultilineChange, onSend, onKeyDown: onKeyDownProp, onPasteText, onDropTabRef, recommendationPreview = false, plainTextOnly = false },
   ref,
 ) {
   const editor = useMemo(() => withInlinesAndVoids(withReact(withHistory(createEditor()))), []);
@@ -643,36 +656,30 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
    * isMultiline 由 ResizeObserver 缓存，reportChange（每键都调）只读这个 ref，不再每键做
    * getComputedStyle+scrollHeight 的强制同步布局读取——那是原先在打字机时最可疑的每键 layout
    * thrashing 来源，慢机器上尤其明显（forced reflow 代价随整页 DOM 规模放大）。ResizeObserver
-   * 回调本身发生在浏览器已完成布局之后，读同一批属性不再触发额外重排。
-   * null = RO 首次回调尚未落地（挂载后一帧内），此时 reportChange 退回一次同步测量兜底。
+   * 回调本身发生在浏览器已完成布局之后，读同一批属性不再触发额外重排；当换行状态变化（打字折行、
+   * 窗口 resize、异步引用 pill 变宽、面板从隐藏切回可见、字体加载重排）时必须主动推送给宿主，
+   * 而不能只写缓存等下一次按键。
+   * null = 尚未取得有效可见排版测量（挂载首帧、容器隐藏或整篇内容刚替换尚未提交 DOM）。
    */
   const isMultilineRef = useRef(null);
-  useEffect(() => {
-    const el = editableContainerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return undefined;
-    const ro = new ResizeObserver((entries) => {
-      const entry = entries[entries.length - 1];
-      if (!entry) return;
-      const cs = getComputedStyle(el);
-      const lh = parseFloat(cs.lineHeight);
-      const linePx = Number.isFinite(lh) && lh > 0 ? lh : 22;
-      const box = entry.contentBoxSize
-        ? Array.isArray(entry.contentBoxSize)
-          ? entry.contentBoxSize[0]
-          : entry.contentBoxSize
-        : null;
-      const blockSize = box ? box.blockSize : entry.contentRect.height;
-      isMultilineRef.current = blockSize > linePx * MULTILINE_INNER_TO_LINE_RATIO;
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const lastReportedMultilineRef = useRef(false);
+  const pendingLayoutMeasureRef = useRef(false);
+  const replaceEpochRef = useRef(0);
+  const onMultilineChangeRef = useRef(onMultilineChange);
+  onMultilineChangeRef.current = onMultilineChange;
 
   const changeRef = useRef(() => {});
+  const syncMultilineRef = useRef(() => null);
   const [refNotice, setRefNotice] = useState('');
   const refLifecycle = useMemo(() => createComposerRefLifecycle(editor, {
-    insert: (ref) => insertRefPillAtSelection(editor, ref),
-    changed: () => changeRef.current(),
+    insert: (ref) => {
+      pendingLayoutMeasureRef.current = true;
+      insertRefPillAtSelection(editor, ref);
+    },
+    changed: () => {
+      pendingLayoutMeasureRef.current = true;
+      changeRef.current();
+    },
     notify: setRefNotice,
   }), [editor]);
   useEffect(() => () => refLifecycle.cancelAll(), [refLifecycle]);
@@ -682,6 +689,101 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     return () => clearTimeout(timer);
   }, [refNotice]);
 
+  const emitLayoutMultiline = useCallback(
+    (nextIsMultiline) => {
+      const normalized = Boolean(nextIsMultiline);
+      if (lastReportedMultilineRef.current === normalized) return;
+      lastReportedMultilineRef.current = normalized;
+      if (typeof onMultilineChangeRef.current === "function") {
+        onMultilineChangeRef.current(normalized);
+        return;
+      }
+      if (typeof onChange !== "function") return;
+      const empty = isEditorEmpty(editor);
+      const text = extractTextFromValue(editor.children);
+      const skillSlug = extractSkillSlug(editor);
+      const refKeys = extractRefKeys(editor);
+      onChange({
+        text,
+        skillSlug,
+        refKeys,
+        document: editor.children,
+        pendingRefCount: pendingRefCount(editor),
+        isMultiline: empty ? false : normalized,
+        isEmpty: empty,
+        isComposing: imeComposingRef.current,
+        replaceEpoch: replaceEpochRef.current,
+      });
+    },
+    [editor, onChange],
+  );
+
+  const syncMultilineFromDom = useCallback(
+    (observerEntry = null) => {
+      const empty = isEditorEmpty(editor);
+      if (empty) {
+        isMultilineRef.current = false;
+        emitLayoutMultiline(false);
+        return false;
+      }
+      if (hasMultipleSlateParagraphs(editor.children)) {
+        isMultilineRef.current = true;
+        emitLayoutMultiline(true);
+        return true;
+      }
+      const containerEl = editableContainerRef.current;
+      const editableEl = getEditableDomNode(editor, containerEl);
+      const measured = measureComposerMultilineFromDom(containerEl, editableEl, observerEntry);
+      if (measured === null) return null;
+      isMultilineRef.current = measured;
+      emitLayoutMultiline(measured);
+      return measured;
+    },
+    [editor, emitLayoutMultiline],
+  );
+  syncMultilineRef.current = syncMultilineFromDom;
+
+  useEffect(() => {
+    const containerEl = editableContainerRef.current;
+    if (!containerEl || typeof ResizeObserver === "undefined") return undefined;
+    const editableEl = getEditableDomNode(editor, containerEl);
+    const ro = new ResizeObserver((entries) => {
+      if (!entries || entries.length === 0) return;
+      const currentEditable = getEditableDomNode(editor, containerEl);
+      const preferredEntry =
+        (currentEditable && entries.find((entry) => entry.target === currentEditable)) ||
+        entries[entries.length - 1];
+      syncMultilineRef.current(preferredEntry);
+    });
+    ro.observe(containerEl);
+    if (editableEl && editableEl !== containerEl) {
+      ro.observe(editableEl);
+    }
+    return () => ro.disconnect();
+  }, [editor]);
+
+  useEffect(() => {
+    const fontSet = typeof document !== "undefined" ? document.fonts : null;
+    if (!fontSet) return undefined;
+    let cancelled = false;
+    const handleFontsSettled = () => {
+      if (cancelled) return;
+      syncMultilineRef.current(null);
+    };
+    if (typeof fontSet.addEventListener === "function") {
+      fontSet.addEventListener("loadingdone", handleFontsSettled);
+    }
+    if (fontSet.ready && typeof fontSet.ready.then === "function") {
+      fontSet.ready.then(handleFontsSettled).catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+      if (typeof fontSet.removeEventListener === "function") {
+        fontSet.removeEventListener("loadingdone", handleFontsSettled);
+      }
+    };
+  }, []);
+
   const reportChange = useCallback(() => {
     // 诊断计数器（O(1)，enabled=false 时内部也只是两次自增，见 composerPerfDebug.js）：实测
     // "IME 组合期间我们的状态更新触发了几次"，不靠代码读出来的猜测。
@@ -690,15 +792,55 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     const empty = isEditorEmpty(editor);
     // 同步维护 DOM 属性供全局快捷键（如 Cmd/Ctrl+Backspace）零重渲染读取当前真实空/非空状态
     editableContainerRef.current?.setAttribute?.("data-composer-empty", empty ? "true" : "false");
+    if (empty) {
+      isMultilineRef.current = false;
+    }
     if (typeof onChange !== "function") return;
     const text = extractTextFromValue(editor.children);
     const skillSlug = extractSkillSlug(editor);
     const refKeys = extractRefKeys(editor);
-    const isMultiline =
-      isMultilineRef.current !== null ? isMultilineRef.current : measureIsMultilineSync(editableContainerRef.current);
-    onChange({ text, skillSlug, refKeys, document: editor.children, pendingRefCount: pendingRefCount(editor), isMultiline, isEmpty: empty, isComposing: imeComposingRef.current });
+    let isMultiline;
+    if (empty) {
+      isMultiline = false;
+    } else if (hasMultipleSlateParagraphs(editor.children)) {
+      isMultiline = true;
+      isMultilineRef.current = true;
+    } else if (isMultilineRef.current !== null) {
+      isMultiline = isMultilineRef.current;
+    } else if (pendingLayoutMeasureRef.current) {
+      // 新灌入的整篇内容尚未 commit 到 DOM，勿拿旧 DOM 测量；交由同帧 SlateMultilineSync useLayoutEffect 绘制前同步测量。
+      isMultiline = false;
+    } else {
+      const containerEl = editableContainerRef.current;
+      const measured = measureComposerMultilineFromDom(containerEl, getEditableDomNode(editor, containerEl));
+      if (measured !== null) isMultilineRef.current = measured;
+      isMultiline = Boolean(measured);
+    }
+    lastReportedMultilineRef.current = isMultiline;
+    onChange({
+      text,
+      skillSlug,
+      refKeys,
+      document: editor.children,
+      pendingRefCount: pendingRefCount(editor),
+      isMultiline,
+      isEmpty: empty,
+      isComposing: imeComposingRef.current,
+      replaceEpoch: replaceEpochRef.current,
+    });
   }, [editor, onChange, refLifecycle]);
   changeRef.current = reportChange;
+
+  const replaceDocumentAndReport = useCallback(
+    (paragraphNodes) => {
+      replaceEpochRef.current += 1;
+      isMultilineRef.current = null;
+      pendingLayoutMeasureRef.current = true;
+      replaceEditorChildren(editor, paragraphNodes);
+      reportChange();
+    },
+    [editor, reportChange],
+  );
 
   useEffect(() => {
     reportChange();
@@ -756,9 +898,12 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       cancelPendingRefs: () => { refLifecycle.cancelAll(); reportChange(); },
       clear: () => {
         refLifecycle.cancelAll();
+        pendingLayoutMeasureRef.current = false;
+        isMultilineRef.current = false;
         clearEditor(editor);
         reportChange();
       },
+      syncMultilineLayout: () => syncMultilineFromDom(null),
       /** 纯文本灌入（草稿恢复用）：按 \n 拆段，不解析 skill / ref pill，保持纯文本结构。 */
       setPlainText: (text) => {
         const str = typeof text === "string" ? text : "";
@@ -767,16 +912,14 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           type: "paragraph",
           children: [{ text: line }],
         }));
-        replaceEditorChildren(editor, paras);
-        reportChange();
+        replaceDocumentAndReport(paras);
       },
       /** 应用/回退草稿续写快照：保留全部既有段落、skill-pill 与已就绪 ref-pill，光标留在末尾。 */
       applyContinuationDocument: (document) => {
         const next = Array.isArray(document) && document.length > 0
           ? document
           : [{ type: "paragraph", children: [{ text: "" }] }];
-        replaceEditorChildren(editor, next);
-        reportChange();
+        replaceDocumentAndReport(next);
       },
       /** 恢复版本化草稿；调用方已完成节点白名单校验。 */
       setDraftDocument: (document) => {
@@ -784,21 +927,24 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           ? document
           : [{ type: "paragraph", children: [{ text: "" }] }];
         refLifecycle.cancelAll();
-        replaceEditorChildren(editor, next);
-        reportChange();
+        replaceDocumentAndReport(next);
       },
       insertRefPill: (refData) => {
+        pendingLayoutMeasureRef.current = true;
         refLifecycle.begin(refData)?.resolve(refData);
       },
       removeRefByKey: (key) => {
+        pendingLayoutMeasureRef.current = true;
         removeRefByKey(editor, key);
         reportChange();
       },
       insertSkillPillFromSlash: (slug) => {
+        pendingLayoutMeasureRef.current = true;
         insertSkillPillFromSlash(editor, slug);
         reportChange();
       },
       clearSkillPill: () => {
+        pendingLayoutMeasureRef.current = true;
         clearSkillPill(editor);
         reportChange();
       },
@@ -823,6 +969,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         if (!anchor) return;
         // 用户已经在这段灰字上手打过：这段归他，后续识别帧（含停止听写后到达的最终帧）不再覆写。
         if (isDictationEdited(editor, anchor)) return;
+        pendingLayoutMeasureRef.current = true;
         replaceDictationRange(editor, anchor, String(text || ""), true);
       },
       dictationCommit: (text) => {
@@ -830,6 +977,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         if (!anchor) return;
         // 用户改过就原地转正（锚点里那段本身就是他改后的内容，只需剥掉灰色标记），
         // 不能拿会话侧的 text 覆盖回去；没改过才按传入文本落定（最终帧常修正在途结果）。
+        pendingLayoutMeasureRef.current = true;
         if (!isDictationEdited(editor, anchor)) {
           replaceDictationRange(editor, anchor, String(text || ""), false);
         }
@@ -841,6 +989,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         const anchor = dictationAnchorRef.current;
         if (!anchor) return;
         // 丢弃在途灰字；但用户手改过的内容是他自己打的字，不跟着一起抹掉，原地转正保留。
+        pendingLayoutMeasureRef.current = true;
         if (!isDictationEdited(editor, anchor)) {
           replaceDictationRange(editor, anchor, "", false);
         }
@@ -851,14 +1000,13 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       hydrateWithUserMessageContent: (content, flopsRefs) => {
         safeFocus(editor);
         const doc = buildSlateDocumentFromUserMessageContent(content, flopsRefs);
-        replaceEditorChildren(editor, doc);
-        reportChange();
+        replaceDocumentAndReport(doc);
       },
       handleTabDragOver,
       handleTabDragLeave,
       handleTabDrop,
     }),
-    [editor, reportChange, refLifecycle, handleTabDragOver, handleTabDragLeave, handleTabDrop],
+    [editor, reportChange, replaceDocumentAndReport, syncMultilineFromDom, refLifecycle, handleTabDragOver, handleTabDragLeave, handleTabDrop],
   );
 
   const onSlateChange = useCallback(() => {
@@ -872,6 +1020,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       const cd = e.clipboardData;
       if (!cd) return;
       if (plainTextOnly) {
+        pendingLayoutMeasureRef.current = true;
         e.preventDefault();
         editor.insertTextData(cd);
         return;
@@ -880,6 +1029,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       if (files && files.length > 0) return;
       const text = cd.getData?.("text/plain") || "";
       if (!text) return;
+      pendingLayoutMeasureRef.current = true;
       const consumed = onPasteText?.(text, e);
       if (consumed) e.preventDefault();
       else if (hasForeignSlateFragment(cd)) {
@@ -954,6 +1104,10 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           autoCorrect="off"
           suppressContentEditableWarning
           style={{ outline: "none", minHeight: 24, lineHeight: "22px" }}
+        />
+        <SlateMultilineSync
+          pendingMeasureRef={pendingLayoutMeasureRef}
+          onSyncMeasure={syncMultilineFromDom}
         />
         {dropCaretRect ? (
           <span
