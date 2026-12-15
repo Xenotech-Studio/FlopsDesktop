@@ -7,8 +7,14 @@ import {
   createConversationTabPreview,
   extractHeldModifiersForBinding,
 } from "../src/lib/commandWheelTabPreview.mjs";
+import {
+  actions,
+  canonical,
+  createDispatcher,
+  defaultBindingFor,
+  eventBinding,
+} from "../main/shortcuts.mjs";
 import { mountBrowserNavigationKeys } from "../src/shortcuts/browserNavigationKeys.js";
-import { canonical, eventBinding } from "../main/shortcuts.mjs";
 
 function makeFixture({ activeKey = "A", keys = ["A", "B", "C"], mac = true, bindings = null } = {}) {
   const dom = new JSDOM(`<!doctype html>
@@ -271,5 +277,73 @@ test("mountBrowserNavigationKeys emits PREVIEW_CANCEL_EVENT before synthetic blu
     globalThis.window = origWindow;
     globalThis.Event = origEvent;
     globalThis.KeyboardEvent = origKeyboardEvent;
+  }
+});
+
+test("same-window capture order: useShortcutHost dispatcher before preview onKeyDown preserves session via canonical(eventBinding) and self-event guard", () => {
+  for (const mac of [true, false]) {
+    const dom = new JSDOM(`<!doctype html><div id="root"><button data-tab-id="A"></button><button data-tab-id="B"></button><button data-tab-id="C"></button></div>`);
+    const root = dom.window.document.getElementById("root");
+    const getBinding = (id) => defaultBindingFor(actions.find((a) => a.id === id), mac);
+    const d = createDispatcher({ mac, getBinding });
+    const releaseScope = d.pushScope("chat");
+
+    // Mount dispatcher capture listener FIRST on window (exact production order: index.js -> ChatTab.jsx)
+    const onHostKey = (e) => d.dispatch(e);
+    dom.window.addEventListener("keydown", onHostKey, true);
+
+    let activeKey = "A";
+    let highlighted = null;
+    const commits = [];
+    const preview = createConversationTabPreview({
+      view: dom.window,
+      mac,
+      enableWheel: mac,
+      read: () => ({ activeKey, items: [{ key: "A" }, { key: "B" }, { key: "C" }], root }),
+      preview: (item) => { highlighted = item?.key ?? null; },
+      commit: (item) => { commits.push(item.key); activeKey = item.key; },
+      isStepEvent: (event) => {
+        const raw = eventBinding(event, mac);
+        if (!raw) return false;
+        const got = canonical(raw, mac);
+        return ["chat.tab.previous", "chat.tab.next"].some((id) => {
+          const b = canonical(getBinding(id), mac);
+          return b && !b.includes(" ") && b === got;
+        });
+      },
+    });
+    const unregPrev = d.register("chat.tab.previous", (e) => preview.stepByKeyboard(-1, e, { binding: getBinding("chat.tab.previous") }));
+    const unregNext = d.register("chat.tab.next", (e) => preview.stepByKeyboard(1, e, { binding: getBinding("chat.tab.next") }));
+
+    const modInit = mac ? { metaKey: true } : { altKey: true };
+    const modKey = mac ? "Meta" : "Alt";
+
+    // Press Nav+ArrowRight twice, then Nav+ArrowLeft once (same-window capture listener #2 must NOT cancel!)
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", code: "ArrowRight", bubbles: true, cancelable: true, ...modInit }));
+    assert.equal(highlighted, "B", `mac=${mac}: first ArrowRight must keep B highlighted (not self-cancel)`);
+    assert.deepEqual(commits, []);
+
+    // Repeat event must keep preview alive without cancelling or over-stepping
+    const repEv = new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", code: "ArrowRight", repeat: true, bubbles: true, cancelable: true, ...modInit });
+    dom.window.dispatchEvent(repEv);
+    assert.equal(repEv.defaultPrevented, true, `mac=${mac}: repeat ArrowRight must be prevented`);
+    assert.equal(highlighted, "B", `mac=${mac}: repeat ArrowRight must not cancel or over-step`);
+
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", code: "ArrowRight", bubbles: true, cancelable: true, ...modInit }));
+    assert.equal(highlighted, "C");
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft", code: "ArrowLeft", bubbles: true, cancelable: true, ...modInit }));
+    assert.equal(highlighted, "B");
+    assert.deepEqual(commits, []);
+
+    // Release modifier -> commits B once
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent("keyup", { key: modKey, code: `${modKey}Left`, bubbles: true, cancelable: true }));
+    assert.deepEqual(commits, ["B"]);
+    assert.equal(highlighted, null);
+
+    unregPrev();
+    unregNext();
+    preview.dispose();
+    dom.window.removeEventListener("keydown", onHostKey, true);
+    releaseScope();
   }
 });

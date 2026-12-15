@@ -1351,8 +1351,14 @@ export default function ChatTab({
   const isConversationTabStepEvent = useCallback(
     (event) => {
       const mac = isMac();
-      const got = eventBinding(event, mac);
-      if (!got) return false;
+      const raw = eventBinding(event, mac);
+      if (!raw) return false;
+      let got = "";
+      try {
+        got = canonical(raw, mac);
+      } catch {
+        return false;
+      }
       for (const actionId of ["chat.tab.previous", "chat.tab.next"]) {
         const b = canonical(getBinding(actionId), mac);
         if (b && !b.includes(" ") && b === got) return true;

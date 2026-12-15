@@ -1,0 +1,356 @@
+#!/usr/bin/env node
+/**
+ * Real production-pipeline Electron regression test for top conversation tab
+ * left/right keyboard preview-then-commit on modifier release.
+ *
+ * Mounts the ACTUAL `src/components/ChatTab.jsx` + ACTUAL `useShortcutHost`
+ * (`src/shortcuts/store.js`) bundled by webpack in a real Electron BrowserWindow,
+ * exercising real `win.webContents.sendInputEvent` key sequences (NO mocked
+ * shortcut dispatcher or hand-rolled `isStepEvent`):
+ *   1. Hold Command (Win/Linux Alt) + tap ArrowRight -> ArrowRight -> ArrowLeft:
+ *      verifies `data-trackpad-preview` highlights each candidate while active tab
+ *      stays unchanged, then releasing modifier commits ONCE and clears highlight.
+ *   2. Step out and back onto the active tab: active tab gets `data-trackpad-preview`,
+ *      releasing modifier commits 0 times and clears highlight.
+ *   3. Focus inside composer `contenteditable`: Command/Alt + ArrowRight + key-repeat
+ *      keeps preview alive without cancelling or over-stepping, and commits once on release.
+ *   4. Command/Alt + digit (1..9) still switches immediately and cancels active preview cleanly.
+ *   5. macOS Command + Arrow + wheel interop shares one unified preview session seamlessly.
+ *
+ * Run: node scripts/test-chat-tab-keyboard-preview-real-electron.cjs
+ */
+
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+
+const root = path.resolve(__dirname, "..");
+
+if (!process.versions.electron) {
+  const webpack = require("webpack");
+  const baseConfig = require(path.join(root, "config/webpack.config.js"));
+  const electronBin = require("electron");
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-chattab-kb-preview-"));
+  const probeUserData = path.join(os.tmpdir(), `flops-probe-chattab-kb-preview-${crypto.randomUUID()}`);
+  const stubDir = path.join(workDir, "stubs");
+  const entryPath = path.join(workDir, "entry.jsx");
+  const bundleDir = path.join(workDir, "dist");
+  const htmlPath = path.join(workDir, "index.html");
+
+  fs.mkdirSync(stubDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(stubDir, "ChatConversationPanel.jsx"),
+    `import React from 'react';
+export default function ChatConversationPanelStub({ conversationId, isActive }) {
+  return (
+    <div data-testid="panel-stub" data-conv-id={conversationId || ''} data-active={isActive ? '1' : '0'}>
+      <div
+        id={'composer-' + conversationId}
+        className="composer-editable"
+        contentEditable
+        suppressContentEditableWarning
+      >
+        hello world
+      </div>
+    </div>
+  );
+}
+`,
+  );
+  fs.writeFileSync(path.join(stubDir, "ProjectWorkspace.jsx"), `import React from 'react'; export default function Stub() { return null; }`);
+  fs.writeFileSync(path.join(stubDir, "ProjectChatDock.jsx"), `import React from 'react'; export default function Stub() { return null; }`);
+  fs.writeFileSync(path.join(stubDir, "DocsWorkspace.jsx"), `import React from 'react'; export default function Stub() { return null; }`);
+
+  fs.writeFileSync(
+    entryPath,
+    `
+import React, { useCallback, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import ${JSON.stringify(path.join(root, "src/app.css"))};
+import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
+import { useShortcutHost } from ${JSON.stringify(path.join(root, "src/shortcuts/store.js"))};
+import ChatTab from ${JSON.stringify(path.join(root, "src/components/ChatTab.jsx"))};
+
+window.__SELECT_LOG__ = [];
+window.__OPEN_LOG__ = [];
+
+const INITIAL_CONVS = [
+  { id: 'c1', title: 'Alpha One', updated_at: '2026-12-15T07:00:00Z' },
+  { id: 'c2', title: 'Beta Two', updated_at: '2026-12-15T06:50:00Z' },
+  { id: 'c3', title: 'Gamma Three', updated_at: '2026-12-15T06:40:00Z' },
+];
+
+const mockCoreApi = {
+  platform: ${JSON.stringify(process.platform === "darwin" ? "darwin" : "win32")},
+  getKeymap: async () => ({ overrides: {} }),
+  setKeymap: async ({ overrides }) => ({ overrides }),
+  getLayoutPreferences: async () => ({ ok: true, preferences: {} }),
+  setLayoutPreferences: async () => ({ ok: true }),
+  browser: {
+    onNavigationKey: () => () => {},
+  },
+};
+
+function Harness() {
+  useShortcutHost(mockCoreApi);
+  const [conversationId, setConversationId] = useState('c1');
+  const [historyDropdownOpen, setHistoryDropdownOpen] = useState(false);
+  const historyDropdownRef = useRef(null);
+  const noop = useCallback(() => {}, []);
+
+  const selectConversation = useCallback((id) => {
+    window.__SELECT_LOG__.push(id);
+    setConversationId(id);
+  }, []);
+
+  const openOrSelectConversation = useCallback((id) => {
+    window.__OPEN_LOG__.push(id);
+    setConversationId(id);
+  }, []);
+
+  window.__GET_ACTIVE_ID__ = () => conversationId;
+
+  return (
+    <div style={{ width: '100vw', height: '100vh', display: 'flex', flexDirection: 'column' }}>
+      <ChatTab
+        hidden={false}
+        session={{ server_base_url: 'http://127.0.0.1:1', access_token: 'tok', user_id: 'u1' }}
+        coreApi={mockCoreApi}
+        conversationId={conversationId}
+        conversationList={INITIAL_CONVS}
+        historyConversations={INITIAL_CONVS}
+        openTabIds={['c1', 'c2', 'c3']}
+        historyDropdownOpen={historyDropdownOpen}
+        setHistoryDropdownOpen={setHistoryDropdownOpen}
+        historyDropdownRef={historyDropdownRef}
+        selectConversation={selectConversation}
+        openOrSelectConversation={openOrSelectConversation}
+        onNewConversation={noop}
+        onCloseConversation={noop}
+        onDeleteConversation={noop}
+        onRenameConversation={noop}
+        onReorderConversationTabs={noop}
+        onRefreshConversation={noop}
+        panelStreamingById={{}}
+        panelRunningTasksById={{}}
+        panelUnreadById={{}}
+        audibleConversations={new Set()}
+        availableModels={[]}
+        availableAgents={[]}
+        defaultModel=""
+        defaultAgent=""
+        ttsAutoplay={false}
+        bootRestoring={false}
+        restoreError=""
+      />
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<Harness />);
+`,
+  );
+  fs.writeFileSync(
+    htmlPath,
+    `<!doctype html><html><head><meta charset="utf-8" /></head><body style="margin:0"><div id="root"></div><script src="dist/bundle.js"></script></body></html>`,
+  );
+
+  const compiler = webpack({
+    ...baseConfig,
+    mode: "development",
+    devtool: false,
+    entry: entryPath,
+    output: { path: bundleDir, filename: "bundle.js" },
+    plugins: [
+      ...(baseConfig.plugins || []),
+      new webpack.NormalModuleReplacementPlugin(/^\.\/ChatConversationPanel\.jsx$/, path.join(stubDir, "ChatConversationPanel.jsx")),
+      new webpack.NormalModuleReplacementPlugin(/^\.\/ProjectWorkspace\.jsx$/, path.join(stubDir, "ProjectWorkspace.jsx")),
+      new webpack.NormalModuleReplacementPlugin(/^\.\/ProjectChatDock\.jsx$/, path.join(stubDir, "ProjectChatDock.jsx")),
+      new webpack.NormalModuleReplacementPlugin(/^\.\/DocsWorkspace\.jsx$/, path.join(stubDir, "DocsWorkspace.jsx")),
+    ],
+  });
+
+  compiler.run((err, stats) => {
+    try {
+      if (err) throw err;
+      if (stats.hasErrors()) throw new Error(stats.toString("errors-only"));
+      fs.mkdirSync(probeUserData, { recursive: true });
+      const res = spawnSync(
+        electronBin,
+        [`--user-data-dir=${probeUserData}`, __filename],
+        {
+          cwd: root,
+          stdio: "inherit",
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: "", FLOPS_REAL_PREVIEW_HTML: htmlPath },
+        },
+      );
+      process.exit(res.status ?? 1);
+    } catch (e) {
+      console.error(e);
+      process.exit(1);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      fs.rmSync(probeUserData, { recursive: true, force: true });
+    }
+  });
+  return;
+}
+
+const { app, BrowserWindow } = require("electron");
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+app.whenReady().then(async () => {
+  const mac = process.platform === "darwin";
+  const modName = mac ? "meta" : "alt";
+  const modKeyCode = mac ? "Meta" : "Alt";
+  let win;
+  const errors = [];
+  try {
+    win = new BrowserWindow({
+      width: 980,
+      height: 620,
+      show: false,
+      x: -4000,
+      y: -4000,
+      webPreferences: { contextIsolation: false, nodeIntegration: false },
+    });
+    win.webContents.on("console-message", (_e, level, msg) => {
+      if (level >= 3) {
+        console.error("[renderer]", msg);
+        errors.push(msg);
+      }
+    });
+    await win.loadFile(process.env.FLOPS_REAL_PREVIEW_HTML);
+    await wait(250);
+    win.webContents.focus();
+    await wait(50);
+
+    const js = (code) => win.webContents.executeJavaScript(code, true);
+    const snapshot = () =>
+      js(`(() => ({
+        active: document.querySelector('.conversation-tab.is-active')?.dataset?.tabId || '',
+        preview: document.querySelector('.conversation-tab[data-trackpad-preview]')?.dataset?.tabId || null,
+        previewCount: document.querySelectorAll('.conversation-tab[data-trackpad-preview]').length,
+        selects: [...window.__SELECT_LOG__],
+        opens: [...window.__OPEN_LOG__],
+      }))()`);
+
+    const sendKey = async (type, keyCode, modifiers = []) => {
+      win.webContents.sendInputEvent({ type, keyCode, modifiers });
+      await wait(35);
+    };
+
+    // Wait until tabs render
+    let st = await snapshot();
+    assert.equal(st.active, "c1", `expected initial active tab c1, got ${JSON.stringify(st)}`);
+
+    // 1) Hold Command (Win/Linux Alt) -> ArrowRight -> ArrowRight -> ArrowLeft -> release modifier
+    await sendKey("keyDown", modKeyCode, [modName]);
+    await sendKey("keyDown", "Right", [modName]);
+    await sendKey("keyUp", "Right", [modName]);
+    st = await snapshot();
+    assert.equal(st.preview, "c2", "1st ArrowRight must preview c2 (NOT self-cancel!)");
+    assert.equal(st.previewCount, 1);
+    assert.equal(st.active, "c1", "active tab must NOT switch before modifier release");
+    assert.deepEqual(st.selects, []);
+
+    await sendKey("keyDown", "Right", [modName]);
+    await sendKey("keyUp", "Right", [modName]);
+    st = await snapshot();
+    assert.equal(st.preview, "c3", "2nd ArrowRight must preview c3");
+    assert.equal(st.active, "c1", "active tab must remain c1");
+
+    await sendKey("keyDown", "Left", [modName]);
+    await sendKey("keyUp", "Left", [modName]);
+    st = await snapshot();
+    assert.equal(st.preview, "c2", "ArrowLeft must step preview back to c2");
+    assert.equal(st.active, "c1");
+    assert.deepEqual(st.selects, []);
+
+    await sendKey("keyUp", modKeyCode, []);
+    await wait(40);
+    st = await snapshot();
+    assert.equal(st.active, "c2", "releasing modifier must commit c2 once");
+    assert.equal(st.preview, null, "highlight must clear after commit");
+    assert.deepEqual(st.selects, ["c2"]);
+
+    // 2) Step out (c2 -> c3) and back onto active tab (c3 -> c2): active tab gets highlighted, release commits 0 times
+    await sendKey("keyDown", modKeyCode, [modName]);
+    await sendKey("keyDown", "Right", [modName]);
+    await sendKey("keyUp", "Right", [modName]);
+    assert.equal((await snapshot()).preview, "c3");
+    await sendKey("keyDown", "Left", [modName]);
+    await sendKey("keyUp", "Left", [modName]);
+    st = await snapshot();
+    assert.equal(st.preview, "c2", "returning to active tab must highlight active tab too");
+    await sendKey("keyUp", modKeyCode, []);
+    await wait(40);
+    st = await snapshot();
+    assert.equal(st.active, "c2");
+    assert.equal(st.preview, null);
+    assert.deepEqual(st.selects, ["c2"], "returning to active tab must NOT trigger redundant select");
+
+    // 3) Focus inside composer contenteditable -> hold modifier + ArrowRight + OS auto-repeat -> release commits once
+    await js(`document.querySelector('[data-testid="panel-stub"][data-active="1"] .composer-editable').focus()`);
+    await sendKey("keyDown", modKeyCode, [modName]);
+    await sendKey("keyDown", "Right", [modName]);
+    await sendKey("keyDown", "Right", [modName, "isAutoRepeat"]);
+    await sendKey("keyDown", "Right", [modName, "isAutoRepeat"]);
+    await sendKey("keyUp", "Right", [modName]);
+    st = await snapshot();
+    assert.equal(st.preview, "c3", "ArrowRight from focused composer + auto-repeat must keep c3 highlighted");
+    assert.equal(st.active, "c2");
+    await sendKey("keyUp", modKeyCode, []);
+    await wait(40);
+    st = await snapshot();
+    assert.equal(st.active, "c3", "releasing modifier from composer must commit c3 once");
+    assert.deepEqual(st.selects, ["c2", "c3"]);
+
+    // 4) Command/Alt + digit (1) switches immediately, and pressing digit during preview cancels preview cleanly
+    await sendKey("keyDown", modKeyCode, [modName]);
+    await sendKey("keyDown", "Left", [modName]);
+    await sendKey("keyUp", "Left", [modName]);
+    assert.equal((await snapshot()).preview, "c2");
+    await sendKey("keyDown", "1", [modName]);
+    await sendKey("keyUp", "1", [modName]);
+    await wait(40);
+    st = await snapshot();
+    assert.equal(st.active, "c1", "Command/Alt+1 must switch immediately to c1");
+    assert.equal(st.preview, null, "Command/Alt+1 must cancel active preview");
+    await sendKey("keyUp", modKeyCode, []);
+    await wait(40);
+    st = await snapshot();
+    assert.equal(st.active, "c1", "releasing modifier after Command/Alt+1 must NOT commit cancelled preview");
+
+    // 5) macOS Command+Arrow + Command+wheel interop in the same hold
+    if (mac) {
+      await sendKey("keyDown", "Meta", ["meta"]);
+      await sendKey("keyDown", "Right", ["meta"]);
+      await sendKey("keyUp", "Right", ["meta"]);
+      assert.equal((await snapshot()).preview, "c2", "macOS Command+ArrowRight previews c2");
+      await js(`(() => {
+        const el = document.querySelector('[data-testid="panel-stub"][data-active="1"]');
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, metaKey: true, bubbles: true, cancelable: true }));
+      })()`);
+      await wait(30);
+      assert.equal((await snapshot()).preview, "c3", "Command+wheel in same hold advances preview c2 -> c3");
+      await sendKey("keyUp", "Meta", []);
+      await wait(40);
+      st = await snapshot();
+      assert.equal(st.active, "c3", "releasing Command after Arrow+wheel interop commits c3 once");
+      assert.equal(st.preview, null);
+    }
+
+    assert.equal(errors.length, 0, `unexpected renderer console errors: ${errors.join(" | ")}`);
+    console.log("PASS: real production ChatTab + useShortcutHost Electron keyboard preview (Arrow preview, release-commit, composer focus, repeat, Command+digit, Command+wheel interop)");
+    app.exit(0);
+  } catch (err) {
+    console.error("FAIL:", err);
+    app.exit(1);
+  } finally {
+    if (win && !win.isDestroyed()) win.destroy();
+  }
+});

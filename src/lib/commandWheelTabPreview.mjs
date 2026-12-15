@@ -111,6 +111,7 @@ export function createConversationTabPreview({
   }
 
   let session = null;
+  let lastHandledStepEvent = null;
 
   function valid(current) {
     const next = read();
@@ -121,12 +122,17 @@ export function createConversationTabPreview({
   }
 
   function cancel() {
+    lastHandledStepEvent = null;
     if (!session) return;
     if (session.candidate) preview(null);
     session = null;
   }
 
   function onKeyDown(event) {
+    if (event && event === lastHandledStepEvent) {
+      lastHandledStepEvent = null;
+      return;
+    }
     if (!session) return;
     if (event.isComposing || event.keyCode === 229) {
       cancel();
@@ -248,6 +254,7 @@ export function createConversationTabPreview({
     const nextIndex = Math.max(0, Math.min(session.snapshot.items.length - 1, session.index + step));
     session.index = nextIndex;
     session.candidate = session.snapshot.items[nextIndex];
+    lastHandledStepEvent = event;
     preview(session.candidate);
     return { handled: true, candidate: session.candidate };
   }
