@@ -1,30 +1,31 @@
+/* 顶部对话 tab：Blink 会对 outline-width 向下取整（1.5px → 1px），故用 inset box-shadow 实现真实 1.5px 亚像素描边，
+   既比 1px 略宽（Retina 3 物理像素）又保持柔和淡色，且天然贴合 8px 圆角；forced-colors 下显式恢复 2px Highlight outline。 */
 .conversation-tab[data-trackpad-preview] {
-  outline: 1px solid rgba(23, 23, 23, 0.28);
-  outline-offset: -1px;
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px rgba(23, 23, 23, 0.28);
 }
 
 .conversation-tab[data-trackpad-preview]:not(.is-active) {
   background-color: #eceef1;
   color: #171717;
-  box-shadow: none;
+  box-shadow: inset 0 0 0 1.5px rgba(23, 23, 23, 0.28);
 }
 
 .conversation-tab.is-active[data-trackpad-preview] {
-  outline: 1px solid rgba(255, 255, 255, 0.34);
-  outline-offset: -1px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  outline: none;
+  box-shadow:
+    inset 0 0 0 1.5px rgba(255, 255, 255, 0.34),
+    0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 html[data-theme="dark"] button.conversation-tab[data-trackpad-preview] {
-  outline: 1px solid rgba(255, 255, 255, 0.3);
-  outline-offset: -1px;
-  box-shadow: none;
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.3);
 }
 
 html[data-theme="dark"] button.conversation-tab.is-active[data-trackpad-preview] {
-  outline: 1px solid rgba(255, 255, 255, 0.26);
-  outline-offset: -1px;
-  box-shadow: none;
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.26);
 }
 
 html[data-theme="dark"] button.conversation-tab[data-trackpad-preview]:not(.is-active) {
@@ -70,7 +71,11 @@ html[data-theme="dark"] :is(
   .conversation-tab[data-trackpad-preview],
   .conversation-tab.is-active[data-trackpad-preview],
   html[data-theme="dark"] button.conversation-tab[data-trackpad-preview],
-  html[data-theme="dark"] button.conversation-tab.is-active[data-trackpad-preview],
+  html[data-theme="dark"] button.conversation-tab.is-active[data-trackpad-preview] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
   :is(
     [data-coplanner-tab],
     [data-cowriter-doc-tab],

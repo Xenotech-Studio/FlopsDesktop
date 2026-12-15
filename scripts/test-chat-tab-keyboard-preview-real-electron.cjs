@@ -237,8 +237,9 @@ app.whenReady().then(async () => {
           active: document.querySelector('.conversation-tab.is-active')?.dataset?.tabId || '',
           preview: previewEl?.dataset?.tabId || null,
           previewCount: document.querySelectorAll('.conversation-tab[data-trackpad-preview]').length,
+          previewBoxShadow: previewCs?.boxShadow || '',
+          previewOutlineStyle: previewCs?.outlineStyle || '',
           previewOutlineWidth: previewCs?.outlineWidth || '',
-          previewOutlineColor: previewCs?.outlineColor || '',
           badgeCount: document.querySelectorAll('.conversation-tab .conversation-tab-cmd-badge').length,
           arrowBadgeCount: document.querySelectorAll('.conversation-tab .conversation-tab-cmd-arrow').length,
           selects: [...window.__SELECT_LOG__],
@@ -262,8 +263,7 @@ app.whenReady().then(async () => {
     st = await snapshot();
     assert.equal(st.preview, "c2", "1st ArrowRight must preview c2 (NOT self-cancel!)");
     assert.equal(st.previewCount, 1);
-    assert.equal(st.previewOutlineWidth, "1px", "preview outline must be subtle 1px");
-    assert.equal(st.previewOutlineColor, "rgba(23, 23, 23, 0.28)", "light theme inactive preview outline must be muted gray");
+    assert.match(st.previewBoxShadow, /rgba\(23,\s*23,\s*23,\s*0\.28\).*1\.5px\s+inset|inset.*1\.5px.*rgba\(23,\s*23,\s*23,\s*0\.28\)/, `light theme inactive preview must use 1.5px muted gray inset ring, got ${st.previewBoxShadow}`);
     assert.equal(st.badgeCount, 3, "holding Command/Alt must still show digit badges 1..3");
     assert.equal(st.arrowBadgeCount, 0, "holding Command/Alt must NOT render left/right arrow badges on top tabs");
     assert.equal(st.active, "c1", "active tab must NOT switch before modifier release");
@@ -275,11 +275,24 @@ app.whenReady().then(async () => {
     await js(`document.documentElement.setAttribute('data-theme', 'dark')`);
     await wait(25);
     st = await snapshot();
-    assert.equal(st.previewOutlineWidth, "1px", "dark theme preview outline must be subtle 1px");
-    assert.equal(st.previewOutlineColor, "rgba(255, 255, 255, 0.3)", "dark theme inactive preview outline must be muted gray");
+    assert.match(st.previewBoxShadow, /rgba\(255,\s*255,\s*255,\s*0\.3\).*1\.5px\s+inset|inset.*1\.5px.*rgba\(255,\s*255,\s*255,\s*0\.3\)/, `dark theme inactive preview must use 1.5px muted gray inset ring, got ${st.previewBoxShadow}`);
     if (process.env.FLOPS_SHOT_DIR) {
       const img = await win.webContents.capturePage({ x: 0, y: 0, width: 560, height: 80 });
       fs.writeFileSync(path.join(process.env.FLOPS_SHOT_DIR, "dark-preview.png"), img.toPNG());
+    }
+    // Verify forced-colors: active restores solid Highlight outline
+    win.webContents.debugger.attach("1.3");
+    try {
+      await win.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
+        features: [{ name: "forced-colors", value: "active" }],
+      });
+      await wait(30);
+      const forcedSt = await snapshot();
+      assert.equal(forcedSt.previewOutlineStyle, "solid", "forced-colors must restore solid outline on top preview tab");
+      assert.equal(forcedSt.previewOutlineWidth, "2px", "forced-colors outline width must be 2px");
+      await win.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", { features: [] });
+    } finally {
+      win.webContents.debugger.detach();
     }
     await js(`document.documentElement.removeAttribute('data-theme')`);
     await wait(20);

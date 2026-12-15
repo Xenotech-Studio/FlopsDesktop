@@ -232,8 +232,7 @@ app.whenReady().then(async () => {
             return {
               id: el.getAttribute('data-tab-id'),
               isActive: el.classList.contains('is-active'),
-              outlineStyle: cs.outlineStyle,
-              outlineColor: cs.outlineColor,
+              boxShadow: cs.boxShadow,
             };
           };
           window.__setOverrides = (next) => {
@@ -277,8 +276,7 @@ app.whenReady().then(async () => {
     await tapArrow(win.webContents, 'Right');
     let hl = await getHighlight();
     assert.equal(hl?.id, 'B', 'first Right must skip collapsed X and preview B');
-    assert.equal(hl?.outlineStyle, 'solid');
-    assert.equal(hl?.outlineColor, 'rgba(23, 23, 23, 0.28)', 'subtle muted gray preview outline must match Command+wheel');
+    assert.match(hl?.boxShadow || '', /rgba\(23,\s*23,\s*23,\s*0\.28\).*1\.5px\s+inset|inset.*1\.5px.*rgba\(23,\s*23,\s*23,\s*0\.28\)/, 'subtle 1.5px muted gray preview ring must match Command+wheel');
     assert.deepEqual((await getState()).commits, [], 'must NOT commit while modifier held');
     assert.equal((await getState()).activeKey, 'A');
 
@@ -298,7 +296,7 @@ app.whenReady().then(async () => {
     hl = await getHighlight();
     assert.equal(hl?.id, 'A', 'stepping back to active tab A must highlight A too');
     assert.equal(hl?.isActive, true);
-    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.34)');
+    assert.match(hl?.boxShadow || '', /rgba\(255,\s*255,\s*255,\s*0\.34\).*1\.5px\s+inset|inset.*1\.5px.*rgba\(255,\s*255,\s*255,\s*0\.34\)/);
 
     await releaseNav(win.webContents);
     assert.equal(await getHighlight(), null, 'releasing modifier must clear highlight');

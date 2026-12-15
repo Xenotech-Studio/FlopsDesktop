@@ -293,7 +293,7 @@ test('conflicts: Ctrl+wheel, pinch-to-zoom, Command+Shift/Option, excluded zoom 
   dispose();
 });
 
-test('original trackpadTabSwipeV1 preference and hook remain untouched, no Ctrl tab preview remains, and preview CSS uses subtle 1px muted gray outline', () => {
+test('original trackpadTabSwipeV1 preference and hook remain untouched, no Ctrl tab preview remains, and preview CSS uses subtle 1.5px muted gray outline on top tabs', () => {
   const hookSrc = fs.readFileSync(path.join(__dirname, '../src/components/useTrackpadTabSwipe.js'), 'utf8');
   assert.match(hookSrc, /lsGet\(LS_KEYS\.trackpadTabSwipeV1,\s*false\)\s*===\s*true/);
   const chatTabSrc = fs.readFileSync(path.join(__dirname, '../src/components/ChatTab.jsx'), 'utf8');
@@ -301,9 +301,9 @@ test('original trackpadTabSwipeV1 preference and hook remain untouched, no Ctrl 
   assert.match(chatTabSrc, /useCommandWheelTabPreview\(/);
   assert.doesNotMatch(chatTabSrc, /useCtrlWheelTabPreview/);
   const cssSrc = fs.readFileSync(path.join(__dirname, '../src/components/trackpad-tab-swipe.css'), 'utf8');
-  assert.match(cssSrc, /outline:\s*1px\s+solid\s+rgba\(23,\s*23,\s*23,\s*0\.28\)/i);
-  assert.match(cssSrc, /outline:\s*1px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.34\)/i);
-  assert.match(cssSrc, /outline:\s*1px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.3\)/i);
-  assert.match(cssSrc, /outline:\s*1px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.26\)/i);
+  assert.match(cssSrc, /inset\s+0\s+0\s+0\s+1\.5px\s+rgba\(23,\s*23,\s*23,\s*0\.28\)/i);
+  assert.match(cssSrc, /inset\s+0\s+0\s+0\s+1\.5px\s+rgba\(255,\s*255,\s*255,\s*0\.34\)/i);
+  assert.match(cssSrc, /inset\s+0\s+0\s+0\s+1\.5px\s+rgba\(255,\s*255,\s*255,\s*0\.3\)/i);
+  assert.match(cssSrc, /inset\s+0\s+0\s+0\s+1\.5px\s+rgba\(255,\s*255,\s*255,\s*0\.26\)/i);
   assert.doesNotMatch(cssSrc, /--accent-color|#5784ed/i);
 });
