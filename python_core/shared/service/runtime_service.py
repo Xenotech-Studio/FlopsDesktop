@@ -1407,6 +1407,7 @@ class RuntimeService:
         # "unknown tool" 的空。新位一出，后端按能力过滤，老端自然看不到这个工具。
         caps.append("executor.terminal.input")
         caps.append("executor.subagent.title.v1")
+        caps.append("executor.subagent.native_list.v1")
         # 共享执行端：被授权账号的加密对话在本机跑后台命令时，服务端随 run_tool 下发**该对话**的
         # K_conv（k_conv_escrow），本机只在内存里随任务记录暂存，完成时包成 k_conv_wire 回传唤醒。
         caps.extend(["executor.keys.conv_escrow.v1", "executor.keys.subagent_escrow.v1"])
@@ -3034,8 +3035,14 @@ class RuntimeService:
         mid = str(payload.get("client_msg_id") or uuid.uuid4().hex)
         scope = f"{session.server_base_url}:{session.user_id}:{cid}"
         outbox = InputOutbox()
+        direct_subagent = payload.get("direct_subagent")
+        if not isinstance(direct_subagent, dict):
+            direct_subagent = None
         if not payload.get("drain_only"):
-            outbox.put(scope, mid, {"content": payload.get("message"), "metadata": {"flops_refs": payload.get("flops_refs") or []}, "direct_input": bool(payload.get("direct_input"))}, key)
+            meta_outbox: Dict[str, Any] = {"flops_refs": payload.get("flops_refs") or []}
+            if direct_subagent is not None:
+                meta_outbox["direct_subagent"] = direct_subagent
+            outbox.put(scope, mid, {"content": payload.get("message"), "metadata": meta_outbox, "direct_input": bool(payload.get("direct_input"))}, key)
             protocol = self.client_remote.get_send_queue(base_url=session.server_base_url,
                 access_token=session.access_token, device_id=session.device_id, conversation_id=cid)
             if protocol.get("protocol") != 2:
@@ -3043,6 +3050,7 @@ class RuntimeService:
         original = next((entry for entry in outbox.list(scope,key) if entry['id'] == mid), {})
         message = original.get("content", payload.get("message"))
         flops_refs = original.get("metadata", {}).get("flops_refs", payload.get("flops_refs"))
+        stored_direct = original.get("metadata", {}).get("direct_subagent", direct_subagent)
         ref_keys = self._resolve_flops_ref_keys(session, cid, flops_refs)
         result = self.client_remote.enqueue_send_queue(
             base_url=session.server_base_url,
@@ -3057,6 +3065,7 @@ class RuntimeService:
             **({"drain_only": True} if payload.get("drain_only") else {}),
             flops_refs=flops_refs if isinstance(flops_refs, list) else None,
             **({"flops_ref_keys": ref_keys} if ref_keys else {}),
+            **({"direct_subagent": stored_direct} if isinstance(stored_direct, dict) else {}),
             k_conv_bytes=self._resolve_kconv_for_conv(session, cid),
         )
         if not payload.get("drain_only"):
@@ -4798,18 +4807,82 @@ class RuntimeService:
             raise RuntimeErrorResponse(403, "Path is outside workspace root")
         return resolved
 
-    def _resolve_subagent_cwd(self, raw_path: str) -> Path:
-        """subagent(claude/cursor，全权执行端)的 cwd 解析：宽松——支持任意绝对路径，
-        相对路径仍按 workspace_root 拼接；**不做 outside-workspace 拦截**（子 agent 项目常在 workspace 外，
-        如 e-store-servers；且它本就有全盘访问权）。鼓励调用方传绝对路径以避免相对拼接歧义。
+    def _resolve_subagent_cwd(self, raw_path: str, *, restrict_to_workspace: bool = False) -> Path:
+        """subagent(claude/cursor，全权执行端)的 cwd 解析：机主本人宽松——支持任意绝对路径，
+        相对路径仍按 workspace_root 拼接；当 ``restrict_to_workspace=True``（共享执行端派发）时，
+        按 ``Path.resolve()`` 严格校验解析后的真实路径位于 ``workspace_root`` 内（防词法越界与软链接逃逸）。
         """
+        ws_root = self._workspace_root().resolve()
         s = (raw_path or "").strip()
         if not s:
-            return self._workspace_root()
+            return ws_root
         candidate = Path(os.path.expanduser(s))
         if not candidate.is_absolute():
-            candidate = self._workspace_root() / candidate
-        return candidate.resolve()
+            candidate = ws_root / candidate
+        resolved = candidate.resolve()
+        if restrict_to_workspace and resolved != ws_root and ws_root not in resolved.parents:
+            raise RuntimeErrorResponse(403, "Shared dispatch working directory is outside workspace root")
+        return resolved
+
+    def _resolve_subagent_cwd_for_payload(self, raw_path: str, payload: Dict[str, Any]) -> Path:
+        """Resolve subagent cwd while preserving 1-arg `_resolve_subagent_cwd` monkeypatch compatibility.
+
+        For shared dispatches (`_shared_dispatch=True`), strictly enforces symlink-resolved containment
+        inside `self._workspace_root().resolve()` (403 on lexical or symlink escape).
+        """
+        cwd_path = self._resolve_subagent_cwd(raw_path)
+        if bool(payload.get("_shared_dispatch")):
+            ws_root = self._workspace_root().resolve()
+            resolved = cwd_path.resolve()
+            if resolved != ws_root and ws_root not in resolved.parents:
+                raise RuntimeErrorResponse(403, "Shared dispatch working directory is outside workspace root")
+            return resolved
+        return cwd_path
+
+    def _lookup_agy_persisted_cwd(self, sid: str) -> str:
+        """Resolve real persisted cwd for an AGY session from live owners, ACP ledger, or .flops index."""
+        if not sid:
+            return ""
+        if self._agy_sessions and sid in self._agy_sessions.owners:
+            c = str(getattr(self._agy_sessions.owners[sid], "cwd", "") or "").strip()
+            if c:
+                return c
+        manager = self._agy_sessions
+        if manager is None:
+            try:
+                manager = self._agy_controller("", recover_only=True)
+            except Exception:
+                manager = None
+        if manager is not None and getattr(manager, "ledger", None) is not None:
+            try:
+                row = manager.ledger.get("session:" + sid)
+                if isinstance(row, dict):
+                    c = str(row.get("cwd") or "").strip()
+                    if c:
+                        return c
+            except Exception:
+                pass
+        try:
+            flops_path = self._workspace_root() / ".flops" / "agy_sessions.jsonl"
+            if flops_path.is_file():
+                found = ""
+                for line in flops_path.read_text(encoding="utf-8", errors="replace").splitlines()[-1000:]:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        entry = json.loads(s)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(entry, dict) and str(entry.get("session_id") or "") == sid:
+                        c = str(entry.get("cwd") or "").strip()
+                        if c:
+                            found = c
+                if found:
+                    return found
+        except OSError:
+            pass
+        return ""
 
     def _workspace_skill_root_paths(self) -> List[Path]:
         root = self._workspace_root()
@@ -7051,6 +7124,7 @@ class RuntimeService:
                 extra={
                     "subagent_kind": agent_kind,
                     "subagent_track": payload.get("_subagent_track"),
+                    **({"subagent_wake_on_done": False} if payload.get("_subagent_wake_on_done") is False else {}),
                     "requested_model": payload.get("model"),
                     "agent_cwd": str(cwd_path),
                     "prompt_preview": prompt_preview,
@@ -7166,17 +7240,42 @@ class RuntimeService:
                 503,
                 "Cursor Agent CLI is not available on this executor (`cursor-agent`/`agent` not on PATH; install via official CLI)",
             )
-        prompt = str(payload.get("prompt") or "").strip()
-        if not prompt:
+        prompt_value = payload.get("prompt")
+        if not isinstance(prompt_value, str) or not prompt_value.strip():
             raise RuntimeErrorResponse(400, "prompt is required for local_cursor_agent")
+        prompt = prompt_value
         cwd_input = str(payload.get("cwd") or "").strip()
+        resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
+        if resume_session_id and not cwd_input:
+            # Check .flops/cursor_sessions.jsonl for real recorded cwd before refusing unknown cwd.
+            try:
+                flops_cursor = self._workspace_root() / ".flops" / "cursor_sessions.jsonl"
+                if flops_cursor.is_file():
+                    for line in flops_cursor.read_text(encoding="utf-8", errors="replace").splitlines()[-1000:]:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        try:
+                            entry = json.loads(s)
+                        except (ValueError, TypeError):
+                            continue
+                        if isinstance(entry, dict) and str(entry.get("session_id") or "") == resume_session_id:
+                            c = str(entry.get("cwd") or "").strip()
+                            if c:
+                                cwd_input = c
+            except OSError:
+                pass
+            if not cwd_input and payload.get("_require_known_cwd"):
+                raise RuntimeErrorResponse(
+                    400,
+                    "该 Cursor 外部会话未记录原始工作目录（cwd_unknown），为避免在错误仓库执行，已拒绝静默回退默认工作区；请使用 @new 新建会话。",
+                )
         stream_idle_timeout_seconds = _executor_timeout_seconds(payload.get("stream_idle_timeout_seconds"))
         max_total_seconds = _cursor_agent_total_cap_seconds(payload.get("timeout_seconds"))
-        cwd_path = self._resolve_subagent_cwd(cwd_input)
+        cwd_path = self._resolve_subagent_cwd_for_payload(cwd_input, payload)
         if not cwd_path.exists() or not cwd_path.is_dir():
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
 
-        resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
         model = str(payload.get("model") or "auto").strip()
         shell_cmd = _build_cursor_agent_shell_command(
             exe=exe,
@@ -7400,44 +7499,87 @@ class RuntimeService:
 
     @titled_read("cursor")
     def list_cursor_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """列出本执行端上、指定工作目录下已持久化的 Cursor 会话（供「按描述找会话」用）。"""
+        """列出本执行端上的 Cursor 会话：优先扫描原生 ~/.cursor/projects，合并 .flops/cursor_sessions.jsonl。"""
         if not cursor_cli.cursor_cli_available():
             raise RuntimeErrorResponse(503, "Cursor Agent CLI is not available on this executor (`agent` not on PATH)")
         cwd_input = str(payload.get("cwd") or "").strip()
-        limit = int(payload.get("limit") or 20)
-        limit = max(1, min(limit, 100))
-        cwd_path = self._resolve_subagent_cwd(cwd_input)
-        if not cwd_path.exists() or not cwd_path.is_dir():
-            raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
-        path = cwd_path / ".flops" / "cursor_sessions.jsonl"
-        sessions: List[Dict[str, Any]] = []
-        if path.is_file():
+        limit = max(1, min(int(payload.get("limit") or 20), 100))
+        keyword = str(payload.get("keyword") or "").strip()
+        running_only = bool(payload.get("running"))
+        ua = self._parse_ts_to_epoch(payload.get("updated_after"))
+        ub = self._parse_ts_to_epoch(payload.get("updated_before"))
+        abs_cwd: Optional[str] = None
+        if cwd_input:
+            cwd_path = self._resolve_subagent_cwd(cwd_input)
+            if not cwd_path.exists() or not cwd_path.is_dir():
+                raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
+            abs_cwd = str(cwd_path)
+        running_ids = self._running_agent_session_ids("cursor")
+        native_sessions = cursor_cli.cursor_list_native_sessions(
+            abs_cwd,
+            keyword=keyword,
+            updated_after=ua,
+            updated_before=ub,
+            running_ids=running_ids,
+            limit=limit if not running_only else 100,
+        )
+        # Merge Flops index from cwd (or workspace_root) to recover real cwd for Flops-started sessions.
+        flops_root = Path(abs_cwd) if abs_cwd else self._workspace_root()
+        flops_index_path = flops_root / ".flops" / "cursor_sessions.jsonl"
+        flops_by_sid: Dict[str, Dict[str, Any]] = {}
+        if flops_index_path.is_file():
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            sessions.append(json.loads(line))
-                        except (json.JSONDecodeError, TypeError):
-                            continue
+                for line in flops_index_path.read_text(encoding="utf-8", errors="replace").splitlines()[-1000:]:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        entry = json.loads(s)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(entry, dict) and entry.get("session_id"):
+                        flops_by_sid[str(entry["session_id"])] = entry
             except OSError:
                 pass
-        # Resolve authoritative names before keyword filtering and limiting.
-        kind = "cursor" if path.name == "cursor_sessions.jsonl" else "codex"
-        unique = {}
-        for entry in sessions:
-            sid = entry.get("session_id")
-            if sid:
-                entry.update(read_explicit_title(kind, sid))
-                unique[sid] = entry
-        keyword = str(payload.get("keyword") or "").strip().lower()
-        sessions = [entry for entry in unique.values() if not keyword or
-                    keyword in str(entry.get("title") or "").lower() or
-                    keyword in str(entry.get("prompt") or "").lower()]
-        sessions = sessions[-limit:][::-1]
-        return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
+        by_sid: Dict[str, Dict[str, Any]] = {}
+        for item in native_sessions:
+            sid = str(item.get("session_id") or "")
+            if not sid:
+                continue
+            fl = flops_by_sid.get(sid)
+            if fl and not item.get("cwd") and fl.get("cwd"):
+                item["cwd"] = str(fl["cwd"])
+            if fl and not item.get("prompt_preview") and fl.get("prompt_preview"):
+                item["prompt_preview"] = str(fl["prompt_preview"])[:200]
+            by_sid[sid] = item
+        kw_low = keyword.lower()
+        for sid, entry in flops_by_sid.items():
+            if sid in by_sid:
+                continue
+            e = dict(entry)
+            e.update(read_explicit_title("cursor", sid))
+            e["running"] = sid in running_ids
+            e.setdefault("source", "flops")
+            if kw_low and kw_low not in (
+                str(e.get("title") or "") + " " + sid + " " + str(e.get("prompt_preview") or e.get("prompt") or "")
+            ).lower():
+                continue
+            by_sid[sid] = e
+        sessions = list(by_sid.values())
+        for s in sessions:
+            s["cwd_unknown"] = not bool(str(s.get("cwd") or "").strip())
+        if running_only:
+            sessions = [s for s in sessions if s.get("running")]
+        sessions.sort(key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True)
+        has_native_root = cursor_cli.cursor_projects_root().is_dir()
+        return {
+            "ok": True,
+            "agent_type": "cursor",
+            "cwd": cwd_input or ".",
+            "native_discovery": "native" if has_native_root else "flops_only_fallback",
+            "sessions": sessions[:limit],
+            "note": "Cursor 原生转写目录不含可逆 cwd；外部会话标记 cwd_unknown 时直调续接不会静默回退默认工作区。",
+        }
 
     def _coding_launch(self, agent, cwd, *, verify=True):
         from ...executor.coding_agent_proxy import AgentConfigError
@@ -7493,9 +7635,10 @@ class RuntimeService:
     def _run_codex_control(self, payload, task_context=None, stream_sender=None, task_id=None, meta_sender=None):
         from ...executor.codex_sessions import failure
         from ...executor.codex_app_server import ProtocolError
-        prompt = str(payload.get("prompt") or "").strip()
-        if not prompt:
+        prompt_value = payload.get("prompt")
+        if not isinstance(prompt_value, str) or not prompt_value.strip():
             return failure(ProtocolError("invalid_prompt", "prompt is required"))
+        prompt = prompt_value
         executable, _ = codex_cli.resolve_codex_cli()
         if not executable:
             return failure(ProtocolError("codex_not_installed", "Codex is not installed on this executor"))
@@ -7511,7 +7654,12 @@ class RuntimeService:
                     path = codex_cli._codex_rollout_file_for_thread_id(sid)
                     if path:
                         cwd_input = str((codex_cli.codex_session_file_summary(path) or {}).get("cwd") or "")
-            cwd_path = self._resolve_subagent_cwd(cwd_input)
+                if not cwd_input and payload.get("_require_known_cwd"):
+                    return failure(ProtocolError("cwd_unknown", "Codex session working directory is unknown; refusing silent workspace fallback"))
+            try:
+                cwd_path = self._resolve_subagent_cwd_for_payload(cwd_input, payload)
+            except RuntimeErrorResponse as exc:
+                return failure(ProtocolError("shared_cwd_outside_workspace", str(exc)), str(payload.get("message_id") or task_id or ""))
             if not cwd_path.is_dir():
                 return failure(ProtocolError("cwd_not_found", "Codex working directory does not exist"))
             request = {**payload, "prompt": prompt}
@@ -7574,16 +7722,36 @@ class RuntimeService:
             manager = self._claude_controller(exe)
             sid = str(payload.get("resume_session_id") or "").strip()
             cwd_input = str(payload.get("cwd") or "").strip()
+            restrict_ws = bool(payload.get("_shared_dispatch"))
             owner = manager.owners.get(sid) if sid else None
             if owner is not None and not owner.exited.is_set():
-                cwd_path = Path(owner.cwd)  # the live writer's cwd is authoritative
+                cwd_path = Path(owner.cwd).resolve()  # the live writer's cwd is authoritative
             else:
-                cwd_path = self._resolve_subagent_cwd(cwd_input)
+                resolved_real_cwd = None
                 if sid:
                     # claude --resume locates sessions by project directory.
                     real_cwd = claude_cli.claude_find_session_cwd(sid)
                     if real_cwd and Path(real_cwd).is_dir():
-                        cwd_path = Path(real_cwd)
+                        resolved_real_cwd = Path(real_cwd).resolve()
+                if resolved_real_cwd is not None:
+                    cwd_path = resolved_real_cwd
+                elif sid and not cwd_input and bool(payload.get("_require_known_cwd")):
+                    return failure(
+                        ProtocolError(
+                            "cwd_unknown",
+                            "Claude session working directory is unknown; refusing to silently fall back to workspace root",
+                        ),
+                        mid,
+                    )
+                else:
+                    try:
+                        cwd_path = self._resolve_subagent_cwd_for_payload(cwd_input, payload)
+                    except RuntimeErrorResponse as exc:
+                        return failure(ProtocolError("shared_cwd_outside_workspace", str(exc)), mid)
+            if restrict_ws:
+                ws_root = self._workspace_root().resolve()
+                if cwd_path != ws_root and ws_root not in cwd_path.parents:
+                    return failure(ProtocolError("shared_cwd_outside_workspace", "Shared dispatch working directory is outside workspace root"), mid)
             if not cwd_path.is_dir():
                 return failure(ProtocolError("cwd_not_found", "Claude working directory does not exist"), mid)
             context = dict(task_context or {})
@@ -7682,9 +7850,20 @@ class RuntimeService:
         try:
             sid = str(payload.get("resume_session_id") or "")
             cwd_input = str(payload.get("cwd") or "")
-            if sid and not cwd_input and self._agy_sessions and sid in self._agy_sessions.owners:
-                cwd_input = self._agy_sessions.owners[sid].cwd
-            cwd = self._resolve_subagent_cwd(cwd_input)
+            if sid and not cwd_input:
+                cwd_input = self._lookup_agy_persisted_cwd(sid)
+                if not cwd_input and payload.get("_require_known_cwd"):
+                    return failure(
+                        ProtocolError(
+                            "cwd_unknown",
+                            "该 AGY 外部会话未记录原始工作目录（cwd_unknown），为避免在错误仓库执行，已拒绝静默回退默认工作区；请使用 @new 新建会话。",
+                        ),
+                        str(payload.get("message_id") or task_id or ""),
+                    )
+            try:
+                cwd = self._resolve_subagent_cwd_for_payload(cwd_input, payload)
+            except RuntimeErrorResponse as exc:
+                return failure(ProtocolError("shared_cwd_outside_workspace", str(exc)), str(payload.get("message_id") or task_id or ""))
             if not cwd.is_dir(): return failure(ProtocolError("cwd_not_found", "Antigravity working directory does not exist"))
             context = dict(task_context or {}); context["conversation_id"] = payload.get("_conversation_id") or context.get("conversation_id", "")
             session = self.store.load(); context.setdefault("user_id", session.user_id if session else "")
@@ -7716,10 +7895,18 @@ class RuntimeService:
             raise RuntimeErrorResponse(400, "prompt is required for local_agy_agent")
         # Validation may trim, but the launched prompt must retain every byte.
         prompt = prompt_value
-        cwd_input = str(payload.get("cwd") or "").strip(); cwd_path = self._resolve_subagent_cwd(cwd_input)
+        sid = str(payload.get("resume_session_id") or "").strip() or None
+        cwd_input = str(payload.get("cwd") or "").strip()
+        if sid and not cwd_input:
+            cwd_input = self._lookup_agy_persisted_cwd(sid)
+            if not cwd_input and payload.get("_require_known_cwd"):
+                raise RuntimeErrorResponse(
+                    400,
+                    "该 AGY 外部会话未记录原始工作目录（cwd_unknown），为避免在错误仓库执行，已拒绝静默回退默认工作区；请使用 @new 新建会话。",
+                )
+        cwd_path = self._resolve_subagent_cwd_for_payload(cwd_input, payload)
         if not cwd_path.is_dir():
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
-        sid = str(payload.get("resume_session_id") or "").strip() or None
         cmd = _build_agy_agent_shell_command(exe=exe, model=str(payload.get("model") or "").strip(), resume_session_id=sid, prompt=prompt)
         policy, cmd = self._coding_command("agy", str(cwd_path), cmd)
         env = dict(os.environ) if policy else _agy_agent_env(payload, self._ensure_member_proxy)
@@ -7941,17 +8128,27 @@ class RuntimeService:
                 503,
                 "Codex CLI is not available on this executor (`codex` not on PATH; install via official CLI)",
             )
-        prompt = str(payload.get("prompt") or "").strip()
-        if not prompt:
+        prompt_value = payload.get("prompt")
+        if not isinstance(prompt_value, str) or not prompt_value.strip():
             raise RuntimeErrorResponse(400, "prompt is required for local_codex_agent")
+        prompt = prompt_value
         cwd_input = str(payload.get("cwd") or "").strip()
+        resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
+        if resume_session_id and not cwd_input:
+            rollout_path = codex_cli._codex_rollout_file_for_thread_id(resume_session_id)
+            if rollout_path:
+                cwd_input = str((codex_cli.codex_session_file_summary(rollout_path) or {}).get("cwd") or "")
+            if not cwd_input and payload.get("_require_known_cwd"):
+                raise RuntimeErrorResponse(
+                    400,
+                    "该 Codex 会话未记录原始工作目录（cwd_unknown），为避免在错误仓库执行，已拒绝静默回退默认工作区。",
+                )
         stream_idle_timeout_seconds = _executor_timeout_seconds(payload.get("stream_idle_timeout_seconds"))
         max_total_seconds = _cursor_agent_total_cap_seconds(payload.get("timeout_seconds"))
-        cwd_path = self._resolve_subagent_cwd(cwd_input)
+        cwd_path = self._resolve_subagent_cwd_for_payload(cwd_input, payload)
         if not cwd_path.exists() or not cwd_path.is_dir():
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
 
-        resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
         model = str(payload.get("model") or "").strip()
         policy = self._coding_policy("codex", str(cwd_path))
         options = policy.codex_options if policy else ()
@@ -8216,44 +8413,74 @@ class RuntimeService:
 
     @titled_read("codex")
     def list_codex_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """列出本执行端上、指定工作目录下已持久化的 Codex 会话（供「按描述找会话」用）。"""
+        """列出本执行端上的 Codex 原生会话（~/.codex/sessions 权威源），合并 .flops/codex_sessions.jsonl。"""
         if not codex_cli.codex_cli_available():
             raise RuntimeErrorResponse(503, "Codex CLI is not available on this executor (`codex` not on PATH)")
         cwd_input = str(payload.get("cwd") or "").strip()
-        limit = int(payload.get("limit") or 20)
-        limit = max(1, min(limit, 100))
-        cwd_path = self._resolve_subagent_cwd(cwd_input)
-        if not cwd_path.exists() or not cwd_path.is_dir():
-            raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
-        path = cwd_path / ".flops" / "codex_sessions.jsonl"
-        sessions: List[Dict[str, Any]] = []
-        if path.is_file():
+        limit = max(1, min(int(payload.get("limit") or 20), 100))
+        keyword = str(payload.get("keyword") or "").strip()
+        running_only = bool(payload.get("running"))
+        ua = self._parse_ts_to_epoch(payload.get("updated_after"))
+        ub = self._parse_ts_to_epoch(payload.get("updated_before"))
+        abs_cwd: Optional[str] = None
+        if cwd_input:
+            cwd_path = self._resolve_subagent_cwd(cwd_input)
+            if not cwd_path.exists() or not cwd_path.is_dir():
+                raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
+            abs_cwd = str(cwd_path)
+        running_ids = self._running_agent_session_ids("codex")
+        native_sessions = codex_cli.codex_list_native_sessions(
+            abs_cwd,
+            keyword=keyword,
+            updated_after=ua,
+            updated_before=ub,
+            running_ids=running_ids,
+            limit=limit if not running_only else 100,
+        )
+        by_sid: Dict[str, Dict[str, Any]] = {}
+        for item in native_sessions:
+            sid = str(item.get("session_id") or "")
+            if sid:
+                by_sid[sid] = item
+        # Fallback / supplement with Flops local index when native rollout dir is empty or absent.
+        flops_root = Path(abs_cwd) if abs_cwd else self._workspace_root()
+        flops_path = flops_root / ".flops" / "codex_sessions.jsonl"
+        kw_low = keyword.lower()
+        if flops_path.is_file():
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            sessions.append(json.loads(line))
-                        except (json.JSONDecodeError, TypeError):
-                            continue
+                for line in flops_path.read_text(encoding="utf-8", errors="replace").splitlines()[-1000:]:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        entry = json.loads(s)
+                    except (ValueError, TypeError):
+                        continue
+                    sid = str(entry.get("session_id") or "") if isinstance(entry, dict) else ""
+                    if not sid or sid in by_sid:
+                        continue
+                    entry.update(read_explicit_title("codex", sid))
+                    entry["running"] = sid in running_ids
+                    entry.setdefault("source", "flops")
+                    if kw_low and kw_low not in (
+                        str(entry.get("title") or "") + " " + sid + " " + str(entry.get("prompt_preview") or entry.get("prompt") or "")
+                    ).lower():
+                        continue
+                    by_sid[sid] = entry
             except OSError:
                 pass
-        # Resolve authoritative names before keyword filtering and limiting.
-        kind = "cursor" if path.name == "cursor_sessions.jsonl" else "codex"
-        unique = {}
-        for entry in sessions:
-            sid = entry.get("session_id")
-            if sid:
-                entry.update(read_explicit_title(kind, sid))
-                unique[sid] = entry
-        keyword = str(payload.get("keyword") or "").strip().lower()
-        sessions = [entry for entry in unique.values() if not keyword or
-                    keyword in str(entry.get("title") or "").lower() or
-                    keyword in str(entry.get("prompt") or "").lower()]
-        sessions = sessions[-limit:][::-1]
-        return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
+        sessions = list(by_sid.values())
+        if running_only:
+            sessions = [s for s in sessions if s.get("running")]
+        sessions.sort(key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True)
+        has_native_root = codex_cli.codex_sessions_root().is_dir()
+        return {
+            "ok": True,
+            "agent_type": "codex",
+            "cwd": cwd_input or ".",
+            "native_discovery": "native" if has_native_root else "flops_only_fallback",
+            "sessions": sessions[:limit],
+        }
 
     @titled_run("claude")
     def run_claude_agent(
@@ -8281,25 +8508,38 @@ class RuntimeService:
                 503,
                 "Claude Code CLI is not available on this executor (`claude` not on PATH)",
             )
-        prompt = str(payload.get("prompt") or "").strip()
-        if not prompt:
+        prompt_value = payload.get("prompt")
+        if not isinstance(prompt_value, str) or not prompt_value.strip():
             raise RuntimeErrorResponse(400, "prompt is required for local_claude_agent")
+        prompt = prompt_value
         cwd_input = str(payload.get("cwd") or "").strip()
         stream_idle_timeout_seconds = _executor_timeout_seconds(payload.get("stream_idle_timeout_seconds"))
         max_total_seconds = _cursor_agent_total_cap_seconds(payload.get("timeout_seconds"))
-        cwd_path = self._resolve_subagent_cwd(cwd_input)
-        if not cwd_path.exists() or not cwd_path.is_dir():
-            raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
-
         resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
+        resolved_claude_cwd = None
         if resume_session_id:
             # claude --resume 按 cwd 定位会话：自动改到该 session 真正所在的 cwd，
             # 避免调用方漏传/传错 cwd 导致 "No conversation found"（续接必须在原 cwd 下跑）。
             real_cwd = claude_cli.claude_find_session_cwd(resume_session_id)
             if real_cwd:
-                rp = Path(real_cwd)
+                rp = Path(real_cwd).resolve()
                 if rp.is_dir():
-                    cwd_path = rp
+                    if bool(payload.get("_shared_dispatch")):
+                        ws_root = self._workspace_root().resolve()
+                        if rp != ws_root and ws_root not in rp.parents:
+                            raise RuntimeErrorResponse(403, "Shared dispatch working directory is outside workspace root")
+                    resolved_claude_cwd = rp
+        if resolved_claude_cwd is not None:
+            cwd_path = resolved_claude_cwd
+        elif resume_session_id and not cwd_input and bool(payload.get("_require_known_cwd")):
+            raise RuntimeErrorResponse(
+                400,
+                "cwd_unknown: Claude session working directory is unknown; refusing to silently fall back to workspace root",
+            )
+        else:
+            cwd_path = self._resolve_subagent_cwd_for_payload(cwd_input, payload)
+        if not cwd_path.exists() or not cwd_path.is_dir():
+            raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
         model = str(payload.get("model") or "").strip()
         shell_cmd = _build_claude_agent_shell_command(
             exe=exe,
@@ -8663,24 +8903,103 @@ class RuntimeService:
 
     @titled_read("agy")
     def list_agy_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """List Flops-started agy conversations; upstream exposes no transcript index."""
+        """List AGY native brain transcripts merged with live ACP owners and Flops-started records."""
         cwd_input = str(payload.get("cwd") or "").strip()
-        root = self._resolve_subagent_cwd(cwd_input)
-        path = root / ".flops" / "agy_sessions.jsonl"
-        rows: Dict[str, Dict[str, Any]] = {}
-        if path.exists():
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-1000:]:
+        limit = max(1, min(int(payload.get("limit") or 20), 100))
+        keyword = str(payload.get("keyword") or "").strip()
+        running_only = bool(payload.get("running"))
+        ua = self._parse_ts_to_epoch(payload.get("updated_after"))
+        ub = self._parse_ts_to_epoch(payload.get("updated_before"))
+        abs_cwd: Optional[str] = None
+        if cwd_input:
+            cwd_path = self._resolve_subagent_cwd(cwd_input)
+            if not cwd_path.exists() or not cwd_path.is_dir():
+                raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
+            abs_cwd = str(cwd_path)
+        running_ids = self._running_agent_session_ids("agy")
+        native_sessions = agy_cli.agy_list_native_sessions(
+            keyword=keyword,
+            updated_after=ua,
+            updated_before=ub,
+            running_ids=running_ids,
+            limit=limit if not running_only else 100,
+        )
+        # Merge known real cwd/model from live ACP owners and .flops/agy_sessions.jsonl.
+        live_owners = getattr(self._agy_sessions, "owners", None) or {}
+        flops_root = Path(abs_cwd) if abs_cwd else self._workspace_root()
+        flops_path = flops_root / ".flops" / "agy_sessions.jsonl"
+        flops_by_sid: Dict[str, Dict[str, Any]] = {}
+        if flops_path.is_file():
+            try:
+                for line in flops_path.read_text(encoding="utf-8", errors="replace").splitlines()[-1000:]:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        row = json.loads(s)
+                    except (ValueError, TypeError):
+                        continue
+                    sid = str(row.get("session_id") or "") if isinstance(row, dict) else ""
+                    if sid:
+                        flops_by_sid[sid] = row
+            except OSError:
+                pass
+        by_sid: Dict[str, Dict[str, Any]] = {}
+        # Also consult persisted ACP ledger for Flops-started AGY sessions (survives Core restarts).
+        agy_ledger = getattr(self._agy_sessions, "ledger", None)
+        if agy_ledger is None:
+            try:
+                recovered = self._agy_controller("", recover_only=True)
+                agy_ledger = getattr(recovered, "ledger", None) if recovered is not None else None
+            except Exception:
+                agy_ledger = None
+        for item in native_sessions:
+            sid = str(item.get("session_id") or "")
+            if not sid:
+                continue
+            owner = live_owners.get(sid)
+            if owner is not None and getattr(owner, "cwd", ""):
+                item["cwd"] = str(owner.cwd)
+            elif agy_ledger is not None:
                 try:
-                    row = json.loads(line); sid = str(row.get("session_id") or "")
-                    if sid: rows[sid] = row
-                except ValueError: pass
-        running = self._running_agent_session_ids("agy")
-        keyword = str(payload.get("keyword") or "").lower()
-        out = [{**row, "running": sid in running} for sid, row in rows.items()
-               if not keyword or keyword in str(row.get("prompt_preview") or "").lower()]
-        out.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
-        return {"ok": True, "agent_type": "agy", "cwd": cwd_input or ".", "sessions": out[:max(1, min(int(payload.get("limit") or 20), 100))],
-                "note": "agy has no documented local transcript reader; this lists Flops-started session IDs only."}
+                    lrow = agy_ledger.get("session:" + sid)
+                    if isinstance(lrow, dict) and lrow.get("cwd"):
+                        item["cwd"] = str(lrow["cwd"])
+                except Exception:
+                    pass
+            if not item.get("cwd") and sid in flops_by_sid and flops_by_sid[sid].get("cwd"):
+                item["cwd"] = str(flops_by_sid[sid]["cwd"])
+            if abs_cwd and item.get("cwd") and item["cwd"] != abs_cwd:
+                continue
+            by_sid[sid] = item
+        kw_low = keyword.lower()
+        for sid, row in flops_by_sid.items():
+            if sid in by_sid:
+                continue
+            e = dict(row)
+            e.update(read_explicit_title("agy", sid))
+            e["running"] = sid in running_ids
+            e.setdefault("source", "flops")
+            if kw_low and kw_low not in (
+                str(e.get("title") or "") + " " + sid + " " + str(e.get("prompt_preview") or "")
+            ).lower():
+                continue
+            by_sid[sid] = e
+        out = list(by_sid.values())
+        for r in out:
+            r["cwd_unknown"] = not bool(str(r.get("cwd") or "").strip())
+        if running_only:
+            out = [r for r in out if r.get("running")]
+        out.sort(key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""), reverse=True)
+        has_brain = agy_cli.agy_brain_root().is_dir()
+        return {
+            "ok": True,
+            "agent_type": "agy",
+            "cwd": cwd_input or ".",
+            "native_discovery": "native_transcript" if has_brain else "flops_only_fallback",
+            "sessions": out[:limit],
+            "note": "AGY 原生 transcript.jsonl 不记录标题与工作目录；外部会话标记 cwd_unknown 时直调续接不会静默回退默认工作区。",
+        }
 
     @titled_read("agy")
     def get_agy_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -8817,7 +9136,7 @@ class RuntimeService:
         )
         if running_only:
             sessions = [s for s in sessions if s.get("running")][:limit]
-        return {"ok": True, "cwd": cwd_input or ".", "agent_type": "claude", "sessions": sessions}
+        return {"ok": True, "cwd": cwd_input or ".", "agent_type": "claude", "native_discovery": "native", "sessions": sessions}
 
     @titled_read("claude")
     def get_claude_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -9572,11 +9891,16 @@ class RuntimeService:
             )
             return session, conversation_id, RuntimeService._open_agent_run_events(self, session, conversation_id, event_iter)
 
+        direct_subagent = payload.get("direct_subagent") if isinstance(payload, dict) else None
+        if not isinstance(direct_subagent, dict):
+            direct_subagent = None
+
         if (
             not regenerate
             and not continue_agent
             and not outbound_message_is_nonempty(message)
             and not flops_refs
+            and direct_subagent is None
         ):
             raise RuntimeErrorResponse(400, "message is required")
         if regenerate and not conversation_id:
@@ -9612,8 +9936,11 @@ class RuntimeService:
             # local InputOutbox before server-side authorization succeeds.
             if protected_adoption is None:
                 durable_outbox = InputOutbox()
+                _outbox_meta: Dict[str, Any] = {"flops_refs": flops_refs or []}
+                if direct_subagent is not None:
+                    _outbox_meta["direct_subagent"] = direct_subagent
                 durable_outbox.put(durable_scope, durable_id,
-                    {"content": message, "metadata": {"flops_refs": flops_refs or []},
+                    {"content": message, "metadata": _outbox_meta,
                      "thinking_strength": thinking_strength, "direct_input": True},
                     RuntimeService._input_storage_key(self, session, conversation_id))
             protocol = self.client_remote.get_send_queue(base_url=session.server_base_url,
@@ -9648,6 +9975,7 @@ class RuntimeService:
             thinking_strength=thinking_strength,
             k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
             k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
+            **({"direct_subagent": direct_subagent} if direct_subagent is not None else {}),
             **({"protected_recommendation_adoption": protected_adoption} if protected_adoption is not None else {}),
         )
         if durable_outbox is not None:
@@ -10545,6 +10873,28 @@ class RuntimeService:
             access_token=session.access_token,
         )
         return _mark_shared_device_names(payload)
+
+    def proxy_local_executor_coding_sessions(
+        self,
+        device_id: str,
+        agent_type: str,
+        *,
+        cwd: str = "",
+        query: str = "",
+        limit: int = 30,
+        conversation_id: str = "",
+    ) -> Any:
+        session = self._load_session_or_raise()
+        return self.client_remote.local_executor_coding_sessions(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=device_id,
+            agent_type=agent_type,
+            cwd=cwd,
+            query=query,
+            limit=limit,
+            conversation_id=conversation_id,
+        )
 
     def proxy_local_executor_shares(self, device_id: str) -> Any:
         session = self._load_session_or_raise()

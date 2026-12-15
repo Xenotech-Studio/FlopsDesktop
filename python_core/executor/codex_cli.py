@@ -748,6 +748,22 @@ def codex_session_file_summary(path: Path) -> Optional[Dict[str, Any]]:
                     if payload.get("role") == "user" and not first_prompt:
                         first_prompt = txt
                     last_text = txt
+        elif t == "event_msg":
+            payload = o.get("payload")
+            if isinstance(payload, dict):
+                et = payload.get("type")
+                if et == "user_message":
+                    txt = str(payload.get("message") or "").strip()
+                    if txt:
+                        msg_count += 1
+                        if not first_prompt:
+                            first_prompt = txt
+                        last_text = txt
+                elif et == "agent_message":
+                    txt = str(payload.get("message") or "").strip()
+                    if txt:
+                        msg_count += 1
+                        last_text = txt
     if not session_id:
         m = re.search(
             r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
@@ -802,9 +818,16 @@ def codex_list_native_sessions(
                 continue
             if updated_before and s["_mtime"] > updated_before:
                 continue
-            if kw and kw not in (s.get("_raw") or "").lower():
+            from .session_metadata import read_session_metadata
+            meta = read_session_metadata("codex", s["session_id"])
+            if meta.get("title"):
+                s["title"] = meta["title"]
+                if meta.get("title_source"):
+                    s["title_source"] = meta["title_source"]
+            if kw and kw not in (str(s.get("title") or "") + " " + (s.get("_raw") or "")).lower():
                 continue
             s["running"] = s["session_id"] in running_ids
+            s["source"] = "native"
             s.pop("_raw", None)
             out.append(s)
     out.sort(key=lambda x: x.get("_mtime") or 0.0, reverse=True)

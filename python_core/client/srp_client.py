@@ -493,6 +493,26 @@ def decrypt_message_local(msg: Dict[str, Any], k_conv: bytes | None) -> Dict[str
                 meta.get("flops_refs_decryption_error") or "missing_key"
             ) if k_conv is None else "decrypt_failed"
         out["metadata"] = refs_meta
+    cur_meta = out.get("metadata")
+    if isinstance(cur_meta, dict) and "direct_subagent_ciphertext" in cur_meta:
+        ds_meta = dict(cur_meta)
+        ds_meta.pop("direct_subagent", None)
+        try:
+            if k_conv is None:
+                raise ValueError("missing K_conv")
+            ds_obj = json.loads(_aes_gcm_decrypt(
+                base64.b64decode(cur_meta["direct_subagent_ciphertext"], validate=True), k_conv,
+            ).decode("utf-8"))
+            if not isinstance(ds_obj, dict):
+                raise ValueError("direct_subagent must be a JSON object")
+            ds_meta["direct_subagent"] = ds_obj
+            ds_meta.pop("direct_subagent_ciphertext")
+            ds_meta.pop("direct_subagent_decryption_error", None)
+        except Exception:
+            ds_meta["direct_subagent_decryption_error"] = (
+                cur_meta.get("direct_subagent_decryption_error") or "missing_key"
+            ) if k_conv is None else "decrypt_failed"
+        out["metadata"] = ds_meta
     if k_conv is None:
         return out
     for plain_key, ct_key in _ENCRYPTED_MSG_FIELDS:

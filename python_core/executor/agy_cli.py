@@ -684,3 +684,104 @@ def persist_agy_session(
     if norm_model:
         record["model"] = norm_model
     path.open("a", encoding="utf-8").write(json.dumps(record) + "\n")
+
+
+def agy_brain_root(home: Optional[Path] = None) -> Path:
+    base = home or Path.home()
+    env_dir = os.environ.get("AGY_CONFIG_DIR") if home is None else None
+    root = Path(env_dir).expanduser() if env_dir else (base / ".gemini" / "antigravity-cli")
+    return root / "brain"
+
+
+def agy_list_native_sessions(
+    *,
+    keyword: str = "",
+    updated_after: float = 0.0,
+    updated_before: float = 0.0,
+    running_ids: Optional[set] = None,
+    limit: int = 20,
+    home: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """List AGY native sessions from ``$AGY_CONFIG_DIR/brain/<sid>/.system_generated/logs/transcript.jsonl``.
+
+    Honest metadata only: AGY's native transcript.jsonl does not store a title or cwd field,
+    so ``title`` comes strictly from ``flops.explicit_title`` (otherwise omitted) and ``cwd`` is
+    left empty for caller merging from live ACP owners / ``.flops/agy_sessions.jsonl``.
+    """
+    running_ids = running_ids or set()
+    kw = (keyword or "").strip().lower()
+    brain = agy_brain_root(home=home)
+    out: List[Dict[str, Any]] = []
+    if not brain.is_dir():
+        return out
+    from .session_metadata import read_explicit_title
+    try:
+        entries = list(brain.iterdir())
+    except OSError:
+        entries = []
+    for sub in entries:
+        if not sub.is_dir():
+            continue
+        sid = sub.name
+        if not _SESSION_ID_RE.fullmatch(sid):
+            continue
+        tpath = sub / ".system_generated" / "logs" / "transcript.jsonl"
+        if not tpath.is_file():
+            continue
+        try:
+            mtime = tpath.stat().st_mtime
+        except OSError:
+            continue
+        if updated_after and mtime < updated_after:
+            continue
+        if updated_before and mtime > updated_before:
+            continue
+        first_prompt = ""
+        model: Optional[str] = None
+        try:
+            raw = tpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            st = str(obj.get("type") or "").strip().upper()
+            if st == "USER_INPUT" and not first_prompt:
+                c = obj.get("content")
+                if isinstance(c, str) and c.strip():
+                    first_prompt = c.strip()[:200]
+            elif st == "PLANNER_RESPONSE":
+                m = _normalize_agy_model(obj.get("model"))
+                if m:
+                    model = m
+        explicit = read_explicit_title("agy", sid, home=home)
+        title_str = str(explicit.get("title") or "").strip() if explicit else ""
+        if kw and kw not in (title_str + " " + sid + " " + first_prompt).lower():
+            continue
+        item: Dict[str, Any] = {
+            "session_id": sid,
+            "cwd": "",
+            "prompt_preview": first_prompt,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
+            "running": sid in running_ids,
+            "source": "native",
+            "_mtime": mtime,
+        }
+        if model:
+            item["model"] = model
+        if title_str:
+            item["title"] = title_str
+            if explicit.get("title_source"):
+                item["title_source"] = explicit["title_source"]
+        out.append(item)
+    out.sort(key=lambda x: x.get("_mtime") or 0.0, reverse=True)
+    for s in out:
+        s.pop("_mtime", None)
+    return out[: max(1, min(int(limit or 20), 100))]

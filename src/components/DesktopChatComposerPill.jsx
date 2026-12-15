@@ -63,6 +63,8 @@ function DesktopChatComposerPill({
   className,
   pendingAttachments = [],
   conversationId,
+  directSubagent = null,
+  onSlashSkillMatchChange = null,
 }) {
   const formRef = useRef(null);
   const internalComposerRef = useRef(null);
@@ -119,7 +121,7 @@ function DesktopChatComposerPill({
   // 输入首行 `/xxx` 触发下拉，懒加载 /api/global-skills（native + 用户全局），键盘/鼠标选中后
   // 经 composer.insertSkillPillFromSlash 插入 skill-pill（发送时序列化为 `/slug\n`）。
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
-  useEscClaim(slashMenuOpen);
+  useEscClaim(slashMenuOpen || Boolean(directSubagent?.menuOpen));
   const slashDismissedQueryRef = useRef(null);
   const slashQueryRef = useRef(slashQuery);
   slashQueryRef.current = slashQuery;
@@ -185,6 +187,11 @@ function DesktopChatComposerPill({
   const slashMenuFilteredRef = useRef(slashMenuFiltered);
   slashMenuFilteredRef.current = slashMenuFiltered;
 
+  const hasMatchingSlashSkills = Boolean(slashMenuOpen && slashMenuFiltered.length > 0);
+  useEffect(() => {
+    onSlashSkillMatchChange?.(hasMatchingSlashSkills);
+  }, [hasMatchingSlashSkills, onSlashSkillMatchChange]);
+
   const handleSlashSelect = useCallback(
     (skill) => {
       const slug = String(skill?.slug || "").trim();
@@ -209,7 +216,11 @@ function DesktopChatComposerPill({
   // 平台穿插键不在选中分支内 → 让 send_queue 穿插路径继续走宿主 handler，两者不冲突。
   const handleComposerKeyDownWithSlash = useCallback(
     (e) => {
-      if (slashMenuOpen) {
+      if (directSubagent?.handleKeyDown?.(e)) {
+        if (e.key === "Escape") e.nativeEvent?.stopPropagation?.();
+        return;
+      }
+      if (slashMenuOpen && !directSubagent?.menuOpen && !directSubagent?.hasSelection) {
         if (e.key === "ArrowDown") {
           e.preventDefault();
           setSlashMenuActiveIdx((i) => {
@@ -264,7 +275,7 @@ function DesktopChatComposerPill({
         armEscGlobalTabNavigation();
       }
     },
-    [slashMenuOpen, slashMenuActiveIdx, handleSlashSelect, scrollSlashMenuItemIntoView, onComposerKeyDown],
+    [directSubagent, slashMenuOpen, slashMenuActiveIdx, handleSlashSelect, scrollSlashMenuItemIntoView, onComposerKeyDown],
   );
 
   // -------------------- 跨设备语音输入（手机麦克风）：全局单例 --------------------
@@ -315,17 +326,18 @@ function DesktopChatComposerPill({
     // 下面 requestSubmit 读 composer 时才带得上（store 内是同步的 Slate 写入，无需等 React 刷新）。
     if (dictationState === "recording") stopLocalDictation(false);
     if (loading) {
-      if (isEmpty) return;
+      if (isEmpty && !directSubagent?.hasSelection) return;
       formRef.current?.requestSubmit();
       return;
     }
-    if (!canSend) return;
+    if (!canSend && !directSubagent?.hasSelection) return;
     formRef.current?.requestSubmit();
   }, [
     disabled,
     loading,
     canSend,
     isEmpty,
+    directSubagent?.hasSelection,
     dictationState,
     dictationLocked,
     stopLocalDictation,
@@ -333,6 +345,8 @@ function DesktopChatComposerPill({
     composerRef,
   ]);
 
+  // Keep Stop button accessible whenever the user hasn't typed a prompt yet,
+  // even if they started selecting a direct-subagent prefix while AI is streaming.
   const isStopMode = Boolean(loading && showStopButton && isEmpty);
 
   // mic 按钮点击：手机语音进行中 → 委托 store 的远程分支（断开/取消邀请，与 chip 按钮等价）；
@@ -675,7 +689,7 @@ function DesktopChatComposerPill({
             plainTextOnly={plainTextOnly}
           />
         </div>
-        {slashMenuOpen ? (
+        {slashMenuOpen && !directSubagent?.menuOpen && !directSubagent?.hasSelection ? (
           <div className="slash-skill-menu" role="listbox" aria-label="选择技能" ref={slashMenuRef}>
             {slashMenuLoading && slashMenuSkills.length === 0 ? (
               <div className="slash-skill-menu__loading">加载中…</div>
@@ -946,7 +960,7 @@ function DesktopChatComposerPill({
         <button
           type="button"
           onClick={isStopMode ? onStop : handleComposerSend}
-          disabled={disabled || (!isStopMode && (hasPendingRefs || (loading ? isEmpty : !canSend)))}
+          disabled={disabled || (!isStopMode && (hasPendingRefs || (loading ? (isEmpty && !directSubagent?.hasSelection) : (!canSend && !directSubagent?.hasSelection))))}
           className={`send-button${isStopMode ? " is-stop" : ""}`}
           aria-label={isStopMode ? "Stop" : "Send"}
         >

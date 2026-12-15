@@ -633,6 +633,7 @@ class ClaudeSessions:
             device_id=str(context.get("device_id") or ""), description="claude 子 agent：" + sub["prompt"][:60],
             k_conv_blob=str(payload.get("_k_conv_blob") or ""), k_agent_blob=str(payload.get("_k_agent_blob") or ""),
             extra={**extra, "subagent_kind": "claude", "subagent_track": sub["track"],
+                   **({"subagent_wake_on_done": False} if payload.get("_subagent_wake_on_done") is False else {}),
                    "requested_model": sub.get("requested_model"), "agent_cwd": cwd,
                    "prompt_preview": sub["prompt"][:120]})
 

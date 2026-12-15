@@ -556,6 +556,8 @@ class ExecutorRemote:
                             stale = bool(query_key and git_latest.get(query_key) != tid)
                         if stale:
                             args = {**args, "_git_superseded": True}
+                        if not owner_dispatched:
+                            args = {**args, "_shared_dispatch": True}
                         with bind_origin_device_id(origin_device_id):
                             scope = dispatch_scope.set((base_url.rstrip("/"), user_id) if owner_dispatched else None)
                             try:

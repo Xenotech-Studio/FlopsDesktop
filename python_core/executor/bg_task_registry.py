@@ -67,6 +67,7 @@ _LIST_SUMMARY_FIELDS = frozenset({
     "stall_reason",
     "subagent_kind",
     "subagent_track",
+    "subagent_wake_on_done",
     "session_id",
     "agent_cwd",
     "prompt_preview",
@@ -650,6 +651,7 @@ class BgTaskRegistry:
         for k in (
             "subagent_kind",
             "subagent_track",
+            "subagent_wake_on_done",
             "requested_model",
             "session_id",
             "agent_cwd",
@@ -1047,7 +1049,11 @@ class BgTaskRegistry:
             user_id=str(context.get("user_id") or ""), device_id=str(context.get("device_id") or ""),
             conversation_id=str(context.get("conversation_id") or ""),
             k_conv_blob=str(payload.get("_k_conv_blob") or ""), k_agent_blob=str(payload.get("_k_agent_blob") or ""),
-            extra={"subagent_kind": agent, "subagent_track": payload.get("_subagent_track") or "none"},
+            extra={
+                "subagent_kind": agent,
+                "subagent_track": payload.get("_subagent_track") or "none",
+                **({"subagent_wake_on_done": False} if payload.get("_subagent_wake_on_done") is False else {}),
+            },
         )
         if registered:
             self.complete_managed(task_id, result, result["exit_code"])

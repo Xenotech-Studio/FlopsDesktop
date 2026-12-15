@@ -529,6 +529,7 @@ class ClientRemote:
         k_agent_bytes: Optional[bytes] = None,
         flops_refs: Optional[Any] = None,
         flops_ref_keys: Optional[Dict[str, bytes]] = None,
+        direct_subagent: Optional[Dict[str, Any]] = None,
         k_conv_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """P2 待发队列入队（agent 在跑时用户发的消息）。加密对话：用 transport.pub 包 K_conv
@@ -544,6 +545,8 @@ class ClientRemote:
             body["drain_only"] = True
         if flops_refs is not None and isinstance(flops_refs, list) and len(flops_refs) > 0:
             body["flops_refs"] = flops_refs
+        if isinstance(direct_subagent, dict) and direct_subagent:
+            body["direct_subagent"] = direct_subagent
         if flops_ref_keys and k_conv_bytes is None:
             raise RuntimeErrorResponse(400, "加密对话只能引用到加密对话，请新建或切换到加密对话")
         if k_conv_bytes is not None:
@@ -902,6 +905,7 @@ class ClientRemote:
         thinking_strength: Any = None,
         k_conv_bytes: Optional[bytes] = None,
         k_agent_bytes: Optional[bytes] = None,
+        direct_subagent: Optional[Dict[str, Any]] = None,
         protected_recommendation_adoption: Optional[Dict[str, Any]] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         """Stream chat events via server chat_v2 (aligned with FlopsWeb).
@@ -945,6 +949,8 @@ class ClientRemote:
             body["message"] = message
             if client_msg_id:
                 body["client_msg_id"] = client_msg_id
+            if isinstance(direct_subagent, dict) and direct_subagent:
+                body["direct_subagent"] = direct_subagent
             if isinstance(protected_recommendation_adoption, dict) and protected_recommendation_adoption:
                 body["protected_recommendation_adoption"] = protected_recommendation_adoption
         if (
@@ -1510,6 +1516,33 @@ class ClientRemote:
             method="GET",
             base_url=base_url,
             path="/api/local_executor/devices",
+            token=access_token,
+        )
+
+    def local_executor_coding_sessions(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        agent_type: str,
+        cwd: str = "",
+        query: str = "",
+        limit: int = 30,
+        conversation_id: str = "",
+    ) -> Any:
+        params: Dict[str, Any] = {"agent_type": agent_type, "limit": max(1, min(int(limit or 30), 50))}
+        if cwd:
+            params["cwd"] = cwd
+        if query:
+            params["query"] = query
+        if conversation_id:
+            params["conversation_id"] = conversation_id
+        qs = urllib.parse.urlencode(params)
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/local_executor/{urllib.parse.quote(device_id, safe='')}/coding_sessions?{qs}",
             token=access_token,
         )
 

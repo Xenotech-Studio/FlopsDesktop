@@ -286,6 +286,33 @@ def build_handler(
                 if path == "/core/local_executor/devices":
                     _json_response(self, 200, service.proxy_local_executor_devices())
                     return
+                if path.startswith("/core/local_executor/") and path.endswith("/coding_sessions"):
+                    rest = path.split("/core/local_executor/", 1)[-1]
+                    parts = [p for p in rest.split("/") if p]
+                    if len(parts) == 2 and parts[1] == "coding_sessions":
+                        device_id = urllib.parse.unquote(parts[0]).strip()
+                        qs = urllib.parse.parse_qs(parsed_url.query or "")
+                        agent_type = (qs.get("agent_type") or [""])[0].strip()
+                        if not device_id or not agent_type:
+                            _json_response(self, 400, {"ok": False, "error": "device_id and agent_type are required"})
+                            return
+                        try:
+                            limit_val = int((qs.get("limit") or ["30"])[0])
+                        except ValueError:
+                            limit_val = 30
+                        _json_response(
+                            self,
+                            200,
+                            service.proxy_local_executor_coding_sessions(
+                                device_id,
+                                agent_type,
+                                cwd=(qs.get("cwd") or [""])[0].strip(),
+                                query=(qs.get("query") or [""])[0].strip(),
+                                limit=limit_val,
+                                conversation_id=(qs.get("conversation_id") or [""])[0].strip(),
+                            ),
+                        )
+                        return
                 share_target = _executor_share_path(path)
                 if share_target is not None and share_target[1] is None:
                     _json_response(self, 200, service.proxy_local_executor_shares(share_target[0]))

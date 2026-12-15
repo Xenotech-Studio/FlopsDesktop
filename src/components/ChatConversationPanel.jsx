@@ -58,6 +58,11 @@ import {
   ComposerAutoOpenPackagesHint,
   resolvePendingAutoOpenPackages,
   applyToolPackageNavResultToOpened,
+  DIRECT_SUBAGENT_SOURCE,
+  DirectSubagentComposerBar,
+  useDirectSubagentComposer,
+  isDirectSubagentQueueItem,
+  detectDirectSubagentCommand,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import ProtectedReplyThread from "./ProtectedReplyThread.jsx";
@@ -1027,6 +1032,7 @@ function ChatConversationPanel({
   const contextUsage = useContextUsage(session, panelId);
   const acceptContextUsageGet = contextUsage.acceptGet;
   const [composerStatus, setComposerStatus] = useState(EMPTY_COMPOSER_STATUS);
+  const [composerRawText, setComposerRawText] = useState("");
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [trailingThinkingText, setTrailingThinkingText] = useState(null);
@@ -1494,6 +1500,7 @@ function ChatConversationPanel({
 
   const handleComposerChange = useCallback(
     (snap) => {
+      setComposerRawText(typeof snap?.text === "string" ? snap.text : "");
       latestComposerDocumentRef.current = snap.document;
       const nextSignature = computeDraftSignature({
         text: snap.text,
@@ -7415,12 +7422,49 @@ function ChatConversationPanel({
     activeRecommendations, panelId, selectedRecommendation,
     dictationState, dictationLocked, flushDictationForSend, cancelLocalDictation]);
 
+  const fetchDirectDevicesDesktop = useCallback(async () => {
+    if (!coreApi?.localExecutorDevices) return [];
+    const res = await coreApi.localExecutorDevices();
+    return Array.isArray(res?.devices) ? res.devices : [];
+  }, [coreApi]);
+
+  const fetchDirectCodingSessionsDesktop = useCallback(async ({ deviceId, agentType, conversationId: cid }) => {
+    if (!coreApi?.localExecutorCodingSessions) {
+      throw new Error("当前 Desktop 版本未暴露会话列表接口");
+    }
+    return coreApi.localExecutorCodingSessions({
+      deviceId,
+      agentType,
+      conversationId: cid || "",
+      limit: 30,
+    });
+  }, [coreApi]);
+
+  const [hasMatchingSlashSkills, setHasMatchingSlashSkills] = useState(false);
+
+  const directSubagent = useDirectSubagentComposer({
+    fetchDevices: fetchDirectDevicesDesktop,
+    fetchCodingSessions: fetchDirectCodingSessionsDesktop,
+    defaultExecutorId: toolCardDefaultExecutorId || "",
+    conversationId: panelId || "",
+    composerText: composerRawText,
+    clearComposerText: () => {
+      composerRef.current?.clear?.();
+      setComposerRawText("");
+    },
+    focusComposer: () => composerRef.current?.focus?.(),
+    disabled: !composerCanAct,
+    hasMatchingSkills: hasMatchingSlashSkills,
+  });
+  const directSubagentRef = useRef(directSubagent);
+  directSubagentRef.current = directSubagent;
+
   const canSend = useMemo(() => {
     if (!composerCanAct || loading || composerStatus.hasPendingRefs) return false;
     const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
     if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
-    return Boolean(!composerStatus.isEmpty || hasReady);
-  }, [composerCanAct, loading, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs]);
+    return Boolean(!composerStatus.isEmpty || hasReady || directSubagent.hasSelection);
+  }, [composerCanAct, loading, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs, directSubagent.hasSelection]);
 
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -8587,14 +8631,35 @@ function ChatConversationPanel({
         return;
       }
       const hasQueueableImages = getReadyAttachmentsForSend(filesSnapshot).length > 0;
-      if (textPart || hasRefs || hasQueueableImages) {
-        if (resolveMidGenerationPrimaryAction(midGenerationSendMode) === "interject") void enqueueAndInject();
-        else void enqueueMessage();
+      if (textPart || hasRefs || hasQueueableImages || directSubagentRef.current?.hasSelection) {
+        if (
+          !directSubagentRef.current?.hasSelection &&
+          !detectDirectSubagentCommand(editorText) &&
+          resolveMidGenerationPrimaryAction(midGenerationSendMode) === "interject"
+        ) {
+          void enqueueAndInject();
+        } else {
+          void enqueueMessage();
+        }
       }
       return;
     }
 
-    if ((!textPart && !hasReadyAttachments && !hasRefs) || loading) return;
+    const directSubagentCheck = hasOverride
+      ? { intercept: false }
+      : directSubagentRef.current?.prepareSubmission({
+          rawPrompt: editorText,
+          hasAttachments: filesSnapshot.length > 0,
+        }) || { intercept: false };
+    if (directSubagentCheck.intercept && !directSubagentCheck.ok) {
+      return;
+    }
+    const directSubagentPayload =
+      directSubagentCheck.intercept && directSubagentCheck.ok
+        ? directSubagentCheck.direct_subagent
+        : (override?.directSubagent || null);
+
+    if ((!textPart && !hasReadyAttachments && !hasRefs && !directSubagentPayload) || loading) return;
     if (filesSnapshot.some((a) => a.status === "uploading")) {
       window.alert("附件仍在上传，请稍候再发送");
       return;
@@ -8643,9 +8708,11 @@ function ChatConversationPanel({
     // 对照 web Chat.jsx：用户主动发新消息立刻停掉旧语音（continue-agent 走 handleContinueAgent，不经此路径）。
     globalVoiceAudio.stopPlayback();
     // 认领续发：队列里存的 content 原样重发（含图片段），不经 buildChatOutboundMessage 重拼
-    const userMessage = hasOverrideContentArray
-      ? overrideContent
-      : buildChatOutboundMessage(textPart, readyItems);
+    const userMessage = directSubagentCheck.intercept && directSubagentCheck.ok
+      ? directSubagentCheck.displayMessage
+      : hasOverrideContentArray
+        ? overrideContent
+        : buildChatOutboundMessage(textPart, readyItems);
     const sendThinkingStrength = override && Object.prototype.hasOwnProperty.call(override, 'thinkingStrength')
       ? override.thinkingStrength : thinkingStrength;
     const clientMessageId = override?.clientMsgId || crypto.randomUUID();
@@ -8656,13 +8723,27 @@ function ChatConversationPanel({
         if (!hasOverride || override.clearRecommendationDraft || clearUneditedPreviewOnOverride) {
           protectedRecommendationDraftRef.current = false;
           composerRef.current?.clear();
+          setComposerRawText("");
         }
         if (!hasOverride) {
           refDataByKeyRef.current = new Map();
           clearPendingAttachments();
+          if (directSubagentPayload) directSubagentRef.current?.resetAll();
         }
       },
-      publish: snapshot => setDirectInputs(current => [...current.filter(item => item.id !== snapshot.id), snapshot]),
+      publish: snapshot => setDirectInputs(current => [
+        ...current.filter(item => item.id !== snapshot.id),
+        directSubagentPayload
+          ? {
+              ...snapshot,
+              metadata: {
+                ...(snapshot.metadata || {}),
+                direct_subagent: directSubagentPayload,
+                direct_subagent_kind: DIRECT_SUBAGENT_SOURCE,
+              },
+            }
+          : snapshot,
+      ]),
     });
     onError?.("");
     setLoading(true);
@@ -8770,6 +8851,7 @@ function ChatConversationPanel({
               direct_input: true,
               message: userMessage,
               ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+              ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
               ...(sendingFromWelcome && String(welcomeBoundAgentId || "").trim()
                 ? { bound_agent_id: String(welcomeBoundAgentId).trim() }
                 : {}),
@@ -9403,20 +9485,39 @@ function ChatConversationPanel({
       .filter((r) => r && typeof r === "object");
     const queueableRaw = isOverride ? [] : pendingAttachments.filter(a => a.status === "ready" && a.cosUrl);
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
-    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
+    const dsQueueCheck = isOverride
+      ? { intercept: false }
+      : directSubagentRef.current?.prepareSubmission({
+          rawPrompt: rawComposerText,
+          hasAttachments: !isOverride && pendingAttachments.length > 0,
+        }) || { intercept: false };
+    if (dsQueueCheck.intercept && !dsQueueCheck.ok) return;
+    const directSubagentPayload = dsQueueCheck.intercept && dsQueueCheck.ok ? dsQueueCheck.direct_subagent : null;
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !directSubagentPayload) return;
     // 空正文 + 有图时 buildChatOutboundMessage 会补一句默认引导语 → 队列条目展示的正文取回它，
     // 保持「条目上看到的」与「真正发出去的」一致。
-    const outbound = buildChatOutboundMessage(editorText, queueableImages);
+    const outbound = directSubagentPayload
+      ? dsQueueCheck.displayMessage
+      : buildChatOutboundMessage(editorText, queueableImages);
     const queuedText = extractQueueText(outbound);
     const queuedAttachments = extractQueueAttachments(outbound);
+    const optimisticMeta = directSubagentPayload
+      ? {
+          flops_refs: refsSnapshot,
+          direct_subagent: directSubagentPayload,
+          direct_subagent_kind: DIRECT_SUBAGENT_SOURCE,
+        }
+      : { flops_refs: refsSnapshot };
     queueSubmitPendingRef.current = true;
     const tempId = crypto.randomUUID();
     startInputPresentation({ id: tempId, content: outbound, refs: refsSnapshot, conversationId: id, direct: false,
       clearComposer: () => { if (!isOverride) {
         composerRef.current?.clear?.(); refDataByKeyRef.current = new Map();
+        setComposerRawText("");
         removePendingAttachmentsByIds(queueableRaw.map(a => a.id));
+        if (directSubagentPayload) directSubagentRef.current?.resetAll();
       } },
-      publish: snapshot => setSendQueue(q => [...q, { ...snapshot, text: queuedText, attachments: queuedAttachments }]),
+      publish: snapshot => setSendQueue(q => [...q, { ...snapshot, text: queuedText, attachments: queuedAttachments, metadata: optimisticMeta }]),
     });
 
     try {
@@ -9425,6 +9526,7 @@ function ChatConversationPanel({
         client_msg_id: tempId,
         message: outbound,
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+        ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
       });
       const newId = data?.id;
       setSendQueue((q) =>
@@ -9436,6 +9538,7 @@ function ChatConversationPanel({
                 text: queuedText,
                 refs: refsSnapshot,
                 attachments: queuedAttachments,
+                metadata: optimisticMeta,
               }
             : it,
         ),
@@ -9451,8 +9554,13 @@ function ChatConversationPanel({
   const retryPendingInput = useCallback(async (item) => {
     if (!composerAccessRef.current.act || panelId !== panelIdRef.current) return;
     try {
-      await coreApi.enqueueSendQueue({ conversation_id: panelId, client_msg_id: item.id,
-        message: item.content, flops_refs: item.refs || [] });
+      await coreApi.enqueueSendQueue({
+        conversation_id: panelId,
+        client_msg_id: item.id,
+        message: item.content,
+        flops_refs: item.refs || [],
+        ...(item.metadata?.direct_subagent ? { direct_subagent: item.metadata.direct_subagent } : {}),
+      });
       await fetchSendQueue(panelId);
     } catch (error) { onError?.(error.message); }
   }, [coreApi, panelId, fetchSendQueue, onError]);
@@ -9623,6 +9731,11 @@ function ChatConversationPanel({
     const id = String(panelId || "").trim();
     if (!id || !coreApi?.enqueueSendQueue || !coreApi?.injectSendQueueItem) return;
     const rawComposerText = composerRef.current?.getText() || "";
+    if (directSubagentRef.current?.hasSelection || detectDirectSubagentCommand(rawComposerText)) {
+      await enqueueMessageRef.current?.();
+      onError?.("直调 Coding Agent 指令不支持穿插到运行中的主模型对话，已加入待发队列，本轮结束后自动直调执行。");
+      return;
+    }
     if (
       shouldClearUnadoptedPreviewOnUnlink({
         linked: linkedRecommendationRef.current,
@@ -10958,6 +11071,7 @@ function ChatConversationPanel({
             active={isActive}
             className="attachment-row-empty"
           />
+          <DirectSubagentComposerBar controller={directSubagent} />
           <ComposerAutoOpenPackagesHint
             packages={pendingAutoOpenPackages}
             className="composer-auto-open-hint--empty"
@@ -10965,6 +11079,8 @@ function ChatConversationPanel({
           <div className="composer-empty-row">
             <DesktopChatComposerPill
               composerRef={composerRef}
+              directSubagent={directSubagent}
+              onSlashSkillMatchChange={setHasMatchingSlashSkills}
               onComposerChange={handleComposerChange}
               onSubmit={stableSendForComposer}
               onComposerKeyDown={handleComposerKeyDown}
@@ -11724,7 +11840,7 @@ function ChatConversationPanel({
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={!composerCanAct || loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
+                  disabled={!composerCanAct || loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
                   发送未确认，重试</button>)}
                 {inputPresentation.queue.length > 0 ? (
                   <div className="send-queue" aria-label="待发消息队列">
@@ -11782,7 +11898,7 @@ function ChatConversationPanel({
                               </svg>
                             )}
                           </button>
-                          {loading ? (
+                          {loading && !isDirectSubagentQueueItem(it) ? (
                             <button
                               type="button"
                               className="send-queue-btn send-queue-btn--icon"
@@ -11838,9 +11954,12 @@ function ChatConversationPanel({
                       : applyReplyRecommendation(option, true)
                   )}
                 />
+                <DirectSubagentComposerBar controller={directSubagent} />
                 <ComposerAutoOpenPackagesHint packages={pendingAutoOpenPackages} />
                 <DesktopChatComposerPill
                   composerRef={composerRef}
+                  directSubagent={directSubagent}
+                  onSlashSkillMatchChange={setHasMatchingSlashSkills}
                   recommendationPreview={Boolean(selectedOption)}
                   textareaDisabled={!composerCanEdit}
                   hideEditorContent={Boolean(composerDraftScope && !composerCanEdit)}

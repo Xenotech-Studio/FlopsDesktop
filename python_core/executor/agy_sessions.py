@@ -351,6 +351,7 @@ class AgySessions:
         extra: dict[str, Any] = {
             "subagent_kind": "agy",
             "subagent_track": sub.get("track") or "none",
+            **({"subagent_wake_on_done": False} if sub.get("wake_on_done") is False else {}),
             "session_id": sub.get("session_id") or "",
             "agy_control": True,
             **{k: v for k, v in title_fields.items() if k in _TITLE_SUMMARY_KEYS},
@@ -710,7 +711,9 @@ class AgySessions:
                     submission_mode = "busy" if was_busy else "idle"
                     next_seq = owner.sequence + 1
                     sub = {"key":key,"fingerprint":fingerprint,"task_id":task_id,"message_id":mid,"session_id":owner.sid,"cwd":cwd,
-                           "background":bool(payload.get("background")),"track":track,"status":"preparing","context":context,
+                           "background":bool(payload.get("background")),"track":track,
+                           "wake_on_done": payload.get("_subagent_wake_on_done") is not False,
+                           "status":"preparing","context":context,
                            "title_fields":title_fields,
                            "sequence":next_seq,"message_start":len(owner.messages),
                            "delivery":{"status":"not_delivered","phase":"preparation","submission_mode":submission_mode}}
@@ -789,6 +792,7 @@ class AgySessions:
                             device_id=str(context.get("device_id") or ""), k_conv_blob=str(payload.get("_k_conv_blob") or ""),
                             k_agent_blob=str(payload.get("_k_agent_blob") or ""), description=task_desc,
                             extra={"subagent_kind":"agy","subagent_track":track,"session_id":owner.sid,
+                                   **({"subagent_wake_on_done": False} if payload.get("_subagent_wake_on_done") is False else {}),
                                    "agy_control":True,"turn_sequence":owner.sequence,
                                    "prompt_preview":prompt.strip()[:120],"agent_cwd":owner.cwd,"model":owner.model or None,
                                    **bg_title_fields})

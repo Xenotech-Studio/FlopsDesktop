@@ -747,3 +747,109 @@ def cursor_read_native_session(
             "has_more": mode == "current" and total_rounds > 1,
         },
     }
+
+
+def _cursor_session_file_summary(path: Path, *, known_cwd: str = "") -> Optional[Dict[str, Any]]:
+    """Read a single Cursor native transcript JSONL and return bounded real summary fields.
+
+    Never fabricates a title from prompts and never guesses a cwd from the lossy slug dir.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    sid = path.stem
+    first_prompt = ""
+    msg_count = 0
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        role = obj.get("role")
+        if role in ("user", "assistant"):
+            msg_count += 1
+        if role == "user" and not first_prompt:
+            msg = obj.get("message")
+            if isinstance(msg, dict):
+                txt = _cursor_clean_user_text(msg.get("content"))
+                if txt:
+                    first_prompt = txt
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return {
+        "session_id": sid,
+        "cwd": known_cwd,
+        "prompt_preview": first_prompt[:200],
+        "message_count": msg_count,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
+        "source": "native",
+        "_mtime": mtime,
+        "_raw": raw,
+    }
+
+
+def cursor_list_native_sessions(
+    abs_cwd: Optional[str],
+    *,
+    keyword: str = "",
+    updated_after: float = 0.0,
+    updated_before: float = 0.0,
+    running_ids: Optional[set] = None,
+    limit: int = 20,
+) -> List[Dict[str, Any]]:
+    """List Cursor native sessions from ~/.cursor/projects/*/agent-transcripts/<sid>/<sid>.jsonl.
+
+    Authoritative titles come strictly from ``read_session_metadata`` (``flops.explicit_title``
+    or native ``~/.cursor/chats/*/<sid>/store.db`` ``meta.name``). ``cwd`` is populated only when
+    ``abs_cwd`` is explicitly given (slug encoding is lossy so cross-project cwd is never guessed).
+    """
+    running_ids = running_ids or set()
+    kw = (keyword or "").strip().lower()
+    root = cursor_projects_root()
+    out: List[Dict[str, Any]] = []
+    files: List[Path] = []
+    if root.is_dir():
+        try:
+            if abs_cwd:
+                proj_dir = root / cursor_encode_cwd(abs_cwd) / "agent-transcripts"
+                if proj_dir.is_dir():
+                    files = sorted(proj_dir.glob("*/*.jsonl"))
+            else:
+                files = sorted(root.glob("*/agent-transcripts/*/*.jsonl"))
+        except OSError:
+            files = []
+    from .session_metadata import read_session_metadata
+    for f in files:
+        if f.parent.name != f.stem:
+            continue
+        s = _cursor_session_file_summary(f, known_cwd=str(abs_cwd or ""))
+        if not s:
+            continue
+        if updated_after and s["_mtime"] < updated_after:
+            continue
+        if updated_before and s["_mtime"] > updated_before:
+            continue
+        meta = read_session_metadata("cursor", s["session_id"])
+        if meta.get("title"):
+            s["title"] = meta["title"]
+            if meta.get("title_source"):
+                s["title_source"] = meta["title_source"]
+        if kw and kw not in (
+            str(s.get("title") or "") + " " + s["session_id"] + " " + (s.get("_raw") or "")
+        ).lower():
+            continue
+        s["running"] = s["session_id"] in running_ids
+        s.pop("_raw", None)
+        out.append(s)
+    out.sort(key=lambda x: x.get("_mtime") or 0.0, reverse=True)
+    for s in out:
+        s.pop("_mtime", None)
+    return out[: max(1, min(int(limit or 20), 100))]

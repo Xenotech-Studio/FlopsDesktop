@@ -1001,6 +1001,20 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("core:localExecutor:devices", async () =>
     requestRuntimeWithAutoStart("/core/local_executor/devices"),
   );
+  ipcMain.handle("core:localExecutor:codingSessions", async (_event, payload) => {
+    const deviceId = String(payload?.deviceId || payload?.device_id || "").trim();
+    const agentType = String(payload?.agentType || payload?.agent_type || "").trim();
+    if (!deviceId || !agentType) return { ok: false, error: "deviceId and agentType are required", sessions: [] };
+    const qs = new URLSearchParams({ agent_type: agentType });
+    if (payload?.cwd) qs.set("cwd", String(payload.cwd));
+    if (payload?.query) qs.set("query", String(payload.query));
+    if (payload?.limit) qs.set("limit", String(payload.limit));
+    const cid = String(payload?.conversationId || payload?.conversation_id || "").trim();
+    if (cid) qs.set("conversation_id", cid);
+    return requestRuntimeWithAutoStart(
+      `/core/local_executor/${encodeURIComponent(deviceId)}/coding_sessions?${qs.toString()}`,
+    );
+  });
   // 执行端共享（主账号授权管理）：服务端只认设备主人；共享来的设备转授会被 403。
   ipcMain.handle("core:localExecutor:shares", async (_event, payload) => {
     const deviceId = String(payload?.deviceId || "").trim();

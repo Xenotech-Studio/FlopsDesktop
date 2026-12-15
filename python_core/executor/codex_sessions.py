@@ -476,7 +476,8 @@ class CodexSessions:
                 user_id=context.get("user_id", ""), device_id=context.get("device_id", ""),
                 k_conv_blob=sub["payload"].get("_k_conv_blob") or "",
                 k_agent_blob=sub["payload"].get("_k_agent_blob") or "",
-                extra={**result, "subagent_kind": "codex", "subagent_track": sub["track"]})
+                extra={**result, "subagent_kind": "codex", "subagent_track": sub["track"],
+                       **({"subagent_wake_on_done": False} if sub["payload"].get("_subagent_wake_on_done") is False else {})})
             sub["completion_persisted"] = self.registry.complete_managed(sub["task_id"],
                 {**result, "agent_ok": result["ok"], "result_text": result.get("stdout", "")[-4000:]}, result["exit_code"])
             self.ledger.put(sub["key"], sub)
@@ -517,6 +518,7 @@ class CodexSessions:
                 k_conv_blob=str(payload.get("_k_conv_blob") or ""),
                 k_agent_blob=str(payload.get("_k_agent_blob") or ""),
                 extra={"subagent_kind": "codex", "subagent_track": sub["track"],
+                    **({"subagent_wake_on_done": False} if payload.get("_subagent_wake_on_done") is False else {}),
                     "requested_model": sub["requested_model"], "agent_cwd": owner.cwd,
                     "prompt_preview": sub["prompt_preview"], **owner.result(sub, turn)})
         if turn["event"].is_set():
