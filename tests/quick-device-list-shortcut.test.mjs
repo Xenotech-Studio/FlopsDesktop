@@ -1,13 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  getCardFocusableElements,
   hasOtherVisibleModal,
   isBlockedQuickDeviceListTarget,
   isComposerHostAvailable,
   isImeShortcutEvent,
+  isQuickDeviceListFindShortcutEvent,
   isQuickDeviceListShortcutEvent,
   isRestorableFocusTarget,
+  resolveCardTabTarget,
   resolveDeviceSearchHighlightIndex,
+  resolveHighlightedCardElement,
+  shouldFocusQuickDeviceListSearch,
   shouldToggleCloseQuickDeviceListModal,
   shouldTriggerQuickDeviceListShortcut,
   stepDeviceSearchHighlightIndex,
@@ -406,4 +411,135 @@ test("isRestorableFocusTarget rejects body, disconnected, hidden, inert, and mod
   assert.equal(isRestorableFocusTarget(makeElement(["[inert]"], { focus() {} }), doc), false);
   assert.equal(isRestorableFocusTarget(makeElement([".composer-device-list-modal"], { focus() {} }), doc), false);
   assert.equal(isRestorableFocusTarget(makeElement([".composer-field"], { focus() {} }), doc), true);
+});
+
+test("resolveCardTabTarget enters highlighted card forward/backward, cycles within card, and handles 0-control cards", () => {
+  const c1 = { id: "edit" };
+  const c2 = { id: "share" };
+  const c3 = { id: "caps" };
+  const focusables = [c1, c2, c3];
+
+  // Entering from outside (e.g. search input)
+  assert.equal(resolveCardTabTarget({ cardFocusables: focusables, activeElement: null, shiftKey: false }), c1);
+  assert.equal(resolveCardTabTarget({ cardFocusables: focusables, activeElement: null, shiftKey: true }), c3);
+
+  // Cycling forward within card
+  assert.equal(resolveCardTabTarget({ cardFocusables: focusables, activeElement: c1, shiftKey: false }), c2);
+  assert.equal(resolveCardTabTarget({ cardFocusables: focusables, activeElement: c2, shiftKey: false }), c3);
+  assert.equal(resolveCardTabTarget({ cardFocusables: focusables, activeElement: c3, shiftKey: false }), c1);
+
+  // Cycling backward within card
+  assert.equal(resolveCardTabTarget({ cardFocusables: focusables, activeElement: c1, shiftKey: true }), c3);
+  assert.equal(resolveCardTabTarget({ cardFocusables: focusables, activeElement: c3, shiftKey: true }), c2);
+  assert.equal(resolveCardTabTarget({ cardFocusables: focusables, activeElement: c2, shiftKey: true }), c1);
+
+  // Card with zero focusable controls returns null cleanly
+  assert.equal(resolveCardTabTarget({ cardFocusables: [], activeElement: null, shiftKey: false }), null);
+  assert.equal(resolveCardTabTarget({ cardFocusables: [], activeElement: null, shiftKey: true }), null);
+});
+
+test("resolveHighlightedCardElement prefers stable data-device-key over index and filters visible focusables", () => {
+  const cardA = {
+    getAttribute: (n) => (n === "data-device-key" ? "dev-a" : null),
+    querySelectorAll: () => [
+      makeElement(["button"], { focus() {}, visible: true }),
+      makeElement(["button"], { focus() {}, visible: false }), // hidden inside collapsed details
+      makeElement(["button"], { focus() {}, disabled: true }),
+      makeElement(["summary"], { focus() {}, visible: true }),
+    ],
+  };
+  const cardB = {
+    getAttribute: (n) => (n === "data-device-key" ? "dev-b" : null),
+    querySelectorAll: () => [],
+  };
+  const container = {
+    querySelectorAll: () => [cardA, cardB],
+    querySelector: () => null,
+  };
+
+  assert.equal(resolveHighlightedCardElement(container, { index: 0, key: "dev-b" }), cardB);
+  assert.equal(resolveHighlightedCardElement(container, { index: 1, key: "" }), cardB);
+  assert.equal(resolveHighlightedCardElement(container, { index: -1, key: "" }), null);
+  assert.equal(getCardFocusableElements(cardA).length, 2);
+  assert.equal(getCardFocusableElements(cardB).length, 0);
+});
+
+test("shouldFocusQuickDeviceListSearch matches Cmd+F (macOS) / Ctrl+F (Windows) only when topmost and non-IME", () => {
+  const cardBtn = makeElement(["button", ".composer-device-list-modal"]);
+  const searchInput = makeElement(["input", ".composer-device-list-search-input", ".composer-device-list-modal"]);
+
+  assert.equal(
+    isQuickDeviceListFindShortcutEvent(makeKeyEvent({ key: "f", metaKey: true }), { platform: "darwin" }),
+    true,
+  );
+  assert.equal(
+    isQuickDeviceListFindShortcutEvent(makeKeyEvent({ key: "F", ctrlKey: true }), { platform: "win32" }),
+    true,
+  );
+  assert.equal(
+    isQuickDeviceListFindShortcutEvent(makeKeyEvent({ key: "f", ctrlKey: true }), { platform: "darwin" }),
+    false,
+  );
+  assert.equal(
+    isQuickDeviceListFindShortcutEvent(makeKeyEvent({ key: "f", metaKey: true }), { platform: "win32" }),
+    false,
+  );
+
+  // Allowed when modal open, topmost, search available
+  assert.equal(
+    shouldFocusQuickDeviceListSearch(makeKeyEvent({ key: "f", metaKey: true, target: cardBtn }), {
+      platform: "darwin",
+      open: true,
+      searchAvailable: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFocusQuickDeviceListSearch(makeKeyEvent({ key: "f", ctrlKey: true, target: searchInput }), {
+      platform: "win32",
+      open: true,
+      searchAvailable: true,
+    }),
+    true,
+  );
+
+  // Blocked when closed, nested modal open, search unavailable, IME composing, or editor/browser target
+  assert.equal(
+    shouldFocusQuickDeviceListSearch(makeKeyEvent({ key: "f", metaKey: true, target: cardBtn }), {
+      platform: "darwin",
+      open: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldFocusQuickDeviceListSearch(makeKeyEvent({ key: "f", metaKey: true, target: cardBtn }), {
+      platform: "darwin",
+      open: true,
+      hasNestedModal: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldFocusQuickDeviceListSearch(makeKeyEvent({ key: "f", metaKey: true, target: cardBtn }), {
+      platform: "darwin",
+      open: true,
+      searchAvailable: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldFocusQuickDeviceListSearch(makeKeyEvent({ key: "f", metaKey: true, target: searchInput }), {
+      platform: "darwin",
+      open: true,
+      composing: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldFocusQuickDeviceListSearch(makeKeyEvent({ key: "f", metaKey: true, target: makeElement([".cm-editor"]) }), {
+      platform: "darwin",
+      open: true,
+    }),
+    false,
+  );
 });

@@ -23,11 +23,13 @@ const base = path.resolve(__dirname, "..");
 function buildFixture(outDir) {
   const abs = (p) => JSON.stringify(path.join(base, p));
   const entry = `
-import React, { useState, useCallback } from "react";
+import React, { useState, useCallback, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import ComposerExecutorPill from ${abs("src/components/ComposerExecutorPill.jsx")};
 import BackgroundTasksPill from ${abs("src/flops-chat-ui/BackgroundTasksPill.jsx")};
 import ExecutorTaskDetailModal from ${abs("src/components/ExecutorTaskDetailModal.jsx")};
+import { mountSidebarFindShortcut } from ${abs("main/shortcuts.mjs")};
+import { hasVisibleAriaModal, isEscClaimActive } from ${abs("src/lib/escClaimRegistry.js")};
 import ${abs("src/app.css")};
 import ${abs("src/theme-desktop.css")};
 
@@ -69,6 +71,7 @@ function makeDevices(count) {
 window.__deviceCount = 12;
 window.__webDirectOpens = 0;
 window.__deviceFetchCalls = 0;
+window.__sidebarFindCount = 0;
 
 function createCoreApi(platform) {
   return {
@@ -117,6 +120,16 @@ function Harness() {
   const [externalModalOpen, setExternalModalOpen] = useState(false);
 
   const coreApi = React.useMemo(() => createCoreApi(platform), [platform]);
+
+  useEffect(() => {
+    return mountSidebarFindShortcut(window, {
+      platform,
+      isBlocked: () => isEscClaimActive() || hasVisibleAriaModal(),
+      onFind: () => {
+        window.__sidebarFindCount += 1;
+      },
+    });
+  }, [platform]);
 
   window.__setTheme = (next) => {
     document.documentElement.setAttribute("data-theme", next);
@@ -1107,6 +1120,389 @@ async function runElectronRunner(outDir, shotDir) {
     await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
     await wait(120);
     assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), false, "Esc must still close modal after toggle cycles");
+
+    // 7f) Card-scoped Tab / Shift+Tab focus navigation:
+    //     - Multi-card 2nd & 3rd cards (never falls into 1st card)
+    //     - Forward Tab & reverse Shift+Tab wrap inside the highlighted card
+    //     - ArrowDown/ArrowUp while inside card updates highlight & returns DOM focus to search box with matching aria-activedescendant
+    //     - Filtered cards, rapid synchronous keystrokes, zero-focusable-controls card, shared device card, and nested DeviceShareModal
+    await js(`window.__setPlatform('darwin'); window.__resetNav(); window.__deviceCount = 12;`);
+    await wait(80);
+    await js(`(() => {
+      const composer = document.querySelector('[data-testid="composer-editable"]');
+      composer.focus();
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(220);
+
+    // ArrowDown twice -> 2nd card (Kiri4090) highlighted -> Tab enters 2nd card's first control, NOT 1st card!
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    })()`);
+    await wait(80);
+    const card2TabCycle = await js(`(() => {
+      const cards = [...document.querySelectorAll('.device-card')];
+      const card2 = cards[1];
+      const input = document.querySelector('.composer-device-list-search-input');
+      const fireTab = (shiftKey = false) => {
+        const target = document.activeElement || input;
+        target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey, bubbles: true, cancelable: true }));
+        const active = document.activeElement;
+        return {
+          inCard2: card2.contains(active),
+          inCard1: cards[0].contains(active),
+          tag: active?.tagName?.toLowerCase() || '',
+          label: active?.getAttribute?.('aria-label') || active?.textContent?.trim()?.replace(/\\s+/g, ' ') || '',
+        };
+      };
+      const step1 = fireTab(false); // edit btn on card2
+      const step2 = fireTab(false); // share btn on card2
+      const step3 = fireTab(false); // 能力 summary on card2
+      const step4 = fireTab(false); // 工作区技能 summary on card2
+      const step5Wrap = fireTab(false); // wraps back to edit btn on card2
+      const step6ShiftBack = fireTab(true); // Shift+Tab wraps back to 工作区技能 on card2
+      const step7ShiftPrev = fireTab(true); // Shift+Tab moves to 能力 on card2
+      return {
+        card2Name: card2.querySelector('.device-card-name')?.textContent?.trim(),
+        steps: [step1, step2, step3, step4, step5Wrap, step6ShiftBack, step7ShiftPrev],
+      };
+    })()`);
+    assert.equal(card2TabCycle.card2Name, "Kiri4090");
+    assert.equal(card2TabCycle.steps[0].inCard2, true, "Tab after highlighting 2nd card must enter 2nd card");
+    assert.equal(card2TabCycle.steps[0].inCard1, false, "Tab after highlighting 2nd card must NOT enter 1st card");
+    assert.equal(card2TabCycle.steps[0].label, "编辑设备名");
+    assert(card2TabCycle.steps[1].label.includes("共享给其他账号"), "2nd Tab stays in card 2 -> share button");
+    assert(card2TabCycle.steps[2].label.includes("能力"), "3rd Tab stays in card 2 -> capabilities summary");
+    assert(card2TabCycle.steps[3].label.includes("工作区技能"), "4th Tab stays in card 2 -> workspace skills summary");
+    assert.equal(card2TabCycle.steps[4].label, "编辑设备名", "Tab wraps cleanly to first control of card 2");
+    assert(card2TabCycle.steps[5].label.includes("工作区技能"), "Shift+Tab wraps backward to last control of card 2");
+    assert(card2TabCycle.steps[6].label.includes("能力"), "Shift+Tab moves backward inside card 2");
+    assert(card2TabCycle.steps.every((s) => s.inCard2 && !s.inCard1), "Every Tab/Shift+Tab step must remain inside card 2");
+
+    // ArrowDown while focused inside card 2 -> highlights 3rd card (Kiri采集中控), syncs focus back to search input + aria-activedescendant,
+    // and Shift+Tab enters 3rd card's LAST control!
+    await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))`);
+    await wait(80);
+    const arrowFromCardToCard3 = await js(`(() => {
+      const cards = [...document.querySelectorAll('.device-card')];
+      const input = document.querySelector('.composer-device-list-search-input');
+      const card3 = cards[2];
+      const beforeTab = {
+        searchFocused: document.activeElement === input,
+        card3Selected: card3.getAttribute('data-keyboard-selected') === 'true',
+        ariaActiveMatchesCard3: input.getAttribute('aria-activedescendant') === card3.id,
+      };
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+      const afterShiftTab = {
+        inCard3: card3.contains(document.activeElement),
+        inCard1: cards[0].contains(document.activeElement),
+        label: document.activeElement?.textContent?.trim()?.replace(/\\s+/g, ' ') || '',
+      };
+      return { card3Name: card3.querySelector('.device-card-name')?.textContent?.trim(), beforeTab, afterShiftTab };
+    })()`);
+    assert.equal(arrowFromCardToCard3.card3Name, "Kiri采集中控");
+    assert.equal(arrowFromCardToCard3.beforeTab.searchFocused, true, "ArrowDown from inside card 2 must sync focus back to search input");
+    assert.equal(arrowFromCardToCard3.beforeTab.card3Selected, true, "ArrowDown from inside card 2 must highlight 3rd card");
+    assert.equal(arrowFromCardToCard3.beforeTab.ariaActiveMatchesCard3, true, "aria-activedescendant must match 3rd card id");
+    assert.equal(arrowFromCardToCard3.afterShiftTab.inCard3, true, "Shift+Tab from search must enter 3rd card");
+    assert.equal(arrowFromCardToCard3.afterShiftTab.inCard1, false, "Shift+Tab must NOT enter 1st card");
+    assert(arrowFromCardToCard3.afterShiftTab.label.includes("工作区技能"), "Shift+Tab must enter last control of 3rd card");
+
+    // Rapid synchronous keystrokes: from card 3, ArrowUp -> ArrowUp -> ArrowDown -> ArrowDown -> Tab in one tick -> lands on card 3!
+    const rapidSyncFacts = await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      const cards = [...document.querySelectorAll('.device-card')];
+      // Focus search, reset to card 0 via ArrowUp x2, then rapid ArrowDown x2 + Tab in one synchronous tick -> card 3 (index 2)
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true }));
+      const active = document.activeElement;
+      return {
+        inCard3: cards[2].contains(active),
+        inCard1: cards[0].contains(active),
+      };
+    })()`);
+    assert.equal(rapidSyncFacts.inCard3, true, "Rapid synchronous Arrow + Tab must land on 3rd card");
+    assert.equal(rapidSyncFacts.inCard1, false, "Rapid synchronous Arrow + Tab must NOT land on 1st card");
+
+    // Zero-focusable-controls card: disable all controls in card 2 -> highlight card 2 -> Tab / Shift+Tab must NOT jump to card 1!
+    const zeroFocusableFacts = await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      const cards = [...document.querySelectorAll('.device-card')];
+      const card2 = cards[1];
+      const buttons = [...card2.querySelectorAll('button')];
+      const summaries = [...card2.querySelectorAll('summary')];
+      buttons.forEach((b) => { b.disabled = true; });
+      summaries.forEach((s) => { s.setAttribute('tabindex', '-1'); });
+
+      // Move highlight from card 3 up to card 2
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+      const afterArrow = document.activeElement === input;
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true }));
+      const afterTab = {
+        staysOnSearch: document.activeElement === input,
+        inCard1: cards[0].contains(document.activeElement),
+      };
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+      const afterShiftTab = {
+        staysOnSearch: document.activeElement === input,
+        inCard1: cards[0].contains(document.activeElement),
+      };
+
+      // Restore card 2 controls
+      buttons.forEach((b) => { b.disabled = false; });
+      summaries.forEach((s) => { s.removeAttribute('tabindex'); });
+      return { afterArrow, afterTab, afterShiftTab };
+    })()`);
+    assert.equal(zeroFocusableFacts.afterArrow, true);
+    assert.equal(zeroFocusableFacts.afterTab.staysOnSearch, true, "Tab on 0-focusable card must safely keep focus on search input");
+    assert.equal(zeroFocusableFacts.afterTab.inCard1, false, "Tab on 0-focusable card must NOT jump into card 1");
+    assert.equal(zeroFocusableFacts.afterShiftTab.staysOnSearch, true, "Shift+Tab on 0-focusable card must safely keep focus on search input");
+    assert.equal(zeroFocusableFacts.afterShiftTab.inCard1, false, "Shift+Tab on 0-focusable card must NOT jump into card 1");
+
+    // Filtered list Tab navigation: filter "kiri" (3 cards) -> ArrowDown to 2nd filtered card (Kiri采集中控) -> Tab enters 2nd filtered card!
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      input.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'kiri');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait(100);
+    const filteredTabFacts = await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      const cards = [...document.querySelectorAll('.device-card')];
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true }));
+      const active = document.activeElement;
+      return {
+        filteredCount: cards.length,
+        card2Name: cards[1]?.querySelector('.device-card-name')?.textContent?.trim(),
+        inFilteredCard2: cards[1]?.contains(active),
+        inFilteredCard1: cards[0]?.contains(active),
+      };
+    })()`);
+    assert.equal(filteredTabFacts.filteredCount, 3);
+    assert.equal(filteredTabFacts.card2Name, "Kiri采集中控");
+    assert.equal(filteredTabFacts.inFilteredCard2, true, "Tab on filtered 2nd card must enter filtered 2nd card");
+    assert.equal(filteredTabFacts.inFilteredCard1, false, "Tab on filtered 2nd card must NOT enter filtered 1st card");
+
+    // Shared device card Tab & Shift+Tab (no edit/share button; includes shared help tooltip + capabilities + skills)
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      input.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'dev_dele');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait(100);
+    const sharedCardTabFacts = await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      const sharedCard = document.querySelector('.device-card');
+      const steps = [];
+      for (let i = 0; i < 4; i++) {
+        (document.activeElement || input).dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true }));
+        steps.push({
+          inSharedCard: sharedCard.contains(document.activeElement),
+          cls: document.activeElement?.className || '',
+          text: document.activeElement?.textContent?.trim()?.replace(/\\s+/g, ' ') || '',
+        });
+      }
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+      const backStep = {
+        inSharedCard: sharedCard.contains(document.activeElement),
+        text: document.activeElement?.textContent?.trim()?.replace(/\\s+/g, ' ') || '',
+      };
+      return { steps, backStep };
+    })()`);
+    assert(sharedCardTabFacts.steps.every((s) => s.inSharedCard), "Tab on shared device card must stay inside shared card");
+    assert(sharedCardTabFacts.steps[0].cls.includes("device-shared-source-help"), "Shared card 1st focusable should be risk help tooltip trigger");
+    assert(sharedCardTabFacts.steps[1].text.includes("能力"), "Shared card 2nd focusable should be capabilities summary");
+    assert(sharedCardTabFacts.steps[2].text.includes("工作区技能"), "Shared card 3rd focusable should be workspace skills summary");
+    assert(sharedCardTabFacts.steps[3].cls.includes("device-shared-source-help"), "Shared card Tab should wrap to first focusable");
+    assert(sharedCardTabFacts.backStep.inSharedCard && sharedCardTabFacts.backStep.text.includes("工作区技能"), "Shared card Shift+Tab should reverse cleanly");
+
+    // 7g) Cmd+F (macOS) / Ctrl+F (Windows) inside quick device list focuses search box without triggering global sidebar find:
+    //     - From focused card control with existing query -> focuses search input & preserves query
+    //     - When search input already focused -> stays focused & preserves query, sidebar find blocked
+    //     - Wrong platform modifier & IME -> do not hijack
+    //     - Nested DeviceShareModal open -> Tab stays trapped in share modal & Cmd+F/Ctrl+F does NOT pull focus to device list search
+    //     - After closing quick device list -> Cmd+F (macOS) / Ctrl+F (Windows) resumes triggering global sidebar find
+    await js(`window.__sidebarFindCount = 0;`);
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      input.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'kiri');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait(100);
+
+    // Move focus to a card control, then press Cmd+F on macOS -> focuses search box, keeps 'kiri', sidebar find stays 0
+    const macCmdFFacts = await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      const cardBtn = document.querySelector('.device-card .device-fold-trigger');
+      cardBtn.focus();
+
+      // Wrong modifier on macOS (Ctrl+F) must NOT hijack
+      const ctrlFEv = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true });
+      cardBtn.dispatchEvent(ctrlFEv);
+      const ctrlFStayedOnBtn = document.activeElement === cardBtn;
+
+      // Cmd+F from card control -> focuses search input, preserves query, blocks sidebar find
+      const cmdFFromCardEv = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
+      cardBtn.dispatchEvent(cmdFFromCardEv);
+      const afterFromCard = {
+        prevented: cmdFFromCardEv.defaultPrevented,
+        searchFocused: document.activeElement === input,
+        valuePreserved: input.value === 'kiri',
+        sidebarFindCount: window.__sidebarFindCount,
+      };
+
+      // Cmd+F when search input is ALREADY focused -> stays focused, keeps query, blocks sidebar find
+      const cmdFAlreadyFocusedEv = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
+      input.dispatchEvent(cmdFAlreadyFocusedEv);
+      const afterAlreadyFocused = {
+        prevented: cmdFAlreadyFocusedEv.defaultPrevented,
+        searchFocused: document.activeElement === input,
+        valuePreserved: input.value === 'kiri',
+        sidebarFindCount: window.__sidebarFindCount,
+      };
+
+      // IME composing -> Cmd+F must NOT be intercepted
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      const imeCmdFEv = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
+      input.dispatchEvent(imeCmdFEv);
+      input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+
+      return {
+        ctrlFStayedOnBtn,
+        afterFromCard,
+        afterAlreadyFocused,
+        imePrevented: imeCmdFEv.defaultPrevented,
+      };
+    })()`);
+    assert.equal(macCmdFFacts.ctrlFStayedOnBtn, true, "macOS Ctrl+F must not steal focus from card button");
+    assert.equal(macCmdFFacts.afterFromCard.prevented, true);
+    assert.equal(macCmdFFacts.afterFromCard.searchFocused, true, "macOS Cmd+F from card control must focus device search input");
+    assert.equal(macCmdFFacts.afterFromCard.valuePreserved, true, "macOS Cmd+F must preserve existing search query");
+    assert.equal(macCmdFFacts.afterFromCard.sidebarFindCount, 0, "macOS Cmd+F inside modal must NOT trigger global sidebar find");
+    assert.equal(macCmdFFacts.afterAlreadyFocused.prevented, true);
+    assert.equal(macCmdFFacts.afterAlreadyFocused.searchFocused, true, "macOS Cmd+F while already in search must keep search focused");
+    assert.equal(macCmdFFacts.afterAlreadyFocused.valuePreserved, true, "macOS Cmd+F while already in search must preserve query");
+    assert.equal(macCmdFFacts.afterAlreadyFocused.sidebarFindCount, 0, "macOS Cmd+F while already in search must NOT trigger global sidebar find");
+    assert.equal(macCmdFFacts.imePrevented, false, "IME Cmd+F must NOT be intercepted");
+
+    // Nested DeviceShareModal: Tab stays inside share modal AND Cmd+F must NOT pull focus back to quick device list search!
+    await js(`document.querySelector('.device-card .device-fold-trigger').click()`);
+    await wait(160);
+    const nestedModalTabAndFind = await js(`(() => {
+      const shareModal = document.querySelector('.device-share-modal');
+      const shareInput = document.querySelector('.device-share-input');
+      const searchInput = document.querySelector('.composer-device-list-search-input');
+      shareInput.focus();
+      const cmdFEv = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
+      shareInput.dispatchEvent(cmdFEv);
+      const afterCmdF = {
+        stillInShareModal: shareModal.contains(document.activeElement),
+        stoleToDeviceSearch: document.activeElement === searchInput,
+        sidebarFindCount: window.__sidebarFindCount,
+      };
+      // Shift+Tab / Tab inside DeviceShareModal must stay inside share modal
+      const lastBtn = shareModal.querySelector('.device-share-modal-footer button');
+      lastBtn.focus();
+      lastBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true }));
+      const tabStayedInShareModal = shareModal.contains(document.activeElement);
+      return { afterCmdF, tabStayedInShareModal };
+    })()`);
+    assert.equal(nestedModalTabAndFind.afterCmdF.stillInShareModal, true, "Cmd+F while nested DeviceShareModal is open must keep focus in share modal");
+    assert.equal(nestedModalTabAndFind.afterCmdF.stoleToDeviceSearch, false, "Cmd+F while nested DeviceShareModal is open must NOT pull focus to device search");
+    assert.equal(nestedModalTabAndFind.afterCmdF.sidebarFindCount, 0, "Cmd+F while nested DeviceShareModal is open must NOT trigger global sidebar find");
+    assert.equal(nestedModalTabAndFind.tabStayedInShareModal, true, "Tab inside nested DeviceShareModal must stay trapped inside share modal");
+
+    // Close nested share modal, then close quick device list via Cmd+E -> global Cmd+F resumes working!
+    await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    await wait(120);
+    await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }))`);
+    await wait(160);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), false, "Cmd+E closes quick modal cleanly after Tab/Cmd+F interactions");
+    await js(`document.querySelector('[data-testid="composer-editable"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true }))`);
+    await wait(60);
+    assert.equal(await js(`window.__sidebarFindCount`), 1, "After closing quick device list, macOS Cmd+F must trigger original global sidebar find");
+
+    // Windows Ctrl+F inside quick device list (card focus, already focused, nested share modal, and after close)
+    await js(`window.__setPlatform('win32'); window.__sidebarFindCount = 0;`);
+    await wait(100);
+    await js(`(() => {
+      const composer = document.querySelector('[data-testid="composer-editable"]');
+      composer.focus();
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(200);
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'kiri');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait(100);
+    const winCtrlFFacts = await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      const cardSummary = document.querySelector('.device-card summary.device-fold-summary');
+      cardSummary.focus();
+
+      // Meta+F on Windows must NOT hijack
+      cardSummary.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true }));
+      const metaFStayedOnSummary = document.activeElement === cardSummary;
+
+      // Ctrl+F from card summary -> focuses search box, keeps 'kiri', sidebar find stays 0
+      const ctrlFEv = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true });
+      cardSummary.dispatchEvent(ctrlFEv);
+      return {
+        metaFStayedOnSummary,
+        prevented: ctrlFEv.defaultPrevented,
+        searchFocused: document.activeElement === input,
+        valuePreserved: input.value === 'kiri',
+        sidebarFindCount: window.__sidebarFindCount,
+      };
+    })()`);
+    assert.equal(winCtrlFFacts.metaFStayedOnSummary, true, "Windows Meta+F must not hijack focus");
+    assert.equal(winCtrlFFacts.prevented, true);
+    assert.equal(winCtrlFFacts.searchFocused, true, "Windows Ctrl+F from card control must focus device search input");
+    assert.equal(winCtrlFFacts.valuePreserved, true, "Windows Ctrl+F must preserve existing search query");
+    assert.equal(winCtrlFFacts.sidebarFindCount, 0, "Windows Ctrl+F inside modal must NOT trigger global sidebar find");
+
+    // Nested share modal on Windows -> Ctrl+F does NOT pull focus to device search
+    await js(`document.querySelector('.device-card .device-fold-trigger').click()`);
+    await wait(160);
+    const winNestedCtrlF = await js(`(() => {
+      const shareModal = document.querySelector('.device-share-modal');
+      const shareInput = document.querySelector('.device-share-input');
+      shareInput.focus();
+      shareInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }));
+      return {
+        stillInShareModal: shareModal.contains(document.activeElement),
+        sidebarFindCount: window.__sidebarFindCount,
+      };
+    })()`);
+    assert.equal(winNestedCtrlF.stillInShareModal, true, "Windows Ctrl+F while nested DeviceShareModal is open must keep focus in share modal");
+    assert.equal(winNestedCtrlF.sidebarFindCount, 0, "Windows Ctrl+F while nested DeviceShareModal is open must NOT trigger global sidebar find");
+
+    // Close nested modal + quick modal -> Windows Ctrl+F resumes triggering global sidebar find
+    await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    await wait(120);
+    await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true }))`);
+    await wait(160);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), false);
+    await js(`document.querySelector('[data-testid="composer-editable"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))`);
+    await wait(60);
+    assert.equal(await js(`window.__sidebarFindCount`), 1, "After closing quick device list, Windows Ctrl+F must trigger original global sidebar find");
 
     // 8) Web contract: shared BackgroundTasksPill invokes onOpenDeviceList directly with NO nested quick modal (both popover button & right-click)
     await js(`window.__resetNav(); window.__setMode('web');`);

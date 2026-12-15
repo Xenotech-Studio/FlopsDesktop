@@ -65,25 +65,67 @@ export function isImeShortcutEvent(
 }
 
 /**
- * Match exact Command+E on macOS or Control+E on Windows/Linux.
- * - macOS: metaKey ONLY (never steals Ctrl+E Emacs end-of-line)
- * - Windows/Linux: ctrlKey ONLY (never steals Meta+E / Win+E)
+ * Match exact Command+<key> on macOS or Control+<key> on Windows/Linux.
+ * - macOS: metaKey ONLY (never steals Ctrl+<key> Emacs shortcuts)
+ * - Windows/Linux: ctrlKey ONLY (never steals Meta+<key> / Win+<key>)
  * - Rejects Shift/Alt combinations, auto-repeat, defaultPrevented, and IME events.
  */
-export function isQuickDeviceListShortcutEvent(
+function isPrimaryModLetterShortcutEvent(
   event,
+  letter,
   { platform, composing = false, compositionEndedAt = 0, now = Date.now } = {},
 ) {
   if (!event || event.defaultPrevented || event.repeat) return false;
   if (isImeShortcutEvent(event, { composing, compositionEndedAt, now })) return false;
   if (event.altKey || event.shiftKey) return false;
-  if (String(event.key || "").toLowerCase() !== "e") return false;
+  if (String(event.key || "").toLowerCase() !== letter) return false;
 
   const mac = isMacShortcutPlatform(platform);
   if (mac) {
     return Boolean(event.metaKey) && !event.ctrlKey;
   }
   return Boolean(event.ctrlKey) && !event.metaKey;
+}
+
+/**
+ * Match exact Command+E on macOS or Control+E on Windows/Linux.
+ */
+export function isQuickDeviceListShortcutEvent(event, opts = {}) {
+  return isPrimaryModLetterShortcutEvent(event, "e", opts);
+}
+
+/**
+ * Match exact Command+F on macOS or Control+F on Windows/Linux.
+ */
+export function isQuickDeviceListFindShortcutEvent(event, opts = {}) {
+  return isPrimaryModLetterShortcutEvent(event, "f", opts);
+}
+
+/**
+ * Decide whether Command+F (macOS) / Control+F (Windows/Linux) should focus the
+ * quick device list's top search box instead of falling through to global find.
+ * Only active when this modal is open and topmost (no nested share/auth modal),
+ * search box is available, and outside IME composition / editor / browser.
+ */
+export function shouldFocusQuickDeviceListSearch(
+  event,
+  {
+    platform,
+    open = false,
+    searchAvailable = true,
+    composing = false,
+    compositionEndedAt = 0,
+    now = Date.now,
+    hasNestedModal = false,
+    activeElement = null,
+  } = {},
+) {
+  if (!open || !searchAvailable || hasNestedModal) return false;
+  if (!isQuickDeviceListFindShortcutEvent(event, { platform, composing, compositionEndedAt, now })) {
+    return false;
+  }
+  if (isEditorOrBrowserShortcutTarget(event.target, activeElement)) return false;
+  return true;
 }
 
 const EDITOR_OR_BROWSER_SELECTOR = [
@@ -353,4 +395,101 @@ export function stepDeviceSearchHighlightIndex({
     return highlightIndex - 1;
   }
   return highlightIndex;
+}
+
+export const DEVICE_CARD_FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not(:disabled)",
+  "input:not(:disabled)",
+  "textarea:not(:disabled)",
+  "select:not(:disabled)",
+  "summary",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
+/**
+ * Check whether an interactive control inside a device card is actually focusable
+ * in the current rendered DOM (visible, not inside a collapsed <details>, not
+ * disabled/inert/aria-hidden).
+ */
+export function isCardControlFocusable(el) {
+  if (!el || typeof el.focus !== "function") return false;
+  if (el.isConnected === false || el.disabled) return false;
+  if (typeof el.getAttribute === "function") {
+    if (el.getAttribute("aria-disabled") === "true") return false;
+    const tabIndexAttr = el.getAttribute("tabindex");
+    if (tabIndexAttr !== null && Number(tabIndexAttr) < 0) return false;
+  }
+  if (matchesClosest(el, "[inert]")) return false;
+  if (matchesClosest(el, '[aria-hidden="true"]')) return false;
+  if (typeof el.checkVisibility === "function") {
+    return Boolean(el.checkVisibility());
+  }
+  if (typeof el.getClientRects === "function") {
+    return el.getClientRects().length > 0;
+  }
+  return true;
+}
+
+/**
+ * Collect focusable controls inside a single device card in native DOM order.
+ */
+export function getCardFocusableElements(cardEl) {
+  if (!cardEl || typeof cardEl.querySelectorAll !== "function") return [];
+  const raw = Array.from(cardEl.querySelectorAll(DEVICE_CARD_FOCUSABLE_SELECTOR));
+  return raw.filter((el) => isCardControlFocusable(el));
+}
+
+/**
+ * Resolve the DOM `.device-card` corresponding to the current highlight state.
+ * Matches by stable `data-device-key` / `data-device-id` first (resilient against
+ * live polls or filter transitions), then by live index.
+ */
+export function resolveHighlightedCardElement(containerEl, { index = -1, key = "" } = {}) {
+  if (!containerEl || typeof containerEl.querySelectorAll !== "function") return null;
+  const cards = Array.from(containerEl.querySelectorAll(".device-card"));
+  if (cards.length === 0) return null;
+
+  if (key) {
+    const matched = cards.find((card) => {
+      if (typeof card.getAttribute !== "function") return false;
+      return (
+        card.getAttribute("data-device-key") === key ||
+        card.getAttribute("data-device-id") === key
+      );
+    });
+    if (matched) return matched;
+  }
+
+  if (index >= 0 && index < cards.length) {
+    return cards[index];
+  }
+
+  if (index >= 0 || key) {
+    const marked =
+      typeof containerEl.querySelector === "function"
+        ? containerEl.querySelector('.device-card[data-keyboard-selected="true"]')
+        : null;
+    if (marked) return marked;
+  }
+
+  return null;
+}
+
+/**
+ * Compute the next focusable target inside the currently highlighted device card
+ * for Tab (forward) or Shift+Tab (backward).
+ * - Entering from outside the card: Tab -> first control, Shift+Tab -> last control.
+ * - Already inside the card: cycles within the card in native DOM order (reverse for Shift+Tab).
+ * - Returns null when the card has no focusable controls.
+ */
+export function resolveCardTabTarget({ cardFocusables, activeElement = null, shiftKey = false }) {
+  const list = Array.isArray(cardFocusables) ? cardFocusables : [];
+  if (list.length === 0) return null;
+  const currentIndex = activeElement ? list.indexOf(activeElement) : -1;
+  if (currentIndex < 0) {
+    return shiftKey ? list[list.length - 1] : list[0];
+  }
+  const delta = shiftKey ? -1 : 1;
+  return list[(currentIndex + delta + list.length) % list.length];
 }
