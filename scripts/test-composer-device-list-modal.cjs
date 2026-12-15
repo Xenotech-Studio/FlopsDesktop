@@ -1510,9 +1510,158 @@ async function runElectronRunner(outDir, shotDir) {
     assert.equal(winNestedCtrlF.stillInShareModal, true, "Windows Ctrl+F while nested DeviceShareModal is open must keep focus in share modal");
     assert.equal(winNestedCtrlF.sidebarFindCount, 0, "Windows Ctrl+F while nested DeviceShareModal is open must NOT trigger global sidebar find");
 
-    // Close nested modal + quick modal -> Windows Ctrl+F resumes triggering global sidebar find
+    // Close nested share modal first so quick device list modal is topmost again
     await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
     await wait(120);
+
+    // 7c) Keyboard :focus-visible & card highlight styles in Light, Dark, and forced-colors: active
+    //     Verify cards & in-card controls use restrained, card-fitting local rings (NO harsh #2563eb blue box)
+    //     and restore crisp 2px solid outline under forced-colors: active for accessibility.
+    await js(`document.querySelector('.composer-device-list-search-input') && (document.querySelector('.composer-device-list-search-input').value = '')`);
+    const readFocusStyleFacts = async (selector) => {
+      return js(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        return {
+          matchesFocusVisible: el.matches(':focus-visible'),
+          outlineStyle: cs.outlineStyle,
+          outlineWidth: cs.outlineWidth,
+          outlineColor: cs.outlineColor,
+          borderColor: cs.borderColor,
+          boxShadow: cs.boxShadow,
+        };
+      })()`);
+    };
+
+    const sendRealTab = async () => {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' });
+      await wait(40);
+    };
+
+    // Ensure WebContents is focused so Chromium evaluates :focus-visible identically to an active desktop window
+    win.webContents.focus();
+    await wait(40);
+
+    // Re-focus search with cleared query, ArrowDown to highlight 1st (online) card, Tab into in-card controls
+    await js(`(() => {
+      const clearBtn = document.querySelector('.composer-device-list-search-clear');
+      if (clearBtn) clearBtn.click();
+      const input = document.querySelector('.composer-device-list-search-input');
+      input?.focus();
+    })()`);
+    await wait(80);
+    await js(`document.querySelector('.composer-device-list-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))`);
+    await wait(60);
+
+    for (const theme of ['light', 'dark']) {
+      if (theme === 'dark') {
+        await js(`document.documentElement.setAttribute('data-theme', 'dark')`);
+      } else {
+        await js(`document.documentElement.removeAttribute('data-theme')`);
+      }
+      await wait(30);
+
+      // Selected online card must NOT use harsh #2563eb blue border/shadow
+      const onlineCardStyle = await readFocusStyleFacts('.composer-device-list-modal .device-card.is-online.is-keyboard-selected');
+      assert.ok(onlineCardStyle, `${theme}: expected selected online card`);
+      assert.equal(onlineCardStyle.borderColor.includes('37, 99, 235'), false, `${theme}: online card must not use #2563eb blue border`);
+      assert.equal(onlineCardStyle.boxShadow.includes('37, 99, 235'), false, `${theme}: online card must not use #2563eb blue glow`);
+      assert.notEqual(onlineCardStyle.boxShadow, 'none', `${theme}: online card must show clear local highlight ring`);
+
+      // Real keyboard Tab into in-card controls so :focus-visible actually triggers in Chromium
+      await js(`document.querySelector('.composer-device-list-search-input')?.focus()`);
+      await wait(20);
+      await sendRealTab();
+      const focusedAfterTab1 = await js(`(() => {
+        const el = document.activeElement;
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        return {
+          className: el.className,
+          matchesFocusVisible: el.matches(':focus-visible'),
+          outlineStyle: cs.outlineStyle,
+          outlineColor: cs.outlineColor,
+          boxShadow: cs.boxShadow,
+        };
+      })()`);
+      assert.ok(focusedAfterTab1, `${theme}: Tab must focus first in-card control`);
+      assert.equal(
+        focusedAfterTab1.matchesFocusVisible,
+        true,
+        `${theme}: real keyboard Tab must activate :focus-visible (got ${JSON.stringify(focusedAfterTab1)})`,
+      );
+      assert.equal(focusedAfterTab1.outlineStyle, 'none', `${theme}: in-card control must replace harsh browser/blue outline`);
+      assert.equal(focusedAfterTab1.boxShadow.includes('37, 99, 235'), false, `${theme}: in-card focus ring must not be #2563eb blue`);
+      assert.notEqual(focusedAfterTab1.boxShadow, 'none', `${theme}: in-card control must display a visible local focus ring`);
+
+      // Step through card controls until hitting both .device-fold-trigger and .device-fold-summary
+      let sawFoldTrigger = focusedAfterTab1.className.includes('device-fold-trigger');
+      let sawFoldSummary = focusedAfterTab1.className.includes('device-fold-summary');
+      for (let i = 0; i < 6 && !(sawFoldTrigger && sawFoldSummary); i += 1) {
+        await sendRealTab();
+        const cur = await js(`(() => {
+          const el = document.activeElement;
+          if (!el) return null;
+          const cs = getComputedStyle(el);
+          return {
+            className: el.className,
+            matchesFocusVisible: el.matches(':focus-visible'),
+            outlineStyle: cs.outlineStyle,
+            boxShadow: cs.boxShadow,
+          };
+        })()`);
+        if (cur?.className?.includes('device-fold-trigger') && !sawFoldTrigger) {
+          sawFoldTrigger = true;
+          assert.equal(cur.matchesFocusVisible, true, `${theme}: .device-fold-trigger must match :focus-visible`);
+          assert.equal(cur.outlineStyle, 'none', `${theme}: .device-fold-trigger must not draw harsh blue outline`);
+          assert.notEqual(cur.boxShadow, 'none', `${theme}: .device-fold-trigger must show visible local focus ring`);
+        }
+        if (cur?.className?.includes('device-fold-summary') && !sawFoldSummary) {
+          sawFoldSummary = true;
+          assert.equal(cur.matchesFocusVisible, true, `${theme}: .device-fold-summary must match :focus-visible`);
+          assert.equal(cur.outlineStyle, 'none', `${theme}: .device-fold-summary must not draw UA blue outline`);
+          assert.notEqual(cur.boxShadow, 'none', `${theme}: .device-fold-summary must show visible inset focus ring`);
+        }
+      }
+      assert.equal(sawFoldTrigger, true, `${theme}: must verify .device-fold-trigger:focus-visible`);
+      assert.equal(sawFoldSummary, true, `${theme}: must verify .device-fold-summary:focus-visible`);
+    }
+
+    // forced-colors: active accessibility check via CDP Emulation
+    win.webContents.debugger.attach('1.3');
+    try {
+      await win.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', {
+        features: [{ name: 'forced-colors', value: 'active' }],
+      });
+      await wait(40);
+      const forcedFacts = await js(`(() => {
+        const active = document.activeElement;
+        const card = document.querySelector('.composer-device-list-modal .device-card.is-keyboard-selected');
+        const activeCs = active ? getComputedStyle(active) : null;
+        const cardCs = card ? getComputedStyle(card) : null;
+        return {
+          activeMatchesFocusVisible: !!active?.matches?.(':focus-visible'),
+          activeOutlineStyle: activeCs?.outlineStyle || '',
+          activeOutlineWidth: activeCs?.outlineWidth || '',
+          cardOutlineStyle: cardCs?.outlineStyle || '',
+          cardOutlineWidth: cardCs?.outlineWidth || '',
+        };
+      })()`);
+      assert.equal(forcedFacts.activeMatchesFocusVisible, true, 'forced-colors: active control must match :focus-visible');
+      assert.equal(forcedFacts.activeOutlineStyle, 'solid', 'forced-colors: active control must restore solid Highlight outline');
+      assert.equal(forcedFacts.activeOutlineWidth, '2px', 'forced-colors: active control outline must be 2px');
+      assert.equal(forcedFacts.cardOutlineStyle, 'solid', 'forced-colors: keyboard-selected card must restore solid outline');
+      assert.equal(forcedFacts.cardOutlineWidth, '2px', 'forced-colors: keyboard-selected card outline must be 2px');
+      await win.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', { features: [] });
+    } finally {
+      win.webContents.debugger.detach();
+    }
+    await js(`document.documentElement.removeAttribute('data-theme')`);
+    await wait(30);
+
+    // Close quick modal -> Windows Ctrl+F resumes triggering global sidebar find
     await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true }))`);
     await wait(160);
     assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), false);

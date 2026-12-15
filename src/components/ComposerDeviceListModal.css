@@ -200,8 +200,10 @@
 }
 
 .composer-device-list-search-clear:focus-visible {
-  outline: 2px solid var(--color-border-strong, #a3a3a3);
-  outline-offset: 1px;
+  outline: none;
+  background: color-mix(in srgb, var(--color-text-muted, #525252) 16%, transparent);
+  color: var(--color-text, #111111);
+  box-shadow: 0 0 0 1.5px rgba(23, 23, 23, 0.34);
 }
 
 .composer-device-list-body-wrap {
@@ -280,8 +282,109 @@
 }
 
 .composer-device-list-settings-pill:focus-visible {
-  outline: 2px solid var(--color-accent, #2563eb);
-  outline-offset: 2px;
+  outline: none;
+  border-color: rgba(23, 23, 23, 0.44);
+  box-shadow:
+    0 0 0 2px rgba(23, 23, 23, 0.14),
+    0 10px 28px rgba(15, 23, 42, 0.16),
+    0 2px 4px rgba(15, 23, 42, 0.08);
+}
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   快捷设备列表（Command+E / Control+E）键盘焦点与选中态：
+   收敛浏览器默认/亮蓝 focus-visible 外框，改为契合卡片色阶（在线浅绿 / 离线中性）
+   的克制清晰局部环；仅作用于 .composer-device-list-modal 内部，并在
+   forced-colors: active 下显式恢复系统 Highlight 轮廓以保障高对比度无障碍。
+   ───────────────────────────────────────────────────────────────────────────── */
+.composer-device-list-modal .composer-device-list-refresh-btn:focus-visible,
+.composer-device-list-modal .composer-device-list-close:focus-visible,
+.composer-device-list-modal .devices-disabled-box .devices-btn:focus-visible {
+  outline: none;
+  border-color: rgba(23, 23, 23, 0.38);
+  box-shadow: 0 0 0 2px rgba(23, 23, 23, 0.14);
+}
+
+.composer-device-list-modal .device-card.is-keyboard-selected,
+.composer-device-list-modal .device-card.is-offline.is-keyboard-selected,
+.composer-device-list-modal .device-card:focus-visible {
+  outline: none;
+  border-color: rgba(23, 23, 23, 0.42);
+  box-shadow:
+    0 0 0 2px rgba(23, 23, 23, 0.10),
+    0 2px 8px rgba(15, 23, 42, 0.06);
+}
+
+.composer-device-list-modal .device-card.is-online.is-keyboard-selected,
+.composer-device-list-modal .device-card.is-online:focus-visible {
+  outline: none;
+  border-color: #16a34a;
+  box-shadow:
+    0 0 0 2px rgba(22, 163, 74, 0.20),
+    0 2px 8px rgba(21, 128, 61, 0.08);
+}
+
+.composer-device-list-modal .device-fold-trigger:focus-visible {
+  outline: none;
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(23, 23, 23, 0.42);
+  box-shadow: 0 0 0 1.5px rgba(23, 23, 23, 0.14);
+}
+
+.composer-device-list-modal .device-card.is-online .device-fold-trigger:focus-visible {
+  outline: none;
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(21, 128, 61, 0.56);
+  box-shadow: 0 0 0 1.5px rgba(21, 128, 61, 0.22);
+}
+
+.composer-device-list-modal .device-fold-trigger:focus-visible .device-fold-trigger-chevron {
+  opacity: 1;
+  transform: translateX(1px);
+}
+
+.composer-device-list-modal .device-fold-summary:focus-visible {
+  outline: none;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.88);
+  box-shadow: inset 0 0 0 1.5px rgba(23, 23, 23, 0.36);
+}
+
+.composer-device-list-modal .device-card.is-online .device-fold-summary:focus-visible {
+  background: rgba(255, 255, 255, 0.88);
+  box-shadow: inset 0 0 0 1.5px rgba(21, 128, 61, 0.52);
+}
+
+.composer-device-list-modal details.device-fold:has(> .device-fold-summary:focus-visible) {
+  border-color: rgba(23, 23, 23, 0.32);
+}
+
+.composer-device-list-modal .device-card.is-online details.device-fold:has(> .device-fold-summary:focus-visible) {
+  border-color: rgba(21, 128, 61, 0.42);
+}
+
+.composer-device-list-modal .device-card-name-edit-btn:focus-visible,
+.composer-device-list-modal .device-shared-source-help:focus-visible {
+  outline: none;
+  color: var(--color-text-strong, #171717);
+  background: rgba(15, 23, 42, 0.08);
+  box-shadow: 0 0 0 1.5px rgba(23, 23, 23, 0.34);
+}
+
+.composer-device-list-modal .device-card.is-online .device-card-name-edit-btn:focus-visible,
+.composer-device-list-modal .device-card.is-online .device-shared-source-help:focus-visible {
+  background: rgba(21, 128, 61, 0.12);
+  box-shadow: 0 0 0 1.5px rgba(21, 128, 61, 0.46);
+}
+
+.composer-device-list-modal .device-card-name-input:focus-visible {
+  outline: none;
+  border-color: rgba(23, 23, 23, 0.48);
+  box-shadow: 0 0 0 2px rgba(23, 23, 23, 0.12);
+}
+
+.composer-device-list-modal .device-card.is-online .device-card-name-input:focus-visible {
+  border-color: rgba(21, 128, 61, 0.62);
+  box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.18);
 }
 
 html[data-theme="dark"] .composer-device-list-search-box {
@@ -329,4 +432,116 @@ html[data-theme="dark"] .composer-device-list-settings-pill:hover {
   background: var(--dt-hover, #303030);
   border-color: var(--color-text-muted, #919191);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.56), 0 2px 4px rgba(0, 0, 0, 0.42);
+}
+
+html[data-theme="dark"] .composer-device-list-search-clear:focus-visible {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--color-text, #ededed);
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.44);
+}
+
+html[data-theme="dark"] .composer-device-list-settings-pill:focus-visible {
+  border-color: rgba(255, 255, 255, 0.46);
+  box-shadow:
+    0 0 0 2px rgba(255, 255, 255, 0.20),
+    0 12px 32px rgba(0, 0, 0, 0.52),
+    0 2px 4px rgba(0, 0, 0, 0.40);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .composer-device-list-refresh-btn:focus-visible,
+html[data-theme="dark"] .composer-device-list-modal .composer-device-list-close:focus-visible,
+html[data-theme="dark"] .composer-device-list-modal .devices-disabled-box .devices-btn:focus-visible {
+  border-color: rgba(255, 255, 255, 0.44);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.18);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-card.is-keyboard-selected,
+html[data-theme="dark"] .composer-device-list-modal .device-card.is-offline.is-keyboard-selected,
+html[data-theme="dark"] .composer-device-list-modal .device-card:focus-visible {
+  border-color: rgba(255, 255, 255, 0.44);
+  box-shadow:
+    0 0 0 2px rgba(255, 255, 255, 0.14),
+    0 2px 10px rgba(0, 0, 0, 0.38);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-card.is-online.is-keyboard-selected,
+html[data-theme="dark"] .composer-device-list-modal .device-card.is-online:focus-visible {
+  border-color: #4ade80;
+  box-shadow:
+    0 0 0 2px rgba(74, 222, 128, 0.24),
+    0 2px 10px rgba(0, 0, 0, 0.34);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-fold-trigger:focus-visible {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.42);
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.16);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-card.is-online .device-fold-trigger:focus-visible {
+  background: rgba(74, 222, 128, 0.16);
+  border-color: rgba(74, 222, 128, 0.62);
+  box-shadow: 0 0 0 1.5px rgba(74, 222, 128, 0.24);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-fold-summary:focus-visible {
+  background: rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.40);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-card.is-online .device-fold-summary:focus-visible {
+  background: rgba(74, 222, 128, 0.14);
+  box-shadow: inset 0 0 0 1.5px rgba(74, 222, 128, 0.56);
+}
+
+html[data-theme="dark"] .composer-device-list-modal details.device-fold:has(> .device-fold-summary:focus-visible) {
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-card.is-online details.device-fold:has(> .device-fold-summary:focus-visible) {
+  border-color: rgba(74, 222, 128, 0.50);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-card-name-edit-btn:focus-visible,
+html[data-theme="dark"] .composer-device-list-modal .device-shared-source-help:focus-visible {
+  color: var(--color-text-strong, #f5f5f5);
+  background: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.42);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-card.is-online .device-card-name-edit-btn:focus-visible,
+html[data-theme="dark"] .composer-device-list-modal .device-card.is-online .device-shared-source-help:focus-visible {
+  background: rgba(74, 222, 128, 0.18);
+  box-shadow: 0 0 0 1.5px rgba(74, 222, 128, 0.56);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-card-name-input:focus-visible {
+  border-color: rgba(255, 255, 255, 0.50);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.16);
+}
+
+html[data-theme="dark"] .composer-device-list-modal .device-card.is-online .device-card-name-input:focus-visible {
+  border-color: rgba(74, 222, 128, 0.68);
+  box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.22);
+}
+
+/* Windows 高对比度 / forced-colors 下 box-shadow 会被系统剥离，显式恢复系统 Highlight 焦点轮廓 */
+@media (forced-colors: active) {
+  .composer-device-list-modal .composer-device-list-search-box:focus-within,
+  .composer-device-list-modal .composer-device-list-search-clear:focus-visible,
+  .composer-device-list-modal .composer-device-list-refresh-btn:focus-visible,
+  .composer-device-list-modal .composer-device-list-close:focus-visible,
+  .composer-device-list-modal .composer-device-list-settings-pill:focus-visible,
+  .composer-device-list-modal .devices-disabled-box .devices-btn:focus-visible,
+  .composer-device-list-modal .device-card.is-keyboard-selected,
+  .composer-device-list-modal .device-card:focus-visible,
+  .composer-device-list-modal .device-fold-trigger:focus-visible,
+  .composer-device-list-modal .device-fold-summary:focus-visible,
+  .composer-device-list-modal .device-card-name-edit-btn:focus-visible,
+  .composer-device-list-modal .device-shared-source-help:focus-visible,
+  .composer-device-list-modal .device-card-name-input:focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 1px !important;
+    forced-color-adjust: auto;
+  }
 }
