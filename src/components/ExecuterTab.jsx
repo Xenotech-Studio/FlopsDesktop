@@ -406,7 +406,9 @@ export default function ExecuterTab({
                           deviceNameInputRef.current?.blur();
                         }
                         if (e.key === "Escape") {
+                          if (e.isComposing || e.keyCode === 229) return;
                           e.preventDefault();
+                          e.stopPropagation();
                           cancelEditDeviceName();
                         }
                       }}

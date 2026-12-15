@@ -929,6 +929,11 @@ html.electron-macos-inset-titlebar .app-content > .app-top-bar {
   border-right: 2px solid #111111;
 }
 
+.settings-sidebar-item > .conversation-tab-cmd-badge {
+  right: 8px;
+  bottom: 4px;
+}
+
 .settings-main {
   flex: 1;
   min-width: 0;

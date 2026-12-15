@@ -103,9 +103,23 @@ export default function OAuthProviderModal({ provider, coreApi, onClose, onChang
   const connected = ['connected', 'ready', 'managing'].includes(phase);
   const waiting = ['starting', 'waiting', 'verifying'].includes(phase);
   const close = () => latest.current.onClose();
+  useEffect(() => {
+    if (confirm) return undefined;
+    const onDocKeyDown = (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      latest.current.onClose();
+    };
+    document.addEventListener('keydown', onDocKeyDown);
+    return () => document.removeEventListener('keydown', onDocKeyDown);
+  }, [confirm]);
   return createPortal(<div className="oauth-provider-backdrop" onKeyDown={e => {
     if (confirm) return;
-    if (e.key === 'Escape') close();
+    if (e.key === 'Escape') {
+      if (e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      close();
+    }
     if (e.key === 'Tab') {
       const nodes = [...panel.current.querySelectorAll('button:not(:disabled), input:not(:disabled)')];
       const first = nodes[0], last = nodes.at(-1);

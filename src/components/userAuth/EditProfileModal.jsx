@@ -84,10 +84,9 @@ export default function EditProfileModal({ open, onClose, user, onSaved, title =
   useEffect(() => {
     if (!open) return;
     const onKey = (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        handleCancel();
-      }
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      handleCancel();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);

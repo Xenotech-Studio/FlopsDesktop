@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { backdropDismiss } from '../utils/backdropDismiss.js';
+import { useEscClaim } from '../lib/escClaimRegistry.js';
 
 export default function XResearchSettings({ config, coreApi, onChanged, onClose }) {
   const [draft, setDraft] = useState('');
@@ -7,6 +8,16 @@ export default function XResearchSettings({ config, coreApi, onChanged, onClose 
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [result, setResult] = useState(null);
   const lock = useRef(false), alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  useEscClaim(true);
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || busy) return;
+      e.preventDefault();
+      onClose?.();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [busy, onClose]);
   async function run(operation) {
     if (lock.current || !alive.current) return;
     lock.current = true; setBusy(true); setError('');

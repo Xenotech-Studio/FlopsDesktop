@@ -31,7 +31,15 @@ export default function ConfirmDialog({
   useEscClaim(isOpen)
   useEffect(() => {
     const handleEscape = (event) => {
-      if (event.key === 'Escape' && isOpen && !busy) {
+      if (
+        event.key === 'Escape' &&
+        !event.defaultPrevented &&
+        !event.isComposing &&
+        event.keyCode !== 229 &&
+        isOpen &&
+        !busy
+      ) {
+        event.preventDefault()
         onCancel?.()
       }
     }

@@ -6,10 +6,22 @@ import ModelCapabilityIcons from "./ModelCapabilityIcons.jsx";
 import ModelTooltip from "./ModelTooltip.jsx";
 import { modelContextWindow } from "../utils/modelContextWindow.mjs";
 import ShortcutSettings from './ShortcutSettings.jsx';
+import ConversationTabBadge from './ConversationTabBadge.jsx';
 import { useKeymap } from '../shortcuts/store.js';
 import { canonical, isMac } from '../shortcuts/core.mjs';
-import { isConversationNavModifier } from '../utils/navModifiers.js';
-import { hasVisibleAriaModal } from '../lib/escClaimRegistry.js';
+import {
+  hasVisibleAriaModal,
+  isEscClaimActive,
+  useEscClaim,
+} from '../lib/escClaimRegistry.js';
+import {
+  computeSettingsTabBadges,
+  createSettingsEscapeController,
+  hasOpenNativeOverlay,
+  isSettingsTabNavModifier,
+  isTextEditableElement,
+  resolveSettingsTabShortcut,
+} from '../lib/settingsShortcuts.mjs';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   AppWindow,
@@ -126,6 +138,7 @@ export default function SettingsTab({
   coreApi,
   activeSection,
   onSectionChange,
+  onExitSettings,
   // models
   showModelPriceInDropdown,
   onShowModelPriceChange,
@@ -327,6 +340,30 @@ export default function SettingsTab({
   }, []);
 
   const closeAddProviderModal = useCallback(() => setAddProviderStep(""), []);
+  const addProviderInlineModalOpen =
+    addProviderStep === "pick" ||
+    ((addProviderStep === "new" || addProviderStep === "manage") &&
+      addProviderType !== "xai" &&
+      byokProviderKeysFrom([addProviderType]).length > 0);
+  useEscClaim(addProviderInlineModalOpen);
+  useEffect(() => {
+    if (!addProviderInlineModalOpen) return undefined;
+    const onKeyDown = (event) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        addProviderSaving
+      ) {
+        return;
+      }
+      event.preventDefault();
+      closeAddProviderModal();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [addProviderInlineModalOpen, addProviderSaving, closeAddProviderModal]);
 
   // 测试 key 连通性（不落库）；token 为空时后端用已存的老 key 测
   const handleTestProviderKey = useCallback(async () => {
@@ -721,6 +758,23 @@ export default function SettingsTab({
     },
   ];
   const sections = sidebarGroups.flatMap((group) => group.items);
+  const orderedSectionIds = useMemo(
+    () => [
+      "general",
+      "models",
+      "usage",
+      "agents",
+      "devices",
+      "skills",
+      "account",
+      "desktop",
+      "deskPet",
+      "shortcuts",
+      "updates",
+      "executor",
+    ],
+    [],
+  );
 
   const activeSectionLabel = useMemo(
     () => sections.find((s) => s.id === activeSection)?.label ?? (activeSection === "executor" ? "Executor" : ""),
@@ -767,45 +821,135 @@ export default function SettingsTab({
   ]);
 
   const [oauthProvider, setOAuthProvider] = useState("");
+  const settingsSidebarRef = useRef(null);
   const settingsMainRef = useRef(null);
   useEffect(() => {
     if (settingsMainRef.current) {
       settingsMainRef.current.scrollTop = 0;
     }
+    const activeItem = settingsSidebarRef.current?.querySelector(".settings-sidebar-item.is-active");
+    activeItem?.scrollIntoView?.({ block: "nearest" });
   }, [activeSection]);
   const { getBinding: getShortcutBinding } = useKeymap();
+  const settingsMac = coreApi?.platform ? coreApi.platform === "darwin" : isMac();
   const [cmdHeld, setCmdHeld] = useState(false);
+  const activeSectionRef = useRef(activeSection);
+  activeSectionRef.current = activeSection;
+  const onSectionChangeRef = useRef(onSectionChange);
+  onSectionChangeRef.current = onSectionChange;
+  const onExitSettingsRef = useRef(onExitSettings);
+  onExitSettingsRef.current = onExitSettings;
+  const hasUnsavedTimeZoneDraft = String(timeZoneDraft || "").trim() !== String(timeZone || "").trim();
+  const hasUnsavedCustomQuickOpenDraft =
+    quickOpenPresetSelection === "custom" &&
+    Boolean(customShortcutDraft.trim()) &&
+    customShortcutDraft.trim() !== String(quickOpenPrimary || "").trim();
+  const hasUnsavedSettingsDraftRef = useRef(false);
+  hasUnsavedSettingsDraftRef.current = Boolean(
+    hasAgentDraftChanges || hasUnsavedTimeZoneDraft || hasUnsavedCustomQuickOpenDraft,
+  );
   useEffect(() => {
-    if (!isMac()) return undefined;
-    const sync = (e) => setCmdHeld(!hasVisibleAriaModal() && isConversationNavModifier(e) && !e.shiftKey);
-    const clear = () => setCmdHeld(false);
-    const onVisibility = () => { if (document.hidden) clear(); };
-    window.addEventListener("keydown", sync);
-    window.addEventListener("keyup", sync);
-    window.addEventListener("blur", clear);
+    const isBlocked = () => isEscClaimActive() || hasVisibleAriaModal() || hasOpenNativeOverlay(document);
+    const escapeController = createSettingsEscapeController({
+      isBlocked,
+      hasUnsavedDraft: () => hasUnsavedSettingsDraftRef.current,
+      onExitSettings: () => onExitSettingsRef.current?.(),
+      getActiveElement: () => document.activeElement,
+    });
+    const syncModifier = (e) => {
+      const held =
+        !isBlocked() &&
+        !escapeController.isComposing() &&
+        isSettingsTabNavModifier(e, { mac: settingsMac });
+      setCmdHeld(held);
+    };
+    const clearAll = () => {
+      escapeController.clear();
+      setCmdHeld(false);
+    };
+    const onCaptureKeyDown = (e) => {
+      escapeController.onCaptureKeyDown(e);
+      syncModifier(e);
+    };
+    const onCaptureKeyUp = (e) => {
+      syncModifier(e);
+    };
+    const onBubbleKeyDown = (e) => {
+      if (e.key === "Escape") {
+        escapeController.onBubbleKeyDown(e);
+        return;
+      }
+      if (isBlocked()) return;
+      const action = resolveSettingsTabShortcut(e, {
+        sectionIds: orderedSectionIds,
+        activeSection: activeSectionRef.current,
+        mac: settingsMac,
+        composing: escapeController.isComposing(),
+        compositionEndedAt: escapeController.getCompositionEndedAt(),
+        targetEditable: isTextEditableElement(e.target) || isTextEditableElement(document.activeElement),
+      });
+      if (action?.sectionId) {
+        e.preventDefault();
+        e.stopPropagation();
+        onSectionChangeRef.current?.(action.sectionId);
+      }
+    };
+    const onCompositionStart = () => {
+      escapeController.onCompositionStart();
+      setCmdHeld(false);
+    };
+    const onCompositionEnd = () => {
+      escapeController.onCompositionEnd();
+    };
+    const onVisibility = () => {
+      if (document.hidden) clearAll();
+    };
+    window.addEventListener("keydown", onCaptureKeyDown, true);
+    window.addEventListener("keyup", onCaptureKeyUp, true);
+    window.addEventListener("keydown", onBubbleKeyDown, false);
+    window.addEventListener("compositionstart", onCompositionStart, true);
+    window.addEventListener("compositionend", onCompositionEnd, true);
+    window.addEventListener("blur", clearAll);
+    window.addEventListener("contextmenu", clearAll, true);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      window.removeEventListener("keydown", sync);
-      window.removeEventListener("keyup", sync);
-      window.removeEventListener("blur", clear);
+      window.removeEventListener("keydown", onCaptureKeyDown, true);
+      window.removeEventListener("keyup", onCaptureKeyUp, true);
+      window.removeEventListener("keydown", onBubbleKeyDown, false);
+      window.removeEventListener("compositionstart", onCompositionStart, true);
+      window.removeEventListener("compositionend", onCompositionEnd, true);
+      window.removeEventListener("blur", clearAll);
+      window.removeEventListener("contextmenu", clearAll, true);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, []);
+  }, [orderedSectionIds, settingsMac]);
   const executorCmdHint = useMemo(() => {
-    if (!isMac()) return "";
+    if (!settingsMac) return "";
     const b = getShortcutBinding("settings.executor.open");
     try {
       return b && canonical(b, true) === "Meta+escape" ? "Esc" : "";
     } catch {
       return "";
     }
-  }, [getShortcutBinding]);
+  }, [getShortcutBinding, settingsMac]);
+  const settingsTabBadges = useMemo(
+    () =>
+      cmdHeld
+        ? computeSettingsTabBadges({
+            sectionIds: orderedSectionIds,
+            activeSection,
+            mac: settingsMac,
+            executorCmdHint,
+          })
+        : null,
+    [cmdHeld, orderedSectionIds, activeSection, settingsMac, executorCmdHint],
+  );
 
   return (
     <div className="settings-page">
       {oauthProvider ? <OAuthProviderModal key={JSON.stringify([oauthProvider, session?.user_id, session?.server_base_url])}
         provider={oauthProvider} coreApi={coreApi} onClose={() => setOAuthProvider("")} onChanged={onOAuthModelsChanged} /> : null}
-      <nav className="settings-sidebar" aria-label="设置分区">
+      <nav className="settings-sidebar" ref={settingsSidebarRef} aria-label="设置分区">
         <h3 className="settings-sidebar-title">设置</h3>
         <div className="settings-sidebar-main">
           {sidebarGroups.map((group) => (
@@ -814,10 +958,12 @@ export default function SettingsTab({
               <ul className="settings-sidebar-list">
                 {group.items.map((item) => {
                   const SidebarIcon = item.Icon;
+                  const tabBadge = settingsTabBadges?.get(item.id);
                   return (
                     <li key={item.id}>
                       <button
                         type="button"
+                        data-settings-tab={item.id}
                         className={`settings-sidebar-item${activeSection === item.id ? " is-active" : ""}`}
                         onClick={() => onSectionChange(item.id)}
                       >
@@ -825,6 +971,12 @@ export default function SettingsTab({
                           <SidebarIcon size={16} strokeWidth={2} />
                         </span>
                         <span className="settings-sidebar-item-label">{item.label}</span>
+                        {tabBadge ? (
+                          <ConversationTabBadge
+                            {...tabBadge}
+                            dataAttributes={{ "data-settings-tab-badge": item.id }}
+                          />
+                        ) : null}
                       </button>
                     </li>
                   );
@@ -838,6 +990,7 @@ export default function SettingsTab({
             <li>
               <button
                 type="button"
+                data-settings-tab="executor"
                 className={`settings-sidebar-item${activeSection === "executor" ? " is-active" : ""}`}
                 onClick={() => onSectionChange("executor")}
               >
@@ -845,10 +998,14 @@ export default function SettingsTab({
                   <Monitor size={16} strokeWidth={2} />
                 </span>
                 <span className="settings-sidebar-item-label">Executor</span>
-                {cmdHeld && executorCmdHint ? (
-                  <span className="conversation-tab-cmd-badge" data-executor-cmd-badge={executorCmdHint} aria-hidden="true">
-                    {executorCmdHint}
-                  </span>
+                {settingsTabBadges?.has("executor") ? (
+                  <ConversationTabBadge
+                    {...settingsTabBadges.get("executor")}
+                    dataAttributes={{
+                      "data-settings-tab-badge": "executor",
+                      ...(executorCmdHint ? { "data-executor-cmd-badge": executorCmdHint } : {}),
+                    }}
+                  />
                 ) : null}
               </button>
             </li>
@@ -1138,7 +1295,13 @@ export default function SettingsTab({
                         );
                         return (
                           <div className="allowlist-modal-backdrop" {...backdropDismiss(closeAddProviderModal)}>
-                            <div className="allowlist-modal" onClick={(e) => e.stopPropagation()}>
+                            <div
+                              className="allowlist-modal"
+                              role="dialog"
+                              aria-modal="true"
+                              aria-label="选择供应商"
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               <h3 className="allowlist-modal-title">选择供应商</h3>
                               <input
                                 type="text"
@@ -1199,7 +1362,13 @@ export default function SettingsTab({
                         const tokenTrim = addProviderToken.trim();
                         return (
                           <div className="allowlist-modal-backdrop" {...backdropDismiss(closeAddProviderModal)}>
-                            <div className="allowlist-modal" onClick={(e) => e.stopPropagation()}>
+                            <div
+                              className="allowlist-modal"
+                              role="dialog"
+                              aria-modal="true"
+                              aria-label={isManage ? `配置 ${label} 订阅` : `添加 ${label} 订阅`}
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               <h3 className="allowlist-modal-title">
                                 {isManage ? `配置 ${label} 订阅` : `添加 ${label} 订阅`}
                               </h3>

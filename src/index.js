@@ -846,7 +846,10 @@ function App() {
       // 全局 Chat 页（无项目且非 Docs）：切 Chat / Settings
       if (activeTab === "chat" && !selectedProject && !docsOpen) {
         if (n === 1) setActiveTab("chat");
-        else if (n === 2) setActiveTab("settings");
+        else if (n === 2) {
+          setHistoryDropdownOpen(false);
+          setActiveTab("settings");
+        }
         return;
       }
       // 设置页：F1 回到 Chat
@@ -3323,6 +3326,7 @@ function App() {
               coreApi={coreApi}
               activeSection={activeSettingsSection}
               onSectionChange={setActiveSettingsSection}
+              onExitSettings={() => selectMainTab("chat")}
               showModelPriceInDropdown={showModelPriceInDropdown}
               onShowModelPriceChange={handleShowModelPriceChange}
               allowlistSaveError={allowlistSaveError}

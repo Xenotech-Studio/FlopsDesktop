@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect } from "react";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
 
 export default function WelcomeDialog({
@@ -11,6 +12,17 @@ export default function WelcomeDialog({
   fromDoubleClick,
   changelogByVersion,
 }) {
+  useEscClaim(open);
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      onClose?.();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
   if (!open) return null;
   const changelog =
     changelogByVersion[displayVersion || appVersion] ||

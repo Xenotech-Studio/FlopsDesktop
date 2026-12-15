@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import SettingsHelpHint from './SettingsHelpHint.jsx';
 import { backdropDismiss } from '../utils/backdropDismiss.js';
+import { useEscClaim } from '../lib/escClaimRegistry.js';
 
 const SORT_OPTIONS = [
   { value: 'trending', label: '趋势' },
@@ -473,13 +474,32 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
     [detailLocalContext],
   );
 
-  const closeDetail = () => {
+  const closeDetail = useCallback(() => {
     setDetailOpen(false);
     setDetailErr(null);
     setDetailRaw(null);
     setDetailJsonOpen(false);
     setDetailLocalContext(null);
-  };
+  }, []);
+
+  const skillsOverlayOpen = registryMenuOpen || detailOpen || githubModalOpen;
+  useEscClaim(skillsOverlayOpen);
+  useEffect(() => {
+    if (!skillsOverlayOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      if (githubModalOpen) {
+        if (!githubInstallLoading) setGithubModalOpen(false);
+      } else if (detailOpen) {
+        closeDetail();
+      } else if (registryMenuOpen) {
+        setRegistryMenuOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [skillsOverlayOpen, githubModalOpen, githubInstallLoading, detailOpen, closeDetail, registryMenuOpen]);
 
   return (
     <div className="skills-hub">

@@ -9,6 +9,7 @@ import {
   reserved,
 } from "../shortcuts/core.mjs";
 import { dispatcher, saveKeymap, useKeymap } from "../shortcuts/store.js";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 
 export default function ShortcutSettings() {
   const importInput = useRef(null);
@@ -17,6 +18,7 @@ export default function ShortcutSettings() {
     [draft, setDraft] = useState(""),
     [message, setMessage] = useState(""),
     [busy, setBusy] = useState(false);
+  useEscClaim(Boolean(recording));
   useEffect(() => {
     if (!recording) return;
     const release = dispatcher.pushScope("recording");

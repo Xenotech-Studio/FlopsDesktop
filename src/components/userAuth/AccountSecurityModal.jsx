@@ -82,13 +82,21 @@ export default function AccountSecurityModal({ open, onClose, userId, onRevokedC
 
   useEscClaim(open);
   useEffect(() => {
-    if (!detailSession) return;
+    if (!open) return undefined;
     const onKey = (e) => {
-      if (e.key === 'Escape') setDetailSession(null);
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      if (detailSession) {
+        setDetailSession(null);
+      } else if (menuOpenToken) {
+        setMenuOpenToken(null);
+      } else if (!busyToken) {
+        onClose?.();
+      }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [detailSession]);
+  }, [open, detailSession, menuOpenToken, busyToken, onClose]);
 
   useEffect(() => {
     if (!menuOpenToken) return;

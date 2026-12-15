@@ -10134,7 +10134,13 @@ function ChatConversationPanel({
     const tickleEdge = composerFocusTickle !== prevComposerFocusTickleRef.current;
     prevComposerFocusTickleRef.current = composerFocusTickle;
 
-    if (showWelcomeChrome) return;
+    if (showWelcomeChrome) {
+      if (!isActive || !tickleEdge || welcomeHistoryDropdownOpen || loading) return;
+      const focusComposer = () => { composerRef.current?.focus?.(); };
+      focusComposer();
+      const t = window.setTimeout(focusComposer, 0);
+      return () => window.clearTimeout(t);
+    }
     if (!isActive) { wasActiveRef.current = false; return; }
 
     // 激活边：mount 即 active 或 false→true（初始 null 视为上一轮非 active）

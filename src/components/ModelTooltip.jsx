@@ -44,7 +44,11 @@ export default function ModelTooltip({ text, children }) {
       onFocus: () => setFocused(true),
       onBlur: () => setFocused(false),
       onKeyDown: (event) => {
-        if (event.key === 'Escape') { setHovered(false); setFocused(false); }
+        if (open && event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
+          event.preventDefault();
+          setHovered(false);
+          setFocused(false);
+        }
       },
     })}
     {open && typeof document !== 'undefined' ? createPortal(

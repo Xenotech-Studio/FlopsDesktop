@@ -53,10 +53,10 @@ export default function ModelPicker({
   useEffect(() => {
     if (!isOpen) return undefined;
     const onKeyDown = (event) => {
-      if (event.key === "Escape") {
-        onOpenChange(false);
-        triggerRef.current?.focus();
-      }
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      onOpenChange(false);
+      triggerRef.current?.focus();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);

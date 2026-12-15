@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
+import { useEscClaim } from "../../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../../utils/backdropDismiss.js";
 import './EditProfileModal.css';
 
@@ -36,12 +37,24 @@ export default function ChangePasswordModal({ open, onClose, userId, onSuccess }
     }
   }, [open, reset]);
 
-  const handleCancel = () => {
+  const handleCancel = useCallback(() => {
     if (!isSaving) {
       reset();
       onClose();
     }
-  };
+  }, [isSaving, reset, onClose]);
+
+  useEscClaim(open);
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      handleCancel();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, handleCancel]);
 
   const handleSave = () => {
     setFormError('');

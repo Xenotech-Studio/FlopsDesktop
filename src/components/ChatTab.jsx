@@ -751,7 +751,7 @@ export default function ChatTab({
     const controller = createSidebarShortcutController({
       mac: isMac(),
       isOpen: () => historyDropdownOpenRef.current,
-      isBlocked,
+      isBlocked: () => chatHiddenRef.current || isBlocked(),
       isProjectJumpConsumed: () => !!projectJumpEscConsumedRef?.current,
       onArm: () => {
         sidebarPrevFocusRef.current = document.activeElement;
