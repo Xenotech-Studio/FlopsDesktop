@@ -20,15 +20,24 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, FileText, Folder, MessageSquare, Pencil, Search, Trash2, X } from 'lucide-react';
+import { ChevronRight, ExternalLink, FileText, Folder, MessageSquare, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
-import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
+import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
 import { hasVisibleAriaModal } from '../lib/escClaimRegistry.js';
 import {
     isImeKeyEvent,
     resolveSidebarHighlightIndex,
     stepSidebarHighlightIndex,
 } from '../lib/sidebarSearchNav.mjs';
+import {
+    RECENT_FILTER_ALL,
+    RECENT_FILTER_NON_PROJECT,
+    createProjectConversation,
+    filterRecentConversations,
+    normalizeRecentFilter,
+    paginateRecentConversations,
+} from '../lib/sidebarRecentFilter.mjs';
+import { resolveNewConversationAgentId } from '../utils/agentDisplay.js';
 import DeleteConversationModal from './DeleteConversationModal.jsx';
 import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
 import './conversation-sidebar.css';
@@ -150,8 +159,10 @@ function ConversationSidebar({
     onClose,
     /** 当前选中的项目 id（点项目行进入项目工作区时高亮该行）；null = 未选中 */
     selectedProjectId = null,
-    /** 点击项目行（非箭头区域）→ 把整个 project 对象上拋给 ChatTab 进入项目工作区 */
+    /** 点击项目行右侧「打开项目页面」按钮 → 把整个 project 对象上抛给 ChatTab 进入项目工作区 */
     onSelectProject,
+    /** 可选覆盖：点击项目行右侧「新建对话」按钮时在对应项目下新建对话 */
+    onCreateProjectConversation = null,
     /** Docs 工作区是否打开（高亮侧栏 Docs 入口）；取代旧的顶栏 Docs 按钮 */
     docsActive = false,
     /** 点击 Docs 入口 → 进入 Docs 工作区 */
@@ -177,6 +188,16 @@ function ConversationSidebar({
     });
     /** 「近期对话」无限滚动：默认只渲染前 30 条，滚到底再 +30 */
     const [displayCount, setDisplayCount] = useState(30);
+    /** 「近期对话」筛选：'all'（全部）| 'non-project'（仅无项目归属，严格对齐 Web buildSidebarRows） */
+    const [recentFilter, setRecentFilter] = useState(() =>
+        normalizeRecentFilter(lsGet(LS_KEYS.convSidebarRecentFilter, RECENT_FILTER_ALL)),
+    );
+    const recentFilterAllRef = useRef(null);
+    const recentFilterNonProjectRef = useRef(null);
+    /** 项目行「新建对话」进行中的项目 id（防重复点击）与错误提示 */
+    const [creatingProjectId, setCreatingProjectId] = useState(null);
+    const creatingProjectIdRef = useRef(null);
+    const [projectActionError, setProjectActionError] = useState(null);
     /** 待删除对话（null = 弹窗关闭），确认后调 onDeleteConversation 再清空 */
     const [deleteTarget, setDeleteTarget] = useState(null);
     /** 拖拽中的对话 id（dragover 阶段 dataTransfer 读不到，ref 兜底，对齐 Web dragSourceConvIdRef） */
@@ -247,6 +268,7 @@ function ConversationSidebar({
         if (!open) {
             setQuery('');
             setDisplayCount(30);
+            setProjectActionError(null);
             composingRef.current = false;
             compositionEndedAtRef.current = 0;
             return;
@@ -614,10 +636,91 @@ function ConversationSidebar({
 
     const searching = Boolean(query.trim());
 
+    const handleSelectRecentFilter = useCallback((mode) => {
+        const next = normalizeRecentFilter(mode);
+        setRecentFilter(next);
+        lsSet(LS_KEYS.convSidebarRecentFilter, next);
+        setDisplayCount(30);
+    }, []);
+
+    const handleRecentFilterKeyDown = useCallback(
+        (e) => {
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                e.preventDefault();
+                e.stopPropagation();
+                const next = recentFilter === RECENT_FILTER_ALL
+                    ? RECENT_FILTER_NON_PROJECT
+                    : RECENT_FILTER_ALL;
+                handleSelectRecentFilter(next);
+                const targetRef = next === RECENT_FILTER_ALL
+                    ? recentFilterAllRef
+                    : recentFilterNonProjectRef;
+                targetRef.current?.focus();
+            } else if (e.key === 'Home') {
+                e.preventDefault();
+                e.stopPropagation();
+                handleSelectRecentFilter(RECENT_FILTER_ALL);
+                recentFilterAllRef.current?.focus();
+            } else if (e.key === 'End') {
+                e.preventDefault();
+                e.stopPropagation();
+                handleSelectRecentFilter(RECENT_FILTER_NON_PROJECT);
+                recentFilterNonProjectRef.current?.focus();
+            }
+        },
+        [recentFilter, handleSelectRecentFilter],
+    );
+
+    const handleCreateProjectConversation = useCallback(
+        async (project) => {
+            const pid = project?.id != null ? String(project.id).trim() : '';
+            if (!pid || creatingProjectIdRef.current) return;
+            creatingProjectIdRef.current = pid;
+            setCreatingProjectId(pid);
+            setProjectActionError(null);
+            try {
+                if (typeof onCreateProjectConversation === 'function') {
+                    await onCreateProjectConversation(project);
+                    return;
+                }
+                const res = await createProjectConversation({
+                    coreApi,
+                    projectId: pid,
+                    sessionBase: base,
+                    buildAuthHeaders,
+                    resolveAgentId: resolveNewConversationAgentId,
+                    onOpenConversation,
+                });
+                if (!res.ok) {
+                    setProjectActionError(res.error || '新建对话失败');
+                    return;
+                }
+                if (res.bindError) {
+                    console.warn(
+                        '[conv-sidebar] bind flowtask_project_id failed:',
+                        res.bindError?.message || res.bindError,
+                    );
+                }
+            } catch (e) {
+                setProjectActionError(`新建对话失败：${e?.message || e}`);
+            } finally {
+                creatingProjectIdRef.current = null;
+                setCreatingProjectId(null);
+            }
+        },
+        [onCreateProjectConversation, coreApi, base, onOpenConversation],
+    );
+
+    /** 「近期对话」筛选后的有效列表（基于 effectiveHistory，拖拽变更归属时立即生效；先筛选再分页） */
+    const recentHistory = useMemo(
+        () => filterRecentConversations(effectiveHistory, recentFilter),
+        [effectiveHistory, recentFilter],
+    );
+
     /** 「近期对话」当前可见的切片（无限滚动）；搜索态不限制 */
     const visibleHistory = useMemo(
-        () => sortedHistory.slice(0, displayCount),
-        [sortedHistory, displayCount],
+        () => paginateRecentConversations(recentHistory, displayCount),
+        [recentHistory, displayCount],
     );
 
     /** 滚到底（距底 < 100px）继续加载 30 条；无更多则停；同时 JS 驱动滚动条渐隐 */
@@ -626,13 +729,13 @@ function ConversationSidebar({
             const st = e.currentTarget.scrollTop;
             if (st > 0) showScrollbarNow(); else startFadeOut();
             if (searching) return;
-            if (displayCount >= sortedHistory.length) return;
+            if (displayCount >= recentHistory.length) return;
             const el = e.currentTarget;
             if (st + el.clientHeight >= el.scrollHeight - 100) {
                 setDisplayCount((c) => c + 30);
             }
         },
-        [searching, displayCount, sortedHistory.length, showScrollbarNow, startFadeOut],
+        [searching, displayCount, recentHistory.length, showScrollbarNow, startFadeOut],
     );
 
     const handleBodyMouseEnter = useCallback(() => {
@@ -780,6 +883,13 @@ function ConversationSidebar({
             if (keyNavTimerRef.current) clearTimeout(keyNavTimerRef.current);
             keyNavTimerRef.current = setTimeout(() => { keyNavTimerRef.current = null; }, 500);
 
+            const isControlTarget =
+                typeof Element !== 'undefined' &&
+                e.target instanceof Element &&
+                e.target !== bodyRef.current &&
+                e.target !== searchInputRef.current &&
+                Boolean(e.target.closest('button, a, input, select, textarea, [role="radio"]'));
+
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 const step = stepSidebarHighlightIndex({
                     key: e.key,
@@ -794,6 +904,7 @@ function ConversationSidebar({
                 setHighlightIndex(step.index);
                 highlightedKeyRef.current = step.index >= 0 ? (navItems[step.index]?.key ?? null) : null;
             } else if (e.key === 'Enter') {
+                if (isControlTarget) return;
                 const targetIndex = highlightIndex >= 0
                     ? highlightIndex
                     : (searching && navItems.length > 0 ? 0 : -1);
@@ -802,6 +913,7 @@ function ConversationSidebar({
                     activateItem(navItems[targetIndex]);
                 }
             } else if (e.key === 'Tab') {
+                if (isControlTarget) return;
                 if (highlightIndex >= 0 && highlightIndex < navItems.length) {
                     const it = navItems[highlightIndex];
                     if (it.kind === 'project') {
@@ -950,6 +1062,11 @@ function ConversationSidebar({
 
                             <div className="conv-sidebar-section">
                                 <div className="conv-sidebar-section-title">项目</div>
+                                {projectActionError ? (
+                                    <p className="conv-sidebar-empty conv-sidebar-empty--error" role="alert">
+                                        {projectActionError}
+                                    </p>
+                                ) : null}
                                 {projectsError ? (
                                     <p className="conv-sidebar-empty" role="alert">{projectsError}</p>
                                 ) : projectsLoading && sortedProjects.length === 0 ? (
@@ -960,6 +1077,7 @@ function ConversationSidebar({
                                     <ul className="conv-sidebar-list">
                                         {sortedProjects.map((p) => {
                                             const pid = String(p.id);
+                                            const projectName = p.name || '(未命名项目)';
                                             const expanded = expandedIds.has(pid);
                                             const tree = projectTree.get(pid);
                                             const folderGroups = tree?.folders || [];
@@ -968,12 +1086,14 @@ function ConversationSidebar({
                                             // Desktop 无归档概念 = 全量。取自 convsByProject（不依赖展开/文件夹是否已加载）。
                                             const projCount = convsByProject.get(pid)?.length || 0;
                                             const isCurrent = selectedProjectId != null && String(selectedProjectId) === pid;
+                                            const isCreatingHere = creatingProjectId === pid;
                                             return (
                                                 <li key={pid}>
                                                     <div
-                                                        className={`conv-sidebar-project${expanded ? ' is-expanded' : ''}${isCurrent ? ' is-current' : ''}${dropTarget === `project:${pid}` ? ' is-drop-target' : ''}`}
-                                                        title={p.name || '(未命名项目)'}
+                                                        className={`conv-sidebar-project conv-sidebar-project--row${expanded ? ' is-expanded' : ''}${isCurrent ? ' is-current' : ''}${dropTarget === `project:${pid}` ? ' is-drop-target' : ''}`}
+                                                        title={projectName}
                                                         data-kb-highlight={highlightKey === `p:${pid}` ? '' : undefined}
+                                                        onClick={() => toggleProject(pid)}
                                                         onDragOver={(e) => handleProjectDragOver(e, pid)}
                                                         onDragLeave={() => handleProjectDragLeave(pid)}
                                                         onDrop={(e) => handleProjectDrop(e, pid)}
@@ -981,9 +1101,12 @@ function ConversationSidebar({
                                                         <button
                                                             type="button"
                                                             className="conv-sidebar-project-chevron-btn"
-                                                            onClick={() => toggleProject(pid)}
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                toggleProject(pid);
+                                                            }}
                                                             aria-expanded={expanded}
-                                                            aria-label={expanded ? '折叠' : '展开'}
+                                                            aria-label={expanded ? `折叠项目「${projectName}」` : `展开项目「${projectName}」`}
                                                         >
                                                             <ChevronRight
                                                                 size={15}
@@ -995,7 +1118,11 @@ function ConversationSidebar({
                                                         <button
                                                             type="button"
                                                             className="conv-sidebar-project-main"
-                                                            onClick={() => onSelectProject?.(p)}
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                toggleProject(pid);
+                                                            }}
+                                                            aria-expanded={expanded}
                                                             aria-current={isCurrent || undefined}
                                                         >
                                                             <Folder
@@ -1005,10 +1132,37 @@ function ConversationSidebar({
                                                                 className="conv-sidebar-project-icon"
                                                             />
                                                             <span className="conv-sidebar-project-name">
-                                                                {p.name || '(未命名项目)'}
+                                                                {projectName}
                                                             </span>
                                                             <span className="conv-sidebar-project-count">{projCount}</span>
                                                         </button>
+                                                        <span className="conv-sidebar-project-actions">
+                                                            <button
+                                                                type="button"
+                                                                className="conv-sidebar-item-action conv-sidebar-project-action"
+                                                                disabled={isCreatingHere}
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    void handleCreateProjectConversation(p);
+                                                                }}
+                                                                title="在该项目下新建对话"
+                                                                aria-label={`在项目「${projectName}」下新建对话`}
+                                                            >
+                                                                <Plus size={14} strokeWidth={2.2} aria-hidden />
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                className="conv-sidebar-item-action conv-sidebar-project-action"
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    onSelectProject?.(p);
+                                                                }}
+                                                                title="打开项目页面"
+                                                                aria-label={`打开项目「${projectName}」页面`}
+                                                            >
+                                                                <ExternalLink size={13} strokeWidth={2} aria-hidden />
+                                                            </button>
+                                                        </span>
                                                     </div>
                                                     {expanded ? (
                                                         <div className="conv-sidebar-project-children">
@@ -1117,9 +1271,42 @@ function ConversationSidebar({
                                 onDragLeave={handleRecentDragLeave}
                                 onDrop={handleRecentDrop}
                             >
-                                <div className="conv-sidebar-section-title">近期对话</div>
-                                {sortedHistory.length === 0 ? (
-                                    <p className="conv-sidebar-empty">暂无历史对话</p>
+                                <div className="conv-sidebar-section-header">
+                                    <div className="conv-sidebar-section-title">近期对话</div>
+                                    <div
+                                        className="conv-sidebar-recent-filter"
+                                        role="radiogroup"
+                                        aria-label="近期对话筛选"
+                                        onKeyDown={handleRecentFilterKeyDown}
+                                    >
+                                        <button
+                                            ref={recentFilterAllRef}
+                                            type="button"
+                                            role="radio"
+                                            aria-checked={recentFilter === RECENT_FILTER_ALL}
+                                            tabIndex={recentFilter === RECENT_FILTER_ALL ? 0 : -1}
+                                            className={`conv-sidebar-recent-filter-btn${recentFilter === RECENT_FILTER_ALL ? ' is-active' : ''}`}
+                                            onClick={() => handleSelectRecentFilter(RECENT_FILTER_ALL)}
+                                        >
+                                            全部
+                                        </button>
+                                        <button
+                                            ref={recentFilterNonProjectRef}
+                                            type="button"
+                                            role="radio"
+                                            aria-checked={recentFilter === RECENT_FILTER_NON_PROJECT}
+                                            tabIndex={recentFilter === RECENT_FILTER_NON_PROJECT ? 0 : -1}
+                                            className={`conv-sidebar-recent-filter-btn${recentFilter === RECENT_FILTER_NON_PROJECT ? ' is-active' : ''}`}
+                                            onClick={() => handleSelectRecentFilter(RECENT_FILTER_NON_PROJECT)}
+                                        >
+                                            非项目
+                                        </button>
+                                    </div>
+                                </div>
+                                {recentHistory.length === 0 ? (
+                                    <p className="conv-sidebar-empty">
+                                        {recentFilter === RECENT_FILTER_NON_PROJECT ? '暂无未归项目的对话' : '暂无历史对话'}
+                                    </p>
                                 ) : (
                                     <ul className="conv-sidebar-list">
                                         {visibleHistory.map((c) => (
