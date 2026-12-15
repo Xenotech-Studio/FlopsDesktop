@@ -11625,6 +11625,7 @@ function ChatConversationPanel({
                         })}
                         placement="above"
                         align="end"
+                        openOnFocus
                       >
                         {/* 用量改为图标显示（参考移动端 stats-chart）；hover 出详情，与上下文环并排 */}
                         <span

@@ -4,6 +4,7 @@ import { useSubscriptionUsage } from '../hooks/useSubscriptionUsage.js';
 import { formatContextQueryTime } from '../utils/modelContextWindow.mjs';
 // Official ChatGPT favicon: https://cdn.oaistatic.com/assets/favicon-eex17e9e.ico (PNG conversion only).
 import chatgptBrand from '../assets/chatgpt-brand.png';
+import './unified-nav-focus.css';
 
 export function subscriptionWeeklyDisplay(subscription) {
   const windows = Array.isArray(subscription.windows) ? subscription.windows : [];

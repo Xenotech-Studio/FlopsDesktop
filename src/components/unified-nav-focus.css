@@ -1,0 +1,305 @@
+/**
+ * Unified hover & keyboard focus/outline design language for global Tab navigation controls.
+ *
+ * Design rules:
+ * - Mouse hover (`:hover`): soft muted background tint ONLY (at most as subtle as keyboard focus bg),
+ *   NEVER adds a border line, outline, or inset focus ring.
+ * - Keyboard focus (`:focus-visible` / `[data-global-tab-nav-focus="true"]`): soft muted surface tint
+ *   PLUS the subtle 1.5px subpixel muted-gray inset border from top conversation tab preview
+ *   (`trackpad-tab-swipe.css`).
+ * - Scoped strictly to the controls covered by Esc-released global Tab navigation (never a blind
+ *   global `*` reset). Preserves selected/active, danger, status, and disabled semantics across
+ *   light theme, dark theme (`html[data-theme="dark"]`), and `@media (forced-colors: active)`.
+ */
+
+:root {
+  --nav-ctl-hover-bg: rgba(23, 23, 23, 0.055);
+  --nav-ctl-focus-bg: #eceef1;
+  --nav-ctl-focus-ring: inset 0 0 0 1.5px rgba(23, 23, 23, 0.28);
+  --nav-ctl-active-dark-focus-ring: inset 0 0 0 1.5px rgba(255, 255, 255, 0.34);
+  --nav-ctl-active-light-focus-ring: inset 0 0 0 1.5px rgba(23, 23, 23, 0.28);
+}
+
+html[data-theme="dark"] {
+  --nav-ctl-hover-bg: rgba(255, 255, 255, 0.065);
+  --nav-ctl-focus-bg: color-mix(in srgb, #ffffff 7%, var(--dt-muted, #262626));
+  --nav-ctl-focus-ring: inset 0 0 0 1.5px rgba(255, 255, 255, 0.3);
+  --nav-ctl-active-dark-focus-ring: inset 0 0 0 1.5px rgba(255, 255, 255, 0.26);
+  --nav-ctl-active-light-focus-ring: inset 0 0 0 1.5px rgba(255, 255, 255, 0.26);
+}
+
+/* ==================== 1. Unified Mouse Hover (soft tint ONLY, NO border/ring) ==================== */
+
+:is(
+  .app-top-bar__center .main-mode-bar .tabs > .tab-button,
+  .app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring,
+  .app-top-bar__center .tabs--project .project-nav-chip-trigger,
+  .app-top-bar__center .tabs--project .project-nav-chip-close,
+  .app-top-bar__center .tabs--project .project-nav-tabs .tab-button,
+  .app-top-bar__center .tabs--project .project-nav-chat-toggle,
+  .app-top-bar__end .topbar-widgets--top-right .topbar-widget-item > button,
+  .conversation-bar .conversation-icon-btn,
+  .conversation-bar .conversation-tab,
+  .conversation-bar .voice-toggle-btn,
+  .conversation-bar .conv-header-menu-trigger,
+  .sidebar-mode-switcher .sidebar-mode-switcher__seg,
+  .cowriter-doc-catalog-in-track .left-pane-mode-menu__trigger,
+  .cowriter-doc-catalog-in-track .cowriter-doc-catalog-inline-btn,
+  .conversation-status-capsules button.conversation-status-capsule,
+  .conversation-status-capsules .conversation-status-capsule__mode-btn,
+  .chat-area-scroll .markdown-content-toolbar button,
+  .chat-area-scroll button.thinking-block-toggle,
+  .chat-composer-model-agent-row .composer-model-agent-inline button.model-trigger,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets button.composer-executor-pill,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-context-ring-tooltip,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
+):hover:not(:disabled):not([aria-disabled="true"]):not(.is-active):not(.is-open):not(.sidebar-mode-switcher__seg--active):not(.is-disconnected):not(.is-suppressed):not(.is-create-error) {
+  background-color: var(--nav-ctl-hover-bg);
+}
+
+/* Collaborative editor top tabs: hover gives soft background tint ONLY, zero border/ring */
+:is(
+  [data-coplanner-tab],
+  [data-cowriter-doc-tab],
+  [data-cocoder-tab],
+  [data-cobrowser-tab]
+):hover:not(.is-active):not(.active):not(.cowriter-doc-tab-segment--active) {
+  background-color: var(--nav-ctl-hover-bg);
+}
+
+/* ==================== 2. Unified Keyboard Focus / Outline (soft tint + 1.5px inset ring) ==================== */
+
+:is(
+  .app-top-bar__center .main-mode-bar .tabs > .tab-button,
+  .app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring,
+  .app-top-bar__center .tabs--project .project-nav-chip-trigger,
+  .app-top-bar__center .tabs--project .project-nav-chip-close,
+  .app-top-bar__center .tabs--project .project-nav-tabs .tab-button,
+  .app-top-bar__center .tabs--project .project-nav-chat-toggle,
+  .app-top-bar__end .topbar-widgets--top-right .topbar-widget-item > button,
+  .conversation-bar .conversation-icon-btn,
+  .conversation-bar .conversation-tab,
+  .conversation-bar .voice-toggle-btn,
+  .conversation-bar .conv-header-menu-trigger,
+  .sidebar-mode-switcher .sidebar-mode-switcher__seg,
+  .cowriter-doc-catalog-in-track .left-pane-mode-menu__trigger,
+  .cowriter-doc-catalog-in-track .cowriter-doc-catalog-inline-btn,
+  .conversation-status-capsules button.conversation-status-capsule,
+  .conversation-status-capsules .conversation-status-capsule__mode-btn,
+  .chat-area-scroll .markdown-content-toolbar button,
+  .chat-area-scroll button.thinking-block-toggle,
+  .chat-area-scroll details.assistant-thinking-block > summary,
+  .chat-composer-model-agent-row .composer-model-agent-inline button.model-trigger,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets button.composer-executor-pill,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-context-ring-tooltip,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
+):is(:focus-visible, [data-global-tab-nav-focus="true"]):not(:disabled) {
+  outline: none;
+  box-shadow: var(--nav-ctl-focus-ring);
+}
+
+:is(
+  .app-top-bar__center .main-mode-bar .tabs > .tab-button,
+  .app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring,
+  .app-top-bar__center .tabs--project .project-nav-chip-trigger,
+  .app-top-bar__center .tabs--project .project-nav-chip-close,
+  .app-top-bar__center .tabs--project .project-nav-tabs .tab-button,
+  .app-top-bar__center .tabs--project .project-nav-chat-toggle,
+  .app-top-bar__end .topbar-widgets--top-right .topbar-widget-item > button,
+  .conversation-bar .conversation-icon-btn,
+  .conversation-bar .conversation-tab,
+  .conversation-bar .voice-toggle-btn,
+  .conversation-bar .conv-header-menu-trigger,
+  .sidebar-mode-switcher .sidebar-mode-switcher__seg,
+  .cowriter-doc-catalog-in-track .left-pane-mode-menu__trigger,
+  .cowriter-doc-catalog-in-track .cowriter-doc-catalog-inline-btn,
+  .conversation-status-capsules button.conversation-status-capsule,
+  .conversation-status-capsules .conversation-status-capsule__mode-btn,
+  .chat-area-scroll .markdown-content-toolbar button,
+  .chat-area-scroll button.thinking-block-toggle,
+  .chat-composer-model-agent-row .composer-model-agent-inline button.model-trigger,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets button.composer-executor-pill,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-context-ring-tooltip,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
+):is(:focus-visible, [data-global-tab-nav-focus="true"]):not(:disabled):not(.is-active):not(.is-open):not(.sidebar-mode-switcher__seg--active):not(.is-disconnected):not(.is-suppressed):not(.is-create-error) {
+  background-color: var(--nav-ctl-focus-bg);
+}
+
+/* Active dark conversation tab: keep dark fill, show crisp muted-white inner ring (matches preview) */
+.conversation-bar .conversation-tab.is-active:is(:focus-visible, [data-global-tab-nav-focus="true"]) {
+  outline: none;
+  box-shadow:
+    var(--nav-ctl-active-dark-focus-ring),
+    0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+/* Active light surface tabs/pills keep their active fill with crisp muted-gray inner ring */
+:is(
+  .app-top-bar__center .main-mode-bar .tabs > .tab-button.is-active,
+  .app-top-bar__center .tabs--project .project-nav-tabs .tab-button.is-active,
+  .sidebar-mode-switcher .sidebar-mode-switcher__seg--active
+):is(:focus-visible, [data-global-tab-nav-focus="true"]) {
+  outline: none;
+  box-shadow: var(--nav-ctl-active-light-focus-ring);
+}
+
+/* Minimized workspace capsule restore focus: highlight whole capsule shell cleanly */
+.conversation-status-capsules .conversation-status-capsule__restore:is(:focus-visible, [data-global-tab-nav-focus="true"]) {
+  outline: none;
+}
+
+.conversation-status-capsules .conversation-status-capsule--workspace:has(
+  > .conversation-status-capsule__restore:is(:focus-visible, [data-global-tab-nav-focus="true"])
+) {
+  box-shadow: var(--nav-ctl-focus-ring);
+}
+
+/* Collaborative editor top tabs: support both direct-focus button and segment-wrapped main button */
+:is(
+  [data-coplanner-tab],
+  [data-cowriter-doc-tab],
+  [data-cocoder-tab],
+  [data-cobrowser-tab]
+):is(:focus-visible, [data-global-tab-nav-focus="true"]),
+:is(
+  [data-coplanner-tab],
+  [data-cowriter-doc-tab],
+  [data-cocoder-tab],
+  [data-cobrowser-tab]
+):has(> .cowriter-doc-tab-segment-main:is(:focus-visible, [data-global-tab-nav-focus="true"])) {
+  outline: none;
+  box-shadow: var(--nav-ctl-focus-ring);
+}
+
+:is(
+  [data-coplanner-tab],
+  [data-cowriter-doc-tab],
+  [data-cocoder-tab],
+  [data-cobrowser-tab]
+):not(.is-active):not(.active):not(.cowriter-doc-tab-segment--active):is(
+  :focus-visible,
+  [data-global-tab-nav-focus="true"]
+),
+:is(
+  [data-coplanner-tab],
+  [data-cowriter-doc-tab],
+  [data-cocoder-tab],
+  [data-cobrowser-tab]
+):not(.is-active):not(.active):not(.cowriter-doc-tab-segment--active):has(
+  > .cowriter-doc-tab-segment-main:is(:focus-visible, [data-global-tab-nav-focus="true"])
+) {
+  background-color: var(--nav-ctl-focus-bg);
+}
+
+:is(
+  [data-coplanner-tab],
+  [data-cowriter-doc-tab],
+  [data-cocoder-tab],
+  [data-cobrowser-tab]
+) > .cowriter-doc-tab-segment-main:is(:focus-visible, [data-global-tab-nav-focus="true"]) {
+  outline: none;
+  box-shadow: none;
+}
+
+/* Message area tool cards: subtle 1.5px muted inset border on keyboard focus ONLY */
+.chat-area-scroll .tool-card[tabindex="0"]:is(:focus-visible, [data-global-tab-nav-focus="true"]) {
+  outline: none;
+  box-shadow: var(--nav-ctl-focus-ring);
+}
+
+/* Ensure circular / compact icon triggers have graceful radius for inset ring */
+.app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring {
+  border-radius: 999px;
+}
+
+.chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-context-ring-tooltip,
+.chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip {
+  border-radius: 6px;
+}
+
+/* ==================== 3. Contextual Focus Shortcut Badge ==================== */
+
+.global-tab-shortcut-badge-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 10000;
+}
+
+.global-tab-shortcut-badge-layer > .global-tab-shortcut-badge {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 15px;
+  padding: 1.5px 4.5px;
+  border-radius: 999px;
+  background: #6b7280;
+  color: #ffffff;
+  font-size: 9.5px;
+  line-height: 1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+  pointer-events: none;
+}
+
+.global-tab-shortcut-badge-layer > .global-tab-shortcut-badge[hidden] {
+  display: none;
+}
+
+html[data-theme="dark"] .global-tab-shortcut-badge-layer > .global-tab-shortcut-badge {
+  background: #4b5563;
+  color: #f3f4f6;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.14),
+    0 1px 4px rgba(0, 0, 0, 0.36);
+}
+
+/* ==================== 4. Forced-Colors / High Contrast ==================== */
+
+@media (forced-colors: active) {
+  :is(
+    .app-top-bar__center .main-mode-bar .tabs > .tab-button,
+    .app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring,
+    .app-top-bar__center .tabs--project .project-nav-chip-trigger,
+    .app-top-bar__center .tabs--project .project-nav-chip-close,
+    .app-top-bar__center .tabs--project .project-nav-tabs .tab-button,
+    .app-top-bar__center .tabs--project .project-nav-chat-toggle,
+    .app-top-bar__end .topbar-widgets--top-right .topbar-widget-item > button,
+    .conversation-bar .conversation-icon-btn,
+    .conversation-bar .conversation-tab,
+    .conversation-bar .voice-toggle-btn,
+    .conversation-bar .conv-header-menu-trigger,
+    .sidebar-mode-switcher .sidebar-mode-switcher__seg,
+    .cowriter-doc-catalog-in-track .left-pane-mode-menu__trigger,
+    .cowriter-doc-catalog-in-track .cowriter-doc-catalog-inline-btn,
+    [data-coplanner-tab],
+    [data-cowriter-doc-tab],
+    [data-cocoder-tab],
+    [data-cobrowser-tab],
+    .conversation-status-capsules button.conversation-status-capsule,
+    .conversation-status-capsules .conversation-status-capsule__mode-btn,
+    .chat-area-scroll .markdown-content-toolbar button,
+    .chat-area-scroll button.thinking-block-toggle,
+    .chat-area-scroll details.assistant-thinking-block > summary,
+    .chat-area-scroll .tool-card[tabindex="0"],
+    .chat-composer-model-agent-row .composer-model-agent-inline button.model-trigger,
+    .chat-composer-model-agent-row .chat-composer-trailing-widgets button.composer-executor-pill,
+    .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-context-ring-tooltip,
+    .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
+  ):is(:focus-visible, [data-global-tab-nav-focus="true"]) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .global-tab-shortcut-badge-layer > .global-tab-shortcut-badge {
+    background: Canvas;
+    color: CanvasText;
+    border: 1px solid Highlight;
+  }
+}

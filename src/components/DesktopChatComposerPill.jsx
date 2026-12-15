@@ -1,6 +1,7 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { hasVisibleAriaModal, isEscClaimActive, useEscClaim } from "../lib/escClaimRegistry.js";
 import { resolveComposerEditableToBlurOnEscape } from "../lib/focusActiveComposer.mjs";
+import { armEscGlobalTabNavigation } from "../lib/globalTabFocusNav.mjs";
 import { useRemoteMic } from "../lib/remoteMicStore.jsx";
 import { registerQuickOpenMic } from "../lib/quickOpenMic.js";
 import { useLocalDictation } from "../lib/localDictationStore.jsx";
@@ -9,6 +10,7 @@ import { useComposerStackedForSlate } from "../utils/useComposerStackedForSlate.
 import MiniSlateComposer from "./MiniSlateComposer.jsx";
 import SlideToLock, { STL_THUMB_SIZE, STL_TRACK_PAD, STL_LOCK_RATIO } from "./SlideToLock.jsx";
 import "./composer-focus-cue.css";
+import "./unified-nav-focus.css";
 import {
   enumerateMicDevices,
   getPreferredMicDeviceId,
@@ -222,6 +224,7 @@ function DesktopChatComposerPill({
         e.nativeEvent?.preventDefault?.();
         e.nativeEvent?.stopPropagation?.();
         editableToBlur.blur();
+        armEscGlobalTabNavigation();
       }
     },
     [slashMenuOpen, slashMenuActiveIdx, handleSlashSelect, scrollSlashMenuItemIntoView, onComposerKeyDown],

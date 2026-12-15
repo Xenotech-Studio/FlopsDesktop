@@ -6,6 +6,7 @@ import {
   hasVisibleAriaModal,
 } from "../lib/escClaimRegistry.js";
 import { consumeActiveTabPreviewEscape } from "../lib/commandWheelTabPreview.mjs";
+import { mountGlobalTabFocusNavigation } from "../lib/globalTabFocusNav.mjs";
 let overrides = {},
   api,
   ready = false,
@@ -18,6 +19,11 @@ const emit = () => {
 };
 export const getBinding = (id) =>
   overrides[id] ?? defaultBindingFor(actions.find((a) => a.id === id) || {}) ?? "";
+export function subscribeKeymap(fn) {
+  if (typeof fn !== "function") return () => {};
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
 export const dispatcher = createDispatcher({ getBinding });
 export function useKeymap() {
   useSyncExternalStore(
@@ -72,6 +78,16 @@ export function useShortcutHost(coreApi) {
         }
       });
     const unmountBrowserKeys = mountBrowserNavigationKeys(coreApi?.browser);
+    const unmountGlobalTabNav = mountGlobalTabFocusNavigation({
+      win: window,
+      doc: document,
+      getBinding,
+      subscribeKeymap,
+      isBlocked: () =>
+        isEscClaimActive() ||
+        hasVisibleAriaModal() ||
+        Boolean(document.querySelector("dialog:modal")),
+    });
     const onKey = (e) => {
         const cocoderOwnsCommandD = /Mac/i.test(globalThis.navigator?.platform || "") &&
           e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey &&
@@ -86,6 +102,7 @@ export function useShortcutHost(coreApi) {
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("blur", clear);
     return () => {
+      unmountGlobalTabNav();
       unmountBrowserKeys();
       alive = false;
       window.removeEventListener("keydown", onKey, true);
