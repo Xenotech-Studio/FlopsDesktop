@@ -68,3 +68,30 @@ export function stepSidebarHighlightIndex({ key, searching, navItems, highlightI
   }
   return { index: highlightIndex, focusTarget: null };
 }
+
+/**
+ * Match contextual shortcuts when the Esc sidebar is open and a project row is keyboard-highlighted.
+ * Uses physical `KeyboardEvent.code === 'Equal'` (so the keyboard's `=/+` physical key works regardless
+ * of whether `event.key` is `'='` or `'+'` or layout-shifted):
+ * - Mac: Command + Equal -> 'new-chat', Command + Shift + Equal -> 'new-folder'
+ * - Windows/Linux: Control + Equal -> 'new-chat', Control + Shift + Equal -> 'new-folder'
+ */
+export function matchSidebarProjectEqualShortcut(
+  e,
+  { mac = false, composing = false, compositionEndedAt = 0, now = Date.now } = {},
+) {
+  if (!e || e.defaultPrevented || e.repeat) return null;
+  if (e.code !== 'Equal') return null;
+  if (e.key === 'Dead' || isImeKeyEvent(e, { composing, compositionEndedAt, now })) return null;
+  if (e.altKey) return null;
+  const hasPrimaryModifier = mac
+    ? Boolean(e.metaKey) && !e.ctrlKey
+    : Boolean(e.ctrlKey) && !e.metaKey;
+  if (!hasPrimaryModifier) return null;
+  return e.shiftKey ? 'new-folder' : 'new-chat';
+}
+
+export function sidebarProjectShortcutHint(kind, mac = false) {
+  if (kind === 'new-folder') return mac ? 'Command ⇧ =' : 'Ctrl ⇧ =';
+  return mac ? 'Command =' : 'Ctrl =';
+}

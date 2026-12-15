@@ -1686,7 +1686,10 @@ function App() {
         updated_at: seed?.updated_at || cached?.updated_at || "",
         encrypted: seed?.encrypted,
         collapsed: false,
+        ...(seed?.bound_agent_id ? { bound_agent_id: seed.bound_agent_id } : {}),
+        ...(seed?.agent_profile ? { agent_profile: seed.agent_profile } : {}),
       });
+      if (seed?.insertAtStart) return [newTab, ...prev]; // 新建对话与顶栏「+」一致头插最左，不改打开已有对话的锚点右插语义
       const anchorIdx = prev.findIndex((c) => c.id === anchorId);
       if (anchorIdx < 0) return [newTab, ...prev]; // 无锚点：回落到最前
       const next = prev.slice();

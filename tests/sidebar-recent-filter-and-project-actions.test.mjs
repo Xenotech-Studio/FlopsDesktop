@@ -225,7 +225,7 @@ test('createProjectConversation enforces K_user, creates encrypted conversation,
     projectId: 'p1',
     hasKUser: () => false,
   });
-  assert.deepEqual(missingKeyRes, { ok: false, error: MISSING_KUSER_ERROR });
+  assert.deepEqual(missingKeyRes, { ok: false, stage: 'validate', error: MISSING_KUSER_ERROR });
   assert.equal(started, 0);
 
   const calls = [];
@@ -373,16 +373,37 @@ window.__SIDEBAR_TEST__ = telemetry;
 window.localStorage.setItem('flowuser_kUser', 'dGVzdC1rLXVzZXI=');
 window.localStorage.removeItem('uiState.convSidebarRecentFilter');
 
-window.fetch = async (url) => {
+window.fetch = async (url, init) => {
   telemetry.fetchUrls.push(String(url));
   if (String(url).endsWith('/api/flowtask/projects')) {
     return { ok: true, status: 200, json: async () => ({ projects: PROJECTS }) };
   }
   if (String(url).includes('/folders')) {
-    return { ok: true, status: 200, json: async () => ({ folders: [] }) };
+    if ((init?.method || 'GET').toUpperCase() === 'POST') {
+      const body = JSON.parse(init?.body || '{}');
+      telemetry.folderCreates = telemetry.folderCreates || [];
+      telemetry.folderCreates.push({ url: String(url), name: body.name });
+      if (telemetry.failNextFolderCreate) {
+        telemetry.failNextFolderCreate = false;
+        return { ok: false, status: 400, json: async () => ({ detail: '同名文件夹已存在' }) };
+      }
+      const m = new RegExp('/projects/([^/]+)/folders').exec(String(url));
+      const pid = m ? decodeURIComponent(m[1]) : 'p1';
+      const id = 'folder-' + telemetry.folderCreates.length;
+      telemetry.foldersByPid = telemetry.foldersByPid || {};
+      telemetry.foldersByPid[pid] = [...(telemetry.foldersByPid[pid] || []), { id, name: body.name, project_id: pid }];
+      return { ok: true, status: 200, json: async () => ({ folder: { id, name: body.name, project_id: pid } }) };
+    }
+    const m = new RegExp('/projects/([^/]+)/folders').exec(String(url));
+    const pid = m ? decodeURIComponent(m[1]) : 'p1';
+    return { ok: true, status: 200, json: async () => ({ folders: (telemetry.foldersByPid || {})[pid] || [] }) };
   }
   return { ok: true, status: 200, json: async () => ({ ok: true }) };
 };
+window.__SIDEBAR_TEST__.folderChangedEvents = [];
+window.addEventListener('flowtask-folders-changed', (ev) => {
+  window.__SIDEBAR_TEST__.folderChangedEvents.push(ev?.detail || null);
+});
 
 let seq = 0;
 const mockCoreApi = {
@@ -657,27 +678,57 @@ app.whenReady().then(async () => {
     assert.deepEqual(searchAndEmpty.foundTitles, ['Alpha Conv 3']);
     assert.equal(searchAndEmpty.emptyCopy, '暂无未归项目的对话');
 
-    // 7. Project row click expands/collapses, hover/focus-within swaps count for + and ExternalLink without bubbling
+    // 7. Project row click expands/collapses, hover/focus-within swaps count for FolderPlus + MessageSquarePlus + ExternalLink without bubbling;
+    //    folder creation modal (error + success + project ownership + auto-expand); keyboard highlight contrast & Cmd+Equal / Cmd+Shift+Equal context precedence
     const projActions = await run(\`
       const row = document.querySelectorAll('.conv-sidebar-project--row')[0];
       const mainBtn = row.querySelector('.conv-sidebar-project-main');
-      const [createBtn, openPageBtn] = [...row.querySelectorAll('.conv-sidebar-project-action')];
+      const [folderBtn, createBtn, openPageBtn] = [...row.querySelectorAll('.conv-sidebar-project-action')];
+      const folderIconSvg = folderBtn.querySelector('svg');
       const createIconSvg = createBtn.querySelector('svg');
       const openPageIconSvg = openPageBtn.querySelector('svg');
+      const folderRect = folderBtn.getBoundingClientRect();
       const createRect = createBtn.getBoundingClientRect();
       const openPageRect = openPageBtn.getBoundingClientRect();
       const iconMeta = {
+        folderIsFolderPlus: Boolean(folderIconSvg?.classList.contains('lucide-folder-plus')),
         createIsMessageSquarePlus: Boolean(createIconSvg?.classList.contains('lucide-message-square-plus')),
         openIsExternalLink: Boolean(openPageIconSvg?.classList.contains('lucide-external-link')),
+        folderTitle: folderBtn.getAttribute('title'),
+        folderAriaLabel: folderBtn.getAttribute('aria-label'),
         createTitle: createBtn.getAttribute('title'),
         createAriaLabel: createBtn.getAttribute('aria-label'),
         openTitle: openPageBtn.getAttribute('title'),
         sameButtonBox:
+          Math.abs(folderRect.width - createRect.width) <= 0.5 &&
           Math.abs(createRect.width - openPageRect.width) <= 0.5 &&
           Math.abs(createRect.height - openPageRect.height) <= 0.5 &&
           Math.abs(createRect.top - openPageRect.top) <= 0.5,
       };
 
+      // Click FolderPlus while collapsed -> must NOT expand row; opens ProjectFolderModal; test error then success
+      folderBtn.click();
+      await new Promise((r) => setTimeout(r, 60));
+      const expandedAfterFolderBtn = mainBtn.getAttribute('aria-expanded');
+      const modalInput = document.querySelector('.project-folder-field-input');
+      const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      window.__SIDEBAR_TEST__.failNextFolderCreate = true;
+      nativeSetter.call(modalInput, '需求评审');
+      modalInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 30));
+      document.querySelector('.project-folder-modal-btn--primary').click();
+      await new Promise((r) => setTimeout(r, 60));
+      const folderErrorText = document.querySelector('.project-folder-modal-error')?.textContent?.trim() || null;
+      // Retry submit -> succeeds, closes modal, inserts folder under p1 & auto-expands p1
+      document.querySelector('.project-folder-modal-btn--primary').click();
+      await new Promise((r) => setTimeout(r, 80));
+      const modalClosedAfterSuccess = !document.querySelector('.project-folder-modal');
+      const createdFolderVisible = [...document.querySelectorAll('.conv-sidebar-folder .conv-sidebar-project-name')]
+        .some((el) => el.textContent.trim() === '需求评审');
+
+      // Collapse p1 back, then test click-to-expand and hover actions
+      mainBtn.click();
+      await new Promise((r) => setTimeout(r, 40));
       mainBtn.click();
       await new Promise((r) => setTimeout(r, 40));
       const afterExpand = mainBtn.getAttribute('aria-expanded');
@@ -699,6 +750,12 @@ app.whenReady().then(async () => {
       mainBtn.click();
       await new Promise((r) => setTimeout(r, 40));
       return {
+        expandedAfterFolderBtn,
+        folderErrorText,
+        modalClosedAfterSuccess,
+        createdFolderVisible,
+        folderCreates: window.__SIDEBAR_TEST__.folderCreates,
+        folderChangedEvents: window.__SIDEBAR_TEST__.folderChangedEvents,
         afterExpand,
         selectedAfterRowClick,
         focusedActionsOpacity,
@@ -712,6 +769,13 @@ app.whenReady().then(async () => {
         selectedProjects: window.__SIDEBAR_TEST__.selectedProjects,
       };
     \`);
+    assert.equal(projActions.expandedAfterFolderBtn, 'false', 'clicking FolderPlus must NOT bubble to toggle project row');
+    assert.equal(projActions.folderErrorText, '同名文件夹已存在');
+    assert.equal(projActions.modalClosedAfterSuccess, true);
+    assert.equal(projActions.createdFolderVisible, true);
+    assert.equal(projActions.folderCreates.at(-1).url, 'https://flops.example.test/api/flowtask/projects/p1/folders');
+    assert.equal(projActions.folderCreates.at(-1).name, '需求评审');
+    assert.deepEqual(projActions.folderChangedEvents.at(-1), { project_id: 'p1' });
     assert.equal(projActions.afterExpand, 'true');
     assert.deepEqual(projActions.selectedAfterRowClick, []);
     assert.equal(projActions.focusedActionsOpacity, '1');
@@ -719,15 +783,115 @@ app.whenReady().then(async () => {
     assert.equal(projActions.expandedAfterCreate, 'true');
     assert.equal(projActions.expandedAfterOpenPage, 'true');
     assert.equal(projActions.afterCollapse, 'false');
+    assert.equal(projActions.iconMeta.folderIsFolderPlus, true);
     assert.equal(projActions.iconMeta.createIsMessageSquarePlus, true);
     assert.equal(projActions.iconMeta.openIsExternalLink, true);
-    assert.equal(projActions.iconMeta.createTitle, '在该项目下新建对话');
+    assert.match(projActions.iconMeta.folderTitle, /新建文件夹/);
+    assert.match(projActions.iconMeta.folderAriaLabel, /新建文件夹/);
+    assert.match(projActions.iconMeta.createTitle, /新建对话/);
     assert.match(projActions.iconMeta.createAriaLabel, /新建对话/);
     assert.equal(projActions.iconMeta.openTitle, '打开项目页面');
     assert.equal(projActions.iconMeta.sameButtonBox, true);
     assert.deepEqual(projActions.boundPayloads, [{ conversation_id: 'created-conv-1', flowtask_project_id: 'p1' }]);
     assert.equal(projActions.openedConvs[0].id, 'created-conv-1');
+    assert.equal(projActions.openedConvs[0].seed.insertAtStart, true);
     assert.deepEqual(projActions.selectedProjects, ['p1']);
+
+    // 7b. Keyboard highlight visibility & contextual Mod+Equal / Mod+Shift+Equal precedence vs workspace fold listener
+    const kbShortcutCheck = await run(\`
+      const isMac = /Mac/i.test(navigator.platform || '');
+      const modProp = isMac ? 'metaKey' : 'ctrlKey';
+      let externalFoldHits = 0;
+      const onExternalFold = (ev) => {
+        if (!ev.defaultPrevented && ev.code === 'Equal' && ev[modProp] && ev.shiftKey) {
+          externalFoldHits += 1;
+        }
+      };
+      window.addEventListener('keydown', onExternalFold, true);
+
+      const searchInput = document.querySelector('.conv-sidebar-search-input');
+      searchInput.focus();
+      // ArrowDown once -> highlights Docs (index 0, NOT a project)
+      searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      const docsHighlighted = Boolean(document.querySelector('.conv-sidebar-docs[data-kb-highlight]'));
+      // On Docs row, Mod+Shift+Equal must pass through to external workspace fold listener (NOT open folder modal)
+      document.querySelector('.conv-sidebar-body').dispatchEvent(
+        new KeyboardEvent('keydown', { code: 'Equal', key: '+', [modProp]: true, shiftKey: true, bubbles: true, cancelable: true }),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      const foldHitsOnDocs = externalFoldHits;
+      const modalOpenedOnDocs = Boolean(document.querySelector('.project-folder-modal'));
+
+      // ArrowDown again -> highlights Project 1 (p1)
+      document.querySelector('.conv-sidebar-body').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 160));
+      const p1Row = document.querySelectorAll('.conv-sidebar-project--row')[0];
+      const p1Highlighted = p1Row.hasAttribute('data-kb-highlight');
+      const lightKbBg = getComputedStyle(p1Row).backgroundColor;
+      const lightKbShadow = getComputedStyle(p1Row).boxShadow;
+      document.documentElement.setAttribute('data-theme', 'dark');
+      await new Promise((r) => setTimeout(r, 180));
+      const darkKbBg = getComputedStyle(p1Row).backgroundColor;
+      const darkKbShadow = getComputedStyle(p1Row).boxShadow;
+      document.documentElement.removeAttribute('data-theme');
+      await new Promise((r) => setTimeout(r, 180));
+
+      // On Project 1 row: Mod+Equal -> creates conversation in p1
+      const beforeCreates = window.__SIDEBAR_TEST__.startedPayloads.length;
+      document.querySelector('.conv-sidebar-body').dispatchEvent(
+        new KeyboardEvent('keydown', { code: 'Equal', key: '=', [modProp]: true, bubbles: true, cancelable: true }),
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      const createsAfterModEqual = window.__SIDEBAR_TEST__.startedPayloads.length - beforeCreates;
+
+      // On Project 1 row: Mod+Shift+Equal -> opens ProjectFolderModal AND blocks external workspace fold listener
+      const foldBefore = externalFoldHits;
+      document.querySelector('.conv-sidebar-body').dispatchEvent(
+        new KeyboardEvent('keydown', { code: 'Equal', key: '+', [modProp]: true, shiftKey: true, bubbles: true, cancelable: true }),
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      const modalOpenedOnProj = Boolean(document.querySelector('.project-folder-modal'));
+      const foldBlockedOnProj = externalFoldHits === foldBefore;
+
+      // While folder modal is open, Mod+Equal must NOT create another conversation
+      const beforeWhileModal = window.__SIDEBAR_TEST__.startedPayloads.length;
+      document.querySelector('.project-folder-field-input').dispatchEvent(
+        new KeyboardEvent('keydown', { code: 'Equal', key: '=', [modProp]: true, bubbles: true, cancelable: true }),
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      const createsWhileModal = window.__SIDEBAR_TEST__.startedPayloads.length - beforeWhileModal;
+      document.querySelector('.project-folder-modal-close').click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      window.removeEventListener('keydown', onExternalFold, true);
+      return {
+        docsHighlighted,
+        foldHitsOnDocs,
+        modalOpenedOnDocs,
+        p1Highlighted,
+        lightKbBg,
+        lightKbShadow,
+        darkKbBg,
+        darkKbShadow,
+        createsAfterModEqual,
+        modalOpenedOnProj,
+        foldBlockedOnProj,
+        createsWhileModal,
+      };
+    \`);
+    assert.equal(kbShortcutCheck.docsHighlighted, true);
+    assert.equal(kbShortcutCheck.foldHitsOnDocs, 1);
+    assert.equal(kbShortcutCheck.modalOpenedOnDocs, false);
+    assert.equal(kbShortcutCheck.p1Highlighted, true);
+    assert.equal(kbShortcutCheck.lightKbBg, 'rgb(231, 233, 238)');
+    assert.equal(kbShortcutCheck.darkKbBg, 'rgb(50, 50, 50)');
+    assert.notEqual(kbShortcutCheck.lightKbShadow, 'none');
+    assert.notEqual(kbShortcutCheck.darkKbShadow, 'none');
+    assert.equal(kbShortcutCheck.createsAfterModEqual, 1);
+    assert.equal(kbShortcutCheck.modalOpenedOnProj, true);
+    assert.equal(kbShortcutCheck.foldBlockedOnProj, true);
+    assert.equal(kbShortcutCheck.createsWhileModal, 0);
 
     // 8. Narrow width (220px), right-edge alignment with sidebar content boundary, active color === title color,
     //    inactive dimmer, underline active indicator, clickable area, + dark & light themes
@@ -899,17 +1063,34 @@ const PROJECTS = [
   { id: 'p2', name: 'Beta Project' },
 ];
 const INITIAL_HISTORY = [
-  { id: 'conv-existing', title: 'Existing Chat', updated_at: '2026-12-15T06:00:00Z', flowtask_project_id: null, flowtask_folder_id: null },
+  { id: 'tab-1', title: 'Tab 1', updated_at: '2026-12-15T07:00:00Z', flowtask_project_id: null, flowtask_folder_id: null },
+  { id: 'tab-2', title: 'Tab 2', updated_at: '2026-12-15T06:30:00Z', flowtask_project_id: null, flowtask_folder_id: null },
+  { id: 'tab-3', title: 'Tab 3', updated_at: '2026-12-15T06:00:00Z', flowtask_project_id: null, flowtask_folder_id: null },
+  { id: 'conv-unopened', title: 'Unopened Chat', updated_at: '2026-12-15T05:30:00Z', flowtask_project_id: null, flowtask_folder_id: null },
   { id: 'conv-in-p1', title: 'Alpha Chat', updated_at: '2026-12-15T05:00:00Z', flowtask_project_id: 'p1', flowtask_folder_id: null },
 ];
 
-const telemetry = { boundPayloads: [], startedPayloads: [] };
+const telemetry = {
+  boundPayloads: [],
+  startedPayloads: [],
+  deferStart: false,
+  deferBind: false,
+  failNextBind: false,
+  pendingStartResolvers: [],
+  pendingBindResolvers: [],
+};
 window.__CHATTAB_TEST__ = telemetry;
 window.localStorage.setItem('flowuser_kUser', 'dGVzdC1rLXVzZXI=');
 
 window.fetch = async (url) => {
   if (String(url).endsWith('/api/flowtask/projects')) {
     return { ok: true, status: 200, json: async () => ({ projects: PROJECTS }) };
+  }
+  if (String(url).includes('/placement')) {
+    if (telemetry.failBind) {
+      return { ok: false, status: 500, json: async () => ({ detail: 'placement bind failed' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
   }
   return { ok: true, status: 200, json: async () => ({ folders: [] }) };
 };
@@ -923,7 +1104,7 @@ const mockCoreApi = {
   startConversation: async (payload) => {
     telemetry.startedPayloads.push(payload);
     seq += 1;
-    return {
+    const result = {
       conversation: {
         id: 'created-from-proj-' + seq,
         encrypted: true,
@@ -931,10 +1112,29 @@ const mockCoreApi = {
         bound_agent_id: payload?.bound_agent_id || 'default',
       },
     };
+    if (telemetry.deferStart) {
+      telemetry.deferStart = false;
+      return new Promise((resolve) => {
+        telemetry.pendingStartResolvers.push(() => resolve(result));
+      });
+    }
+    return result;
   },
   setConversationFlowtaskProject: async (payload) => {
     telemetry.boundPayloads.push(payload);
-    return { ok: true };
+    const runBind = () => {
+      if (telemetry.failBind) {
+        return { ok: false, error: 'project bind failed' };
+      }
+      return { ok: true };
+    };
+    if (telemetry.deferBind) {
+      telemetry.deferBind = false;
+      return new Promise((resolve) => {
+        telemetry.pendingBindResolvers.push(() => resolve(runBind()));
+      });
+    }
+    return runBind();
   },
 };
 
@@ -947,23 +1147,37 @@ function Harness() {
   const [selectedProject, setSelectedProject] = useState(PROJECTS[0]);
   const [projectSubTab, setProjectSubTab] = useState('chat');
   const [docsOpen, setDocsOpen] = useState(false);
-  const [conversationList, setConversationList] = useState([{ id: 'conv-existing', title: 'Existing Chat' }]);
-  const [conversationId, setConversationId] = useState('conv-existing');
+  const [conversationList, setConversationList] = useState([
+    { id: 'tab-1', title: 'Tab 1' },
+    { id: 'tab-2', title: 'Tab 2' },
+    { id: 'tab-3', title: 'Tab 3' },
+  ]);
+  const [conversationId, setConversationId] = useState('tab-2');
   const [tabContextMenu, setTabContextMenu] = useState(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
 
-  // Mirrors index.js openOrSelectConversation verbatim (clears historyDropdownOpen + docsOpen, NOT selectedProject)
+  // Mirrors index.js openOrSelectConversation verbatim:
+  // - already open -> select without moving
+  // - seed.insertAtStart -> prepend to index 0 (same as + button)
+  // - otherwise -> insert right of active anchor tab
   const openOrSelectConversation = useCallback((id, seed = null) => {
     if (!id) return;
     setHistoryDropdownOpen(false);
     setDocsOpen(false);
+    const anchorId = conversationId;
     setConversationId(id);
     setConversationList((prev) => {
       if (prev.some((c) => c.id === id)) return prev;
-      return [{ id, title: seed?.title || '新对话', updated_at: seed?.updated_at || '' }, ...prev];
+      const newTab = { id, title: seed?.title || '新对话', updated_at: seed?.updated_at || '' };
+      if (seed?.insertAtStart) return [newTab, ...prev];
+      const anchorIdx = prev.findIndex((c) => c.id === anchorId);
+      if (anchorIdx < 0) return [newTab, ...prev];
+      const next = prev.slice();
+      next.splice(anchorIdx + 1, 0, newTab);
+      return next;
     });
-  }, []);
+  }, [conversationId]);
 
   window.__OPEN_SIDEBAR__ = () => setHistoryDropdownOpen(true);
   window.__GET_STATE__ = () => ({
@@ -1103,54 +1317,156 @@ app.whenReady().then(async () => {
     assert.equal(initial.hasProjectWs, true);
     assert.equal(initial.hasConvBar, false);
 
-    // 2. Click project "新建对话" (MessageSquarePlus) while on Project Page -> exits project workspace and enters new conversation directly
-    const afterCreateInProj = await run(\`
+    // 2. Delayed API: click project MessageSquarePlus while on Project Page (p1) with tabs [tab-1, tab-2*, tab-3]
+    //    -> 0ms leftmost placeholder tab appears, exits Project Page, duplicate click is deduped,
+    //    -> remains bind-gated until BOTH startConversation and setConversationFlowtaskProject succeed,
+    //    -> hands off seamlessly to leftmost real tab ['created-from-proj-1', 'tab-1', 'tab-2', 'tab-3']!
+    const delayedFlow = await run(\`
+      window.__CHATTAB_TEST__.deferStart = true;
+      window.__CHATTAB_TEST__.deferBind = true;
       const row = document.querySelectorAll('.conv-sidebar-project--row')[0];
-      const createBtn = row.querySelectorAll('.conv-sidebar-project-action')[0];
+      const createBtn = row.querySelectorAll('.conv-sidebar-project-action')[1];
       createBtn.click();
-      await new Promise((r) => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 40));
+      const domTabsCreating = [...document.querySelectorAll('.conversation-tabs > [data-tab-id]')].map((el) => el.getAttribute('data-tab-id'));
+      const phaseCreating = document.querySelector('[data-pending-project-chat]')?.getAttribute('data-pending-phase');
+      const activeRealPanelDuringCreate = document.querySelector('[data-stub="chat-panel"][data-active="true"]');
+
+      // Duplicate click while creating must NOT start a second conversation
+      window.__OPEN_SIDEBAR__();
+      await new Promise((r) => setTimeout(r, 30));
+      document.querySelectorAll('.conv-sidebar-project--row')[0].querySelectorAll('.conv-sidebar-project-action')[1].click();
+      await new Promise((r) => setTimeout(r, 30));
+      const startCallsAfterDup = window.__CHATTAB_TEST__.startedPayloads.length;
+
+      // Resolve startConversation -> moves to 'binding' phase, STILL bind-gated (no real panel active yet)
+      window.__CHATTAB_TEST__.pendingStartResolvers.shift()();
+      await new Promise((r) => setTimeout(r, 50));
+      const phaseBinding = document.querySelector('[data-pending-project-chat]')?.getAttribute('data-pending-phase');
+      const activeRealPanelDuringBind = document.querySelector('[data-stub="chat-panel"][data-active="true"]');
+
+      // Resolve bind -> placeholder hands off seamlessly to leftmost real tab!
+      window.__CHATTAB_TEST__.pendingBindResolvers.shift()();
+      await new Promise((r) => setTimeout(r, 60));
+      const domTabsDone = [...document.querySelectorAll('.conversation-tabs > [data-tab-id]')].map((el) => el.getAttribute('data-tab-id'));
       const activePanel = document.querySelector('[data-stub="chat-panel"][data-active="true"]');
       return {
+        domTabsCreating,
+        phaseCreating,
+        hasActiveRealDuringCreate: Boolean(activeRealPanelDuringCreate),
+        startCallsAfterDup,
+        phaseBinding,
+        hasActiveRealDuringBind: Boolean(activeRealPanelDuringBind),
+        domTabsDone,
         state: window.__GET_STATE__(),
         hasProjectWs: Boolean(document.querySelector('[data-stub="project-workspace"]')),
-        hasConvBar: Boolean(document.querySelector('.conversation-bar')),
         activePanelConvId: activePanel?.getAttribute('data-conv-id') || null,
-        boundPayloads: window.__CHATTAB_TEST__.boundPayloads,
+        boundPayloads: window.__CHATTAB_TEST__.boundPayloads.slice(),
       };
     \`);
-    assert.equal(afterCreateInProj.state.selectedProjectId, null, 'must exit project workspace after creating project conversation');
-    assert.equal(afterCreateInProj.state.historyDropdownOpen, false);
-    assert.equal(afterCreateInProj.state.conversationId, 'created-from-proj-1');
-    assert.equal(afterCreateInProj.hasProjectWs, false);
-    assert.equal(afterCreateInProj.hasConvBar, true);
-    assert.equal(afterCreateInProj.activePanelConvId, 'created-from-proj-1');
-    assert.deepEqual(afterCreateInProj.boundPayloads, [{ conversation_id: 'created-from-proj-1', flowtask_project_id: 'p1' }]);
+    assert.deepEqual(delayedFlow.domTabsCreating, ['__pending_project_create__', 'tab-1', 'tab-2', 'tab-3']);
+    assert.equal(delayedFlow.phaseCreating, 'creating');
+    assert.equal(delayedFlow.hasActiveRealDuringCreate, false);
+    assert.equal(delayedFlow.startCallsAfterDup, 1, 'duplicate click must NOT fire a second startConversation');
+    assert.equal(delayedFlow.phaseBinding, 'binding');
+    assert.equal(delayedFlow.hasActiveRealDuringBind, false, 'must NOT allow sending before project binding succeeds');
+    assert.deepEqual(delayedFlow.domTabsDone, ['created-from-proj-1', 'tab-1', 'tab-2', 'tab-3']);
+    assert.deepEqual(delayedFlow.state.tabIds, ['created-from-proj-1', 'tab-1', 'tab-2', 'tab-3']);
+    assert.equal(delayedFlow.state.selectedProjectId, null);
+    assert.equal(delayedFlow.state.conversationId, 'created-from-proj-1');
+    assert.equal(delayedFlow.hasProjectWs, false);
+    assert.equal(delayedFlow.activePanelConvId, 'created-from-proj-1');
+    assert.deepEqual(delayedFlow.boundPayloads, [{ conversation_id: 'created-from-proj-1', flowtask_project_id: 'p1' }]);
 
-    // 3. Open Project Page (p2) via ExternalLink, reopen sidebar, click an existing conversation -> exits project workspace and opens that conversation
-    const afterOpenExistingFromProj = await run(\`
+    // 3. Sidebar opening an ALREADY-OPEN tab (tab-3) must NOT move it; opening an UNOPENED existing conversation
+    //    inserts right of active anchor (tab-2), NOT leftmost!
+    const existingOrder = await run(\`
+      // Select tab-2 first
+      document.querySelector('[data-tab-id="tab-2"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      // Open sidebar -> click already-open tab-3 -> tab order unchanged
       window.__OPEN_SIDEBAR__();
-      await new Promise((r) => setTimeout(r, 60));
-      const row2 = document.querySelectorAll('.conv-sidebar-project--row')[1];
-      row2.querySelectorAll('.conv-sidebar-project-action')[1].click();
-      await new Promise((r) => setTimeout(r, 60));
-      const onP2 = window.__GET_STATE__().selectedProjectId === 'p2' && Boolean(document.querySelector('[data-stub="project-workspace"][data-project-id="p2"]'));
-      window.__OPEN_SIDEBAR__();
-      await new Promise((r) => setTimeout(r, 60));
+      await new Promise((r) => setTimeout(r, 40));
       const recentSection = document.querySelector('.conv-sidebar-section-header').closest('.conv-sidebar-section');
-      recentSection.querySelector('.conv-sidebar-item-main').click();
-      await new Promise((r) => setTimeout(r, 60));
+      const tab3Row = [...recentSection.querySelectorAll('.conv-sidebar-item-main')].find((b) => b.textContent.includes('Tab 3'));
+      tab3Row.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const tabsAfterExisting = window.__GET_STATE__().tabIds.slice();
+
+      // Switch back to tab-2, then open unopened 'Unopened Chat' -> inserted right of tab-2, NOT index 0
+      document.querySelector('[data-tab-id="tab-2"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      window.__OPEN_SIDEBAR__();
+      await new Promise((r) => setTimeout(r, 40));
+      const recentSection2 = document.querySelector('.conv-sidebar-section-header').closest('.conv-sidebar-section');
+      const unopenedRow = [...recentSection2.querySelectorAll('.conv-sidebar-item-main')].find((b) => b.textContent.includes('Unopened Chat'));
+      unopenedRow.click();
+      await new Promise((r) => setTimeout(r, 40));
       return {
-        onP2,
-        state: window.__GET_STATE__(),
-        hasProjectWs: Boolean(document.querySelector('[data-stub="project-workspace"]')),
+        tabsAfterExisting,
+        tabsAfterUnopened: window.__GET_STATE__().tabIds.slice(),
       };
     \`);
-    assert.equal(afterOpenExistingFromProj.onP2, true);
-    assert.equal(afterOpenExistingFromProj.state.selectedProjectId, null);
-    assert.equal(afterOpenExistingFromProj.state.conversationId, 'conv-existing');
-    assert.equal(afterOpenExistingFromProj.hasProjectWs, false);
+    assert.deepEqual(existingOrder.tabsAfterExisting, ['created-from-proj-1', 'tab-1', 'tab-2', 'tab-3']);
+    assert.deepEqual(existingOrder.tabsAfterUnopened, ['created-from-proj-1', 'tab-1', 'tab-2', 'conv-unopened', 'tab-3']);
 
-    // 4. Open Docs workspace -> reopen sidebar -> click project "新建对话" -> exits Docs workspace cleanly and opens new conversation
+    // 4. Bind failure -> stays in error state (no false success), retry-bind reuses existing cid without duplicate startConversation!
+    const bindFailRetry = await run(\`
+      const startsBefore = window.__CHATTAB_TEST__.startedPayloads.length;
+      window.__CHATTAB_TEST__.failBind = true;
+      window.__OPEN_SIDEBAR__();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelectorAll('.conv-sidebar-project--row')[0].querySelectorAll('.conv-sidebar-project-action')[1].click();
+      await new Promise((r) => setTimeout(r, 80));
+      const phaseErr = document.querySelector('[data-pending-project-chat]')?.getAttribute('data-pending-phase');
+      const retryLabel = document.querySelector('.chat-pending-create-btn--primary')?.textContent?.trim();
+      const tabIdsDuringErr = window.__GET_STATE__().tabIds.slice();
+      // Click "重试绑定项目" -> rebinds existing cid without calling startConversation again
+      window.__CHATTAB_TEST__.failBind = false;
+      document.querySelector('.chat-pending-create-btn--primary').click();
+      await new Promise((r) => setTimeout(r, 80));
+      return {
+        phaseErr,
+        retryLabel,
+        tabIdsDuringErr,
+        startsDelta: window.__CHATTAB_TEST__.startedPayloads.length - startsBefore,
+        tabIdsAfterRetry: window.__GET_STATE__().tabIds.slice(),
+        activeConvAfterRetry: window.__GET_STATE__().conversationId,
+      };
+    \`);
+    assert.equal(bindFailRetry.phaseErr, 'error');
+    assert.equal(bindFailRetry.retryLabel, '重试绑定项目');
+    assert.equal(bindFailRetry.tabIdsDuringErr.includes('created-from-proj-2'), false);
+    assert.equal(bindFailRetry.startsDelta, 1, 'retry-bind must NOT create a duplicate conversation');
+    assert.equal(bindFailRetry.tabIdsAfterRetry[0], 'created-from-proj-2');
+    assert.equal(bindFailRetry.activeConvAfterRetry, 'created-from-proj-2');
+
+    // 5. Async race: switching to Project p2 while creation is in-flight -> completion must NOT yank user away from p2
+    const switchProjRace = await run(\`
+      window.__CHATTAB_TEST__.deferStart = true;
+      window.__OPEN_SIDEBAR__();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelectorAll('.conv-sidebar-project--row')[0].querySelectorAll('.conv-sidebar-project-action')[1].click();
+      await new Promise((r) => setTimeout(r, 40));
+      // User reopens sidebar and switches to Project p2 before creation finishes
+      window.__OPEN_SIDEBAR__();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelectorAll('.conv-sidebar-project--row')[1].querySelectorAll('.conv-sidebar-project-action')[2].click();
+      await new Promise((r) => setTimeout(r, 40));
+      // Now resolve the delayed creation
+      window.__CHATTAB_TEST__.pendingStartResolvers.shift()();
+      await new Promise((r) => setTimeout(r, 80));
+      return {
+        state: window.__GET_STATE__(),
+        hasProjectWsP2: Boolean(document.querySelector('[data-stub="project-workspace"][data-project-id="p2"]')),
+        hasPendingPlaceholder: Boolean(document.querySelector('[data-tab-id="__pending_project_create__"]')),
+      };
+    \`);
+    assert.equal(switchProjRace.state.selectedProjectId, 'p2', 'async completion must NOT hijack user away from Project p2');
+    assert.equal(switchProjRace.hasProjectWsP2, true);
+    assert.equal(switchProjRace.hasPendingPlaceholder, false);
+
+    // 6. Open Docs workspace -> reopen sidebar -> click project MessageSquarePlus -> exits Docs cleanly and prepends new conversation at index 0
     const afterDocsToNewConv = await run(\`
       window.__OPEN_SIDEBAR__();
       await new Promise((r) => setTimeout(r, 60));
@@ -1160,7 +1476,7 @@ app.whenReady().then(async () => {
       window.__OPEN_SIDEBAR__();
       await new Promise((r) => setTimeout(r, 60));
       const row1 = document.querySelectorAll('.conv-sidebar-project--row')[0];
-      row1.querySelectorAll('.conv-sidebar-project-action')[0].click();
+      row1.querySelectorAll('.conv-sidebar-project-action')[1].click();
       await new Promise((r) => setTimeout(r, 100));
       return {
         onDocs,
@@ -1172,7 +1488,8 @@ app.whenReady().then(async () => {
     assert.equal(afterDocsToNewConv.onDocs, true);
     assert.equal(afterDocsToNewConv.state.docsOpen, false);
     assert.equal(afterDocsToNewConv.state.selectedProjectId, null);
-    assert.equal(afterDocsToNewConv.state.conversationId, 'created-from-proj-2');
+    assert.equal(afterDocsToNewConv.state.tabIds[0], 'created-from-proj-4');
+    assert.equal(afterDocsToNewConv.state.conversationId, 'created-from-proj-4');
     assert.equal(afterDocsToNewConv.hasDocsWs, false);
     assert.equal(afterDocsToNewConv.hasProjectWs, false);
 

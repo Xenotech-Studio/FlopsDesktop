@@ -12,7 +12,13 @@ import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
 import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
 import { LS_KEYS, lsGet } from "../lib/localSettings.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
-import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
+import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "../utils/agentDisplay.js";
+import { buildAuthHeaders } from "../flowtaskCoreInit.js";
+import {
+  MISSING_KUSER_ERROR,
+  bindConversationToProject,
+  createProjectConversation,
+} from "../lib/sidebarRecentFilter.mjs";
 import { conversationSwipeRegion } from "../lib/trackpadTabSwipe.mjs";
 import { useTrackpadTabSwipe } from "./useTrackpadTabSwipe.js";
 import { useCommandWheelTabPreview } from "./useCommandWheelTabPreview.js";
@@ -147,34 +153,247 @@ export default function ChatTab({
   /** 任一工作区（项目 / Docs）占据主区时，对话面板让位隐藏 */
   const workspaceActive = Boolean(selectedProject) || docsOpen;
 
+  /** 侧边栏项目「新建对话」的本地即时占位状态（不写入 conversationList / 服务端 Pin）：
+   *  点击后 0ms 进入最左侧占位 tab，待 startConversation + flowtask_project_id 绑定均成功后
+   *  在同一批渲染里替换为真实最左 tab，零跳闪且绑定未成功前绝不允许发送。 */
+  const [pendingProjectCreate, setPendingProjectCreate] = useState(null);
+  const pendingProjectCreateRef = useRef(null);
+  pendingProjectCreateRef.current = pendingProjectCreate;
+  const pendingProjectCreateSeqRef = useRef(0);
+  const selectedProjectRef = useRef(selectedProject);
+  selectedProjectRef.current = selectedProject;
+  const docsOpenRef = useRef(docsOpen);
+  docsOpenRef.current = docsOpen;
+
+  const deactivatePendingProjectCreate = useCallback(() => {
+    setPendingProjectCreate((prev) => {
+      if (!prev || !prev.active) return prev;
+      const next = { ...prev, active: false };
+      pendingProjectCreateRef.current = next;
+      return next;
+    });
+  }, []);
+
   /** 左侧项目行被点：进入该项目工作区（默认 Chats sub-tab），并收起侧边栏；退出 Docs */
   const handleSelectProject = useCallback(
     (project) => {
       if (!project || project.id == null) return;
+      deactivatePendingProjectCreate();
       setDocsOpen?.(false);
       setSelectedProject?.(project);
       setProjectSubTab?.("chat");
       setHistoryDropdownOpen(false);
     },
-    [setDocsOpen, setSelectedProject, setProjectSubTab, setHistoryDropdownOpen],
+    [deactivatePendingProjectCreate, setDocsOpen, setSelectedProject, setProjectSubTab, setHistoryDropdownOpen],
   );
 
   /** 左侧 Docs 入口被点：进入 Docs 工作区（与项目互斥），并收起侧边栏 */
   const handleSelectDocs = useCallback(() => {
+    deactivatePendingProjectCreate();
     setSelectedProject?.(null);
     setDocsOpen?.(true);
     setHistoryDropdownOpen(false);
-  }, [setSelectedProject, setDocsOpen, setHistoryDropdownOpen]);
+  }, [deactivatePendingProjectCreate, setSelectedProject, setDocsOpen, setHistoryDropdownOpen]);
 
   /** 从项目工作区点开某对话：退出项目视图 + 在主 Chat 打开该对话 */
   const handleOpenConversationFromProject = useCallback(
     (id, seed) => {
       if (!id) return;
+      deactivatePendingProjectCreate();
       setSelectedProject?.(null);
       openOrSelectConversation?.(id, seed);
     },
-    [setSelectedProject, openOrSelectConversation],
+    [deactivatePendingProjectCreate, setSelectedProject, openOrSelectConversation],
   );
+
+  const handleDismissPendingProjectCreate = useCallback(
+    (restorePrev = true) => {
+      const cur = pendingProjectCreateRef.current;
+      pendingProjectCreateSeqRef.current += 1;
+      pendingProjectCreateRef.current = null;
+      setPendingProjectCreate(null);
+      if (restorePrev && cur?.active) {
+        if (cur.prevSelectedProject) {
+          setDocsOpen?.(false);
+          setSelectedProject?.(cur.prevSelectedProject);
+        } else if (cur.prevDocsOpen) {
+          setSelectedProject?.(null);
+          setDocsOpen?.(true);
+        }
+      }
+    },
+    [setDocsOpen, setSelectedProject],
+  );
+
+  const finishBoundProjectConversation = useCallback(
+    (token, cid, seed) => {
+      const cur = pendingProjectCreateRef.current;
+      if (!cur || cur.token !== token) return;
+      pendingProjectCreateRef.current = null;
+      setPendingProjectCreate(null);
+      // 仅当用户仍停留在当前占位（未关闭、未切回项目/Docs、未切到其他 tab）时无缝接管进入对话；
+      // 否则静默收掉占位，绝不打断用户当前页面或误发消息。
+      if (!cur.active || selectedProjectRef.current || docsOpenRef.current) return;
+      openOrSelectConversation?.(cid, seed);
+    },
+    [openOrSelectConversation],
+  );
+
+  const handleCreateProjectConversation = useCallback(
+    async (project) => {
+      const pid = project?.id != null ? String(project.id).trim() : "";
+      if (!pid) return { ok: false, error: "无效的项目 ID" };
+      const projectName = String(project?.name || "(未命名项目)");
+
+      // 防重：已有创建/绑定在途时绝不重复发请求；若是同项目且占位在后台，重新激活占位即可
+      const activePending = pendingProjectCreateRef.current;
+      if (activePending && (activePending.phase === "creating" || activePending.phase === "binding")) {
+        if (activePending.projectId === pid) {
+          const next = { ...activePending, active: true };
+          pendingProjectCreateRef.current = next;
+          setPendingProjectCreate(next);
+          setHistoryDropdownOpen(false);
+          setSelectedProject?.(null);
+          setDocsOpen?.(false);
+        }
+        return { ok: true, deduped: true };
+      }
+
+      if (!coreApi || typeof coreApi.startConversation !== "function") {
+        return { ok: false, error: "当前版本不支持新建对话" };
+      }
+      const hasKUser = (() => {
+        try {
+          return Boolean(window.localStorage?.getItem("flowuser_kUser"));
+        } catch {
+          return false;
+        }
+      })();
+      if (!hasKUser) {
+        return { ok: false, error: MISSING_KUSER_ERROR };
+      }
+
+      const token = ++pendingProjectCreateSeqRef.current;
+      const initialPending = {
+        token,
+        projectId: pid,
+        projectName,
+        phase: "creating",
+        error: null,
+        createdId: null,
+        createdSeed: null,
+        active: true,
+        prevSelectedProject: selectedProjectRef.current,
+        prevDocsOpen: docsOpenRef.current,
+      };
+      pendingProjectCreateRef.current = initialPending;
+      setPendingProjectCreate(initialPending);
+      setHistoryDropdownOpen(false);
+      setSelectedProject?.(null);
+      setDocsOpen?.(false);
+
+      const sessionBase = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+      try {
+        const res = await createProjectConversation({
+          coreApi,
+          projectId: pid,
+          sessionBase,
+          buildAuthHeaders,
+          hasKUser: () => true,
+          resolveAgentId: resolveNewConversationAgentId,
+          requireBindSuccess: true,
+          onPhaseChange: (phase) => {
+            setPendingProjectCreate((prev) => {
+              if (!prev || prev.token !== token) return prev;
+              const next = { ...prev, phase };
+              pendingProjectCreateRef.current = next;
+              return next;
+            });
+          },
+          onCreated: (cid, seed) => {
+            setPendingProjectCreate((prev) => {
+              if (!prev || prev.token !== token) return prev;
+              const next = { ...prev, createdId: cid, createdSeed: seed };
+              pendingProjectCreateRef.current = next;
+              return next;
+            });
+          },
+          onOpenConversation: (cid, seed) => {
+            finishBoundProjectConversation(token, cid, seed);
+          },
+        });
+        if (!res.ok) {
+          setPendingProjectCreate((prev) => {
+            if (!prev || prev.token !== token) return prev;
+            const next = {
+              ...prev,
+              phase: "error",
+              error: res.stage === "bind"
+                ? `对话已创建，但绑定到项目「${projectName}」失败：${res.error || "未知错误"}`
+                : `新建对话失败：${res.error || "未知错误"}`,
+              createdId: res.id || prev.createdId,
+              createdSeed: res.seed || prev.createdSeed,
+            };
+            pendingProjectCreateRef.current = next;
+            return next;
+          });
+        }
+        return res;
+      } catch (e) {
+        const msg = `新建对话失败：${e?.message || e}`;
+        setPendingProjectCreate((prev) => {
+          if (!prev || prev.token !== token) return prev;
+          const next = { ...prev, phase: "error", error: msg };
+          pendingProjectCreateRef.current = next;
+          return next;
+        });
+        return { ok: false, error: msg };
+      }
+    },
+    [
+      coreApi,
+      session?.server_base_url,
+      setHistoryDropdownOpen,
+      setSelectedProject,
+      setDocsOpen,
+      finishBoundProjectConversation,
+    ],
+  );
+
+  const handleRetryPendingProjectCreate = useCallback(async () => {
+    const cur = pendingProjectCreateRef.current;
+    if (!cur || cur.phase !== "error") return;
+    if (!cur.createdId) {
+      void handleCreateProjectConversation({ id: cur.projectId, name: cur.projectName });
+      return;
+    }
+    const token = cur.token;
+    const bindingState = { ...cur, phase: "binding", error: null, active: true };
+    pendingProjectCreateRef.current = bindingState;
+    setPendingProjectCreate(bindingState);
+    const sessionBase = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+    const { bound, error } = await bindConversationToProject({
+      coreApi,
+      conversationId: cur.createdId,
+      projectId: cur.projectId,
+      sessionBase,
+      buildAuthHeaders,
+    });
+    if (bound) {
+      finishBoundProjectConversation(token, cur.createdId, cur.createdSeed);
+      return;
+    }
+    setPendingProjectCreate((prev) => {
+      if (!prev || prev.token !== token) return prev;
+      const next = {
+        ...prev,
+        phase: "error",
+        error: `对话已创建，但绑定到项目「${prev.projectName}」失败：${error?.message || error || "未知错误"}`,
+      };
+      pendingProjectCreateRef.current = next;
+      return next;
+    });
+  }, [coreApi, session?.server_base_url, handleCreateProjectConversation, finishBoundProjectConversation]);
   /* ── 工作区右侧对话卡（ProjectChatDock）：Coplanner 关系的镜像 ──
      Coplanner 是「对话为主 + 工作区 companion」，这里反过来：工作区主体（项目任务图 / Docs 文档）
      为主，对话是 companion。两个工作区互斥（selectedProject 与 docsOpen 同时至多一个），故引用请求
@@ -431,9 +650,14 @@ export default function ChatTab({
   const { getBinding } = useKeymap();
   const tabBadges = cmdBadgeVisible ? conversationTabBadges(numberedConversations, conversationId, getBinding, conversationList) : null;
   useShortcutScope('chat', !hidden);
+  const [sidebarProjectHighlighted, setSidebarProjectHighlighted] = useState(false);
   const canCollapse = !hidden && !selectedProject && !docsOpen && !!conversationId;
   useShortcut('chat.tab.collapse', () => toggleConversationTabCollapsed?.(conversationId, true), canCollapse);
-  useShortcut('chat.tab.expand', () => toggleConversationTabCollapsed?.(conversationId, false), canCollapse);
+  useShortcut(
+    'chat.tab.expand',
+    () => toggleConversationTabCollapsed?.(conversationId, false),
+    canCollapse && !sidebarProjectHighlighted,
+  );
   useShortcut('chat.refresh', () => handleRefreshConversation(), !hidden);
   useEffect(() => {
     if(hidden) return;
@@ -997,9 +1221,12 @@ export default function ChatTab({
     ? conversationList.filter((c) => c.id !== welcomeAdoptedCid)
     : conversationList;
   const welcomeSlotKey = `welcome-slot-${welcomeSlotInstance}`;
-  const welcomeSlotIsActive = welcomeAdoptedCid
-    ? welcomeAdoptedCid === conversationId
-    : !String(conversationId || "").trim();
+  const pendingTabActive = Boolean(pendingProjectCreate?.active) && !workspaceActive;
+  const welcomeSlotIsActive = !pendingTabActive && (
+    welcomeAdoptedCid
+      ? welcomeAdoptedCid === conversationId
+      : !String(conversationId || "").trim()
+  );
 
   /* 全局 TTS 音频：整个 app 一条 /api/ws/audio/global（取代每 panel 各连一条）。
      开关开且有 session → 连；上报 openTabIds 为兴趣集；只播聚焦对话（conversationId）。
@@ -1111,11 +1338,13 @@ export default function ChatTab({
         onClose={handleSidebarClose}
         selectedProjectId={selectedProjectId}
         onSelectProject={handleSelectProject}
+        onCreateProjectConversation={handleCreateProjectConversation}
+        onHighlightedProjectChange={setSidebarProjectHighlighted}
         docsActive={docsOpen}
         onSelectDocs={handleSelectDocs}
       />
       <div className="chat-tab-main">
-      {!workspaceActive && conversationList.length > 0 ? (
+      {!workspaceActive && (conversationList.length > 0 || Boolean(pendingProjectCreate)) ? (
       <div
         className="conversation-bar"
         inert={overlayActive || undefined}
@@ -1176,6 +1405,51 @@ export default function ChatTab({
           onDrop={handleTabsTrackDrop}
         >
           <div className="conversation-tabs" ref={tabsTrackRef}>
+            {pendingProjectCreate ? (
+              <div
+                key={`pending-project-${pendingProjectCreate.token}`}
+                data-tab-id="__pending_project_create__"
+                data-pending-project-id={pendingProjectCreate.projectId}
+                data-pending-phase={pendingProjectCreate.phase}
+                className={`conversation-tab is-creating${pendingTabActive ? " is-active" : ""}${pendingProjectCreate.phase === "error" ? " is-create-error" : ""}`}
+                role="tab"
+                aria-selected={pendingTabActive}
+                title={
+                  pendingProjectCreate.phase === "error"
+                    ? pendingProjectCreate.error || "新建对话失败"
+                    : `正在项目「${pendingProjectCreate.projectName}」中创建对话…`
+                }
+                onClick={() => {
+                  setPendingProjectCreate((prev) => {
+                    if (!prev || prev.active) return prev;
+                    const next = { ...prev, active: true };
+                    pendingProjectCreateRef.current = next;
+                    return next;
+                  });
+                }}
+              >
+                {pendingProjectCreate.phase === "error" ? (
+                  <span className="conversation-tab-creating-error-dot" aria-hidden="true" />
+                ) : (
+                  <span className="conversation-tab-creating-spinner" aria-hidden="true" />
+                )}
+                <span className="conversation-tab-title">
+                  {pendingProjectCreate.phase === "error" ? "创建失败" : "新对话"}
+                </span>
+                <button
+                  type="button"
+                  className="conversation-tab-creating-close"
+                  aria-label="关闭新建对话占位"
+                  title="关闭"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleDismissPendingProjectCreate(true);
+                  }}
+                >
+                  <X size={12} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
             {conversationList.map((c) => {
               const tabStreaming = Boolean(panelStreamingById?.[c.id]);
               // 有未完成后台任务：agent 未在流式回答（否则 spinner 已覆盖），但该会话仍有未完成的后台任务（包括等待解锁）。
@@ -1207,9 +1481,16 @@ export default function ChatTab({
                 key={c.id}
                 type="button"
                 data-tab-id={c.id}
-                className={`conversation-tab${tabCollapsed ? " is-collapsed" : ""}${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}`}
+                className={`conversation-tab${tabCollapsed ? " is-collapsed" : ""}${!pendingTabActive && conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}`}
                 /* 折叠态点击=就地展开（不切对话）：窄条上没有标题可读，先还原成正常 tab 再决定切不切 */
-                onClick={() => (tabCollapsed ? toggleConversationTabCollapsed?.(c.id) : selectConversation(c.id))}
+                onClick={() => {
+                  if (tabCollapsed) {
+                    toggleConversationTabCollapsed?.(c.id);
+                    return;
+                  }
+                  deactivatePendingProjectCreate();
+                  selectConversation(c.id);
+                }}
                 onMouseEnter={(e) => scheduleTabHoverCard(e, c.id)}
                 onMouseLeave={hideTabHoverCard}
                 onContextMenu={(e) => {
@@ -1469,6 +1750,60 @@ export default function ChatTab({
         /* 进入工作区（项目 / Docs）时不卸载对话面板（保住流式/草稿 state），仅隐藏让位 */
         style={workspaceActive ? { display: "none" } : undefined}
       >
+        {pendingTabActive && pendingProjectCreate ? (
+          <div
+            key={`pending-project-panel-${pendingProjectCreate.token}`}
+            className="chat-panel-layer is-active"
+            data-pending-project-chat={pendingProjectCreate.projectId}
+            data-pending-phase={pendingProjectCreate.phase}
+          >
+            <div className="chat-pending-create-stage" role={pendingProjectCreate.phase === "error" ? "alert" : "status"} aria-live="polite">
+              <div className="chat-pending-create-card">
+                {pendingProjectCreate.phase === "error" ? (
+                  <>
+                    <div className="chat-pending-create-title">无法进入项目对话</div>
+                    <p className="chat-pending-create-desc">{pendingProjectCreate.error}</p>
+                    <div className="chat-pending-create-actions">
+                      <button
+                        type="button"
+                        className="chat-pending-create-btn chat-pending-create-btn--primary"
+                        onClick={() => void handleRetryPendingProjectCreate()}
+                      >
+                        {pendingProjectCreate.createdId ? "重试绑定项目" : "重试创建"}
+                      </button>
+                      <button
+                        type="button"
+                        className="chat-pending-create-btn"
+                        onClick={() => handleDismissPendingProjectCreate(true)}
+                      >
+                        返回
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <span className="chat-pending-create-spinner" aria-hidden="true" />
+                    <div className="chat-pending-create-title">
+                      {pendingProjectCreate.phase === "binding"
+                        ? `正在绑定到项目「${pendingProjectCreate.projectName}」…`
+                        : `正在项目「${pendingProjectCreate.projectName}」中创建对话…`}
+                    </div>
+                    <p className="chat-pending-create-desc">项目归属绑定完成后将自动进入对话，暂不可发送消息。</p>
+                    <div className="chat-pending-create-actions">
+                      <button
+                        type="button"
+                        className="chat-pending-create-btn"
+                        onClick={() => handleDismissPendingProjectCreate(true)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : null}
         {showWelcomeSlot ? (
           <div
             key={welcomeSlotKey}
@@ -1542,7 +1877,7 @@ export default function ChatTab({
         {visibleConvList.map((c) => {
           /* 同一对话若正被项目页对话卡渲染着，这里的实例让位（不认 active）：两个实例同时
              active 会互抢「当前 composer」注册（远程/本地听写会灌到看不见的那个）。 */
-          const isActive = c.id === conversationId && c.id !== workspaceDockActiveConvId;
+          const isActive = !pendingTabActive && c.id === conversationId && c.id !== workspaceDockActiveConvId;
           const panelAgentLabel = (() => {
             const prof = c.agent_profile;
             const name = typeof prof?.display_name === "string" ? prof.display_name.trim() : "";

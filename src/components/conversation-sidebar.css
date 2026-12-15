@@ -13,6 +13,11 @@
     /* VS Code 式缩进参考线：展开项目/文件夹时，一条细竖线自父行 chevron 中心
        向下贯穿其展开的子项，止于最后一条（对齐 --vscode-tree-indentGuidesStroke，克制淡灰） */
     --conv-sidebar-indent-guide: rgba(0, 0, 0, 0.08);
+    /* 键盘上下键选中项高亮底色与细边（克制提亮，不改鼠标 :hover 外观，同时与 opened/active 可区分） */
+    --conv-sidebar-kb-bg: #e7e9ee;
+    --conv-sidebar-kb-opened-bg: #dcdfe6;
+    --conv-sidebar-kb-active-bg: #cfd3dc;
+    --conv-sidebar-kb-ring: rgba(0, 0, 0, 0.10);
 }
 
 /* 暗色覆盖：主题属性挂在 <html>（即 :root）本身，故直接选中该元素、不能加后代组合符
@@ -21,6 +26,10 @@
    特指性 (0,1,1) 亦高于上面的 :root (0,1,0)，同元素覆盖成立，变量再继承到用它的子节点。 */
 html[data-theme="dark"] {
     --conv-sidebar-indent-guide: rgba(255, 255, 255, 0.08);
+    --conv-sidebar-kb-bg: #323232;
+    --conv-sidebar-kb-opened-bg: #3b3b3b;
+    --conv-sidebar-kb-active-bg: #4b4b4b;
+    --conv-sidebar-kb-ring: rgba(255, 255, 255, 0.14);
 }
 
 /* 性能/同步关键：width 不加任何 transition——开/关两个方向都瞬时切换（一次平移、无逐帧 layout），
@@ -366,16 +375,22 @@ html[data-theme="dark"] .conv-sidebar-recent-filter-btn:focus-visible {
 .conv-sidebar-item.is-active:hover {
     background: var(--color-border-strong);
 }
-/* 键盘导航高亮：与 hover 同款灰底（非 outline），分别叠在三种打开态之上对齐其 hover 视觉。
-   平时鼠标交互不出 outline —— 该高亮仅由箭头键设的 data-kb-highlight 触发。 */
+/* 键盘导航高亮：比 hover 稍亮一档 + 极轻内描边（非浏览器 outline），
+   分别叠在三种打开态之上确保深浅主题清晰可见，同时与 hover / opened / active 可区分。 */
 .conv-sidebar-item[data-kb-highlight] {
-    background: var(--color-bg-muted);
+    background: var(--conv-sidebar-kb-bg);
+    --conv-item-actions-fade: var(--conv-sidebar-kb-bg);
+    box-shadow: inset 0 0 0 1px var(--conv-sidebar-kb-ring);
 }
 .conv-sidebar-item.is-opened[data-kb-highlight] {
-    background: var(--color-border);
+    background: var(--conv-sidebar-kb-opened-bg);
+    --conv-item-actions-fade: var(--conv-sidebar-kb-opened-bg);
+    box-shadow: inset 0 0 0 1px var(--conv-sidebar-kb-ring);
 }
 .conv-sidebar-item.is-active[data-kb-highlight] {
-    background: var(--color-border-strong);
+    background: var(--conv-sidebar-kb-active-bg);
+    --conv-item-actions-fade: var(--conv-sidebar-kb-active-bg);
+    box-shadow: inset 0 0 0 1px var(--conv-sidebar-kb-ring);
 }
 
 .conv-sidebar-item-main {
@@ -518,9 +533,13 @@ html[data-theme="dark"] .conv-sidebar-recent-filter-btn:focus-visible {
 .conv-sidebar-project--row:has(.conv-sidebar-project-actions:focus-within) {
     background: var(--color-bg-muted);
 }
-/* 键盘导航高亮：与 hover 同款灰底（非 outline），仅由箭头键设的 data-kb-highlight 触发 */
-.conv-sidebar-project[data-kb-highlight] {
-    background: var(--color-bg-muted);
+/* 键盘导航高亮：比 hover 稍亮一档 + 极轻内描边，仅由箭头键设的 data-kb-highlight 触发；
+   不改鼠标 hover 外观，且在 is-current 项目行上同样可见抬升。 */
+.conv-sidebar-project[data-kb-highlight],
+.conv-sidebar-project.is-current[data-kb-highlight] {
+    background: var(--conv-sidebar-kb-bg);
+    --conv-item-actions-fade: var(--conv-sidebar-kb-bg);
+    box-shadow: inset 0 0 0 1px var(--conv-sidebar-kb-ring);
 }
 /* 当前选中（进入工作区）的项目行：高亮标记 */
 .conv-sidebar-project.is-current {
@@ -713,4 +732,134 @@ html[data-theme="dark"] .conv-sidebar-item-action:focus-visible {
    单独成 section、与下方「项目」分组只留小间距（覆盖 section 间默认 20px）。 */
 .conv-sidebar-section--docs + .conv-sidebar-section {
     margin-top: 8px;
+}
+
+/* ── 侧边栏项目「新建对话」最左侧本地占位 tab 与加载/错误阶段 ── */
+@keyframes conv-pending-spin {
+    to { transform: rotate(360deg); }
+}
+
+.conversation-tab.is-creating {
+    gap: 6px;
+    padding-right: 6px;
+    cursor: pointer;
+}
+.conversation-tab-creating-spinner {
+    width: 11px;
+    height: 11px;
+    flex-shrink: 0;
+    border: 1.5px solid var(--color-border-strong);
+    border-top-color: var(--color-text-muted);
+    border-radius: 50%;
+    animation: conv-pending-spin 0.8s linear infinite;
+}
+.conversation-tab-creating-error-dot {
+    width: 7px;
+    height: 7px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--error, #b91c1c);
+}
+.conversation-tab-creating-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    margin-left: 2px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+.conversation-tab-creating-close:hover {
+    background: var(--color-border);
+    color: var(--color-text-strong);
+}
+
+.chat-pending-create-stage {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: var(--color-bg);
+}
+html[data-theme="dark"] .chat-pending-create-stage {
+    background: var(--dt-bg, #161616);
+}
+.chat-pending-create-card {
+    max-width: 360px;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+    padding: 24px 20px;
+    border-radius: 12px;
+    border: 1px solid var(--color-border);
+    background: var(--color-bg-muted);
+    color: var(--color-text);
+}
+html[data-theme="dark"] .chat-pending-create-card {
+    background: var(--dt-raised, #1e1e1e);
+    border-color: var(--dt-border, #3e3e3e);
+}
+.chat-pending-create-spinner {
+    width: 18px;
+    height: 18px;
+    border: 2px solid var(--color-border-strong);
+    border-top-color: var(--color-text-muted);
+    border-radius: 50%;
+    animation: conv-pending-spin 0.8s linear infinite;
+}
+.chat-pending-create-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--color-text-strong);
+    line-height: 1.45;
+}
+.chat-pending-create-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--color-text-muted);
+    line-height: 1.5;
+}
+.chat-pending-create-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 4px;
+}
+.chat-pending-create-btn {
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid var(--color-border);
+    background: var(--color-bg);
+    color: var(--color-text);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+}
+.chat-pending-create-btn:hover {
+    border-color: var(--color-border-strong);
+    background: var(--color-bg-muted);
+}
+.chat-pending-create-btn--primary {
+    border-color: var(--color-text-strong);
+    background: var(--color-text-strong);
+    color: var(--color-bg);
+}
+.chat-pending-create-btn--primary:hover {
+    opacity: 0.9;
+    background: var(--color-text-strong);
 }

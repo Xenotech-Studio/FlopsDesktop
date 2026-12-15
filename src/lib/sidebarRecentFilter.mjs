@@ -202,6 +202,60 @@ export function paginateRecentConversations(conversations, displayCount) {
   return conversations.slice(0, limit);
 }
 
+export async function bindConversationToProject({
+  coreApi = null,
+  conversationId,
+  projectId,
+  sessionBase = '',
+  buildAuthHeaders = () => ({}),
+  fetchImpl = typeof fetch === 'function' ? fetch : null,
+}) {
+  const cid = String(conversationId || '').trim();
+  const pid = typeof projectId === 'string' ? projectId.trim() : String(projectId ?? '').trim();
+  if (!cid || !pid) {
+    return { bound: false, error: new Error('缺少对话或项目 ID') };
+  }
+
+  let bindError = null;
+  if (coreApi && typeof coreApi.setConversationFlowtaskProject === 'function') {
+    try {
+      const res = await coreApi.setConversationFlowtaskProject({
+        conversation_id: cid,
+        flowtask_project_id: pid,
+      });
+      if (res && res.ok === false) {
+        bindError = new Error(res.error || '绑定项目归属失败');
+      } else {
+        return { bound: true, error: null };
+      }
+    } catch (e) {
+      bindError = e;
+    }
+  }
+
+  const base = String(sessionBase || '').trim().replace(/\/$/, '');
+  if (base && typeof fetchImpl === 'function') {
+    try {
+      const placementRes = await fetchImpl(
+        `${base}/api/conversations/${encodeURIComponent(cid)}/placement`,
+        {
+          method: 'POST',
+          headers: { ...buildAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ flowtask_project_id: pid, flowtask_folder_id: null }),
+        },
+      );
+      if (placementRes && placementRes.ok) {
+        return { bound: true, error: null };
+      }
+      bindError = new Error(`HTTP ${placementRes?.status ?? 'unknown'}`);
+    } catch (e) {
+      bindError = e;
+    }
+  }
+
+  return { bound: false, error: bindError || new Error('项目归属绑定不可用') };
+}
+
 export async function createProjectConversation({
   coreApi,
   projectId,
@@ -210,15 +264,18 @@ export async function createProjectConversation({
   hasKUser,
   resolveAgentId,
   onOpenConversation,
+  onPhaseChange = null,
+  onCreated = null,
+  requireBindSuccess = false,
   fetchImpl = typeof fetch === 'function' ? fetch : null,
   nowIso = () => new Date().toISOString(),
 }) {
   const pid = typeof projectId === 'string' ? projectId.trim() : String(projectId ?? '').trim();
   if (!pid) {
-    return { ok: false, error: '无效的项目 ID' };
+    return { ok: false, stage: 'validate', error: '无效的项目 ID' };
   }
   if (!coreApi || typeof coreApi.startConversation !== 'function') {
-    return { ok: false, error: '当前版本不支持新建对话' };
+    return { ok: false, stage: 'validate', error: '当前版本不支持新建对话' };
   }
   const kUserPresent = typeof hasKUser === 'function'
     ? Boolean(hasKUser())
@@ -230,9 +287,10 @@ export async function createProjectConversation({
         }
       })();
   if (!kUserPresent) {
-    return { ok: false, error: MISSING_KUSER_ERROR };
+    return { ok: false, stage: 'validate', error: MISSING_KUSER_ERROR };
   }
 
+  onPhaseChange?.('creating');
   const boundAgentId = typeof resolveAgentId === 'function' ? await resolveAgentId(coreApi) : '';
   const res = await coreApi.startConversation({
     encrypted: true,
@@ -243,49 +301,41 @@ export async function createProjectConversation({
     throw new Error('未返回新对话');
   }
 
-  let bound = false;
-  let bindError = null;
-  if (typeof coreApi.setConversationFlowtaskProject === 'function') {
-    try {
-      await coreApi.setConversationFlowtaskProject({
-        conversation_id: cid,
-        flowtask_project_id: pid,
-      });
-      bound = true;
-    } catch (e) {
-      bindError = e;
-    }
-  }
-  if (!bound && sessionBase && typeof fetchImpl === 'function') {
-    try {
-      const placementRes = await fetchImpl(
-        `${sessionBase}/api/conversations/${encodeURIComponent(cid)}/placement`,
-        {
-          method: 'POST',
-          headers: { ...buildAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ flowtask_project_id: pid, flowtask_folder_id: null }),
-        },
-      );
-      if (placementRes && placementRes.ok) {
-        bound = true;
-        bindError = null;
-      } else {
-        bindError = new Error(`HTTP ${placementRes?.status ?? 'unknown'}`);
-      }
-    } catch (e) {
-      bindError = e;
-    }
-  }
-
   const newBoundAgentId = String(res?.conversation?.bound_agent_id || '').trim();
   const newAgentProfile = res?.conversation?.agent_profile;
-  onOpenConversation?.(cid, {
+  const seed = {
     title: '新对话',
     updated_at: res?.conversation?.updated_at || nowIso(),
     encrypted: Boolean(res?.conversation?.encrypted ?? true),
+    insertAtStart: true,
     ...(newBoundAgentId ? { bound_agent_id: newBoundAgentId } : {}),
     ...(newAgentProfile ? { agent_profile: newAgentProfile } : {}),
+  };
+  onCreated?.(cid, seed);
+
+  onPhaseChange?.('binding');
+  const { bound, error: bindError } = await bindConversationToProject({
+    coreApi,
+    conversationId: cid,
+    projectId: pid,
+    sessionBase,
+    buildAuthHeaders,
+    fetchImpl,
   });
 
-  return { ok: true, id: cid, projectId: pid, bound, bindError };
+  if (!bound && requireBindSuccess) {
+    return {
+      ok: false,
+      stage: 'bind',
+      id: cid,
+      projectId: pid,
+      bound: false,
+      seed,
+      bindError,
+      error: bindError?.message || '绑定项目归属失败',
+    };
+  }
+
+  onOpenConversation?.(cid, seed);
+  return { ok: true, id: cid, projectId: pid, bound, seed, bindError };
 }

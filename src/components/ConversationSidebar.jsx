@@ -20,13 +20,16 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, ExternalLink, FileText, Folder, MessageSquare, MessageSquarePlus, Pencil, Search, Trash2, X } from 'lucide-react';
+import { ChevronRight, ExternalLink, FileText, Folder, FolderPlus, MessageSquare, MessageSquarePlus, Pencil, Search, Trash2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
 import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
-import { hasVisibleAriaModal } from '../lib/escClaimRegistry.js';
+import { hasVisibleAriaModal, isEscClaimActive } from '../lib/escClaimRegistry.js';
+import { isMac } from '../shortcuts/core.mjs';
 import {
     isImeKeyEvent,
+    matchSidebarProjectEqualShortcut,
     resolveSidebarHighlightIndex,
+    sidebarProjectShortcutHint,
     stepSidebarHighlightIndex,
 } from '../lib/sidebarSearchNav.mjs';
 import {
@@ -42,6 +45,7 @@ import {
 } from '../lib/sidebarRecentFilter.mjs';
 import { resolveNewConversationAgentId } from '../utils/agentDisplay.js';
 import DeleteConversationModal from './DeleteConversationModal.jsx';
+import ProjectFolderModal from './ProjectFolderModal.jsx';
 import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
 import './conversation-sidebar.css';
 
@@ -166,6 +170,8 @@ function ConversationSidebar({
     onSelectProject,
     /** 可选覆盖：点击项目行右侧「新建对话」按钮时在对应项目下新建对话 */
     onCreateProjectConversation = null,
+    /** 可选回调：通知宿主「侧边栏打开且当前键盘高亮为项目行」，用于上下文优先接管 Mod+= */
+    onHighlightedProjectChange = null,
     /** Docs 工作区是否打开（高亮侧栏 Docs 入口）；取代旧的顶栏 Docs 按钮 */
     docsActive = false,
     /** 点击 Docs 入口 → 进入 Docs 工作区 */
@@ -215,6 +221,8 @@ function ConversationSidebar({
     const [projectActionError, setProjectActionError] = useState(null);
     /** 待删除对话（null = 弹窗关闭），确认后调 onDeleteConversation 再清空 */
     const [deleteTarget, setDeleteTarget] = useState(null);
+    /** 新建文件夹目标项目（null = 弹窗关闭），复用 ProjectFolderModal */
+    const [createFolderTarget, setCreateFolderTarget] = useState(null);
     /** 拖拽中的对话 id（dragover 阶段 dataTransfer 读不到，ref 兜底，对齐 Web dragSourceConvIdRef） */
     const dragConvIdRef = useRef(null);
     /** 当前悬停的 drop target（仅视觉高亮）：`folder:{fid}` 或 'recent'（对齐 Web dropTarget key） */
@@ -472,6 +480,42 @@ function ConversationSidebar({
             return next;
         });
     }, []);
+
+    /** 项目行「新建文件夹」弹窗创建成功：乐观插入目标项目、自动展开项目与新文件夹，并通知同页刷新 */
+    const handleFolderCreated = useCallback(
+        (folder) => {
+            const fid = folder?.id != null ? String(folder.id).trim() : '';
+            const pid = String(folder?.project_id || createFolderTarget?.id || '').trim();
+            if (!fid || !pid) return;
+            setFoldersByProject((prev) => {
+                const curEntry = prev[pid];
+                const curList = Array.isArray(curEntry?.folders) ? curEntry.folders : [];
+                if (curList.some((f) => String(f.id) === fid)) return prev;
+                return {
+                    ...prev,
+                    [pid]: {
+                        loading: false,
+                        folders: [...curList, { ...folder, id: fid, project_id: pid }],
+                    },
+                };
+            });
+            setExpandedIds((prev) => {
+                if (prev.has(pid)) return prev;
+                const next = new Set(prev);
+                next.add(pid);
+                lsSetJSON(LS_KEYS.convSidebarExpandedProjects, [...next]);
+                return next;
+            });
+            ensureFolderExpanded(fid);
+            void loadProjectFolders(pid);
+            try {
+                window.dispatchEvent(
+                    new CustomEvent('flowtask-folders-changed', { detail: { project_id: pid } }),
+                );
+            } catch { /* ignore */ }
+        },
+        [createFolderTarget, ensureFolderExpanded, loadProjectFolders],
+    );
 
     const sortedProjects = useMemo(() => {
         const list = [...projects];
@@ -779,7 +823,10 @@ function ConversationSidebar({
             setProjectActionError(null);
             try {
                 if (typeof onCreateProjectConversation === 'function') {
-                    await onCreateProjectConversation(project);
+                    const res = await onCreateProjectConversation(project);
+                    if (res && res.ok === false && res.error) {
+                        setProjectActionError(res.error);
+                    }
                     return;
                 }
                 const res = await createProjectConversation({
@@ -889,8 +936,74 @@ function ConversationSidebar({
     // 注意：navItems 默认态首项恒为 Docs 入口（kind:'docs'），故箭头键第 0 项即 Docs
 
     /** 当前高亮项的 key（-1 → null），下发给各行自判高亮 */
-    const highlightKey = highlightIndex >= 0 ? (navItems[highlightIndex]?.key ?? null) : null;
+    const highlightedItem = highlightIndex >= 0 ? (navItems[highlightIndex] ?? null) : null;
+    const highlightKey = highlightedItem?.key ?? null;
     highlightedKeyRef.current = highlightKey;
+
+    const highlightedProject = useMemo(() => {
+        if (!open || searching || highlightedItem?.kind !== 'project') return null;
+        return projects.find((pp) => String(pp.id) === String(highlightedItem.pid)) || null;
+    }, [open, searching, highlightedItem, projects]);
+
+    const projectShortcutCtxRef = useRef(null);
+    projectShortcutCtxRef.current = {
+        open,
+        searching,
+        highlightedProject,
+        hasModalOpen: deleteTarget !== null || createFolderTarget !== null,
+        onCreateChat: handleCreateProjectConversation,
+        onOpenCreateFolder: (proj) => {
+            if (!proj || proj.id == null) return;
+            setCreateFolderTarget({ id: String(proj.id), name: proj.name || '(未命名项目)' });
+        },
+    };
+
+    useEffect(() => {
+        onHighlightedProjectChange?.(Boolean(highlightedProject) && deleteTarget === null && createFolderTarget === null);
+        return () => {
+            onHighlightedProjectChange?.(false);
+        };
+    }, [highlightedProject, deleteTarget, createFolderTarget, onHighlightedProjectChange]);
+
+    // 侧边栏打开且键盘高亮项目行时，上下文优先接管：
+    //   Mac: Command + Equal（物理键）新建该项目对话；Command + Shift + Equal 新建该项目文件夹
+    //   Windows: Control + Equal / Control + Shift + Equal
+    // 挂在常驻 capture 监听上确保优先于 ChatConversationPanel 的 Cmd+Shift+Equal 协同编辑器折叠；
+    // 非「侧边栏打开且高亮项目」或聚焦输入/弹窗/IME 时一律不拦截，保持原有快捷键行为。
+    useEffect(() => {
+        const onCaptureKeyDown = (e) => {
+            const ctx = projectShortcutCtxRef.current;
+            if (!ctx || !ctx.open || ctx.searching || !ctx.highlightedProject || ctx.hasModalOpen) return;
+            if (hasVisibleAriaModal() || isEscClaimActive()) return;
+            const target = e.target;
+            if (
+                target === searchInputRef.current ||
+                (typeof Element !== 'undefined' &&
+                    target instanceof Element &&
+                    Boolean(target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),.cm-editor,.xterm')))
+            ) {
+                return;
+            }
+            const now = () => (typeof performance !== 'undefined' && performance.now()) || Date.now();
+            const matched = matchSidebarProjectEqualShortcut(e, {
+                mac: isMac(),
+                composing: composingRef.current,
+                compositionEndedAt: compositionEndedAtRef.current,
+                now,
+            });
+            if (!matched) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation?.();
+            if (matched === 'new-folder') {
+                ctx.onOpenCreateFolder(ctx.highlightedProject);
+            } else {
+                void ctx.onCreateChat(ctx.highlightedProject);
+            }
+        };
+        window.addEventListener('keydown', onCaptureKeyDown, true);
+        return () => window.removeEventListener('keydown', onCaptureKeyDown, true);
+    }, []);
 
     // 列表内容/搜索词/异步刷新变化时统一校准高亮：
     // · 搜索态有结果自动选中第 0 项（异步补齐且原高亮项仍在时保住该项，空结果复位 -1）
@@ -1240,13 +1353,27 @@ function ConversationSidebar({
                                                             <button
                                                                 type="button"
                                                                 className="conv-sidebar-item-action conv-sidebar-project-action"
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    setCreateFolderTarget({ id: pid, name: projectName });
+                                                                }}
+                                                                title={`在该项目下新建文件夹（选中项目时 ${sidebarProjectShortcutHint('new-folder', isMac())}）`}
+                                                                aria-label={`在项目「${projectName}」下新建文件夹`}
+                                                                aria-keyshortcuts={isMac() ? 'Meta+Shift+Equal' : 'Control+Shift+Equal'}
+                                                            >
+                                                                <FolderPlus size={14} strokeWidth={2} aria-hidden />
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                className="conv-sidebar-item-action conv-sidebar-project-action"
                                                                 disabled={isCreatingHere}
                                                                 onClick={(e) => {
                                                                     e.stopPropagation();
                                                                     void handleCreateProjectConversation(p);
                                                                 }}
-                                                                title="在该项目下新建对话"
+                                                                title={`在该项目下新建对话（选中项目时 ${sidebarProjectShortcutHint('new-chat', isMac())}）`}
                                                                 aria-label={`在项目「${projectName}」下新建对话`}
+                                                                aria-keyshortcuts={isMac() ? 'Meta+Equal' : 'Control+Equal'}
                                                             >
                                                                 <MessageSquarePlus size={14} strokeWidth={2} aria-hidden />
                                                             </button>
@@ -1445,6 +1572,14 @@ function ConversationSidebar({
                 if (deleteTarget) onDeleteConversation(deleteTarget.id);
                 setDeleteTarget(null);
             }}
+        />
+        <ProjectFolderModal
+            open={createFolderTarget !== null}
+            session={session}
+            projectId={createFolderTarget?.id || null}
+            projectName={createFolderTarget?.name || ''}
+            onClose={() => setCreateFolderTarget(null)}
+            onCreated={handleFolderCreated}
         />
         </>
     );

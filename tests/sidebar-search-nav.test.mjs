@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isImeKeyEvent,
+  matchSidebarProjectEqualShortcut,
   resolveSidebarHighlightIndex,
+  sidebarProjectShortcutHint,
   stepSidebarHighlightIndex,
 } from '../src/lib/sidebarSearchNav.mjs';
 
@@ -124,4 +126,82 @@ test('IME guard blocks active composition, keyCode 229, and Enter within 50ms of
     isImeKeyEvent({ key: 'ArrowDown' }, { composing: false, compositionEndedAt: 1000, now: () => 1010 }),
     false,
   );
+});
+
+test('matchSidebarProjectEqualShortcut uses physical Equal code across Mac/Windows and guards Shift, IME, repeat, and Alt', () => {
+  // Mac: Command + physical Equal (regardless of event.key '=' or '+')
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '=', metaKey: true }, { mac: true }),
+    'new-chat',
+  );
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '+', metaKey: true }, { mac: true }),
+    'new-chat',
+  );
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '+', metaKey: true, shiftKey: true }, { mac: true }),
+    'new-folder',
+  );
+  // Mac rejects Control+Equal
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '=', ctrlKey: true }, { mac: true }),
+    null,
+  );
+
+  // Windows: Control + physical Equal / Control + Shift + physical Equal
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '=', ctrlKey: true }, { mac: false }),
+    'new-chat',
+  );
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '+', ctrlKey: true, shiftKey: true }, { mac: false }),
+    'new-folder',
+  );
+  // Windows rejects Meta+Equal
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '=', metaKey: true }, { mac: false }),
+    null,
+  );
+
+  // Non-Equal physical key (even if key === '+') must NOT match
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'NumpadAdd', key: '+', metaKey: true }, { mac: true }),
+    null,
+  );
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'BracketRight', key: '+', metaKey: true }, { mac: true }),
+    null,
+  );
+
+  // Guards: IME, Dead, repeat, Alt, defaultPrevented
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '=', metaKey: true, isComposing: true }, { mac: true }),
+    null,
+  );
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '=', metaKey: true, keyCode: 229 }, { mac: true }),
+    null,
+  );
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: 'Dead', metaKey: true }, { mac: true }),
+    null,
+  );
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '=', metaKey: true, repeat: true }, { mac: true }),
+    null,
+  );
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '=', metaKey: true, altKey: true }, { mac: true }),
+    null,
+  );
+  assert.equal(
+    matchSidebarProjectEqualShortcut({ code: 'Equal', key: '=', metaKey: true, defaultPrevented: true }, { mac: true }),
+    null,
+  );
+
+  // Human-readable hints
+  assert.equal(sidebarProjectShortcutHint('new-chat', true), 'Command =');
+  assert.equal(sidebarProjectShortcutHint('new-folder', true), 'Command ⇧ =');
+  assert.equal(sidebarProjectShortcutHint('new-chat', false), 'Ctrl =');
+  assert.equal(sidebarProjectShortcutHint('new-folder', false), 'Ctrl ⇧ =');
 });
