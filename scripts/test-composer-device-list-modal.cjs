@@ -70,57 +70,68 @@ window.__deviceCount = 12;
 window.__webDirectOpens = 0;
 window.__deviceFetchCalls = 0;
 
-const coreApi = {
-  localExecutorDevices: async () => {
-    window.__deviceFetchCalls += 1;
-    return { devices: makeDevices(window.__deviceCount) };
-  },
-  localExecutorBgTasks: async ({ deviceId }) => ({
-    online: true,
-    device_name: deviceId === "dev-mac-01" ? "Steven MacBook Pro" : deviceId,
-    fetched_at: new Date().toISOString(),
-    tasks: [
-      {
-        task_id: deviceId + "-t1",
-        conversation_id: "conv-1",
-        description: "构建 FlopsDesktop 预览包",
-        command: "yarn build",
-        status: "running",
-        started_at: new Date(Date.now() - 45000).toISOString(),
-        started_at_ts: Date.now() / 1000 - 45,
-      },
-    ],
-  }),
-  localExecutorBgTaskDetail: async ({ deviceId, taskId }) => ({
-    ok: true,
-    online: true,
-    task: { task_id: taskId, description: "构建 FlopsDesktop 预览包", status: "running", log_tail: "ok" },
-  }),
-  localExecutorShares: async () => ({
-    grantees: [{ user_id: "bob", granted_at: new Date().toISOString() }],
-  }),
-  localExecutorShareGrant: async ({ userId }) => ({
-    grantee: { user_id: userId, granted_at: new Date().toISOString() },
-  }),
-  localExecutorShareRevoke: async () => ({ ok: true }),
-};
+function createCoreApi(platform) {
+  return {
+    platform,
+    localExecutorDevices: async () => {
+      window.__deviceFetchCalls += 1;
+      return { devices: makeDevices(window.__deviceCount) };
+    },
+    localExecutorBgTasks: async ({ deviceId }) => ({
+      online: true,
+      device_name: deviceId === "dev-mac-01" ? "Steven MacBook Pro" : deviceId,
+      fetched_at: new Date().toISOString(),
+      tasks: [
+        {
+          task_id: deviceId + "-t1",
+          conversation_id: "conv-1",
+          description: "构建 FlopsDesktop 预览包",
+          command: "yarn build",
+          status: "running",
+          started_at: new Date(Date.now() - 45000).toISOString(),
+          started_at_ts: Date.now() / 1000 - 45,
+        },
+      ],
+    }),
+    localExecutorBgTaskDetail: async ({ deviceId, taskId }) => ({
+      ok: true,
+      online: true,
+      task: { task_id: taskId, description: "构建 FlopsDesktop 预览包", status: "running", log_tail: "ok" },
+    }),
+    localExecutorShares: async () => ({
+      grantees: [{ user_id: "bob", granted_at: new Date().toISOString() }],
+    }),
+    localExecutorShareGrant: async ({ userId }) => ({
+      grantee: { user_id: userId, granted_at: new Date().toISOString() },
+    }),
+    localExecutorShareRevoke: async () => ({ ok: true }),
+  };
+}
 
 function Harness() {
   const [activeTab, setActiveTab] = useState("chat");
   const [activeSettingsSection, setActiveSettingsSection] = useState("general");
   const [theme, setTheme] = useState("light");
   const [mode, setMode] = useState("desktop");
+  const [platform, setPlatform] = useState("darwin");
+  const [externalModalOpen, setExternalModalOpen] = useState(false);
+
+  const coreApi = React.useMemo(() => createCoreApi(platform), [platform]);
 
   window.__setTheme = (next) => {
     document.documentElement.setAttribute("data-theme", next);
     setTheme(next);
   };
   window.__setMode = (next) => setMode(next);
+  window.__setPlatform = (next) => setPlatform(next);
+  window.__setActiveTab = (next) => setActiveTab(next);
+  window.__setExternalModal = (next) => setExternalModalOpen(Boolean(next));
   window.__resetNav = () => {
     setActiveTab("chat");
     setActiveSettingsSection("general");
+    setExternalModalOpen(false);
   };
-  window.__getNav = () => ({ activeTab, activeSettingsSection, theme, mode });
+  window.__getNav = () => ({ activeTab, activeSettingsSection, theme, mode, platform });
 
   const openDeviceSettings = useCallback(() => {
     setActiveTab("settings");
@@ -148,11 +159,38 @@ function Harness() {
         boxSizing: "border-box",
       }}
     >
-      <div data-testid="nav-state" style={{ fontSize: 13 }}>
-        tab={activeTab} · section={activeSettingsSection} · mode={mode}
+      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <div data-testid="nav-state" style={{ fontSize: 13 }}>
+          tab={activeTab} · section={activeSettingsSection} · mode={mode} · platform={platform}
+        </div>
+        <div className="left-pane-cocoder" style={{ display: "inline-block" }}>
+          <div className="cm-editor">
+            <div className="cm-content" data-testid="cm-editor-input" contentEditable suppressContentEditableWarning tabIndex={0}>
+              code
+            </div>
+          </div>
+        </div>
+        <div className="xterm" style={{ display: "inline-block" }}>
+          <textarea data-testid="xterm-input" rows={1} cols={6} defaultValue="sh" />
+        </div>
+        <div className="cobrowser-group-host" style={{ display: "inline-block" }}>
+          <div className="cobrowser-addressbar">
+            <input data-testid="cobrowser-url-input" defaultValue="https://example.com" size={14} />
+          </div>
+        </div>
+        <div className="conv-sidebar is-open" style={{ display: "inline-block" }}>
+          <input data-testid="sidebar-search-input" placeholder="search conv" size={10} />
+        </div>
       </div>
 
+      {externalModalOpen ? (
+        <div role="dialog" aria-modal="true" data-testid="external-modal" style={{ position: "fixed", top: 10, right: 10, padding: 8, border: "1px solid #999", background: "#fff" }}>
+          External Dialog
+        </div>
+      ) : null}
+
       <div
+        className="chat-composer-wrap"
         style={{
           alignSelf: "center",
           width: 640,
@@ -162,8 +200,17 @@ function Harness() {
           background: "var(--color-bg, #fff)",
         }}
       >
-        <div style={{ color: "var(--color-text-muted, #6b7280)", fontSize: 14, marginBottom: 14 }}>
-          Type a message
+        <div className="composer-pill">
+          <div
+            className="composer-field composer-field--slate"
+            data-testid="composer-editable"
+            contentEditable
+            suppressContentEditableWarning
+            tabIndex={0}
+            style={{ color: "var(--color-text-muted, #6b7280)", fontSize: 14, marginBottom: 14, outline: "none" }}
+          >
+            Type a message
+          </div>
         </div>
         <div className="chat-composer-model-agent-row" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <span style={{ fontSize: 12, color: "var(--color-text-muted, #6b7280)" }}>Gemini · Default Agent</span>
@@ -581,6 +628,296 @@ async function runElectronRunner(outDir, shotDir) {
     assert.equal(leftClickAfterRightClick.panelContextMenuPrevented, false, "Right-clicking inside popover panel must not be hijacked by trigger");
     assert.equal(leftClickAfterRightClick.quickModalOpenedFromPanelRightClick, false, "Right-clicking inside popover panel must not open quick modal");
 
+    // 7c) Cross-platform Cmd+E (macOS) / Ctrl+E (Windows) shortcut, context priority,
+    //     search auto-focus, live case-insensitive name & ID filtering, empty state,
+    //     Up/Down + Enter card open, inline rename Esc safety, backdrop dismiss, & stale-query reset
+    await js(`window.__deviceCount = 12; window.__resetNav(); window.__setPlatform('darwin');`);
+    // Close any open popover first (UsageHoverTooltip listens on document)
+    await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    await wait(120);
+
+    // Context priority on macOS: Ctrl+E must NOT open (preserve Emacs end-of-line);
+    // Cmd+E inside code editor, terminal, browser URL bar, sidebar search, external modal, or IME must NOT open
+    const macYieldFacts = await js(`(() => {
+      const dispatchShortcut = (el, init) => {
+        el.focus();
+        const ev = new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', bubbles: true, cancelable: true, ...init });
+        el.dispatchEvent(ev);
+        return { prevented: ev.defaultPrevented, opened: !!document.querySelector('.composer-device-list-modal') };
+      };
+      const composer = document.querySelector('[data-testid="composer-editable"]');
+      const cm = document.querySelector('[data-testid="cm-editor-input"]');
+      const xterm = document.querySelector('[data-testid="xterm-input"]');
+      const browserUrl = document.querySelector('[data-testid="cobrowser-url-input"]');
+      const sidebarInput = document.querySelector('[data-testid="sidebar-search-input"]');
+
+      const ctrlEOnMac = dispatchShortcut(composer, { ctrlKey: true });
+      const cmdEInCodeEditor = dispatchShortcut(cm, { metaKey: true });
+      const cmdEInXterm = dispatchShortcut(xterm, { metaKey: true });
+      const cmdEInBrowser = dispatchShortcut(browserUrl, { metaKey: true });
+      const cmdEInSidebar = dispatchShortcut(sidebarInput, { metaKey: true });
+
+      // IME composing must block Cmd+E even inside composer
+      composer.focus();
+      composer.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      const cmdEInIme = dispatchShortcut(composer, { metaKey: true });
+      composer.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+
+      return { ctrlEOnMac, cmdEInCodeEditor, cmdEInXterm, cmdEInBrowser, cmdEInSidebar, cmdEInIme };
+    })()`);
+    assert.equal(macYieldFacts.ctrlEOnMac.opened, false, "macOS Ctrl+E must not open quick device list");
+    assert.equal(macYieldFacts.cmdEInCodeEditor.opened, false, "Cmd+E inside code editor must not open quick device list");
+    assert.equal(macYieldFacts.cmdEInCodeEditor.prevented, false, "Cmd+E inside code editor must not preventDefault");
+    assert.equal(macYieldFacts.cmdEInXterm.opened, false, "Cmd+E inside terminal must not open quick device list");
+    assert.equal(macYieldFacts.cmdEInBrowser.opened, false, "Cmd+E inside browser URL bar must not open quick device list");
+    assert.equal(macYieldFacts.cmdEInSidebar.opened, false, "Cmd+E inside sidebar search must not open quick device list");
+    assert.equal(macYieldFacts.cmdEInIme.opened, false, "Cmd+E during IME composition must not open quick device list");
+
+    // External aria-modal blocks Cmd+E
+    await js(`window.__setExternalModal(true)`);
+    await wait(80);
+    const blockedByExternalModal = await js(`(() => {
+      const composer = document.querySelector('[data-testid="composer-editable"]');
+      composer.focus();
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+      return !!document.querySelector('.composer-device-list-modal');
+    })()`);
+    assert.equal(blockedByExternalModal, false, "External aria-modal must block Cmd+E");
+    await js(`window.__setExternalModal(false)`);
+    await wait(80);
+
+    // Inactive tab blocks Cmd+E
+    await js(`window.__setActiveTab('settings')`);
+    await wait(80);
+    const blockedWhenInactive = await js(`(() => {
+      const composer = document.querySelector('[data-testid="composer-editable"]');
+      composer.focus();
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+      return !!document.querySelector('.composer-device-list-modal');
+    })()`);
+    assert.equal(blockedWhenInactive, false, "Inactive conversation panel must not respond to Cmd+E");
+    await js(`window.__resetNav()`);
+    await wait(80);
+
+    // Open BackgroundTasksPill popover first, then press Cmd+E from composer -> closes popover, opens modal, auto-focuses search input
+    await js(`document.querySelector('.composer-executor-pill').click()`);
+    await wait(150);
+    assert.equal(await js(`!!document.querySelector('.executor-pill-panel')`), true, "Popover should be open before Cmd+E");
+    await js(`(() => {
+      const composer = document.querySelector('[data-testid="composer-editable"]');
+      composer.focus();
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(250);
+    const afterMacCmdE = await js(`({
+      modalOpen: !!document.querySelector('.composer-device-list-modal'),
+      popoverOpen: !!document.querySelector('.executor-pill-panel'),
+      searchFocused: document.activeElement?.classList?.contains('composer-device-list-search-input'),
+      searchValue: document.querySelector('.composer-device-list-search-input')?.value ?? null,
+      cards: document.querySelectorAll('.device-card').length,
+    })`);
+    assert.equal(afterMacCmdE.modalOpen, true, "macOS Cmd+E from composer must open quick device list modal");
+    assert.equal(afterMacCmdE.popoverOpen, false, "macOS Cmd+E must close open hover/click popover");
+    assert.equal(afterMacCmdE.searchFocused, true, "Search input must auto-focus on open");
+    assert.equal(afterMacCmdE.searchValue, "", "Search input must start empty");
+    assert.equal(afterMacCmdE.cards, 12, "All 12 devices should render initially");
+
+    // Live case-insensitive search by visible device name with ZERO extra device fetches
+    const fetchCallsBeforeSearch = await js(`window.__deviceFetchCalls`);
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'kiri');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait(120);
+    const afterNameSearch = await js(`({
+      fetchCalls: window.__deviceFetchCalls,
+      cards: [...document.querySelectorAll('.device-card')].map((c) => ({
+        name: c.querySelector('.device-card-name')?.textContent?.trim(),
+        selected: c.getAttribute('data-keyboard-selected') === 'true',
+      })),
+      countBadge: document.querySelector('.composer-device-list-search-count')?.textContent?.trim(),
+    })`);
+    assert.equal(afterNameSearch.fetchCalls, fetchCallsBeforeSearch, "Live search must NOT trigger extra device fetch requests");
+    assert.equal(afterNameSearch.cards.length, 3, "Searching 'kiri' should match 3 devices case-insensitively");
+    assert.equal(afterNameSearch.cards[0].selected, true, "First matched device must be auto-highlighted for keyboard Enter");
+    assert.equal(afterNameSearch.countBadge, "3 / 12", "Match count badge should show 3 / 12");
+
+    // Keyboard ArrowDown / ArrowUp / Enter inside search input
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    })()`);
+    await wait(80);
+    const afterArrowDown = await js(`[...document.querySelectorAll('.device-card')].map((c) => c.getAttribute('data-keyboard-selected') === 'true')`);
+    assert.deepEqual(afterArrowDown, [false, true, false], "ArrowDown must advance highlight to second card");
+
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    })()`);
+    await wait(100);
+    const afterEnterOpen = await js(`(() => {
+      const firstCard = document.querySelectorAll('.device-card')[0];
+      const details = firstCard?.querySelector('details.device-fold');
+      const summary = details?.querySelector('summary.device-fold-summary');
+      return {
+        detailsOpen: Boolean(details?.open),
+        summaryFocused: document.activeElement === summary,
+      };
+    })()`);
+    assert.equal(afterEnterOpen.detailsOpen, true, "Enter on highlighted device card must open its details fold");
+    assert.equal(afterEnterOpen.summaryFocused, true, "Enter on highlighted device card must move focus to card summary");
+
+    // Inline rename Escape must cancel rename ONLY without closing the quick device list modal
+    await js(`document.querySelector('.device-card-name-edit-btn').click()`);
+    await wait(80);
+    const renameEscFacts = await js(`(() => {
+      const editInput = document.querySelector('.device-card-name-input');
+      if (!editInput) return { editOpened: false };
+      editInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      return { editOpened: true };
+    })()`);
+    await wait(100);
+    assert.equal(renameEscFacts.editOpened, true, "Inline rename input should open");
+    assert.equal(await js(`!!document.querySelector('.device-card-name-input')`), false, "Escape should close inline rename input");
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), true, "Escape in inline rename must keep quick device list modal open");
+
+    // Search by device_id matches shared device while preserving permission rules (no share button on shared device)
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      input.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'DEV_DELE');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait(100);
+    const byIdFacts = await js(`(() => {
+      const cards = [...document.querySelectorAll('.device-card')];
+      return {
+        count: cards.length,
+        name: cards[0]?.querySelector('.device-card-name')?.textContent?.trim(),
+        hasSharedBadge: !!cards[0]?.querySelector('.device-shared-badge'),
+        hasShareButton: [...(cards[0]?.querySelectorAll('button.device-fold-trigger') || [])].some((b) => b.textContent.includes('共享给其他账号')),
+        fetchCalls: window.__deviceFetchCalls,
+      };
+    })()`);
+    assert.equal(byIdFacts.count, 1, "Case-insensitive device_id search should match shared device");
+    assert.equal(byIdFacts.name, "Dele服务器");
+    assert.equal(byIdFacts.hasSharedBadge, true, "Shared badge must remain visible");
+    assert.equal(byIdFacts.hasShareButton, false, "Shared device permission guard must remain intact (no re-share button)");
+    assert.equal(byIdFacts.fetchCalls, fetchCallsBeforeSearch, "ID search must not trigger extra requests");
+
+    // Empty search state when nothing matches
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'zzz-no-device-match');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait(100);
+    const emptySearchFacts = await js(`({
+      cards: document.querySelectorAll('.device-card').length,
+      emptyText: document.querySelector('.devices-search-empty')?.textContent?.trim() || '',
+    })`);
+    assert.equal(emptySearchFacts.cards, 0, "Unmatched search should show zero cards");
+    assert.equal(emptySearchFacts.emptyText, "未找到匹配设备", "Unmatched search should show concise empty state");
+
+    // Narrow viewport search bar fit (no horizontal overflow)
+    win.setContentSize(480, 720);
+    await wait(120);
+    const narrowSearchFacts = await js(`(() => {
+      const modal = document.querySelector('.composer-device-list-modal');
+      const box = document.querySelector('.composer-device-list-search-box');
+      const mr = modal.getBoundingClientRect();
+      const br = box.getBoundingClientRect();
+      return {
+        insideModal: br.left >= mr.left && br.right <= mr.right + 1,
+        noOverflow: modal.scrollWidth <= modal.clientWidth + 1,
+      };
+    })()`);
+    assert.equal(narrowSearchFacts.insideModal, true, "Search box must fit inside narrow 480px modal");
+    assert.equal(narrowSearchFacts.noOverflow, true, "Narrow 480px modal with search box must not overflow horizontally");
+    win.setContentSize(1120, 860);
+    await wait(120);
+
+    // Close via Escape -> restores focus to composer; reopen via right-click -> stale search query MUST be cleared!
+    await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    await wait(150);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), false, "Escape must close quick device list modal");
+    assert.equal(
+      await js(`document.activeElement === document.querySelector('[data-testid="composer-editable"]')`),
+      true,
+      "Closing modal via Escape should restore focus to composer",
+    );
+
+    await js(`(() => {
+      const target = document.querySelector('.composer-executor-pill');
+      target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
+    })()`);
+    await wait(220);
+    const afterReopenRightClick = await js(`({
+      modalOpen: !!document.querySelector('.composer-device-list-modal'),
+      searchValue: document.querySelector('.composer-device-list-search-input')?.value ?? null,
+      searchFocused: document.activeElement?.classList?.contains('composer-device-list-search-input'),
+      cards: document.querySelectorAll('.device-card').length,
+    })`);
+    assert.equal(afterReopenRightClick.modalOpen, true, "Reopening via right-click must open modal");
+    assert.equal(afterReopenRightClick.searchValue, "", "Reopened modal must NOT retain stale search query");
+    assert.equal(afterReopenRightClick.searchFocused, true, "Reopened modal via right-click must auto-focus search input");
+    assert.equal(afterReopenRightClick.cards, 12, "Reopened modal must show all 12 devices again");
+
+    // Close via backdrop click outside
+    await js(`(() => {
+      const bd = document.querySelector('.composer-device-list-backdrop');
+      bd.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      bd.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    })()`);
+    await wait(120);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), false, "Clicking outside backdrop must close modal");
+
+    // 7d) Windows platform: Ctrl+E opens quick device list; Meta+E does NOT; code editor / browser yield
+    await js(`window.__setPlatform('win32');`);
+    await wait(100);
+    const winShortcutFacts = await js(`(() => {
+      const composer = document.querySelector('[data-testid="composer-editable"]');
+      const cm = document.querySelector('[data-testid="cm-editor-input"]');
+      const browserUrl = document.querySelector('[data-testid="cobrowser-url-input"]');
+
+      composer.focus();
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+      const metaEOpened = !!document.querySelector('.composer-device-list-modal');
+
+      cm.focus();
+      cm.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true }));
+      const ctrlEInCodeOpened = !!document.querySelector('.composer-device-list-modal');
+
+      browserUrl.focus();
+      browserUrl.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true }));
+      const ctrlEInBrowserOpened = !!document.querySelector('.composer-device-list-modal');
+
+      composer.focus();
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true }));
+      return { metaEOpened, ctrlEInCodeOpened, ctrlEInBrowserOpened };
+    })()`);
+    await wait(220);
+    const afterWinCtrlE = await js(`({
+      modalOpen: !!document.querySelector('.composer-device-list-modal'),
+      searchFocused: document.activeElement?.classList?.contains('composer-device-list-search-input'),
+    })`);
+    assert.equal(winShortcutFacts.metaEOpened, false, "Windows Meta+E must NOT open quick device list");
+    assert.equal(winShortcutFacts.ctrlEInCodeOpened, false, "Windows Ctrl+E in code editor must NOT open quick device list");
+    assert.equal(winShortcutFacts.ctrlEInBrowserOpened, false, "Windows Ctrl+E in browser URL bar must NOT open quick device list");
+    assert.equal(afterWinCtrlE.modalOpen, true, "Windows Ctrl+E from composer must open quick device list modal");
+    assert.equal(afterWinCtrlE.searchFocused, true, "Windows Ctrl+E modal must auto-focus search input");
+
+    // Close modal before Web contract assertions
+    await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    await wait(120);
+
     // 8) Web contract: shared BackgroundTasksPill invokes onOpenDeviceList directly with NO nested quick modal (both popover button & right-click)
     await js(`window.__resetNav(); window.__setMode('web');`);
     await wait(150);
@@ -638,12 +975,13 @@ if (process.versions.electron) {
     require("electron").app.exit(1);
   });
 } else {
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-device-modal-test-"));
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-device-modal-test-"));
+  const userDataDir = path.join(outDir, "user-data");
   const shotDir = process.argv[2] || "";
   buildFixture(outDir)
     .then(() => {
       const electronBin = require("electron");
-      const res = spawnSync(electronBin, [__filename], {
+      const res = spawnSync(electronBin, [`--user-data-dir=${userDataDir}`, __filename], {
         stdio: "inherit",
         env: { ...process.env, FLOPS_TEST_OUT: outDir, FLOPS_TEST_SHOTS: shotDir },
       });

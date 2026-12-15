@@ -45,6 +45,10 @@ export default function DeviceManagementPanel({
   hideNote = false,
   hideToolbar = false,
   onSummaryChange,
+  searchQuery = "",
+  selectedDeviceId = "",
+  cardIdPrefix = "",
+  onVisibleDevicesChange,
 }) {
   const [shareModalOpen, setShareModalOpen] = useState(false);
   useEscClaim(shareModalOpen);
@@ -142,6 +146,10 @@ export default function DeviceManagementPanel({
       hideNote={hideNote}
       hideToolbar={hideToolbar}
       onSummaryChange={onSummaryChange}
+      searchQuery={searchQuery}
+      selectedDeviceId={selectedDeviceId}
+      cardIdPrefix={cardIdPrefix}
+      onVisibleDevicesChange={onVisibleDevicesChange}
       isPerformanceWidgetActive={topBarWidgets?.isPerformanceWidgetEnabled}
       onTogglePerformanceWidget={topBarWidgets?.togglePerformanceWidget}
       embedded
