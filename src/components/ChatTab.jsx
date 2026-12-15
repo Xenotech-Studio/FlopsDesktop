@@ -1865,6 +1865,7 @@ export default function ChatTab({
               onOpenDiag={() => setDiagModalOpen(true)}
               onContinue={() => setBranchConfirmOpen(true)}
               onRefresh={handleRefreshConversation}
+              shortcutEnabled={tabPreviewActive}
             />
           ) : null}
         </div>

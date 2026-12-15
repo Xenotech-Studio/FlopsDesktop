@@ -96,3 +96,25 @@ html[data-theme="dark"] .conv-header-menu-capture-control .startup-toggle.is-on 
 html[data-theme="dark"] .conv-header-menu-capture-control .startup-toggle.is-on .startup-toggle-thumb {
   background: var(--dt-muted, #262626);
 }
+
+/* 键盘导航高亮：复用菜单既有 hover 浅底并补克制内描边，不引入刺眼蓝框；forced-colors 恢复系统 Highlight */
+.conv-header-menu-dropdown .webpage-header-subtab-dropdown__item:is([data-kb-highlight], :focus-visible),
+.conv-header-menu-submenu .webpage-header-subtab-dropdown__item:is([data-kb-highlight], :focus-visible) {
+  outline: none;
+  background: color-mix(in srgb, var(--color-text, var(--flowdoc-default-text, #37352f)) 8%, transparent);
+  box-shadow: inset 0 0 0 1px rgba(23, 23, 23, 0.14);
+}
+
+html[data-theme="dark"] .conv-header-menu-dropdown .webpage-header-subtab-dropdown__item:is([data-kb-highlight], :focus-visible),
+html[data-theme="dark"] .conv-header-menu-submenu .webpage-header-subtab-dropdown__item:is([data-kb-highlight], :focus-visible) {
+  background: rgba(255, 255, 255, 0.1);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+}
+
+@media (forced-colors: active) {
+  .conv-header-menu-dropdown .webpage-header-subtab-dropdown__item:is([data-kb-highlight], :focus-visible),
+  .conv-header-menu-submenu .webpage-header-subtab-dropdown__item:is([data-kb-highlight], :focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

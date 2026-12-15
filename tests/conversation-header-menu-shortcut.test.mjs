@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { JSDOM } from "jsdom";
+
+import {
+  getNavigableMenuItems,
+  isConversationHeaderMenuChord,
+  shouldToggleConversationHeaderMenuShortcut,
+  shouldYieldBackspaceToTextEditing,
+  stepMenuIndex,
+} from "../src/lib/conversationHeaderMenuShortcut.mjs";
+import {
+  acquireEscClaim,
+  dispatchTopEscClaim,
+  forceClearEscClaims,
+  isEscClaimActive,
+} from "../src/lib/escClaimRegistry.js";
+
+test("isConversationHeaderMenuChord matches Command+Backspace on macOS and Control+Backspace on Win/Linux, rejecting IME, repeat, and extra modifiers", () => {
+  assert.equal(isConversationHeaderMenuChord({ key: "Backspace", code: "Backspace", metaKey: true }, { mac: true }), true);
+  assert.equal(isConversationHeaderMenuChord({ key: "Backspace", code: "Backspace", ctrlKey: true }, { mac: true }), false);
+  assert.equal(isConversationHeaderMenuChord({ key: "Backspace", code: "Backspace", ctrlKey: true }, { mac: false }), true);
+  assert.equal(isConversationHeaderMenuChord({ key: "Backspace", code: "Backspace", metaKey: true }, { mac: false }), false);
+  // Reject repeat, IME, defaultPrevented, extra modifiers
+  assert.equal(isConversationHeaderMenuChord({ key: "Backspace", metaKey: true, repeat: true }, { mac: true }), false);
+  assert.equal(isConversationHeaderMenuChord({ key: "Backspace", metaKey: true, isComposing: true }, { mac: true }), false);
+  assert.equal(isConversationHeaderMenuChord({ key: "Backspace", metaKey: true, keyCode: 229 }, { mac: true }), false);
+  assert.equal(isConversationHeaderMenuChord({ key: "Backspace", metaKey: true, defaultPrevented: true }, { mac: true }), false);
+  assert.equal(isConversationHeaderMenuChord({ key: "Backspace", metaKey: true, shiftKey: true }, { mac: true }), false);
+  assert.equal(isConversationHeaderMenuChord({ key: "Backspace", metaKey: true, altKey: true }, { mac: true }), false);
+});
+
+test("text-deletion conflict guard yields in editors/inputs and non-empty composer, allows empty composer and non-editable chat area", () => {
+  const dom = new JSDOM(`<!doctype html>
+    <div id="chat-body">
+      <button id="msg-btn">Message</button>
+      <input id="search-input" type="search" value="" />
+      <textarea id="other-textarea"></textarea>
+      <div class="cm-editor"><div id="cm-content" contenteditable="true"></div></div>
+      <div class="xterm"><textarea id="xterm-ta"></textarea></div>
+      <div data-slate-editor="true" id="slate-ed" contenteditable="true"></div>
+      <div class="composer-pill">
+        <div id="composer-ed" class="composer-editable" contenteditable="true"></div>
+      </div>
+    </div>`);
+  const doc = dom.window.document;
+
+  // Non-editable elements -> allowed
+  assert.equal(shouldYieldBackspaceToTextEditing(doc.getElementById("msg-btn")), false);
+  assert.equal(shouldYieldBackspaceToTextEditing(doc.body), false);
+
+  // Dedicated editors & standalone inputs -> ALWAYS yield even when empty
+  assert.equal(shouldYieldBackspaceToTextEditing(doc.getElementById("search-input")), true);
+  assert.equal(shouldYieldBackspaceToTextEditing(doc.getElementById("other-textarea")), true);
+  assert.equal(shouldYieldBackspaceToTextEditing(doc.getElementById("cm-content")), true);
+  assert.equal(shouldYieldBackspaceToTextEditing(doc.getElementById("xterm-ta")), true);
+  assert.equal(shouldYieldBackspaceToTextEditing(doc.getElementById("slate-ed")), true);
+
+  // Main composer: empty (or zero-width space only) -> allowed; non-empty -> yields to native line/word delete!
+  const composer = doc.getElementById("composer-ed");
+  assert.equal(shouldYieldBackspaceToTextEditing(composer), false);
+  composer.textContent = "\u200b";
+  assert.equal(shouldYieldBackspaceToTextEditing(composer), false);
+  composer.textContent = "hello";
+  assert.equal(shouldYieldBackspaceToTextEditing(composer), true);
+
+  // Full shortcut guard checks blocking overlays & toggle-close when already open
+  const ev = { key: "Backspace", code: "Backspace", metaKey: true, target: doc.getElementById("msg-btn") };
+  assert.equal(shouldToggleConversationHeaderMenuShortcut(ev, { mac: true, enabled: true, ready: true, isOpen: false, hasBlockingOverlay: true }), false);
+  assert.equal(shouldToggleConversationHeaderMenuShortcut(ev, { mac: true, enabled: true, ready: true, isOpen: false, hasBlockingOverlay: false }), true);
+  // Already open -> toggles closed even while focus is inside menu / overlay claim active
+  assert.equal(shouldToggleConversationHeaderMenuShortcut(ev, { mac: true, enabled: true, ready: true, isOpen: true, hasBlockingOverlay: true }), true);
+});
+
+test("getNavigableMenuItems skips disabled items and excludes nested submenu buttons; stepMenuIndex wraps cleanly", () => {
+  const dom = new JSDOM(`<!doctype html>
+    <div id="menu">
+      <button id="a" role="menuitem">A</button>
+      <button id="b" role="menuitem" disabled>B</button>
+      <div>
+        <button id="more" role="menuitem" aria-haspopup="menu">More</button>
+        <div class="conv-header-menu-submenu">
+          <button id="sub1" role="menuitemcheckbox">Sub 1</button>
+          <button id="sub2" role="menuitemcheckbox">Sub 2</button>
+        </div>
+      </div>
+      <button id="c" role="menuitem">C</button>
+    </div>`);
+  const menu = dom.window.document.getElementById("menu");
+  const top = getNavigableMenuItems(menu, { excludeSelector: ".conv-header-menu-submenu" });
+  assert.deepEqual(top.map((el) => el.id), ["a", "more", "c"]);
+  assert.equal(stepMenuIndex(top, 0, 1), 1);
+  assert.equal(stepMenuIndex(top, 2, 1), 0);
+  assert.equal(stepMenuIndex(top, 0, -1), 2);
+  assert.equal(stepMenuIndex(top, -1, 1), 0);
+  assert.equal(stepMenuIndex(top, -1, -1), 2);
+});
+
+test("escClaimRegistry dispatches Escape in strict LIFO order (Level 2 -> Level 1 -> Sidebar), defers isEscClaimActive release for same tick, and yields to top modal", async () => {
+  const dom = new JSDOM("<!doctype html><div id='host'></div>");
+  const origDoc = globalThis.document;
+  globalThis.document = dom.window.document;
+  forceClearEscClaims();
+  try {
+    const log = [];
+    let releaseL1 = null;
+    let releaseL2 = null;
+    releaseL1 = acquireEscClaim({
+      onEscape: () => {
+        log.push("L1");
+        releaseL1();
+      },
+    });
+    releaseL2 = acquireEscClaim({
+      onEscape: () => {
+        log.push("L2");
+        releaseL2();
+      },
+    });
+
+    const mkEsc = () => ({
+      key: "Escape",
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.stopped = true; },
+      stopImmediatePropagation() { this.stoppedImmediate = true; },
+    });
+
+    // 1st Esc closes Level 2 ONLY; isEscClaimActive stays true (blocks sidebar!)
+    const e1 = mkEsc();
+    assert.equal(dispatchTopEscClaim(e1), true);
+    assert.deepEqual(log, ["L2"]);
+    assert.equal(e1.defaultPrevented, true);
+    assert.equal(e1.stoppedImmediate, true);
+    assert.equal(isEscClaimActive(), true);
+
+    // 2nd Esc (even synchronously before macrotask cleanup!) skips released L2 and closes Level 1 ONLY
+    const e2 = mkEsc();
+    assert.equal(dispatchTopEscClaim(e2), true);
+    assert.deepEqual(log, ["L2", "L1"]);
+    assert.equal(e2.defaultPrevented, true);
+    // Same tick: isEscClaimActive is STILL true so ChatTab sidebar Esc gate blocks opening on this same Esc!
+    assert.equal(isEscClaimActive(), true);
+
+    // Next macrotask: both claims cleanly deleted -> 3rd Esc passes through to sidebar!
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(isEscClaimActive(), false);
+    const e3 = mkEsc();
+    assert.equal(dispatchTopEscClaim(e3), false);
+    assert.equal(e3.defaultPrevented, false);
+
+    // Topmost claim without onEscape (e.g. a modal opened over menu) prevents lower menu from stealing Esc
+    const releaseLower = acquireEscClaim({ onEscape: () => log.push("LOWER_SHOULD_NOT_FIRE") });
+    const releaseModal = acquireEscClaim();
+    const e4 = mkEsc();
+    assert.equal(dispatchTopEscClaim(e4), false);
+    assert.deepEqual(log, ["L2", "L1"]);
+    releaseModal();
+    releaseLower();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(isEscClaimActive(), false);
+  } finally {
+    forceClearEscClaims();
+    globalThis.document = origDoc;
+  }
+});

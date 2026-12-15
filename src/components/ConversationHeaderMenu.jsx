@@ -1,10 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Bug, GitBranch, Info, Lock, RefreshCw } from "lucide-react";
-import { useEscClaim } from "../lib/escClaimRegistry.js";
+import { hasVisibleAriaModal, isEscClaimActive, useEscClaim } from "../lib/escClaimRegistry.js";
+import { isMac } from "../shortcuts/core.mjs";
+import {
+  getNavigableMenuItems,
+  isRestorableMenuFocusTarget,
+  shouldToggleConversationHeaderMenuShortcut,
+  stepMenuIndex,
+} from "../lib/conversationHeaderMenuShortcut.mjs";
 import ConversationMoreMenu from "./ConversationMoreMenu.jsx";
 import "./ConversationHeaderMenu.css";
 
 const ITEM_ICON_PX = 14;
+const SUBMENU_SELECTOR = ".conv-header-menu-submenu";
+
+function syncTopMenuHighlight(menuEl, target) {
+  if (!menuEl) return;
+  for (const el of menuEl.querySelectorAll("[data-kb-highlight]")) {
+    if (el.closest(SUBMENU_SELECTOR)) continue;
+    if (el !== target) el.removeAttribute("data-kb-highlight");
+  }
+  if (target) target.setAttribute("data-kb-highlight", "");
+}
 
 /**
  * 对话 header 的 ⋯ 菜单：当前对话的操作（区别于 page 级 nav）。
@@ -14,15 +31,13 @@ const ITEM_ICON_PX = 14;
  *  - 刷新对话（仅传入 onRefresh 时）→ 调 onRefresh（强制重挂载面板，从服务端重新 boot，用于卡死自救）
  *  - 在新对话续聊（仅传入 onContinue 时）→ 调 onContinue
  *  - 复制诊断资料发给开发者（always）→ 调 onOpenDiag
+ *  - 更多…（二级菜单）→ Tab / ArrowRight / Enter 进入，Esc / ArrowLeft / Shift+Tab 退回
  *  - 升级为端到端加密（仅明文对话且本机有 K_user）→ 调 onUpgrade
  *
- * @param {object} props
- * @param {object} props.conversation
- * @param {boolean} props.hasKUser — 本机是否有 K_user（决定 "升级加密" 是否可点）
- * @param {() => void} props.onOpenInfo
- * @param {() => void} props.onOpenDiag
- * @param {() => void} [props.onUpgrade]
- * @param {() => void} [props.onContinue]
+ * 键盘入口：
+ *  - macOS Command+Backspace / Windows & Linux Control+Backspace（非编辑删除场景或主 composer 为空时）
+ *    打开并高亮聚焦第一项；已开时再次触发关闭并恢复原焦点。
+ *  - 复用全局 `escClaimRegistry` LIFO 栈：二级菜单 Esc 优先于一级菜单，一级菜单优先于侧边栏。
  */
 export default function ConversationHeaderMenu({
   conversation,
@@ -34,14 +49,105 @@ export default function ConversationHeaderMenu({
   onUpgrade,
   onContinue,
   onRefresh,
+  shortcutEnabled = false,
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
+  const prevFocusRef = useRef(null);
+  const focusFirstOnOpenRef = useRef(false);
+  const openRef = useRef(open);
+  openRef.current = open;
 
-  const close = useCallback(() => setOpen(false), []);
+  const ready = Boolean(conversation);
+  const readyRef = useRef(ready);
+  readyRef.current = ready;
 
-  useEscClaim(open);
+  const restoreFocus = useCallback(() => {
+    const prev = prevFocusRef.current;
+    prevFocusRef.current = null;
+    if (isRestorableMenuFocusTarget(prev, menuRef.current)) {
+      prev.focus({ preventScroll: true });
+      return;
+    }
+    if (triggerRef.current && triggerRef.current.isConnected && !triggerRef.current.disabled) {
+      triggerRef.current.focus({ preventScroll: true });
+    }
+  }, []);
+
+  const close = useCallback(() => {
+    focusFirstOnOpenRef.current = false;
+    prevFocusRef.current = null;
+    setOpen(false);
+  }, []);
+
+  const closeWithFocusRestore = useCallback(() => {
+    focusFirstOnOpenRef.current = false;
+    setOpen(false);
+    restoreFocus();
+  }, [restoreFocus]);
+
+  const openMenu = useCallback(({ focusFirst = false } = {}) => {
+    if (!readyRef.current) return;
+    if (!openRef.current) {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      if (active && !menuRef.current?.contains(active)) {
+        prevFocusRef.current = active;
+      }
+    }
+    focusFirstOnOpenRef.current = Boolean(focusFirst);
+    setOpen(true);
+  }, []);
+
+  // 复用全局 escClaimRegistry LIFO 栈：一级菜单入栈，二级菜单在其后入栈自动拥有更高 Esc 优先级。
+  useEscClaim(open, closeWithFocusRestore);
+
+  // 对话不可用时自动收起菜单并清理状态（保留同菜单内切换 conversation.id 的兼容语义）
+  useEffect(() => {
+    if (ready) return;
+    setOpen(false);
+    focusFirstOnOpenRef.current = false;
+    prevFocusRef.current = null;
+  }, [ready]);
+
+  // Command+Backspace (macOS) / Control+Backspace (Win/Linux) 快捷开关菜单
+  useEffect(() => {
+    if (!shortcutEnabled) return undefined;
+    const onShortcutKeyDown = (e) => {
+      const blocking =
+        hasVisibleAriaModal() ||
+        isEscClaimActive() ||
+        Boolean(typeof document !== "undefined" && document.querySelector("dialog:modal"));
+      const triggerEl = triggerRef.current;
+      const triggerVisible =
+        Boolean(triggerEl && triggerEl.isConnected && !triggerEl.disabled) &&
+        !triggerEl.closest?.('[inert], [aria-hidden="true"]') &&
+        (typeof triggerEl.getClientRects !== "function" || triggerEl.getClientRects().length > 0);
+      if (!triggerVisible && !openRef.current) return;
+      if (
+        !shouldToggleConversationHeaderMenuShortcut(e, {
+          mac: isMac(),
+          enabled: shortcutEnabled,
+          ready: readyRef.current,
+          isOpen: openRef.current,
+          hasBlockingOverlay: blocking,
+          activeElement: typeof document !== "undefined" ? document.activeElement : null,
+        })
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (openRef.current) {
+        closeWithFocusRestore();
+      } else {
+        openMenu({ focusFirst: true });
+      }
+    };
+    window.addEventListener("keydown", onShortcutKeyDown, true);
+    return () => window.removeEventListener("keydown", onShortcutKeyDown, true);
+  }, [shortcutEnabled, openMenu, closeWithFocusRestore]);
+
   useEffect(() => {
     if (!open) return undefined;
     function onDown(e) {
@@ -49,20 +155,77 @@ export default function ConversationHeaderMenu({
       if (menuRef.current?.contains(t) || triggerRef.current?.contains(t)) return;
       close();
     }
-    function onKey(e) {
-      if (e.key === "Escape") close();
-    }
     document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
     };
   }, [open, close]);
 
+  // 键盘打开菜单时初始高亮并聚焦第一个可用菜单项
+  useLayoutEffect(() => {
+    if (!open || !focusFirstOnOpenRef.current || !menuRef.current) return;
+    focusFirstOnOpenRef.current = false;
+    const items = getNavigableMenuItems(menuRef.current, { excludeSelector: SUBMENU_SELECTOR });
+    if (items[0]) {
+      syncTopMenuHighlight(menuRef.current, items[0]);
+      items[0].focus({ preventScroll: true });
+    }
+  }, [open]);
+
+  const focusTopItem = useCallback((el) => {
+    if (!el || !menuRef.current) return;
+    syncTopMenuHighlight(menuRef.current, el);
+    el.focus({ preventScroll: true });
+  }, []);
+
+  const handleMenuKeyDown = useCallback(
+    (e) => {
+      if (!menuRef.current) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.target?.closest?.(SUBMENU_SELECTOR)) return;
+
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        const items = getNavigableMenuItems(menuRef.current, { excludeSelector: SUBMENU_SELECTOR });
+        if (!items.length) return;
+        const curIdx = items.indexOf(document.activeElement);
+        const nextIdx = stepMenuIndex(items, curIdx, e.key === "ArrowDown" ? 1 : -1);
+        if (items[nextIdx]) focusTopItem(items[nextIdx]);
+        return;
+      }
+
+      if (e.key === "Home" || e.key === "End") {
+        e.preventDefault();
+        e.stopPropagation();
+        const items = getNavigableMenuItems(menuRef.current, { excludeSelector: SUBMENU_SELECTOR });
+        const target = e.key === "Home" ? items[0] : items[items.length - 1];
+        if (target) focusTopItem(target);
+        return;
+      }
+
+      if (e.key === "Enter" || e.key === " ") {
+        const items = getNavigableMenuItems(menuRef.current, { excludeSelector: SUBMENU_SELECTOR });
+        const target = items.includes(document.activeElement) ? document.activeElement : null;
+        if (target && target.getAttribute("aria-haspopup") !== "menu") {
+          e.preventDefault();
+          e.stopPropagation();
+          target.click();
+        }
+        return;
+      }
+
+      if (e.key === "Tab") {
+        // 非二级菜单入口项拦截 Tab，防止焦点逃逸到背景页；有二级菜单的项由其自身 Tab 处理器进入二级。
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+    [focusTopItem],
+  );
+
   const isEncrypted = Boolean(conversation?.encrypted);
   const canShowUpgrade = Boolean(conversation && !isEncrypted && hasKUser && onUpgrade);
-  const ready = Boolean(conversation);
 
   const handleItem = (fn) => () => {
     close();
@@ -79,7 +242,10 @@ export default function ConversationHeaderMenu({
         ref={triggerRef}
         type="button"
         className={`conv-header-menu-trigger${open ? " is-open" : ""}`}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          if (open) close();
+          else openMenu({ focusFirst: false });
+        }}
         disabled={!ready}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -93,7 +259,19 @@ export default function ConversationHeaderMenu({
         </svg>
       </button>
       {open ? (
-        <div ref={menuRef} className="webpage-header-subtab-dropdown cowriter-doc-tab-context-menu conv-header-menu-dropdown" role="menu">
+        <div
+          ref={menuRef}
+          className="webpage-header-subtab-dropdown cowriter-doc-tab-context-menu conv-header-menu-dropdown"
+          role="menu"
+          onKeyDown={handleMenuKeyDown}
+          onMouseOver={(e) => {
+            if (e.target?.closest?.(SUBMENU_SELECTOR)) return;
+            const item = e.target?.closest?.('button[role="menuitem"], button[role="menuitemcheckbox"]');
+            if (item && menuRef.current?.contains(item) && !item.disabled) {
+              syncTopMenuHighlight(menuRef.current, item);
+            }
+          }}
+        >
           <button
             type="button"
             role="menuitem"
@@ -134,7 +312,12 @@ export default function ConversationHeaderMenu({
             <Bug size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
             <span>复制诊断资料发给开发者</span>
           </button>
-          <ConversationMoreMenu conversation={conversation} showAgentLoopDebug={showAgentLoopDebug} onToggleAgentLoopDebug={onToggleAgentLoopDebug} />
+          <ConversationMoreMenu
+            conversation={conversation}
+            showAgentLoopDebug={showAgentLoopDebug}
+            onToggleAgentLoopDebug={onToggleAgentLoopDebug}
+            onSubmenuCloseToTrigger={(triggerEl) => syncTopMenuHighlight(menuRef.current, triggerEl)}
+          />
           {canShowUpgrade ? (
             <button
               type="button"

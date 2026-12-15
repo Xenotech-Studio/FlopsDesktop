@@ -1,0 +1,354 @@
+#!/usr/bin/env node
+/**
+ * Real webpack-bundled Electron regression test for the top-right conversation
+ * three-dot menu (`ConversationHeaderMenu` + `ConversationMoreMenu`):
+ *   1. macOS Command+Backspace (Windows/Linux Control+Backspace) opens the menu,
+ *      initially highlights & focuses the 1st enabled item ("对话信息").
+ *   2. ArrowDown/ArrowUp navigates all Level 1 items without trapping on "更多…".
+ *   3. Tab (and ArrowRight) on "更多…" opens Level 2 submenu & highlights/focuses 1st item;
+ *      ArrowDown/ArrowUp navigates Level 2; Enter activates toggle.
+ *   4. Global escClaimRegistry LIFO stack:
+ *      - Esc #1 closes ONLY Level 2 submenu & returns focus/highlight to "更多…" (Level 1 stays open, sidebar stays closed).
+ *      - Esc #2 closes Level 1 & restores previous focus (sidebar STILL stays closed).
+ *      - Esc #3 opens Esc sidebar!
+ *   5. Text-deletion conflict protection:
+ *      - Non-empty composer: Cmd/Ctrl+Backspace deletes text and does NOT open menu.
+ *      - CodeMirror editor / standalone <input>: Cmd/Ctrl+Backspace does NOT open menu.
+ *      - Blocking aria-modal dialog: Cmd/Ctrl+Backspace does NOT open menu.
+ *      - Empty composer: Cmd/Ctrl+Backspace opens menu & Esc restores focus to composer.
+ *   6. Mouse click + hover submenu open/close remains intact.
+ *
+ * Run: node scripts/test-conversation-header-menu-electron.cjs
+ */
+
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+
+const root = path.resolve(__dirname, "..");
+
+if (!process.versions.electron) {
+  const webpack = require("webpack");
+  const baseConfig = require(path.join(root, "config/webpack.config.js"));
+  const electronBin = require("electron");
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-header-menu-kb-"));
+  const probeUserData = path.join(os.tmpdir(), `flops-probe-header-menu-${crypto.randomUUID()}`);
+  const entryPath = path.join(workDir, "entry.jsx");
+  const bundleDir = path.join(workDir, "dist");
+  const htmlPath = path.join(workDir, "index.html");
+
+  fs.writeFileSync(
+    entryPath,
+    `
+import React, { useEffect, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import ${JSON.stringify(path.join(root, "src/app.css"))};
+import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
+import ${JSON.stringify(path.join(root, "src/cowriter-desktop.css"))};
+import ConversationHeaderMenu from ${JSON.stringify(path.join(root, "src/components/ConversationHeaderMenu.jsx"))};
+import { createSidebarShortcutController, isMac } from ${JSON.stringify(path.join(root, "src/shortcuts/core.mjs"))};
+import { hasVisibleAriaModal, isEscClaimActive } from ${JSON.stringify(path.join(root, "src/lib/escClaimRegistry.js"))};
+
+window.__EVENTS__ = [];
+window.flopsCore = {
+  apiFetch: async () => ({ ok: true, status: 200, json: async () => ({ enabled: false }) }),
+};
+
+function Harness() {
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [debug, setDebug] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const sidebarRef = React.useRef(false);
+  sidebarRef.current = sidebarOpen;
+
+  window.__GET_STATE__ = () => {
+    const active = document.activeElement;
+    return {
+      menuOpen: !!document.querySelector('.conv-header-menu-dropdown'),
+      submenuOpen: !!document.querySelector('.conv-header-menu-submenu'),
+      sidebarOpen: sidebarRef.current,
+      debug,
+      activeText: active?.textContent?.trim() || '',
+      activeId: active?.id || '',
+      activeClass: active?.className || '',
+      topHighlighted: document.querySelector('.conv-header-menu-dropdown > [data-kb-highlight], .conv-header-menu-dropdown > div > .conv-header-menu-more[data-kb-highlight]')?.textContent?.trim() || null,
+      subHighlighted: document.querySelector('.conv-header-menu-submenu [data-kb-highlight]')?.textContent?.trim() || null,
+      events: [...window.__EVENTS__],
+    };
+  };
+  window.__SET_MODAL__ = (v) => setModalOpen(Boolean(v));
+
+  useEffect(() => {
+    const controller = createSidebarShortcutController({
+      mac: isMac(),
+      isOpen: () => sidebarRef.current,
+      isBlocked: () => isEscClaimActive() || hasVisibleAriaModal(),
+      onOpen: () => setSidebarOpen(true),
+      onClose: () => setSidebarOpen(false),
+    });
+    window.addEventListener('keydown', controller.onCaptureKeyDown, true);
+    window.addEventListener('keyup', controller.onCaptureKeyUp, true);
+    window.addEventListener('keydown', controller.onBubbleKeyDown, false);
+    window.addEventListener('keyup', controller.onBubbleKeyUp, false);
+    return () => {
+      window.removeEventListener('keydown', controller.onCaptureKeyDown, true);
+      window.removeEventListener('keyup', controller.onCaptureKeyUp, true);
+      window.removeEventListener('keydown', controller.onBubbleKeyDown, false);
+      window.removeEventListener('keyup', controller.onBubbleKeyUp, false);
+    };
+  }, []);
+
+  return (
+    <div style={{ padding: 20 }}>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 20 }}>
+        <ConversationHeaderMenu
+          conversation={{ id: 'conv-1', title: 'Test Conv', encrypted: false }}
+          hasKUser={true}
+          showAgentLoopDebug={debug}
+          onToggleAgentLoopDebug={() => {
+            setDebug((v) => !v);
+            window.__EVENTS__.push('toggle-debug');
+          }}
+          onOpenInfo={() => window.__EVENTS__.push('open-info')}
+          onRefresh={() => window.__EVENTS__.push('refresh')}
+          onContinue={() => window.__EVENTS__.push('continue')}
+          onOpenDiag={() => window.__EVENTS__.push('open-diag')}
+          onUpgrade={() => window.__EVENTS__.push('upgrade')}
+          shortcutEnabled={true}
+        />
+      </div>
+      <div className="composer-pill">
+        <div id="composer-editable" className="composer-editable" contentEditable suppressContentEditableWarning />
+      </div>
+      <input id="standalone-input" type="text" defaultValue="" />
+      <div className="cm-editor"><div id="cm-content" contentEditable suppressContentEditableWarning /></div>
+      {modalOpen ? <div role="dialog" aria-modal="true" style={{ width: 200, height: 100 }}><input id="modal-input" /></div> : null}
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<Harness />);
+`,
+  );
+  fs.writeFileSync(
+    htmlPath,
+    `<!doctype html><html><head><meta charset="utf-8" /></head><body style="margin:0"><div id="root"></div><script src="dist/bundle.js"></script></body></html>`,
+  );
+
+  const compiler = webpack({
+    ...baseConfig,
+    mode: "development",
+    devtool: false,
+    entry: entryPath,
+    output: { path: bundleDir, filename: "bundle.js" },
+  });
+
+  compiler.run((err, stats) => {
+    try {
+      if (err) throw err;
+      if (stats.hasErrors()) throw new Error(stats.toString("errors-only"));
+      fs.mkdirSync(probeUserData, { recursive: true });
+      const res = spawnSync(
+        electronBin,
+        [`--user-data-dir=${probeUserData}`, __filename],
+        {
+          cwd: root,
+          stdio: "inherit",
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: "", FLOPS_HEADER_MENU_HTML: htmlPath },
+        },
+      );
+      process.exit(res.status ?? 1);
+    } catch (e) {
+      console.error(e);
+      process.exit(1);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      fs.rmSync(probeUserData, { recursive: true, force: true });
+    }
+  });
+  return;
+}
+
+const { app, BrowserWindow } = require("electron");
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+app.whenReady().then(async () => {
+  const mac = process.platform === "darwin";
+  const mod = mac ? "meta" : "control";
+  let win;
+  const errors = [];
+  try {
+    win = new BrowserWindow({
+      width: 860,
+      height: 540,
+      show: false,
+      x: -4000,
+      y: -4000,
+      webPreferences: { contextIsolation: false, nodeIntegration: false },
+    });
+    win.webContents.on("console-message", (_e, level, msg) => {
+      if (level >= 3) errors.push(msg);
+    });
+    await win.loadFile(process.env.FLOPS_HEADER_MENU_HTML);
+    await wait(200);
+    win.webContents.focus();
+    await wait(50);
+
+    const js = (code) => win.webContents.executeJavaScript(code, true);
+    const getState = () => js(`window.__GET_STATE__()`);
+    const tapKey = async (keyCode, modifiers = []) => {
+      win.webContents.sendInputEvent({ type: "keyDown", keyCode, modifiers });
+      win.webContents.sendInputEvent({ type: "keyUp", keyCode, modifiers });
+      await wait(45);
+    };
+
+    // 1) Empty composer -> Command/Control+Backspace opens menu & highlights/focuses 1st item ("对话信息")
+    await js(`document.getElementById('composer-editable').focus()`);
+    await tapKey("Backspace", [mod]);
+    let st = await getState();
+    assert.equal(st.menuOpen, true, "Mod+Backspace from empty composer must open ⋯ menu");
+    assert.equal(st.activeText, "对话信息", "1st enabled item must be focused on open");
+    assert.equal(st.topHighlighted, "对话信息", "1st enabled item must be highlighted on open");
+
+    // 2) ArrowDown walks through ALL Level 1 items, including walking past "更多…" without auto-opening submenu!
+    await tapKey("Down");
+    assert.equal((await getState()).activeText, "刷新对话");
+    await tapKey("Down");
+    assert.equal((await getState()).activeText, "在新对话续聊");
+    await tapKey("Down");
+    assert.equal((await getState()).activeText, "复制诊断资料发给开发者");
+    await tapKey("Down");
+    st = await getState();
+    assert.equal(st.activeText, "更多…");
+    assert.equal(st.submenuOpen, false, "ArrowDown onto 更多… must NOT prematurely open submenu");
+    await tapKey("Down");
+    assert.equal((await getState()).activeText, "升级为端到端加密", "ArrowDown past 更多… must move cleanly to next item");
+    await tapKey("Up");
+    assert.equal((await getState()).activeText, "更多…", "ArrowUp returns to 更多…");
+
+    // 3) Tab on "更多…" enters Level 2 submenu, ArrowDown/Up navigates Level 2, Enter toggles debug item!
+    await tapKey("Tab");
+    await wait(50);
+    st = await getState();
+    assert.equal(st.submenuOpen, true, "Tab on 更多… must open Level 2 submenu");
+    assert.equal(st.activeText, "显示代理循环调试", "entering Level 2 must focus 1st submenu item");
+    assert.equal(st.subHighlighted, "显示代理循环调试");
+
+    await tapKey("Down");
+    assert.match((await getState()).activeText, /请求原文记录/, "ArrowDown inside Level 2 moves to next submenu item");
+    await tapKey("Up");
+    assert.equal((await getState()).activeText, "显示代理循环调试", "ArrowUp inside Level 2 returns to 1st item");
+    await tapKey("Return");
+    st = await getState();
+    assert.equal(st.debug, true, "Enter on Level 2 item must activate toggle");
+    assert.ok(st.events.includes("toggle-debug"));
+
+    // 4) Global escClaimRegistry LIFO stack:
+    //    Esc #1 -> closes ONLY Level 2 submenu, focuses "更多…", Level 1 stays open, sidebar stays closed!
+    await tapKey("Escape");
+    st = await getState();
+    assert.equal(st.submenuOpen, false, "Esc #1 must close Level 2 submenu");
+    assert.equal(st.menuOpen, true, "Esc #1 must leave Level 1 menu open");
+    assert.equal(st.activeText, "更多…", "Esc #1 must restore focus to 更多…");
+    assert.equal(st.sidebarOpen, false, "Esc #1 must NOT open sidebar");
+
+    //    Esc #2 -> closes Level 1 menu, restores focus to composer, sidebar STILL stays closed!
+    await tapKey("Escape");
+    st = await getState();
+    assert.equal(st.menuOpen, false, "Esc #2 must close Level 1 menu");
+    assert.equal(st.activeId, "composer-editable", "Esc #2 must restore focus back to composer");
+    assert.equal(st.sidebarOpen, false, "Esc #2 closing Level 1 must NOT open sidebar");
+
+    //    Esc #3 -> claims released -> sidebar NOW opens cleanly!
+    await tapKey("Escape");
+    assert.equal((await getState()).sidebarOpen, true, "Esc #3 after claims released must open sidebar");
+    await tapKey("Escape");
+    assert.equal((await getState()).sidebarOpen, false, "Esc #4 closes sidebar");
+
+    // 5) Activate Level 1 item via Enter ("刷新对话")
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, true);
+    await tapKey("Down");
+    assert.equal((await getState()).activeText, "刷新对话");
+    await tapKey("Return");
+    st = await getState();
+    assert.equal(st.menuOpen, false, "Enter activating Level 1 item closes menu");
+    assert.ok(st.events.includes("refresh"), "Enter must invoke item action");
+
+    // 6) Toggle close via Command/Control+Backspace while open restores focus
+    await js(`document.getElementById('composer-editable').focus()`);
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, true);
+    await tapKey("Backspace", [mod]);
+    st = await getState();
+    assert.equal(st.menuOpen, false, "second Mod+Backspace closes open menu");
+    assert.equal(st.activeId, "composer-editable", "closing via Mod+Backspace restores focus");
+
+    // 7) Text-deletion conflict protection: non-empty composer, CodeMirror, standalone input, and modal MUST NOT open menu!
+    await js(`(() => {
+      window.__COMPOSER_MOD_BS__ = [];
+      const ed = document.getElementById('composer-editable');
+      ed.addEventListener('keydown', (e) => {
+        if (e.key === 'Backspace') window.__COMPOSER_MOD_BS__.push({ prevented: e.defaultPrevented });
+      });
+      ed.textContent = 'hello world';
+      ed.focus();
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(ed);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    })()`);
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, false, "Mod+Backspace in non-empty composer must yield to native text delete");
+    assert.deepEqual(
+      await js(`window.__COMPOSER_MOD_BS__`),
+      [{ prevented: false }],
+      "Mod+Backspace in non-empty composer must reach composer untouched (defaultPrevented === false)",
+    );
+
+    await js(`document.getElementById('cm-content').focus()`);
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, false, "Mod+Backspace inside CodeMirror must NOT open menu");
+
+    await js(`document.getElementById('standalone-input').focus()`);
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, false, "Mod+Backspace inside standalone input must NOT open menu");
+
+    await js(`document.getElementById('composer-editable').textContent = ''; window.__SET_MODAL__(true);`);
+    await wait(40);
+    await js(`document.getElementById('composer-editable').focus()`);
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, false, "Mod+Backspace must NOT bypass visible aria-modal");
+    await js(`window.__SET_MODAL__(false);`);
+    await wait(40);
+
+    // 8) Mouse hover on "更多…" still opens & closes submenu cleanly
+    await js(`document.querySelector('.conv-header-menu-trigger').click()`);
+    await wait(50);
+    assert.equal((await getState()).menuOpen, true);
+    const moreCenter = await js(`(() => {
+      const r = document.querySelector('.conv-header-menu-more').getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    win.webContents.sendInputEvent({ type: "mouseMove", x: moreCenter.x, y: moreCenter.y });
+    await wait(80);
+    assert.equal((await getState()).submenuOpen, true, "mouse hover on 更多… must still open submenu");
+    win.webContents.sendInputEvent({ type: "mouseMove", x: 10, y: 10 });
+    await wait(240);
+    assert.equal((await getState()).submenuOpen, false, "mouse leave must still close submenu");
+
+    assert.equal(errors.length, 0, `unexpected console errors: ${errors.join(" | ")}`);
+    console.log("PASS: real Electron ConversationHeaderMenu (Mod+Backspace, text-delete safety, Level 1/2 Arrow/Tab/Enter, escClaimRegistry LIFO stack, focus restore, mouse hover)");
+    app.exit(0);
+  } catch (err) {
+    console.error("FAIL:", err);
+    app.exit(1);
+  } finally {
+    if (win && !win.isDestroyed()) win.destroy();
+  }
+});
