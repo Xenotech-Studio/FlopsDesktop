@@ -4357,8 +4357,21 @@ class RuntimeService:
         except RuntimeErrorResponse as exc:
             if exc.status_code == 409:
                 return {"options": [], "busy": True}
+            import logging as _logging
+            _raw_code = str(getattr(exc, "code", "") or "")
+            _safe_code = _raw_code if re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", _raw_code) else "none"
+            _logging.getLogger(__name__).warning(
+                "[draft-continuation] upstream_error status=%s code=%s",
+                exc.status_code,
+                _safe_code,
+            )
             return {"options": []}
-        except Exception:
+        except Exception as exc:
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "[draft-continuation] unexpected_error type=%s",
+                type(exc).__name__,
+            )
             return {"options": []}
 
     def wait_notification_wake_wires(self, payload: Dict[str, Any]) -> Dict[str, Any]:

@@ -7269,7 +7269,15 @@ function ChatConversationPanel({
       draftContinuationRef.current = nextState;
       setDraftContinuation(nextState);
       return nextState.status === "ready";
-    } catch {
+    } catch (err) {
+      const status = Number.isFinite(Number(err?.status)) ? Number(err.status) : null;
+      const code = typeof err?.code === "string" && /^[a-z0-9_.:-]{1,64}$/i.test(err.code) ? err.code : "";
+      const name = typeof err?.name === "string" && /^[a-z0-9_.-]{1,64}$/i.test(err.name) ? err.name : "Error";
+      console.warn("[draft-continuation] request_failed", {
+        name,
+        ...(status !== null ? { status } : {}),
+        ...(code ? { code } : {}),
+      });
       if (draftContinuationSeqRef.current === seq) {
         draftContinuationRef.current = IDLE_DRAFT_CONTINUATION;
         setDraftContinuation(IDLE_DRAFT_CONTINUATION);

@@ -134,3 +134,38 @@ def test_reply_continuation_ordinary_and_e2ee_and_protected(monkeypatch):
     svc_busy = _make_service(session, ord_meta)
     monkeypatch.setattr("python_core.shared.http.request_json", Mock(side_effect=RuntimeErrorResponse(409, "Conflict")))
     assert svc_busy.reply_continuation({"conversationId": "c-ord", "draftText": "帮我"}) == {"options": [], "busy": True}
+
+    # 6. Non-409 HTTP error & unexpected exception emit sanitized warning (status/type only, ZERO plaintext!)
+    import logging
+    records = []
+
+    class _CapHandler(logging.Handler):
+        def emit(self, record):
+            records.append(self.format(record))
+
+    rs_logger = logging.getLogger("python_core.shared.service.runtime_service")
+    handler = _CapHandler()
+    rs_logger.addHandler(handler)
+    try:
+        svc_err = _make_service(session, ord_meta)
+        monkeypatch.setattr(
+            "python_core.shared.http.request_json",
+            Mock(side_effect=RuntimeErrorResponse(404, "Not Found: SECRET_SERVER_BODY_XYZ")),
+        )
+        assert svc_err.reply_continuation({"conversationId": "c-ord", "draftText": "SECRET_DRAFT_404"}) == {"options": []}
+
+        monkeypatch.setattr(
+            "python_core.shared.http.request_json",
+            Mock(side_effect=ValueError("SECRET_UNEXPECTED_TRACE_ABC")),
+        )
+        assert svc_err.reply_continuation({"conversationId": "c-ord", "draftText": "SECRET_DRAFT_VAL"}) == {"options": []}
+    finally:
+        rs_logger.removeHandler(handler)
+
+    joined = "\n".join(records)
+    assert "status=404" in joined
+    assert "type=ValueError" in joined
+    assert "SECRET_SERVER_BODY_XYZ" not in joined
+    assert "SECRET_UNEXPECTED_TRACE_ABC" not in joined
+    assert "SECRET_DRAFT_404" not in joined
+    assert "SECRET_DRAFT_VAL" not in joined
