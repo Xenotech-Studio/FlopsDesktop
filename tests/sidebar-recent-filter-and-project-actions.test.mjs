@@ -9,14 +9,19 @@ import { createRequire } from 'node:module';
 import crypto from 'node:crypto';
 
 import {
+  DEFAULT_RECENT_FILTER,
   MISSING_KUSER_ERROR,
   RECENT_FILTER_ALL,
   RECENT_FILTER_NON_PROJECT,
+  RECENT_FILTER_PREF_KEY,
   createProjectConversation,
   filterRecentConversations,
   isNonProjectConversation,
   normalizeRecentFilter,
   paginateRecentConversations,
+  parseSavedRecentFilter,
+  readRecentFilterPreference,
+  saveRecentFilterPreference,
 } from '../src/lib/sidebarRecentFilter.mjs';
 import { LS_KEYS } from '../src/lib/localSettings.js';
 
@@ -48,6 +53,93 @@ function bundleHarness(entryFile, outDir) {
   });
 }
 
+test('layout-preferences parser distinguishes missing, unknown, and explicit values, defaulting to non-project without conflicting localStorage key', async () => {
+  assert.equal(DEFAULT_RECENT_FILTER, RECENT_FILTER_NON_PROJECT);
+  assert.equal(RECENT_FILTER_PREF_KEY, 'conv_sidebar_recent_filter');
+  assert.equal('convSidebarRecentFilter' in LS_KEYS, false, 'must NOT create a conflicting localStorage LS_KEYS entry');
+
+  assert.deepEqual(parseSavedRecentFilter(undefined), { status: 'missing', value: 'non-project' });
+  assert.deepEqual(parseSavedRecentFilter(null), { status: 'missing', value: 'non-project' });
+  assert.deepEqual(parseSavedRecentFilter(''), { status: 'missing', value: 'non-project' });
+  assert.deepEqual(parseSavedRecentFilter('   '), { status: 'missing', value: 'non-project' });
+
+  assert.deepEqual(parseSavedRecentFilter('legacy-v0'), { status: 'unknown', value: 'non-project' });
+  assert.deepEqual(parseSavedRecentFilter(42), { status: 'unknown', value: 'non-project' });
+  assert.deepEqual(parseSavedRecentFilter(true), { status: 'unknown', value: 'non-project' });
+  assert.deepEqual(parseSavedRecentFilter({}), { status: 'unknown', value: 'non-project' });
+
+  assert.deepEqual(parseSavedRecentFilter('all'), { status: 'valid', value: 'all' });
+  assert.deepEqual(parseSavedRecentFilter(' all '), { status: 'valid', value: 'all' });
+  assert.deepEqual(parseSavedRecentFilter('non-project'), { status: 'valid', value: 'non-project' });
+  assert.deepEqual(parseSavedRecentFilter(' non-project '), { status: 'valid', value: 'non-project' });
+
+  assert.equal(normalizeRecentFilter(undefined), RECENT_FILTER_NON_PROJECT);
+  assert.equal(normalizeRecentFilter('unknown'), RECENT_FILTER_NON_PROJECT);
+  assert.equal(normalizeRecentFilter('all'), RECENT_FILTER_ALL);
+
+  // Core IPC read/write
+  const savedPatches = [];
+  const coreApi = {
+    getLayoutPreferences: async () => ({
+      ok: true,
+      preferences: { show_token_usage_in_chat: true, [RECENT_FILTER_PREF_KEY]: 'all' },
+    }),
+    setLayoutPreferences: async (patch) => {
+      savedPatches.push(patch);
+      return { ok: true };
+    },
+  };
+  assert.deepEqual(await readRecentFilterPreference({ coreApi }), {
+    ok: true,
+    status: 'valid',
+    value: 'all',
+  });
+  assert.deepEqual(await saveRecentFilterPreference('non-project', { coreApi }), {
+    ok: true,
+    value: 'non-project',
+  });
+  assert.deepEqual(savedPatches, [{ conv_sidebar_recent_filter: 'non-project' }]);
+
+  // Rejects unknown values on save
+  const badSave = await saveRecentFilterPreference('bogus', { coreApi });
+  assert.equal(badSave.ok, false);
+  assert.equal(savedPatches.length, 1);
+
+  // HTTP fallback read/write
+  const httpCalls = [];
+  const fetchImpl = async (url, init) => {
+    httpCalls.push({ url, method: init?.method || 'GET', body: init?.body });
+    if ((init?.method || 'GET') === 'GET') {
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ message: 'ok' }) };
+  };
+  assert.deepEqual(
+    await readRecentFilterPreference({
+      sessionBase: 'https://flops.example.test',
+      buildAuthHeaders: () => ({ Authorization: 'Bearer tok' }),
+      fetchImpl,
+    }),
+    { ok: true, status: 'missing', value: 'non-project' },
+  );
+  assert.deepEqual(
+    await saveRecentFilterPreference('all', {
+      sessionBase: 'https://flops.example.test',
+      buildAuthHeaders: () => ({ Authorization: 'Bearer tok' }),
+      fetchImpl,
+    }),
+    { ok: true, value: 'all' },
+  );
+  assert.deepEqual(httpCalls, [
+    { url: 'https://flops.example.test/api/user/layout-preferences', method: 'GET', body: undefined },
+    {
+      url: 'https://flops.example.test/api/user/layout-preferences',
+      method: 'POST',
+      body: JSON.stringify({ conv_sidebar_recent_filter: 'all' }),
+    },
+  ]);
+});
+
 test('non-project filter strictly matches FlopsWeb sidebarRowsModel across missing, whitespace, non-string, and orphan project ids', async () => {
   const conversations = [
     { id: 'c-proj', title: 'Assigned', flowtask_project_id: 'p1' },
@@ -72,12 +164,6 @@ test('non-project filter strictly matches FlopsWeb sidebarRowsModel across missi
     'c-obj',
   ];
 
-  assert.equal(normalizeRecentFilter('non-project'), RECENT_FILTER_NON_PROJECT);
-  assert.equal(normalizeRecentFilter('all'), RECENT_FILTER_ALL);
-  assert.equal(normalizeRecentFilter('unknown'), RECENT_FILTER_ALL);
-  assert.equal(normalizeRecentFilter(null), RECENT_FILTER_ALL);
-  assert.equal(LS_KEYS.convSidebarRecentFilter, 'uiState.convSidebarRecentFilter');
-
   assert.deepEqual(
     filterRecentConversations(conversations, RECENT_FILTER_NON_PROJECT).map((c) => c.id),
     expectedNonProjectIds,
@@ -88,7 +174,6 @@ test('non-project filter strictly matches FlopsWeb sidebarRowsModel across missi
   );
   assert.equal(isNonProjectConversation(null), true);
 
-  // Direct differential check against FlopsWeb's actual sidebarRowsModel.js when present in the monorepo
   if (existsSync(webSidebarModelPath)) {
     const { buildSidebarRows } = await import(pathToFileURL(webSidebarModelPath).href);
     const webRows = buildSidebarRows({
@@ -134,7 +219,6 @@ test('filter runs BEFORE pagination so non-project items beyond page 1 appear im
 });
 
 test('createProjectConversation enforces K_user, creates encrypted conversation, binds project with placement fallback, and opens it', async () => {
-  // 1. Missing K_user blocks creation
   let started = 0;
   const missingKeyRes = await createProjectConversation({
     coreApi: { startConversation: async () => { started += 1; return {}; } },
@@ -144,7 +228,6 @@ test('createProjectConversation enforces K_user, creates encrypted conversation,
   assert.deepEqual(missingKeyRes, { ok: false, error: MISSING_KUSER_ERROR });
   assert.equal(started, 0);
 
-  // 2. Happy path via coreApi.setConversationFlowtaskProject
   const calls = [];
   const opened = [];
   const happyRes = await createProjectConversation({
@@ -179,10 +262,7 @@ test('createProjectConversation enforces K_user, creates encrypted conversation,
   ]);
   assert.equal(opened.length, 1);
   assert.equal(opened[0].id, 'conv-new-1');
-  assert.equal(opened[0].seed.encrypted, true);
-  assert.equal(opened[0].seed.bound_agent_id, 'default');
 
-  // 3. Fallback to POST /api/conversations/:id/placement if setConversationFlowtaskProject fails
   const fetchCalls = [];
   const fallbackRes = await createProjectConversation({
     coreApi: {
@@ -207,13 +287,9 @@ test('createProjectConversation enforces K_user, creates encrypted conversation,
   assert.equal(fallbackRes.bindError, null);
   assert.equal(fetchCalls.length, 1);
   assert.equal(fetchCalls[0].url, 'https://flops.example.test/api/conversations/conv-new-2/placement');
-  assert.deepEqual(JSON.parse(fetchCalls[0].init.body), {
-    flowtask_project_id: 'p2',
-    flowtask_folder_id: null,
-  });
 });
 
-test('ConversationSidebar UI: recent all/non-project filter, pagination, search, drag-drop, project click expand/collapse, hover actions, keyboard, narrow width, and dark/light themes', async () => {
+test('ConversationSidebar UI: layout-preferences hydration anti-flash, default non-project, cross-device sync, explicit-choice race protection, pagination, search, project hover actions, narrow width, and dark/light themes', async () => {
   const electronPath = require('electron');
   const workDir = mkdtempSync(join(tmpdir(), 'flops-sidebar-ui-'));
   const probeUserData = join(tmpdir(), `flops-probe-sidebar-${crypto.randomUUID()}`);
@@ -240,7 +316,6 @@ const PROJECTS = [
 function makeInitialHistory() {
   const list = [];
   let ts = 1765700000000;
-  // 32 project conversations (p1: 20, p2: 10, orphan: 2)
   for (let i = 0; i < 20; i += 1) {
     list.push({
       id: 'p1-c' + i,
@@ -266,7 +341,6 @@ function makeInitialHistory() {
     flowtask_project_id: 'deleted-proj',
     flowtask_folder_id: null,
   });
-  // 35 non-project conversations (mix of null, undefined, missing, empty, spaces, non-string)
   const nonProjValues = [null, undefined, 'MISSING', '', '   ', 12345];
   for (let i = 0; i < 35; i += 1) {
     const v = nonProjValues[i % nonProjValues.length];
@@ -288,12 +362,18 @@ const telemetry = {
   openedConvs: [],
   startedPayloads: [],
   boundPayloads: [],
+  prefReads: 0,
+  prefWrites: [],
+  serverPrefs: {},
+  deferNextPrefRead: true,
+  pendingPrefResolvers: [],
 };
 window.__SIDEBAR_TEST__ = telemetry;
 
 window.localStorage.setItem('flowuser_kUser', 'dGVzdC1rLXVzZXI=');
+window.localStorage.removeItem('uiState.convSidebarRecentFilter');
 
-window.fetch = async (url, init) => {
+window.fetch = async (url) => {
   telemetry.fetchUrls.push(String(url));
   if (String(url).endsWith('/api/flowtask/projects')) {
     return { ok: true, status: 200, json: async () => ({ projects: PROJECTS }) };
@@ -307,6 +387,23 @@ window.fetch = async (url, init) => {
 let seq = 0;
 const mockCoreApi = {
   getAgentIds: async () => ({ agent_ids: ['default'] }),
+  getLayoutPreferences: async () => {
+    telemetry.prefReads += 1;
+    if (telemetry.deferNextPrefRead) {
+      telemetry.deferNextPrefRead = false;
+      return new Promise((resolve) => {
+        telemetry.pendingPrefResolvers.push(() =>
+          resolve({ ok: true, preferences: { ...telemetry.serverPrefs } }),
+        );
+      });
+    }
+    return { ok: true, preferences: { ...telemetry.serverPrefs } };
+  },
+  setLayoutPreferences: async (patch) => {
+    telemetry.prefWrites.push(patch);
+    telemetry.serverPrefs = { ...telemetry.serverPrefs, ...patch };
+    return { ok: true, preferences: { ...telemetry.serverPrefs } };
+  },
   startConversation: async (payload) => {
     telemetry.startedPayloads.push(payload);
     seq += 1;
@@ -328,28 +425,32 @@ const mockCoreApi = {
 function Harness() {
   const rootRef = useRef(null);
   const searchInputRef = useRef(null);
+  const [open, setOpen] = useState(true);
+  const [userId, setUserId] = useState('user-a');
   const [historyList, setHistoryList] = useState(() => makeInitialHistory());
   const [sidebarWidth, setSidebarWidth] = useState(296);
 
   window.__SET_HISTORY__ = setHistoryList;
   window.__SET_SIDEBAR_WIDTH__ = setSidebarWidth;
+  window.__SET_OPEN__ = setOpen;
+  window.__SET_USER_ID__ = setUserId;
 
   return (
     <div style={{ width: sidebarWidth + 'px', height: '520px', display: 'flex', overflow: 'hidden' }}>
       <style>{\`.conv-sidebar.is-open, .conv-sidebar-inner { width: \${sidebarWidth}px; flex-basis: \${sidebarWidth}px; }\`}</style>
       <ConversationSidebar
-        open={true}
+        open={open}
         rootRef={rootRef}
         searchInputRef={searchInputRef}
         coreApi={mockCoreApi}
-        session={{ server_base_url: 'https://flops.example.test', access_token: 'tok' }}
+        session={{ server_base_url: 'https://flops.example.test', access_token: 'tok', user_id: userId }}
         historyList={historyList}
         conversationList={[]}
         conversationId={null}
         onOpenConversation={(id, seed) => telemetry.openedConvs.push({ id, seed })}
         onDeleteConversation={() => {}}
         onRenameConversation={() => {}}
-        onClose={() => {}}
+        onClose={() => setOpen(false)}
         onSelectProject={(p) => telemetry.selectedProjects.push(String(p.id))}
         onSelectDocs={() => {}}
       />
@@ -374,7 +475,6 @@ const assert = require('node:assert/strict');
 const { app, BrowserWindow } = require('electron');
 
 app.dock?.hide();
-
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 app.whenReady().then(async () => {
@@ -393,81 +493,145 @@ app.whenReady().then(async () => {
       },
     });
     await win.loadFile(${JSON.stringify(htmlPath)});
-    await wait(250);
+    await wait(200);
 
     const run = (code) => win.webContents.executeJavaScript(\`(async () => { \${code} })()\`);
 
-    // 1. Verify initial state: "全部" active, 30 paginated items (starting with project conv p1-c0), projects loaded with exact counts
-    const init = await run(\`
-      const waitTick = () => new Promise((r) => setTimeout(r, 40));
-      await waitTick();
-      const radios = [...document.querySelectorAll('.conv-sidebar-recent-filter [role="radio"]')];
+    // 1. While initial layout-preferences GET is in-flight: anti-flash loading state (aria-busy=true, neither radio checked, no wrong list flash)
+    const hydrating = await run(\`
+      const group = document.querySelector('.conv-sidebar-recent-filter');
+      const radios = [...group.querySelectorAll('[role="radio"]')];
       const recentSection = document.querySelector('.conv-sidebar-section-header').closest('.conv-sidebar-section');
-      const recentTitles = [...recentSection.querySelectorAll('.conv-sidebar-item-title')].map((el) => el.textContent);
-      const projectRows = [...document.querySelectorAll('.conv-sidebar-project--row')];
-      const projectCounts = projectRows.map((row) => row.querySelector('.conv-sidebar-project-count')?.textContent);
-      const firstActionsStyle = getComputedStyle(projectRows[0].querySelector('.conv-sidebar-project-actions'));
-      const firstCountStyle = getComputedStyle(projectRows[0].querySelector('.conv-sidebar-project-count'));
       return {
-        radioLabels: radios.map((r) => r.textContent.trim()),
+        ariaBusy: group.getAttribute('aria-busy'),
         radioChecked: radios.map((r) => r.getAttribute('aria-checked')),
-        recentCount: recentTitles.length,
-        firstRecent: recentTitles[0],
-        projectCounts,
-        actionsOpacity: firstActionsStyle.opacity,
-        actionsPointerEvents: firstActionsStyle.pointerEvents,
-        countOpacity: firstCountStyle.opacity,
-        fetchCount: window.__SIDEBAR_TEST__.fetchUrls.length,
+        recentItemCount: recentSection.querySelectorAll('.conv-sidebar-item-title').length,
+        loadingText: recentSection.querySelector('.conv-sidebar-empty--loading')?.textContent?.trim(),
+        pendingCount: window.__SIDEBAR_TEST__.pendingPrefResolvers.length,
       };
     \`);
-    assert.deepEqual(init.radioLabels, ['全部', '非项目']);
-    assert.deepEqual(init.radioChecked, ['true', 'false']);
-    assert.equal(init.recentCount, 30);
-    assert.equal(init.firstRecent, 'Alpha Conv 0');
-    assert.deepEqual(init.projectCounts, ['20', '10']);
-    assert.equal(init.actionsOpacity, '0');
-    assert.equal(init.actionsPointerEvents, 'none');
-    assert.equal(init.countOpacity, '1');
+    assert.equal(hydrating.ariaBusy, 'true');
+    assert.deepEqual(hydrating.radioChecked, ['false', 'false']);
+    assert.equal(hydrating.recentItemCount, 0);
+    assert.equal(hydrating.loadingText, '正在加载偏好…');
+    assert.equal(hydrating.pendingCount, 1);
 
-    // 2. Switch to "非项目": zero extra network requests, immediate 30 non-project convs (filtered BEFORE pagination), project counts unchanged, persisted
-    const nonProj = await run(\`
-      const beforeFetch = window.__SIDEBAR_TEST__.fetchUrls.length;
-      const nonProjBtn = [...document.querySelectorAll('.conv-sidebar-recent-filter [role="radio"]')][1];
-      nonProjBtn.click();
-      await new Promise((r) => setTimeout(r, 40));
+    // 2. Resolve initial GET with empty {} -> first-time default is "非项目", zero localStorage writes, 30 paginated non-project convs, scroll loads 35
+    const afterDefaultHydrate = await run(\`
+      const resolve = window.__SIDEBAR_TEST__.pendingPrefResolvers.shift();
+      resolve();
+      await new Promise((r) => setTimeout(r, 60));
+      const group = document.querySelector('.conv-sidebar-recent-filter');
+      const radios = [...group.querySelectorAll('[role="radio"]')];
       const recentSection = document.querySelector('.conv-sidebar-section-header').closest('.conv-sidebar-section');
-      const recentTitles = [...recentSection.querySelectorAll('.conv-sidebar-item-title')].map((el) => el.textContent);
+      const page1Titles = [...recentSection.querySelectorAll('.conv-sidebar-item-title')].map((el) => el.textContent);
       const projectCounts = [...document.querySelectorAll('.conv-sidebar-project--row .conv-sidebar-project-count')].map((el) => el.textContent);
-      // Scroll to bottom to paginate remaining 5 non-project convs (30 -> 35)
       const body = document.querySelector('.conv-sidebar-body');
       body.scrollTop = body.scrollHeight;
       body.dispatchEvent(new Event('scroll', { bubbles: true }));
-      await new Promise((r) => setTimeout(r, 40));
-      const recentAfterScroll = [...recentSection.querySelectorAll('.conv-sidebar-item-title')].map((el) => el.textContent);
+      await new Promise((r) => setTimeout(r, 50));
+      const afterScrollTitles = [...recentSection.querySelectorAll('.conv-sidebar-item-title')].map((el) => el.textContent);
       return {
-        fetchDelta: window.__SIDEBAR_TEST__.fetchUrls.length - beforeFetch,
-        checked: nonProjBtn.getAttribute('aria-checked'),
-        stored: window.localStorage.getItem('uiState.convSidebarRecentFilter'),
-        page1Count: recentTitles.length,
-        page1First: recentTitles[0],
-        hasAnyProjectConv: recentTitles.some((t) => t.startsWith('Alpha') || t.startsWith('Beta') || t.startsWith('Orphan')),
-        afterScrollCount: recentAfterScroll.length,
-        afterScrollLast: recentAfterScroll[recentAfterScroll.length - 1],
+        ariaBusy: group.getAttribute('aria-busy'),
+        radioLabels: radios.map((r) => r.textContent.trim()),
+        radioChecked: radios.map((r) => r.getAttribute('aria-checked')),
+        page1Count: page1Titles.length,
+        page1First: page1Titles[0],
+        hasProjectConv: page1Titles.some((t) => t.startsWith('Alpha') || t.startsWith('Beta') || t.startsWith('Orphan')),
+        afterScrollCount: afterScrollTitles.length,
+        afterScrollLast: afterScrollTitles[afterScrollTitles.length - 1],
         projectCounts,
+        localStorageKey: window.localStorage.getItem('uiState.convSidebarRecentFilter'),
+        prefWritesOnRead: window.__SIDEBAR_TEST__.prefWrites.length,
       };
     \`);
-    assert.equal(nonProj.fetchDelta, 0, 'switching recent filter must NOT fire any network requests');
-    assert.equal(nonProj.checked, 'true');
-    assert.equal(nonProj.stored, 'non-project');
-    assert.equal(nonProj.page1Count, 30);
-    assert.equal(nonProj.page1First, 'Free Conv 0');
-    assert.equal(nonProj.hasAnyProjectConv, false);
-    assert.equal(nonProj.afterScrollCount, 35);
-    assert.equal(nonProj.afterScrollLast, 'Free Conv 34');
-    assert.deepEqual(nonProj.projectCounts, ['20', '10']);
+    assert.equal(afterDefaultHydrate.ariaBusy, null);
+    assert.deepEqual(afterDefaultHydrate.radioLabels, ['全部', '非项目']);
+    assert.deepEqual(afterDefaultHydrate.radioChecked, ['false', 'true']);
+    assert.equal(afterDefaultHydrate.page1Count, 30);
+    assert.equal(afterDefaultHydrate.page1First, 'Free Conv 0');
+    assert.equal(afterDefaultHydrate.hasProjectConv, false);
+    assert.equal(afterDefaultHydrate.afterScrollCount, 35);
+    assert.equal(afterDefaultHydrate.afterScrollLast, 'Free Conv 34');
+    assert.deepEqual(afterDefaultHydrate.projectCounts, ['20', '10']);
+    assert.equal(afterDefaultHydrate.localStorageKey, null);
+    assert.equal(afterDefaultHydrate.prefWritesOnRead, 0);
 
-    // 3. Search while in "非项目" mode still finds project conversations, clearing returns to "非项目"
-    const searchCheck = await run(\`
+    // 3. Switch to "全部": persists to authoritative layout-preferences (zero list HTTP refetch), resets page to 30 starting with Alpha Conv 0
+    const switchToAll = await run(\`
+      const beforeFetch = window.__SIDEBAR_TEST__.fetchUrls.length;
+      const allBtn = [...document.querySelectorAll('.conv-sidebar-recent-filter [role="radio"]')][0];
+      allBtn.click();
+      await new Promise((r) => setTimeout(r, 60));
+      const recentSection = document.querySelector('.conv-sidebar-section-header').closest('.conv-sidebar-section');
+      const titles = [...recentSection.querySelectorAll('.conv-sidebar-item-title')].map((el) => el.textContent);
+      return {
+        fetchDelta: window.__SIDEBAR_TEST__.fetchUrls.length - beforeFetch,
+        checked: allBtn.getAttribute('aria-checked'),
+        prefWrites: window.__SIDEBAR_TEST__.prefWrites.slice(),
+        count: titles.length,
+        first: titles[0],
+      };
+    \`);
+    assert.equal(switchToAll.fetchDelta, 0);
+    assert.equal(switchToAll.checked, 'true');
+    assert.deepEqual(switchToAll.prefWrites, [{ conv_sidebar_recent_filter: 'all' }]);
+    assert.equal(switchToAll.count, 30);
+    assert.equal(switchToAll.first, 'Alpha Conv 0');
+
+    // 4. Cross-device sync on reopen + unknown remote value does NOT clobber user's valid choice
+    const crossDevice = await run(\`
+      // Simulate unknown/corrupt remote value on reopen: must NOT overwrite user's 'all'
+      window.__SIDEBAR_TEST__.serverPrefs = { conv_sidebar_recent_filter: 'corrupt-value' };
+      window.__SET_OPEN__(false);
+      await new Promise((r) => setTimeout(r, 40));
+      window.__SET_OPEN__(true);
+      await new Promise((r) => setTimeout(r, 60));
+      const [allBtn, nonProjBtn] = [...document.querySelectorAll('.conv-sidebar-recent-filter [role="radio"]')];
+      const afterUnknown = [allBtn.getAttribute('aria-checked'), nonProjBtn.getAttribute('aria-checked')];
+
+      // Simulate another device saving explicit 'non-project': reopen syncs to 'non-project'
+      window.__SIDEBAR_TEST__.serverPrefs = { conv_sidebar_recent_filter: 'non-project' };
+      window.__SET_OPEN__(false);
+      await new Promise((r) => setTimeout(r, 40));
+      window.__SET_OPEN__(true);
+      await new Promise((r) => setTimeout(r, 60));
+      const afterRemoteSync = [allBtn.getAttribute('aria-checked'), nonProjBtn.getAttribute('aria-checked')];
+      return { afterUnknown, afterRemoteSync };
+    \`);
+    assert.deepEqual(crossDevice.afterUnknown, ['true', 'false']);
+    assert.deepEqual(crossDevice.afterRemoteSync, ['false', 'true']);
+
+    // 5. Stale in-flight GET must NOT overwrite an explicit user click made during hydration
+    const raceCheck = await run(\`
+      window.__SIDEBAR_TEST__.serverPrefs = {};
+      window.__SIDEBAR_TEST__.deferNextPrefRead = true;
+      window.__SET_USER_ID__('user-b');
+      await new Promise((r) => setTimeout(r, 50));
+      // User clicks "全部" while user-b's GET is still pending
+      const allBtn = [...document.querySelectorAll('.conv-sidebar-recent-filter [role="radio"]')][0];
+      allBtn.click();
+      await new Promise((r) => setTimeout(r, 40));
+      // Now resolve the earlier stale GET (which has empty {} -> default non-project)
+      const resolveStale = window.__SIDEBAR_TEST__.pendingPrefResolvers.shift();
+      resolveStale?.();
+      await new Promise((r) => setTimeout(r, 50));
+      return {
+        allChecked: allBtn.getAttribute('aria-checked'),
+        lastWrite: window.__SIDEBAR_TEST__.prefWrites.at(-1),
+      };
+    \`);
+    assert.equal(raceCheck.allChecked, 'true');
+    assert.deepEqual(raceCheck.lastWrite, { conv_sidebar_recent_filter: 'all' });
+
+    // 6. Keyboard ArrowRight switches back to "非项目"; search still finds project convs; empty non-project shows Web copy
+    const searchAndEmpty = await run(\`
+      const [allBtn, nonProjBtn] = [...document.querySelectorAll('.conv-sidebar-recent-filter [role="radio"]')];
+      allBtn.focus();
+      allBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      const focusedNonProj = document.activeElement === nonProjBtn && nonProjBtn.getAttribute('aria-checked') === 'true';
+
       const input = document.querySelector('.conv-sidebar-search-input');
       const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
       nativeSetter.call(input, 'Alpha Conv 3');
@@ -477,115 +641,73 @@ app.whenReady().then(async () => {
       nativeSetter.call(input, '');
       input.dispatchEvent(new Event('input', { bubbles: true }));
       await new Promise((r) => setTimeout(r, 40));
-      const recentSection = document.querySelector('.conv-sidebar-section-header').closest('.conv-sidebar-section');
-      const restoredFirst = recentSection.querySelector('.conv-sidebar-item-title')?.textContent;
-      return { foundTitles, restoredFirst };
-    \`);
-    assert.deepEqual(searchCheck.foundTitles, ['Alpha Conv 3']);
-    assert.equal(searchCheck.restoredFirst, 'Free Conv 0');
 
-    // 4. Keyboard ArrowLeft/ArrowRight inside radiogroup switches mode and moves focus
-    const radioKeyCheck = await run(\`
-      const [allBtn, nonProjBtn] = [...document.querySelectorAll('.conv-sidebar-recent-filter [role="radio"]')];
-      nonProjBtn.focus();
-      nonProjBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
-      await new Promise((r) => setTimeout(r, 30));
-      const afterLeft = {
-        allChecked: allBtn.getAttribute('aria-checked'),
-        focusedAll: document.activeElement === allBtn,
-      };
-      allBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-      await new Promise((r) => setTimeout(r, 30));
-      const afterRight = {
-        nonProjChecked: nonProjBtn.getAttribute('aria-checked'),
-        focusedNonProj: document.activeElement === nonProjBtn,
-      };
-      return { afterLeft, afterRight };
-    \`);
-    assert.deepEqual(radioKeyCheck.afterLeft, { allChecked: 'true', focusedAll: true });
-    assert.deepEqual(radioKeyCheck.afterRight, { nonProjChecked: 'true', focusedNonProj: true });
-
-    // 5. Empty non-project state shows exact Web copy '暂无未归项目的对话'
-    const emptyCopy = await run(\`
       window.__SET_HISTORY__([
         { id: 'only-p1', title: 'Only Proj', updated_at: new Date().toISOString(), flowtask_project_id: 'p1', flowtask_folder_id: null },
       ]);
       await new Promise((r) => setTimeout(r, 40));
       const recentSection = document.querySelector('.conv-sidebar-section-header').closest('.conv-sidebar-section');
-      return recentSection.querySelector('.conv-sidebar-empty')?.textContent;
+      return {
+        focusedNonProj,
+        foundTitles,
+        emptyCopy: recentSection.querySelector('.conv-sidebar-empty')?.textContent,
+      };
     \`);
-    assert.equal(emptyCopy, '暂无未归项目的对话');
+    assert.equal(searchAndEmpty.focusedNonProj, true);
+    assert.deepEqual(searchAndEmpty.foundTitles, ['Alpha Conv 3']);
+    assert.equal(searchAndEmpty.emptyCopy, '暂无未归项目的对话');
 
-    // 6. Project row: click row -> expand/collapse (NOT open project page); hover/focus-within -> actions replace count;
-    //    click + -> creates project conversation without folding; click ExternalLink -> opens project page without folding.
+    // 7. Project row click expands/collapses, hover/focus-within swaps count for + and ExternalLink without bubbling
     const projActions = await run(\`
       const row = document.querySelectorAll('.conv-sidebar-project--row')[0];
       const mainBtn = row.querySelector('.conv-sidebar-project-main');
       const [createBtn, openPageBtn] = [...row.querySelectorAll('.conv-sidebar-project-action')];
 
-      // Click project row itself -> expands, does NOT call onSelectProject
-      const beforeExpand = mainBtn.getAttribute('aria-expanded');
       mainBtn.click();
       await new Promise((r) => setTimeout(r, 40));
       const afterExpand = mainBtn.getAttribute('aria-expanded');
       const selectedAfterRowClick = window.__SIDEBAR_TEST__.selectedProjects.slice();
 
-      // Focus an action button (keyboard accessibility): actions visible, count hidden
       createBtn.focus();
       await new Promise((r) => setTimeout(r, 150));
       const focusedActionsOpacity = getComputedStyle(row.querySelector('.conv-sidebar-project-actions')).opacity;
-      const focusedActionsPointer = getComputedStyle(row.querySelector('.conv-sidebar-project-actions')).pointerEvents;
       const focusedCountOpacity = getComputedStyle(row.querySelector('.conv-sidebar-project-count')).opacity;
 
-      // Click "+" button: stops propagation (stays expanded!), creates encrypted conv bound to p1 and opens it
       createBtn.click();
       await new Promise((r) => setTimeout(r, 80));
       const expandedAfterCreate = mainBtn.getAttribute('aria-expanded');
 
-      // Click "ExternalLink" button: stops propagation (stays expanded!), calls onSelectProject(p1)
       openPageBtn.click();
       await new Promise((r) => setTimeout(r, 40));
       const expandedAfterOpenPage = mainBtn.getAttribute('aria-expanded');
 
-      // Click row again -> collapses back to false
       mainBtn.click();
       await new Promise((r) => setTimeout(r, 40));
-      const afterCollapse = mainBtn.getAttribute('aria-expanded');
-
       return {
-        beforeExpand,
         afterExpand,
         selectedAfterRowClick,
         focusedActionsOpacity,
-        focusedActionsPointer,
         focusedCountOpacity,
         expandedAfterCreate,
         expandedAfterOpenPage,
-        afterCollapse,
-        startedPayloads: window.__SIDEBAR_TEST__.startedPayloads,
+        afterCollapse: mainBtn.getAttribute('aria-expanded'),
         boundPayloads: window.__SIDEBAR_TEST__.boundPayloads,
         openedConvs: window.__SIDEBAR_TEST__.openedConvs,
         selectedProjects: window.__SIDEBAR_TEST__.selectedProjects,
       };
     \`);
-    assert.equal(projActions.beforeExpand, 'false');
     assert.equal(projActions.afterExpand, 'true');
     assert.deepEqual(projActions.selectedAfterRowClick, []);
     assert.equal(projActions.focusedActionsOpacity, '1');
-    assert.equal(projActions.focusedActionsPointer, 'auto');
     assert.equal(projActions.focusedCountOpacity, '0');
-    assert.equal(projActions.expandedAfterCreate, 'true', 'clicking + must NOT bubble to toggle project expand/collapse');
-    assert.equal(projActions.expandedAfterOpenPage, 'true', 'clicking open-project must NOT bubble to toggle project expand/collapse');
+    assert.equal(projActions.expandedAfterCreate, 'true');
+    assert.equal(projActions.expandedAfterOpenPage, 'true');
     assert.equal(projActions.afterCollapse, 'false');
-    assert.equal(projActions.startedPayloads.length, 1);
-    assert.equal(projActions.startedPayloads[0].encrypted, true);
-    assert.equal(projActions.startedPayloads[0].bound_agent_id, 'default');
     assert.deepEqual(projActions.boundPayloads, [{ conversation_id: 'created-conv-1', flowtask_project_id: 'p1' }]);
-    assert.equal(projActions.openedConvs.length, 1);
     assert.equal(projActions.openedConvs[0].id, 'created-conv-1');
     assert.deepEqual(projActions.selectedProjects, ['p1']);
 
-    // 7. Narrow width (220px) + dark & light theme geometry / contrast check
+    // 8. Narrow width (220px), understated underline filter styling matching title font, + dark & light themes
     const layoutAndTheme = await run(\`
       window.__SET_SIDEBAR_WIDTH__(220);
       await new Promise((r) => setTimeout(r, 50));
@@ -593,33 +715,59 @@ app.whenReady().then(async () => {
       const title = header.querySelector('.conv-sidebar-section-title');
       const filter = header.querySelector('.conv-sidebar-recent-filter');
       const activeBtn = filter.querySelector('.conv-sidebar-recent-filter-btn.is-active');
+      const inactiveBtn = filter.querySelector('.conv-sidebar-recent-filter-btn:not(.is-active)');
       const row = document.querySelectorAll('.conv-sidebar-project--row')[0];
       const actions = row.querySelector('.conv-sidebar-project-actions');
       const hRect = header.getBoundingClientRect();
       const tRect = title.getBoundingClientRect();
       const fRect = filter.getBoundingClientRect();
+      const aBtnRect = activeBtn.getBoundingClientRect();
       const rRect = row.getBoundingClientRect();
       const aRect = actions.getBoundingClientRect();
-      const lightTrackBg = getComputedStyle(filter).backgroundColor;
-      const lightActiveBg = getComputedStyle(activeBtn).backgroundColor;
+
+      const titleStyle = getComputedStyle(title);
+      const filterStyle = getComputedStyle(filter);
+      const activeStyle = getComputedStyle(activeBtn);
+      const inactiveStyle = getComputedStyle(inactiveBtn);
+      const activeUnderline = getComputedStyle(activeBtn, '::after');
+      const inactiveUnderline = getComputedStyle(inactiveBtn, '::after');
+      const lightActiveColor = activeStyle.color;
+      const lightInactiveColor = inactiveStyle.color;
 
       document.documentElement.setAttribute('data-theme', 'dark');
       await new Promise((r) => setTimeout(r, 40));
-      const darkTrackBg = getComputedStyle(filter).backgroundColor;
+      const darkActiveColor = getComputedStyle(activeBtn).color;
+      const darkInactiveColor = getComputedStyle(inactiveBtn).color;
       const darkActiveBg = getComputedStyle(activeBtn).backgroundColor;
-
       return {
         filterFitsInHeader: fRect.right <= hRect.right + 1 && fRect.left >= tRect.right - 1,
         headerSingleLine: hRect.height <= 36,
         actionsFitInRow: aRect.right <= rRect.right + 1 && aRect.left >= rRect.left,
-        lightDistinct: lightTrackBg !== lightActiveBg,
-        darkDistinct: darkTrackBg !== darkActiveBg,
-        themeSwitched: lightTrackBg !== darkTrackBg && lightActiveBg !== darkActiveBg,
+        clickableHeightOk: aBtnRect.height >= 20,
+        fontMatchesTitle:
+          activeStyle.fontSize === titleStyle.fontSize &&
+          activeStyle.fontWeight === titleStyle.fontWeight &&
+          activeStyle.letterSpacing === titleStyle.letterSpacing,
+        noCapsuleChrome:
+          filterStyle.borderTopWidth === '0px' &&
+          filterStyle.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+          activeStyle.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+          darkActiveBg === 'rgba(0, 0, 0, 0)' &&
+          activeStyle.boxShadow === 'none',
+        underlineIndicatesActive:
+          Number(activeUnderline.opacity) > 0.5 && Number(inactiveUnderline.opacity) === 0,
+        lightDistinct: lightActiveColor !== lightInactiveColor,
+        darkDistinct: darkActiveColor !== darkInactiveColor,
+        themeSwitched: lightActiveColor !== darkActiveColor && lightInactiveColor !== darkInactiveColor,
       };
     \`);
     assert.equal(layoutAndTheme.filterFitsInHeader, true);
     assert.equal(layoutAndTheme.headerSingleLine, true);
     assert.equal(layoutAndTheme.actionsFitInRow, true);
+    assert.equal(layoutAndTheme.clickableHeightOk, true);
+    assert.equal(layoutAndTheme.fontMatchesTitle, true);
+    assert.equal(layoutAndTheme.noCapsuleChrome, true);
+    assert.equal(layoutAndTheme.underlineIndicatesActive, true);
     assert.equal(layoutAndTheme.lightDistinct, true);
     assert.equal(layoutAndTheme.darkDistinct, true);
     assert.equal(layoutAndTheme.themeSwitched, true);

@@ -126,7 +126,6 @@ export const LS_KEYS = {
   dictationMicDeviceId: "uiState.dictationMicDeviceId",
   convSidebarExpandedFolders: "uiState.convSidebarExpandedFolders",
   convSidebarExpandedProjects: "uiState.convSidebarExpandedProjects",
-  convSidebarRecentFilter: "uiState.convSidebarRecentFilter",
   // app.*（应用级、非"布局"，清空偏好时保留）
   lastLaunchedVersion: "app.lastLaunchedVersion",
   ttsAutoplay: "app.ttsAutoplay",

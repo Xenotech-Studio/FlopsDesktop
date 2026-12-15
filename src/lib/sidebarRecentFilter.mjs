@@ -2,19 +2,178 @@
  * Pure helpers for ConversationSidebar:
  * 1. "近期对话" filter ("全部" / "非项目") — non-project predicate strictly matches
  *    FlopsWeb `sidebarRowsModel.js` (`!(typeof c?.flowtask_project_id === 'string' && c.flowtask_project_id.trim())`).
- * 2. Client-side pagination over the filtered recent list (filter BEFORE slicing).
- * 3. Creating a new encrypted conversation bound to a FlowTask project, reusing
+ * 2. Authoritative persistence via `/api/user/layout-preferences` (`conv_sidebar_recent_filter`),
+ *    synced cross-device via Core IPC (`coreApi.getLayoutPreferences` / `setLayoutPreferences`)
+ *    with direct HTTP fallback (matching `src/utils/ttsVoices.js`), defaulting to `'non-project'`
+ *    when unset or unknown while distinguishing missing / unknown / explicit saved values.
+ * 3. Client-side pagination over the filtered recent list (filter BEFORE slicing).
+ * 4. Creating a new encrypted conversation bound to a FlowTask project, reusing
  *    Desktop's existing K_user guard, agent resolution, Core IPC, and fallback placement path.
  */
 
 export const RECENT_FILTER_ALL = 'all';
 export const RECENT_FILTER_NON_PROJECT = 'non-project';
+export const DEFAULT_RECENT_FILTER = RECENT_FILTER_NON_PROJECT;
+export const RECENT_FILTER_PREF_KEY = 'conv_sidebar_recent_filter';
 
 export const MISSING_KUSER_ERROR =
   '本机暂未持有加密主密钥（K_user），请重新登录以解锁新建对话能力。';
 
+/**
+ * Parse a persisted layout-preference value while explicitly distinguishing:
+ * - 'valid': explicit saved user choice ('all' | 'non-project')
+ * - 'missing': absent / null / undefined / empty string -> defaults to 'non-project'
+ * - 'unknown': unrecognized or wrong-typed value -> defaults to 'non-project'
+ */
+export function parseSavedRecentFilter(raw) {
+  if (raw === undefined || raw === null) {
+    return { status: 'missing', value: DEFAULT_RECENT_FILTER };
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return { status: 'missing', value: DEFAULT_RECENT_FILTER };
+    }
+    if (trimmed === RECENT_FILTER_ALL) {
+      return { status: 'valid', value: RECENT_FILTER_ALL };
+    }
+    if (trimmed === RECENT_FILTER_NON_PROJECT) {
+      return { status: 'valid', value: RECENT_FILTER_NON_PROJECT };
+    }
+  }
+  return { status: 'unknown', value: DEFAULT_RECENT_FILTER };
+}
+
 export function normalizeRecentFilter(value) {
-  return value === RECENT_FILTER_NON_PROJECT ? RECENT_FILTER_NON_PROJECT : RECENT_FILTER_ALL;
+  return parseSavedRecentFilter(value).value;
+}
+
+function extractLayoutPreferencesMap(res) {
+  if (!res || typeof res !== 'object') return null;
+  if (res.preferences && typeof res.preferences === 'object') return res.preferences;
+  return res;
+}
+
+/**
+ * Read `conv_sidebar_recent_filter` from the authoritative user layout-preferences store.
+ * Prefers Core IPC (`coreApi.getLayoutPreferences`), falling back to `GET /api/user/layout-preferences`.
+ */
+export async function readRecentFilterPreference({
+  coreApi = null,
+  sessionBase = '',
+  buildAuthHeaders = () => ({}),
+  fetchImpl = typeof fetch === 'function' ? fetch : null,
+} = {}) {
+  if (coreApi && typeof coreApi.getLayoutPreferences === 'function') {
+    try {
+      const res = await coreApi.getLayoutPreferences();
+      if (res && res.ok === false) {
+        return {
+          ok: false,
+          status: 'error',
+          value: DEFAULT_RECENT_FILTER,
+          error: res.error || '读取布局偏好失败',
+        };
+      }
+      const prefs = extractLayoutPreferencesMap(res);
+      if (!prefs) {
+        return { ok: true, status: 'missing', value: DEFAULT_RECENT_FILTER };
+      }
+      return { ok: true, ...parseSavedRecentFilter(prefs[RECENT_FILTER_PREF_KEY]) };
+    } catch (e) {
+      return {
+        ok: false,
+        status: 'error',
+        value: DEFAULT_RECENT_FILTER,
+        error: e?.message || String(e),
+      };
+    }
+  }
+
+  const base = String(sessionBase || '').trim().replace(/\/$/, '');
+  const headers = buildAuthHeaders() || {};
+  if (base && headers.Authorization && typeof fetchImpl === 'function') {
+    try {
+      const res = await fetchImpl(`${base}/api/user/layout-preferences`, { headers });
+      if (!res || !res.ok) {
+        return {
+          ok: false,
+          status: 'error',
+          value: DEFAULT_RECENT_FILTER,
+          error: `HTTP ${res?.status ?? 'unknown'}`,
+        };
+      }
+      const data = await res.json();
+      const prefs = extractLayoutPreferencesMap(data);
+      if (!prefs) {
+        return { ok: true, status: 'missing', value: DEFAULT_RECENT_FILTER };
+      }
+      return { ok: true, ...parseSavedRecentFilter(prefs[RECENT_FILTER_PREF_KEY]) };
+    } catch (e) {
+      return {
+        ok: false,
+        status: 'error',
+        value: DEFAULT_RECENT_FILTER,
+        error: e?.message || String(e),
+      };
+    }
+  }
+
+  return { ok: false, status: 'unavailable', value: DEFAULT_RECENT_FILTER };
+}
+
+/**
+ * Persist an explicit recent-filter choice to `/api/user/layout-preferences` (merge semantics).
+ */
+export async function saveRecentFilterPreference(
+  mode,
+  {
+    coreApi = null,
+    sessionBase = '',
+    buildAuthHeaders = () => ({}),
+    fetchImpl = typeof fetch === 'function' ? fetch : null,
+  } = {},
+) {
+  const parsed = parseSavedRecentFilter(mode);
+  if (parsed.status !== 'valid') {
+    return { ok: false, error: '无效的筛选选项' };
+  }
+  const value = parsed.value;
+
+  if (coreApi && typeof coreApi.setLayoutPreferences === 'function') {
+    try {
+      const res = await coreApi.setLayoutPreferences({ [RECENT_FILTER_PREF_KEY]: value });
+      if (res && res.ok === false) {
+        return { ok: false, value, error: res.error || '保存布局偏好失败' };
+      }
+      return { ok: true, value };
+    } catch (e) {
+      return { ok: false, value, error: e?.message || String(e) };
+    }
+  }
+
+  const base = String(sessionBase || '').trim().replace(/\/$/, '');
+  const headers = buildAuthHeaders() || {};
+  if (base && headers.Authorization && typeof fetchImpl === 'function') {
+    try {
+      const res = await fetchImpl(`${base}/api/user/layout-preferences`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({ [RECENT_FILTER_PREF_KEY]: value }),
+      });
+      if (!res || !res.ok) {
+        return { ok: false, value, error: `HTTP ${res?.status ?? 'unknown'}` };
+      }
+      return { ok: true, value };
+    } catch (e) {
+      return { ok: false, value, error: e?.message || String(e) };
+    }
+  }
+
+  return { ok: false, value, error: '布局偏好存储不可用' };
 }
 
 /**
@@ -29,7 +188,7 @@ export function isNonProjectConversation(conv) {
   return !pid;
 }
 
-export function filterRecentConversations(conversations, filterMode = RECENT_FILTER_ALL) {
+export function filterRecentConversations(conversations, filterMode = DEFAULT_RECENT_FILTER) {
   if (!Array.isArray(conversations)) return [];
   if (normalizeRecentFilter(filterMode) === RECENT_FILTER_NON_PROJECT) {
     return conversations.filter(isNonProjectConversation);

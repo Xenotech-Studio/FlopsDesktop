@@ -200,13 +200,13 @@ html[data-theme="dark"] {
     color: var(--color-text-muted);
 }
 
-/* 「近期对话」分区头行：左侧标题 + 右侧「全部 / 非项目」筛选胶囊 */
+/* 「近期对话」分区头行：左侧标题 + 右侧低调的「全部 / 非项目」文字下划线切换 */
 .conv-sidebar-section-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 4px 8px 4px 10px;
+    padding: 4px 10px 4px 10px;
     min-width: 0;
 }
 .conv-sidebar-section-header > .conv-sidebar-section-title {
@@ -219,49 +219,75 @@ html[data-theme="dark"] {
 .conv-sidebar-recent-filter {
     display: inline-flex;
     align-items: center;
-    gap: 2px;
-    padding: 2px;
-    border-radius: 999px;
-    background: var(--color-bg-muted);
-    border: 1px solid var(--color-border);
+    gap: 8px;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
     flex-shrink: 0;
 }
+.conv-sidebar-recent-filter.is-hydrating {
+    opacity: 0.65;
+}
 .conv-sidebar-recent-filter-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     min-height: 0;
-    height: 20px;
-    padding: 0 7px;
+    height: 22px;
+    padding: 0 2px;
     border: none;
-    border-radius: 999px;
+    border-radius: 3px;
     background: transparent;
-    color: var(--color-text-muted);
+    box-shadow: none;
+    color: var(--color-text-subtle);
     font-size: 11px;
-    font-weight: 500;
+    font-weight: 600;
+    letter-spacing: 0.04em;
     line-height: 1;
     white-space: nowrap;
     cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+    transition: color 0.12s ease;
+}
+.conv-sidebar-recent-filter-btn::after {
+    content: '';
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    bottom: 1px;
+    height: 1.5px;
+    border-radius: 1px;
+    background: currentColor;
+    opacity: 0;
+    transition: opacity 0.12s ease;
 }
 .conv-sidebar-recent-filter-btn:hover {
     color: var(--color-text);
 }
+.conv-sidebar-recent-filter-btn:hover::after {
+    opacity: 0.32;
+}
 .conv-sidebar-recent-filter-btn.is-active {
-    background: var(--color-bg);
-    color: var(--color-text-strong);
-    font-weight: 600;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    background: transparent;
+    box-shadow: none;
+    color: var(--color-text-body);
+}
+.conv-sidebar-recent-filter-btn.is-active::after {
+    opacity: 0.85;
 }
 .conv-sidebar-recent-filter-btn:focus-visible {
     outline: 1.5px solid var(--color-border-strong);
-    outline-offset: 1px;
+    outline-offset: 2px;
 }
-html[data-theme="dark"] .conv-sidebar-recent-filter {
-    background: var(--dt-raised, #1e1e1e);
-    border-color: var(--dt-border, #3e3e3e);
+html[data-theme="dark"] .conv-sidebar-recent-filter-btn {
+    color: #7c7c7c;
+}
+html[data-theme="dark"] .conv-sidebar-recent-filter-btn:hover {
+    color: var(--dt-text, #ededed);
 }
 html[data-theme="dark"] .conv-sidebar-recent-filter-btn.is-active {
-    background: var(--dt-hover, #303030);
-    color: var(--dt-text, #ededed);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+    color: var(--color-text-body, #c6c6c6);
 }
 html[data-theme="dark"] .conv-sidebar-recent-filter-btn:focus-visible {
     outline-color: var(--dt-text-dim, #969696);

@@ -22,7 +22,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, ExternalLink, FileText, Folder, MessageSquare, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
-import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
+import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
 import { hasVisibleAriaModal } from '../lib/escClaimRegistry.js';
 import {
     isImeKeyEvent,
@@ -30,12 +30,15 @@ import {
     stepSidebarHighlightIndex,
 } from '../lib/sidebarSearchNav.mjs';
 import {
+    DEFAULT_RECENT_FILTER,
     RECENT_FILTER_ALL,
     RECENT_FILTER_NON_PROJECT,
     createProjectConversation,
     filterRecentConversations,
     normalizeRecentFilter,
     paginateRecentConversations,
+    readRecentFilterPreference,
+    saveRecentFilterPreference,
 } from '../lib/sidebarRecentFilter.mjs';
 import { resolveNewConversationAgentId } from '../utils/agentDisplay.js';
 import DeleteConversationModal from './DeleteConversationModal.jsx';
@@ -186,14 +189,26 @@ function ConversationSidebar({
         const saved = lsGetJSON(LS_KEYS.convSidebarExpandedFolders, []);
         return new Set(Array.isArray(saved) ? saved.map(String) : []);
     });
+    const base = serverBaseOf(session);
+    const hasLayoutPrefSource = Boolean(
+        (coreApi && typeof coreApi.getLayoutPreferences === 'function') ||
+        (base && session?.access_token),
+    );
+    const sessionPrefIdentity = `${base}|${session?.user_id || ''}|${session?.access_token || ''}`;
+
     /** 「近期对话」无限滚动：默认只渲染前 30 条，滚到底再 +30 */
     const [displayCount, setDisplayCount] = useState(30);
-    /** 「近期对话」筛选：'all'（全部）| 'non-project'（仅无项目归属，严格对齐 Web buildSidebarRows） */
+    /** 「近期对话」筛选：权威存储走账号级 layout-preferences（conv_sidebar_recent_filter，跨设备同步）。
+     *  首次无保存值 / 未知值默认 'non-project'；初始拉取未完成前保持 null + hydrating，避免先闪错态再跳变。 */
     const [recentFilter, setRecentFilter] = useState(() =>
-        normalizeRecentFilter(lsGet(LS_KEYS.convSidebarRecentFilter, RECENT_FILTER_ALL)),
+        hasLayoutPrefSource ? null : DEFAULT_RECENT_FILTER,
     );
+    const [recentFilterHydrating, setRecentFilterHydrating] = useState(() => hasLayoutPrefSource);
     const recentFilterAllRef = useRef(null);
     const recentFilterNonProjectRef = useRef(null);
+    const recentFilterSelectionSeqRef = useRef(0);
+    const recentFilterPendingSavesRef = useRef(0);
+    const recentFilterHydratedIdentityRef = useRef(hasLayoutPrefSource ? null : sessionPrefIdentity);
     /** 项目行「新建对话」进行中的项目 id（防重复点击）与错误提示 */
     const [creatingProjectId, setCreatingProjectId] = useState(null);
     const creatingProjectIdRef = useRef(null);
@@ -229,13 +244,72 @@ function ConversationSidebar({
         }, 1000);
     }, []);
 
-    const base = serverBaseOf(session);
     const bodyRef = useRef(null);
 
     // session 变化时同步进 flowtaskCoreInit 单例，buildAuthHeaders 随之读到最新 token
     useEffect(() => {
         setFlowtaskSession(session || null);
     }, [session]);
+
+    // 账号级布局偏好首载（常驻挂载即预载，避免按 Esc 打开时闪烁）：
+    // 仅在账号身份（sessionPrefIdentity）或 coreApi 变化时重拉，不因父组件重渲染传入新 session 对象引用而重置。
+    // 无保存值 / 未知值回落默认 'non-project'；若用户在请求返回前已显式点击，丢弃过期的 GET 结果。
+    useEffect(() => {
+        recentFilterSelectionSeqRef.current += 1;
+        const reqSeq = recentFilterSelectionSeqRef.current;
+        if (!hasLayoutPrefSource) {
+            recentFilterHydratedIdentityRef.current = sessionPrefIdentity;
+            setRecentFilter(DEFAULT_RECENT_FILTER);
+            setRecentFilterHydrating(false);
+            return undefined;
+        }
+        let cancelled = false;
+        recentFilterHydratedIdentityRef.current = null;
+        setRecentFilter(null);
+        setRecentFilterHydrating(true);
+        void readRecentFilterPreference({
+            coreApi,
+            sessionBase: base,
+            buildAuthHeaders,
+        }).then((res) => {
+            if (cancelled || reqSeq !== recentFilterSelectionSeqRef.current) return;
+            recentFilterHydratedIdentityRef.current = sessionPrefIdentity;
+            setRecentFilter(res.value);
+            setRecentFilterHydrating(false);
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, [hasLayoutPrefSource, sessionPrefIdentity, coreApi, base]);
+
+    // 侧栏再次打开时静默校验跨设备布局偏好更新：
+    // 仅当远端返回明确的合法保存值（status==='valid'）且本端无在途保存/更新点击时才同步，绝不覆盖用户显式选择。
+    useEffect(() => {
+        if (!open || !hasLayoutPrefSource) return undefined;
+        if (recentFilterHydratedIdentityRef.current !== sessionPrefIdentity) return undefined;
+        if (recentFilterPendingSavesRef.current > 0) return undefined;
+        let cancelled = false;
+        const reqSeq = recentFilterSelectionSeqRef.current;
+        void readRecentFilterPreference({
+            coreApi,
+            sessionBase: base,
+            buildAuthHeaders,
+        }).then((res) => {
+            if (
+                cancelled ||
+                reqSeq !== recentFilterSelectionSeqRef.current ||
+                recentFilterPendingSavesRef.current > 0
+            ) {
+                return;
+            }
+            if (res.ok && res.status === 'valid') {
+                setRecentFilter((prev) => (prev === res.value ? prev : res.value));
+            }
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, [open, hasLayoutPrefSource, sessionPrefIdentity, coreApi, base]);
 
     const loadProjects = useCallback(async () => {
         if (!base) return;
@@ -636,21 +710,46 @@ function ConversationSidebar({
 
     const searching = Boolean(query.trim());
 
-    const handleSelectRecentFilter = useCallback((mode) => {
-        const next = normalizeRecentFilter(mode);
-        setRecentFilter(next);
-        lsSet(LS_KEYS.convSidebarRecentFilter, next);
-        setDisplayCount(30);
-    }, []);
+    const handleSelectRecentFilter = useCallback(
+        (mode) => {
+            const next = normalizeRecentFilter(mode);
+            recentFilterSelectionSeqRef.current += 1;
+            recentFilterHydratedIdentityRef.current = sessionPrefIdentity;
+            setRecentFilter(next);
+            setRecentFilterHydrating(false);
+            setDisplayCount(30);
+            if (!hasLayoutPrefSource) return;
+            recentFilterPendingSavesRef.current += 1;
+            void saveRecentFilterPreference(next, {
+                coreApi,
+                sessionBase: base,
+                buildAuthHeaders,
+            })
+                .then((res) => {
+                    if (!res.ok) {
+                        console.warn('[conv-sidebar] save recent filter preference failed:', res.error);
+                    }
+                })
+                .finally(() => {
+                    recentFilterPendingSavesRef.current = Math.max(0, recentFilterPendingSavesRef.current - 1);
+                });
+        },
+        [hasLayoutPrefSource, sessionPrefIdentity, coreApi, base],
+    );
 
     const handleRecentFilterKeyDown = useCallback(
         (e) => {
             if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
                 e.preventDefault();
                 e.stopPropagation();
-                const next = recentFilter === RECENT_FILTER_ALL
-                    ? RECENT_FILTER_NON_PROJECT
-                    : RECENT_FILTER_ALL;
+                let next;
+                if (recentFilter === null) {
+                    next = e.key === 'ArrowLeft' ? RECENT_FILTER_ALL : RECENT_FILTER_NON_PROJECT;
+                } else {
+                    next = recentFilter === RECENT_FILTER_ALL
+                        ? RECENT_FILTER_NON_PROJECT
+                        : RECENT_FILTER_ALL;
+                }
                 handleSelectRecentFilter(next);
                 const targetRef = next === RECENT_FILTER_ALL
                     ? recentFilterAllRef
@@ -711,9 +810,10 @@ function ConversationSidebar({
         [onCreateProjectConversation, coreApi, base, onOpenConversation],
     );
 
-    /** 「近期对话」筛选后的有效列表（基于 effectiveHistory，拖拽变更归属时立即生效；先筛选再分页） */
+    /** 「近期对话」筛选后的有效列表（基于 effectiveHistory，拖拽变更归属时立即生效；先筛选再分页；
+     *  初始布局偏好未加载完成时不提前渲染错误筛选结果，避免闪烁） */
     const recentHistory = useMemo(
-        () => filterRecentConversations(effectiveHistory, recentFilter),
+        () => (recentFilter === null ? [] : filterRecentConversations(effectiveHistory, recentFilter)),
         [effectiveHistory, recentFilter],
     );
 
@@ -1274,9 +1374,10 @@ function ConversationSidebar({
                                 <div className="conv-sidebar-section-header">
                                     <div className="conv-sidebar-section-title">近期对话</div>
                                     <div
-                                        className="conv-sidebar-recent-filter"
+                                        className={`conv-sidebar-recent-filter${recentFilterHydrating ? ' is-hydrating' : ''}`}
                                         role="radiogroup"
                                         aria-label="近期对话筛选"
+                                        aria-busy={recentFilterHydrating || undefined}
                                         onKeyDown={handleRecentFilterKeyDown}
                                     >
                                         <button
@@ -1295,7 +1396,7 @@ function ConversationSidebar({
                                             type="button"
                                             role="radio"
                                             aria-checked={recentFilter === RECENT_FILTER_NON_PROJECT}
-                                            tabIndex={recentFilter === RECENT_FILTER_NON_PROJECT ? 0 : -1}
+                                            tabIndex={recentFilter === RECENT_FILTER_NON_PROJECT || recentFilter === null ? 0 : -1}
                                             className={`conv-sidebar-recent-filter-btn${recentFilter === RECENT_FILTER_NON_PROJECT ? ' is-active' : ''}`}
                                             onClick={() => handleSelectRecentFilter(RECENT_FILTER_NON_PROJECT)}
                                         >
@@ -1303,7 +1404,11 @@ function ConversationSidebar({
                                         </button>
                                     </div>
                                 </div>
-                                {recentHistory.length === 0 ? (
+                                {recentFilterHydrating ? (
+                                    <p className="conv-sidebar-empty conv-sidebar-empty--loading" role="status">
+                                        正在加载偏好…
+                                    </p>
+                                ) : recentHistory.length === 0 ? (
                                     <p className="conv-sidebar-empty">
                                         {recentFilter === RECENT_FILTER_NON_PROJECT ? '暂无未归项目的对话' : '暂无历史对话'}
                                     </p>
