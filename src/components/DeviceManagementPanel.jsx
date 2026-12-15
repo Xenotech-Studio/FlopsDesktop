@@ -25,6 +25,13 @@ async function defaultRenameDevice(deviceId, nextName) {
     const detail = payload && typeof payload.detail === "string" ? payload.detail : `HTTP ${response.status}`;
     throw new Error(detail);
   }
+  if (payload && typeof payload === "object" && payload.shared === true) {
+    return {
+      device_name: String(payload.device_name ?? ""),
+      personal_device_name: String(payload.personal_device_name ?? ""),
+      owner_device_name: String(payload.owner_device_name ?? ""),
+    };
+  }
   return String(payload?.device_name || nextName);
 }
 

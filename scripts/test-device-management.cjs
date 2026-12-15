@@ -27,7 +27,7 @@ const { createRoot } = require("react-dom/client");
 const base = path.resolve(__dirname, "..");
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-function loadDesktopComponents({ escClaims }) {
+function loadDesktopComponents({ escClaims, fetchDesktopApiImpl } = {}) {
   const cache = new Map();
 
   function load(file) {
@@ -37,6 +37,8 @@ function loadDesktopComponents({ escClaims }) {
       return {
         DeviceManagementView: dm.default,
         DeviceShareModal: dm.DeviceShareModal,
+        useTopBarWidgets: () => null,
+        midGenerationModifierLabel: () => "Ctrl",
       };
     }
     if (file.endsWith("/flowtaskCoreInit.js")) {
@@ -62,7 +64,10 @@ function loadDesktopComponents({ escClaims }) {
     }
     if (file.endsWith("/lib/clientCompat.js")) {
       return {
-        fetchDesktopApi: async () => {
+        fetchDesktopApi: async (reqPath, init) => {
+          if (typeof fetchDesktopApiImpl === "function") {
+            return fetchDesktopApiImpl(reqPath, init);
+          }
           throw new Error("unexpected fetchDesktopApi call");
         },
       };
@@ -189,8 +194,11 @@ function makeFixtureDevices() {
       workspace_skills: [],
     },
     {
-      device_id: "owner9:dev-gpu",
+      device_id: "dev-gpu@shared:owner9",
+      raw_device_id: "dev-gpu",
       device_name: "Team Mac · shared",
+      owner_device_name: "Team Mac",
+      personal_device_name: "",
       online: true,
       shared: true,
       owner_user_id: "owner9",
@@ -353,7 +361,7 @@ test("Desktop DeviceManagementPanel: card body does not open modal; inline renam
   const dialog = () => document.querySelector('[role="dialog"]');
   const backdrop = () => document.querySelector(".device-share-modal-backdrop");
 
-  // Shared card strips duplicate " · shared" suffix, shows owner nickname and risk help, has NO rename button & NO share row
+  // Shared card strips duplicate " · shared" suffix, shows owner nickname and risk help, allows personal note edit, and has NO share row
   const sharedCard = findCard("Team Mac");
   assert.ok(sharedCard);
   assert.doesNotMatch(sharedCard.querySelector(".device-card-name").textContent, /· shared/);
@@ -366,7 +374,10 @@ test("Desktop DeviceManagementPanel: card body does not open modal; inline renam
   assert.equal(document.querySelector('[role="tooltip"]').textContent, "共享提示：机器主人 owner9 可见输出。");
   await act(async () => riskHelp.click());
   assert.equal(document.querySelector('[role="tooltip"]'), null);
-  assert.equal(sharedCard.querySelector(".device-card-name-edit-btn"), null);
+  const sharedEditBtn = sharedCard.querySelector(".device-card-name-edit-btn");
+  assert.ok(sharedEditBtn);
+  assert.equal(sharedEditBtn.getAttribute("aria-label"), "编辑个人备注");
+  assert.equal(sharedCard.querySelector(".device-card-name-clear-btn"), null);
   assert.equal(sharedCard.querySelector("button.device-fold-trigger"), null);
   assert.equal(sharedCard.querySelectorAll("details.device-fold").length, 2);
 
@@ -803,4 +814,170 @@ test("Desktop SettingsTab layout wraps heading and sections in .settings-main-in
   const sectionsRule = ruleBody("\\.settings-sections");
   assert.match(sectionsRule, /max-width:\s*none/);
   assert.doesNotMatch(sectionsRule, /max-width:\s*600px/);
+});
+
+test("Desktop DeviceManagementPanel: shared device personal note edit, clear (button & empty input), offline support, fallback, and 403 error via real PATCH path", async (t) => {
+  document.body.innerHTML = '<main id="root"></main>';
+  const escClaims = { active: 0, events: [] };
+  const patchRequests = [];
+  let forceForbidden = false;
+
+  const sharedDevices = [
+    {
+      device_id: "dev-gpu@shared:owner9",
+      raw_device_id: "dev-gpu",
+      device_name: "Team Mac · shared",
+      owner_device_name: "Team Mac",
+      personal_device_name: "",
+      online: false,
+      shared: true,
+      owner_user_id: "owner9",
+      key_custody_notice: "共享提示：机器主人 owner9 可见输出。",
+      core_version: "0.2.50",
+      last_heartbeat_at: "2026-11-23T04:05:00Z",
+      workspace_root: "/srv/gpu",
+      capabilities: ["executor.command.exec"],
+      workspace_skills: [],
+    },
+  ];
+  const api = createCoreApi(sharedDevices);
+
+  const { DeviceManagementPanel } = loadDesktopComponents({
+    escClaims,
+    fetchDesktopApiImpl: async (reqPath, init) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      patchRequests.push({ reqPath, method: init?.method, body });
+      if (forceForbidden) {
+        return {
+          ok: false,
+          status: 403,
+          json: async () => ({ detail: "shared device access denied or revoked" }),
+        };
+      }
+      const nextPersonal = String(body.device_name || "").trim();
+      const ownerName = "Team Mac";
+      const effective = nextPersonal || ownerName;
+      const target = api.getDevices()[0];
+      target.personal_device_name = nextPersonal;
+      target.device_name = `${effective} · shared`;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          device_id: "dev-gpu@shared:owner9",
+          device_name: effective,
+          personal_device_name: nextPersonal,
+          owner_device_name: ownerName,
+          shared: true,
+        }),
+      };
+    },
+  });
+
+  const root = createRoot(document.getElementById("root"));
+  let runtimeRefreshCount = 0;
+
+  t.after(async () => {
+    await act(async () => root.unmount());
+    document.body.innerHTML = "";
+  });
+
+  await act(async () => {
+    root.render(
+      React.createElement(DeviceManagementPanel, {
+        coreApi: api.coreApi,
+        runtimeUp: true,
+        localDeviceId: "dev-local",
+        pollIntervalMs: 0,
+        onRefreshRuntimeInfo: () => {
+          runtimeRefreshCount += 1;
+        },
+      }),
+    );
+    await tick();
+  });
+
+  const card = () => document.querySelector('[data-device-id="dev-gpu@shared:owner9"]');
+  assert.ok(card());
+  assert.equal(card().querySelector(".device-card-name").textContent, "Team Mac");
+  assert.equal(card().querySelector(".device-shared-owner-name"), null);
+  assert.equal(card().querySelector(".device-card-name-clear-btn"), null);
+
+  // 1) Offline shared device can still edit personal note via Pencil + Enter
+  await act(async () => {
+    card().querySelector(".device-card-name-edit-btn").click();
+    await tick();
+  });
+  const input1 = card().querySelector('input[aria-label="个人备注"]');
+  assert.ok(input1);
+  assert.equal(input1.value, "");
+  await setInputValue(dom.window, input1, "实验室GPU");
+  await act(async () => {
+    input1.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await tick();
+  });
+
+  assert.equal(patchRequests.length, 1);
+  assert.equal(patchRequests[0].method, "PATCH");
+  assert.equal(patchRequests[0].reqPath, "/api/local_executor/devices/dev-gpu%40shared%3Aowner9");
+  assert.deepEqual(patchRequests[0].body, { device_name: "实验室GPU" });
+  assert.equal(runtimeRefreshCount, 0);
+  assert.equal(card().querySelector(".device-card-name").textContent, "实验室GPU");
+  assert.equal(card().querySelector(".device-shared-owner-name").textContent, "原名：Team Mac");
+  assert.ok(card().querySelector(".device-card-name-clear-btn"));
+
+  // 2) Clear personal note via dedicated 清除备注 button -> falls back to owner's name
+  await act(async () => {
+    card().querySelector(".device-card-name-clear-btn").click();
+    await tick();
+  });
+  assert.equal(patchRequests.length, 2);
+  assert.deepEqual(patchRequests[1].body, { device_name: "" });
+  assert.equal(card().querySelector(".device-card-name").textContent, "Team Mac");
+  assert.equal(card().querySelector(".device-shared-owner-name"), null);
+  assert.equal(card().querySelector(".device-card-name-clear-btn"), null);
+
+  // 3) Set note again, then clear by emptying input + Enter
+  await act(async () => {
+    card().querySelector(".device-card-name-edit-btn").click();
+    await tick();
+  });
+  await setInputValue(dom.window, card().querySelector('input[aria-label="个人备注"]'), "临时备注");
+  await act(async () => {
+    card()
+      .querySelector('input[aria-label="个人备注"]')
+      .dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await tick();
+  });
+  assert.equal(card().querySelector(".device-card-name").textContent, "临时备注");
+
+  await act(async () => {
+    card().querySelector(".device-card-name-edit-btn").click();
+    await tick();
+  });
+  const inputClear = card().querySelector('input[aria-label="个人备注"]');
+  assert.equal(inputClear.value, "临时备注");
+  await setInputValue(dom.window, inputClear, "   ");
+  await act(async () => {
+    inputClear.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await tick();
+  });
+  assert.equal(patchRequests.length, 4);
+  assert.deepEqual(patchRequests[3].body, { device_name: "" });
+  assert.equal(card().querySelector(".device-card-name").textContent, "Team Mac");
+
+  // 4) Revoked 403 error surfaces cleanly without changing displayed name
+  forceForbidden = true;
+  await act(async () => {
+    card().querySelector(".device-card-name-edit-btn").click();
+    await tick();
+  });
+  const inputErr = card().querySelector('input[aria-label="个人备注"]');
+  await setInputValue(dom.window, inputErr, "已撤权尝试");
+  await act(async () => {
+    inputErr.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await tick();
+  });
+  assert.match(card().querySelector('[role="alert"]').textContent, /无权访问该共享设备或授权已撤销/);
 });
