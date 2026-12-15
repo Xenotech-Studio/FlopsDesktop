@@ -1,184 +1,82 @@
 /**
- * Command+T / Control+T 聚焦当前对话 composer 的短时视觉提示。
+ * Command+T / Control+T 聚焦当前对话 composer 的视觉配置。
  *
- * 设计语言复用欢迎页 `.composer-pill` 的 `welcomePillHalo`（中性单色光晕 + 轻轮廓 +
- * `cubic-bezier(0.22, 1, 0.36, 1)` 缓出），采用**单向由大到小收缩**的聚焦锁定动效：
- * 一开始较大的一圈柔和轮廓与光晕向输入框收拢并淡出，全程无先外扩再收缩，不改变
- * `.composer-pill` 自身盒模型或 `getBoundingClientRect()`（零布局偏移、不干扰
- * ResizeObserver 与 anchor-name 定位）。仅在快捷键触发聚焦时添加，结束后自动移除。
+ * 复用 `./shortcut-focus-cue.css` 中的共享单向向内收缩 keyframes，此处仅提供
+ * `.composer-pill` 自身的圆角、起始外扩距离与静态环境阴影变量覆盖，以及对欢迎页
+ * `welcomePillHalo` 的特指性兜底。
  */
 
-@keyframes composerShortcutFocusHaloLight {
-  0% {
-    border-color: rgba(23, 23, 23, 0.34);
-    box-shadow:
-      0 0 0 5px rgba(17, 17, 17, 0.06),
-      0 0 38px rgba(15, 23, 42, 0.11),
-      0 12px 32px rgba(15, 23, 42, 0.08),
-      inset 0 1px 0 rgba(255, 255, 255, 0.98);
-  }
-  55% {
-    border-color: rgba(23, 23, 23, 0.28);
-    box-shadow:
-      0 0 0 1.5px rgba(17, 17, 17, 0.07),
-      0 0 22px rgba(15, 23, 42, 0.075),
-      0 4px 16px rgba(15, 23, 42, 0.055),
-      inset 0 1px 0 rgba(255, 255, 255, 0.96);
-  }
-  100% {
-    border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 72%, transparent);
-    box-shadow:
-      0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
-      0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
-  }
-}
-
-@keyframes composerShortcutFocusHaloDark {
-  0% {
-    border-color: rgba(237, 237, 237, 0.52);
-    box-shadow:
-      0 0 0 5px rgba(255, 255, 255, 0.10),
-      0 0 38px rgba(255, 255, 255, 0.11),
-      0 0 20px rgba(0, 0, 0, 0.5),
-      inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  }
-  55% {
-    border-color: rgba(237, 237, 237, 0.38);
-    box-shadow:
-      0 0 0 1.5px rgba(255, 255, 255, 0.11),
-      0 0 22px rgba(255, 255, 255, 0.06),
-      0 0 20px rgba(0, 0, 0, 0.5),
-      inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  }
-  100% {
-    border-color: var(--dt-border, #3e3e3e);
-    box-shadow:
-      0 0 20px rgba(0, 0, 0, 0.5),
-      0 0 1px rgba(0, 0, 0, 0.55);
-  }
-}
-
-@keyframes composerShortcutFocusConvergeLight {
-  0% {
-    inset: -9px;
-    border-radius: calc(var(--composer-focus-cue-radius, var(--composer-pill-radius, 27px)) + 9px);
-    border-color: rgba(17, 17, 17, 0.28);
-    box-shadow: 0 0 16px rgba(15, 23, 42, 0.10);
-    opacity: 0.92;
-  }
-  65% {
-    inset: -1.5px;
-    border-radius: calc(var(--composer-focus-cue-radius, var(--composer-pill-radius, 27px)) + 1.5px);
-    border-color: rgba(17, 17, 17, 0.22);
-    box-shadow: 0 0 6px rgba(15, 23, 42, 0.05);
-    opacity: 0.52;
-  }
-  100% {
-    inset: 0px;
-    border-radius: var(--composer-focus-cue-radius, var(--composer-pill-radius, 27px));
-    border-color: rgba(17, 17, 17, 0);
-    box-shadow: 0 0 0 rgba(15, 23, 42, 0);
-    opacity: 0;
-  }
-}
-
-@keyframes composerShortcutFocusConvergeDark {
-  0% {
-    inset: -9px;
-    border-radius: calc(var(--composer-focus-cue-radius, var(--composer-pill-radius, 27px)) + 9px);
-    border-color: rgba(237, 237, 237, 0.44);
-    box-shadow: 0 0 18px rgba(255, 255, 255, 0.14);
-    opacity: 0.92;
-  }
-  65% {
-    inset: -1.5px;
-    border-radius: calc(var(--composer-focus-cue-radius, var(--composer-pill-radius, 27px)) + 1.5px);
-    border-color: rgba(237, 237, 237, 0.30);
-    box-shadow: 0 0 7px rgba(255, 255, 255, 0.07);
-    opacity: 0.52;
-  }
-  100% {
-    inset: 0px;
-    border-radius: var(--composer-focus-cue-radius, var(--composer-pill-radius, 27px));
-    border-color: rgba(237, 237, 237, 0);
-    box-shadow: 0 0 0 rgba(255, 255, 255, 0);
-    opacity: 0;
-  }
-}
-
-@keyframes composerShortcutFocusReducedLight {
-  0% {
-    border-color: rgba(23, 23, 23, 0.45);
-    box-shadow: 0 0 0 2px rgba(17, 17, 17, 0.12);
-  }
-  100% {
-    border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 72%, transparent);
-    box-shadow:
-      0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
-      0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
-  }
-}
-
-@keyframes composerShortcutFocusReducedDark {
-  0% {
-    border-color: rgba(237, 237, 237, 0.58);
-    box-shadow:
-      0 0 0 2px rgba(255, 255, 255, 0.16),
-      0 0 20px rgba(0, 0, 0, 0.5);
-  }
-  100% {
-    border-color: var(--dt-border, #3e3e3e);
-    box-shadow:
-      0 0 20px rgba(0, 0, 0, 0.5),
-      0 0 1px rgba(0, 0, 0, 0.55);
-  }
-}
+@import "./shortcut-focus-cue.css";
 
 .composer-pill.composer-pill--shortcut-focus-cue,
 .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue {
-  animation: composerShortcutFocusHaloLight 520ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
+  --focus-cue-radius: var(--composer-focus-cue-radius, var(--composer-pill-radius, 27px));
+  --focus-cue-start-offset: 9px;
+  --focus-cue-mid-offset: 1.5px;
+  --focus-cue-shadow-start-light:
+    0 0 0 5px rgba(17, 17, 17, 0.06),
+    0 0 38px rgba(15, 23, 42, 0.11),
+    0 12px 32px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  --focus-cue-shadow-mid-light:
+    0 0 0 1.5px rgba(17, 17, 17, 0.07),
+    0 0 22px rgba(15, 23, 42, 0.075),
+    0 4px 16px rgba(15, 23, 42, 0.055),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --focus-cue-rest-border-light: color-mix(in srgb, var(--color-border, #e5e5e5) 72%, transparent);
+  --focus-cue-shadow-rest-light:
+    0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
+    0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
+  --focus-cue-reduced-rest-shadow-light:
+    0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
+    0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
+  --focus-cue-shadow-start-dark:
+    0 0 0 5px rgba(255, 255, 255, 0.10),
+    0 0 38px rgba(255, 255, 255, 0.11),
+    0 0 20px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --focus-cue-shadow-mid-dark:
+    0 0 0 1.5px rgba(255, 255, 255, 0.11),
+    0 0 22px rgba(255, 255, 255, 0.06),
+    0 0 20px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --focus-cue-rest-border-dark: var(--dt-border, #3e3e3e);
+  --focus-cue-shadow-rest-dark:
+    0 0 20px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(0, 0, 0, 0.55);
+  --focus-cue-reduced-start-shadow-dark:
+    0 0 0 2px rgba(255, 255, 255, 0.16),
+    0 0 20px rgba(0, 0, 0, 0.5);
+  --focus-cue-reduced-rest-shadow-dark:
+    0 0 20px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(0, 0, 0, 0.55);
+  animation: shortcutFocusCueHaloLight 520ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
 }
 
 .composer-pill.composer-pill--stacked.composer-pill--shortcut-focus-cue {
   --composer-focus-cue-radius: 26px;
 }
 
-.composer-pill.composer-pill--shortcut-focus-cue::after,
-.chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border: 1.5px solid transparent;
-  border-radius: var(--composer-focus-cue-radius, var(--composer-pill-radius, 27px));
-  pointer-events: none;
-  box-sizing: border-box;
-  animation: composerShortcutFocusConvergeLight 460ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
+.chat-empty-stage--enter .composer-empty-row .composer-pill.composer-pill--shortcut-focus-cue {
+  animation: shortcutFocusCueHaloLight 520ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
 }
 
 html[data-theme="dark"] .composer-pill.composer-pill--shortcut-focus-cue,
-html[data-theme="dark"] .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue {
-  animation: composerShortcutFocusHaloDark 520ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
-}
-
-html[data-theme="dark"] .composer-pill.composer-pill--shortcut-focus-cue::after,
-html[data-theme="dark"] .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue::after {
-  animation: composerShortcutFocusConvergeDark 460ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
+html[data-theme="dark"] .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue,
+html[data-theme="dark"] .chat-empty-stage--enter .composer-empty-row .composer-pill.composer-pill--shortcut-focus-cue {
+  animation: shortcutFocusCueHaloDark 520ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .composer-pill.composer-pill--shortcut-focus-cue,
-  .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue {
-    animation: composerShortcutFocusReducedLight 280ms ease-out 0ms 1 both;
+  .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue,
+  .chat-empty-stage--enter .composer-empty-row .composer-pill.composer-pill--shortcut-focus-cue {
+    animation: shortcutFocusCueReducedLight 280ms ease-out 0ms 1 both;
   }
 
   html[data-theme="dark"] .composer-pill.composer-pill--shortcut-focus-cue,
-  html[data-theme="dark"] .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue {
-    animation: composerShortcutFocusReducedDark 280ms ease-out 0ms 1 both;
-  }
-
-  .composer-pill.composer-pill--shortcut-focus-cue::after,
-  .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue::after {
-    display: none;
-    animation: none;
+  html[data-theme="dark"] .chat-empty-stage .composer-pill.composer-pill--shortcut-focus-cue,
+  html[data-theme="dark"] .chat-empty-stage--enter .composer-empty-row .composer-pill.composer-pill--shortcut-focus-cue {
+    animation: shortcutFocusCueReducedDark 280ms ease-out 0ms 1 both;
   }
 }

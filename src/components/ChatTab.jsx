@@ -16,6 +16,11 @@ import { Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Tr
 import { shouldShowTabUnread } from "../lib/manualUnreadHold.mjs";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { activeComposerFocusRegistry, hasBlockingComposerFocusOverlay } from "../lib/focusActiveComposer.mjs";
+import {
+  clearShortcutFocusCue,
+  focusAndTriggerShortcutCue,
+  scheduleShortcutFocusCueOnFocus,
+} from "../lib/shortcutFocusCue.mjs";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
 import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
@@ -740,6 +745,12 @@ export default function ChatTab({
   onClearWorkspaceRef.current = onClearWorkspace;
   useEffect(() => {
     const isBlocked = () => isEscClaimActive() || hasVisibleAriaModal();
+    let cancelPendingSidebarFindCue = null;
+    const clearSidebarFindCue = () => {
+      cancelPendingSidebarFindCue?.();
+      cancelPendingSidebarFindCue = null;
+      clearShortcutFocusCue(sidebarSearchRef.current?.closest?.(".conv-sidebar-search"));
+    };
     const controller = createSidebarShortcutController({
       mac: isMac(),
       isOpen: () => historyDropdownOpenRef.current,
@@ -752,6 +763,7 @@ export default function ChatTab({
         setHistoryDropdownOpen(true);
       },
       onClose: () => {
+        clearSidebarFindCue();
         sidebarRestorePendingRef.current = true;
         setHistoryDropdownOpen(false);
       },
@@ -784,13 +796,24 @@ export default function ChatTab({
           activeElement: document.activeElement,
           eventTarget: event?.target,
         });
-        // TODO(focus-cue): 待 6c119691 的共享向内收缩聚焦动效 API 落地后，
-        // 在 action === "open"（侧栏打开并聚焦搜索框后）与 action === "focus"（重新聚焦搜索框）时
-        // 对 sidebarSearchRef.current?.closest?.(".conv-sidebar-search") 触发共享动效；
-        // action === "close"（关闭侧栏）不触发。
-        if (action === "open") controller.openForFind();
-        else if (action === "close") controller.closeForFind();
-        else sidebarSearchRef.current?.focus();
+        if (action === "open") {
+          clearSidebarFindCue();
+          controller.openForFind();
+          cancelPendingSidebarFindCue = scheduleShortcutFocusCueOnFocus({
+            getFocusTarget: () => sidebarSearchRef.current,
+            getCueTarget: () => sidebarSearchRef.current?.closest?.(".conv-sidebar-search"),
+          });
+        } else if (action === "close") {
+          clearSidebarFindCue();
+          controller.closeForFind();
+        } else {
+          cancelPendingSidebarFindCue?.();
+          cancelPendingSidebarFindCue = null;
+          focusAndTriggerShortcutCue(
+            sidebarSearchRef.current,
+            sidebarSearchRef.current?.closest?.(".conv-sidebar-search"),
+          );
+        }
       },
     });
     window.addEventListener('keydown', controller.onCaptureKeyDown, true);
@@ -799,6 +822,7 @@ export default function ChatTab({
     window.addEventListener('keyup', controller.onBubbleKeyUp, false);
     window.addEventListener('blur', controller.clear);
     return () => {
+      clearSidebarFindCue();
       unmountFind();
       window.removeEventListener('keydown', controller.onCaptureKeyDown, true);
       window.removeEventListener('keyup', controller.onCaptureKeyUp, true);
@@ -813,6 +837,7 @@ export default function ChatTab({
       useEffect 在 DOM commit 后跑，此时侧边栏搜索框已卸载，focus 不会被它再抢走。 */
   useEffect(() => {
     if (historyDropdownOpen) return;
+    clearShortcutFocusCue(sidebarSearchRef.current?.closest?.(".conv-sidebar-search"));
     const shouldRestore = sidebarRestorePendingRef.current;
     sidebarRestorePendingRef.current = false;
     const el = sidebarPrevFocusRef.current;

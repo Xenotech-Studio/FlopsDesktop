@@ -51,6 +51,7 @@ import DeleteConversationModal from './DeleteConversationModal.jsx';
 import ProjectFolderModal from './ProjectFolderModal.jsx';
 import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
 import './conversation-sidebar.css';
+import './shortcut-focus-cue.css';
 
 const serverBaseOf = (session) =>
     String(session?.server_base_url || '').trim().replace(/\/$/, '');

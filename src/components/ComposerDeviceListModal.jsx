@@ -18,7 +18,12 @@ import {
   shouldToggleCloseQuickDeviceListModal,
   stepDeviceSearchHighlightIndex,
 } from "../utils/quickDeviceListShortcut.mjs";
+import {
+  clearShortcutFocusCue,
+  focusAndTriggerShortcutCue,
+} from "../lib/shortcutFocusCue.mjs";
 import "../cocoder-ui-core/components/cocoder-desktop.css";
+import "./shortcut-focus-cue.css";
 import "./ComposerDeviceListModal.css";
 
 /**
@@ -107,6 +112,7 @@ export default function ComposerDeviceListModal({
   // 打开时记录原焦点、清空旧搜索词并自动聚焦搜索框；关闭时清状态并按需归还焦点
   useEffect(() => {
     if (!open) {
+      clearShortcutFocusCue(searchBoxRef.current);
       const wasOpen = wasOpenRef.current;
       wasOpenRef.current = false;
       setSummary(null);
@@ -199,8 +205,7 @@ export default function ComposerDeviceListModal({
       ) {
         e.preventDefault();
         e.stopPropagation();
-        searchInputRef.current?.focus({ preventScroll: true });
-        // TODO(6c119691): 待共享向内收缩聚焦动效 API 就绪后，此处对 searchBoxRef.current 触发与 Mod+T 同源的聚焦提示动效。
+        focusAndTriggerShortcutCue(searchInputRef.current, searchBoxRef.current);
         return;
       }
 
@@ -227,6 +232,7 @@ export default function ComposerDeviceListModal({
     window.addEventListener("keydown", onKeyDown);
     return () => {
       cancelAnimationFrame(focusTimer);
+      clearShortcutFocusCue(searchBoxRef.current);
       window.removeEventListener("compositionstart", onCompositionStart, true);
       window.removeEventListener("compositionend", onCompositionEnd, true);
       window.removeEventListener("blur", onWindowBlur);

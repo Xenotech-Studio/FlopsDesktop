@@ -1346,8 +1346,11 @@ async function runElectronRunner(outDir, shotDir) {
 
     // Move focus to a card control, then press Cmd+F on macOS -> focuses search box, keeps 'kiri', sidebar find stays 0
     const macCmdFFacts = await js(`(() => {
+      const box = document.querySelector('.composer-device-list-search-box');
       const input = document.querySelector('.composer-device-list-search-input');
       const cardBtn = document.querySelector('.device-card .device-fold-trigger');
+      const cueSeqBeforeCmdF = box?.dataset?.focusCueSeq || '';
+      const restRect = box ? box.getBoundingClientRect().toJSON() : null;
       cardBtn.focus();
 
       // Wrong modifier on macOS (Ctrl+F) must NOT hijack
@@ -1355,17 +1358,21 @@ async function runElectronRunner(outDir, shotDir) {
       cardBtn.dispatchEvent(ctrlFEv);
       const ctrlFStayedOnBtn = document.activeElement === cardBtn;
 
-      // Cmd+F from card control -> focuses search input, preserves query, blocks sidebar find
+      // Cmd+F from card control -> focuses search input, preserves query, blocks sidebar find, plays shared focus cue
       const cmdFFromCardEv = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
       cardBtn.dispatchEvent(cmdFFromCardEv);
+      const peakRect = box ? box.getBoundingClientRect().toJSON() : null;
       const afterFromCard = {
         prevented: cmdFFromCardEv.defaultPrevented,
         searchFocused: document.activeElement === input,
         valuePreserved: input.value === 'kiri',
         sidebarFindCount: window.__sidebarFindCount,
+        cueActive: !!box?.classList?.contains('shortcut-focus-cue--active'),
+        cueSeq: box?.dataset?.focusCueSeq || '',
+        rectUnchanged: Boolean(restRect && peakRect && restRect.width === peakRect.width && restRect.height === peakRect.height && restRect.top === peakRect.top && restRect.left === peakRect.left),
       };
 
-      // Cmd+F when search input is ALREADY focused -> stays focused, keeps query, blocks sidebar find
+      // Cmd+F when search input is ALREADY focused -> stays focused, keeps query, blocks sidebar find, replays cue
       const cmdFAlreadyFocusedEv = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
       input.dispatchEvent(cmdFAlreadyFocusedEv);
       const afterAlreadyFocused = {
@@ -1373,6 +1380,8 @@ async function runElectronRunner(outDir, shotDir) {
         searchFocused: document.activeElement === input,
         valuePreserved: input.value === 'kiri',
         sidebarFindCount: window.__sidebarFindCount,
+        cueActive: !!box?.classList?.contains('shortcut-focus-cue--active'),
+        cueSeq: box?.dataset?.focusCueSeq || '',
       };
 
       // IME composing -> Cmd+F must NOT be intercepted
@@ -1382,21 +1391,28 @@ async function runElectronRunner(outDir, shotDir) {
       input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
 
       return {
+        cueSeqBeforeCmdF,
         ctrlFStayedOnBtn,
         afterFromCard,
         afterAlreadyFocused,
         imePrevented: imeCmdFEv.defaultPrevented,
       };
     })()`);
+    assert.equal(macCmdFFacts.cueSeqBeforeCmdF, '', "Cmd+E open / plain focus must NOT trigger Cmd+F focus cue");
     assert.equal(macCmdFFacts.ctrlFStayedOnBtn, true, "macOS Ctrl+F must not steal focus from card button");
     assert.equal(macCmdFFacts.afterFromCard.prevented, true);
     assert.equal(macCmdFFacts.afterFromCard.searchFocused, true, "macOS Cmd+F from card control must focus device search input");
     assert.equal(macCmdFFacts.afterFromCard.valuePreserved, true, "macOS Cmd+F must preserve existing search query");
     assert.equal(macCmdFFacts.afterFromCard.sidebarFindCount, 0, "macOS Cmd+F inside modal must NOT trigger global sidebar find");
+    assert.equal(macCmdFFacts.afterFromCard.cueActive, true, "macOS Cmd+F must trigger shared inward focus cue on device search box");
+    assert.equal(macCmdFFacts.afterFromCard.cueSeq, '1', "macOS Cmd+F must increment focusCueSeq to 1");
+    assert.equal(macCmdFFacts.afterFromCard.rectUnchanged, true, "device search focus cue must cause zero layout shift");
     assert.equal(macCmdFFacts.afterAlreadyFocused.prevented, true);
     assert.equal(macCmdFFacts.afterAlreadyFocused.searchFocused, true, "macOS Cmd+F while already in search must keep search focused");
     assert.equal(macCmdFFacts.afterAlreadyFocused.valuePreserved, true, "macOS Cmd+F while already in search must preserve query");
     assert.equal(macCmdFFacts.afterAlreadyFocused.sidebarFindCount, 0, "macOS Cmd+F while already in search must NOT trigger global sidebar find");
+    assert.equal(macCmdFFacts.afterAlreadyFocused.cueActive, true, "repeat Cmd+F must replay shared focus cue");
+    assert.equal(macCmdFFacts.afterAlreadyFocused.cueSeq, '2', "repeat Cmd+F must increment focusCueSeq to 2");
     assert.equal(macCmdFFacts.imePrevented, false, "IME Cmd+F must NOT be intercepted");
 
     // Nested DeviceShareModal: Tab stays inside share modal AND Cmd+F must NOT pull focus back to quick device list search!

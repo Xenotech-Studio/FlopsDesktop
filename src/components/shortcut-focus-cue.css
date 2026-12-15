@@ -1,0 +1,215 @@
+/**
+ * 快捷键聚焦输入框的共享短时视觉反馈（单向由大到小向内收缩）。
+ *
+ * 供 Command+T / Control+T（对话 composer）、Command+F / Control+F（全局侧边栏搜索框、
+ * Command+E 快捷设备列表搜索框）等快捷键聚焦场景统一复用，避免各处重复定义动效：
+ * - 单向收缩：外圈柔和轮廓从 `--focus-cue-start-offset` 严格收拢到 `0px` 并淡出，无先外扩。
+ * - 零布局偏移：不修改目标盒模型、宽高或 `getBoundingClientRect()`，不干扰 ResizeObserver。
+ * - 圆角与尺寸自适应：通过 `--focus-cue-radius` / `--focus-cue-start-offset` 保持各帧同心圆角。
+ * - 主题与无障碍：完整适配浅色、深色（`html[data-theme="dark"]`）与 `prefers-reduced-motion`。
+ * - 防裁切：当目标贴近 `overflow: hidden` / `contain: paint` 祖先边缘（如侧边栏顶部搜索胶囊）时，
+ *   helper 自动挂载 `shortcut-focus-cue-portal` 承载同一套收缩轮廓 keyframes，同时禁用宿主 `::after`
+ *   以杜绝双环与顶边裁切。
+ */
+
+@keyframes shortcutFocusCueHaloLight {
+  0% {
+    border-color: var(--focus-cue-start-border-light, rgba(23, 23, 23, 0.34));
+    box-shadow: var(
+      --focus-cue-shadow-start-light,
+      0 0 0 3.5px rgba(17, 17, 17, 0.06),
+      0 0 22px rgba(15, 23, 42, 0.09)
+    );
+  }
+  55% {
+    border-color: var(--focus-cue-mid-border-light, rgba(23, 23, 23, 0.28));
+    box-shadow: var(
+      --focus-cue-shadow-mid-light,
+      0 0 0 1.25px rgba(17, 17, 17, 0.07),
+      0 0 12px rgba(15, 23, 42, 0.055)
+    );
+  }
+  100% {
+    border-color: var(--focus-cue-rest-border-light, var(--color-border-strong, #d4d4d4));
+    box-shadow: var(
+      --focus-cue-shadow-rest-light,
+      0 0 0 0 rgba(17, 17, 17, 0),
+      0 0 0 rgba(15, 23, 42, 0)
+    );
+  }
+}
+
+@keyframes shortcutFocusCueHaloDark {
+  0% {
+    border-color: var(--focus-cue-start-border-dark, rgba(237, 237, 237, 0.52));
+    box-shadow: var(
+      --focus-cue-shadow-start-dark,
+      0 0 0 3.5px rgba(255, 255, 255, 0.10),
+      0 0 22px rgba(255, 255, 255, 0.10)
+    );
+  }
+  55% {
+    border-color: var(--focus-cue-mid-border-dark, rgba(237, 237, 237, 0.38));
+    box-shadow: var(
+      --focus-cue-shadow-mid-dark,
+      0 0 0 1.25px rgba(255, 255, 255, 0.10),
+      0 0 12px rgba(255, 255, 255, 0.055)
+    );
+  }
+  100% {
+    border-color: var(--focus-cue-rest-border-dark, rgba(255, 255, 255, 0.24));
+    box-shadow: var(
+      --focus-cue-shadow-rest-dark,
+      0 0 0 0 rgba(255, 255, 255, 0),
+      0 0 0 rgba(255, 255, 255, 0)
+    );
+  }
+}
+
+@keyframes shortcutFocusCueConvergeLight {
+  0% {
+    inset: calc(var(--focus-cue-start-offset, 7px) * -1);
+    border-radius: calc(var(--focus-cue-radius, 999px) + var(--focus-cue-start-offset, 7px));
+    border-color: rgba(17, 17, 17, 0.28);
+    box-shadow: 0 0 16px rgba(15, 23, 42, 0.10);
+    opacity: 0.92;
+  }
+  65% {
+    inset: calc(var(--focus-cue-mid-offset, 1.5px) * -1);
+    border-radius: calc(var(--focus-cue-radius, 999px) + var(--focus-cue-mid-offset, 1.5px));
+    border-color: rgba(17, 17, 17, 0.22);
+    box-shadow: 0 0 6px rgba(15, 23, 42, 0.05);
+    opacity: 0.52;
+  }
+  100% {
+    inset: 0px;
+    border-radius: var(--focus-cue-radius, 999px);
+    border-color: rgba(17, 17, 17, 0);
+    box-shadow: 0 0 0 rgba(15, 23, 42, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes shortcutFocusCueConvergeDark {
+  0% {
+    inset: calc(var(--focus-cue-start-offset, 7px) * -1);
+    border-radius: calc(var(--focus-cue-radius, 999px) + var(--focus-cue-start-offset, 7px));
+    border-color: rgba(237, 237, 237, 0.44);
+    box-shadow: 0 0 18px rgba(255, 255, 255, 0.14);
+    opacity: 0.92;
+  }
+  65% {
+    inset: calc(var(--focus-cue-mid-offset, 1.5px) * -1);
+    border-radius: calc(var(--focus-cue-radius, 999px) + var(--focus-cue-mid-offset, 1.5px));
+    border-color: rgba(237, 237, 237, 0.30);
+    box-shadow: 0 0 7px rgba(255, 255, 255, 0.07);
+    opacity: 0.52;
+  }
+  100% {
+    inset: 0px;
+    border-radius: var(--focus-cue-radius, 999px);
+    border-color: rgba(237, 237, 237, 0);
+    box-shadow: 0 0 0 rgba(255, 255, 255, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes shortcutFocusCueReducedLight {
+  0% {
+    border-color: rgba(23, 23, 23, 0.45);
+    box-shadow: 0 0 0 2px rgba(17, 17, 17, 0.12);
+  }
+  100% {
+    border-color: var(--focus-cue-rest-border-light, var(--color-border-strong, #d4d4d4));
+    box-shadow: var(--focus-cue-reduced-rest-shadow-light, 0 0 0 0 rgba(17, 17, 17, 0));
+  }
+}
+
+@keyframes shortcutFocusCueReducedDark {
+  0% {
+    border-color: rgba(237, 237, 237, 0.58);
+    box-shadow: var(
+      --focus-cue-reduced-start-shadow-dark,
+      0 0 0 2px rgba(255, 255, 255, 0.16)
+    );
+  }
+  100% {
+    border-color: var(--focus-cue-rest-border-dark, rgba(255, 255, 255, 0.24));
+    box-shadow: var(--focus-cue-reduced-rest-shadow-dark, 0 0 0 0 rgba(255, 255, 255, 0));
+  }
+}
+
+/* 零特指性兜底，仅对默认 static 容器建立 ::after 定位参考，不覆盖已有 absolute/fixed/sticky */
+:where(.shortcut-focus-cue--active) {
+  position: relative;
+}
+
+.shortcut-focus-cue--active {
+  animation: shortcutFocusCueHaloLight 520ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
+}
+
+.shortcut-focus-cue--active::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1.5px solid transparent;
+  border-radius: var(--focus-cue-radius, 999px);
+  pointer-events: none;
+  box-sizing: border-box;
+  z-index: 2;
+  animation: shortcutFocusCueConvergeLight 460ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
+}
+
+/* 当检测到祖先 overflow/contain 裁切而改用 portal 承载外圈时，隐藏宿主 ::after 避免双环 */
+.shortcut-focus-cue--active[data-focus-cue-ring="portal"]::after {
+  display: none;
+  animation: none;
+}
+
+html[data-theme="dark"] .shortcut-focus-cue--active {
+  animation: shortcutFocusCueHaloDark 520ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
+}
+
+html[data-theme="dark"] .shortcut-focus-cue--active::after {
+  animation: shortcutFocusCueConvergeDark 460ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
+}
+
+/* 独立外圈 portal：固定于视口顶层、透明不拦截指针，与宿主 ::after 共用完全相同的收缩 keyframes */
+.shortcut-focus-cue-portal {
+  position: fixed;
+  pointer-events: none;
+  box-sizing: border-box;
+  z-index: 2147483000;
+  contain: layout style;
+}
+
+.shortcut-focus-cue-portal::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1.5px solid transparent;
+  border-radius: var(--focus-cue-radius, 999px);
+  pointer-events: none;
+  box-sizing: border-box;
+  animation: shortcutFocusCueConvergeLight 460ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
+}
+
+html[data-theme="dark"] .shortcut-focus-cue-portal::after {
+  animation: shortcutFocusCueConvergeDark 460ms cubic-bezier(0.22, 1, 0.36, 1) 0ms 1 both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shortcut-focus-cue--active {
+    animation: shortcutFocusCueReducedLight 280ms ease-out 0ms 1 both;
+  }
+
+  html[data-theme="dark"] .shortcut-focus-cue--active {
+    animation: shortcutFocusCueReducedDark 280ms ease-out 0ms 1 both;
+  }
+
+  .shortcut-focus-cue--active::after,
+  .shortcut-focus-cue-portal {
+    display: none;
+    animation: none;
+  }
+}

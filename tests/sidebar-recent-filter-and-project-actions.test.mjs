@@ -2094,18 +2094,22 @@ app.whenReady().then(async () => {
         activeClass: active?.className || '',
         activeTag: active?.tagName || '',
         searchValue: document.querySelector('.conv-sidebar-search-input')?.value || '',
+        searchCueSeq: document.querySelector('.conv-sidebar-search')?.dataset?.focusCueSeq || '',
+        searchCueActive: !!document.querySelector('.conv-sidebar-search')?.classList?.contains('shortcut-focus-cue--active'),
+        portalCount: document.querySelectorAll('.shortcut-focus-cue-portal').length,
         highlightedText: hl?.textContent?.trim() || null,
         projectExpanded: document.querySelector('.conv-sidebar-project--row .conv-sidebar-project-main')?.getAttribute('aria-expanded') || null,
         cmFindCount: window.__CM_FIND_COUNT__,
       };
     \`);
 
-    // 1. Focus composer -> Cmd/Ctrl+F opens sidebar and focuses search input
+    // 1. Focus composer -> Cmd/Ctrl+F opens sidebar and focuses search input (+ plays shared inward focus cue)
     await run('document.getElementById("stub-composer").focus()');
     await sendKey('F', [${JSON.stringify(findMod)}]);
     let st = await snapshot();
     assert.equal(st.open, true, 'Cmd/Ctrl+F from closed opens sidebar');
     assert.match(st.activeClass, /conv-sidebar-search-input/, 'search input must be focused');
+    assert.equal(st.searchCueSeq, '1', 'Cmd/Ctrl+F opening sidebar must trigger shared focus cue once after real focus lands');
 
     // 2. Browse mode Tab / Shift+Tab navigation:
     //    Tab 1: moves from search input -> item 0 (文档) with focus in conv-sidebar-body
@@ -2152,12 +2156,15 @@ app.whenReady().then(async () => {
     st = await snapshot();
     assert.equal(st.open, true, 'Cmd/Ctrl+F while focus is on sidebar body must NOT close sidebar');
     assert.match(st.activeClass, /conv-sidebar-search-input/, 'Cmd/Ctrl+F must refocus sidebar search input');
+    assert.equal(st.searchCueSeq, '2', 'Cmd/Ctrl+F refocusing sidebar search must re-trigger shared focus cue');
 
-    //    Now search input IS focused (empty text) -> Cmd/Ctrl+F closes sidebar & restores focus to composer!
+    //    Now search input IS focused (empty text) -> Cmd/Ctrl+F closes sidebar & restores focus to composer (NO cue on close!)
     await sendKey('F', [${JSON.stringify(findMod)}]);
     st = await snapshot();
     assert.equal(st.open, false, 'Cmd/Ctrl+F while focused in empty search input must close sidebar');
     assert.equal(st.activeId, 'stub-composer', 'closing via Cmd/Ctrl+F restores focus to composer');
+    assert.equal(st.searchCueSeq, '2', 'closing sidebar via Cmd/Ctrl+F must NOT trigger focus cue');
+    assert.equal(st.portalCount, 0, 'closing sidebar must immediately clean up any focus cue portal');
 
     // 4. Search mode Tab / Shift+Tab + non-empty Cmd/Ctrl+F close + IME guard
     await sendKey('F', [${JSON.stringify(findMod)}]);

@@ -279,7 +279,7 @@ test("triggerComposerPillFocusCue supports rapid repeat triggers, animationend c
 
   // Child / unrelated animationend must NOT clear cue early
   for (const fn of [...(listeners.get("animationend") || [])]) {
-    fn({ target: {}, animationName: "composerShortcutFocusHaloLight" });
+    fn({ target: {}, animationName: "shortcutFocusCueHaloLight" });
     fn({ target: pill, animationName: "unrelatedAnim" });
   }
   assert.equal(classes.has(COMPOSER_FOCUS_CUE_CLASS), true);
@@ -292,7 +292,7 @@ test("triggerComposerPillFocusCue supports rapid repeat triggers, animationend c
 
   // Matching animationend cleans up class and timer
   for (const fn of [...(listeners.get("animationend") || [])]) {
-    fn({ target: pill, animationName: "composerShortcutFocusHaloLight" });
+    fn({ target: pill, animationName: "shortcutFocusCueHaloLight" });
   }
   assert.equal(classes.has(COMPOSER_FOCUS_CUE_CLASS), false);
   assert.equal(timers.size, 0);
@@ -345,27 +345,27 @@ test("focusActive fires triggerFocusCue once per shortcut activation and never w
   unreg();
 });
 
-test("composer-focus-cue.css contracts monotonically inward from large to small with no outward expansion", () => {
+test("shortcut-focus-cue.css & composer-focus-cue.css contract monotonically inward from large to small with no outward expansion", () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const css = fs.readFileSync(path.join(here, "../src/components/composer-focus-cue.css"), "utf8");
-  for (const name of ["composerShortcutFocusConvergeLight", "composerShortcutFocusConvergeDark"]) {
-    const start = css.indexOf(`@keyframes ${name}`);
+  const sharedCss = fs.readFileSync(path.join(here, "../src/components/shortcut-focus-cue.css"), "utf8");
+  const composerCss = fs.readFileSync(path.join(here, "../src/components/composer-focus-cue.css"), "utf8");
+  assert.match(composerCss, /@import\s+["']\.\/shortcut-focus-cue\.css["']/);
+  assert.equal(/@keyframes\b/.test(composerCss), false, "composer-focus-cue.css must reuse shared keyframes without duplicating @keyframes");
+
+  for (const name of ["shortcutFocusCueConvergeLight", "shortcutFocusCueConvergeDark"]) {
+    const start = sharedCss.indexOf(`@keyframes ${name}`);
     assert.ok(start >= 0, `missing @keyframes ${name}`);
-    const end = css.indexOf("\n}\n", start);
-    const block = css.slice(start, end);
-    const insets = [...block.matchAll(/inset:\s*(-?\d+(?:\.\d+)?)px/g)].map((m) => Number(m[1]));
-    assert.ok(insets.length >= 3, `${name} should define start/mid/end inset`);
-    assert.ok(insets[0] < -4, `${name} should start clearly outside the pill (${insets[0]}px)`);
-    assert.equal(insets.at(-1), 0, `${name} should finish flush at 0px`);
-    for (let i = 1; i < insets.length; i += 1) {
-      assert.ok(insets[i] > insets[i - 1], `${name} inset must monotonically contract inward: ${JSON.stringify(insets)}`);
-    }
+    const end = sharedCss.indexOf("\n}\n", start);
+    const block = sharedCss.slice(start, end);
+    assert.match(block, /inset:\s*calc\(var\(--focus-cue-start-offset,\s*7px\)\s*\*\s*-1\)/);
+    assert.match(block, /inset:\s*calc\(var\(--focus-cue-mid-offset,\s*1\.5px\)\s*\*\s*-1\)/);
+    assert.match(block, /inset:\s*0px/);
   }
-  for (const name of ["composerShortcutFocusHaloLight", "composerShortcutFocusHaloDark"]) {
-    const start = css.indexOf(`@keyframes ${name}`);
+  for (const name of ["shortcutFocusCueHaloLight", "shortcutFocusCueHaloDark"]) {
+    const start = sharedCss.indexOf(`@keyframes ${name}`);
     assert.ok(start >= 0, `missing @keyframes ${name}`);
-    const end = css.indexOf("\n}\n", start);
-    const block = css.slice(start, end);
+    const end = sharedCss.indexOf("\n}\n", start);
+    const block = sharedCss.slice(start, end);
     const spreads = [...block.matchAll(/0 0 0 (\d+(?:\.\d+)?)px/g)].map((m) => Number(m[1]));
     assert.ok(spreads.length >= 2, `${name} should define contracting halo spreads`);
     for (let i = 1; i < spreads.length; i += 1) {

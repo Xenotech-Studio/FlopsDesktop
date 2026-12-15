@@ -128,16 +128,26 @@ app.whenReady().then(async () => {
 
     const shortcutsSource = fs.readFileSync(path.join(root, 'main/shortcuts.mjs'), 'utf8');
     const navModifiersSource = fs.readFileSync(path.join(root, 'src/utils/navModifiers.js'), 'utf8');
+    const sharedCueSource = fs.readFileSync(path.join(root, 'src/lib/shortcutFocusCue.mjs'), 'utf8');
     const focusRegistrySource = fs.readFileSync(path.join(root, 'src/lib/focusActiveComposer.mjs'), 'utf8');
     const sidebarNavSource = fs.readFileSync(path.join(root, 'src/lib/sidebarSearchNav.mjs'), 'utf8');
-    const focusCueCss = fs.readFileSync(path.join(root, 'src/components/composer-focus-cue.css'), 'utf8');
+    const sharedCueCss = fs.readFileSync(path.join(root, 'src/components/shortcut-focus-cue.css'), 'utf8');
+    const composerCueCss = fs
+      .readFileSync(path.join(root, 'src/components/composer-focus-cue.css'), 'utf8')
+      .replace(/@import\s+["']\.\/shortcut-focus-cue\.css["'];?\s*/g, '');
+    const focusCueCss = `${sharedCueCss}\n${composerCueCss}`;
     const shortcutsUrl = `data:text/javascript;base64,${Buffer.from(shortcutsSource).toString('base64')}`;
     const navModifiersPatched = navModifiersSource.replace(
       'from "../../main/shortcuts.mjs"',
       `from ${JSON.stringify(shortcutsUrl)}`,
     );
     const navModifiersUrl = `data:text/javascript;base64,${Buffer.from(navModifiersPatched).toString('base64')}`;
-    const focusRegistryUrl = `data:text/javascript;base64,${Buffer.from(focusRegistrySource).toString('base64')}`;
+    const sharedCueUrl = `data:text/javascript;base64,${Buffer.from(sharedCueSource).toString('base64')}`;
+    const focusRegistryPatched = focusRegistrySource.replace(
+      'from "./shortcutFocusCue.mjs"',
+      `from ${JSON.stringify(sharedCueUrl)}`,
+    );
+    const focusRegistryUrl = `data:text/javascript;base64,${Buffer.from(focusRegistryPatched).toString('base64')}`;
     const sidebarNavUrl = `data:text/javascript;base64,${Buffer.from(sidebarNavSource).toString('base64')}`;
 
     win = new BrowserWindow({
@@ -420,13 +430,13 @@ app.whenReady().then(async () => {
     assert.equal(await js('document.activeElement?.id'), 'composer-b', 'active chat composer must be focused');
     assert.equal(await js('document.getElementById("pill-b").classList.contains(window.__cueClass)'), true, 'Mod+T must trigger focus cue on active pill-b');
     assert.equal(await js('document.getElementById("pill-b").dataset.focusCueSeq'), '1', 'cue must fire once per Mod+T');
-    assert.equal(await js('getComputedStyle(document.getElementById("pill-b")).animationName'), 'composerShortcutFocusHaloLight', 'light theme animation must apply');
-    assert.equal(await js('getComputedStyle(document.getElementById("pill-b"), "::after").animationName'), 'composerShortcutFocusConvergeLight', 'light theme inward converging contour must apply');
+    assert.equal(await js('getComputedStyle(document.getElementById("pill-b")).animationName'), 'shortcutFocusCueHaloLight', 'light theme animation must apply');
+    assert.equal(await js('getComputedStyle(document.getElementById("pill-b"), "::after").animationName'), 'shortcutFocusCueConvergeLight', 'light theme inward converging contour must apply');
     assert.equal(await js('document.getElementById("pill-a").dataset.focusCueSeq || ""'), '', 'inactive pill-a must NOT trigger cue');
     // Sample real Chromium keyframes across [0, -70, -170, -310, -460]ms to prove strict monotonic inward contraction (large -> small, zero outward expansion)
     const contractFrames = await js(`(() => {
       const probe = document.createElement('div');
-      probe.className = 'composer-pill composer-pill--shortcut-focus-cue';
+      probe.className = 'composer-pill shortcut-focus-cue--active composer-pill--shortcut-focus-cue';
       probe.style.cssText = 'position:fixed;left:20px;top:20px;width:360px;height:44px;visibility:hidden;';
       document.body.appendChild(probe);
       const style = document.createElement('style');
@@ -473,7 +483,7 @@ app.whenReady().then(async () => {
     assert.equal(await js('document.activeElement?.id'), 'composer-b');
     assert.equal(await js('document.getElementById("pill-b").classList.contains(window.__cueClass)'), true, 'repeat Mod+T while focused must play cue');
     assert.equal(await js('document.getElementById("pill-b").dataset.focusCueSeq'), '2');
-    assert.equal(await js('getComputedStyle(document.getElementById("pill-b")).animationName'), 'composerShortcutFocusHaloDark', 'dark theme animation must apply');
+    assert.equal(await js('getComputedStyle(document.getElementById("pill-b")).animationName'), 'shortcutFocusCueHaloDark', 'dark theme animation must apply');
 
     // Rapid repeat before prior animation completes
     await sendModT(win.webContents);
@@ -488,7 +498,7 @@ app.whenReady().then(async () => {
       });
       await sendModT(win.webContents);
       assert.equal(await js('document.getElementById("pill-b").dataset.focusCueSeq'), '4');
-      assert.equal(await js('getComputedStyle(document.getElementById("pill-b")).animationName'), 'composerShortcutFocusReducedDark', 'reduced-motion animation must apply in dark theme');
+      assert.equal(await js('getComputedStyle(document.getElementById("pill-b")).animationName'), 'shortcutFocusCueReducedDark', 'reduced-motion animation must apply in dark theme');
       assert.equal(await js('getComputedStyle(document.getElementById("pill-b"), "::after").display'), 'none', 'reduced-motion must disable expanding ripple pseudo-element');
       await win.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', { features: [] });
     } finally {

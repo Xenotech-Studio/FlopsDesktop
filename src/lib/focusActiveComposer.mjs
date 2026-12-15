@@ -10,11 +10,12 @@
  *   without bypassing any dialog that opens in the meantime.
  */
 
+import {
+  clearShortcutFocusCue,
+  triggerShortcutFocusCue,
+} from "./shortcutFocusCue.mjs";
+
 export const COMPOSER_FOCUS_CUE_CLASS = "composer-pill--shortcut-focus-cue";
-const COMPOSER_FOCUS_CUE_ANIMATION_PREFIX = "composerShortcutFocus";
-const COMPOSER_FOCUS_CUE_FALLBACK_MS = 720;
-const COMPOSER_FOCUS_CUE_REDUCED_FALLBACK_MS = 420;
-const activePillCueCleanups = new WeakMap();
 
 function resolveComposerPillElement(container) {
   if (!container) return null;
@@ -23,29 +24,16 @@ function resolveComposerPillElement(container) {
   return null;
 }
 
-function prefersReducedMotionNow(win = typeof window !== "undefined" ? window : null) {
-  try {
-    return Boolean(win?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-  } catch {
-    return false;
-  }
-}
-
 export function clearComposerPillFocusCue(container) {
   const pill = resolveComposerPillElement(container);
   if (!pill) return false;
-  const cleanup = activePillCueCleanups.get(pill);
-  if (cleanup) {
-    cleanup();
-    return true;
-  }
-  pill.classList?.remove?.(COMPOSER_FOCUS_CUE_CLASS);
-  return false;
+  return clearShortcutFocusCue(pill, { extraClasses: [COMPOSER_FOCUS_CUE_CLASS] });
 }
 
 /**
  * Trigger a one-shot, re-triggerable shortcut focus cue on the target composer pill.
- * Cleans up on animationend or fallback timeout so the cue never stays stuck.
+ * Delegates to the shared `shortcutFocusCue` mechanism so composer, sidebar search,
+ * and device-list search stay visually and behaviorally unified.
  */
 export function triggerComposerPillFocusCue(
   container,
@@ -56,50 +44,14 @@ export function triggerComposerPillFocusCue(
   } = {},
 ) {
   const pill = resolveComposerPillElement(container);
-  if (!pill || !pill.classList) return false;
-
-  const prior = activePillCueCleanups.get(pill);
-  if (prior) prior();
-
-  pill.classList.remove(COMPOSER_FOCUS_CUE_CLASS);
-  // Single synchronous reflow to restart the CSS keyframe cleanly on rapid repeat triggers.
-  void pill.offsetWidth;
-  if (pill.dataset) {
-    const nextSeq = (Number(pill.dataset.focusCueSeq) || 0) + 1;
-    pill.dataset.focusCueSeq = String(nextSeq);
-  }
-  pill.classList.add(COMPOSER_FOCUS_CUE_CLASS);
-
-  let cleaned = false;
-  let timer = null;
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    pill.classList.remove(COMPOSER_FOCUS_CUE_CLASS);
-    pill.removeEventListener?.("animationend", onAnimationEnd);
-    if (timer !== null && clearTimeoutFn) clearTimeoutFn(timer);
-    if (activePillCueCleanups.get(pill) === cleanup) activePillCueCleanups.delete(pill);
-  };
-  const onAnimationEnd = (event) => {
-    if (event?.target && event.target !== pill) return;
-    const name = String(event?.animationName || "");
-    if (name && !name.startsWith(COMPOSER_FOCUS_CUE_ANIMATION_PREFIX)) return;
-    cleanup();
-  };
-
-  // Listen only to animationend (not animationcancel): Chromium delivers a prior
-  // animation's animationcancel asynchronously after a synchronous remove/reflow/add
-  // restart, which would prematurely strip the restarted cue. The fallback timer
-  // handles hidden/interrupted cleanup reliably.
-  pill.addEventListener?.("animationend", onAnimationEnd);
-  if (setTimeoutFn) {
-    const fallbackMs = prefersReducedMotionNow(win)
-      ? COMPOSER_FOCUS_CUE_REDUCED_FALLBACK_MS
-      : COMPOSER_FOCUS_CUE_FALLBACK_MS;
-    timer = setTimeoutFn(cleanup, fallbackMs);
-  }
-  activePillCueCleanups.set(pill, cleanup);
-  return true;
+  if (!pill) return false;
+  return triggerShortcutFocusCue(pill, {
+    extraClasses: [COMPOSER_FOCUS_CUE_CLASS],
+    overlay: "pseudo",
+    win,
+    setTimeoutFn,
+    clearTimeoutFn,
+  });
 }
 
 export function hasBlockingComposerFocusOverlay(
