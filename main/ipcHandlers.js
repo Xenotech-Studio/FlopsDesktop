@@ -830,6 +830,14 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     });
   });
+  ipcMain.handle("core:chat:replyContinuation", async (event, payload) => {
+    if (!trustedAppPage(event)) return { options: [] };
+    return requestRuntimeWithAutoStart("/core/chat/reply_continuation", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+      timeoutMs: 25000,
+    });
+  });
   ipcMain.handle("core:chat:getConversationKConv", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/chat/kconv", {
       method: "POST",

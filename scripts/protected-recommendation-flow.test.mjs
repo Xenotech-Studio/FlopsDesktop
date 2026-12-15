@@ -15,6 +15,20 @@ import {
   selectActiveRecommendations,
   shouldClearUnadoptedPreviewOnUnlink,
 } from '../src/lib/replyRecommendationsState.js';
+import {
+  IDLE_DRAFT_CONTINUATION,
+  appendContinuationToSlateDocument,
+  beginDraftContinuationLoading,
+  buildContinuationDraftContext,
+  computeDraftSignature,
+  cycleDraftContinuation,
+  reconcileDraftContinuationOnUserEdit,
+  resolveDraftContinuationSuccess,
+  resolveEffectiveRecommendationDisplay,
+  revertDraftContinuationPreview,
+  shouldRevertContinuationOnRevoke,
+  shouldSuppressDraftPersistForContinuation,
+} from '../src/lib/draftContinuationState.js';
 import { createReplyRecommendationsScrollController } from '../src/lib/replyRecommendationsScrollState.js';
 import {
   conversationResumeSuggestion,
@@ -36,6 +50,7 @@ import {
   MID_GEN_SEND_MODE_ENTER_QUEUE,
   composerInterjectionKeyAction,
   resolveMidGenerationEnterAction,
+  resolveMidGenerationPrimaryAction,
 } from '../src/utils/composerInterjectionShortcut.mjs';
 import { createComposerDraft, isComposerDraftEmpty, restoreComposerDraft } from '../src/utils/composerDraft.js';
 
@@ -520,6 +535,7 @@ function mountRealChatConversationPanel({
     markStreamDone: noop,
     recordServerStepTimings: noop,
     recordServerStepTimingsFinal: noop,
+    createThinkingHeartbeatController: () => new Proxy({}, { get: () => noop }),
   }, '\nmodule.exports = createAssistantChatStreamSession;');
 
   const streamCalls = [];
@@ -605,6 +621,18 @@ function mountRealChatConversationPanel({
     resolveRecommendationMatch,
     selectActiveRecommendations,
     shouldClearUnadoptedPreviewOnUnlink,
+    IDLE_DRAFT_CONTINUATION,
+    appendContinuationToSlateDocument,
+    beginDraftContinuationLoading,
+    buildContinuationDraftContext,
+    computeDraftSignature,
+    cycleDraftContinuation,
+    reconcileDraftContinuationOnUserEdit,
+    resolveDraftContinuationSuccess,
+    resolveEffectiveRecommendationDisplay,
+    revertDraftContinuationPreview,
+    shouldRevertContinuationOnRevoke,
+    shouldSuppressDraftPersistForContinuation,
     createReplyRecommendationsScrollController,
     startInputPresentation,
     projectInputPresentation,
@@ -617,6 +645,7 @@ function mountRealChatConversationPanel({
     MID_GEN_SEND_MODE_ENTER_QUEUE,
     composerInterjectionKeyAction,
     resolveMidGenerationEnterAction,
+    resolveMidGenerationPrimaryAction,
     WIDGET_ECHO_EVENT: 'flops:widget-echo',
     WIDGET_ECHO_ACK_EVENT: 'flops:widget-echo-ack',
     WIDGET_ECHO_MAX_TEXT: 4000,
@@ -633,6 +662,8 @@ function mountRealChatConversationPanel({
     useReplyRecommendations: () => null,
     useContextUsage: () => STUB_CTX_USAGE,
     useThinkingStrength: () => STUB_THINKING,
+    useWorkspaceTabPreview: () => ({ preview: null, cancel: noop, stepByKeyboard: () => ({ handled: false }) }),
+    activeComposerFocusRegistry: { register: () => noop },
     useChatImageAttachments: () => STUB_ATTACHMENTS,
     useComposerReferences: () => STUB_REFS,
     useConversationReferencePaste: noop,

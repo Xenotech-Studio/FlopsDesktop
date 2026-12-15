@@ -73,6 +73,20 @@ import {
   selectActiveRecommendations,
   shouldClearUnadoptedPreviewOnUnlink,
 } from "../lib/replyRecommendationsState.js";
+import {
+  IDLE_DRAFT_CONTINUATION,
+  appendContinuationToSlateDocument,
+  beginDraftContinuationLoading,
+  buildContinuationDraftContext,
+  computeDraftSignature,
+  cycleDraftContinuation,
+  reconcileDraftContinuationOnUserEdit,
+  resolveDraftContinuationSuccess,
+  resolveEffectiveRecommendationDisplay,
+  revertDraftContinuationPreview,
+  shouldRevertContinuationOnRevoke,
+  shouldSuppressDraftPersistForContinuation,
+} from "../lib/draftContinuationState.js";
 import { createReplyRecommendationsScrollController } from "../lib/replyRecommendationsScrollState.js";
 import { useLocalDictation } from "../lib/localDictationStore.jsx";
 import { resumeInboxEvidence, subscribeResumeInbox } from "../lib/conversationResumeInbox.js";
@@ -1400,6 +1414,13 @@ function ChatConversationPanel({
   const recommendationMatchContextRef = useRef(null);
   const syncComposerLayoutRef = useRef(null);
   const [selectedRecommendation, setSelectedRecommendation] = useState(null);
+  const [draftContinuation, setDraftContinuation] = useState(IDLE_DRAFT_CONTINUATION);
+  const draftContinuationRef = useRef(IDLE_DRAFT_CONTINUATION);
+  draftContinuationRef.current = draftContinuation;
+  const draftContinuationSeqRef = useRef(0);
+  const applyingContinuationRef = useRef(false);
+  const composerDraftSignatureRef = useRef(computeDraftSignature());
+  const [composerDraftSignature, setComposerDraftSignature] = useState(() => computeDraftSignature());
   const resumeAccount = JSON.stringify([session?.server_base_url, session?.user_id]);
   const getResumeEvidence = useCallback(() => resumeInboxEvidence(resumeAccount, panelId), [resumeAccount, panelId]);
   const resumeEvidence = useSyncExternalStore(subscribeResumeInbox, getResumeEvidence);
@@ -1428,7 +1449,8 @@ function ChatConversationPanel({
       draftWriteTimerRef.current = null;
     }
     if (!panelId || !draftPersistEnabledRef.current || !draftChangedAtRef.current ||
-        protectedRecommendationDraftRef.current) return;
+        protectedRecommendationDraftRef.current ||
+        shouldSuppressDraftPersistForContinuation(draftContinuationRef.current)) return;
     const draft = empty ? null : createComposerDraft({
       document: latestComposerDocumentRef.current,
       refs: Array.from(refDataByKeyRef.current.values()),
@@ -1473,6 +1495,29 @@ function ChatConversationPanel({
   const handleComposerChange = useCallback(
     (snap) => {
       latestComposerDocumentRef.current = snap.document;
+      const nextSignature = computeDraftSignature({
+        text: snap.text,
+        skillSlug: snap.skillSlug,
+        refKeys: snap.refKeys,
+      });
+      composerDraftSignatureRef.current = nextSignature;
+      setComposerDraftSignature((prev) => (prev === nextSignature ? prev : nextSignature));
+      if (!applyingContinuationRef.current) {
+        const curCont = draftContinuationRef.current;
+        if (curCont.status !== "idle") {
+          const reconciled = reconcileDraftContinuationOnUserEdit(curCont, {
+            currentSignature: nextSignature,
+            isEmpty: Boolean(snap.isEmpty),
+          });
+          if (reconciled.abortInFlight) {
+            draftContinuationSeqRef.current += 1;
+          }
+          if (reconciled.nextState !== curCont) {
+            draftContinuationRef.current = reconciled.nextState;
+            setDraftContinuation(reconciled.nextState);
+          }
+        }
+      }
       const isPlain = !snap.pendingRefCount && !snap.refKeys?.length && !snap.skillSlug;
       const isComposing = Boolean(snap.isComposing);
       const linked = linkedRecommendationRef.current;
@@ -1505,7 +1550,9 @@ function ChatConversationPanel({
         setSelectedRecommendation(null);
         protectedRecommendationDraftRef.current = false;
       }
-      const volatileDraft = protectedRecommendationDraftRef.current;
+      const volatileDraft =
+        protectedRecommendationDraftRef.current ||
+        shouldSuppressDraftPersistForContinuation(draftContinuationRef.current);
       const wasEmpty = composerWasEmptyForDraftRef.current;
       composerWasEmptyForDraftRef.current = snap.isEmpty;
       if (!volatileDraft && !(snap.isEmpty && wasEmpty)) scheduleComposerDraft();
@@ -7012,7 +7059,231 @@ function ChatConversationPanel({
     composerStatus.isEmpty &&
     (ordinaryRecommendationsGenerating || protectedRecommendationsGenerating),
   );
-  const recommendationsScrollCollapsed = Boolean(recommendationsScrollHidden && !selectedOption);
+  const lastConvMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+  const continuationTailKey = `${panelId || ""}::${messages.length}::${lastConvMessage?._msg_id || lastConvMessage?.id || ""}::${lastConvMessage?.run_id || ""}`;
+  const continuationTailKeyRef = useRef(continuationTailKey);
+  continuationTailKeyRef.current = continuationTailKey;
+  const continuationEligible = Boolean(
+    panelId &&
+    session &&
+    isActive &&
+    !bootLoading &&
+    !loading &&
+    !conversationDeleted &&
+    !v2ResumeRunId &&
+    !pendingSafetyReview &&
+    !directInputs.length &&
+    inputPresentation.queue.length === 0 &&
+    !composerStatus.hasPendingRefs &&
+    editingUserAfterIndex == null &&
+    dictationState === "idle" &&
+    !pendingAttachments.some((a) => a.status === "uploading" || a.status === "error") &&
+    messages.length > 0,
+  );
+  const resetDraftContinuation = useCallback(({ revertProtectedPreview = false } = {}) => {
+    draftContinuationSeqRef.current += 1;
+    const cur = draftContinuationRef.current;
+    if (revertProtectedPreview && shouldRevertContinuationOnRevoke(cur) && composerRef.current?.applyContinuationDocument) {
+      applyingContinuationRef.current = true;
+      try {
+        composerRef.current.applyContinuationDocument(appendContinuationToSlateDocument(cur.baseDocument, ""));
+      } finally {
+        applyingContinuationRef.current = false;
+      }
+    }
+    if (cur.status !== "idle") {
+      draftContinuationRef.current = IDLE_DRAFT_CONTINUATION;
+      setDraftContinuation(IDLE_DRAFT_CONTINUATION);
+    }
+  }, []);
+  useEffect(() => {
+    if (!continuationEligible) {
+      resetDraftContinuation({ revertProtectedPreview: true });
+    }
+  }, [continuationEligible, resetDraftContinuation]);
+  useEffect(() => {
+    const cur = draftContinuationRef.current;
+    if (cur.status !== "idle" && cur.tailKey !== continuationTailKey) {
+      resetDraftContinuation({ revertProtectedPreview: true });
+    }
+  }, [continuationTailKey, resetDraftContinuation]);
+  useEffect(() => {
+    const onRevokeOrHide = () => {
+      const cur = draftContinuationRef.current;
+      if (cur.status === "loading" || cur.encrypted || cur.protected) {
+        resetDraftContinuation({ revertProtectedPreview: true });
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") onRevokeOrHide();
+    };
+    const onAuthChanged = (event) => {
+      if (!event?.detail?.conversationId || event.detail.conversationId === panelId) {
+        onRevokeOrHide();
+      }
+    };
+    window.addEventListener("offline", onRevokeOrHide);
+    window.addEventListener("flopsInboxDisconnected", onRevokeOrHide);
+    window.addEventListener("flopsReplyAuthorizationChanged", onAuthChanged);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("offline", onRevokeOrHide);
+      window.removeEventListener("flopsInboxDisconnected", onRevokeOrHide);
+      window.removeEventListener("flopsReplyAuthorizationChanged", onAuthChanged);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [panelId, resetDraftContinuation]);
+  const applyContinuationDocumentSafe = useCallback((doc) => {
+    const composer = composerRef.current;
+    if (!composer?.applyContinuationDocument) return;
+    applyingContinuationRef.current = true;
+    try {
+      composer.applyContinuationDocument(doc);
+    } finally {
+      applyingContinuationRef.current = false;
+    }
+  }, []);
+  const applyDraftContinuationOption = useCallback((option, sendNow) => {
+    const cur = draftContinuationRef.current;
+    const composer = composerRef.current;
+    if (
+      !composer ||
+      cur.status !== "ready" ||
+      !cur.visible ||
+      !cur.options.includes(option) ||
+      !isActiveRef.current ||
+      loadingRef.current ||
+      !composerAccessRef.current.act ||
+      panelIdRef.current !== panelId ||
+      agentSwitchBusyRef.current ||
+      scrollComposingRef.current ||
+      composer.hasPendingRefs()
+    ) {
+      return false;
+    }
+    const nextDoc = appendContinuationToSlateDocument(cur.baseDocument, option);
+    if (sendNow) {
+      finishDictationBeforeRecommendationSend({
+        dictationState,
+        dictationLocked,
+        flushDictationForSend,
+        cancelLocalDictation,
+      });
+      draftContinuationSeqRef.current += 1;
+      draftContinuationRef.current = IDLE_DRAFT_CONTINUATION;
+      setDraftContinuation(IDLE_DRAFT_CONTINUATION);
+      applyContinuationDocumentSafe(nextDoc);
+      composer.focus();
+      void handleSendMessageRef.current?.(undefined);
+      return true;
+    }
+    const idx = cur.options.indexOf(option);
+    const activeSignature = computeDraftSignature({
+      text: `${cur.baseText}${option}`,
+      skillSlug: cur.baseSkillSlug,
+      refKeys: cur.baseRefKeys,
+    });
+    const nextState = { ...cur, activeIndex: idx, activeSignature, visible: true };
+    draftContinuationRef.current = nextState;
+    setDraftContinuation(nextState);
+    applyContinuationDocumentSafe(nextDoc);
+    composer.focus();
+    return true;
+  }, [
+    panelId,
+    dictationState,
+    dictationLocked,
+    flushDictationForSend,
+    cancelLocalDictation,
+    applyContinuationDocumentSafe,
+  ]);
+  const requestDraftContinuation = useCallback(async () => {
+    const composer = composerRef.current;
+    const cid = String(panelIdRef.current || "").trim();
+    if (!composer || !cid || !continuationEligible || typeof coreApi?.replyContinuation !== "function") {
+      return false;
+    }
+    const draftText = composer.getText();
+    if (!draftText || !draftText.trim()) return false;
+    const refKeys = composer.getRefKeys?.() || [];
+    const skillSlug = composer.getSkillSlug?.() || null;
+    const baseSignature = computeDraftSignature({ text: draftText, skillSlug, refKeys });
+    const baseDocument = composer.getDocumentSnapshot?.() || latestComposerDocumentRef.current;
+    const tailKey = continuationTailKeyRef.current;
+    const seq = ++draftContinuationSeqRef.current;
+
+    const loadingState = beginDraftContinuationLoading({
+      conversationId: cid,
+      tailKey,
+      requestSeq: seq,
+      baseSignature,
+      baseText: draftText,
+      baseSkillSlug: skillSlug,
+      baseRefKeys: refKeys,
+      baseDocument,
+    });
+    draftContinuationRef.current = loadingState;
+    setDraftContinuation(loadingState);
+    recommendationsScrollRef.current?.expand?.(Date.now());
+    setRecommendationsScrollHidden(false);
+
+    const { draftRefs, draftAttachments } = buildContinuationDraftContext({
+      refKeys,
+      refDataByKey: refDataByKeyRef.current,
+      pendingAttachments: pendingAttachmentsForDraftRef.current,
+    });
+
+    try {
+      const response = await coreApi.replyContinuation({
+        conversationId: cid,
+        draftText,
+        maxOptions: 1,
+        ...(draftRefs.length > 0 ? { draftRefs } : {}),
+        ...(draftAttachments.length > 0 ? { draftAttachments } : {}),
+      });
+      if (
+        draftContinuationSeqRef.current !== seq ||
+        panelIdRef.current !== cid ||
+        continuationTailKeyRef.current !== tailKey ||
+        loadingRef.current ||
+        !isActiveRef.current
+      ) {
+        return false;
+      }
+      const nextState = resolveDraftContinuationSuccess(draftContinuationRef.current, {
+        conversationId: cid,
+        tailKey,
+        requestSeq: seq,
+        currentSignature: composerDraftSignatureRef.current,
+        options: response?.options,
+        encrypted: Boolean(response?.encrypted),
+        isProtected: Boolean(response?.protected),
+      });
+      draftContinuationRef.current = nextState;
+      setDraftContinuation(nextState);
+      return nextState.status === "ready";
+    } catch {
+      if (draftContinuationSeqRef.current === seq) {
+        draftContinuationRef.current = IDLE_DRAFT_CONTINUATION;
+        setDraftContinuation(IDLE_DRAFT_CONTINUATION);
+      }
+      return false;
+    }
+  }, [continuationEligible, coreApi]);
+
+  const effectiveRecommendations = resolveEffectiveRecommendationDisplay({
+    ordinaryOptions,
+    ordinarySelected: selectedOption,
+    ordinaryGenerating: recommendationsGenerating,
+    continuationState: draftContinuation,
+    composerIsEmpty: composerStatus.isEmpty,
+    composerSignature: composerDraftSignature,
+    ordinaryPreviewActive: Boolean(selectedOption),
+    continuationEligible,
+  });
+  const recommendationsScrollCollapsed = Boolean(
+    recommendationsScrollHidden && !selectedOption && effectiveRecommendations.mode !== "continuation",
+  );
   const recommendationTurnRunId = recommendationTail?.role === "assistant" ? (recommendationTail.run_id || "") : "";
   const recommendationScrollScopeKey = `${panelId || ""}::${recommendationMessageId || ""}::${recommendationTurnRunId}::${resumeKey || ""}`;
   const prevRecommendationScrollPanelIdRef = useRef(panelId);
@@ -7229,6 +7500,9 @@ function ChatConversationPanel({
     dismissedRecommendationRef.current = null;
     protectedRecommendationDraftRef.current = false;
     setSelectedRecommendation(null);
+    draftContinuationSeqRef.current += 1;
+    draftContinuationRef.current = IDLE_DRAFT_CONTINUATION;
+    setDraftContinuation(IDLE_DRAFT_CONTINUATION);
     setProtectedOfferState(null);
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
@@ -8360,6 +8634,11 @@ function ChatConversationPanel({
       linkedRecommendationRef.current = null;
       setSelectedRecommendation(null);
     }
+    if (draftContinuationRef.current.status !== "idle") {
+      draftContinuationSeqRef.current += 1;
+      draftContinuationRef.current = IDLE_DRAFT_CONTINUATION;
+      setDraftContinuation(IDLE_DRAFT_CONTINUATION);
+    }
     markChatSend();
     // 对照 web Chat.jsx：用户主动发新消息立刻停掉旧语音（continue-agent 走 handleContinueAgent，不经此路径）。
     globalVoiceAudio.stopPlayback();
@@ -9466,6 +9745,23 @@ function ChatConversationPanel({
           e.stopPropagation();
           return;
         }
+        const curCont = draftContinuationRef.current;
+        if (curCont.status === "loading") {
+          resetDraftContinuation();
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const reverted = revertDraftContinuationPreview(curCont);
+        if (reverted) {
+          draftContinuationRef.current = reverted.nextState;
+          setDraftContinuation(reverted.nextState);
+          applyContinuationDocumentSafe(reverted.document);
+          composerRef.current?.focus();
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
       }
       if (e.key === "Tab" && !e.defaultPrevented && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey &&
           !e.nativeEvent?.isComposing && !loading) {
@@ -9494,6 +9790,45 @@ function ChatConversationPanel({
             return;
           }
         }
+        if (
+          composer &&
+          !composer.isEmpty() &&
+          composer.getText().trim().length > 0 &&
+          !canCyclePreview &&
+          continuationEligible &&
+          composerAccessRef.current.act &&
+          !agentSwitchBusyRef.current &&
+          composer.isCaretAtEnd?.()
+        ) {
+          const curCont = draftContinuationRef.current;
+          const curSig = composerDraftSignatureRef.current;
+          if (
+            curCont.status === "ready" &&
+            curCont.visible &&
+            (curCont.activeIndex !== null || curCont.baseSignature === curSig)
+          ) {
+            const cycled = cycleDraftContinuation(curCont);
+            if (cycled) {
+              draftContinuationRef.current = cycled.nextState;
+              setDraftContinuation(cycled.nextState);
+              applyContinuationDocumentSafe(cycled.document);
+              composer.focus();
+              recommendationsScrollRef.current?.expand?.(Date.now());
+              setRecommendationsScrollHidden(false);
+              e.preventDefault();
+              return;
+            }
+          }
+          if (curCont.status === "loading" && curCont.baseSignature === curSig) {
+            e.preventDefault();
+            return;
+          }
+          if (typeof coreApi?.replyContinuation === "function") {
+            e.preventDefault();
+            void requestDraftContinuation();
+            return;
+          }
+        }
       }
       if (loading && String(panelId || "").trim()) {
         const resolved = resolveMidGenerationEnterAction(e, { mode: midGenerationSendMode });
@@ -9504,7 +9839,21 @@ function ChatConversationPanel({
         else void enqueueMessage();
       }
     },
-    [loading, panelId, midGenerationSendMode, enqueueAndInject, enqueueMessage, ordinaryOptions, selectedOption, applyReplyRecommendation],
+    [
+      loading,
+      panelId,
+      midGenerationSendMode,
+      enqueueAndInject,
+      enqueueMessage,
+      ordinaryOptions,
+      selectedOption,
+      applyReplyRecommendation,
+      continuationEligible,
+      coreApi,
+      resetDraftContinuation,
+      applyContinuationDocumentSafe,
+      requestDraftContinuation,
+    ],
   );
   // Clients only notify the server consumer; queue ownership never moves to a UI.
   const claimSendQueueHead = useCallback(
@@ -11479,11 +11828,15 @@ function ChatConversationPanel({
                   active={isActive && composerCanAct}
                 />
                 <ReplyRecommendations
-                  options={ordinaryOptions}
-                  selected={selectedOption}
+                  options={effectiveRecommendations.options}
+                  selected={effectiveRecommendations.selected}
                   collapsed={recommendationsScrollCollapsed}
-                  generating={recommendationsGenerating}
-                  onSelect={option => applyReplyRecommendation(option, true)}
+                  generating={effectiveRecommendations.generating}
+                  onSelect={option => (
+                    effectiveRecommendations.mode === "continuation"
+                      ? applyDraftContinuationOption(option, true)
+                      : applyReplyRecommendation(option, true)
+                  )}
                 />
                 <ComposerAutoOpenPackagesHint packages={pendingAutoOpenPackages} />
                 <DesktopChatComposerPill

@@ -9,7 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { createEditor, Editor, Element, Node, Range, Text, Transforms } from "slate";
+import { createEditor, Editor, Element, Node, Point, Range, Text, Transforms } from "slate";
 import { Editable, ReactEditor, Slate, withReact } from "slate-react";
 import { withHistory } from "slate-history";
 import {
@@ -739,7 +739,16 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       },
       isEmpty: () => isEditorEmpty(editor),
       isComposing: () => imeComposingRef.current,
+      isCaretAtEnd: () => {
+        if (!editor.selection || !Range.isCollapsed(editor.selection)) return false;
+        try {
+          return Point.equals(editor.selection.focus, Editor.end(editor, []));
+        } catch {
+          return false;
+        }
+      },
       getText: () => extractTextFromValue(editor.children),
+      getDocumentSnapshot: () => JSON.parse(JSON.stringify(editor.children || EMPTY_VALUE)),
       getSkillSlug: () => extractSkillSlug(editor),
       getRefKeys: () => extractRefKeys(editor),
       hasPendingRefs: () => pendingRefCount(editor) > 0,
@@ -759,6 +768,14 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           children: [{ text: line }],
         }));
         replaceEditorChildren(editor, paras);
+        reportChange();
+      },
+      /** 应用/回退草稿续写快照：保留全部既有段落、skill-pill 与已就绪 ref-pill，光标留在末尾。 */
+      applyContinuationDocument: (document) => {
+        const next = Array.isArray(document) && document.length > 0
+          ? document
+          : [{ type: "paragraph", children: [{ text: "" }] }];
+        replaceEditorChildren(editor, next);
         reportChange();
       },
       /** 恢复版本化草稿；调用方已完成节点白名单校验。 */

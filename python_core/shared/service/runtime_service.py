@@ -4174,6 +4174,184 @@ class RuntimeService:
         except Exception:
             return {"retry": True} if operation == "snapshot" else {}
 
+    def reply_continuation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """On-demand composer draft continuation via Core (wraps K_conv/K_agent wires & decrypts locally)."""
+        import hmac
+        import urllib.parse
+
+        from ..http import request_json
+        from ...client.srp_client import (
+            _aes_gcm_decrypt,
+            derive_kagent_from_blob,
+            derive_kconv_from_blob,
+            fetch_transport_pubkey,
+            wrap_kagent_for_wire,
+            wrap_kconv_for_wire,
+        )
+
+        if not isinstance(payload, dict):
+            return {"options": []}
+        cid = payload.get("conversationId") or payload.get("conversation_id")
+        draft_text = payload.get("draftText") if "draftText" in payload else payload.get("draft_text")
+        if not isinstance(cid, str) or not cid.strip() or not isinstance(draft_text, str) or not draft_text.strip():
+            return {"options": []}
+        cid = cid.strip()
+        if len(draft_text) > 4000:
+            return {"options": []}
+        raw_max = payload.get("maxOptions") if "maxOptions" in payload else payload.get("max_options", 1)
+        max_options = int(raw_max) if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max >= 1 else 1
+        max_options = min(max_options, 3)
+
+        session = self._load_session_or_raise()
+        if not self._session_matches(session):
+            return {"options": []}
+        start_epoch = self._current_auth_epoch()
+
+        def canonical(value: Any) -> bytes:
+            return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True).encode()
+
+        try:
+            meta = self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=cid,
+            )
+            if not isinstance(meta, dict) or meta.get("id") != cid or meta.get("locked_reason"):
+                return {"options": []}
+            if meta.get("active_chat_v2_run_id") or meta.get("pending_user_interaction"):
+                return {"options": [], "busy": True}
+
+            conv_encrypted = meta.get("encrypted") is True
+            profile = meta.get("agent_profile")
+            bound = meta.get("bound_agent_id")
+            agent_encrypted = bool(
+                isinstance(bound, str) and bound and isinstance(profile, dict)
+                and profile.get("agent_id") == bound and profile.get("encrypted") is True
+            )
+
+            k_conv: Optional[bytes] = None
+            k_agent: Optional[bytes] = None
+            req_body: Dict[str, Any] = {
+                "draft_text": draft_text,
+                "max_options": max_options,
+            }
+            if isinstance(payload.get("draftRefs") or payload.get("draft_refs"), list):
+                req_body["draft_refs"] = payload.get("draftRefs") or payload.get("draft_refs")
+            if isinstance(payload.get("draftAttachments") or payload.get("draft_attachments"), list):
+                req_body["draft_attachments"] = payload.get("draftAttachments") or payload.get("draft_attachments")
+
+            if conv_encrypted or agent_encrypted:
+                if not session.k_user_base64:
+                    return {"options": []}
+                k_user = base64.b64decode(session.k_user_base64)
+                if conv_encrypted:
+                    kconv_blob = meta.get("k_conv_blob")
+                    if isinstance(kconv_blob, str) and kconv_blob:
+                        k_conv = derive_kconv_from_blob(kconv_blob, k_user)
+                    else:
+                        k_conv = self._resolve_kconv_for_conv(session, cid)
+                    if k_conv is None:
+                        return {"options": []}
+                if agent_encrypted:
+                    blob = profile.get("k_agent_blob") if isinstance(profile, dict) else None
+                    if not isinstance(blob, str) or not blob:
+                        return {"options": []}
+                    k_agent = derive_kagent_from_blob(blob, k_user)
+                if not self._session_matches(session) or self._current_auth_epoch() != start_epoch:
+                    return {"options": []}
+                pem = fetch_transport_pubkey(session.server_base_url, session.device_id)
+                if k_conv is not None:
+                    req_body["k_conv_wire"] = wrap_kconv_for_wire(k_conv, pem)
+                if k_agent is not None:
+                    req_body["k_agent_wire"] = wrap_kagent_for_wire(k_agent, pem)
+
+            route = "/api/conversations/" + urllib.parse.quote(cid, safe="") + "/reply-continuation"
+            resp = request_json(
+                method="POST",
+                path=route,
+                payload=req_body,
+                base_url=session.server_base_url,
+                token=session.access_token,
+                extra_headers={"X-Flops-Device-Id": session.device_id},
+                timeout=20,
+            )
+            if not self._session_matches(session) or self._current_auth_epoch() != start_epoch:
+                return {"options": []}
+            if not isinstance(resp, dict) or resp.get("conversation_id") != cid:
+                return {"options": []}
+
+            tail_id = str(resp.get("tail_id") or "")
+            is_enc = resp.get("encrypted") is True
+            is_prot = resp.get("protected") is True
+            options: Optional[List[str]] = None
+
+            if is_enc:
+                if not conv_encrypted or k_conv is None or not isinstance(resp.get("ciphertext"), str):
+                    return {"options": []}
+                opened = json.loads(_aes_gcm_decrypt(base64.b64decode(resp["ciphertext"], validate=True), k_conv))
+                if (
+                    isinstance(opened, dict)
+                    and opened.get("conversation_id") == cid
+                    and str(opened.get("tail_id") or "") == tail_id
+                    and isinstance(opened.get("options"), list)
+                ):
+                    options = [x for x in opened["options"] if isinstance(x, str) and x.strip()]
+            elif is_prot:
+                if not agent_encrypted or conv_encrypted or k_agent is None:
+                    return {"options": []}
+                scope = resp.get("scope")
+                req_id = str(resp.get("request_id") or "")
+                ct = resp.get("ciphertext")
+                if (
+                    not isinstance(scope, dict)
+                    or not req_id
+                    or not isinstance(ct, str)
+                    or scope.get("account_id") != session.user_id
+                    or scope.get("conversation_id") != cid
+                    or scope.get("agent_id") != bound
+                    or str(meta.get("agent_binding_revision") or "initial") != scope.get("binding_revision")
+                    or (isinstance(profile, dict) and profile.get("key_revision") is not None
+                        and profile.get("key_revision") != scope.get("agent_key_revision"))
+                ):
+                    return {"options": []}
+                derived = hmac.digest(
+                    k_agent,
+                    b"flops:draft-continuation:v1\0" + canonical([scope, tail_id, req_id]),
+                    "sha256",
+                )
+                opened = json.loads(_aes_gcm_decrypt(base64.b64decode(ct, validate=True), derived))
+                if (
+                    isinstance(opened, dict)
+                    and opened.get("scope") == scope
+                    and str(opened.get("tail_id") or "") == tail_id
+                    and str(opened.get("request_id") or "") == req_id
+                    and isinstance(opened.get("options"), list)
+                ):
+                    options = [x for x in opened["options"] if isinstance(x, str) and x.strip()]
+            else:
+                if conv_encrypted or agent_encrypted:
+                    return {"options": []}
+                raw_opts = resp.get("options")
+                if isinstance(raw_opts, list):
+                    options = [x for x in raw_opts if isinstance(x, str) and x.strip()]
+
+            if not options:
+                return {"conversation_id": cid, "tail_id": tail_id, "encrypted": is_enc, "protected": is_prot, "options": []}
+            return {
+                "conversation_id": cid,
+                "tail_id": tail_id,
+                "encrypted": is_enc,
+                "protected": is_prot,
+                "options": options,
+            }
+        except RuntimeErrorResponse as exc:
+            if exc.status_code == 409:
+                return {"options": [], "busy": True}
+            return {"options": []}
+        except Exception:
+            return {"options": []}
+
     def wait_notification_wake_wires(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Compute one-shot transport-wrapped wake wires for frontend external waits inside Core."""
         cid = payload.get("conversationId") if isinstance(payload, dict) else None

@@ -378,6 +378,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
    * renderer localStorage 里没有；返回 { ok, conversation_id, k_conv_b64 }，非加密时 k_conv_b64=null */
   openAgentWaitNotification: (payload) => ipcRenderer.invoke("core:chat:openAgentWaitNotification", payload),
   protectedReply: (payload) => ipcRenderer.invoke("core:chat:protectedReply", payload),
+  replyContinuation: (payload) => ipcRenderer.invoke("core:chat:replyContinuation", payload),
   getConversationKConv: (payload) => ipcRenderer.invoke("core:chat:getConversationKConv", payload),
   /** 查看 flops 型子对话内容：子对话 K_conv 只在 Core 缓存，Core 经父对话绕出并本机解密后返回明文 */
   getSubagentView: (payload) => ipcRenderer.invoke("core:chat:getSubagentView", payload),
