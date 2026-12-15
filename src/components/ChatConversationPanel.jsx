@@ -242,8 +242,8 @@ import { isMac } from "../../main/shortcuts.mjs";
 import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseMacModeStepKey, parseMacWorkspaceFoldKey, parseNavDigit } from "../utils/navModifiers.js";
 import {
   DEFAULT_MID_GEN_SEND_MODE,
-  MID_GEN_SEND_MODE_ENTER_INTERJECT,
   resolveMidGenerationEnterAction,
+  resolveMidGenerationPrimaryAction,
 } from "../utils/composerInterjectionShortcut.mjs";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
@@ -8314,7 +8314,7 @@ function ChatConversationPanel({
       }
       const hasQueueableImages = getReadyAttachmentsForSend(filesSnapshot).length > 0;
       if (textPart || hasRefs || hasQueueableImages) {
-        if (midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT) void enqueueAndInject();
+        if (resolveMidGenerationPrimaryAction(midGenerationSendMode) === "interject") void enqueueAndInject();
         else void enqueueMessage();
       }
       return;

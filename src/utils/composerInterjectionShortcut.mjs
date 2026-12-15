@@ -1,8 +1,10 @@
 import {
   MID_GEN_SEND_MODE_ENTER_QUEUE,
   MID_GEN_SEND_MODE_ENTER_INTERJECT,
+  MID_GEN_SEND_MODE_BOTH_INTERJECT,
   DEFAULT_MID_GEN_SEND_MODE,
   normalizeMidGenerationSendMode,
+  resolveMidGenerationPrimaryAction,
   detectRuntimePlatform,
   midGenerationModifierLabel,
   resolveMidGenerationEnterAction,
@@ -11,8 +13,10 @@ import {
 export {
   MID_GEN_SEND_MODE_ENTER_QUEUE,
   MID_GEN_SEND_MODE_ENTER_INTERJECT,
+  MID_GEN_SEND_MODE_BOTH_INTERJECT,
   DEFAULT_MID_GEN_SEND_MODE,
   normalizeMidGenerationSendMode,
+  resolveMidGenerationPrimaryAction,
   midGenerationModifierLabel,
   resolveMidGenerationEnterAction,
 };
