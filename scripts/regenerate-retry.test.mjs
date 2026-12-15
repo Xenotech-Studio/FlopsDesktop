@@ -40,6 +40,7 @@ function environment(task, failReload = false) {
     coreApi: { runtimeBaseUrl: '/test-api' }, API_BASE: '/test-api',
     loading: false, streaming: false, messageWindowMeta: { userCountBefore: 280 },
     messages: task ? [{ role: 'task_event', _msg_id: 'test-message', task_event: { task_id: 'test-task' } }] : [{ role: 'user', content: 'old' }],
+    composerAccessRef: { current: { act: true } },
     agentSwitchBusyRef: { current: false }, manualStopRef: { current: true },
     outboundStreamAbortRef: { current: null }, currentStreamAbortRef: { current: null },
     currentStreamSessionRef: { current: null },
@@ -62,6 +63,7 @@ function environment(task, failReload = false) {
   for (const key of ['setConversation','setLoading','setStreaming',
     'setStreamingFromResume','setCurrentAssistantBlocks','setThinkingStatus','setStreamingText',
     'setStreamStatus','setReloadPending','onConversationMetaUpdate','markSendQueuePendingFromDone',
+    'setTrailingThinkingText','syncOpenedToolPackagesFromToolResult',
     'mergeUsageFromStreamEvent','mergeContextProjectionFromStreamEvent','completeSuspendedBlockByToolCallId',
     'setSubmittingSafetyReviewId']) scope[key] = noop;
   function reload() {

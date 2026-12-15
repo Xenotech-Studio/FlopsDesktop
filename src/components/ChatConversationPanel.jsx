@@ -9836,6 +9836,8 @@ function ChatConversationPanel({
 
   // Focus after draft restoration or when returning to the active panel.
   const wasActiveRef = useRef(null);
+
+  // 欢迎首发先显示聊天，收到 panelId 后 ConversationReferencesProvider 换 key，需重新测量并监听新节点。
   useLayoutEffect(() => {
     const wrap = composerWrapRef.current;
     const stack = composerStackRef.current;
@@ -9922,7 +9924,7 @@ function ChatConversationPanel({
       stack.style.removeProperty("--chat-composer-content-right");
       stack.style.removeProperty("--chat-composer-above-height");
     };
-  }, [conversationDeleted, showWelcomeChrome, leftPaneLayoutActive]);
+  }, [panelId, conversationDeleted, showWelcomeChrome, leftPaneLayoutActive]);
 
   useLayoutEffect(() => {
     syncComposerLayoutRef.current?.();
