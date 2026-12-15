@@ -1,5 +1,6 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useEscClaim } from "../lib/escClaimRegistry.js";
+import { hasVisibleAriaModal, isEscClaimActive, useEscClaim } from "../lib/escClaimRegistry.js";
+import { resolveComposerEditableToBlurOnEscape } from "../lib/focusActiveComposer.mjs";
 import { useRemoteMic } from "../lib/remoteMicStore.jsx";
 import { registerQuickOpenMic } from "../lib/quickOpenMic.js";
 import { useLocalDictation } from "../lib/localDictationStore.jsx";
@@ -80,6 +81,9 @@ function DesktopChatComposerPill({
   // 经 composer.insertSkillPillFromSlash 插入 skill-pill（发送时序列化为 `/slug\n`）。
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   useEscClaim(slashMenuOpen);
+  const slashDismissedQueryRef = useRef(null);
+  const slashQueryRef = useRef(slashQuery);
+  slashQueryRef.current = slashQuery;
   const [slashMenuActiveIdx, setSlashMenuActiveIdx] = useState(0);
   const [slashMenuSkills, setSlashMenuSkills] = useState([]);
   const [slashMenuLoading, setSlashMenuLoading] = useState(false);
@@ -116,13 +120,16 @@ function DesktopChatComposerPill({
   // 检测首行 `/xxx`：已有 skill-pill（skillSlug）时收起；否则据当前查询开合并更新过滤。
   useEffect(() => {
     if (!plainTextOnly && slashQuery !== null) {
+      if (slashDismissedQueryRef.current === slashQuery) return;
+      slashDismissedQueryRef.current = null;
       setSlashMenuActiveIdx(0);
       if (!slashMenuOpen) {
         setSlashMenuOpen(true);
         void loadSlashSkills();
       }
-    } else if (slashMenuOpen) {
-      setSlashMenuOpen(false);
+    } else {
+      slashDismissedQueryRef.current = null;
+      if (slashMenuOpen) setSlashMenuOpen(false);
     }
   }, [slashQuery, slashMenuOpen, loadSlashSkills, plainTextOnly]);
 
@@ -184,6 +191,9 @@ function DesktopChatComposerPill({
         }
         if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
+          e.nativeEvent?.stopPropagation?.();
+          slashDismissedQueryRef.current = slashQueryRef.current;
           setSlashMenuOpen(false);
           return;
         }
@@ -196,6 +206,23 @@ function DesktopChatComposerPill({
         }
       }
       if (typeof onComposerKeyDown === "function") onComposerKeyDown(e);
+
+      // 主对话 composer 聚焦且未被更高层（补全菜单/推荐回复预览/预选/弹窗/IME）消费时：
+      // 第一次纯 Esc 仅让 composer 失焦并阻止本次打开侧边栏，使后续原生 Tab 能在整个界面流动；
+      // 第二次 Esc 按既有规则打开侧边栏。
+      const editableToBlur = resolveComposerEditableToBlurOnEscape(e, {
+        activeElement: typeof document !== "undefined" ? document.activeElement : null,
+        composerRoot: formRef.current,
+        isEscClaimActive,
+        hasVisibleAriaModal,
+      });
+      if (editableToBlur) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.nativeEvent?.preventDefault?.();
+        e.nativeEvent?.stopPropagation?.();
+        editableToBlur.blur();
+      }
     },
     [slashMenuOpen, slashMenuActiveIdx, handleSlashSelect, scrollSlashMenuItemIntoView, onComposerKeyDown],
   );

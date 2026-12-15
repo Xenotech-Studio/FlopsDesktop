@@ -16,6 +16,62 @@ import {
 } from "./shortcutFocusCue.mjs";
 
 export const COMPOSER_FOCUS_CUE_CLASS = "composer-pill--shortcut-focus-cue";
+const COMPOSER_EDITABLE_SELECTOR = '[data-slate-editor="true"], textarea.composer-field';
+
+/**
+ * 判断主对话 composer 内的纯 Esc 是否应执行「首次 Esc 仅失焦 composer（不打开侧边栏）」。
+ *
+ * 严格守卫（宁可让路，绝不抢更高层 Esc 或强行失焦）：
+ * - 已被补全菜单、推荐回复预览、标签预选或捕获期浮层消费（defaultPrevented）→ 放行；
+ * - 处于 IME 组合态（isComposing / keyCode === 229）→ 放行；
+ * - 带任意修饰键（Meta / Ctrl / Alt / Shift）或 repeat 长按 → 放行；
+ * - 存在任意 escClaim 活跃认领、可见 aria-modal、原生 dialog:modal 或 CoBrowser 弹窗 → 放行；
+ * - 仅当当前焦点确实位于主对话 composer 的文本编辑宿主内（而非工具栏按钮）时，返回待 blur 的宿主元素。
+ */
+export function resolveComposerEditableToBlurOnEscape(
+  event,
+  {
+    activeElement = typeof document !== "undefined" ? document.activeElement : null,
+    composerRoot = null,
+    doc = typeof document !== "undefined" ? document : null,
+    isEscClaimActive,
+    hasVisibleAriaModal,
+  } = {},
+) {
+  if (!event || event.defaultPrevented || event.nativeEvent?.defaultPrevented || event.repeat) {
+    return null;
+  }
+  if (event.key !== "Escape") return null;
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return null;
+  if (
+    event.isComposing ||
+    event.nativeEvent?.isComposing ||
+    event.keyCode === 229 ||
+    event.nativeEvent?.keyCode === 229
+  ) {
+    return null;
+  }
+  if (hasBlockingComposerFocusOverlay(doc, { isEscClaimActive, hasVisibleAriaModal })) {
+    return null;
+  }
+  if (!activeElement) return null;
+
+  const root =
+    composerRoot ||
+    (typeof activeElement.closest === "function" ? activeElement.closest(".composer-pill") : null);
+  if (!root) return null;
+  if (typeof root.contains === "function" && !root.contains(activeElement)) return null;
+
+  const editableHost =
+    typeof activeElement.matches === "function" && activeElement.matches(COMPOSER_EDITABLE_SELECTOR)
+      ? activeElement
+      : typeof activeElement.closest === "function"
+        ? activeElement.closest(COMPOSER_EDITABLE_SELECTOR)
+        : null;
+  if (!editableHost) return null;
+  if (typeof root.contains === "function" && !root.contains(editableHost)) return null;
+  return typeof editableHost.blur === "function" ? editableHost : null;
+}
 
 function resolveComposerPillElement(container) {
   if (!container) return null;

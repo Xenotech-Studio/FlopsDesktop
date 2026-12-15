@@ -20,6 +20,7 @@ import {
   createActiveComposerFocusRegistry,
   hasBlockingComposerFocusOverlay,
   isVisibleFocusableHost,
+  resolveComposerEditableToBlurOnEscape,
   triggerComposerPillFocusCue,
 } from "../src/lib/focusActiveComposer.mjs";
 import { parseMacWorkspaceFoldKey } from "../src/utils/navModifiers.js";
@@ -372,4 +373,63 @@ test("shortcut-focus-cue.css & composer-focus-cue.css contract monotonically inw
       assert.ok(spreads[i] <= spreads[i - 1], `${name} spread must never expand outward: ${JSON.stringify(spreads)}`);
     }
   }
+});
+
+test("resolveComposerEditableToBlurOnEscape returns main composer editable only on unconsumed plain Escape without overlays/IME", () => {
+  const cleanDoc = { querySelector: () => null, querySelectorAll: () => [] };
+  const pill = {
+    matches: (sel) => sel === ".composer-pill",
+    contains: (node) => node === slateEl || node === innerLeaf || node === sendBtn,
+  };
+  const slateEl = {
+    matches: (sel) => sel.includes('[data-slate-editor="true"]'),
+    closest: (sel) => (sel === ".composer-pill" ? pill : sel.includes('[data-slate-editor="true"]') ? slateEl : null),
+    blur: () => {},
+  };
+  const innerLeaf = {
+    matches: () => false,
+    closest: (sel) => (sel === ".composer-pill" ? pill : sel.includes('[data-slate-editor="true"]') ? slateEl : null),
+  };
+  const sendBtn = {
+    matches: () => false,
+    closest: (sel) => (sel === ".composer-pill" ? pill : null),
+    blur: () => {},
+  };
+  const outsideSlate = {
+    matches: (sel) => sel.includes('[data-slate-editor="true"]'),
+    closest: () => null,
+    blur: () => {},
+  };
+
+  const plainEsc = { key: "Escape", defaultPrevented: false, repeat: false, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false, keyCode: 27 };
+
+  // Main composer Slate root or inner leaf -> resolves slateEl
+  assert.equal(resolveComposerEditableToBlurOnEscape(plainEsc, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), slateEl);
+  assert.equal(resolveComposerEditableToBlurOnEscape(plainEsc, { activeElement: innerLeaf, composerRoot: pill, doc: cleanDoc }), slateEl);
+
+  // Toolbar button inside .composer-pill (not editable text host) -> null (let Esc open sidebar)
+  assert.equal(resolveComposerEditableToBlurOnEscape(plainEsc, { activeElement: sendBtn, composerRoot: pill, doc: cleanDoc }), null);
+
+  // Outside composer (e.g. bubble-edit Slate or body) -> null
+  assert.equal(resolveComposerEditableToBlurOnEscape(plainEsc, { activeElement: outsideSlate, composerRoot: pill, doc: cleanDoc }), null);
+
+  // Already consumed by slash menu / recommendation preview / capture handler -> null
+  assert.equal(resolveComposerEditableToBlurOnEscape({ ...plainEsc, defaultPrevented: true }, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), null);
+  assert.equal(resolveComposerEditableToBlurOnEscape({ ...plainEsc, nativeEvent: { defaultPrevented: true } }, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), null);
+
+  // IME composing / repeat / modifiers -> null
+  assert.equal(resolveComposerEditableToBlurOnEscape({ ...plainEsc, isComposing: true }, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), null);
+  assert.equal(resolveComposerEditableToBlurOnEscape({ ...plainEsc, nativeEvent: { isComposing: true } }, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), null);
+  assert.equal(resolveComposerEditableToBlurOnEscape({ ...plainEsc, keyCode: 229 }, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), null);
+  assert.equal(resolveComposerEditableToBlurOnEscape({ ...plainEsc, repeat: true }, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), null);
+  assert.equal(resolveComposerEditableToBlurOnEscape({ ...plainEsc, metaKey: true }, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), null);
+  assert.equal(resolveComposerEditableToBlurOnEscape({ ...plainEsc, ctrlKey: true }, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), null);
+  assert.equal(resolveComposerEditableToBlurOnEscape({ ...plainEsc, altKey: true }, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), null);
+  assert.equal(resolveComposerEditableToBlurOnEscape({ ...plainEsc, shiftKey: true }, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc }), null);
+
+  // Higher-layer escClaim / aria-modal / dialog:modal -> null
+  assert.equal(resolveComposerEditableToBlurOnEscape(plainEsc, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc, isEscClaimActive: () => true }), null);
+  assert.equal(resolveComposerEditableToBlurOnEscape(plainEsc, { activeElement: slateEl, composerRoot: pill, doc: cleanDoc, hasVisibleAriaModal: () => true }), null);
+  const modalDoc = { querySelector: (sel) => (sel === "dialog:modal" ? {} : null), querySelectorAll: () => [] };
+  assert.equal(resolveComposerEditableToBlurOnEscape(plainEsc, { activeElement: slateEl, composerRoot: pill, doc: modalDoc }), null);
 });
