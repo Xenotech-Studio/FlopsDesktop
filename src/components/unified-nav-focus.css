@@ -3,13 +3,15 @@
  *
  * Design rules:
  * - Mouse hover (`:hover`): soft muted background tint ONLY (at most as subtle as keyboard focus bg),
- *   NEVER adds a border line, outline, or inset focus ring.
+ *   NEVER adds a border line, outline, inset focus ring, or focus-settle animation.
  * - Keyboard focus (`:focus-visible` / `[data-global-tab-nav-focus="true"]`): soft muted surface tint
  *   PLUS the subtle 1.5px subpixel muted-gray inset border from top conversation tab preview
  *   (`trackpad-tab-swipe.css`).
- * - Scoped strictly to the controls covered by Esc-released global Tab navigation (never a blind
- *   global `*` reset). Preserves selected/active, danger, status, and disabled semantics across
- *   light theme, dark theme (`html[data-theme="dark"]`), and `@media (forced-colors: active)`.
+ * - Focus arrival cue (`[data-global-tab-nav-settle="true"]`): one-shot, zero-layout-shift settle
+ *   animation from a thicker bright/pure-white stroke converging smoothly into the resting 1.5px
+ *   muted ring. Fires ONLY when keyboard focus moves to a new control; static under
+ *   `prefers-reduced-motion: reduce`; native Highlight under `@media (forced-colors: active)`.
+ * - Scoped strictly to the controls covered by global Tab navigation (never a blind global `*` reset).
  */
 
 :root {
@@ -18,6 +20,8 @@
   --nav-ctl-focus-ring: inset 0 0 0 1.5px rgba(23, 23, 23, 0.28);
   --nav-ctl-active-dark-focus-ring: inset 0 0 0 1.5px rgba(255, 255, 255, 0.34);
   --nav-ctl-active-light-focus-ring: inset 0 0 0 1.5px rgba(23, 23, 23, 0.28);
+  --nav-ctl-focus-settle-duration: 320ms;
+  --nav-ctl-focus-settle-easing: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 html[data-theme="dark"] {
@@ -26,6 +30,71 @@ html[data-theme="dark"] {
   --nav-ctl-focus-ring: inset 0 0 0 1.5px rgba(255, 255, 255, 0.3);
   --nav-ctl-active-dark-focus-ring: inset 0 0 0 1.5px rgba(255, 255, 255, 0.26);
   --nav-ctl-active-light-focus-ring: inset 0 0 0 1.5px rgba(255, 255, 255, 0.26);
+}
+
+/* ==================== 0. Reusable Keyboard Focus Arrival Keyframes ==================== */
+
+/* Light surface: bold outer-inset rim + crisp pure-white inner highlight converging cleanly to 1.5px muted gray */
+@keyframes navFocusRingSettleLight {
+  0% {
+    box-shadow:
+      inset 0 0 0 2.5px rgba(23, 23, 23, 0.62),
+      inset 0 0 0 4px rgba(255, 255, 255, 0.96);
+  }
+  40% {
+    box-shadow:
+      inset 0 0 0 2px rgba(23, 23, 23, 0.42),
+      inset 0 0 0 2.5px rgba(255, 255, 255, 0.45);
+  }
+  100% {
+    box-shadow:
+      inset 0 0 0 1.5px rgba(23, 23, 23, 0.28),
+      inset 0 0 0 1.5px rgba(255, 255, 255, 0);
+  }
+}
+
+/* Active dark conversation tab (in light mode): thicker pure-white inner ring converging to subtle white ring */
+@keyframes navFocusRingSettleActiveDarkLight {
+  0% {
+    box-shadow:
+      inset 0 0 0 2.5px rgba(255, 255, 255, 0.98),
+      0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  40% {
+    box-shadow:
+      inset 0 0 0 2px rgba(255, 255, 255, 0.66),
+      0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  100% {
+    box-shadow:
+      inset 0 0 0 1.5px rgba(255, 255, 255, 0.34),
+      0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+}
+
+/* Dark theme: thicker pure-white inner stroke converging smoothly to 1.5px muted white ring */
+@keyframes navFocusRingSettleDark {
+  0% {
+    box-shadow: inset 0 0 0 2.5px rgba(255, 255, 255, 0.96);
+  }
+  40% {
+    box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.62);
+  }
+  100% {
+    box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.3);
+  }
+}
+
+@keyframes navFocusRingSettleActiveDark {
+  0% {
+    box-shadow: inset 0 0 0 2.5px rgba(255, 255, 255, 0.96);
+  }
+  40% {
+    box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.58);
+  }
+  100% {
+    box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.26);
+  }
 }
 
 /* ==================== 1. Unified Mouse Hover (soft tint ONLY, NO border/ring) ==================== */
@@ -49,7 +118,9 @@ html[data-theme="dark"] {
   .conversation-status-capsules .conversation-status-capsule__mode-btn,
   .chat-area-scroll .markdown-content-toolbar button,
   .chat-area-scroll button.thinking-block-toggle,
-  .chat-composer-model-agent-row .composer-model-agent-inline button.model-trigger,
+  .chat-composer-model-agent-row button.model-trigger,
+  .chat-composer-model-agent-row button.speed-fallback-hint__dismiss,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets .composer-executor-pill-wrap > .usage-hover-tooltip-trigger,
   .chat-composer-model-agent-row .chat-composer-trailing-widgets button.composer-executor-pill,
   .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-context-ring-tooltip,
   .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
@@ -57,7 +128,7 @@ html[data-theme="dark"] {
   background-color: var(--nav-ctl-hover-bg);
 }
 
-/* Collaborative editor top tabs: hover gives soft background tint ONLY, zero border/ring */
+/* Collaborative editor top tabs: hover gives soft background tint ONLY, zero ring */
 :is(
   [data-coplanner-tab],
   [data-cowriter-doc-tab],
@@ -89,8 +160,11 @@ html[data-theme="dark"] {
   .chat-area-scroll .markdown-content-toolbar button,
   .chat-area-scroll button.thinking-block-toggle,
   .chat-area-scroll details.assistant-thinking-block > summary,
-  .chat-composer-model-agent-row .composer-model-agent-inline button.model-trigger,
+  .chat-composer-model-agent-row button.model-trigger,
+  .chat-composer-model-agent-row button.speed-fallback-hint__dismiss,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets .composer-executor-pill-wrap > .usage-hover-tooltip-trigger,
   .chat-composer-model-agent-row .chat-composer-trailing-widgets button.composer-executor-pill,
+  .chat-composer-wrap .chat-composer-model-agent-row .chat-composer-trailing-widgets .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip,
   .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-context-ring-tooltip,
   .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
 ):is(:focus-visible, [data-global-tab-nav-focus="true"]):not(:disabled) {
@@ -117,7 +191,9 @@ html[data-theme="dark"] {
   .conversation-status-capsules .conversation-status-capsule__mode-btn,
   .chat-area-scroll .markdown-content-toolbar button,
   .chat-area-scroll button.thinking-block-toggle,
-  .chat-composer-model-agent-row .composer-model-agent-inline button.model-trigger,
+  .chat-composer-model-agent-row button.model-trigger,
+  .chat-composer-model-agent-row button.speed-fallback-hint__dismiss,
+  .chat-composer-model-agent-row .chat-composer-trailing-widgets .composer-executor-pill-wrap > .usage-hover-tooltip-trigger,
   .chat-composer-model-agent-row .chat-composer-trailing-widgets button.composer-executor-pill,
   .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-context-ring-tooltip,
   .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
@@ -207,14 +283,60 @@ html[data-theme="dark"] {
   box-shadow: var(--nav-ctl-focus-ring);
 }
 
-/* Ensure circular / compact icon triggers have graceful radius for inset ring */
+/* Ensure circular / compact icon triggers have balanced hit boxes & radii with zero layout shift */
 .app-top-bar__center .main-mode-bar .tabs .subscription-usage-ring {
   border-radius: 999px;
 }
 
+/* Composer bottom-left triggers (Model / Thinking / Agent): give keyboard focus ring & arrival
+   animation comfortable outward breathing room (3px vertical, 6px horizontal) via symmetric
+   padding + negative margin -> zero layout shift, zero clipping, 4px clear gap between siblings. */
+.chat-composer-model-agent-row button.model-trigger {
+  border-radius: 6px;
+  padding: 3px 6px;
+  margin: -3px -6px;
+}
+
+.chat-composer-model-agent-row .chat-composer-trailing-widgets .composer-executor-pill-wrap > .usage-hover-tooltip-trigger,
 .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-context-ring-tooltip,
 .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 6px;
+  padding: 3px 4px;
+  margin: -3px -4px;
+}
+
+/* ==================== 2b. One-Shot Keyboard Focus Arrival Settle Animation ==================== */
+
+[data-global-tab-nav-settle="true"] {
+  animation: navFocusRingSettleLight var(--nav-ctl-focus-settle-duration) var(--nav-ctl-focus-settle-easing) 1 both;
+}
+
+.conversation-bar .conversation-tab.is-active[data-global-tab-nav-settle="true"] {
+  animation-name: navFocusRingSettleActiveDarkLight;
+}
+
+html[data-theme="dark"] [data-global-tab-nav-settle="true"] {
+  animation-name: navFocusRingSettleDark;
+}
+
+html[data-theme="dark"] :is(
+  .conversation-bar .conversation-tab.is-active,
+  .app-top-bar__center .main-mode-bar .tabs > .tab-button.is-active,
+  .app-top-bar__center .tabs--project .project-nav-tabs .tab-button.is-active,
+  .sidebar-mode-switcher .sidebar-mode-switcher__seg--active
+)[data-global-tab-nav-settle="true"] {
+  animation-name: navFocusRingSettleActiveDark;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-global-tab-nav-settle="true"],
+  .conversation-bar .conversation-tab.is-active[data-global-tab-nav-settle="true"],
+  html[data-theme="dark"] [data-global-tab-nav-settle="true"] {
+    animation: none;
+  }
 }
 
 /* ==================== 3. Contextual Focus Shortcut Badge ==================== */
@@ -288,11 +410,15 @@ html[data-theme="dark"] .global-tab-shortcut-badge-layer > .global-tab-shortcut-
     .chat-area-scroll button.thinking-block-toggle,
     .chat-area-scroll details.assistant-thinking-block > summary,
     .chat-area-scroll .tool-card[tabindex="0"],
-    .chat-composer-model-agent-row .composer-model-agent-inline button.model-trigger,
+    .chat-composer-model-agent-row button.model-trigger,
+    .chat-composer-model-agent-row button.speed-fallback-hint__dismiss,
+    .chat-composer-model-agent-row .chat-composer-trailing-widgets .composer-executor-pill-wrap > .usage-hover-tooltip-trigger,
     .chat-composer-model-agent-row .chat-composer-trailing-widgets button.composer-executor-pill,
+    .chat-composer-wrap .chat-composer-model-agent-row .chat-composer-trailing-widgets .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip,
     .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-context-ring-tooltip,
     .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
   ):is(:focus-visible, [data-global-tab-nav-focus="true"]) {
+    animation: none;
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }

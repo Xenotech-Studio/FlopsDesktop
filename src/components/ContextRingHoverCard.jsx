@@ -1,6 +1,7 @@
-import React, { useState, useRef, useLayoutEffect, useEffect } from "react";
+import React, { useState, useRef, useLayoutEffect, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
 import ComposerContextRing from "./ComposerContextRing.jsx";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 
 const HIDE_DELAY_MS = 240;
 
@@ -51,6 +52,7 @@ export default function ContextRingHoverCard({
   onExtremeCompact,
 }) {
   const [open, setOpen] = useState(false);
+  const [insidePanel, setInsidePanel] = useState(false);
   const [placedBelow, setPlacedBelow] = useState(false);
   const [panelStyle, setPanelStyle] = useState(null);
   const [extremeMenuOpen, setExtremeMenuOpen] = useState(false);
@@ -58,6 +60,7 @@ export default function ContextRingHoverCard({
   const panelRef = useRef(null);
   const summaryBtnRef = useRef(null);
   const compactBtnRef = useRef(null);
+  const moreMenuBtnRef = useRef(null);
   const hideTimerRef = useRef(null);
   const blurTimerRef = useRef(null);
   const pointerInsideRef = useRef(false);
@@ -200,39 +203,95 @@ export default function ContextRingHoverCard({
     };
   }, []);
 
+  const handlePanelFocus = () => {
+    cancelHide();
+    setInsidePanel(true);
+    setOpen(true);
+  };
+
+  const handlePanelBlur = (e) => {
+    const nextTarget = e?.relatedTarget || null;
+    if (!nextTarget || !panelRef.current?.contains(nextTarget)) {
+      setInsidePanel(false);
+    }
+    handleBlur();
+  };
+
+  useEffect(() => {
+    if (!open) {
+      setInsidePanel(false);
+      setExtremeMenuOpen(false);
+    }
+  }, [open]);
+
+  const closePanelToTrigger = useCallback(() => {
+    cancelHide();
+    pointerInsideRef.current = false;
+    suppressFocusOpenRef.current = true;
+    setExtremeMenuOpen(false);
+    setInsidePanel(false);
+    setOpen(false);
+    triggerRef.current?.focus();
+  }, []);
+
+  const closeExtremeMenuToButton = useCallback(() => {
+    setExtremeMenuOpen(false);
+    moreMenuBtnRef.current?.focus();
+  }, []);
+
+  // 复用全局 escClaimRegistry LIFO 栈：先收起卡内二级「更多压缩方式」菜单，再退出卡片并回焦圆环，绝不误开侧边栏
+  useEscClaim(open && insidePanel, closePanelToTrigger);
+  useEscClaim(open && insidePanel && extremeMenuOpen, closeExtremeMenuToButton);
+
+  const getPanelButtons = () => {
+    const panel = panelRef.current;
+    if (!panel) return [];
+    return Array.from(panel.querySelectorAll("button")).filter((btn) => {
+      if (btn.disabled) return false;
+      const rect = btn.getBoundingClientRect?.();
+      if (rect && rect.width === 0 && rect.height === 0 && typeof window !== "undefined") {
+        const style = window.getComputedStyle?.(btn);
+        if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+      }
+      return true;
+    });
+  };
+
+  const focusFirstPanelButton = () => {
+    const buttons = getPanelButtons();
+    const firstEnabled = buttons.find((btn) => btn.getAttribute("aria-disabled") !== "true");
+    const target = firstEnabled || summaryBtnRef.current || compactBtnRef.current || buttons[0] || null;
+    if (target) {
+      cancelHide();
+      setInsidePanel(true);
+      target.focus();
+    }
+  };
+
   const handleTriggerKeyDown = (e) => {
     if (e.key === "Escape" && open) {
       e.preventDefault();
       e.stopPropagation();
+      e.nativeEvent?.stopPropagation?.();
       pointerInsideRef.current = false;
+      setExtremeMenuOpen(false);
+      setInsidePanel(false);
       setOpen(false);
       return;
     }
-    if (e.key === "Tab" && !e.shiftKey && open && (summaryBtnRef.current || compactBtnRef.current)) {
-      e.preventDefault();
-      (summaryBtnRef.current || compactBtnRef.current)?.focus();
-      return;
-    }
+    // 键盘高亮圆环时允许展开详情卡预览，但 Tab / Shift+Tab 绝不劫持进卡内，按既定全局路线继续；
+    // 只有显式按 Enter / Space 才主动进入卡内选项导航。
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
+      e.stopPropagation();
+      cancelHide();
       if (!open) {
         setOpen(true);
-        window.requestAnimationFrame(() => (summaryBtnRef.current || compactBtnRef.current)?.focus());
+        window.requestAnimationFrame(() => focusFirstPanelButton());
         return;
       }
-      if (clickableTrigger) {
-        onScrollToSummary();
-      } else {
-        compactBtnRef.current?.focus();
-      }
+      focusFirstPanelButton();
     }
-  };
-
-  const handleSummaryButtonKeyDown = (e) => {
-    if (e.key !== "Tab") return;
-    e.preventDefault();
-    if (e.shiftKey) triggerRef.current?.focus();
-    else compactBtnRef.current?.focus();
   };
 
   const handleSummaryButtonClick = (e) => {
@@ -246,30 +305,33 @@ export default function ContextRingHoverCard({
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
-      pointerInsideRef.current = false;
-      suppressFocusOpenRef.current = true;
-      setOpen(false);
-      triggerRef.current?.focus();
+      e.nativeEvent?.stopPropagation?.();
+      if (extremeMenuOpen) {
+        closeExtremeMenuToButton();
+      } else {
+        closePanelToTrigger();
+      }
+      return;
+    }
+    if (
+      e.key === "Tab" ||
+      (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown"))
+    ) {
+      const buttons = getPanelButtons();
+      if (buttons.length === 0) return;
+      const curIdx = buttons.indexOf(document.activeElement);
+      const backward = e.key === "Tab" ? e.shiftKey : e.key === "ArrowLeft" || e.key === "ArrowUp";
+      const nextIdx =
+        curIdx < 0
+          ? 0
+          : (curIdx + (backward ? -1 : 1) + buttons.length) % buttons.length;
+      e.preventDefault();
+      e.stopPropagation();
+      buttons[nextIdx]?.focus();
     }
   };
 
   const handleCompactButtonKeyDown = (e) => {
-    if (e.key === "Tab") {
-      e.preventDefault();
-      if (e.shiftKey) {
-        (summaryBtnRef.current || triggerRef.current)?.focus();
-      } else {
-        const nextEl = findNextTabbableAfter(triggerRef.current);
-        pointerInsideRef.current = false;
-        setOpen(false);
-        if (nextEl) {
-          nextEl.focus();
-        } else {
-          triggerRef.current?.blur();
-        }
-      }
-      return;
-    }
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       e.stopPropagation();
@@ -347,8 +409,8 @@ export default function ContextRingHoverCard({
               aria-label="上下文用量与压缩"
               onMouseEnter={handlePointerEnter}
               onMouseLeave={handlePointerLeave}
-              onFocus={handleFocus}
-              onBlur={handleBlur}
+              onFocus={handlePanelFocus}
+              onBlur={handlePanelBlur}
               onKeyDown={handlePanelKeyDown}
             >
               <div className="context-ring-hover-detail">{hoverDetail}</div>
@@ -364,7 +426,6 @@ export default function ContextRingHoverCard({
                       }`}
                       aria-disabled={isSummaryButtonDisabled}
                       onClick={handleSummaryButtonClick}
-                      onKeyDown={handleSummaryButtonKeyDown}
                     >
                       <span>跳转到压缩位置</span>
                       <span className="context-ring-summary-arrow" aria-hidden="true">→</span>
@@ -390,7 +451,6 @@ export default function ContextRingHoverCard({
                       }`}
                       aria-disabled={isSummaryButtonDisabled}
                       onClick={handleSummaryButtonClick}
-                      onKeyDown={handleSummaryButtonKeyDown}
                     >
                       跳转到压缩位置
                     </button>
@@ -413,6 +473,7 @@ export default function ContextRingHoverCard({
                       <span>立刻压缩</span>
                     </button>
                     <button
+                      ref={moreMenuBtnRef}
                       type="button"
                       className="context-ring-compact-menu-trigger"
                       aria-label="更多压缩方式"

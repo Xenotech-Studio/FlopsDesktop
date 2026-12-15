@@ -55,6 +55,7 @@ import ${JSON.stringify(path.join(root, "src/components/unified-nav-focus.css"))
 import ${JSON.stringify(path.join(root, "src/components/ConversationStatusCapsules.css"))};
 import ${JSON.stringify(path.join(root, "src/components/VoiceToggleButton.css"))};
 import ${JSON.stringify(path.join(root, "src/components/ConversationHeaderMenu.css"))};
+import ${JSON.stringify(path.join(root, "src/flops-chat-ui/BackgroundTasksPill.css"))};
 import DesktopChatComposerPill from ${JSON.stringify(path.join(root, "src/components/DesktopChatComposerPill.jsx"))};
 import ConversationHeaderMenu from ${JSON.stringify(path.join(root, "src/components/ConversationHeaderMenu.jsx"))};
 import VoiceToggleButton from ${JSON.stringify(path.join(root, "src/components/VoiceToggleButton.jsx"))};
@@ -62,6 +63,7 @@ import SidebarModeSwitcher from ${JSON.stringify(path.join(root, "src/components
 import ModelPicker from ${JSON.stringify(path.join(root, "src/components/ModelPicker.jsx"))};
 import ThinkingStrengthPicker from ${JSON.stringify(path.join(root, "src/components/ThinkingStrengthPicker.jsx"))};
 import AgentPicker from ${JSON.stringify(path.join(root, "src/components/AgentPicker.jsx"))};
+import BackgroundTasksPill from ${JSON.stringify(path.join(root, "src/flops-chat-ui/BackgroundTasksPill.jsx"))};
 import ContextRingHoverCard from ${JSON.stringify(path.join(root, "src/components/ContextRingHoverCard.jsx"))};
 import UsageHoverTooltip from ${JSON.stringify(path.join(root, "src/flops-chat-ui/UsageHoverTooltip.jsx"))};
 import { LocalDictationProvider } from ${JSON.stringify(path.join(root, "src/lib/localDictationStore.jsx"))};
@@ -94,12 +96,16 @@ function Harness() {
   const [showBgAgents, setShowBgAgents] = useState(true);
   const [showMessages, setShowMessages] = useState(true);
   const [showUsage, setShowUsage] = useState(true);
+  const [welcomeLayout, setWelcomeLayout] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [agentOpen, setAgentOpen] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [wsMode, setWsMode] = useState('cowriter'); // intentionally 2nd mode active to prove index 0 entry!
   const [recActive, setRecActive] = useState(false);
   const [widgetMoves, setWidgetMoves] = useState([]);
+  const [compactCalls, setCompactCalls] = useState(0);
+  const [summaryCalls, setSummaryCalls] = useState(0);
+  const [selectedModel, setSelectedModel] = useState('gpt-5');
   const sidebarRef = useRef(false);
   sidebarRef.current = sidebarOpen;
   const recActiveRef = useRef(false);
@@ -118,6 +124,7 @@ function Harness() {
     if ('messages' in cfg) setShowMessages(cfg.messages);
     if ('usage' in cfg) setShowUsage(cfg.usage);
     if ('modal' in cfg) setModalOpen(cfg.modal);
+    if ('welcomeLayout' in cfg) setWelcomeLayout(cfg.welcomeLayout);
   };
   window.__GET_STATE__ = () => {
     const active = document.activeElement;
@@ -125,12 +132,26 @@ function Harness() {
     const badge = document.querySelector('[data-global-tab-shortcut-badge="true"]');
     const badgeVisible = Boolean(badge && !badge.hidden && badge.textContent);
     const activeStyle = active && active !== document.body ? window.getComputedStyle(active) : null;
+    const leftInline = document.querySelector('.composer-model-agent-inline');
+    const contextPanel = document.querySelector('.context-ring-hover-panel');
+    const extremeMenu = document.querySelector('.context-ring-compact-menu');
+    const activeSettleEl = document.querySelector('[data-global-tab-nav-settle="true"]');
     return {
       mode: getGlobalTabFocusMode(),
       activeId: active?.id || active?.getAttribute?.('data-test-id') || '',
       activeClass: active?.className || '',
       activeLabel: active?.getAttribute?.('aria-label') || active?.textContent?.trim() || '',
       activeInComposer: Boolean(slateEl && (active === slateEl || slateEl.contains(active))),
+      activeInContextPanel: Boolean(contextPanel && active && contextPanel.contains(active)),
+      activeInDeviceTrigger: Boolean(active?.closest?.('.composer-executor-pill-wrap')),
+      contextCardOpen: Boolean(contextPanel),
+      extremeMenuOpen: Boolean(extremeMenu),
+      modelMenuOpen: Boolean(document.querySelector('.model-menu')),
+      selectedModel,
+      compactCalls,
+      summaryCalls,
+      leftInlineDisplay: leftInline ? window.getComputedStyle(leftInline).display : null,
+      leftInlineRectCount: leftInline ? leftInline.getClientRects().length : null,
       sidebarOpen: sidebarRef.current,
       recActive: recActiveRef.current,
       widgetMoves: [...widgetMoves],
@@ -138,6 +159,8 @@ function Harness() {
       badgeText: badgeVisible ? badge.textContent : null,
       activeBoxShadow: activeStyle?.boxShadow || '',
       activeOutlineStyle: activeStyle?.outlineStyle || '',
+      activeAnimName: activeSettleEl ? window.getComputedStyle(activeSettleEl).animationName : null,
+      settleTargetId: activeSettleEl?.id || activeSettleEl?.className || null,
     };
   };
 
@@ -341,56 +364,105 @@ function Harness() {
                 ) : null}
               </div>
 
-              {/* Composer pill (MUST NEVER be entered by global Tab!) + 12 & 13 footer row */}
+              {/* EXACT production .chat-composer-wrap > .chat-composer-chrome-parent > .chat-composer-chrome hierarchy
+                  so .composer-model-agent-inline genuinely gets display:contents from app.css AND real BackgroundTasksPill & ContextRingHoverCard mount! */}
               <div className="chat-composer-wrap">
-                <div ref={composerHostRef}>
-                  <DesktopChatComposerPill
-                    composerRef={composerRef}
-                    onComposerKeyDown={handleComposerKeyDown}
-                    onSubmit={(e) => e?.preventDefault?.()}
-                    placeholder="给 Flops 发消息…"
-                    canSend={true}
-                  />
-                </div>
-                <div className="chat-composer-model-agent-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8 }}>
-                  {/* 12. Composer bottom-left controls */}
-                  <div className="composer-model-agent-inline" style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
-                    <ModelPicker
-                      isOpen={modelOpen}
-                      onOpenChange={setModelOpen}
-                      selectedModel="gpt-5"
-                      selectedModelLabel="GPT-5"
-                      options={[{ value: 'gpt-5', label: 'GPT-5' }]}
-                      onSelect={() => {}}
-                    />
-                    <ThinkingStrengthPicker
-                      options={['low', 'medium', 'high']}
-                      value="medium"
-                      onChange={() => {}}
-                    />
-                    <AgentPicker
-                      isOpen={agentOpen}
-                      onOpenChange={setAgentOpen}
-                      displayLabel="默认助手"
-                      options={[{ value: 'default', label: '默认助手' }, { value: 'coder', label: '代码助手' }]}
-                      selectedAgentId="default"
-                      onSelect={() => {}}
-                    />
-                  </div>
-                  {/* 13. Composer bottom-right controls */}
-                  <div className="chat-composer-trailing-widgets" style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
-                    <button id="composer-device-btn" type="button" className="composer-executor-pill" aria-label="执行设备">MacBook</button>
-                    <ContextRingHoverCard
-                      ringPercent={42}
-                      hoverDetail="上下文 42%"
-                      ariaLabel="上下文用量 42%"
-                      compressionSummary="未压缩"
-                    />
-                    {showUsage ? (
-                      <UsageHoverTooltip className="chat-composer-usage-icon-tooltip" content="本对话已用 $0.12" placement="above" align="end" openOnFocus>
-                        <span className="chat-composer-usage-icon" role="img" aria-label="本对话用量">📊</span>
-                      </UsageHoverTooltip>
-                    ) : null}
+                <div className="chat-composer-chrome-parent">
+                  <div className="chat-composer-chrome">
+                    <div className="chat-input-container" ref={composerHostRef}>
+                      <DesktopChatComposerPill
+                        composerRef={composerRef}
+                        onComposerKeyDown={handleComposerKeyDown}
+                        onSubmit={(e) => e?.preventDefault?.()}
+                        placeholder="给 Flops 发消息…"
+                        canSend={true}
+                      />
+                    </div>
+                    {welcomeLayout ? (
+                      <div className="chat-composer-model-agent-row chat-empty-model-agent-row">
+                        <ModelPicker
+                          isOpen={modelOpen}
+                          onOpenChange={setModelOpen}
+                          selectedModel={selectedModel}
+                          selectedModelLabel={selectedModel === 'gpt-5' ? 'GPT-5' : 'Claude'}
+                          options={[{ value: 'gpt-5', label: 'GPT-5' }, { value: 'claude', label: 'Claude' }]}
+                          onSelect={(v) => { setSelectedModel(v); setModelOpen(false); }}
+                          extraClassName="model-row-empty"
+                        />
+                        <ThinkingStrengthPicker
+                          options={['low', 'medium', 'high']}
+                          value="medium"
+                          onChange={() => {}}
+                          extraClassName="model-row-empty"
+                        />
+                        <div className="welcome-agent-picker-shake">
+                          <AgentPicker
+                            isOpen={agentOpen}
+                            onOpenChange={setAgentOpen}
+                            displayLabel="默认助手"
+                            options={[{ value: 'default', label: '默认助手' }, { value: 'coder', label: '代码助手' }]}
+                            selectedAgentId="default"
+                            onSelect={() => {}}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="chat-composer-model-agent-row">
+                        {/* 12. Composer bottom-left controls (NO inline display override -> real app.css display:contents!) */}
+                        <div className="composer-model-agent-inline">
+                          <ModelPicker
+                            isOpen={modelOpen}
+                            onOpenChange={setModelOpen}
+                            selectedModel={selectedModel}
+                            selectedModelLabel={selectedModel === 'gpt-5' ? 'GPT-5' : 'Claude'}
+                            options={[{ value: 'gpt-5', label: 'GPT-5' }, { value: 'claude', label: 'Claude' }]}
+                            onSelect={(v) => { setSelectedModel(v); setModelOpen(false); }}
+                          />
+                          <ThinkingStrengthPicker
+                            options={['low', 'medium', 'high']}
+                            value="medium"
+                            onChange={() => {}}
+                          />
+                          <AgentPicker
+                            isOpen={agentOpen}
+                            onOpenChange={setAgentOpen}
+                            displayLabel="默认助手"
+                            options={[{ value: 'default', label: '默认助手' }, { value: 'coder', label: '代码助手' }]}
+                            selectedAgentId="default"
+                            onSelect={() => {}}
+                          />
+                        </div>
+                        {/* 13. Composer bottom-right controls (REAL BackgroundTasksPill + REAL ContextRingHoverCard + REAL UsageHoverTooltip) */}
+                        <div className="chat-composer-trailing-widgets">
+                          <BackgroundTasksPill
+                            deviceIds={['dev-mac']}
+                            coreApi={window.flopsCore}
+                            active={true}
+                            conversationId="c-1"
+                            runningTasks={{}}
+                            DetailModal={() => null}
+                            onOpenDeviceList={() => {}}
+                          />
+                          <ContextRingHoverCard
+                            ringPercent={42}
+                            hoverDetail="上下文 42% · 210k / 500k"
+                            ariaLabel="上下文用量 42%"
+                            compressionSummary="已压缩 10 条"
+                            scrollable={true}
+                            onScrollToSummary={() => setSummaryCalls((n) => n + 1)}
+                            canCompact={true}
+                            onCompactNow={() => setCompactCalls((n) => n + 1)}
+                            canExtremeCompact={true}
+                            onExtremeCompact={() => setCompactCalls((n) => n + 10)}
+                          />
+                          {showUsage ? (
+                            <UsageHoverTooltip className="chat-composer-usage-icon-tooltip" content="本对话已用 $0.12" placement="above" align="end" openOnFocus>
+                              <span className="chat-composer-usage-icon" role="img" aria-label="本对话用量">📊</span>
+                            </UsageHoverTooltip>
+                          ) : null}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -480,6 +552,9 @@ app.whenReady().then(async () => {
     const getState = () => js(`window.__GET_STATE__()`);
     const tapKey = async (keyCode, modifiers = []) => {
       win.webContents.sendInputEvent({ type: "keyDown", keyCode, modifiers });
+      if (keyCode === "Return" && modifiers.length === 0) {
+        win.webContents.sendInputEvent({ type: "char", keyCode: "\r", modifiers });
+      }
       win.webContents.sendInputEvent({ type: "keyUp", keyCode, modifiers });
       await wait(55);
     };
@@ -490,7 +565,39 @@ app.whenReady().then(async () => {
       fs.writeFileSync(path.join(screenshotDir, name), img.toPNG());
     };
 
-    // ==================== 1. Full 13-stop forward Tab order + intra-group Arrow + badges ====================
+    // ==================== 1. Full 13-stop NATIVE-TAB-FIRST order + roving tabindex proof + intra-group Arrow + badges ====================
+    // Prove roving tabindex sets ONLY 1 native Tab entry ("0") per group and NEVER mutates composer input or unrelated controls!
+    const rovingProof = await js(`(() => ({
+      topChatTabIndex: document.getElementById('top-tab-chat')?.getAttribute('tabindex'),
+      topSettingsTabIndex: document.getElementById('top-tab-settings')?.getAttribute('tabindex'),
+      topUsageTabIndex: document.getElementById('top-usage-ring')?.getAttribute('tabindex'),
+      widget1TabIndex: document.getElementById('widget-cpu')?.getAttribute('tabindex'),
+      widget2TabIndex: document.getElementById('widget-mem')?.getAttribute('tabindex'),
+      conv1TabIndex: document.getElementById('conv-tab-1')?.getAttribute('tabindex'),
+      conv2TabIndex: document.getElementById('conv-tab-2')?.getAttribute('tabindex'),
+      wsMode0TabIndex: document.querySelector('[data-workspace-mode="coplanner"]')?.getAttribute('tabindex'),
+      wsMode1TabIndex: document.querySelector('[data-workspace-mode="cowriter"]')?.getAttribute('tabindex'),
+      composerSlateManaged: document.querySelector('.composer-pill [data-slate-editor="true"]')?.hasAttribute('data-roving-tab-managed'),
+    }))()`);
+    assert.equal(rovingProof.topChatTabIndex, "0", "top pill 1st item must be the sole native Tab entry (0)");
+    assert.equal(rovingProof.topSettingsTabIndex, "-1", "top pill 2nd item must be roving -1");
+    assert.equal(rovingProof.topUsageTabIndex, "-1", "top pill usage ring must be roving -1");
+    assert.equal(rovingProof.widget1TabIndex, "0");
+    assert.equal(rovingProof.widget2TabIndex, "-1");
+    assert.equal(rovingProof.conv1TabIndex, "0");
+    assert.equal(rovingProof.conv2TabIndex, "-1");
+    assert.equal(rovingProof.wsMode0TabIndex, "0", "workspace mode switcher index 0 (NOT active mode) must be roving 0");
+    assert.equal(rovingProof.wsMode1TabIndex, "-1", "active 2nd workspace mode must be roving -1");
+    assert.equal(rovingProof.composerSlateManaged, false, "composer Slate editor tabindex must NEVER be mutated");
+
+    // Track whether Tab transitions #1->#2->#3->#4->#5->#6->#7 and #12a->#13c run via 100% NATIVE browser Tab (defaultPrevented === false)!
+    await js(`(() => {
+      window.__LAST_TAB_PREVENTED__ = null;
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Tab') window.__LAST_TAB_PREVENTED__ = e.defaultPrevented;
+      }, false);
+    })()`);
+
     await js(`window.__COMPOSER__.current.focus()`);
     await wait(40);
     assert.equal((await getState()).activeInComposer, true);
@@ -508,7 +615,10 @@ app.whenReady().then(async () => {
     st = await getState();
     assert.equal(st.activeId, "top-tab-chat", "Stop #1 must land on 1st top pill option (Chat)");
     assert.equal(st.badgeText, "F1", "Chat tab must show real F1 shortcut badge");
-    assert.match(st.activeBoxShadow, /rgba\(23,\s*23,\s*23,\s*0\.28\)/, "unified light focus ring applied");
+    assert.equal(st.activeAnimName, "navFocusRingSettleLight", "Stop #1 arrival plays light focus settle animation");
+    await wait(360);
+    st = await getState();
+    assert.match(st.activeBoxShadow, /rgba\(23,\s*23,\s*23,\s*0\.28\)/, "unified light focus ring settles to 1.5px muted gray");
     await tapKey("Right");
     st = await getState();
     assert.equal(st.activeId, "top-tab-settings", "ArrowRight moves to Settings inside top pill");
@@ -531,8 +641,9 @@ app.whenReady().then(async () => {
     await wait(40);
     assert.equal((await getState()).badgeText, "F2", "reset restores F2 badge");
 
-    // Stop #2: Top-right widgets (L/R + preserve Alt+Arrow reorder!)
+    // Stop #2: Top-right widgets (L/R + preserve Alt+Arrow reorder!) — MUST arrive via 100% NATIVE browser Tab!
     await tapKey("Tab");
+    assert.equal(await js(`window.__LAST_TAB_PREVENTED__`), false, "Stop #1 -> #2 must run via 100% native browser Tab (defaultPrevented === false)");
     st = await getState();
     assert.equal(st.activeId, "widget-cpu", "Stop #2 must land on 1st top-right widget");
     assert.equal(st.badgeVisible, false, "widget has no direct shortcut -> no badge");
@@ -541,8 +652,9 @@ app.whenReady().then(async () => {
     await tapKey("Right");
     assert.equal((await getState()).activeId, "widget-mem", "plain ArrowRight moves to next widget");
 
-    // Stop #3: Sidebar open button (shows Esc badge)
+    // Stop #3: Sidebar open button (shows Esc badge) — 100% NATIVE Tab!
     await tapKey("Tab");
+    assert.equal(await js(`window.__LAST_TAB_PREVENTED__`), false, "Stop #2 -> #3 must run via 100% native browser Tab");
     st = await getState();
     assert.equal(st.activeId, "sidebar-open-btn", "Stop #3 must land on sidebar open button");
     assert.equal(st.badgeText, "Esc", "sidebar button must show real Esc shortcut badge");
@@ -562,7 +674,8 @@ app.whenReady().then(async () => {
     st = await getState();
     assert.equal(st.activeId, "conv-tab-2");
     assert.equal(st.badgeText, mac ? "⌘2" : "Alt+2");
-    // Hover conv-tab-3 (mouse) while conv-tab-2 has keyboard focus: prove hover has soft bg ONLY (ZERO inset ring/outline!) while keyboard focus has 1.5px ring!
+    // Hover conv-tab-3 (mouse) while conv-tab-2 has keyboard focus: wait for settle to finish, then prove hover has soft bg ONLY (ZERO inset ring/outline!) while keyboard focus has 1.5px ring!
+    await wait(360);
     const tab3Pos = await js(`(() => { const r = document.getElementById('conv-tab-3').getBoundingClientRect(); return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; })()`);
     win.webContents.sendInputEvent({ type: "mouseMove", x: tab3Pos.x, y: tab3Pos.y });
     await wait(60);
@@ -656,11 +769,42 @@ app.whenReady().then(async () => {
     await tapKey("Down");
     assert.equal((await getState()).activeId, "turn1-regen", "ArrowDown moves back down");
 
-    // Stop #12: Composer bottom-left sequential Tab (Model -> Thinking -> Agent) — NEVER enters composer input!
+    // Stop #12: Composer bottom-left sequential Tab (Model -> Thinking -> Agent) under REAL production `display: contents`!
+    st = await getState();
+    assert.equal(st.leftInlineDisplay, "contents", "production app.css must apply display:contents to .composer-model-agent-inline");
+    assert.equal(st.leftInlineRectCount, 0, "display:contents wrapper genuinely has 0 client rects in Chromium");
     await tapKey("Tab");
     st = await getState();
     assert.equal(st.activeInComposer, false, "global Tab must NEVER enter composer input");
-    assert.equal(st.activeLabel, "GPT-5", "Stop #12a must land on ModelPicker trigger");
+    assert.equal(st.activeLabel, "GPT-5", "Stop #12a must land on ModelPicker trigger even under display:contents");
+    assert.equal(st.activeAnimName, "navFocusRingSettleLight", "keyboard focus switch must trigger light settle animation");
+    await wait(360);
+    // Verify outward breathing room on Model/Thinking/Agent with zero overlap between adjacent triggers!
+    const bottomLeftGeometry = await js(`(() => {
+      const btns = Array.from(document.querySelectorAll('.chat-composer-model-agent-row button.model-trigger'));
+      const rects = btns.map((b) => b.getBoundingClientRect());
+      const style0 = window.getComputedStyle(btns[0]);
+      return {
+        count: btns.length,
+        padding: style0.padding,
+        margin: style0.margin,
+        borderRadius: style0.borderRadius,
+        gap01: rects[1] ? rects[1].left - rects[0].right : null,
+        gap12: rects[2] ? rects[2].left - rects[1].right : null,
+      };
+    })()`);
+    assert.equal(bottomLeftGeometry.count, 3);
+    assert.equal(bottomLeftGeometry.padding, "3px 6px", "Model/Thinking/Agent triggers must have outward breathing room");
+    assert.ok(bottomLeftGeometry.gap01 > 0, `Model and Thinking rings must not overlap, gap=${bottomLeftGeometry.gap01}`);
+    assert.ok(bottomLeftGeometry.gap12 > 0, `Thinking and Agent rings must not overlap, gap=${bottomLeftGeometry.gap12}`);
+    await captureShot("nav-light-model-picker.png");
+    // Verify ModelPicker is keyboard-operable (Enter opens menu, Escape closes back to trigger, next Tab moves to Thinking!)
+    await tapKey("Return");
+    await wait(40);
+    assert.equal((await getState()).modelMenuOpen, true, "Enter on focused ModelPicker must open model menu");
+    await tapKey("Escape");
+    await wait(40);
+    assert.equal((await getState()).modelMenuOpen, false, "Esc closes model menu");
     await tapKey("Tab");
     st = await getState();
     assert.match(st.activeClass, /model-trigger/, "Stop #12b must land on ThinkingStrengthPicker trigger");
@@ -668,18 +812,31 @@ app.whenReady().then(async () => {
     st = await getState();
     assert.equal(st.activeLabel, "默认助手", "Stop #12c must land on AgentPicker trigger");
 
-    // Stop #13: Composer bottom-right sequential Tab (Device [⌘E] -> Context -> Usage)
+    // Stop #13a: REAL production BackgroundTasksPill Device icon (`.composer-executor-pill-wrap > .usage-hover-tooltip-trigger`)
     await tapKey("Tab");
     st = await getState();
-    assert.equal(st.activeId, "composer-device-btn", "Stop #13a must land on Device button");
-    assert.equal(st.badgeText, mac ? "⌘E" : "Ctrl+E", "Device button must show real Mod+E shortcut badge");
-    // Capture dark theme screenshot on Device button + mouse hover on conv-tab-3 to verify dark hover (tint only, no border) vs dark keyboard focus (ring + ⌘E badge)!
+    assert.equal(st.activeInDeviceTrigger, true, "Stop #13a must land on real BackgroundTasksPill device trigger");
+    assert.equal(st.badgeText, mac ? "⌘E" : "Ctrl+E", "real Device trigger must show Mod+E shortcut badge");
+    assert.equal(st.activeOutlineStyle, "none", "real Device trigger must NOT show native blue browser outline");
+    // Wait for settle animation to complete, then verify resting 1.5px ring + dark theme settle animation + mouse hover no-border!
+    await wait(380);
+    st = await getState();
+    assert.equal(st.settleTargetId, null, "settle attribute must clean up automatically after animationend");
+    assert.match(st.activeBoxShadow, /rgba\(23,\s*23,\s*23,\s*0\.28\)/, "Device trigger settles to 1.5px light muted ring");
     await js(`window.__SET_THEME__('dark')`);
-    await wait(60);
+    await wait(50);
+    // Switch away & back in dark mode to trigger dark settle animation AND capture dark screenshot!
+    await tapKey("Tab", ["shift"]);
+    await tapKey("Tab");
+    st = await getState();
+    assert.equal(st.activeInDeviceTrigger, true);
+    assert.equal(st.activeAnimName, "navFocusRingSettleDark", "dark theme focus switch must trigger navFocusRingSettleDark");
+    await wait(380);
     win.webContents.sendInputEvent({ type: "mouseMove", x: tab3Pos.x, y: tab3Pos.y });
     await wait(60);
     st = await getState();
-    assert.match(st.activeBoxShadow, /rgba\(255,\s*255,\s*255,\s*0\.3\)/, "unified dark focus ring applied");
+    assert.match(st.activeBoxShadow, /rgba\(255,\s*255,\s*255,\s*0\.3\)/, "real Device trigger settles to 1.5px dark muted ring");
+    assert.equal(st.activeOutlineStyle, "none", "real Device trigger must have NO native blue outline in dark mode");
     const darkHoverCheck = await js(`(() => {
       const hovered = window.getComputedStyle(document.getElementById('conv-tab-3'));
       return { hoveredBg: hovered.backgroundColor, hoveredShadow: hovered.boxShadow, hoveredOutline: hovered.outlineStyle };
@@ -691,14 +848,24 @@ app.whenReady().then(async () => {
     await js(`window.__SET_THEME__('light')`);
     await wait(40);
 
+    // Stop #13b: REAL ContextRingHoverCard -> hover card opens on focus, Tab MUST continue to Usage (NOT enter card!),
+    //            Shift+Tab goes back to Device, Enter enters card, internal Tab navigates options, Esc exits to ring!
     await tapKey("Tab");
+    await wait(40);
     st = await getState();
-    assert.match(st.activeClass, /chat-composer-context-ring-tooltip/, "Stop #13b must land on Context ring");
+    assert.match(st.activeClass, /chat-composer-context-ring-tooltip/, "Stop #13b must land on real ContextRingHoverCard trigger");
+    assert.equal(st.contextCardOpen, true, "keyboard focus on ContextRing allows hover card detail preview to open");
+    assert.equal(st.activeOutlineStyle, "none", "ContextRing must use unified subtle ring, NOT old blue outline");
     assert.equal(st.badgeVisible, false);
 
+    // Tab on ContextRing MUST NOT leak into card buttons — 100% NATIVE Tab advances straight to Stop #13c Usage icon & closes card!
     await tapKey("Tab");
+    assert.equal(await js(`window.__LAST_TAB_PREVENTED__`), false, "Stop #13b ContextRing -> #13c Usage must run via 100% native browser Tab");
+    await wait(60);
     st = await getState();
-    assert.match(st.activeClass, /chat-composer-usage-icon-tooltip/, "Stop #13c must land on Usage icon");
+    assert.match(st.activeClass, /chat-composer-usage-icon-tooltip/, "Tab from ContextRing must advance to Stop #13c Usage icon, NOT enter card");
+    assert.equal(st.activeInContextPanel, false);
+    assert.equal(st.contextCardOpen, false, "leaving ContextRing closes hover card cleanly");
     assert.equal(st.badgeVisible, false);
 
     // Loop back to Stop #1 (top pill Chat)!
@@ -707,49 +874,177 @@ app.whenReady().then(async () => {
     assert.equal(st.activeId, "top-tab-chat", "Tab after last stop must loop back to top pill 1st item");
     assert.equal(st.activeInComposer, false);
 
-    // Shift+Tab reverses back to last stop (Usage icon) -> Context -> Device!
+    // Shift+Tab reverses cleanly: Stop #1 -> Usage -> ContextRing -> Device (never trapped in ContextRing card!)
     await tapKey("Tab", ["shift"]);
     assert.match((await getState()).activeClass, /chat-composer-usage-icon-tooltip/, "Shift+Tab from Stop #1 wraps to last stop");
     await tapKey("Tab", ["shift"]);
-    assert.match((await getState()).activeClass, /chat-composer-context-ring-tooltip/);
-    await tapKey("Tab", ["shift"]);
-    assert.equal((await getState()).activeId, "composer-device-btn");
+    await wait(40);
+    st = await getState();
+    assert.match(st.activeClass, /chat-composer-context-ring-tooltip/);
+    assert.equal(st.contextCardOpen, true);
 
-    // ==================== 2. Dynamic skipping of absent sections ====================
-    await js(`window.__SET_SECTIONS__({ widgets: false, workspace: false, bgAgents: false, messages: false, usage: false })`);
+    // Enter on ContextRing actively enters card internal option navigation!
+    await tapKey("Return");
+    await wait(50);
+    st = await getState();
+    assert.equal(st.activeInContextPanel, true, "Enter on ContextRing must enter internal card options");
+    assert.equal(st.activeLabel, "跳转到压缩位置", "1st enabled option inside card receives focus");
+    await tapKey("Tab");
+    assert.equal((await getState()).activeLabel, "立刻压缩", "Tab inside entered card moves to next card option");
+    await tapKey("Tab");
+    assert.equal((await getState()).activeLabel, "更多压缩方式", "Tab moves to more-compression menu button");
+    await tapKey("Return");
+    await wait(40);
+    assert.equal((await getState()).extremeMenuOpen, true, "Enter opens extreme compression submenu");
+    // Esc #1 inside card closes ONLY extreme submenu (via escClaimRegistry LIFO stack!)
+    await tapKey("Escape");
+    await wait(40);
+    st = await getState();
+    assert.equal(st.extremeMenuOpen, false, "Esc #1 closes extreme submenu only");
+    assert.equal(st.contextCardOpen, true, "Esc #1 keeps card open");
+    assert.equal(st.activeInContextPanel, true);
+    assert.equal(st.sidebarOpen, false, "Esc #1 must NOT open sidebar");
+    // Esc #2 closes card and returns focus cleanly to ContextRing trigger (sidebar STILL closed!)
+    await tapKey("Escape");
+    await wait(40);
+    st = await getState();
+    assert.equal(st.contextCardOpen, false, "Esc #2 closes ContextRing card");
+    assert.match(st.activeClass, /chat-composer-context-ring-tooltip/, "Esc #2 restores focus to ContextRing trigger");
+    assert.equal(st.sidebarOpen, false, "Esc #2 must NOT open sidebar");
+    assert.equal(st.mode, "active", "global Tab nav seamlessly resumes on ContextRing trigger");
+    // Continuing Tab right after Esc from card moves straight to Usage icon, and Shift+Tab back -> Device!
+    await tapKey("Tab");
+    assert.match((await getState()).activeClass, /chat-composer-usage-icon-tooltip/, "Tab after Esc from card advances cleanly to Usage");
+    await tapKey("Tab", ["shift"]);
+    await tapKey("Tab", ["shift"]);
+    assert.equal((await getState()).activeInDeviceTrigger, true, "Shift+Tab past ContextRing moves cleanly to Device");
+
+    // ==================== 2. Top Tab Bar Anti-Leakage (mouse click / Windows button focus / body focus / modal close) ====================
+    // Mouse pointerdown exits keyboard visual mode; even when focus lands on Chat or Settings (Windows mouse-focus / programmatic focus),
+    // pressing Tab MUST jump directly to Stop #2 (widget-cpu) and NEVER step Chat -> Settings -> Usage!
+    const clickAt = async (x, y) => {
+      win.webContents.sendInputEvent({ type: "mouseMove", x, y });
+      win.webContents.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
+      win.webContents.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+      await wait(50);
+    };
+    const chatPos = await js(`(() => { const r = document.getElementById('top-tab-chat').getBoundingClientRect(); return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; })()`);
+    await clickAt(chatPos.x, chatPos.y);
+    // Simulate Windows button-focus-on-click (macOS Chromium blurs buttons on mouse click per HIG)
+    await js(`document.getElementById('top-tab-chat').focus()`);
+    await wait(30);
+    assert.equal((await getState()).activeId, "top-tab-chat");
+    assert.equal((await getState()).mode, "idle", "mouse click exits keyboard visual mode");
+    await tapKey("Tab");
+    assert.equal((await getState()).activeId, "widget-cpu", "Tab after clicking top-pill Chat must jump directly to Stop #2, NOT step into Settings");
+
+    // Focusing Settings in top pill after mouse click then pressing Shift+Tab wraps cleanly to last stop (Usage), NOT back to Chat!
+    const settingsPos = await js(`(() => { const r = document.getElementById('top-tab-settings').getBoundingClientRect(); return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; })()`);
+    await clickAt(settingsPos.x, settingsPos.y);
+    await js(`document.getElementById('top-tab-settings').focus()`);
+    await wait(30);
+    assert.equal((await getState()).activeId, "top-tab-settings");
+    await tapKey("Tab", ["shift"]);
+    assert.match((await getState()).activeClass, /chat-composer-usage-icon-tooltip/, "Shift+Tab from clicked Settings jumps to previous region (Usage)");
+
+    // Clicking empty background (body) then pressing Tab enters Stop #1 (Chat), next Tab jumps to Stop #2 (widget-cpu)
+    // Also inject a Windows caption button before .app-top-bar to prove Windows Esc/body -> Tab skips caption controls straight to Stop #1!
+    await js(`(() => {
+      const cap = document.createElement('button');
+      cap.id = 'win-cap-min';
+      cap.className = 'window-caption-btn';
+      cap.textContent = '—';
+      document.querySelector('.app-content').prepend(cap);
+    })()`);
+    await clickAt(10, 10);
+    await tapKey("Tab");
+    assert.equal((await getState()).activeId, "top-tab-chat", "Tab from body enters top pill 1st item even with Windows caption buttons above");
+    await tapKey("Tab");
+    assert.equal((await getState()).activeId, "widget-cpu", "2nd Tab leaves top pill directly to Stop #2");
+    await js(`document.getElementById('win-cap-min')?.remove()`);
+
+    // ==================== 3. Focus Settle Animation Edge Cases (boundary clamp, repeat, hover, reduced-motion) ====================
+    await tapKey("Tab", ["shift"]); // back to top-tab-chat (index 0)
+    await wait(380); // let settle animation finish
+    assert.equal((await getState()).settleTargetId, null);
+    // Boundary clamp: ArrowLeft at index 0 does NOT move focus and MUST NOT re-trigger settle animation!
+    await tapKey("Left");
+    assert.equal((await getState()).activeId, "top-tab-chat");
+    assert.equal((await getState()).settleTargetId, null, "boundary clamp staying on same element must NOT re-trigger settle animation");
+    // Switching right -> left back to top-tab-chat RE-TRIGGERS settle animation!
+    await tapKey("Right");
+    assert.equal((await getState()).activeId, "top-tab-settings");
+    assert.equal((await getState()).activeAnimName, "navFocusRingSettleLight");
+    await tapKey("Left");
+    assert.equal((await getState()).activeId, "top-tab-chat");
+    assert.equal((await getState()).activeAnimName, "navFocusRingSettleLight", "returning to previous control must re-trigger settle animation");
+
+    // Active dark conversation tab uses active-dark settle keyframe
+    await tapKey("Tab"); // widgets
+    await tapKey("Tab"); // sidebar
+    await tapKey("Tab"); // new conv
+    await tapKey("Tab"); // conv-tab-1 (is-active dark pill!)
+    st = await getState();
+    assert.equal(st.activeId, "conv-tab-1");
+    assert.equal(st.activeAnimName, "navFocusRingSettleActiveDarkLight", "active dark conv tab must use pure-white settle keyframe");
+
+    // Emulate prefers-reduced-motion: reduce -> settle animation stays static (no data-global-tab-nav-settle)
+    await js(`(() => {
+      window.__ORIG_MATCH_MEDIA__ = window.matchMedia.bind(window);
+      window.matchMedia = (q) => q.includes('prefers-reduced-motion') ? { matches: true, media: q, addEventListener() {}, removeEventListener() {} } : window.__ORIG_MATCH_MEDIA__(q);
+    })()`);
+    await tapKey("Right");
+    st = await getState();
+    assert.equal(st.activeId, "conv-tab-2");
+    assert.equal(st.settleTargetId, null, "prefers-reduced-motion: reduce must stay static with no settle animation");
+    await js(`window.matchMedia = window.__ORIG_MATCH_MEDIA__; true;`);
+
+    // ==================== 4. Welcome layout (no .composer-model-agent-inline wrapper) + Dynamic skipping ====================
+    await js(`window.__SET_SECTIONS__({ widgets: false, workspace: false, bgAgents: false, messages: false, usage: false, welcomeLayout: true })`);
     await wait(60);
     await js(`window.__COMPOSER__.current.focus()`);
     await wait(40);
     await tapKey("Escape");
-    const visitedCompact = [];
-    for (let i = 0; i < 12; i += 1) {
+    const visitedWelcome = [];
+    for (let i = 0; i < 10; i += 1) {
       await tapKey("Tab");
       const cur = await getState();
-      assert.equal(cur.activeInComposer, false, "must still never enter composer when optional sections hidden");
-      visitedCompact.push(cur.activeId || cur.activeClass.split(" ")[0]);
+      assert.equal(cur.activeInComposer, false, "must never enter composer on welcome layout");
+      visitedWelcome.push(cur.activeId || cur.activeLabel || cur.activeClass.split(" ")[0]);
     }
-    assert.equal(visitedCompact[0], "top-tab-chat");
-    assert.equal(visitedCompact[1], "sidebar-open-btn", "absent widgets skipped cleanly");
-    assert.equal(visitedCompact[2], "new-conv-btn");
-    assert.equal(visitedCompact[3], "conv-tab-1");
-    assert.match(visitedCompact[4], /voice-toggle-btn/);
-    assert.match(visitedCompact[5], /conv-header-menu-trigger/);
-    assert.equal(visitedCompact[6], "model-trigger", "absent workspace/bgAgents/messages skipped directly to ModelPicker");
+    assert.equal(visitedWelcome[0], "top-tab-chat");
+    assert.equal(visitedWelcome[1], "sidebar-open-btn", "absent widgets skipped cleanly");
+    assert.equal(visitedWelcome[2], "new-conv-btn");
+    assert.equal(visitedWelcome[3], "conv-tab-1");
+    assert.equal(visitedWelcome[6], "GPT-5", "welcome layout without .composer-model-agent-inline still reaches ModelPicker");
+    assert.equal(visitedWelcome[8], "默认助手", "welcome layout reaches AgentPicker sequentially");
+    assert.equal(visitedWelcome[9], "top-tab-chat", "welcome layout loops cleanly back to top pill");
+
     // Restore sections
-    await js(`window.__SET_SECTIONS__({ widgets: true, workspace: true, bgAgents: true, messages: true, usage: true })`);
+    await js(`window.__SET_SECTIONS__({ widgets: true, workspace: true, bgAgents: true, messages: true, usage: true, welcomeLayout: false })`);
     await wait(60);
 
-    // ==================== 3. Command+T, in-composer Tab, mouse hover no-badge, 2nd Esc sidebar, modal isolation ====================
-    // Mouse hover must NEVER show shortcut badge
-    const chatRect = await js(`(() => { const r = document.getElementById('top-tab-chat').getBoundingClientRect(); return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; })()`);
+    // ==================== 5. Command+T, in-composer Tab, mouse hover no-badge/no-anim, 2nd Esc sidebar, modal isolation ====================
     win.webContents.sendInputEvent({ type: "mouseDown", x: 10, y: 10, button: "left", clickCount: 1 });
     win.webContents.sendInputEvent({ type: "mouseUp", x: 10, y: 10, button: "left", clickCount: 1 });
     await wait(40);
     assert.equal((await getState()).mode, "idle", "mouse click exits global Tab nav");
     assert.equal((await getState()).badgeVisible, false, "mouse click hides badge");
-    win.webContents.sendInputEvent({ type: "mouseMove", x: chatRect.x, y: chatRect.y });
+    // Mouse hover on real Device trigger must NEVER show outline/ring, settle anim, or badge!
+    const devicePos = await js(`(() => { const r = document.querySelector('.composer-executor-pill-wrap > .usage-hover-tooltip-trigger').getBoundingClientRect(); return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; })()`);
+    win.webContents.sendInputEvent({ type: "mouseMove", x: devicePos.x, y: devicePos.y });
     await wait(60);
+    const deviceHover = await js(`(() => {
+      const el = document.querySelector('.composer-executor-pill-wrap > .usage-hover-tooltip-trigger');
+      const s = window.getComputedStyle(el);
+      return { bg: s.backgroundColor, shadow: s.boxShadow, outline: s.outlineStyle, settle: el.getAttribute('data-global-tab-nav-settle') };
+    })()`);
+    assert.notEqual(deviceHover.bg, "rgba(0, 0, 0, 0)", "hovered device trigger gets soft muted tint");
+    assert.equal(deviceHover.shadow, "none", "hovered device trigger must NOT show border/ring");
+    assert.equal(deviceHover.outline, "none", "hovered device trigger must NOT show outline");
+    assert.equal(deviceHover.settle, null, "mouse hover must NOT trigger focus settle animation");
     assert.equal((await getState()).badgeVisible, false, "mouse hover must NOT force shortcut badge");
+    win.webContents.sendInputEvent({ type: "mouseMove", x: 5, y: 5 });
 
     // Mod+T focuses composer cleanly and preserves in-composer Tab recommendation business behavior
     await tapKey("T", [mod]);
@@ -772,7 +1067,7 @@ app.whenReady().then(async () => {
     await tapKey("Escape");
     assert.equal((await getState()).sidebarOpen, false);
 
-    // Modal blocks global Tab nav cleanly
+    // Modal blocks global Tab nav cleanly, and closing modal restores clean Tab routing
     await js(`window.__COMPOSER__.current.focus()`);
     await wait(30);
     await tapKey("Escape");
@@ -783,9 +1078,13 @@ app.whenReady().then(async () => {
     await tapKey("Tab");
     assert.equal((await getState()).mode, "idle", "visible aria-modal must immediately exit global Tab nav");
     assert.equal((await getState()).badgeVisible, false);
+    await js(`window.__SET_SECTIONS__({ modal: false }); document.getElementById('top-tab-chat').focus();`);
+    await wait(40);
+    await tapKey("Tab");
+    assert.equal((await getState()).activeId, "widget-cpu", "after modal closes returning focus to top-tab-chat, Tab cleanly advances to Stop #2 without leaking inside top pill");
 
     assert.equal(errors.length, 0, `unexpected renderer console errors: ${errors.join(" | ")}`);
-    console.log("PASS: real Electron global Tab focus nav (13-stop order, L/R & Up/Down groups, loop, Shift+Tab, dynamic skip, live shortcut badges, unified light/dark focus styles, Cmd+T & isolation)");
+    console.log("PASS: real production-component Electron global Tab nav (display:contents bottom-left, real BackgroundTasksPill device ring, real ContextRingHoverCard Tab-pass/Enter-in/Esc-out, top-pill anti-leakage, focus settle animation light/dark/reduced-motion, hover no-border)");
     app.exit(0);
   } catch (err) {
     console.error("FAIL:", err);

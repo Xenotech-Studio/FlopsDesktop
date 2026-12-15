@@ -1,27 +1,32 @@
 /**
- * Esc-released global Tab focus navigation & contextual shortcut hint badge.
+ * Native-Tab-first roving-tabindex navigation, contextual shortcut hint badges,
+ * and keyboard focus-arrival settle cues for the Desktop Chat shell.
  *
- * Activated ONLY after plain Escape blurs the main chat composer (never hijacks
- * Tab inside composer text input, modals, sidebar, CoBrowser, CodeMirror, or
- * other independent contexts).
- *
- * Exact ordered stops (dynamically skipping hidden/absent/disabled items,
- * looping cleanly between last stop and top pill, never entering composer input):
- *   1. Top bar center pill (incl. subscription usage ring) — horizontal arrows
- *   2. Top-right widgets (if any) — horizontal arrows (preserves Alt+Arrow reorder)
- *   3. Sidebar open button
- *   4. New conversation button
- *   5. Conversation tabs (1st tab entry) — horizontal arrows
- *   6. Conversation top-right mute button
- *   7. Conversation top-right three-dot menu button
- *   8. Collaborative editor mode switcher (1st button, NOT active item) — horizontal arrows
- *   9. Collaborative editor top tabs (1st tab) — horizontal arrows
- *  10. Conversation top background agent / status capsules (if any, 1st item) — horizontal arrows
- *  11. Message area last turn end tool buttons (1st button) — horizontal arrows within row,
- *      vertical Up/Down arrows across previous agent message toolbars / tool cards / thinking blocks
- *  12. Composer bottom-left controls (Model, Thinking/Speed, Agent) — sequential Tab stops
- *  13. Composer bottom-right controls (Device, Context, Usage) — sequential Tab stops
- *  -> loops back to #1 Top bar center pill (Shift+Tab reverses cleanly).
+ * Architecture:
+ * - Native browser Tab leads between regions in natural DOM order:
+ *     1. Top bar center pill (incl. subscription usage ring) — roving entry = 1st item, L/R arrows
+ *     2. Top-right widgets (if any) — roving entry = 1st item, L/R arrows (preserves Alt+Arrow reorder)
+ *     3. Sidebar open button
+ *     4. New conversation button
+ *     5. Conversation tabs — roving entry = 1st tab, L/R arrows
+ *     6. Conversation top-right mute button
+ *     7. Conversation top-right three-dot menu button
+ *     8. Collaborative editor mode switcher — roving entry = index 0 (NOT active), L/R arrows
+ *     9. Collaborative editor top tabs — roving entry = 1st tab, L/R arrows
+ *    10. Conversation top background agent / status capsules — roving entry = 1st item, L/R arrows
+ *    11. Message area — roving entry = 1st enabled button of last turn end toolbar;
+ *        L/R within toolbar row, U/D across previous agent turns / tool cards / thinking blocks
+ *    12. Composer bottom-left controls (Model, Thinking/Speed, Agent) — native sequential Tab
+ *    13. Composer bottom-right controls (Device, Context, Usage) — native sequential Tab
+ * - Only ONE native Tab stop (`tabindex="0"`) per roving group; siblings carry `tabindex="-1"`,
+ *   so native browser Tab naturally moves 1 stop per region without leaking inside top tabs or
+ *   conversation tabs.
+ * - Minimal controlled Tab bridging runs ONLY when native DOM order cannot reach the next/prev
+ *   stop directly (loop wrap last <-> first, Esc-blur body entry across Windows caption buttons,
+ *   or skipping unscoped composer/editor bodies without mutating their internal `tabIndex`).
+ * - Independent modals, sidebar, editors (CodeMirror/FlowDoc/CoBrowser), ContextRingHoverCard
+ *   internal options, Settings, Login, and Composer input keep their native Tab & accessibility
+ *   completely untouched.
  */
 
 import { isMac as defaultIsMac } from "../shortcuts/core.mjs";
@@ -46,14 +51,35 @@ const ISOLATED_CONTEXT_SELECTOR = [
   ".slash-skill-menu",
   ".project-nav-menu",
   ".conversation-tab-context-menu",
+  ".context-ring-hover-panel",
+  ".executor-pill-tooltip-panel",
+  ".usage-hover-tooltip-panel",
+  ".topbar-widget-popover",
 ].join(", ");
 
 const WORKSPACE_TAB_SELECTOR =
   "[data-coplanner-tab], [data-cowriter-doc-tab], [data-cocoder-tab], [data-cobrowser-tab]";
 
+const DEVICE_TRIGGER_SELECTOR =
+  ".composer-executor-pill-wrap > .usage-hover-tooltip-trigger, button.composer-executor-pill";
+
+const NATIVE_TABBABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "summary",
+  '[contenteditable="true"]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
 const BADGE_LAYER_ATTR = "data-global-tab-shortcut-badge-layer";
 const BADGE_ATTR = "data-global-tab-shortcut-badge";
 const FOCUS_NAV_ACTIVE_ATTR = "data-global-tab-nav-focus";
+const FOCUS_NAV_SETTLE_ATTR = "data-global-tab-nav-settle";
+const ROVING_MANAGED_ATTR = "data-roving-tab-managed";
+const FOCUS_SETTLE_FALLBACK_MS = 400;
 
 let activeController = null;
 
@@ -65,15 +91,17 @@ function isElementVisibleAndEnabled(el) {
   if (typeof el.closest === "function") {
     if (el.closest('[inert], [aria-hidden="true"], [hidden]')) return false;
   }
+  let isContentsBox = false;
   if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
     try {
       const style = window.getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden") return false;
+      if (style.display === "contents") isContentsBox = true;
     } catch {
       /* ignore */
     }
   }
-  if (typeof el.getClientRects === "function") {
+  if (!isContentsBox && typeof el.getClientRects === "function") {
     const rects = el.getClientRects();
     if (!rects || rects.length === 0) return false;
     const r = rects[0];
@@ -82,15 +110,35 @@ function isElementVisibleAndEnabled(el) {
   return true;
 }
 
-function isFocusableElement(el) {
+/**
+ * Check whether an element can serve as a roving/focusable navigation item.
+ * Elements we temporarily set `tabindex="-1"` on via roving management remain eligible!
+ */
+function isRovingCandidateElement(el) {
   if (!isElementVisibleAndEnabled(el)) return false;
   const tag = String(el.tagName || "").toUpperCase();
+  const managed = el.hasAttribute?.(ROVING_MANAGED_ATTR);
   const tabIndexAttr = el.getAttribute?.("tabindex");
-  if (tabIndexAttr === "-1") return false;
+  if (!managed && tabIndexAttr === "-1") return false;
   if (tag === "BUTTON" || tag === "SUMMARY" || tag === "A" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
     if (tag === "A" && !el.hasAttribute?.("href") && tabIndexAttr == null) return false;
     return true;
   }
+  if (managed) return true;
+  if (tabIndexAttr != null && Number(tabIndexAttr) >= 0) return true;
+  return typeof el.tabIndex === "number" && el.tabIndex >= 0;
+}
+
+function isNativelyTabbableNow(el) {
+  if (!isElementVisibleAndEnabled(el)) return false;
+  const tabIndexAttr = el.getAttribute?.("tabindex");
+  if (tabIndexAttr === "-1") return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "BUTTON" || tag === "SUMMARY" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
+    return true;
+  }
+  if (tag === "A" && el.hasAttribute?.("href")) return true;
+  if (el.isContentEditable === true) return true;
   if (tabIndexAttr != null && Number(tabIndexAttr) >= 0) return true;
   return typeof el.tabIndex === "number" && el.tabIndex >= 0;
 }
@@ -107,12 +155,12 @@ function isEditableTextElement(el) {
   return Boolean(el.closest?.('[contenteditable]:not([contenteditable="false"])'));
 }
 
-function uniqueVisible(elements) {
+function uniqueRovingCandidates(elements) {
   const seen = new Set();
   const out = [];
   for (const el of elements) {
     if (!el || seen.has(el)) continue;
-    if (!isFocusableElement(el)) continue;
+    if (!isRovingCandidateElement(el)) continue;
     seen.add(el);
     out.push(el);
   }
@@ -128,13 +176,22 @@ function resolveActiveChatPanelRoot(doc) {
   return doc;
 }
 
+function hasVisibleChatWorkspace(doc) {
+  if (!doc || typeof doc.querySelector !== "function") return false;
+  const convBar = doc.querySelector('.conversation-bar:not([inert]):not([aria-hidden="true"])');
+  if (convBar && isElementVisibleAndEnabled(convBar)) return true;
+  const activePanel = doc.querySelector(".chat-panel-layer.is-active");
+  if (activePanel && isElementVisibleAndEnabled(activePanel)) return true;
+  return false;
+}
+
 function resolveWorkspaceTabTarget(tabEl) {
   if (!tabEl) return null;
-  if (isFocusableElement(tabEl)) return tabEl;
+  if (isRovingCandidateElement(tabEl)) return tabEl;
   const mainBtn = tabEl.querySelector?.(
     '.cowriter-doc-tab-segment-main, button:not(.cowriter-doc-tab-segment-dismiss):not([aria-label*="关闭"])',
   );
-  if (mainBtn && isFocusableElement(mainBtn)) return mainBtn;
+  if (mainBtn && isRovingCandidateElement(mainBtn)) return mainBtn;
   return null;
 }
 
@@ -144,21 +201,20 @@ function collectMessageAreaEntries(panelRoot) {
   if (!scrollRoot || !isElementVisibleAndEnabled(scrollRoot)) return [];
 
   const rawNodes = scrollRoot.querySelectorAll(
-    '.tool-card[tabindex="0"], button.thinking-block-toggle, details.assistant-thinking-block > summary, .markdown-content-toolbar-end, .tool-card-safety-actions',
+    `.tool-card[tabindex="0"], .tool-card[${ROVING_MANAGED_ATTR}], button.thinking-block-toggle, details.assistant-thinking-block > summary, .markdown-content-toolbar-end, .tool-card-safety-actions`,
   );
   const entries = [];
   const seen = new Set();
 
   for (const node of rawNodes) {
     if (!node || seen.has(node)) continue;
-    // Skip items inside user bubbles (user spec: previous agent messages / tool cards / end turn tool buttons)
     if (node.closest?.(".user-bubble-wrap")) continue;
 
     if (
       node.matches?.(".markdown-content-toolbar-end") ||
       node.matches?.(".tool-card-safety-actions")
     ) {
-      const buttons = uniqueVisible(node.querySelectorAll("button"));
+      const buttons = uniqueRovingCandidates(node.querySelectorAll("button"));
       if (buttons.length === 0) continue;
       seen.add(node);
       entries.push({
@@ -170,7 +226,7 @@ function collectMessageAreaEntries(panelRoot) {
       continue;
     }
 
-    if (!isFocusableElement(node)) continue;
+    if (!isRovingCandidateElement(node)) continue;
     seen.add(node);
     entries.push({
       kind: node.matches?.(".tool-card") ? "tool-card" : "thinking",
@@ -186,7 +242,7 @@ function collectMessageAreaEntries(panelRoot) {
 /**
  * Dynamically collect the ordered list of currently visible, enabled global Tab stops.
  * Each stop has:
- *   { id, kind: 'horizontal' | 'single' | 'message-area', items: Element[], entry: Element, verticalEntries? }
+ *   { id, kind: 'horizontal' | 'single' | 'message-area', items: Element[], entry: Element, extraSuppress?: Element[], verticalEntries? }
  */
 export function collectGlobalTabStops(doc = typeof document !== "undefined" ? document : null) {
   if (!doc || typeof doc.querySelector !== "function") return [];
@@ -195,7 +251,7 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
   // 1. Top bar center pill (Chat, Settings, SubscriptionUsageRing OR Project/Docs pill controls)
   const topBarCenter = doc.querySelector(".app-top-bar__center");
   if (topBarCenter && isElementVisibleAndEnabled(topBarCenter)) {
-    const pillItems = uniqueVisible(
+    const pillItems = uniqueRovingCandidates(
       topBarCenter.querySelectorAll(
         ".main-mode-bar .tabs button.tab-button, .main-mode-bar .tabs .subscription-usage-ring, .tabs--project button.project-nav-chip-trigger, .tabs--project button.project-nav-chip-close, .tabs--project .project-nav-tabs button.tab-button, .tabs--project button.project-nav-chat-toggle",
       ),
@@ -213,9 +269,9 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
   // 2. Top-right widgets (if present)
   const topBarEnd = doc.querySelector(".app-top-bar__end");
   if (topBarEnd && isElementVisibleAndEnabled(topBarEnd)) {
-    const widgetItems = uniqueVisible(
+    const widgetItems = uniqueRovingCandidates(
       topBarEnd.querySelectorAll(
-        '.topbar-widgets--top-right .topbar-widget-item > button, .topbar-widgets--top-right button, .topbar-widgets--top-right [tabindex]:not([tabindex="-1"])',
+        `.topbar-widgets--top-right .topbar-widget-item > button, .topbar-widgets--top-right button, .topbar-widgets--top-right [tabindex]:not([tabindex="-1"]), .topbar-widgets--top-right [${ROVING_MANAGED_ATTR}]`,
       ),
     );
     if (widgetItems.length > 0) {
@@ -228,69 +284,51 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
     }
   }
 
-  // 3-7. Conversation bar (only when ChatTab's conversation-bar is visible & not inert)
+  // 3-7. Conversation bar (only when visible & not inert)
   const convBar = doc.querySelector('.conversation-bar:not([inert]):not([aria-hidden="true"])');
   if (convBar && isElementVisibleAndEnabled(convBar)) {
     const leftActions = convBar.querySelector(".conversation-bar-actions--left");
     if (leftActions && isElementVisibleAndEnabled(leftActions)) {
-      const leftButtons = uniqueVisible(leftActions.querySelectorAll("button.conversation-icon-btn, button"));
+      const leftButtons = uniqueRovingCandidates(leftActions.querySelectorAll("button.conversation-icon-btn, button"));
       const sidebarBtn =
         leftButtons.find((b) => b.getAttribute?.("aria-label") === "全部对话") || leftButtons[0] || null;
       const newConvBtn =
         leftButtons.find((b) => b.getAttribute?.("aria-label") === "新建对话") ||
         (leftButtons[1] && leftButtons[1] !== sidebarBtn ? leftButtons[1] : null);
 
-      // 3. Sidebar open button
       if (sidebarBtn) {
-        stops.push({
-          id: "sidebar-toggle",
-          kind: "single",
-          items: [sidebarBtn],
-          entry: sidebarBtn,
-        });
+        stops.push({ id: "sidebar-toggle", kind: "single", items: [sidebarBtn], entry: sidebarBtn });
       }
-      // 4. New conversation button
       if (newConvBtn) {
-        stops.push({
-          id: "new-conversation",
-          kind: "single",
-          items: [newConvBtn],
-          entry: newConvBtn,
-        });
+        stops.push({ id: "new-conversation", kind: "single", items: [newConvBtn], entry: newConvBtn });
       }
     }
 
     // 5. Conversation tabs (1st visible conversation tab; horizontal arrows move across tabs)
-    const convTabs = uniqueVisible(convBar.querySelectorAll(".conversation-tabs > .conversation-tab"));
+    const convTabs = uniqueRovingCandidates(convBar.querySelectorAll(".conversation-tabs > .conversation-tab"));
     if (convTabs.length > 0) {
+      const tabCloseButtons = Array.from(
+        convBar.querySelectorAll(".conversation-tabs .conversation-tab-close-hit, .conversation-tabs .conversation-tab-creating-close"),
+      );
       stops.push({
         id: "conversation-tabs",
         kind: "horizontal",
         items: convTabs,
         entry: convTabs[0],
+        extraSuppress: tabCloseButtons,
       });
     }
 
-    // 6. Conversation top-right mute button & 7. Three-dot menu button
+    // 6. Mute button & 7. Three-dot menu button
     const rightActions = convBar.querySelector(".conversation-bar-actions:not(.conversation-bar-actions--left)");
     if (rightActions && isElementVisibleAndEnabled(rightActions)) {
       const muteBtn = rightActions.querySelector(".voice-toggle-btn");
-      if (muteBtn && isFocusableElement(muteBtn)) {
-        stops.push({
-          id: "mute-toggle",
-          kind: "single",
-          items: [muteBtn],
-          entry: muteBtn,
-        });
+      if (muteBtn && isRovingCandidateElement(muteBtn)) {
+        stops.push({ id: "mute-toggle", kind: "single", items: [muteBtn], entry: muteBtn });
       }
       const moreBtn = rightActions.querySelector(".conv-header-menu-trigger");
-      if (moreBtn && isFocusableElement(moreBtn)) {
-        stops.push({
-          id: "header-menu",
-          kind: "single",
-          items: [moreBtn],
-          entry: moreBtn,
-        });
+      if (moreBtn && isRovingCandidateElement(moreBtn)) {
+        stops.push({ id: "header-menu", kind: "single", items: [moreBtn], entry: moreBtn });
       }
     }
   }
@@ -299,7 +337,7 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
   const panelRoot = resolveActiveChatPanelRoot(doc);
   if (panelRoot && isElementVisibleAndEnabled(panelRoot)) {
     // 8. Collaborative editor mode switcher (ALWAYS index 0 = first mode button, NOT active item!)
-    const modeSwitcherButtons = uniqueVisible(
+    const modeSwitcherButtons = uniqueRovingCandidates(
       panelRoot.querySelectorAll(".sidebar-mode-switcher button.sidebar-mode-switcher__seg"),
     );
     if (modeSwitcherButtons.length > 0) {
@@ -310,7 +348,7 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
         entry: modeSwitcherButtons[0],
       });
     } else {
-      const menuModeTriggers = uniqueVisible(
+      const menuModeTriggers = uniqueRovingCandidates(
         panelRoot.querySelectorAll(
           ".cowriter-doc-catalog-in-track .left-pane-mode-menu__trigger, .cowriter-doc-catalog-in-track .cowriter-doc-catalog-inline-btn",
         ),
@@ -328,6 +366,7 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
     // 9. Collaborative editor top tabs (1st visible tab; horizontal arrows move across tabs)
     const rawWsTabs = panelRoot.querySelectorAll(WORKSPACE_TAB_SELECTOR);
     const wsTabTargets = [];
+    const wsDismissButtons = [];
     const seenWs = new Set();
     for (const tabEl of rawWsTabs) {
       if (!isElementVisibleAndEnabled(tabEl)) continue;
@@ -336,6 +375,8 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
         seenWs.add(target);
         wsTabTargets.push(target);
       }
+      const dismissBtn = tabEl.querySelector?.('.cowriter-doc-tab-segment-dismiss, button[aria-label*="关闭"]');
+      if (dismissBtn && dismissBtn !== target) wsDismissButtons.push(dismissBtn);
     }
     if (wsTabTargets.length > 0) {
       stops.push({
@@ -343,6 +384,7 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
         kind: "horizontal",
         items: wsTabTargets,
         entry: wsTabTargets[0],
+        extraSuppress: wsDismissButtons,
       });
     }
 
@@ -351,7 +393,7 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
       '.conversation-status-capsules:not([data-scroll-hidden="true"])',
     );
     if (capsulesWrap && isElementVisibleAndEnabled(capsulesWrap)) {
-      const capsuleItems = uniqueVisible(
+      const capsuleItems = uniqueRovingCandidates(
         capsulesWrap.querySelectorAll(
           "button.conversation-status-capsule, .conversation-status-capsule__restore, .conversation-status-capsule__mode-btn",
         ),
@@ -366,8 +408,7 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
       }
     }
 
-    // 11. Message area last turn end tool buttons (entry = 1st button of last end toolbar;
-    //     Left/Right within toolbar row; Up/Down across previous agent messages/tool cards/thinking)
+    // 11. Message area (entry = 1st button of last end toolbar; L/R within toolbar row; U/D across items)
     const messageEntries = collectMessageAreaEntries(panelRoot);
     if (messageEntries.length > 0) {
       const lastEndToolbar = [...messageEntries]
@@ -387,39 +428,29 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
       });
     }
 
-    // 12. Composer bottom-left controls (Model, Thinking/Speed, Agent) — sequential Tab stops
+    // 12. Composer bottom-left controls (Model, Thinking/Speed, Agent) — native sequential Tab stops.
+    // Query directly under `.chat-composer-model-agent-row` (excluding trailing widgets) so BOTH
+    // normal chat (`.composer-model-agent-inline` with `display: contents`) AND welcome empty chat
+    // (`.chat-empty-model-agent-row`) work identically.
     const composerRow = panelRoot.querySelector(".chat-composer-model-agent-row");
     if (composerRow && isElementVisibleAndEnabled(composerRow)) {
-      const leftInline = composerRow.querySelector(".composer-model-agent-inline");
-      if (leftInline && isElementVisibleAndEnabled(leftInline)) {
-        const leftControls = uniqueVisible(
-          leftInline.querySelectorAll("button.model-trigger, button.speed-fallback-hint__dismiss"),
-        );
-        leftControls.forEach((ctrl, idx) => {
-          stops.push({
-            id: `composer-left-${idx}`,
-            kind: "single",
-            items: [ctrl],
-            entry: ctrl,
-          });
-        });
-      }
-
-      // 13. Composer bottom-right controls (Device, Context, Usage) — sequential Tab stops
       const trailing = composerRow.querySelector(".chat-composer-trailing-widgets");
+      const leftControls = uniqueRovingCandidates(
+        composerRow.querySelectorAll("button.model-trigger, button.speed-fallback-hint__dismiss"),
+      ).filter((ctrl) => !trailing || !trailing.contains(ctrl));
+      leftControls.forEach((ctrl, idx) => {
+        stops.push({ id: `composer-left-${idx}`, kind: "single", items: [ctrl], entry: ctrl });
+      });
+
+      // 13. Composer bottom-right controls (Device, Context, Usage) — native sequential Tab stops
       if (trailing && isElementVisibleAndEnabled(trailing)) {
-        const rightControls = uniqueVisible(
+        const rightControls = uniqueRovingCandidates(
           trailing.querySelectorAll(
-            "button.composer-executor-pill, .chat-composer-context-ring-tooltip, .chat-composer-usage-icon-tooltip",
+            `${DEVICE_TRIGGER_SELECTOR}, .chat-composer-context-ring-tooltip, .chat-composer-usage-icon-tooltip`,
           ),
         );
         rightControls.forEach((ctrl, idx) => {
-          stops.push({
-            id: `composer-right-${idx}`,
-            kind: "single",
-            items: [ctrl],
-            entry: ctrl,
-          });
+          stops.push({ id: `composer-right-${idx}`, kind: "single", items: [ctrl], entry: ctrl });
         });
       }
     }
@@ -435,7 +466,6 @@ export function collectGlobalTabStops(doc = typeof document !== "undefined" ? do
 export function formatCompactShortcutBadge(binding, { mac = defaultIsMac() } = {}) {
   const raw = String(binding || "").trim();
   if (!raw) return "";
-  // Chords (space-separated multi-stroke) -> format each stroke cleanly
   const strokes = raw.split(/\s+/).filter(Boolean);
   const formattedStrokes = strokes.map((stroke) => {
     const parts = stroke.split("+").filter(Boolean);
@@ -511,7 +541,7 @@ export function resolveElementShortcutHint(
     const parent = el.parentElement;
     if (parent) {
       const buttons = Array.from(parent.querySelectorAll(":scope > button.tab-button")).filter(
-        isFocusableElement,
+        isRovingCandidateElement,
       );
       const idx = buttons.indexOf(el);
       if (idx >= 0 && idx < 3) {
@@ -560,7 +590,7 @@ export function resolveElementShortcutHint(
     if (switcher) {
       const modes = Array.from(
         switcher.querySelectorAll("button.sidebar-mode-switcher__seg[data-workspace-mode]"),
-      ).filter(isFocusableElement);
+      ).filter(isRovingCandidateElement);
       const activeIdx = modes.findIndex(
         (m) => m.getAttribute?.("aria-selected") === "true" || m.classList?.contains("sidebar-mode-switcher__seg--active"),
       );
@@ -602,8 +632,8 @@ export function resolveElementShortcutHint(
     return b ? formatCompactShortcutBadge(b, { mac }) : null;
   }
 
-  // 8. Composer bottom-right Device button -> Mod+E
-  if (el.matches?.("button.composer-executor-pill")) {
+  // 8. Composer bottom-right Device trigger -> Mod+E
+  if (el.matches?.(DEVICE_TRIGGER_SELECTOR)) {
     return formatCompactShortcutBadge("Mod+E", { mac });
   }
 
@@ -632,6 +662,51 @@ function findMessageEntryIndex(entries, el) {
     }
   }
   return -1;
+}
+
+function resolveFocusVisualHost(el) {
+  if (!el || el.nodeType !== 1) return null;
+  if (el.matches?.(".cowriter-doc-tab-segment-main")) {
+    return el.closest?.(WORKSPACE_TAB_SELECTOR) || el;
+  }
+  if (el.matches?.(".conversation-status-capsule__restore")) {
+    return el.closest?.(".conversation-status-capsule--workspace") || el;
+  }
+  return el;
+}
+
+function prefersReducedMotion(win) {
+  if (!win || typeof win.matchMedia !== "function") return false;
+  try {
+    return Boolean(win.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Determine whether native browser Tab moving from `fromEl` toward `toEl`
+ * would naturally land directly on `toEl` (returns `false` -> let native Tab run untouched!)
+ * vs needing a targeted bridge (returns `true` -> wrap boundary or unscoped element lies in between).
+ */
+function needsNativeTabGapBridge(doc, fromEl, toEl, backward) {
+  if (!doc || !fromEl || !toEl || fromEl === toEl) return true;
+  if (typeof fromEl.compareDocumentPosition !== "function") return true;
+  const pos = fromEl.compareDocumentPosition(toEl);
+  const inExpectedOrder = backward
+    ? Boolean(pos & 2) // DOCUMENT_POSITION_PRECEDING
+    : Boolean(pos & 4); // DOCUMENT_POSITION_FOLLOWING
+  if (!inExpectedOrder) return true;
+
+  // Check if any OTHER currently natively-tabbable element sits strictly between fromEl and toEl
+  const allTabbable = Array.from(doc.querySelectorAll(NATIVE_TABBABLE_SELECTOR)).filter(
+    isNativelyTabbableNow,
+  );
+  const fromIdx = allTabbable.indexOf(fromEl);
+  const toIdx = allTabbable.indexOf(toEl);
+  if (fromIdx < 0 || toIdx < 0) return true;
+  const expectedNeighbor = backward ? fromIdx - 1 : fromIdx + 1;
+  return toIdx !== expectedNeighbor;
 }
 
 function createFloatingShortcutBadgeHost(win, doc) {
@@ -672,7 +747,6 @@ function createFloatingShortcutBadgeHost(win, doc) {
     }
     const el = ensureElements();
     if (!el) return;
-    // If target already has an active visible hold-Command badge inside it, avoid overlapping duplicates
     const existingHoldBadge = target.querySelector?.(".conversation-tab-cmd-badge");
     if (existingHoldBadge && isElementVisibleAndEnabled(existingHoldBadge)) {
       hide();
@@ -695,8 +769,6 @@ function createFloatingShortcutBadgeHost(win, doc) {
     const bw = Math.max(badgeRect.width || 0, 18);
     const bh = Math.max(badgeRect.height || 0, 14);
     const margin = 6;
-    // Anchor cleanly at bottom-right corner of the focused control (same convention as hold-Cmd badges),
-    // clamped strictly inside viewport so nothing clips or escapes the window.
     let left = rect.right - bw + 2;
     let top = rect.bottom - bh + 4;
     if (left + bw > vw - margin) left = vw - bw - margin;
@@ -726,7 +798,7 @@ function createFloatingShortcutBadgeHost(win, doc) {
 }
 
 /**
- * Create the Esc-released global Tab focus navigation controller.
+ * Create the native-Tab-first roving-tabindex focus navigation controller.
  */
 export function createGlobalTabFocusController({
   win = typeof window !== "undefined" ? window : null,
@@ -736,69 +808,237 @@ export function createGlobalTabFocusController({
   isBlocked = () => false,
   mac = defaultIsMac(),
 } = {}) {
-  let mode = "idle"; // "idle" | "armed" | "active"
-  let currentFocusedEl = null;
+  let keyboardModality = false;
+  let armedFromEscBlur = false;
+  let currentNavTarget = null;
   let holdModifierActive = false;
+  let activeSettleHost = null;
+  let activeSettleTimer = null;
+  let activeSettleCleanup = null;
+  let syncScheduled = false;
+  let syncRafId = null;
+
+  /** Tracks original tabindex attribute (string | null) for elements whose tabindex we manage. */
+  const managedTabIndexOriginals = new Map();
   const badgeHost = createFloatingShortcutBadgeHost(win, doc);
 
-  const clearFocusMarker = () => {
-    if (currentFocusedEl) {
-      currentFocusedEl.removeAttribute?.(FOCUS_NAV_ACTIVE_ATTR);
-      currentFocusedEl = null;
+  const setManagedTabIndex = (el, value) => {
+    if (!el || el.nodeType !== 1) return;
+    if (!managedTabIndexOriginals.has(el)) {
+      managedTabIndexOriginals.set(el, el.getAttribute("tabindex"));
+    }
+    if (!el.hasAttribute(ROVING_MANAGED_ATTR)) {
+      el.setAttribute(ROVING_MANAGED_ATTR, "true");
+    }
+    const desired = String(value);
+    if (el.getAttribute("tabindex") !== desired) {
+      el.setAttribute("tabindex", desired);
     }
   };
 
+  const restoreManagedElement = (el) => {
+    if (!el || !managedTabIndexOriginals.has(el)) return;
+    const orig = managedTabIndexOriginals.get(el);
+    managedTabIndexOriginals.delete(el);
+    el.removeAttribute?.(ROVING_MANAGED_ATTR);
+    if (orig === null) el.removeAttribute?.("tabindex");
+    else el.setAttribute?.("tabindex", orig);
+  };
+
+  const restoreAllManagedTabIndices = () => {
+    for (const el of Array.from(managedTabIndexOriginals.keys())) {
+      restoreManagedElement(el);
+    }
+  };
+
+  /**
+   * Synchronize roving `tabindex="0" / "-1"` strictly across our explicit roving groups
+   * so each multi-item region exposes EXACTLY ONE native Tab entry point.
+   */
+  const syncRovingTabIndices = (stopsOverride = null) => {
+    if (!doc) return;
+    if (!hasVisibleChatWorkspace(doc)) {
+      restoreAllManagedTabIndices();
+      return;
+    }
+    const stops = stopsOverride || collectGlobalTabStops(doc);
+    const active = doc.activeElement || null;
+    const stillManaged = new Set();
+
+    for (const stop of stops) {
+      const isRovingGroup =
+        stop.kind === "horizontal" || stop.kind === "message-area";
+      if (!isRovingGroup) {
+        // Single-item stops (Sidebar, New Conv, Mute, 3-dot, Model/Thinking/Agent, Device/Context/Usage):
+        // leave their native tabindex untouched (restore if previously managed).
+        for (const item of stop.items) {
+          if (managedTabIndexOriginals.has(item)) restoreManagedElement(item);
+        }
+        continue;
+      }
+
+      // If focus is currently on an item inside this group, keep that item at tabindex="0"
+      // so native Tab leaves cleanly from it; otherwise reset entry cleanly to stop.entry (index 0 / last turn toolbar).
+      const focusedMember =
+        active && stop.items.includes(active) ? active : stop.entry;
+
+      for (const item of stop.items) {
+        stillManaged.add(item);
+        setManagedTabIndex(item, item === focusedMember ? 0 : -1);
+      }
+
+      if (Array.isArray(stop.extraSuppress)) {
+        for (const sup of stop.extraSuppress) {
+          if (!sup || sup.nodeType !== 1 || sup.isConnected === false) continue;
+          stillManaged.add(sup);
+          setManagedTabIndex(sup, -1);
+        }
+      }
+    }
+
+    // Restore any element that is no longer part of a roving group (e.g. removed/hidden/mode changed)
+    for (const el of Array.from(managedTabIndexOriginals.keys())) {
+      if (!stillManaged.has(el) || el.isConnected === false) {
+        restoreManagedElement(el);
+      }
+    }
+  };
+
+  const scheduleRovingSync = () => {
+    if (syncScheduled || !win) return;
+    syncScheduled = true;
+    const run = () => {
+      syncScheduled = false;
+      syncRafId = null;
+      syncRovingTabIndices();
+    };
+    if (typeof win.requestAnimationFrame === "function") {
+      syncRafId = win.requestAnimationFrame(run);
+    } else {
+      syncRafId = win.setTimeout?.(run, 0) ?? null;
+    }
+  };
+
+  const clearFocusSettle = () => {
+    if (activeSettleTimer !== null) {
+      win?.clearTimeout?.(activeSettleTimer);
+      activeSettleTimer = null;
+    }
+    if (activeSettleCleanup) {
+      activeSettleCleanup();
+      activeSettleCleanup = null;
+    }
+    if (activeSettleHost) {
+      activeSettleHost.removeAttribute?.(FOCUS_NAV_SETTLE_ATTR);
+      activeSettleHost = null;
+    }
+  };
+
+  const triggerFocusSettle = (el) => {
+    clearFocusSettle();
+    if (!el || prefersReducedMotion(win)) return;
+    const host = resolveFocusVisualHost(el);
+    if (!host || typeof host.setAttribute !== "function") return;
+    host.removeAttribute?.(FOCUS_NAV_SETTLE_ATTR);
+    void host.offsetWidth;
+    host.setAttribute(FOCUS_NAV_SETTLE_ATTR, "true");
+    activeSettleHost = host;
+    const onAnimEnd = (ev) => {
+      if (ev && ev.target !== host) return;
+      if (activeSettleHost === host) clearFocusSettle();
+    };
+    host.addEventListener?.("animationend", onAnimEnd);
+    host.addEventListener?.("animationcancel", onAnimEnd);
+    activeSettleCleanup = () => {
+      host.removeEventListener?.("animationend", onAnimEnd);
+      host.removeEventListener?.("animationcancel", onAnimEnd);
+    };
+    if (win && typeof win.setTimeout === "function") {
+      activeSettleTimer = win.setTimeout(() => {
+        if (activeSettleHost === host) clearFocusSettle();
+      }, FOCUS_SETTLE_FALLBACK_MS);
+    }
+  };
+
+  const clearNavVisualState = () => {
+    clearFocusSettle();
+    if (currentNavTarget) {
+      currentNavTarget.removeAttribute?.(FOCUS_NAV_ACTIVE_ATTR);
+      currentNavTarget = null;
+    }
+    badgeHost.hide();
+  };
+
   const refreshShortcutBadge = () => {
-    if (mode !== "active" || holdModifierActive || !currentFocusedEl) {
+    if (!keyboardModality || holdModifierActive || !currentNavTarget) {
       badgeHost.hide();
       return;
     }
     if (isBlocked()) {
-      exit();
+      clearNavVisualState();
       return;
     }
     const active = doc?.activeElement || null;
-    if (!active || (active !== currentFocusedEl && !currentFocusedEl.contains?.(active))) {
+    if (!active || (active !== currentNavTarget && !currentNavTarget.contains?.(active))) {
       badgeHost.hide();
       return;
     }
-    const label = resolveElementShortcutHint(currentFocusedEl, { doc, getBinding, mac });
+    const label = resolveElementShortcutHint(currentNavTarget, { doc, getBinding, mac });
     if (!label) {
       badgeHost.hide();
       return;
     }
-    badgeHost.show(currentFocusedEl, label);
+    badgeHost.show(currentNavTarget, label);
   };
 
-  const focusTarget = (el) => {
-    if (!el || typeof el.focus !== "function") return false;
-    clearFocusMarker();
-    mode = "active";
-    currentFocusedEl = el;
+  const activateNavVisualOn = (el, { animate = true } = {}) => {
+    if (!el) return;
+    const prevTarget = currentNavTarget;
+    const changed = el !== prevTarget;
+    if (prevTarget && prevTarget !== el) {
+      prevTarget.removeAttribute?.(FOCUS_NAV_ACTIVE_ATTR);
+      clearFocusSettle();
+    }
+    currentNavTarget = el;
     el.setAttribute?.(FOCUS_NAV_ACTIVE_ATTR, "true");
+    if (animate && changed) {
+      triggerFocusSettle(el);
+    }
+    refreshShortcutBadge();
+  };
+
+  const focusStopElement = (el, stopsSnapshot = null) => {
+    if (!el || typeof el.focus !== "function") return false;
+    keyboardModality = true;
+    armedFromEscBlur = false;
+    // Ensure target is natively tabbable before focusing (in case it was tabindex="-1" inside a roving group)
+    if (el.hasAttribute?.(ROVING_MANAGED_ATTR)) {
+      setManagedTabIndex(el, 0);
+    }
     try {
       el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     } catch {
       /* ignore */
     }
     el.focus({ preventScroll: true });
-    refreshShortcutBadge();
+    syncRovingTabIndices(stopsSnapshot);
+    activateNavVisualOn(el, { animate: true });
     return true;
   };
 
   const armFromComposerEscape = () => {
-    clearFocusMarker();
-    badgeHost.hide();
+    clearNavVisualState();
     holdModifierActive = false;
-    mode = "armed";
+    keyboardModality = true;
+    armedFromEscBlur = true;
+    syncRovingTabIndices();
   };
 
   const exit = () => {
-    if (mode === "idle" && !currentFocusedEl) return;
-    mode = "idle";
+    armedFromEscBlur = false;
+    keyboardModality = false;
     holdModifierActive = false;
-    clearFocusMarker();
-    badgeHost.hide();
+    clearNavVisualState();
   };
 
   const shouldYieldToIsolatedContext = (target) => {
@@ -815,76 +1055,107 @@ export function createGlobalTabFocusController({
 
   const onKeyDown = (e) => {
     if (!e || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-    if (mode === "idle") return;
 
-    // If user holds Meta on macOS (hold-Cmd badges), hide our single focus hint badge to avoid overlap
-    if (mac && e.key === "Meta") {
+    if (mac && e.key === "Meta" && currentNavTarget) {
       holdModifierActive = true;
       badgeHost.hide();
       return;
     }
 
+    if (
+      e.key === "Tab" ||
+      e.key === "ArrowLeft" ||
+      e.key === "ArrowRight" ||
+      e.key === "ArrowUp" ||
+      e.key === "ArrowDown" ||
+      e.key === "Home" ||
+      e.key === "End" ||
+      e.key === "Escape"
+    ) {
+      keyboardModality = true;
+    }
+
     if (shouldYieldToIsolatedContext(e.target)) {
-      exit();
+      if (e.key === "Escape") {
+        // Esc closing an isolated overlay (like ContextRingHoverCard) may return focus to a stop -> keep keyboardModality true!
+        clearNavVisualState();
+      } else {
+        armedFromEscBlur = false;
+        clearNavVisualState();
+      }
       return;
     }
 
-    // Escape is NOT consumed here: 2nd Esc falls through to open Esc sidebar cleanly & exits nav mode
+    if (!hasVisibleChatWorkspace(doc)) {
+      return;
+    }
+
     if (e.key === "Escape") {
-      exit();
+      armedFromEscBlur = false;
+      clearNavVisualState();
       return;
     }
 
-    // If user activates a button/menu trigger via Enter/Space, re-check overlay claims next tick
-    // so opening a menu/modal immediately clears the nav badge without waiting for another key.
-    if (mode === "active" && (e.key === "Enter" || e.key === " ")) {
+    if (currentNavTarget && (e.key === "Enter" || e.key === " ")) {
       win?.setTimeout?.(() => refreshShortcutBadge(), 0);
     }
 
-    // 1. Global Tab / Shift+Tab navigation across ordered stops
+    // 1. Native-Tab-first region stepping:
+    //    Keep roving tabindex fresh BEFORE native Tab runs; let native browser Tab run directly
+    //    whenever the next stop is already the immediate native tabbable neighbor!
+    //    Only bridge at loop boundaries, Esc-blur body entry, or across unscoped editor/composer gaps.
     if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey) {
       const stops = collectGlobalTabStops(doc);
-      if (stops.length === 0) {
-        exit();
-        return;
-      }
-
-      if (mode === "armed") {
-        const nextStop = e.shiftKey ? stops[stops.length - 1] : stops[0];
-        e.preventDefault();
-        e.stopPropagation();
-        focusTarget(nextStop.entry);
-        return;
-      }
+      if (stops.length === 0) return;
+      syncRovingTabIndices(stops);
 
       const active = doc?.activeElement || null;
-      const curIdx = findStopContaining(stops, active);
-      if (curIdx < 0) {
-        exit();
+      const isRootFocus = !active || active === doc?.body || active === doc?.documentElement;
+
+      if (isRootFocus) {
+        // After el.blur() Chromium retains its internal sequential focus starting point at the
+        // blurred composer (bottom of page), and Windows mounts caption buttons above .app-top-bar.
+        // Bridge cleanly from document.body directly to Stop #1 (Tab) or last stop (Shift+Tab).
+        const entryStop = e.shiftKey ? stops[stops.length - 1] : stops[0];
+        e.preventDefault();
+        e.stopPropagation();
+        focusStopElement(entryStop.entry, stops);
         return;
       }
-      const nextIdx = (curIdx + (e.shiftKey ? -1 : 1) + stops.length) % stops.length;
+
+      const curIdx = findStopContaining(stops, active);
+      if (curIdx < 0) return;
+
+      const backward = Boolean(e.shiftKey);
+      const isWrapBoundary = backward ? curIdx === 0 : curIdx === stops.length - 1;
+      const nextIdx = (curIdx + (backward ? -1 : 1) + stops.length) % stops.length;
+      const nextStop = stops[nextIdx];
+
+      // Ensure the destination stop's entry item is tabindex="0" (already synced above, unless nextStop === curStop)
+      if (!isWrapBoundary && !needsNativeTabGapBridge(doc, active, nextStop.entry, backward)) {
+        // 100% NATIVE BROWSER TAB handles this transition directly!
+        armedFromEscBlur = false;
+        return;
+      }
+
+      // Minimal controlled bridge: loop wrap OR crossing unscoped composer/editor body
       e.preventDefault();
       e.stopPropagation();
-      focusTarget(stops[nextIdx].entry);
+      focusStopElement(nextStop.entry, stops);
       return;
     }
 
-    // 2. Intra-group Arrow navigation (only when actively on a stop, plain arrows with no modifiers)
-    if (mode !== "active") return;
+    // 2. Intra-group Arrow navigation (horizontal groups + message area vertical/horizontal)
     if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-
     const isHoriz = e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End";
     const isVert = e.key === "ArrowUp" || e.key === "ArrowDown";
     if (!isHoriz && !isVert) return;
 
-    const stops = collectGlobalTabStops(doc);
     const active = doc?.activeElement || null;
+    if (!active) return;
+    const stops = collectGlobalTabStops(doc);
     const stopIdx = findStopContaining(stops, active);
-    if (stopIdx < 0) {
-      exit();
-      return;
-    }
+    if (stopIdx < 0) return;
     const stop = stops[stopIdx];
 
     if (stop.kind === "horizontal" && isHoriz) {
@@ -901,7 +1172,7 @@ export function createGlobalTabFocusController({
               : Math.min(items.length - 1, itemIdx + 1);
       e.preventDefault();
       e.stopPropagation();
-      focusTarget(items[nextIdx]);
+      if (nextIdx !== itemIdx) focusStopElement(items[nextIdx], stops);
       return;
     }
 
@@ -924,7 +1195,7 @@ export function createGlobalTabFocusController({
                 : Math.min(curEntry.items.length - 1, btnIdx + 1);
         e.preventDefault();
         e.stopPropagation();
-        focusTarget(curEntry.items[nextBtnIdx]);
+        if (nextBtnIdx !== btnIdx) focusStopElement(curEntry.items[nextBtnIdx], stops);
         return;
       }
 
@@ -935,7 +1206,7 @@ export function createGlobalTabFocusController({
             : Math.min(entries.length - 1, entryIdx + 1);
         e.preventDefault();
         e.stopPropagation();
-        focusTarget(entries[nextEntryIdx].entry);
+        if (nextEntryIdx !== entryIdx) focusStopElement(entries[nextEntryIdx].entry, stops);
       }
     }
   };
@@ -948,36 +1219,63 @@ export function createGlobalTabFocusController({
   };
 
   const onPointerDown = () => {
-    exit();
+    keyboardModality = false;
+    armedFromEscBlur = false;
+    holdModifierActive = false;
+    clearNavVisualState();
+    scheduleRovingSync();
   };
 
   const onFocusIn = (e) => {
-    if (mode === "idle") return;
     const target = e?.target || doc?.activeElement || null;
-    if (!target) return;
-    if (mode === "armed") {
-      // Focus moved somewhere else before pressing Tab (e.g. Cmd+T or clicking a button)
-      exit();
+    if (!target || target.nodeType !== 1) return;
+
+    if (!hasVisibleChatWorkspace(doc)) {
+      clearNavVisualState();
       return;
     }
-    if (target === currentFocusedEl || currentFocusedEl?.contains?.(target)) {
-      refreshShortcutBadge();
-      return;
-    }
-    if (shouldYieldToIsolatedContext(target)) {
-      exit();
-      return;
-    }
-    // If focus moved programmatically to another stop (e.g. activating a tab), sync or exit cleanly
+
     const stops = collectGlobalTabStops(doc);
-    if (findStopContaining(stops, target) >= 0) {
-      clearFocusMarker();
-      currentFocusedEl = target;
-      target.setAttribute?.(FOCUS_NAV_ACTIVE_ATTR, "true");
-      refreshShortcutBadge();
-    } else {
-      exit();
+    // Keep roving tabindex synchronized whenever focus enters or leaves any group
+    syncRovingTabIndices(stops);
+
+    if (shouldYieldToIsolatedContext(target)) {
+      armedFromEscBlur = false;
+      clearNavVisualState();
+      // If focus just returned to a global nav stop during a deferred useEscClaim release tick
+      // (e.g. Esc closing ContextRingHoverCard / ModelPicker / ConversationHeaderMenu), re-sync once the claim clears.
+      if (keyboardModality && !isEditableTextElement(target) && !target.closest?.(ISOLATED_CONTEXT_SELECTOR)) {
+        win?.setTimeout?.(() => {
+          if (!keyboardModality || doc?.activeElement !== target) return;
+          if (shouldYieldToIsolatedContext(target)) return;
+          const freshStops = collectGlobalTabStops(doc);
+          if (findStopContaining(freshStops, target) >= 0) {
+            syncRovingTabIndices(freshStops);
+            activateNavVisualOn(target, { animate: true });
+          }
+        }, 20);
+      }
+      return;
     }
+
+    const stopIdx = findStopContaining(stops, target);
+    if (stopIdx < 0) {
+      armedFromEscBlur = false;
+      clearNavVisualState();
+      return;
+    }
+
+    armedFromEscBlur = false;
+    if (keyboardModality) {
+      activateNavVisualOn(target, { animate: true });
+    } else {
+      clearNavVisualState();
+    }
+  };
+
+  const onFocusOut = () => {
+    // Re-sync roving entries after focus leaves a group so the group's entry resets to index 0
+    scheduleRovingSync();
   };
 
   const onWindowBlur = () => {
@@ -985,11 +1283,43 @@ export function createGlobalTabFocusController({
   };
 
   const onViewportChange = () => {
-    if (mode === "active") refreshShortcutBadge();
+    if (currentNavTarget) refreshShortcutBadge();
   };
 
   const attach = () => {
     if (!win || !doc) return () => {};
+    syncRovingTabIndices();
+
+    let observer = null;
+    if (typeof MutationObserver !== "undefined" && doc.body) {
+      observer = new MutationObserver((records) => {
+        // Ignore our own roving attribute / badge layer mutations
+        const relevant = records.some((rec) => {
+          const target = rec.target;
+          if (target?.nodeType === 1 && target.closest?.(`[${BADGE_LAYER_ATTR}]`)) return false;
+          if (rec.type === "attributes") {
+            const name = rec.attributeName;
+            if (
+              name === "tabindex" ||
+              name === ROVING_MANAGED_ATTR ||
+              name === FOCUS_NAV_ACTIVE_ATTR ||
+              name === FOCUS_NAV_SETTLE_ATTR
+            ) {
+              return false;
+            }
+          }
+          return true;
+        });
+        if (relevant) scheduleRovingSync();
+      });
+      observer.observe(doc.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style", "hidden", "disabled", "inert", "aria-hidden", "aria-disabled", "data-scroll-hidden"],
+      });
+    }
+
     win.addEventListener("keydown", onKeyDown, true);
     win.addEventListener("keyup", onKeyUp, true);
     win.addEventListener("pointerdown", onPointerDown, true);
@@ -997,9 +1327,17 @@ export function createGlobalTabFocusController({
     win.addEventListener("resize", onViewportChange);
     win.addEventListener("scroll", onViewportChange, true);
     doc.addEventListener("focusin", onFocusIn, true);
+    doc.addEventListener("focusout", onFocusOut, true);
     const unsubKeymap = typeof subscribeKeymap === "function" ? subscribeKeymap(refreshShortcutBadge) : null;
 
     return () => {
+      observer?.disconnect();
+      if (syncRafId !== null) {
+        if (typeof win.cancelAnimationFrame === "function") win.cancelAnimationFrame(syncRafId);
+        else win.clearTimeout?.(syncRafId);
+        syncRafId = null;
+        syncScheduled = false;
+      }
       win.removeEventListener("keydown", onKeyDown, true);
       win.removeEventListener("keyup", onKeyUp, true);
       win.removeEventListener("pointerdown", onPointerDown, true);
@@ -1007,8 +1345,10 @@ export function createGlobalTabFocusController({
       win.removeEventListener("resize", onViewportChange);
       win.removeEventListener("scroll", onViewportChange, true);
       doc.removeEventListener("focusin", onFocusIn, true);
+      doc.removeEventListener("focusout", onFocusOut, true);
       unsubKeymap?.();
       exit();
+      restoreAllManagedTabIndices();
       badgeHost.dispose();
     };
   };
@@ -1016,8 +1356,9 @@ export function createGlobalTabFocusController({
   return {
     armFromComposerEscape,
     exit,
-    getMode: () => mode,
-    getCurrentTarget: () => currentFocusedEl,
+    syncRovingTabIndices,
+    getMode: () => (currentNavTarget ? "active" : armedFromEscBlur ? "armed" : "idle"),
+    getCurrentTarget: () => currentNavTarget,
     refreshShortcutBadge,
     attach,
   };

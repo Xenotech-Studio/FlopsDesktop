@@ -142,9 +142,16 @@ test("resolveElementShortcutHint resolves only real registered shortcuts, respec
   assert.equal(resolveElementShortcutHint(mode0, { getBinding: winGet, mac: false }), "Alt+Shift+↑");
   assert.equal(resolveElementShortcutHint(mode2, { getBinding: winGet, mac: false }), "Alt+Shift+↓");
 
-  // Device button -> Mod+E; Model/Context/Usage -> null
+  // Device trigger (both real production `.composer-executor-pill-wrap > .usage-hover-tooltip-trigger` and button fallback) -> Mod+E; Model/Context/Usage -> null
+  const deviceTrigger = makeFakeElement({
+    tag: "SPAN",
+    attrs: { role: "button", tabindex: "0" },
+    matches: [".composer-executor-pill-wrap > .usage-hover-tooltip-trigger"],
+  });
   const deviceBtn = makeFakeElement({ matches: ["button.composer-executor-pill"] });
   const modelBtn = makeFakeElement({ matches: ["button.model-trigger"] });
+  assert.equal(resolveElementShortcutHint(deviceTrigger, { getBinding: macGet, mac: true }), "⌘E");
+  assert.equal(resolveElementShortcutHint(deviceTrigger, { getBinding: winGet, mac: false }), "Ctrl+E");
   assert.equal(resolveElementShortcutHint(deviceBtn, { getBinding: macGet, mac: true }), "⌘E");
   assert.equal(resolveElementShortcutHint(deviceBtn, { getBinding: winGet, mac: false }), "Ctrl+E");
   assert.equal(resolveElementShortcutHint(modelBtn, { getBinding: macGet, mac: true }), null);
@@ -160,6 +167,10 @@ test("unified-nav-focus.css separates hover (soft tint only, no border/ring) fro
   assert.match(css, /--nav-ctl-focus-ring:\s*inset 0 0 0 1\.5px rgba\(255, 255, 255, 0\.3\)/);
   assert.match(css, /@media \(forced-colors: active\)/);
   assert.match(css, /outline:\s*2px solid Highlight/);
+  assert.match(css, /@keyframes navFocusRingSettleLight/);
+  assert.match(css, /@keyframes navFocusRingSettleDark/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(css, /\.composer-executor-pill-wrap > \.usage-hover-tooltip-trigger/);
   // Verify NO :hover rule declares box-shadow, outline, or border
   const hoverSection = css
     .slice(
