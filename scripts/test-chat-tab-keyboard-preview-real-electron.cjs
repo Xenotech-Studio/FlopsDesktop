@@ -230,13 +230,21 @@ app.whenReady().then(async () => {
 
     const js = (code) => win.webContents.executeJavaScript(code, true);
     const snapshot = () =>
-      js(`(() => ({
-        active: document.querySelector('.conversation-tab.is-active')?.dataset?.tabId || '',
-        preview: document.querySelector('.conversation-tab[data-trackpad-preview]')?.dataset?.tabId || null,
-        previewCount: document.querySelectorAll('.conversation-tab[data-trackpad-preview]').length,
-        selects: [...window.__SELECT_LOG__],
-        opens: [...window.__OPEN_LOG__],
-      }))()`);
+      js(`(() => {
+        const previewEl = document.querySelector('.conversation-tab[data-trackpad-preview]');
+        const previewCs = previewEl ? getComputedStyle(previewEl) : null;
+        return {
+          active: document.querySelector('.conversation-tab.is-active')?.dataset?.tabId || '',
+          preview: previewEl?.dataset?.tabId || null,
+          previewCount: document.querySelectorAll('.conversation-tab[data-trackpad-preview]').length,
+          previewOutlineWidth: previewCs?.outlineWidth || '',
+          previewOutlineColor: previewCs?.outlineColor || '',
+          badgeCount: document.querySelectorAll('.conversation-tab .conversation-tab-cmd-badge').length,
+          arrowBadgeCount: document.querySelectorAll('.conversation-tab .conversation-tab-cmd-arrow').length,
+          selects: [...window.__SELECT_LOG__],
+          opens: [...window.__OPEN_LOG__],
+        };
+      })()`);
 
     const sendKey = async (type, keyCode, modifiers = []) => {
       win.webContents.sendInputEvent({ type, keyCode, modifiers });
@@ -254,8 +262,27 @@ app.whenReady().then(async () => {
     st = await snapshot();
     assert.equal(st.preview, "c2", "1st ArrowRight must preview c2 (NOT self-cancel!)");
     assert.equal(st.previewCount, 1);
+    assert.equal(st.previewOutlineWidth, "1px", "preview outline must be subtle 1px");
+    assert.equal(st.previewOutlineColor, "rgba(23, 23, 23, 0.28)", "light theme inactive preview outline must be muted gray");
+    assert.equal(st.badgeCount, 3, "holding Command/Alt must still show digit badges 1..3");
+    assert.equal(st.arrowBadgeCount, 0, "holding Command/Alt must NOT render left/right arrow badges on top tabs");
     assert.equal(st.active, "c1", "active tab must NOT switch before modifier release");
     assert.deepEqual(st.selects, []);
+    if (process.env.FLOPS_SHOT_DIR) {
+      const img = await win.webContents.capturePage({ x: 0, y: 0, width: 560, height: 80 });
+      fs.writeFileSync(path.join(process.env.FLOPS_SHOT_DIR, "light-preview.png"), img.toPNG());
+    }
+    await js(`document.documentElement.setAttribute('data-theme', 'dark')`);
+    await wait(25);
+    st = await snapshot();
+    assert.equal(st.previewOutlineWidth, "1px", "dark theme preview outline must be subtle 1px");
+    assert.equal(st.previewOutlineColor, "rgba(255, 255, 255, 0.3)", "dark theme inactive preview outline must be muted gray");
+    if (process.env.FLOPS_SHOT_DIR) {
+      const img = await win.webContents.capturePage({ x: 0, y: 0, width: 560, height: 80 });
+      fs.writeFileSync(path.join(process.env.FLOPS_SHOT_DIR, "dark-preview.png"), img.toPNG());
+    }
+    await js(`document.documentElement.removeAttribute('data-theme')`);
+    await wait(20);
 
     await sendKey("keyDown", "Right", [modName]);
     await sendKey("keyUp", "Right", [modName]);
@@ -343,6 +370,49 @@ app.whenReady().then(async () => {
       assert.equal(st.active, "c3", "releasing Command after Arrow+wheel interop commits c3 once");
       assert.equal(st.preview, null);
     }
+
+    // 6) Enter during active preview confirms immediately, blocks composer bubble, prevents double-commit on release,
+    //    and allows opening a new preview session while modifier stays held; idle Enter still reaches composer!
+    await js(`(() => {
+      window.__COMPOSER_ENTER_COUNT__ = 0;
+      const el = document.querySelector('[data-testid="panel-stub"][data-active="1"] .composer-editable');
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.defaultPrevented) window.__COMPOSER_ENTER_COUNT__ += 1;
+      });
+      el.focus();
+    })()`);
+    // Idle Enter with no preview active -> MUST reach composer normally
+    await sendKey("keyDown", "Return", []);
+    await sendKey("keyUp", "Return", []);
+    assert.equal(await js(`window.__COMPOSER_ENTER_COUNT__`), 1, "idle Enter must reach composer untouched");
+
+    // Hold Command/Alt -> ArrowLeft (c3 -> c2) -> Enter confirms immediately without leaking to composer
+    const selectsBeforeEnter = (await snapshot()).selects.length;
+    await sendKey("keyDown", modKeyCode, [modName]);
+    await sendKey("keyDown", "Left", [modName]);
+    await sendKey("keyUp", "Left", [modName]);
+    assert.equal((await snapshot()).preview, "c2");
+    await sendKey("keyDown", "Return", [modName]);
+    await sendKey("keyUp", "Return", [modName]);
+    await wait(40);
+    st = await snapshot();
+    assert.equal(st.active, "c2", "Enter during preview must commit c2 immediately");
+    assert.equal(st.preview, null, "Enter confirm must clear preview highlight");
+    assert.equal(st.selects.length, selectsBeforeEnter + 1);
+    assert.equal(await js(`window.__COMPOSER_ENTER_COUNT__`), 1, "confirm Enter must NOT leak to composer");
+
+    // Still holding modifier -> ArrowLeft again starts a fresh preview session (c2 -> c1), then Enter confirms c1, then release does NOT double-commit
+    await sendKey("keyDown", "Left", [modName]);
+    await sendKey("keyUp", "Left", [modName]);
+    assert.equal((await snapshot()).preview, "c1", "continuing with modifier held must start a new preview session");
+    await sendKey("keyDown", "Return", [modName]);
+    await sendKey("keyUp", "Return", [modName]);
+    await wait(40);
+    assert.equal((await snapshot()).active, "c1");
+    const countAfterSecondEnter = (await snapshot()).selects.length;
+    await sendKey("keyUp", modKeyCode, []);
+    await wait(40);
+    assert.equal((await snapshot()).selects.length, countAfterSecondEnter, "releasing modifier after Enter confirm must NOT double-commit");
 
     assert.equal(errors.length, 0, `unexpected renderer console errors: ${errors.join(" | ")}`);
     console.log("PASS: real production ChatTab + useShortcutHost Electron keyboard preview (Arrow preview, release-commit, composer focus, repeat, Command+digit, Command+wheel interop)");

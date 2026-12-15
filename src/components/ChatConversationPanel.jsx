@@ -229,12 +229,15 @@ import {
 } from "../utils/chatImageAttachments.js";
 import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageEditAvailability.js";
 import {
+  workspaceFlatTabs,
+  activeFlatTabKey,
   planFlatTabStep,
   planWorkspaceModeStep,
   planFlatTabJump,
 } from "../utils/workspaceFlatTabs.js";
+import { useWorkspaceTabPreview } from "./useWorkspaceTabPreview.js";
 import { mountWorkspaceTabBadges } from "../utils/workspaceTabBadges.js";
-import { hasVisibleAriaModal } from "../lib/escClaimRegistry.js";
+import { hasVisibleAriaModal, isEscClaimActive } from "../lib/escClaimRegistry.js";
 import { isMac } from "../../main/shortcuts.mjs";
 import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseMacModeStepKey, parseMacWorkspaceFoldKey, parseNavDigit } from "../utils/navModifiers.js";
 import {
@@ -5259,8 +5262,56 @@ function ChatConversationPanel({
     };
   }, [isActive, readWorkspaceFlatState]);
 
+  const readWorkspacePreviewSnapshot = useCallback(() => {
+    if (!isActiveRef.current) return null;
+    const hostEl = chatBodyRef.current;
+    if (!hostEl || hostEl.getClientRects?.().length === 0 || hostEl.closest?.("[inert]")) return null;
+    if (hasVisibleAriaModal() || isEscClaimActive()) return null;
+    const state = readWorkspaceFlatState();
+    const tabs = workspaceFlatTabs(state);
+    const activeKey = activeFlatTabKey(state);
+    if (!tabs.length || !activeKey) return null;
+    return { activeKey, items: tabs, root: hostEl };
+  }, [readWorkspaceFlatState]);
+
+  const isWorkspaceHorizontalStepEvent = useCallback((event) => {
+    if (!event) return false;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return false;
+    return isWorkspaceNavModifier(event) || isWorkspaceDigitAliasModifier(event);
+  }, []);
+
+  const workspaceTabPreview = useWorkspaceTabPreview(isActive, {
+    read: readWorkspacePreviewSnapshot,
+    commit: focusWorkspaceFlatTab,
+    getHost: () => chatBodyRef.current,
+    getActiveMode: () => chatLayoutModeRef.current,
+    isStepEvent: isWorkspaceHorizontalStepEvent,
+  });
+
+  const cancelWorkspaceTabPreview = workspaceTabPreview.cancel;
+
+  /** 协同编辑器左右键预选：复用统一预选会话（松修饰键或按 Enter 确认，失焦/Esc/数字跳/切模式取消）。 */
+  const previewWorkspaceTabStep = useCallback(
+    (delta, event) => {
+      const mac = isMac();
+      const arrowKey = delta < 0 ? "ArrowLeft" : "ArrowRight";
+      const binding = isWorkspaceDigitAliasModifier(event)
+        ? `Alt+${arrowKey}`
+        : mac
+          ? `Meta+Shift+${arrowKey}`
+          : `Alt+Shift+${arrowKey}`;
+      if (event?.repeat) {
+        return planFlatTabStep(readWorkspaceFlatState(), delta).handled;
+      }
+      const res = workspaceTabPreview.stepByKeyboard(delta, event, { binding });
+      if (res?.handled) return !res.blocked;
+      return stepWorkspaceFlatTab(delta, "tab");
+    },
+    [readWorkspaceFlatState, workspaceTabPreview, stepWorkspaceFlatTab],
+  );
+
   /**
-   * 工作区导航全局监听：左右走扁平标签，上下走模式，数字直达标签。
+   * 工作区导航全局监听：左右走扁平标签（预选+松手/Enter 确认），上下走模式，数字直达标签。
    *
    * **capture 阶段**：CodeMirror（Cocoder 代码编辑器）把 ⌘⇧←→ 绑成了「选到行首/行尾」并
    * preventDefault，Slate 文档区则会走 contenteditable 的原生选区扩展 —— 两者都挂在编辑器
@@ -5289,6 +5340,7 @@ function ChatConversationPanel({
         // 防止漏给编辑器或页面，把导航数字当成文本输入。
         e.preventDefault();
         e.stopPropagation();
+        if (typeof cancelWorkspaceTabPreview === "function") cancelWorkspaceTabPreview();
         jumpWorkspaceFlatTab(n);
         return;
       }
@@ -5296,6 +5348,7 @@ function ChatConversationPanel({
       // 不再占用 Mac 的 ⌘⇧↑/↓；Windows/Linux 保持 Alt+Shift+↑/↓。
       const macModeDelta = parseMacModeStepKey(e);
       if (macModeDelta !== 0) {
+        if (typeof cancelWorkspaceTabPreview === "function") cancelWorkspaceTabPreview();
         if (!stepWorkspaceFlatTab(macModeDelta, "mode")) return;
         e.preventDefault();
         e.stopPropagation();
@@ -5307,7 +5360,13 @@ function ChatConversationPanel({
         // 到头了动不了也照样吞掉（planFlatTabStep 在两端返回 handled:true / tab:null）：
         // 漏下去会变成编辑器的「选到行首」或 Option 按词移动，同一个键在最后一格上突然换个行为最费解。
         const axis = isNonMacVerticalArrow ? "mode" : "tab";
-        if (!stepWorkspaceFlatTab(e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1, axis)) return;
+        const delta = e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1;
+        if (axis === "tab" && typeof previewWorkspaceTabStep === "function") {
+          if (!previewWorkspaceTabStep(delta, e)) return;
+        } else {
+          if (axis === "mode" && typeof cancelWorkspaceTabPreview === "function") cancelWorkspaceTabPreview();
+          if (!stepWorkspaceFlatTab(delta, axis)) return;
+        }
         e.preventDefault();
         e.stopPropagation();
         return;
@@ -5315,7 +5374,7 @@ function ChatConversationPanel({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [stepWorkspaceFlatTab, jumpWorkspaceFlatTab]);
+  }, [stepWorkspaceFlatTab, jumpWorkspaceFlatTab, previewWorkspaceTabStep, cancelWorkspaceTabPreview]);
 
   /** 路径是否落在当前已打开的某个工作区根内（同执行端）——「这个引用现在能不能真的打开」的唯一判定。
    *  两个消费方：openCocoderRef 的前置校验（越界拒开 + toast），以及经 CocoderWorkspaceContext 下发给

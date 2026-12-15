@@ -15,20 +15,12 @@ export function adjacentConversation(conversations, activeId, delta, orderedConv
   return undefined;
 }
 
-export function conversationTabBadges(conversations, activeId, getBinding, orderedConversations = conversations) {
+export function conversationTabBadges(conversations, _activeId, getBinding) {
   const badges = new Map();
   conversations.slice(0, 9).forEach((c, i) => {
     if (getBinding(`chat.tab.select.${i + 1}`) === `Nav+${i + 1}`) {
       badges.set(c.id, { number: i + 1 });
     }
   });
-  for (const [delta, action, direction, key] of [
-    [-1, 'previous', 'left', 'ArrowLeft'], [1, 'next', 'right', 'ArrowRight'],
-  ]) {
-    const target = adjacentConversation(conversations, activeId, delta, orderedConversations);
-    if (target && getBinding(`chat.tab.${action}`) === `Nav+${key}`) {
-      badges.set(target.id, { ...badges.get(target.id), direction });
-    }
-  }
   return badges;
 }

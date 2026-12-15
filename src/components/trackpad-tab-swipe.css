@@ -1,33 +1,84 @@
 .conversation-tab[data-trackpad-preview] {
-  outline: 2px solid rgba(255, 255, 255, 0.78);
-  outline-offset: -2px;
+  outline: 1px solid rgba(23, 23, 23, 0.28);
+  outline-offset: -1px;
 }
 
 .conversation-tab[data-trackpad-preview]:not(.is-active) {
-  background-color: #f8f8f8;
+  background-color: #eceef1;
   color: #171717;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.2), 0 1px 2px rgba(0, 0, 0, 0.08);
+  box-shadow: none;
 }
 
 .conversation-tab.is-active[data-trackpad-preview] {
-  outline: 2px solid rgba(255, 255, 255, 0.56);
-  outline-offset: -2px;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.24), 0 1px 2px rgba(0, 0, 0, 0.12);
+  outline: 1px solid rgba(255, 255, 255, 0.34);
+  outline-offset: -1px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 html[data-theme="dark"] button.conversation-tab[data-trackpad-preview] {
-  outline: 2px solid rgba(255, 255, 255, 0.72);
-  outline-offset: -2px;
+  outline: 1px solid rgba(255, 255, 255, 0.3);
+  outline-offset: -1px;
   box-shadow: none;
 }
 
 html[data-theme="dark"] button.conversation-tab.is-active[data-trackpad-preview] {
-  outline: 2px solid rgba(255, 255, 255, 0.48);
-  outline-offset: -2px;
+  outline: 1px solid rgba(255, 255, 255, 0.26);
+  outline-offset: -1px;
   box-shadow: none;
 }
 
 html[data-theme="dark"] button.conversation-tab[data-trackpad-preview]:not(.is-active) {
-  background-color: color-mix(in srgb, #ffffff 10%, var(--dt-muted, #262626));
-  color: rgba(255, 255, 255, 0.88);
+  background-color: color-mix(in srgb, #ffffff 6%, var(--dt-muted, #262626));
+  color: rgba(255, 255, 255, 0.84);
+}
+
+/* 协同编辑器（CoPlanner / CoWriter / Cocoder / CoBrowser）及跨模式按钮复用同款细淡灰色预选描边 */
+:is(
+  [data-coplanner-tab],
+  [data-cowriter-doc-tab],
+  [data-cocoder-tab],
+  [data-cobrowser-tab],
+  button[data-workspace-mode]
+)[data-trackpad-preview] {
+  outline: 1px solid rgba(23, 23, 23, 0.28);
+  outline-offset: -1px;
+}
+
+html[data-theme="dark"] :is(
+  [data-coplanner-tab],
+  [data-cowriter-doc-tab],
+  [data-cocoder-tab],
+  [data-cobrowser-tab],
+  button[data-workspace-mode]
+)[data-trackpad-preview] {
+  outline: 1px solid rgba(255, 255, 255, 0.3);
+  outline-offset: -1px;
+}
+
+html[data-theme="dark"] :is(
+  [data-coplanner-tab],
+  [data-cowriter-doc-tab],
+  [data-cocoder-tab],
+  [data-cobrowser-tab],
+  button[data-workspace-mode]
+):is(.is-active, .active, .cowriter-doc-tab-segment--active)[data-trackpad-preview] {
+  outline: 1px solid rgba(255, 255, 255, 0.26);
+  outline-offset: -1px;
+}
+
+@media (forced-colors: active) {
+  .conversation-tab[data-trackpad-preview],
+  .conversation-tab.is-active[data-trackpad-preview],
+  html[data-theme="dark"] button.conversation-tab[data-trackpad-preview],
+  html[data-theme="dark"] button.conversation-tab.is-active[data-trackpad-preview],
+  :is(
+    [data-coplanner-tab],
+    [data-cowriter-doc-tab],
+    [data-cocoder-tab],
+    [data-cobrowser-tab],
+    button[data-workspace-mode]
+  )[data-trackpad-preview] {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
 }

@@ -347,3 +347,63 @@ test("same-window capture order: useShortcutHost dispatcher before preview onKey
     releaseScope();
   }
 });
+
+test("Enter confirms active preview immediately (keyboard & wheel), prevents double-commit on release, allows fresh session while held, and never hijacks idle/IME Enter", () => {
+  const f = makeFixture({ activeKey: "A", keys: ["A", "B", "C"], mac: true });
+  let bubbleEnters = 0;
+  f.window.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.defaultPrevented) bubbleEnters += 1;
+  });
+
+  // Idle (no preview active) -> Enter must NOT be intercepted
+  const idleEnter = f.dispatchKey("keydown", { key: "Enter", code: "Enter", metaKey: true });
+  assert.equal(idleEnter.defaultPrevented, false);
+  assert.equal(bubbleEnters, 1);
+
+  // Active keyboard preview (A -> B) -> Enter commits B immediately & blocks composer/editor bubble
+  f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
+  assert.equal(f.highlighted(), "B");
+  const confirmEnter = f.dispatchKey("keydown", { key: "Enter", code: "Enter", metaKey: true });
+  assert.equal(confirmEnter.defaultPrevented, true);
+  assert.equal(bubbleEnters, 1, "confirm Enter must not leak to composer/editor");
+  assert.deepEqual(f.commits, ["B"]);
+  assert.equal(f.highlighted(), null);
+
+  // Still holding Command -> stepping again opens a fresh preview session from new active tab B -> C
+  f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
+  assert.equal(f.highlighted(), "C");
+  // Confirm via Enter again on C -> commits C immediately
+  const confirmEnter2 = f.dispatchKey("keydown", { key: "Enter", code: "Enter", metaKey: true });
+  assert.equal(confirmEnter2.defaultPrevented, true);
+  assert.deepEqual(f.commits, ["B", "C"]);
+  // Releasing Command after Enter confirm MUST NOT double-commit
+  f.dispatchKey("keyup", { key: "Meta", metaKey: false });
+  assert.deepEqual(f.commits, ["B", "C"]);
+
+  // Shared Command+wheel preview -> Enter confirms immediately too, release does not double-commit
+  assert.equal(f.wheel({ deltaY: -120, metaKey: true }).defaultPrevented, true);
+  assert.equal(f.highlighted(), "B");
+  const wheelEnter = f.dispatchKey("keydown", { key: "Enter", code: "Enter", metaKey: true });
+  assert.equal(wheelEnter.defaultPrevented, true);
+  assert.deepEqual(f.commits, ["B", "C", "B"]);
+  f.dispatchKey("keyup", { key: "Meta", metaKey: false });
+  assert.deepEqual(f.commits, ["B", "C", "B"]);
+
+  // IME Enter during preview -> cancels preview WITHOUT preventing default (IME owns Enter)
+  f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
+  assert.equal(f.highlighted(), "C");
+  const imeEnter = f.dispatchKey("keydown", { key: "Enter", code: "Enter", metaKey: true, isComposing: true });
+  assert.equal(imeEnter.defaultPrevented, false);
+  assert.equal(f.highlighted(), null);
+  assert.deepEqual(f.commits, ["B", "C", "B"]);
+
+  // Unrelated extra modifier (Ctrl+Enter during Meta-only preview) -> cancels without hijacking
+  f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
+  assert.equal(f.highlighted(), "C");
+  const ctrlEnter = f.dispatchKey("keydown", { key: "Enter", code: "Enter", metaKey: true, ctrlKey: true });
+  assert.equal(ctrlEnter.defaultPrevented, false);
+  assert.equal(f.highlighted(), null);
+  assert.deepEqual(f.commits, ["B", "C", "B"]);
+
+  f.dispose();
+});

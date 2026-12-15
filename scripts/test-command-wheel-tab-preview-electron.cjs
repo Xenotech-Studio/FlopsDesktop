@@ -201,15 +201,15 @@ app.whenReady().then(async () => {
     let hl = await getHighlight();
     assert.equal(hl?.id, 'B', '14px continuous Command+wheel scroll must highlight B at 13.3px threshold');
     assert.equal(hl?.outlineStyle, 'solid', 'preview tab must show solid outline');
-    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.78)', 'light theme inactive preview outline must be softened neutral white');
-    assert.equal(hl?.backgroundColor, 'rgb(248, 248, 248)', 'light theme inactive preview fill must be softened neutral white');
+    assert.equal(hl?.outlineColor, 'rgba(23, 23, 23, 0.28)', 'light theme inactive preview outline must be subtle 1px muted gray');
+    assert.equal(hl?.backgroundColor, 'rgb(236, 238, 241)', 'light theme inactive preview fill must be subtle neutral gray');
 
-    // Verify dark theme softened white highlight on both inactive and active tabs
+    // Verify dark theme subtle muted gray highlight on both inactive and active tabs
     await win.webContents.executeJavaScript('document.documentElement.setAttribute("data-theme", "dark")');
     await wait(20);
     hl = await getHighlight();
     assert.equal(hl?.outlineStyle, 'solid', 'dark theme inactive preview must keep solid outline');
-    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.72)', 'dark theme inactive preview outline must be softened neutral white');
+    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.3)', 'dark theme inactive preview outline must be subtle 1px muted gray');
 
     win.webContents.sendInputEvent({ type: 'mouseWheel', x: chatCenter.x, y: chatCenter.y, deltaY: -120, modifiers: ['meta'] });
     await wait(35);
@@ -226,11 +226,11 @@ app.whenReady().then(async () => {
     assert.equal(hl?.id, 'A', 'scrolling back to active tab A must ALSO highlight A');
     assert.equal(hl?.isActive, true);
     assert.equal(hl?.outlineStyle, 'solid', 'active tab return highlight must render solid outline');
-    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.48)', 'dark theme active tab return outline must be slightly dimmer neutral white than other tabs');
+    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.26)', 'dark theme active tab return outline must be subtle 1px muted gray');
     await win.webContents.executeJavaScript('document.documentElement.removeAttribute("data-theme")');
     await wait(20);
     hl = await getHighlight();
-    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.56)', 'light theme active tab return outline must be slightly dimmer neutral white than other tabs');
+    assert.equal(hl?.outlineColor, 'rgba(255, 255, 255, 0.34)', 'light theme active tab return outline must be subtle 1px muted gray on black active tab');
 
     win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Meta' });
     await wait(40);

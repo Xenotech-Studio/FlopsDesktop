@@ -82,6 +82,16 @@ function isAnyHeldModifierReleased(event, heldModifiers) {
   return false;
 }
 
+function isConfirmEnterEvent(event, heldModifiers) {
+  if (!event || event.defaultPrevented) return false;
+  if (event.key !== 'Enter' && event.code !== 'Enter' && event.code !== 'NumpadEnter') return false;
+  const allowed = new Set(Array.isArray(heldModifiers) ? heldModifiers : []);
+  for (const mod of MODIFIER_NAMES) {
+    if (isModifierHeldOnEvent(event, mod) && !allowed.has(mod)) return false;
+  }
+  return true;
+}
+
 /**
  * Unified conversation tab preview controller shared by:
  * - macOS Command + wheel / trackpad scroll (mac only, identical to legacy attachCommandWheelTabPreview)
@@ -152,6 +162,16 @@ export function createConversationTabPreview({
         if (event.cancelable) event.preventDefault();
         event.stopPropagation?.();
       }
+      return;
+    }
+    if (session.candidate && isConfirmEnterEvent(event, session.heldModifiers)) {
+      if (event.cancelable) event.preventDefault();
+      event.stopPropagation?.();
+      event.stopImmediatePropagation?.();
+      const { snapshot, candidate } = session;
+      const shouldCommit = !!candidate && candidate.key !== snapshot.activeKey && valid(snapshot);
+      cancel();
+      if (shouldCommit) commit(candidate);
       return;
     }
     const isPlainEsc =
