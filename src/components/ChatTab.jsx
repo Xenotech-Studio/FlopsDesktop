@@ -1105,7 +1105,7 @@ export default function ChatTab({
         historyList={historyList}
         conversationList={conversationList}
         conversationId={conversationId}
-        onOpenConversation={openOrSelectConversation}
+        onOpenConversation={handleOpenConversationFromProject}
         onDeleteConversation={handleDeleteConversation}
         onRenameConversation={handleSidebarRename}
         onClose={handleSidebarClose}

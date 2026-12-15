@@ -834,3 +834,367 @@ app.whenReady().then(async () => {
     rmSync(probeUserData, { recursive: true, force: true });
   }
 });
+
+test('ChatTab real entry: creating a project conversation or opening an existing conversation from sidebar while on Project or Docs workspace exits the workspace and enters the conversation directly', async () => {
+  const electronPath = require('electron');
+  const webpack = require('webpack');
+  const baseWebpackConfig = require(join(root, 'config/webpack.config.js'));
+  const workDir = mkdtempSync(join(tmpdir(), 'flops-chattab-sidebar-nav-'));
+  const probeUserData = join(tmpdir(), `flops-probe-chattab-nav-${crypto.randomUUID()}`);
+  const entryPath = join(workDir, 'entry.jsx');
+  const bundleDir = join(workDir, 'dist');
+  const htmlPath = join(workDir, 'index.html');
+  const runnerPath = join(workDir, 'probe.cjs');
+
+  const stubChatPanel = join(workDir, 'StubChatPanel.jsx');
+  const stubProjectWs = join(workDir, 'StubProjectWs.jsx');
+  const stubProjectDock = join(workDir, 'StubProjectDock.jsx');
+  const stubDocsWs = join(workDir, 'StubDocsWs.jsx');
+
+  try {
+    writeFileSync(
+      stubChatPanel,
+      `import React from 'react';
+export default function StubChatPanel({ panelId, isActive }) {
+  return <div data-stub="chat-panel" data-conv-id={String(panelId || '')} data-active={isActive ? 'true' : 'false'}>{panelId}</div>;
+}
+`,
+    );
+    writeFileSync(
+      stubProjectWs,
+      `import React from 'react';
+export default function StubProjectWs({ projectId }) {
+  return <div data-stub="project-workspace" data-project-id={String(projectId || '')}>Project {projectId}</div>;
+}
+`,
+    );
+    writeFileSync(
+      stubProjectDock,
+      `import React from 'react';
+export default function StubProjectDock() {
+  return <div data-stub="project-dock" />;
+}
+`,
+    );
+    writeFileSync(
+      stubDocsWs,
+      `import React from 'react';
+export default function StubDocsWs() {
+  return <div data-stub="docs-workspace">Docs</div>;
+}
+`,
+    );
+
+    writeFileSync(
+      entryPath,
+      `
+import React, { useCallback, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import ${JSON.stringify(join(root, 'src/app.css'))};
+import ${JSON.stringify(join(root, 'src/theme-desktop.css'))};
+import ChatTab from ${JSON.stringify(join(root, 'src/components/ChatTab.jsx'))};
+
+const PROJECTS = [
+  { id: 'p1', name: 'Alpha Project' },
+  { id: 'p2', name: 'Beta Project' },
+];
+const INITIAL_HISTORY = [
+  { id: 'conv-existing', title: 'Existing Chat', updated_at: '2026-12-15T06:00:00Z', flowtask_project_id: null, flowtask_folder_id: null },
+  { id: 'conv-in-p1', title: 'Alpha Chat', updated_at: '2026-12-15T05:00:00Z', flowtask_project_id: 'p1', flowtask_folder_id: null },
+];
+
+const telemetry = { boundPayloads: [], startedPayloads: [] };
+window.__CHATTAB_TEST__ = telemetry;
+window.localStorage.setItem('flowuser_kUser', 'dGVzdC1rLXVzZXI=');
+
+window.fetch = async (url) => {
+  if (String(url).endsWith('/api/flowtask/projects')) {
+    return { ok: true, status: 200, json: async () => ({ projects: PROJECTS }) };
+  }
+  return { ok: true, status: 200, json: async () => ({ folders: [] }) };
+};
+
+let seq = 0;
+const mockCoreApi = {
+  platform: 'darwin',
+  getAgentIds: async () => ({ agent_ids: ['default'] }),
+  getLayoutPreferences: async () => ({ ok: true, preferences: {} }),
+  setLayoutPreferences: async () => ({ ok: true }),
+  startConversation: async (payload) => {
+    telemetry.startedPayloads.push(payload);
+    seq += 1;
+    return {
+      conversation: {
+        id: 'created-from-proj-' + seq,
+        encrypted: true,
+        updated_at: new Date().toISOString(),
+        bound_agent_id: payload?.bound_agent_id || 'default',
+      },
+    };
+  },
+  setConversationFlowtaskProject: async (payload) => {
+    telemetry.boundPayloads.push(payload);
+    return { ok: true };
+  },
+};
+
+function Harness() {
+  const historyDropdownRef = useRef(null);
+  const tabContextMenuRef = useRef(null);
+  const modelMenuRef = useRef(null);
+  const agentMenuRef = useRef(null);
+  const [historyDropdownOpen, setHistoryDropdownOpen] = useState(true);
+  const [selectedProject, setSelectedProject] = useState(PROJECTS[0]);
+  const [projectSubTab, setProjectSubTab] = useState('chat');
+  const [docsOpen, setDocsOpen] = useState(false);
+  const [conversationList, setConversationList] = useState([{ id: 'conv-existing', title: 'Existing Chat' }]);
+  const [conversationId, setConversationId] = useState('conv-existing');
+  const [tabContextMenu, setTabContextMenu] = useState(null);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
+
+  // Mirrors index.js openOrSelectConversation verbatim (clears historyDropdownOpen + docsOpen, NOT selectedProject)
+  const openOrSelectConversation = useCallback((id, seed = null) => {
+    if (!id) return;
+    setHistoryDropdownOpen(false);
+    setDocsOpen(false);
+    setConversationId(id);
+    setConversationList((prev) => {
+      if (prev.some((c) => c.id === id)) return prev;
+      return [{ id, title: seed?.title || '新对话', updated_at: seed?.updated_at || '' }, ...prev];
+    });
+  }, []);
+
+  window.__OPEN_SIDEBAR__ = () => setHistoryDropdownOpen(true);
+  window.__GET_STATE__ = () => ({
+    historyDropdownOpen,
+    selectedProjectId: selectedProject ? String(selectedProject.id) : null,
+    docsOpen,
+    conversationId,
+    tabIds: conversationList.map((c) => c.id),
+  });
+
+  return (
+    <div style={{ width: '960px', height: '600px', display: 'flex' }}>
+      <ChatTab
+        hidden={false}
+        session={{ server_base_url: 'https://flops.example.test', access_token: 'tok', user_id: 'u1' }}
+        coreApi={mockCoreApi}
+        historyDropdownOpen={historyDropdownOpen}
+        setHistoryDropdownOpen={setHistoryDropdownOpen}
+        historyDropdownRef={historyDropdownRef}
+        historyList={INITIAL_HISTORY}
+        conversationList={conversationList}
+        cowriterLayoutById={{}}
+        conversationId={conversationId}
+        selectConversation={(id) => setConversationId(id)}
+        openOrSelectConversation={openOrSelectConversation}
+        reorderConversationTab={() => {}}
+        toggleConversationTabCollapsed={() => {}}
+        closeConversationTab={() => {}}
+        handleDeleteConversation={() => {}}
+        handleStartConversation={() => {}}
+        tabContextMenu={tabContextMenu}
+        setTabContextMenu={setTabContextMenu}
+        tabContextMenuRef={tabContextMenuRef}
+        modelMenuRef={modelMenuRef}
+        modelMenuOpen={modelMenuOpen}
+        setModelMenuOpen={setModelMenuOpen}
+        selectedModel="gpt"
+        selectedModelLabel="GPT"
+        effectiveModelOptions={[]}
+        handleSelectModel={() => {}}
+        updateConversationMeta={() => {}}
+        panelStreamingById={{}}
+        panelUnreadById={{}}
+        manualUnreadHoldById={{}}
+        panelRunningTasksById={{}}
+        clearPanelUnread={() => {}}
+        onPanelStreamingChange={() => {}}
+        onPanelError={() => {}}
+        agentMenuRef={agentMenuRef}
+        agentMenuOpen={agentMenuOpen}
+        setAgentMenuOpen={setAgentMenuOpen}
+        agentPickerOptions={[]}
+        selectedProject={selectedProject}
+        setSelectedProject={setSelectedProject}
+        projectSubTab={projectSubTab}
+        setProjectSubTab={setProjectSubTab}
+        projectChatOpen={false}
+        setProjectChatOpen={() => {}}
+        docsOpen={docsOpen}
+        setDocsOpen={setDocsOpen}
+        docsChatOpen={false}
+        setDocsChatOpen={() => {}}
+        onClearWorkspace={() => { setSelectedProject(null); setDocsOpen(false); }}
+      />
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<Harness />);
+      `,
+    );
+
+    await new Promise((resolvePromise, rejectPromise) => {
+      const compiler = webpack({
+        ...baseWebpackConfig,
+        mode: 'development',
+        devtool: false,
+        entry: { harness: entryPath },
+        output: { path: bundleDir, filename: '[name].js' },
+        plugins: [
+          new webpack.NormalModuleReplacementPlugin(/^\.\/ChatConversationPanel\.jsx$/, stubChatPanel),
+          new webpack.NormalModuleReplacementPlugin(/^\.\/ProjectWorkspace\.jsx$/, stubProjectWs),
+          new webpack.NormalModuleReplacementPlugin(/^\.\/ProjectChatDock\.jsx$/, stubProjectDock),
+          new webpack.NormalModuleReplacementPlugin(/^\.\/DocsWorkspace\.jsx$/, stubDocsWs),
+        ],
+      });
+      compiler.run((err, stats) => {
+        compiler.close(() => {
+          if (err) return rejectPromise(err);
+          if (stats?.hasErrors()) {
+            return rejectPromise(new Error(stats.toString({ all: false, errors: true })));
+          }
+          resolvePromise();
+        });
+      });
+    });
+
+    writeFileSync(
+      htmlPath,
+      `<!doctype html><html><head><meta charset="utf-8" /></head><body><div id="root"></div><script src="file://${join(bundleDir, 'harness.js')}"></script></body></html>`,
+    );
+    writeFileSync(
+      runnerPath,
+      `
+const assert = require('node:assert/strict');
+const { app, BrowserWindow } = require('electron');
+
+app.dock?.hide();
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+app.whenReady().then(async () => {
+  let win = null;
+  let exitCode = 1;
+  try {
+    win = new BrowserWindow({
+      width: 1000,
+      height: 640,
+      show: false,
+      x: -4000,
+      y: -4000,
+      webPreferences: { contextIsolation: false, nodeIntegration: false },
+    });
+    await win.loadFile(${JSON.stringify(htmlPath)});
+    await wait(250);
+
+    const run = (code) => win.webContents.executeJavaScript(\`(async () => { \${code} })()\`);
+
+    // 1. Initial: on Project Page (p1) with sidebar open
+    const initial = await run(\`
+      return {
+        state: window.__GET_STATE__(),
+        hasProjectWs: Boolean(document.querySelector('[data-stub="project-workspace"]')),
+        hasConvBar: Boolean(document.querySelector('.conversation-bar')),
+      };
+    \`);
+    assert.equal(initial.state.selectedProjectId, 'p1');
+    assert.equal(initial.hasProjectWs, true);
+    assert.equal(initial.hasConvBar, false);
+
+    // 2. Click project "新建对话" (MessageSquarePlus) while on Project Page -> exits project workspace and enters new conversation directly
+    const afterCreateInProj = await run(\`
+      const row = document.querySelectorAll('.conv-sidebar-project--row')[0];
+      const createBtn = row.querySelectorAll('.conv-sidebar-project-action')[0];
+      createBtn.click();
+      await new Promise((r) => setTimeout(r, 100));
+      const activePanel = document.querySelector('[data-stub="chat-panel"][data-active="true"]');
+      return {
+        state: window.__GET_STATE__(),
+        hasProjectWs: Boolean(document.querySelector('[data-stub="project-workspace"]')),
+        hasConvBar: Boolean(document.querySelector('.conversation-bar')),
+        activePanelConvId: activePanel?.getAttribute('data-conv-id') || null,
+        boundPayloads: window.__CHATTAB_TEST__.boundPayloads,
+      };
+    \`);
+    assert.equal(afterCreateInProj.state.selectedProjectId, null, 'must exit project workspace after creating project conversation');
+    assert.equal(afterCreateInProj.state.historyDropdownOpen, false);
+    assert.equal(afterCreateInProj.state.conversationId, 'created-from-proj-1');
+    assert.equal(afterCreateInProj.hasProjectWs, false);
+    assert.equal(afterCreateInProj.hasConvBar, true);
+    assert.equal(afterCreateInProj.activePanelConvId, 'created-from-proj-1');
+    assert.deepEqual(afterCreateInProj.boundPayloads, [{ conversation_id: 'created-from-proj-1', flowtask_project_id: 'p1' }]);
+
+    // 3. Open Project Page (p2) via ExternalLink, reopen sidebar, click an existing conversation -> exits project workspace and opens that conversation
+    const afterOpenExistingFromProj = await run(\`
+      window.__OPEN_SIDEBAR__();
+      await new Promise((r) => setTimeout(r, 60));
+      const row2 = document.querySelectorAll('.conv-sidebar-project--row')[1];
+      row2.querySelectorAll('.conv-sidebar-project-action')[1].click();
+      await new Promise((r) => setTimeout(r, 60));
+      const onP2 = window.__GET_STATE__().selectedProjectId === 'p2' && Boolean(document.querySelector('[data-stub="project-workspace"][data-project-id="p2"]'));
+      window.__OPEN_SIDEBAR__();
+      await new Promise((r) => setTimeout(r, 60));
+      const recentSection = document.querySelector('.conv-sidebar-section-header').closest('.conv-sidebar-section');
+      recentSection.querySelector('.conv-sidebar-item-main').click();
+      await new Promise((r) => setTimeout(r, 60));
+      return {
+        onP2,
+        state: window.__GET_STATE__(),
+        hasProjectWs: Boolean(document.querySelector('[data-stub="project-workspace"]')),
+      };
+    \`);
+    assert.equal(afterOpenExistingFromProj.onP2, true);
+    assert.equal(afterOpenExistingFromProj.state.selectedProjectId, null);
+    assert.equal(afterOpenExistingFromProj.state.conversationId, 'conv-existing');
+    assert.equal(afterOpenExistingFromProj.hasProjectWs, false);
+
+    // 4. Open Docs workspace -> reopen sidebar -> click project "新建对话" -> exits Docs workspace cleanly and opens new conversation
+    const afterDocsToNewConv = await run(\`
+      window.__OPEN_SIDEBAR__();
+      await new Promise((r) => setTimeout(r, 60));
+      document.querySelector('.conv-sidebar-docs .conv-sidebar-project-main').click();
+      await new Promise((r) => setTimeout(r, 60));
+      const onDocs = window.__GET_STATE__().docsOpen === true && Boolean(document.querySelector('[data-stub="docs-workspace"]'));
+      window.__OPEN_SIDEBAR__();
+      await new Promise((r) => setTimeout(r, 60));
+      const row1 = document.querySelectorAll('.conv-sidebar-project--row')[0];
+      row1.querySelectorAll('.conv-sidebar-project-action')[0].click();
+      await new Promise((r) => setTimeout(r, 100));
+      return {
+        onDocs,
+        state: window.__GET_STATE__(),
+        hasDocsWs: Boolean(document.querySelector('[data-stub="docs-workspace"]')),
+        hasProjectWs: Boolean(document.querySelector('[data-stub="project-workspace"]')),
+      };
+    \`);
+    assert.equal(afterDocsToNewConv.onDocs, true);
+    assert.equal(afterDocsToNewConv.state.docsOpen, false);
+    assert.equal(afterDocsToNewConv.state.selectedProjectId, null);
+    assert.equal(afterDocsToNewConv.state.conversationId, 'created-from-proj-2');
+    assert.equal(afterDocsToNewConv.hasDocsWs, false);
+    assert.equal(afterDocsToNewConv.hasProjectWs, false);
+
+    exitCode = 0;
+  } finally {
+    if (win && !win.isDestroyed()) win.destroy();
+    app.exit(exitCode);
+  }
+});
+      `,
+    );
+
+    const res = spawnSync(
+      electronPath,
+      [runnerPath, `--user-data-dir=${probeUserData}`],
+      { cwd: root, encoding: 'utf8', timeout: 60000 },
+    );
+    if (res.stdout) process.stdout.write(res.stdout);
+    if (res.stderr) process.stderr.write(res.stderr);
+    assert.equal(res.status, 0, `Electron ChatTab entry test failed with status ${res.status}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(probeUserData, { recursive: true, force: true });
+  }
+});
