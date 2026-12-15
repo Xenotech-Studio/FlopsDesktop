@@ -114,8 +114,6 @@ html[data-theme="dark"] {
   .sidebar-mode-switcher .sidebar-mode-switcher__seg,
   .cowriter-doc-catalog-in-track .left-pane-mode-menu__trigger,
   .cowriter-doc-catalog-in-track .cowriter-doc-catalog-inline-btn,
-  .conversation-status-capsules button.conversation-status-capsule,
-  .conversation-status-capsules .conversation-status-capsule__mode-btn,
   .chat-area-scroll .markdown-content-toolbar button,
   .chat-area-scroll button.thinking-block-toggle,
   .chat-composer-model-agent-row button.model-trigger,
@@ -126,6 +124,12 @@ html[data-theme="dark"] {
   .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
 ):hover:not(:disabled):not([aria-disabled="true"]):not(.is-active):not(.is-open):not(.sidebar-mode-switcher__seg--active):not(.is-disconnected):not(.is-suppressed):not(.is-create-error) {
   background-color: var(--nav-ctl-hover-bg);
+}
+
+/* Floating status capsules sit over scrolling chat messages: keep an opaque pill background on
+   hover (slightly deeper solid mix, NEVER semi-transparent rgba and NEVER any border/ring). */
+.conversation-status-capsules button.conversation-status-capsule:hover:not(:disabled):not([aria-disabled="true"]) {
+  background-color: color-mix(in srgb, var(--reply-option-bg, #efefef), var(--reply-option-text, #525252) 8%);
 }
 
 /* Collaborative editor top tabs: hover gives soft background tint ONLY, zero ring */
@@ -155,7 +159,6 @@ html[data-theme="dark"] {
   .sidebar-mode-switcher .sidebar-mode-switcher__seg,
   .cowriter-doc-catalog-in-track .left-pane-mode-menu__trigger,
   .cowriter-doc-catalog-in-track .cowriter-doc-catalog-inline-btn,
-  .conversation-status-capsules button.conversation-status-capsule,
   .conversation-status-capsules .conversation-status-capsule__mode-btn,
   .chat-area-scroll .markdown-content-toolbar button,
   .chat-area-scroll button.thinking-block-toggle,
@@ -187,7 +190,6 @@ html[data-theme="dark"] {
   .sidebar-mode-switcher .sidebar-mode-switcher__seg,
   .cowriter-doc-catalog-in-track .left-pane-mode-menu__trigger,
   .cowriter-doc-catalog-in-track .cowriter-doc-catalog-inline-btn,
-  .conversation-status-capsules button.conversation-status-capsule,
   .conversation-status-capsules .conversation-status-capsule__mode-btn,
   .chat-area-scroll .markdown-content-toolbar button,
   .chat-area-scroll button.thinking-block-toggle,
@@ -199,6 +201,24 @@ html[data-theme="dark"] {
   .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
 ):is(:focus-visible, [data-global-tab-nav-focus="true"]):not(:disabled):not(.is-active):not(.is-open):not(.sidebar-mode-switcher__seg--active):not(.is-disconnected):not(.is-suppressed):not(.is-create-error) {
   background-color: var(--nav-ctl-focus-bg);
+}
+
+/* Floating status capsules keep their opaque pill surface and elevation shadow on keyboard focus
+   while adding the unified 1.5px muted inset border. */
+.conversation-status-capsules button.conversation-status-capsule:is(:focus-visible, [data-global-tab-nav-focus="true"]):not(:disabled) {
+  outline: none;
+  background-color: color-mix(in srgb, var(--reply-option-bg, #efefef), var(--reply-option-text, #525252) 10%);
+  box-shadow:
+    var(--nav-ctl-focus-ring),
+    0 3px 11px -5px rgb(0 0 0 / 16%),
+    0 10px 24px -10px rgb(0 0 0 / 19%);
+}
+
+html[data-theme="dark"] .conversation-status-capsules button.conversation-status-capsule:is(:focus-visible, [data-global-tab-nav-focus="true"]):not(:disabled) {
+  box-shadow:
+    var(--nav-ctl-focus-ring),
+    0 3px 11px -5px rgb(0 0 0 / 38%),
+    0 10px 24px -10px rgb(0 0 0 / 47%);
 }
 
 /* Active dark conversation tab: keep dark fill, show crisp muted-white inner ring (matches preview) */

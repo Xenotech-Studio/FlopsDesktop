@@ -253,3 +253,68 @@ html[data-theme="dark"] .conversation-status-capsule__runtime {
   inset-block: var(--status-top-padding) var(--status-shadow-room);
   inset-inline: var(--status-ink-left) var(--status-ink-right);
 }
+
+/* Strict alpha-mask clipping on overflowing edges:
+   `.conversation-status-capsule-track` spans the full shadow-ink box (including outer
+   `--status-ink-left` / `--status-ink-right` wings so resting chips never have their 20px
+   drop shadow clipped). When horizontal scroll overflows an edge, mask that wing to 0% alpha
+   strictly at `--status-ink-left` / `--status-ink-right` and fade smoothly inward — so
+   scrolled-out capsules NEVER peek past either end while avoiding opaque cover over chat text. */
+.conversation-status-capsules {
+  --status-mask-left-cut: 0px;
+  --status-mask-left-solid: 0px;
+  --status-mask-left-fade: 0px;
+  --status-mask-right-cut: 0px;
+  --status-mask-right-solid: 0px;
+  --status-mask-right-fade: 0px;
+}
+
+.conversation-status-capsules:has(> .capsule-scroll-overflow > [data-side="left"]:not([hidden])) {
+  --status-mask-left-cut: var(--status-ink-left);
+  --status-mask-left-solid: calc(var(--status-ink-left) + min(26px, 14%));
+  --status-mask-left-fade: min(50px, 24%);
+}
+
+.conversation-status-capsules:has(> .capsule-scroll-overflow > [data-side="left"][data-partial]:not([hidden])) {
+  --status-mask-left-solid: var(--status-ink-left);
+  --status-mask-left-fade: min(20px, 15%);
+}
+
+.conversation-status-capsules:has(> .capsule-scroll-overflow > [data-side="right"]:not([hidden])) {
+  --status-mask-right-cut: var(--status-ink-right);
+  --status-mask-right-solid: calc(var(--status-ink-right) + min(26px, 14%));
+  --status-mask-right-fade: min(50px, 24%);
+}
+
+.conversation-status-capsules:has(> .capsule-scroll-overflow > [data-side="right"][data-partial]:not([hidden])) {
+  --status-mask-right-solid: var(--status-ink-right);
+  --status-mask-right-fade: min(20px, 15%);
+}
+
+.conversation-status-capsules:has(> .capsule-scroll-overflow > [data-side]:not([hidden]))
+  > .conversation-status-capsule-track {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    transparent var(--status-mask-left-solid),
+    #000 calc(var(--status-mask-left-cut) + var(--status-mask-left-fade)),
+    #000 calc(100% - var(--status-mask-right-cut) - var(--status-mask-right-fade)),
+    transparent calc(100% - var(--status-mask-right-solid)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    transparent var(--status-mask-left-solid),
+    #000 calc(var(--status-mask-left-cut) + var(--status-mask-left-fade)),
+    #000 calc(100% - var(--status-mask-right-cut) - var(--status-mask-right-fade)),
+    transparent calc(100% - var(--status-mask-right-solid)),
+    transparent 100%
+  );
+}
+
+/* The track itself fades smoothly via alpha mask; keep the overflow counter overlay transparent
+   so it never paints an opaque rectangle over chat messages or clashes across themes. */
+.conversation-status-capsules > .capsule-scroll-overflow > [data-side] {
+  background: none;
+}
