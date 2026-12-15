@@ -5,6 +5,26 @@ const LINE_PIXELS = 14;
 export const PREVIEW_CANCEL_EVENT = 'flops:conversation-preview-cancel';
 
 const MODIFIER_NAMES = ['Meta', 'Ctrl', 'Alt', 'Shift'];
+const activeEscapeHandlers = new Set();
+
+export function hasActiveTabPreviewSession() {
+  return activeEscapeHandlers.size > 0;
+}
+
+/**
+ * If any conversation/workspace tab preview session is active and `event` is an
+ * Escape press matching (or without extra unrelated modifiers beyond) the session's
+ * held modifiers, cancel the preview and fully consume the Escape event so neither
+ * Command+Escape (Settings) nor plain Escape (Sidebar) fires.
+ */
+export function consumeActiveTabPreviewEscape(event) {
+  if (!event || activeEscapeHandlers.size === 0) return false;
+  let consumed = false;
+  for (const fn of [...activeEscapeHandlers]) {
+    if (fn(event)) consumed = true;
+  }
+  return consumed;
+}
 const MODIFIER_KEY_TO_NAME = {
   Meta: 'Meta',
   Control: 'Ctrl',
@@ -92,6 +112,17 @@ function isConfirmEnterEvent(event, heldModifiers) {
   return true;
 }
 
+function isCancelEscapeEvent(event, heldModifiers) {
+  if (!event || event.defaultPrevented) return false;
+  if (event.isComposing || event.keyCode === 229) return false;
+  if (event.key !== 'Escape' && event.code !== 'Escape') return false;
+  const allowed = new Set(Array.isArray(heldModifiers) ? heldModifiers : []);
+  for (const mod of MODIFIER_NAMES) {
+    if (isModifierHeldOnEvent(event, mod) && !allowed.has(mod)) return false;
+  }
+  return true;
+}
+
 /**
  * Unified conversation tab preview controller shared by:
  * - macOS Command + wheel / trackpad scroll (mac only, identical to legacy attachCommandWheelTabPreview)
@@ -133,9 +164,24 @@ export function createConversationTabPreview({
 
   function cancel() {
     lastHandledStepEvent = null;
+    activeEscapeHandlers.delete(tryConsumeEscape);
     if (!session) return;
     if (session.candidate) preview(null);
     session = null;
+  }
+
+  function tryConsumeEscape(event) {
+    if (!session || !isCancelEscapeEvent(event, session.heldModifiers)) return false;
+    cancel();
+    if (event.cancelable) event.preventDefault();
+    event.stopPropagation?.();
+    event.stopImmediatePropagation?.();
+    return true;
+  }
+
+  function activateSession(nextSession) {
+    session = nextSession;
+    activeEscapeHandlers.add(tryConsumeEscape);
   }
 
   function onKeyDown(event) {
@@ -174,13 +220,8 @@ export function createConversationTabPreview({
       if (shouldCommit) commit(candidate);
       return;
     }
-    const isPlainEsc =
-      event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+    if (tryConsumeEscape(event)) return;
     cancel();
-    if (isPlainEsc) {
-      if (event.cancelable) event.preventDefault();
-      event.stopPropagation?.();
-    }
   }
 
   function onKeyUp(event) {
@@ -208,7 +249,7 @@ export function createConversationTabPreview({
       const startIndex = snapshot?.items?.findIndex(item => item.key === snapshot.activeKey) ?? -1;
       if (!snapshot || !(startIndex >= 0) || snapshot.items.length < 2 ||
           !allowsCommandWheelTabPreview(event.target, snapshot.root)) return;
-      session = { snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers: ['Meta'] };
+      activateSession({ snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers: ['Meta'] });
     } else if (!valid(session.snapshot) || !allowsCommandWheelTabPreview(event.target, session.snapshot.root)) {
       cancel();
       return;
@@ -264,7 +305,7 @@ export function createConversationTabPreview({
       cancel();
     }
     if (!session) {
-      session = { snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers };
+      activateSession({ snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers });
     } else {
       session.heldModifiers = heldModifiers;
       session.accum = 0;

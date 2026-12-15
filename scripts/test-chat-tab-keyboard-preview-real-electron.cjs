@@ -71,7 +71,7 @@ import React, { useCallback, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import ${JSON.stringify(path.join(root, "src/app.css"))};
 import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
-import { useShortcutHost } from ${JSON.stringify(path.join(root, "src/shortcuts/store.js"))};
+import { useShortcut, useShortcutHost } from ${JSON.stringify(path.join(root, "src/shortcuts/store.js"))};
 import ChatTab from ${JSON.stringify(path.join(root, "src/components/ChatTab.jsx"))};
 
 window.__SELECT_LOG__ = [];
@@ -96,10 +96,15 @@ const mockCoreApi = {
 
 function Harness() {
   useShortcutHost(mockCoreApi);
+  useShortcut('settings.open', () => {
+    window.__SETTINGS_OPEN_COUNT__ = (window.__SETTINGS_OPEN_COUNT__ || 0) + 1;
+  }, true);
   const [conversationId, setConversationId] = useState('c1');
   const [historyDropdownOpen, setHistoryDropdownOpen] = useState(false);
   const historyDropdownRef = useRef(null);
   const noop = useCallback(() => {}, []);
+  window.__SETTINGS_OPEN_COUNT__ = window.__SETTINGS_OPEN_COUNT__ || 0;
+  window.__GET_SIDEBAR_OPEN__ = () => historyDropdownOpen;
 
   const selectConversation = useCallback((id) => {
     window.__SELECT_LOG__.push(id);
@@ -240,6 +245,11 @@ app.whenReady().then(async () => {
           previewBoxShadow: previewCs?.boxShadow || '',
           previewOutlineStyle: previewCs?.outlineStyle || '',
           previewOutlineWidth: previewCs?.outlineWidth || '',
+          hoverCardText: document.querySelector('.conversation-tab-hover-card')?.textContent?.trim() || null,
+          hoverCardRect: document.querySelector('.conversation-tab-hover-card')?.getBoundingClientRect()?.toJSON() || null,
+          activeElementClass: document.activeElement?.className || '',
+          sidebarOpen: !!window.__GET_SIDEBAR_OPEN__?.(),
+          settingsOpenCount: window.__SETTINGS_OPEN_COUNT__ || 0,
           badgeCount: document.querySelectorAll('.conversation-tab .conversation-tab-cmd-badge').length,
           arrowBadgeCount: document.querySelectorAll('.conversation-tab .conversation-tab-cmd-arrow').length,
           selects: [...window.__SELECT_LOG__],
@@ -426,6 +436,121 @@ app.whenReady().then(async () => {
     await sendKey("keyUp", modKeyCode, []);
     await wait(40);
     assert.equal((await snapshot()).selects.length, countAfterSecondEnter, "releasing modifier after Enter confirm must NOT double-commit");
+
+    // 7) Delayed ConversationTabHoverCard during top-tab keyboard preview:
+    //    - Does NOT appear immediately (< 120ms), appears after TAB_HOVER_DELAY_MS (300ms) right below previewed tab
+    //    - Stepping immediately closes old card & restarts 300ms timer for new candidate
+    //    - Confirm (release or Enter) & cancel (Escape / blur) close card immediately & cancel pending timer
+    //    - Does NOT steal focus; real mouse hover still works identically
+    await js(`document.querySelector('[data-testid="panel-stub"][data-active="1"] .composer-editable').focus()`);
+    await sendKey("keyDown", modKeyCode, [modName]);
+    await sendKey("keyDown", "Right", [modName]);
+    await sendKey("keyUp", "Right", [modName]);
+    st = await snapshot();
+    assert.equal(st.preview, "c2");
+    assert.equal(st.hoverCardText, null, "hover card must wait for delay instead of flashing immediately");
+    assert.equal(st.activeElementClass, "composer-editable", "preview must not steal focus");
+
+    await wait(340);
+    st = await snapshot();
+    assert.match(st.hoverCardText || "", /Beta Two/, "hover card must appear after 300ms delay for previewed tab c2");
+    assert.equal(st.badgeCount, 3, "digit badges must remain visible alongside hover card");
+    assert.equal(st.activeElementClass, "composer-editable", "opening hover card must not steal focus");
+    const c2Rect = await js(`document.querySelector('.conversation-tab[data-tab-id="c2"]').getBoundingClientRect().toJSON()`);
+    assert.ok(st.hoverCardRect && Math.abs(st.hoverCardRect.left - c2Rect.left) <= 2, "hover card left must align with previewed tab c2");
+    assert.ok(st.hoverCardRect && st.hoverCardRect.top >= c2Rect.bottom, "hover card must appear below previewed tab c2");
+
+    // Step c2 -> c3: old hover card closes IMMEDIATELY, then new card for c3 appears after 300ms
+    await sendKey("keyDown", "Right", [modName]);
+    await sendKey("keyUp", "Right", [modName]);
+    st = await snapshot();
+    assert.equal(st.preview, "c3");
+    assert.equal(st.hoverCardText, null, "moving preview must immediately close previous hover card");
+    await wait(340);
+    st = await snapshot();
+    assert.match(st.hoverCardText || "", /Gamma Three/, "hover card must appear for c3 after restarted 300ms delay");
+
+    // Escape cancel WHILE STILL HOLDING Command/Alt: immediately hides hover card + outline,
+    // does NOT open Esc sidebar, does NOT trigger Command+Escape Settings, and releasing modifier afterwards does NOT switch!
+    await sendKey("keyDown", "Escape", [modName]);
+    await sendKey("keyUp", "Escape", [modName]);
+    st = await snapshot();
+    assert.equal(st.preview, null, "Escape while holding modifier must clear preview outline");
+    assert.equal(st.hoverCardText, null, "Escape cancel must immediately hide hover card");
+    assert.equal(st.active, "c1", "Escape cancel must keep active tab c1 unchanged");
+    assert.equal(st.sidebarOpen, false, "Escape cancelling preview must NOT open Esc sidebar");
+    assert.equal(st.settingsOpenCount, 0, "Command+Escape cancelling preview must NOT open Settings");
+    await sendKey("keyUp", modKeyCode, []);
+    await wait(340);
+    st = await snapshot();
+    assert.equal(st.active, "c1", "releasing Command/Alt after Escape cancel must NOT switch tab");
+    assert.equal(st.hoverCardText, null, "cancelled hover card timer must not reopen later");
+    assert.equal(st.sidebarOpen, false, "sidebar must remain closed after Escape cancel");
+
+    // macOS Command+wheel preview -> press Escape while holding Command -> cancels cleanly without opening sidebar or switching on release
+    if (mac) {
+      await sendKey("keyDown", "Meta", ["meta"]);
+      await js(`(() => {
+        const el = document.querySelector('[data-testid="panel-stub"][data-active="1"]');
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, metaKey: true, bubbles: true, cancelable: true }));
+      })()`);
+      await wait(340);
+      assert.equal((await snapshot()).preview, "c2");
+      assert.match((await snapshot()).hoverCardText || "", /Beta Two/);
+      await sendKey("keyDown", "Escape", ["meta"]);
+      await sendKey("keyUp", "Escape", ["meta"]);
+      await sendKey("keyUp", "Meta", []);
+      await wait(40);
+      st = await snapshot();
+      assert.equal(st.preview, null, "Escape during Command+wheel preview must clear outline");
+      assert.equal(st.hoverCardText, null, "Escape during Command+wheel preview must close hover card");
+      assert.equal(st.active, "c1", "Escape during Command+wheel preview must keep c1 active after Meta release");
+      assert.equal(st.sidebarOpen, false, "Escape during Command+wheel preview must NOT open sidebar");
+    }
+
+    // Normal plain Escape when NO preview is active MUST still open the Esc sidebar cleanly!
+    await sendKey("keyDown", "Escape", []);
+    await sendKey("keyUp", "Escape", []);
+    await wait(60);
+    assert.equal((await snapshot()).sidebarOpen, true, "normal Escape with no active preview must still open sidebar");
+    await sendKey("keyDown", "Escape", []);
+    await sendKey("keyUp", "Escape", []);
+    await wait(60);
+    assert.equal((await snapshot()).sidebarOpen, false, "second plain Escape closes sidebar");
+
+    // Step c1 -> c2 -> release BEFORE 300ms -> commits c2 & cancels pending hover card timer (never pops up!)
+    await sendKey("keyDown", modKeyCode, [modName]);
+    await sendKey("keyDown", "Right", [modName]);
+    await sendKey("keyUp", "Right", [modName]);
+    await sendKey("keyUp", modKeyCode, []);
+    assert.equal((await snapshot()).active, "c2");
+    await wait(340);
+    assert.equal((await snapshot()).hoverCardText, null, "confirming on release must cancel pending hover card timer");
+
+    // Step c2 -> c3, wait for card to open, then Enter confirm -> immediately closes hover card!
+    await sendKey("keyDown", modKeyCode, [modName]);
+    await sendKey("keyDown", "Right", [modName]);
+    await sendKey("keyUp", "Right", [modName]);
+    await wait(340);
+    assert.match((await snapshot()).hoverCardText || "", /Gamma Three/);
+    await sendKey("keyDown", "Return", [modName]);
+    await sendKey("keyUp", "Return", [modName]);
+    await wait(30);
+    assert.equal((await snapshot()).active, "c3");
+    assert.equal((await snapshot()).hoverCardText, null, "Enter confirm must immediately close hover card");
+    await sendKey("keyUp", modKeyCode, []);
+
+    // Real mouse hover on tab c1 still works identically (300ms delay -> shows Alpha One -> mouseleave closes)
+    const c1Center = await js(`(() => {
+      const r = document.querySelector('.conversation-tab[data-tab-id="c1"]').getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    win.webContents.sendInputEvent({ type: "mouseMove", x: c1Center.x, y: c1Center.y });
+    await wait(350);
+    assert.match((await snapshot()).hoverCardText || "", /Alpha One/, "real mouse hover must still open ConversationTabHoverCard after delay");
+    win.webContents.sendInputEvent({ type: "mouseMove", x: 10, y: 300 });
+    await wait(60);
+    assert.equal((await snapshot()).hoverCardText, null, "real mouse leave must still close ConversationTabHoverCard");
 
     assert.equal(errors.length, 0, `unexpected renderer console errors: ${errors.join(" | ")}`);
     console.log("PASS: real production ChatTab + useShortcutHost Electron keyboard preview (Arrow preview, release-commit, composer focus, repeat, Command+digit, Command+wheel interop)");

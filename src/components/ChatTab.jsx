@@ -1063,6 +1063,21 @@ export default function ChatTab({
     },
     [clearTabHoverTimer],
   );
+  const scheduleTabHoverCardForElement = useCallback(
+    (element, id) => {
+      clearTabHoverTimer();
+      setTabHoverCard(null);
+      if (!element || !id) return;
+      tabHoverTimerRef.current = window.setTimeout(() => {
+        tabHoverTimerRef.current = null;
+        if (!element.isConnected) return;
+        const rect = element.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        setTabHoverCard({ id, left: rect.left, top: rect.bottom + 8 });
+      }, TAB_HOVER_DELAY_MS);
+    },
+    [clearTabHoverTimer],
+  );
   const hideTabHoverCard = useCallback(() => {
     clearTabHoverTimer();
     setTabHoverCard(null);
@@ -1372,11 +1387,22 @@ export default function ChatTab({
     locate: locateConversationTab,
     commit: commitConversationTab,
   });
+  const handleTabPreviewChange = useCallback(
+    (item, element) => {
+      if (!item || !element) {
+        hideTabHoverCard();
+        return;
+      }
+      scheduleTabHoverCardForElement(element, item.key);
+    },
+    [hideTabHoverCard, scheduleTabHoverCardForElement],
+  );
   const tabPreviewApi = useCommandWheelTabPreview(tabPreviewActive, {
     read: () => readConversationTabs(true),
     locate: locateConversationTab,
     commit: commitConversationTab,
     isStepEvent: isConversationTabStepEvent,
+    onPreviewChange: handleTabPreviewChange,
   });
   /** 对话层 ← → 预选已打开对话，松开对应修饰键后一次提交切换（与 Command+滚轮共用预选态与白色高亮；
    *  非修饰单键或两段和弦等自定义键自动回退立即切换，模态弹窗期间不穿透切换）。 */

@@ -5,6 +5,7 @@ import {
   isEscClaimActive,
   hasVisibleAriaModal,
 } from "../lib/escClaimRegistry.js";
+import { consumeActiveTabPreviewEscape } from "../lib/commandWheelTabPreview.mjs";
 let overrides = {},
   api,
   ready = false,
@@ -77,6 +78,7 @@ export function useShortcutHost(coreApi) {
           String(e.key || "").toLowerCase() === "d" &&
           e.target?.closest?.(".left-pane-cocoder .cm-editor");
         if (cocoderOwnsCommandD) return;
+        if (consumeActiveTabPreviewEscape(e)) return;
         if (ready && !isEscClaimActive() && !hasVisibleAriaModal())
           dispatcher.dispatch(e);
       },

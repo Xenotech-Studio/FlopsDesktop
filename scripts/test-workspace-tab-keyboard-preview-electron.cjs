@@ -299,10 +299,29 @@ app.whenReady().then(async () => {
     assert.equal(st.previewTab, null, "blur must cancel workspace preview");
     assert.deepEqual(st.commits, ["cowriter:d2", "cowriter:d3"], "blur cancel must NOT commit");
 
+    // Escape while STILL HOLDING Option (or Cmd+Shift) cancels workspace preview, blocks sidebar/other bubble Esc,
+    // and releasing modifier afterwards must NOT commit; normal Escape with no preview active still bubbles!
+    await js(`window.__bubbleEscCount = 0; window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !e.defaultPrevented) window.__bubbleEscCount += 1; }); true;`);
     await js(`document.getElementById('editor-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true, bubbles: true, cancelable: true }))`);
     assert.equal((await js(`window.__getState()`)).previewTab, "d2");
-    await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }))`);
-    assert.equal((await js(`window.__getState()`)).previewTab, null, "Escape must cancel workspace preview");
+    await js(`document.getElementById('editor-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', altKey: true, bubbles: true, cancelable: true }))`);
+    assert.equal((await js(`window.__getState()`)).previewTab, null, "Escape while holding Option must cancel workspace preview");
+    assert.equal(await js(`window.__bubbleEscCount`), 0, "Escape cancelling workspace preview must NOT bubble to sidebar/other handlers");
+    await js(`window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltLeft', altKey: false, bubbles: true, cancelable: true }))`);
+    assert.deepEqual((await js(`window.__getState()`)).commits, ["cowriter:d2", "cowriter:d3"], "releasing Option after Escape cancel must NOT switch tab");
+
+    // Same for Cmd+Shift+Arrow -> Cmd+Shift+Escape -> release Cmd/Shift
+    await js(`document.getElementById('editor-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true, shiftKey: true, bubbles: true, cancelable: true }))`);
+    assert.equal((await js(`window.__getState()`)).previewTab, "d2");
+    await js(`document.getElementById('editor-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', metaKey: true, shiftKey: true, bubbles: true, cancelable: true }))`);
+    assert.equal((await js(`window.__getState()`)).previewTab, null, "Cmd+Shift+Escape must cancel workspace preview");
+    assert.equal(await js(`window.__bubbleEscCount`), 0, "Cmd+Shift+Escape cancelling preview must NOT bubble");
+    await js(`window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Meta', code: 'MetaLeft', metaKey: false, shiftKey: false, bubbles: true, cancelable: true }))`);
+    assert.deepEqual((await js(`window.__getState()`)).commits, ["cowriter:d2", "cowriter:d3"], "releasing Cmd after Escape cancel must NOT switch tab");
+
+    // Idle Escape with NO preview active MUST still bubble normally!
+    await js(`document.getElementById('editor-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }))`);
+    assert.equal(await js(`window.__bubbleEscCount`), 1, "normal Escape with no active preview must bubble normally");
 
     // 4) Windows/Linux Alt+Shift+Left/Right preview + release commits once
     await js(`window.__setup({ mac: false }); document.getElementById('editor-input').focus(); true;`);

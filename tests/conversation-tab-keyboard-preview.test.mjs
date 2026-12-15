@@ -4,8 +4,10 @@ import { JSDOM } from "jsdom";
 
 import {
   PREVIEW_CANCEL_EVENT,
+  consumeActiveTabPreviewEscape,
   createConversationTabPreview,
   extractHeldModifiersForBinding,
+  hasActiveTabPreviewSession,
 } from "../src/lib/commandWheelTabPreview.mjs";
 import {
   actions,
@@ -404,6 +406,46 @@ test("Enter confirms active preview immediately (keyboard & wheel), prevents dou
   assert.equal(ctrlEnter.defaultPrevented, false);
   assert.equal(f.highlighted(), null);
   assert.deepEqual(f.commits, ["B", "C", "B"]);
+
+  f.dispose();
+});
+
+test("Escape while holding preview modifier cancels preview and consumes event (blocking Command+Escape Settings and sidebar Esc), while idle Escape stays untouched", () => {
+  const f = makeFixture({ activeKey: "A", keys: ["A", "B", "C"], mac: true });
+  let bubbleEsc = 0;
+  f.window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !e.defaultPrevented) bubbleEsc += 1;
+  });
+
+  // Idle Escape -> NOT consumed
+  assert.equal(hasActiveTabPreviewSession(), false);
+  const idleEsc = f.dispatchKey("keydown", { key: "Escape", code: "Escape" });
+  assert.equal(idleEsc.defaultPrevented, false);
+  assert.equal(bubbleEsc, 1);
+
+  // Active keyboard preview -> Command+Escape cancels & consumes before dispatcher/sidebar
+  f.step(1, { key: "ArrowRight", code: "ArrowRight", metaKey: true });
+  assert.equal(hasActiveTabPreviewSession(), true);
+  assert.equal(f.highlighted(), "B");
+  const cmdEsc = new f.window.KeyboardEvent("keydown", { key: "Escape", code: "Escape", metaKey: true, bubbles: true, cancelable: true });
+  assert.equal(consumeActiveTabPreviewEscape(cmdEsc), true);
+  assert.equal(cmdEsc.defaultPrevented, true);
+  assert.equal(hasActiveTabPreviewSession(), false);
+  assert.equal(f.highlighted(), null);
+  // Releasing Meta afterwards must NOT commit
+  f.dispatchKey("keyup", { key: "Meta", metaKey: false });
+  assert.deepEqual(f.commits, []);
+  assert.equal(bubbleEsc, 1);
+
+  // Active Command+wheel preview -> Escape cancels & consumes cleanly
+  assert.equal(f.wheel({ deltaY: 120, metaKey: true }).defaultPrevented, true);
+  assert.equal(f.highlighted(), "B");
+  const wheelEsc = f.dispatchKey("keydown", { key: "Escape", code: "Escape", metaKey: true });
+  assert.equal(wheelEsc.defaultPrevented, true);
+  assert.equal(f.highlighted(), null);
+  f.dispatchKey("keyup", { key: "Meta", metaKey: false });
+  assert.deepEqual(f.commits, []);
+  assert.equal(bubbleEsc, 1);
 
   f.dispose();
 });

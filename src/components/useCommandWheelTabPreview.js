@@ -3,12 +3,12 @@ import { isMac } from "../shortcuts/core.mjs";
 import { createConversationTabPreview } from "../lib/commandWheelTabPreview.mjs";
 import "./trackpad-tab-swipe.css";
 
-export function useCommandWheelTabPreview(active, { read, locate, commit, isStepEvent }) {
-  const latest = useRef({ read, locate, commit, isStepEvent });
+export function useCommandWheelTabPreview(active, { read, locate, commit, isStepEvent, onPreviewChange }) {
+  const latest = useRef({ read, locate, commit, isStepEvent, onPreviewChange });
   const controllerRef = useRef(null);
   useLayoutEffect(() => {
-    latest.current = { read, locate, commit, isStepEvent };
-  }, [read, locate, commit, isStepEvent]);
+    latest.current = { read, locate, commit, isStepEvent, onPreviewChange };
+  }, [read, locate, commit, isStepEvent, onPreviewChange]);
 
   useLayoutEffect(() => {
     if (!active) {
@@ -17,6 +17,7 @@ export function useCommandWheelTabPreview(active, { read, locate, commit, isStep
     }
     const mac = isMac();
     let highlighted = null;
+    let previewedKey = null;
     const ctrl = createConversationTabPreview({
       view: window,
       mac,
@@ -28,15 +29,25 @@ export function useCommandWheelTabPreview(active, { read, locate, commit, isStep
         highlighted?.removeAttribute("data-trackpad-preview");
         const anchor = item && latest.current.locate(item);
         highlighted = anchor?.element ?? null;
-        if (!highlighted) return;
-        highlighted.setAttribute("data-trackpad-preview", "");
-        highlighted.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+        if (highlighted) {
+          highlighted.setAttribute("data-trackpad-preview", "");
+          highlighted.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+        }
+        const nextKey = item && highlighted ? item.key : null;
+        if (nextKey !== previewedKey) {
+          previewedKey = nextKey;
+          latest.current.onPreviewChange?.(nextKey ? item : null, nextKey ? highlighted : null);
+        }
       },
     });
     controllerRef.current = ctrl;
     return () => {
       if (controllerRef.current === ctrl) controllerRef.current = null;
       ctrl.dispose();
+      if (previewedKey !== null) {
+        previewedKey = null;
+        latest.current.onPreviewChange?.(null, null);
+      }
     };
   }, [active]);
 
