@@ -51,6 +51,7 @@ const { SHARED_GESTURE_TTL_MS, isSensitiveCallbackUrl, isFreshGestureBudget } = 
 const { validateNavigateArgs } = require('./cobrowserNavigateValidation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
 const { installPageNavigationRelay, installFrameNavigation, NAVIGATION_BINDING } = require('./pageNavigationRelay');
+const { isModWKeyDownInput } = require('./windowCloseShortcut');
 const { installMemorySaverSignals, MEMORY_SIGNAL_BINDING } = require('./cobrowserMemorySignals');
 const { createMemoryLiveClock } = require('./cobrowserMemoryLiveClock');
 const { attachConsoleLog, operateConsoleLog } = require('./cobrowserConsoleLog');
@@ -4112,7 +4113,12 @@ function ensureChromeView() {
   chromeView.orderDirty = true;
   // ⌘R / ⇧⌘R 落在 chrome view 里（⋮ 菜单 / 设置弹窗有焦点）时也刷正在看的那一页，别让它掉到应用菜单的
   // reload role 上去刷外壳。chrome view 自己是常驻 UI 页，任何入口都不刷它。
+  // ⌘W / Ctrl+W 落在 chrome view 弹窗上时也不得误关背景对话 tab 或主窗。
   v.webContents.on("before-input-event", (event, input) => {
+    if (isModWKeyDownInput(input)) {
+      event.preventDefault();
+      return;
+    }
     const chord = reloadChordOf(input);
     if (!chord) return;
     const win = presentedWindow();

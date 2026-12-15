@@ -13,6 +13,21 @@ function isFocusComposerKeyInput(input, platform = process.platform) {
   return input.code === 'KeyT' || String(input.key || '').toLowerCase() === 't';
 }
 
+function isCloseTabKeyInput(input, platform = process.platform) {
+  if (!input || input.type !== 'keyDown') return false;
+  if (input.isAutoRepeat || input.isComposing || input.key === 'Process') return false;
+  if (input.alt || input.shift) return false;
+  const mac = platform === 'darwin';
+  if (mac ? (!input.meta || input.control) : (!input.control || input.meta)) return false;
+  return input.code === 'KeyW' || String(input.key || '').toLowerCase() === 'w';
+}
+
+function relayedHostShortcutOf(input, platform = process.platform) {
+  if (isFocusComposerKeyInput(input, platform)) return { key: 't', code: 'KeyT' };
+  if (isCloseTabKeyInput(input, platform)) return { key: 'w', code: 'KeyW' };
+  return null;
+}
+
 function registerManagedView(target, wc) {
   let set = hostViews.get(target);
   if (!set) {
@@ -91,7 +106,8 @@ function installFocusComposerKeyRelay(
     registerManagedView(initialHost, wc);
   }
   const onInput = (event, input) => {
-    if (!isFocusComposerKeyInput(input, platform)) return;
+    const shortcut = relayedHostShortcutOf(input, platform);
+    if (!shortcut) return;
     if (onlySubframe) {
       const focused = wc.focusedFrame;
       const main = wc.mainFrame;
@@ -103,8 +119,8 @@ function installFocusComposerKeyRelay(
     event.preventDefault();
     target.send('browser:navigation-key', {
       type: 'keydown',
-      key: 't',
-      code: 'KeyT',
+      key: shortcut.key,
+      code: shortcut.code,
       repeat: false,
       metaKey: !!input.meta,
       altKey: false,
@@ -185,10 +201,12 @@ function installPageNavigationRelay(wc, host, options = {}) {
       !data.ctrlKey && !data.altKey && !data.shiftKey;
     const allowedFocusComposer = code === 'KeyT' && !data.altKey && !data.shiftKey &&
       (process.platform === 'darwin' ? (data.metaKey && !data.ctrlKey) : (data.ctrlKey && !data.metaKey));
+    const allowedCloseTab = code === 'KeyW' && !data.altKey && !data.shiftKey &&
+      (process.platform === 'darwin' ? (data.metaKey && !data.ctrlKey) : (data.ctrlKey && !data.metaKey));
     if (!modifier && !(/^(?:Digit|Numpad)[1-9]$/.test(code) || /^[1-9]$/.test(key) ||
       code === 'Backquote' || code === 'Comma' || code === 'Period' ||
       (data.metaKey && data.shiftKey && (code === 'Equal' || code === 'Minus')) ||
-      (code === 'KeyD' && data.metaKey) || allowedEscape || allowedFocusComposer ||
+      (code === 'KeyD' && data.metaKey) || allowedEscape || allowedFocusComposer || allowedCloseTab ||
       ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(key))) return;
     held = !!(data.metaKey || data.altKey);
     send({ type: data.type, key, code, repeat: !!data.repeat,
@@ -355,6 +373,7 @@ async function installFrameNavigation(send, mac) {
 }
 module.exports = {
   isFocusComposerKeyInput,
+  isCloseTabKeyInput,
   installFocusComposerKeyRelay,
   installComposerFocus,
   installPageNavigationRelay,

@@ -280,6 +280,7 @@ test("Real ChatTab.jsx top tab right-click menu invokes onMarkConversationUnread
         dispatcher: { register: () => () => {} },
         useShortcut: () => {},
         useShortcutScope: () => {},
+        useChatTabCloseSurface: () => {},
         useKeymap: () => ({ getBinding: () => "" }),
       };
     }

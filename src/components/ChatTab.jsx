@@ -1,5 +1,5 @@
 import { useAgentLoopDebug } from "../hooks/useAgentLoopDebug.js";
-import { dispatcher, useShortcut, useShortcutScope, useKeymap } from '../shortcuts/store.js';
+import { dispatcher, useShortcut, useShortcutScope, useChatTabCloseSurface, useKeymap } from '../shortcuts/store.js';
 import {
   canonical,
   createSidebarShortcutController,
@@ -1419,6 +1419,28 @@ export default function ChatTab({
   useShortcut('chat.tab.previous', (e) => handleTabStepShortcut(-1, e, 'chat.tab.previous'), !hidden);
   useShortcut('chat.tab.next', (e) => handleTabStepShortcut(1, e, 'chat.tab.next'), !hidden);
 
+  const chatTabSurfaceActive = !hidden && !selectedProject && !docsOpen && !bootRestoring && !restoreError;
+  useChatTabCloseSurface(chatTabSurfaceActive);
+  const canCloseActiveTab = chatTabSurfaceActive && (pendingTabActive || Boolean(activeConversation));
+  const handleCloseActiveConversationTab = useCallback(() => {
+    if (pendingTabActive) {
+      handleDismissPendingProjectCreate(true);
+      return;
+    }
+    if (!activeConversation) return;
+    hideTabHoverCard();
+    setTabContextMenu?.(null);
+    closeConversationTab?.(activeConversation.id);
+  }, [
+    pendingTabActive,
+    handleDismissPendingProjectCreate,
+    activeConversation,
+    hideTabHoverCard,
+    setTabContextMenu,
+    closeConversationTab,
+  ]);
+  useShortcut('chat.tab.close', handleCloseActiveConversationTab, canCloseActiveTab);
+
   if (restoreError || bootRestoring) {
     return (
       <div className="chat-tab-layout chat-restore-state" style={hidden ? { display: "none" } : undefined}>
@@ -1834,6 +1856,7 @@ export default function ChatTab({
             >
               <X className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
               关闭
+              <span style={{ marginLeft: 'auto', opacity: 0.6 }}>{formatBinding(getBinding('chat.tab.close'))}</span>
             </button>
             <button
               type="button"

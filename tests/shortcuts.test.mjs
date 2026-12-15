@@ -169,12 +169,16 @@ for (const mac of [false, true]) {
 }
 test("validation rejects reserved bindings, malformed imports, unknown actions on both platforms", () => {
   for (const mod of ["Mod", "Ctrl", "Meta"])
-    for (const key of ["C", "V", "X", "Q", "W", "Z", "A"]) {
+    for (const key of ["C", "V", "X", "Q", "Z", "A"]) {
       assert.equal(reserved(`${mod}+${key}`), true);
       assert.throws(() =>
         validateOverrides({ "chat.tab.collapse": `${mod}+${key}` }),
       );
     }
+  assert.equal(reserved("Mod+W"), false);
+  assert.deepEqual(validateOverrides({ "chat.tab.close": "Mod+W" }), {
+    "chat.tab.close": "Mod+W",
+  });
   for (const value of [
     null,
     [],

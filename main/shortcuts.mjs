@@ -11,6 +11,9 @@ const action = (id, title, defaultBinding, scope, category, extra = {}) => ({
 export const actions = [
   action("chat.tab.collapse", "折叠当前对话 tab", "Mod+-", "chat", "对话"),
   action("chat.tab.expand", "展开当前对话 tab", "Mod+=", "chat", "对话"),
+  action("chat.tab.close", "关闭当前对话 tab", "Mod+W", "chat", "对话", {
+    allowInInput: true,
+  }),
   action("chat.refresh", "刷新当前对话", "Mod+R", "chat", "对话", {
     allowInInput: true,
   }),
@@ -109,12 +112,42 @@ export const actions = [
 ];
 export const isMac = () =>
   typeof window !== "undefined" &&
-  (window.flopsCore?.platform === "darwin" ||
-    /Mac/i.test(globalThis.navigator?.platform || ""));
+  (window.flopsCore?.platform
+    ? window.flopsCore.platform === "darwin"
+    : /Mac/i.test(globalThis.navigator?.platform || ""));
 // Physical positions reserved for the conversation workspace capture handler.
 export const isMacWorkspaceFoldChord = (e, mac = isMac()) =>
   mac && !!e?.metaKey && !!e.shiftKey && !e.altKey && !e.ctrlKey &&
   (e.code === "Equal" || e.code === "Minus");
+export const isWindowCloseChord = (e, mac = isMac()) => {
+  if (!e || e.isComposing || e.keyCode === 229 || e.repeat) return false;
+  if (e.altKey || e.shiftKey) return false;
+  if (mac ? (!e.metaKey || e.ctrlKey) : (!e.ctrlKey || e.metaKey)) return false;
+  return e.code === "KeyW" || String(e.key || "").toLowerCase() === "w";
+};
+// On Windows/Linux, Ctrl+W inside an xterm terminal is readline werase (^W).
+export const isTerminalCloseWordChord = (e, mac = isMac()) =>
+  !mac && isWindowCloseChord(e, false) && !!e?.target?.closest?.(".xterm");
+export function shouldFallbackCloseWindowOnModW({
+  event,
+  mac = isMac(),
+  blocked = false,
+  chatSurfaceActive = false,
+  closeTabBinding = "",
+}) {
+  if (!event || event.defaultPrevented) return false;
+  if (!isWindowCloseChord(event, mac)) return false;
+  if (blocked) return false;
+  if (isTerminalCloseWordChord(event, mac)) return false;
+  if (chatSurfaceActive && closeTabBinding) {
+    try {
+      if (canonical(closeTabBinding, mac) === canonical("Mod+W", mac)) {
+        return false;
+      }
+    } catch {}
+  }
+  return true;
+}
 export const isCommandBackquotePress = (e, mac = isMac()) =>
   mac && !e?.isComposing && e?.keyCode !== 229 && !e?.repeat &&
   e?.code === "Backquote" && !!e?.metaKey && !e?.ctrlKey && !e?.altKey;
@@ -360,7 +393,7 @@ export const reserved = (binding) =>
       .split(/\s+/)
       .some(
         (s) =>
-          /^(Meta|Ctrl)\+(?:Shift\+)?[cvxqwza]$/.test(canonical(s, mac)) ||
+          /^(Meta|Ctrl)\+(?:Shift\+)?[cvxqza]$/.test(canonical(s, mac)) ||
           [
             "Meta+Shift+r",
             "Ctrl+Shift+r",
@@ -463,6 +496,10 @@ export function createDispatcher({
       // The conversation capture handler owns these physical keys. Never fall
       // back to the unshifted conversation-tab bindings when it has no action.
       if (isMacWorkspaceFoldChord(e, mac)) {
+        pending = null;
+        return false;
+      }
+      if (isTerminalCloseWordChord(e, mac)) {
         pending = null;
         return false;
       }

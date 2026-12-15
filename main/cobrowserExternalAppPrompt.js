@@ -3,6 +3,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { createExternalAppSurface } = require('./cobrowserExternalAppSurface');
 const { classifyExternalUrl } = require('./cobrowserExternalApps');
+const { isModWKeyDownInput } = require('./windowCloseShortcut');
 
 // A dedicated local, sandboxed Flops UI. Not a browser tab: no agent registry,
 // relay, screenshot/command endpoint or JS-dialog auto-answer policy can reach it.
@@ -20,6 +21,9 @@ function showExternalAppPrompt(host, details, electron = require('electron'), co
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', event => event.preventDefault());
   win.webContents.on('will-attach-webview', event => event.preventDefault());
+  win.webContents.on('before-input-event', (event, input) => {
+    if (isModWKeyDownInput(input)) event.preventDefault();
+  });
   win.webContents.ipc.handle('external-app:details', async event => { if (!trusted(event)) return null; const appearance = await win.details; return trusted(event) ? { ...details, ...appearance } : null; });
   win.webContents.ipc.handle('external-app:answer', async (event, accept) => {
     if (!trusted(event) || typeof accept !== 'boolean' || answered) return { status: 'ignored' };

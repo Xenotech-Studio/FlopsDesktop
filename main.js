@@ -98,6 +98,7 @@ try {
 }
 const floatBall = require("./main/floatBall");
 const quickOpenGlobal = require("./main/quickOpenGlobalShortcut");
+const { installWindowCloseShortcut } = require("./main/windowCloseShortcut");
 const { UI_LAYOUT_LOCAL_STORAGE_KEYS } = require("./main/uiLayoutCacheKeys");
 
 const DEFAULT_SERVER_URL = "https://flops.xenotech.studio";
@@ -576,7 +577,7 @@ function setupMainMenu() {
     },
     {
       label: "Window",
-      submenu: [{ role: "close" }, { role: "minimize" }, { role: "zoom" }, { type: "separator" }, { role: "front" }],
+      submenu: [{ role: "close", accelerator: null }, { role: "minimize" }, { role: "zoom" }, { type: "separator" }, { role: "front" }],
     },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
@@ -1408,6 +1409,12 @@ function setupSystemResumeBroadcast() {
 
 app.whenReady().then(async () => {
   businessNetwork.installStartupGate();
+  installWindowCloseShortcut({
+    app,
+    BrowserWindow,
+    getMainWindow,
+    isIgnoredWindow: (win) => floatBall.isDeskPetFloatingFamilyWindow(win),
+  });
   nativeScroll = registerNativeScroll({ app, ipcMain, getMainWindow });
   nativeWorkspaceKeys = registerNativeWorkspaceKeys({ app, getMainWindow });
   reportOtherPathInstancesBestEffort();

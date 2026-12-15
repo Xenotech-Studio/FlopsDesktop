@@ -84,7 +84,7 @@ export default function ShortcutSettings() {
         <h4 className="settings-section-title">快捷键</h4>
         <p className="settings-section-desc">
           Mod 在 macOS 为 Command，在 Windows 为 Ctrl。可连续录制两段按键（1.5
-          秒内依次触发）。折叠 / 展开在输入框和编辑器中停用。
+          秒内依次触发）。折叠 / 展开在输入框和编辑器中停用；关闭当前对话 tab 仅关闭顶部对话页而不删除对话或关闭主窗口（非对话页保持既有关窗行为，Windows / Linux 终端内 Ctrl W 让路给终端）。
         </p>
         <p className="settings-section-desc">
           同键冲突优先当前作用域，同作用域按列表顺序响应。系统编辑与退出键受保护。macOS 的工作区模式切换使用物理 Comma / Period（&lt; / &gt; 键，不分输入法）；单按 Esc 与 macOS 的 Command ` 侧栏/项目手势、Option ` / Option Tab 目录抽屉由各自模块管理；
@@ -259,11 +259,11 @@ export default function ShortcutSettings() {
       <section className="settings-card">
         <h4 className="settings-section-title">系统保留键</h4>
         <p className="settings-section-desc">
-          复制、粘贴、剪切、退出、关闭、撤销、全选及对应 Shift
+          复制、粘贴、剪切、退出、撤销、全选及对应 Shift
           变体不可分配给其他动作。
           原生强制刷新（Mod ⇧ R）及开发者工具（F12、Ctrl ⇧ I、Command Alt I）也受保护，由主进程管理。
         </p>
-        {["C", "V", "X", "Q", "W", "Z", "A"].map((key) => (
+        {["C", "V", "X", "Q", "Z", "A"].map((key) => (
           <button
             className="app-update-check-btn"
             type="button"

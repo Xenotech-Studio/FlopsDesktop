@@ -71,7 +71,7 @@ function isPlainEscapeKeyDown(e) {
   );
 }
 
-function hasVisibleBlockingModal() {
+export function hasVisibleBlockingModal() {
   if (hasVisibleAriaModal()) return true;
   if (typeof document === "undefined") return false;
   try {

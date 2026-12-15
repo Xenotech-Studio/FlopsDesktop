@@ -1,9 +1,17 @@
 import { mountBrowserNavigationKeys } from "./browserNavigationKeys.js";
 import { useEffect, useSyncExternalStore } from "react";
-import { actions, createDispatcher, defaultBindingFor, validateOverrides } from "./core.mjs";
+import {
+  actions,
+  createDispatcher,
+  defaultBindingFor,
+  isMac,
+  shouldFallbackCloseWindowOnModW,
+  validateOverrides,
+} from "./core.mjs";
 import {
   isEscClaimActive,
   hasVisibleAriaModal,
+  hasVisibleBlockingModal,
 } from "../lib/escClaimRegistry.js";
 import { consumeActiveTabPreviewEscape } from "../lib/commandWheelTabPreview.mjs";
 import { mountGlobalTabFocusNavigation } from "../lib/globalTabFocusNav.mjs";
@@ -11,7 +19,8 @@ let overrides = {},
   api,
   ready = false,
   loadError = "",
-  revision = 0;
+  revision = 0,
+  chatTabCloseSurfaceDepth = 0;
 const listeners = new Set();
 const emit = () => {
   revision++;
@@ -56,6 +65,15 @@ export function useShortcutScope(scope, enabled = true) {
     [scope, enabled],
   );
 }
+export function useChatTabCloseSurface(active = true) {
+  useEffect(() => {
+    if (!active) return undefined;
+    chatTabCloseSurfaceDepth += 1;
+    return () => {
+      chatTabCloseSurfaceDepth = Math.max(0, chatTabCloseSurfaceDepth - 1);
+    };
+  }, [active]);
+}
 export function useShortcutHost(coreApi) {
   useEffect(() => {
     api = coreApi;
@@ -95,17 +113,33 @@ export function useShortcutHost(coreApi) {
           e.target?.closest?.(".left-pane-cocoder .cm-editor");
         if (cocoderOwnsCommandD) return;
         if (consumeActiveTabPreviewEscape(e)) return;
-        if (ready && !isEscClaimActive() && !hasVisibleAriaModal())
+        if (ready && !isEscClaimActive() && !hasVisibleBlockingModal())
           dispatcher.dispatch(e);
+      },
+      onBubbleKey = (e) => {
+        if (
+          shouldFallbackCloseWindowOnModW({
+            event: e,
+            mac: isMac(),
+            blocked: isEscClaimActive() || hasVisibleBlockingModal(),
+            chatSurfaceActive: chatTabCloseSurfaceDepth > 0,
+            closeTabBinding: getBinding("chat.tab.close"),
+          })
+        ) {
+          e.preventDefault();
+          coreApi?.windowClose?.();
+        }
       },
       clear = () => dispatcher.clear();
     window.addEventListener("keydown", onKey, true);
+    window.addEventListener("keydown", onBubbleKey);
     window.addEventListener("blur", clear);
     return () => {
       unmountGlobalTabNav();
       unmountBrowserKeys();
       alive = false;
       window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("keydown", onBubbleKey);
       window.removeEventListener("blur", clear);
     };
   }, [coreApi]);
