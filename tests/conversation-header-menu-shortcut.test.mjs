@@ -204,3 +204,93 @@ test("escClaimRegistry dispatches Escape in strict LIFO order (Level 2 -> Level 
     globalThis.document = origDoc;
   }
 });
+
+test("escClaimRegistry non-blocking (blocking: false) claims keep shortcuts unblocked at rest, yield to modals/blocking claims, and consume Esc once without opening sidebar", async () => {
+  const dom = new JSDOM("<!doctype html><div id='host'></div>");
+  const origDoc = globalThis.document;
+  globalThis.document = dom.window.document;
+  forceClearEscClaims();
+  try {
+    const log = [];
+    let allowHandle = true;
+    let releaseTabMode = null;
+    releaseTabMode = acquireEscClaim({
+      blocking: false,
+      shouldHandle: () => allowHandle,
+      onEscape: () => {
+        log.push("TAB_MODE_EXIT");
+        releaseTabMode();
+      },
+    });
+
+    const mkEsc = () => ({
+      key: "Escape",
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.stopped = true; },
+      stopImmediatePropagation() { this.stoppedImmediate = true; },
+    });
+
+    // At rest, blocking: false claim MUST NOT mark isEscClaimActive() true (preserves Cmd+T / Cmd+E / F1 / Cmd+1..9)
+    assert.equal(isEscClaimActive(), false);
+
+    // Higher-priority blocking claim (with or without onEscape) ALWAYS wins over blocking: false
+    let releaseOverlay = null;
+    releaseOverlay = acquireEscClaim({
+      onEscape: () => {
+        log.push("OVERLAY");
+        releaseOverlay();
+      },
+    });
+    assert.equal(isEscClaimActive(), true);
+    const eOverlay = mkEsc();
+    assert.equal(dispatchTopEscClaim(eOverlay), true);
+    assert.deepEqual(log, ["OVERLAY"]);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(isEscClaimActive(), false);
+
+    // Blocking claim WITHOUT onEscape yields without bypassing to blocking: false
+    const releaseSilentOverlay = acquireEscClaim();
+    const eSilent = mkEsc();
+    assert.equal(dispatchTopEscClaim(eSilent), false);
+    assert.deepEqual(log, ["OVERLAY"]);
+    releaseSilentOverlay();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Visible aria-modal yields without hitting blocking: false
+    const modal = dom.window.document.createElement("div");
+    modal.setAttribute("aria-modal", "true");
+    modal.getClientRects = () => [{ width: 200, height: 100 }];
+    dom.window.document.body.appendChild(modal);
+    const eModal = mkEsc();
+    assert.equal(dispatchTopEscClaim(eModal), false);
+    assert.deepEqual(log, ["OVERLAY"]);
+    modal.remove();
+
+    // When shouldHandle returns false (e.g. sidebar already open), yields cleanly
+    allowHandle = false;
+    const eYield = mkEsc();
+    assert.equal(dispatchTopEscClaim(eYield), false);
+    assert.equal(isEscClaimActive(), false);
+    allowHandle = true;
+
+    // Now with no higher layers: Esc consumes Tab focus mode, arms transient 1-macrotask sidebar guard, and clears cleanly
+    const eExit = mkEsc();
+    assert.equal(dispatchTopEscClaim(eExit), true);
+    assert.deepEqual(log, ["OVERLAY", "TAB_MODE_EXIT"]);
+    assert.equal(eExit.defaultPrevented, true);
+    assert.equal(eExit.stoppedImmediate, true);
+    // Same tick: transient guard keeps isEscClaimActive() === true so sidebar Esc gate cannot open!
+    assert.equal(isEscClaimActive(), true);
+
+    // Next macrotask: transient guard clears -> next Esc passes through to open sidebar!
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(isEscClaimActive(), false);
+    const eSidebar = mkEsc();
+    assert.equal(dispatchTopEscClaim(eSidebar), false);
+    assert.equal(eSidebar.defaultPrevented, false);
+  } finally {
+    forceClearEscClaims();
+    globalThis.document = origDoc;
+  }
+});

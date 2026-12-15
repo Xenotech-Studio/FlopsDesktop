@@ -139,6 +139,9 @@ function Harness() {
     return {
       mode: getGlobalTabFocusMode(),
       activeId: active?.id || active?.getAttribute?.('data-test-id') || '',
+      activeTag: active?.tagName || '',
+      activeIsBody: active === document.body || active === document.documentElement || !active,
+      activeHasNavFocusAttr: Boolean(document.querySelector('[data-global-tab-nav-focus="true"]')),
       activeClass: active?.className || '',
       activeLabel: active?.getAttribute?.('aria-label') || active?.textContent?.trim() || '',
       activeInComposer: Boolean(slateEl && (active === slateEl || slateEl.contains(active))),
@@ -469,8 +472,21 @@ function Harness() {
             </div>
           </div>
 
+          <div className={'conv-sidebar' + (sidebarOpen ? ' is-open' : '')} aria-hidden={!sidebarOpen} />
+
           {modalOpen ? (
-            <div role="dialog" aria-modal="true" style={{ position: 'fixed', inset: 80, background: '#fff', padding: 20 }}>
+            <div
+              role="dialog"
+              aria-modal="true"
+              style={{ position: 'fixed', inset: 80, background: '#fff', padding: 20 }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setModalOpen(false);
+                }
+              }}
+            >
               <button id="modal-ok-btn" type="button">确定</button>
             </div>
           ) : null}
@@ -916,6 +932,30 @@ app.whenReady().then(async () => {
     await tapKey("Tab");
     assert.match((await getState()).activeClass, /chat-composer-usage-icon-tooltip/, "Tab after Esc from card advances cleanly to Usage");
     await tapKey("Tab", ["shift"]);
+    // Esc #3 from resumed Tab focus mode on ContextRing MUST ONLY exit Tab focus mode (blurs to body, sidebar STILL closed, composer NOT focused!)
+    assert.match((await getState()).activeClass, /chat-composer-context-ring-tooltip/);
+    assert.equal((await getState()).mode, "active");
+    await tapKey("Escape");
+    await wait(40);
+    st = await getState();
+    assert.equal(st.mode, "idle", "Esc #3 exits Tab focus mode from ContextRing");
+    assert.equal(st.activeIsBody, true, "Esc exiting Tab focus mode blurs control cleanly to body");
+    assert.equal(st.activeInComposer, false, "Esc exiting Tab focus mode must NOT auto-focus composer");
+    assert.equal(st.activeHasNavFocusAttr, false, "Esc exiting Tab focus mode clears focus ring attribute");
+    assert.equal(st.badgeVisible, false, "Esc exiting Tab focus mode hides shortcut badge");
+    assert.equal(st.sidebarOpen, false, "Esc exiting Tab focus mode must NOT open sidebar");
+    // Esc #4 (next Esc after exiting Tab focus mode) opens Esc sidebar!
+    await tapKey("Escape");
+    await wait(40);
+    assert.equal((await getState()).sidebarOpen, true, "Esc after exiting Tab focus mode opens Esc sidebar");
+    // Esc #5 closes Esc sidebar cleanly
+    await tapKey("Escape");
+    await wait(40);
+    assert.equal((await getState()).sidebarOpen, false, "Esc closes Esc sidebar");
+    // Re-enter via Shift+Tab -> last stop (Usage) -> Shift+Tab -> ContextRing -> Shift+Tab -> Device!
+    await tapKey("Tab", ["shift"]);
+    assert.match((await getState()).activeClass, /chat-composer-usage-icon-tooltip/, "Shift+Tab after exiting Tab focus mode re-enters last stop (Usage)");
+    await tapKey("Tab", ["shift"]);
     await tapKey("Tab", ["shift"]);
     assert.equal((await getState()).activeInDeviceTrigger, true, "Shift+Tab past ContextRing moves cleanly to Device");
 
@@ -1056,7 +1096,7 @@ app.whenReady().then(async () => {
     assert.equal(st.recActive, true, "Tab inside focused composer still triggers recommendation");
     assert.equal(st.activeInComposer, true);
 
-    // 1st Esc blurs composer, 2nd Esc opens sidebar cleanly!
+    // 1st Esc blurs composer, 2nd Esc opens sidebar cleanly (when NOT in Tab focus mode)!
     await js(`window.__COMPOSER__.current.clear(); window.__COMPOSER__.current.focus();`);
     await wait(40);
     await tapKey("Escape");
@@ -1067,18 +1107,82 @@ app.whenReady().then(async () => {
     await tapKey("Escape");
     assert.equal((await getState()).sidebarOpen, false);
 
-    // Modal blocks global Tab nav cleanly, and closing modal restores clean Tab routing
-    await js(`window.__COMPOSER__.current.focus()`);
-    await wait(30);
+    // ==================== 6. Esc exits Tab focus mode cleanly -> next Esc opens sidebar ====================
+    // 6a. Tab into Stop #1 (Chat) -> Esc #1 exits Tab focus mode (blurs to body, clears ring/badge, no composer focus, NO sidebar!) -> Esc #2 opens sidebar -> Esc #3 closes sidebar
+    await tapKey("Tab");
+    st = await getState();
+    assert.equal(st.activeId, "top-tab-chat");
+    assert.equal(st.mode, "active");
+    assert.equal(st.activeHasNavFocusAttr, true);
+    assert.equal(st.badgeText, "F1");
     await tapKey("Escape");
+    st = await getState();
+    assert.equal(st.mode, "idle", "Esc in Tab focus mode exits to idle");
+    assert.equal(st.activeIsBody, true, "Esc in Tab focus mode blurs control to body");
+    assert.equal(st.activeInComposer, false, "Esc in Tab focus mode must NOT auto-focus composer");
+    assert.equal(st.activeHasNavFocusAttr, false, "Esc clears focus ring visual state");
+    assert.equal(st.settleTargetId, null, "Esc clears settle cue");
+    assert.equal(st.badgeVisible, false, "Esc hides shortcut badge");
+    assert.equal(st.sidebarOpen, false, "Esc exiting Tab focus mode must NOT open Esc sidebar");
+    await tapKey("Escape");
+    assert.equal((await getState()).sidebarOpen, true, "2nd Esc after exiting Tab focus mode opens Esc sidebar");
+    await tapKey("Escape");
+    assert.equal((await getState()).sidebarOpen, false, "Esc closes Esc sidebar");
+
+    // 6b. Shift+Tab into last stop (Usage) -> Esc #1 exits Tab focus mode cleanly -> Esc #2 opens sidebar
+    await tapKey("Tab", ["shift"]);
+    st = await getState();
+    assert.match(st.activeClass, /chat-composer-usage-icon-tooltip/);
+    assert.equal(st.mode, "active");
+    await tapKey("Escape");
+    st = await getState();
+    assert.equal(st.mode, "idle");
+    assert.equal(st.activeIsBody, true);
+    assert.equal(st.activeInComposer, false);
+    assert.equal(st.sidebarOpen, false, "Esc exiting Shift+Tab focus mode must NOT open sidebar");
+    await tapKey("Escape");
+    assert.equal((await getState()).sidebarOpen, true, "next Esc opens sidebar after Shift+Tab exit");
+    await tapKey("Escape");
+    assert.equal((await getState()).sidebarOpen, false);
+
+    // 6c. Mod+T while actively in Tab focus mode MUST STILL focus composer immediately (non-blocking Esc claim!)
     await tapKey("Tab");
     assert.equal((await getState()).activeId, "top-tab-chat");
+    assert.equal((await getState()).mode, "active");
+    await tapKey("T", [mod]);
+    st = await getState();
+    assert.equal(st.activeInComposer, true, "Mod+T while in Tab focus mode must immediately focus composer");
+    assert.equal(st.mode, "idle", "Mod+T exits Tab focus mode cleanly");
+    assert.equal(st.badgeVisible, false);
+    // And Esc from composer still blurs composer cleanly without opening sidebar!
+    await tapKey("Escape");
+    assert.equal((await getState()).activeInComposer, false);
+    assert.equal((await getState()).sidebarOpen, false);
+
+    // 6d. Mouse click on nav button does NOT enter Tab focus mode -> Esc immediately opens sidebar!
+    await clickAt(chatPos.x, chatPos.y);
+    await js(`document.getElementById('top-tab-chat').focus()`);
+    await wait(30);
+    assert.equal((await getState()).mode, "idle");
+    await tapKey("Escape");
+    assert.equal((await getState()).sidebarOpen, true, "Esc after mouse click (not Tab focus mode) opens sidebar immediately");
+    await tapKey("Escape");
+    assert.equal((await getState()).sidebarOpen, false);
+
+    // 6e. Modal priority over Tab focus mode: visible aria-modal handles Esc FIRST without breaking stack or opening sidebar
+    await tapKey("Tab");
+    assert.equal((await getState()).activeId, "widget-cpu", "Tab from focused top-tab-chat advances cleanly to widget-cpu in active Tab mode");
+    assert.equal((await getState()).mode, "active");
     await js(`window.__SET_SECTIONS__({ modal: true })`);
     await wait(40);
-    await tapKey("Tab");
-    assert.equal((await getState()).mode, "idle", "visible aria-modal must immediately exit global Tab nav");
-    assert.equal((await getState()).badgeVisible, false);
-    await js(`window.__SET_SECTIONS__({ modal: false }); document.getElementById('top-tab-chat').focus();`);
+    await js(`document.getElementById('modal-ok-btn')?.focus()`);
+    await wait(30);
+    await tapKey("Escape");
+    await wait(40);
+    st = await getState();
+    assert.equal(st.sidebarOpen, false, "Esc closing aria-modal must NOT open sidebar");
+    assert.equal(await js(`Boolean(document.querySelector('[aria-modal="true"]'))`), false, "Esc closes aria-modal cleanly");
+    await js(`document.getElementById('top-tab-chat').focus()`);
     await wait(40);
     await tapKey("Tab");
     assert.equal((await getState()).activeId, "widget-cpu", "after modal closes returning focus to top-tab-chat, Tab cleanly advances to Stop #2 without leaking inside top pill");

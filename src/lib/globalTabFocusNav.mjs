@@ -30,6 +30,7 @@
  */
 
 import { isMac as defaultIsMac } from "../shortcuts/core.mjs";
+import { acquireEscClaim as defaultAcquireEscClaim } from "./escClaimRegistry.js";
 
 const COMPOSER_INPUT_SELECTOR =
   '.composer-pill [data-slate-editor="true"], .composer-pill textarea.composer-field, .composer-pill [contenteditable="true"]';
@@ -806,6 +807,7 @@ export function createGlobalTabFocusController({
   getBinding = null,
   subscribeKeymap = null,
   isBlocked = () => false,
+  acquireEscClaim = defaultAcquireEscClaim,
   mac = defaultIsMac(),
 } = {}) {
   let keyboardModality = false;
@@ -815,6 +817,7 @@ export function createGlobalTabFocusController({
   let activeSettleHost = null;
   let activeSettleTimer = null;
   let activeSettleCleanup = null;
+  let releaseNavEscClaim = null;
   let syncScheduled = false;
   let syncRafId = null;
 
@@ -960,13 +963,57 @@ export function createGlobalTabFocusController({
     }
   };
 
+  const releaseTabModeEscClaim = () => {
+    if (releaseNavEscClaim) {
+      const release = releaseNavEscClaim;
+      releaseNavEscClaim = null;
+      release();
+    }
+  };
+
   const clearNavVisualState = () => {
+    releaseTabModeEscClaim();
     clearFocusSettle();
     if (currentNavTarget) {
       currentNavTarget.removeAttribute?.(FOCUS_NAV_ACTIVE_ATTR);
       currentNavTarget = null;
     }
     badgeHost.hide();
+  };
+
+  const exitTabFocusModeByEscape = () => {
+    const targetToBlur = currentNavTarget;
+    const active = doc?.activeElement || null;
+    exit();
+    if (active && (active === targetToBlur || targetToBlur?.contains?.(active))) {
+      try {
+        active.blur?.();
+      } catch {
+        /* ignore */
+      }
+    }
+    scheduleRovingSync();
+  };
+
+  const ensureTabModeEscClaim = () => {
+    if (releaseNavEscClaim || typeof acquireEscClaim !== "function") return;
+    releaseNavEscClaim = acquireEscClaim({
+      blocking: false,
+      shouldHandle: () => {
+        if (!currentNavTarget) return false;
+        if (isBlocked()) return false;
+        if (!hasVisibleChatWorkspace(doc)) return false;
+        if (doc?.querySelector?.(".conv-sidebar.is-open")) return false;
+        const active = doc?.activeElement || null;
+        if (!active) return false;
+        if (active !== currentNavTarget && !currentNavTarget.contains?.(active)) return false;
+        if (shouldYieldToIsolatedContext(active)) return false;
+        return true;
+      },
+      onEscape: () => {
+        exitTabFocusModeByEscape();
+      },
+    });
   };
 
   const refreshShortcutBadge = () => {
@@ -1005,6 +1052,9 @@ export function createGlobalTabFocusController({
       triggerFocusSettle(el);
     }
     refreshShortcutBadge();
+    if (currentNavTarget) {
+      ensureTabModeEscClaim();
+    }
   };
 
   const focusStopElement = (el, stopsSnapshot = null) => {
@@ -1069,15 +1119,14 @@ export function createGlobalTabFocusController({
       e.key === "ArrowUp" ||
       e.key === "ArrowDown" ||
       e.key === "Home" ||
-      e.key === "End" ||
-      e.key === "Escape"
+      e.key === "End"
     ) {
       keyboardModality = true;
     }
 
     if (shouldYieldToIsolatedContext(e.target)) {
       if (e.key === "Escape") {
-        // Esc closing an isolated overlay (like ContextRingHoverCard) may return focus to a stop -> keep keyboardModality true!
+        // Esc closing an isolated overlay (like ContextRingHoverCard) may return focus to a stop -> keep keyboardModality as-is!
         clearNavVisualState();
       } else {
         armedFromEscBlur = false;
@@ -1091,8 +1140,9 @@ export function createGlobalTabFocusController({
     }
 
     if (e.key === "Escape") {
+      // Active Tab focus mode Esc is consumed by escClaimRegistry's LIFO stack (blocking: false).
+      // Only clear armed-from-composer-blur if an unconsumed Esc passes through.
       armedFromEscBlur = false;
-      clearNavVisualState();
       return;
     }
 
@@ -1273,7 +1323,16 @@ export function createGlobalTabFocusController({
     }
   };
 
-  const onFocusOut = () => {
+  const onFocusOut = (e) => {
+    if (currentNavTarget && !e?.relatedTarget) {
+      win?.setTimeout?.(() => {
+        if (!currentNavTarget) return;
+        const active = doc?.activeElement || null;
+        if (!active || (active !== currentNavTarget && !currentNavTarget.contains?.(active))) {
+          clearNavVisualState();
+        }
+      }, 0);
+    }
     // Re-sync roving entries after focus leaves a group so the group's entry resets to index 0
     scheduleRovingSync();
   };
