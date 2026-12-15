@@ -756,6 +756,15 @@ function registerIpcHandlers(opts) {
       { method: "POST", body: "{}" },
     );
   });
+  ipcMain.handle("core:chat:uninjectSendQueueItem", async (_event, payload) => {
+    const cid = String(payload?.conversationId || payload?.conversation_id || "").trim();
+    const iid = String(payload?.itemId || payload?.item_id || "").trim();
+    if (!cid || !iid) throw new Error("conversationId and itemId are required");
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/send_queue/${encodeURIComponent(iid)}/uninject`,
+      { method: "POST", body: "{}" },
+    );
+  });
   ipcMain.handle("core:flowdoc:treeItem", async (_event, payload) => {
     const docId = payload && String(payload.doc_id || payload.docId || "").trim();
     if (!docId) {

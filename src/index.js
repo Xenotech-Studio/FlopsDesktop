@@ -51,6 +51,10 @@ import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { mergePinTabMetadata, refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
 import { mergeCowriterLayoutUpdate } from "./utils/bootWorkspaceLayoutHint.js";
+import {
+  MID_GEN_SEND_MODE_ENTER_QUEUE,
+  normalizeMidGenerationSendMode,
+} from "./flops-chat-ui";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, lsSubscribe, LS_KEYS } from "./lib/localSettings.js";
 import * as composerPerfDebug from "./lib/composerPerfDebug.js";
 import { initComposerRendering } from "./lib/composerRendering.js";
@@ -358,6 +362,8 @@ function App() {
   const [usageCurrencyDisplay, setUsageCurrencyDisplay] = useState(() => normalizeUsageCurrencyMode());
   /** 用户偏好：闭合且 < 3s 的短思考整块不渲染（默认开启，与 web 一致） */
   const [hideShortThinking, setHideShortThinking] = useState(false);
+  /** 用户偏好：生成回复时的中途发送快捷键分工（默认 enter_queue：Enter 待发 / Mod+Enter 立即穿插） */
+  const [midGenerationSendMode, setMidGenerationSendMode] = useState(MID_GEN_SEND_MODE_ENTER_QUEUE);
   /** 本机朗读开关（per-device，仅保存在本机 localSettings，不跨端同步；默认关闭）。 */
   const [ttsAutoplay, setTtsAutoplay] = useState(() => readLocalTtsEnabled());
   /** IANA timezone belongs to the authenticated user, never this Electron process. */
@@ -949,6 +955,9 @@ function App() {
         }
         if (typeof p.hide_short_thinking === "boolean") {
           setHideShortThinking(p.hide_short_thinking);
+        }
+        if (p.mid_generation_send_mode != null) {
+          setMidGenerationSendMode(normalizeMidGenerationSendMode(p.mid_generation_send_mode));
         }
         if (p.usage_currency_display != null) {
           setUsageCurrencyDisplay(normalizeUsageCurrencyMode(p.usage_currency_display));
@@ -2600,6 +2609,18 @@ function App() {
     }
   }
 
+  async function handleMidGenerationSendModeChange(mode) {
+    const next = normalizeMidGenerationSendMode(mode);
+    setMidGenerationSendMode(next);
+    if (coreApi && typeof coreApi.setLayoutPreferences === "function") {
+      try {
+        await coreApi.setLayoutPreferences({ mid_generation_send_mode: next });
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
+
   async function handleUsageCurrencyDisplayChange(mode) {
     const next = normalizeUsageCurrencyMode(mode);
     setUsageCurrencyDisplay(next);
@@ -3255,6 +3276,7 @@ function App() {
               modelCapabilities={modelCapabilities}
               modelContextConfig={modelContextConfig?.session === session ? modelContextConfig.config : null}
               hideShortThinking={hideShortThinking}
+              midGenerationSendMode={midGenerationSendMode}
               ttsAutoplay={ttsAutoplay}
               onToggleTtsAutoplay={handleToggleTtsAutoplay}
               onOpenAgentMemorySettings={handleOpenAgentMemorySettings}
@@ -3369,6 +3391,8 @@ function App() {
               onShowTokenUsageInChatChange={handleShowTokenUsageInChatChange}
               hideShortThinking={hideShortThinking}
               onHideShortThinkingChange={handleHideShortThinkingChange}
+              midGenerationSendMode={midGenerationSendMode}
+              onMidGenerationSendModeChange={handleMidGenerationSendModeChange}
               ttsAutoplay={ttsAutoplay}
               onTtsAutoplayChange={handleSetTtsAutoplay}
               usageCurrencyDisplay={usageCurrencyDisplay}

@@ -3160,6 +3160,38 @@ class RuntimeService:
             item_id=iid,
         )
 
+    def uninject_send_queue_item(self, conversation_id: str, item_id: str) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        cid = str(conversation_id or "").strip()
+        iid = str(item_id or "").strip()
+        if not cid or not iid:
+            raise RuntimeErrorResponse(400, "conversation_id and item_id are required")
+        try:
+            result = self.client_remote.uninject_send_queue_item(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=cid,
+                item_id=iid,
+            )
+            status_code = 200
+        except RuntimeErrorResponse as exc:
+            if exc.status_code == 409 and isinstance(exc.detail_obj, dict):
+                result = dict(exc.detail_obj)
+                status_code = 409
+            else:
+                raise
+        result = dict(result)
+        result["status"] = status_code
+        if isinstance(result.get("item"), dict):
+            try:
+                kconv = self._resolve_kconv_for_conv(session, cid)
+                from ...client.srp_client import decrypt_message_local
+                result["item"] = decrypt_message_local(result["item"], kconv)
+            except Exception:
+                pass
+        return result
+
     def patch_cowriter_layout(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         cid = str(payload.get("conversation_id") or "").strip()

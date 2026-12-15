@@ -90,6 +90,7 @@ export default function ChatTab({
   modelCapabilities,
   modelContextConfig,
   hideShortThinking,
+  midGenerationSendMode,
   ttsAutoplay = false,
   onToggleTtsAutoplay,
   onOpenAgentMemorySettings,
@@ -937,6 +938,7 @@ export default function ChatTab({
       modelCapabilities,
       modelContextConfig,
       hideShortThinking,
+      midGenerationSendMode,
       ttsAutoplay,
       composerFocusTickle,
       onOpenDeviceSettings,
@@ -965,6 +967,7 @@ export default function ChatTab({
       modelCapabilities,
       modelContextConfig,
       hideShortThinking,
+      midGenerationSendMode,
       ttsAutoplay,
       composerFocusTickle,
       onOpenDeviceSettings,
@@ -1506,6 +1509,7 @@ export default function ChatTab({
               modelCapabilities={modelCapabilities}
               modelContextConfig={modelContextConfig}
               hideShortThinking={hideShortThinking}
+              midGenerationSendMode={midGenerationSendMode}
               ttsAutoplay={ttsAutoplay}
               onOpenDeviceSettings={onOpenDeviceSettings}
               onOpenExecutorSettings={onOpenExecutorSettings}
@@ -1588,6 +1592,7 @@ export default function ChatTab({
                 modelCapabilities={modelCapabilities}
                 modelContextConfig={modelContextConfig}
                 hideShortThinking={hideShortThinking}
+                midGenerationSendMode={midGenerationSendMode}
                 ttsAutoplay={ttsAutoplay}
                 onOpenDeviceSettings={onOpenDeviceSettings}
                 onOpenExecutorSettings={onOpenExecutorSettings}

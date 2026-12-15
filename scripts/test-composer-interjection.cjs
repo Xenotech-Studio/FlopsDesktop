@@ -56,50 +56,75 @@ if (!process.versions.electron) {
       await until(`probe.snapshot.text === ${JSON.stringify(text)}`);
     };
 
-    await setText('windows');
-    assert.equal(await dispatch({ altKey: true }), true);
+    // Default mode (enter_queue): Windows Ctrl+Enter & Alt+Enter interject, plain Enter queues
+    await setText('windows ctrl');
+    assert.equal(await dispatch({ ctrlKey: true }), true);
     assert.deepEqual(await js('[probe.interjections, probe.sends]'), [1, 0]);
-    assert.equal(await dispatch({ altKey: true, repeat: true }), true);
+    assert.equal(await dispatch({ ctrlKey: true, repeat: true }), true);
     assert.deepEqual(await js('[probe.interjections, probe.sends]'), [1, 0]);
 
-    await setText('/');
-    await until('!!document.querySelector(".slash-skill-menu")');
+    await setText('windows alt compat');
     assert.equal(await dispatch({ altKey: true }), true);
     assert.deepEqual(await js('[probe.interjections, probe.sends]'), [2, 0]);
 
-    await setText('legacy control');
-    await dispatch({ ctrlKey: true });
-    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [2, 1]);
+    await setText('/');
+    await until('!!document.querySelector(".slash-skill-menu")');
+    assert.equal(await dispatch({ ctrlKey: true }), true);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [3, 0]);
 
     await setText('plain enter');
+    await until('!document.querySelector(".slash-skill-menu")');
     await dispatch({});
-    assert.equal(await js('probe.sends'), 2);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [3, 1]);
+
     await setText('line one');
     await dispatch({ shiftKey: true });
     await until('probe.snapshot.text.includes("\\n")');
-    assert.equal(await js('probe.interjections'), 2);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [3, 1]);
 
+    // IME composition must never interject or queue
     await setText('ime');
     await js(`document.querySelector('.composer-field--slate [contenteditable="true"]')
       .dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }))`);
-    await dispatch({ altKey: true });
+    await dispatch({ ctrlKey: true });
+    await dispatch({});
     await js(`document.querySelector('.composer-field--slate [contenteditable="true"]')
       .dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '字' }))`);
-    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [2, 2]);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [3, 1]);
 
+    // macOS default enter_queue: Cmd+Enter interjects, Enter queues
     await js(`probe.setPlatform('darwin')`);
     await delay(50);
-    await setText('mac');
+    await setText('mac default');
     assert.equal(await dispatch({ metaKey: true }), true);
-    assert.equal(await js('probe.interjections'), 3);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [4, 1]);
+    assert.equal(await dispatch({}), true);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [4, 2]);
 
+    // macOS enter_interject mode: Enter interjects, Cmd+Enter queues
+    await js(`probe.setMode('enter_interject')`);
+    await delay(50);
+    await setText('mac swapped');
+    assert.equal(await dispatch({}), true);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [5, 2]);
+    assert.equal(await dispatch({ metaKey: true }), true);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [5, 3]);
+
+    // Windows enter_interject mode: Enter interjects, Ctrl+Enter queues
     await js(`probe.setPlatform('win32')`);
     await delay(50);
-    await setText('claimed');
-    await dispatch({ altKey: true }, `el.addEventListener('keydown', e => e.preventDefault(), { capture: true, once: true });`);
-    assert.equal(await js('probe.interjections'), 3);
+    await setText('win swapped');
+    assert.equal(await dispatch({}), true);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [6, 3]);
+    assert.equal(await dispatch({ ctrlKey: true }), true);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [6, 4]);
 
-    console.log('PASS composer interjection DOM: Windows Alt once/repeat/slash menu, old Ctrl no interject, Enter/Shift+Enter, IME, macOS Command, shortcut conflict');
+    // Claimed shortcut via defaultPrevented is respected
+    await setText('claimed');
+    await dispatch({ ctrlKey: true }, `el.addEventListener('keydown', e => e.preventDefault(), { capture: true, once: true });`);
+    assert.deepEqual(await js('[probe.interjections, probe.sends]'), [6, 4]);
+
+    console.log('PASS composer interjection DOM: both shortcut modes, Win Ctrl/Alt, macOS Cmd, Enter/Shift+Enter, IME, slash menu, shortcut conflict');
     win.destroy();
     app.quit();
   }).catch(error => {

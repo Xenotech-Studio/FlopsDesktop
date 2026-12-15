@@ -363,6 +363,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getSendQueue: (conversationId) => ipcRenderer.invoke("core:chat:getSendQueue", conversationId),
   deleteSendQueueItem: (payload) => ipcRenderer.invoke("core:chat:deleteSendQueueItem", payload),
   injectSendQueueItem: (payload) => ipcRenderer.invoke("core:chat:injectSendQueueItem", payload),
+  uninjectSendQueueItem: (payload) => ipcRenderer.invoke("core:chat:uninjectSendQueueItem", payload),
   /** FlowDoc 工具卡片：经 Core 向远端 Flops 查询文档显示名 */
   flowdocTreeItem: (payload) => ipcRenderer.invoke("core:flowdoc:treeItem", payload),
   startConversation: (payload) => ipcRenderer.invoke("core:chat:startConversation", payload),

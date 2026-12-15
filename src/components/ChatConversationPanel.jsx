@@ -232,7 +232,11 @@ import { mountWorkspaceTabBadges } from "../utils/workspaceTabBadges.js";
 import { hasVisibleAriaModal } from "../lib/escClaimRegistry.js";
 import { isMac } from "../../main/shortcuts.mjs";
 import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseMacModeStepKey, parseMacWorkspaceFoldKey, parseNavDigit } from "../utils/navModifiers.js";
-import { composerInterjectionKeyAction } from "../utils/composerInterjectionShortcut.mjs";
+import {
+  MID_GEN_SEND_MODE_ENTER_QUEUE,
+  MID_GEN_SEND_MODE_ENTER_INTERJECT,
+  resolveMidGenerationEnterAction,
+} from "../utils/composerInterjectionShortcut.mjs";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
@@ -739,6 +743,8 @@ function ChatConversationPanel({
   modelCapabilities = {},
   /** 用户偏好：闭合且 < 3s 的思考块不渲染（与 web 一致） */
   hideShortThinking = false,
+  /** 用户偏好：回复生成中的中途发送快捷键分工 */
+  midGenerationSendMode = MID_GEN_SEND_MODE_ENTER_QUEUE,
   /** 语音播放开关：开=连 /api/ws/audio 订阅后端合成语音，关=不连。见 utils/voiceSynthesis.js */
   ttsAutoplay = false,
   onOpenDeviceSettings,
@@ -1035,6 +1041,13 @@ function ChatConversationPanel({
   }, [messages, panelId]);
 
   const [liveInjections, setLiveInjections] = useState([]);
+  const liveInjectionsRef = useRef([]);
+  liveInjectionsRef.current = liveInjections;
+  const [recallingInjectionIds, setRecallingInjectionIds] = useState(() => new Set());
+  const recallingInjectionIdsRef = useRef(new Set());
+  const injectingIdsRef = useRef(new Set());
+  const loadingStateRef = useRef(false);
+  loadingStateRef.current = Boolean(loading);
   /** 待发条「复制」反馈：暂存刚复制的条目 id，短暂显示 ✓ 后自动清（每条独立反馈）。 */
   const [copiedQueueId, setCopiedQueueId] = useState("");
   const copiedQueueTimerRef = useRef(null);
@@ -8236,7 +8249,10 @@ function ChatConversationPanel({
         return;
       }
       const hasQueueableImages = getReadyAttachmentsForSend(filesSnapshot).length > 0;
-      if (textPart || hasRefs || hasQueueableImages) void enqueueMessage();
+      if (textPart || hasRefs || hasQueueableImages) {
+        if (midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT) void enqueueAndInject();
+        else void enqueueMessage();
+      }
       return;
     }
 
@@ -8955,23 +8971,52 @@ function ChatConversationPanel({
         const data = await coreApi.getSendQueue(id);
         if (String(panelId || "").trim() !== id) return;
         const items = Array.isArray(data?.items) ? data.items : [];
+        const normalizedItems = items.filter(isPendingInput).map((m) => ({
+          id: m?.id,
+          client_msg_id: m?.client_msg_id || m?.id,
+          arrival: m?.arrival || "trigger",
+          local_pending: Boolean(m?.local_pending),
+          state: m?.state,
+          thinking_strength: m?.thinking_strength,
+          direct_input: m?.direct_input || m?.metadata?.supersede_suspension,
+          metadata: m?.metadata,
+          // content 原样留着：穿插乐观钉 / 兜底续发 / 收回待发要按原样（含图片/附件）保留，不能只剩文本
+          content: normalizeQueueContent(m?.content),
+          text: m?.state === "waiting_key" ? "等待密钥，解锁后继续投递" : extractQueueText(m?.content),
+          waiting_key: m?.state === "waiting_key",
+          refs: extractQueueRefs(m?.metadata),
+          attachments: extractQueueAttachments(m?.content),
+        }));
+        const remoteInjections = loadingStateRef.current
+          ? normalizedItems.filter((it) => it.arrival === "injection" && !it.direct_input && !it.local_pending)
+          : [];
+        const remoteQueued = loadingStateRef.current
+          ? normalizedItems.filter((it) => it.arrival !== "injection" || it.direct_input || it.local_pending)
+          : normalizedItems;
         setSendQueue(current => reconcilePendingPresentation(
-          items.filter(isPendingInput).map((m) => ({
-            id: m?.id,
-            local_pending: Boolean(m?.local_pending),
-            state: m?.state,
-            thinking_strength: m?.thinking_strength,
-            direct_input: m?.direct_input || m?.metadata?.supersede_suspension,
-            metadata: m?.metadata,
-            // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
-            content: normalizeQueueContent(m?.content),
-            text: m?.state === "waiting_key" ? "等待密钥，解锁后继续投递" : extractQueueText(m?.content),
-            waiting_key: m?.state === "waiting_key",
-            refs: extractQueueRefs(m?.metadata),
-            attachments: extractQueueAttachments(m?.content),
-          })),
+          remoteQueued,
           current,
         ));
+        if (loadingStateRef.current) {
+          setLiveInjections((current) => {
+            const incomingIds = new Set(remoteInjections.map((it) => it.id));
+            const preserved = current.filter((it) => it.pending && !incomingIds.has(it.id));
+            return [
+              ...remoteInjections.map((it) => ({
+                id: it.id,
+                client_msg_id: it.client_msg_id || it.id,
+                content: it.content,
+                text: it.text,
+                metadata: it.metadata,
+                refs: it.refs,
+                attachments: it.attachments,
+                waiting_key: it.waiting_key,
+                pending: false,
+              })),
+              ...preserved,
+            ];
+          });
+        }
       } catch {
         /* ignore */
       }
@@ -9091,6 +9136,8 @@ function ChatConversationPanel({
       if (!composerAccessRef.current.act) return;
       const id = String(panelId || "").trim();
       if (!id || !itemId || String(itemId).startsWith("tmp-") || !coreApi?.injectSendQueueItem) return;
+      if (injectingIdsRef.current.has(itemId)) return;
+      injectingIdsRef.current.add(itemId);
       // 同步从 ref 取内容（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到内容）
       const found = sendQueueRef.current.find((it) => it.id === itemId);
       const injContent = normalizeQueueContent(found?.content ?? found?.text ?? "");
@@ -9101,15 +9148,107 @@ function ChatConversationPanel({
       // 钉子带上完整 content（含图片段）：块渲染器自己抽 text 显示，text 字段留给去重比对
       const metadata = found?.metadata ?? { flops_refs: found?.refs };
       if (injText || metadata.flops_refs?.length || extractInjectionAttachments(injContent, metadata).length) {
-        setLiveInjections((p) => [...p, { id: itemId, content: injContent, text: injText, metadata }]);
+        setLiveInjections((p) => [
+          ...p.filter((it) => it.id !== itemId),
+          {
+            id: itemId,
+            client_msg_id: itemId,
+            content: injContent,
+            text: injText,
+            metadata,
+            refs: found?.refs,
+            attachments: found?.attachments,
+            pending: true,
+          },
+        ]);
       }
       try {
         await coreApi.injectSendQueueItem({ conversationId: id, itemId });
-      } catch {
-        /* ignore */
+        setLiveInjections((p) => p.map((it) => (it.id === itemId ? { ...it, pending: false } : it)));
+      } catch (err) {
+        setLiveInjections((p) => p.filter((it) => it.id !== itemId));
+        await fetchSendQueue(id);
+        onError?.(err?.message || "立刻穿插失败，已刷新队列状态");
+      } finally {
+        injectingIdsRef.current.delete(itemId);
       }
     },
-    [coreApi, panelId],
+    [coreApi, panelId, fetchSendQueue, onError],
+  );
+  /** 「收回待发」：仅在服务端真实原子确认消息尚未被 agent 消化时，才移回待发队列（前端绝不凭显示状态判定）。 */
+  const recallInjection = useCallback(
+    async (itemId) => {
+      if (!composerAccessRef.current.act) return;
+      const id = String(panelId || "").trim();
+      if (!id || !itemId || String(itemId).startsWith("tmp-") || !coreApi?.uninjectSendQueueItem) return;
+      if (recallingInjectionIdsRef.current.has(itemId)) return;
+      recallingInjectionIdsRef.current.add(itemId);
+      setRecallingInjectionIds(new Set(recallingInjectionIdsRef.current));
+      const found = liveInjectionsRef.current.find((it) => it.id === itemId || it.client_msg_id === itemId);
+      try {
+        const res = await coreApi.uninjectSendQueueItem({ conversationId: id, itemId });
+        if (String(panelIdRef.current || "").trim() !== id) return;
+        if (res?.ok && res?.protocol === 2 && (res.recalled === true || res.already_pending === true)) {
+          setLiveInjections((p) => p.filter((it) => it.id !== itemId && it.client_msg_id !== itemId));
+          const serverItem = res.item && typeof res.item === "object" ? res.item : null;
+          if (serverItem) {
+            const decContent = normalizeQueueContent(serverItem.content ?? found?.content ?? found?.text ?? "");
+            const restored = {
+              id: serverItem.id || itemId,
+              client_msg_id: serverItem.client_msg_id || itemId,
+              arrival: "trigger",
+              state: serverItem.state || "pending",
+              content: decContent,
+              text: serverItem.state === "waiting_key" ? "等待密钥，解锁后继续投递" : extractQueueText(decContent),
+              waiting_key: serverItem.state === "waiting_key",
+              metadata: serverItem.metadata || found?.metadata,
+              refs: extractQueueRefs(serverItem.metadata || found?.metadata),
+              attachments: extractQueueAttachments(decContent),
+            };
+            setSendQueue((q) => [...q.filter((it) => it.id !== restored.id), restored]);
+          } else if (found) {
+            setSendQueue((q) => [
+              ...q.filter((it) => it.id !== itemId),
+              {
+                id: itemId,
+                arrival: "trigger",
+                content: found.content ?? found.text,
+                text: found.text,
+                metadata: found.metadata,
+                refs: found.refs || extractQueueRefs(found.metadata),
+                attachments: found.attachments || extractQueueAttachments(found.content),
+              },
+            ]);
+          }
+          await fetchSendQueue(id);
+          return;
+        }
+        if (res?.status === 409 || res?.reason === "already_consumed") {
+          const recState = String(res?.receipt?.state || "");
+          if (recState === "delivered" || recState === "completed" || res?.reason === "already_consumed") {
+            setLiveInjections((p) =>
+              p.map((it) => (it.id === itemId || it.client_msg_id === itemId ? { ...it, consumed: true } : it)),
+            );
+          } else {
+            setLiveInjections((p) => p.filter((it) => it.id !== itemId && it.client_msg_id !== itemId));
+          }
+          onError?.(res?.detail || "消息已被助手接收，无法收回待发");
+          await fetchSendQueue(id);
+          return;
+        }
+        onError?.(res?.detail || "收回待发失败，请刷新后重试");
+        await fetchSendQueue(id);
+      } catch (err) {
+        if (String(panelIdRef.current || "").trim() === id) {
+          onError?.(err?.message || "收回待发未确认，请稍后重试");
+          await fetchSendQueue(id);
+        }
+      } finally {
+        recallingInjectionIdsRef.current.delete(itemId);
+        setRecallingInjectionIds(new Set(recallingInjectionIdsRef.current));
+      }
+    },
+    [coreApi, panelId, fetchSendQueue, onError],
   );
   /** 复制某条待发消息（正文 + 引用 + 附件）到剪贴板，短暂显示 ✓ 反馈。 */
   const copyQueueItem = useCallback(async (item) => {
@@ -9162,17 +9301,43 @@ function ChatConversationPanel({
     const refsSnapshot = editorRefKeys
       .map((k) => refDataByKeyRef.current.get(k))
       .filter((r) => r && typeof r === "object");
-    const queueableRaw = getQueueableImageAttachments(pendingAttachments);
+    const queueableRaw = pendingAttachments.filter((a) => a.status === "ready" && a.cosUrl);
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
     if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
+    if (pendingAttachments.some((a) => a.status === "uploading")) {
+      window.alert("附件仍在上传，请稍候再发送");
+      return;
+    }
+    if (pendingAttachments.some((a) => a.status === "error")) {
+      window.alert("有附件上传失败，请移除后再发送");
+      return;
+    }
     const outbound = buildChatOutboundMessage(editorText, queueableImages);
     const queuedText = extractQueueText(outbound);
     const queuedAttachments = extractQueueAttachments(outbound);
-    const tempId = `tmp-${Date.now()}`;
+    const optimisticMeta = {
+      flops_refs: refsSnapshot,
+      flops_attachments: queueableImages
+        .filter((a) => a && a.url)
+        .map((a) => ({ url: a.url, filename: a.filename || a.name, mime_type: a.mime_type || a.mimeType })),
+    };
+    const tempId = crypto.randomUUID();
     // 穿插会触发 AI 新回复：无条件贴底跟随（同 send_queue_trigger 续发的贴底修复）
     forceSnapOnceRef.current = true;
-    if (queuedText || refsSnapshot.length > 0) {
-      setLiveInjections((p) => [...p, { id: tempId, content: outbound, text: queuedText, metadata: { flops_refs: refsSnapshot } }]);
+    if (queuedText || refsSnapshot.length > 0 || extractInjectionAttachments(outbound, optimisticMeta).length > 0) {
+      setLiveInjections((p) => [
+        ...p,
+        {
+          id: tempId,
+          client_msg_id: tempId,
+          content: outbound,
+          text: queuedText,
+          metadata: optimisticMeta,
+          refs: refsSnapshot,
+          attachments: queuedAttachments,
+          pending: true,
+        },
+      ]);
     }
     composerRef.current?.clear?.();
     refDataByKeyRef.current = new Map();
@@ -9180,34 +9345,50 @@ function ChatConversationPanel({
     try {
       const data = await coreApi.enqueueSendQueue({
         conversation_id: id,
+        client_msg_id: tempId,
         message: outbound,
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
       });
-      const newId = data?.id;
-      if (!newId) throw new Error("enqueue returned no id");
+      const newId = data?.id || tempId;
       setLiveInjections((p) => p.map((it) => (it.id === tempId ? { ...it, id: newId, client_msg_id: newId } : it)));
       try {
         await coreApi.injectSendQueueItem({ conversationId: id, itemId: newId });
+        setLiveInjections((p) => p.map((it) => (it.id === tempId || it.id === newId ? { ...it, id: newId, client_msg_id: newId, pending: false } : it)));
       } catch {
         // 穿插失败（如 run 恰好结束 → 409）：条目仍安全留在待发队列 → 撤乐观钉、落回待发队列 UI，
         // 交由续发/兜底发出，不丢消息。
         setLiveInjections((p) => p.filter((it) => it.id !== tempId && it.id !== newId));
         setSendQueue((q) => [
-          ...q,
+          ...q.filter((it) => it.id !== newId),
           {
             id: newId,
             content: outbound,
             text: queuedText,
+            metadata: optimisticMeta,
             refs: refsSnapshot,
             attachments: queuedAttachments,
           },
         ]);
+        await fetchSendQueue(id);
       }
     } catch (e) {
       setLiveInjections((p) => p.filter((it) => it.id !== tempId));
+      setSendQueue((q) => [
+        ...q.filter((it) => it.id !== tempId),
+        {
+          id: tempId,
+          content: outbound,
+          text: queuedText,
+          metadata: optimisticMeta,
+          refs: refsSnapshot,
+          attachments: queuedAttachments,
+          pending: false,
+          local_pending: true,
+        },
+      ]);
       onError?.(e?.message || String(e));
     }
-  }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds]);
+  }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds, fetchSendQueue]);
   /** composer 键盘处理：区分 streaming 期间的 Enter（入队等续发）与平台穿插键。
    *  仅拦截 Windows Alt+Enter / macOS Command+Enter（Linux 保持原 Mod+Enter）；其余按键交回 composer。 */
   const handleComposerKeyDown = useCallback(
@@ -9253,13 +9434,15 @@ function ChatConversationPanel({
         }
       }
       if (loading && String(panelId || "").trim()) {
-        const action = composerInterjectionKeyAction(e);
-        if (!action) return;
-        e.preventDefault(); // composer 见 defaultPrevented 即跳过普通 Enter → onSend 入队路径
-        if (action === "trigger") void enqueueAndInject();
+        const resolved = resolveMidGenerationEnterAction(e, { mode: midGenerationSendMode });
+        if (!resolved) return;
+        e.preventDefault(); // composer 见 defaultPrevented 即跳过普通 Enter → onSend 路径
+        if (resolved.action === "consume") return;
+        if (resolved.action === "interject") void enqueueAndInject();
+        else void enqueueMessage();
       }
     },
-    [loading, panelId, enqueueAndInject, ordinaryOptions, selectedOption, applyReplyRecommendation],
+    [loading, panelId, midGenerationSendMode, enqueueAndInject, enqueueMessage, ordinaryOptions, selectedOption, applyReplyRecommendation],
   );
   // Clients only notify the server consumer; queue ownership never moves to a UI.
   const claimSendQueueHead = useCallback(
@@ -11066,6 +11249,9 @@ function ChatConversationPanel({
               activeRunContinuesTurn={activeRunContinuesTurn}
               currentAssistantBlocks={currentAssistantBlocks}
               liveInjections={liveInjections}
+              onRecallInjection={recallInjection}
+              recallingInjectionIds={recallingInjectionIds}
+              composerCanAct={composerCanAct}
               onEditComposerBridgeReady={onEditComposerBridgeReady}
               onEditComposerBridgeClear={onEditComposerBridgeClear}
               onShowMessageDetails={handleShowMessageDetails}

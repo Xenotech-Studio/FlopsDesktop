@@ -623,6 +623,19 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def uninject_send_queue_item(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str, item_id: str
+    ) -> Dict[str, Any]:
+        """收回待发：仅在服务端原子确认尚未被 agent 消费时，将穿插条目退回待发队列。"""
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/send_queue/{item_id}/uninject",
+            token=access_token,
+            payload={},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def patch_cowriter_layout(
         self,
         *,

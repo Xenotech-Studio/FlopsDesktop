@@ -388,6 +388,17 @@ def build_handler(
                     merged["conversation_id"] = conv_id
                     _json_response(self, 200, service.enqueue_send_queue(merged))
                     return
+                if path.startswith("/core/chat/conversations/") and path.endswith("/uninject"):
+                    # /core/chat/conversations/{id}/send_queue/{item_id}/uninject
+                    inner = path[len("/core/chat/conversations/") : -len("/uninject")]
+                    parts = [p for p in inner.split("/") if p]
+                    if len(parts) >= 3 and parts[-2] == "send_queue":
+                        conv_id = parts[0]
+                        item_id = parts[-1]
+                        _json_response(self, 200, service.uninject_send_queue_item(conv_id, item_id))
+                        return
+                    _json_response(self, 400, {"ok": False, "error": "invalid uninject path"})
+                    return
                 if path.startswith("/core/chat/conversations/") and path.endswith("/inject"):
                     # /core/chat/conversations/{id}/send_queue/{item_id}/inject
                     inner = path[len("/core/chat/conversations/") : -len("/inject")]
