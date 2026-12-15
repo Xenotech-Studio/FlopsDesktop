@@ -12,9 +12,12 @@ import {
   installFocusComposerKeyRelay,
 } from "../main/pageNavigationRelay.js";
 import {
+  COMPOSER_FOCUS_CUE_CLASS,
+  clearComposerPillFocusCue,
   createActiveComposerFocusRegistry,
   hasBlockingComposerFocusOverlay,
   isVisibleFocusableHost,
+  triggerComposerPillFocusCue,
 } from "../src/lib/focusActiveComposer.mjs";
 import { parseMacWorkspaceFoldKey } from "../src/utils/navModifiers.js";
 
@@ -228,4 +231,113 @@ test("parseMacWorkspaceFoldKey maps physical Equal to restore (expand) and Minus
   assert.equal(parseMacWorkspaceFoldKey({ ...base, code: "Minus", key: "-" }, { isMac: true }), "minimize");
   assert.equal(parseMacWorkspaceFoldKey({ ...base, code: "Equal", key: "+" }, { isMac: false }), null);
   assert.equal(parseMacWorkspaceFoldKey({ ...base, code: "Minus", key: "_" }, { isMac: false }), null);
+});
+
+test("triggerComposerPillFocusCue supports rapid repeat triggers, animationend cleanup, reduced-motion timeout, and clear", () => {
+  const listeners = new Map();
+  const classes = new Set();
+  const pill = {
+    matches: (sel) => sel === ".composer-pill",
+    offsetWidth: 400,
+    dataset: {},
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      has: (c) => classes.has(c),
+    },
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+  const container = {
+    matches: () => false,
+    querySelector: (sel) => (sel === ".composer-pill" ? pill : null),
+  };
+
+  let nextId = 1;
+  const timers = new Map();
+  const setTimeoutFn = (fn, ms) => {
+    const id = nextId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const clearTimeoutFn = (id) => timers.delete(id);
+
+  // Trigger 1 (normal motion)
+  assert.equal(triggerComposerPillFocusCue(container, { win: { matchMedia: () => ({ matches: false }) }, setTimeoutFn, clearTimeoutFn }), true);
+  assert.equal(classes.has(COMPOSER_FOCUS_CUE_CLASS), true);
+  assert.equal(pill.dataset.focusCueSeq, "1");
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].ms, 720);
+
+  // Child / unrelated animationend must NOT clear cue early
+  for (const fn of [...(listeners.get("animationend") || [])]) {
+    fn({ target: {}, animationName: "composerShortcutFocusHaloLight" });
+    fn({ target: pill, animationName: "unrelatedAnim" });
+  }
+  assert.equal(classes.has(COMPOSER_FOCUS_CUE_CLASS), true);
+
+  // Rapid repeat trigger cancels prior timer and increments seq
+  assert.equal(triggerComposerPillFocusCue(container, { win: { matchMedia: () => ({ matches: false }) }, setTimeoutFn, clearTimeoutFn }), true);
+  assert.equal(classes.has(COMPOSER_FOCUS_CUE_CLASS), true);
+  assert.equal(pill.dataset.focusCueSeq, "2");
+  assert.equal(timers.size, 1);
+
+  // Matching animationend cleans up class and timer
+  for (const fn of [...(listeners.get("animationend") || [])]) {
+    fn({ target: pill, animationName: "composerShortcutFocusHaloLight" });
+  }
+  assert.equal(classes.has(COMPOSER_FOCUS_CUE_CLASS), false);
+  assert.equal(timers.size, 0);
+
+  // Reduced motion uses shorter fallback timer and clearComposerPillFocusCue cancels cleanly
+  assert.equal(triggerComposerPillFocusCue(container, { win: { matchMedia: () => ({ matches: true }) }, setTimeoutFn, clearTimeoutFn }), true);
+  assert.equal([...timers.values()][0].ms, 420);
+  assert.equal(clearComposerPillFocusCue(container), true);
+  assert.equal(classes.has(COMPOSER_FOCUS_CUE_CLASS), false);
+  assert.equal(timers.size, 0);
+});
+
+test("focusActive fires triggerFocusCue once per shortcut activation and never when blocked or on follow-up refocus", () => {
+  const reg = createActiveComposerFocusRegistry();
+  let focusCount = 0;
+  let cueCount = 0;
+  const winListeners = new Map();
+  const fakeWin = {
+    addEventListener: (type, fn) => winListeners.set(type, fn),
+    removeEventListener: (type) => winListeners.delete(type),
+  };
+  const timers = [];
+  const unreg = reg.register({
+    getContainer: () => ({ isConnected: true, closest: () => null, getClientRects: () => [{ width: 100, height: 40 }] }),
+    canFocus: () => true,
+    focus: () => { focusCount += 1; },
+    triggerFocusCue: () => { cueCount += 1; },
+  });
+
+  // Blocked -> neither focus nor cue
+  assert.equal(reg.focusActive({ isBlocked: () => true, win: fakeWin }), false);
+  assert.equal(focusCount, 0);
+  assert.equal(cueCount, 0);
+
+  // Allowed -> focus + single cue; window focus follow-up refocuses WITHOUT double-triggering cue
+  assert.equal(
+    reg.focusActive({
+      isBlocked: () => false,
+      win: fakeWin,
+      setTimeoutFn: (fn) => { timers.push(fn); return timers.length; },
+      clearTimeoutFn: () => {},
+    }),
+    true,
+  );
+  assert.equal(focusCount, 1);
+  assert.equal(cueCount, 1);
+  winListeners.get("focus")?.();
+  assert.equal(focusCount, 2);
+  assert.equal(cueCount, 1);
+  unreg();
 });

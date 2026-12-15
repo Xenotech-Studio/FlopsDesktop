@@ -7,6 +7,7 @@ import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
 import { useComposerStackedForSlate } from "../utils/useComposerStackedForSlate.js";
 import MiniSlateComposer from "./MiniSlateComposer.jsx";
 import SlideToLock, { STL_THUMB_SIZE, STL_TRACK_PAD, STL_LOCK_RATIO } from "./SlideToLock.jsx";
+import "./composer-focus-cue.css";
 import {
   enumerateMicDevices,
   getPreferredMicDeviceId,

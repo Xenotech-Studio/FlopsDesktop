@@ -28,7 +28,11 @@ import {
   readManualCompactionCapability,
 } from "../utils/manualCompactionCapability.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
-import { activeComposerFocusRegistry } from "../lib/focusActiveComposer.mjs";
+import {
+  activeComposerFocusRegistry,
+  clearComposerPillFocusCue,
+  triggerComposerPillFocusCue,
+} from "../lib/focusActiveComposer.mjs";
 import {
   UsageHoverTooltip,
   resolveContextCompressDividerPlacement,
@@ -10154,11 +10158,17 @@ function ChatConversationPanel({
     : Boolean(composerCanEdit && !conversationDeleted);
   useEffect(() => {
     if (!isActive) return undefined;
-    return activeComposerFocusRegistry.register({
-      getContainer: () => (showWelcomeChrome ? emptyStageRef.current : composerWrapRef.current),
+    const getContainer = () => (showWelcomeChrome ? emptyStageRef.current : composerWrapRef.current);
+    const unregister = activeComposerFocusRegistry.register({
+      getContainer,
       canFocus: () => Boolean(isActiveRef.current && composerEditableForShortcutRef.current && composerRef.current),
       focus: () => composerRef.current?.focus?.(),
+      triggerFocusCue: () => triggerComposerPillFocusCue(getContainer()),
     });
+    return () => {
+      clearComposerPillFocusCue(getContainer());
+      unregister();
+    };
   }, [isActive, showWelcomeChrome]);
 
   // Start the local read after access is established, even if history is still loading.
