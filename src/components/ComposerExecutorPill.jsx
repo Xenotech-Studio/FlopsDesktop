@@ -50,6 +50,16 @@ export default function ComposerExecutorPill({
     setDeviceModalOpen(false);
   }, []);
 
+  const getFallbackFocusTarget = useCallback(() => {
+    const composerWrap = shortcutAnchorRef.current?.closest?.(".chat-composer-wrap");
+    if (!composerWrap) return null;
+    return (
+      composerWrap.querySelector(
+        '.composer-field[contenteditable="true"], [contenteditable="true"], textarea:not(:disabled), input:not([type="hidden"]):not([type="file"]):not(:disabled)',
+      ) || null
+    );
+  }, []);
+
   // Command+E (macOS) / Control+E (Windows/Linux) 复用同一入口打开快捷设备列表：
   // 挂在 bubble 阶段让聚焦中的代码编辑器/弹窗/自定义快捷键优先消费；
   // 同时避开代码编辑器、终端、浏览器、文档工作区、侧边栏、其他输入框、IME 与任何打开的浮层/弹窗。
@@ -118,6 +128,7 @@ export default function ComposerExecutorPill({
       <ComposerDeviceListModal
         open={deviceModalOpen}
         onClose={handleCloseDeviceModal}
+        getFallbackFocusTarget={getFallbackFocusTarget}
         onOpenInSettings={onOpenDeviceSettings}
         onOpenExecutorSettings={onOpenExecutorSettings}
         coreApi={props.coreApi}

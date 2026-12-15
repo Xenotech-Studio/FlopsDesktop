@@ -709,18 +709,58 @@ async function runElectronRunner(outDir, shotDir) {
       composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
     })()`);
     await wait(250);
-    const afterMacCmdE = await js(`({
-      modalOpen: !!document.querySelector('.composer-device-list-modal'),
-      popoverOpen: !!document.querySelector('.executor-pill-panel'),
-      searchFocused: document.activeElement?.classList?.contains('composer-device-list-search-input'),
-      searchValue: document.querySelector('.composer-device-list-search-input')?.value ?? null,
-      cards: document.querySelectorAll('.device-card').length,
-    })`);
+    const afterMacCmdE = await js(`(() => {
+      const box = document.querySelector('.composer-device-list-search-box');
+      const input = document.querySelector('.composer-device-list-search-input');
+      const boxCs = box ? getComputedStyle(box) : null;
+      const inputCs = input ? getComputedStyle(input) : null;
+      return {
+        modalOpen: !!document.querySelector('.composer-device-list-modal'),
+        popoverOpen: !!document.querySelector('.executor-pill-panel'),
+        searchFocused: document.activeElement === input,
+        searchValue: input?.value ?? null,
+        cards: document.querySelectorAll('.device-card').length,
+        searchCapsuleRadius: boxCs ? parseFloat(boxCs.borderRadius) : 0,
+        searchBoxHeight: box ? Math.round(box.getBoundingClientRect().height) : 0,
+        searchInputHeight: input ? Math.round(input.getBoundingClientRect().height) : 0,
+        searchBoxShadow: boxCs ? boxCs.boxShadow : '',
+        searchInputOutlineStyle: inputCs ? inputCs.outlineStyle : '',
+        searchInputBoxShadow: inputCs ? inputCs.boxShadow : '',
+      };
+    })()`);
     assert.equal(afterMacCmdE.modalOpen, true, "macOS Cmd+E from composer must open quick device list modal");
     assert.equal(afterMacCmdE.popoverOpen, false, "macOS Cmd+E must close open hover/click popover");
     assert.equal(afterMacCmdE.searchFocused, true, "Search input must auto-focus on open");
     assert.equal(afterMacCmdE.searchValue, "", "Search input must start empty");
     assert.equal(afterMacCmdE.cards, 12, "All 12 devices should render initially");
+    assert(afterMacCmdE.searchCapsuleRadius >= 100, "Search box must use sidebar-style full pill capsule radius");
+    assert.equal(afterMacCmdE.searchBoxHeight, 30, "Search box height must align with 30px sidebar search capsule");
+    assert(afterMacCmdE.searchInputHeight <= 30, "Search input must override global min-height:36px and fit inside 30px capsule");
+    assert.equal(afterMacCmdE.searchBoxShadow, "none", "Focused search capsule must not draw a blue/gray box-shadow halo");
+    assert.equal(afterMacCmdE.searchInputOutlineStyle, "none", "Focused search input must not show browser default outline");
+    assert.equal(afterMacCmdE.searchInputBoxShadow, "none", "Focused search input must not draw box-shadow");
+
+    // Dark-theme search box focus style check (no default outline, no halo)
+    await js(`window.__setTheme('dark')`);
+    await js(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const darkSearchStyle = await js(`(() => {
+      const box = document.querySelector('.composer-device-list-search-box');
+      const input = document.querySelector('.composer-device-list-search-input');
+      input.focus();
+      const boxCs = getComputedStyle(box);
+      const inputCs = getComputedStyle(input);
+      return {
+        boxShadow: boxCs.boxShadow,
+        inputOutlineStyle: inputCs.outlineStyle,
+        inputBoxShadow: inputCs.boxShadow,
+        boxBg: boxCs.backgroundColor,
+      };
+    })()`);
+    assert.equal(darkSearchStyle.boxShadow, "none", "Dark mode focused search capsule must have no box-shadow halo");
+    assert.equal(darkSearchStyle.inputOutlineStyle, "none", "Dark mode focused search input must have no browser default outline");
+    assert.equal(darkSearchStyle.inputBoxShadow, "none", "Dark mode focused search input must have no box-shadow");
+    await js(`window.__setTheme('light')`);
+    await js(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
     // Live case-insensitive search by visible device name with ZERO extra device fetches
     const fetchCallsBeforeSearch = await js(`window.__deviceFetchCalls`);
@@ -879,7 +919,126 @@ async function runElectronRunner(outDir, shotDir) {
     await wait(120);
     assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), false, "Clicking outside backdrop must close modal");
 
-    // 7d) Windows platform: Ctrl+E opens quick device list; Meta+E does NOT; code editor / browser yield
+    // 7d) Toggle behavior (open -> close -> reopen) on macOS:
+    //     - Cmd+E closes modal while search box is focused & restores focus to composer
+    //     - Reopening via Cmd+E clears stale query & auto-focuses search box
+    //     - Cmd+E also closes modal when search box is NOT focused (e.g. card summary or refresh button focused)
+    //     - Ctrl+E on macOS does NOT close modal; IME composition inside modal does NOT close modal
+    //     - Nested DeviceShareModal open -> Cmd+E must NOT close quick device list modal
+    //     - Opening from popover button (which unmounts) -> Cmd+E closes & restores focus to composer fallback
+    await js(`window.__setPlatform('darwin'); window.__resetNav();`);
+    await wait(80);
+    await js(`(() => {
+      const composer = document.querySelector('[data-testid="composer-editable"]');
+      composer.focus();
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(220);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), true, "Toggle cycle: initial Cmd+E opens modal");
+    assert.equal(
+      await js(`document.activeElement?.classList?.contains('composer-device-list-search-input')`),
+      true,
+      "Toggle cycle: search input is auto-focused on open",
+    );
+
+    // Type a query, verify Ctrl+E on macOS and IME Cmd+E do NOT close modal
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'kiri');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true }));
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+      input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    })()`);
+    await wait(100);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), true, "macOS Ctrl+E and IME Cmd+E must NOT close modal");
+
+    // Nested DeviceShareModal open -> Cmd+E must NOT close quick device list modal
+    await js(`document.querySelector('.device-fold-trigger').click()`);
+    await wait(180);
+    assert.equal(await js(`!!document.querySelector('.device-share-modal-backdrop')`), true, "Nested DeviceShareModal should open");
+    await js(`(() => {
+      const shareInput = document.querySelector('.device-share-input') || document.querySelector('.device-share-modal');
+      shareInput.focus();
+      shareInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(120);
+    const duringNestedShareCmdE = await js(`({
+      shareOpen: !!document.querySelector('.device-share-modal-backdrop'),
+      quickOpen: !!document.querySelector('.composer-device-list-modal'),
+    })`);
+    assert.equal(duringNestedShareCmdE.shareOpen, true, "Cmd+E while nested DeviceShareModal is open must not close share modal");
+    assert.equal(duringNestedShareCmdE.quickOpen, true, "Cmd+E while nested DeviceShareModal is open must NOT close quick device list modal");
+
+    // Close nested DeviceShareModal via Esc -> quick modal stays open
+    await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    await wait(140);
+    assert.equal(await js(`!!document.querySelector('.device-share-modal-backdrop')`), false, "Esc closes nested DeviceShareModal");
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), true, "Quick modal stays open after nested Esc");
+
+    // Now press Cmd+E while search box is focused -> closes modal & restores focus to composer
+    await js(`(() => {
+      const input = document.querySelector('.composer-device-list-search-input');
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(160);
+    const afterToggleCloseFromSearch = await js(`({
+      modalOpen: !!document.querySelector('.composer-device-list-modal'),
+      composerFocused: document.activeElement === document.querySelector('[data-testid="composer-editable"]'),
+    })`);
+    assert.equal(afterToggleCloseFromSearch.modalOpen, false, "Second Cmd+E while search input focused must close quick device list");
+    assert.equal(afterToggleCloseFromSearch.composerFocused, true, "Closing via Cmd+E must restore focus to composer");
+
+    // Reopen via Cmd+E -> search is empty & auto-focused; then blur search to refresh button and press Cmd+E -> still closes & restores focus!
+    await js(`(() => {
+      const composer = document.querySelector('[data-testid="composer-editable"]');
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(220);
+    const afterToggleReopen = await js(`({
+      modalOpen: !!document.querySelector('.composer-device-list-modal'),
+      searchFocused: document.activeElement?.classList?.contains('composer-device-list-search-input'),
+      searchValue: document.querySelector('.composer-device-list-search-input')?.value ?? null,
+      cards: document.querySelectorAll('.device-card').length,
+    })`);
+    assert.equal(afterToggleReopen.modalOpen, true, "Third Cmd+E must reopen quick device list");
+    assert.equal(afterToggleReopen.searchFocused, true, "Reopened modal must auto-focus search input");
+    assert.equal(afterToggleReopen.searchValue, "", "Reopened modal must clear stale search term");
+    assert.equal(afterToggleReopen.cards, 12, "Reopened modal must show all 12 devices");
+
+    // Move focus away from search input (to header refresh button) and press Cmd+E -> must close & restore focus to composer
+    await js(`(() => {
+      const refreshBtn = document.querySelector('.composer-device-list-refresh-btn');
+      refreshBtn.focus();
+      refreshBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(160);
+    const afterToggleCloseUnfocusedSearch = await js(`({
+      modalOpen: !!document.querySelector('.composer-device-list-modal'),
+      composerFocused: document.activeElement === document.querySelector('[data-testid="composer-editable"]'),
+    })`);
+    assert.equal(afterToggleCloseUnfocusedSearch.modalOpen, false, "Cmd+E must close quick device list even when search input is NOT focused");
+    assert.equal(afterToggleCloseUnfocusedSearch.composerFocused, true, "Closing from non-search control must still restore focus to composer");
+
+    // Open via popover button (whose DOM unmounts when modal opens) -> close via Cmd+E -> restores focus to composer fallback
+    await js(`document.querySelector('.composer-executor-pill').click()`);
+    await wait(160);
+    await js(`document.querySelector('.executor-pill-devices-btn').click()`);
+    await wait(220);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), true, "Popover button still opens quick modal");
+    await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }))`);
+    await wait(160);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), false, "Cmd+E closes modal opened from popover");
+    assert.equal(
+      await js(`document.activeElement === document.querySelector('[data-testid="composer-editable"]')`),
+      true,
+      "Closing modal opened from unmounted popover button must fall back focus cleanly to composer",
+    );
+
+    // 7e) Windows platform: Ctrl+E open -> close (search focused & unfocused) -> reopen; Meta+E does NOT open or close; nested share modal yields; code editor / browser yield
     await js(`window.__setPlatform('win32');`);
     await wait(100);
     const winShortcutFacts = await js(`(() => {
@@ -914,9 +1073,40 @@ async function runElectronRunner(outDir, shotDir) {
     assert.equal(afterWinCtrlE.modalOpen, true, "Windows Ctrl+E from composer must open quick device list modal");
     assert.equal(afterWinCtrlE.searchFocused, true, "Windows Ctrl+E modal must auto-focus search input");
 
-    // Close modal before Web contract assertions
+    // Windows Meta+E must NOT close; nested share modal yields to Windows Ctrl+E; then Windows Ctrl+E closes & restores composer focus
+    await js(`document.querySelector('.composer-device-list-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', metaKey: true, bubbles: true, cancelable: true }))`);
+    await wait(80);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), true, "Windows Meta+E must NOT close quick device list");
+
+    await js(`document.querySelector('.device-fold-trigger').click()`);
+    await wait(160);
+    await js(`(document.querySelector('.device-share-input') || document.querySelector('.device-share-modal')).dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true }))`);
+    await wait(100);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), true, "Windows Ctrl+E while nested DeviceShareModal is open must NOT close quick modal");
+    await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    await wait(120);
+
+    // Close via Windows Ctrl+E while focus is NOT on search box (card summary focused) -> closes & restores focus to composer
+    await js(`(() => {
+      const summary = document.querySelector('summary.device-fold-summary');
+      summary.focus();
+      summary.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(160);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), false, "Windows Ctrl+E must close quick device list even when search input is not focused");
+    assert.equal(
+      await js(`document.activeElement === document.querySelector('[data-testid="composer-editable"]')`),
+      true,
+      "Windows Ctrl+E close must restore focus to composer",
+    );
+
+    // Reopen via Windows Ctrl+E, then close via Esc to confirm Esc still works
+    await js(`document.querySelector('[data-testid="composer-editable"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true }))`);
+    await wait(200);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), true, "Windows Ctrl+E must reopen quick device list");
     await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
     await wait(120);
+    assert.equal(await js(`!!document.querySelector('.composer-device-list-modal')`), false, "Esc must still close modal after toggle cycles");
 
     // 8) Web contract: shared BackgroundTasksPill invokes onOpenDeviceList directly with NO nested quick modal (both popover button & right-click)
     await js(`window.__resetNav(); window.__setMode('web');`);

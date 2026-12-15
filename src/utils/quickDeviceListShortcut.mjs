@@ -86,7 +86,7 @@ export function isQuickDeviceListShortcutEvent(
   return Boolean(event.ctrlKey) && !event.metaKey;
 }
 
-const BLOCKED_CONTEXT_SELECTOR = [
+const EDITOR_OR_BROWSER_SELECTOR = [
   // Code editors & integrated terminals (Cocoder / CodeMirror / Monaco / xterm)
   ".cm-editor",
   ".monaco-editor",
@@ -107,6 +107,10 @@ const BLOCKED_CONTEXT_SELECTOR = [
   ".cowriter-rich-editor-wrap",
   '[data-left-pane-mode="cowriter"]',
   '[data-left-pane-mode="coplanner"]',
+].join(",");
+
+const BLOCKED_CONTEXT_SELECTOR = [
+  EDITOR_OR_BROWSER_SELECTOR,
   // Sidebar / dialogs / menus / popups
   ".conv-sidebar",
   '[role="dialog"]',
@@ -194,6 +198,89 @@ export function shouldTriggerQuickDeviceListShortcut(
   if (typeof isBlockedOverlay === "function" && isBlockedOverlay()) return false;
   if (hostEl && !isComposerHostAvailable(hostEl)) return false;
   if (isBlockedQuickDeviceListTarget(event.target, activeElement)) return false;
+  return true;
+}
+
+/**
+ * Determine whether the event target (or activeElement) belongs to a code editor,
+ * terminal, built-in browser, or document/task editor that owns its own Cmd/Ctrl+E.
+ */
+export function isEditorOrBrowserShortcutTarget(target, activeElement = null) {
+  const candidates = [];
+  if (target && typeof target.closest === "function") candidates.push(target);
+  if (
+    activeElement &&
+    activeElement !== target &&
+    typeof activeElement.closest === "function"
+  ) {
+    candidates.push(activeElement);
+  }
+  for (const el of candidates) {
+    if (matchesClosest(el, EDITOR_OR_BROWSER_SELECTOR)) return true;
+  }
+  return false;
+}
+
+/**
+ * Determine whether another visible modal/alertdialog (e.g. nested DeviceShareModal
+ * or an authorization dialog) is open alongside/above the quick device list modal.
+ */
+export function hasOtherVisibleModal(ownModalEl = null, doc = typeof document !== "undefined" ? document : null) {
+  if (!doc || typeof doc.querySelectorAll !== "function") return false;
+  if (doc.querySelector?.(".device-share-modal-backdrop")) return true;
+  const dialogs = doc.querySelectorAll(
+    '[aria-modal="true"]:not([aria-hidden="true"]), [role="alertdialog"]:not([aria-hidden="true"])',
+  );
+  for (const el of dialogs) {
+    if (ownModalEl && (el === ownModalEl || ownModalEl.contains?.(el))) continue;
+    const rects = typeof el.getClientRects === "function" ? el.getClientRects() : [{ width: 1, height: 1 }];
+    if (rects.length > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Full decision gate for toggling CLOSED an already-open quick device list modal
+ * via Command+E (macOS) / Control+E (Windows/Linux).
+ * - Triggers regardless of whether the search box or another control inside the modal has focus.
+ * - Yields to nested sharing/authorization modals, IME composition, and editors/browsers.
+ */
+export function shouldToggleCloseQuickDeviceListModal(
+  event,
+  {
+    platform,
+    open = false,
+    composing = false,
+    compositionEndedAt = 0,
+    now = Date.now,
+    hasNestedModal = false,
+    activeElement = null,
+  } = {},
+) {
+  if (!open || hasNestedModal) return false;
+  if (!isQuickDeviceListShortcutEvent(event, { platform, composing, compositionEndedAt, now })) {
+    return false;
+  }
+  if (isEditorOrBrowserShortcutTarget(event.target, activeElement)) return false;
+  return true;
+}
+
+/**
+ * Check whether an element is a valid focus-restoration target after closing the modal.
+ */
+export function isRestorableFocusTarget(el, doc = typeof document !== "undefined" ? document : null) {
+  if (!el || typeof el.focus !== "function") return false;
+  if (doc && (el === doc.body || el === doc.documentElement)) return false;
+  if (el.isConnected === false || el.disabled) return false;
+  if (matchesClosest(el, "[inert]")) return false;
+  if (matchesClosest(el, '[aria-hidden="true"]')) return false;
+  if (matchesClosest(el, ".composer-device-list-modal")) return false;
+  if (typeof el.checkVisibility === "function") {
+    return Boolean(el.checkVisibility());
+  }
+  if (typeof el.getClientRects === "function") {
+    return el.getClientRects().length > 0;
+  }
   return true;
 }
 

@@ -7,8 +7,11 @@ import { backdropDismiss } from "../utils/backdropDismiss.js";
 import { getUserTimeZone, subscribeUserTimeZone } from "../utils/timeZoneState.js";
 import {
   deviceItemKey,
+  hasOtherVisibleModal,
   isImeShortcutEvent,
+  isRestorableFocusTarget,
   resolveDeviceSearchHighlightIndex,
+  shouldToggleCloseQuickDeviceListModal,
   stepDeviceSearchHighlightIndex,
 } from "../utils/quickDeviceListShortcut.mjs";
 import "../cocoder-ui-core/components/cocoder-desktop.css";
@@ -25,6 +28,7 @@ import "./ComposerDeviceListModal.css";
 export default function ComposerDeviceListModal({
   open = false,
   onClose,
+  getFallbackFocusTarget,
   onOpenInSettings,
   onOpenExecutorSettings,
   coreApi,
@@ -42,10 +46,16 @@ export default function ComposerDeviceListModal({
   const [visibleDevices, setVisibleDevices] = useState([]);
   const [highlightIndex, setHighlightIndex] = useState(-1);
 
+  const modalSectionRef = useRef(null);
   const searchInputRef = useRef(null);
   const modalBodyRef = useRef(null);
+  const wasOpenRef = useRef(false);
   const prevFocusRef = useRef(null);
   const skipFocusRestoreRef = useRef(false);
+  const getFallbackFocusTargetRef = useRef(getFallbackFocusTarget);
+  getFallbackFocusTargetRef.current = getFallbackFocusTarget;
+  const platformRef = useRef(coreApi?.platform);
+  platformRef.current = coreApi?.platform;
   const prevQueryRef = useRef("");
   const highlightIndexRef = useRef(-1);
   const highlightKeyRef = useRef("");
@@ -77,6 +87,8 @@ export default function ComposerDeviceListModal({
   // 打开时记录原焦点、清空旧搜索词并自动聚焦搜索框；关闭时清状态并按需归还焦点
   useEffect(() => {
     if (!open) {
+      const wasOpen = wasOpenRef.current;
+      wasOpenRef.current = false;
       setSummary(null);
       setSearchQuery("");
       setVisibleDevices([]);
@@ -90,14 +102,21 @@ export default function ComposerDeviceListModal({
       prevFocusRef.current = null;
       const skipRestore = skipFocusRestoreRef.current;
       skipFocusRestoreRef.current = false;
-      if (!skipRestore && prevEl && prevEl.isConnected && typeof prevEl.focus === "function") {
-        requestAnimationFrame(() => {
-          if (prevEl.isConnected) prevEl.focus({ preventScroll: true });
-        });
+      if (wasOpen && !skipRestore) {
+        const targetEl = isRestorableFocusTarget(prevEl)
+          ? prevEl
+          : (() => {
+              const fallback = getFallbackFocusTargetRef.current?.();
+              return isRestorableFocusTarget(fallback) ? fallback : null;
+            })();
+        if (targetEl) {
+          targetEl.focus({ preventScroll: true });
+        }
       }
       return undefined;
     }
 
+    wasOpenRef.current = true;
     skipFocusRestoreRef.current = false;
     prevFocusRef.current = typeof document !== "undefined" ? document.activeElement : null;
     setSearchQuery("");
@@ -105,12 +124,27 @@ export default function ComposerDeviceListModal({
     prevQueryRef.current = "";
     highlightKeyRef.current = "";
 
+    const inputNow = searchInputRef.current;
+    if (inputNow && inputNow.isConnected) {
+      inputNow.focus({ preventScroll: true });
+    }
     const focusTimer = requestAnimationFrame(() => {
       const input = searchInputRef.current;
-      if (input && input.isConnected) {
+      if (input && input.isConnected && document.activeElement !== input) {
         input.focus({ preventScroll: true });
       }
     });
+
+    const onCompositionStart = () => {
+      imeComposingRef.current = true;
+    };
+    const onCompositionEnd = () => {
+      imeComposingRef.current = false;
+      imeCompositionEndedAtRef.current = Date.now();
+    };
+    const onWindowBlur = () => {
+      imeComposingRef.current = false;
+    };
 
     const onKeyDown = (e) => {
       if (e.key === "Escape" && !e.defaultPrevented) {
@@ -124,11 +158,35 @@ export default function ComposerDeviceListModal({
         }
         e.preventDefault();
         onCloseRef.current?.();
+        return;
+      }
+
+      // 快捷设备列表自身打开时，再次按 Command+E / Control+E 作为开关直接关闭（无论搜索框是否聚焦）；
+      // 嵌套共享/授权弹窗、IME 组合态、编辑器与浏览器保持各自快捷键优先。
+      if (
+        shouldToggleCloseQuickDeviceListModal(e, {
+          platform: platformRef.current,
+          open: true,
+          composing: imeComposingRef.current,
+          compositionEndedAt: imeCompositionEndedAtRef.current,
+          hasNestedModal: hasOtherVisibleModal(modalSectionRef.current),
+          activeElement: typeof document !== "undefined" ? document.activeElement : null,
+        })
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current?.();
       }
     };
+    window.addEventListener("compositionstart", onCompositionStart, true);
+    window.addEventListener("compositionend", onCompositionEnd, true);
+    window.addEventListener("blur", onWindowBlur);
     window.addEventListener("keydown", onKeyDown);
     return () => {
       cancelAnimationFrame(focusTimer);
+      window.removeEventListener("compositionstart", onCompositionStart, true);
+      window.removeEventListener("compositionend", onCompositionEnd, true);
+      window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [open]);
@@ -314,6 +372,7 @@ export default function ComposerDeviceListModal({
       {...backdropDismiss(handleClose)}
     >
       <section
+        ref={modalSectionRef}
         className="cocoder-add-modal composer-device-list-modal"
         role="dialog"
         aria-modal="true"
