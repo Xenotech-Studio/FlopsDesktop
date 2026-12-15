@@ -421,7 +421,35 @@ app.whenReady().then(async () => {
     assert.equal(await js('document.getElementById("pill-b").classList.contains(window.__cueClass)'), true, 'Mod+T must trigger focus cue on active pill-b');
     assert.equal(await js('document.getElementById("pill-b").dataset.focusCueSeq'), '1', 'cue must fire once per Mod+T');
     assert.equal(await js('getComputedStyle(document.getElementById("pill-b")).animationName'), 'composerShortcutFocusHaloLight', 'light theme animation must apply');
+    assert.equal(await js('getComputedStyle(document.getElementById("pill-b"), "::after").animationName'), 'composerShortcutFocusConvergeLight', 'light theme inward converging contour must apply');
     assert.equal(await js('document.getElementById("pill-a").dataset.focusCueSeq || ""'), '', 'inactive pill-a must NOT trigger cue');
+    // Sample real Chromium keyframes across [0, -70, -170, -310, -460]ms to prove strict monotonic inward contraction (large -> small, zero outward expansion)
+    const contractFrames = await js(`(() => {
+      const probe = document.createElement('div');
+      probe.className = 'composer-pill composer-pill--shortcut-focus-cue';
+      probe.style.cssText = 'position:fixed;left:20px;top:20px;width:360px;height:44px;visibility:hidden;';
+      document.body.appendChild(probe);
+      const style = document.createElement('style');
+      document.head.appendChild(style);
+      const out = [];
+      for (const ms of [0, -70, -170, -310, -460]) {
+        style.textContent = '#__contract_probe, #__contract_probe::after { animation-play-state: paused !important; animation-delay: ' + ms + 'ms !important; }';
+        probe.id = '__contract_probe';
+        const cs = getComputedStyle(probe, '::after');
+        out.push({ ms, top: parseFloat(cs.top), left: parseFloat(cs.left), opacity: parseFloat(cs.opacity) });
+      }
+      probe.remove();
+      style.remove();
+      return out;
+    })()`);
+    assert.ok(contractFrames[0].top <= -8, `cue must start clearly wider than pill, got ${contractFrames[0].top}`);
+    assert.equal(contractFrames.at(-1).top, 0, 'cue must converge flush onto pill border at end');
+    assert.equal(contractFrames.at(-1).opacity, 0, 'cue must fade out cleanly at end');
+    for (let i = 1; i < contractFrames.length; i += 1) {
+      assert.ok(contractFrames[i].top >= contractFrames[i - 1].top, `::after top must contract monotonically inward: ${JSON.stringify(contractFrames)}`);
+      assert.ok(contractFrames[i].left >= contractFrames[i - 1].left, `::after left must contract monotonically inward: ${JSON.stringify(contractFrames)}`);
+      assert.ok(contractFrames[i].opacity <= contractFrames[i - 1].opacity + 0.001, `::after opacity must decay monotonically: ${JSON.stringify(contractFrames)}`);
+    }
     const peakRect = await js('document.getElementById("pill-b").getBoundingClientRect().toJSON()');
     assert.equal(peakRect.width, restRect.width, 'focus cue must not shift pill width');
     assert.equal(peakRect.height, restRect.height, 'focus cue must not shift pill height');

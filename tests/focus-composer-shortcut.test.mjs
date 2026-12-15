@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   actions,
@@ -340,4 +343,33 @@ test("focusActive fires triggerFocusCue once per shortcut activation and never w
   assert.equal(focusCount, 2);
   assert.equal(cueCount, 1);
   unreg();
+});
+
+test("composer-focus-cue.css contracts monotonically inward from large to small with no outward expansion", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const css = fs.readFileSync(path.join(here, "../src/components/composer-focus-cue.css"), "utf8");
+  for (const name of ["composerShortcutFocusConvergeLight", "composerShortcutFocusConvergeDark"]) {
+    const start = css.indexOf(`@keyframes ${name}`);
+    assert.ok(start >= 0, `missing @keyframes ${name}`);
+    const end = css.indexOf("\n}\n", start);
+    const block = css.slice(start, end);
+    const insets = [...block.matchAll(/inset:\s*(-?\d+(?:\.\d+)?)px/g)].map((m) => Number(m[1]));
+    assert.ok(insets.length >= 3, `${name} should define start/mid/end inset`);
+    assert.ok(insets[0] < -4, `${name} should start clearly outside the pill (${insets[0]}px)`);
+    assert.equal(insets.at(-1), 0, `${name} should finish flush at 0px`);
+    for (let i = 1; i < insets.length; i += 1) {
+      assert.ok(insets[i] > insets[i - 1], `${name} inset must monotonically contract inward: ${JSON.stringify(insets)}`);
+    }
+  }
+  for (const name of ["composerShortcutFocusHaloLight", "composerShortcutFocusHaloDark"]) {
+    const start = css.indexOf(`@keyframes ${name}`);
+    assert.ok(start >= 0, `missing @keyframes ${name}`);
+    const end = css.indexOf("\n}\n", start);
+    const block = css.slice(start, end);
+    const spreads = [...block.matchAll(/0 0 0 (\d+(?:\.\d+)?)px/g)].map((m) => Number(m[1]));
+    assert.ok(spreads.length >= 2, `${name} should define contracting halo spreads`);
+    for (let i = 1; i < spreads.length; i += 1) {
+      assert.ok(spreads[i] <= spreads[i - 1], `${name} spread must never expand outward: ${JSON.stringify(spreads)}`);
+    }
+  }
 });
