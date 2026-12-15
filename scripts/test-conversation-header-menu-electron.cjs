@@ -49,10 +49,13 @@ import ${JSON.stringify(path.join(root, "src/app.css"))};
 import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
 import ${JSON.stringify(path.join(root, "src/cowriter-desktop.css"))};
 import ConversationHeaderMenu from ${JSON.stringify(path.join(root, "src/components/ConversationHeaderMenu.jsx"))};
+import MiniSlateComposer from ${JSON.stringify(path.join(root, "src/components/MiniSlateComposer.jsx"))};
+import { shouldToggleConversationHeaderMenuShortcut } from ${JSON.stringify(path.join(root, "src/lib/conversationHeaderMenuShortcut.mjs"))};
 import { createSidebarShortcutController, isMac } from ${JSON.stringify(path.join(root, "src/shortcuts/core.mjs"))};
 import { hasVisibleAriaModal, isEscClaimActive } from ${JSON.stringify(path.join(root, "src/lib/escClaimRegistry.js"))};
 
 window.__EVENTS__ = [];
+window.__SHOULD_TOGGLE__ = shouldToggleConversationHeaderMenuShortcut;
 window.flopsCore = {
   apiFetch: async () => ({ ok: true, status: 200, json: async () => ({ enabled: false }) }),
 };
@@ -61,11 +64,14 @@ function Harness() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [debug, setDebug] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const composerRef = React.useRef(null);
   const sidebarRef = React.useRef(false);
   sidebarRef.current = sidebarOpen;
+  window.__COMPOSER__ = composerRef;
 
   window.__GET_STATE__ = () => {
     const active = document.activeElement;
+    const slateEl = document.querySelector('.composer-pill [data-slate-editor="true"]');
     return {
       menuOpen: !!document.querySelector('.conv-header-menu-dropdown'),
       submenuOpen: !!document.querySelector('.conv-header-menu-submenu'),
@@ -73,6 +79,9 @@ function Harness() {
       debug,
       activeText: active?.textContent?.trim() || '',
       activeId: active?.id || '',
+      activeInRealComposer: Boolean(slateEl && (active === slateEl || slateEl.contains(active))),
+      composerEmptyAttr: document.querySelector('.composer-pill .composer-field--slate')?.getAttribute('data-composer-empty') || null,
+      composerHasPlaceholder: !!document.querySelector('.composer-pill [data-slate-placeholder]'),
       activeClass: active?.className || '',
       topHighlighted: document.querySelector('.conv-header-menu-dropdown > [data-kb-highlight], .conv-header-menu-dropdown > div > .conv-header-menu-more[data-kb-highlight]')?.textContent?.trim() || null,
       subHighlighted: document.querySelector('.conv-header-menu-submenu [data-kb-highlight]')?.textContent?.trim() || null,
@@ -121,7 +130,19 @@ function Harness() {
         />
       </div>
       <div className="composer-pill">
-        <div id="composer-editable" className="composer-editable" contentEditable suppressContentEditableWarning />
+        <div className="composer-input-wrap">
+          <MiniSlateComposer
+            ref={composerRef}
+            placeholder="给 Flops 发消息…"
+            onChange={() => {}}
+            onSend={() => {}}
+          />
+        </div>
+      </div>
+      <div className="user-bubble-edit-compose-shell">
+        <div className="composer-field composer-field--slate" data-composer-empty="true">
+          <div id="bubble-edit-slate" data-slate-editor="true" contentEditable suppressContentEditableWarning />
+        </div>
       </div>
       <input id="standalone-input" type="text" defaultValue="" />
       <div className="cm-editor"><div id="cm-content" contentEditable suppressContentEditableWarning /></div>
@@ -205,11 +226,16 @@ app.whenReady().then(async () => {
       await wait(45);
     };
 
-    // 1) Empty composer -> Command/Control+Backspace opens menu & highlights/focuses 1st item ("对话信息")
-    await js(`document.getElementById('composer-editable').focus()`);
-    await tapKey("Backspace", [mod]);
+    // 1) REAL empty MiniSlateComposer (with live Slate placeholder & \uFEFF!) -> Command/Control+Backspace opens menu & highlights/focuses 1st item ("对话信息")
+    await js(`window.__COMPOSER__.current.focus()`);
+    await wait(40);
     let st = await getState();
-    assert.equal(st.menuOpen, true, "Mod+Backspace from empty composer must open ⋯ menu");
+    assert.equal(st.activeInRealComposer, true, "real MiniSlateComposer must hold focus");
+    assert.equal(st.composerEmptyAttr, "true", "real empty Slate composer must expose data-composer-empty=true");
+    assert.equal(st.composerHasPlaceholder, true, "real empty Slate composer must render live [data-slate-placeholder]");
+    await tapKey("Backspace", [mod]);
+    st = await getState();
+    assert.equal(st.menuOpen, true, "Mod+Backspace from real empty MiniSlateComposer must open ⋯ menu");
     assert.equal(st.activeText, "对话信息", "1st enabled item must be focused on open");
     assert.equal(st.topHighlighted, "对话信息", "1st enabled item must be highlighted on open");
 
@@ -255,11 +281,11 @@ app.whenReady().then(async () => {
     assert.equal(st.activeText, "更多…", "Esc #1 must restore focus to 更多…");
     assert.equal(st.sidebarOpen, false, "Esc #1 must NOT open sidebar");
 
-    //    Esc #2 -> closes Level 1 menu, restores focus to composer, sidebar STILL stays closed!
+    //    Esc #2 -> closes Level 1 menu, restores focus to real MiniSlateComposer, sidebar STILL stays closed!
     await tapKey("Escape");
     st = await getState();
     assert.equal(st.menuOpen, false, "Esc #2 must close Level 1 menu");
-    assert.equal(st.activeId, "composer-editable", "Esc #2 must restore focus back to composer");
+    assert.equal(st.activeInRealComposer, true, "Esc #2 must restore focus back to real MiniSlateComposer");
     assert.equal(st.sidebarOpen, false, "Esc #2 closing Level 1 must NOT open sidebar");
 
     //    Esc #3 -> claims released -> sidebar NOW opens cleanly!
@@ -278,38 +304,112 @@ app.whenReady().then(async () => {
     assert.equal(st.menuOpen, false, "Enter activating Level 1 item closes menu");
     assert.ok(st.events.includes("refresh"), "Enter must invoke item action");
 
-    // 6) Toggle close via Command/Control+Backspace while open restores focus
-    await js(`document.getElementById('composer-editable').focus()`);
+    // 6) Toggle close via Command/Control+Backspace while open restores focus to real MiniSlateComposer
+    await js(`window.__COMPOSER__.current.focus()`);
+    await wait(30);
     await tapKey("Backspace", [mod]);
     assert.equal((await getState()).menuOpen, true);
     await tapKey("Backspace", [mod]);
     st = await getState();
     assert.equal(st.menuOpen, false, "second Mod+Backspace closes open menu");
-    assert.equal(st.activeId, "composer-editable", "closing via Mod+Backspace restores focus");
+    assert.equal(st.activeInRealComposer, true, "closing via Mod+Backspace restores focus to real MiniSlateComposer");
 
-    // 7) Text-deletion conflict protection: non-empty composer, CodeMirror, standalone input, and modal MUST NOT open menu!
+    // 7) Text-deletion conflict protection in REAL MiniSlateComposer (non-empty text, void ref pill, Win/Linux Ctrl+Backspace parity, IME, bubble-edit Slate, CodeMirror, standalone input, modal):
+    // First check Windows/Linux Control+Backspace semantics against the live empty MiniSlateComposer DOM:
+    assert.equal(
+      await js(`(() => {
+        const ed = document.querySelector('.composer-pill [data-slate-editor="true"]');
+        return window.__SHOULD_TOGGLE__(
+          { key: 'Backspace', code: 'Backspace', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: ed },
+          { mac: false, open: false, activeElement: ed },
+        );
+      })()`),
+      true,
+      "Windows/Linux Control+Backspace on real empty MiniSlateComposer must match",
+    );
+
     await js(`(() => {
       window.__COMPOSER_MOD_BS__ = [];
-      const ed = document.getElementById('composer-editable');
+      const ed = document.querySelector('.composer-pill [data-slate-editor="true"]');
       ed.addEventListener('keydown', (e) => {
         if (e.key === 'Backspace') window.__COMPOSER_MOD_BS__.push({ prevented: e.defaultPrevented });
       });
-      ed.textContent = 'hello world';
-      ed.focus();
-      const sel = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(ed);
-      range.collapse(false);
-      sel.removeAllRanges();
-      sel.addRange(range);
+      window.__COMPOSER__.current.setPlainText('hello world');
+      window.__COMPOSER__.current.focus();
     })()`);
+    await wait(40);
+    assert.equal((await getState()).composerEmptyAttr, "false");
+    assert.equal(
+      await js(`(() => {
+        const ed = document.querySelector('.composer-pill [data-slate-editor="true"]');
+        return window.__SHOULD_TOGGLE__(
+          { key: 'Backspace', code: 'Backspace', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: ed },
+          { mac: false, open: false, activeElement: ed },
+        );
+      })()`),
+      false,
+      "Windows/Linux Control+Backspace on real non-empty MiniSlateComposer must yield to native word-delete",
+    );
     await tapKey("Backspace", [mod]);
-    assert.equal((await getState()).menuOpen, false, "Mod+Backspace in non-empty composer must yield to native text delete");
+    assert.equal((await getState()).menuOpen, false, "Mod+Backspace in non-empty MiniSlateComposer must yield to native text delete");
     assert.deepEqual(
       await js(`window.__COMPOSER_MOD_BS__`),
       [{ prevented: false }],
-      "Mod+Backspace in non-empty composer must reach composer untouched (defaultPrevented === false)",
+      "Mod+Backspace in non-empty MiniSlateComposer must reach Slate untouched (defaultPrevented === false)",
     );
+
+    // Real keyboard typing into empty MiniSlateComposer -> non-empty -> Mod+Backspace yields -> Backspace back to empty -> Mod+Backspace opens!
+    await js(`window.__COMPOSER__.current.clear(); window.__COMPOSER__.current.focus();`);
+    await wait(40);
+    assert.equal((await getState()).composerEmptyAttr, "true");
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode: "A" });
+    win.webContents.sendInputEvent({ type: "char", keyCode: "a" });
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode: "A" });
+    await wait(60);
+    assert.equal((await getState()).composerEmptyAttr, "false", "real typing into MiniSlateComposer must immediately mark composer non-empty");
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, false, "Mod+Backspace after real typing must yield to native text delete");
+    await tapKey("Backspace");
+    await wait(50);
+    assert.equal((await getState()).composerEmptyAttr, "true", "deleting typed char back to empty must restore data-composer-empty=true");
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, true, "Mod+Backspace immediately after deleting typed char to empty must open ⋯ menu");
+    await tapKey("Escape");
+    assert.equal((await getState()).menuOpen, false);
+
+    // Inline ref pill only (no plain text) in real MiniSlateComposer must still count as non-empty:
+    await js(`(() => {
+      window.__COMPOSER__.current.clear();
+      window.__COMPOSER__.current.insertRefPill({ key: 'ref-1', kind: 'file', title: 'README.md', mention_text: '@README.md' });
+      window.__COMPOSER__.current.focus();
+    })()`);
+    await wait(40);
+    assert.equal((await getState()).composerEmptyAttr, "false", "inline ref pill must make MiniSlateComposer non-empty");
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, false, "Mod+Backspace with inline ref pill in MiniSlateComposer must yield to native delete");
+
+    // Clear back to empty -> Mod+Backspace works again!
+    await js(`window.__COMPOSER__.current.clear(); window.__COMPOSER__.current.focus();`);
+    await wait(40);
+    assert.equal((await getState()).composerEmptyAttr, "true");
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, true, "after clearing MiniSlateComposer back to empty, Mod+Backspace opens menu again");
+    await tapKey("Escape");
+    assert.equal((await getState()).menuOpen, false);
+
+    // IME composing in empty MiniSlateComposer must NOT open menu
+    await js(`(() => {
+      const ed = document.querySelector('.composer-pill [data-slate-editor="true"]');
+      ed.focus();
+      ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', metaKey: ${mac}, ctrlKey: ${!mac}, isComposing: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(30);
+    assert.equal((await getState()).menuOpen, false, "IME composing Mod+Backspace must NOT open menu");
+
+    // Bubble-edit Slate (outside .composer-pill), CodeMirror, standalone input, and modal MUST NOT open menu!
+    await js(`document.getElementById('bubble-edit-slate').focus()`);
+    await tapKey("Backspace", [mod]);
+    assert.equal((await getState()).menuOpen, false, "Mod+Backspace inside bubble-edit Slate must NOT open menu");
 
     await js(`document.getElementById('cm-content').focus()`);
     await tapKey("Backspace", [mod]);
@@ -319,9 +419,9 @@ app.whenReady().then(async () => {
     await tapKey("Backspace", [mod]);
     assert.equal((await getState()).menuOpen, false, "Mod+Backspace inside standalone input must NOT open menu");
 
-    await js(`document.getElementById('composer-editable').textContent = ''; window.__SET_MODAL__(true);`);
+    await js(`window.__SET_MODAL__(true);`);
     await wait(40);
-    await js(`document.getElementById('composer-editable').focus()`);
+    await js(`window.__COMPOSER__.current.focus()`);
     await tapKey("Backspace", [mod]);
     assert.equal((await getState()).menuOpen, false, "Mod+Backspace must NOT bypass visible aria-modal");
     await js(`window.__SET_MODAL__(false);`);
@@ -347,6 +447,7 @@ app.whenReady().then(async () => {
     app.exit(0);
   } catch (err) {
     console.error("FAIL:", err);
+    if (errors.length) console.error("Renderer errors:", errors);
     app.exit(1);
   } finally {
     if (win && !win.isDestroyed()) win.destroy();

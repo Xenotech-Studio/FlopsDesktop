@@ -6,9 +6,13 @@
  * - Windows / Linux：Control + Backspace（仅 Ctrl，无 Meta/Alt/Shift）
  *
  * 文本删除冲突守卫（绝不悄然破坏编辑操作）：
- * - 在 CodeMirror / Slate / FlowDoc / xterm / 独立 <input> / 独立 <textarea> 内始终放行原生删除；
- * - 在对话主 composer 内：只要输入框含有任何非空文本，放行原生行首删除/按词删除；
- *   仅当 composer 为空（执行删除不会删掉任何内容）或焦点位于非编辑区域时触发打开菜单。
+ * - 在 CodeMirror / CoWriter FlowDoc / 气泡编辑态 Slate / xterm / 独立 <input> / 独立 <textarea>
+ *   内始终放行原生删除；
+ * - 在主对话 composer（`.composer-pill` 内的 `MiniSlateComposer` / textarea）内：
+ *   - 正确识别 Slate DOM 的占位符（`[data-slate-placeholder]`）与零宽锚点（`[data-slate-zero-width]` / `\uFEFF`），
+ *     不把空 Slate 的 placeholder 文本误判为「有内容」；
+ *   - 存在任何真实文本、多段落空行或内联引用/技能 pill（`[data-slate-void="true"]`）时，一律放行原生删除；
+ *   - 仅当主 composer 真正为空（执行删除不会删掉任何内容）或焦点位于非编辑区时打开菜单。
  * - 菜单已打开时再次按 Command/Control+Backspace 直接关闭菜单并恢复焦点。
  */
 
@@ -26,10 +30,12 @@ const NON_TEXT_INPUT_TYPES = new Set([
 ]);
 
 const DEDICATED_EDITOR_SELECTOR =
-  '.cm-editor, .xterm, [data-slate-editor="true"], .flowdoc-editor, .ProseMirror';
+  ".cm-editor, .xterm, .flowdoc-editor, .ProseMirror, .user-bubble-edit-compose-shell";
 
 const COMPOSER_HOST_SELECTOR =
   ".composer-pill, .composer-editable, textarea.composer-field, [data-testid='composer-editable']";
+
+const INVISIBLE_TEXT_RE = /[\u200b\ufeff]/g;
 
 export function isConversationHeaderMenuChord(event, { mac = false } = {}) {
   if (!event || event.defaultPrevented || event.repeat) return false;
@@ -39,12 +45,6 @@ export function isConversationHeaderMenuChord(event, { mac = false } = {}) {
     return !!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
   }
   return !!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
-}
-
-function readEditableText(el) {
-  if (!el) return "";
-  if (typeof el.value === "string") return el.value;
-  return String(el.textContent || "").replace(/\u200b/g, "");
 }
 
 function isTextInputElement(el) {
@@ -68,12 +68,66 @@ function isContentEditableElement(el) {
 }
 
 /**
+ * 精确判断真实 Slate 编辑器 DOM 是否含有可删除内容：
+ * - 忽略 Slate 占位符（`[data-slate-placeholder]`）与零宽节点（`[data-slate-zero-width]` / `\uFEFF`）
+ * - 存在内联 void pill（`[data-slate-void="true"]`）、多段落（`> 1` 顶层块）或任意真实文本（`[data-slate-string]`）即判为非空
+ * - 若外层 `.composer-field--slate` 提供了 `data-composer-empty="false"`（Slate 权威模型非空），立即判为非空
+ */
+export function hasSlateEditableContent(slateEl) {
+  if (!slateEl) return false;
+  const field = typeof slateEl.closest === "function" ? slateEl.closest(".composer-field--slate") : null;
+  const emptyAttr = field?.getAttribute?.("data-composer-empty");
+  if (emptyAttr === "false") return true;
+
+  if (typeof slateEl.querySelector === "function") {
+    if (slateEl.querySelector('[data-slate-void="true"]')) return true;
+  }
+  if (typeof slateEl.querySelectorAll === "function") {
+    const strings = slateEl.querySelectorAll('[data-slate-string="true"]');
+    for (const node of strings) {
+      if (node.closest?.("[data-slate-placeholder]")) continue;
+      const txt = String(node.textContent || "").replace(INVISIBLE_TEXT_RE, "");
+      if (txt.length > 0) return true;
+    }
+    const blocks = Array.from(slateEl.children || []).filter(
+      (child) => child?.getAttribute?.("data-slate-node") === "element",
+    );
+    if (blocks.length > 1) return true;
+    if (emptyAttr === "true") return false;
+    // 若 DOM 中确实存在 Slate 结构节点（placeholder / zero-width / element）但无真实字符串、无 void、单段落 → 空
+    if (
+      blocks.length > 0 ||
+      slateEl.querySelector("[data-slate-placeholder], [data-slate-zero-width]")
+    ) {
+      return false;
+    }
+  }
+  if (emptyAttr === "true") return false;
+  return String(slateEl.textContent || "").replace(INVISIBLE_TEXT_RE, "").length > 0;
+}
+
+function hasComposerEditableContent(editableEl) {
+  if (!editableEl) return false;
+  if (typeof editableEl.value === "string") {
+    return editableEl.value.length > 0;
+  }
+  const slateEl =
+    editableEl.getAttribute?.("data-slate-editor") === "true"
+      ? editableEl
+      : editableEl.closest?.('[data-slate-editor="true"]') || null;
+  if (slateEl) {
+    return hasSlateEditableContent(slateEl);
+  }
+  return String(editableEl.textContent || "").replace(INVISIBLE_TEXT_RE, "").length > 0;
+}
+
+/**
  * 判断当前目标是否应保留原生 Command/Control+Backspace 文本删除语义。
  */
 export function shouldYieldBackspaceToTextEditing(target) {
   if (!target || typeof target !== "object") return false;
 
-  // 代码编辑器、文档编辑器、终端等独立编辑表面一律优先保留原生删除
+  // 代码编辑器、文档编辑器、终端、消息气泡行内编辑框一律优先保留原生删除
   if (typeof target.closest === "function" && target.closest(DEDICATED_EDITOR_SELECTOR)) {
     return true;
   }
@@ -81,10 +135,19 @@ export function shouldYieldBackspaceToTextEditing(target) {
   const inComposer =
     typeof target.closest === "function" && Boolean(target.closest(COMPOSER_HOST_SELECTOR));
 
+  // 非主 composer 内的其他 Slate 编辑器（如独立文档/外部编辑框）一律保留原生删除
+  if (
+    !inComposer &&
+    typeof target.closest === "function" &&
+    target.closest('[data-slate-editor="true"]')
+  ) {
+    return true;
+  }
+
   const editableEl = isTextInputElement(target)
     ? target
     : typeof target.closest === "function"
-      ? target.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')
+      ? target.closest('input, textarea, [data-slate-editor="true"], [contenteditable]:not([contenteditable="false"])')
       : isContentEditableElement(target)
         ? target
         : null;
@@ -97,8 +160,8 @@ export function shouldYieldBackspaceToTextEditing(target) {
   // 非主 composer 的普通输入框/多行框（搜索框、改名框、表单等）始终保留原生删除
   if (!inComposer) return true;
 
-  // 主 composer 仅在完全为空（删除无任何效果）时允许打开菜单；有内容时绝不抢夺行首/按词删除
-  return readEditableText(editableEl).length > 0;
+  // 主 composer 仅在真正为空（删除无任何效果）时允许打开菜单；有文本/换行/引用 pill 时绝不抢夺原生删除
+  return hasComposerEditableContent(editableEl);
 }
 
 export function shouldToggleConversationHeaderMenuShortcut(

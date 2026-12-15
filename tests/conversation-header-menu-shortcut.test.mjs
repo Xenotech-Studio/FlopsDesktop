@@ -64,6 +64,46 @@ test("text-deletion conflict guard yields in editors/inputs and non-empty compos
   composer.textContent = "hello";
   assert.equal(shouldYieldBackspaceToTextEditing(composer), true);
 
+  // Main composer with real Slate DOM (including [data-slate-editor="true"], placeholder text, and \uFEFF zero-width span!)
+  const slateComposerDom = new JSDOM(`<!doctype html>
+    <div class="composer-pill">
+      <div class="composer-field composer-field--slate" data-composer-empty="true">
+        <div id="real-slate" data-slate-editor="true" contenteditable="true">
+          <div data-slate-node="element">
+            <span data-slate-node="text">
+              <span data-slate-leaf="true">
+                <span data-slate-placeholder="true" contenteditable="false">给 Flops 发消息…</span>
+                <span data-slate-zero-width="n" data-slate-length="0">\ufeff<br></span>
+              </span>
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="user-bubble-edit-compose-shell">
+      <div class="composer-field composer-field--slate" data-composer-empty="true">
+        <div id="bubble-edit-slate" data-slate-editor="true" contenteditable="true"></div>
+      </div>
+    </div>`);
+  const sDoc = slateComposerDom.window.document;
+  const realSlate = sDoc.getElementById("real-slate");
+  // Empty real Slate composer (even with placeholder text + \uFEFF!) -> MUST allow opening menu
+  assert.equal(shouldYieldBackspaceToTextEditing(realSlate), false);
+  // Even without data-composer-empty attr, pure Slate DOM inspection must still ignore placeholder & \uFEFF
+  realSlate.closest(".composer-field--slate").removeAttribute("data-composer-empty");
+  assert.equal(shouldYieldBackspaceToTextEditing(realSlate), false);
+  // Bubble-edit Slate composer (outside .composer-pill) -> MUST yield
+  assert.equal(shouldYieldBackspaceToTextEditing(sDoc.getElementById("bubble-edit-slate")), true);
+  // Adding an inline void ref pill -> MUST yield to native delete
+  realSlate.innerHTML = `<div data-slate-node="element"><span data-slate-void="true">doc.md</span><span data-slate-zero-width="n">\ufeff</span></div>`;
+  assert.equal(shouldYieldBackspaceToTextEditing(realSlate), true);
+  // Adding real text string -> MUST yield to native delete
+  realSlate.innerHTML = `<div data-slate-node="element"><span data-slate-string="true">hello</span></div>`;
+  assert.equal(shouldYieldBackspaceToTextEditing(realSlate), true);
+  // Multi-paragraph empty lines -> MUST yield to native delete
+  realSlate.innerHTML = `<div data-slate-node="element"><span data-slate-zero-width="n">\ufeff</span></div><div data-slate-node="element"><span data-slate-zero-width="n">\ufeff</span></div>`;
+  assert.equal(shouldYieldBackspaceToTextEditing(realSlate), true);
+
   // Full shortcut guard checks blocking overlays & toggle-close when already open
   const ev = { key: "Backspace", code: "Backspace", metaKey: true, target: doc.getElementById("msg-btn") };
   assert.equal(shouldToggleConversationHeaderMenuShortcut(ev, { mac: true, enabled: true, ready: true, isOpen: false, hasBlockingOverlay: true }), false);

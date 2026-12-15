@@ -687,11 +687,13 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     // "IME 组合期间我们的状态更新触发了几次"，不靠代码读出来的猜测。
     noteComposerOnChange(imeComposingRef.current);
     refLifecycle.reconcile();
+    const empty = isEditorEmpty(editor);
+    // 同步维护 DOM 属性供全局快捷键（如 Cmd/Ctrl+Backspace）零重渲染读取当前真实空/非空状态
+    editableContainerRef.current?.setAttribute?.("data-composer-empty", empty ? "true" : "false");
     if (typeof onChange !== "function") return;
     const text = extractTextFromValue(editor.children);
     const skillSlug = extractSkillSlug(editor);
     const refKeys = extractRefKeys(editor);
-    const empty = isEditorEmpty(editor);
     const isMultiline =
       isMultilineRef.current !== null ? isMultilineRef.current : measureIsMultilineSync(editableContainerRef.current);
     onChange({ text, skillSlug, refKeys, document: editor.children, pendingRefCount: pendingRefCount(editor), isMultiline, isEmpty: empty, isComposing: imeComposingRef.current });
@@ -905,6 +907,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       <div
         ref={editableContainerRef}
         className="composer-field composer-field--slate"
+        data-composer-empty={isEditorEmpty(editor) ? "true" : "false"}
         onDragOver={(e) => handleTabDragOver(e, editableContainerRef.current)}
         onDragLeave={(e) => handleTabDragLeave(e, editableContainerRef.current)}
         onDrop={handleTabDrop}
