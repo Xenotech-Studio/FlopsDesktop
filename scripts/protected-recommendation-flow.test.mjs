@@ -30,7 +30,13 @@ import {
 import { watchProtectedReplies } from '../src/lib/watchProtectedReplies.js';
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../src/utils/inputPresentation.mjs';
 import { chatStreamRunId, classifyActiveRun, isRunAlreadyActiveError } from '../src/utils/activeRunFollow.js';
-import { composerInterjectionKeyAction } from '../src/utils/composerInterjectionShortcut.mjs';
+import {
+  DEFAULT_MID_GEN_SEND_MODE,
+  MID_GEN_SEND_MODE_ENTER_INTERJECT,
+  MID_GEN_SEND_MODE_ENTER_QUEUE,
+  composerInterjectionKeyAction,
+  resolveMidGenerationEnterAction,
+} from '../src/utils/composerInterjectionShortcut.mjs';
 import { createComposerDraft, isComposerDraftEmpty, restoreComposerDraft } from '../src/utils/composerDraft.js';
 
 const require = createRequire(import.meta.url);
@@ -606,7 +612,11 @@ function mountRealChatConversationPanel({
     chatStreamRunId,
     classifyActiveRun,
     isRunAlreadyActiveError,
+    DEFAULT_MID_GEN_SEND_MODE,
+    MID_GEN_SEND_MODE_ENTER_INTERJECT,
+    MID_GEN_SEND_MODE_ENTER_QUEUE,
     composerInterjectionKeyAction,
+    resolveMidGenerationEnterAction,
     WIDGET_ECHO_EVENT: 'flops:widget-echo',
     WIDGET_ECHO_ACK_EVENT: 'flops:widget-echo-ack',
     WIDGET_ECHO_MAX_TEXT: 4000,
@@ -1067,17 +1077,20 @@ test('Real mounted ChatConversationPanel: click sends adoption scope + stops dic
     assert.equal(panel.composerHandle.getText(), '');
     assert.equal(panel.enqueueCalls.length, 0);
 
-    // 9B. While loading===true, ordinary typed text MUST queue via Enter (enqueueSendQueue)
-    //     and inject via Ctrl+Enter/Alt+Enter (enqueueSendQueue + injectSendQueueItem)!
-    panel.composerHandle.setPlainText('运行中我手打的普通排队消息');
+    // 9B. While loading===true under the default enter_interject mode, ordinary typed text
+    //     interjects via Enter/onSubmit (enqueueSendQueue + injectSendQueueItem)
+    //     and queues as pending via Ctrl+Enter/Cmd+Enter (enqueueSendQueue only)!
+    panel.composerHandle.setPlainText('运行中我手打的默认穿插消息');
     assert.equal(panel.getComposerProps().loading, true);
     panel.getComposerProps().onSubmit();
     await new Promise(r => setTimeout(r, 20));
     assert.equal(panel.streamCalls.length, streamsBefore9A + 1); // no new direct stream
     assert.equal(panel.enqueueCalls.length, 1);
-    assert.equal(panel.enqueueCalls[0].message, '运行中我手打的普通排队消息');
+    assert.equal(panel.enqueueCalls[0].message, '运行中我手打的默认穿插消息');
+    assert.equal(panel.injectCalls.length, 1);
+    assert.equal(panel.injectCalls[0].itemId, panel.enqueueCalls[0].id);
 
-    panel.composerHandle.setPlainText('运行中立刻穿插消息');
+    panel.composerHandle.setPlainText('运行中Ctrl+Enter待发消息');
     assert.equal(panel.getComposerProps().loading, true);
     panel.getComposerProps().onComposerKeyDown({
       key: 'Enter',
@@ -1089,9 +1102,8 @@ test('Real mounted ChatConversationPanel: click sends adoption scope + stops dic
     });
     await new Promise(r => setTimeout(r, 20));
     assert.equal(panel.enqueueCalls.length, 2);
-    assert.equal(panel.enqueueCalls[1].message, '运行中立刻穿插消息');
+    assert.equal(panel.enqueueCalls[1].message, '运行中Ctrl+Enter待发消息');
     assert.equal(panel.injectCalls.length, 1);
-    assert.equal(panel.injectCalls[0].itemId, panel.enqueueCalls[1].id);
     releaseBg1();
     await new Promise(r => setTimeout(r, 40));
     assert.equal(panel.getComposerProps().loading, false);

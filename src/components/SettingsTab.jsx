@@ -60,6 +60,7 @@ import ChangePasswordModal from "./userAuth/ChangePasswordModal.jsx";
 import AccountSecurityModal from "./userAuth/AccountSecurityModal.jsx";
 import { CLEARABLE_NAMESPACES } from "../lib/localSettings.js";
 import {
+  DEFAULT_MID_GEN_SEND_MODE,
   MID_GEN_SEND_MODE_ENTER_QUEUE,
   MID_GEN_SEND_MODE_ENTER_INTERJECT,
   midGenerationModifierLabel,
@@ -194,7 +195,7 @@ export default function SettingsTab({
   onShowTokenUsageInChatChange,
   hideShortThinking,
   onHideShortThinkingChange,
-  midGenerationSendMode = MID_GEN_SEND_MODE_ENTER_QUEUE,
+  midGenerationSendMode = DEFAULT_MID_GEN_SEND_MODE,
   onMidGenerationSendModeChange,
   ttsAutoplay = false,
   onTtsAutoplayChange,
@@ -1426,20 +1427,9 @@ export default function SettingsTab({
                   <span className="settings-scope-badge settings-scope-badge--account">账号同步</span>
                 </div>
                 <p className="settings-card-desc">
-                  切换助手正在生成回复时发送中途消息的按键分工（Shift + Enter 仍为换行，输入法选字不受影响）。已穿插但尚未被助手消化的消息可点击「收回待发」退回待发队列，待发消息也可随时转为立即穿插。
+                  默认在助手生成回复时按 Enter 立即穿插、按 {midGenerationModifierLabel()} 加入待发队列，也可切换为相反分工（非生成中的普通 Enter 发送、Shift + Enter 换行与输入法选字不受影响）。已穿插但尚未被助手消化的消息可点击「收回待发」退回待发队列，待发消息也可随时转为立即穿插。
                 </p>
                 <div className="settings-radio-pills" role="radiogroup" aria-label="回复生成中的发送快捷键">
-                  <label
-                    className={`settings-radio-pill${midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_QUEUE ? " is-selected" : ""}`}
-                  >
-                    <input
-                      type="radio"
-                      name="mid-generation-send-mode-desktop"
-                      checked={midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_QUEUE}
-                      onChange={() => onMidGenerationSendModeChange?.(MID_GEN_SEND_MODE_ENTER_QUEUE)}
-                    />
-                    <span>Enter 待发 / {midGenerationModifierLabel()} 立即穿插（默认）</span>
-                  </label>
                   <label
                     className={`settings-radio-pill${midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT ? " is-selected" : ""}`}
                   >
@@ -1449,7 +1439,18 @@ export default function SettingsTab({
                       checked={midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT}
                       onChange={() => onMidGenerationSendModeChange?.(MID_GEN_SEND_MODE_ENTER_INTERJECT)}
                     />
-                    <span>Enter 立即穿插 / {midGenerationModifierLabel()} 待发</span>
+                    <span>Enter 立即穿插 / {midGenerationModifierLabel()} 加入待发（默认）</span>
+                  </label>
+                  <label
+                    className={`settings-radio-pill${midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_QUEUE ? " is-selected" : ""}`}
+                  >
+                    <input
+                      type="radio"
+                      name="mid-generation-send-mode-desktop"
+                      checked={midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_QUEUE}
+                      onChange={() => onMidGenerationSendModeChange?.(MID_GEN_SEND_MODE_ENTER_QUEUE)}
+                    />
+                    <span>Enter 加入待发 / {midGenerationModifierLabel()} 立即穿插</span>
                   </label>
                 </div>
               </section>

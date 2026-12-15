@@ -3,40 +3,46 @@ import { createRoot } from 'react-dom/client';
 import Composer from '../../src/components/DesktopChatComposerPill.jsx';
 import { LocalDictationProvider } from '../../src/lib/localDictationStore.jsx';
 import {
-  MID_GEN_SEND_MODE_ENTER_QUEUE,
   resolveMidGenerationEnterAction,
 } from '../../src/utils/composerInterjectionShortcut.mjs';
 import '../../src/app.css';
 
-window.probe = { interjections: 0, sends: 0 };
+window.probe = { interjections: 0, queues: 0, normalSends: 0 };
 
 function Fixture() {
   const composerRef = useRef(null);
   const attachmentInputRef = useRef(null);
   const [platform, setPlatform] = useState('win32');
-  const [mode, setMode] = useState(MID_GEN_SEND_MODE_ENTER_QUEUE);
+  const [mode, setMode] = useState(undefined);
+  const [loading, setLoading] = useState(true);
   const [snapshot, setSnapshot] = useState({ isEmpty: true, text: '', pendingRefCount: 0 });
   window.probe.composer = composerRef.current;
   window.probe.setPlatform = setPlatform;
   window.probe.setMode = setMode;
+  window.probe.setLoading = setLoading;
   window.probe.snapshot = snapshot;
   const onComposerKeyDown = useCallback((event) => {
+    if (!loading) return;
     const resolved = resolveMidGenerationEnterAction(event, { mode, platform });
     if (!resolved) return;
     event.preventDefault();
     if (resolved.action === 'consume') return;
     if (resolved.action === 'interject') window.probe.interjections++;
-    else window.probe.sends++;
-  }, [mode, platform]);
+    else window.probe.queues++;
+  }, [loading, mode, platform]);
   return <div style={{ width: 700, margin: '120px auto' }}>
     <Composer
       composerRef={composerRef}
       attachmentInputRef={attachmentInputRef}
       onComposerChange={setSnapshot}
       onComposerKeyDown={onComposerKeyDown}
-      onSubmit={event => { event.preventDefault(); window.probe.sends++; }}
+      onSubmit={event => {
+        event.preventDefault();
+        if (loading) window.probe.queues++;
+        else window.probe.normalSends++;
+      }}
       onStop={() => {}}
-      loading
+      loading={loading}
       canSend
       showStopButton={false}
     />

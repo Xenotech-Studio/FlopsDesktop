@@ -1,6 +1,7 @@
 import {
   MID_GEN_SEND_MODE_ENTER_QUEUE,
   MID_GEN_SEND_MODE_ENTER_INTERJECT,
+  DEFAULT_MID_GEN_SEND_MODE,
   normalizeMidGenerationSendMode,
   detectRuntimePlatform,
   midGenerationModifierLabel,
@@ -10,15 +11,20 @@ import {
 export {
   MID_GEN_SEND_MODE_ENTER_QUEUE,
   MID_GEN_SEND_MODE_ENTER_INTERJECT,
+  DEFAULT_MID_GEN_SEND_MODE,
   normalizeMidGenerationSendMode,
   midGenerationModifierLabel,
   resolveMidGenerationEnterAction,
 };
 
-/** Legacy helper: returns "trigger", "consume" for held-key repeats, or null for default enter_queue interject key. */
-export function composerInterjectionKeyAction(event, platform = detectRuntimePlatform()) {
+/** Helper: returns "trigger", "consume" for held-key repeats, or null when the key triggers interjection under `mode`. */
+export function composerInterjectionKeyAction(
+  event,
+  platform = detectRuntimePlatform(),
+  mode = DEFAULT_MID_GEN_SEND_MODE,
+) {
   const resolved = resolveMidGenerationEnterAction(event, {
-    mode: MID_GEN_SEND_MODE_ENTER_QUEUE,
+    mode,
     platform,
     allowWinAltCompat: true,
   });

@@ -238,7 +238,7 @@ import { hasVisibleAriaModal } from "../lib/escClaimRegistry.js";
 import { isMac } from "../../main/shortcuts.mjs";
 import { isWorkspaceNavModifier, isWorkspaceDigitAliasModifier, parseMacModeStepKey, parseMacWorkspaceFoldKey, parseNavDigit } from "../utils/navModifiers.js";
 import {
-  MID_GEN_SEND_MODE_ENTER_QUEUE,
+  DEFAULT_MID_GEN_SEND_MODE,
   MID_GEN_SEND_MODE_ENTER_INTERJECT,
   resolveMidGenerationEnterAction,
 } from "../utils/composerInterjectionShortcut.mjs";
@@ -748,8 +748,8 @@ function ChatConversationPanel({
   modelCapabilities = {},
   /** 用户偏好：闭合且 < 3s 的思考块不渲染（与 web 一致） */
   hideShortThinking = false,
-  /** 用户偏好：回复生成中的中途发送快捷键分工 */
-  midGenerationSendMode = MID_GEN_SEND_MODE_ENTER_QUEUE,
+  /** 用户偏好：回复生成中的中途发送快捷键分工（默认 enter_interject：Enter 立即穿插 / Mod+Enter 加入待发） */
+  midGenerationSendMode = DEFAULT_MID_GEN_SEND_MODE,
   /** 语音播放开关：开=连 /api/ws/audio 订阅后端合成语音，关=不连。见 utils/voiceSynthesis.js */
   ttsAutoplay = false,
   onOpenDeviceSettings,
@@ -9279,8 +9279,7 @@ function ChatConversationPanel({
       /* ignore：复制失败静默 */
     }
   }, []);
-  /** streaming 期间 Windows Alt+Enter / macOS Command+Enter：把 composer 内容 enqueue 入队后立刻 inject 穿插进当前 run，
-   *  而非普通 Enter 的「入队等续发」。乐观直接钉在流式末尾（不走待发队列 UI）。 */
+  /** streaming 期间按偏好立即穿插：把 composer 内容 enqueue 入队后立刻 inject 穿插进当前 run。 */
   const enqueueAndInject = useCallback(async () => {
     if (!composerAccessRef.current.act) return;
     const id = String(panelId || "").trim();
@@ -9394,8 +9393,7 @@ function ChatConversationPanel({
       onError?.(e?.message || String(e));
     }
   }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds, fetchSendQueue]);
-  /** composer 键盘处理：区分 streaming 期间的 Enter（入队等续发）与平台穿插键。
-   *  仅拦截 Windows Alt+Enter / macOS Command+Enter（Linux 保持原 Mod+Enter）；其余按键交回 composer。 */
+  /** composer 键盘处理：区分 streaming 期间的 Enter 与 Mod+Enter（默认 Enter 立即穿插 / Command 或 Control+Enter 加入待发，可偏好反转）；其余按键交回 composer。 */
   const handleComposerKeyDown = useCallback(
     (e) => {
       if (e.key === "Escape" && !e.defaultPrevented) {

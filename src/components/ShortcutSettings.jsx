@@ -87,7 +87,7 @@ export default function ShortcutSettings() {
         <p className="settings-section-desc">
           同键冲突优先当前作用域，同作用域按列表顺序响应。系统编辑与退出键受保护。macOS 的工作区模式切换使用物理 Comma / Period（&lt; / &gt; 键，不分输入法）；单按 Esc 与 macOS 的 Command ` 侧栏/项目手势、Option ` / Option Tab 目录抽屉由各自模块管理；
           Command D 在 Cocoder 代码编辑器聚焦时让路给“选中下一个相同词”。本页改键仅作用于桌面渲染层。
-          流式回复中的中途消息可在「偏好设置」切换 Enter 与 {isMac() ? "Command Enter" : "Control Enter"} 的待发 / 立即穿插分工（Windows 兼容 Alt Enter）；若与本页改键冲突，本页快捷键优先。
+          流式回复中的中途消息默认为 Enter 立即穿插、{isMac() ? "Command Enter" : "Control Enter"} 加入待发（Windows 兼容 Alt Enter），可在「偏好设置」切换为相反分工；若与本页改键冲突，本页快捷键优先。
         </p>
         <button
           className="app-update-check-btn"

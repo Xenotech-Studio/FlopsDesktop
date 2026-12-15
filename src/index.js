@@ -52,7 +52,7 @@ import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { mergePinTabMetadata, refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
 import { mergeCowriterLayoutUpdate } from "./utils/bootWorkspaceLayoutHint.js";
 import {
-  MID_GEN_SEND_MODE_ENTER_QUEUE,
+  DEFAULT_MID_GEN_SEND_MODE,
   normalizeMidGenerationSendMode,
 } from "./flops-chat-ui";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, lsSubscribe, LS_KEYS } from "./lib/localSettings.js";
@@ -362,8 +362,8 @@ function App() {
   const [usageCurrencyDisplay, setUsageCurrencyDisplay] = useState(() => normalizeUsageCurrencyMode());
   /** 用户偏好：闭合且 < 3s 的短思考整块不渲染（默认开启，与 web 一致） */
   const [hideShortThinking, setHideShortThinking] = useState(false);
-  /** 用户偏好：生成回复时的中途发送快捷键分工（默认 enter_queue：Enter 待发 / Mod+Enter 立即穿插） */
-  const [midGenerationSendMode, setMidGenerationSendMode] = useState(MID_GEN_SEND_MODE_ENTER_QUEUE);
+  /** 用户偏好：生成回复时的中途发送快捷键分工（默认 enter_interject：Enter 立即穿插 / Mod+Enter 加入待发） */
+  const [midGenerationSendMode, setMidGenerationSendMode] = useState(DEFAULT_MID_GEN_SEND_MODE);
   /** 本机朗读开关（per-device，仅保存在本机 localSettings，不跨端同步；默认关闭）。 */
   const [ttsAutoplay, setTtsAutoplay] = useState(() => readLocalTtsEnabled());
   /** IANA timezone belongs to the authenticated user, never this Electron process. */
@@ -956,9 +956,7 @@ function App() {
         if (typeof p.hide_short_thinking === "boolean") {
           setHideShortThinking(p.hide_short_thinking);
         }
-        if (p.mid_generation_send_mode != null) {
-          setMidGenerationSendMode(normalizeMidGenerationSendMode(p.mid_generation_send_mode));
-        }
+        setMidGenerationSendMode(normalizeMidGenerationSendMode(p.mid_generation_send_mode));
         if (p.usage_currency_display != null) {
           setUsageCurrencyDisplay(normalizeUsageCurrencyMode(p.usage_currency_display));
         }
