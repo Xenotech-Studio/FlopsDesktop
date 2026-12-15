@@ -1,6 +1,14 @@
 import { useAgentLoopDebug } from "../hooks/useAgentLoopDebug.js";
 import { dispatcher, useShortcut, useShortcutScope, useKeymap } from '../shortcuts/store.js';
-import { canonical, createSidebarShortcutController, formatBinding, isMac, mountSidebarFindShortcut } from '../shortcuts/core.mjs';
+import {
+  canonical,
+  createSidebarShortcutController,
+  formatBinding,
+  isMac,
+  isSidebarSearchFocused,
+  mountSidebarFindShortcut,
+  resolveSidebarFindAction,
+} from '../shortcuts/core.mjs';
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -755,9 +763,34 @@ export default function ChatTab({
       platform: coreApi?.platform,
       isBlocked: () => chatHiddenRef.current || !sidebarSearchRef.current ||
         isBlocked() || !!document.querySelector("dialog:modal"),
-      onFind: () => {
-        if (historyDropdownOpenRef.current) sidebarSearchRef.current?.focus();
-        else controller.openForFind();
+      isOwnedEvent: (event) => {
+        if (!historyDropdownOpenRef.current) return false;
+        const input = sidebarSearchRef.current;
+        const root = historyDropdownRef?.current;
+        const active = document.activeElement;
+        if (isSidebarSearchFocused({ isOpen: true, searchInput: input, activeElement: active, eventTarget: event?.target })) {
+          return true;
+        }
+        return Boolean(
+          root &&
+          ((active && root.contains(active)) ||
+            (typeof Node !== "undefined" && event?.target instanceof Node && root.contains(event.target))),
+        );
+      },
+      onFind: (event) => {
+        const action = resolveSidebarFindAction({
+          isOpen: historyDropdownOpenRef.current,
+          searchInput: sidebarSearchRef.current,
+          activeElement: document.activeElement,
+          eventTarget: event?.target,
+        });
+        // TODO(focus-cue): 待 6c119691 的共享向内收缩聚焦动效 API 落地后，
+        // 在 action === "open"（侧栏打开并聚焦搜索框后）与 action === "focus"（重新聚焦搜索框）时
+        // 对 sidebarSearchRef.current?.closest?.(".conv-sidebar-search") 触发共享动效；
+        // action === "close"（关闭侧栏）不触发。
+        if (action === "open") controller.openForFind();
+        else if (action === "close") controller.closeForFind();
+        else sidebarSearchRef.current?.focus();
       },
     });
     window.addEventListener('keydown', controller.onCaptureKeyDown, true);

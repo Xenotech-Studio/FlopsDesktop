@@ -29,6 +29,7 @@ import {
     isImeKeyEvent,
     matchSidebarProjectEqualShortcut,
     resolveSidebarHighlightIndex,
+    resolveSidebarStepKey,
     sidebarProjectShortcutHint,
     stepSidebarHighlightIndex,
 } from '../lib/sidebarSearchNav.mjs';
@@ -1116,9 +1117,9 @@ function ConversationSidebar({
     }, []);
 
     /** 整个抽屉内的键盘导航：事件冒泡到 inner 统一处理，焦点在搜索框 / body 区域间切换。
-     *  搜索态有结果时首项自动高亮，Enter 直接跳转，↓/↑ 从首项切换且焦点留在搜索框便于继续编辑；
-     *  默认态 ↓ 首次从搜索框进入列表第 0 项（焦点交给 body），↑ 到顶回搜索框；
-     *  IME 合成期间及 compositionend 50ms 窗口内绝不误触发跳转。 */
+     *  搜索态有结果时首项自动高亮，Enter 直接跳转，↓/↑ 与 Tab/Shift+Tab 从首项切换且焦点留在搜索框便于继续编辑；
+     *  默认态 ↓/Tab 首次从搜索框进入列表第 0 项（焦点交给 body），↑/Shift+Tab 到顶回搜索框；
+     *  弹窗、IME 合成期间、带修饰键的 Tab（如 Option+Tab）及按钮/单选等明确子控件一律保留原生行为。 */
     const handleKeyDown = useCallback(
         (e) => {
             if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter' && e.key !== 'Escape' && e.key !== 'Tab') return;
@@ -1135,25 +1136,36 @@ function ConversationSidebar({
                 }
                 return;
             }
-            // 抑制后续鼠标移动 500ms——Mac 触控板在按键时可能产生微小光标移动触发 onMouseMove 清除高亮
-            if (keyNavTimerRef.current) clearTimeout(keyNavTimerRef.current);
-            keyNavTimerRef.current = setTimeout(() => { keyNavTimerRef.current = null; }, 500);
 
             const isControlTarget =
                 typeof Element !== 'undefined' &&
                 e.target instanceof Element &&
                 e.target !== bodyRef.current &&
                 e.target !== searchInputRef.current &&
-                Boolean(e.target.closest('button, a, input, select, textarea, [role="radio"]'));
+                Boolean(e.target.closest('button, a, input, select, textarea, [role="radio"], [contenteditable]:not([contenteditable="false"])'));
 
-            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            const stepKey = resolveSidebarStepKey(e);
+            if (stepKey) {
+                if (e.key === 'Tab') {
+                    if (isControlTarget || deleteTarget !== null || createFolderTarget !== null || hasVisibleAriaModal() || isEscClaimActive()) {
+                        return;
+                    }
+                }
+                // 抑制后续鼠标移动 500ms——Mac 触控板在按键时可能产生微小光标移动触发 onMouseMove 清除高亮
+                if (keyNavTimerRef.current) clearTimeout(keyNavTimerRef.current);
+                keyNavTimerRef.current = setTimeout(() => { keyNavTimerRef.current = null; }, 500);
+
                 const step = stepSidebarHighlightIndex({
-                    key: e.key,
+                    key: stepKey,
                     searching,
                     navItems,
                     highlightIndex,
                 });
-                if (step.focusTarget === null) return;
+                if (step.focusTarget === null) {
+                    // Tab / Shift+Tab 在搜索框顶部或空结果时阻止浏览器焦点逃出侧边栏
+                    if (e.key === 'Tab') e.preventDefault();
+                    return;
+                }
                 e.preventDefault();
                 if (step.focusTarget === 'body') bodyRef.current?.focus();
                 else if (step.focusTarget === 'search') focusSearch();
@@ -1161,6 +1173,8 @@ function ConversationSidebar({
                 highlightedKeyRef.current = step.index >= 0 ? (navItems[step.index]?.key ?? null) : null;
             } else if (e.key === 'Enter') {
                 if (isControlTarget) return;
+                if (keyNavTimerRef.current) clearTimeout(keyNavTimerRef.current);
+                keyNavTimerRef.current = setTimeout(() => { keyNavTimerRef.current = null; }, 500);
                 const targetIndex = highlightIndex >= 0
                     ? highlightIndex
                     : (searching && navItems.length > 0 ? 0 : -1);
@@ -1168,19 +1182,9 @@ function ConversationSidebar({
                     e.preventDefault();
                     activateItem(navItems[targetIndex]);
                 }
-            } else if (e.key === 'Tab') {
-                if (isControlTarget) return;
-                if (highlightIndex >= 0 && highlightIndex < navItems.length) {
-                    const it = navItems[highlightIndex];
-                    if (it.kind === 'project') {
-                        e.preventDefault();
-                        toggleProject(it.pid);
-                    } else if (it.kind === 'folder') {
-                        e.preventDefault();
-                        toggleFolder(it.fid);
-                    }
-                }
             } else if (e.key === 'Escape') {
+                if (keyNavTimerRef.current) clearTimeout(keyNavTimerRef.current);
+                keyNavTimerRef.current = setTimeout(() => { keyNavTimerRef.current = null; }, 500);
                 if (searching) {
                     // 搜索态优先清空搜索词回到完整列表，避免留下词条却丢掉首项高亮
                     e.preventDefault();
@@ -1199,7 +1203,7 @@ function ConversationSidebar({
                 }
             }
         },
-        [searching, navItems, highlightIndex, activateItem, focusSearch, toggleProject, toggleFolder],
+        [searching, navItems, highlightIndex, activateItem, focusSearch, deleteTarget, createFolderTarget],
     );
 
     // 鼠标一动交还控制权：默认态清掉键盘高亮；搜索态保持当前首项/选中项，避免微动打断 Enter 直达

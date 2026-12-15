@@ -210,8 +210,15 @@ export function createSidebarShortcutController({
     onOpen?.();
   };
 
+  const closeForFind = () => {
+    if (!isOpen?.()) return;
+    lastEscOpenAt = 0;
+    onClose?.();
+  };
+
   return {
     openForFind,
+    closeForFind,
     onCaptureKeyDown,
     onCaptureKeyUp,
     onBubbleKeyDown,
@@ -219,7 +226,16 @@ export function createSidebarShortcutController({
     clear,
   };
 }
-export function mountSidebarFindShortcut(target, { platform, isBlocked, onFind }) {
+export function isSidebarSearchFocused({ isOpen, searchInput, activeElement, eventTarget }) {
+  if (!isOpen || !searchInput) return false;
+  return activeElement === searchInput || eventTarget === searchInput;
+}
+export function resolveSidebarFindAction({ isOpen, searchInput, activeElement, eventTarget }) {
+  if (!isOpen) return "open";
+  if (isSidebarSearchFocused({ isOpen, searchInput, activeElement, eventTarget })) return "close";
+  return "focus";
+}
+export function mountSidebarFindShortcut(target, { platform, isBlocked, isOwnedEvent, onFind }) {
   if (platform !== "darwin" && platform !== "win32") return () => {};
   const mac = platform === "darwin";
   let composing = false;
@@ -230,12 +246,18 @@ export function mountSidebarFindShortcut(target, { platform, isBlocked, onFind }
   const onBubbleKeyDown = (event) => {
     if (!eligibleEvents.delete(event) || event.defaultPrevented || isBlocked()) return;
     event.preventDefault();
-    if (!event.repeat) onFind();
+    if (!event.repeat) onFind(event);
   };
   const onCaptureKeyDown = (event) => {
     if (event.key?.toLowerCase() !== "f" || event.altKey || event.shiftKey ||
         (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) ||
         composing || event.isComposing || event.keyCode === 229 || isBlocked()) return;
+    if (isOwnedEvent?.(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) onFind(event);
+      return;
+    }
     eligibleEvents.add(event);
     // Run after existing bubble handlers, including workspace Find handlers
     // registered on window.

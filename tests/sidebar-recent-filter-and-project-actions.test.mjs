@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1880,6 +1880,387 @@ app.whenReady().then(async () => {
     if (res.stdout) process.stdout.write(res.stdout);
     if (res.stderr) process.stderr.write(res.stderr);
     assert.equal(res.status, 0, `Electron sidebar drag-to-composer test failed with status ${res.status}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(probeUserData, { recursive: true, force: true });
+  }
+});
+
+test('Real ChatTab + ConversationSidebar Electron: Cmd/Ctrl+F three-state toggle, editor Find priority, and Tab/Shift+Tab navigation with modal/IME/control guards', async () => {
+  const electronPath = require('electron');
+  const workDir = mkdtempSync(join(tmpdir(), 'flops-sidebar-find-tab-'));
+  const probeUserData = join(tmpdir(), `flops-probe-sidebar-find-tab-${crypto.randomUUID()}`);
+  const entryPath = join(workDir, 'entry.jsx');
+  const bundleDir = join(workDir, 'dist');
+  const htmlPath = join(workDir, 'index.html');
+  const runnerPath = join(workDir, 'probe.cjs');
+  const stubDir = join(workDir, 'stubs');
+
+  try {
+    mkdirSync(stubDir, { recursive: true });
+    writeFileSync(
+      join(stubDir, 'ChatConversationPanel.jsx'),
+      `import React from 'react';
+export default function ChatConversationPanelStub({ conversationId }) {
+  return (
+    <div data-testid="panel-stub" data-conv-id={conversationId || ''}>
+      <textarea id="stub-composer" />
+      <div className="cm-editor">
+        <div
+          id="stub-cm-content"
+          className="cm-content"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key.toLowerCase() === 'f' && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              window.__CM_FIND_COUNT__ = (window.__CM_FIND_COUNT__ || 0) + 1;
+            }
+          }}
+        >
+          code
+        </div>
+      </div>
+    </div>
+  );
+}
+`,
+    );
+    writeFileSync(join(stubDir, 'ProjectWorkspace.jsx'), `import React from 'react'; export default function Stub() { return null; }`);
+    writeFileSync(join(stubDir, 'ProjectChatDock.jsx'), `import React from 'react'; export default function Stub() { return null; }`);
+    writeFileSync(join(stubDir, 'DocsWorkspace.jsx'), `import React from 'react'; export default function Stub() { return null; }`);
+
+    writeFileSync(
+      entryPath,
+      `
+import React, { useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import ${JSON.stringify(join(root, 'src/app.css'))};
+import ${JSON.stringify(join(root, 'src/theme-desktop.css'))};
+import ChatTab from ${JSON.stringify(join(root, 'src/components/ChatTab.jsx'))};
+
+window.__CM_FIND_COUNT__ = 0;
+
+const PROJECTS = [{ id: 'p1', name: 'Alpha Project' }];
+const HISTORY = [
+  { id: 'c1', title: 'Beta One', updated_at: '2026-12-15T07:00:00Z', flowtask_project_id: null, flowtask_folder_id: null },
+  { id: 'c2', title: 'Beta Two', updated_at: '2026-12-15T06:50:00Z', flowtask_project_id: null, flowtask_folder_id: null },
+  { id: 'c3', title: 'Gamma Three', updated_at: '2026-12-15T06:40:00Z', flowtask_project_id: null, flowtask_folder_id: null },
+];
+
+window.fetch = async (url) => {
+  if (String(url).endsWith('/api/flowtask/projects')) {
+    return { ok: true, status: 200, json: async () => ({ projects: PROJECTS }) };
+  }
+  if (String(url).includes('/folders')) {
+    return { ok: true, status: 200, json: async () => ({ folders: [{ id: 'f1', name: 'Sub Folder' }] }) };
+  }
+  return { ok: true, status: 200, json: async () => ({ ok: true }) };
+};
+
+const mockCoreApi = {
+  platform: ${JSON.stringify(process.platform === 'darwin' ? 'darwin' : 'win32')},
+  getLayoutPreferences: async () => ({ ok: true, preferences: { conv_sidebar_recent_filter: 'non-project' } }),
+  setLayoutPreferences: async () => ({ ok: true }),
+  browser: {
+    claimSidebarFocus: async () => ({ ok: true, reclaimedFromWebView: false }),
+    restoreSidebarFocus: async () => ({ ok: true, restored: false }),
+    clearSidebarFocus: async () => ({ ok: true }),
+  },
+};
+
+function Harness() {
+  const [historyDropdownOpen, setHistoryDropdownOpen] = useState(false);
+  const [conversationId, setConversationId] = useState('c1');
+  const historyDropdownRef = useRef(null);
+  window.__GET_SIDEBAR_OPEN__ = () => historyDropdownOpen;
+
+  return (
+    <ChatTab
+      hidden={false}
+      coreApi={mockCoreApi}
+      session={{ server_base_url: 'https://flops.example.test', access_token: 'tok', user_id: 'u1' }}
+      conversationId={conversationId}
+      conversationList={[{ id: 'c1', title: 'Beta One' }]}
+      historyList={HISTORY}
+      historyDropdownOpen={historyDropdownOpen}
+      setHistoryDropdownOpen={setHistoryDropdownOpen}
+      historyDropdownRef={historyDropdownRef}
+      openOrSelectConversation={(id) => setConversationId(id)}
+      createNewConversation={() => {}}
+      deleteConversation={() => {}}
+      renameConversation={() => {}}
+      closeConversationTab={() => {}}
+      reorderConversationTabs={() => {}}
+      toggleConversationTabCollapsed={() => {}}
+      selectedProject={null}
+      setSelectedProject={() => {}}
+      docsOpen={false}
+      setDocsOpen={() => {}}
+      projectSubTab="overview"
+      setProjectSubTab={() => {}}
+      onClearWorkspace={() => {}}
+      activeTab="chat"
+    />
+  );
+}
+
+createRoot(document.getElementById('root')).render(<Harness />);
+      `,
+    );
+
+    const webpack = require('webpack');
+    const baseWebpackConfig = require(join(root, 'config/webpack.config.js'));
+    await new Promise((resolvePromise, rejectPromise) => {
+      const compiler = webpack({
+        ...baseWebpackConfig,
+        mode: 'development',
+        devtool: false,
+        entry: { harness: entryPath },
+        output: { path: bundleDir, filename: '[name].js' },
+        plugins: [
+          new webpack.NormalModuleReplacementPlugin(/^\.\/ChatConversationPanel\.jsx$/, join(stubDir, 'ChatConversationPanel.jsx')),
+          new webpack.NormalModuleReplacementPlugin(/^\.\/ProjectWorkspace\.jsx$/, join(stubDir, 'ProjectWorkspace.jsx')),
+          new webpack.NormalModuleReplacementPlugin(/^\.\/ProjectChatDock\.jsx$/, join(stubDir, 'ProjectChatDock.jsx')),
+          new webpack.NormalModuleReplacementPlugin(/^\.\/DocsWorkspace\.jsx$/, join(stubDir, 'DocsWorkspace.jsx')),
+        ],
+      });
+      compiler.run((err, stats) => {
+        compiler.close(() => {
+          if (err) return rejectPromise(err);
+          if (stats?.hasErrors()) {
+            return rejectPromise(new Error(stats.toString({ all: false, errors: true })));
+          }
+          resolvePromise();
+        });
+      });
+    });
+
+    writeFileSync(
+      htmlPath,
+      `<!doctype html><html><head><meta charset="utf-8" /></head><body><div id="root"></div><script src="file://${join(bundleDir, 'harness.js')}"></script></body></html>`,
+    );
+
+    const isDarwin = process.platform === 'darwin';
+    const findMod = isDarwin ? 'meta' : 'control';
+
+    writeFileSync(
+      runnerPath,
+      `
+const assert = require('node:assert/strict');
+const { app, BrowserWindow } = require('electron');
+
+app.dock?.hide();
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+app.whenReady().then(async () => {
+  let win = null;
+  let exitCode = 1;
+  try {
+    win = new BrowserWindow({
+      width: 960,
+      height: 620,
+      show: false,
+      x: -4000,
+      y: -4000,
+      webPreferences: { contextIsolation: false, nodeIntegration: false },
+    });
+    await win.loadFile(${JSON.stringify(htmlPath)});
+    await wait(300);
+    win.webContents.focus();
+    await wait(50);
+
+    const run = (code) => win.webContents.executeJavaScript(\`(async () => { \${code} })()\`);
+    const sendKey = async (keyCode, modifiers = []) => {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+      await wait(15);
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+      await wait(50);
+    };
+    const typeText = async (text) => {
+      for (const ch of text) {
+        win.webContents.sendInputEvent({ type: 'keyDown', keyCode: ch });
+        win.webContents.sendInputEvent({ type: 'char', keyCode: ch });
+        win.webContents.sendInputEvent({ type: 'keyUp', keyCode: ch });
+        await wait(15);
+      }
+      await wait(50);
+    };
+    const snapshot = () => run(\`
+      const hl = document.querySelector('[data-kb-highlight]');
+      const active = document.activeElement;
+      return {
+        open: !!window.__GET_SIDEBAR_OPEN__(),
+        activeId: active?.id || '',
+        activeClass: active?.className || '',
+        activeTag: active?.tagName || '',
+        searchValue: document.querySelector('.conv-sidebar-search-input')?.value || '',
+        highlightedText: hl?.textContent?.trim() || null,
+        projectExpanded: document.querySelector('.conv-sidebar-project--row .conv-sidebar-project-main')?.getAttribute('aria-expanded') || null,
+        cmFindCount: window.__CM_FIND_COUNT__,
+      };
+    \`);
+
+    // 1. Focus composer -> Cmd/Ctrl+F opens sidebar and focuses search input
+    await run('document.getElementById("stub-composer").focus()');
+    await sendKey('F', [${JSON.stringify(findMod)}]);
+    let st = await snapshot();
+    assert.equal(st.open, true, 'Cmd/Ctrl+F from closed opens sidebar');
+    assert.match(st.activeClass, /conv-sidebar-search-input/, 'search input must be focused');
+
+    // 2. Browse mode Tab / Shift+Tab navigation:
+    //    Tab 1: moves from search input -> item 0 (文档) with focus in conv-sidebar-body
+    await sendKey('Tab');
+    st = await snapshot();
+    assert.match(st.activeClass, /conv-sidebar-body/, 'Tab from search in browse mode focuses sidebar body');
+    assert.match(st.highlightedText || '', /Docs/, 'Tab 1 highlights 1st item (Docs)');
+
+    //    Tab 2: highlights Project row (Alpha Project)
+    await sendKey('Tab');
+    st = await snapshot();
+    assert.match(st.highlightedText || '', /Alpha Project/, 'Tab 2 highlights Project row');
+    assert.equal(st.projectExpanded, 'false');
+
+    //    Tab 3: moves to next item (Beta One) WITHOUT expanding Alpha Project!
+    await sendKey('Tab');
+    st = await snapshot();
+    assert.match(st.highlightedText || '', /Beta One/, 'Tab on Project row must move to next item instead of toggling expand');
+    assert.equal(st.projectExpanded, 'false', 'Project row must remain collapsed when pressing Tab');
+
+    //    Shift+Tab walks back: Beta One -> Alpha Project -> 文档 -> search input
+    await sendKey('Tab', ['shift']);
+    st = await snapshot();
+    assert.match(st.highlightedText || '', /Alpha Project/, 'Shift+Tab moves to previous item');
+    await sendKey('Tab', ['shift']);
+    st = await snapshot();
+    assert.match(st.highlightedText || '', /Docs/, 'Shift+Tab moves to 1st item');
+    await sendKey('Tab', ['shift']);
+    st = await snapshot();
+    assert.equal(st.highlightedText, null, 'Shift+Tab from 1st item in browse mode returns to search');
+    assert.match(st.activeClass, /conv-sidebar-search-input/, 'focus returns to search input');
+
+    //    Extra Shift+Tab at top stays in search input (does not leak focus outside sidebar)
+    await sendKey('Tab', ['shift']);
+    st = await snapshot();
+    assert.match(st.activeClass, /conv-sidebar-search-input/, 'Shift+Tab at top keeps focus in search input');
+
+    // 3. Cmd/Ctrl+F three-state check with Tab focus shift:
+    //    Move focus to body via Tab -> Cmd/Ctrl+F must NOT close, must refocus search input!
+    await sendKey('Tab');
+    st = await snapshot();
+    assert.match(st.activeClass, /conv-sidebar-body/);
+    await sendKey('F', [${JSON.stringify(findMod)}]);
+    st = await snapshot();
+    assert.equal(st.open, true, 'Cmd/Ctrl+F while focus is on sidebar body must NOT close sidebar');
+    assert.match(st.activeClass, /conv-sidebar-search-input/, 'Cmd/Ctrl+F must refocus sidebar search input');
+
+    //    Now search input IS focused (empty text) -> Cmd/Ctrl+F closes sidebar & restores focus to composer!
+    await sendKey('F', [${JSON.stringify(findMod)}]);
+    st = await snapshot();
+    assert.equal(st.open, false, 'Cmd/Ctrl+F while focused in empty search input must close sidebar');
+    assert.equal(st.activeId, 'stub-composer', 'closing via Cmd/Ctrl+F restores focus to composer');
+
+    // 4. Search mode Tab / Shift+Tab + non-empty Cmd/Ctrl+F close + IME guard
+    await sendKey('F', [${JSON.stringify(findMod)}]);
+    await typeText('Beta');
+    st = await snapshot();
+    assert.equal(st.searchValue, 'Beta');
+    assert.match(st.highlightedText || '', /Beta One/, 'search auto-highlights 1st match');
+    assert.match(st.activeClass, /conv-sidebar-search-input/);
+
+    //    Tab steps to 2nd match keeping focus in search input; Shift+Tab steps back to 1st match
+    await sendKey('Tab');
+    st = await snapshot();
+    assert.match(st.highlightedText || '', /Beta Two/, 'Tab in search mode highlights 2nd result');
+    assert.match(st.activeClass, /conv-sidebar-search-input/, 'focus stays in search input during search Tab nav');
+    await sendKey('Tab', ['shift']);
+    st = await snapshot();
+    assert.match(st.highlightedText || '', /Beta One/, 'Shift+Tab in search mode returns to 1st result');
+    assert.match(st.activeClass, /conv-sidebar-search-input/);
+
+    //    IME composition blocks Tab from stepping (real browser compositionstart bubbles to React root)
+    await run('document.querySelector(".conv-sidebar-search-input").dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }))');
+    await sendKey('Tab');
+    st = await snapshot();
+    assert.match(st.highlightedText || '', /Beta One/, 'Tab during IME composition must not move highlight');
+    await run('document.querySelector(".conv-sidebar-search-input").dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }))');
+    await run('document.querySelector(".conv-sidebar-search-input").focus()');
+
+    //    Alt+Tab / Ctrl+Tab / Meta+Tab must not move highlight
+    await run(\`
+      const el = document.querySelector('.conv-sidebar-search-input');
+      for (const mod of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true, ...mod }));
+      }
+    \`);
+    st = await snapshot();
+    assert.match(st.highlightedText || '', /Beta One/, 'modified Tab must not move highlight');
+
+    //    Cmd/Ctrl+F while focused in NON-EMPTY search input closes sidebar regardless of text
+    await sendKey('F', [${JSON.stringify(findMod)}]);
+    st = await snapshot();
+    assert.equal(st.open, false, 'Cmd/Ctrl+F while focused in non-empty search input must close sidebar');
+    assert.equal(st.activeId, 'stub-composer');
+
+    // 5. Sub-control native Tab & ProjectFolderModal native Tab + CodeMirror editor Find priority
+    await sendKey('F', [${JSON.stringify(findMod)}]);
+    const radioTabPrevented = await run(\`
+      const radio = document.querySelector('.conv-sidebar-recent-filter-btn');
+      radio.focus();
+      const ev = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      radio.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    \`);
+    assert.equal(radioTabPrevented, false, 'native Tab on sidebar sub-control (filter radio) must NOT be prevented');
+
+    //    Open ProjectFolderModal and verify Tab inside folder naming input moves natively (not intercepted by sidebar)
+    await run('document.querySelector(".conv-sidebar-project-action[aria-label*=文件夹]").click()');
+    await wait(120);
+    const modalInputFocused = await run(\`
+      const modal = document.querySelector('[aria-modal="true"]');
+      const input = modal?.querySelector('input');
+      return Boolean(input && document.activeElement === input);
+    \`);
+    assert.equal(modalInputFocused, true, 'ProjectFolderModal input must receive focus');
+    await sendKey('Tab');
+    const activeInModalAfterTab = await run(\`
+      const modal = document.querySelector('[aria-modal="true"]');
+      const input = modal?.querySelector('input');
+      return Boolean(modal && modal.contains(document.activeElement) && document.activeElement !== input);
+    \`);
+    assert.equal(activeInModalAfterTab, true, 'Tab inside ProjectFolderModal must advance natively to modal controls');
+    //    Cmd/Ctrl+F while ProjectFolderModal is open must NOT close sidebar
+    await sendKey('F', [${JSON.stringify(findMod)}]);
+    st = await snapshot();
+    assert.equal(st.open, true, 'Cmd/Ctrl+F must yield while ProjectFolderModal is open');
+    //    Close modal via Escape
+    await sendKey('Escape');
+    await wait(60);
+
+    //    Focus CodeMirror editor while sidebar is open -> Cmd/Ctrl+F goes to code editor, NOT sidebar!
+    await run('document.getElementById("stub-cm-content").focus()');
+    await sendKey('F', [${JSON.stringify(findMod)}]);
+    st = await snapshot();
+    assert.equal(st.cmFindCount, 1, 'code editor Find must take priority while sidebar is open');
+    assert.equal(st.open, true, 'code editor Find must not close open sidebar');
+    assert.equal(st.activeId, 'stub-cm-content', 'code editor must retain focus');
+
+    exitCode = 0;
+  } finally {
+    if (win && !win.isDestroyed()) win.destroy();
+    app.exit(exitCode);
+  }
+});
+      `,
+    );
+
+    const res = spawnSync(
+      electronPath,
+      [runnerPath, `--user-data-dir=${probeUserData}`],
+      { cwd: root, encoding: 'utf8', timeout: 60000 },
+    );
+    if (res.stdout) process.stdout.write(res.stdout);
+    if (res.stderr) process.stderr.write(res.stderr);
+    assert.equal(res.status, 0, `Electron ChatTab Find+Tab test failed with status ${res.status}`);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
     rmSync(probeUserData, { recursive: true, force: true });

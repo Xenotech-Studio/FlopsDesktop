@@ -4,6 +4,7 @@ import {
   isImeKeyEvent,
   matchSidebarProjectEqualShortcut,
   resolveSidebarHighlightIndex,
+  resolveSidebarStepKey,
   sidebarProjectShortcutHint,
   stepSidebarHighlightIndex,
 } from '../src/lib/sidebarSearchNav.mjs';
@@ -204,4 +205,17 @@ test('matchSidebarProjectEqualShortcut uses physical Equal code across Mac/Windo
   assert.equal(sidebarProjectShortcutHint('new-folder', true), 'Command ⇧ =');
   assert.equal(sidebarProjectShortcutHint('new-chat', false), 'Ctrl =');
   assert.equal(sidebarProjectShortcutHint('new-folder', false), 'Ctrl ⇧ =');
+});
+
+test('resolveSidebarStepKey maps Tab/Shift+Tab to ArrowDown/ArrowUp while preserving Arrow keys and ignoring modified Tab', () => {
+  assert.equal(resolveSidebarStepKey({ key: 'ArrowDown' }), 'ArrowDown');
+  assert.equal(resolveSidebarStepKey({ key: 'ArrowUp' }), 'ArrowUp');
+  assert.equal(resolveSidebarStepKey({ key: 'Tab', shiftKey: false }), 'ArrowDown');
+  assert.equal(resolveSidebarStepKey({ key: 'Tab', shiftKey: true }), 'ArrowUp');
+  // Modified Tab shortcuts (macOS Option+Tab catalog drawer, Ctrl+Tab, Cmd+Tab) must NOT be hijacked
+  assert.equal(resolveSidebarStepKey({ key: 'Tab', altKey: true }), null);
+  assert.equal(resolveSidebarStepKey({ key: 'Tab', ctrlKey: true }), null);
+  assert.equal(resolveSidebarStepKey({ key: 'Tab', metaKey: true }), null);
+  assert.equal(resolveSidebarStepKey({ key: 'Tab', shiftKey: true, altKey: true }), null);
+  assert.equal(resolveSidebarStepKey({ key: 'Enter' }), null);
 });

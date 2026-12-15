@@ -16,6 +16,9 @@ import {
   isEscapeRelease,
   createSidebarShortcutController,
   isMacCatalogDrawerShortcut,
+  isSidebarSearchFocused,
+  mountSidebarFindShortcut,
+  resolveSidebarFindAction,
 } from "../main/shortcuts.mjs";
 
 function event(binding, mac = false, input = false) {
@@ -687,4 +690,157 @@ test("DeleteConversationModal claims Esc and marks dialog aria-modal", async () 
   assert.match(src, /useEscClaim\(open\)/);
   assert.match(src, /aria-modal="true"/);
   assert.match(src, /e\.preventDefault\(\)/);
+});
+
+test("Sidebar Find three-state helpers and controller.closeForFind toggle cleanly across Mac and Windows", async () => {
+  const { JSDOM } = await import("jsdom");
+  const searchInput = { id: "search" };
+  const otherEl = { id: "body" };
+  assert.equal(resolveSidebarFindAction({ isOpen: false, searchInput, activeElement: otherEl }), "open");
+  assert.equal(resolveSidebarFindAction({ isOpen: false, searchInput, activeElement: searchInput }), "open");
+  assert.equal(resolveSidebarFindAction({ isOpen: true, searchInput, activeElement: otherEl }), "focus");
+  assert.equal(resolveSidebarFindAction({ isOpen: true, searchInput, activeElement: searchInput }), "close");
+  assert.equal(
+    isSidebarSearchFocused({ isOpen: true, searchInput, activeElement: otherEl, eventTarget: searchInput }),
+    true,
+  );
+  assert.equal(
+    isSidebarSearchFocused({ isOpen: false, searchInput, activeElement: searchInput, eventTarget: searchInput }),
+    false,
+  );
+
+  // controller.closeForFind closes without triggering onDoubleEscClose even within 500ms of Esc open
+  let open = false;
+  let nowMs = 1000;
+  let doubleEscCount = 0;
+  let armCount = 0;
+  const c = createSidebarShortcutController({
+    mac: true,
+    isOpen: () => open,
+    isBlocked: () => false,
+    onArm: () => { armCount += 1; },
+    onOpen: () => { open = true; },
+    onClose: () => { open = false; },
+    onDoubleEscClose: () => { doubleEscCount += 1; },
+    now: () => nowMs,
+  });
+  const esc = () => ({ key: "Escape", code: "Escape", preventDefault() {}, stopPropagation() {} });
+  c.onBubbleKeyDown(esc());
+  c.onBubbleKeyUp(esc());
+  assert.equal(open, true);
+  nowMs = 1100;
+  c.closeForFind();
+  assert.equal(open, false, "closeForFind must close open sidebar");
+  assert.equal(doubleEscCount, 0, "closeForFind must never trigger double-Esc workspace clear");
+  c.openForFind();
+  assert.equal(open, true);
+  assert.equal(armCount, 2, "openForFind arms previous focus");
+
+  // mountSidebarFindShortcut respects owned search close vs background window/editor priority across darwin & win32
+  for (const platform of ["darwin", "win32"]) {
+    const mac = platform === "darwin";
+    const dom = new JSDOM(
+      '<!doctype html><textarea id="editor"></textarea><aside id="sb"><input id="search" /><button id="btn">x</button></aside>',
+    );
+    const { window } = dom;
+    const { document, KeyboardEvent } = window;
+    const editor = document.getElementById("editor");
+    const sb = document.getElementById("sb");
+    const search = document.getElementById("search");
+    const btn = document.getElementById("btn");
+    let sbOpen = false;
+    let editorFindCalls = 0;
+    let windowFindCalls = 0;
+    let allowWindowFind = false;
+    let allowEditorFind = false;
+    const events = [];
+
+    editor.addEventListener("keydown", (e) => {
+      if (allowEditorFind && e.key.toLowerCase() === "f") {
+        editorFindCalls += 1;
+        e.preventDefault();
+      }
+    });
+    window.addEventListener("keydown", (e) => {
+      if (allowWindowFind && e.key.toLowerCase() === "f") {
+        windowFindCalls += 1;
+        e.preventDefault();
+      }
+    });
+
+    const unmount = mountSidebarFindShortcut(window, {
+      platform,
+      isBlocked: () => false,
+      isOwnedEvent: (e) =>
+        sbOpen &&
+        (isSidebarSearchFocused({ isOpen: sbOpen, searchInput: search, activeElement: document.activeElement, eventTarget: e?.target }) ||
+          sb.contains(document.activeElement)),
+      onFind: (e) => {
+        const action = resolveSidebarFindAction({
+          isOpen: sbOpen,
+          searchInput: search,
+          activeElement: document.activeElement,
+          eventTarget: e?.target,
+        });
+        events.push(action);
+        if (action === "open") { sbOpen = true; search.focus(); }
+        else if (action === "close") { sbOpen = false; editor.focus(); }
+        else { search.focus(); }
+      },
+    });
+
+    const fireFind = (target, extra = {}) =>
+      target.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "f",
+        code: "KeyF",
+        metaKey: mac,
+        ctrlKey: !mac,
+        bubbles: true,
+        cancelable: true,
+        ...extra,
+      }));
+
+    // 1. Closed -> opens and focuses search
+    editor.focus();
+    fireFind(editor);
+    assert.deepEqual(events, ["open"]);
+    assert.equal(sbOpen, true);
+    assert.equal(document.activeElement, search);
+
+    // 2. Repeat keydown while held must not toggle closed
+    fireFind(search, { repeat: true });
+    assert.equal(sbOpen, true, "repeat Cmd/Ctrl+F must not close");
+
+    // 3. Open + focus on another sidebar element -> refocuses search without closing
+    btn.focus();
+    fireFind(btn);
+    assert.deepEqual(events, ["open", "focus"]);
+    assert.equal(sbOpen, true);
+    assert.equal(document.activeElement, search);
+
+    // 4. Open + focus in search with background window Find owner -> sidebar owns search and closes
+    allowWindowFind = true;
+    fireFind(search);
+    assert.deepEqual(events, ["open", "focus", "close"]);
+    assert.equal(sbOpen, false);
+    assert.equal(windowFindCalls, 0, "background window Find must not steal Cmd/Ctrl+F from focused sidebar search");
+
+    // 5. Closed + background window Find owner -> window Find takes priority
+    editor.focus();
+    fireFind(editor);
+    assert.equal(sbOpen, false);
+    assert.equal(windowFindCalls, 1, "window Find takes priority when sidebar is closed");
+
+    // 6. Open + focus in code editor -> editor Find takes priority without closing or refocusing sidebar
+    allowWindowFind = false;
+    sbOpen = true;
+    allowEditorFind = true;
+    editor.focus();
+    fireFind(editor);
+    assert.equal(editorFindCalls, 1, "editor Find takes priority even when sidebar is open");
+    assert.equal(sbOpen, true);
+    assert.equal(document.activeElement, editor);
+
+    unmount();
+  }
 });

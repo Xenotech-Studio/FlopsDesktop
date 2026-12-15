@@ -48,6 +48,15 @@ export function resolveSidebarHighlightIndex({
   return 0;
 }
 
+export function resolveSidebarStepKey(e) {
+  if (!e) return null;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') return e.key;
+  if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    return e.shiftKey ? 'ArrowUp' : 'ArrowDown';
+  }
+  return null;
+}
+
 export function stepSidebarHighlightIndex({ key, searching, navItems, highlightIndex }) {
   const len = Array.isArray(navItems) ? navItems.length : 0;
   if (key === 'ArrowDown') {

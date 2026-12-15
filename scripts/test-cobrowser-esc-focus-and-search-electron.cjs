@@ -106,10 +106,16 @@ app.whenReady().then(async () => {
           </div>
         </aside>
         <script type="module">
-          import { createSidebarShortcutController, mountSidebarFindShortcut } from ${JSON.stringify(shortcutsUrl)};
+          import {
+            createSidebarShortcutController,
+            isSidebarSearchFocused,
+            mountSidebarFindShortcut,
+            resolveSidebarFindAction,
+          } from ${JSON.stringify(shortcutsUrl)};
           import {
             isImeKeyEvent,
             resolveSidebarHighlightIndex,
+            resolveSidebarStepKey,
             stepSidebarHighlightIndex,
           } from ${JSON.stringify(searchNavUrl)};
 
@@ -213,7 +219,7 @@ app.whenReady().then(async () => {
           });
 
           innerEl.addEventListener('keydown', (e) => {
-            if (!['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(e.key)) return;
+            if (!['ArrowDown', 'ArrowUp', 'Enter', 'Escape', 'Tab'].includes(e.key)) return;
             if (isImeKeyEvent(e, { composing, compositionEndedAt, now: () => performance.now() })) {
               if (e.key === 'Enter' && !composing && !e.isComposing && e.keyCode !== 229) {
                 compositionEndedAt = 0;
@@ -223,9 +229,13 @@ app.whenReady().then(async () => {
             }
             const items = getNavItems();
             const searching = Boolean(state.query.trim());
-            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-              const step = stepSidebarHighlightIndex({ key: e.key, searching, navItems: items, highlightIndex: state.highlightIndex });
-              if (step.focusTarget === null) return;
+            const stepKey = resolveSidebarStepKey(e);
+            if (stepKey) {
+              const step = stepSidebarHighlightIndex({ key: stepKey, searching, navItems: items, highlightIndex: state.highlightIndex });
+              if (step.focusTarget === null) {
+                if (e.key === 'Tab') e.preventDefault();
+                return;
+              }
               e.preventDefault();
               state.highlightIndex = step.index;
               highlightedKey = step.index >= 0 ? (items[step.index]?.key ?? null) : null;
@@ -278,7 +288,26 @@ app.whenReady().then(async () => {
           mountSidebarFindShortcut(window, {
             platform: ${JSON.stringify(platform)},
             isBlocked: () => !!document.querySelector('dialog:modal'),
-            onFind: () => state.open ? searchEl.focus() : controller.openForFind(),
+            isOwnedEvent: (event) =>
+              state.open &&
+              (isSidebarSearchFocused({
+                isOpen: state.open,
+                searchInput: searchEl,
+                activeElement: document.activeElement,
+                eventTarget: event?.target,
+              }) ||
+                sidebarEl.contains(document.activeElement)),
+            onFind: (event) => {
+              const action = resolveSidebarFindAction({
+                isOpen: state.open,
+                searchInput: searchEl,
+                activeElement: document.activeElement,
+                eventTarget: event?.target,
+              });
+              if (action === 'open') controller.openForFind();
+              else if (action === 'close') controller.closeForFind();
+              else searchEl.focus();
+            },
           });
           const composer = document.getElementById('composer');
           window.__hostFindOwner = '';
@@ -417,23 +446,84 @@ app.whenReady().then(async () => {
       await sendKey(win.webContents, 'F', findModifiers);
       assert.equal((await getState()).open, true, 'Find must open sidebar');
       assert.equal(await getHostActiveId(), 'sidebar-search');
+      // State 1a: open + search focused (EMPTY query) -> Cmd/Ctrl+F closes sidebar and restores original focus
+      await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal((await getState()).open, false, 'Find while focused in empty search input must close sidebar');
+      assert.equal(await getHostActiveId(), 'composer', 'closing via Find must restore original focus');
+      // Reopen via Find, type text, move focus out -> State 2 refocuses search without closing
+      await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal((await getState()).open, true);
+      assert.equal(await getHostActiveId(), 'sidebar-search');
       await typeText(win.webContents, 'beta');
-      await runInHost('document.getElementById("composer").focus()');
+      // Open + focus in editor Find owner -> editor Find must still take priority
+      await runInHost('window.__hostFindOwner = "editor"; document.getElementById("composer").focus()');
       await sendKey(win.webContents, 'F', findModifiers);
-      assert.equal(await getHostActiveId(), 'sidebar-search', 'repeat Find must refocus search');
-      assert.equal((await getState()).query, 'beta');
+      assert.equal((await getState()).open, true, 'editor Find must not close open sidebar');
+      assert.equal(await getHostActiveId(), 'composer', 'editor Find must retain editor focus even while sidebar is open');
+      // Open + focus in non-Find composer -> Find refocuses search without closing and preserves query
+      await runInHost('window.__hostFindOwner = ""; document.getElementById("composer").focus()');
       await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal((await getState()).open, true, 'Find while unfocused must keep sidebar open');
+      assert.equal(await getHostActiveId(), 'sidebar-search', 'Find while unfocused must refocus search');
       assert.equal((await getState()).query, 'beta');
+      // IME composition in search input must prevent Cmd/Ctrl+F from closing sidebar
+      await runInHost('document.getElementById("sidebar-search").dispatchEvent(new CompositionEvent("compositionstart"))');
+      await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal((await getState()).open, true, 'Find must yield during IME composition in sidebar search');
+      await runInHost('document.getElementById("sidebar-search").dispatchEvent(new CompositionEvent("compositionend"))');
+      // Modal open while sidebar open must block Cmd/Ctrl+F close
+      await runInHost('document.getElementById("host-dialog").showModal()');
+      await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal((await getState()).open, true, 'modal open must block Find closing sidebar');
+      await runInHost('document.getElementById("host-dialog").close(); document.getElementById("sidebar-search").focus()');
+      // State 1b: open + search focused (NON-EMPTY query) -> Cmd/Ctrl+F closes sidebar regardless of text and even if background window Find exists
+      await runInHost('window.__hostFindOwner = "window"');
+      await sendKey(win.webContents, 'F', findModifiers);
+      assert.equal((await getState()).open, false, 'Find while focused in non-empty search input must close sidebar');
+      assert.equal(await getHostActiveId(), 'composer', 'closing via Find must restore original focus');
+      await runInHost('window.__hostFindOwner = ""');
+      // Re-verify Esc clear + close still works as before
+      await sendKey(win.webContents, 'F', findModifiers);
+      await typeText(win.webContents, 'beta');
       await sendKey(win.webContents, 'Escape');
+      assert.equal((await getState()).open, true, '1st Esc clears query and stays open');
+      assert.equal((await getState()).query, '');
       await sendKey(win.webContents, 'Escape');
       assert.equal((await getState()).open, false);
       assert.equal(await getHostActiveId(), 'composer', 'Esc must restore the original focus');
 
+      // CoBrowser WebContentsView retains page Find both when sidebar is closed AND when sidebar is open
       webView.webContents.focus();
       await sendKey(webView.webContents, 'F', findModifiers);
       assert.equal(await webView.webContents.executeJavaScript('window.__pageFindSeen'), 1);
-      assert.equal((await getState()).open, false, 'CoBrowser retains page Find');
+      assert.equal((await getState()).open, false, 'CoBrowser retains page Find when sidebar closed');
       assert.equal(await pageHasFocus(), true);
+
+      // Opening via Esc from CoBrowser then closing via Cmd/Ctrl+F restores native focus to CoBrowser
+      await sendKey(webView.webContents, 'Escape');
+      await wait(60);
+      assert.equal((await getState()).open, true);
+      assert.equal(await getHostActiveId(), 'sidebar-search');
+      await sendKey(win.webContents, 'F', findModifiers);
+      await wait(60);
+      assert.equal((await getState()).open, false, 'Find in search input closes sidebar opened from CoBrowser');
+      assert.equal(await pageHasFocus(), true, 'closing via Find restores native focus to CoBrowser WebContentsView');
+
+      // When sidebar is open and user focuses CoBrowser WebContentsView, CoBrowser still retains page Find
+      await sendKey(webView.webContents, 'Escape');
+      await wait(60);
+      assert.equal((await getState()).open, true);
+      webView.webContents.focus();
+      await wait(30);
+      await sendKey(webView.webContents, 'F', findModifiers);
+      assert.equal(await webView.webContents.executeJavaScript('window.__pageFindSeen'), 2, 'CoBrowser retains page Find while sidebar is open');
+      assert.equal((await getState()).open, true, 'CoBrowser Find must not close open sidebar');
+      assert.equal(await pageHasFocus(), true);
+      win.webContents.focus();
+      await runInHost('document.getElementById("sidebar-search").focus()');
+      await sendKey(win.webContents, 'F', findModifiers);
+      await wait(50);
+      assert.equal((await getState()).open, false);
     }
 
     // --- 1. Webpage-consumed Esc, <dialog open>, aria-modal, and editable <input> stay in webpage ---
@@ -530,7 +620,7 @@ app.whenReady().then(async () => {
     assert.equal((await getState()).open, false, 'second Esc must close sidebar');
     assert.equal(await pageHasFocus(), true, 'closing sidebar via Esc must restore native focus to CoBrowser WebContentsView');
 
-    if (process.platform === 'darwin') {
+    if (mac && process.platform === 'darwin') {
       await sendKey(webView.webContents, '`', ['meta']);
       await wait(50);
       assert.equal((await getState()).open, true, 'Command+Backquote from CoBrowser must open sidebar');
