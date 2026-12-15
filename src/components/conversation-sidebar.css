@@ -200,13 +200,15 @@ html[data-theme="dark"] {
     color: var(--color-text-muted);
 }
 
-/* 「近期对话」分区头行：左侧标题 + 右侧低调的「全部 / 非项目」文字下划线切换 */
+/* 「近期对话」分区头行：左侧标题 + 右侧低调的「全部 / 非项目」文字下划线切换。
+   右内边距 0 + 筛选组 margin-right:-3px 抵消末项按钮的可点击内边距，使「非项目」文字与下划线
+   右缘严丝合缝对齐下方对话卡片（.conv-sidebar-item）的右侧内容边界，同时保留充足点击热区。 */
 .conv-sidebar-section-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 4px 10px 4px 10px;
+    padding: 4px 0 4px 10px;
     min-width: 0;
 }
 .conv-sidebar-section-header > .conv-sidebar-section-title {
@@ -219,7 +221,8 @@ html[data-theme="dark"] {
 .conv-sidebar-recent-filter {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
+    margin-right: -3px;
     padding: 0;
     border: none;
     border-radius: 0;
@@ -235,13 +238,14 @@ html[data-theme="dark"] {
     align-items: center;
     justify-content: center;
     min-height: 0;
-    height: 22px;
-    padding: 0 2px;
+    height: 24px;
+    padding: 0 3px;
     border: none;
     border-radius: 3px;
     background: transparent;
     box-shadow: none;
-    color: var(--color-text-subtle);
+    /* 未选项比「近期对话」标题（--color-text-muted）更暗一档，深浅主题同源自适应 */
+    color: color-mix(in srgb, var(--color-text-muted) 60%, transparent);
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.04em;
@@ -253,9 +257,9 @@ html[data-theme="dark"] {
 .conv-sidebar-recent-filter-btn::after {
     content: '';
     position: absolute;
-    left: 2px;
-    right: 2px;
-    bottom: 1px;
+    left: 3px;
+    right: 3px;
+    bottom: 2px;
     height: 1.5px;
     border-radius: 1px;
     background: currentColor;
@@ -263,31 +267,26 @@ html[data-theme="dark"] {
     transition: opacity 0.12s ease;
 }
 .conv-sidebar-recent-filter-btn:hover {
-    color: var(--color-text);
+    color: var(--color-text-body);
 }
 .conv-sidebar-recent-filter-btn:hover::after {
-    opacity: 0.32;
+    opacity: 0.35;
 }
+/* 选中项与左侧「近期对话」标题同色（--color-text-muted），配合低调下划线区分 */
 .conv-sidebar-recent-filter-btn.is-active {
     background: transparent;
     box-shadow: none;
+    color: var(--color-text-muted);
+}
+.conv-sidebar-recent-filter-btn.is-active:hover {
     color: var(--color-text-body);
 }
 .conv-sidebar-recent-filter-btn.is-active::after {
-    opacity: 0.85;
+    opacity: 0.78;
 }
 .conv-sidebar-recent-filter-btn:focus-visible {
     outline: 1.5px solid var(--color-border-strong);
-    outline-offset: 2px;
-}
-html[data-theme="dark"] .conv-sidebar-recent-filter-btn {
-    color: #7c7c7c;
-}
-html[data-theme="dark"] .conv-sidebar-recent-filter-btn:hover {
-    color: var(--dt-text, #ededed);
-}
-html[data-theme="dark"] .conv-sidebar-recent-filter-btn.is-active {
-    color: var(--color-text-body, #c6c6c6);
+    outline-offset: 1px;
 }
 html[data-theme="dark"] .conv-sidebar-recent-filter-btn:focus-visible {
     outline-color: var(--dt-text-dim, #969696);

@@ -707,8 +707,13 @@ app.whenReady().then(async () => {
     assert.equal(projActions.openedConvs[0].id, 'created-conv-1');
     assert.deepEqual(projActions.selectedProjects, ['p1']);
 
-    // 8. Narrow width (220px), understated underline filter styling matching title font, + dark & light themes
+    // 8. Narrow width (220px), right-edge alignment with sidebar content boundary, active color === title color,
+    //    inactive dimmer, underline active indicator, clickable area, + dark & light themes
     const layoutAndTheme = await run(\`
+      window.__SET_HISTORY__([
+        { id: 'free-align-1', title: '持续语音实验', updated_at: new Date().toISOString(), flowtask_project_id: null, flowtask_folder_id: null },
+        { id: 'free-align-2', title: 'ServerMonitor', updated_at: new Date().toISOString(), flowtask_project_id: null, flowtask_folder_id: null },
+      ]);
       window.__SET_SIDEBAR_WIDTH__(220);
       await new Promise((r) => setTimeout(r, 50));
       const header = document.querySelector('.conv-sidebar-section-header');
@@ -718,12 +723,15 @@ app.whenReady().then(async () => {
       const inactiveBtn = filter.querySelector('.conv-sidebar-recent-filter-btn:not(.is-active)');
       const row = document.querySelectorAll('.conv-sidebar-project--row')[0];
       const actions = row.querySelector('.conv-sidebar-project-actions');
+      const recentSection = header.closest('.conv-sidebar-section');
+      const recentItem = recentSection.querySelector('.conv-sidebar-item');
       const hRect = header.getBoundingClientRect();
       const tRect = title.getBoundingClientRect();
       const fRect = filter.getBoundingClientRect();
       const aBtnRect = activeBtn.getBoundingClientRect();
       const rRect = row.getBoundingClientRect();
       const aRect = actions.getBoundingClientRect();
+      const itemRect = recentItem.getBoundingClientRect();
 
       const titleStyle = getComputedStyle(title);
       const filterStyle = getComputedStyle(filter);
@@ -731,19 +739,24 @@ app.whenReady().then(async () => {
       const inactiveStyle = getComputedStyle(inactiveBtn);
       const activeUnderline = getComputedStyle(activeBtn, '::after');
       const inactiveUnderline = getComputedStyle(inactiveBtn, '::after');
+      const activePadRight = parseFloat(activeStyle.paddingRight) || 0;
+      const visibleTextRight = aBtnRect.right - activePadRight;
+      const lightTitleColor = titleStyle.color;
       const lightActiveColor = activeStyle.color;
       const lightInactiveColor = inactiveStyle.color;
 
       document.documentElement.setAttribute('data-theme', 'dark');
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, 180));
+      const darkTitleColor = getComputedStyle(title).color;
       const darkActiveColor = getComputedStyle(activeBtn).color;
       const darkInactiveColor = getComputedStyle(inactiveBtn).color;
       const darkActiveBg = getComputedStyle(activeBtn).backgroundColor;
       return {
-        filterFitsInHeader: fRect.right <= hRect.right + 1 && fRect.left >= tRect.right - 1,
+        filterFitsInHeader: visibleTextRight <= hRect.right + 1 && fRect.left >= tRect.right - 1,
+        alignedWithItemRightEdge: Math.abs(visibleTextRight - itemRect.right) <= 1,
         headerSingleLine: hRect.height <= 36,
         actionsFitInRow: aRect.right <= rRect.right + 1 && aRect.left >= rRect.left,
-        clickableHeightOk: aBtnRect.height >= 20,
+        clickableHeightOk: aBtnRect.height >= 22,
         fontMatchesTitle:
           activeStyle.fontSize === titleStyle.fontSize &&
           activeStyle.fontWeight === titleStyle.fontWeight &&
@@ -756,18 +769,23 @@ app.whenReady().then(async () => {
           activeStyle.boxShadow === 'none',
         underlineIndicatesActive:
           Number(activeUnderline.opacity) > 0.5 && Number(inactiveUnderline.opacity) === 0,
+        activeMatchesTitleLight: lightActiveColor === lightTitleColor,
+        activeMatchesTitleDark: darkActiveColor === darkTitleColor,
         lightDistinct: lightActiveColor !== lightInactiveColor,
         darkDistinct: darkActiveColor !== darkInactiveColor,
         themeSwitched: lightActiveColor !== darkActiveColor && lightInactiveColor !== darkInactiveColor,
       };
     \`);
     assert.equal(layoutAndTheme.filterFitsInHeader, true);
+    assert.equal(layoutAndTheme.alignedWithItemRightEdge, true);
     assert.equal(layoutAndTheme.headerSingleLine, true);
     assert.equal(layoutAndTheme.actionsFitInRow, true);
     assert.equal(layoutAndTheme.clickableHeightOk, true);
     assert.equal(layoutAndTheme.fontMatchesTitle, true);
     assert.equal(layoutAndTheme.noCapsuleChrome, true);
     assert.equal(layoutAndTheme.underlineIndicatesActive, true);
+    assert.equal(layoutAndTheme.activeMatchesTitleLight, true);
+    assert.equal(layoutAndTheme.activeMatchesTitleDark, true);
     assert.equal(layoutAndTheme.lightDistinct, true);
     assert.equal(layoutAndTheme.darkDistinct, true);
     assert.equal(layoutAndTheme.themeSwitched, true);
