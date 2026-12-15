@@ -36,6 +36,7 @@ import {
     DEFAULT_RECENT_FILTER,
     RECENT_FILTER_ALL,
     RECENT_FILTER_NON_PROJECT,
+    buildSidebarConversationDragDescriptor,
     createProjectConversation,
     filterRecentConversations,
     normalizeRecentFilter,
@@ -43,6 +44,7 @@ import {
     readRecentFilterPreference,
     saveRecentFilterPreference,
 } from '../lib/sidebarRecentFilter.mjs';
+import { TAB_DRAG_MIMES, tabDragSession } from '../flops-chat-ui/tabDragSession.js';
 import { resolveNewConversationAgentId } from '../utils/agentDisplay.js';
 import DeleteConversationModal from './DeleteConversationModal.jsx';
 import ProjectFolderModal from './ProjectFolderModal.jsx';
@@ -86,7 +88,8 @@ function highlightTitle(title, query) {
  *  三态：active（当前打开）/ opened（已打开非当前，标题旁小圆点）/ 默认。
  *  右侧 hover 才出现的「重命名 / 删除」操作按钮。 */
 const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented2, highlighted, query, onOpen, onRename, onDelete, onDragStart, onDragEnd }) {
-    const id = String(conv.id);
+    const id = String(conv?.id ?? '');
+    const canDrag = Boolean(onDragStart && buildSidebarConversationDragDescriptor(conv));
     // S9 加密子对话未解锁：钥匙在发起它的那个对话手里，本次会话还没打开过它。
     // 服务端落库的哨兵是 [encrypted title]，直接显示只会让人以为坏了。
     const locked = conv.locked_reason === 'need_parent';
@@ -97,9 +100,9 @@ const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented
                 opened && !active ? ' is-opened' : ''
             }${indented ? ' is-indented' : ''}${indented2 ? ' is-indented2' : ''}`}
             data-kb-highlight={highlighted ? '' : undefined}
-            draggable={onDragStart ? true : undefined}
-            onDragStart={onDragStart ? (e) => onDragStart(e, id) : undefined}
-            onDragEnd={onDragEnd || undefined}
+            draggable={canDrag ? true : undefined}
+            onDragStart={canDrag ? (e) => onDragStart(e, conv) : undefined}
+            onDragEnd={canDrag ? (onDragEnd || undefined) : undefined}
         >
             <button
                 type="button"
@@ -108,7 +111,7 @@ const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented
                 title={locked ? '这是子 agent 的对话，密钥由发起它的对话保管。先打开那个对话即可解锁。' : title}
                 /* button 原生吃掉 mousedown，不会替父 div 发起拖拽——自己也标 draggable，
                    dragstart 冒泡到外层 div 的 onDragStart（无拖动位移时 click 照常触发） */
-                draggable={onDragStart ? true : undefined}
+                draggable={canDrag ? true : undefined}
             >
                 <MessageSquare size={15} strokeWidth={2} aria-hidden className="conv-sidebar-item-icon" />
                 <span className={`conv-sidebar-item-title${locked ? ' is-locked' : ''}`}>
@@ -225,6 +228,8 @@ function ConversationSidebar({
     const [createFolderTarget, setCreateFolderTarget] = useState(null);
     /** 拖拽中的对话 id（dragover 阶段 dataTransfer 读不到，ref 兜底，对齐 Web dragSourceConvIdRef） */
     const dragConvIdRef = useRef(null);
+    /** 共享 tabDragSession 会话 id（供拖入 composer 复用顶部 tab 的对话引用 pill / 加密授权链） */
+    const dragTabSessionIdRef = useRef(null);
     /** 当前悬停的 drop target（仅视觉高亮）：`folder:{fid}` 或 'recent'（对齐 Web dropTarget key） */
     const [dropTarget, setDropTarget] = useState(null);
     /** 拖拽落夹后的乐观归属覆盖：{ [cid]: { pid, fid } }，叠在 historyList 上分组；
@@ -648,29 +653,67 @@ function ConversationSidebar({
         [base, effectiveHistory, ensureFolderExpanded],
     );
 
-    // ---- 会话拖拽进文件夹（对齐 Web：dataTransfer 自定义 mime + ref 兜底；folder 行是唯一 drop target）----
-    const handleConvDragStart = useCallback((e, cid) => {
+    useEffect(() => () => {
+        if (dragTabSessionIdRef.current != null) {
+            tabDragSession.endSession(dragTabSessionIdRef.current);
+            dragTabSessionIdRef.current = null;
+        }
+    }, []);
+
+    // ---- 会话拖拽：同时支持侧栏内部落项目/文件夹/近期（move）与拖入 composer 生成引用 pill（copy，复用 tabDragSession）----
+    const handleConvDragStart = useCallback((e, conv) => {
+        const refDescriptor = buildSidebarConversationDragDescriptor(conv);
+        if (!refDescriptor) {
+            e?.preventDefault?.();
+            return;
+        }
+        const cid = refDescriptor.conversationId;
         dragConvIdRef.current = cid;
         try {
-            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.effectAllowed = 'copyMove';
             e.dataTransfer.setData('application/x-flops-conversation-id', cid);
+            e.dataTransfer.setData(TAB_DRAG_MIMES.CONVERSATION, cid);
             e.dataTransfer.setData('text/plain', cid);
         } catch { /* ignore */ }
+        const sessionId = tabDragSession.startSession({
+            sourceKind: 'conversation',
+            mime: TAB_DRAG_MIMES.CONVERSATION,
+            dragItemId: cid,
+            refDescriptor,
+            onEnd: () => {
+                if (dragTabSessionIdRef.current === sessionId) {
+                    dragTabSessionIdRef.current = null;
+                }
+                dragConvIdRef.current = null;
+                setDropTarget(null);
+            },
+        });
+        dragTabSessionIdRef.current = sessionId;
     }, []);
 
     const handleConvDragEnd = useCallback(() => {
-        dragConvIdRef.current = null;
-        setDropTarget(null);
+        const sessionId = dragTabSessionIdRef.current;
+        if (sessionId != null) {
+            tabDragSession.endSession(sessionId);
+        } else {
+            dragConvIdRef.current = null;
+            setDropTarget(null);
+        }
     }, []);
 
-    /** drop 阶段读 dataTransfer（能读则优先），读不到用 ref 兜底；顺手清拖拽态 */
+    /** drop 阶段读 dataTransfer（能读则优先），读不到用 ref 兜底；顺手清拖拽态与共享 tabDragSession */
     const takeDroppedConvId = useCallback((e) => {
         let cid = null;
         try { cid = e.dataTransfer?.getData('application/x-flops-conversation-id') || null; } catch { /* ignore */ }
         cid = cid || dragConvIdRef.current;
-        dragConvIdRef.current = null;
-        setDropTarget(null);
-        return cid ? String(cid) : null;
+        const sessionId = dragTabSessionIdRef.current;
+        if (sessionId != null) {
+            tabDragSession.endSession(sessionId);
+        } else {
+            dragConvIdRef.current = null;
+            setDropTarget(null);
+        }
+        return cid ? String(cid).trim() || null : null;
     }, []);
 
     const handleFolderDragOver = useCallback((e, fid) => {

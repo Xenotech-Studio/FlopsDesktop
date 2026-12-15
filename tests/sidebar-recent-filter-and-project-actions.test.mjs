@@ -14,6 +14,7 @@ import {
   RECENT_FILTER_ALL,
   RECENT_FILTER_NON_PROJECT,
   RECENT_FILTER_PREF_KEY,
+  buildSidebarConversationDragDescriptor,
   createProjectConversation,
   filterRecentConversations,
   isNonProjectConversation,
@@ -287,6 +288,31 @@ test('createProjectConversation enforces K_user, creates encrypted conversation,
   assert.equal(fallbackRes.bindError, null);
   assert.equal(fetchCalls.length, 1);
   assert.equal(fetchCalls[0].url, 'https://flops.example.test/api/conversations/conv-new-2/placement');
+});
+
+test('buildSidebarConversationDragDescriptor builds identical conversation_full payload to top tab, preserves encryption, and rejects invalid IDs without spoofing title', () => {
+  assert.deepEqual(
+    buildSidebarConversationDragDescriptor({ id: 'conv-1', title: '普通对话', encrypted: false }),
+    { kind: 'conversation_full', conversationId: 'conv-1', title: '普通对话', encrypted: false },
+  );
+  assert.deepEqual(
+    buildSidebarConversationDragDescriptor({ id: ' conv-enc ', title: '加密对话', encrypted: true }),
+    { kind: 'conversation_full', conversationId: 'conv-enc', title: '加密对话', encrypted: true },
+  );
+  assert.deepEqual(
+    buildSidebarConversationDragDescriptor({
+      id: 'conv-child',
+      title: '[encrypted title]',
+      encrypted: true,
+      locked_reason: 'need_parent',
+    }),
+    { kind: 'conversation_full', conversationId: 'conv-child', title: '', encrypted: true },
+  );
+  assert.equal(buildSidebarConversationDragDescriptor({ id: '', title: 'Title Must Not Become ID' }), null);
+  assert.equal(buildSidebarConversationDragDescriptor({ id: '   ', title: 'Blank ID' }), null);
+  assert.equal(buildSidebarConversationDragDescriptor({ title: 'Missing ID' }), null);
+  assert.equal(buildSidebarConversationDragDescriptor({ id: null, title: 'Null ID' }), null);
+  assert.equal(buildSidebarConversationDragDescriptor(null), null);
 });
 
 test('ConversationSidebar UI: layout-preferences hydration anti-flash, default non-project, cross-device sync, explicit-choice race protection, pagination, search, project hover actions, narrow width, and dark/light themes', async () => {
@@ -1510,6 +1536,350 @@ app.whenReady().then(async () => {
     if (res.stdout) process.stdout.write(res.stdout);
     if (res.stderr) process.stderr.write(res.stderr);
     assert.equal(res.status, 0, `Electron ChatTab entry test failed with status ${res.status}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(probeUserData, { recursive: true, force: true });
+  }
+});
+
+test('ConversationSidebar drag-to-composer: project, non-project, encrypted/locked, already-referenced, invalid ID guard, and existing sidebar placement drag-and-drop', async () => {
+  const electronPath = require('electron');
+  const workDir = mkdtempSync(join(tmpdir(), 'flops-sidebar-drag-ref-'));
+  const probeUserData = join(tmpdir(), `flops-probe-sidebar-drag-${crypto.randomUUID()}`);
+  const entryPath = join(workDir, 'entry.jsx');
+  const bundleDir = join(workDir, 'dist');
+  const htmlPath = join(workDir, 'index.html');
+  const runnerPath = join(workDir, 'probe.cjs');
+
+  try {
+    writeFileSync(
+      entryPath,
+      `
+import React, { useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import ${JSON.stringify(join(root, 'src/app.css'))};
+import ${JSON.stringify(join(root, 'src/theme-desktop.css'))};
+import ConversationSidebar from ${JSON.stringify(join(root, 'src/components/ConversationSidebar.jsx'))};
+import MiniSlateComposer from ${JSON.stringify(join(root, 'src/components/MiniSlateComposer.jsx'))};
+import { TAB_DRAG_MIMES, tabDragSession } from ${JSON.stringify(join(root, 'src/flops-chat-ui/tabDragSession.js'))};
+
+const PROJECTS = [
+  { id: 'p1', name: 'Alpha Project' },
+];
+const PROJECT_FOLDERS = [
+  { id: 'f1', name: 'Specs Folder' },
+];
+const INITIAL_HISTORY = [
+  { id: 'conv-proj-1', title: '项目内加密对话', updated_at: '2026-12-15T07:00:00Z', encrypted: true, flowtask_project_id: 'p1', flowtask_folder_id: null },
+  { id: 'conv-locked-1', title: '[encrypted title]', updated_at: '2026-12-15T06:50:00Z', encrypted: true, locked_reason: 'need_parent', flowtask_project_id: 'p1', flowtask_folder_id: null },
+  { id: 'conv-free-1', title: '非项目对话', updated_at: '2026-12-15T06:40:00Z', encrypted: false, flowtask_project_id: null, flowtask_folder_id: null },
+  { id: 'conv-already-ref', title: '已引用对话', updated_at: '2026-12-15T06:30:00Z', encrypted: true, flowtask_project_id: null, flowtask_folder_id: null },
+  { id: '   ', title: '无效ID对话标题', updated_at: '2026-12-15T06:20:00Z', encrypted: false, flowtask_project_id: null, flowtask_folder_id: null },
+];
+
+const telemetry = {
+  placementCalls: [],
+  droppedRefs: [],
+  referencedIds: new Set(['conv-already-ref']),
+};
+window.__DRAG_TEST__ = telemetry;
+window.__TAB_DRAG_SESSION__ = tabDragSession;
+window.__TAB_DRAG_MIMES__ = TAB_DRAG_MIMES;
+
+window.fetch = async (url, init) => {
+  if (String(url).endsWith('/api/flowtask/projects')) {
+    return { ok: true, status: 200, json: async () => ({ projects: PROJECTS }) };
+  }
+  if (String(url).includes('/folders')) {
+    return { ok: true, status: 200, json: async () => ({ folders: PROJECT_FOLDERS }) };
+  }
+  if (String(url).includes('/placement')) {
+    telemetry.placementCalls.push({ url: String(url), body: JSON.parse(init?.body || '{}') });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  return { ok: true, status: 200, json: async () => ({ ok: true }) };
+};
+
+const mockCoreApi = {
+  getLayoutPreferences: async () => ({ ok: true, preferences: { conv_sidebar_recent_filter: 'non-project' } }),
+  setLayoutPreferences: async () => ({ ok: true }),
+};
+
+function Harness() {
+  const rootRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const composerRef = useRef(null);
+  const [historyList] = useState(INITIAL_HISTORY);
+
+  // Mirrors ChatConversationPanel.jsx handleDropTabRef -> insertConversationRef(cid, null)
+  const handleDropTabRef = (refDesc) => {
+    if (!refDesc || refDesc.kind !== 'conversation_full') return;
+    const cid = String(refDesc.conversationId || '').trim();
+    if (!cid) return;
+    const alreadyReferenced = telemetry.referencedIds.has(cid);
+    telemetry.droppedRefs.push({
+      ...refDesc,
+      alreadyReferenced,
+    });
+    telemetry.referencedIds.add(cid);
+    const label = refDesc.title || cid;
+    composerRef.current?.insertRefPill?.({
+      key: \`conv_full:\${cid}\`,
+      kind: 'conversation_full',
+      title: label,
+      mention_text: \`@\${label}\`,
+      content_md: '',
+      source: { conversation_id: cid, encrypted: Boolean(refDesc.encrypted) },
+    });
+  };
+
+  return (
+    <div style={{ display: 'flex', width: '760px', height: '520px' }}>
+      <ConversationSidebar
+        open={true}
+        rootRef={rootRef}
+        searchInputRef={searchInputRef}
+        coreApi={mockCoreApi}
+        session={{ server_base_url: 'https://flops.example.test', access_token: 'tok', user_id: 'u1' }}
+        historyList={historyList}
+        conversationList={[]}
+        conversationId={null}
+        onOpenConversation={() => {}}
+        onDeleteConversation={() => {}}
+        onRenameConversation={() => {}}
+        onClose={() => {}}
+        onSelectProject={() => {}}
+        onSelectDocs={() => {}}
+      />
+      <div className="composer-pill" style={{ flex: 1, height: '140px', padding: '12px', position: 'relative' }}>
+        <MiniSlateComposer
+          ref={composerRef}
+          placeholder="输入消息..."
+          onChange={() => {}}
+          onDropTabRef={handleDropTabRef}
+        />
+      </div>
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<Harness />);
+      `,
+    );
+
+    await bundleHarness(entryPath, bundleDir);
+    writeFileSync(
+      htmlPath,
+      `<!doctype html><html><head><meta charset="utf-8" /></head><body><div id="root"></div><script src="file://${join(bundleDir, 'harness.js')}"></script></body></html>`,
+    );
+    writeFileSync(
+      runnerPath,
+      `
+const assert = require('node:assert/strict');
+const { app, BrowserWindow } = require('electron');
+
+app.dock?.hide();
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+app.whenReady().then(async () => {
+  let win = null;
+  let exitCode = 1;
+  try {
+    win = new BrowserWindow({
+      width: 760,
+      height: 560,
+      show: false,
+      x: -4000,
+      y: -4000,
+      webPreferences: { contextIsolation: false, nodeIntegration: false },
+    });
+    await win.loadFile(${JSON.stringify(htmlPath)});
+    await wait(250);
+
+    const run = (code) => win.webContents.executeJavaScript(\`(async () => { \${code} })()\`);
+
+    const result = await run(\`
+      function makeDT() {
+        const store = new Map();
+        return {
+          effectAllowed: '',
+          dropEffect: '',
+          setData(k, v) { store.set(k, String(v)); },
+          getData(k) { return store.get(k) || ''; },
+          get types() { return [...store.keys()]; },
+        };
+      }
+      function dispatchDrag(el, type, dt, coords) {
+        const ev = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, 'dataTransfer', { value: dt });
+        if (coords) {
+          Object.defineProperty(ev, 'clientX', { value: coords.x });
+          Object.defineProperty(ev, 'clientY', { value: coords.y });
+        }
+        el.dispatchEvent(ev);
+        return ev;
+      }
+
+      const composer = document.querySelector('.composer-slate-field') || document.querySelector('[data-slate-editor="true"]');
+      const composerRect = composer.getBoundingClientRect();
+      const composerCoords = { x: composerRect.left + 24, y: composerRect.top + 16 };
+      // Expand Alpha Project so its folders & conversations are visible
+      document.querySelector('.conv-sidebar-project--row .conv-sidebar-project-main').click();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const findConvItem = (label) =>
+        [...document.querySelectorAll('.conv-sidebar-item')].find((el) =>
+          el.querySelector('.conv-sidebar-item-title')?.textContent?.includes(label),
+        );
+
+      // 1. Drag non-project conversation (initiated from inner main button!) into real MiniSlateComposer
+      const freeItem = findConvItem('非项目对话');
+      const freeBtn = freeItem.querySelector('.conv-sidebar-item-main');
+      const dt1 = makeDT();
+      dispatchDrag(freeBtn, 'dragstart', dt1);
+      const snap1 = window.__TAB_DRAG_SESSION__.getSnapshot();
+      dispatchDrag(composer, 'dragover', dt1, composerCoords);
+      await new Promise((r) => setTimeout(r, 20));
+      const composerActiveDuringDrag = Boolean(
+        window.__TAB_DRAG_SESSION__.getSnapshot()?.activeComposerId ||
+        document.querySelector('.composer-drop-caret'),
+      );
+      dispatchDrag(composer, 'drop', dt1, composerCoords);
+      dispatchDrag(freeBtn, 'dragend', dt1);
+
+      // 2. Drag project encrypted conversation into real MiniSlateComposer
+      const projItem = findConvItem('项目内加密对话');
+      const dt2 = makeDT();
+      dispatchDrag(projItem, 'dragstart', dt2);
+      dispatchDrag(composer, 'dragover', dt2, composerCoords);
+      dispatchDrag(composer, 'drop', dt2, composerCoords);
+      dispatchDrag(projItem, 'dragend', dt2);
+
+      // 3. Drag locked encrypted child conversation into real MiniSlateComposer (must preserve real ID and empty title, not sentinel)
+      const lockedItem = findConvItem('子对话 · 待解锁');
+      const dt3 = makeDT();
+      dispatchDrag(lockedItem, 'dragstart', dt3);
+      dispatchDrag(composer, 'dragover', dt3, composerCoords);
+      dispatchDrag(composer, 'drop', dt3, composerCoords);
+      dispatchDrag(lockedItem, 'dragend', dt3);
+
+      // 4. Drag already-referenced conversation into real MiniSlateComposer
+      const alreadyItem = findConvItem('已引用对话');
+      const dt4 = makeDT();
+      dispatchDrag(alreadyItem, 'dragstart', dt4);
+      dispatchDrag(composer, 'dragover', dt4, composerCoords);
+      dispatchDrag(composer, 'drop', dt4, composerCoords);
+      dispatchDrag(alreadyItem, 'dragend', dt4);
+      await new Promise((r) => setTimeout(r, 40));
+      const renderedRefPillTitles = [...document.querySelectorAll('.ref-chip--composer .ref-chip__title')].map((el) => el.textContent);
+
+      // 5. Invalid/blank ID conversation: must NOT be draggable (row or button) and must NOT start tabDragSession or spoof title
+      const invalidItem = findConvItem('无效ID对话标题');
+      const invalidDraggable = invalidItem.getAttribute('draggable');
+      const invalidBtnDraggable = invalidItem.querySelector('.conv-sidebar-item-main')?.getAttribute('draggable') ?? null;
+      const dtBad = makeDT();
+      dispatchDrag(invalidItem, 'dragstart', dtBad);
+      const badSnap = window.__TAB_DRAG_SESSION__.getSnapshot();
+      dispatchDrag(composer, 'drop', dtBad, composerCoords);
+
+      // 6. Existing sidebar internal drag-and-drop: drag non-project conv onto Project row -> placement POST, session cleared
+      const dtPlaceProj = makeDT();
+      const projRow = document.querySelector('.conv-sidebar-project--row');
+      dispatchDrag(freeItem, 'dragstart', dtPlaceProj);
+      dispatchDrag(projRow, 'dragover', dtPlaceProj);
+      dispatchDrag(projRow, 'drop', dtPlaceProj);
+      dispatchDrag(freeItem, 'dragend', dtPlaceProj);
+      await new Promise((r) => setTimeout(r, 60));
+      const snapAfterPlaceProj = window.__TAB_DRAG_SESSION__.getSnapshot();
+
+      // 7. Existing sidebar internal drag-and-drop: drag conv onto Folder row -> placement POST with folder_id
+      const dtPlaceFolder = makeDT();
+      const folderRow = document.querySelector('.conv-sidebar-folder');
+      const freeItemInProj = findConvItem('非项目对话');
+      dispatchDrag(freeItemInProj, 'dragstart', dtPlaceFolder);
+      dispatchDrag(folderRow, 'dragover', dtPlaceFolder);
+      dispatchDrag(folderRow, 'drop', dtPlaceFolder);
+      dispatchDrag(freeItemInProj, 'dragend', dtPlaceFolder);
+      await new Promise((r) => setTimeout(r, 60));
+      const snapAfterPlaceFolder = window.__TAB_DRAG_SESSION__.getSnapshot();
+
+      // 8. Drag project conv back to Recent section -> placement null/null, immediately appears under "非项目"
+      const dtUnplace = makeDT();
+      const recentSection = document.querySelector('.conv-sidebar-section-header').closest('.conv-sidebar-section');
+      const projItem2 = findConvItem('项目内加密对话');
+      dispatchDrag(projItem2, 'dragstart', dtUnplace);
+      dispatchDrag(recentSection, 'dragover', dtUnplace);
+      dispatchDrag(recentSection, 'drop', dtUnplace);
+      dispatchDrag(projItem2, 'dragend', dtUnplace);
+      await new Promise((r) => setTimeout(r, 60));
+      const recentTitlesAfterUnplace = [...recentSection.querySelectorAll('.conv-sidebar-item-title')].map((el) => el.textContent);
+
+      return {
+        dt1Effect: dt1.effectAllowed,
+        dt1DropEffect: dt1.dropEffect,
+        dt1TabMime: dt1.getData(window.__TAB_DRAG_MIMES__.CONVERSATION),
+        dt1SidebarMime: dt1.getData('application/x-flops-conversation-id'),
+        snap1Ref: snap1?.refDescriptor,
+        composerActiveDuringDrag,
+        renderedRefPillTitles,
+        droppedRefs: window.__DRAG_TEST__.droppedRefs,
+        invalidDraggable,
+        invalidBtnDraggable,
+        badSnap,
+        placementCalls: window.__DRAG_TEST__.placementCalls,
+        snapAfterPlaceProj,
+        snapAfterPlaceFolder,
+        recentTitlesAfterUnplace,
+      };
+    \`);
+
+    assert.equal(result.dt1Effect, 'copyMove');
+    assert.equal(result.dt1DropEffect, 'copy');
+    assert.equal(result.dt1TabMime, 'conv-free-1');
+    assert.equal(result.dt1SidebarMime, 'conv-free-1');
+    assert.deepEqual(result.snap1Ref, {
+      kind: 'conversation_full',
+      conversationId: 'conv-free-1',
+      title: '非项目对话',
+      encrypted: false,
+    });
+    assert.equal(result.composerActiveDuringDrag, true);
+    assert.deepEqual(result.renderedRefPillTitles, ['对话：非项目对话', '项目内加密对话', 'conv-locked-1', '已引用对话']);
+    assert.deepEqual(result.droppedRefs, [
+      { kind: 'conversation_full', conversationId: 'conv-free-1', title: '非项目对话', encrypted: false, alreadyReferenced: false },
+      { kind: 'conversation_full', conversationId: 'conv-proj-1', title: '项目内加密对话', encrypted: true, alreadyReferenced: false },
+      { kind: 'conversation_full', conversationId: 'conv-locked-1', title: '', encrypted: true, alreadyReferenced: false },
+      { kind: 'conversation_full', conversationId: 'conv-already-ref', title: '已引用对话', encrypted: true, alreadyReferenced: true },
+    ]);
+    assert.equal(result.invalidDraggable, null);
+    assert.equal(result.invalidBtnDraggable, null);
+    assert.equal(result.badSnap, null);
+    assert.equal(result.snapAfterPlaceProj, null);
+    assert.equal(result.snapAfterPlaceFolder, null);
+    assert.deepEqual(result.placementCalls, [
+      { url: 'https://flops.example.test/api/conversations/conv-free-1/placement', body: { flowtask_project_id: 'p1', flowtask_folder_id: null } },
+      { url: 'https://flops.example.test/api/conversations/conv-free-1/placement', body: { flowtask_project_id: 'p1', flowtask_folder_id: 'f1' } },
+      { url: 'https://flops.example.test/api/conversations/conv-proj-1/placement', body: { flowtask_project_id: null, flowtask_folder_id: null } },
+    ]);
+    assert.equal(result.recentTitlesAfterUnplace.includes('项目内加密对话'), true);
+
+    exitCode = 0;
+  } finally {
+    if (win && !win.isDestroyed()) win.destroy();
+    app.exit(exitCode);
+  }
+});
+      `,
+    );
+
+    const res = spawnSync(
+      electronPath,
+      [runnerPath, `--user-data-dir=${probeUserData}`],
+      { cwd: root, encoding: 'utf8', timeout: 60000 },
+    );
+    if (res.stdout) process.stdout.write(res.stdout);
+    if (res.stderr) process.stderr.write(res.stderr);
+    assert.equal(res.status, 0, `Electron sidebar drag-to-composer test failed with status ${res.status}`);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
     rmSync(probeUserData, { recursive: true, force: true });

@@ -202,6 +202,25 @@ export function paginateRecentConversations(conversations, displayCount) {
   return conversations.slice(0, limit);
 }
 
+/**
+ * Build the shared `tabDragSession` reference descriptor for a sidebar conversation drag.
+ * Strictly requires a non-empty `conv.id` (never falls back to `title`), preserves `encrypted`,
+ * and blanks out sentinel titles on locked subagent children (`locked_reason === 'need_parent'`).
+ */
+export function buildSidebarConversationDragDescriptor(conv) {
+  if (!conv || typeof conv !== 'object') return null;
+  const rawId = conv.id;
+  if (rawId === undefined || rawId === null) return null;
+  const id = String(rawId).trim();
+  if (!id) return null;
+  return {
+    kind: 'conversation_full',
+    conversationId: id,
+    title: conv.locked_reason === 'need_parent' ? '' : String(conv.title || ''),
+    encrypted: Boolean(conv.encrypted),
+  };
+}
+
 export async function bindConversationToProject({
   coreApi = null,
   conversationId,
