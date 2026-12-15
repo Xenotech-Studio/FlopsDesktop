@@ -2,6 +2,16 @@ import { isConversationNavModifier } from '../utils/navModifiers.js';
 
 const STEP_DISTANCE = 13.3;
 const LINE_PIXELS = 14;
+export const PREVIEW_CANCEL_EVENT = 'flops:conversation-preview-cancel';
+
+const MODIFIER_NAMES = ['Meta', 'Ctrl', 'Alt', 'Shift'];
+const MODIFIER_KEY_TO_NAME = {
+  Meta: 'Meta',
+  Control: 'Ctrl',
+  Alt: 'Alt',
+  AltGraph: 'Alt',
+  Shift: 'Shift',
+};
 
 // Surfaces that own Command+wheel zoom or must not switch conversation tabs underneath.
 export const COMMAND_WHEEL_EXCLUDED = [
@@ -30,13 +40,75 @@ export function normalizeWheelStepDelta(event) {
   return Math.max(-STEP_DISTANCE, Math.min(STEP_DISTANCE, scaled));
 }
 
-// macOS-only: hold Command + mouse wheel or trackpad scroll to continuously
-// preview conversation tabs (same conversation layer as Command+1..9 and
-// Command+Arrows, highlighting even when returning to the active tab) and
-// confirm on Command release. Other platforms install nothing.
-export function attachCommandWheelTabPreview({ view, mac = false, read, preview, commit }) {
+function isModifierHeldOnEvent(event, mod) {
+  if (!event) return false;
+  if (mod === 'Meta') return !!event.metaKey;
+  if (mod === 'Ctrl') return !!event.ctrlKey;
+  if (mod === 'Alt') return !!event.altKey;
+  if (mod === 'Shift') return !!event.shiftKey;
+  return false;
+}
+
+/**
+ * Determine which modifier(s) must remain held for a keyboard tab-preview session.
+ * Returns null for non-keyboard calls, two-stroke chords, modifierless bindings (e.g. F7),
+ * or events without the required modifier currently pressed (caller falls back to immediate switch).
+ */
+export function extractHeldModifiersForBinding(binding, event, mac = false) {
+  if (!event) return null;
+  if (typeof binding === 'string' && binding.trim()) {
+    const strokes = binding.trim().split(/\s+/);
+    if (strokes.length !== 1) return null;
+    const normalized = strokes[0]
+      .replace(/^Nav\+/, mac ? 'Meta+' : 'Alt+')
+      .replace(/Mod/g, mac ? 'Meta' : 'Ctrl');
+    const parts = normalized.split('+');
+    if (parts.length < 2) return null;
+    const mods = parts.slice(0, -1).filter((p) => MODIFIER_NAMES.includes(p));
+    if (!mods.length) return null;
+    if (!mods.every((m) => isModifierHeldOnEvent(event, m))) return null;
+    return mods;
+  }
+  const fallback = mac ? 'Meta' : 'Alt';
+  return isModifierHeldOnEvent(event, fallback) ? [fallback] : null;
+}
+
+function isAnyHeldModifierReleased(event, heldModifiers) {
+  if (!Array.isArray(heldModifiers) || heldModifiers.length === 0) return true;
+  const releasedKeyMod = MODIFIER_KEY_TO_NAME[event?.key] || '';
+  for (const mod of heldModifiers) {
+    if (releasedKeyMod === mod || !isModifierHeldOnEvent(event, mod)) return true;
+  }
+  return false;
+}
+
+/**
+ * Unified conversation tab preview controller shared by:
+ * - macOS Command + wheel / trackpad scroll (mac only, identical to legacy attachCommandWheelTabPreview)
+ * - Conversation prev/next keyboard shortcuts on all platforms (macOS Command+Arrows,
+ *   Windows/Linux Alt+Arrows, and custom single-stroke modifier bindings)
+ *
+ * Highlights candidate tabs (including when returning to the active tab or clamping at edges),
+ * commits ONCE when the held modifier is released, and cancels without committing on blur,
+ * visibilitychange, pointerdown, unrelated keys/shortcuts, or stale tab mutations.
+ */
+export function createConversationTabPreview({
+  view,
+  mac = false,
+  enableWheel = mac,
+  read,
+  preview,
+  commit,
+  isStepEvent = null,
+}) {
   const doc = view?.document;
-  if (!mac || !view || !doc) return () => {};
+  if (!view || !doc) {
+    return {
+      stepByKeyboard: () => ({ handled: false, fallbackImmediate: true }),
+      cancel: () => {},
+      dispose: () => {},
+    };
+  }
 
   let session = null;
 
@@ -55,12 +127,39 @@ export function attachCommandWheelTabPreview({ view, mac = false, read, preview,
   }
 
   function onKeyDown(event) {
-    if (session && event.key !== 'Meta') cancel();
+    if (!session) return;
+    if (event.isComposing || event.keyCode === 229) {
+      cancel();
+      return;
+    }
+    const modName = MODIFIER_KEY_TO_NAME[event.key] || '';
+    if (modName) {
+      // Allow repeats of an already-held session modifier; adding an extra modifier
+      // (e.g. Command + Shift for workspace nav) cancels preview cleanly.
+      if (!session.heldModifiers.includes(modName)) cancel();
+      return;
+    }
+    if (typeof isStepEvent === 'function' && isStepEvent(event)) {
+      // Keep the preview session alive for subsequent step presses and ignore OS key-repeat
+      // without leaking cursor jumps into the composer/editor.
+      if (event.repeat) {
+        if (event.cancelable) event.preventDefault();
+        event.stopPropagation?.();
+      }
+      return;
+    }
+    const isPlainEsc =
+      event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+    cancel();
+    if (isPlainEsc) {
+      if (event.cancelable) event.preventDefault();
+      event.stopPropagation?.();
+    }
   }
 
   function onKeyUp(event) {
     if (!session) return;
-    if (event.key !== 'Meta' && event.metaKey) return;
+    if (!isAnyHeldModifierReleased(event, session.heldModifiers)) return;
     const { snapshot, candidate } = session;
     const shouldCommit = !!candidate && candidate.key !== snapshot.activeKey && valid(snapshot);
     cancel();
@@ -83,7 +182,7 @@ export function attachCommandWheelTabPreview({ view, mac = false, read, preview,
       const startIndex = snapshot?.items?.findIndex(item => item.key === snapshot.activeKey) ?? -1;
       if (!snapshot || !(startIndex >= 0) || snapshot.items.length < 2 ||
           !allowsCommandWheelTabPreview(event.target, snapshot.root)) return;
-      session = { snapshot, index: startIndex, accum: 0, candidate: null };
+      session = { snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers: ['Meta'] };
     } else if (!valid(session.snapshot) || !allowsCommandWheelTabPreview(event.target, session.snapshot.root)) {
       cancel();
       return;
@@ -118,20 +217,70 @@ export function attachCommandWheelTabPreview({ view, mac = false, read, preview,
     }
   }
 
+  function stepByKeyboard(delta, event, { binding } = {}) {
+    const heldModifiers = extractHeldModifiersForBinding(binding, event, mac);
+    if (!heldModifiers) {
+      cancel();
+      return { handled: false, fallbackImmediate: true };
+    }
+    const snapshot = read();
+    if (!snapshot) {
+      cancel();
+      return { handled: true, blocked: true, candidate: null };
+    }
+    const startIndex = snapshot.items?.findIndex(item => item.key === snapshot.activeKey) ?? -1;
+    if (!(startIndex >= 0) || snapshot.items.length < 2) {
+      cancel();
+      return { handled: true, candidate: null };
+    }
+
+    if (session && !valid(session.snapshot)) {
+      cancel();
+    }
+    if (!session) {
+      session = { snapshot, index: startIndex, accum: 0, candidate: null, heldModifiers };
+    } else {
+      session.heldModifiers = heldModifiers;
+      session.accum = 0;
+    }
+
+    const step = delta < 0 ? -1 : 1;
+    const nextIndex = Math.max(0, Math.min(session.snapshot.items.length - 1, session.index + step));
+    session.index = nextIndex;
+    session.candidate = session.snapshot.items[nextIndex];
+    preview(session.candidate);
+    return { handled: true, candidate: session.candidate };
+  }
+
   view.addEventListener('keydown', onKeyDown, true);
   view.addEventListener('keyup', onKeyUp, true);
-  view.addEventListener('wheel', onWheel, { capture: false, passive: false });
+  if (enableWheel) {
+    view.addEventListener('wheel', onWheel, { capture: false, passive: false });
+  }
   view.addEventListener('blur', cancel);
+  view.addEventListener(PREVIEW_CANCEL_EVENT, cancel);
   doc.addEventListener('visibilitychange', cancel);
   doc.addEventListener('pointerdown', cancel, true);
 
-  return () => {
+  function dispose() {
     view.removeEventListener('keydown', onKeyDown, true);
     view.removeEventListener('keyup', onKeyUp, true);
-    view.removeEventListener('wheel', onWheel, false);
+    if (enableWheel) {
+      view.removeEventListener('wheel', onWheel, false);
+    }
     view.removeEventListener('blur', cancel);
+    view.removeEventListener(PREVIEW_CANCEL_EVENT, cancel);
     doc.removeEventListener('visibilitychange', cancel);
     doc.removeEventListener('pointerdown', cancel, true);
     cancel();
-  };
+  }
+
+  return { stepByKeyboard, cancel, dispose };
+}
+
+// macOS-only legacy entry preserved for existing callers and tests:
+// hold Command + mouse wheel or trackpad scroll to preview and confirm on release.
+export function attachCommandWheelTabPreview({ view, mac = false, read, preview, commit }) {
+  if (!mac || !view || !view.document) return () => {};
+  return createConversationTabPreview({ view, mac, enableWheel: true, read, preview, commit }).dispose;
 }

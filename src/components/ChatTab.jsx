@@ -3,6 +3,7 @@ import { dispatcher, useShortcut, useShortcutScope, useKeymap } from '../shortcu
 import {
   canonical,
   createSidebarShortcutController,
+  eventBinding,
   formatBinding,
   isMac,
   isSidebarSearchFocused,
@@ -634,10 +635,6 @@ export default function ChatTab({
     () => conversationList.filter((c) => !c.collapsed),
     [conversationList],
   );
-
-  /** 对话层 ← → 切换已打开对话（mac ⌘、Windows Alt；见 utils/navModifiers.js） */
-  useShortcut('chat.tab.previous', () => remoteMicSwitch(-1), !hidden);
-  useShortcut('chat.tab.next', () => remoteMicSwitch(1), !hidden);
 
   /** 手机录音页左侧手柄左右推 → 切换已打开对话（SSE event=navigate, axis=x）。
    *  与上面 Cmd+←→ 同一套语义：跳过折叠项、两端不循环。刻意不跟键盘处理器
@@ -1351,16 +1348,44 @@ export default function ChatTab({
     ),
   });
   const commitConversationTab = item => selectConversation(item.key);
+  const isConversationTabStepEvent = useCallback(
+    (event) => {
+      const mac = isMac();
+      const got = eventBinding(event, mac);
+      if (!got) return false;
+      for (const actionId of ["chat.tab.previous", "chat.tab.next"]) {
+        const b = canonical(getBinding(actionId), mac);
+        if (b && !b.includes(" ") && b === got) return true;
+      }
+      return false;
+    },
+    [getBinding],
+  );
   useTrackpadTabSwipe(tabPreviewActive, {
     read: () => readConversationTabs(false),
     locate: locateConversationTab,
     commit: commitConversationTab,
   });
-  useCommandWheelTabPreview(tabPreviewActive, {
+  const tabPreviewApi = useCommandWheelTabPreview(tabPreviewActive, {
     read: () => readConversationTabs(true),
     locate: locateConversationTab,
     commit: commitConversationTab,
+    isStepEvent: isConversationTabStepEvent,
   });
+  /** 对话层 ← → 预选已打开对话，松开对应修饰键后一次提交切换（与 Command+滚轮共用预选态与白色高亮；
+   *  非修饰单键或两段和弦等自定义键自动回退立即切换，模态弹窗期间不穿透切换）。 */
+  const handleTabStepShortcut = useCallback(
+    (delta, event, actionId) => {
+      if (hasVisibleAriaModal() || isEscClaimActive()) return;
+      const binding = getBinding(actionId);
+      const res = tabPreviewApi?.stepByKeyboard?.(delta, event, { binding });
+      if (res?.handled) return;
+      remoteMicSwitch(delta);
+    },
+    [getBinding, remoteMicSwitch, tabPreviewApi],
+  );
+  useShortcut('chat.tab.previous', (e) => handleTabStepShortcut(-1, e, 'chat.tab.previous'), !hidden);
+  useShortcut('chat.tab.next', (e) => handleTabStepShortcut(1, e, 'chat.tab.next'), !hidden);
 
   if (restoreError || bootRestoring) {
     return (
