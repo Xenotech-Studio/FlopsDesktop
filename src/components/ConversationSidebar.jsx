@@ -20,7 +20,7 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, ExternalLink, FileText, Folder, FolderPlus, MessageSquare, MessageSquarePlus, Pencil, Search, Trash2, X } from 'lucide-react';
+import { ChevronRight, ExternalLink, FileText, Folder, FolderPlus, MessageSquare, MessageSquarePlus, Pencil, Search, Trash2, Volume2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
 import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
 import { hasVisibleAriaModal, isEscClaimActive } from '../lib/escClaimRegistry.js';
@@ -47,6 +47,12 @@ import {
 } from '../lib/sidebarRecentFilter.mjs';
 import { TAB_DRAG_MIMES, tabDragSession } from '../flops-chat-ui/tabDragSession.js';
 import { resolveNewConversationAgentId } from '../utils/agentDisplay.js';
+import {
+    buildCollapsedProjectAriaLabel,
+    normalizeConversationId,
+    resolveConversationStatus,
+    summarizeProjectConversationStatuses,
+} from '../lib/conversationSidebarStatus.mjs';
 import DeleteConversationModal from './DeleteConversationModal.jsx';
 import ProjectFolderModal from './ProjectFolderModal.jsx';
 import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
@@ -86,21 +92,94 @@ function highlightTitle(title, query) {
     return parts;
 }
 
+/** 渲染与顶部对话 tab 完全同款的状态图标（流式转圈 / 后台任务时钟 / 未读对勾 / 声音喇叭） */
+function renderStatusGlyph(kind, { audioSize = 14 } = {}) {
+    if (kind === 'audible') {
+        return <Volume2 size={audioSize} strokeWidth={2.2} aria-hidden="true" />;
+    }
+    if (kind === 'streaming') {
+        return <span className="conv-sidebar-status-spinner" aria-hidden="true" />;
+    }
+    if (kind === 'tasks') {
+        return (
+            <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+                className="conv-sidebar-status-task-icon"
+            >
+                <circle cx="12" cy="12" r="9" />
+                <polyline points="12 7 12 12 15 14" />
+            </svg>
+        );
+    }
+    if (kind === 'unread') {
+        return (
+            <svg
+                width="11"
+                height="11"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+                className="conv-sidebar-status-unread-check"
+            >
+                <polyline points="20 6 9 17 4 12" />
+            </svg>
+        );
+    }
+    return null;
+}
+
 /** 单条对话行（在搜索结果 / 近期 / 项目展开列表之间复用）
  *  三态：active（当前打开）/ opened（已打开非当前，标题旁小圆点）/ 默认。
- *  右侧 hover 才出现的「重命名 / 删除」操作按钮。 */
-const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented2, highlighted, query, onOpen, onRename, onDelete, onDragStart, onDragEnd }) {
+ *  右侧显示与顶部对话 tab 同源的实时状态图标；hover 时让位给「重命名 / 删除」操作按钮。 */
+const ConvRow = memo(function ConvRow({
+    conv,
+    active,
+    opened,
+    indented,
+    indented2,
+    highlighted,
+    query,
+    primaryStatus = null,
+    audible = false,
+    statusLabel = '',
+    ariaDescription,
+    onOpen,
+    onRename,
+    onDelete,
+    onDragStart,
+    onDragEnd,
+}) {
     const id = String(conv?.id ?? '');
     const canDrag = Boolean(onDragStart && buildSidebarConversationDragDescriptor(conv));
     // S9 加密子对话未解锁：钥匙在发起它的那个对话手里，本次会话还没打开过它。
     // 服务端落库的哨兵是 [encrypted title]，直接显示只会让人以为坏了。
     const locked = conv.locked_reason === 'need_parent';
     const title = locked ? '子对话 · 待解锁' : (conv.title || '新对话');
+    const hasStatuses = Boolean(audible || primaryStatus);
     return (
         <div
             className={`conv-sidebar-item${active ? ' is-active' : ''}${
                 opened && !active ? ' is-opened' : ''
-            }${indented ? ' is-indented' : ''}${indented2 ? ' is-indented2' : ''}`}
+            }${indented ? ' is-indented' : ''}${indented2 ? ' is-indented2' : ''}${
+                primaryStatus === 'streaming' ? ' is-streaming' : ''
+            }${primaryStatus === 'tasks' ? ' is-tasks-running' : ''}${
+                primaryStatus === 'unread' ? ' is-unread' : ''
+            }${audible ? ' is-audible' : ''}`}
+            data-conv-id={id || undefined}
+            data-conv-status={primaryStatus || undefined}
+            data-conv-audible={audible ? 'true' : undefined}
             data-kb-highlight={highlighted ? '' : undefined}
             draggable={canDrag ? true : undefined}
             onDragStart={canDrag ? (e) => onDragStart(e, conv) : undefined}
@@ -111,6 +190,7 @@ const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented
                 className="conv-sidebar-item-main"
                 onClick={() => onOpen(id, { title, updated_at: conv.updated_at || '' })}
                 title={locked ? '这是子 agent 的对话，密钥由发起它的对话保管。先打开那个对话即可解锁。' : title}
+                aria-description={ariaDescription}
                 /* button 原生吃掉 mousedown，不会替父 div 发起拖拽——自己也标 draggable，
                    dragstart 冒泡到外层 div 的 onDragStart（无拖动位移时 click 照常触发） */
                 draggable={canDrag ? true : undefined}
@@ -119,6 +199,28 @@ const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented
                 <span className={`conv-sidebar-item-title${locked ? ' is-locked' : ''}`}>
                     {query && !locked ? highlightTitle(title, query) : title}
                 </span>
+                {hasStatuses ? (
+                    <span className="conv-sidebar-item-statuses" aria-hidden="true">
+                        {audible ? (
+                            <span
+                                className="conv-sidebar-status-audio"
+                                data-status-kind="audible"
+                                title="正在播放声音"
+                            >
+                                {renderStatusGlyph('audible', { audioSize: 14 })}
+                            </span>
+                        ) : null}
+                        {primaryStatus ? (
+                            <span
+                                className={`conv-sidebar-status-slot is-${primaryStatus}`}
+                                data-status-kind={primaryStatus}
+                                title={statusLabel}
+                            >
+                                {renderStatusGlyph(primaryStatus)}
+                            </span>
+                        ) : null}
+                    </span>
+                ) : null}
             </button>
             {(onRename || onDelete) ? (
                 <span className="conv-sidebar-item-actions">
@@ -183,6 +285,14 @@ function ConversationSidebar({
     onSelectDocs,
     cmdBadgeVisible = false,
     docsCmdHint = '',
+    /** 与顶部对话 tab 完全同源的实时状态投影（缺省为 null，不影响不传状态的调用方） */
+    panelStreamingById = null,
+    panelRunningTasksById = null,
+    panelUnreadById = null,
+    manualUnreadHoldById = null,
+    audibleConversations = null,
+    /** historyList 是否为完整未分页快照；Desktop coreApi.listConversations() 为全量列表，若调用方显式标为 false 则折叠项目不伪造局部计数 */
+    historyComplete = true,
 }) {
     const [query, setQuery] = useState('');
     const [projects, setProjects] = useState([]);
@@ -540,7 +650,19 @@ function ConversationSidebar({
         list.sort(
             (a, b) => userInstantEpoch(b.updated_at) - userInstantEpoch(a.updated_at),
         );
-        return list;
+        // 按归一化对话 ID 去重（保留最新 updated_at 一条），防止重复项在近期/搜索/项目中重复渲染或重复计数；
+        // 无效空 ID 保留给渲染层原有守卫处理，避免吞掉边界测试条目。
+        const seen = new Set();
+        const unique = [];
+        for (const c of list) {
+            const cid = normalizeConversationId(c?.id);
+            if (cid) {
+                if (seen.has(cid)) continue;
+                seen.add(cid);
+            }
+            unique.push(c);
+        }
+        return unique;
     }, [historyList]);
 
     /** sortedHistory 叠加拖拽乐观覆盖后的有效列表：分组一律以此为准，
@@ -581,13 +703,21 @@ function ConversationSidebar({
     }, [historyList]);
 
     /** 项目内对话 = historyList 客户端按 flowtask_project_id 分桶（对齐 Web buildSidebarRows），
-     *  沿用 sortedHistory 的时间倒序。Core IPC 列表 title 已解密，无需再走网关/解密。 */
+     *  沿用 sortedHistory 的时间倒序并按对话 ID 去重。Core IPC 列表 title 已解密，无需再走网关/解密。 */
     const convsByProject = useMemo(() => {
         const map = new Map();
+        const seenByProject = new Map();
         for (const c of effectiveHistory) {
             const pid = normAssignId(c?.flowtask_project_id);
-            if (!pid) continue;
-            if (!map.has(pid)) map.set(pid, []);
+            const cid = normalizeConversationId(c?.id);
+            if (!pid || !cid) continue;
+            if (!map.has(pid)) {
+                map.set(pid, []);
+                seenByProject.set(pid, new Set());
+            }
+            const seen = seenByProject.get(pid);
+            if (seen.has(cid)) continue;
+            seen.add(cid);
             map.get(pid).push(c);
         }
         return map;
@@ -942,6 +1072,43 @@ function ConversationSidebar({
         [conversationList],
     );
     const activeId = conversationId == null ? null : String(conversationId);
+    /** 处于项目/Docs 工作区时对话面板隐藏且服务端暂缓自动清未读；非工作区时与顶部 tab 活动会话语义完全一致。 */
+    const effectiveActiveConversationId = selectedProjectId || docsActive ? '' : (activeId || '');
+    const statusContext = useMemo(
+        () => ({
+            panelStreamingById,
+            panelRunningTasksById,
+            panelUnreadById,
+            manualUnreadHoldById,
+            audibleConversations,
+            activeConversationId: effectiveActiveConversationId,
+        }),
+        [
+            panelStreamingById,
+            panelRunningTasksById,
+            panelUnreadById,
+            manualUnreadHoldById,
+            audibleConversations,
+            effectiveActiveConversationId,
+        ],
+    );
+
+    /** 折叠项目的对话状态汇总（含项目下文件夹与未分组全部层级，按对话 ID 去重；展开项不汇总）。 */
+    const collapsedProjectStatusByPid = useMemo(() => {
+        const out = new Map();
+        for (const p of sortedProjects) {
+            const pid = String(p.id);
+            if (expandedIds.has(pid)) continue;
+            const convs = convsByProject.get(pid) || [];
+            out.set(
+                pid,
+                summarizeProjectConversationStatuses(convs, statusContext, {
+                    complete: historyComplete,
+                }),
+            );
+        }
+        return out;
+    }, [sortedProjects, expandedIds, convsByProject, statusContext, historyComplete]);
 
     /** 键盘导航的「可高亮项」扁平列表，顺序严格对齐渲染顺序：
      *    搜索态 → 筛选结果对话；
@@ -1269,22 +1436,29 @@ function ConversationSidebar({
                             <p className="conv-sidebar-empty">没有与「{query.trim()}」匹配的对话。</p>
                         ) : (
                             <ul className="conv-sidebar-list">
-                                {searchResults.map((c) => (
-                                    <li key={c.id}>
-                                        <ConvRow
-                                            conv={c}
-                                            active={activeId === String(c.id)}
-                                            opened={openedIds.has(String(c.id))}
-                                            highlighted={highlightKey === `s:${c.id}`}
-                                            query={query}
-                                            onOpen={onOpenConversation}
-                                            onRename={onRenameConversation}
-                                            onDelete={setDeleteTarget}
-                                            onDragStart={handleConvDragStart}
-                                            onDragEnd={handleConvDragEnd}
-                                        />
-                                    </li>
-                                ))}
+                                {searchResults.map((c) => {
+                                    const rowStatus = resolveConversationStatus(c.id, statusContext);
+                                    return (
+                                        <li key={c.id}>
+                                            <ConvRow
+                                                conv={c}
+                                                active={activeId === String(c.id)}
+                                                opened={openedIds.has(String(c.id))}
+                                                highlighted={highlightKey === `s:${c.id}`}
+                                                query={query}
+                                                primaryStatus={rowStatus.primaryStatus}
+                                                audible={rowStatus.audible}
+                                                statusLabel={rowStatus.statusLabel}
+                                                ariaDescription={rowStatus.ariaDescription}
+                                                onOpen={onOpenConversation}
+                                                onRename={onRenameConversation}
+                                                onDelete={setDeleteTarget}
+                                                onDragStart={handleConvDragStart}
+                                                onDragEnd={handleConvDragEnd}
+                                            />
+                                        </li>
+                                    );
+                                })}
                             </ul>
                         )
                     ) : (
@@ -1346,13 +1520,25 @@ function ConversationSidebar({
                                             // 项目对话总数（含文件夹内 + 未分组），对齐 Web row.count=projUnarchived.length；
                                             // Desktop 无归档概念 = 全量。取自 convsByProject（不依赖展开/文件夹是否已加载）。
                                             const projCount = convsByProject.get(pid)?.length || 0;
+                                            const collapsedStatusSummary = !expanded
+                                                ? collapsedProjectStatusByPid.get(pid)
+                                                : null;
+                                            const collapsedStatusItems = collapsedStatusSummary?.items || [];
+                                            const projectMainAriaLabel = !expanded
+                                                ? buildCollapsedProjectAriaLabel(projectName, projCount, collapsedStatusSummary)
+                                                : undefined;
+                                            const projectRowTitle =
+                                                !expanded && collapsedStatusSummary?.ariaSummary
+                                                    ? `${projectName}（${collapsedStatusSummary.ariaSummary}）`
+                                                    : projectName;
                                             const isCurrent = selectedProjectId != null && String(selectedProjectId) === pid;
                                             const isCreatingHere = creatingProjectId === pid;
                                             return (
                                                 <li key={pid}>
                                                     <div
                                                         className={`conv-sidebar-project conv-sidebar-project--row${expanded ? ' is-expanded' : ''}${isCurrent ? ' is-current' : ''}${dropTarget === `project:${pid}` ? ' is-drop-target' : ''}`}
-                                                        title={projectName}
+                                                        data-project-id={pid}
+                                                        title={projectRowTitle}
                                                         data-kb-highlight={highlightKey === `p:${pid}` ? '' : undefined}
                                                         onClick={() => toggleProject(pid)}
                                                         onDragOver={(e) => handleProjectDragOver(e, pid)}
@@ -1385,6 +1571,7 @@ function ConversationSidebar({
                                                             }}
                                                             aria-expanded={expanded}
                                                             aria-current={isCurrent || undefined}
+                                                            aria-label={projectMainAriaLabel}
                                                         >
                                                             <Folder
                                                                 size={15}
@@ -1395,6 +1582,29 @@ function ConversationSidebar({
                                                             <span className="conv-sidebar-project-name">
                                                                 {projectName}
                                                             </span>
+                                                            {collapsedStatusItems.length > 0 ? (
+                                                                <span
+                                                                    className="conv-sidebar-project-statuses"
+                                                                    aria-hidden="true"
+                                                                >
+                                                                    {collapsedStatusItems.map((item) => (
+                                                                        <span
+                                                                            key={item.key}
+                                                                            className={`conv-sidebar-project-status-badge is-${item.key}`}
+                                                                            data-project-status={item.key}
+                                                                            data-project-status-count={item.count}
+                                                                            title={item.description}
+                                                                        >
+                                                                            <span className="conv-sidebar-project-status-icon">
+                                                                                {renderStatusGlyph(item.key, { audioSize: 13 })}
+                                                                            </span>
+                                                                            <span className="conv-sidebar-project-status-count">
+                                                                                {item.count}
+                                                                            </span>
+                                                                        </span>
+                                                                    ))}
+                                                                </span>
+                                                            ) : null}
                                                             <span className="conv-sidebar-project-count">{projCount}</span>
                                                         </button>
                                                         <span className="conv-sidebar-project-actions">
@@ -1492,43 +1702,57 @@ function ConversationSidebar({
                                                                                 </div>
                                                                                 {fExpanded && convs.length > 0 ? (
                                                                                     <ul className="conv-sidebar-list">
-                                                                                        {convs.map((c) => (
-                                                                                            <li key={c.id}>
-                                                                                                <ConvRow
-                                                                                                    conv={c}
-                                                                                                    active={activeId === String(c.id)}
-                                                                                                    opened={openedIds.has(String(c.id))}
-                                                                                                    indented2
-                                                                                                    highlighted={highlightKey === `fc:${fid}:${c.id}`}
-                                                                                                    onOpen={onOpenConversation}
-                                                                                                    onRename={onRenameConversation}
-                                                                                                    onDelete={setDeleteTarget}
-                                                                                                    onDragStart={handleConvDragStart}
-                                                                                                    onDragEnd={handleConvDragEnd}
-                                                                                                />
-                                                                                            </li>
-                                                                                        ))}
+                                                                                        {convs.map((c) => {
+                                                                                            const rowStatus = resolveConversationStatus(c.id, statusContext);
+                                                                                            return (
+                                                                                                <li key={c.id}>
+                                                                                                    <ConvRow
+                                                                                                        conv={c}
+                                                                                                        active={activeId === String(c.id)}
+                                                                                                        opened={openedIds.has(String(c.id))}
+                                                                                                        indented2
+                                                                                                        highlighted={highlightKey === `fc:${fid}:${c.id}`}
+                                                                                                        primaryStatus={rowStatus.primaryStatus}
+                                                                                                        audible={rowStatus.audible}
+                                                                                                        statusLabel={rowStatus.statusLabel}
+                                                                                                        ariaDescription={rowStatus.ariaDescription}
+                                                                                                        onOpen={onOpenConversation}
+                                                                                                        onRename={onRenameConversation}
+                                                                                                        onDelete={setDeleteTarget}
+                                                                                                        onDragStart={handleConvDragStart}
+                                                                                                        onDragEnd={handleConvDragEnd}
+                                                                                                    />
+                                                                                                </li>
+                                                                                            );
+                                                                                        })}
                                                                                     </ul>
                                                                                 ) : null}
                                                                             </li>
                                                                         );
                                                                     })}
-                                                                    {unfoldered.map((c) => (
-                                                                        <li key={c.id}>
-                                                                            <ConvRow
-                                                                                conv={c}
-                                                                                active={activeId === String(c.id)}
-                                                                                opened={openedIds.has(String(c.id))}
-                                                                                indented
-                                                                                highlighted={highlightKey === `c:${pid}:${c.id}`}
-                                                                                onOpen={onOpenConversation}
-                                                                                onRename={onRenameConversation}
-                                                                                onDelete={setDeleteTarget}
-                                                                                onDragStart={handleConvDragStart}
-                                                                                onDragEnd={handleConvDragEnd}
-                                                                            />
-                                                                        </li>
-                                                                    ))}
+                                                                    {unfoldered.map((c) => {
+                                                                        const rowStatus = resolveConversationStatus(c.id, statusContext);
+                                                                        return (
+                                                                            <li key={c.id}>
+                                                                                <ConvRow
+                                                                                    conv={c}
+                                                                                    active={activeId === String(c.id)}
+                                                                                    opened={openedIds.has(String(c.id))}
+                                                                                    indented
+                                                                                    highlighted={highlightKey === `c:${pid}:${c.id}`}
+                                                                                    primaryStatus={rowStatus.primaryStatus}
+                                                                                    audible={rowStatus.audible}
+                                                                                    statusLabel={rowStatus.statusLabel}
+                                                                                    ariaDescription={rowStatus.ariaDescription}
+                                                                                    onOpen={onOpenConversation}
+                                                                                    onRename={onRenameConversation}
+                                                                                    onDelete={setDeleteTarget}
+                                                                                    onDragStart={handleConvDragStart}
+                                                                                    onDragEnd={handleConvDragEnd}
+                                                                                />
+                                                                            </li>
+                                                                        );
+                                                                    })}
                                                                 </ul>
                                                             )}
                                                         </div>
@@ -1589,21 +1813,28 @@ function ConversationSidebar({
                                     </p>
                                 ) : (
                                     <ul className="conv-sidebar-list">
-                                        {visibleHistory.map((c) => (
-                                            <li key={c.id}>
-                                                <ConvRow
-                                                    conv={c}
-                                                    active={activeId === String(c.id)}
-                                                    opened={openedIds.has(String(c.id))}
-                                                    highlighted={highlightKey === `r:${c.id}`}
-                                                    onOpen={onOpenConversation}
-                                                    onRename={onRenameConversation}
-                                                    onDelete={setDeleteTarget}
-                                                    onDragStart={handleConvDragStart}
-                                                    onDragEnd={handleConvDragEnd}
-                                                />
-                                            </li>
-                                        ))}
+                                        {visibleHistory.map((c) => {
+                                            const rowStatus = resolveConversationStatus(c.id, statusContext);
+                                            return (
+                                                <li key={c.id}>
+                                                    <ConvRow
+                                                        conv={c}
+                                                        active={activeId === String(c.id)}
+                                                        opened={openedIds.has(String(c.id))}
+                                                        highlighted={highlightKey === `r:${c.id}`}
+                                                        primaryStatus={rowStatus.primaryStatus}
+                                                        audible={rowStatus.audible}
+                                                        statusLabel={rowStatus.statusLabel}
+                                                        ariaDescription={rowStatus.ariaDescription}
+                                                        onOpen={onOpenConversation}
+                                                        onRename={onRenameConversation}
+                                                        onDelete={setDeleteTarget}
+                                                        onDragStart={handleConvDragStart}
+                                                        onDragEnd={handleConvDragEnd}
+                                                    />
+                                                </li>
+                                            );
+                                        })}
                                     </ul>
                                 )}
                             </div>

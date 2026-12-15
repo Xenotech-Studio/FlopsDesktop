@@ -1470,6 +1470,11 @@ export default function ChatTab({
         onHighlightedProjectChange={setSidebarProjectHighlighted}
         docsActive={docsOpen}
         onSelectDocs={handleSelectDocs}
+        panelStreamingById={panelStreamingById}
+        panelRunningTasksById={panelRunningTasksById}
+        panelUnreadById={panelUnreadById}
+        manualUnreadHoldById={manualUnreadHoldById}
+        audibleConversations={audibleConversations}
       />
       <div className="chat-tab-main">
       {!workspaceActive && (conversationList.length > 0 || Boolean(pendingProjectCreate)) ? (

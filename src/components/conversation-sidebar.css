@@ -18,6 +18,12 @@
     --conv-sidebar-kb-opened-bg: #dcdfe6;
     --conv-sidebar-kb-active-bg: #cfd3dc;
     --conv-sidebar-kb-ring: rgba(0, 0, 0, 0.10);
+    /* 对话状态色（与顶部对话 tab 同源）：亮色主题 */
+    --conv-sidebar-status-audio: var(--color-text-strong, #171717);
+    --conv-sidebar-status-streaming: rgba(82, 82, 82, 0.95);
+    --conv-sidebar-status-streaming-track: rgba(82, 82, 82, 0.35);
+    --conv-sidebar-status-tasks: #2563eb;
+    --conv-sidebar-status-unread: #22c55e;
 }
 
 /* 暗色覆盖：主题属性挂在 <html>（即 :root）本身，故直接选中该元素、不能加后代组合符
@@ -30,6 +36,12 @@ html[data-theme="dark"] {
     --conv-sidebar-kb-opened-bg: #3b3b3b;
     --conv-sidebar-kb-active-bg: #4b4b4b;
     --conv-sidebar-kb-ring: rgba(255, 255, 255, 0.14);
+    /* 对话状态色（与顶部对话 tab 暗色覆盖同源） */
+    --conv-sidebar-status-audio: var(--color-text, #dedede);
+    --conv-sidebar-status-streaming: rgba(204, 204, 204, 0.85);
+    --conv-sidebar-status-streaming-track: rgba(184, 184, 184, 0.25);
+    --conv-sidebar-status-tasks: #93c5fd;
+    --conv-sidebar-status-unread: #4ade80;
 }
 
 /* 性能/同步关键：width 不加任何 transition——开/关两个方向都瞬时切换（一次平移、无逐帧 layout），
@@ -429,10 +441,74 @@ html[data-theme="dark"] .conv-sidebar-recent-filter-btn:focus-visible {
 }
 
 .conv-sidebar-item-title {
+    flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* 对话行右侧状态槽（与顶部对话 tab 同源：声音喇叭 + 三选一主状态） */
+.conv-sidebar-item-statuses {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    margin-left: 2px;
+    pointer-events: none;
+    transition: opacity 0.12s ease;
+}
+/* 存在 hover 操作按钮（重命名/删除）时，hover 或聚焦行内按钮让位，避免重叠 */
+.conv-sidebar-item:has(.conv-sidebar-item-actions):hover .conv-sidebar-item-statuses,
+.conv-sidebar-item:has(.conv-sidebar-item-actions):focus-within .conv-sidebar-item-statuses {
+    opacity: 0;
+}
+.conv-sidebar-status-audio {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    color: var(--conv-sidebar-status-audio);
+}
+.conv-sidebar-status-slot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+}
+.conv-sidebar-status-slot.is-streaming {
+    color: var(--conv-sidebar-status-streaming);
+}
+.conv-sidebar-status-slot.is-tasks {
+    color: var(--conv-sidebar-status-tasks);
+}
+.conv-sidebar-status-slot.is-unread {
+    color: var(--conv-sidebar-status-unread);
+}
+@keyframes conv-sidebar-status-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+.conv-sidebar-status-spinner {
+    display: block;
+    width: 11px;
+    height: 11px;
+    box-sizing: border-box;
+    border: 2px solid var(--conv-sidebar-status-streaming-track);
+    border-top-color: var(--conv-sidebar-status-streaming);
+    border-radius: 50%;
+    animation: conv-sidebar-status-spin 0.7s linear infinite;
+}
+.conv-sidebar-status-task-icon,
+.conv-sidebar-status-unread-check {
+    display: block;
+    flex-shrink: 0;
 }
 
 /* 搜索命中高亮 */
@@ -653,6 +729,52 @@ html[data-theme="dark"] .conv-sidebar-recent-filter-btn:focus-visible {
     color: var(--color-text-muted);
     transition: opacity 0.12s ease;
 }
+/* 折叠项目右侧状态汇总（icon + 同颜色右下角数字角标，按真实顶部状态语义分别显示） */
+.conv-sidebar-project-statuses {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    pointer-events: none;
+    transition: opacity 0.12s ease;
+}
+.conv-sidebar-project-status-badge {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    flex-shrink: 0;
+}
+.conv-sidebar-project-status-badge.is-audible {
+    color: var(--conv-sidebar-status-audio);
+}
+.conv-sidebar-project-status-badge.is-streaming {
+    color: var(--conv-sidebar-status-streaming);
+}
+.conv-sidebar-project-status-badge.is-tasks {
+    color: var(--conv-sidebar-status-tasks);
+}
+.conv-sidebar-project-status-badge.is-unread {
+    color: var(--conv-sidebar-status-unread);
+}
+.conv-sidebar-project-status-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+}
+.conv-sidebar-project-status-count {
+    align-self: flex-end;
+    margin-left: 0.5px;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: currentColor;
+    transform: translateY(0.5px);
+}
 .conv-sidebar-project-actions {
     position: absolute;
     right: 5px;
@@ -675,7 +797,10 @@ html[data-theme="dark"] .conv-sidebar-recent-filter-btn:focus-visible {
 }
 .conv-sidebar-project--row:hover .conv-sidebar-project-count,
 .conv-sidebar-project--row:has(:focus-visible) .conv-sidebar-project-count,
-.conv-sidebar-project--row:has(.conv-sidebar-project-actions:focus-within) .conv-sidebar-project-count {
+.conv-sidebar-project--row:has(.conv-sidebar-project-actions:focus-within) .conv-sidebar-project-count,
+.conv-sidebar-project--row:hover .conv-sidebar-project-statuses,
+.conv-sidebar-project--row:has(:focus-visible) .conv-sidebar-project-statuses,
+.conv-sidebar-project--row:has(.conv-sidebar-project-actions:focus-within) .conv-sidebar-project-statuses {
     opacity: 0;
 }
 html[data-theme="dark"] .conv-sidebar-project-action:focus-visible,
