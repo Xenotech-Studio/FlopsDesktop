@@ -20,7 +20,7 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, ExternalLink, FileText, Folder, MessageSquare, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { ChevronRight, ExternalLink, FileText, Folder, MessageSquare, MessageSquarePlus, Pencil, Search, Trash2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
 import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
 import { hasVisibleAriaModal } from '../lib/escClaimRegistry.js';
@@ -1248,7 +1248,7 @@ function ConversationSidebar({
                                                                 title="在该项目下新建对话"
                                                                 aria-label={`在项目「${projectName}」下新建对话`}
                                                             >
-                                                                <Plus size={14} strokeWidth={2.2} aria-hidden />
+                                                                <MessageSquarePlus size={14} strokeWidth={2} aria-hidden />
                                                             </button>
                                                             <button
                                                                 type="button"

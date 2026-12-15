@@ -662,6 +662,21 @@ app.whenReady().then(async () => {
       const row = document.querySelectorAll('.conv-sidebar-project--row')[0];
       const mainBtn = row.querySelector('.conv-sidebar-project-main');
       const [createBtn, openPageBtn] = [...row.querySelectorAll('.conv-sidebar-project-action')];
+      const createIconSvg = createBtn.querySelector('svg');
+      const openPageIconSvg = openPageBtn.querySelector('svg');
+      const createRect = createBtn.getBoundingClientRect();
+      const openPageRect = openPageBtn.getBoundingClientRect();
+      const iconMeta = {
+        createIsMessageSquarePlus: Boolean(createIconSvg?.classList.contains('lucide-message-square-plus')),
+        openIsExternalLink: Boolean(openPageIconSvg?.classList.contains('lucide-external-link')),
+        createTitle: createBtn.getAttribute('title'),
+        createAriaLabel: createBtn.getAttribute('aria-label'),
+        openTitle: openPageBtn.getAttribute('title'),
+        sameButtonBox:
+          Math.abs(createRect.width - openPageRect.width) <= 0.5 &&
+          Math.abs(createRect.height - openPageRect.height) <= 0.5 &&
+          Math.abs(createRect.top - openPageRect.top) <= 0.5,
+      };
 
       mainBtn.click();
       await new Promise((r) => setTimeout(r, 40));
@@ -691,6 +706,7 @@ app.whenReady().then(async () => {
         expandedAfterCreate,
         expandedAfterOpenPage,
         afterCollapse: mainBtn.getAttribute('aria-expanded'),
+        iconMeta,
         boundPayloads: window.__SIDEBAR_TEST__.boundPayloads,
         openedConvs: window.__SIDEBAR_TEST__.openedConvs,
         selectedProjects: window.__SIDEBAR_TEST__.selectedProjects,
@@ -703,6 +719,12 @@ app.whenReady().then(async () => {
     assert.equal(projActions.expandedAfterCreate, 'true');
     assert.equal(projActions.expandedAfterOpenPage, 'true');
     assert.equal(projActions.afterCollapse, 'false');
+    assert.equal(projActions.iconMeta.createIsMessageSquarePlus, true);
+    assert.equal(projActions.iconMeta.openIsExternalLink, true);
+    assert.equal(projActions.iconMeta.createTitle, '在该项目下新建对话');
+    assert.match(projActions.iconMeta.createAriaLabel, /新建对话/);
+    assert.equal(projActions.iconMeta.openTitle, '打开项目页面');
+    assert.equal(projActions.iconMeta.sameButtonBox, true);
     assert.deepEqual(projActions.boundPayloads, [{ conversation_id: 'created-conv-1', flowtask_project_id: 'p1' }]);
     assert.equal(projActions.openedConvs[0].id, 'created-conv-1');
     assert.deepEqual(projActions.selectedProjects, ['p1']);
