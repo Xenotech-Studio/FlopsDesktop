@@ -7463,8 +7463,8 @@ function ChatConversationPanel({
     if (!composerCanAct || loading || composerStatus.hasPendingRefs) return false;
     const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
     if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
-    return Boolean(!composerStatus.isEmpty || hasReady || directSubagent.hasSelection);
-  }, [composerCanAct, loading, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs, directSubagent.hasSelection]);
+    return Boolean(!composerStatus.isEmpty || hasReady || directSubagent?.hasSelection);
+  }, [composerCanAct, loading, pendingAttachments, composerStatus.isEmpty, composerStatus.hasPendingRefs, directSubagent?.hasSelection]);
 
   const setToolCardMode = useCallback(
     (k, m) => {
