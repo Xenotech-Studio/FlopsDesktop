@@ -119,8 +119,9 @@ export function parseNavDigit(e) {
   return /^[1-9]$/.test(k) ? Number(k) : null;
 }
 
-// Workspace folding uses the physical positions, independent of the layout.
+// Workspace folding uses the physical positions, independent of the layout:
+// Command+Shift+Equal (+) expands/restores; Command+Shift+Minus (-) collapses/minimizes.
 export function parseMacWorkspaceFoldKey(e, opts) {
   if (!isMacWorkspaceFoldChord(e, resolveIsMac(opts)) || e.isComposing || e.keyCode === 229 || e.key === "Dead") return null;
-  return e.code === "Equal" ? "minimize" : "restore";
+  return e.code === "Equal" ? "restore" : "minimize";
 }

@@ -28,6 +28,7 @@ import {
   readManualCompactionCapability,
 } from "../utils/manualCompactionCapability.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
+import { activeComposerFocusRegistry } from "../lib/focusActiveComposer.mjs";
 import {
   UsageHoverTooltip,
   resolveContextCompressDividerPlacement,
@@ -10146,6 +10147,19 @@ function ChatConversationPanel({
     const t = window.setTimeout(focusComposer, 0);
     return () => window.clearTimeout(t);
   }, [isActive, showWelcomeChrome, composerCanEdit, composerFocusTickle]);
+
+  const composerEditableForShortcutRef = useRef(false);
+  composerEditableForShortcutRef.current = showWelcomeChrome
+    ? !loading
+    : Boolean(composerCanEdit && !conversationDeleted);
+  useEffect(() => {
+    if (!isActive) return undefined;
+    return activeComposerFocusRegistry.register({
+      getContainer: () => (showWelcomeChrome ? emptyStageRef.current : composerWrapRef.current),
+      canFocus: () => Boolean(isActiveRef.current && composerEditableForShortcutRef.current && composerRef.current),
+      focus: () => composerRef.current?.focus?.(),
+    });
+  }, [isActive, showWelcomeChrome]);
 
   // Start the local read after access is established, even if history is still loading.
   // Keep the editor read-only until the read completes so a late draft cannot replace input.

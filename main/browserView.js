@@ -6582,7 +6582,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // Isolated DOM capture (top preload / frame binding) decides editability synchronously. A
   // before-input-event handler cannot inspect the focused DOM without an async
   // round trip (and preventing first would already break native text editing).
-  win._relayPageNavigation = installPageNavigationRelay(wc, () => getMainWindow()?.webContents);
+  win._relayPageNavigation = installPageNavigationRelay(wc, () => getMainWindow()?.webContents, {
+    shouldRelay: () => !htmlFullscreen.hostFor(win),
+  });
   win._relayMacWorkspaceKeys = installMacWorkspaceKeyRelay(
     wc,
     () => getMainWindow()?.webContents,

@@ -6,6 +6,7 @@ const { webUrl } = require('./cobrowserPrivate');
 const { installExternalAppNavigation, handleExternalAppPermission, classifyExternalUrl } = require('./cobrowserExternalApps');
 const { createNavigation, navigationOverlay } = require('./cobrowserNavigation');
 const { navigationAddress } = require('./cobrowserNavigationProjection');
+const { installFocusComposerKeyRelay } = require('./pageNavigationRelay');
 
 // Local presentation only. NEVER register these views in browserView windows/convs,
 // metadata, history, icons, relay, capture or CDP helpers. This is an application
@@ -191,6 +192,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, applyProxy, presentat
     wc.on('before-input-event', (event, input) => {
       if (input.type === 'keyDown' && input.key === 'F12') { event.preventDefault(); wc.openDevTools({ mode: 'detach' }); }
     });
+    installFocusComposerKeyRelay(wc, () => getHost()?.webContents, { trackManagedView: false });
     wc.on('will-navigate', (event, url) => { if ((event.url || url) !== 'about:blank' && !webUrl(event.url || url) && classifyExternalUrl(event.url || url).kind !== 'external') event.preventDefault(); });
     wc.on('will-redirect', (event, url) => { if ((event.url || url) !== 'about:blank' && !webUrl(event.url || url) && classifyExternalUrl(event.url || url).kind !== 'external') event.preventDefault(); });
     wc.setWindowOpenHandler(details => {

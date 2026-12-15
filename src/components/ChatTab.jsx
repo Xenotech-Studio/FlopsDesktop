@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 import { Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Trash2, Volume2, Mail } from "lucide-react";
 import { shouldShowTabUnread } from "../lib/manualUnreadHold.mjs";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
+import { activeComposerFocusRegistry, hasBlockingComposerFocusOverlay } from "../lib/focusActiveComposer.mjs";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
 import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
@@ -659,6 +660,18 @@ export default function ChatTab({
     canCollapse && !sidebarProjectHighlighted,
   );
   useShortcut('chat.refresh', () => handleRefreshConversation(), !hidden);
+  const handleFocusComposerShortcut = useCallback(() => {
+    if (chatHiddenRef.current) return;
+    activeComposerFocusRegistry.focusActive({
+      isBlocked: () =>
+        hasBlockingComposerFocusOverlay(document, {
+          isEscClaimActive,
+          hasVisibleAriaModal,
+        }),
+      reclaimNativeFocus: () => coreApi?.browser?.focusChatComposer?.(),
+    });
+  }, [coreApi]);
+  useShortcut('chat.composer.focus', handleFocusComposerShortcut, !hidden && !bootRestoring && !restoreError);
   useEffect(() => {
     if(hidden) return;
     const cleanups = Array.from({length:9}, (_,i) => dispatcher.register(`chat.tab.select.${i+1}`, () => {

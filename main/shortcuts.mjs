@@ -14,6 +14,9 @@ export const actions = [
   action("chat.refresh", "刷新当前对话", "Mod+R", "chat", "对话", {
     allowInInput: true,
   }),
+  action("chat.composer.focus", "聚焦当前对话输入框", "Mod+T", "chat", "对话", {
+    allowInInput: true,
+  }),
   action("chat.tab.previous", "上一个对话", "Nav+ArrowLeft", "chat", "对话", {
     allowInInput: true,
   }),
@@ -59,12 +62,12 @@ export const actions = [
     }),
   ),
   action("workspace.presentation.minimize", "最小化协同编辑器", "", "chat", "工作区导航", {
-    macDefaultBinding: "Mod+Shift+=",
+    macDefaultBinding: "Mod+Shift+-",
     fixedBinding: true,
     allowInInput: true,
   }),
   action("workspace.presentation.restore", "展开协同编辑器", "", "chat", "工作区导航", {
-    macDefaultBinding: "Mod+Shift+-",
+    macDefaultBinding: "Mod+Shift+=",
     fixedBinding: true,
     allowInInput: true,
   }),
@@ -430,6 +433,7 @@ export function createDispatcher({
       if (
         e.defaultPrevented ||
         e.isComposing ||
+        e.keyCode === 229 ||
         e.repeat ||
         scopes.at(-1) === "recording"
       )

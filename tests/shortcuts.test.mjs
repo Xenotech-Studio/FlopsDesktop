@@ -389,6 +389,18 @@ test('workspace navigation declares fixed Shift bindings without changing conver
     assert.match(canonical(defaultBindingFor(a, false), false), /^Alt\+Shift\+/);
     assert.throws(() => validateOverrides({ [a.id]: 'Mod+J' }), /固定/);
   }
+  const minimize = actions.find(a => a.id === 'workspace.presentation.minimize');
+  const restore = actions.find(a => a.id === 'workspace.presentation.restore');
+  assert.equal(defaultBindingFor(minimize, true), 'Mod+Shift+-');
+  assert.equal(defaultBindingFor(restore, true), 'Mod+Shift+=');
+  assert.equal(defaultBindingFor(minimize, false), '');
+  assert.equal(defaultBindingFor(restore, false), '');
+  const focusComposer = actions.find(a => a.id === 'chat.composer.focus');
+  assert.equal(focusComposer.defaultBinding, 'Mod+T');
+  assert.equal(focusComposer.scope, 'chat');
+  assert.equal(focusComposer.allowInInput, true);
+  assert.equal(canonical(defaultBindingFor(focusComposer, true), true), 'Meta+t');
+  assert.equal(canonical(defaultBindingFor(focusComposer, false), false), 'Ctrl+t');
   assert.equal(defaultBindingFor(actions.find(a => a.id === 'workspace.nav.mode.previous'), true), 'Nav+Shift+,');
   assert.equal(defaultBindingFor(actions.find(a => a.id === 'workspace.nav.mode.next'), true), 'Nav+Shift+.');
   assert.equal(defaultBindingFor(actions.find(a => a.id === 'workspace.nav.mode.previous'), false), 'Nav+Shift+ArrowUp');

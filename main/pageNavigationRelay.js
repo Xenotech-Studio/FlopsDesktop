@@ -2,6 +2,16 @@ const focusHosts = new WeakSet();
 const hostViews = new WeakMap();
 const hostActiveView = new WeakMap();
 const hostSavedFocus = new WeakMap();
+const registeredViews = new WeakMap();
+
+function isFocusComposerKeyInput(input, platform = process.platform) {
+  if (!input || input.type !== 'keyDown') return false;
+  if (input.isAutoRepeat || input.isComposing || input.key === 'Process') return false;
+  if (input.alt || input.shift) return false;
+  const mac = platform === 'darwin';
+  if (mac ? (!input.meta || input.control) : (!input.control || input.meta)) return false;
+  return input.code === 'KeyT' || String(input.key || '').toLowerCase() === 't';
+}
 
 function registerManagedView(target, wc) {
   let set = hostViews.get(target);
@@ -9,6 +19,13 @@ function registerManagedView(target, wc) {
     set = new Set();
     hostViews.set(target, set);
   }
+  let targetRegistered = registeredViews.get(target);
+  if (!targetRegistered) {
+    targetRegistered = new WeakSet();
+    registeredViews.set(target, targetRegistered);
+  }
+  if (targetRegistered.has(wc)) return;
+  targetRegistered.add(wc);
   set.add(wc);
   const onFocus = () => { hostActiveView.set(target, wc); };
   wc.on?.('focus', onFocus);
@@ -62,6 +79,47 @@ function canRestoreManagedView(target, wc) {
   return true;
 }
 
+function installFocusComposerKeyRelay(
+  wc,
+  host,
+  { platform = process.platform, onlySubframe = false, shouldRelay, trackManagedView = !onlySubframe } = {},
+) {
+  if (!wc?.on) return () => {};
+  installComposerFocus(host);
+  const initialHost = host();
+  if (trackManagedView && initialHost && wc !== initialHost) {
+    registerManagedView(initialHost, wc);
+  }
+  const onInput = (event, input) => {
+    if (!isFocusComposerKeyInput(input, platform)) return;
+    if (onlySubframe) {
+      const focused = wc.focusedFrame;
+      const main = wc.mainFrame;
+      if (!focused || !main || focused === main) return;
+    }
+    if (typeof shouldRelay === 'function' && !shouldRelay()) return;
+    const target = host();
+    if (!target || target.isDestroyed?.()) return;
+    event.preventDefault();
+    target.send('browser:navigation-key', {
+      type: 'keydown',
+      key: 't',
+      code: 'KeyT',
+      repeat: false,
+      metaKey: !!input.meta,
+      altKey: false,
+      ctrlKey: !!input.control,
+      shiftKey: false,
+    });
+  };
+  const detach = () => {
+    wc.removeListener?.('before-input-event', onInput);
+  };
+  wc.on('before-input-event', onInput);
+  wc.once?.('destroyed', detach);
+  return detach;
+}
+
 function installComposerFocus(host) {
   const target = host();
   if (!target?.ipc || focusHosts.has(target)) return;
@@ -69,8 +127,11 @@ function installComposerFocus(host) {
   target.on?.('focus', () => { hostActiveView.delete(target); });
   // Only the app shell can reclaim its own native view; pages have no capability.
   target.ipc.on('browser:focus-chat-composer', event => {
-    if (event.sender === target && !target.isDestroyed() && !target.isFocused()) target.focus();
+    if (event.sender === target && !target.isDestroyed() && (findFocusedManagedView(target) || !target.isFocused())) {
+      target.focus();
+    }
   });
+  installFocusComposerKeyRelay(target, host, { onlySubframe: true, trackManagedView: false });
   target.ipc.handle?.('browser:sidebar-focus', (event, action) => {
     if (event.sender !== target || target.isDestroyed()) return { ok: false, restored: false, reclaimedFromWebView: false };
     if (action === 'claim') {
@@ -100,10 +161,14 @@ function installComposerFocus(host) {
 }
 
 // Bound to each managed page, never to arbitrary renderer IPC. No page-world API.
-function installPageNavigationRelay(wc, host) {
+function installPageNavigationRelay(wc, host, options = {}) {
   installComposerFocus(host);
   const initialHost = host();
   if (initialHost) registerManagedView(initialHost, wc);
+  installFocusComposerKeyRelay(wc, host, {
+    shouldRelay: options?.shouldRelay,
+    trackManagedView: false,
+  });
   let held = false;
   const send = data => {
     const target = host();
@@ -118,10 +183,12 @@ function installPageNavigationRelay(wc, host) {
     // isolated-preload mirror, not a third navigation implementation here.
     const allowedEscape = (code === 'Escape' || key === 'Escape') &&
       !data.ctrlKey && !data.altKey && !data.shiftKey;
+    const allowedFocusComposer = code === 'KeyT' && !data.altKey && !data.shiftKey &&
+      (process.platform === 'darwin' ? (data.metaKey && !data.ctrlKey) : (data.ctrlKey && !data.metaKey));
     if (!modifier && !(/^(?:Digit|Numpad)[1-9]$/.test(code) || /^[1-9]$/.test(key) ||
       code === 'Backquote' || code === 'Comma' || code === 'Period' ||
       (data.metaKey && data.shiftKey && (code === 'Equal' || code === 'Minus')) ||
-      (code === 'KeyD' && data.metaKey) || allowedEscape ||
+      (code === 'KeyD' && data.metaKey) || allowedEscape || allowedFocusComposer ||
       ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(key))) return;
     held = !!(data.metaKey || data.altKey);
     send({ type: data.type, key, code, repeat: !!data.repeat,
@@ -287,6 +354,8 @@ async function installFrameNavigation(send, mac) {
   return script;
 }
 module.exports = {
+  isFocusComposerKeyInput,
+  installFocusComposerKeyRelay,
   installComposerFocus,
   installPageNavigationRelay,
   installFrameNavigation,

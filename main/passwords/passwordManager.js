@@ -3,6 +3,7 @@ const path = require('node:path');
 const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, powerMonitor } = require('electron');
 const { PasswordVault } = require('./PasswordVault');
 const { PasswordService, originOf } = require('./PasswordService');
+const { installFocusComposerKeyRelay } = require('../pageNavigationRelay');
 const UI_CHANNEL = 'cobrowser:password-manager';
 
 function createPasswordManager({ getParent, partition, onOpenManageTab = null }) {
@@ -70,6 +71,7 @@ function createPasswordManager({ getParent, partition, onOpenManageTab = null })
         refreshTab();
       }
     });
+    installFocusComposerKeyRelay(v.webContents, () => tabHost?.webContents, { trackManagedView: false });
     v.webContents.on('destroyed', () => {
       if (tabView === v) {
         tabView = null; tabHost = null; tabVisible = false;

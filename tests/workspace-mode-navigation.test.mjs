@@ -326,13 +326,13 @@ test('Mac workspace folding handles Command Shift punctuation in both page bridg
     const event = { isTrusted: true, altKey: false, shiftKey: true, ctrlKey: false, metaKey: true,
       composedPath: () => [{ isContentEditable: true }], preventDefault() { this.prevented = true; }, stopImmediatePropagation() {} };
     for (const [code, key, expected, extra] of [
-      ['Equal', '+', 'minimize'],
-      ['Equal', '=', 'minimize'],
-      ['Equal', 'layout-specific', 'minimize'],
+      ['Equal', '+', 'restore'],
+      ['Equal', '=', 'restore'],
+      ['Equal', 'layout-specific', 'restore'],
       ['BracketRight', '+', null],
       ['NumpadAdd', '+', null],
-      ['Minus', '_', 'restore'],
-      ['Minus', 'layout-specific', 'restore'],
+      ['Minus', '_', 'minimize'],
+      ['Minus', 'layout-specific', 'minimize'],
       ['Slash', '-', null],
       ['NumpadSubtract', '-', null],
       ['Equal', 'Dead', null],

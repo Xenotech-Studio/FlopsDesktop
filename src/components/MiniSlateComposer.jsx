@@ -707,7 +707,16 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     ref,
     () => ({
       focus: () => {
+        try {
+          const node = ReactEditor.toDOMNode(editor, editor);
+          if (document.hasFocus?.() && node.contains(document.activeElement)) return;
+        } catch {}
         safeFocus(editor);
+        try {
+          const node = ReactEditor.toDOMNode(editor, editor);
+          // A different native view (CoBrowser WebContentsView) can leave Slate's focused flag stale.
+          if (!node.contains(document.activeElement)) node.focus({ preventScroll: true });
+        } catch {}
       },
       focusUnlessFocused: (isCurrent = () => true) => {
         const focus = (attempts = 8) => {
