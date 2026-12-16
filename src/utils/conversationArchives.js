@@ -1,17 +1,15 @@
 /**
  * Account-scoped conversation archive sync engine (FlopsDesktop).
  *
- * Server-authoritative Option A model (parity with FlopsWeb, zero localStorage WAL):
- * - SQLite on the server is the single source of truth; `PUT /api/user/conversation-archives/{id}`
- *   commits membership and returns the post-commit snapshot in ONE atomic transaction.
- * - Non-optimistic writes: neither archive nor unarchive changes `archiveIds` before authoritative
- *   confirmation. Unarchive NEVER briefly exposes a hidden conversation.
- * - Optional idempotent `op_id` + read-only status query (`GET ?op_id=...`):
- *   - Timeout / disconnect / 5xx marks the item in-memory as `resultUnknown` (`unconfirmedIds`),
- *     NEVER auto-retries `PUT`, and provides explicit `checkUnknownOp` (read-only status query),
- *     `retryUnknownOp` (manual idempotent retry with SAME `op_id`), and `dismissUnknownOp`.
- * - Connection-bound SSE (`connectionId`): advances monotonically on same epoch; epoch changes
- *   or first-frame rollbacks confirm via fresh authoritative `GET` without rolling back newer frames.
+ * Minimal verifiable server-authoritative model (parity with FlopsWeb):
+ * - SQLite single-tx atomic `PUT` with per-conversation `expected_item_rev` precondition (`409` on
+ *   stale delayed first `PUT` or post-eviction replay after any newer write including same-state).
+ * - Non-optimistic writes: list state updates ONLY after authoritative confirmation.
+ * - Honest unknown-outcome handling: disables direct/same-ID retry while unknown; offers strictly
+ *   read-only `checkUnknownOp` (3-field verified `op_id + conversation_id + archived`) and
+ *   explicit `dismissUnknownOp`.
+ * - Clean `0/0` concurrent-GET vs epoch-changing `PUT` reconciliation distinguishing Success,
+ *   Authoritative Conflict, and Unknown.
  */
 
 const UNSUPPORTED_STATUSES = new Set([404, 405, 501]);
@@ -58,29 +56,34 @@ export function normalizeArchiveFrame(frame) {
   };
 }
 
-export function createArchiveHttpError(status, message) {
+export function createArchiveHttpError(status, message, extra = null) {
   const err = new Error(message || `归档同步失败 (${status})`);
   err.status = status;
+  if (extra && typeof extra === "object") {
+    Object.assign(err, extra);
+  }
   return err;
 }
 
-function createAuthoritativeConflictError(archived) {
+function createAuthoritativeConflictError(archived, customMessage = "") {
   const err = new Error(
-    archived
-      ? "服务端最新状态显示该对话当前未归档，已按服务端状态更新"
-      : "服务端最新状态显示该对话当前仍为已归档，已按服务端状态更新",
+    customMessage ||
+      (archived
+        ? "服务端最新状态显示该对话当前未归档，已按服务端状态更新"
+        : "服务端最新状态显示该对话当前仍为已归档，已按服务端状态更新"),
   );
   err.confirmationConflict = true;
   err.authoritativeConflict = true;
   return err;
 }
 
-function createUnknownOutcomeError(cause, opId) {
+function createUnknownOutcomeError(cause, opId, customMessage = "") {
   const isTimeout = cause?.name === "TimeoutError";
   const err = new Error(
-    isTimeout
-      ? "归档操作超时，结果暂不确定（服务端可能仍在处理）。请点击「查询状态」核实，系统不会自动重试以免覆盖并发操作。"
-      : "网络中断或服务端异常，操作结果暂不确定。请点击「查询状态」核实，系统不会自动重试以免覆盖并发操作。",
+    customMessage ||
+      (isTimeout
+        ? "归档操作超时，结果暂不确定（服务端可能仍在处理）。已禁用直接重试，请点击「查询状态」核实。"
+        : "网络中断或服务端异常，操作结果暂不确定。已禁用直接重试，请点击「查询状态」核实。"),
   );
   err.resultUnknown = true;
   err.confirmationPending = true;
@@ -95,6 +98,16 @@ function isDefinitiveClientRejection(error) {
   return status === 400 || status === 401 || status === 403 || status === 404 || status === 422;
 }
 
+function verifyAppliedReceipt(opStatus, expected) {
+  if (!opStatus || typeof opStatus !== "object") return false;
+  return (
+    opStatus.status === "applied" &&
+    opStatus.op_id === expected.opId &&
+    opStatus.conversation_id === expected.id &&
+    opStatus.archived === expected.archived
+  );
+}
+
 export function createConversationArchiveSync({
   request,
   onChange,
@@ -103,6 +116,9 @@ export function createConversationArchiveSync({
   let serverFrame = null;
   let supported = false;
   let unsupported = false;
+  let itemRevsSupported = false;
+  const itemRevs = new Map();
+  const sseChangedIds = new Set();
   let pending = [];
   const unknownOps = new Map();
   let sending = false;
@@ -115,6 +131,21 @@ export function createConversationArchiveSync({
   let rollbackConfirmMinReadId = 0;
   const seenConnectionIds = new Set();
   const abortController = typeof AbortController !== "undefined" ? new AbortController() : null;
+
+  const syncItemRevsFromPayload = (raw) => {
+    if (!raw || typeof raw !== "object") return;
+    if (raw.item_revs && typeof raw.item_revs === "object" && !Array.isArray(raw.item_revs)) {
+      itemRevsSupported = true;
+      itemRevs.clear();
+      sseChangedIds.clear();
+      for (const [k, v] of Object.entries(raw.item_revs)) {
+        const sid = String(k ?? "").trim();
+        if (sid && Number.isInteger(v) && v >= 0) {
+          itemRevs.set(sid, v);
+        }
+      }
+    }
+  };
 
   const emit = () => {
     if (disposed) return;
@@ -136,6 +167,7 @@ export function createConversationArchiveSync({
       serverArchiveIds: [...baseIds],
       supported,
       unsupported,
+      itemRevsSupported,
       seq: serverFrame ? serverFrame.seq : -1,
       epoch: serverFrame?.epoch,
       busyIds,
@@ -165,7 +197,12 @@ export function createConversationArchiveSync({
     if (previous) {
       const sameEpoch = previous.epoch === frame.epoch;
       if (sameEpoch) {
-        if (frame.seq === previous.seq) return false;
+        if (frame.seq === previous.seq) {
+          if (source === "get" || source === "put" || source === "conflict") {
+            syncItemRevsFromPayload(rawFrame);
+          }
+          return false;
+        }
         if (frame.seq < previous.seq && !allowRollback) return false;
       } else if (!allowEpochChange) {
         return false;
@@ -176,6 +213,18 @@ export function createConversationArchiveSync({
     );
     if (isRollbackOrEpochSwitch) {
       rollbackGen += 1;
+    }
+    if (source === "sse" && previous) {
+      const prevSet = new Set(previous.conversation_ids);
+      const nextSet = new Set(frame.conversation_ids);
+      for (const id of prevSet) {
+        if (!nextSet.has(id)) sseChangedIds.add(id);
+      }
+      for (const id of nextSet) {
+        if (!prevSet.has(id)) sseChangedIds.add(id);
+      }
+    } else if (source === "get" || source === "put" || source === "conflict") {
+      syncItemRevsFromPayload(rawFrame);
     }
     serverFrame = frame;
     frameRevision += 1;
@@ -209,6 +258,7 @@ export function createConversationArchiveSync({
     confirmTrigger = null,
     confirmAttempt = 0,
     opId = null,
+    includeItemRevs = true,
   } = {}) => {
     if (disposed) return Promise.resolve({ status: "aborted", frame: null, opStatus: null, error: null });
     const readId = ++latestRead;
@@ -222,6 +272,7 @@ export function createConversationArchiveSync({
       try {
         const raw = await request(undefined, {
           signal: abortController?.signal,
+          includeItemRevs,
           ...(opId ? { opId } : {}),
         });
         if (disposed) return { status: "aborted", frame: null, opStatus: null, error: null };
@@ -264,6 +315,7 @@ export function createConversationArchiveSync({
               confirmTrigger,
               confirmAttempt: confirmAttempt + 1,
               opId,
+              includeItemRevs,
             });
           }
           if (
@@ -273,8 +325,15 @@ export function createConversationArchiveSync({
             normalizedRaw.epoch === serverFrame.epoch &&
             normalizedRaw.seq > serverFrame.seq
           ) {
-            accept(normalizedRaw, { allowEpochChange: false, allowRollback: false, source: "get" });
+            accept(raw, { allowEpochChange: false, allowRollback: false, source: "get" });
             return { status: "applied", frame: serverFrame, opStatus, error: null };
+          }
+          if (
+            serverFrame &&
+            normalizedRaw.epoch === serverFrame.epoch &&
+            normalizedRaw.seq === serverFrame.seq
+          ) {
+            syncItemRevsFromPayload(raw);
           }
           return { status: "discarded", frame: serverFrame, opStatus, error: null };
         }
@@ -288,7 +347,7 @@ export function createConversationArchiveSync({
         }
         const allowRollback = canConfirmRollback || (changedEpoch && isLatestRead);
         const allowEpochChange = !serverFrame || isLatestRead;
-        const applied = accept(normalizedRaw, {
+        const applied = accept(raw, {
           allowEpochChange,
           allowRollback,
           source: "get",
@@ -357,8 +416,19 @@ export function createConversationArchiveSync({
     }
 
     const opStatus = res.opStatus;
-    if (opStatus && opStatus.op_id === entry.opId) {
+    if (opStatus && typeof opStatus === "object") {
       if (opStatus.status === "applied") {
+        if (!verifyAppliedReceipt(opStatus, entry)) {
+          if (!silentOnNotFound) {
+            const mismatchErr = new Error(
+              "服务端返回的操作回执与当前请求不匹配，结果仍不确定，请刷新核对列表。",
+            );
+            mismatchErr.resultUnknown = true;
+            mismatchErr.receiptMismatch = true;
+            onError?.(mismatchErr);
+          }
+          return { status: "mismatch", frame: serverFrame, opStatus };
+        }
         unknownOps.delete(sid);
         emit();
         if (serverFrame && serverFrame.conversation_ids.includes(sid) !== entry.archived) {
@@ -366,10 +436,10 @@ export function createConversationArchiveSync({
         }
         return { status: "applied", frame: serverFrame, opStatus };
       }
-      if (opStatus.status === "not_found") {
+      if (opStatus.status === "not_found" && opStatus.op_id === entry.opId) {
         if (!silentOnNotFound) {
           const infoErr = new Error(
-            "服务端尚未记录该操作（原请求可能仍在处理中或未送达），可稍后再次查询状态或手动重试。",
+            "服务端当前回执窗口内未查到该操作（可能未送达、仍在处理中，或已超过保留期被淘汰）。请核对当前列表状态后再决定是否点击「忽略」。",
           );
           infoErr.resultUnknown = true;
           infoErr.opNotFound = true;
@@ -379,21 +449,15 @@ export function createConversationArchiveSync({
       }
     }
 
-    if (serverFrame) {
-      const progressed =
-        serverFrame.epoch !== entry.baseEpoch || serverFrame.seq > entry.baseSeq;
-      if (progressed && serverFrame.conversation_ids.includes(sid) === entry.archived) {
-        unknownOps.delete(sid);
-        emit();
-        return { status: "inferred_applied", frame: serverFrame };
-      }
-    }
     if (!silentOnNotFound) {
-      const infoErr = new Error("当前服务端未返回操作回执，状态暂未变化；可稍后重试或忽略提示。");
+      const infoErr = new Error(
+        "旧版服务端不支持操作回执查询，已禁用重试；已刷新当前列表，请核对后点击「忽略」。",
+      );
       infoErr.resultUnknown = true;
+      infoErr.receiptUnsupported = true;
       onError?.(infoErr);
     }
-    return { status: "unknown", frame: serverFrame };
+    return { status: "receipt_unsupported", frame: serverFrame };
   };
 
   const receive = (rawFrame, options = {}) => {
@@ -443,12 +507,37 @@ export function createConversationArchiveSync({
     try {
       while (pending.length > 0 && !disposed) {
         const current = pending[0];
+        if (itemRevsSupported && sseChangedIds.has(current.id)) {
+          const preSync = await refreshInternal({ silentOnError: true, includeItemRevs: true });
+          if (disposed || preSync.status === "aborted") break;
+          if (preSync.status === "failed") {
+            if (pending[0] === current) pending.shift();
+            emit();
+            onError?.(preSync.error);
+            current.reject(preSync.error);
+            continue;
+          }
+          if (serverFrame && serverFrame.conversation_ids.includes(current.id) === current.archived) {
+            if (pending[0] === current) pending.shift();
+            emit();
+            current.resolve(serverFrame);
+            continue;
+          }
+        }
+
         current.baseEpoch = serverFrame?.epoch;
         current.baseSeq = serverFrame ? serverFrame.seq : -1;
+        const expectedItemRev = itemRevsSupported ? (itemRevs.get(current.id) ?? 0) : undefined;
         const startReadId = latestRead;
+
         try {
           const raw = await request(
-            { id: current.id, archived: current.archived, op_id: current.opId },
+            {
+              id: current.id,
+              archived: current.archived,
+              op_id: current.opId,
+              ...(expectedItemRev !== undefined ? { expected_item_rev: expectedItemRev } : {}),
+            },
             { signal: abortController?.signal },
           );
           if (disposed) break;
@@ -456,22 +545,69 @@ export function createConversationArchiveSync({
             throw new Error("归档接口返回了无效数据，请重试。");
           }
           const putFrame = normalizeArchiveFrame(raw);
+          let postPutOutcome = "resolved";
+          let postPutUnknownErr = null;
 
           if (!serverFrame) {
-            accept(putFrame, { allowEpochChange: true, allowRollback: false, source: "put" });
+            accept(raw, { allowEpochChange: true, allowRollback: false, source: "put" });
           } else if (putFrame.epoch === serverFrame.epoch) {
-            accept(putFrame, { allowEpochChange: false, allowRollback: false, source: "put" });
+            accept(raw, { allowEpochChange: false, allowRollback: false, source: "put" });
           } else if (latestRead === startReadId) {
-            accept(putFrame, { allowEpochChange: true, allowRollback: true, source: "put" });
-          } else if (latestRefreshRun) {
-            await latestRefreshRun;
-            if (disposed) break;
-            if (serverFrame && putFrame.epoch === serverFrame.epoch) {
-              accept(putFrame, { allowEpochChange: false, allowRollback: false, source: "put" });
+            accept(raw, { allowEpochChange: true, allowRollback: true, source: "put" });
+          } else {
+            if (latestRefreshRun) {
+              await latestRefreshRun;
+              if (disposed) break;
+            }
+            if (serverFrame && serverFrame.epoch === "0" && putFrame.epoch !== "0") {
+              accept(raw, { allowEpochChange: true, allowRollback: true, source: "put" });
+            } else if (serverFrame && putFrame.epoch === serverFrame.epoch) {
+              accept(raw, { allowEpochChange: false, allowRollback: false, source: "put" });
+            } else {
+              const followUp = await refreshInternal({
+                silentOnError: true,
+                confirmRollback: true,
+                opId: current.opId,
+                includeItemRevs: true,
+              });
+              if (disposed || followUp.status === "aborted") break;
+              if (followUp.status === "failed") {
+                postPutOutcome = "unknown";
+                postPutUnknownErr = followUp.error;
+              } else if (
+                followUp.status === "applied" &&
+                serverFrame &&
+                (serverFrame.epoch === putFrame.epoch ||
+                  verifyAppliedReceipt(followUp.opStatus, current))
+              ) {
+                postPutOutcome = "resolved";
+              } else {
+                postPutOutcome = "unknown";
+              }
             }
           }
 
           if (pending[0] === current) pending.shift();
+
+          if (postPutOutcome === "unknown") {
+            unknownOps.set(current.id, {
+              id: current.id,
+              archived: current.archived,
+              opId: current.opId,
+              baseEpoch: current.baseEpoch,
+              baseSeq: current.baseSeq,
+            });
+            emit();
+            const unknownErr = createUnknownOutcomeError(
+              postPutUnknownErr,
+              current.opId,
+              "归档请求已返回，但并发对账未能确认最终版本，结果暂不确定。已禁用直接重试，请点击「查询状态」核实。",
+            );
+            onError?.(unknownErr);
+            current.reject(unknownErr);
+            continue;
+          }
+
           unknownOps.delete(current.id);
           emit();
 
@@ -486,7 +622,26 @@ export function createConversationArchiveSync({
           if (disposed) break;
           if (pending[0] === current) pending.shift();
 
-          if (isDefinitiveClientRejection(error)) {
+          if (Number(error?.status) === 409) {
+            if (error?.conflictSnapshot && validArchiveFrame(error.conflictSnapshot)) {
+              accept(error.conflictSnapshot, {
+                allowEpochChange: true,
+                allowRollback: false,
+                source: "conflict",
+              });
+            } else {
+              emit();
+              void refreshInternal({ silentOnError: true, includeItemRevs: true });
+            }
+            const conflictErr = createAuthoritativeConflictError(
+              current.archived,
+              error?.conflictMessage || "该对话归档状态已在服务端更新，已同步最新状态，请确认后再操作",
+            );
+            conflictErr.status = 409;
+            conflictErr.itemRevConflict = true;
+            onError?.(conflictErr);
+            current.reject(conflictErr);
+          } else if (isDefinitiveClientRejection(error)) {
             emit();
             onError?.(error);
             current.reject(error);
@@ -517,60 +672,54 @@ export function createConversationArchiveSync({
     }
   };
 
-  const enqueueWrite = (id, archived, explicitOpId = null) => {
-    const sid = String(id ?? "").trim();
-    if (disposed) {
-      const err = new Error("归档会话已切换");
-      err.disposed = true;
-      return Promise.reject(err);
-    }
-    if (!sid) {
-      return Promise.reject(new Error("无效的对话 ID"));
-    }
-    if (!supported) {
-      const err = new Error("当前服务端暂不支持跨设备归档");
-      err.archiveUnsupported = true;
-      return Promise.reject(err);
-    }
-    const desired = Boolean(archived);
-    const existingUnknown = unknownOps.get(sid);
-    const opId =
-      explicitOpId ||
-      (existingUnknown && existingUnknown.archived === desired ? existingUnknown.opId : makeOpId());
-
-    return new Promise((resolve, reject) => {
-      pending.push({
-        id: sid,
-        archived: desired,
-        opId,
-        baseEpoch: serverFrame?.epoch,
-        baseSeq: serverFrame ? serverFrame.seq : -1,
-        resolve,
-        reject,
-      });
-      emit();
-      void drain();
-    });
-  };
-
   return {
     start() {
-      return refresh({ silentOnError: true }).catch(() => null);
+      return refresh({ silentOnError: true, includeItemRevs: true }).catch(() => null);
     },
     refresh,
     receive,
     setArchived(id, archived) {
-      return enqueueWrite(id, archived, null);
+      const sid = String(id ?? "").trim();
+      if (disposed) {
+        const err = new Error("归档会话已切换");
+        err.disposed = true;
+        return Promise.reject(err);
+      }
+      if (!sid) {
+        return Promise.reject(new Error("无效的对话 ID"));
+      }
+      if (!supported) {
+        const err = new Error("当前服务端暂不支持跨设备归档");
+        err.archiveUnsupported = true;
+        return Promise.reject(err);
+      }
+      if (unknownOps.has(sid)) {
+        const err = new Error(
+          "该对话上次操作结果未知，已禁用直接重试。请先点击「查询状态」核实，或核对当前列表后点击「忽略」再操作。",
+        );
+        err.resultUnknown = true;
+        err.retryBlocked = true;
+        onError?.(err);
+        return Promise.reject(err);
+      }
+      const desired = Boolean(archived);
+      const opId = makeOpId();
+
+      return new Promise((resolve, reject) => {
+        pending.push({
+          id: sid,
+          archived: desired,
+          opId,
+          baseEpoch: serverFrame?.epoch,
+          baseSeq: serverFrame ? serverFrame.seq : -1,
+          resolve,
+          reject,
+        });
+        emit();
+        void drain();
+      });
     },
     checkUnknownOp,
-    retryUnknownOp(id) {
-      const sid = String(id ?? "").trim();
-      const entry = unknownOps.get(sid);
-      if (!entry) {
-        return refresh({ silentOnError: false });
-      }
-      return enqueueWrite(entry.id, entry.archived, entry.opId);
-    },
     dismissUnknownOp(id) {
       const sid = String(id ?? "").trim();
       if (!sid || !unknownOps.has(sid)) return;
@@ -580,6 +729,8 @@ export function createConversationArchiveSync({
     clearConversation(id) {
       const sid = String(id ?? "").trim();
       if (!sid) return;
+      itemRevs.delete(sid);
+      sseChangedIds.delete(sid);
       if (unknownOps.delete(sid)) {
         emit();
       }
@@ -595,6 +746,8 @@ export function createConversationArchiveSync({
       const dropped = pending;
       pending = [];
       unknownOps.clear();
+      itemRevs.clear();
+      sseChangedIds.clear();
       for (let i = 0; i < dropped.length; i += 1) {
         const err = new Error("归档会话已切换");
         err.disposed = true;

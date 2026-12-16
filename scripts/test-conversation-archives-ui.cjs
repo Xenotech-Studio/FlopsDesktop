@@ -108,7 +108,13 @@ function Harness() {
     const sync = createConversationArchiveSync({
       request: async (change, opts = {}) => {
         const suffix = change ? '/' + encodeURIComponent(change.id) : '';
-        const query = !change && opts.opId ? '?op_id=' + encodeURIComponent(opts.opId) : '';
+        const params = new URLSearchParams();
+        if (!change) {
+          params.set('include_item_revs', '1');
+          if (opts.opId) params.set('op_id', opts.opId);
+        }
+        const qs = params.toString();
+        const query = qs ? '?' + qs : '';
         const res = await fetch(session.server_base_url + '/api/user/conversation-archives' + suffix + query, {
           method: change ? 'PUT' : 'GET',
           headers: {
@@ -120,12 +126,26 @@ function Harness() {
                 body: JSON.stringify({
                   archived: change.archived,
                   ...(change.op_id ? { op_id: change.op_id } : {}),
+                  ...(Number.isInteger(change.expected_item_rev) && change.expected_item_rev >= 0
+                    ? { expected_item_rev: change.expected_item_rev }
+                    : {}),
                 }),
               }
             : {}),
           signal: opts.signal,
         });
-        if (!res.ok) throw createArchiveHttpError(res.status);
+        if (!res.ok) {
+          let conflictSnapshot = null;
+          if (res.status === 409) {
+            try {
+              const payload = await res.json();
+              if (payload?.detail?.snapshot) conflictSnapshot = payload.detail.snapshot;
+            } catch {}
+          }
+          const err = createArchiveHttpError(res.status);
+          if (conflictSnapshot) err.conflictSnapshot = conflictSnapshot;
+          throw err;
+        }
         return res.json();
       },
       onChange: (next) => {
@@ -166,7 +186,6 @@ function Harness() {
   const setArchived = useCallback((id, archived) => syncRef.current?.setArchived(id, archived), []);
   const refreshArchives = useCallback(() => syncRef.current?.refresh({ silentOnError: true }), []);
   const checkUnknownOp = useCallback((id) => syncRef.current?.checkUnknownOp(id), []);
-  const retryUnknownOp = useCallback((id) => syncRef.current?.retryUnknownOp(id), []);
   const dismissUnknownOp = useCallback((id) => syncRef.current?.dismissUnknownOp(id), []);
 
   const handleDeleteConversation = useCallback(async (convId) => {
@@ -205,7 +224,6 @@ function Harness() {
     getEmitLog: () => emitLogRef.current.slice(),
     clearEmitLog: () => { emitLogRef.current = []; },
     checkUnknownOp,
-    retryUnknownOp,
     dismissUnknownOp,
     setView: (v) => flushSync(() => setView(v)),
     setArchived,
@@ -236,7 +254,6 @@ function Harness() {
           onSetConversationArchived={setArchived}
           onRefreshArchives={refreshArchives}
           onCheckUnknownArchiveOp={checkUnknownOp}
-          onRetryUnknownArchiveOp={retryUnknownOp}
           onDismissUnknownArchiveOp={dismissUnknownOp}
           conversationList={historyList.slice(0, 1)}
           conversationId="c-recent-active"
@@ -317,6 +334,7 @@ function startRealServer() {
       epoch: 'epoch-1',
       seq: 2,
       archivedIds: ['c-proj-arch', 'c-recent-arch'],
+      itemRevs: { 'c-proj-arch': 1, 'c-recent-arch': 1 },
       ops: new Map(),
     },
     u2: {
@@ -328,6 +346,7 @@ function startRealServer() {
       epoch: 'epoch-u2',
       seq: 1,
       archivedIds: [],
+      itemRevs: {},
       ops: new Map(),
     },
   };
@@ -435,6 +454,7 @@ function startRealServer() {
         if (body.epoch !== undefined) accounts.u1.epoch = body.epoch;
         if (body.seq !== undefined) accounts.u1.seq = body.seq;
         if (body.archivedIds !== undefined) accounts.u1.archivedIds = [...body.archivedIds];
+        if (body.itemRevs !== undefined) accounts.u1.itemRevs = { ...body.itemRevs };
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
         return;
@@ -563,16 +583,20 @@ function startRealServer() {
         return;
       }
       const qOpId = parsed.searchParams.get('op_id');
+      const includeRevs = parsed.searchParams.get('include_item_revs') === '1';
       const getSnap = {
         conversation_ids: [...acc.archivedIds],
         epoch: acc.epoch,
         seq: acc.seq,
       };
+      if (includeRevs || qOpId) {
+        getSnap.item_revs = { ...acc.itemRevs };
+      }
       if (qOpId) {
         const rec = acc.ops.get(qOpId);
         getSnap.op_status = rec
-          ? { op_id: qOpId, status: 'applied', ...rec }
-          : { op_id: qOpId, status: 'not_found' };
+          ? { op_id: qOpId, status: 'applied', ...rec, retention_seconds: 86400, retention_max_ops: 200 }
+          : { op_id: qOpId, status: 'not_found', retention_seconds: 86400, retention_max_ops: 200 };
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(getSnap));
@@ -596,7 +620,8 @@ function startRealServer() {
       const id = decodeURIComponent(pathname.split('/').pop());
       const body = JSON.parse(bodyRaw || '{}');
       const reqOpId = typeof body.op_id === 'string' && body.op_id.trim() ? body.op_id.trim() : null;
-      state.putCalls.push({ id, archived: Boolean(body.archived), op_id: reqOpId });
+      const expectedRev = Number.isInteger(body.expected_item_rev) && body.expected_item_rev >= 0 ? body.expected_item_rev : null;
+      state.putCalls.push({ id, archived: Boolean(body.archived), op_id: reqOpId, expected_item_rev: expectedRev });
       if (state.holdNextPut) {
         state.holdNextPut = false;
         await new Promise((resolve) => {
@@ -610,7 +635,27 @@ function startRealServer() {
           conversation_ids: [...acc.archivedIds],
           epoch: acc.epoch,
           seq: acc.seq,
+          item_revs: { ...acc.itemRevs },
           op_status: { op_id: reqOpId, status: 'applied', ...rec, replayed: true },
+        }));
+        return;
+      }
+      const curRev = acc.itemRevs[id] || 0;
+      if (expectedRev !== null && expectedRev !== curRev) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          detail: {
+            code: 'archive_item_rev_conflict',
+            conversation_id: id,
+            expected_item_rev: expectedRev,
+            current_item_rev: curRev,
+            snapshot: {
+              conversation_ids: [...acc.archivedIds],
+              epoch: acc.epoch,
+              seq: acc.seq,
+              item_revs: { ...acc.itemRevs },
+            },
+          },
         }));
         return;
       }
@@ -632,18 +677,21 @@ function startRealServer() {
       } else if (!body.archived && acc.archivedIds.includes(id)) {
         acc.archivedIds = acc.archivedIds.filter((x) => x !== id);
       }
+      acc.itemRevs[id] = curRev + 1;
       if (reqOpId) {
         acc.ops.set(reqOpId, {
           conversation_id: id,
           archived: Boolean(body.archived),
           epoch: acc.epoch,
           seq: acc.seq,
+          item_rev: acc.itemRevs[id],
         });
       }
       const snap = {
         conversation_ids: [...acc.archivedIds],
         epoch: acc.epoch,
         seq: acc.seq,
+        ...(reqOpId || expectedRev !== null ? { item_revs: { ...acc.itemRevs } } : {}),
         ...(reqOpId
           ? {
               op_status: {
@@ -653,6 +701,7 @@ function startRealServer() {
                 archived: Boolean(body.archived),
                 epoch: acc.epoch,
                 seq: acc.seq,
+                item_rev: acc.itemRevs[id],
                 replayed: false,
               },
             }
@@ -895,7 +944,7 @@ async function runChecks(win, serverOrigin) {
     await waitUntil(() => !window.__harness.getState().archiveIds.includes('c-proj-active'), 'UI matches authoritative SSE without c-proj-active');
     await ctrl('set-u1-archives', { epoch: 'epoch-2', seq: 50, archivedIds: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'] });
 
-    // 4G. Option A Dropped-Response / Delayed-PUT / Read-only Status Query / Idempotent Manual Retry in real Chromium DOM:
+    // 4G. Option A Dropped-Response / Read-only Status Query / NO unsafe retry / 409 item_rev conflict in real Chromium DOM:
     window.__harness.clearEmitLog();
     const putsBefore4G = (await ctrl('stats')).putCalls.length;
     await ctrl('config', { failNextPutStatus: 503 });
@@ -908,7 +957,7 @@ async function runChecks(win, serverOrigin) {
       assert(em.archiveIds.includes('c-proj-arch'), 'Option A: ZERO brief exposure on unarchive timeout');
     }
 
-    // Open archived view -> verify real DOM renders 结果未知 + 查询状态 + 重试 + 忽略!
+    // Open archived view -> verify real DOM renders 结果未知 + 查询状态 + 忽略, with NO 重试 button and NO inline 恢复对话 button!
     document.querySelector('button[aria-label="已归档的对话"]').click();
     await waitUntil(
       () => document.querySelector('[data-conv-id="c-proj-arch"][data-archive-unconfirmed="true"] [data-archive-unconfirmed-badge="true"]'),
@@ -918,8 +967,11 @@ async function runChecks(win, serverOrigin) {
     assert(badgeEl.textContent.includes('结果未知'), 'badge copy says 结果未知');
     const queryBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="查询归档操作状态"]');
     const retryBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="重试归档操作"]');
+    const inlineRestoreBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="恢复对话"]');
     const dismissBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="忽略未知状态提示"]');
-    assert(queryBtn && retryBtn && dismissBtn, 'Desktop DOM renders 查询状态, 重试, and 忽略 buttons');
+    assert(queryBtn && dismissBtn, 'Desktop DOM renders 查询状态 and 忽略 buttons');
+    assert(!retryBtn, 'Desktop DOM MUST NOT render unsafe 重试 button');
+    assert(!inlineRestoreBtn, 'Desktop DOM MUST NOT render inline 恢复对话 button while unknown');
 
     // Click 查询状态 while delayed PUT has NOT landed yet -> server returns not_found -> stays 结果未知!
     queryBtn.click();
@@ -928,14 +980,36 @@ async function runChecks(win, serverOrigin) {
     assert(window.__harness.getState().archiveIds.includes('c-proj-arch'), 'c-proj-arch stays hidden');
 
     // Delayed PUT commits on server at seq=51 AND Device 2 re-archives at seq=52 ->
-    // User clicks manual 重试 (sends SAME opId4G) -> idempotent replay does NOT overwrite Device 2!
+    // Click read-only 查询状态 -> verified 3-field receipt settles & clears 结果未知 with ZERO extra PUTs!
     await ctrl('record-u1-op', { op_id: opId4G, conversation_id: 'c-proj-arch', archived: false, epoch: 'epoch-2', seq: 51 });
-    await ctrl('set-u1-archives', { epoch: 'epoch-2', seq: 52, archivedIds: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'] });
-    retryBtn.click();
-    await waitUntil(() => !window.__harness.getState().unconfirmedIds.includes('c-proj-arch'), 'idempotent replay settled and cleared 结果未知');
-    assert(window.__harness.getState().archiveIds.includes('c-proj-arch'), 'idempotent replay preserved Device 2 archive');
-    const lastPut4G = (await ctrl('stats')).putCalls.slice(-1)[0];
-    assert(lastPut4G && lastPut4G.op_id === opId4G, 'manual retry reused SAME idempotent op_id');
+    await ctrl('set-u1-archives', {
+      epoch: 'epoch-2',
+      seq: 52,
+      archivedIds: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'],
+      itemRevs: { 'c-proj-arch': 5, 'c-recent-arch': 1, 'c-recent-active': 2 },
+    });
+    const putsBeforeQuery = (await ctrl('stats')).putCalls.length;
+    queryBtn.click();
+    await waitUntil(() => !window.__harness.getState().unconfirmedIds.includes('c-proj-arch'), 'read-only 查询状态 settled via verified 3-field receipt');
+    assert(window.__harness.getState().archiveIds.includes('c-proj-arch'), 'verified read-only query preserved Device 2 archive');
+    assert((await ctrl('stats')).putCalls.length === putsBeforeQuery, 'read-only 查询状态 issued ZERO PUT calls');
+
+    // 4H. Server-side 409 expected_item_rev conflict adopts authoritative snapshot without marking unknown!
+    await ctrl('set-u1-archives', {
+      epoch: 'epoch-2',
+      seq: 53,
+      archivedIds: ['c-recent-arch', 'c-recent-active'],
+      itemRevs: { 'c-proj-arch': 9, 'c-recent-arch': 1, 'c-recent-active': 2 },
+    });
+    let err4H = null;
+    await window.__harness.setArchived('c-proj-arch', false).catch((e) => { err4H = e; });
+    assert(err4H && err4H.authoritativeConflict === true, '409 item_rev conflict rejects as authoritativeConflict');
+    await waitUntil(() => !window.__harness.getState().archiveIds.includes('c-proj-arch'), '409 authoritative snapshot adopted into Desktop UI');
+    assert(!window.__harness.getState().unconfirmedIds.includes('c-proj-arch'), '409 conflict does NOT mark unknown');
+
+    // Re-archive c-proj-arch for downstream checks 5 & 6
+    await window.__harness.setArchived('c-proj-arch', true);
+    await waitUntil(() => window.__harness.getState().archiveIds.includes('c-proj-arch'), 're-archived c-proj-arch for downstream checks');
 
     // Verify ZERO localStorage guard/tombstone keys were written by Option A!
     const badLsKeys = Object.keys(window.localStorage).filter(

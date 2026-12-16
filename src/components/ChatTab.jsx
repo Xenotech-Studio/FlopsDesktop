@@ -80,7 +80,6 @@ export default function ChatTab({
   onSetConversationArchived = null,
   onRefreshArchives = null,
   onCheckUnknownArchiveOp = null,
-  onRetryUnknownArchiveOp = null,
   onDismissUnknownArchiveOp = null,
   conversationList,
   cowriterLayoutById,
@@ -1500,7 +1499,6 @@ export default function ChatTab({
         onSetConversationArchived={onSetConversationArchived}
         onRefreshArchives={onRefreshArchives}
         onCheckUnknownArchiveOp={onCheckUnknownArchiveOp}
-        onRetryUnknownArchiveOp={onRetryUnknownArchiveOp}
         onDismissUnknownArchiveOp={onDismissUnknownArchiveOp}
         conversationList={conversationList}
         conversationId={conversationId}

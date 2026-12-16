@@ -82,20 +82,41 @@ test("Option A Non-optimistic invariant: archive and unarchive NEVER change arch
   assert.equal(reads, 1);
 });
 
-test("First archive transitions epoch 0 -> uuid directly from atomic PUT 200 OK without extra GET", async () => {
+test("First archive transitions epoch 0 -> uuid directly AND resolves 0/0 concurrent GET race without false conflict", async () => {
   let getCalls = 0;
   const c = makeClient((change) => {
     if (!change) {
       getCalls += 1;
-      return Promise.resolve(frame([], 0, "0"));
+      return Promise.resolve(frame([], 0, "0", { item_revs: {} }));
     }
-    return Promise.resolve(frame(["c1"], 1, "uuid-epoch-1"));
+    return Promise.resolve(frame(["c1"], 1, "uuid-epoch-1", { item_rev: 1, item_revs: { c1: 1 } }));
   });
   await c.sync.start();
   await c.sync.setArchived("c1", true);
   assert.equal(c.last().epoch, "uuid-epoch-1");
   assert.deepEqual(c.last().archiveIds, ["c1"]);
   assert.equal(getCalls, 1);
+
+  // Concurrent GET returning stale 0/0 while first-archive PUT returns new_epoch/1 -> MUST SUCCEED!
+  const putDef = deferred();
+  const getDef = deferred();
+  let reads = 0;
+  const cRace = makeClient((change) => {
+    if (!change) {
+      reads += 1;
+      return reads === 1 ? Promise.resolve(frame([], 0, "0", { item_revs: {} })) : getDef.promise;
+    }
+    return putDef.promise;
+  });
+  await cRace.sync.start();
+  const pW = cRace.sync.setArchived("c1", true);
+  const pG = cRace.sync.refresh({ silentOnError: true });
+  getDef.resolve(frame([], 0, "0", { item_revs: {} }));
+  putDef.resolve(frame(["c1"], 1, "uuid-epoch-2", { item_rev: 1, item_revs: { c1: 1 } }));
+  await pG;
+  await pW;
+  assert.equal(cRace.last().epoch, "uuid-epoch-2");
+  assert.deepEqual(cRace.last().archiveIds, ["c1"]);
 });
 
 test("SSE out-of-order, connectionId binding, malformed frame guard, and stale confirm-GET revision fencing", async () => {
@@ -157,23 +178,29 @@ test("Cross-device conflict: same-epoch SSE seq=7 negates in-flight PUT seq=6 ->
   assert.deepEqual(c.last().archiveIds, ["target"]);
 });
 
-test("Dropped response / delayed PUT timing proof: timeout marks resultUnknown with ZERO auto-retry, GET ?op_id not_found stays honest, delayed SSE commit auto-resolves, and manual retry reuses SAME op_id without overwriting Device 2", async () => {
+test("Honest unknown outcome: removes unsafe retry, blocks setArchived while unknown, verifies 3-field receipt, handles 409 item_rev conflict, and disables retry on old server", async () => {
   const putCalls = [];
   const getOpIds = [];
   let serverIds = ["target"];
   let serverSeq = 5;
+  const serverItemRevs = { target: 1 };
   const appliedOps = new Map();
   let nextPutMode = "timeout";
+  let corruptReceipt = null;
 
   const c = makeClient((change, opts = {}) => {
     if (!change) {
       if (opts.opId) getOpIds.push(opts.opId);
-      const snap = frame([...serverIds], serverSeq, "e1");
+      const snap = frame([...serverIds], serverSeq, "e1", { item_revs: { ...serverItemRevs } });
       if (opts.opId) {
-        const rec = appliedOps.get(opts.opId);
-        snap.op_status = rec
-          ? { op_id: opts.opId, status: "applied", ...rec }
-          : { op_id: opts.opId, status: "not_found" };
+        if (corruptReceipt === "wrong-dir") {
+          snap.op_status = { op_id: opts.opId, status: "applied", conversation_id: "target", archived: true, epoch: "e1", seq: 6 };
+        } else {
+          const rec = appliedOps.get(opts.opId);
+          snap.op_status = rec
+            ? { op_id: opts.opId, status: "applied", ...rec }
+            : { op_id: opts.opId, status: "not_found" };
+        }
       }
       return Promise.resolve(snap);
     }
@@ -183,72 +210,58 @@ test("Dropped response / delayed PUT timing proof: timeout marks resultUnknown w
       err.name = "TimeoutError";
       return Promise.reject(err);
     }
-    if (change.op_id && appliedOps.has(change.op_id)) {
-      const rec = appliedOps.get(change.op_id);
-      return Promise.resolve(
-        frame([...serverIds], serverSeq, "e1", {
-          op_status: { op_id: change.op_id, status: "applied", ...rec, replayed: true },
+    if (nextPutMode === "409") {
+      return Promise.reject(
+        createArchiveHttpError(409, "Conflict", {
+          conflictMessage: "该对话归档状态已在服务端更新，已同步最新状态，请确认后再操作",
+          conflictSnapshot: frame(["target"], 9, "e1", { item_revs: { target: 4 } }),
         }),
       );
     }
-    if (change.archived) {
-      if (!serverIds.includes(change.id)) {
-        serverIds = [change.id, ...serverIds];
-        serverSeq += 1;
-      }
-    } else if (serverIds.includes(change.id)) {
-      serverIds = serverIds.filter((x) => x !== change.id);
-      serverSeq += 1;
-    }
-    const rec = { conversation_id: change.id, archived: change.archived, epoch: "e1", seq: serverSeq };
-    if (change.op_id) appliedOps.set(change.op_id, rec);
-    return Promise.resolve(
-      frame([...serverIds], serverSeq, "e1", {
-        op_status: { op_id: change.op_id, status: "applied", ...rec, replayed: false },
-      }),
-    );
+    return Promise.resolve(frame([], 6, "e1", { item_rev: 2, item_revs: { target: 2 } }));
   });
 
   await c.sync.start();
+  assert.equal(typeof c.sync.retryUnknownOp, "undefined");
+
   let timeoutErr = null;
   await c.sync.setArchived("target", false).catch((e) => { timeoutErr = e; });
   assert.ok(timeoutErr && timeoutErr.resultUnknown === true && timeoutErr.opId);
   const op1 = timeoutErr.opId;
   assert.equal(putCalls.length, 1);
-  assert.deepEqual(c.last().archiveIds, ["target"]);
+  assert.equal(putCalls[0].expected_item_rev, 1);
   assert.ok(c.last().unconfirmedIds.has("target"));
+
+  await assert.rejects(
+    () => c.sync.setArchived("target", false),
+    (e) => e.resultUnknown === true && e.retryBlocked === true,
+  );
+  assert.equal(putCalls.length, 1);
 
   const check1 = await c.sync.checkUnknownOp("target");
   assert.equal(check1.status, "not_found");
   assert.equal(getOpIds[getOpIds.length - 1], op1);
-  assert.equal(putCalls.length, 1);
+
+  corruptReceipt = "wrong-dir";
+  const badChk = await c.sync.checkUnknownOp("target");
+  assert.equal(badChk.status, "mismatch");
   assert.ok(c.last().unconfirmedIds.has("target"));
 
+  corruptReceipt = null;
   serverIds = [];
   serverSeq = 6;
+  serverItemRevs.target = 2;
   appliedOps.set(op1, { conversation_id: "target", archived: false, epoch: "e1", seq: 6 });
   c.sync.receive(frame([], 6, "e1"), { connectionId: "conn-1" });
   await new Promise((r) => setTimeout(r, 15));
   assert.deepEqual(c.last().archiveIds, []);
   assert.equal(c.last().unconfirmedIds.size, 0);
-  assert.equal(putCalls.length, 1);
 
-  nextPutMode = "normal";
-  await c.sync.setArchived("target", true);
-  nextPutMode = "timeout";
-  let err2 = null;
-  await c.sync.setArchived("target", false).catch((e) => { err2 = e; });
-  const op2 = err2.opId;
-  appliedOps.set(op2, { conversation_id: "target", archived: false, epoch: "e1", seq: 8 });
-  serverIds = ["target"];
-  serverSeq = 9;
-
-  nextPutMode = "normal";
+  nextPutMode = "409";
   await assert.rejects(
-    () => c.sync.retryUnknownOp("target"),
-    (err) => err.authoritativeConflict === true,
+    () => c.sync.setArchived("target", true),
+    (e) => e.authoritativeConflict === true && e.itemRevConflict === true && e.status === 409,
   );
-  assert.equal(putCalls[putCalls.length - 1].op_id, op2);
   assert.deepEqual(c.last().archiveIds, ["target"]);
   assert.equal(c.last().unconfirmedIds.size, 0);
 });
