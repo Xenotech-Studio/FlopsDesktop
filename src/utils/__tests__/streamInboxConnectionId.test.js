@@ -187,3 +187,81 @@ test("real runInboxStreamLoop binds connectionId per HTTP stream, ignores duplic
     globalThis.document = origDoc;
   }
 });
+
+test("R2 Finding 1 over real HTTP+SSE: GET seq=5 -> delayed SSE seq=4 triggers confirm GET -> normal SSE seq=6 -> confirm GET returning seq=5 MUST NOT roll back seq=6", async () => {
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, dispatchEvent() {} };
+  globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
+
+  const activeResponses = new Set();
+  let sseRes = null;
+  let releaseConfirmGet = null;
+  let getCount = 0;
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/core/chat/inbox/stream" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+      sseRes = res;
+      activeResponses.add(res);
+      req.on("close", () => activeResponses.delete(res));
+      res.write(`data: ${JSON.stringify({ type: "inbox_snapshot", running: {}, unread: {} })}\n\n`);
+      // Delayed first frame seq=4 on real SSE stream!
+      res.write(`data: ${JSON.stringify({ type: "conversation_archives", conversation_ids: ["stale-4"], epoch: "e1", seq: 4 })}\n\n`);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const states = [];
+  const sync = createConversationArchiveSync({
+    request: async () => {
+      getCount += 1;
+      if (getCount === 1) {
+        return { conversation_ids: ["v5"], epoch: "e1", seq: 5 };
+      }
+      // Confirm GET #2 is held until after normal SSE seq=6 arrives, then returns stale seq=5
+      await new Promise((resolve) => { releaseConfirmGet = resolve; });
+      return { conversation_ids: ["v5"], epoch: "e1", seq: 5 };
+    },
+    onChange: (s) => states.push(s),
+    onError: (e) => { throw e; },
+  });
+
+  await sync.start();
+  assert.equal(states.at(-1).seq, 5);
+
+  const stop = runInboxStreamLoop(baseUrl, (ev, meta) => {
+    if (ev.type === "conversation_archives") {
+      sync.receive(ev, { connectionId: meta?.connectionId });
+    }
+  });
+
+  try {
+    // Wait for delayed SSE seq=4 to trigger confirm GET #2
+    await waitFor(() => getCount === 2 && typeof releaseConfirmGet === "function", "confirm GET #2 started");
+
+    // Push normal SSE seq=6 on the SAME real HTTP SSE stream while confirm GET #2 is in flight!
+    sseRes.write(`data: ${JSON.stringify({ type: "conversation_archives", conversation_ids: ["v5", "v6"], epoch: "e1", seq: 6 })}\n\n`);
+    await waitFor(() => states.at(-1).seq === 6, "normal SSE seq=6 applied");
+
+    // Now release confirm GET #2 returning stale seq=5 -> MUST NOT roll back seq=6!
+    releaseConfirmGet();
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(states.at(-1).seq, 6);
+    assert.deepEqual(states.at(-1).archiveIds, ["v5", "v6"]);
+  } finally {
+    stop();
+    sync.dispose();
+    for (const r of activeResponses) r.end();
+    await new Promise((resolve) => server.close(resolve));
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+  }
+});

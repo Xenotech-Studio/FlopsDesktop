@@ -1334,11 +1334,15 @@ function App() {
     if (!id || !coreApi || typeof coreApi.deleteConversation !== "function") return;
     const capturedKey = sessionAccountKeyRef.current;
     const sid = String(id);
+    if (!capturedKey) return;
     try {
       await coreApi.deleteConversation(id);
       if (sessionAccountKeyRef.current !== capturedKey) return;
-      setHistoryList((prev) => prev.filter((c) => c.id !== id), capturedKey);
-      setConversationList((prev) => prev.filter((c) => c.id !== id));
+      // 使删除前发起的在途列表请求失效，避免旧 GET 回包把已删会话重新写回 historyList。
+      historyLoadSeqRef.current += 1;
+      pinMetadataRef.current.delete(id);
+      setHistoryList((prev) => prev.filter((c) => String(c.id) !== sid), capturedKey);
+      setConversationList((prev) => prev.filter((c) => String(c.id) !== sid));
       setPanelAwaitingUserById((prev) => {
         if (!(id in prev) && !(sid in prev)) return prev;
         const next = { ...prev };
@@ -1353,14 +1357,17 @@ function App() {
       }
       /* B1: 删除欢迎面板适配的 cid → 重置欢迎槽位（与 closeConversationTab 一致） */
       setWelcomeAdoptedCid((adopted) => {
-        if (adopted && adopted === id) {
+        if (adopted && String(adopted) === sid) {
           setWelcomeSlotInstance((v) => v + 1);
           return "";
         }
         return adopted;
       });
-      if (conversationId === id) {
-        const remaining = conversationList.filter((c) => c.id !== id);
+      if (
+        sessionAccountKeyRef.current === capturedKey &&
+        String(conversationIdRef.current || "") === sid
+      ) {
+        const remaining = (conversationListRef.current || []).filter((c) => String(c.id) !== sid);
         if (remaining.length > 0) {
           selectConversation(remaining[0].id);
         } else {
@@ -1368,7 +1375,9 @@ function App() {
         }
       }
     } catch (e) {
-      setError(e.message || String(e));
+      if (sessionAccountKeyRef.current === capturedKey) {
+        setError(e.message || String(e));
+      }
     }
   }
 

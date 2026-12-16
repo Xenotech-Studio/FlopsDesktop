@@ -23,13 +23,14 @@ const flush = async () => {
   for (let i = 0; i < 20; i += 1) await Promise.resolve();
 };
 
-function makeClient(request) {
+function makeClient(request, opts = {}) {
   const states = [];
   const errors = [];
   const sync = createConversationArchiveSync({
     request,
     onChange: (state) => states.push(state),
     onError: (err) => errors.push(err),
+    ...opts,
   });
   return {
     sync,
@@ -144,7 +145,7 @@ test("Finding 2B: in-flight PUT across confirmed rollback reconciles via post-PU
   await p;
   await flush();
 
-  assert.equal(reads, 3);
+  assert.equal(reads, 2);
   assert.deepEqual(c.last().archiveIds, ["added-after", "restored-backup"]);
   assert.equal(c.last().seq, 5);
 });
@@ -294,4 +295,141 @@ test("epoch-changing PUT waits for superseding SSE-triggered confirmation GET wi
   assert.deepEqual(c.last().archiveIds, ["c1"]);
   assert.equal(c.last().epoch, "uuid-1");
   assert.ok(c.states.slice(beforeIdx).every((s) => s.archiveIds.includes("c1")));
+});
+
+test("R2 Finding 1: GET seq=5 -> delayed SSE seq=4 triggers confirm GET -> normal SSE seq=6 -> confirm GET returning seq=5 MUST NOT roll back seq=6", async () => {
+  const confirmGet = deferred();
+  let reads = 0;
+  const c = makeClient((change) => {
+    assert.equal(change, undefined);
+    reads += 1;
+    if (reads === 1) return Promise.resolve(frame(["a"], 5, "e1"));
+    return confirmGet.promise;
+  });
+
+  await c.sync.start();
+  c.sync.receive(frame(["old"], 4, "e1"), { connectionId: 2 });
+  await flush();
+  assert.equal(reads, 2);
+
+  c.sync.receive(frame(["a", "b"], 6, "e1"), { connectionId: 2 });
+  assert.equal(c.last().seq, 6);
+
+  confirmGet.resolve(frame(["a"], 5, "e1"));
+  await flush();
+  assert.equal(c.last().seq, 6);
+  assert.deepEqual(c.last().archiveIds, ["a", "b"]);
+});
+
+test("R2 Finding 1B: confirm GET superseded by old-epoch frame discards stale result and re-issues fresh GET", async () => {
+  const get2 = deferred();
+  const get3 = deferred();
+  let reads = 0;
+  const c = makeClient((change) => {
+    assert.equal(change, undefined);
+    reads += 1;
+    if (reads === 1) return Promise.resolve(frame(["a"], 5, "e1"));
+    if (reads === 2) return get2.promise;
+    return get3.promise;
+  });
+
+  await c.sync.start();
+  c.sync.receive(frame(["e2-item"], 1, "e2"), { connectionId: 2 });
+  await flush();
+  assert.equal(reads, 2);
+
+  c.sync.receive(frame(["a", "late"], 6, "e1"), { connectionId: 1 });
+  get2.resolve(frame(["a"], 5, "e1"));
+  await flush();
+  assert.equal(reads, 3);
+  assert.equal(c.last().seq, 6);
+
+  get3.resolve(frame(["e2-item"], 1, "e2"));
+  await flush();
+  assert.equal(c.last().epoch, "e2");
+  assert.equal(c.last().seq, 1);
+  assert.deepEqual(c.last().archiveIds, ["e2-item"]);
+});
+
+test("R2 Finding 2A: mid-PUT rollback already moved serverFrame to e2 seq=1 -> PUT returning e2 seq=2 adopts directly without GET", async () => {
+  const putDef = deferred();
+  let reads = 0;
+  const c = makeClient((change) => {
+    if (!change) {
+      reads += 1;
+      if (reads === 1) return Promise.resolve(frame(["old"], 5, "e1"));
+      if (reads === 2) return Promise.resolve(frame(["base"], 1, "e2"));
+      return Promise.reject(createArchiveHttpError(503, "Service Unavailable"));
+    }
+    return putDef.promise;
+  });
+
+  await c.sync.start();
+  const putPromise = c.sync.setArchived("mine", true);
+  await flush();
+  c.sync.receive(frame(["base"], 1, "e2"), { connectionId: 2 });
+  await flush();
+
+  putDef.resolve(frame(["mine", "base"], 2, "e2"));
+  await putPromise;
+  assert.equal(reads, 2);
+  assert.equal(c.last().epoch, "e2");
+  assert.equal(c.last().seq, 2);
+  assert.deepEqual(c.last().archiveIds, ["mine", "base"]);
+});
+
+test("R2 Finding 2B/2C: cross-epoch PUT with 503 confirm GET stays pending, preserves optimistic projection, retries, and rejects on exhaustion", async () => {
+  const retryGet = deferred();
+  let reads = 0;
+  const c = makeClient(
+    (change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(frame(["old"], 5, "e1"));
+        if (reads === 2) return Promise.reject(createArchiveHttpError(503, "Service Unavailable"));
+        return retryGet.promise;
+      }
+      return Promise.resolve(frame(["mine"], 2, "e2"));
+    },
+    { confirmRetryDelaysMs: [5, 5] },
+  );
+
+  await c.sync.start();
+  let resolved = false;
+  const putPromise = c.sync.setArchived("mine", true).then(() => { resolved = true; });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(resolved, false);
+  assert.ok(c.last().archiveIds.includes("mine"));
+
+  retryGet.resolve(frame(["mine"], 2, "e2"));
+  await putPromise;
+  assert.equal(resolved, true);
+  assert.deepEqual(c.last().archiveIds, ["mine"]);
+
+  let reads2 = 0;
+  let allow = false;
+  const c2 = makeClient(
+    (change) => {
+      if (!change) {
+        reads2 += 1;
+        if (reads2 === 1) return Promise.resolve(frame(["old"], 5, "e1"));
+        if (!allow) return Promise.reject(createArchiveHttpError(503, "Service Unavailable"));
+        return Promise.resolve(frame(["mine2"], 2, "e2"));
+      }
+      return Promise.resolve(frame(["mine2"], 2, "e2"));
+    },
+    { confirmRetryDelaysMs: [1, 1] },
+  );
+  await c2.sync.start();
+  await assert.rejects(
+    () => c2.sync.setArchived("mine2", true),
+    (err) => err.status === 503 && err.confirmationPending === true,
+  );
+  assert.ok(c2.last().archiveIds.includes("mine2"));
+  assert.ok(c2.last().unconfirmedIds.has("mine2"));
+
+  allow = true;
+  await c2.sync.refresh({ silentOnError: true });
+  assert.equal(c2.last().unconfirmedIds.size, 0);
+  assert.deepEqual(c2.last().archiveIds, ["mine2"]);
 });

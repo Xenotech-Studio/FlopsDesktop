@@ -78,14 +78,16 @@ function Harness() {
   const syncRef = useRef(null);
   const searchRef = useRef(null);
   const rootRef = useRef(null);
+  const historyLoadSeqRef = useRef(0);
 
   const loadHistory = useCallback(async (sess, capturedKey) => {
+    const reqSeq = ++historyLoadSeqRef.current;
     const res = await fetch(sess.server_base_url + '/api/conversations', {
       headers: { Authorization: 'Bearer ' + sess.access_token },
     });
     if (!res.ok) return;
     const data = await res.json();
-    if (activeKeyRef.current !== capturedKey) return;
+    if (activeKeyRef.current !== capturedKey || reqSeq !== historyLoadSeqRef.current) return;
     setHistorySnapshot({ accountKey: capturedKey, list: Array.isArray(data) ? data : [] });
   }, []);
 
@@ -118,6 +120,7 @@ function Harness() {
         });
       },
       onError: () => {},
+      confirmRetryDelaysMs: [40, 40],
     });
     syncRef.current = sync;
     void sync.start();
@@ -147,6 +150,7 @@ function Harness() {
     });
     if (!res.ok) throw new Error('delete failed ' + res.status);
     if (activeKeyRef.current !== capturedKey) return;
+    historyLoadSeqRef.current += 1;
     setHistorySnapshot((prev) => ({
       accountKey: capturedKey,
       list: (prev.accountKey === capturedKey ? prev.list : []).filter((c) => c.id !== convId),
@@ -171,6 +175,7 @@ function Harness() {
     setView: (v) => flushSync(() => setView(v)),
     setArchived,
     refreshArchives,
+    reloadHistory: () => loadHistory(session, activeKeyRef.current),
     deleteConversation: handleDeleteConversation,
     getState: () => ({ archiveIds, archiveSupported, opened, historyIds: historyList.map((c) => c.id) }),
   };
@@ -289,6 +294,13 @@ function startRealServer() {
     holdNextPut: false,
     heldPutRelease: null,
     heldPutArrived: null,
+    holdNextArchiveGet: false,
+    heldArchiveGetRelease: null,
+    heldArchiveGetPayload: null,
+    failNextArchiveGets503: 0,
+    nextPutEpochOverride: null,
+    holdNextConvsGet: false,
+    heldConvsGetRelease: null,
     suppressDeleteSse: false,
     delayProjectsMs: 0,
     delayArchivesMs: 0,
@@ -370,12 +382,33 @@ function startRealServer() {
       if (pathname === '/__ctrl/config') {
         if (body.nextSseInitialFrame !== undefined) state.nextSseInitialFrame = body.nextSseInitialFrame;
         if (body.holdNextPut !== undefined) state.holdNextPut = Boolean(body.holdNextPut);
+        if (body.holdNextArchiveGet !== undefined) state.holdNextArchiveGet = Boolean(body.holdNextArchiveGet);
+        if (body.heldArchiveGetPayload !== undefined) state.heldArchiveGetPayload = body.heldArchiveGetPayload;
+        if (body.failNextArchiveGets503 !== undefined) state.failNextArchiveGets503 = Number(body.failNextArchiveGets503) || 0;
+        if (body.nextPutEpochOverride !== undefined) state.nextPutEpochOverride = body.nextPutEpochOverride;
+        if (body.holdNextConvsGet !== undefined) state.holdNextConvsGet = Boolean(body.holdNextConvsGet);
         if (body.suppressDeleteSse !== undefined) state.suppressDeleteSse = Boolean(body.suppressDeleteSse);
         if (body.delayProjectsMs !== undefined) state.delayProjectsMs = Number(body.delayProjectsMs) || 0;
         if (body.delayArchivesMs !== undefined) state.delayArchivesMs = Number(body.delayArchivesMs) || 0;
         if (body.delayConvsMs !== undefined) state.delayConvsMs = Number(body.delayConvsMs) || 0;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (pathname === '/__ctrl/release-archive-get') {
+        const fn = state.heldArchiveGetRelease;
+        state.heldArchiveGetRelease = null;
+        if (fn) fn();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, hadHeld: Boolean(fn) }));
+        return;
+      }
+      if (pathname === '/__ctrl/release-convs-get') {
+        const fn = state.heldConvsGetRelease;
+        state.heldConvsGetRelease = null;
+        if (fn) fn();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, hadHeld: Boolean(fn) }));
         return;
       }
       if (pathname === '/__ctrl/drop-sse') {
@@ -433,6 +466,27 @@ function startRealServer() {
 
     if (pathname === '/api/user/conversation-archives' && req.method === 'GET') {
       state.getArchiveCalls += 1;
+      if (state.failNextArchiveGets503 > 0) {
+        state.failNextArchiveGets503 -= 1;
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'Transient 503' }));
+        return;
+      }
+      if (state.holdNextArchiveGet) {
+        state.holdNextArchiveGet = false;
+        const frozenPayload = state.heldArchiveGetPayload || {
+          conversation_ids: [...acc.archivedIds],
+          epoch: acc.epoch,
+          seq: acc.seq,
+        };
+        state.heldArchiveGetPayload = null;
+        await new Promise((resolve) => {
+          state.heldArchiveGetRelease = resolve;
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(frozenPayload));
+        return;
+      }
       if (state.delayArchivesMs > 0) {
         await new Promise((r) => setTimeout(r, state.delayArchivesMs));
       }
@@ -466,7 +520,11 @@ function startRealServer() {
           state.heldPutRelease = resolve;
         });
       }
-      if (body.archived) {
+      if (state.nextPutEpochOverride) {
+        acc.epoch = state.nextPutEpochOverride.epoch;
+        acc.seq = state.nextPutEpochOverride.seq;
+        state.nextPutEpochOverride = null;
+      } else if (body.archived) {
         if (!acc.archivedIds.includes(id)) {
           acc.archivedIds = [id, ...acc.archivedIds];
           acc.seq += 1;
@@ -474,6 +532,11 @@ function startRealServer() {
       } else if (acc.archivedIds.includes(id)) {
         acc.archivedIds = acc.archivedIds.filter((x) => x !== id);
         acc.seq += 1;
+      }
+      if (body.archived && !acc.archivedIds.includes(id)) {
+        acc.archivedIds = [id, ...acc.archivedIds];
+      } else if (!body.archived && acc.archivedIds.includes(id)) {
+        acc.archivedIds = acc.archivedIds.filter((x) => x !== id);
       }
       const snap = { conversation_ids: [...acc.archivedIds], epoch: acc.epoch, seq: acc.seq };
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -498,10 +561,20 @@ function startRealServer() {
     }
 
     if (pathname === '/api/conversations' && req.method === 'GET') {
+      const pid = parsed.searchParams.get('flowtask_project_id');
+      const snapshotList = (pid ? acc.convs.filter((c) => c.flowtask_project_id === pid) : acc.convs).map((c) => ({ ...c }));
+      if (!pid && state.holdNextConvsGet) {
+        state.holdNextConvsGet = false;
+        await new Promise((resolve) => {
+          state.heldConvsGetRelease = resolve;
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(snapshotList));
+        return;
+      }
       if (state.delayConvsMs > 0) {
         await new Promise((r) => setTimeout(r, state.delayConvsMs));
       }
-      const pid = parsed.searchParams.get('flowtask_project_id');
       const list = pid ? acc.convs.filter((c) => c.flowtask_project_id === pid) : acc.convs;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(list));
@@ -657,11 +730,50 @@ async function runChecks(win, serverOrigin) {
     await putPromise;
     await waitUntil(() => window.__harness.getState().archiveIds.includes('c-recent-active'), 'in-flight PUT across real SSE reconnect converged without dropping');
 
-    // 5. Delete conversation reconciles archiveIds via GET refresh even when SSE is suppressed
-    await ctrl('config', { suppressDeleteSse: true });
+    // 4E. R2 Finding 1: GET seq=12 -> delayed SSE seq=11 triggers held confirm GET -> normal SSE seq=13 -> confirm GET returns stale seq=12 -> MUST stay at seq=13!
+    await ctrl('set-u1-archives', { epoch: 'epoch-2', seq: 12, archivedIds: ['c-proj-arch'] });
+    await window.__harness.refreshArchives();
+    await ctrl('config', {
+      nextSseInitialFrame: { type: 'conversation_archives', conversation_ids: ['c-proj-arch', 'c-recent-arch'], epoch: 'epoch-2', seq: 11 },
+      holdNextArchiveGet: true,
+      heldArchiveGetPayload: { conversation_ids: ['c-proj-arch'], epoch: 'epoch-2', seq: 12 },
+    });
+    const getsBeforeR2F1 = (await ctrl('stats')).getArchiveCalls;
+    const connBeforeR2F1 = (await ctrl('stats')).sseConnCount;
+    await ctrl('drop-sse', {});
+    await waitUntil(async () => (await ctrl('stats')).sseConnCount > connBeforeR2F1 && (await ctrl('stats')).getArchiveCalls > getsBeforeR2F1, 'confirm GET started after delayed seq=11');
+    // Push normal SSE seq=13 (archiving c-recent-arch) while confirm GET is held
+    await ctrl('push-sse', { frame: { type: 'conversation_archives', conversation_ids: ['c-proj-arch', 'c-recent-arch'], epoch: 'epoch-2', seq: 13 } });
+    await waitUntil(() => window.__harness.getState().archiveIds.includes('c-recent-arch'), 'normal SSE seq=13 applied');
+    // Release held confirm GET returning stale seq=12 -> MUST be discarded, NEVER roll back seq=13!
+    await ctrl('release-archive-get', {});
+    await wait(100);
+    assert(window.__harness.getState().archiveIds.includes('c-recent-arch'), 'R2 Finding 1: stale confirm GET seq=12 MUST NOT roll back SSE seq=13');
+
+    // 4F. R2 Finding 2: Cross-epoch PUT returns epoch-3 seq=2 while confirm GET #1 returns 503 -> stays pending, keeps optimistic state, retries GET #2 (200) and converges!
+    await ctrl('config', {
+      nextPutEpochOverride: { epoch: 'epoch-3', seq: 2 },
+      failNextArchiveGets503: 1,
+    });
+    let r2f2Resolved = false;
+    const r2f2Put = window.__harness.setArchived('c-recent-active', true).then(() => { r2f2Resolved = true; });
+    await waitUntil(() => window.__harness.getState().archiveIds.includes('c-recent-active'), 'optimistic c-recent-active shown during 503 retry');
+    await r2f2Put;
+    assert(r2f2Resolved === true, 'cross-epoch PUT resolved after retry GET 200');
+    assert(window.__harness.getState().archiveIds.includes('c-recent-active'), 'c-recent-active archived after cross-epoch 503 retry');
+
+    // 5. Delete conversation reconciles archiveIds via GET refresh without SSE AND invalidates pre-delete in-flight GET /conversations!
+    await ctrl('config', { suppressDeleteSse: true, holdNextConvsGet: true });
+    const preDeleteListPromise = window.__harness.reloadHistory();
+    await wait(60);
     await window.__harness.deleteConversation('c-recent-active');
     await waitUntil(() => !window.__harness.getState().archiveIds.includes('c-recent-active'), 'delete reconciled archiveIds via GET even without SSE');
     assert(!window.__harness.getState().historyIds.includes('c-recent-active'), 'deleted conv removed from history');
+    // Release the earlier pre-delete GET /conversations that still contained c-recent-active -> MUST NOT resurrect it!
+    await ctrl('release-convs-get', {});
+    await preDeleteListPromise;
+    await wait(60);
+    assert(!window.__harness.getState().historyIds.includes('c-recent-active'), 'R2 Finding 4: pre-delete in-flight GET /conversations MUST NOT resurrect deleted row');
 
     // 6. ConversationHeaderMenu shows 取消归档 for archived conv; ProjectWorkspace keeps folder + 已归档 badge
     window.__harness.setView('header');
