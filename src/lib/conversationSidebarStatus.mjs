@@ -5,13 +5,14 @@ import { shouldShowTabUnread } from './manualUnreadHold.mjs';
  *
  * 真实状态种类与优先级（与顶部 tab 一致，不臆造任何额外状态）：
  *   1. 正交音频态：audible（「正在播放声音」，来源 window.flopsCore.conversationAudio）
- *   2. 三选一互斥主状态，优先级严格为：
- *      streaming（「回复生成中」） > tasks（「有未完成后台任务」） > unread（「有新回复」）
+ *   2. 四选一互斥主状态，优先级严格为：
+ *      awaiting_user（「等待你回应」） > streaming（「回复生成中」） > tasks（「有未完成后台任务」） > unread（「有新回复」）
  *
  * 展示顺序对齐顶部 tab：audible 在左，主状态按优先级依次排列。
  */
 export const CONVERSATION_STATUS_ORDER = Object.freeze([
   'audible',
+  'awaiting_user',
   'streaming',
   'tasks',
   'unread',
@@ -22,6 +23,11 @@ export const CONVERSATION_STATUS_META = Object.freeze({
     key: 'audible',
     label: '正在播放声音',
     projectCountLabel: (count) => `${count} 个对话正在播放声音`,
+  }),
+  awaiting_user: Object.freeze({
+    key: 'awaiting_user',
+    label: '等待你回应',
+    projectCountLabel: (count) => `${count} 个对话等待你回应`,
   }),
   streaming: Object.freeze({
     key: 'streaming',
@@ -39,6 +45,55 @@ export const CONVERSATION_STATUS_META = Object.freeze({
     projectCountLabel: (count) => `${count} 个对话有新回复`,
   }),
 });
+
+export function reduceAwaitingUserFromInboxEvent(prev, ev) {
+  const base = prev && typeof prev === 'object' ? prev : {};
+  if (!ev || typeof ev !== 'object') return base;
+  if (ev.type === 'inbox_snapshot') {
+    // awaiting_user 为 null（服务端不完整快照）或缺失（旧服务端）时保留原态，绝不误清
+    if (ev.awaiting_user && typeof ev.awaiting_user === 'object' && !Array.isArray(ev.awaiting_user)) {
+      return Object.fromEntries(
+        Object.entries(ev.awaiting_user).filter(([, v]) => v === true),
+      );
+    }
+    return base;
+  }
+  if (ev.type === 'conversation_awaiting_user' && ev.conversation_id != null) {
+    const id = normalizeConversationId(ev.conversation_id);
+    if (!id) return base;
+    if (ev.awaiting) {
+      if (base[id] === true) return base;
+      return { ...base, [id]: true };
+    }
+    if (!(id in base)) return base;
+    const { [id]: _removed, ...rest } = base;
+    return rest;
+  }
+  return base;
+}
+
+export function mergeAwaitingUserFromConversations(prev, list) {
+  const base = prev && typeof prev === 'object' ? prev : {};
+  if (!Array.isArray(list) || list.length === 0) return base;
+  let changed = false;
+  const next = { ...base };
+  for (const c of list) {
+    if (!c || typeof c !== 'object') continue;
+    if (!Object.prototype.hasOwnProperty.call(c, 'chat_v2_awaiting_user')) continue;
+    const id = normalizeConversationId(c.id);
+    if (!id) continue;
+    if (c.chat_v2_awaiting_user) {
+      if (next[id] !== true) {
+        next[id] = true;
+        changed = true;
+      }
+    } else if (id in next) {
+      delete next[id];
+      changed = true;
+    }
+  }
+  return changed ? next : base;
+}
 
 export function normalizeConversationId(id) {
   if (id == null) return '';
@@ -73,6 +128,7 @@ export function hasConversationRunningTasks(panelRunningTasksById, conversationI
 export function resolveConversationStatus(
   conversationId,
   {
+    panelAwaitingUserById = null,
     panelStreamingById = null,
     panelRunningTasksById = null,
     panelUnreadById = null,
@@ -91,9 +147,11 @@ export function resolveConversationStatus(
     };
   }
   const activeId = normalizeConversationId(activeConversationId);
-  const streaming = Boolean(panelStreamingById?.[id]);
-  const hasTasks = !streaming && hasConversationRunningTasks(panelRunningTasksById, id);
-  const unread = shouldShowTabUnread({
+  // 等待用户回应优先级最高，且打开会话不清除（直到作答/确认/失效）。
+  const awaitingUser = Boolean(panelAwaitingUserById?.[id]);
+  const streaming = !awaitingUser && Boolean(panelStreamingById?.[id]);
+  const hasTasks = !awaitingUser && !streaming && hasConversationRunningTasks(panelRunningTasksById, id);
+  const unread = !awaitingUser && shouldShowTabUnread({
     tabId: id,
     activeConversationId: activeId,
     tabStreaming: streaming,
@@ -101,7 +159,15 @@ export function resolveConversationStatus(
     unreadById: panelUnreadById,
     holdById: manualUnreadHoldById,
   });
-  const primaryStatus = streaming ? 'streaming' : hasTasks ? 'tasks' : unread ? 'unread' : null;
+  const primaryStatus = awaitingUser
+    ? 'awaiting_user'
+    : streaming
+      ? 'streaming'
+      : hasTasks
+        ? 'tasks'
+        : unread
+          ? 'unread'
+          : null;
   const audible = hasConversationAudio(audibleConversations, id);
   const statusLabel = primaryStatus ? CONVERSATION_STATUS_META[primaryStatus].label : '';
   const ariaDescription =
@@ -131,6 +197,7 @@ export function summarizeProjectConversationStatuses(
 ) {
   const counts = {
     audible: 0,
+    awaiting_user: 0,
     streaming: 0,
     tasks: 0,
     unread: 0,
@@ -177,6 +244,7 @@ export function summarizeProjectConversationStatuses(
 }
 
 const VISUAL_PRIMARY_STATUS_ORDER = Object.freeze([
+  'awaiting_user',
   'streaming',
   'tasks',
   'unread',

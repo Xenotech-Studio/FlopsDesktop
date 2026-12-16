@@ -101,6 +101,7 @@ export default function ChatTab({
   onPanelError,
   panelStreamingById,
   panelUnreadById,
+  panelAwaitingUserById = null,
   manualUnreadHoldById,
   panelRunningTasksById,
   clearPanelUnread,
@@ -1499,6 +1500,7 @@ export default function ChatTab({
         panelStreamingById={panelStreamingById}
         panelRunningTasksById={panelRunningTasksById}
         panelUnreadById={panelUnreadById}
+        panelAwaitingUserById={panelAwaitingUserById}
         manualUnreadHoldById={manualUnreadHoldById}
         audibleConversations={audibleConversations}
       />
@@ -1599,15 +1601,18 @@ export default function ChatTab({
               </div>
             ) : null}
             {conversationList.map((c) => {
-              const tabStreaming = Boolean(panelStreamingById?.[c.id]);
-              // 有未完成后台任务：agent 未在流式回答（否则 spinner 已覆盖），但该会话仍有未完成的后台任务（包括等待解锁）。
-              // 优先级 streaming spinner > 后台任务 ⏳ > 未读绿点 > 普通。
+              // 优先级：等待你回应 > streaming spinner > 后台任务 ⏳ > 未读绿勾 > 普通。
+              // 打开会话不清除「等待你回应」（直到作答/确认/失效）。
+              const tabAwaitingUser = Boolean(panelAwaitingUserById?.[c.id]);
+              const tabStreaming = !tabAwaitingUser && Boolean(panelStreamingById?.[c.id]);
+              // 有未完成后台任务：agent 未在等待用户/流式回答（否则更高优先级已覆盖），但该会话仍有未完成的后台任务（包括等待解锁）。
               const tabHasTasks =
+                !tabAwaitingUser &&
                 !tabStreaming &&
                 Object.keys(panelRunningTasksById?.[c.id] || {}).length > 0;
               // 正在查看的 tab 通常不显示未读绿勾，除非刚被手动标为未读（manualUnreadHoldById[c.id] 为真）；
               // 服务端清未读由 index.js 的活动会话守卫 effect / selectConversation 异步完成。
-              const tabUnread = shouldShowTabUnread({
+              const tabUnread = !tabAwaitingUser && shouldShowTabUnread({
                 tabId: c.id,
                 activeConversationId: conversationId,
                 tabStreaming,
@@ -1617,19 +1622,21 @@ export default function ChatTab({
               });
               const tabCollapsed = Boolean(c.collapsed);
               const tabAudible = audibleConversations.has(String(c.id));
-              const tabStatusLabel = tabStreaming
-                ? "回复生成中"
-                : tabHasTasks
-                  ? "有未完成后台任务"
-                  : tabUnread
-                    ? "有新回复"
-                    : "";
+              const tabStatusLabel = tabAwaitingUser
+                ? "等待你回应"
+                : tabStreaming
+                  ? "回复生成中"
+                  : tabHasTasks
+                    ? "有未完成后台任务"
+                    : tabUnread
+                      ? "有新回复"
+                      : "";
               return (
               <button
                 key={c.id}
                 type="button"
                 data-tab-id={c.id}
-                className={`conversation-tab${tabCollapsed ? " is-collapsed" : ""}${!pendingTabActive && conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}`}
+                className={`conversation-tab${tabCollapsed ? " is-collapsed" : ""}${!pendingTabActive && conversationId === c.id ? " is-active" : ""}${tabAwaitingUser ? " is-awaiting-user" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}`}
                 /* 折叠态点击=就地展开（不切对话）：窄条上没有标题可读，先还原成正常 tab 再决定切不切 */
                 onClick={() => {
                   if (tabCollapsed) {
@@ -1669,13 +1676,21 @@ export default function ChatTab({
                     <Volume2 size={14} strokeWidth={2.2} aria-hidden="true" />
                   </span>
                 ) : null}
-                {tabStreaming || tabHasTasks || tabUnread ? (
-                  /* 三种状态（转圈 / 时钟 / 对勾）共用固定宽度状态槽，切换状态不改变布局宽度、消除抖动 */
+                {tabAwaitingUser || tabStreaming || tabHasTasks || tabUnread ? (
+                  /* 四种状态（等待回应 / 转圈 / 时钟 / 对勾）共用固定宽度状态槽，切换状态不改变布局宽度、消除抖动 */
                   <span
                     className="conversation-tab-status"
                     aria-label={tabStatusLabel}
                   >
-                    {tabStreaming ? (
+                    {tabAwaitingUser ? (
+                      <span className="conversation-tab-awaiting-user" aria-hidden="true">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                          <circle cx="12" cy="12" r="9.5" />
+                          <path d="M9.4 9.2a2.7 2.7 0 0 1 5.1.9c0 1.7-2.5 2.2-2.5 3.6" />
+                          <circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none" />
+                        </svg>
+                      </span>
+                    ) : tabStreaming ? (
                       <span className="conversation-tab-stream-spinner" aria-hidden="true" />
                     ) : tabHasTasks ? (
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="conversation-tab-task-icon">
@@ -1728,6 +1743,7 @@ export default function ChatTab({
                 key={hoveredConversation.id}
                 conversation={hoveredConversation}
                 tasks={hoveredTaskDetails?.source === hoveredTasks ? hoveredTaskDetails.tasks : hoveredTasks}
+                awaitingUser={Boolean(panelAwaitingUserById?.[hoveredConversation.id])}
                 unread={Boolean(panelUnreadById?.[hoveredConversation.id])}
                 streaming={Boolean(panelStreamingById?.[hoveredConversation.id])}
                 now={tabHoverNow}
@@ -2135,6 +2151,7 @@ export default function ChatTab({
                 onConversationMetaUpdate={updateConversationMeta}
                 onPanelStreamingChange={onPanelStreamingChange}
                 panelStreamingById={panelStreamingById}
+                panelAwaitingUserById={panelAwaitingUserById}
                 panelProps={dockPanelProps}
               />
             ) : null}
@@ -2170,6 +2187,7 @@ export default function ChatTab({
                 onConversationMetaUpdate={updateConversationMeta}
                 onPanelStreamingChange={onPanelStreamingChange}
                 panelStreamingById={panelStreamingById}
+                panelAwaitingUserById={panelAwaitingUserById}
                 panelProps={dockPanelProps}
               />
             ) : null}

@@ -94,10 +94,30 @@ function highlightTitle(title, query) {
     return parts;
 }
 
-/** 渲染与顶部对话 tab 完全同款的状态图标（流式转圈 / 后台任务时钟 / 未读对勾 / 声音喇叭） */
+/** 渲染与顶部对话 tab 完全同款的状态图标（等待回应 / 流式转圈 / 后台任务时钟 / 未读对勾 / 声音喇叭） */
 function renderStatusGlyph(kind, { audioSize = 14 } = {}) {
     if (kind === 'audible') {
         return <Volume2 size={audioSize} strokeWidth={2.2} aria-hidden="true" />;
+    }
+    if (kind === 'awaiting_user') {
+        return (
+            <span className="conv-sidebar-status-awaiting-user" aria-hidden="true">
+                <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                >
+                    <circle cx="12" cy="12" r="9.5" />
+                    <path d="M9.4 9.2a2.7 2.7 0 0 1 5.1.9c0 1.7-2.5 2.2-2.5 3.6" />
+                    <circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none" />
+                </svg>
+            </span>
+        );
     }
     if (kind === 'streaming') {
         return <span className="conv-sidebar-status-spinner" aria-hidden="true" />;
@@ -175,6 +195,8 @@ const ConvRow = memo(function ConvRow({
             className={`conv-sidebar-item${active ? ' is-active' : ''}${
                 opened && !active ? ' is-opened' : ''
             }${indented ? ' is-indented' : ''}${indented2 ? ' is-indented2' : ''}${
+                primaryStatus === 'awaiting_user' ? ' is-awaiting-user' : ''
+            }${
                 primaryStatus === 'streaming' ? ' is-streaming' : ''
             }${primaryStatus === 'tasks' ? ' is-tasks-running' : ''}${
                 primaryStatus === 'unread' ? ' is-unread' : ''
@@ -291,6 +313,7 @@ function ConversationSidebar({
     panelStreamingById = null,
     panelRunningTasksById = null,
     panelUnreadById = null,
+    panelAwaitingUserById = null,
     manualUnreadHoldById = null,
     audibleConversations = null,
     /** historyList 是否为完整未分页快照；Desktop coreApi.listConversations() 为全量列表，若调用方显式标为 false 则折叠项目不伪造局部计数 */
@@ -1078,6 +1101,7 @@ function ConversationSidebar({
     const effectiveActiveConversationId = selectedProjectId || docsActive ? '' : (activeId || '');
     const statusContext = useMemo(
         () => ({
+            panelAwaitingUserById,
             panelStreamingById,
             panelRunningTasksById,
             panelUnreadById,
@@ -1086,6 +1110,7 @@ function ConversationSidebar({
             activeConversationId: effectiveActiveConversationId,
         }),
         [
+            panelAwaitingUserById,
             panelStreamingById,
             panelRunningTasksById,
             panelUnreadById,

@@ -26,7 +26,7 @@ function formatTaskElapsed(startedAt, now) {
   return `已运行 ${hours} 小时${remainingMinutes ? ` ${remainingMinutes} 分钟` : ""}`;
 }
 
-export default function ConversationTabHoverCard({ conversation, tasks, unread, streaming, now, style }) {
+export default function ConversationTabHoverCard({ conversation, tasks, awaitingUser = false, unread, streaming, now, style }) {
   const cardRef = useRef(null);
   // 卡片本身 pointer-events:none（见 ChatTab.jsx 注释），nativeViewportVisibility 的
   // elementsFromPoint 探测天生看不见它——压没压在内建浏览器上改由这里主动量、主动认领
@@ -101,6 +101,7 @@ export default function ConversationTabHoverCard({ conversation, tasks, unread, 
       ) : (preview ? <div className="conversation-tab-hover-preview">{preview}</div> : null)}
       <div className="conversation-tab-hover-meta">
         <span>最后活跃 {formatLastActive(conversation?.updated_at)}</span>
+        {awaitingUser ? <span className="conversation-tab-hover-awaiting">等待你回应</span> : null}
         {unread ? <span className="conversation-tab-hover-unread">有未读消息</span> : null}
         {streaming ? <span>正在生成回复</span> : null}
       </div>

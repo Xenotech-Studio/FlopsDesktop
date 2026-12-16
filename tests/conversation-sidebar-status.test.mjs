@@ -116,7 +116,7 @@ test('summarizeProjectConversationStatuses: deduplicates by ID across folders, e
 
   const summary = summarizeProjectConversationStatuses(convs, statusCtx);
   assert.equal(summary.complete, true);
-  assert.deepEqual(summary.counts, { audible: 1, streaming: 2, tasks: 1, unread: 1 });
+  assert.deepEqual(summary.counts, { audible: 1, awaiting_user: 0, streaming: 2, tasks: 1, unread: 1 });
   assert.deepEqual(
     summary.items.map((item) => [item.key, item.count]),
     [
@@ -161,7 +161,7 @@ test('summarizeProjectConversationStatuses: deduplicates by ID across folders, e
     statusCtx,
   );
   assert.deepEqual(onlyUnread.items.map((i) => i.key), ['unread']);
-  assert.deepEqual(CONVERSATION_STATUS_ORDER, ['audible', 'streaming', 'tasks', 'unread']);
+  assert.deepEqual(CONVERSATION_STATUS_ORDER, ['audible', 'awaiting_user', 'streaming', 'tasks', 'unread']);
   const minimalSingleUnread = buildCollapsedProjectMinimalSummary(onlyUnread);
   assert.equal(minimalSingleUnread.hasStatus, true);
   assert.equal(minimalSingleUnread.audible, null);
@@ -362,6 +362,7 @@ function Harness() {
   const [docsOpen, setDocsOpen] = useState(false);
 
   const [panelStreamingById, setPanelStreamingById] = useState({ 'p1-stream-audio': true });
+  const [panelAwaitingUserById, setPanelAwaitingUserById] = useState({});
   const [panelRunningTasksById, setPanelRunningTasksById] = useState({
     'p1-stream-audio': { t0: { status: 'running' } },
     'p1-folder-task': { t1: { status: 'running' } },
@@ -393,6 +394,7 @@ function Harness() {
     setSelectedProject,
     setDocsOpen,
     setPanelStreamingById,
+    setPanelAwaitingUserById,
     setPanelRunningTasksById,
     setPanelUnreadById,
     setManualUnreadHoldById,
@@ -432,6 +434,7 @@ function Harness() {
         onPanelError={() => {}}
         panelStreamingById={panelStreamingById}
         panelUnreadById={panelUnreadById}
+        panelAwaitingUserById={panelAwaitingUserById}
         manualUnreadHoldById={manualUnreadHoldById}
         panelRunningTasksById={panelRunningTasksById}
         clearPanelUnread={() => {}}
@@ -513,8 +516,9 @@ async function run() {
   const win = new BrowserWindow({
     width: 1120,
     height: 720,
-    show: false,
+    show: process.platform === 'linux' && Boolean(process.env.DISPLAY),
     webPreferences: {
+      backgroundThrottling: false,
       contextIsolation: false,
       nodeIntegration: false,
     },
@@ -881,6 +885,50 @@ async function run() {
   assert.equal(darkColors.p2IconColor, 'rgb(74, 222, 128)', 'dark theme unread icon matches top tab semantic');
   assert.equal(darkColors.p1DotBg, 'rgb(74, 222, 128)', 'dark theme unread dot uses semantic green');
   assert.equal(darkColors.p2CountColor, 'rgb(145, 145, 145)', 'dark theme inline count stays calm muted neutral ink');
+
+  // 8. Awaiting-user parity in real Electron DOM (active tab does NOT clear, overrides streaming/unread, light vs dark white icon)
+  await evalJS(\`(() => {
+    document.documentElement.setAttribute('data-theme', 'light');
+    window.__CTRL__.setPanelAwaitingUserById({ 'free-active': true, 'p1-stream-audio': true });
+  })()\`);
+  await sleep(100);
+
+  const awaitingLight = await evalJS(\`(() => {
+    const activeTab = document.querySelector('.conversation-tab[data-tab-id="free-active"]');
+    const streamTab = document.querySelector('.conversation-tab[data-tab-id="p1-stream-audio"]');
+    const streamIcon = streamTab?.querySelector('.conversation-tab-awaiting-user');
+    const activeIcon = activeTab?.querySelector('.conversation-tab-awaiting-user');
+    const p1AwaitingBadge = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"] [data-project-status="awaiting_user"]');
+    return {
+      activeTabHasAwaiting: Boolean(activeTab?.classList.contains('is-awaiting-user')),
+      activeIconColor: activeIcon ? getComputedStyle(activeIcon).color : null,
+      activeIconBg: activeIcon ? getComputedStyle(activeIcon).backgroundColor : null,
+      streamTabHasAwaiting: Boolean(streamTab?.classList.contains('is-awaiting-user')),
+      streamTabHasStreaming: Boolean(streamTab?.classList.contains('is-streaming')),
+      streamIconColor: streamIcon ? getComputedStyle(streamIcon).color : null,
+      streamIconBg: streamIcon ? getComputedStyle(streamIcon).backgroundColor : null,
+      p1AwaitingCount: p1AwaitingBadge ? Number(p1AwaitingBadge.dataset.projectStatusCount) : 0,
+    };
+  })()\`);
+  assert.equal(awaitingLight.activeTabHasAwaiting, true, 'opening active tab does NOT clear awaiting_user');
+  assert.equal(awaitingLight.activeIconColor, 'rgb(255, 255, 255)', 'active dark tab icon is pure white');
+  assert.equal(awaitingLight.streamTabHasAwaiting, true, 'awaiting_user overrides running/streaming');
+  assert.equal(awaitingLight.streamTabHasStreaming, false, 'streaming class suppressed while awaiting_user');
+  assert.equal(awaitingLight.streamIconColor, 'rgb(255, 255, 255)', 'light inactive tab icon stays white');
+  assert.equal(awaitingLight.streamIconBg, 'rgb(82, 82, 91)', 'light inactive tab has #52525b neutral dark backing');
+  assert.equal(awaitingLight.p1AwaitingCount, 1, 'collapsed project badge summarizes awaiting_user');
+
+  await evalJS(\`document.documentElement.setAttribute('data-theme', 'dark')\`);
+  await sleep(60);
+  const awaitingDark = await evalJS(\`(() => {
+    const streamIcon = document.querySelector('.conversation-tab[data-tab-id="p1-stream-audio"] .conversation-tab-awaiting-user');
+    return {
+      color: streamIcon ? getComputedStyle(streamIcon).color : null,
+      bg: streamIcon ? getComputedStyle(streamIcon).backgroundColor : null,
+    };
+  })()\`);
+  assert.equal(awaitingDark.color, 'rgb(255, 255, 255)', 'dark mode awaiting icon is pure white');
+  assert.equal(awaitingDark.bg, 'rgba(0, 0, 0, 0)', 'dark mode awaiting icon uses transparent backing');
 
   if (screenshotDir) {
     // Expand p2 in dark mode so screenshot shows both collapsed p1 badges AND expanded rows

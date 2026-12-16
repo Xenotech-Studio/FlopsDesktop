@@ -20,6 +20,9 @@
     --conv-sidebar-kb-ring: rgba(0, 0, 0, 0.10);
     /* 对话状态色（与顶部对话 tab 同源）：亮色主题 */
     --conv-sidebar-status-audio: var(--color-text-strong, #171717);
+    --conv-sidebar-status-awaiting-bg: #52525b;
+    --conv-sidebar-status-awaiting-fg: #ffffff;
+    --conv-sidebar-status-awaiting-count: var(--color-text-strong, #3f3f46);
     --conv-sidebar-status-streaming: rgba(82, 82, 82, 0.95);
     --conv-sidebar-status-streaming-track: rgba(82, 82, 82, 0.35);
     --conv-sidebar-status-tasks: #2563eb;
@@ -38,6 +41,9 @@ html[data-theme="dark"] {
     --conv-sidebar-kb-ring: rgba(255, 255, 255, 0.14);
     /* 对话状态色（与顶部对话 tab 暗色覆盖同源） */
     --conv-sidebar-status-audio: var(--color-text, #dedede);
+    --conv-sidebar-status-awaiting-bg: transparent;
+    --conv-sidebar-status-awaiting-fg: #ffffff;
+    --conv-sidebar-status-awaiting-count: #ffffff;
     --conv-sidebar-status-streaming: rgba(204, 204, 204, 0.85);
     --conv-sidebar-status-streaming-track: rgba(184, 184, 184, 0.25);
     --conv-sidebar-status-tasks: #93c5fd;
@@ -481,6 +487,22 @@ html[data-theme="dark"] .conv-sidebar-recent-filter-btn:focus-visible {
     height: 14px;
     flex-shrink: 0;
 }
+.conv-sidebar-status-slot.is-awaiting_user {
+    color: var(--conv-sidebar-status-awaiting-fg);
+}
+.conv-sidebar-status-awaiting-user {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background: var(--conv-sidebar-status-awaiting-bg);
+    color: var(--conv-sidebar-status-awaiting-fg);
+}
+.conv-sidebar-status-awaiting-user svg {
+    display: block;
+}
 .conv-sidebar-status-slot.is-streaming {
     color: var(--conv-sidebar-status-streaming);
 }
@@ -773,6 +795,9 @@ html[data-theme="dark"] .conv-sidebar-project-main:focus-visible {
 }
 .conv-sidebar-project-status-primary.is-audible {
     color: var(--conv-sidebar-status-audio);
+}
+.conv-sidebar-project-status-primary.is-awaiting_user {
+    color: var(--conv-sidebar-status-awaiting-count);
 }
 .conv-sidebar-project-status-primary.is-streaming {
     color: var(--conv-sidebar-status-streaming);

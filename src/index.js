@@ -2,6 +2,10 @@ import { resetResumeInbox } from "./lib/conversationResumeInbox.js";
 import { createConversationRunState } from "./lib/conversationRunState.js";
 import SubscriptionUsageRing from "./components/SubscriptionUsageRing.jsx";
 import { reduceInboxBackgroundTasks } from './lib/inboxBackgroundTasks.js';
+import {
+  mergeAwaitingUserFromConversations,
+  reduceAwaitingUserFromInboxEvent,
+} from './lib/conversationSidebarStatus.mjs';
 import { dispatcher, useShortcut, useShortcutHost } from './shortcuts/store.js';
 import { conversationCollapseMutation, isCommandBackquotePress, isCommandBackquoteRelease, isMac } from './shortcuts/core.mjs';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -48,6 +52,14 @@ import { installClientCompat, setDesktopApiContext, readOriginDeviceId } from ".
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import { buildAuthHeaders, setFlowtaskTimeZone } from "./flowtaskCoreInit.js";
 import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js";
+
+const EMPTY_AWAITING_USER = Object.freeze({});
+
+function buildDesktopSessionAccountKey(session) {
+  const base = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+  const uid = session?.user_id != null ? String(session.user_id).trim() : "";
+  return base && uid ? JSON.stringify([base, uid]) : "";
+}
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { mergePinTabMetadata, refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
 import { mergeCowriterLayoutUpdate } from "./utils/bootWorkspaceLayoutHint.js";
@@ -357,6 +369,22 @@ function App() {
      inbox SSE 事件经 window 事件转给对应 panelId 的 ChatConversationPanel，不再在 App 顶层持状态/弹窗。 */
   /** eager-mint 去重：同一条子对话别因为重连收到重复事件而 mint 多次。 */
   const mintedChildrenRef = useRef(new Set());
+
+  const sessionAccountKey = buildDesktopSessionAccountKey(session);
+  const sessionAccountKeyRef = useRef(sessionAccountKey);
+  sessionAccountKeyRef.current = sessionAccountKey;
+
+  /** 等待用户结构化回应（按账号+服务端身份分桶，切号/登出首帧零残留、旧账号 SSE 尾帧自动隔离） */
+  const [awaitingUserBucket, setAwaitingUserBucket] = useState({ accountKey: "", value: EMPTY_AWAITING_USER });
+  const panelAwaitingUserById =
+    awaitingUserBucket.accountKey === sessionAccountKey ? awaitingUserBucket.value : EMPTY_AWAITING_USER;
+  const setPanelAwaitingUserById = useCallback((updater, targetKey = sessionAccountKeyRef.current) => {
+    setAwaitingUserBucket((prev) => {
+      const base = prev.accountKey === targetKey ? prev.value : EMPTY_AWAITING_USER;
+      const next = typeof updater === "function" ? updater(base) : updater;
+      return { accountKey: targetKey, value: next };
+    });
+  }, []);
 
   /** 历史对话下拉的完整列表（打开下拉时从服务端拉取） */
   const [historyList, setHistoryList] = useState([]);
@@ -1205,10 +1233,12 @@ function App() {
 
   async function loadHistoryList() {
     if (!coreApi || typeof coreApi.listConversations !== "function" || !session) return;
+    const capturedKey = sessionAccountKeyRef.current;
     try {
       const res = await coreApi.listConversations();
       const list = res?.conversations && Array.isArray(res.conversations) ? res.conversations : [];
       mergeCowriterLayoutMap(list);
+      setPanelAwaitingUserById((prev) => mergeAwaitingUserFromConversations(prev, list), capturedKey);
       setHistoryList(
         list.map((c) => ({
           id: c.id,
@@ -1239,10 +1269,19 @@ function App() {
   /** 从服务器删除对话（对话对象及全部记录），并刷新历史与已打开列表 */
   async function handleDeleteConversation(id) {
     if (!id || !coreApi || typeof coreApi.deleteConversation !== "function") return;
+    const capturedKey = sessionAccountKeyRef.current;
+    const sid = String(id);
     try {
       await coreApi.deleteConversation(id);
       setHistoryList((prev) => prev.filter((c) => c.id !== id));
       setConversationList((prev) => prev.filter((c) => c.id !== id));
+      setPanelAwaitingUserById((prev) => {
+        if (!(id in prev) && !(sid in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        delete next[sid];
+        return next;
+      }, capturedKey);
       /* B1: 删除欢迎面板适配的 cid → 重置欢迎槽位（与 closeConversationTab 一致） */
       setWelcomeAdoptedCid((adopted) => {
         if (adopted && adopted === id) {
@@ -1382,6 +1421,7 @@ function App() {
   useEffect(() => {
     if (!session || !coreApi || !coreApi.runtimeBaseUrl) return undefined;
     const account = JSON.stringify([session.server_base_url, session.user_id]);
+    const sseAccountKey = buildDesktopSessionAccountKey(session);
     const invalidateResumeInbox = () => resetResumeInbox(account);
     invalidateResumeInbox();
     window.addEventListener("flopsInboxDisconnected", invalidateResumeInbox);
@@ -1416,6 +1456,9 @@ function App() {
             ),
           );
           setPanelUnreadById(nextUnread);
+        }
+        if (ev.awaiting_user && typeof ev.awaiting_user === "object" && !Array.isArray(ev.awaiting_user)) {
+          setPanelAwaitingUserById((prev) => reduceAwaitingUserFromInboxEvent(prev, ev), sseAccountKey);
         }
         setPanelRunningTasksById(prev => reduceInboxBackgroundTasks(prev, ev));
       } else if (ev.type === "cloud_background") {
@@ -1580,6 +1623,8 @@ function App() {
         } catch {
           /* ignore */
         }
+      } else if (ev.type === "conversation_awaiting_user" && ev.conversation_id != null) {
+        setPanelAwaitingUserById((prev) => reduceAwaitingUserFromInboxEvent(prev, ev), sseAccountKey);
       } else if (ev.type === "conversation_unread" && ev.conversation_id != null) {
         const id = String(ev.conversation_id).trim();
         if (id) {
@@ -2285,6 +2330,7 @@ function App() {
       await coreApi.logout();
       setSession(null);
       runStateRef.current.reset();
+      setAwaitingUserBucket({ accountKey: "", value: EMPTY_AWAITING_USER });
       setSelectedProject(null);
       // 登出清掉本机 K_user，避免下次登录前小锁误亮 / 加密对话被旧 key 错解
       try { window.localStorage?.removeItem("flowuser_kUser"); } catch {}
@@ -3289,6 +3335,7 @@ function App() {
               updateConversationMeta={updateConversationMeta}
               panelStreamingById={panelStreamingById}
               panelUnreadById={panelUnreadById}
+              panelAwaitingUserById={panelAwaitingUserById}
               manualUnreadHoldById={manualUnreadHoldById}
               panelRunningTasksById={panelRunningTasksById}
               clearPanelUnread={clearPanelUnread}

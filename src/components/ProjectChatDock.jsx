@@ -62,7 +62,7 @@ function formatConvTime(iso) {
 }
 
 /** 与 CoplannerProjectTab 同款胶囊（灰色轨道 + 选中白色浮片），换成对话语义。 */
-function DockConversationTab({ cid, label, isActive, streaming, onSelect, onClose }) {
+function DockConversationTab({ cid, label, isActive, awaitingUser, streaming, onSelect, onClose }) {
   const text = label || "新对话";
   return (
     <div
@@ -75,9 +75,23 @@ function DockConversationTab({ cid, label, isActive, streaming, onSelect, onClos
         role="tab"
         aria-selected={isActive}
         onClick={() => onSelect(cid)}
-        title={text}
+        title={awaitingUser ? `${text} · 等待你回应` : text}
       >
-        {streaming ? <span className="project-chat-dock__tab-spinner" aria-hidden /> : null}
+        {awaitingUser ? (
+          <span
+            className="project-chat-dock__tab-awaiting-user"
+            aria-label="等待你回应"
+            title="等待你回应"
+          >
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9.5" />
+              <path d="M9.4 9.2a2.7 2.7 0 0 1 5.1.9c0 1.7-2.5 2.2-2.5 3.6" />
+              <circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none" />
+            </svg>
+          </span>
+        ) : streaming ? (
+          <span className="project-chat-dock__tab-spinner" aria-hidden />
+        ) : null}
         <span className="cowriter-doc-tab-segment-label">{text}</span>
       </button>
       <button
@@ -145,6 +159,7 @@ export default function ProjectChatDock({
   onConversationMetaUpdate,
   onPanelStreamingChange,
   panelStreamingById = {},
+  panelAwaitingUserById = {},
 }) {
   const pid = String(projectId || "").trim();
   /** 无项目归属的宿主（Docs 页）：没有「项目内」这个范围可言，恒走全部、不渲染范围分段 */
@@ -499,6 +514,7 @@ export default function ProjectChatDock({
                     cid={cid}
                     label={metaById[cid]?.title}
                     isActive={cid === activeId}
+                    awaitingUser={Boolean(panelAwaitingUserById?.[cid])}
                     streaming={Boolean(panelStreamingById[cid])}
                     onSelect={setActiveId}
                     onClose={closeConversationTab}
@@ -649,6 +665,11 @@ export default function ProjectChatDock({
                   const cid = String(c.id);
                   const title = c.title || "新对话";
                   const owner = ownerOf(c);
+                  const isAwaiting = Boolean(
+                    panelAwaitingUserById && Object.prototype.hasOwnProperty.call(panelAwaitingUserById, cid)
+                      ? panelAwaitingUserById[cid]
+                      : c.chat_v2_awaiting_user,
+                  );
                   return (
                     <li key={cid}>
                       <button
@@ -682,6 +703,19 @@ export default function ProjectChatDock({
                             </span>
                           ) : null}
                         </span>
+                        {isAwaiting ? (
+                          <span
+                            className="project-chat-dock__tab-awaiting-user"
+                            aria-label="等待你回应"
+                            title="等待你回应"
+                          >
+                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                              <circle cx="12" cy="12" r="9.5" />
+                              <path d="M9.4 9.2a2.7 2.7 0 0 1 5.1.9c0 1.7-2.5 2.2-2.5 3.6" />
+                              <circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none" />
+                            </svg>
+                          </span>
+                        ) : null}
                         <span className="project-chat-dock__item-time">
                           {formatConvTime(c.updated_at)}
                         </span>

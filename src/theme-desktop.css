@@ -359,6 +359,17 @@ html[data-theme="dark"] .conv-header-menu-trigger.is-open {
   color: var(--dt-text);
 }
 
+/* 等待用户回应：暗色模式下所有 tab 均透明底纯白圆圈问号，折叠态点纯白 */
+html[data-theme="dark"] .conversation-tab-awaiting-user {
+  background: transparent;
+  color: #ffffff;
+}
+
+html[data-theme="dark"] .conversation-tab.is-collapsed.is-awaiting-user .conversation-tab-collapsed-dot {
+  background: #ffffff;
+  box-shadow: none;
+}
+
 /* 后台任务时钟：暗色模式下默认深蓝太暗，统一浅蓝 */
 html[data-theme="dark"] .conversation-tab-task-icon {
   color: #93c5fd;

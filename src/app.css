@@ -3905,6 +3905,14 @@ button.context-ring-extreme-btn--disabled {
   background: currentColor;
   flex-shrink: 0;
 }
+.conversation-tab.is-collapsed.is-awaiting-user .conversation-tab-collapsed-dot {
+  background: #ffffff;
+  box-shadow: 0 0 0 1.5px #52525b;
+}
+.conversation-tab.is-collapsed.is-active.is-awaiting-user .conversation-tab-collapsed-dot {
+  background: #ffffff;
+  box-shadow: none;
+}
 .conversation-tab.is-collapsed.is-tasks-running .conversation-tab-collapsed-dot {
   background: #2563eb;
 }
@@ -3968,18 +3976,19 @@ button.context-ring-extreme-btn--disabled {
 }
 /* 保留各图标的固有尺寸，切换状态时槽位宽度不变。 */
 .conversation-tab-status > svg,
-.conversation-tab-status > .conversation-tab-stream-spinner {
+.conversation-tab-status > .conversation-tab-stream-spinner,
+.conversation-tab-status > .conversation-tab-awaiting-user {
   flex-shrink: 0;
 }
-/* 恢复音频指示器首版的 13px 状态预留，给转圈/对勾留回原有呼吸空间。
+/* 恢复音频指示器首版的 13px 状态预留，给转圈/对勾/等待回应留回原有呼吸空间。
    有喇叭时只在喇叭后预留，避免标题 padding 与喇叭 margin 重复挤占文字空间。 */
-.conversation-tab:is(.is-streaming, .is-tasks-running, .is-unread):not(.is-collapsed) {
+.conversation-tab:is(.is-awaiting-user, .is-streaming, .is-tasks-running, .is-unread):not(.is-collapsed) {
   --conversation-tab-status-space: 13px;
 }
-.conversation-tab:is(.is-streaming, .is-tasks-running, .is-unread):not(:has(> .conversation-tab-audio)) .conversation-tab-label {
+.conversation-tab:is(.is-awaiting-user, .is-streaming, .is-tasks-running, .is-unread):not(:has(> .conversation-tab-audio)) .conversation-tab-label {
   padding-right: var(--conversation-tab-status-space);
 }
-.conversation-tab:is(.is-streaming, .is-tasks-running, .is-unread):not(.is-collapsed) > .conversation-tab-audio {
+.conversation-tab:is(.is-awaiting-user, .is-streaming, .is-tasks-running, .is-unread):not(.is-collapsed) > .conversation-tab-audio {
   margin-right: var(--conversation-tab-status-space);
 }
 @keyframes conversation-tab-spin {
@@ -4000,6 +4009,24 @@ button.context-ring-extreme-btn--disabled {
 .conversation-tab.is-active .conversation-tab-stream-spinner {
   border-color: rgba(232, 232, 232, 0.22);
   border-top-color: rgba(248, 248, 248, 0.85);
+}
+/* 等待用户回应：白色圆圈问号（浅色非激活 tab 用深中性圆形衬底保证白色可见；深色激活 tab 透明衬底纯白图标） */
+.conversation-tab-awaiting-user {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #52525b;
+  color: #ffffff;
+}
+.conversation-tab-awaiting-user svg {
+  display: block;
+}
+.conversation-tab.is-active .conversation-tab-awaiting-user {
+  background: transparent;
+  color: #ffffff;
 }
 /* 未读：绿色对勾（原绿点改为 ✓，与 Web 侧栏 inbox-unread-check 同语义） */
 .conversation-tab-unread-check {
