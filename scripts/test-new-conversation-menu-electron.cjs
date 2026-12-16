@@ -31,11 +31,13 @@ const { spawnSync } = require("node:child_process");
 const root = path.resolve(__dirname, "..");
 
 if (!process.versions.electron) {
-  // Static check that ChatTab wires NewConversationMenu in the top-left "+" slot
-  // while leaving other "+" buttons / shortcuts intact.
+  // Static check that ChatTab wires NewConversationMenu with shortcutEnabled in the top-left "+" slot,
+  // and that Electron main menu does NOT bind CmdOrCtrl+N / Command+N / Control+N.
   const chatTabSrc = fs.readFileSync(path.join(root, "src/components/ChatTab.jsx"), "utf8");
   assert.match(chatTabSrc, /import NewConversationMenu from "\.\/NewConversationMenu\.jsx";/);
-  assert.match(chatTabSrc, /<NewConversationMenu[\s\S]*onCreatedConversation=/);
+  assert.match(chatTabSrc, /<NewConversationMenu[\s\S]*onCreatedConversation=[\s\S]*shortcutEnabled=\{tabPreviewActive\}/);
+  const mainJsSrc = fs.readFileSync(path.join(root, "main.js"), "utf8");
+  assert.doesNotMatch(mainJsSrc, /accelerator\s*:\s*["'][^"']*(?:CmdOrCtrl|CommandOrControl|Command|Cmd|Control|Ctrl)\+N["']/i);
 
   const webpack = require("webpack");
   const baseConfig = require(path.join(root, "config/webpack.config.js"));
@@ -55,7 +57,7 @@ import ${JSON.stringify(path.join(root, "src/app.css"))};
 import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
 import NewConversationMenu from ${JSON.stringify(path.join(root, "src/components/NewConversationMenu.jsx"))};
 import { createSidebarShortcutController, isMac } from ${JSON.stringify(path.join(root, "src/shortcuts/core.mjs"))};
-import { hasVisibleAriaModal, isEscClaimActive } from ${JSON.stringify(path.join(root, "src/lib/escClaimRegistry.js"))};
+import { hasVisibleAriaModal, isEscClaimActive, useEscClaim } from ${JSON.stringify(path.join(root, "src/lib/escClaimRegistry.js"))};
 
 window.__CALLS__ = {
   startConversation: [],
@@ -122,8 +124,19 @@ const coreApi = {
 
 function Harness() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [shortcutEnabled, setShortcutEnabled] = useState(true);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [otherOverlayOpen, setOtherOverlayOpen] = useState(false);
   const sidebarRef = useRef(false);
   sidebarRef.current = sidebarOpen;
+
+  useEscClaim(otherOverlayOpen, () => setOtherOverlayOpen(false));
+  window.__SET_SHORTCUT_ENABLED__ = (v) => setShortcutEnabled(Boolean(v));
+  window.__SET_MODAL__ = (v) => setModalOpen(Boolean(v));
+  window.__SET_OTHER_OVERLAY__ = (v) => setOtherOverlayOpen(Boolean(v));
+  window.__SET_PLATFORM__ = (p) => {
+    window.flopsCore = { ...(window.flopsCore || {}), platform: p };
+  };
 
   React.useEffect(() => {
     const controller = createSidebarShortcutController({
@@ -154,6 +167,7 @@ function Harness() {
       sidebarOpen: sidebarRef.current,
       triggerExpanded: trigger?.getAttribute('aria-expanded') || null,
       activeTag: active?.tagName || '',
+      activeId: active?.id || '',
       activeAriaLabel: active?.getAttribute?.('aria-label') || '',
       activeAgentOption: active?.getAttribute?.('data-agent-option') || null,
       activeLocationOption: active?.getAttribute?.('data-location-option') || null,
@@ -202,6 +216,7 @@ function Harness() {
           <NewConversationMenu
             session={session}
             coreApi={coreApi}
+            shortcutEnabled={shortcutEnabled}
             onCreatedConversation={(cid, seed) => {
               window.__CALLS__.created.push({ cid, seed });
             }}
@@ -211,7 +226,18 @@ function Harness() {
           />
         </div>
       </div>
-      <div id="outside-area" style={{ marginTop: 320, height: 60 }}>outside</div>
+      <div style={{ marginTop: 20 }}>
+        <textarea id="mock-composer" rows={2} defaultValue="draft" />
+      </div>
+      <div className="xterm" style={{ marginTop: 12 }}>
+        <textarea id="mock-xterm-input" rows={1} />
+      </div>
+      {modalOpen ? (
+        <div role="dialog" aria-modal="true" id="blocking-modal" style={{ position: 'fixed', inset: 0 }}>
+          <button type="button" id="modal-close-btn" onClick={() => setModalOpen(false)}>关闭弹窗</button>
+        </div>
+      ) : null}
+      <div id="outside-area" style={{ marginTop: 220, height: 60 }}>outside</div>
     </div>
   );
 }
@@ -624,6 +650,106 @@ createRoot(container).render(<Harness />);
       assert.equal(st.calls.startConversation.length, 1, "Retry placement MUST NOT create duplicate conversation");
       assert.equal(placementRequests.length, 2);
       assert.equal(placementRequests[0].cid, placementRequests[1].cid);
+
+      // ── 10. Mac Command+N & Windows Control+N shortcut, modal/overlay/xterm priority, focus restore, no native window conflict ──
+      await wc.executeJavaScript(`window.__RESET_CALLS__(); window.__SET_PLATFORM__('darwin');`);
+      placementRequests.length = 0;
+
+      // 10a. Focus composer -> Mac Command+N opens the same dropdown, focuses inside it, does NOT create, does NOT open native window
+      await wc.executeJavaScript(`document.getElementById('mock-composer').focus()`);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().agentOptions.length === 4`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, true, "Mac Cmd+N opens NewConversationMenu");
+      assert.equal(st.activeInsidePopover, true, "Mac Cmd+N moves focus into popover");
+      assert.equal(st.activeAgentOption, "default", "Mac Cmd+N focuses default agent option");
+      assert.equal(st.calls.startConversation.length, 0, "Mac Cmd+N must NOT immediately create");
+      assert.equal(BrowserWindow.getAllWindows().length, 1, "Mac Cmd+N must NOT open native Electron window");
+
+      // Wrong-platform Ctrl+N on Mac while closed & Cmd+Shift+N must NOT open
+      await sendKey(wc, "N", ["meta"]); // toggle closed -> restores focus to composer!
+      await sleep(50);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, false, "Second Mac Cmd+N toggles dropdown closed");
+      assert.equal(st.activeId, "mock-composer", "Closing via Cmd+N restores focus to composer");
+      assert.equal(st.calls.startConversation.length, 0, "Toggle close must NOT create");
+
+      await sendKey(wc, "N", ["control"]);
+      await sendKey(wc, "N", ["meta", "shift"]);
+      await sleep(50);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, false, "Ctrl+N on Mac and Cmd+Shift+N must NOT open dropdown");
+
+      // Mac Cmd+N -> Escape closes dropdown & restores focus to composer without opening sidebar
+      await wc.executeJavaScript(`document.getElementById('mock-composer').focus()`);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open`);
+      await sendKey(wc, "Escape");
+      await sleep(60);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, false);
+      assert.equal(st.sidebarOpen, false);
+      assert.equal(st.activeId, "mock-composer", "Escape restores focus back to composer");
+
+      // 10b. Modal priority: aria-modal="true" blocks Cmd+N
+      await wc.executeJavaScript(`window.__SET_MODAL__(true)`);
+      await waitFor(wc, `document.getElementById('blocking-modal')`);
+      await sendKey(wc, "N", ["meta"]);
+      await sleep(50);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, false, "Blocking aria-modal must block Cmd+N");
+      await wc.executeJavaScript(`window.__SET_MODAL__(false)`);
+      await sleep(40);
+
+      // 10c. Other Esc-claimed overlay blocks Cmd+N
+      await wc.executeJavaScript(`window.__SET_OTHER_OVERLAY__(true)`);
+      await sleep(40);
+      await sendKey(wc, "N", ["meta"]);
+      await sleep(50);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, false, "Active Esc-claimed overlay must block Cmd+N");
+      await wc.executeJavaScript(`window.__SET_OTHER_OVERLAY__(false)`);
+      await sleep(40);
+
+      // 10d. Disabled surface (e.g. Settings tab / workspace active) blocks Cmd+N
+      await wc.executeJavaScript(`window.__SET_SHORTCUT_ENABLED__(false)`);
+      await sleep(30);
+      await sendKey(wc, "N", ["meta"]);
+      await sleep(50);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, false, "Disabled shortcutEnabled must block Cmd+N");
+      await wc.executeJavaScript(`window.__SET_SHORTCUT_ENABLED__(true)`);
+      await sleep(30);
+
+      // 10e. Windows Control+N opens dropdown, yields inside .xterm, and does NOT open on Meta+N
+      await wc.executeJavaScript(`window.__SET_PLATFORM__('win32'); document.getElementById('mock-xterm-input').focus();`);
+      await sendKey(wc, "N", ["control"]);
+      await sleep(50);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, false, "Windows Ctrl+N inside .xterm must yield to terminal ^N");
+
+      await wc.executeJavaScript(`document.getElementById('mock-composer').focus();`);
+      await sendKey(wc, "N", ["meta"]);
+      await sleep(40);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, false, "Windows Meta+N must NOT open dropdown");
+
+      await sendKey(wc, "N", ["control"]);
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().agentOptions.length === 4`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, true, "Windows Ctrl+N opens NewConversationMenu");
+      assert.equal(st.activeInsidePopover, true, "Windows Ctrl+N focuses inside popover");
+      assert.equal(st.calls.startConversation.length, 0, "Windows Ctrl+N must NOT immediately create");
+      assert.equal(BrowserWindow.getAllWindows().length, 1, "Windows Ctrl+N must NOT open native window");
+
+      // Confirm creation via Cmd/Ctrl+Enter after opening via Windows Ctrl+N
+      await sendKey(wc, "Down"); // research
+      await sendKey(wc, "Space");
+      await sendKey(wc, "Return", ["control"]);
+      await waitFor(wc, `window.__GET_STATE__().calls.created.length === 1`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, false);
+      assert.deepEqual(st.calls.startConversation, [{ encrypted: true, bound_agent_id: "research" }]);
 
       console.log("PASS: all real Electron NewConversationMenu tests succeeded!");
       win.close();

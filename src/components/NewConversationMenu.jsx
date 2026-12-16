@@ -12,8 +12,14 @@ import {
   MessageSquare,
 } from "lucide-react";
 import { buildAuthHeaders, setFlowtaskSession } from "../flowtaskCoreInit.js";
-import { useEscClaim } from "../lib/escClaimRegistry.js";
+import {
+  hasVisibleAriaModal,
+  hasVisibleBlockingModal,
+  isEscClaimActive,
+  useEscClaim,
+} from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
+import { isMac } from "../shortcuts/core.mjs";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import {
   MISSING_KUSER_ERROR,
@@ -22,7 +28,9 @@ import {
   createConversationWithTarget,
   extractErrorMessage,
   hasLocalKUser,
+  isRestorableFocusTarget,
   resolveDefaultAgentSelection,
+  shouldToggleNewConversationMenuShortcut,
 } from "../lib/newConversationMenu.mjs";
 import "./new-conversation-menu.css";
 
@@ -62,6 +70,7 @@ export default function NewConversationMenu({
   fallbackAgentOptions = null,
   onCreatedConversation,
   onError,
+  shortcutEnabled = false,
 }) {
   const menuId = useId();
   const [open, setOpen] = useState(false);
@@ -94,6 +103,7 @@ export default function NewConversationMenu({
 
   const triggerRef = useRef(null);
   const popoverRef = useRef(null);
+  const prevFocusRef = useRef(null);
   const agentItemRefs = useRef(new Map());
   const treeItemRefs = useRef(new Map());
   const openSeqRef = useRef(0);
@@ -128,17 +138,34 @@ export default function NewConversationMenu({
     });
   }, []);
 
-  const closeMenu = useCallback(({ restoreFocus = false } = {}) => {
-    if (submittingRef.current) return;
-    openSeqRef.current += 1;
-    focusOnOpenRef.current = false;
-    setOpen(false);
-    setSubmitError("");
-    setPendingBind(null);
-    if (restoreFocus && triggerRef.current && triggerRef.current.isConnected) {
+  const restoreFocusTarget = useCallback(() => {
+    const prev = prevFocusRef.current;
+    prevFocusRef.current = null;
+    if (isRestorableFocusTarget(prev, popoverRef.current)) {
+      prev.focus({ preventScroll: true });
+      return;
+    }
+    if (triggerRef.current && triggerRef.current.isConnected && !triggerRef.current.disabled) {
       triggerRef.current.focus({ preventScroll: true });
     }
   }, []);
+
+  const closeMenu = useCallback(
+    ({ restoreFocus = false } = {}) => {
+      if (submittingRef.current) return;
+      openSeqRef.current += 1;
+      focusOnOpenRef.current = false;
+      setOpen(false);
+      setSubmitError("");
+      setPendingBind(null);
+      if (restoreFocus) {
+        restoreFocusTarget();
+      } else {
+        prevFocusRef.current = null;
+      }
+    },
+    [restoreFocusTarget],
+  );
 
   const handleEscClose = useCallback(() => {
     closeMenu({ restoreFocus: true });
@@ -315,6 +342,12 @@ export default function NewConversationMenu({
   );
 
   const openMenu = useCallback(() => {
+    if (!openRef.current) {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      if (active && !popoverRef.current?.contains(active)) {
+        prevFocusRef.current = active;
+      }
+    }
     const seq = ++openSeqRef.current;
     focusOnOpenRef.current = true;
     setHasKUser(hasLocalKUser());
@@ -341,6 +374,44 @@ export default function NewConversationMenu({
       openMenu();
     }
   }, [closeMenu, openMenu]);
+
+  // Mac Command+N / Windows & Linux Control+N opens or toggles this dropdown without creating immediately.
+  useEffect(() => {
+    if (!shortcutEnabled) return undefined;
+    const onShortcutKeyDown = (e) => {
+      const triggerEl = triggerRef.current;
+      const triggerVisible =
+        Boolean(triggerEl && triggerEl.isConnected && !triggerEl.disabled) &&
+        !triggerEl.closest?.('[inert], [aria-hidden="true"]') &&
+        (typeof triggerEl.getClientRects !== "function" || triggerEl.getClientRects().length > 0);
+      if (!triggerVisible && !openRef.current) return;
+
+      const hasBlockingModal = hasVisibleBlockingModal() || hasVisibleAriaModal();
+      const hasBlockingOverlay = isEscClaimActive();
+      if (
+        !shouldToggleNewConversationMenuShortcut(e, {
+          mac: isMac(),
+          enabled: shortcutEnabled,
+          isOpen: openRef.current,
+          submitting: submittingRef.current,
+          hasBlockingModal,
+          hasBlockingOverlay,
+          activeElement: typeof document !== "undefined" ? document.activeElement : null,
+        })
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (openRef.current) {
+        closeMenu({ restoreFocus: true });
+      } else {
+        openMenu();
+      }
+    };
+    window.addEventListener("keydown", onShortcutKeyDown, true);
+    return () => window.removeEventListener("keydown", onShortcutKeyDown, true);
+  }, [shortcutEnabled, openMenu, closeMenu]);
 
   // Outside mousedown closes without creating
   useEffect(() => {
@@ -515,6 +586,7 @@ export default function NewConversationMenu({
   const finishSuccess = useCallback(
     (cid, seed, projectId, folderId) => {
       openSeqRef.current += 1;
+      prevFocusRef.current = null;
       setSubmitting(false);
       setSubmitError("");
       setPendingBind(null);
@@ -652,6 +724,7 @@ export default function NewConversationMenu({
   const handleAgentKeyDown = useCallback(
     (e, index) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const count = agentOptions.length;
       if (count === 0) return;
 
@@ -690,6 +763,7 @@ export default function NewConversationMenu({
   const handleTreeKeyDown = useCallback(
     (e, row, index) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const count = locationRows.length;
       if (count === 0) return;
 
@@ -1221,7 +1295,7 @@ export default function NewConversationMenu({
         onMouseDown={(e) => e.stopPropagation()}
         onClick={toggleMenu}
         onKeyDown={handleTriggerKeyDown}
-        title="新建对话（选择身份与归属）"
+        title={`新建对话（${isMac() ? "⌘N" : "Ctrl+N"}）`}
         aria-label="新建对话"
         aria-haspopup="dialog"
         aria-expanded={open}

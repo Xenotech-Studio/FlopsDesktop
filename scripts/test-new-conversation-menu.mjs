@@ -6,7 +6,10 @@ import {
   buildFolderTree,
   buildLocationTreeRows,
   createConversationWithTarget,
+  isNewConversationMenuChord,
+  isRestorableFocusTarget,
   resolveDefaultAgentSelection,
+  shouldToggleNewConversationMenuShortcut,
   sortProjectsForPicker,
 } from "../src/lib/newConversationMenu.mjs";
 
@@ -208,4 +211,121 @@ test("createConversationWithTarget returns stage='bind' with created id on place
   assert.equal(res.stage, "bind");
   assert.equal(res.id, "conv_partial");
   assert.equal(res.error, "文件夹不存在");
+});
+
+test("isNewConversationMenuChord matches exact Mac Cmd+N and Windows/Linux Ctrl+N", () => {
+  assert.equal(
+    isNewConversationMenuChord({ key: "n", code: "KeyN", metaKey: true }, { mac: true }),
+    true,
+  );
+  assert.equal(
+    isNewConversationMenuChord({ key: "N", code: "KeyN", metaKey: true, shiftKey: true }, { mac: true }),
+    false,
+  );
+  assert.equal(
+    isNewConversationMenuChord({ key: "n", code: "KeyN", ctrlKey: true }, { mac: true }),
+    false,
+  );
+  assert.equal(
+    isNewConversationMenuChord({ key: "n", code: "KeyN", ctrlKey: true }, { mac: false }),
+    true,
+  );
+  assert.equal(
+    isNewConversationMenuChord({ key: "n", code: "KeyN", metaKey: true }, { mac: false }),
+    false,
+  );
+  assert.equal(
+    isNewConversationMenuChord({ key: "n", code: "KeyN", metaKey: true, repeat: true }, { mac: true }),
+    false,
+  );
+  assert.equal(
+    isNewConversationMenuChord({ key: "n", code: "KeyN", metaKey: true, isComposing: true }, { mac: true }),
+    false,
+  );
+});
+
+test("shouldToggleNewConversationMenuShortcut respects modal, overlay, and Windows xterm priority", () => {
+  const macCmdN = { key: "n", code: "KeyN", metaKey: true };
+  const winCtrlN = { key: "n", code: "KeyN", ctrlKey: true };
+  const xtermNode = { closest: (sel) => (sel === ".xterm" ? {} : null) };
+
+  assert.equal(
+    shouldToggleNewConversationMenuShortcut(macCmdN, { mac: true, enabled: false }),
+    false,
+  );
+  assert.equal(
+    shouldToggleNewConversationMenuShortcut(macCmdN, {
+      mac: true,
+      enabled: true,
+      hasBlockingModal: true,
+      isOpen: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldToggleNewConversationMenuShortcut(macCmdN, {
+      mac: true,
+      enabled: true,
+      hasBlockingModal: true,
+      isOpen: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldToggleNewConversationMenuShortcut(macCmdN, {
+      mac: true,
+      enabled: true,
+      hasBlockingOverlay: true,
+      isOpen: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldToggleNewConversationMenuShortcut(macCmdN, {
+      mac: true,
+      enabled: true,
+      hasBlockingOverlay: true,
+      isOpen: true,
+      submitting: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldToggleNewConversationMenuShortcut(macCmdN, {
+      mac: true,
+      enabled: true,
+      hasBlockingOverlay: true,
+      isOpen: true,
+      submitting: true,
+    }),
+    false,
+  );
+  // Windows/Linux Ctrl+N yields to xterm ^N; macOS Cmd+N still works
+  assert.equal(
+    shouldToggleNewConversationMenuShortcut(
+      { ...winCtrlN, target: xtermNode },
+      { mac: false, enabled: true, activeElement: xtermNode },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldToggleNewConversationMenuShortcut(
+      { ...macCmdN, target: xtermNode },
+      { mac: true, enabled: true, activeElement: xtermNode },
+    ),
+    true,
+  );
+});
+
+test("isRestorableFocusTarget filters out body, popover children, inert, and hidden targets", () => {
+  const popover = { contains: (el) => el === inside };
+  const inside = { tagName: "BUTTON", focus() {}, isConnected: true, getClientRects: () => [{ width: 10, height: 10 }] };
+  const outside = { tagName: "TEXTAREA", focus() {}, isConnected: true, closest: () => null, getClientRects: () => [{ width: 100, height: 30 }] };
+  const body = { tagName: "BODY", focus() {}, isConnected: true };
+  const inertEl = { tagName: "BUTTON", focus() {}, isConnected: true, closest: () => ({}) };
+
+  assert.equal(isRestorableFocusTarget(outside, popover), true);
+  assert.equal(isRestorableFocusTarget(inside, popover), false);
+  assert.equal(isRestorableFocusTarget(body, popover), false);
+  assert.equal(isRestorableFocusTarget(inertEl, popover), false);
 });

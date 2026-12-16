@@ -13,6 +13,91 @@ import { MISSING_KUSER_ERROR, bindConversationToProject } from "./sidebarRecentF
 
 export { MISSING_KUSER_ERROR };
 
+/**
+ * Exact platform chord check for opening/toggling the top-left "+" New Conversation menu:
+ * - macOS: Command + N (`metaKey` only, no Ctrl/Alt/Shift)
+ * - Windows / Linux: Control + N (`ctrlKey` only, no Meta/Alt/Shift)
+ */
+export function isNewConversationMenuChord(event, { mac = false } = {}) {
+  if (!event || event.defaultPrevented || event.repeat) return false;
+  if (event.isComposing || event.keyCode === 229) return false;
+  if (event.altKey || event.shiftKey) return false;
+  if (mac) {
+    if (!event.metaKey || event.ctrlKey) return false;
+  } else if (!event.ctrlKey || event.metaKey) {
+    return false;
+  }
+  return event.code === "KeyN" || String(event.key || "").toLowerCase() === "n";
+}
+
+/**
+ * On Windows/Linux, Ctrl+N inside an xterm terminal is readline next-history (^N).
+ * Mirrors `isTerminalCloseWordChord` in `main/shortcuts.mjs`.
+ */
+export function isTerminalNextHistoryChord(event, { mac = false, activeElement = null } = {}) {
+  if (mac) return false;
+  const target = event?.target || activeElement || null;
+  if (target && typeof target.closest === "function" && target.closest(".xterm")) {
+    return true;
+  }
+  if (activeElement && typeof activeElement.closest === "function" && activeElement.closest(".xterm")) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Decide whether a keydown event should open or toggle-close the New Conversation menu.
+ * Priority:
+ * - Blocking modals (`aria-modal="true"`, `dialog:modal`, `.cobrowser-jsdialog`) ALWAYS win.
+ * - When already open (and not mid-submit), pressing Mod+N again toggles closed.
+ * - When closed, any active Esc claim (other menus/popovers/shortcut recorder) or Windows/Linux
+ *   xterm `^N` takes precedence.
+ */
+export function shouldToggleNewConversationMenuShortcut(
+  event,
+  {
+    mac = false,
+    enabled = true,
+    isOpen = false,
+    submitting = false,
+    hasBlockingModal = false,
+    hasBlockingOverlay = false,
+    activeElement = null,
+  } = {},
+) {
+  if (!enabled) return false;
+  if (!isNewConversationMenuChord(event, { mac })) return false;
+  if (hasBlockingModal) return false;
+  if (isOpen) return !submitting;
+  if (hasBlockingOverlay) return false;
+  if (isTerminalNextHistoryChord(event, { mac, activeElement })) return false;
+  return true;
+}
+
+/**
+ * Determine whether a previously focused element can safely receive focus back
+ * when closing the menu via Escape / Cancel / Mod+N toggle.
+ */
+export function isRestorableFocusTarget(el, popoverEl = null) {
+  if (!el || typeof el.focus !== "function") return false;
+  if (el.isConnected === false) return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "BODY" || tag === "HTML") return false;
+  if (el.disabled === true) return false;
+  if (popoverEl && typeof popoverEl.contains === "function" && popoverEl.contains(el)) {
+    return false;
+  }
+  if (typeof el.closest === "function" && el.closest('[inert], [aria-hidden="true"]')) {
+    return false;
+  }
+  if (typeof el.getClientRects === "function") {
+    const rects = el.getClientRects();
+    if (!rects || rects.length === 0) return false;
+  }
+  return true;
+}
+
 export function normalizeOptionalId(value) {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();

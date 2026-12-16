@@ -1542,6 +1542,7 @@ export default function ChatTab({
               openOrSelectConversation?.(cid, seed);
             }}
             onError={onPanelError}
+            shortcutEnabled={tabPreviewActive}
           />
         </div>
         <div
