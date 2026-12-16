@@ -41,8 +41,10 @@ import ConversationSidebar from ${abs('src/components/ConversationSidebar.jsx')}
 import ConversationHeaderMenu from ${abs('src/components/ConversationHeaderMenu.jsx')};
 import ProjectWorkspaceBody from ${abs('src/components/ProjectWorkspace.jsx')};
 import {
+  buildArchiveGuardItemKey,
   createArchiveHttpError,
   createConversationArchiveSync,
+  readDeleteTombstoneGen,
   readPersistedUnconfirmedArchives,
   removePersistedUnconfirmedArchive,
 } from ${abs('src/utils/conversationArchives.js')};
@@ -208,6 +210,11 @@ function Harness() {
     },
     getEmitLog: () => emitLogRef.current.slice(),
     clearEmitLog: () => { emitLogRef.current = []; },
+    createExtraSync: (opts) => createConversationArchiveSync(opts),
+    readPersisted: (scope) => readPersistedUnconfirmedArchives(scope),
+    readTombstoneGen: (scope, id) => readDeleteTombstoneGen(scope, id),
+    guardKey: (scope, id) => buildArchiveGuardItemKey(scope, id),
+    getScopeKey: () => activeKeyRef.current,
     setView: (v) => flushSync(() => setView(v)),
     setArchived,
     refreshArchives,
@@ -976,6 +983,116 @@ async function runChecks(win, serverOrigin) {
     await window.__harness.setArchived('c-proj-arch', true);
     document.querySelector('.conv-sidebar-inner').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await wait(50);
+
+    // 4K. R7 Full Persistence Lifecycle in real Electron Chromium:
+    // (i) Dispose/switch away AFTER PUT returned epoch-8/2 WHILE confirm GET is HELD -> re-entry restores c-proj-arch hidden & 待确认 on frame 0!
+    // (ii) Two concurrent sync instances on real window.localStorage writing A & B never clobber each other;
+    //      cross-instance delete tombstone fences late confirm; QuotaExceededError blocks PUT before remote call!
+    await ctrl('config', {
+      nextPutEpochOverride: { epoch: 'epoch-8', seq: 2 },
+      holdNextArchiveGet: true,
+      heldArchiveGetPayload: { conversation_ids: [], epoch: 'epoch-9', seq: 0 },
+      nextSseInitialFrame: { type: 'conversation_archives', conversation_ids: [], epoch: 'epoch-9', seq: 0 },
+    });
+    const getsBefore4K = (await ctrl('stats')).getArchiveCalls;
+    const midConfirmP = window.__harness.setArchived('c-proj-arch', false).catch((e) => e);
+    await waitUntil(async () => (await ctrl('stats')).getArchiveCalls > getsBefore4K, 'R7: confirm GET held in flight');
+    const u1ScopeKey = window.__harness.getScopeKey();
+    const persistedMidConfirm = window.__harness.readPersisted(u1ScopeKey);
+    assert(
+      persistedMidConfirm.some((g) => g.id === 'c-proj-arch' && g.phase === 'confirming' && g.keepHidden === true),
+      'R7: confirming guard durably written to Chromium localStorage BEFORE confirm GET completes',
+    );
+    // Dispose u1 instance mid-confirm-GET by switching to u2!
+    const r7U2Frame0 = window.__harness.switchSessionSync({
+      user_id: 'u2',
+      access_token: 'tok-u2',
+      server_base_url: ORIGIN,
+    });
+    assert(r7U2Frame0.persistedUnconfirmed.length === 0, 'R7: u2 frame-0 isolated after mid-confirm dispose');
+    await ctrl('release-archive-get', {});
+    await midConfirmP;
+
+    // Re-enter u1 with foreign empty epoch-9/0 -> frame 0 restores c-proj-arch hidden & unconfirmed!
+    await ctrl('config', {
+      delayArchivesMs: 100,
+      overrideArchiveGetPayload: { conversation_ids: [], epoch: 'epoch-9', seq: 0 },
+      nextSseInitialFrame: { type: 'conversation_archives', conversation_ids: [], epoch: 'epoch-9', seq: 0 },
+    });
+    const r7U1ReFrame0 = window.__harness.switchSessionSync({
+      user_id: 'u1',
+      access_token: 'tok-u1',
+      server_base_url: ORIGIN,
+    });
+    assert(
+      r7U1ReFrame0.persistedUnconfirmed.some((g) => g.id === 'c-proj-arch' && g.keepHidden === true),
+      'R7: u1 frame-0 restored mid-confirm-GET guard after dispose',
+    );
+    assert(
+      window.__harness.getState().archiveIds.includes('c-proj-arch') &&
+      window.__harness.getState().unconfirmedIds.includes('c-proj-arch'),
+      'R7: u1 keeps c-proj-arch hidden & unconfirmed BEFORE slow GET resolves',
+    );
+    await ctrl('config', { delayArchivesMs: 0, overrideArchiveGetPayload: null, nextSseInitialFrame: null });
+    await ctrl('set-u1-archives', { epoch: 'epoch-8', seq: 2, archivedIds: ['c-recent-arch', 'c-recent-active'] });
+    await window.__harness.refreshArchives();
+    await waitUntil(() => !window.__harness.getState().unconfirmedIds.includes('c-proj-arch'), 'R7: authoritative epoch-8/2 unlocked guard');
+    await window.__harness.setArchived('c-proj-arch', true);
+
+    // (ii) Two concurrent instances on real Chromium window.localStorage writing conv-r7-a & conv-r7-b + cross-instance delete tombstone + quota block!
+    const r7Scope = ORIGIN + '|u-r7-multi';
+    const r7A = window.__harness.createExtraSync({
+      accountScopeKey: r7Scope,
+      confirmRetryDelaysMs: [10],
+      request: async (change) => {
+        if (!change) return { conversation_ids: ['conv-r7-a', 'conv-r7-b'], epoch: 'er7-1', seq: 5 };
+        return { conversation_ids: ['conv-r7-b'], epoch: 'er7-2', seq: 2 };
+      },
+      onChange: () => {},
+      onError: () => {},
+    });
+    const r7B = window.__harness.createExtraSync({
+      accountScopeKey: r7Scope,
+      confirmRetryDelaysMs: [10],
+      request: async (change) => {
+        if (!change) return { conversation_ids: ['conv-r7-a', 'conv-r7-b'], epoch: 'er7-1', seq: 5 };
+        return { conversation_ids: ['conv-r7-a'], epoch: 'er7-3', seq: 2 };
+      },
+      onChange: () => {},
+      onError: () => {},
+    });
+    await Promise.all([r7A.start(), r7B.start()]);
+    await Promise.all([
+      r7A.setArchived('conv-r7-a', false).catch(() => {}),
+      r7B.setArchived('conv-r7-b', false).catch(() => {}),
+    ]);
+    const bothIds = window.__harness.readPersisted(r7Scope).map((g) => g.id).sort();
+    assert(bothIds.length === 2 && bothIds[0] === 'conv-r7-a' && bothIds[1] === 'conv-r7-b', 'R7: real Chromium localStorage per-item keys preserve concurrent A & B');
+    r7B.clearConversation('conv-r7-a');
+    assert(window.__harness.readTombstoneGen(r7Scope, 'conv-r7-a') === 1, 'R7: delete tombstone persisted in Chromium localStorage');
+    assert(window.__harness.readPersisted(r7Scope).map((g) => g.id).join(',') === 'conv-r7-b', 'R7: deleting A leaves B intact');
+    r7A.dispose();
+    r7B.dispose();
+
+    // QuotaExceededError blocks unarchive BEFORE remote PUT!
+    let quotaPutCalls = 0;
+    const r7Quota = window.__harness.createExtraSync({
+      accountScopeKey: ORIGIN + '|u-r7-quota',
+      storage: { length: 0, key: () => null, getItem: () => null, setItem() { throw new Error('QuotaExceededError'); }, removeItem() {} },
+      storageEvents: null,
+      request: async (change) => {
+        if (!change) return { conversation_ids: ['conv-q'], epoch: 'eq-1', seq: 1 };
+        quotaPutCalls += 1;
+        return { conversation_ids: [], epoch: 'eq-1', seq: 2 };
+      },
+      onChange: () => {},
+      onError: () => {},
+    });
+    await r7Quota.start();
+    let qErr = null;
+    await r7Quota.setArchived('conv-q', false).catch((e) => { qErr = e; });
+    assert(qErr && qErr.persistenceFailed === true && quotaPutCalls === 0, 'R7: storage failure blocks remote PUT explicitly');
+    r7Quota.dispose();
 
     // 5. Delete conversation reconciles archiveIds via GET refresh without SSE AND invalidates pre-delete in-flight GET /conversations!
     await ctrl('config', { suppressDeleteSse: true, holdNextConvsGet: true });
