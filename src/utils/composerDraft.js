@@ -75,22 +75,30 @@ function sanitizeDocument(document, refsByKey) {
         const cmd = cleanString(node.command, 32).trim();
         const agentType = cleanString(node.agent_type, 32).trim();
         const deviceId = cleanString(node.device_id, 256).trim();
-        const mode = node.mode === 'continue' ? 'continue' : 'start';
-        if (cmd && agentType && deviceId) {
+        const sessionId = cleanString(node.session_id, 256).trim();
+        const mode = !deviceId
+          ? 'auto_resume'
+          : node.mode === 'start'
+            ? 'start'
+            : node.mode === 'continue' && sessionId
+              ? 'continue'
+              : 'pending_session';
+        const hasSession = mode === 'start' || mode === 'continue';
+        if (cmd && agentType) {
           children.push({
             type: 'direct-subagent-pill',
             command: cmd,
             agent_type: agentType,
             device_id: deviceId,
-            device_name: cleanString(node.device_name || deviceId, 256),
-            device_display_label: cleanString(node.device_display_label || node.device_name || deviceId, 256),
-            device_shared: Boolean(node.device_shared),
-            device_token: cleanString(node.device_token || deviceId, 256),
+            device_name: deviceId ? cleanString(node.device_name || deviceId, 256) : '',
+            device_display_label: deviceId ? cleanString(node.device_display_label || node.device_name || deviceId, 256) : '',
+            device_shared: deviceId ? Boolean(node.device_shared) : false,
+            device_token: deviceId ? cleanString(node.device_token || deviceId, 256) : '',
             mode,
-            session_id: mode === 'continue' ? cleanString(node.session_id, 256) : '',
+            session_id: mode === 'continue' ? sessionId : '',
             session_title: mode === 'continue' && node.session_title ? cleanString(node.session_title, 256) : null,
-            session_label: cleanString(node.session_label || (mode === 'start' ? '@new' : ''), 256),
-            cwd: cleanString(node.cwd, 4096),
+            session_label: hasSession ? cleanString(node.session_label || (mode === 'start' ? '@new' : ''), 256) : '',
+            cwd: hasSession ? cleanString(node.cwd, 4096) : '',
             background: Boolean(node.background),
             children: [{ text: '' }],
           });

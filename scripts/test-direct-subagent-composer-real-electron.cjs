@@ -202,6 +202,8 @@ function Harness() {
         hasSelection: directSubagentRef.current.hasSelection,
         hasBuilderSelection: directSubagentRef.current.hasBuilderSelection,
         hasPillSelection: directSubagentRef.current.hasPillSelection,
+        hasCompletePill: directSubagentRef.current.hasCompletePill,
+        pillStage: directSubagentRef.current.pillStage,
         background: directSubagentRef.current.background,
         errorMessage: directSubagentRef.current.errorMessage,
       }),
@@ -339,7 +341,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
             device_name: "MacBook",
             online: true,
             shared: false,
-            capabilities: ["executor.codex.agent"],
+            capabilities: ["executor.codex.agent", "executor.agy.agent"],
             workspace_root: "/Users/me/RepoB",
           },
           {
@@ -347,7 +349,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
             device_name: "WorkStation",
             online: true,
             shared: false,
-            capabilities: ["executor.codex.agent", "executor.claude.agent"],
+            capabilities: ["executor.codex.agent", "executor.claude.agent", "executor.cursor.agent", "executor.agy.agent"],
             workspace_root: "/Users/me/Work",
           },
         ],
@@ -573,7 +575,67 @@ createRoot(document.getElementById('root')).render(<Harness />);
       "Inline mode MUST persist across Electron reload",
     );
 
-    // ── 4. Inline mode: `/codex ` bare space & normal prompt do NOT open device menu; explicit `@` DOES -> Tab duplicate device -> Tab `@new` -> Slate capsule! ──
+    // ── 4. Progressive Inline Capsule: `/agy` + Space immediately forms Level 1 capsule -> normal prompt with `@alice` stays closed -> explicit `@` grows the SAME capsule -> 3-step Backspace -> char-by-char & `--background`! ──
+    // 4a) Typing `/agy` (no space yet) stays plain text in Stage 1; pressing Space IMMEDIATELY turns it into Level 1 `[/agy]` capsule!
+    await typeText(win, "/agy");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        window.__HARNESS__.getText() === '/agy' &&
+        !document.querySelector('[data-direct-subagent-pill="true"]') &&
+        document.querySelector('.slash-skill-menu__item')?.dataset?.slashCommand === '/agy'
+      `),
+      "/agy before Space stays plain text with unified slash menu open",
+    );
+    await typeText(win, " ");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        (() => {
+          const pillEl = document.querySelector('[data-direct-subagent-pill="true"]');
+          return pillEl &&
+            pillEl.dataset.directCommand === '/agy' &&
+            pillEl.dataset.directStage === 'command' &&
+            pillEl.dataset.directComplete === 'false' &&
+            !document.querySelector('.direct-subagent-pills') &&
+            !document.querySelector('.direct-subagent-menu') &&
+            window.__HARNESS__.getDirectState().stage === 'command_ready';
+        })()
+      `),
+      "/agy + Space IMMEDIATELY forms Level 1 inline capsule without builder bar or device menu",
+    );
+
+    // Continuing to type normal prompt containing `@alice` MUST NOT open device menu!
+    await typeText(win, "ask @alice to review --background");
+    await sleep(80);
+    assert.equal(
+      await win.webContents.executeJavaScript(`
+        !document.querySelector('.direct-subagent-menu') &&
+        window.__HARNESS__.getDirectState().stage === 'auto_resume_text' &&
+        window.__HARNESS__.getPrompt() === 'ask @alice to review --background' &&
+        window.__HARNESS__.getPill()?.background === false
+      `),
+      true,
+      "Normal prompt with embedded @alice and --background MUST keep device menu CLOSED and preserve prompt verbatim",
+    );
+
+    // Verify all 4 commands (`/codex`, `/cc`, `/cursor`, `/agy`) collapse immediately on Space!
+    for (const cmd of ["/cc", "/cursor", "/codex"]) {
+      await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
+      await sleep(30);
+      await typeText(win, `${cmd} `);
+      await waitFor(
+        () => win.webContents.executeJavaScript(`
+          (() => {
+            const p = document.querySelector('[data-direct-subagent-pill="true"]');
+            return p && p.dataset.directCommand === ${JSON.stringify(cmd)} && p.dataset.directStage === 'command' && !document.querySelector('.direct-subagent-menu');
+          })()
+        `),
+        `${cmd} + Space immediately forms Level 1 inline capsule`,
+      );
+    }
+
+    // Picking `/codex` from unified `/` menu via Tab ALSO immediately forms Level 1 capsule without popping up device menu!
+    await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
+    await sleep(30);
     await typeText(win, "/co");
     await waitFor(
       () => win.webContents.executeJavaScript(`document.querySelector('.slash-skill-menu__item')?.dataset?.slashCommand === '/codex'`),
@@ -582,47 +644,64 @@ createRoot(document.getElementById('root')).render(<Harness />);
     await pressKey(win, "Tab");
     await waitFor(
       () => win.webContents.executeJavaScript(`
-        window.__HARNESS__.getText() === '/codex ' &&
-        !document.querySelector('.direct-subagent-pills') &&
-        !document.querySelector('.direct-subagent-menu') &&
-        window.__HARNESS__.getDirectState().stage === 'command_ready'
+        (() => {
+          const p = document.querySelector('[data-direct-subagent-pill="true"]');
+          return p &&
+            p.dataset.directCommand === '/codex' &&
+            p.dataset.directStage === 'command' &&
+            !document.querySelector('.direct-subagent-pills') &&
+            !document.querySelector('.direct-subagent-menu') &&
+            window.__HARNESS__.getDirectState().stage === 'command_ready';
+        })()
       `),
-      "Inline `/codex ` bare space does NOT pop up device menu or builder strip",
+      "Tab selecting /codex in inline mode immediately forms Level 1 capsule without device menu",
     );
-    // Typing normal prompt text `/codex check tests` keeps device menu CLOSED!
-    await typeText(win, "check tests");
-    await sleep(60);
-    assert.equal(
-      await win.webContents.executeJavaScript(`!document.querySelector('.direct-subagent-menu') && window.__HARNESS__.getDirectState().stage === 'auto_resume_text'`),
-      true,
-      "Inline `/codex check tests` normal prompt MUST NOT open device menu",
-    );
-    // Clear and actively type `/codex @` -> NOW device menu opens!
-    await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
-    await sleep(40);
-    await typeText(win, "/codex @");
+
+    // 4b) Immediately typing `@` after Level 1 `[/codex]` opens device menu and GROWS the SAME capsule (Level 1 -> Level 2 -> Level 3)!
+    await typeText(win, "@");
     await waitFor(
       () => win.webContents.executeJavaScript(`
-        window.__HARNESS__.getText() === '/codex @' &&
+        document.querySelectorAll('[data-direct-subagent-pill="true"]').length === 1 &&
+        document.querySelector('[data-direct-subagent-pill="true"]').dataset.directStage === 'command' &&
         !document.querySelector('.direct-subagent-pills') &&
         document.querySelectorAll('.direct-subagent-menu__item').length >= 3
       `),
-      "Explicit `/codex @` opens Stage 2 device list in inline mode",
+      "Typing `@` right after Level 1 capsule opens Stage 2 device list",
     );
-    // Select duplicate MacBook -> MUST insert stable `@dev_own_aaa111 ` inline!
+    // Select duplicate MacBook -> grows the SAME capsule to Level 2 (`dev_own_aaa111`) & opens Stage 3 session menu!
     await pressKey(win, "Tab");
     await waitFor(
       () => win.webContents.executeJavaScript(`
-        window.__HARNESS__.getText() === '/codex @dev_own_aaa111 ' &&
-        window.__HARNESS__.getDirectState().stage === 'session'
+        (() => {
+          const pills = document.querySelectorAll('[data-direct-subagent-pill="true"]');
+          const p = pills[0];
+          return pills.length === 1 &&
+            p.dataset.directCommand === '/codex' &&
+            p.dataset.directDeviceId === 'dev_own_aaa111' &&
+            p.dataset.directStage === 'session' &&
+            p.dataset.directComplete === 'false' &&
+            window.__HARNESS__.getDirectState().stage === 'session' &&
+            window.__HARNESS__.getDirectState().menuOpen === true;
+        })()
       `),
-      "Duplicate device inserted stable device_id inline & Stage 3 session menu open",
+      "Tab grows SAME capsule to Level 2 (device) & opens Stage 3 session menu",
     );
-    // Select @new -> collapses into inline Slate capsule `[data-direct-subagent-pill="true"]`!
+    // Select @new -> grows the SAME capsule to Level 3 (complete) & closes menu!
     await pressKey(win, "Tab");
     await waitFor(
-      () => win.webContents.executeJavaScript(`Boolean(document.querySelector('[data-direct-subagent-pill="true"]'))`),
-      "Inline Slate capsule formed",
+      () => win.webContents.executeJavaScript(`
+        (() => {
+          const pills = document.querySelectorAll('[data-direct-subagent-pill="true"]');
+          const p = pills[0];
+          return pills.length === 1 &&
+            p.dataset.directCommand === '/codex' &&
+            p.dataset.directDeviceId === 'dev_own_aaa111' &&
+            p.dataset.directStage === 'ready' &&
+            p.dataset.directComplete === 'true' &&
+            !document.querySelector('.direct-subagent-menu');
+        })()
+      `),
+      "Tab grows SAME capsule to Level 3 (complete)",
     );
     assert.equal(
       await win.webContents.executeJavaScript(`Boolean(document.querySelector('.direct-subagent-pills'))`),
@@ -630,61 +709,118 @@ createRoot(document.getElementById('root')).render(<Harness />);
       "Inline mode must NEVER render above-composer builder strip",
     );
 
-    // Backspace right after capsule on empty prompt unwraps back to Stage 3 editable text!
+    // 4c) Progressive 3-step Backspace right after capsule: Level 3 -> Level 2 -> Level 1 -> editable `/codex`!
+    await pressKey(win, "Backspace");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directStage === 'session' &&
+        window.__HARNESS__.getDirectState().stage === 'session' &&
+        window.__HARNESS__.getDirectState().menuOpen === true
+      `),
+      "Backspace #1 shrinks Level 3 capsule back to Level 2 (session picker re-opens)",
+    );
+    await pressKey(win, "Backspace");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directStage === 'command' &&
+        window.__HARNESS__.getDirectState().stage === 'command_ready' &&
+        !document.querySelector('.direct-subagent-menu')
+      `),
+      "Backspace #2 shrinks Level 2 capsule back to Level 1",
+    );
     await pressKey(win, "Backspace");
     await waitFor(
       () => win.webContents.executeJavaScript(`
         !document.querySelector('[data-direct-subagent-pill="true"]') &&
-        window.__HARNESS__.getText() === '/codex @dev_own_aaa111 ' &&
-        window.__HARNESS__.getDirectState().stage === 'session'
+        window.__HARNESS__.getText() === '/codex'
       `),
-      "Backspace unwraps empty capsule back to Stage 3 text",
+      "Backspace #3 unwraps Level 1 capsule back to editable /codex text",
     );
-    // Re-collapse into capsule via Tab on @new, type verbatim prompt with `--background` in body
-    await pressKey(win, "Tab");
+
+    // 4d) Char-by-char progressive growth without Tab: `/agy ` -> `@WorkStation ` -> `@new ` -> verbatim prompt!
+    await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
+    await sleep(30);
+    await typeText(win, "/agy ");
     await waitFor(
-      () => win.webContents.executeJavaScript(`Boolean(document.querySelector('[data-direct-subagent-pill="true"]'))`),
-      "Re-collapsed into capsule",
+      () => win.webContents.executeJavaScript(`document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directStage === 'command'`),
+      "Char-by-char Level 1 /agy pill formed",
     );
-    await typeText(win, "  keep --background in body");
+    await typeText(win, "@WorkStation ");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        (() => {
+          const p = document.querySelector('[data-direct-subagent-pill="true"]');
+          return p && p.dataset.directStage === 'session' && p.dataset.directDeviceId === 'dev_workstation_1';
+        })()
+      `),
+      "Char-by-char @WorkStation + Space grew SAME pill to Level 2",
+    );
+    await typeText(win, "@new ");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        (() => {
+          const p = document.querySelector('[data-direct-subagent-pill="true"]');
+          return p && p.dataset.directStage === 'ready' && p.dataset.directComplete === 'true';
+        })()
+      `),
+      "Char-by-char @new + Space grew SAME pill to Level 3",
+    );
+    await typeText(win, "  keep --background @bob in body");
     await pressKey(win, "Return");
-    await waitFor(() => serverRequests.length === 2, "Inline foreground capsule submission received");
-    assert.equal(serverRequests[1].direct_subagent.device_id, "dev_own_aaa111");
+    await waitFor(() => serverRequests.length === 2, "Inline foreground progressive capsule submission received");
+    assert.equal(serverRequests[1].direct_subagent.command, "/agy");
+    assert.equal(serverRequests[1].direct_subagent.device_id, "dev_workstation_1");
     assert.equal(serverRequests[1].direct_subagent.mode, "start");
     assert.equal(serverRequests[1].direct_subagent.background, false);
-    assert.equal(serverRequests[1].direct_subagent.prompt, "  keep --background in body");
+    assert.equal(serverRequests[1].direct_subagent.prompt, "  keep --background @bob in body");
 
-    // Inline `--background` flag completion: `/codex --b` + Tab -> `@WorkStation` + Tab -> `@new` + Tab -> Enter sends background=true!
+    // 4e) Inline `--background` flag growth on the SAME capsule!
     await typeText(win, "/codex --b");
     await waitFor(
       () => win.webContents.executeJavaScript(`
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directStage === 'command' &&
         document.querySelector('.direct-subagent-menu__item')?.textContent?.includes('--background')
       `),
-      "--background flag completion offered on --b",
+      "--background flag completion offered on --b after Level 1 capsule",
     );
     await pressKey(win, "Tab");
     await waitFor(
       () => win.webContents.executeJavaScript(`
-        window.__HARNESS__.getText() === '/codex --background ' &&
-        !document.querySelector('.direct-subagent-menu') &&
-        window.__HARNESS__.getDirectState().stage === 'command_ready'
+        (() => {
+          const p = document.querySelector('[data-direct-subagent-pill="true"]');
+          return p &&
+            p.dataset.directStage === 'command' &&
+            p.dataset.directBackground === 'true' &&
+            !document.querySelector('.direct-subagent-menu') &&
+            window.__HARNESS__.getDirectState().stage === 'command_ready';
+        })()
       `),
-      "--background inserted inline without popping up device menu",
+      "--background absorbed into SAME capsule without popping up device menu",
     );
     await typeText(win, "@Work");
     await waitFor(
       () => win.webContents.executeJavaScript(`Boolean(document.querySelector('.direct-subagent-menu'))`),
-      "Explicit @Work after --background opens device menu",
+      "Explicit @Work after --background capsule opens device menu",
     );
     await pressKey(win, "Tab");
     await waitFor(
-      () => win.webContents.executeJavaScript(`window.__HARNESS__.getText() === '/codex --background @WorkStation '`),
-      "Unique device WorkStation inserted inline",
+      () => win.webContents.executeJavaScript(`
+        (() => {
+          const p = document.querySelector('[data-direct-subagent-pill="true"]');
+          return p && p.dataset.directStage === 'session' && p.dataset.directDeviceId === 'dev_workstation_1' && p.dataset.directBackground === 'true';
+        })()
+      `),
+      "WorkStation grew SAME background capsule to Level 2",
     );
     await pressKey(win, "Tab");
     await waitFor(
-      () => win.webContents.executeJavaScript(`document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directBackground === 'true'`),
-      "Background capsule formed",
+      () => win.webContents.executeJavaScript(`
+        (() => {
+          const p = document.querySelector('[data-direct-subagent-pill="true"]');
+          return p && p.dataset.directStage === 'ready' && p.dataset.directBackground === 'true';
+        })()
+      `),
+      "Background capsule grew to Level 3",
     );
     await typeText(win, "async job");
     await pressKey(win, "Return");
@@ -694,8 +830,8 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(serverRequests[2].direct_subagent.execution_mode, "background");
     assert.equal(serverRequests[2].direct_subagent.prompt, "async job");
 
-    // ── 5. Previous-turn auto-resume & failure recovery (`/codex <prompt>`) ──
-    // 5a) Previous turn was Claude (wrong agent!) -> MUST NOT send, recover `/codex @ fix test` with caret after `@`, open device picker!
+    // ── 5. Previous-turn auto-resume & failure recovery with progressive inline capsule! ──
+    // 5a) Previous turn was Claude (wrong agent!) -> MUST NOT send, recover Level 1 `[/codex]` + `@ fix test` with caret after `@`, open device picker!
     await win.webContents.executeJavaScript(`
       window.__HARNESS__.setMessages([
         { role: 'user', content: 'start claude' },
@@ -713,66 +849,81 @@ createRoot(document.getElementById('root')).render(<Harness />);
     `);
     await sleep(40);
     await typeText(win, "/codex fix test");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directStage === 'command' &&
+        window.__HARNESS__.getPrompt() === 'fix test' &&
+        !document.querySelector('.direct-subagent-menu')
+      `),
+      "Level 1 capsule + normal prompt ready for auto-resume",
+    );
     await pressKey(win, "Return");
     const recoveredWrongAgent = await waitFor(
       () => win.webContents.executeJavaScript(`
         (() => {
-          const text = window.__HARNESS__.getText();
+          const pill = document.querySelector('[data-direct-subagent-pill="true"]');
+          const prompt = window.__HARNESS__.getPrompt();
           const st = window.__HARNESS__.getDirectState();
-          return text === '/codex @ fix test' && st.stage === 'device' && st.menuOpen ? { text, st, caret: window.__HARNESS__.getCaretOffset() } : null;
+          return pill && pill.dataset.directStage === 'command' && prompt === '@ fix test' && st.stage === 'device' && st.menuOpen
+            ? { prompt, st, caret: window.__HARNESS__.getCaretOffset() }
+            : null;
         })()
       `),
-      "Recovered /codex @ fix test with device menu open",
+      "Recovered Level 1 capsule + '@ fix test' with device menu open",
     );
     assert.equal(serverRequests.length, 3, "Wrong-agent previous turn MUST NOT send any request!");
-    assert.equal(recoveredWrongAgent.caret, 8, "Caret MUST be placed right after `@`!");
+    assert.equal(recoveredWrongAgent.caret, 1, "Caret MUST be placed right after `@` (offset 1 after pill)!");
     assert.match(recoveredWrongAgent.st.errorMessage, /claude/);
 
-    // Complete device + @new right from recovered state -> prompt `fix test` stays intact and sends!
-    await pressKey(win, "Tab"); // selects dev_own_aaa111 -> `/codex @dev_own_aaa111 @ fix test`
-    await waitFor(
-      () => win.webContents.executeJavaScript(`window.__HARNESS__.getDirectState().stage === 'session'`),
-      "In-place recovery advanced to Stage 3 session menu",
-    );
-    await pressKey(win, "Tab"); // selects @new -> capsule + `fix test`
+    // Complete device + @new right from recovered state -> grows SAME capsule keeping `fix test` verbatim!
+    await pressKey(win, "Tab"); // selects dev_own_aaa111 -> Level 2 pill + `@ fix test`
     await waitFor(
       () => win.webContents.executeJavaScript(`
-        Boolean(document.querySelector('[data-direct-subagent-pill="true"]')) &&
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directStage === 'session' &&
+        window.__HARNESS__.getDirectState().stage === 'session'
+      `),
+      "In-place recovery grew SAME capsule to Level 2 with session menu open",
+    );
+    await pressKey(win, "Tab"); // selects @new -> Level 3 capsule + `fix test`
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directStage === 'ready' &&
         window.__HARNESS__.getPrompt() === 'fix test'
       `),
-      "In-place recovery collapsed to capsule keeping original prompt intact",
+      "In-place recovery grew SAME capsule to Level 3 keeping original prompt intact",
     );
     await pressKey(win, "Return");
     await waitFor(() => serverRequests.length === 4, "Recovered prompt sent cleanly");
     assert.equal(serverRequests[3].direct_subagent.prompt, "fix test");
 
     // 5b) `--` escape recovery: `/codex -- --background keep_me` on Claude previous turn ->
-    //     recovers `/codex @ -- --background keep_me` -> selecting device + `@new` sends literal `--background keep_me` as FOREGROUND!
+    //     recovers Level 1 `[/codex]` + `@ -- --background keep_me` -> Tab -> Tab sends literal `--background keep_me` as FOREGROUND!
     await typeText(win, "/codex -- --background keep_me");
     await pressKey(win, "Return");
     await waitFor(
       () => win.webContents.executeJavaScript(`
-        window.__HARNESS__.getText() === '/codex @ -- --background keep_me' &&
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directStage === 'command' &&
+        window.__HARNESS__.getPrompt() === '@ -- --background keep_me' &&
         window.__HARNESS__.getDirectState().stage === 'device'
       `),
-      "Recovered escaped --background prompt with `-- ` preserved",
+      "Recovered escaped --background prompt with `-- ` preserved after Level 1 capsule",
     );
     await pressKey(win, "Tab");
     await waitFor(() => win.webContents.executeJavaScript(`window.__HARNESS__.getDirectState().stage === 'session'`), "Stage 3 after escaped recovery");
     await pressKey(win, "Tab");
     await waitFor(
       () => win.webContents.executeJavaScript(`
-        Boolean(document.querySelector('[data-direct-subagent-pill="true"]')) &&
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directStage === 'ready' &&
         window.__HARNESS__.getPrompt() === '--background keep_me'
       `),
-      "Escaped recovery collapsed stripping synthetic `-- ` and keeping literal `--background keep_me`",
+      "Escaped recovery grew capsule stripping synthetic `-- ` and keeping literal `--background keep_me`",
     );
     await pressKey(win, "Return");
     await waitFor(() => serverRequests.length === 5, "Escaped recovery foreground submission received");
     assert.equal(serverRequests[4].direct_subagent.background, false);
     assert.equal(serverRequests[4].direct_subagent.prompt, "--background keep_me");
 
-    // 5c) Previous turn WAS Codex (online!) -> `/codex continue work` auto-resumes with authoritative `mode: "auto_resume"`!
+    // 5c) Previous turn WAS Codex (online!) -> `/codex continue work` (Level 1 capsule) auto-resumes with authoritative `mode: "auto_resume"`!
     await win.webContents.executeJavaScript(`
       window.__HARNESS__.setMessages([
         { role: 'user', content: 'start codex' },
@@ -799,25 +950,26 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(serverRequests[5].direct_subagent.background, false);
     assert.equal(serverRequests[5].direct_subagent.prompt, "continue work");
 
-    // 5d) Empty live device list `[]` (revoked last device!) -> MUST catch before hitting server & recover `/codex @ after revoke`!
+    // 5d) Empty live device list `[]` (revoked last device!) -> MUST catch before hitting server & recover `[/codex] @ after revoke`!
     emptyDevices = true;
     await typeText(win, "/codex after revoke");
     await pressKey(win, "Return");
     const recoveredEmpty = await waitFor(
       () => win.webContents.executeJavaScript(`
         (() => {
-          const text = window.__HARNESS__.getText();
+          const pill = document.querySelector('[data-direct-subagent-pill="true"]');
+          const prompt = window.__HARNESS__.getPrompt();
           const st = window.__HARNESS__.getDirectState();
-          return text === '/codex @ after revoke' && st.stage === 'device' ? { text, st } : null;
+          return pill && pill.dataset.directStage === 'command' && prompt === '@ after revoke' && st.stage === 'device' ? { prompt, st } : null;
         })()
       `),
-      "Empty live device list [] recovered into Composer without sending",
+      "Empty live device list [] recovered into Composer with Level 1 capsule without sending",
     );
     assert.equal(serverRequests.length, 6, "Empty live device list MUST NOT send request!");
     assert.match(recoveredEmpty.st.errorMessage, /无权访问/);
     emptyDevices = false;
 
-    // 5e) Previous turn's Codex device goes OFFLINE -> `/codex offline check` MUST NOT send, recovers `/codex @ offline check`!
+    // 5e) Previous turn's Codex device goes OFFLINE -> `/codex offline check` MUST NOT send, recovers `[/codex] @ offline check`!
     await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
     await sleep(40);
     deviceOnline = false;
@@ -826,15 +978,68 @@ createRoot(document.getElementById('root')).render(<Harness />);
     const recoveredOffline = await waitFor(
       () => win.webContents.executeJavaScript(`
         (() => {
-          const text = window.__HARNESS__.getText();
+          const pill = document.querySelector('[data-direct-subagent-pill="true"]');
+          const prompt = window.__HARNESS__.getPrompt();
           const st = window.__HARNESS__.getDirectState();
-          return text === '/codex @ offline check' && st.stage === 'device' ? { text, st } : null;
+          return pill && pill.dataset.directStage === 'command' && prompt === '@ offline check' && st.stage === 'device' ? { prompt, st } : null;
         })()
       `),
-      "Offline previous-turn device recovered into Composer",
+      "Offline previous-turn device recovered into Composer with Level 1 capsule",
     );
     assert.equal(serverRequests.length, 6, "Offline previous-turn device MUST NOT send request!");
     assert.match(recoveredOffline.st.errorMessage, /离线|不可用/);
+
+    // 5f) Mode switch `inline` (Level 1 capsule + prompt) -> `builder` -> `inline` preserves selection & prompt verbatim!
+    await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
+    await sleep(40);
+    deviceOnline = true;
+    await typeText(win, "/agy keep this prompt");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directCommand === '/agy' &&
+        window.__HARNESS__.getPrompt() === 'keep this prompt'
+      `),
+      "Level 1 /agy capsule + prompt ready before mode toggle",
+    );
+    await win.webContents.executeJavaScript(`document.querySelector('input[name="direct-mode-test"][value="builder"]').click();`);
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        window.__HARNESS__.getMode() === 'builder' &&
+        Boolean(document.querySelector('.direct-subagent-pills')) &&
+        !document.querySelector('[data-direct-subagent-pill="true"]') &&
+        window.__HARNESS__.getText() === 'keep this prompt'
+      `),
+      "Switching inline Level 1 -> builder hydrates builder strip and preserves prompt",
+    );
+    await win.webContents.executeJavaScript(`document.querySelector('input[name="direct-mode-test"][value="inline"]').click();`);
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        window.__HARNESS__.getMode() === 'inline' &&
+        !document.querySelector('.direct-subagent-pills') &&
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directCommand === '/agy' &&
+        window.__HARNESS__.getPrompt() === 'keep this prompt'
+      `),
+      "Switching builder -> inline restores Level 1 capsule and preserves prompt",
+    );
+
+    // 5g) Attachments guard with Level 1 capsule: MUST block send without losing capsule, prompt, or pending attachment!
+    await win.webContents.executeJavaScript(`
+      window.__HARNESS__.setAttachments([{ id: 'att-keep', status: 'ready', cosUrl: 'https://x/img.png' }]);
+      window.__HARNESS__.focusComposer();
+    `);
+    await sleep(30);
+    await pressKey(win, "Return");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        window.__HARNESS__.getDirectState().errorMessage.includes('附件') &&
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directCommand === '/agy' &&
+        window.__HARNESS__.getPrompt() === 'keep this prompt' &&
+        window.__HARNESS__.getAttachmentsCount() === 1
+      `),
+      "Attachment guard blocks Level 1 capsule send without losing capsule, prompt, or attachment",
+    );
+    assert.equal(serverRequests.length, 6, "Attachment-blocked direct command MUST NOT hit server");
+    await win.webContents.executeJavaScript(`window.__HARNESS__.setAttachments([]);`);
 
     // ── 6. Skill completion (`/wr` + Tab) still produces `skill-pill` cleanly, and IME composing never hijacks keys ──
     await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
@@ -850,10 +1055,9 @@ createRoot(document.getElementById('root')).render(<Harness />);
       "Skill pill writing-coach inserted cleanly",
     );
 
-    // IME composing guard: dispatching keydown with isComposing=true on `/codex @` MUST NOT select or close menu
+    // IME composing guard: dispatching keydown with isComposing=true on `[/codex] @` MUST NOT select or close menu
     await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
     await sleep(40);
-    deviceOnline = true;
     await typeText(win, "/codex @");
     await waitFor(() => win.webContents.executeJavaScript(`window.__HARNESS__.getDirectState().menuOpen === true`), "Menu open before IME test");
     await win.webContents.executeJavaScript(`
@@ -865,7 +1069,11 @@ createRoot(document.getElementById('root')).render(<Harness />);
     `);
     await sleep(50);
     assert.equal(
-      await win.webContents.executeJavaScript(`window.__HARNESS__.getText() === '/codex @' && window.__HARNESS__.getDirectState().menuOpen === true`),
+      await win.webContents.executeJavaScript(`
+        document.querySelector('[data-direct-subagent-pill="true"]')?.dataset?.directStage === 'command' &&
+        window.__HARNESS__.getPrompt() === '@' &&
+        window.__HARNESS__.getDirectState().menuOpen === true
+      `),
       true,
       "IME composing Enter/Tab MUST be ignored",
     );
