@@ -13,7 +13,7 @@ import {
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Trash2, Volume2, Mail } from "lucide-react";
+import { Archive, ArchiveRestore, Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Trash2, Volume2, Mail } from "lucide-react";
 import { shouldShowTabUnread } from "../lib/manualUnreadHold.mjs";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { activeComposerFocusRegistry, hasBlockingComposerFocusOverlay } from "../lib/focusActiveComposer.mjs";
@@ -49,7 +49,12 @@ import {
   TAB_DRAG_MIMES,
   computeTabReorderSlot,
   tabDragSession,
+  useRealtimeCall,
+  RealtimeCallButton,
+  RealtimeCallPanel,
+  RealtimeCallFloatingBar,
 } from "../flops-chat-ui/index.js";
+import { createDesktopRealtimeKeyManager } from "../utils/desktopRealtimeKeys.js";
 import RenameConversationModal from "./RenameConversationModal.jsx";
 import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 import ProjectChatDock from "./ProjectChatDock.jsx";
@@ -63,6 +68,7 @@ import { isConversationNavModifier } from "../utils/navModifiers.js";
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
 const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
 const TAB_HOVER_DELAY_MS = 300;
+const EMPTY_ARCHIVED_IDS = new Set();
 
 export default function ChatTab({
   /** 非 chat tab 时隐藏而非卸载（保住已加载对话 panel 的 state，避免切回时全部重新加载） */
@@ -73,6 +79,13 @@ export default function ChatTab({
   setHistoryDropdownOpen,
   historyDropdownRef,
   historyList,
+  archivedIds = EMPTY_ARCHIVED_IDS,
+  unconfirmedArchiveIds = EMPTY_ARCHIVED_IDS,
+  archiveSupported = false,
+  onSetConversationArchived = null,
+  onRefreshArchives = null,
+  onCheckUnknownArchiveOp = null,
+  onDismissUnknownArchiveOp = null,
   conversationList,
   cowriterLayoutById,
   conversationId,
@@ -120,6 +133,7 @@ export default function ChatTab({
   onOpenAgentMemorySettings,
   onOpenDeviceSettings,
   onOpenExecutorSettings,
+  onOpenModelSettings = null,
   runtimeUp = true,
   localDeviceId = "",
   onRefreshRuntimeInfo,
@@ -166,6 +180,8 @@ export default function ChatTab({
   projectJumpEscConsumedRef,
   /** 双击 Esc（500ms 内快速开→关侧边栏）时清除项目/Docs 工作区，切回全局 Chat */
   onClearWorkspace,
+  /** 从非 Chat 主页签（如设置/CoBrowser）跳回 Chat 页签（供跨页签通话悬浮条返回原对话使用） */
+  onReturnToChatTab,
 }) {
   const selectedProjectId = selectedProject ? String(selectedProject.id) : null;
   /** 任一工作区（项目 / Docs）占据主区时，对话面板让位隐藏 */
@@ -1169,6 +1185,101 @@ export default function ChatTab({
   const activeConversation =
     conversationList.find((c) => c.id === conversationId) || null;
 
+  const desktopRealtimeKeysRef = useRef(null);
+  if (!desktopRealtimeKeysRef.current) {
+    desktopRealtimeKeysRef.current = createDesktopRealtimeKeyManager();
+  }
+  const [realtimeSyncNonceById, setRealtimeSyncNonceById] = useState({});
+  const desktopServerBaseUrl = String(session?.server_base_url || "").trim().replace(/\/+$/, "");
+  const desktopUserId = String(session?.user_id || session?.user?.id || "").trim();
+  const desktopAccessToken = String(session?.access_token || "").trim();
+  const desktopApiBase = desktopServerBaseUrl ? `${desktopServerBaseUrl}/api` : "/api";
+
+  // Synchronously clear K_agent / K_conv / agentProfile / transportPubkey caches on logout, userId, or server switch
+  useEffect(() => {
+    desktopRealtimeKeysRef.current?.syncScope({
+      authenticated: Boolean(session && desktopServerBaseUrl && desktopUserId),
+      serverBaseUrl: desktopServerBaseUrl,
+      userId: desktopUserId,
+    });
+  }, [session, desktopServerBaseUrl, desktopUserId]);
+
+  useEffect(() => {
+    return () => {
+      desktopRealtimeKeysRef.current?.resetAll();
+    };
+  }, []);
+
+  const getDesktopRealtimeFetchInit = useCallback((baseInit = {}) => {
+    const headers = {
+      "Content-Type": "application/json",
+      ...(baseInit.headers || {}),
+    };
+    if (desktopAccessToken) {
+      headers.Authorization = `Bearer ${desktopAccessToken}`;
+    }
+    return { ...baseInit, headers };
+  }, [desktopAccessToken]);
+
+  const resolveDesktopRealtimeKeys = useCallback(async ({
+    conversationId: targetCid,
+    encrypted: isEnc,
+    boundAgentId,
+  }) => {
+    return desktopRealtimeKeysRef.current.resolveKeys({
+      conversationId: targetCid,
+      encrypted: isEnc,
+      boundAgentId,
+      session,
+      conversationList,
+      coreApi,
+      apiBase: desktopApiBase,
+      serverBaseUrl: desktopServerBaseUrl,
+      getFetchInit: getDesktopRealtimeFetchInit,
+    });
+  }, [conversationList, coreApi, desktopApiBase, desktopServerBaseUrl, getDesktopRealtimeFetchInit, session]);
+
+  const acquireDesktopRealtimeMicGuard = useCallback((holderId) => {
+    globalVoiceAudio.acquireMicGuard(holderId);
+  }, []);
+
+  const releaseDesktopRealtimeMicGuard = useCallback((holderId) => {
+    globalVoiceAudio.releaseMicGuard(holderId);
+  }, []);
+
+  const handleDesktopRealtimeReload = useCallback((targetCid, { reason } = {}) => {
+    if (!targetCid) return;
+    // In-place canonical reload (preserves composer draft & scroll position; no remount!)
+    if (reason === "write_back" || reason === "call_ended" || reason === "remote_end") {
+      setRealtimeSyncNonceById((m) => ({ ...m, [targetCid]: (m[targetCid] || 0) + 1 }));
+    }
+  }, []);
+
+  const handleDesktopRealtimeNavigate = useCallback((targetCid) => {
+    if (!targetCid) return;
+    if (typeof onReturnToChatTab === "function") onReturnToChatTab();
+    if (typeof onClearWorkspace === "function") onClearWorkspace();
+    const conv = conversationList.find((c) => String(c.id) === String(targetCid));
+    openOrSelectConversation(targetCid, conv);
+  }, [conversationList, onClearWorkspace, onReturnToChatTab, openOrSelectConversation]);
+
+  const realtimeCall = useRealtimeCall({
+    authenticated: Boolean(session && desktopServerBaseUrl && desktopAccessToken),
+    userId: session?.user_id || session?.user?.id || "",
+    viewingConversationId: conversationId || null,
+    viewingConversation: activeConversation,
+    apiBase: desktopApiBase,
+    serverBaseUrl: desktopServerBaseUrl,
+    accessToken: desktopAccessToken,
+    getFetchInit: getDesktopRealtimeFetchInit,
+    resolveCallKeys: resolveDesktopRealtimeKeys,
+    acquireMicGuard: acquireDesktopRealtimeMicGuard,
+    releaseMicGuard: releaseDesktopRealtimeMicGuard,
+    onReloadConversation: handleDesktopRealtimeReload,
+    onNavigateToConversation: handleDesktopRealtimeNavigate,
+  });
+  useBrowserOcclusionClaim(Boolean(realtimeCall.isCallLive && (hidden || workspaceActive)));
+
   const handleContinueConversation = useCallback(async () => {
     if (!activeConversation || branchForking) return;
     if (!coreApi || typeof coreApi.continueConversation !== "function") {
@@ -1485,6 +1596,13 @@ export default function ChatTab({
         })()}
         session={session}
         historyList={historyList}
+        archivedIds={archivedIds}
+        unconfirmedArchiveIds={unconfirmedArchiveIds}
+        archiveSupported={archiveSupported}
+        onSetConversationArchived={onSetConversationArchived}
+        onRefreshArchives={onRefreshArchives}
+        onCheckUnknownArchiveOp={onCheckUnknownArchiveOp}
+        onDismissUnknownArchiveOp={onDismissUnknownArchiveOp}
         conversationList={conversationList}
         conversationId={conversationId}
         onOpenConversation={handleOpenConversationFromProject}
@@ -1854,6 +1972,31 @@ export default function ChatTab({
               {conversationList.find((c) => c.id === tabContextMenu.id)?.collapsed ? "展开" : "折叠"}
               <span style={{ marginLeft: 'auto', opacity: 0.6 }}>{formatBinding(getBinding(conversationList.find(c => c.id === tabContextMenu.id)?.collapsed ? 'chat.tab.expand' : 'chat.tab.collapse'))}</span>
             </button>
+            {archiveSupported && onSetConversationArchived ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const id = String(tabContextMenu.id);
+                  const nextArchived = !archivedIds.has(id);
+                  setTabContextMenu(null);
+                  void Promise.resolve(onSetConversationArchived(id, nextArchived)).catch(() => {});
+                }}
+              >
+                {archivedIds.has(String(tabContextMenu.id)) ? (
+                  <>
+                    <ArchiveRestore className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                    取消归档
+                  </>
+                ) : (
+                  <>
+                    <Archive className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                    归档
+                  </>
+                )}
+              </button>
+            ) : null}
             <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
             <button
               type="button"
@@ -1885,6 +2028,17 @@ export default function ChatTab({
         ) : null}
         <div className="conversation-bar-actions">
           {activeConversation ? (
+            <RealtimeCallButton
+              disabled={!session || !conversationId}
+              isCallLive={realtimeCall.isCallLive}
+              isBoundToViewingConversation={realtimeCall.isBoundToViewingConversation}
+              panelOpen={realtimeCall.panelOpen}
+              elapsedSeconds={realtimeCall.elapsedSeconds}
+              boundConversationTitle={realtimeCall.boundConversationTitle}
+              onClick={realtimeCall.openOrFocusCall}
+            />
+          ) : null}
+          {activeConversation ? (
             <VoiceToggleButton
               enabled={ttsAutoplay}
               suppressed={ttsAutoplay && voiceSuppressed}
@@ -1896,6 +2050,17 @@ export default function ChatTab({
           {activeConversation ? (
             <ConversationHeaderMenu
               conversation={activeConversation}
+              isArchived={Boolean(archivedIds.has(String(activeConversation.id)))}
+              onToggleArchive={
+                archiveSupported && onSetConversationArchived
+                  ? () => {
+                      const id = String(activeConversation.id);
+                      void Promise.resolve(
+                        onSetConversationArchived(id, !archivedIds.has(id)),
+                      ).catch(() => {});
+                    }
+                  : undefined
+              }
               showAgentLoopDebug={!!agentLoopDebug[activeConversation.id]}
               onToggleAgentLoopDebug={() => toggleAgentLoopDebug(activeConversation.id)}
               hasKUser={hasKUser}
@@ -1909,6 +2074,71 @@ export default function ChatTab({
         </div>
       </div>
       ) : null}
+
+      {realtimeCall.isCallLive && (hidden || workspaceActive) && typeof document !== "undefined"
+        ? createPortal(
+            <RealtimeCallFloatingBar
+              isCallLive={realtimeCall.isCallLive}
+              isViewingBoundConversation={realtimeCall.isViewingBoundConversation}
+              forceShow
+              floatingPortalMode
+              boundConversationId={realtimeCall.boundConversationId}
+              boundConversationTitle={realtimeCall.boundConversationTitle}
+              callState={realtimeCall.callState}
+              elapsedSeconds={realtimeCall.elapsedSeconds}
+              onReturnToCall={realtimeCall.returnToBoundConversation}
+              onToggleMute={realtimeCall.toggleMute}
+              onEndCall={realtimeCall.endCall}
+            />,
+            document.body,
+          )
+        : (
+          <RealtimeCallFloatingBar
+            isCallLive={realtimeCall.isCallLive}
+            isViewingBoundConversation={realtimeCall.isViewingBoundConversation}
+            boundConversationId={realtimeCall.boundConversationId}
+            boundConversationTitle={realtimeCall.boundConversationTitle}
+            callState={realtimeCall.callState}
+            elapsedSeconds={realtimeCall.elapsedSeconds}
+            onReturnToCall={realtimeCall.returnToBoundConversation}
+            onToggleMute={realtimeCall.toggleMute}
+            onEndCall={realtimeCall.endCall}
+          />
+        )}
+      <RealtimeCallPanel
+        conversationId={conversationId || null}
+        conversationTitle={activeConversation?.title || ""}
+        conversationModelId={selectedModel || ""}
+        conversationModelLabel={selectedModelLabel || ""}
+        encrypted={Boolean(activeConversation?.encrypted || activeConversation?.is_encrypted)}
+        normalTurnActive={Boolean(conversationId && panelStreamingById?.[conversationId])}
+        panelOpen={realtimeCall.panelOpen}
+        statusLoading={realtimeCall.statusLoading}
+        statusSnapshot={realtimeCall.statusSnapshot}
+        statusError={realtimeCall.statusError}
+        remoteStopNotice={realtimeCall.remoteStopNotice}
+        selectedProvider={realtimeCall.selectedProvider}
+        selectedModel={realtimeCall.selectedModel}
+        selectedVoice={realtimeCall.selectedVoice}
+        callState={realtimeCall.callState}
+        isCallLive={realtimeCall.isCallLive}
+        isViewingBoundConversation={realtimeCall.isViewingBoundConversation}
+        elapsedSeconds={realtimeCall.elapsedSeconds}
+        onSelectProvider={realtimeCall.setSelectedProvider}
+        onSelectModel={realtimeCall.setSelectedModel}
+        onSelectVoice={realtimeCall.setSelectedVoice}
+        onRefreshStatus={realtimeCall.refreshStatus}
+        onStartCall={realtimeCall.startCall}
+        onEndCall={realtimeCall.endCall}
+        onEndRemoteCall={realtimeCall.endRemoteCall}
+        onToggleMute={realtimeCall.toggleMute}
+        onInterrupt={realtimeCall.interrupt}
+        onSendText={realtimeCall.sendText}
+        onUnlockAudio={realtimeCall.unlockAudioPlayback}
+        onClearError={realtimeCall.clearError}
+        onClosePanel={() => realtimeCall.setPanelOpen(false)}
+        onOpenProviderSettings={onOpenModelSettings || undefined}
+      />
 
       <div
         className="chat-panels-stack"
@@ -2019,6 +2249,7 @@ export default function ChatTab({
               runtimeUp={runtimeUp}
               localDeviceId={localDeviceId}
               onRefreshRuntimeInfo={onRefreshRuntimeInfo}
+              realtimeSyncNonce={welcomeAdoptedCid ? (realtimeSyncNonceById[welcomeAdoptedCid] || 0) : 0}
               isWelcomeChrome
               welcomeUserId={session?.user_id || ""}
               welcomeAgentLabel={draftComposerAgentLabel}
@@ -2103,6 +2334,7 @@ export default function ChatTab({
                 runtimeUp={runtimeUp}
                 localDeviceId={localDeviceId}
                 onRefreshRuntimeInfo={onRefreshRuntimeInfo}
+                realtimeSyncNonce={realtimeSyncNonceById[c.id] || 0}
                 /* 仅激活面板需随侧边栏宽度重算 wide-tree；非激活面板恒 0 → 侧边栏开合不连锁重算 */
                 convSidebarOpenWidthPx={isActive && historyDropdownOpen ? 296 : 0}
                 composerFocusTickle={composerFocusTickle}
@@ -2123,6 +2355,7 @@ export default function ChatTab({
                 session={session}
                 activeTab={projectSubTab}
                 onOpenConversation={handleOpenConversationFromProject}
+                archivedIds={archivedIds}
                 nodeContextMenuExtras={projectGraphNodeMenuExtras}
                 focusTaskRequest={projectGraphFocusRequest}
                 onFocusResult={handleProjectGraphFocusResult}

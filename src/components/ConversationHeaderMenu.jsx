@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Bug, GitBranch, Info, Lock, RefreshCw } from "lucide-react";
+import { Archive, ArchiveRestore, Bug, GitBranch, Info, Lock, RefreshCw } from "lucide-react";
 import { hasVisibleAriaModal, isEscClaimActive, useEscClaim } from "../lib/escClaimRegistry.js";
 import { isMac } from "../shortcuts/core.mjs";
 import {
@@ -43,6 +43,8 @@ function syncTopMenuHighlight(menuEl, target) {
 export default function ConversationHeaderMenu({
   conversation,
   hasKUser,
+  isArchived = false,
+  onToggleArchive,
   showAgentLoopDebug = false,
   onToggleAgentLoopDebug,
   onOpenInfo,
@@ -340,6 +342,21 @@ export default function ConversationHeaderMenu({
             >
               <GitBranch size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
               <span>在新对话续聊</span>
+            </button>
+          ) : null}
+          {onToggleArchive ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="webpage-header-subtab-dropdown__item"
+              onClick={handleItem(onToggleArchive)}
+            >
+              {isArchived ? (
+                <ArchiveRestore size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
+              ) : (
+                <Archive size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
+              )}
+              <span>{isArchived ? "取消归档" : "归档对话"}</span>
             </button>
           ) : null}
           <button

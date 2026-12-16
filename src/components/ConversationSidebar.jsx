@@ -20,7 +20,7 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, ExternalLink, FileText, Folder, FolderOpen, FolderPlus, MessageSquare, MessageSquarePlus, Pencil, Search, Trash2, Volume2, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, ChevronRight, ExternalLink, FileText, Folder, FolderOpen, FolderPlus, MessageSquare, MessageSquarePlus, Pencil, Search, Trash2, Volume2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
 import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
 import { hasVisibleAriaModal, isEscClaimActive } from '../lib/escClaimRegistry.js';
@@ -63,6 +63,11 @@ import './shortcut-focus-cue.css';
 
 const serverBaseOf = (session) =>
     String(session?.server_base_url || '').trim().replace(/\/$/, '');
+
+const EMPTY_ARCHIVED_IDS = new Set();
+const EMPTY_PROJECTS = [];
+const EMPTY_FOLDERS_MAP = {};
+const EMPTY_OVERRIDES = {};
 
 /** flowtask 归属 id 归一化：非空 trim 字符串 → 值本身，其它 → null */
 const normAssignId = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
@@ -170,6 +175,7 @@ const ConvRow = memo(function ConvRow({
     conv,
     active,
     opened,
+    archived = false,
     indented,
     indented2,
     highlighted,
@@ -180,22 +186,28 @@ const ConvRow = memo(function ConvRow({
     ariaDescription,
     onOpen,
     onRename,
+    onArchive,
+    onUnarchive,
+    archiveUnconfirmed = false,
+    onReconcileArchive = null,
+    onDismissUnknownArchive = null,
     onDelete,
     onDragStart,
     onDragEnd,
 }) {
     const id = String(conv?.id ?? '');
-    const canDrag = Boolean(onDragStart && buildSidebarConversationDragDescriptor(conv));
+    const canDrag = Boolean(!archived && onDragStart && buildSidebarConversationDragDescriptor(conv));
     // S9 加密子对话未解锁：钥匙在发起它的那个对话手里，本次会话还没打开过它。
     // 服务端落库的哨兵是 [encrypted title]，直接显示只会让人以为坏了。
     const locked = conv.locked_reason === 'need_parent';
     const title = locked ? '子对话 · 待解锁' : (conv.title || '新对话');
     const hasStatuses = Boolean(audible || primaryStatus);
+    const hasActions = Boolean(onRename || onDelete || (archived ? onUnarchive : onArchive));
     return (
         <div
             className={`conv-sidebar-item${active ? ' is-active' : ''}${
                 opened && !active ? ' is-opened' : ''
-            }${indented ? ' is-indented' : ''}${indented2 ? ' is-indented2' : ''}${
+            }${archived ? ' is-archived' : ''}${indented ? ' is-indented' : ''}${indented2 ? ' is-indented2' : ''}${
                 primaryStatus === 'awaiting_user' ? ' is-awaiting-user' : ''
             }${
                 primaryStatus === 'streaming' ? ' is-streaming' : ''
@@ -203,6 +215,8 @@ const ConvRow = memo(function ConvRow({
                 primaryStatus === 'unread' ? ' is-unread' : ''
             }${audible ? ' is-audible' : ''}`}
             data-conv-id={id || undefined}
+            data-conv-archived={archived ? 'true' : undefined}
+            data-archive-unconfirmed={archiveUnconfirmed ? 'true' : undefined}
             data-conv-status={primaryStatus || undefined}
             data-conv-audible={audible ? 'true' : undefined}
             data-kb-highlight={highlighted ? '' : undefined}
@@ -247,8 +261,71 @@ const ConvRow = memo(function ConvRow({
                     </span>
                 ) : null}
             </button>
-            {(onRename || onDelete) ? (
+            {archiveUnconfirmed ? (
+                <span
+                    className="conv-sidebar-archive-unconfirmed"
+                    data-archive-unconfirmed-badge="true"
+                >
+                    <span>结果未知</span>
+                    {onReconcileArchive ? (
+                        <button
+                            type="button"
+                            className="conv-sidebar-archive-reconcile-btn"
+                            aria-label="查询归档操作状态"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                void onReconcileArchive(id);
+                            }}
+                        >
+                            查询状态
+                        </button>
+                    ) : null}
+                    {onDismissUnknownArchive ? (
+                        <button
+                            type="button"
+                            className="conv-sidebar-archive-reconcile-btn"
+                            aria-label="忽略未知状态提示"
+                            title="仅隐藏提示，不会取消先前发出的请求，旧操作仍可能在服务端稍后执行"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onDismissUnknownArchive(id);
+                            }}
+                        >
+                            忽略
+                        </button>
+                    ) : null}
+                </span>
+            ) : null}
+            {hasActions ? (
                 <span className="conv-sidebar-item-actions">
+                    {archived && onUnarchive && !archiveUnconfirmed ? (
+                        <button
+                            type="button"
+                            className="conv-sidebar-item-action"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onUnarchive(id);
+                            }}
+                            title="恢复对话"
+                            aria-label="恢复对话"
+                        >
+                            <ArchiveRestore size={13} strokeWidth={2} aria-hidden />
+                        </button>
+                    ) : null}
+                    {!archived && onArchive && !archiveUnconfirmed ? (
+                        <button
+                            type="button"
+                            className="conv-sidebar-item-action"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onArchive(id);
+                            }}
+                            title="归档"
+                            aria-label="归档对话"
+                        >
+                            <Archive size={13} strokeWidth={2} aria-hidden />
+                        </button>
+                    ) : null}
                     {onRename ? (
                         <button
                             type="button"
@@ -290,6 +367,13 @@ function ConversationSidebar({
     coreApi = null,
     session,
     historyList = [],
+    archivedIds = EMPTY_ARCHIVED_IDS,
+    unconfirmedArchiveIds = EMPTY_ARCHIVED_IDS,
+    archiveSupported = false,
+    onSetConversationArchived = null,
+    onRefreshArchives = null,
+    onCheckUnknownArchiveOp = null,
+    onDismissUnknownArchiveOp = null,
     conversationList = [],
     conversationId,
     onOpenConversation,
@@ -320,8 +404,22 @@ function ConversationSidebar({
     /** historyList 是否为完整未分页快照；Desktop coreApi.listConversations() 为全量列表，若调用方显式标为 false 则折叠项目不伪造局部计数 */
     historyComplete = true,
 }) {
+    const base = serverBaseOf(session);
+    const sidebarAccountKey = base && session?.user_id ? `${base}|${String(session.user_id)}` : '';
+    const sidebarAccountKeyRef = useRef(sidebarAccountKey);
+    sidebarAccountKeyRef.current = sidebarAccountKey;
+    const loadProjectsAcRef = useRef(null);
+
     const [query, setQuery] = useState('');
-    const [projects, setProjects] = useState([]);
+    const [projectsBucket, setProjectsBucket] = useState({ accountKey: sidebarAccountKey, value: EMPTY_PROJECTS });
+    const projects = projectsBucket.accountKey === sidebarAccountKey ? projectsBucket.value : EMPTY_PROJECTS;
+    const setProjects = useCallback((updater, targetKey = sidebarAccountKeyRef.current) => {
+        setProjectsBucket((prev) => {
+            const cur = prev.accountKey === targetKey ? prev.value : EMPTY_PROJECTS;
+            const next = typeof updater === 'function' ? updater(cur) : updater;
+            return { accountKey: targetKey, value: next };
+        });
+    }, []);
     const [projectsLoading, setProjectsLoading] = useState(false);
     const [projectsError, setProjectsError] = useState(null);
     /** 已展开的项目 id 集合 */
@@ -329,14 +427,44 @@ function ConversationSidebar({
         const saved = lsGetJSON(LS_KEYS.convSidebarExpandedProjects, []);
         return new Set(Array.isArray(saved) ? saved.map(String) : []);
     });
-    /** 文件夹名懒加载缓存：{ [pid]: { loading, folders } }（项目首次展开时拉一次） */
-    const [foldersByProject, setFoldersByProject] = useState({});
+    /** 文件夹名懒加载缓存：{ [pid]: { loading, folders } }（按账号+服务端身份隔离） */
+    const [foldersBucket, setFoldersBucket] = useState({ accountKey: sidebarAccountKey, value: EMPTY_FOLDERS_MAP });
+    const foldersByProject =
+        foldersBucket.accountKey === sidebarAccountKey ? foldersBucket.value : EMPTY_FOLDERS_MAP;
+    const setFoldersByProject = useCallback((updater, targetKey = sidebarAccountKeyRef.current) => {
+        setFoldersBucket((prev) => {
+            const cur = prev.accountKey === targetKey ? prev.value : EMPTY_FOLDERS_MAP;
+            const next = typeof updater === 'function' ? updater(cur) : updater;
+            return { accountKey: targetKey, value: next };
+        });
+    }, []);
     /** 已展开的文件夹 id 集合（跨重启持久化，对齐 Web expandedFolderIds） */
     const [expandedFolderIds, setExpandedFolderIds] = useState(() => {
         const saved = lsGetJSON(LS_KEYS.convSidebarExpandedFolders, []);
         return new Set(Array.isArray(saved) ? saved.map(String) : []);
     });
-    const base = serverBaseOf(session);
+    /** 项目内已归档折叠展开状态（本机 UI 展开偏好） */
+    const [projectArchivedExpandedIds, setProjectArchivedExpandedIds] = useState(() => {
+        const saved = lsGetJSON(LS_KEYS.convSidebarProjectArchivedExpanded, []);
+        return new Set(Array.isArray(saved) ? saved.map(String) : []);
+    });
+    /** 近期区下方「已归档」折叠展开状态（本机 UI 展开偏好） */
+    const [globalArchivedExpanded, setGlobalArchivedExpanded] = useState(() =>
+        Boolean(lsGetJSON(LS_KEYS.convSidebarGlobalArchivedExpanded, false)),
+    );
+    /** 顶部独立「已归档的对话」筛选视图开关（按账号+服务端隔离，仅 archiveSupported 时可用） */
+    const [archivedViewBucket, setArchivedViewBucket] = useState({ accountKey: sidebarAccountKey, open: false });
+    const archivedViewOpen = Boolean(
+        archiveSupported && archivedViewBucket.accountKey === sidebarAccountKey && archivedViewBucket.open,
+    );
+    const setArchivedViewOpen = useCallback((updater) => {
+        const key = sidebarAccountKeyRef.current;
+        setArchivedViewBucket((prev) => {
+            const cur = prev.accountKey === key ? prev.open : false;
+            const next = typeof updater === 'function' ? updater(cur) : Boolean(updater);
+            return { accountKey: key, open: next };
+        });
+    }, []);
     const hasLayoutPrefSource = Boolean(
         (coreApi && typeof coreApi.getLayoutPreferences === 'function') ||
         (base && session?.access_token),
@@ -372,7 +500,21 @@ function ConversationSidebar({
     const [dropTarget, setDropTarget] = useState(null);
     /** 拖拽落夹后的乐观归属覆盖：{ [cid]: { pid, fid } }，叠在 historyList 上分组；
      *  historyList 刷新后与服务端值一致的条目自动清掉（见 reconcile effect），失败即回滚。 */
-    const [placementOverrides, setPlacementOverrides] = useState({});
+    const [placementOverridesBucket, setPlacementOverridesBucket] = useState({
+        accountKey: sidebarAccountKey,
+        value: EMPTY_OVERRIDES,
+    });
+    const placementOverrides =
+        placementOverridesBucket.accountKey === sidebarAccountKey
+            ? placementOverridesBucket.value
+            : EMPTY_OVERRIDES;
+    const setPlacementOverrides = useCallback((updater, targetKey = sidebarAccountKeyRef.current) => {
+        setPlacementOverridesBucket((prev) => {
+            const cur = prev.accountKey === targetKey ? prev.value : EMPTY_OVERRIDES;
+            const next = typeof updater === 'function' ? updater(cur) : updater;
+            return { accountKey: targetKey, value: next };
+        });
+    }, []);
     /** 键盘导航高亮索引（-1 = 无；搜索态有结果时默认 0，默认态仅靠箭头键驱动） */
     const [highlightIndex, setHighlightIndex] = useState(-1);
     const highlightedKeyRef = useRef(null);
@@ -463,29 +605,44 @@ function ConversationSidebar({
     }, [open, hasLayoutPrefSource, sessionPrefIdentity, coreApi, base]);
 
     const loadProjects = useCallback(async () => {
-        if (!base) return;
+        const capturedKey = sidebarAccountKeyRef.current;
+        if (!base || !capturedKey) return;
+        try { loadProjectsAcRef.current?.abort(); } catch { /* ignore */ }
+        const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        loadProjectsAcRef.current = ac;
         setProjectsLoading(true);
         setProjectsError(null);
         try {
-            const res = await fetch(`${base}/api/flowtask/projects`, { headers: buildAuthHeaders() });
+            const res = await fetch(`${base}/api/flowtask/projects`, {
+                headers: buildAuthHeaders(),
+                ...(ac ? { signal: ac.signal } : {}),
+            });
+            if (ac?.signal.aborted || sidebarAccountKeyRef.current !== capturedKey) return;
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
+            if (ac?.signal.aborted || sidebarAccountKeyRef.current !== capturedKey) return;
             const list = Array.isArray(data) ? data : (Array.isArray(data?.projects) ? data.projects : []);
-            setProjects(list);
+            setProjects(list, capturedKey);
         } catch (e) {
+            if (e?.name === 'AbortError' || sidebarAccountKeyRef.current !== capturedKey) return;
             setProjectsError(e?.message || String(e));
-            setProjects([]);
+            setProjects([], capturedKey);
         } finally {
-            setProjectsLoading(false);
+            if (loadProjectsAcRef.current === ac) loadProjectsAcRef.current = null;
+            if (sidebarAccountKeyRef.current === capturedKey) setProjectsLoading(false);
         }
-    }, [base]);
+    }, [base, setProjects]);
 
     // 预载项目列表：base（session）就绪即拉一次，不必等侧栏打开——使侧栏一打开就有项目，项目行计数/分组零延迟。
     // 侧栏常驻挂载（open 只控可见），故本 effect 在 ChatTab 挂载后即随 base 就绪触发。
     // 打开时的 loadProjects 退化为后台刷新：已有数据时渲染处 `projectsLoading && length===0` 门控使其不显示加载态。
     useEffect(() => {
-        if (base) void loadProjects();
-    }, [base, loadProjects]);
+        if (base && sidebarAccountKey) void loadProjects();
+        return () => {
+            try { loadProjectsAcRef.current?.abort(); } catch { /* ignore */ }
+            loadProjectsAcRef.current = null;
+        };
+    }, [base, sidebarAccountKey, loadProjects]);
 
     // 打开侧边栏时刷新项目列表并回收原生 Electron 焦点（焦点在 CoBrowser WebContentsView
     // 时仅调用 DOM .focus() 无法接管键盘输入）；关闭时清搜索词 + 复位无限滚动游标。
@@ -728,35 +885,90 @@ function ConversationSidebar({
         });
     }, [historyList]);
 
-    /** 项目内对话 = historyList 客户端按 flowtask_project_id 分桶（对齐 Web buildSidebarRows），
-     *  沿用 sortedHistory 的时间倒序并按对话 ID 去重。Core IPC 列表 title 已解密，无需再走网关/解密。 */
-    const convsByProject = useMemo(() => {
-        const map = new Map();
+    const isConvArchived = useCallback(
+        (c) => Boolean(archivedIds && archivedIds.size > 0 && archivedIds.has(String(c?.id ?? ''))),
+        [archivedIds],
+    );
+
+    const handleArchiveConv = useMemo(
+        () =>
+            archiveSupported && onSetConversationArchived
+                ? (id) => {
+                      void Promise.resolve(onSetConversationArchived(id, true)).catch(() => {});
+                  }
+                : null,
+        [archiveSupported, onSetConversationArchived],
+    );
+
+    const handleUnarchiveConv = useMemo(
+        () =>
+            archiveSupported && onSetConversationArchived
+                ? (id) => {
+                      void Promise.resolve(onSetConversationArchived(id, false)).catch(() => {});
+                  }
+                : null,
+        [archiveSupported, onSetConversationArchived],
+    );
+
+    const toggleProjectArchivedExpanded = useCallback((pid) => {
+        const s = String(pid);
+        setProjectArchivedExpandedIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(s)) next.delete(s);
+            else next.add(s);
+            lsSetJSON(LS_KEYS.convSidebarProjectArchivedExpanded, [...next]);
+            return next;
+        });
+    }, []);
+
+    const toggleGlobalArchivedExpanded = useCallback(() => {
+        setGlobalArchivedExpanded((prev) => {
+            const next = !prev;
+            lsSetJSON(LS_KEYS.convSidebarGlobalArchivedExpanded, next);
+            return next;
+        });
+    }, []);
+
+    useEffect(() => {
+        if (!archiveSupported || !open) {
+            setArchivedViewOpen(false);
+        }
+    }, [archiveSupported, open]);
+
+    useEffect(() => {
+        setArchivedViewOpen(false);
+    }, [session?.user_id, base]);
+
+    /** 项目内活跃对话 = effectiveHistory 未归档且归属项目者按 flowtask_project_id 分桶（对齐 Web buildSidebarRows）。 */
+    const { convsByProject, archivedConvsByProject } = useMemo(() => {
+        const activeMap = new Map();
+        const archivedMap = new Map();
         const seenByProject = new Map();
         for (const c of effectiveHistory) {
             const pid = normAssignId(c?.flowtask_project_id);
             const cid = normalizeConversationId(c?.id);
             if (!pid || !cid) continue;
-            if (!map.has(pid)) {
-                map.set(pid, []);
-                seenByProject.set(pid, new Set());
+            let seen = seenByProject.get(pid);
+            if (!seen) {
+                seen = new Set();
+                seenByProject.set(pid, seen);
             }
-            const seen = seenByProject.get(pid);
             if (seen.has(cid)) continue;
             seen.add(cid);
-            map.get(pid).push(c);
+            const targetMap = isConvArchived(c) ? archivedMap : activeMap;
+            if (!targetMap.has(pid)) targetMap.set(pid, []);
+            targetMap.get(pid).push(c);
         }
-        return map;
-    }, [effectiveHistory]);
+        return { convsByProject: activeMap, archivedConvsByProject: archivedMap };
+    }, [effectiveHistory, isConvArchived]);
 
-    /** pid → { folders: [{ folder, convs }], unfoldered: [conv] }：项目展开后的二级文件夹分组。
-     *  folder id 不在已拉到的文件夹表里（未拉/拉失败/文件夹已删）的对话兜底进 unfoldered，
-     *  保证文件夹名到位前后都不丢行（到位前平铺，到位后归位）。 */
+    /** pid → { folders: [{ folder, convs }], unfoldered: [conv], archived: [conv] }：项目展开后的二级文件夹与已归档分组。 */
     const projectTree = useMemo(() => {
         const out = new Map();
         for (const p of projects) {
             const pid = String(p.id);
             const convs = convsByProject.get(pid) || [];
+            const archived = archivedConvsByProject.get(pid) || [];
             const folders = foldersByProject[pid]?.folders || [];
             const knownFids = new Set(folders.map((f) => String(f.id)));
             const byFolder = new Map();
@@ -773,10 +985,11 @@ function ConversationSidebar({
             out.set(pid, {
                 folders: folders.map((f) => ({ folder: f, convs: byFolder.get(String(f.id)) || [] })),
                 unfoldered,
+                archived,
             });
         }
         return out;
-    }, [projects, convsByProject, foldersByProject]);
+    }, [projects, convsByProject, archivedConvsByProject, foldersByProject]);
 
     /** 原子设置对话「项目 + 文件夹」归属：POST /api/conversations/{cid}/placement（与 Web
      *  reassignConversationPlacement 同一后端接口；显式 null = 移出归属）。
@@ -944,14 +1157,34 @@ function ConversationSidebar({
         [takeDroppedConvId, reassignConversationPlacement],
     );
 
-    const searchResults = useMemo(() => {
+    const allArchivedHistory = useMemo(
+        () => effectiveHistory.filter((c) => isConvArchived(c)),
+        [effectiveHistory, isConvArchived],
+    );
+
+    const activeHistory = useMemo(
+        () => effectiveHistory.filter((c) => !isConvArchived(c)),
+        [effectiveHistory, isConvArchived],
+    );
+
+    const { searchResults, archivedSearchResults } = useMemo(() => {
         const q = query.trim().toLowerCase();
-        if (!q) return [];
-        return sortedHistory.filter((c) => {
+        if (!q) return { searchResults: [], archivedSearchResults: [] };
+        const matches = (c) => {
             const label = String(c.title || '新对话').toLowerCase();
             return label.includes(q) || String(c.id).toLowerCase().includes(q);
-        });
-    }, [query, sortedHistory]);
+        };
+        if (archivedViewOpen) {
+            return {
+                searchResults: allArchivedHistory.filter(matches),
+                archivedSearchResults: [],
+            };
+        }
+        return {
+            searchResults: activeHistory.filter(matches),
+            archivedSearchResults: allArchivedHistory.filter(matches),
+        };
+    }, [query, activeHistory, allArchivedHistory, archivedViewOpen]);
 
     const searching = Boolean(query.trim());
 
@@ -1058,12 +1291,17 @@ function ConversationSidebar({
         [onCreateProjectConversation, coreApi, base, onOpenConversation],
     );
 
-    /** 「近期对话」筛选后的有效列表（基于 effectiveHistory，拖拽变更归属时立即生效；先筛选再分页；
-     *  初始布局偏好未加载完成时不提前渲染错误筛选结果，避免闪烁） */
+    /** 「近期对话」筛选后的有效列表（已过滤已归档，基于 activeHistory，拖拽变更归属时立即生效） */
     const recentHistory = useMemo(
-        () => (recentFilter === null ? [] : filterRecentConversations(effectiveHistory, recentFilter)),
-        [effectiveHistory, recentFilter],
+        () => (recentFilter === null ? [] : filterRecentConversations(activeHistory, recentFilter)),
+        [activeHistory, recentFilter],
     );
+
+    /** 近期区下方「已归档」折叠区：非项目模式下展示未归项目的已归档对话（对齐 Web），全部模式下展示全部已归档对话 */
+    const globalArchivedHistory = useMemo(() => {
+        if (recentFilter === RECENT_FILTER_ALL) return allArchivedHistory;
+        return allArchivedHistory.filter((c) => !normAssignId(c?.flowtask_project_id));
+    }, [allArchivedHistory, recentFilter]);
 
     /** 「近期对话」当前可见的切片（无限滚动）；搜索态不限制 */
     const visibleHistory = useMemo(
@@ -1145,8 +1383,15 @@ function ConversationSidebar({
      *  每项一个带区段前缀的稳定 key（同一对话可同时出现在项目内/近期，前缀避免撞 key），
      *  渲染时各行用 `highlightKey === 自身key` 自判高亮；Enter 据 kind 分派。 */
     const navItems = useMemo(() => {
+        if (archivedViewOpen) {
+            const list = searching ? searchResults : allArchivedHistory;
+            return list.map((c) => ({ key: `av:${c.id}`, kind: 'conv', conv: c }));
+        }
         if (searching) {
-            return searchResults.map((c) => ({ key: `s:${c.id}`, kind: 'conv', conv: c }));
+            return [
+                ...searchResults.map((c) => ({ key: `s:${c.id}`, kind: 'conv', conv: c })),
+                ...archivedSearchResults.map((c) => ({ key: `sa:${c.id}`, kind: 'conv', conv: c })),
+            ];
         }
         const items = [{ key: 'docs', kind: 'docs' }];
         for (const p of sortedProjects) {
@@ -1166,13 +1411,44 @@ function ConversationSidebar({
                 for (const c of (tree?.unfoldered || [])) {
                     items.push({ key: `c:${pid}:${c.id}`, kind: 'conv', conv: c });
                 }
+                const projArchived = tree?.archived || [];
+                if (projArchived.length > 0) {
+                    items.push({ key: `pat:${pid}`, kind: 'project-archived-toggle', pid });
+                    if (projectArchivedExpandedIds.has(pid)) {
+                        for (const c of projArchived) {
+                            items.push({ key: `pa:${pid}:${c.id}`, kind: 'conv', conv: c });
+                        }
+                    }
+                }
             }
         }
         for (const c of visibleHistory) {
             items.push({ key: `r:${c.id}`, kind: 'conv', conv: c });
         }
+        if (globalArchivedHistory.length > 0) {
+            items.push({ key: 'gat', kind: 'global-archived-toggle' });
+            if (globalArchivedExpanded) {
+                for (const c of globalArchivedHistory) {
+                    items.push({ key: `ga:${c.id}`, kind: 'conv', conv: c });
+                }
+            }
+        }
         return items;
-    }, [searching, searchResults, sortedProjects, expandedIds, expandedFolderIds, projectTree, visibleHistory]);
+    }, [
+        archivedViewOpen,
+        searching,
+        searchResults,
+        archivedSearchResults,
+        allArchivedHistory,
+        sortedProjects,
+        expandedIds,
+        expandedFolderIds,
+        projectArchivedExpandedIds,
+        globalArchivedExpanded,
+        globalArchivedHistory,
+        projectTree,
+        visibleHistory,
+    ]);
     // 注意：navItems 默认态首项恒为 Docs 入口（kind:'docs'），故箭头键第 0 项即 Docs
 
     /** 当前高亮项的 key（-1 → null），下发给各行自判高亮 */
@@ -1302,9 +1578,15 @@ function ConversationSidebar({
             else if (item.kind === 'folder') {
                 toggleFolder(item.fid);
             }
+            else if (item.kind === 'project-archived-toggle') {
+                toggleProjectArchivedExpanded(item.pid);
+            }
+            else if (item.kind === 'global-archived-toggle') {
+                toggleGlobalArchivedExpanded();
+            }
             else openConv(item.conv);
         },
-        [onSelectDocs, onSelectProject, openConv, projects, toggleFolder],
+        [onSelectDocs, onSelectProject, openConv, projects, toggleFolder, toggleProjectArchivedExpanded, toggleGlobalArchivedExpanded],
     );
 
     const focusSearch = useCallback(() => {
@@ -1421,6 +1703,13 @@ function ConversationSidebar({
                     setHighlightIndex(-1);
                     highlightedKeyRef.current = null;
                     focusSearch();
+                } else if (archivedViewOpen) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setArchivedViewOpen(false);
+                    setHighlightIndex(-1);
+                    highlightedKeyRef.current = null;
+                    focusSearch();
                 } else if (highlightIndex >= 0) {
                     // 优先退出键盘导航（吞掉事件，不让全局 Esc 顺手收起侧栏）
                     e.preventDefault();
@@ -1433,6 +1722,7 @@ function ConversationSidebar({
         },
         [
             searching,
+            archivedViewOpen,
             navItems,
             highlightIndex,
             activateItem,
@@ -1468,7 +1758,7 @@ function ConversationSidebar({
                             ref={searchInputRef}
                             type="search"
                             className="conv-sidebar-search-input"
-                            placeholder="搜索对话…"
+                            placeholder={archivedViewOpen ? '搜索已归档对话…' : '搜索对话…'}
                             value={query}
                             onChange={(e) => setQuery(e.target.value)}
                             onCompositionStart={() => {
@@ -1483,6 +1773,24 @@ function ConversationSidebar({
                             spellCheck={false}
                         />
                     </label>
+                    {archiveSupported ? (
+                        <button
+                            type="button"
+                            className={`conv-sidebar-head-btn${archivedViewOpen ? ' is-active' : ''}`}
+                            onClick={() => {
+                                setArchivedViewOpen((v) => {
+                                    const next = !v;
+                                    if (next) void onRefreshArchives?.();
+                                    return next;
+                                });
+                            }}
+                            aria-pressed={archivedViewOpen}
+                            title={archivedViewOpen ? '返回全部对话' : `已归档的对话（${allArchivedHistory.length}）`}
+                            aria-label={archivedViewOpen ? '返回全部对话' : '已归档的对话'}
+                        >
+                            <Archive size={16} strokeWidth={2} aria-hidden />
+                        </button>
+                    ) : null}
                     <button
                         type="button"
                         className="conv-sidebar-close"
@@ -1493,6 +1801,25 @@ function ConversationSidebar({
                         <X size={18} strokeWidth={2.2} aria-hidden />
                     </button>
                 </div>
+                {archivedViewOpen ? (
+                    <div className="conv-sidebar-archived-bar" role="toolbar" aria-label="已归档的对话">
+                        <div className="conv-sidebar-archived-bar-main">
+                            <Archive size={14} strokeWidth={2} aria-hidden />
+                            <span>已归档</span>
+                            <span className="conv-sidebar-archived-bar-count">· {allArchivedHistory.length}</span>
+                        </div>
+                        <button
+                            type="button"
+                            className="conv-sidebar-archived-bar-back"
+                            onClick={() => setArchivedViewOpen(false)}
+                            title="返回全部对话"
+                            aria-label="返回全部对话"
+                        >
+                            <ArrowLeft size={14} strokeWidth={2} aria-hidden />
+                            <span>返回</span>
+                        </button>
+                    </div>
+                ) : null}
 
                 <div
                     className="conv-sidebar-body"
@@ -1503,35 +1830,115 @@ function ConversationSidebar({
                     onMouseLeave={handleBodyMouseLeave}
                     onMouseMove={clearHighlight}
                 >
-                    {searching ? (
-                        searchResults.length === 0 ? (
-                            <p className="conv-sidebar-empty">没有与「{query.trim()}」匹配的对话。</p>
+                    {archivedViewOpen ? (
+                        (searching ? searchResults : allArchivedHistory).length === 0 ? (
+                            <p className="conv-sidebar-empty">
+                                {searching
+                                    ? `已归档对话中没有与「${query.trim()}」匹配的项。`
+                                    : '暂无已归档对话'}
+                            </p>
                         ) : (
                             <ul className="conv-sidebar-list">
-                                {searchResults.map((c) => {
+                                {(searching ? searchResults : allArchivedHistory).map((c) => {
                                     const rowStatus = resolveConversationStatus(c.id, statusContext);
                                     return (
                                         <li key={c.id}>
                                             <ConvRow
                                                 conv={c}
+                                                archived
                                                 active={activeId === String(c.id)}
                                                 opened={openedIds.has(String(c.id))}
-                                                highlighted={highlightKey === `s:${c.id}`}
-                                                query={query}
+                                                highlighted={highlightKey === `av:${c.id}`}
+                                                query={searching ? query : ''}
                                                 primaryStatus={rowStatus.primaryStatus}
                                                 audible={rowStatus.audible}
                                                 statusLabel={rowStatus.statusLabel}
                                                 ariaDescription={rowStatus.ariaDescription}
                                                 onOpen={onOpenConversation}
                                                 onRename={onRenameConversation}
+                                                onUnarchive={handleUnarchiveConv}
+                                                archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
+                                                onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                 onDelete={setDeleteTarget}
-                                                onDragStart={handleConvDragStart}
-                                                onDragEnd={handleConvDragEnd}
                                             />
                                         </li>
                                     );
                                 })}
                             </ul>
+                        )
+                    ) : searching ? (
+                        searchResults.length === 0 && archivedSearchResults.length === 0 ? (
+                            <p className="conv-sidebar-empty">没有与「{query.trim()}」匹配的对话。</p>
+                        ) : (
+                            <>
+                                {searchResults.length > 0 ? (
+                                    <ul className="conv-sidebar-list">
+                                        {searchResults.map((c) => {
+                                            const rowStatus = resolveConversationStatus(c.id, statusContext);
+                                            return (
+                                                <li key={c.id}>
+                                                    <ConvRow
+                                                        conv={c}
+                                                        active={activeId === String(c.id)}
+                                                        opened={openedIds.has(String(c.id))}
+                                                        highlighted={highlightKey === `s:${c.id}`}
+                                                        query={query}
+                                                        primaryStatus={rowStatus.primaryStatus}
+                                                        audible={rowStatus.audible}
+                                                        statusLabel={rowStatus.statusLabel}
+                                                        ariaDescription={rowStatus.ariaDescription}
+                                                        onOpen={onOpenConversation}
+                                                        onRename={onRenameConversation}
+                                                        onArchive={handleArchiveConv}
+                                                        archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
+                                                        onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
+                                                        onDelete={setDeleteTarget}
+                                                        onDragStart={handleConvDragStart}
+                                                        onDragEnd={handleConvDragEnd}
+                                                    />
+                                                </li>
+                                            );
+                                        })}
+                                    </ul>
+                                ) : null}
+                                {archivedSearchResults.length > 0 ? (
+                                    <div className="conv-sidebar-section conv-sidebar-section--archived-hits">
+                                        <div className="conv-sidebar-section-title">
+                                            已归档 · {archivedSearchResults.length}
+                                        </div>
+                                        <ul className="conv-sidebar-list">
+                                            {archivedSearchResults.map((c) => {
+                                                const rowStatus = resolveConversationStatus(c.id, statusContext);
+                                                return (
+                                                    <li key={c.id}>
+                                                        <ConvRow
+                                                            conv={c}
+                                                            archived
+                                                            active={activeId === String(c.id)}
+                                                            opened={openedIds.has(String(c.id))}
+                                                            highlighted={highlightKey === `sa:${c.id}`}
+                                                            query={query}
+                                                            primaryStatus={rowStatus.primaryStatus}
+                                                            audible={rowStatus.audible}
+                                                            statusLabel={rowStatus.statusLabel}
+                                                            ariaDescription={rowStatus.ariaDescription}
+                                                            onOpen={onOpenConversation}
+                                                            onRename={onRenameConversation}
+                                                            onUnarchive={handleUnarchiveConv}
+                                                            archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
+                                                            onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
+                                                            onDelete={setDeleteTarget}
+                                                        />
+                                                    </li>
+                                                );
+                                            })}
+                                        </ul>
+                                    </div>
+                                ) : null}
+                            </>
                         )
                     ) : (
                         <>
@@ -1589,8 +1996,9 @@ function ConversationSidebar({
                                             const tree = projectTree.get(pid);
                                             const folderGroups = tree?.folders || [];
                                             const unfoldered = tree?.unfoldered || [];
-                                            // 项目对话总数（含文件夹内 + 未分组），对齐 Web row.count=projUnarchived.length；
-                                            // Desktop 无归档概念 = 全量。取自 convsByProject（不依赖展开/文件夹是否已加载）。
+                                            const projArchived = tree?.archived || [];
+                                            const projArchivedOpen = projectArchivedExpandedIds.has(pid);
+                                            // 项目活跃对话总数（含文件夹内 + 未分组，不含已归档），对齐 Web row.count=projUnarchived.length
                                             const projCount = convsByProject.get(pid)?.length || 0;
                                             const collapsedStatusSummary = !expanded
                                                 ? collapsedProjectStatusByPid.get(pid)
@@ -1746,7 +2154,7 @@ function ConversationSidebar({
                                                     </div>
                                                     {expanded ? (
                                                         <div className="conv-sidebar-project-children">
-                                                            {folderGroups.length === 0 && unfoldered.length === 0 ? (
+                                                            {folderGroups.length === 0 && unfoldered.length === 0 && projArchived.length === 0 ? (
                                                                 <p className="conv-sidebar-empty conv-sidebar-empty--sub">暂无对话</p>
                                                             ) : (
                                                                 <ul className="conv-sidebar-list">
@@ -1812,6 +2220,10 @@ function ConversationSidebar({
                                                                                                         ariaDescription={rowStatus.ariaDescription}
                                                                                                         onOpen={onOpenConversation}
                                                                                                         onRename={onRenameConversation}
+                                                                                                        onArchive={handleArchiveConv}
+                                                                                                        archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
+                                                                                                        onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                                                                         onDelete={setDeleteTarget}
                                                                                                         onDragStart={handleConvDragStart}
                                                                                                         onDragEnd={handleConvDragEnd}
@@ -1840,6 +2252,10 @@ function ConversationSidebar({
                                                                                     ariaDescription={rowStatus.ariaDescription}
                                                                                     onOpen={onOpenConversation}
                                                                                     onRename={onRenameConversation}
+                                                                                    onArchive={handleArchiveConv}
+                                                                                    archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
+                                                                                    onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                                                     onDelete={setDeleteTarget}
                                                                                     onDragStart={handleConvDragStart}
                                                                                     onDragEnd={handleConvDragEnd}
@@ -1847,6 +2263,57 @@ function ConversationSidebar({
                                                                             </li>
                                                                         );
                                                                     })}
+                                                                    {projArchived.length > 0 ? (
+                                                                        <li key={`pat-${pid}`}>
+                                                                            <button
+                                                                                type="button"
+                                                                                className={`conv-sidebar-archived-toggle conv-sidebar-archived-toggle--project${projArchivedOpen ? ' is-expanded' : ''}`}
+                                                                                data-kb-highlight={highlightKey === `pat:${pid}` ? '' : undefined}
+                                                                                aria-expanded={projArchivedOpen}
+                                                                                onClick={() => toggleProjectArchivedExpanded(pid)}
+                                                                            >
+                                                                                <ChevronRight
+                                                                                    size={12}
+                                                                                    strokeWidth={2.5}
+                                                                                    aria-hidden
+                                                                                    className="conv-sidebar-archived-toggle-caret"
+                                                                                />
+                                                                                <Archive size={12} strokeWidth={2} aria-hidden />
+                                                                                <span>已归档</span>
+                                                                                <span className="conv-sidebar-archived-toggle-count">· {projArchived.length}</span>
+                                                                            </button>
+                                                                            {projArchivedOpen ? (
+                                                                                <ul className="conv-sidebar-list">
+                                                                                    {projArchived.map((c) => {
+                                                                                        const rowStatus = resolveConversationStatus(c.id, statusContext);
+                                                                                        return (
+                                                                                            <li key={c.id}>
+                                                                                                <ConvRow
+                                                                                                    conv={c}
+                                                                                                    archived
+                                                                                                    active={activeId === String(c.id)}
+                                                                                                    opened={openedIds.has(String(c.id))}
+                                                                                                    indented
+                                                                                                    highlighted={highlightKey === `pa:${pid}:${c.id}`}
+                                                                                                    primaryStatus={rowStatus.primaryStatus}
+                                                                                                    audible={rowStatus.audible}
+                                                                                                    statusLabel={rowStatus.statusLabel}
+                                                                                                    ariaDescription={rowStatus.ariaDescription}
+                                                                                                    onOpen={onOpenConversation}
+                                                                                                    onRename={onRenameConversation}
+                                                                                                    onUnarchive={handleUnarchiveConv}
+                                                                                                    archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
+                                                                                                    onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
+                                                                                                    onDelete={setDeleteTarget}
+                                                                                                />
+                                                                                            </li>
+                                                                                        );
+                                                                                    })}
+                                                                                </ul>
+                                                                            ) : null}
+                                                                        </li>
+                                                                    ) : null}
                                                                 </ul>
                                                             )}
                                                         </div>
@@ -1922,6 +2389,10 @@ function ConversationSidebar({
                                                         ariaDescription={rowStatus.ariaDescription}
                                                         onOpen={onOpenConversation}
                                                         onRename={onRenameConversation}
+                                                        onArchive={handleArchiveConv}
+                                                        archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
+                                                        onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                         onDelete={setDeleteTarget}
                                                         onDragStart={handleConvDragStart}
                                                         onDragEnd={handleConvDragEnd}
@@ -1931,6 +2402,56 @@ function ConversationSidebar({
                                         })}
                                     </ul>
                                 )}
+                                {!recentFilterHydrating && globalArchivedHistory.length > 0 ? (
+                                    <div className="conv-sidebar-global-archived">
+                                        <button
+                                            type="button"
+                                            className={`conv-sidebar-archived-toggle conv-sidebar-archived-toggle--global${globalArchivedExpanded ? ' is-expanded' : ''}`}
+                                            data-kb-highlight={highlightKey === 'gat' ? '' : undefined}
+                                            aria-expanded={globalArchivedExpanded}
+                                            onClick={toggleGlobalArchivedExpanded}
+                                        >
+                                            <ChevronRight
+                                                size={13}
+                                                strokeWidth={2.5}
+                                                aria-hidden
+                                                className="conv-sidebar-archived-toggle-caret"
+                                            />
+                                            <Archive size={13} strokeWidth={2} aria-hidden />
+                                            <span>已归档</span>
+                                            <span className="conv-sidebar-archived-toggle-count">· {globalArchivedHistory.length}</span>
+                                        </button>
+                                        {globalArchivedExpanded ? (
+                                            <ul className="conv-sidebar-list">
+                                                {globalArchivedHistory.map((c) => {
+                                                    const rowStatus = resolveConversationStatus(c.id, statusContext);
+                                                    return (
+                                                        <li key={c.id}>
+                                                            <ConvRow
+                                                                conv={c}
+                                                                archived
+                                                                active={activeId === String(c.id)}
+                                                                opened={openedIds.has(String(c.id))}
+                                                                highlighted={highlightKey === `ga:${c.id}`}
+                                                                primaryStatus={rowStatus.primaryStatus}
+                                                                audible={rowStatus.audible}
+                                                                statusLabel={rowStatus.statusLabel}
+                                                                ariaDescription={rowStatus.ariaDescription}
+                                                                onOpen={onOpenConversation}
+                                                                onRename={onRenameConversation}
+                                                                onUnarchive={handleUnarchiveConv}
+                                                                archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
+                                                                onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
+                                                                onDelete={setDeleteTarget}
+                                                            />
+                                                        </li>
+                                                    );
+                                                })}
+                                            </ul>
+                                        ) : null}
+                                    </div>
+                                ) : null}
                             </div>
                         </>
                     )}
