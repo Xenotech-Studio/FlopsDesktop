@@ -53,6 +53,7 @@ import MiniSlateComposer from ${JSON.stringify(path.join(root, "src/components/M
 import { shouldToggleConversationHeaderMenuShortcut } from ${JSON.stringify(path.join(root, "src/lib/conversationHeaderMenuShortcut.mjs"))};
 import { createSidebarShortcutController, isMac } from ${JSON.stringify(path.join(root, "src/shortcuts/core.mjs"))};
 import { hasVisibleAriaModal, isEscClaimActive } from ${JSON.stringify(path.join(root, "src/lib/escClaimRegistry.js"))};
+import { getGlobalTabFocusMode, mountGlobalTabFocusNavigation } from ${JSON.stringify(path.join(root, "src/lib/globalTabFocusNav.mjs"))};
 
 window.__EVENTS__ = [];
 window.__SHOULD_TOGGLE__ = shouldToggleConversationHeaderMenuShortcut;
@@ -72,11 +73,17 @@ function Harness() {
   window.__GET_STATE__ = () => {
     const active = document.activeElement;
     const slateEl = document.querySelector('.composer-pill [data-slate-editor="true"]');
+    const badge = document.querySelector('[data-global-tab-shortcut-badge="true"]');
+    const badgeVisible = Boolean(badge && !badge.hidden && badge.textContent);
     return {
       menuOpen: !!document.querySelector('.conv-header-menu-dropdown'),
       submenuOpen: !!document.querySelector('.conv-header-menu-submenu'),
       sidebarOpen: sidebarRef.current,
       debug,
+      navMode: getGlobalTabFocusMode(),
+      triggerHasNavFocus: Boolean(document.querySelector('.conv-header-menu-trigger[data-global-tab-nav-focus="true"]')),
+      badgeVisible,
+      badgeText: badgeVisible ? badge.textContent : null,
       activeText: active?.textContent?.trim() || '',
       activeId: active?.id || '',
       activeInRealComposer: Boolean(slateEl && (active === slateEl || slateEl.contains(active))),
@@ -89,8 +96,14 @@ function Harness() {
     };
   };
   window.__SET_MODAL__ = (v) => setModalOpen(Boolean(v));
+  window.__CLEAR_EVENTS__ = () => { window.__EVENTS__ = []; };
 
   useEffect(() => {
+    const unmountTabNav = mountGlobalTabFocusNavigation({
+      win: window,
+      doc: document,
+      isBlocked: () => isEscClaimActive() || hasVisibleAriaModal() || Boolean(document.querySelector('dialog:modal')),
+    });
     const controller = createSidebarShortcutController({
       mac: isMac(),
       isOpen: () => sidebarRef.current,
@@ -103,6 +116,7 @@ function Harness() {
     window.addEventListener('keydown', controller.onBubbleKeyDown, false);
     window.addEventListener('keyup', controller.onBubbleKeyUp, false);
     return () => {
+      unmountTabNav();
       window.removeEventListener('keydown', controller.onCaptureKeyDown, true);
       window.removeEventListener('keyup', controller.onCaptureKeyUp, true);
       window.removeEventListener('keydown', controller.onBubbleKeyDown, false);
@@ -112,22 +126,27 @@ function Harness() {
 
   return (
     <div style={{ padding: 20 }}>
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 20 }}>
-        <ConversationHeaderMenu
-          conversation={{ id: 'conv-1', title: 'Test Conv', encrypted: false }}
-          hasKUser={true}
-          showAgentLoopDebug={debug}
-          onToggleAgentLoopDebug={() => {
-            setDebug((v) => !v);
-            window.__EVENTS__.push('toggle-debug');
-          }}
-          onOpenInfo={() => window.__EVENTS__.push('open-info')}
-          onRefresh={() => window.__EVENTS__.push('refresh')}
-          onContinue={() => window.__EVENTS__.push('continue')}
-          onOpenDiag={() => window.__EVENTS__.push('open-diag')}
-          onUpgrade={() => window.__EVENTS__.push('upgrade')}
-          shortcutEnabled={true}
-        />
+      <div className="conversation-bar" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20 }}>
+        <div className="conversation-tabs" style={{ display: 'inline-flex', gap: 6 }}>
+          <button id="conv-tab-1" type="button" data-tab-id="conv-1" className="conversation-tab is-active">测试对话</button>
+        </div>
+        <div className="conversation-bar-actions" style={{ display: 'inline-flex', gap: 6 }}>
+          <ConversationHeaderMenu
+            conversation={{ id: 'conv-1', title: 'Test Conv', encrypted: false }}
+            hasKUser={true}
+            showAgentLoopDebug={debug}
+            onToggleAgentLoopDebug={() => {
+              setDebug((v) => !v);
+              window.__EVENTS__.push('toggle-debug');
+            }}
+            onOpenInfo={() => window.__EVENTS__.push('open-info')}
+            onRefresh={() => window.__EVENTS__.push('refresh')}
+            onContinue={() => window.__EVENTS__.push('continue')}
+            onOpenDiag={() => window.__EVENTS__.push('open-diag')}
+            onUpgrade={() => window.__EVENTS__.push('upgrade')}
+            shortcutEnabled={true}
+          />
+        </div>
       </div>
       <div className="composer-pill">
         <div className="composer-input-wrap">
@@ -427,10 +446,122 @@ app.whenReady().then(async () => {
     await js(`window.__SET_MODAL__(false);`);
     await wait(40);
 
-    // 8) Mouse hover on "更多…" still opens & closes submenu cleanly
-    await js(`document.querySelector('.conv-header-menu-trigger').click()`);
+    // 8) Global Tab -> ⋯ trigger -> Enter / Space / ArrowDown / ArrowUp immediately focuses first (or last) enabled menu item!
+    await js(`document.activeElement?.blur?.(); window.__CLEAR_EVENTS__();`);
+    await wait(30);
+    // Global Tab Stop #1 = conv-tab-1, Stop #2 = .conv-header-menu-trigger
+    await tapKey("Tab");
+    assert.equal((await getState()).activeId, "conv-tab-1", "Global Tab #1 lands on conversation tab");
+    await tapKey("Tab");
+    st = await getState();
+    assert.match(st.activeClass, /conv-header-menu-trigger/, "Global Tab #2 must land on ⋯ trigger");
+    assert.equal(st.triggerHasNavFocus, true, "⋯ trigger must have global Tab nav focus");
+    assert.equal(st.badgeText, mac ? "⌘⌫" : "Ctrl+Backspace", "⋯ trigger must show shortcut badge in Tab mode");
+
+    // 8a) Enter (with real Return + \r char sequence!) opens menu and IMMEDIATELY focuses & highlights 1st item without extra Tab, and does NOT prematurely trigger it!
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Return" });
+    win.webContents.sendInputEvent({ type: "char", keyCode: "\r" });
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode: "Return" });
+    await wait(55);
+    st = await getState();
+    assert.equal(st.menuOpen, true, "Enter on ⋯ trigger must open menu");
+    assert.equal(st.activeText, "对话信息", "Enter on ⋯ trigger must immediately focus 1st enabled item without extra Tab");
+    assert.equal(st.topHighlighted, "对话信息", "Enter on ⋯ trigger must immediately highlight 1st enabled item");
+    assert.deepEqual(st.events, [], "Enter opening menu must NOT prematurely activate 1st item");
+    assert.equal(st.badgeVisible, false, "global Tab shortcut badge must hide while inside menu");
+
+    // ArrowDown -> "更多…" -> ArrowRight enters submenu -> ArrowDown/Up -> Esc #1 (closes submenu to "更多…") -> Esc #2 (closes Level 1 to trigger, restores Tab mode) -> Esc #3 (exits Tab mode, sidebar stays closed) -> Esc #4 (opens sidebar)
+    await tapKey("Down");
+    assert.equal((await getState()).activeText, "刷新对话");
+    await tapKey("Up");
+    assert.equal((await getState()).activeText, "对话信息");
+    await tapKey("End");
+    assert.equal((await getState()).activeText, "升级为端到端加密");
+    await tapKey("Up");
+    assert.equal((await getState()).activeText, "更多…");
+    await tapKey("Right");
     await wait(50);
-    assert.equal((await getState()).menuOpen, true);
+    st = await getState();
+    assert.equal(st.submenuOpen, true, "ArrowRight on 更多… opens Level 2 submenu");
+    assert.equal(st.activeText, "显示代理循环调试", "entering Level 2 focuses 1st submenu item");
+    await tapKey("Down");
+    assert.match((await getState()).activeText, /请求原文记录/);
+    await tapKey("Up");
+    assert.equal((await getState()).activeText, "显示代理循环调试");
+
+    await tapKey("Escape");
+    st = await getState();
+    assert.equal(st.submenuOpen, false, "Esc #1 closes ONLY Level 2 submenu");
+    assert.equal(st.menuOpen, true, "Esc #1 keeps Level 1 menu open");
+    assert.equal(st.activeText, "更多…", "Esc #1 returns focus to 更多…");
+    assert.equal(st.sidebarOpen, false, "Esc #1 must NOT open sidebar");
+
+    await tapKey("Escape");
+    await wait(45);
+    st = await getState();
+    assert.equal(st.menuOpen, false, "Esc #2 closes Level 1 menu");
+    assert.match(st.activeClass, /conv-header-menu-trigger/, "Esc #2 restores focus back to ⋯ trigger");
+    assert.equal(st.triggerHasNavFocus, true, "Esc #2 restores global Tab nav focus on ⋯ trigger");
+    assert.equal(st.badgeText, mac ? "⌘⌫" : "Ctrl+Backspace", "Esc #2 restores shortcut badge on ⋯ trigger");
+    assert.equal(st.sidebarOpen, false, "Esc #2 must NOT open sidebar");
+
+    // 8b) Space (with realistic hold delay before keyUp!) opens menu and IMMEDIATELY focuses 1st item without firing keyUp click on 1st item!
+    await js(`window.__CLEAR_EVENTS__();`);
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
+    await wait(60);
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
+    await wait(55);
+    st = await getState();
+    assert.equal(st.menuOpen, true, "Space on ⋯ trigger must open menu");
+    assert.equal(st.activeText, "对话信息", "Space on ⋯ trigger must immediately focus 1st enabled item");
+    assert.equal(st.topHighlighted, "对话信息", "Space on ⋯ trigger must immediately highlight 1st enabled item");
+    assert.deepEqual(st.events, [], "Space keyUp on newly focused 1st item must NOT accidentally activate it");
+
+    // Esc closes menu back to ⋯ trigger, then Esc #3 exits global Tab mode (sidebar STILL closed), Esc #4 opens sidebar!
+    await tapKey("Escape");
+    await wait(45);
+    st = await getState();
+    assert.equal(st.menuOpen, false);
+    assert.match(st.activeClass, /conv-header-menu-trigger/);
+    assert.equal(st.triggerHasNavFocus, true);
+    assert.equal(st.sidebarOpen, false);
+
+    await tapKey("Escape");
+    await wait(30);
+    st = await getState();
+    assert.equal(st.triggerHasNavFocus, false, "Esc #3 exits global Tab focus mode");
+    assert.equal(st.sidebarOpen, false, "Esc #3 exiting global Tab mode must NOT open sidebar");
+
+    await tapKey("Escape");
+    assert.equal((await getState()).sidebarOpen, true, "Esc #4 after exiting Tab mode opens sidebar");
+    await tapKey("Escape");
+    assert.equal((await getState()).sidebarOpen, false, "Esc #5 closes sidebar");
+
+    // 8c) ArrowUp on focused ⋯ trigger opens menu and focuses last enabled item ("升级为端到端加密")
+    await tapKey("Tab");
+    await tapKey("Tab");
+    assert.match((await getState()).activeClass, /conv-header-menu-trigger/);
+    await tapKey("Up");
+    st = await getState();
+    assert.equal(st.menuOpen, true, "ArrowUp on ⋯ trigger opens menu");
+    assert.equal(st.activeText, "升级为端到端加密", "ArrowUp on ⋯ trigger focuses last enabled item");
+    await tapKey("Escape");
+    await wait(45);
+    assert.equal((await getState()).menuOpen, false);
+
+    // 9) Real mouse click on ⋯ trigger must NOT regress: opens WITHOUT forced 1st-item focus/highlight, hover opens/closes submenu, second click closes
+    const triggerCenter = await js(`(() => {
+      const r = document.querySelector('.conv-header-menu-trigger').getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    win.webContents.sendInputEvent({ type: "mouseDown", x: triggerCenter.x, y: triggerCenter.y, button: "left", clickCount: 1 });
+    win.webContents.sendInputEvent({ type: "mouseUp", x: triggerCenter.x, y: triggerCenter.y, button: "left", clickCount: 1 });
+    await wait(60);
+    st = await getState();
+    assert.equal(st.menuOpen, true, "real mouse click must open ⋯ menu");
+    assert.equal(st.topHighlighted, null, "mouse click open must NOT force keyboard highlight on 1st item");
+    assert.notEqual(st.activeText, "对话信息", "mouse click open must NOT steal focus onto 1st menu item");
+
     const moreCenter = await js(`(() => {
       const r = document.querySelector('.conv-header-menu-more').getBoundingClientRect();
       return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
@@ -442,8 +573,13 @@ app.whenReady().then(async () => {
     await wait(240);
     assert.equal((await getState()).submenuOpen, false, "mouse leave must still close submenu");
 
+    win.webContents.sendInputEvent({ type: "mouseDown", x: triggerCenter.x, y: triggerCenter.y, button: "left", clickCount: 1 });
+    win.webContents.sendInputEvent({ type: "mouseUp", x: triggerCenter.x, y: triggerCenter.y, button: "left", clickCount: 1 });
+    await wait(60);
+    assert.equal((await getState()).menuOpen, false, "second real mouse click on ⋯ trigger must close menu");
+
     assert.equal(errors.length, 0, `unexpected console errors: ${errors.join(" | ")}`);
-    console.log("PASS: real Electron ConversationHeaderMenu (Mod+Backspace, text-delete safety, Level 1/2 Arrow/Tab/Enter, escClaimRegistry LIFO stack, focus restore, mouse hover)");
+    console.log("PASS: real Electron ConversationHeaderMenu (Global Tab + Enter/Space/ArrowUp, Mod+Backspace, text-delete safety, Level 1/2 Arrow/Tab/Enter, escClaimRegistry LIFO stack, focus restore, real mouse click & hover)");
     app.exit(0);
   } catch (err) {
     console.error("FAIL:", err);

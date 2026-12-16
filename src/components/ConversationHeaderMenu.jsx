@@ -5,6 +5,7 @@ import { isMac } from "../shortcuts/core.mjs";
 import {
   getNavigableMenuItems,
   isRestorableMenuFocusTarget,
+  resolveConversationHeaderMenuTriggerAction,
   shouldToggleConversationHeaderMenuShortcut,
   stepMenuIndex,
 } from "../lib/conversationHeaderMenuShortcut.mjs";
@@ -55,7 +56,7 @@ export default function ConversationHeaderMenu({
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
   const prevFocusRef = useRef(null);
-  const focusFirstOnOpenRef = useRef(false);
+  const focusTargetOnOpenRef = useRef(null);
   const openRef = useRef(open);
   openRef.current = open;
 
@@ -76,18 +77,18 @@ export default function ConversationHeaderMenu({
   }, []);
 
   const close = useCallback(() => {
-    focusFirstOnOpenRef.current = false;
+    focusTargetOnOpenRef.current = null;
     prevFocusRef.current = null;
     setOpen(false);
   }, []);
 
   const closeWithFocusRestore = useCallback(() => {
-    focusFirstOnOpenRef.current = false;
+    focusTargetOnOpenRef.current = null;
     setOpen(false);
     restoreFocus();
   }, [restoreFocus]);
 
-  const openMenu = useCallback(({ focusFirst = false } = {}) => {
+  const openMenu = useCallback(({ focusFirst = false, focusTarget = null } = {}) => {
     if (!readyRef.current) return;
     if (!openRef.current) {
       const active = typeof document !== "undefined" ? document.activeElement : null;
@@ -95,7 +96,7 @@ export default function ConversationHeaderMenu({
         prevFocusRef.current = active;
       }
     }
-    focusFirstOnOpenRef.current = Boolean(focusFirst);
+    focusTargetOnOpenRef.current = focusTarget || (focusFirst ? "first" : null);
     setOpen(true);
   }, []);
 
@@ -106,7 +107,7 @@ export default function ConversationHeaderMenu({
   useEffect(() => {
     if (ready) return;
     setOpen(false);
-    focusFirstOnOpenRef.current = false;
+    focusTargetOnOpenRef.current = null;
     prevFocusRef.current = null;
   }, [ready]);
 
@@ -161,22 +162,55 @@ export default function ConversationHeaderMenu({
     };
   }, [open, close]);
 
-  // 键盘打开菜单时初始高亮并聚焦第一个可用菜单项
-  useLayoutEffect(() => {
-    if (!open || !focusFirstOnOpenRef.current || !menuRef.current) return;
-    focusFirstOnOpenRef.current = false;
-    const items = getNavigableMenuItems(menuRef.current, { excludeSelector: SUBMENU_SELECTOR });
-    if (items[0]) {
-      syncTopMenuHighlight(menuRef.current, items[0]);
-      items[0].focus({ preventScroll: true });
-    }
-  }, [open]);
-
   const focusTopItem = useCallback((el) => {
     if (!el || !menuRef.current) return;
     syncTopMenuHighlight(menuRef.current, el);
     el.focus({ preventScroll: true });
   }, []);
+
+  const focusTopMenuEdge = useCallback(
+    (edge = "first") => {
+      if (!menuRef.current) return false;
+      const items = getNavigableMenuItems(menuRef.current, { excludeSelector: SUBMENU_SELECTOR });
+      const target = edge === "last" ? items[items.length - 1] : items[0];
+      if (!target) return false;
+      focusTopItem(target);
+      return true;
+    },
+    [focusTopItem],
+  );
+
+  // 键盘打开菜单时初始高亮并聚焦第一个（或 ArrowUp 时最后一个）可用菜单项
+  useLayoutEffect(() => {
+    if (!open || !focusTargetOnOpenRef.current || !menuRef.current) return;
+    const edge = focusTargetOnOpenRef.current;
+    focusTargetOnOpenRef.current = null;
+    focusTopMenuEdge(edge);
+  }, [open, focusTopMenuEdge]);
+
+  const handleTriggerKeyDown = useCallback(
+    (e) => {
+      const action = resolveConversationHeaderMenuTriggerAction(e, {
+        isOpen: openRef.current,
+        ready: readyRef.current,
+      });
+      if (!action) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (action === "close") {
+        close();
+      } else if (action === "open-first") {
+        openMenu({ focusTarget: "first" });
+      } else if (action === "open-last") {
+        openMenu({ focusTarget: "last" });
+      } else if (action === "focus-first") {
+        focusTopMenuEdge("first");
+      } else if (action === "focus-last") {
+        focusTopMenuEdge("last");
+      }
+    },
+    [close, openMenu, focusTopMenuEdge],
+  );
 
   const handleMenuKeyDown = useCallback(
     (e) => {
@@ -242,9 +276,14 @@ export default function ConversationHeaderMenu({
         ref={triggerRef}
         type="button"
         className={`conv-header-menu-trigger${open ? " is-open" : ""}`}
-        onClick={() => {
-          if (open) close();
-          else openMenu({ focusFirst: false });
+        onKeyDown={handleTriggerKeyDown}
+        onClick={(e) => {
+          if (openRef.current) {
+            close();
+          } else {
+            const isKeyboardOrAtClick = e.detail === 0 && e.nativeEvent?.isTrusted === true;
+            openMenu({ focusTarget: isKeyboardOrAtClick ? "first" : null });
+          }
         }}
         disabled={!ready}
         aria-haspopup="menu"

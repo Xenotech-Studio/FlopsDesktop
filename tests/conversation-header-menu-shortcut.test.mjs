@@ -5,6 +5,7 @@ import { JSDOM } from "jsdom";
 import {
   getNavigableMenuItems,
   isConversationHeaderMenuChord,
+  resolveConversationHeaderMenuTriggerAction,
   shouldToggleConversationHeaderMenuShortcut,
   shouldYieldBackspaceToTextEditing,
   stepMenuIndex,
@@ -112,9 +113,38 @@ test("text-deletion conflict guard yields in editors/inputs and non-empty compos
   assert.equal(shouldToggleConversationHeaderMenuShortcut(ev, { mac: true, enabled: true, ready: true, isOpen: true, hasBlockingOverlay: true }), true);
 });
 
-test("getNavigableMenuItems skips disabled items and excludes nested submenu buttons; stepMenuIndex wraps cleanly", () => {
+test("resolveConversationHeaderMenuTriggerAction maps plain Enter/Space/ArrowDown/ArrowUp and ignores modifiers, IME, repeat, and not-ready", () => {
+  // Closed menu: Enter/Space/ArrowDown open and focus first; ArrowUp opens and focuses last
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Enter" }, { isOpen: false, ready: true }), "open-first");
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: " " }, { isOpen: false, ready: true }), "open-first");
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "ArrowDown" }, { isOpen: false, ready: true }), "open-first");
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "ArrowUp" }, { isOpen: false, ready: true }), "open-last");
+
+  // Open menu (e.g. mouse-opened with focus still on trigger): Enter/Space closes; ArrowDown/Up enters menu
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Enter" }, { isOpen: true, ready: true }), "close");
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: " " }, { isOpen: true, ready: true }), "close");
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "ArrowDown" }, { isOpen: true, ready: true }), "focus-first");
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "ArrowUp" }, { isOpen: true, ready: true }), "focus-last");
+
+  // Reject unrelated keys, modifiers, repeat, IME, defaultPrevented, or not-ready
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Tab" }, { isOpen: false, ready: true }), null);
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Escape" }, { isOpen: true, ready: true }), null);
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Enter", metaKey: true }, { isOpen: false, ready: true }), null);
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Enter", ctrlKey: true }, { isOpen: false, ready: true }), null);
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Enter", altKey: true }, { isOpen: false, ready: true }), null);
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: " ", shiftKey: true }, { isOpen: false, ready: true }), null);
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Enter", repeat: true }, { isOpen: false, ready: true }), null);
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Enter", isComposing: true }, { isOpen: false, ready: true }), null);
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Enter", keyCode: 229 }, { isOpen: false, ready: true }), null);
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Enter", defaultPrevented: true }, { isOpen: false, ready: true }), null);
+  assert.equal(resolveConversationHeaderMenuTriggerAction({ key: "Enter" }, { isOpen: false, ready: false }), null);
+});
+
+test("getNavigableMenuItems skips disabled/hidden items and excludes nested submenu buttons; stepMenuIndex wraps cleanly", () => {
   const dom = new JSDOM(`<!doctype html>
     <div id="menu">
+      <button id="disabled-first" role="menuitem" disabled>Disabled First</button>
+      <button id="hidden-first" role="menuitem" hidden>Hidden First</button>
       <button id="a" role="menuitem">A</button>
       <button id="b" role="menuitem" disabled>B</button>
       <div>

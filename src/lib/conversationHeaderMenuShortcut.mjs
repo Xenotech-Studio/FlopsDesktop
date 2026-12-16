@@ -188,7 +188,34 @@ export function shouldToggleConversationHeaderMenuShortcut(
 }
 
 /**
- * 返回菜单容器内的可导航菜单项（跳过 disabled，排除嵌套子菜单内的按钮）。
+ * 判断对话右上角 ⋯ 菜单触发按钮的键盘动作：
+ * - Enter / Space：关闭时打开并聚焦第一个可用项（open-first）；已打开时收起（close）。
+ * - ArrowDown：关闭时打开并聚焦第一项（open-first）；已打开时直接聚焦第一项（focus-first）。
+ * - ArrowUp：关闭时打开并聚焦最后一项（open-last）；已打开时直接聚焦最后一项（focus-last）。
+ * - 拒绝 IME 组合态、repeat、defaultPrevented 及携带修饰键的按键。
+ */
+export function resolveConversationHeaderMenuTriggerAction(
+  event,
+  { isOpen = false, ready = true } = {},
+) {
+  if (!ready || !event || event.defaultPrevented || event.repeat) return null;
+  if (event.isComposing || event.keyCode === 229) return null;
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return null;
+
+  if (event.key === "Enter" || event.key === " ") {
+    return isOpen ? "close" : "open-first";
+  }
+  if (event.key === "ArrowDown") {
+    return isOpen ? "focus-first" : "open-first";
+  }
+  if (event.key === "ArrowUp") {
+    return isOpen ? "focus-last" : "open-last";
+  }
+  return null;
+}
+
+/**
+ * 返回菜单容器内的可导航菜单项（跳过 disabled/hidden，排除嵌套子菜单内的按钮）。
  */
 export function getNavigableMenuItems(container, { excludeSelector = "" } = {}) {
   if (!container || typeof container.querySelectorAll !== "function") return [];
@@ -196,7 +223,7 @@ export function getNavigableMenuItems(container, { excludeSelector = "" } = {}) 
     container.querySelectorAll('button[role="menuitem"], button[role="menuitemcheckbox"]'),
   );
   return all.filter((el) => {
-    if (el.disabled) return false;
+    if (el.disabled || el.hidden || el.getAttribute?.("aria-hidden") === "true") return false;
     if (excludeSelector && typeof el.closest === "function") {
       const nested = el.closest(excludeSelector);
       if (nested && nested !== container) return false;
