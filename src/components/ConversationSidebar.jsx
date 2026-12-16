@@ -284,6 +284,7 @@ const ConvRow = memo(function ConvRow({
                             type="button"
                             className="conv-sidebar-archive-reconcile-btn"
                             aria-label="忽略未知状态提示"
+                            title="仅隐藏提示，不会取消先前发出的请求，旧操作仍可能在服务端稍后执行"
                             onClick={(e) => {
                                 e.stopPropagation();
                                 onDismissUnknownArchive(id);

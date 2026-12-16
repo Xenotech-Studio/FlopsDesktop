@@ -1,19 +1,34 @@
 /**
  * Account-scoped conversation archive sync engine (FlopsDesktop).
  *
- * Minimal verifiable server-authoritative model (parity with FlopsWeb):
- * - SQLite single-tx atomic `PUT` with per-conversation `expected_item_rev` precondition (`409` on
- *   stale delayed first `PUT` or post-eviction replay after any newer write including same-state).
- * - Non-optimistic writes: list state updates ONLY after authoritative confirmation.
+ * Minimal verifiable server-authoritative model (full parity with FlopsWeb):
+ * - SQLite on the server is the single source of truth; `PUT /api/user/conversation-archives/{id}`
+ *   commits membership, monotonically advances persistent per-(user_id, conversation_id) `item_rev`
+ *   (including same-state writes and surviving delete+recreate), and returns the post-commit
+ *   snapshot in ONE `BEGIN IMMEDIATE` transaction.
+ * - Non-optimistic writes: list state updates ONLY after authoritative confirmation + 3-field
+ *   receipt verification.
+ * - Strict CAS capability state machine:
+ *   - `'unknown'` (initial / SSE arrived before initial GET / initial GET held or failed):
+ *     WRITES STRICTLY FORBIDDEN (ZERO unconditional PUTs).
+ *   - `'gate_disabled'` (server deploy gate is `'draining'` or `'legacy_writer_detected'`):
+ *     WRITES STRICTLY FORBIDDEN (fail-closed; mixed old/new writers are NOT safe).
+ *   - `'supported'` (server explicitly confirmed `cas_supported: true` + `item_revs`):
+ *     CONDITIONAL PUT ONLY (`expected_item_rev` always attached; `PUT 200` must pass 3-field
+ *     `op_id + conversation_id + archived` receipt verification).
+ *   - `'legacy_no_cas'` (confirmed pre-CAS old server via completed HTTP GET 200 without
+ *     `cas_supported`/`item_revs`): explicitly flagged `legacyDegraded: true`, `casSupported: false`.
  * - Honest unknown-outcome handling: disables direct/same-ID retry while unknown; offers strictly
  *   read-only `checkUnknownOp` (3-field verified `op_id + conversation_id + archived`) and
- *   explicit `dismissUnknownOp`.
- * - Clean `0/0` concurrent-GET vs epoch-changing `PUT` reconciliation distinguishing Success,
- *   Authoritative Conflict, and Unknown.
+ *   explicit `dismissUnknownOp` whose copy clearly warns that dismissing hides the notice only
+ *   and does NOT cancel an earlier in-flight request.
  */
 
 const UNSUPPORTED_STATUSES = new Set([404, 405, 501]);
 const MAX_RECONFIRM_ATTEMPTS = 3;
+
+export const DISMISS_UNKNOWN_WARNING =
+  "已隐藏未知状态提示。注意：忽略不会取消先前发出的请求，旧操作仍可能在服务端稍后执行；请以刷新后的列表状态为准。";
 
 let nextOpSeq = 0;
 
@@ -82,8 +97,8 @@ function createUnknownOutcomeError(cause, opId, customMessage = "") {
   const err = new Error(
     customMessage ||
       (isTimeout
-        ? "归档操作超时，结果暂不确定（服务端可能仍在处理）。已禁用直接重试，请点击「查询状态」核实。"
-        : "网络中断或服务端异常，操作结果暂不确定。已禁用直接重试，请点击「查询状态」核实。"),
+        ? "归档操作超时，结果暂不确定（服务端可能仍在处理）。已禁用直接重试，请点击「查询状态」核实；「忽略」仅隐藏提示，不会取消旧请求。"
+        : "网络中断或服务端异常，操作结果暂不确定。已禁用直接重试，请点击「查询状态」核实；「忽略」仅隐藏提示，不会取消旧请求。"),
   );
   err.resultUnknown = true;
   err.confirmationPending = true;
@@ -93,13 +108,41 @@ function createUnknownOutcomeError(cause, opId, customMessage = "") {
   return err;
 }
 
+function createCapabilityUnknownError() {
+  const err = new Error("正在确认服务端归档能力，暂不可写入，请稍后再试。");
+  err.capabilityUnknown = true;
+  return err;
+}
+
+function createCasGateBlockedError(mode, customMessage = "") {
+  const msg =
+    customMessage ||
+    (mode === "legacy_writer_detected"
+      ? "服务端检测到未排空的旧写节点，已暂停归档写入以防并发覆盖，请待升级完成后再试。"
+      : "服务端正在排空旧写节点，归档写入已暂时禁用以防并发覆盖，请待升级完成后再试。");
+  const err = new Error(msg);
+  err.casGateBlocked = true;
+  err.casGateMode = mode || "draining";
+  return err;
+}
+
+function createLegacyWriteBlockedError() {
+  const err = new Error("旧版服务端不支持归档条件版本校验（CAS），当前策略已禁止不安全写入。");
+  err.legacyWriteBlocked = true;
+  return err;
+}
+
 function isDefinitiveClientRejection(error) {
   const status = Number(error?.status);
   return status === 400 || status === 401 || status === 403 || status === 404 || status === 422;
 }
 
+function isPlainObject(v) {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v));
+}
+
 function verifyAppliedReceipt(opStatus, expected) {
-  if (!opStatus || typeof opStatus !== "object") return false;
+  if (!isPlainObject(opStatus)) return false;
   return (
     opStatus.status === "applied" &&
     opStatus.op_id === expected.opId &&
@@ -112,14 +155,18 @@ export function createConversationArchiveSync({
   request,
   onChange,
   onError,
+  allowLegacyNoCasWrites = true,
 }) {
   let serverFrame = null;
   let supported = false;
   let unsupported = false;
-  let itemRevsSupported = false;
+  // "unknown" | "supported" | "gate_disabled" | "legacy_no_cas"
+  let casCapability = "unknown";
+  let casGateMode = null;
   const itemRevs = new Map();
   const sseChangedIds = new Set();
   let pending = [];
+  // Purely in-memory ambiguous timeout/disconnect/mismatch entries: Map<convId, { id, archived, opId, baseEpoch, baseSeq }>
   const unknownOps = new Map();
   let sending = false;
   let disposed = false;
@@ -132,19 +179,68 @@ export function createConversationArchiveSync({
   const seenConnectionIds = new Set();
   const abortController = typeof AbortController !== "undefined" ? new AbortController() : null;
 
-  const syncItemRevsFromPayload = (raw) => {
-    if (!raw || typeof raw !== "object") return;
-    if (raw.item_revs && typeof raw.item_revs === "object" && !Array.isArray(raw.item_revs)) {
-      itemRevsSupported = true;
+  const markDiffIdsDirty = (frameA, frameB) => {
+    if (!frameA || !frameB) return;
+    const setA = new Set(frameA.conversation_ids);
+    const setB = new Set(frameB.conversation_ids);
+    for (const id of setA) {
+      if (!setB.has(id)) sseChangedIds.add(id);
+    }
+    for (const id of setB) {
+      if (!setA.has(id)) sseChangedIds.add(id);
+    }
+  };
+
+  const syncCapabilityFromHttpPayload = (raw, source, { clearSseChanges = true } = {}) => {
+    if (!isPlainObject(raw)) return false;
+    const prevCap = casCapability;
+    const prevGate = casGateMode;
+
+    const hasExplicitCasBool = typeof raw.cas_supported === "boolean";
+    const hasGateMode = typeof raw.cas_gate_mode === "string" && raw.cas_gate_mode.trim().length > 0;
+    const hasItemRevs = isPlainObject(raw.item_revs);
+
+    if (
+      raw.cas_supported === false ||
+      raw.cas_gate_mode === "draining" ||
+      raw.cas_gate_mode === "legacy_writer_detected"
+    ) {
+      casCapability = "gate_disabled";
+      casGateMode = hasGateMode ? raw.cas_gate_mode.trim() : "draining";
       itemRevs.clear();
       sseChangedIds.clear();
+    } else if (raw.cas_supported === true && hasItemRevs) {
+      casCapability = "supported";
+      casGateMode = hasGateMode ? raw.cas_gate_mode.trim() : "enforced";
+      itemRevs.clear();
+      if (clearSseChanges) sseChangedIds.clear();
       for (const [k, v] of Object.entries(raw.item_revs)) {
         const sid = String(k ?? "").trim();
         if (sid && Number.isInteger(v) && v >= 0) {
           itemRevs.set(sid, v);
         }
       }
+    } else if (!hasExplicitCasBool && !hasGateMode && !hasItemRevs) {
+      if (casCapability === "unknown") {
+        if (source === "get") {
+          casCapability = "legacy_no_cas";
+          casGateMode = null;
+        }
+      } else if (casCapability === "supported") {
+        casCapability = "gate_disabled";
+        casGateMode = "legacy_writer_detected";
+        itemRevs.clear();
+      }
     }
+
+    return casCapability !== prevCap || casGateMode !== prevGate;
+  };
+
+  const canWriteNow = () => {
+    if (!supported) return false;
+    if (casCapability === "supported") return true;
+    if (casCapability === "legacy_no_cas" && allowLegacyNoCasWrites) return true;
+    return false;
   };
 
   const emit = () => {
@@ -167,7 +263,12 @@ export function createConversationArchiveSync({
       serverArchiveIds: [...baseIds],
       supported,
       unsupported,
-      itemRevsSupported,
+      casCapability,
+      casGateMode,
+      casSupported: casCapability === "supported",
+      itemRevsSupported: casCapability === "supported",
+      legacyDegraded: casCapability === "legacy_no_cas",
+      canWrite: canWriteNow(),
       seq: serverFrame ? serverFrame.seq : -1,
       epoch: serverFrame?.epoch,
       busyIds,
@@ -194,12 +295,14 @@ export function createConversationArchiveSync({
     if (disposed || !validArchiveFrame(rawFrame)) return false;
     const frame = normalizeArchiveFrame(rawFrame);
     const previous = serverFrame;
+    const isHttpSource = source === "get" || source === "put" || source === "conflict";
     if (previous) {
       const sameEpoch = previous.epoch === frame.epoch;
       if (sameEpoch) {
         if (frame.seq === previous.seq) {
-          if (source === "get" || source === "put" || source === "conflict") {
-            syncItemRevsFromPayload(rawFrame);
+          if (isHttpSource) {
+            const capChanged = syncCapabilityFromHttpPayload(rawFrame, source, { clearSseChanges: true });
+            if (capChanged) emit();
           }
           return false;
         }
@@ -215,16 +318,9 @@ export function createConversationArchiveSync({
       rollbackGen += 1;
     }
     if (source === "sse" && previous) {
-      const prevSet = new Set(previous.conversation_ids);
-      const nextSet = new Set(frame.conversation_ids);
-      for (const id of prevSet) {
-        if (!nextSet.has(id)) sseChangedIds.add(id);
-      }
-      for (const id of nextSet) {
-        if (!prevSet.has(id)) sseChangedIds.add(id);
-      }
-    } else if (source === "get" || source === "put" || source === "conflict") {
-      syncItemRevsFromPayload(rawFrame);
+      markDiffIdsDirty(previous, frame);
+    } else if (isHttpSource) {
+      syncCapabilityFromHttpPayload(rawFrame, source, { clearSseChanges: true });
     }
     serverFrame = frame;
     frameRevision += 1;
@@ -281,7 +377,7 @@ export function createConversationArchiveSync({
           if (!silentOnError) onError?.(err);
           return { status: "failed", frame: null, opStatus: null, error: err };
         }
-        const opStatus = raw?.op_status && typeof raw.op_status === "object" ? raw.op_status : null;
+        const opStatus = isPlainObject(raw?.op_status) ? raw.op_status : null;
         const normalizedRaw = normalizeArchiveFrame(raw);
         const isLatestRead = readId === latestRead;
         const canConfirmRollback =
@@ -333,7 +429,23 @@ export function createConversationArchiveSync({
             normalizedRaw.epoch === serverFrame.epoch &&
             normalizedRaw.seq === serverFrame.seq
           ) {
-            syncItemRevsFromPayload(raw);
+            const capChanged = syncCapabilityFromHttpPayload(raw, "get", { clearSseChanges: true });
+            if (capChanged) emit();
+          } else if (
+            serverFrame &&
+            normalizedRaw.epoch === serverFrame.epoch &&
+            normalizedRaw.seq < serverFrame.seq
+          ) {
+            const capChanged = syncCapabilityFromHttpPayload(raw, "get", { clearSseChanges: false });
+            markDiffIdsDirty(normalizedRaw, serverFrame);
+            if (capChanged) emit();
+          } else if (
+            raw.cas_supported === false ||
+            raw.cas_gate_mode === "draining" ||
+            raw.cas_gate_mode === "legacy_writer_detected"
+          ) {
+            const capChanged = syncCapabilityFromHttpPayload(raw, "get", { clearSseChanges: false });
+            if (capChanged) emit();
           }
           return { status: "discarded", frame: serverFrame, opStatus, error: null };
         }
@@ -416,12 +528,12 @@ export function createConversationArchiveSync({
     }
 
     const opStatus = res.opStatus;
-    if (opStatus && typeof opStatus === "object") {
+    if (isPlainObject(opStatus)) {
       if (opStatus.status === "applied") {
         if (!verifyAppliedReceipt(opStatus, entry)) {
           if (!silentOnNotFound) {
             const mismatchErr = new Error(
-              "服务端返回的操作回执与当前请求不匹配，结果仍不确定，请刷新核对列表。",
+              "服务端返回的操作回执与当前请求不匹配，结果仍不确定，请刷新核对列表；「忽略」仅隐藏提示，不会取消旧请求。",
             );
             mismatchErr.resultUnknown = true;
             mismatchErr.receiptMismatch = true;
@@ -439,7 +551,7 @@ export function createConversationArchiveSync({
       if (opStatus.status === "not_found" && opStatus.op_id === entry.opId) {
         if (!silentOnNotFound) {
           const infoErr = new Error(
-            "服务端当前回执窗口内未查到该操作（可能未送达、仍在处理中，或已超过保留期被淘汰）。请核对当前列表状态后再决定是否点击「忽略」。",
+            "服务端当前回执窗口内未查到该操作（可能未送达、仍在处理中，或已超过保留期被淘汰）。「忽略」仅隐藏提示，不会取消可能仍在执行的旧请求。",
           );
           infoErr.resultUnknown = true;
           infoErr.opNotFound = true;
@@ -451,7 +563,7 @@ export function createConversationArchiveSync({
 
     if (!silentOnNotFound) {
       const infoErr = new Error(
-        "旧版服务端不支持操作回执查询，已禁用重试；已刷新当前列表，请核对后点击「忽略」。",
+        "旧版服务端不支持操作回执查询，已禁用重试；已刷新当前列表，「忽略」仅隐藏提示，不会取消可能仍在执行的旧请求。",
       );
       infoErr.resultUnknown = true;
       infoErr.receiptUnsupported = true;
@@ -501,13 +613,30 @@ export function createConversationArchiveSync({
     }
   };
 
+  const rejectWriteCapability = () => {
+    if (casCapability === "unknown") return createCapabilityUnknownError();
+    if (casCapability === "gate_disabled") return createCasGateBlockedError(casGateMode);
+    if (casCapability === "legacy_no_cas" && !allowLegacyNoCasWrites) return createLegacyWriteBlockedError();
+    return null;
+  };
+
   const drain = async () => {
     if (sending || disposed) return;
     sending = true;
     try {
       while (pending.length > 0 && !disposed) {
         const current = pending[0];
-        if (itemRevsSupported && sseChangedIds.has(current.id)) {
+
+        const capErrBefore = rejectWriteCapability();
+        if (capErrBefore) {
+          if (pending[0] === current) pending.shift();
+          emit();
+          onError?.(capErrBefore);
+          current.reject(capErrBefore);
+          continue;
+        }
+
+        if (casCapability === "supported" && sseChangedIds.has(current.id)) {
           const preSync = await refreshInternal({ silentOnError: true, includeItemRevs: true });
           if (disposed || preSync.status === "aborted") break;
           if (preSync.status === "failed") {
@@ -515,6 +644,14 @@ export function createConversationArchiveSync({
             emit();
             onError?.(preSync.error);
             current.reject(preSync.error);
+            continue;
+          }
+          const capErrAfterPreSync = rejectWriteCapability();
+          if (capErrAfterPreSync) {
+            if (pending[0] === current) pending.shift();
+            emit();
+            onError?.(capErrAfterPreSync);
+            current.reject(capErrAfterPreSync);
             continue;
           }
           if (serverFrame && serverFrame.conversation_ids.includes(current.id) === current.archived) {
@@ -525,9 +662,10 @@ export function createConversationArchiveSync({
           }
         }
 
+        const writeCapability = casCapability;
+        const expectedItemRev = writeCapability === "supported" ? (itemRevs.get(current.id) ?? 0) : undefined;
         current.baseEpoch = serverFrame?.epoch;
         current.baseSeq = serverFrame ? serverFrame.seq : -1;
-        const expectedItemRev = itemRevsSupported ? (itemRevs.get(current.id) ?? 0) : undefined;
         const startReadId = latestRead;
 
         try {
@@ -544,8 +682,40 @@ export function createConversationArchiveSync({
           if (!validArchiveFrame(raw)) {
             throw new Error("归档接口返回了无效数据，请重试。");
           }
+
+          const hasReceiptObj = raw.op_status !== undefined && raw.op_status !== null;
+          const requireReceipt = writeCapability === "supported";
+          const receiptValid = requireReceipt
+            ? verifyAppliedReceipt(raw.op_status, current)
+            : (!hasReceiptObj || verifyAppliedReceipt(raw.op_status, current));
+
+          if (!receiptValid) {
+            if (pending[0] === current) pending.shift();
+            const rawFrame = normalizeArchiveFrame(raw);
+            if (!serverFrame || (rawFrame.epoch === serverFrame.epoch && rawFrame.seq > serverFrame.seq)) {
+              accept(raw, { allowEpochChange: !serverFrame, allowRollback: false, source: "put" });
+            }
+            unknownOps.set(current.id, {
+              id: current.id,
+              archived: current.archived,
+              opId: current.opId,
+              baseEpoch: current.baseEpoch,
+              baseSeq: current.baseSeq,
+            });
+            emit();
+            const mismatchErr = createUnknownOutcomeError(
+              null,
+              current.opId,
+              "服务端返回的归档回执与本次操作不匹配，结果暂不确定。已禁用直接重试，请点击「查询状态」核实；「忽略」仅隐藏提示，不会取消旧请求。",
+            );
+            mismatchErr.receiptMismatch = true;
+            onError?.(mismatchErr);
+            current.reject(mismatchErr);
+            continue;
+          }
+
           const putFrame = normalizeArchiveFrame(raw);
-          let postPutOutcome = "resolved";
+          let postPutOutcome = "resolved"; // "resolved" | "unknown"
           let postPutUnknownErr = null;
 
           if (!serverFrame) {
@@ -601,7 +771,7 @@ export function createConversationArchiveSync({
             const unknownErr = createUnknownOutcomeError(
               postPutUnknownErr,
               current.opId,
-              "归档请求已返回，但并发对账未能确认最终版本，结果暂不确定。已禁用直接重试，请点击「查询状态」核实。",
+              "归档请求已返回，但并发对账未能确认最终版本，结果暂不确定。已禁用直接重试，请点击「查询状态」核实；「忽略」仅隐藏提示，不会取消旧请求。",
             );
             onError?.(unknownErr);
             current.reject(unknownErr);
@@ -622,7 +792,16 @@ export function createConversationArchiveSync({
           if (disposed) break;
           if (pending[0] === current) pending.shift();
 
-          if (Number(error?.status) === 409) {
+          if (Number(error?.status) === 503 && error?.casGateMode) {
+            casCapability = "gate_disabled";
+            casGateMode = error.casGateMode;
+            itemRevs.clear();
+            emit();
+            const gateErr = createCasGateBlockedError(error.casGateMode, error.casGateMessage || "");
+            gateErr.status = 503;
+            onError?.(gateErr);
+            current.reject(gateErr);
+          } else if (Number(error?.status) === 409) {
             if (error?.conflictSnapshot && validArchiveFrame(error.conflictSnapshot)) {
               accept(error.conflictSnapshot, {
                 allowEpochChange: true,
@@ -695,12 +874,17 @@ export function createConversationArchiveSync({
       }
       if (unknownOps.has(sid)) {
         const err = new Error(
-          "该对话上次操作结果未知，已禁用直接重试。请先点击「查询状态」核实，或核对当前列表后点击「忽略」再操作。",
+          "该对话上次操作结果未知，已禁用直接重试。请先点击「查询状态」核实，或核对当前列表后点击「忽略」（忽略不会取消旧请求）。",
         );
         err.resultUnknown = true;
         err.retryBlocked = true;
         onError?.(err);
         return Promise.reject(err);
+      }
+      const capErr = rejectWriteCapability();
+      if (capErr) {
+        onError?.(capErr);
+        return Promise.reject(capErr);
       }
       const desired = Boolean(archived);
       const opId = makeOpId();
@@ -722,9 +906,10 @@ export function createConversationArchiveSync({
     checkUnknownOp,
     dismissUnknownOp(id) {
       const sid = String(id ?? "").trim();
-      if (!sid || !unknownOps.has(sid)) return;
+      if (!sid || !unknownOps.has(sid)) return { dismissed: false, warning: "" };
       unknownOps.delete(sid);
       emit();
+      return { dismissed: true, warning: DISMISS_UNKNOWN_WARNING };
     },
     clearConversation(id) {
       const sid = String(id ?? "").trim();

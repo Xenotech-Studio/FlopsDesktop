@@ -1523,6 +1523,8 @@ function App() {
             let detail = "";
             let conflictSnapshot = null;
             let conflictMessage = "";
+            let casGateMode = "";
+            let casGateMessage = "";
             try {
               const body = await res.json();
               if (body && typeof body.detail === "string") {
@@ -1535,16 +1537,26 @@ function App() {
                 if (body.detail.snapshot && typeof body.detail.snapshot === "object") {
                   conflictSnapshot = body.detail.snapshot;
                 }
+                if (
+                  body.detail.code === "archive_cas_gate_not_enforced" &&
+                  typeof body.detail.cas_gate_mode === "string"
+                ) {
+                  casGateMode = body.detail.cas_gate_mode;
+                  casGateMessage = typeof body.detail.message === "string" ? body.detail.message : "";
+                }
               }
             } catch {
               /* ignore */
             }
+            const extra = {};
+            if (conflictSnapshot) extra.conflictSnapshot = conflictSnapshot;
+            if (conflictMessage) extra.conflictMessage = conflictMessage;
+            if (casGateMode) extra.casGateMode = casGateMode;
+            if (casGateMessage) extra.casGateMessage = casGateMessage;
             throw createArchiveHttpError(
               res.status,
               detail ? `归档同步失败 (${res.status}): ${detail}` : `归档同步失败 (${res.status})`,
-              conflictSnapshot || conflictMessage
-                ? { conflictSnapshot, conflictMessage }
-                : null,
+              Object.keys(extra).length > 0 ? extra : null,
             );
           }
           return res.json();
@@ -1630,8 +1642,12 @@ function App() {
 
   const handleDismissUnknownArchiveOp = useCallback((id) => {
     const entry = archiveSyncRef.current;
-    if (!entry || entry.accountKey !== sessionAccountKeyRef.current) return;
-    entry.sync.dismissUnknownOp(id);
+    if (!entry || entry.accountKey !== sessionAccountKeyRef.current) return null;
+    const res = entry.sync.dismissUnknownOp(id);
+    if (res?.dismissed && res.warning) {
+      setError(res.warning);
+    }
+    return res;
   }, []);
 
   /**

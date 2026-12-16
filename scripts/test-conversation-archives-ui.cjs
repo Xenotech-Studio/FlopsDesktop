@@ -590,6 +590,8 @@ function startRealServer() {
         seq: acc.seq,
       };
       if (includeRevs || qOpId) {
+        getSnap.cas_supported = true;
+        getSnap.cas_gate_mode = 'enforced';
         getSnap.item_revs = { ...acc.itemRevs };
       }
       if (qOpId) {
@@ -635,6 +637,8 @@ function startRealServer() {
           conversation_ids: [...acc.archivedIds],
           epoch: acc.epoch,
           seq: acc.seq,
+          cas_supported: true,
+          cas_gate_mode: 'enforced',
           item_revs: { ...acc.itemRevs },
           op_status: { op_id: reqOpId, status: 'applied', ...rec, replayed: true },
         }));
@@ -653,6 +657,8 @@ function startRealServer() {
               conversation_ids: [...acc.archivedIds],
               epoch: acc.epoch,
               seq: acc.seq,
+              cas_supported: true,
+              cas_gate_mode: 'enforced',
               item_revs: { ...acc.itemRevs },
             },
           },
@@ -691,7 +697,9 @@ function startRealServer() {
         conversation_ids: [...acc.archivedIds],
         epoch: acc.epoch,
         seq: acc.seq,
-        ...(reqOpId || expectedRev !== null ? { item_revs: { ...acc.itemRevs } } : {}),
+        ...(reqOpId || expectedRev !== null
+          ? { cas_supported: true, cas_gate_mode: 'enforced', item_revs: { ...acc.itemRevs } }
+          : {}),
         ...(reqOpId
           ? {
               op_status: {
@@ -905,7 +913,14 @@ async function runChecks(win, serverOrigin) {
     await ctrl('config', {
       nextSseInitialFrame: { type: 'conversation_archives', conversation_ids: ['c-proj-arch', 'c-recent-arch'], epoch: 'epoch-2', seq: 11 },
       holdNextArchiveGet: true,
-      heldArchiveGetPayload: { conversation_ids: ['c-proj-arch'], epoch: 'epoch-2', seq: 12 },
+      heldArchiveGetPayload: {
+        conversation_ids: ['c-proj-arch'],
+        epoch: 'epoch-2',
+        seq: 12,
+        cas_supported: true,
+        cas_gate_mode: 'enforced',
+        item_revs: { 'c-proj-arch': 1 },
+      },
     });
     const getsBeforeR2F1 = (await ctrl('stats')).getArchiveCalls;
     const connBeforeR2F1 = (await ctrl('stats')).sseConnCount;
@@ -970,6 +985,10 @@ async function runChecks(win, serverOrigin) {
     const inlineRestoreBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="恢复对话"]');
     const dismissBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="忽略未知状态提示"]');
     assert(queryBtn && dismissBtn, 'Desktop DOM renders 查询状态 and 忽略 buttons');
+    assert(
+      dismissBtn.getAttribute('title') && dismissBtn.getAttribute('title').includes('不会取消'),
+      'Desktop 忽略 button title warns old request is NOT cancelled',
+    );
     assert(!retryBtn, 'Desktop DOM MUST NOT render unsafe 重试 button');
     assert(!inlineRestoreBtn, 'Desktop DOM MUST NOT render inline 恢复对话 button while unknown');
 

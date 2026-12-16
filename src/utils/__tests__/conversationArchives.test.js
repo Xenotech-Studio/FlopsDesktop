@@ -13,6 +13,26 @@ const frame = (ids, seq, epoch = "epoch-1", extra = {}) => ({
   ...extra,
 });
 
+const casFrame = (ids, seq, epoch = "epoch-1", itemRevs = {}, extra = {}) => ({
+  conversation_ids: ids,
+  seq,
+  epoch,
+  cas_supported: true,
+  cas_gate_mode: "enforced",
+  item_revs: itemRevs,
+  ...extra,
+});
+
+const appliedReceipt = (change, seq, epoch = "epoch-1") => ({
+  op_id: change.op_id,
+  status: "applied",
+  conversation_id: change.id,
+  archived: change.archived,
+  epoch,
+  seq,
+  replayed: false,
+});
+
 function deferred() {
   let resolve;
   let reject;
@@ -23,13 +43,14 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function makeClient(requestImpl) {
+function makeClient(requestImpl, opts = {}) {
   const states = [];
   const errors = [];
   const sync = createConversationArchiveSync({
     request: requestImpl,
     onChange: (state) => states.push(state),
     onError: (err) => errors.push(err),
+    ...opts,
   });
   return { sync, states, errors, last: () => states[states.length - 1] };
 }
@@ -87,9 +108,12 @@ test("First archive transitions epoch 0 -> uuid directly AND resolves 0/0 concur
   const c = makeClient((change) => {
     if (!change) {
       getCalls += 1;
-      return Promise.resolve(frame([], 0, "0", { item_revs: {} }));
+      return Promise.resolve(casFrame([], 0, "0", {}));
     }
-    return Promise.resolve(frame(["c1"], 1, "uuid-epoch-1", { item_rev: 1, item_revs: { c1: 1 } }));
+    return Promise.resolve(casFrame(["c1"], 1, "uuid-epoch-1", { c1: 1 }, {
+      item_rev: 1,
+      op_status: appliedReceipt(change, 1, "uuid-epoch-1"),
+    }));
   });
   await c.sync.start();
   await c.sync.setArchived("c1", true);
@@ -101,18 +125,23 @@ test("First archive transitions epoch 0 -> uuid directly AND resolves 0/0 concur
   const putDef = deferred();
   const getDef = deferred();
   let reads = 0;
+  let lastChange = null;
   const cRace = makeClient((change) => {
     if (!change) {
       reads += 1;
-      return reads === 1 ? Promise.resolve(frame([], 0, "0", { item_revs: {} })) : getDef.promise;
+      return reads === 1 ? Promise.resolve(casFrame([], 0, "0", {})) : getDef.promise;
     }
+    lastChange = change;
     return putDef.promise;
   });
   await cRace.sync.start();
   const pW = cRace.sync.setArchived("c1", true);
   const pG = cRace.sync.refresh({ silentOnError: true });
-  getDef.resolve(frame([], 0, "0", { item_revs: {} }));
-  putDef.resolve(frame(["c1"], 1, "uuid-epoch-2", { item_rev: 1, item_revs: { c1: 1 } }));
+  getDef.resolve(casFrame([], 0, "0", {}));
+  putDef.resolve(casFrame(["c1"], 1, "uuid-epoch-2", { c1: 1 }, {
+    item_rev: 1,
+    op_status: appliedReceipt(lastChange, 1, "uuid-epoch-2"),
+  }));
   await pG;
   await pW;
   assert.equal(cRace.last().epoch, "uuid-epoch-2");
@@ -191,7 +220,7 @@ test("Honest unknown outcome: removes unsafe retry, blocks setArchived while unk
   const c = makeClient((change, opts = {}) => {
     if (!change) {
       if (opts.opId) getOpIds.push(opts.opId);
-      const snap = frame([...serverIds], serverSeq, "e1", { item_revs: { ...serverItemRevs } });
+      const snap = casFrame([...serverIds], serverSeq, "e1", { ...serverItemRevs });
       if (opts.opId) {
         if (corruptReceipt === "wrong-dir") {
           snap.op_status = { op_id: opts.opId, status: "applied", conversation_id: "target", archived: true, epoch: "e1", seq: 6 };
@@ -214,11 +243,14 @@ test("Honest unknown outcome: removes unsafe retry, blocks setArchived while unk
       return Promise.reject(
         createArchiveHttpError(409, "Conflict", {
           conflictMessage: "该对话归档状态已在服务端更新，已同步最新状态，请确认后再操作",
-          conflictSnapshot: frame(["target"], 9, "e1", { item_revs: { target: 4 } }),
+          conflictSnapshot: casFrame(["target"], 9, "e1", { target: 4 }),
         }),
       );
     }
-    return Promise.resolve(frame([], 6, "e1", { item_rev: 2, item_revs: { target: 2 } }));
+    return Promise.resolve(casFrame([], 6, "e1", { target: 2 }, {
+      item_rev: 2,
+      op_status: appliedReceipt(change, 6, "e1"),
+    }));
   });
 
   await c.sync.start();
@@ -287,7 +319,9 @@ test("Old server degrade, 422 definitive rejection, dismissUnknownOp escape, and
   await assert.rejects(() => cEsc.sync.setArchived("other", true), (e) => e.status === 422);
   assert.equal(cEsc.last().unconfirmedIds.has("other"), false);
 
-  cEsc.sync.dismissUnknownOp("target");
+  const dis = cEsc.sync.dismissUnknownOp("target");
+  assert.equal(dis.dismissed, true);
+  assert.ok(dis.warning.includes("不会取消") && dis.warning.includes("仍可能"));
   assert.equal(cEsc.last().unconfirmedIds.size, 0);
 
   let seenSignal = null;
@@ -302,4 +336,81 @@ test("Old server degrade, 422 definitive rejection, dismissUnknownOp escape, and
   d.resolve(frame(["leak"], 10, "e1"));
   await sp;
   assert.equal(cDisp.states.length, 0);
+});
+
+test("Counterexample 3: SSE-before-GET / held initial GET forbids writes (0 PUTs); draining blocks writes; legacyDegraded exposed", async () => {
+  const initGetDef = deferred();
+  const putCalls = [];
+  const c = makeClient((change) => {
+    if (!change) return initGetDef.promise;
+    putCalls.push(change);
+    return Promise.resolve(casFrame(["c1"], 6, "e1", { c1: 2 }, {
+      item_rev: 2,
+      op_status: appliedReceipt(change, 6, "e1"),
+    }));
+  });
+  const startP = c.sync.start();
+  c.sync.receive(frame([], 5, "e1"), { connectionId: "conn-1" });
+  assert.equal(c.last().casCapability, "unknown");
+  assert.equal(c.last().canWrite, false);
+
+  await assert.rejects(() => c.sync.setArchived("c1", true), (e) => e.capabilityUnknown === true);
+  assert.equal(putCalls.length, 0);
+
+  initGetDef.resolve(casFrame([], 5, "e1", { c1: 1 }));
+  await startP;
+  assert.equal(c.last().casCapability, "supported");
+  await c.sync.setArchived("c1", true);
+  assert.equal(putCalls.length, 1);
+  assert.equal(putCalls[0].expected_item_rev, 1);
+
+  const drainPuts = [];
+  const cDrain = makeClient((change) => {
+    if (!change) return Promise.resolve(frame([], 5, "e1", { cas_supported: false, cas_gate_mode: "draining" }));
+    drainPuts.push(change);
+    return Promise.resolve(frame(["c1"], 6, "e1"));
+  });
+  await cDrain.sync.start();
+  await assert.rejects(() => cDrain.sync.setArchived("c1", true), (e) => e.casGateBlocked === true);
+  assert.equal(drainPuts.length, 0);
+
+  const cStrictLegacy = makeClient((change) => {
+    if (!change) return Promise.resolve(frame([], 5, "e1"));
+    return Promise.resolve(frame(["c1"], 6, "e1"));
+  }, { allowLegacyNoCasWrites: false });
+  await cStrictLegacy.sync.start();
+  assert.equal(cStrictLegacy.last().legacyDegraded, true);
+  await assert.rejects(() => cStrictLegacy.sync.setArchived("c1", true), (e) => e.legacyWriteBlocked === true);
+});
+
+test("Counterexample 4: PUT 200 MUST verify op_id + conversation_id + archived direction and dismiss warns old op may still run", async () => {
+  for (const badMode of ["wrong_op_id", "wrong_conv", "wrong_dir", "missing_receipt"]) {
+    const c = makeClient((change) => {
+      if (!change) return Promise.resolve(casFrame([], 5, "e1", { c1: 1 }));
+      const badReceipt =
+        badMode === "missing_receipt"
+          ? undefined
+          : {
+              op_id: badMode === "wrong_op_id" ? "other-op" : change.op_id,
+              status: "applied",
+              conversation_id: badMode === "wrong_conv" ? "other-conv" : change.id,
+              archived: badMode === "wrong_dir" ? !change.archived : change.archived,
+              epoch: "e1",
+              seq: 6,
+            };
+      return Promise.resolve(casFrame(["c1"], 6, "e1", { c1: 2 }, {
+        ...(badReceipt !== undefined ? { op_status: badReceipt } : {}),
+      }));
+    });
+    await c.sync.start();
+    await assert.rejects(
+      () => c.sync.setArchived("c1", true),
+      (e) => e.resultUnknown === true && e.receiptMismatch === true,
+    );
+    assert.ok(c.last().unconfirmedIds.has("c1"));
+    const dis = c.sync.dismissUnknownOp("c1");
+    assert.equal(dis.dismissed, true);
+    assert.ok(dis.warning.includes("不会取消") && dis.warning.includes("仍可能"));
+    c.sync.dispose();
+  }
 });
