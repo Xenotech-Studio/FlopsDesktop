@@ -41,12 +41,8 @@ import ConversationSidebar from ${abs('src/components/ConversationSidebar.jsx')}
 import ConversationHeaderMenu from ${abs('src/components/ConversationHeaderMenu.jsx')};
 import ProjectWorkspaceBody from ${abs('src/components/ProjectWorkspace.jsx')};
 import {
-  buildArchiveGuardItemKey,
   createArchiveHttpError,
   createConversationArchiveSync,
-  readDeleteTombstoneGen,
-  readPersistedUnconfirmedArchives,
-  removePersistedUnconfirmedArchive,
 } from ${abs('src/utils/conversationArchives.js')};
 import { runInboxStreamLoop } from ${abs('src/lib/streamInbox.js')};
 import ${abs('src/app.css')};
@@ -77,20 +73,12 @@ function Harness() {
 
   const [archiveSnapshot, setArchiveSnapshot] = useState(null);
   const activeArchiveSnapshot = archiveSnapshot && archiveSnapshot.accountKey === sessionAccountKey ? archiveSnapshot : null;
-  const hydratedUnconfirmed = useMemo(
-    () => (sessionAccountKey ? readPersistedUnconfirmedArchives(sessionAccountKey) : []),
-    [sessionAccountKey],
-  );
-  const hydratedHiddenIds = useMemo(
-    () => hydratedUnconfirmed.filter((op) => op.keepHidden).map((op) => op.id),
-    [hydratedUnconfirmed],
-  );
-  const archiveIds = activeArchiveSnapshot ? activeArchiveSnapshot.ids : hydratedHiddenIds;
+  const archiveIds = activeArchiveSnapshot ? activeArchiveSnapshot.ids : [];
   const archiveSupported = Boolean(activeArchiveSnapshot?.supported);
   const archivedIds = useMemo(() => new Set(archiveIds), [archiveIds]);
   const unconfirmedArchiveIds = useMemo(
-    () => new Set(activeArchiveSnapshot ? activeArchiveSnapshot.unconfirmedIds : hydratedUnconfirmed.map((op) => op.id)),
-    [activeArchiveSnapshot, hydratedUnconfirmed],
+    () => new Set(activeArchiveSnapshot ? activeArchiveSnapshot.unconfirmedIds : []),
+    [activeArchiveSnapshot],
   );
   const emitLogRef = useRef([]);
 
@@ -118,16 +106,23 @@ function Harness() {
     void loadHistory(session, capturedKey);
 
     const sync = createConversationArchiveSync({
-      accountScopeKey: capturedKey,
       request: async (change, opts = {}) => {
         const suffix = change ? '/' + encodeURIComponent(change.id) : '';
-        const res = await fetch(session.server_base_url + '/api/user/conversation-archives' + suffix, {
+        const query = !change && opts.opId ? '?op_id=' + encodeURIComponent(opts.opId) : '';
+        const res = await fetch(session.server_base_url + '/api/user/conversation-archives' + suffix + query, {
           method: change ? 'PUT' : 'GET',
           headers: {
             Authorization: 'Bearer ' + session.access_token,
             ...(change ? { 'Content-Type': 'application/json' } : {}),
           },
-          ...(change ? { body: JSON.stringify({ archived: change.archived }) } : {}),
+          ...(change
+            ? {
+                body: JSON.stringify({
+                  archived: change.archived,
+                  ...(change.op_id ? { op_id: change.op_id } : {}),
+                }),
+              }
+            : {}),
           signal: opts.signal,
         });
         if (!res.ok) throw createArchiveHttpError(res.status);
@@ -150,7 +145,6 @@ function Harness() {
         });
       },
       onError: () => {},
-      confirmRetryDelaysMs: [40, 40],
     });
     syncRef.current = sync;
     void sync.start();
@@ -171,6 +165,9 @@ function Harness() {
 
   const setArchived = useCallback((id, archived) => syncRef.current?.setArchived(id, archived), []);
   const refreshArchives = useCallback(() => syncRef.current?.refresh({ silentOnError: true }), []);
+  const checkUnknownOp = useCallback((id) => syncRef.current?.checkUnknownOp(id), []);
+  const retryUnknownOp = useCallback((id) => syncRef.current?.retryUnknownOp(id), []);
+  const dismissUnknownOp = useCallback((id) => syncRef.current?.dismissUnknownOp(id), []);
 
   const handleDeleteConversation = useCallback(async (convId) => {
     const capturedKey = activeKeyRef.current;
@@ -188,8 +185,6 @@ function Harness() {
     if (syncRef.current) {
       syncRef.current.clearConversation(convId);
       await syncRef.current.refresh({ silentOnError: true });
-    } else {
-      removePersistedUnconfirmedArchive(capturedKey, convId);
     }
   }, [session]);
 
@@ -204,17 +199,14 @@ function Harness() {
         projectIds: [...document.querySelectorAll('[data-project-id]')].map((el) => el.getAttribute('data-project-id')),
         hasArchivedBar: Boolean(document.querySelector('.conv-sidebar-archived-bar')),
         hasArchiveToggle: Boolean(document.querySelector('button[aria-label="已归档的对话"]')),
-        persistedUnconfirmed: readPersistedUnconfirmedArchives(makeAccountKey(nextSession)),
       };
       return frame0;
     },
     getEmitLog: () => emitLogRef.current.slice(),
     clearEmitLog: () => { emitLogRef.current = []; },
-    createExtraSync: (opts) => createConversationArchiveSync(opts),
-    readPersisted: (scope) => readPersistedUnconfirmedArchives(scope),
-    readTombstoneGen: (scope, id) => readDeleteTombstoneGen(scope, id),
-    guardKey: (scope, id) => buildArchiveGuardItemKey(scope, id),
-    getScopeKey: () => activeKeyRef.current,
+    checkUnknownOp,
+    retryUnknownOp,
+    dismissUnknownOp,
     setView: (v) => flushSync(() => setView(v)),
     setArchived,
     refreshArchives,
@@ -243,6 +235,9 @@ function Harness() {
           archiveSupported={archiveSupported}
           onSetConversationArchived={setArchived}
           onRefreshArchives={refreshArchives}
+          onCheckUnknownArchiveOp={checkUnknownOp}
+          onRetryUnknownArchiveOp={retryUnknownOp}
+          onDismissUnknownArchiveOp={dismissUnknownOp}
           conversationList={historyList.slice(0, 1)}
           conversationId="c-recent-active"
           onOpenConversation={(id) => setOpened((prev) => [...prev, id])}
@@ -322,6 +317,7 @@ function startRealServer() {
       epoch: 'epoch-1',
       seq: 2,
       archivedIds: ['c-proj-arch', 'c-recent-arch'],
+      ops: new Map(),
     },
     u2: {
       projects: [{ id: 'p2', name: 'Project Beta', archived: false }],
@@ -332,6 +328,7 @@ function startRealServer() {
       epoch: 'epoch-u2',
       seq: 1,
       archivedIds: [],
+      ops: new Map(),
     },
   };
 
@@ -421,6 +418,17 @@ function startRealServer() {
         broadcastSse(body.frame);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, deliveredTo: state.sseConnections.length }));
+        return;
+      }
+      if (pathname === '/__ctrl/record-u1-op') {
+        accounts.u1.ops.set(body.op_id, {
+          conversation_id: body.conversation_id,
+          archived: Boolean(body.archived),
+          epoch: body.epoch || accounts.u1.epoch,
+          seq: body.seq ?? accounts.u1.seq,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
         return;
       }
       if (pathname === '/__ctrl/set-u1-archives') {
@@ -554,12 +562,20 @@ function startRealServer() {
         res.end(JSON.stringify({ detail: 'Not Found' }));
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
+      const qOpId = parsed.searchParams.get('op_id');
+      const getSnap = {
         conversation_ids: [...acc.archivedIds],
         epoch: acc.epoch,
         seq: acc.seq,
-      }));
+      };
+      if (qOpId) {
+        const rec = acc.ops.get(qOpId);
+        getSnap.op_status = rec
+          ? { op_id: qOpId, status: 'applied', ...rec }
+          : { op_id: qOpId, status: 'not_found' };
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(getSnap));
       return;
     }
 
@@ -579,12 +595,24 @@ function startRealServer() {
       }
       const id = decodeURIComponent(pathname.split('/').pop());
       const body = JSON.parse(bodyRaw || '{}');
-      state.putCalls.push({ id, archived: Boolean(body.archived) });
+      const reqOpId = typeof body.op_id === 'string' && body.op_id.trim() ? body.op_id.trim() : null;
+      state.putCalls.push({ id, archived: Boolean(body.archived), op_id: reqOpId });
       if (state.holdNextPut) {
         state.holdNextPut = false;
         await new Promise((resolve) => {
           state.heldPutRelease = resolve;
         });
+      }
+      if (reqOpId && acc.ops.has(reqOpId)) {
+        const rec = acc.ops.get(reqOpId);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation_ids: [...acc.archivedIds],
+          epoch: acc.epoch,
+          seq: acc.seq,
+          op_status: { op_id: reqOpId, status: 'applied', ...rec, replayed: true },
+        }));
+        return;
       }
       if (state.nextPutEpochOverride) {
         acc.epoch = state.nextPutEpochOverride.epoch;
@@ -604,7 +632,32 @@ function startRealServer() {
       } else if (!body.archived && acc.archivedIds.includes(id)) {
         acc.archivedIds = acc.archivedIds.filter((x) => x !== id);
       }
-      const snap = { conversation_ids: [...acc.archivedIds], epoch: acc.epoch, seq: acc.seq };
+      if (reqOpId) {
+        acc.ops.set(reqOpId, {
+          conversation_id: id,
+          archived: Boolean(body.archived),
+          epoch: acc.epoch,
+          seq: acc.seq,
+        });
+      }
+      const snap = {
+        conversation_ids: [...acc.archivedIds],
+        epoch: acc.epoch,
+        seq: acc.seq,
+        ...(reqOpId
+          ? {
+              op_status: {
+                op_id: reqOpId,
+                status: 'applied',
+                conversation_id: id,
+                archived: Boolean(body.archived),
+                epoch: acc.epoch,
+                seq: acc.seq,
+                replayed: false,
+              },
+            }
+          : {}),
+      };
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(snap));
       return;
@@ -817,282 +870,81 @@ async function runChecks(win, serverOrigin) {
     await wait(100);
     assert(window.__harness.getState().archiveIds.includes('c-recent-arch'), 'R2 Finding 1: stale confirm GET seq=12 MUST NOT roll back SSE seq=13');
 
-    // 4F. R2 Finding 2: Cross-epoch PUT returns epoch-3 seq=2 while confirm GET #1 returns 503 -> stays pending, keeps optimistic state, retries GET #2 (200) and converges!
-    await ctrl('config', {
-      nextPutEpochOverride: { epoch: 'epoch-3', seq: 2 },
-      failNextArchiveGets503: 1,
-    });
-    let r2f2Resolved = false;
-    const r2f2Put = window.__harness.setArchived('c-recent-active', true).then(() => { r2f2Resolved = true; });
-    await waitUntil(() => window.__harness.getState().archiveIds.includes('c-recent-active'), 'optimistic c-recent-active shown during 503 retry');
-    await r2f2Put;
-    assert(r2f2Resolved === true, 'cross-epoch PUT resolved after retry GET 200');
-    assert(window.__harness.getState().archiveIds.includes('c-recent-active'), 'c-recent-active archived after cross-epoch 503 retry');
-
-    // 4G. R3 Finding 1: Cross-epoch PUT returns epoch-4 seq=2 -> confirm GET held while superseding refresh GET gets 503 ->
-    // confirm GET returns epoch-4 seq=2 -> MUST NOT settle with cached epoch-3 or drop c-proj-active, retries and converges!
-    await ctrl('config', {
-      nextPutEpochOverride: { epoch: 'epoch-4', seq: 2 },
-      holdNextArchiveGet: true,
-    });
-    const getsBeforeR3F1 = (await ctrl('stats')).getArchiveCalls;
-    let r3f1Resolved = false;
-    const r3f1Put = window.__harness.setArchived('c-proj-active', true).then(() => { r3f1Resolved = true; });
-    await waitUntil(async () => (await ctrl('stats')).getArchiveCalls > getsBeforeR3F1, 'R3F1 confirm GET started');
-    // Launch a superseding refresh that will fail with 503 while confirm GET is held!
-    await ctrl('config', { failNextArchiveGets503: 1 });
-    const supersedingRefresh = window.__harness.refreshArchives().catch(() => null);
-    await wait(60);
-    // Release held confirm GET (which returns epoch-4 seq=2) AFTER superseding refresh failed with 503 -> must retry & succeed!
-    await ctrl('release-archive-get', {});
-    await supersedingRefresh;
-    await r3f1Put;
-    assert(r3f1Resolved === true, 'R3 Finding 1: resolved after retry confirmation succeeded');
-    assert(window.__harness.getState().archiveIds.includes('c-proj-active'), 'R3 Finding 1: c-proj-active never dropped');
-    // Restore c-proj-active so Project Alpha keeps 1 active + 1 archived for downstream checks
-    await window.__harness.setArchived('c-proj-active', false);
-
-    // 4H. R4 Finding 1: Same-epoch PUT e4/4 [c-proj-active] superseded by SSE e4/5 [] -> rejects as authoritativeConflict!
+    // 4F. Option A Atomic PUT + Cross-Device SSE Conflict:
+    // Same-epoch PUT e2/14 [c-proj-active] superseded by SSE e2/50 [] -> rejects as authoritativeConflict!
+    await ctrl('set-u1-archives', { epoch: 'epoch-2', seq: 13, archivedIds: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'] });
+    await window.__harness.refreshArchives();
     await ctrl('config', { holdNextPut: true });
     let r4f1Err = null;
     const r4f1Put = window.__harness.setArchived('c-proj-active', true).catch((e) => { r4f1Err = e; });
     await wait(60);
+    // Non-optimistic invariant: c-proj-active NOT in archiveIds while PUT is in flight!
+    assert(!window.__harness.getState().archiveIds.includes('c-proj-active'), 'Option A: non-optimistic archive keeps list unchanged before PUT 200');
     await ctrl('push-sse', {
       frame: {
         type: 'conversation_archives',
-        conversation_ids: (await ctrl('stats')).u1Archived.filter((id) => id !== 'c-proj-active'),
-        epoch: 'epoch-4',
+        conversation_ids: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'],
+        epoch: 'epoch-2',
         seq: 50,
       },
     });
     await wait(60);
     await ctrl('release-put', {});
     await r4f1Put;
-    assert(r4f1Err && r4f1Err.authoritativeConflict === true, 'R4 Finding 1: same-epoch SSE negation rejects PUT as authoritativeConflict');
-    await waitUntil(() => !window.__harness.getState().archiveIds.includes('c-proj-active'), 'R4 Finding 1: UI matches authoritative SSE without c-proj-active');
-    // Align server u1Archived/seq back cleanly to epoch-4 seq=50 without c-proj-active
-    await ctrl('set-u1-archives', { epoch: 'epoch-4', seq: 50, archivedIds: (await ctrl('stats')).u1Archived.filter((id) => id !== 'c-proj-active') });
+    assert(r4f1Err && r4f1Err.authoritativeConflict === true, 'same-epoch SSE negation rejects PUT as authoritativeConflict');
+    await waitUntil(() => !window.__harness.getState().archiveIds.includes('c-proj-active'), 'UI matches authoritative SSE without c-proj-active');
+    await ctrl('set-u1-archives', { epoch: 'epoch-2', seq: 50, archivedIds: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'] });
 
-    // 4I. R4 Finding 2: Cross-epoch unarchive PUT e5/2 [] -> authoritative confirm GET returns e5/3 [c-proj-arch] ->
-    // rejects as authoritativeConflict and KEEPS c-proj-arch archived (NOT removed from archiveIds)!
-    await ctrl('config', {
-      nextPutEpochOverride: { epoch: 'epoch-5', seq: 2 },
-      holdNextArchiveGet: true,
-      heldArchiveGetPayload: {
-        conversation_ids: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'],
-        epoch: 'epoch-5',
-        seq: 3,
-      },
-    });
-    let r4f2Err = null;
-    const getsBeforeR4F2 = (await ctrl('stats')).getArchiveCalls;
-    const r4f2Unarch = window.__harness.setArchived('c-proj-arch', false).catch((e) => { r4f2Err = e; });
-    await waitUntil(async () => (await ctrl('stats')).getArchiveCalls > getsBeforeR4F2, 'R4F2 confirm GET started');
-    await ctrl('set-u1-archives', { epoch: 'epoch-5', seq: 3, archivedIds: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'] });
-    await ctrl('release-archive-get', {});
-    await r4f2Unarch;
-    assert(r4f2Err && r4f2Err.authoritativeConflict === true, 'R4 Finding 2: unarchive conflict rejects as authoritativeConflict');
-    await waitUntil(() => window.__harness.getState().archiveIds.includes('c-proj-arch'), 'R4 Finding 2: c-proj-arch stays archived per authoritative e5/3');
-
-    // 4J. R5 & R6 Unified Invariant: e5/3 [c-proj-arch] -> unarchive PUT e6/2 [] -> confirm GET returns different empty epoch e7/0 [] ->
-    // MUST NEVER briefly expose c-proj-arch on ANY in-flight emit (before PUT OR during accept(e7/0)),
-    // MUST survive failed 422 retry, MUST isolate u1 -> u2 with zero leak, MUST restore on u1 frame-0 re-entry,
-    // AND MUST show item-level 待确认 + 对账 button in real DOM!
+    // 4G. Option A Dropped-Response / Delayed-PUT / Read-only Status Query / Idempotent Manual Retry in real Chromium DOM:
     window.__harness.clearEmitLog();
-    await ctrl('config', {
-      nextPutEpochOverride: { epoch: 'epoch-6', seq: 2 },
-      overrideArchiveGetPayload: { conversation_ids: [], epoch: 'epoch-7', seq: 0 },
-    });
-    let r5Err = null;
-    await window.__harness.setArchived('c-proj-arch', false).catch((e) => { r5Err = e; });
-    assert(r5Err && r5Err.confirmationPending === true && !r5Err.authoritativeConflict, 'R5/R6: foreign empty epoch rejects as confirmationPending');
-    const r6Emits = window.__harness.getEmitLog();
-    assert(r6Emits.length >= 2, 'R6: recorded intermediate emits during unarchive + e7/0 confirm');
-    for (let i = 0; i < r6Emits.length; i += 1) {
-      assert(r6Emits[i].archiveIds.includes('c-proj-arch'), 'R6: emit #' + i + ' MUST NOT briefly expose c-proj-arch');
+    const putsBefore4G = (await ctrl('stats')).putCalls.length;
+    await ctrl('config', { failNextPutStatus: 503 });
+    let err4G = null;
+    await window.__harness.setArchived('c-proj-arch', false).catch((e) => { err4G = e; });
+    assert(err4G && err4G.resultUnknown === true && err4G.opId, 'Option A: 503/timeout marks resultUnknown with opId');
+    const opId4G = err4G.opId;
+    assert((await ctrl('stats')).putCalls.length === putsBefore4G, 'Option A: ZERO automatic retry PUT');
+    for (const em of window.__harness.getEmitLog()) {
+      assert(em.archiveIds.includes('c-proj-arch'), 'Option A: ZERO brief exposure on unarchive timeout');
     }
-    await waitUntil(
-      () =>
-        window.__harness.getState().archiveIds.includes('c-proj-arch') &&
-        window.__harness.getState().unconfirmedIds.includes('c-proj-arch'),
-      'R5/R6: c-proj-arch stays hidden in archiveIds & marked in unconfirmedIds despite e7/0',
-    );
 
-    // R6: Failed 422 retry MUST NOT drop existing persisted protection!
-    await ctrl('config', { failNextPutStatus: 422 });
-    let r6Err422 = null;
-    await window.__harness.setArchived('c-proj-arch', false).catch((e) => { r6Err422 = e; });
-    assert(r6Err422 && r6Err422.status === 422, 'R6: injected 422 rejected');
-    assert(
-      window.__harness.getState().archiveIds.includes('c-proj-arch') &&
-      window.__harness.getState().unconfirmedIds.includes('c-proj-arch'),
-      'R6: failed 422 retry preserved hidden & unconfirmed protection',
-    );
-
-    // R6: Switch u1 -> u2 (zero leak!) -> back to u1 with slow GET (frame-0 restores persisted guard!)
-    const r6U2Frame0 = window.__harness.switchSessionSync({
-      user_id: 'u2',
-      access_token: 'tok-u2',
-      server_base_url: ORIGIN,
-    });
-    assert(!r6U2Frame0.convIds.includes('c-proj-arch'), 'R6: u2 frame-0 has ZERO leak of u1 convs');
-    assert(r6U2Frame0.persistedUnconfirmed.length === 0, 'R6: u2 has ZERO persisted unconfirmed guards from u1');
-    await waitUntil(() => window.__harness.getState().historyIds.includes('u2-active'), 'R6: u2 settled cleanly');
-    assert(window.__harness.getState().unconfirmedIds.length === 0, 'R6: u2 unconfirmedIds stays empty');
-
-    await ctrl('config', {
-      delayArchivesMs: 120,
-      nextSseInitialFrame: { type: 'conversation_archives', conversation_ids: [], epoch: 'epoch-7', seq: 0 },
-    });
-    const r6U1Frame0 = window.__harness.switchSessionSync({
-      user_id: 'u1',
-      access_token: 'tok-u1',
-      server_base_url: ORIGIN,
-    });
-    assert(
-      r6U1Frame0.persistedUnconfirmed.some((op) => op.id === 'c-proj-arch' && op.keepHidden === true),
-      'R6: u1 frame-0 synchronously hydrated persisted hidden guard',
-    );
-    assert(
-      window.__harness.getState().archiveIds.includes('c-proj-arch') &&
-      window.__harness.getState().unconfirmedIds.includes('c-proj-arch'),
-      'R6: u1 re-entry frame-0 keeps c-proj-arch hidden & unconfirmed BEFORE slow GET finishes',
-    );
-    await ctrl('config', { delayArchivesMs: 0, nextSseInitialFrame: null });
-    await waitUntil(() => window.__harness.getState().historyIds.includes('c-proj-arch') && window.__harness.getState().archiveSupported, 'R6: u1 re-entry settled with e7/0');
-    assert(
-      window.__harness.getState().archiveIds.includes('c-proj-arch') &&
-      window.__harness.getState().unconfirmedIds.includes('c-proj-arch'),
-      'R6: u1 keeps c-proj-arch protected after re-entry e7/0 GET',
-    );
-
-    // Open archived view -> verify real DOM shows item-level 待确认 badge + 对账 button!
+    // Open archived view -> verify real DOM renders 结果未知 + 查询状态 + 重试 + 忽略!
     document.querySelector('button[aria-label="已归档的对话"]').click();
     await waitUntil(
       () => document.querySelector('[data-conv-id="c-proj-arch"][data-archive-unconfirmed="true"] [data-archive-unconfirmed-badge="true"]'),
-      'R5/R6: Desktop DOM renders item-level 待确认 badge on c-proj-arch',
+      'Option A: Desktop DOM renders item-level 结果未知 badge on c-proj-arch',
     );
-    const reconcileBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="重新对账归档状态"]');
-    assert(reconcileBtn, 'R5/R6: Desktop DOM renders item-level 对账 button');
-    // Click 对账 after clearing override and returning authoritative e6/2 -> clears unconfirmed badge!
-    await ctrl('config', { overrideArchiveGetPayload: null });
-    await ctrl('set-u1-archives', { epoch: 'epoch-6', seq: 2, archivedIds: ['c-recent-arch', 'c-recent-active'] });
-    reconcileBtn.click();
-    await waitUntil(() => !window.__harness.getState().unconfirmedIds.includes('c-proj-arch'), 'R5/R6: clicking 对账 reconciles and clears unconfirmed');
-    // Re-archive c-proj-arch cleanly so downstream HeaderMenu / ProjectWorkspace checks see c-proj-arch archived
-    await window.__harness.setArchived('c-proj-arch', true);
+    const badgeEl = document.querySelector('[data-conv-id="c-proj-arch"] [data-archive-unconfirmed-badge="true"]');
+    assert(badgeEl.textContent.includes('结果未知'), 'badge copy says 结果未知');
+    const queryBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="查询归档操作状态"]');
+    const retryBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="重试归档操作"]');
+    const dismissBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="忽略未知状态提示"]');
+    assert(queryBtn && retryBtn && dismissBtn, 'Desktop DOM renders 查询状态, 重试, and 忽略 buttons');
+
+    // Click 查询状态 while delayed PUT has NOT landed yet -> server returns not_found -> stays 结果未知!
+    queryBtn.click();
+    await wait(120);
+    assert(window.__harness.getState().unconfirmedIds.includes('c-proj-arch'), 'not_found keeps 结果未知 honestly');
+    assert(window.__harness.getState().archiveIds.includes('c-proj-arch'), 'c-proj-arch stays hidden');
+
+    // Delayed PUT commits on server at seq=51 AND Device 2 re-archives at seq=52 ->
+    // User clicks manual 重试 (sends SAME opId4G) -> idempotent replay does NOT overwrite Device 2!
+    await ctrl('record-u1-op', { op_id: opId4G, conversation_id: 'c-proj-arch', archived: false, epoch: 'epoch-2', seq: 51 });
+    await ctrl('set-u1-archives', { epoch: 'epoch-2', seq: 52, archivedIds: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'] });
+    retryBtn.click();
+    await waitUntil(() => !window.__harness.getState().unconfirmedIds.includes('c-proj-arch'), 'idempotent replay settled and cleared 结果未知');
+    assert(window.__harness.getState().archiveIds.includes('c-proj-arch'), 'idempotent replay preserved Device 2 archive');
+    const lastPut4G = (await ctrl('stats')).putCalls.slice(-1)[0];
+    assert(lastPut4G && lastPut4G.op_id === opId4G, 'manual retry reused SAME idempotent op_id');
+
+    // Verify ZERO localStorage guard/tombstone keys were written by Option A!
+    const badLsKeys = Object.keys(window.localStorage).filter(
+      (k) => k.startsWith('flops_archive_guard_v2:') || k.startsWith('flops_archive_tombstone_v2:') || k.startsWith('flops_archive_unconfirmed_v1:'),
+    );
+    assert(badLsKeys.length === 0, 'Option A writes ZERO localStorage guard/tombstone keys: ' + JSON.stringify(badLsKeys));
+
     document.querySelector('.conv-sidebar-inner').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await wait(50);
-
-    // 4K. R7 Full Persistence Lifecycle in real Electron Chromium:
-    // (i) Dispose/switch away AFTER PUT returned epoch-8/2 WHILE confirm GET is HELD -> re-entry restores c-proj-arch hidden & 待确认 on frame 0!
-    // (ii) Two concurrent sync instances on real window.localStorage writing A & B never clobber each other;
-    //      cross-instance delete tombstone fences late confirm; QuotaExceededError blocks PUT before remote call!
-    await ctrl('config', {
-      nextPutEpochOverride: { epoch: 'epoch-8', seq: 2 },
-      holdNextArchiveGet: true,
-      heldArchiveGetPayload: { conversation_ids: [], epoch: 'epoch-9', seq: 0 },
-      nextSseInitialFrame: { type: 'conversation_archives', conversation_ids: [], epoch: 'epoch-9', seq: 0 },
-    });
-    const getsBefore4K = (await ctrl('stats')).getArchiveCalls;
-    const midConfirmP = window.__harness.setArchived('c-proj-arch', false).catch((e) => e);
-    await waitUntil(async () => (await ctrl('stats')).getArchiveCalls > getsBefore4K, 'R7: confirm GET held in flight');
-    const u1ScopeKey = window.__harness.getScopeKey();
-    const persistedMidConfirm = window.__harness.readPersisted(u1ScopeKey);
-    assert(
-      persistedMidConfirm.some((g) => g.id === 'c-proj-arch' && g.phase === 'confirming' && g.keepHidden === true),
-      'R7: confirming guard durably written to Chromium localStorage BEFORE confirm GET completes',
-    );
-    // Dispose u1 instance mid-confirm-GET by switching to u2!
-    const r7U2Frame0 = window.__harness.switchSessionSync({
-      user_id: 'u2',
-      access_token: 'tok-u2',
-      server_base_url: ORIGIN,
-    });
-    assert(r7U2Frame0.persistedUnconfirmed.length === 0, 'R7: u2 frame-0 isolated after mid-confirm dispose');
-    await ctrl('release-archive-get', {});
-    await midConfirmP;
-
-    // Re-enter u1 with foreign empty epoch-9/0 -> frame 0 restores c-proj-arch hidden & unconfirmed!
-    await ctrl('config', {
-      delayArchivesMs: 100,
-      overrideArchiveGetPayload: { conversation_ids: [], epoch: 'epoch-9', seq: 0 },
-      nextSseInitialFrame: { type: 'conversation_archives', conversation_ids: [], epoch: 'epoch-9', seq: 0 },
-    });
-    const r7U1ReFrame0 = window.__harness.switchSessionSync({
-      user_id: 'u1',
-      access_token: 'tok-u1',
-      server_base_url: ORIGIN,
-    });
-    assert(
-      r7U1ReFrame0.persistedUnconfirmed.some((g) => g.id === 'c-proj-arch' && g.keepHidden === true),
-      'R7: u1 frame-0 restored mid-confirm-GET guard after dispose',
-    );
-    assert(
-      window.__harness.getState().archiveIds.includes('c-proj-arch') &&
-      window.__harness.getState().unconfirmedIds.includes('c-proj-arch'),
-      'R7: u1 keeps c-proj-arch hidden & unconfirmed BEFORE slow GET resolves',
-    );
-    await ctrl('config', { delayArchivesMs: 0, overrideArchiveGetPayload: null, nextSseInitialFrame: null });
-    await ctrl('set-u1-archives', { epoch: 'epoch-8', seq: 2, archivedIds: ['c-recent-arch', 'c-recent-active'] });
-    await window.__harness.refreshArchives();
-    await waitUntil(() => !window.__harness.getState().unconfirmedIds.includes('c-proj-arch'), 'R7: authoritative epoch-8/2 unlocked guard');
-    await window.__harness.setArchived('c-proj-arch', true);
-
-    // (ii) Two concurrent instances on real Chromium window.localStorage writing conv-r7-a & conv-r7-b + cross-instance delete tombstone + quota block!
-    const r7Scope = ORIGIN + '|u-r7-multi';
-    const r7A = window.__harness.createExtraSync({
-      accountScopeKey: r7Scope,
-      confirmRetryDelaysMs: [10],
-      request: async (change) => {
-        if (!change) return { conversation_ids: ['conv-r7-a', 'conv-r7-b'], epoch: 'er7-1', seq: 5 };
-        return { conversation_ids: ['conv-r7-b'], epoch: 'er7-2', seq: 2 };
-      },
-      onChange: () => {},
-      onError: () => {},
-    });
-    const r7B = window.__harness.createExtraSync({
-      accountScopeKey: r7Scope,
-      confirmRetryDelaysMs: [10],
-      request: async (change) => {
-        if (!change) return { conversation_ids: ['conv-r7-a', 'conv-r7-b'], epoch: 'er7-1', seq: 5 };
-        return { conversation_ids: ['conv-r7-a'], epoch: 'er7-3', seq: 2 };
-      },
-      onChange: () => {},
-      onError: () => {},
-    });
-    await Promise.all([r7A.start(), r7B.start()]);
-    await Promise.all([
-      r7A.setArchived('conv-r7-a', false).catch(() => {}),
-      r7B.setArchived('conv-r7-b', false).catch(() => {}),
-    ]);
-    const bothIds = window.__harness.readPersisted(r7Scope).map((g) => g.id).sort();
-    assert(bothIds.length === 2 && bothIds[0] === 'conv-r7-a' && bothIds[1] === 'conv-r7-b', 'R7: real Chromium localStorage per-item keys preserve concurrent A & B');
-    r7B.clearConversation('conv-r7-a');
-    assert(window.__harness.readTombstoneGen(r7Scope, 'conv-r7-a') === 1, 'R7: delete tombstone persisted in Chromium localStorage');
-    assert(window.__harness.readPersisted(r7Scope).map((g) => g.id).join(',') === 'conv-r7-b', 'R7: deleting A leaves B intact');
-    r7A.dispose();
-    r7B.dispose();
-
-    // QuotaExceededError blocks unarchive BEFORE remote PUT!
-    let quotaPutCalls = 0;
-    const r7Quota = window.__harness.createExtraSync({
-      accountScopeKey: ORIGIN + '|u-r7-quota',
-      storage: { length: 0, key: () => null, getItem: () => null, setItem() { throw new Error('QuotaExceededError'); }, removeItem() {} },
-      storageEvents: null,
-      request: async (change) => {
-        if (!change) return { conversation_ids: ['conv-q'], epoch: 'eq-1', seq: 1 };
-        quotaPutCalls += 1;
-        return { conversation_ids: [], epoch: 'eq-1', seq: 2 };
-      },
-      onChange: () => {},
-      onError: () => {},
-    });
-    await r7Quota.start();
-    let qErr = null;
-    await r7Quota.setArchived('conv-q', false).catch((e) => { qErr = e; });
-    assert(qErr && qErr.persistenceFailed === true && quotaPutCalls === 0, 'R7: storage failure blocks remote PUT explicitly');
-    r7Quota.dispose();
 
     // 5. Delete conversation reconciles archiveIds via GET refresh without SSE AND invalidates pre-delete in-flight GET /conversations!
     await ctrl('config', { suppressDeleteSse: true, holdNextConvsGet: true });

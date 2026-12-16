@@ -79,6 +79,9 @@ export default function ChatTab({
   archiveSupported = false,
   onSetConversationArchived = null,
   onRefreshArchives = null,
+  onCheckUnknownArchiveOp = null,
+  onRetryUnknownArchiveOp = null,
+  onDismissUnknownArchiveOp = null,
   conversationList,
   cowriterLayoutById,
   conversationId,
@@ -1496,6 +1499,9 @@ export default function ChatTab({
         archiveSupported={archiveSupported}
         onSetConversationArchived={onSetConversationArchived}
         onRefreshArchives={onRefreshArchives}
+        onCheckUnknownArchiveOp={onCheckUnknownArchiveOp}
+        onRetryUnknownArchiveOp={onRetryUnknownArchiveOp}
+        onDismissUnknownArchiveOp={onDismissUnknownArchiveOp}
         conversationList={conversationList}
         conversationId={conversationId}
         onOpenConversation={handleOpenConversationFromProject}

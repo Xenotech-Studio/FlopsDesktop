@@ -189,6 +189,8 @@ const ConvRow = memo(function ConvRow({
     onUnarchive,
     archiveUnconfirmed = false,
     onReconcileArchive = null,
+    onRetryUnknownArchive = null,
+    onDismissUnknownArchive = null,
     onDelete,
     onDragStart,
     onDragEnd,
@@ -264,18 +266,44 @@ const ConvRow = memo(function ConvRow({
                     className="conv-sidebar-archive-unconfirmed"
                     data-archive-unconfirmed-badge="true"
                 >
-                    <span>待确认</span>
+                    <span>结果未知</span>
                     {onReconcileArchive ? (
                         <button
                             type="button"
                             className="conv-sidebar-archive-reconcile-btn"
-                            aria-label="重新对账归档状态"
+                            aria-label="查询归档操作状态"
                             onClick={(e) => {
                                 e.stopPropagation();
-                                void onReconcileArchive();
+                                void onReconcileArchive(id);
                             }}
                         >
-                            对账
+                            查询状态
+                        </button>
+                    ) : null}
+                    {onRetryUnknownArchive ? (
+                        <button
+                            type="button"
+                            className="conv-sidebar-archive-reconcile-btn"
+                            aria-label="重试归档操作"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                void onRetryUnknownArchive(id);
+                            }}
+                        >
+                            重试
+                        </button>
+                    ) : null}
+                    {onDismissUnknownArchive ? (
+                        <button
+                            type="button"
+                            className="conv-sidebar-archive-reconcile-btn"
+                            aria-label="忽略未知状态提示"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onDismissUnknownArchive(id);
+                            }}
+                        >
+                            忽略
                         </button>
                     ) : null}
                 </span>
@@ -356,6 +384,9 @@ function ConversationSidebar({
     archiveSupported = false,
     onSetConversationArchived = null,
     onRefreshArchives = null,
+    onCheckUnknownArchiveOp = null,
+    onRetryUnknownArchiveOp = null,
+    onDismissUnknownArchiveOp = null,
     conversationList = [],
     conversationId,
     onOpenConversation,
@@ -1840,7 +1871,9 @@ function ConversationSidebar({
                                                 onRename={onRenameConversation}
                                                 onUnarchive={handleUnarchiveConv}
                                                 archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
-                                                onReconcileArchive={onRefreshArchives}
+                                                onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onRetryUnknownArchive={onRetryUnknownArchiveOp}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                 onDelete={setDeleteTarget}
                                             />
                                         </li>
@@ -1873,7 +1906,9 @@ function ConversationSidebar({
                                                         onRename={onRenameConversation}
                                                         onArchive={handleArchiveConv}
                                                         archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
-                                                        onReconcileArchive={onRefreshArchives}
+                                                        onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onRetryUnknownArchive={onRetryUnknownArchiveOp}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                         onDelete={setDeleteTarget}
                                                         onDragStart={handleConvDragStart}
                                                         onDragEnd={handleConvDragEnd}
@@ -1908,7 +1943,9 @@ function ConversationSidebar({
                                                             onRename={onRenameConversation}
                                                             onUnarchive={handleUnarchiveConv}
                                                             archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
-                                                            onReconcileArchive={onRefreshArchives}
+                                                            onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onRetryUnknownArchive={onRetryUnknownArchiveOp}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                             onDelete={setDeleteTarget}
                                                         />
                                                     </li>
@@ -2201,7 +2238,9 @@ function ConversationSidebar({
                                                                                                         onRename={onRenameConversation}
                                                                                                         onArchive={handleArchiveConv}
                                                                                                         archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
-                                                                                                        onReconcileArchive={onRefreshArchives}
+                                                                                                        onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onRetryUnknownArchive={onRetryUnknownArchiveOp}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                                                                         onDelete={setDeleteTarget}
                                                                                                         onDragStart={handleConvDragStart}
                                                                                                         onDragEnd={handleConvDragEnd}
@@ -2232,7 +2271,9 @@ function ConversationSidebar({
                                                                                     onRename={onRenameConversation}
                                                                                     onArchive={handleArchiveConv}
                                                                                     archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
-                                                                                    onReconcileArchive={onRefreshArchives}
+                                                                                    onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onRetryUnknownArchive={onRetryUnknownArchiveOp}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                                                     onDelete={setDeleteTarget}
                                                                                     onDragStart={handleConvDragStart}
                                                                                     onDragEnd={handleConvDragEnd}
@@ -2280,7 +2321,9 @@ function ConversationSidebar({
                                                                                                     onRename={onRenameConversation}
                                                                                                     onUnarchive={handleUnarchiveConv}
                                                                                                     archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
-                                                                                                    onReconcileArchive={onRefreshArchives}
+                                                                                                    onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onRetryUnknownArchive={onRetryUnknownArchiveOp}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                                                                     onDelete={setDeleteTarget}
                                                                                                 />
                                                                                             </li>
@@ -2367,7 +2410,9 @@ function ConversationSidebar({
                                                         onRename={onRenameConversation}
                                                         onArchive={handleArchiveConv}
                                                         archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
-                                                        onReconcileArchive={onRefreshArchives}
+                                                        onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onRetryUnknownArchive={onRetryUnknownArchiveOp}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                         onDelete={setDeleteTarget}
                                                         onDragStart={handleConvDragStart}
                                                         onDragEnd={handleConvDragEnd}
@@ -2416,7 +2461,9 @@ function ConversationSidebar({
                                                                 onRename={onRenameConversation}
                                                                 onUnarchive={handleUnarchiveConv}
                                                                 archiveUnconfirmed={Boolean(unconfirmedArchiveIds?.has(String(c.id)))}
-                                                                onReconcileArchive={onRefreshArchives}
+                                                                onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
+                                                onRetryUnknownArchive={onRetryUnknownArchiveOp}
+                                                onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                                 onDelete={setDeleteTarget}
                                                             />
                                                         </li>
