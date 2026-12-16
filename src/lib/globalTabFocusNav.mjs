@@ -1085,6 +1085,14 @@ export function createGlobalTabFocusController({
     syncRovingTabIndices();
   };
 
+  const enterFromComposerEmptyTab = () => {
+    if (!doc || !hasVisibleChatWorkspace(doc) || isBlocked()) return false;
+    const stops = collectGlobalTabStops(doc);
+    if (stops.length === 0) return false;
+    syncRovingTabIndices(stops);
+    return focusStopElement(stops[0].entry, stops);
+  };
+
   const exit = () => {
     armedFromEscBlur = false;
     keyboardModality = false;
@@ -1415,6 +1423,7 @@ export function createGlobalTabFocusController({
 
   return {
     armFromComposerEscape,
+    enterFromComposerEmptyTab,
     exit,
     syncRovingTabIndices,
     getMode: () => (currentNavTarget ? "active" : armedFromEscBlur ? "armed" : "idle"),
@@ -1436,6 +1445,10 @@ export function mountGlobalTabFocusNavigation(options) {
 
 export function armEscGlobalTabNavigation() {
   activeController?.armFromComposerEscape?.();
+}
+
+export function enterGlobalTabNavigationFromComposer() {
+  return Boolean(activeController?.enterFromComposerEmptyTab?.());
 }
 
 export function exitEscGlobalTabNavigation() {

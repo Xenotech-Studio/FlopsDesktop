@@ -102,6 +102,10 @@ function Harness() {
   const [modalOpen, setModalOpen] = useState(false);
   const [wsMode, setWsMode] = useState('cowriter'); // intentionally 2nd mode active to prove index 0 entry!
   const [recActive, setRecActive] = useState(false);
+  const [hasRecSuggestions, setHasRecSuggestions] = useState(true);
+  const [continuationCount, setContinuationCount] = useState(0);
+  const [directMenuOpen, setDirectMenuOpen] = useState(false);
+  const [directSelectedCount, setDirectSelectedCount] = useState(0);
   const [widgetMoves, setWidgetMoves] = useState([]);
   const [compactCalls, setCompactCalls] = useState(0);
   const [summaryCalls, setSummaryCalls] = useState(0);
@@ -110,6 +114,10 @@ function Harness() {
   sidebarRef.current = sidebarOpen;
   const recActiveRef = useRef(false);
   recActiveRef.current = recActive;
+  const hasRecSuggestionsRef = useRef(true);
+  hasRecSuggestionsRef.current = hasRecSuggestions;
+  const directMenuOpenRef = useRef(false);
+  directMenuOpenRef.current = directMenuOpen;
 
   window.__COMPOSER__ = composerRef;
   window.__SAVE_KEYMAP__ = (next) => saveKeymap(next);
@@ -125,6 +133,11 @@ function Harness() {
     if ('usage' in cfg) setShowUsage(cfg.usage);
     if ('modal' in cfg) setModalOpen(cfg.modal);
     if ('welcomeLayout' in cfg) setWelcomeLayout(cfg.welcomeLayout);
+    if ('hasRecSuggestions' in cfg) {
+      setHasRecSuggestions(Boolean(cfg.hasRecSuggestions));
+      if (!cfg.hasRecSuggestions) setRecActive(false);
+    }
+    if ('directMenuOpen' in cfg) setDirectMenuOpen(Boolean(cfg.directMenuOpen));
   };
   window.__GET_STATE__ = () => {
     const active = document.activeElement;
@@ -157,6 +170,9 @@ function Harness() {
       leftInlineRectCount: leftInline ? leftInline.getClientRects().length : null,
       sidebarOpen: sidebarRef.current,
       recActive: recActiveRef.current,
+      continuationCount,
+      directSelectedCount,
+      composerText: composerRef.current?.getText?.() || '',
       widgetMoves: [...widgetMoves],
       badgeVisible,
       badgeText: badgeVisible ? badge.textContent : null,
@@ -212,13 +228,35 @@ function Harness() {
 
   const handleComposerKeyDown = useCallback((e) => {
     if (e.key === 'Tab' && !e.defaultPrevented && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      if (composerRef.current?.isEmpty?.() || recActiveRef.current) {
+      if (hasRecSuggestionsRef.current && (composerRef.current?.isEmpty?.() || recActiveRef.current)) {
         setRecActive(true);
         composerRef.current?.setPlainText?.('推荐回复示例');
+        e.preventDefault();
+        return;
+      }
+      if (composerRef.current && !composerRef.current.isEmpty() && composerRef.current.getText().trim().length > 0) {
+        setContinuationCount((c) => c + 1);
         e.preventDefault();
       }
     }
   }, []);
+
+  const mockDirectSubagent = directMenuOpen
+    ? {
+        stage: 'device',
+        menuOpen: true,
+        hasSelection: false,
+        handleKeyDown: (e) => {
+          if (e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+            e.preventDefault();
+            setDirectSelectedCount((c) => c + 1);
+            setDirectMenuOpen(false);
+            return true;
+          }
+          return false;
+        },
+      }
+    : null;
 
   return (
     <RemoteMicProvider>
@@ -375,6 +413,7 @@ function Harness() {
                     <div className="chat-input-container" ref={composerHostRef}>
                       <DesktopChatComposerPill
                         composerRef={composerRef}
+                        directSubagent={mockDirectSubagent}
                         onComposerKeyDown={handleComposerKeyDown}
                         onSubmit={(e) => e?.preventDefault?.()}
                         placeholder="给 Flops 发消息…"
@@ -1186,6 +1225,109 @@ app.whenReady().then(async () => {
     await wait(40);
     await tapKey("Tab");
     assert.equal((await getState()).activeId, "widget-cpu", "after modal closes returning focus to top-tab-chat, Tab cleanly advances to Stop #2 without leaking inside top pill");
+
+    // ==================== 7. Empty Composer + No Suggestion: plain Tab exits to global Stop #1 (Top Tab Switcher), NOT Composer bottom-left! ====================
+    // 7a. Disable reply recommendations -> focus empty composer -> press plain Tab -> MUST jump directly to #top-tab-chat (Stop #1)!
+    await js(`window.__SET_SECTIONS__({ hasRecSuggestions: false })`);
+    await js(`window.__COMPOSER__.current.clear();`);
+    await wait(40);
+    await tapKey("T", [mod]);
+    st = await getState();
+    assert.equal(st.activeInComposer, true, "7a: composer focused via Mod+T");
+    assert.equal(st.composerText, "", "7a: composer is empty");
+
+    await tapKey("Tab");
+    st = await getState();
+    assert.equal(st.activeInComposer, false, "7a: empty composer + no suggestions plain Tab MUST exit composer");
+    assert.equal(st.activeId, "top-tab-chat", "7a: MUST jump directly to global first focusable stop (top Tab switcher), NOT Composer bottom-left!");
+    assert.equal(st.mode, "active", "7a: activates global Tab focus navigation mode");
+    assert.equal(st.activeHasNavFocusAttr, true, "7a: applies keyboard nav focus visual attribute");
+    assert.equal(st.badgeText, "F1", "7a: shows shortcut hint badge on top Tab switcher");
+
+    // ArrowRight moves within top Tab switcher, next Tab advances to Stop #2 (#widget-cpu), Esc exits Tab nav without opening sidebar
+    await tapKey("Right");
+    assert.equal((await getState()).activeId, "top-tab-settings", "7a: ArrowRight steps across top Tab switcher");
+    await tapKey("Tab");
+    assert.equal((await getState()).activeId, "widget-cpu", "7a: next Tab advances to Stop #2");
+    await tapKey("Escape");
+    st = await getState();
+    assert.equal(st.mode, "idle", "7a: Esc exits Tab nav cleanly");
+    assert.equal(st.sidebarOpen, false, "7a: Esc exiting Tab nav must NOT open sidebar");
+
+    // 7b. Empty Composer in Welcome layout + plain Tab -> ALSO jumps directly to #top-tab-chat (Stop #1)!
+    await js(`window.__SET_SECTIONS__({ welcomeLayout: true, hasRecSuggestions: false })`);
+    await wait(50);
+    await tapKey("T", [mod]);
+    assert.equal((await getState()).activeInComposer, true);
+    await tapKey("Tab");
+    st = await getState();
+    assert.equal(st.activeId, "top-tab-chat", "7b: welcome layout empty composer plain Tab jumps directly to top Tab switcher");
+    assert.equal(st.mode, "active");
+    await js(`window.__SET_SECTIONS__({ welcomeLayout: false })`);
+    await wait(50);
+
+    // 7c. Empty Composer + Shift+Tab MUST NOT jump to #top-tab-chat (preserves native Shift+Tab!)
+    await tapKey("T", [mod]);
+    assert.equal((await getState()).activeInComposer, true);
+    await tapKey("Tab", ["shift"]);
+    st = await getState();
+    assert.notEqual(st.activeId, "top-tab-chat", "7c: Shift+Tab in empty composer MUST NOT hijack to top Tab switcher");
+
+    // 7d. Empty Composer + IME composing Tab MUST NOT exit composer!
+    await tapKey("T", [mod]);
+    assert.equal((await getState()).activeInComposer, true);
+    await js(`(() => {
+      const el = document.querySelector('.composer-pill [data-slate-editor="true"]');
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', isComposing: true, bubbles: true, cancelable: true }));
+    })()`);
+    await wait(40);
+    st = await getState();
+    assert.equal(st.activeInComposer, true, "7d: IME composing Tab MUST keep focus inside composer");
+
+    // 7e. Non-empty Composer + plain Tab triggers draft continuation & stays inside composer (NEVER jumps to #top-tab-chat)!
+    await js(`window.__COMPOSER__.current.setPlainText('hello draft'); window.__COMPOSER__.current.focus();`);
+    await wait(40);
+    const contBefore = (await getState()).continuationCount;
+    await tapKey("Tab");
+    st = await getState();
+    assert.equal(st.continuationCount, contBefore + 1, "7e: non-empty composer Tab triggers draft continuation");
+    assert.equal(st.activeInComposer, true, "7e: non-empty composer Tab stays inside composer");
+    assert.notEqual(st.activeId, "top-tab-chat");
+
+    // 7f. Direct-subagent `@` menu open -> plain Tab selects menu item & stays inside composer!
+    await js(`window.__COMPOSER__.current.clear(); window.__SET_SECTIONS__({ directMenuOpen: true });`);
+    await wait(40);
+    await tapKey("T", [mod]);
+    const dsBefore = (await getState()).directSelectedCount;
+    await tapKey("Tab");
+    st = await getState();
+    assert.equal(st.directSelectedCount, dsBefore + 1, "7f: @ direct-subagent menu Tab selects item");
+    assert.equal(st.activeInComposer, true, "7f: @ menu Tab stays inside composer");
+    assert.notEqual(st.activeId, "top-tab-chat");
+
+    // 7g. Re-enable reply recommendations -> empty composer + plain Tab fills recommendation & stays inside composer!
+    await js(`window.__SET_SECTIONS__({ hasRecSuggestions: true }); window.__COMPOSER__.current.clear();`);
+    await wait(40);
+    await tapKey("T", [mod]);
+    await tapKey("Tab");
+    st = await getState();
+    assert.equal(st.recActive, true, "7g: reply recommendation Tab still fills suggestion");
+    assert.equal(st.activeInComposer, true, "7g: reply recommendation Tab stays inside composer");
+    assert.notEqual(st.activeId, "top-tab-chat");
+
+    // 7h. Slash menu `/` open (with recommendations disabled) -> plain Tab stays inside composer & selects item (NEVER jumps to #top-tab-chat)!
+    await js(`window.__SET_SECTIONS__({ hasRecSuggestions: false }); window.__COMPOSER__.current.clear();`);
+    await wait(40);
+    await tapKey("T", [mod]);
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode: "/" });
+    win.webContents.sendInputEvent({ type: "char", keyCode: "/" });
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode: "/" });
+    await wait(80);
+    assert.equal(await js(`Boolean(document.querySelector('.slash-skill-menu'))`), true, "7h: slash menu opened on /");
+    await tapKey("Tab");
+    st = await getState();
+    assert.equal(st.activeInComposer, true, "7h: slash menu Tab stays inside composer");
+    assert.notEqual(st.activeId, "top-tab-chat", "7h: slash menu Tab MUST NOT jump to top Tab switcher");
 
     assert.equal(errors.length, 0, `unexpected renderer console errors: ${errors.join(" | ")}`);
     console.log("PASS: real production-component Electron global Tab nav (display:contents bottom-left, real BackgroundTasksPill device ring, real ContextRingHoverCard Tab-pass/Enter-in/Esc-out, top-pill anti-leakage, focus settle animation light/dark/reduced-motion, hover no-border)");

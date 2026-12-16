@@ -1,7 +1,13 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { hasVisibleAriaModal, isEscClaimActive, useEscClaim } from "../lib/escClaimRegistry.js";
-import { resolveComposerEditableToBlurOnEscape } from "../lib/focusActiveComposer.mjs";
-import { armEscGlobalTabNavigation } from "../lib/globalTabFocusNav.mjs";
+import {
+  resolveComposerEditableToBlurOnEscape,
+  resolveComposerEditableToExitOnEmptyTab,
+} from "../lib/focusActiveComposer.mjs";
+import {
+  armEscGlobalTabNavigation,
+  enterGlobalTabNavigationFromComposer,
+} from "../lib/globalTabFocusNav.mjs";
 import { useRemoteMic } from "../lib/remoteMicStore.jsx";
 import { registerQuickOpenMic } from "../lib/quickOpenMic.js";
 import { useLocalDictation } from "../lib/localDictationStore.jsx";
@@ -267,6 +273,30 @@ function DesktopChatComposerPill({
       }
       if (typeof onComposerKeyDown === "function") onComposerKeyDown(e);
 
+      // 主对话 composer 无文字且无活跃建议（未被推荐回复/斜杠/@ 菜单/非空续写消费）时：
+      // 按普通 Tab 退出输入框，直接跳到全局首个可聚焦项（软件顶部 Tab 切换），而非落到 Composer 左下角。
+      const editableToExitOnEmptyTab = resolveComposerEditableToExitOnEmptyTab(e, {
+        activeElement: typeof document !== "undefined" ? document.activeElement : null,
+        composerRoot: formRef.current,
+        isComposerEmpty: Boolean(composerRef.current?.isEmpty?.()),
+        isComposing: Boolean(composerRef.current?.isComposing?.()),
+        hasActiveSuggestion: Boolean(
+          slashMenuOpen ||
+          directSubagent?.menuOpen ||
+          directSubagent?.hasSelection ||
+          (directSubagent?.stage && directSubagent.stage !== "none"),
+        ),
+        isEscClaimActive,
+        hasVisibleAriaModal,
+      });
+      if (editableToExitOnEmptyTab && enterGlobalTabNavigationFromComposer()) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.nativeEvent?.preventDefault?.();
+        e.nativeEvent?.stopPropagation?.();
+        return;
+      }
+
       // 主对话 composer 聚焦且未被更高层（补全菜单/推荐回复预览/预选/弹窗/IME）消费时：
       // 第一次纯 Esc 仅让 composer 失焦并阻止本次打开侧边栏，使后续原生 Tab 能在整个界面流动；
       // 第二次 Esc 按既有规则打开侧边栏。
@@ -285,7 +315,7 @@ function DesktopChatComposerPill({
         armEscGlobalTabNavigation();
       }
     },
-    [directSubagent, slashMenuOpen, slashMenuActiveIdx, handleSlashSelect, scrollSlashMenuItemIntoView, onComposerKeyDown],
+    [composerRef, directSubagent, slashMenuOpen, slashMenuActiveIdx, handleSlashSelect, scrollSlashMenuItemIntoView, onComposerKeyDown],
   );
 
   // -------------------- 跨设备语音输入（手机麦克风）：全局单例 --------------------

@@ -73,6 +73,70 @@ export function resolveComposerEditableToBlurOnEscape(
   return typeof editableHost.blur === "function" ? editableHost : null;
 }
 
+/**
+ * 判断主对话 composer 为空且无活跃建议时，纯 Tab（非 Shift+Tab / 非修饰键 / 非 IME）
+ * 是否应退出输入框并跳转到全局首个可聚焦项（软件顶部 Tab 切换）。
+ *
+ * 严格守卫（宁可让路，绝不抢占建议/菜单/非空续写/IME/Shift+Tab/弹窗）：
+ * - 已被上层（回复建议、斜杠菜单、@ 菜单、非空续写等）消费（defaultPrevented）→ 放行；
+ * - 处于 IME 组合态（isComposing / keyCode === 229 / Process）→ 放行；
+ * - 带任意修饰键（Shift / Meta / Ctrl / Alt）或 repeat 长按 → 放行；
+ * - 输入框非空（含任意文字、空白、skill/direct/ref 胶囊或待解析引用）→ 放行；
+ * - 仍有活跃建议/菜单（slash / directSubagent）→ 放行；
+ * - 存在任意 escClaim 活跃认领、可见 aria-modal、原生 dialog:modal 或 CoBrowser 弹窗 → 放行；
+ * - 仅当当前焦点确实位于主对话 composer 的文本编辑宿主内时返回该宿主元素。
+ */
+export function resolveComposerEditableToExitOnEmptyTab(
+  event,
+  {
+    activeElement = typeof document !== "undefined" ? document.activeElement : null,
+    composerRoot = null,
+    doc = typeof document !== "undefined" ? document : null,
+    isComposerEmpty = false,
+    isComposing = false,
+    hasActiveSuggestion = false,
+    isEscClaimActive,
+    hasVisibleAriaModal,
+  } = {},
+) {
+  if (!event || event.defaultPrevented || event.nativeEvent?.defaultPrevented || event.repeat) {
+    return null;
+  }
+  if (event.key !== "Tab") return null;
+  if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return null;
+  if (
+    isComposing ||
+    event.isComposing ||
+    event.nativeEvent?.isComposing ||
+    event.keyCode === 229 ||
+    event.nativeEvent?.keyCode === 229 ||
+    event.key === "Process"
+  ) {
+    return null;
+  }
+  if (!isComposerEmpty || hasActiveSuggestion) return null;
+  if (hasBlockingComposerFocusOverlay(doc, { isEscClaimActive, hasVisibleAriaModal })) {
+    return null;
+  }
+  if (!activeElement) return null;
+
+  const root =
+    composerRoot ||
+    (typeof activeElement.closest === "function" ? activeElement.closest(".composer-pill") : null);
+  if (!root) return null;
+  if (typeof root.contains === "function" && !root.contains(activeElement)) return null;
+
+  const editableHost =
+    typeof activeElement.matches === "function" && activeElement.matches(COMPOSER_EDITABLE_SELECTOR)
+      ? activeElement
+      : typeof activeElement.closest === "function"
+        ? activeElement.closest(COMPOSER_EDITABLE_SELECTOR)
+        : null;
+  if (!editableHost) return null;
+  if (typeof root.contains === "function" && !root.contains(editableHost)) return null;
+  return editableHost;
+}
+
 function resolveComposerPillElement(container) {
   if (!container) return null;
   if (typeof container.matches === "function" && container.matches(".composer-pill")) return container;
