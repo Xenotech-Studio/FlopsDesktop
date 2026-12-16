@@ -58,11 +58,45 @@ import {
 } from "./utils/conversationArchives.js";
 
 const EMPTY_AWAITING_USER = Object.freeze({});
+const EMPTY_HISTORY_LIST = [];
+const EMPTY_ARCHIVE_IDS = [];
 
 function buildDesktopSessionAccountKey(session) {
   const base = String(session?.server_base_url || "").trim().replace(/\/$/, "");
   const uid = session?.user_id != null ? String(session.user_id).trim() : "";
   return base && uid ? JSON.stringify([base, uid]) : "";
+}
+
+function composeArchiveRequestSignal(parentSignal, timeoutMs = 12000) {
+  if (typeof AbortController === "undefined") return { signal: parentSignal, cleanup: () => {} };
+  const controller = new AbortController();
+  let timer = null;
+  const onAbort = () => {
+    try { controller.abort(parentSignal?.reason); } catch { /* ignore */ }
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onAbort();
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    parentSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      const err = new Error("归档状态同步超时");
+      err.name = "TimeoutError";
+      try { controller.abort(err); } catch { /* ignore */ }
+    }, timeoutMs);
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      if (timer != null) clearTimeout(timer);
+      if (parentSignal) {
+        try { parentSignal.removeEventListener("abort", onAbort); } catch { /* ignore */ }
+      }
+    },
+  };
 }
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { mergePinTabMetadata, refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
@@ -390,15 +424,27 @@ function App() {
     });
   }, []);
 
-  /** 历史对话下拉的完整列表（打开下拉时从服务端拉取） */
-  const [historyList, setHistoryList] = useState([]);
-  /** 账号级对话归档状态（服务端 /api/user/conversation-archives + inbox SSE conversation_archives） */
-  const [archiveIds, setArchiveIds] = useState([]);
-  const [archiveSupported, setArchiveSupported] = useState(false);
+  /** 历史对话下拉的完整列表（按账号+服务端身份绑定，切号首帧零残留、旧回包直接丢弃） */
+  const [historySnapshot, setHistorySnapshot] = useState({ accountKey: "", list: EMPTY_HISTORY_LIST });
+  const historyList =
+    historySnapshot.accountKey === sessionAccountKey ? historySnapshot.list : EMPTY_HISTORY_LIST;
+  const historyLoadSeqRef = useRef(0);
+  const setHistoryList = useCallback((updater, targetKey = sessionAccountKeyRef.current) => {
+    setHistorySnapshot((prev) => {
+      const base = prev.accountKey === targetKey ? prev.list : EMPTY_HISTORY_LIST;
+      const next = typeof updater === "function" ? updater(base) : updater;
+      return { accountKey: targetKey, list: next };
+    });
+  }, []);
+  /** 账号级对话归档状态（按账号+服务端身份绑定，首帧零旧账号残留） */
+  const [archiveSnapshot, setArchiveSnapshot] = useState(null);
+  const activeArchiveSnapshot =
+    archiveSnapshot && archiveSnapshot.accountKey === sessionAccountKey ? archiveSnapshot : null;
+  const archiveIds = activeArchiveSnapshot ? activeArchiveSnapshot.archiveIds : EMPTY_ARCHIVE_IDS;
+  const archiveSupported = Boolean(activeArchiveSnapshot?.supported);
   const archivedIds = useMemo(() => new Set(archiveIds), [archiveIds]);
   const archiveSyncRef = useRef(null);
-  const inboxSeenArchiveOnConnRef = useRef(false);
-  const fetchedMissingArchiveIdsRef = useRef(new Set());
+  const fetchedMissingArchiveIdsRef = useRef({ accountKey: "", ids: new Set() });
   /** 上次持久化的「已打开」对话（打开历史时从主进程读取，用于显示灰色 is-open） */
   const [persistedOpenConversations, setPersistedOpenConversations] = useState([]);
   const [historyDropdownOpen, setHistoryDropdownOpen] = useState(false);
@@ -1245,8 +1291,13 @@ function App() {
   async function loadHistoryList() {
     if (!coreApi || typeof coreApi.listConversations !== "function" || !session) return;
     const capturedKey = sessionAccountKeyRef.current;
+    if (!capturedKey) return;
+    const reqSeq = ++historyLoadSeqRef.current;
     try {
       const res = await coreApi.listConversations();
+      if (sessionAccountKeyRef.current !== capturedKey || reqSeq !== historyLoadSeqRef.current) {
+        return;
+      }
       const list = res?.conversations && Array.isArray(res.conversations) ? res.conversations : [];
       mergeCowriterLayoutMap(list);
       setPanelAwaitingUserById((prev) => mergeAwaitingUserFromConversations(prev, list), capturedKey);
@@ -1264,6 +1315,7 @@ function App() {
           // 不透传的话侧栏只能显示服务端哨兵 [encrypted title]，用户无从知道该怎么办。
           locked_reason: c.locked_reason ?? null,
         })),
+        capturedKey,
       );
       list.forEach(c => pinMetadataRef.current.set(c.id, mergePinTabMetadata(pinMetadataRef.current.get(c.id), c)));
       const rows = refreshPinTabMetadata(conversationListRef.current, pinMetadataRef.current);
@@ -1277,14 +1329,15 @@ function App() {
     }
   }
 
-  /** 从服务器删除对话（对话对象及全部记录），并刷新历史与已打开列表 */
+  /** 从服务器删除对话（对话对象及全部记录），并刷新历史、已打开列表与归档状态 */
   async function handleDeleteConversation(id) {
     if (!id || !coreApi || typeof coreApi.deleteConversation !== "function") return;
     const capturedKey = sessionAccountKeyRef.current;
     const sid = String(id);
     try {
       await coreApi.deleteConversation(id);
-      setHistoryList((prev) => prev.filter((c) => c.id !== id));
+      if (sessionAccountKeyRef.current !== capturedKey) return;
+      setHistoryList((prev) => prev.filter((c) => c.id !== id), capturedKey);
       setConversationList((prev) => prev.filter((c) => c.id !== id));
       setPanelAwaitingUserById((prev) => {
         if (!(id in prev) && !(sid in prev)) return prev;
@@ -1293,6 +1346,11 @@ function App() {
         delete next[sid];
         return next;
       }, capturedKey);
+      // 服务端删除级联清除归档记录：主动对账一次，确保即使 SSE 断流/延迟归档集也立即收敛。
+      const archiveEntry = archiveSyncRef.current;
+      if (archiveEntry && archiveEntry.accountKey === capturedKey) {
+        void archiveEntry.sync.refresh({ silentOnError: true }).catch(() => {});
+      }
       /* B1: 删除欢迎面板适配的 cid → 重置欢迎槽位（与 closeConversationTab 一致） */
       setWelcomeAdoptedCid((adopted) => {
         if (adopted && adopted === id) {
@@ -1410,51 +1468,62 @@ function App() {
 
   /** Account-scoped conversation archives: server owns membership, SSE converges across devices. */
   useEffect(() => {
-    setArchiveIds([]);
-    setArchiveSupported(false);
-    inboxSeenArchiveOnConnRef.current = false;
-    fetchedMissingArchiveIdsRef.current = new Set();
-    if (!session || !session.server_base_url || !session.access_token) {
+    fetchedMissingArchiveIdsRef.current = { accountKey: sessionAccountKey, ids: new Set() };
+    if (!session || !session.server_base_url || !session.access_token || !sessionAccountKey) {
       archiveSyncRef.current = null;
       return undefined;
     }
     let cancelled = false;
+    const capturedKey = sessionAccountKey;
     const base = String(session.server_base_url).replace(/\/$/, "");
     const token = session.access_token;
     const sync = createConversationArchiveSync({
-      request: async (change) => {
+      request: async (change, { signal } = {}) => {
         const suffix = change ? `/${encodeURIComponent(change.id)}` : "";
-        const res = await fetch(`${base}/api/user/conversation-archives${suffix}`, {
-          method: change ? "PUT" : "GET",
-          signal: AbortSignal.timeout(12000),
-          headers: {
-            Authorization: `Bearer ${token}`,
-            ...(change ? { "Content-Type": "application/json" } : {}),
-          },
-          ...(change ? { body: JSON.stringify({ archived: change.archived }) } : {}),
-        });
-        if (!res.ok) {
-          let detail = "";
-          try {
-            const body = await res.json();
-            if (body && typeof body.detail === "string") detail = body.detail;
-          } catch {
-            /* ignore */
+        const { signal: reqSignal, cleanup } = composeArchiveRequestSignal(signal, 12000);
+        try {
+          const res = await fetch(`${base}/api/user/conversation-archives${suffix}`, {
+            method: change ? "PUT" : "GET",
+            signal: reqSignal,
+            headers: {
+              Authorization: `Bearer ${token}`,
+              ...(change ? { "Content-Type": "application/json" } : {}),
+            },
+            ...(change ? { body: JSON.stringify({ archived: change.archived }) } : {}),
+          });
+          if (!res.ok) {
+            let detail = "";
+            try {
+              const body = await res.json();
+              if (body && typeof body.detail === "string") detail = body.detail;
+            } catch {
+              /* ignore */
+            }
+            throw createArchiveHttpError(
+              res.status,
+              detail ? `归档同步失败 (${res.status}): ${detail}` : `归档同步失败 (${res.status})`,
+            );
           }
-          throw createArchiveHttpError(
-            res.status,
-            detail ? `归档同步失败 (${res.status}): ${detail}` : `归档同步失败 (${res.status})`,
-          );
+          return res.json();
+        } catch (err) {
+          if (reqSignal?.aborted && reqSignal.reason?.name === "TimeoutError") {
+            throw reqSignal.reason;
+          }
+          throw err;
+        } finally {
+          cleanup();
         }
-        return res.json();
       },
       onChange: (next) => {
-        if (cancelled) return;
-        setArchiveIds(next.archiveIds);
-        setArchiveSupported(next.supported);
+        if (cancelled || sessionAccountKeyRef.current !== capturedKey) return;
+        setArchiveSnapshot({
+          accountKey: capturedKey,
+          archiveIds: next.archiveIds,
+          supported: next.supported,
+        });
       },
       onError: (err) => {
-        if (cancelled || err?.disposed) return;
+        if (cancelled || err?.disposed || sessionAccountKeyRef.current !== capturedKey) return;
         const message =
           err?.name === "TimeoutError"
             ? "归档状态同步超时，请稍后重试。"
@@ -1462,10 +1531,11 @@ function App() {
         setError(message);
       },
     });
-    archiveSyncRef.current = sync;
+    const entry = { accountKey: capturedKey, sync };
+    archiveSyncRef.current = entry;
     void sync.start();
     const onOnline = () => {
-      if (cancelled || archiveSyncRef.current !== sync) return;
+      if (cancelled || archiveSyncRef.current !== entry) return;
       void sync.refresh({ silentOnError: true }).catch(() => {});
     };
     window.addEventListener("online", onOnline);
@@ -1473,36 +1543,39 @@ function App() {
       cancelled = true;
       window.removeEventListener("online", onOnline);
       sync.dispose();
-      if (archiveSyncRef.current === sync) archiveSyncRef.current = null;
+      if (archiveSyncRef.current === entry) archiveSyncRef.current = null;
     };
-  }, [session?.user_id, session?.access_token, session?.server_base_url]);
+  }, [sessionAccountKey, session?.access_token]);
 
   /** 别端新建并归档的会话可能尚未在 historyList 中：按需静默拉一次对齐卡片 */
   useEffect(() => {
-    if (!session || archiveIds.length === 0) return;
+    if (!sessionAccountKey || archiveIds.length === 0) return;
+    if (fetchedMissingArchiveIdsRef.current.accountKey !== sessionAccountKey) {
+      fetchedMissingArchiveIdsRef.current = { accountKey: sessionAccountKey, ids: new Set() };
+    }
     const known = new Set(historyList.map((c) => String(c.id)));
     const missing = [];
     for (const id of archiveIds) {
       const sid = String(id);
-      if (!known.has(sid) && !fetchedMissingArchiveIdsRef.current.has(sid)) {
+      if (!known.has(sid) && !fetchedMissingArchiveIdsRef.current.ids.has(sid)) {
         missing.push(sid);
       }
     }
     if (missing.length === 0) return;
-    missing.forEach((sid) => fetchedMissingArchiveIdsRef.current.add(sid));
+    missing.forEach((sid) => fetchedMissingArchiveIdsRef.current.ids.add(sid));
     void loadHistoryList();
-  }, [session, archiveIds, historyList]);
+  }, [sessionAccountKey, archiveIds, historyList]);
 
   const handleSetConversationArchived = useCallback(async (id, archived) => {
-    const sync = archiveSyncRef.current;
-    if (!sync) return null;
-    return sync.setArchived(id, archived);
+    const entry = archiveSyncRef.current;
+    if (!entry || entry.accountKey !== sessionAccountKeyRef.current) return null;
+    return entry.sync.setArchived(id, archived);
   }, []);
 
   const handleRefreshArchives = useCallback(async () => {
-    const sync = archiveSyncRef.current;
-    if (!sync) return null;
-    return sync.refresh({ silentOnError: true }).catch(() => null);
+    const entry = archiveSyncRef.current;
+    if (!entry || entry.accountKey !== sessionAccountKeyRef.current) return null;
+    return entry.sync.refresh({ silentOnError: true }).catch(() => null);
   }, []);
 
   /**
@@ -1528,17 +1601,17 @@ function App() {
    */
   useEffect(() => {
     if (!session || !coreApi || !coreApi.runtimeBaseUrl) return undefined;
-    const account = JSON.stringify([session.server_base_url, session.user_id]);
-    const sseAccountKey = buildDesktopSessionAccountKey(session);
+    const account = buildDesktopSessionAccountKey(session);
+    const sseAccountKey = account;
     const invalidateResumeInbox = () => resetResumeInbox(account);
     invalidateResumeInbox();
     window.addEventListener("flopsInboxDisconnected", invalidateResumeInbox);
     window.addEventListener("offline", invalidateResumeInbox);
-    const onInbox = (ev) => {
+    const onInbox = (ev, meta) => {
       if (!ev || typeof ev !== "object") return;
+      if (sessionAccountKeyRef.current !== account) return;
       dispatchInboxHistoryEvent(ev, account);
       if (ev.type === "inbox_snapshot") {
-        inboxSeenArchiveOnConnRef.current = false;
         if (ev.running && typeof ev.running === "object") {
           void runStateRef.current.inbox(ev);
         }
@@ -1651,9 +1724,10 @@ function App() {
         pinSyncRef.current?.receive(ev);
         void loadHistoryList();
       } else if (ev.type === "conversation_archives") {
-        const firstOnConnection = !inboxSeenArchiveOnConnRef.current;
-        inboxSeenArchiveOnConnRef.current = true;
-        archiveSyncRef.current?.receive(ev, { authoritative: firstOnConnection });
+        const entry = archiveSyncRef.current;
+        if (entry && entry.accountKey === account) {
+          entry.sync.receive(ev, { connectionId: meta?.connectionId });
+        }
       } else if (ev.type === "conversation_summary" && ev.conversation_id != null) {
         // 服务端推送保留 K_conv 密文；在 renderer 与列表读取走同一解密路径。只改
         // 现有内存元数据，不为一条小 patch 重拉全量历史列表，也不触发 Pin 用户操作同步。

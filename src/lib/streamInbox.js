@@ -147,8 +147,10 @@ export function runInboxStreamLoop(runtimeBaseUrl, onEvent) {
   }, INBOX_STALL_CHECK_MS);
 
   (async () => {
+    let connectionSeq = 0;
     while (!stopped) {
       const ac = new AbortController();
+      const connectionId = ++connectionSeq;
       attemptAbort = ac;
       lastFrameAt = Date.now();
       try {
@@ -162,7 +164,7 @@ export function runInboxStreamLoop(runtimeBaseUrl, onEvent) {
               keepaliveSeen = true;
               return;
             }
-            onEvent(event);
+            onEvent(event, { connectionId });
           },
           ac.signal,
         );

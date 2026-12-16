@@ -9,14 +9,21 @@
  *   SSE /api/conversations/inbox/stream (proxied via Core /core/chat/inbox/stream)
  *     -> { type: 'conversation_archives', conversation_ids: string[], epoch: string, seq: number }
  *
- * Mirrors FlopsWeb conversationArchiveSync & FlopsMobile useConversationArchives:
- * - Serial mutation queue + optimistic projection over last authoritative server frame.
- * - Unified (epoch, seq) guard across HTTP and SSE.
- * - First conversation_archives frame on each SSE connection is authoritative and fences
- *   pre-reconnect HTTP responses.
- * - Unexpected epoch transitions confirm via latest GET before adoption (zero flicker on 0 -> uuid).
- * - Old servers (HTTP 404/405/501 on GET) degrade cleanly with supported=false and zero error noise.
- * - Disposing on logout/account switch drops delayed responses and stops queued writes.
+ * Protocol guarantees:
+ * - Mutations execute serially and project optimistically over the last accepted server snapshot.
+ * - First-frame detection is bound to the real SSE connection identity (`connectionId`) and ONLY
+ *   consumed by a valid archive frame (duplicate `inbox_snapshot` or malformed frames never reset
+ *   or consume it).
+ * - A lower `seq` on a connection's first valid archive frame or any `epoch` change NEVER rolls
+ *   back directly; instead it issues a fresh post-frame GET to distinguish a delayed SSE first
+ *   frame (e.g. GET seq=5 before SSE first frame seq=4) from a real server rollback/epoch reset.
+ * - In-flight PUT responses across a normal SSE reconnect are never dropped. If a confirmed
+ *   rollback or epoch transition happened while PUT was in flight, a fresh post-PUT GET confirms
+ *   authoritative server truth before releasing the pending projection.
+ * - Old servers returning HTTP 404/405/501 on GET degrade cleanly (`supported=false`,
+ *   `unsupported=true`) with zero error noise.
+ * - Disposing on logout/account switch aborts all in-flight HTTP requests via AbortController and
+ *   drops all delayed responses and queued writes.
  */
 
 export function isArchiveUnsupportedStatus(status) {
@@ -81,8 +88,12 @@ export function createConversationArchiveSync({ request, onChange, onError }) {
   let pending = [];
   let sending = false;
   let disposed = false;
-  let generation = 0;
+  let rollbackGen = 0;
   let latestRead = 0;
+  let latestRefreshPromise = null;
+  let rollbackConfirmMinReadId = 0;
+  const seenConnectionIds = new Set();
+  const abortController = typeof AbortController !== "undefined" ? new AbortController() : null;
 
   const emit = () => {
     if (disposed) return;
@@ -91,6 +102,7 @@ export function createConversationArchiveSync({ request, onChange, onError }) {
     onChange?.({
       archiveIds,
       archivedIds: new Set(archiveIds),
+      serverArchiveIds: supported ? [...baseIds] : [],
       supported,
       unsupported,
       seq: serverFrame ? serverFrame.seq : -1,
@@ -99,18 +111,23 @@ export function createConversationArchiveSync({ request, onChange, onError }) {
     });
   };
 
-  const accept = (rawFrame, authoritative = false) => {
+  const accept = (rawFrame, { allowRollback = false } = {}) => {
     if (disposed || !validArchiveFrame(rawFrame)) return false;
     const frame = normalizeArchiveFrame(rawFrame);
     const previous = serverFrame;
+    const isRollbackOrEpochSwitch = Boolean(
+      previous && (previous.epoch !== frame.epoch || frame.seq < previous.seq),
+    );
     if (
-      !authoritative &&
+      !allowRollback &&
       previous &&
-      (previous.epoch !== frame.epoch || previous.seq >= frame.seq)
+      (previous.epoch !== frame.epoch || frame.seq <= previous.seq)
     ) {
       return false;
     }
-    if (authoritative) generation += 1;
+    if (isRollbackOrEpochSwitch) {
+      rollbackGen += 1;
+    }
     serverFrame = frame;
     supported = true;
     unsupported = false;
@@ -118,44 +135,95 @@ export function createConversationArchiveSync({ request, onChange, onError }) {
     return true;
   };
 
-  const refresh = async ({ silentOnError = false } = {}) => {
-    if (disposed) return null;
-    const gen = generation;
+  const refresh = ({ silentOnError = false, confirmRollback = false } = {}) => {
+    if (disposed) return Promise.resolve(null);
     const readId = ++latestRead;
-    try {
-      const raw = await request();
-      if (disposed || gen !== generation) return null;
-      if (!validArchiveFrame(raw)) {
-        const err = new Error("归档接口返回了无效数据，请重试。");
-        if (!silentOnError) onError?.(err);
-        throw err;
-      }
-      const changedEpoch = Boolean(serverFrame && serverFrame.epoch !== raw.epoch);
-      if (changedEpoch && readId !== latestRead) return serverFrame;
-      accept(raw, changedEpoch || !serverFrame);
-      return serverFrame;
-    } catch (error) {
-      if (disposed) return null;
-      if (isArchiveUnsupportedStatus(error?.status)) {
-        if (!serverFrame) {
-          supported = false;
-          unsupported = true;
-          emit();
-        }
-        return null;
-      }
-      if (!silentOnError) onError?.(error);
-      throw error;
+    if (confirmRollback) {
+      rollbackConfirmMinReadId = readId;
     }
+    const startRollbackGen = rollbackGen;
+    const run = (async () => {
+      try {
+        const raw = await request(undefined, { signal: abortController?.signal });
+        if (disposed) return null;
+        if (!validArchiveFrame(raw)) {
+          const err = new Error("归档接口返回了无效数据，请重试。");
+          if (!silentOnError) onError?.(err);
+          throw err;
+        }
+        const isLatestRead = readId === latestRead;
+        const canConfirmRollback =
+          rollbackConfirmMinReadId > 0 &&
+          readId >= rollbackConfirmMinReadId &&
+          isLatestRead;
+        if (canConfirmRollback) {
+          rollbackConfirmMinReadId = 0;
+        }
+        const changedEpoch = Boolean(serverFrame && serverFrame.epoch !== raw.epoch);
+        if (!isLatestRead && latestRefreshPromise && latestRefreshPromise !== run) {
+          return await latestRefreshPromise.catch(() => serverFrame);
+        }
+        if ((changedEpoch || (serverFrame && raw.seq < serverFrame.seq)) && !isLatestRead) {
+          return serverFrame;
+        }
+        if (startRollbackGen !== rollbackGen && !canConfirmRollback) {
+          return serverFrame;
+        }
+        accept(raw, { allowRollback: canConfirmRollback || (changedEpoch && isLatestRead) });
+        return serverFrame;
+      } catch (error) {
+        if (disposed || error?.name === "AbortError") return null;
+        if (isArchiveUnsupportedStatus(error?.status)) {
+          if (!serverFrame) {
+            supported = false;
+            unsupported = true;
+            emit();
+          }
+          return null;
+        }
+        if (!silentOnError) onError?.(error);
+        throw error;
+      } finally {
+        if (latestRefreshPromise === run) {
+          latestRefreshPromise = null;
+        }
+      }
+    })();
+    latestRefreshPromise = run;
+    return run;
   };
 
-  const receive = (rawFrame, { authoritative = false } = {}) => {
+  const receive = (rawFrame, options = {}) => {
     if (disposed || !validArchiveFrame(rawFrame)) return;
-    if (!authoritative && serverFrame && rawFrame.epoch !== serverFrame.epoch) {
-      void refresh({ silentOnError: true }).catch(() => {});
+    const hasConnId = options && options.connectionId !== undefined && options.connectionId !== null;
+    let isFirstValidOnConn = false;
+    if (hasConnId) {
+      const cid = options.connectionId;
+      if (!seenConnectionIds.has(cid)) {
+        isFirstValidOnConn = true;
+        if (seenConnectionIds.size >= 64) {
+          const oldest = seenConnectionIds.values().next().value;
+          seenConnectionIds.delete(oldest);
+        }
+        seenConnectionIds.add(cid);
+      }
+    }
+
+    if (!serverFrame) {
+      accept(rawFrame, { allowRollback: false });
       return;
     }
-    accept(rawFrame, authoritative || !serverFrame);
+    if (rawFrame.epoch !== serverFrame.epoch) {
+      void refresh({ silentOnError: true, confirmRollback: true }).catch(() => {});
+      return;
+    }
+    if (rawFrame.seq > serverFrame.seq) {
+      accept(rawFrame, { allowRollback: false });
+      return;
+    }
+    if (rawFrame.seq < serverFrame.seq && isFirstValidOnConn) {
+      void refresh({ silentOnError: true, confirmRollback: true }).catch(() => {});
+    }
   };
 
   const drain = async () => {
@@ -164,24 +232,27 @@ export function createConversationArchiveSync({ request, onChange, onError }) {
     try {
       while (pending.length > 0 && !disposed) {
         const current = pending[0];
-        const gen = generation;
+        const opRollbackGen = rollbackGen;
         try {
-          const raw = await request({ id: current.id, archived: current.archived });
+          const raw = await request(
+            { id: current.id, archived: current.archived },
+            { signal: abortController?.signal },
+          );
           if (disposed) break;
           if (!validArchiveFrame(raw)) {
             throw new Error("归档接口返回了无效数据，请重试。");
           }
-          if (gen === generation) {
-            if (serverFrame && raw.epoch !== serverFrame.epoch) {
-              try {
-                await refresh({ silentOnError: true });
-              } catch {
-                /* best-effort */
-              }
-              if (disposed) break;
-            } else {
-              accept(raw, !serverFrame);
+          const epochChanged = Boolean(serverFrame && raw.epoch !== serverFrame.epoch);
+          const rollbackHappenedDuringPut = rollbackGen !== opRollbackGen;
+          if (epochChanged || rollbackHappenedDuringPut) {
+            try {
+              await refresh({ silentOnError: true, confirmRollback: true });
+            } catch {
+              /* best-effort reconciliation */
             }
+            if (disposed) break;
+          } else {
+            accept(raw, { allowRollback: false });
           }
           if (pending[0] === current) pending.shift();
           emit();
@@ -190,10 +261,12 @@ export function createConversationArchiveSync({ request, onChange, onError }) {
           if (disposed) break;
           if (pending[0] === current) pending.shift();
           emit();
-          onError?.(error);
+          if (error?.name !== "AbortError") {
+            onError?.(error);
+          }
           current.reject(error);
           const status = error?.status;
-          if (status !== 400 && status !== 404 && status !== 422) {
+          if (error?.name !== "AbortError" && status !== 400 && status !== 404 && status !== 422) {
             try {
               await refresh({ silentOnError: true });
             } catch {
@@ -239,7 +312,12 @@ export function createConversationArchiveSync({ request, onChange, onError }) {
     },
     dispose() {
       disposed = true;
-      generation += 1;
+      rollbackGen += 1;
+      try {
+        abortController?.abort();
+      } catch {
+        /* ignore */
+      }
       const dropped = pending;
       pending = [];
       for (let i = 0; i < dropped.length; i += 1) {

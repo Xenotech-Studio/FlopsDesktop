@@ -1,11 +1,20 @@
 #!/usr/bin/env node
 /**
- * Real Webpack + Electron BrowserWindow integration test for Desktop conversation archives:
- * - Bundles real ConversationSidebar, ConversationHeaderMenu, ProjectWorkspaceBody, and
- *   createConversationArchiveSync with Desktop's webpack config.
- * - Verifies full archive/restore UX, project counts, project & global archived toggles,
- *   dedicated top-bar archived view, search archived hits, Escape navigation, SSE live
- *   convergence, reconnect rollback, account switch isolation, and old-server (404) hiding.
+ * Real Webpack + Electron BrowserWindow + Real HTTP/SSE Loopback integration test
+ * for Desktop conversation archives:
+ * - Starts a real Node HTTP+SSE server on 127.0.0.1:<ephemeral-port> (no mocked archive fetch).
+ * - Bundles real ConversationSidebar, ConversationHeaderMenu, ProjectWorkspaceBody,
+ *   createConversationArchiveSync, and runInboxStreamLoop with Desktop's webpack config.
+ * - Verifies:
+ *   1. Real HTTP GET/PUT + real SSE runInboxStreamLoop connectionId plumbing (no manual authoritative flag).
+ *   2. Duplicate inbox_snapshot on the same SSE connection never triggers rollback or extra GET.
+ *   3. Concurrent GET seq=12 followed by delayed SSE first frame seq=11 does not roll back.
+ *   4. Real SSE disconnect + reconnect rollback (epoch/seq) confirmed via fresh post-frame GET.
+ *   5. In-flight PUT across a real SSE disconnect/reconnect is never dropped.
+ *   6. Delete conversation reconciles archive state via GET refresh even without SSE.
+ *   7. Synchronous frame-0 account & server switch isolation (zero old history/archive/project/view flash).
+ *   8. Project counts, project & global archived toggles, dedicated top-bar archived view,
+ *      Escape exit, ConversationHeaderMenu, ProjectWorkspace badge, and old-server (404) degradation.
  */
 'use strict';
 
@@ -25,130 +34,146 @@ const config = require(path.join(root, 'config/webpack.config.js'));
 const abs = (rel) => JSON.stringify(path.join(root, rel));
 
 const entryCode = `
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
 import ConversationSidebar from ${abs('src/components/ConversationSidebar.jsx')};
 import ConversationHeaderMenu from ${abs('src/components/ConversationHeaderMenu.jsx')};
 import ProjectWorkspaceBody from ${abs('src/components/ProjectWorkspace.jsx')};
 import { createArchiveHttpError, createConversationArchiveSync } from ${abs('src/utils/conversationArchives.js')};
+import { runInboxStreamLoop } from ${abs('src/lib/streamInbox.js')};
 import ${abs('src/app.css')};
 import ${abs('src/components/conversation-sidebar.css')};
 import ${abs('src/components/projects-tab.css')};
 
-const initialConvs = [
-  { id: 'c-proj-active', title: 'Alpha Active', flowtask_project_id: 'p1', flowtask_folder_id: 'f1', updated_at: '2026-12-15T10:00:00Z' },
-  { id: 'c-proj-arch', title: 'Alpha Archived', flowtask_project_id: 'p1', flowtask_folder_id: 'f1', updated_at: '2026-12-15T09:00:00Z' },
-  { id: 'c-recent-active', title: 'Recent Active', updated_at: '2026-12-15T08:00:00Z' },
-  { id: 'c-recent-arch', title: 'Recent Archived', updated_at: '2026-12-15T07:00:00Z' },
-];
+const SERVER_ORIGIN = new URLSearchParams(window.location.search).get('server');
+if (!SERVER_ORIGIN) throw new Error('Missing ?server= query param');
 
-const serverState = {
-  mode: 'normal',
-  epoch: 'epoch-1',
-  seq: 2,
-  ids: ['c-proj-arch', 'c-recent-arch'],
-  putCalls: [],
-};
-
-window.__serverState = serverState;
-
-window.fetch = async (url, init = {}) => {
-  const u = String(url);
-  const method = (init.method || 'GET').toUpperCase();
-  if (u.endsWith('/api/flowtask/projects')) {
-    return { ok: true, status: 200, json: async () => [{ id: 'p1', name: 'Project Alpha', archived: false }] };
-  }
-  if (u.includes('/api/flowtask/projects/p1/folders')) {
-    return { ok: true, status: 200, json: async () => ({ folders: [{ id: 'f1', name: 'Specs', project_id: 'p1' }] }) };
-  }
-  if (u.includes('/api/conversations?flowtask_project_id=p1')) {
-    return { ok: true, status: 200, json: async () => initialConvs.filter((c) => c.flowtask_project_id === 'p1') };
-  }
-  if (u.includes('/api/user/conversation-archives')) {
-    if (serverState.mode === 'old-server') {
-      return { ok: false, status: 404, json: async () => ({ detail: 'Not Found' }) };
-    }
-    if (method === 'PUT') {
-      const id = decodeURIComponent(u.split('/').pop());
-      const body = JSON.parse(init.body || '{}');
-      serverState.putCalls.push({ id, archived: body.archived });
-      if (body.archived) {
-        if (!serverState.ids.includes(id)) {
-          serverState.ids = [id, ...serverState.ids];
-          serverState.seq += 1;
-        }
-      } else if (serverState.ids.includes(id)) {
-        serverState.ids = serverState.ids.filter((x) => x !== id);
-        serverState.seq += 1;
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ conversation_ids: [...serverState.ids], epoch: serverState.epoch, seq: serverState.seq }),
-      };
-    }
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({ conversation_ids: [...serverState.ids], epoch: serverState.epoch, seq: serverState.seq }),
-    };
-  }
-  if (u.includes('/api/user/layout-preferences')) {
-    return { ok: true, status: 200, json: async () => ({ preferences: { conv_sidebar_recent_filter: 'non-project' } }) };
-  }
-  return { ok: true, status: 200, json: async () => [] };
-};
+function makeAccountKey(session) {
+  const uid = session?.user_id != null ? String(session.user_id).trim() : '';
+  const base = session?.server_base_url ? String(session.server_base_url).trim().replace(/\\/$/, '') : '';
+  return uid && base ? base + '|' + uid : '';
+}
 
 function Harness() {
-  const [userId, setUserId] = useState('u1');
-  const [archiveIds, setArchiveIds] = useState([]);
-  const [archiveSupported, setArchiveSupported] = useState(false);
+  const [session, setSession] = useState(() => ({
+    user_id: 'u1',
+    access_token: 'tok-u1',
+    server_base_url: SERVER_ORIGIN,
+  }));
+  const sessionAccountKey = makeAccountKey(session);
+  const activeKeyRef = useRef(sessionAccountKey);
+  activeKeyRef.current = sessionAccountKey;
+
+  const [historySnapshot, setHistorySnapshot] = useState({ accountKey: '', list: [] });
+  const historyList = historySnapshot.accountKey === sessionAccountKey ? historySnapshot.list : [];
+
+  const [archiveSnapshot, setArchiveSnapshot] = useState({ accountKey: '', ids: [], supported: false });
+  const archiveIds = archiveSnapshot.accountKey === sessionAccountKey ? archiveSnapshot.ids : [];
+  const archiveSupported = archiveSnapshot.accountKey === sessionAccountKey ? archiveSnapshot.supported : false;
+  const archivedIds = useMemo(() => new Set(archiveIds), [archiveIds]);
+
   const [opened, setOpened] = useState([]);
   const [view, setView] = useState('sidebar');
   const syncRef = useRef(null);
   const searchRef = useRef(null);
   const rootRef = useRef(null);
 
-  const session = useMemo(
-    () => ({ user_id: userId, access_token: 'tok-' + userId, server_base_url: 'http://127.0.0.1:9999' }),
-    [userId],
-  );
-  const archivedIds = useMemo(() => new Set(archiveIds), [archiveIds]);
+  const loadHistory = useCallback(async (sess, capturedKey) => {
+    const res = await fetch(sess.server_base_url + '/api/conversations', {
+      headers: { Authorization: 'Bearer ' + sess.access_token },
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (activeKeyRef.current !== capturedKey) return;
+    setHistorySnapshot({ accountKey: capturedKey, list: Array.isArray(data) ? data : [] });
+  }, []);
 
   useEffect(() => {
-    setArchiveIds([]);
-    setArchiveSupported(false);
+    const capturedKey = sessionAccountKey;
+    if (!capturedKey) return undefined;
+    void loadHistory(session, capturedKey);
+
     const sync = createConversationArchiveSync({
-      request: async (change) => {
+      request: async (change, opts = {}) => {
         const suffix = change ? '/' + encodeURIComponent(change.id) : '';
         const res = await fetch(session.server_base_url + '/api/user/conversation-archives' + suffix, {
           method: change ? 'PUT' : 'GET',
-          headers: { Authorization: 'Bearer ' + session.access_token, ...(change ? { 'Content-Type': 'application/json' } : {}) },
+          headers: {
+            Authorization: 'Bearer ' + session.access_token,
+            ...(change ? { 'Content-Type': 'application/json' } : {}),
+          },
           ...(change ? { body: JSON.stringify({ archived: change.archived }) } : {}),
+          signal: opts.signal,
         });
         if (!res.ok) throw createArchiveHttpError(res.status);
         return res.json();
       },
       onChange: (next) => {
-        setArchiveIds(next.archiveIds);
-        setArchiveSupported(next.supported);
+        if (activeKeyRef.current !== capturedKey) return;
+        setArchiveSnapshot({
+          accountKey: capturedKey,
+          ids: next.archiveIds,
+          supported: next.supported,
+        });
       },
       onError: () => {},
     });
     syncRef.current = sync;
     void sync.start();
-    return () => { sync.dispose(); if (syncRef.current === sync) syncRef.current = null; };
+
+    const stopInbox = runInboxStreamLoop(session.server_base_url, (event, meta) => {
+      if (activeKeyRef.current !== capturedKey) return;
+      if (event && event.type === 'conversation_archives') {
+        sync.receive(event, { connectionId: meta?.connectionId });
+      }
+    });
+
+    return () => {
+      stopInbox();
+      sync.dispose();
+      if (syncRef.current === sync) syncRef.current = null;
+    };
+  }, [session, sessionAccountKey, loadHistory]);
+
+  const setArchived = useCallback((id, archived) => syncRef.current?.setArchived(id, archived), []);
+  const refreshArchives = useCallback(() => syncRef.current?.refresh({ silentOnError: true }), []);
+
+  const handleDeleteConversation = useCallback(async (convId) => {
+    const capturedKey = activeKeyRef.current;
+    const res = await fetch(session.server_base_url + '/api/conversations/' + encodeURIComponent(convId), {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer ' + session.access_token },
+    });
+    if (!res.ok) throw new Error('delete failed ' + res.status);
+    if (activeKeyRef.current !== capturedKey) return;
+    setHistorySnapshot((prev) => ({
+      accountKey: capturedKey,
+      list: (prev.accountKey === capturedKey ? prev.list : []).filter((c) => c.id !== convId),
+    }));
+    await syncRef.current?.refresh({ silentOnError: true });
   }, [session]);
 
   window.__harness = {
-    setUserId,
-    setView,
-    pushSse: (frame, authoritative) => syncRef.current?.receive(frame, { authoritative: Boolean(authoritative) }),
-    getState: () => ({ archiveIds, archiveSupported, opened }),
+    switchSessionSync(nextSession) {
+      let frame0 = null;
+      flushSync(() => {
+        setSession(nextSession);
+      });
+      frame0 = {
+        convIds: [...document.querySelectorAll('[data-conv-id]')].map((el) => el.getAttribute('data-conv-id')),
+        projectIds: [...document.querySelectorAll('[data-project-id]')].map((el) => el.getAttribute('data-project-id')),
+        hasArchivedBar: Boolean(document.querySelector('.conv-sidebar-archived-bar')),
+        hasArchiveToggle: Boolean(document.querySelector('button[aria-label="已归档的对话"]')),
+      };
+      return frame0;
+    },
+    setView: (v) => flushSync(() => setView(v)),
+    setArchived,
+    refreshArchives,
+    deleteConversation: handleDeleteConversation,
+    getState: () => ({ archiveIds, archiveSupported, opened, historyIds: historyList.map((c) => c.id) }),
   };
-
-  const setArchived = (id, archived) => syncRef.current?.setArchived(id, archived);
-  const refresh = () => syncRef.current?.refresh({ silentOnError: true });
 
   return (
     <div style={{ display: 'flex', gap: 16, padding: 12 }}>
@@ -158,15 +183,15 @@ function Harness() {
           rootRef={rootRef}
           searchInputRef={searchRef}
           session={session}
-          historyList={initialConvs}
+          historyList={historyList}
           archivedIds={archivedIds}
           archiveSupported={archiveSupported}
           onSetConversationArchived={setArchived}
-          onRefreshArchives={refresh}
-          conversationList={[{ id: 'c-proj-arch', title: 'Alpha Archived' }]}
+          onRefreshArchives={refreshArchives}
+          conversationList={historyList.slice(0, 1)}
           conversationId="c-recent-active"
           onOpenConversation={(id) => setOpened((prev) => [...prev, id])}
-          onDeleteConversation={() => {}}
+          onDeleteConversation={handleDeleteConversation}
           onRenameConversation={() => {}}
           onClose={() => {}}
         />
@@ -185,7 +210,7 @@ function Harness() {
         <ProjectWorkspaceBody
           project={{ id: 'p1', name: 'Project Alpha', archived: false }}
           projectId="p1"
-          userId={userId}
+          userId={session.user_id}
           session={session}
           activeTab="chat"
           onOpenConversation={(id) => setOpened((prev) => [...prev, id])}
@@ -225,57 +250,359 @@ webpack(
     );
 
     const mainScript = `
+const http = require('node:http');
 const { app, BrowserWindow } = require('electron');
 
-async function runChecks(win) {
+function startRealServer() {
+  const accounts = {
+    u1: {
+      projects: [{ id: 'p1', name: 'Project Alpha', archived: false }],
+      folders: { p1: [{ id: 'f1', name: 'Specs', project_id: 'p1' }] },
+      convs: [
+        { id: 'c-proj-active', title: 'Alpha Active', flowtask_project_id: 'p1', flowtask_folder_id: 'f1', updated_at: '2026-12-15T10:00:00Z' },
+        { id: 'c-proj-arch', title: 'Alpha Archived', flowtask_project_id: 'p1', flowtask_folder_id: 'f1', updated_at: '2026-12-15T09:00:00Z' },
+        { id: 'c-recent-active', title: 'Recent Active', updated_at: '2026-12-15T08:00:00Z' },
+        { id: 'c-recent-arch', title: 'Recent Archived', updated_at: '2026-12-15T07:00:00Z' },
+      ],
+      epoch: 'epoch-1',
+      seq: 2,
+      archivedIds: ['c-proj-arch', 'c-recent-arch'],
+    },
+    u2: {
+      projects: [{ id: 'p2', name: 'Project Beta', archived: false }],
+      folders: { p2: [{ id: 'f2', name: 'Notes', project_id: 'p2' }] },
+      convs: [
+        { id: 'u2-active', title: 'User2 Active', flowtask_project_id: 'p2', flowtask_folder_id: 'f2', updated_at: '2026-12-15T11:00:00Z' },
+      ],
+      epoch: 'epoch-u2',
+      seq: 1,
+      archivedIds: [],
+    },
+  };
+
+  const state = {
+    getArchiveCalls: 0,
+    putCalls: [],
+    sseConnections: [],
+    sseConnCounter: 0,
+    nextSseInitialFrame: null,
+    holdNextPut: false,
+    heldPutRelease: null,
+    heldPutArrived: null,
+    suppressDeleteSse: false,
+    delayProjectsMs: 0,
+    delayArchivesMs: 0,
+    delayConvsMs: 0,
+  };
+
+  function writeSse(res, payload) {
+    if (!res.writableEnded) {
+      res.write('data: ' + JSON.stringify(payload) + '\\n\\n');
+    }
+  }
+
+  function broadcastSse(payload) {
+    for (const entry of [...state.sseConnections]) {
+      writeSse(entry.res, payload);
+    }
+  }
+
+  function accountForReq(req) {
+    const auth = String(req.headers.authorization || '');
+    if (auth.includes('tok-u2')) return accounts.u2;
+    return accounts.u1;
+  }
+
+  function readBody(req) {
+    return new Promise((resolve) => {
+      let data = '';
+      req.on('data', (c) => { data += c; });
+      req.on('end', () => resolve(data));
+    });
+  }
+
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    const isOldPrefix = parsed.pathname.startsWith('/old/');
+    const pathname = isOldPrefix ? parsed.pathname.slice(4) : parsed.pathname;
+    const acc = accountForReq(req);
+
+    // Control plane for test orchestration
+    if (pathname.startsWith('/__ctrl/')) {
+      const bodyRaw = await readBody(req);
+      const body = bodyRaw ? JSON.parse(bodyRaw) : {};
+      if (pathname === '/__ctrl/stats') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          getArchiveCalls: state.getArchiveCalls,
+          putCalls: state.putCalls,
+          sseConnCount: state.sseConnCounter,
+          liveSseCount: state.sseConnections.length,
+          u1Archived: accounts.u1.archivedIds,
+          u1Seq: accounts.u1.seq,
+          u1Epoch: accounts.u1.epoch,
+        }));
+        return;
+      }
+      if (pathname === '/__ctrl/push-sse') {
+        broadcastSse(body.frame);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, deliveredTo: state.sseConnections.length }));
+        return;
+      }
+      if (pathname === '/__ctrl/set-u1-archives') {
+        if (body.epoch !== undefined) accounts.u1.epoch = body.epoch;
+        if (body.seq !== undefined) accounts.u1.seq = body.seq;
+        if (body.archivedIds !== undefined) accounts.u1.archivedIds = [...body.archivedIds];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (pathname === '/__ctrl/config') {
+        if (body.nextSseInitialFrame !== undefined) state.nextSseInitialFrame = body.nextSseInitialFrame;
+        if (body.holdNextPut !== undefined) state.holdNextPut = Boolean(body.holdNextPut);
+        if (body.suppressDeleteSse !== undefined) state.suppressDeleteSse = Boolean(body.suppressDeleteSse);
+        if (body.delayProjectsMs !== undefined) state.delayProjectsMs = Number(body.delayProjectsMs) || 0;
+        if (body.delayArchivesMs !== undefined) state.delayArchivesMs = Number(body.delayArchivesMs) || 0;
+        if (body.delayConvsMs !== undefined) state.delayConvsMs = Number(body.delayConvsMs) || 0;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (pathname === '/__ctrl/drop-sse') {
+        for (const entry of [...state.sseConnections]) {
+          try { entry.res.end(); } catch {}
+        }
+        state.sseConnections = [];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (pathname === '/__ctrl/release-put') {
+        const fn = state.heldPutRelease;
+        state.heldPutRelease = null;
+        if (fn) fn();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, hadHeld: Boolean(fn) }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+
+    if (pathname === '/core/chat/inbox/stream' && req.method === 'POST') {
+      await readBody(req);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      state.sseConnCounter += 1;
+      const entry = { id: state.sseConnCounter, res };
+      state.sseConnections.push(entry);
+      req.on('close', () => {
+        state.sseConnections = state.sseConnections.filter((e) => e !== entry);
+      });
+      writeSse(res, { type: 'inbox_snapshot', running: {}, unread: {} });
+      if (!isOldPrefix) {
+        if (state.nextSseInitialFrame) {
+          const custom = state.nextSseInitialFrame;
+          state.nextSseInitialFrame = null;
+          writeSse(res, custom);
+        } else {
+          writeSse(res, {
+            type: 'conversation_archives',
+            conversation_ids: [...accounts.u1.archivedIds],
+            epoch: accounts.u1.epoch,
+            seq: accounts.u1.seq,
+          });
+        }
+      }
+      return;
+    }
+
+    if (pathname === '/api/user/conversation-archives' && req.method === 'GET') {
+      state.getArchiveCalls += 1;
+      if (state.delayArchivesMs > 0) {
+        await new Promise((r) => setTimeout(r, state.delayArchivesMs));
+      }
+      if (isOldPrefix) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'Not Found' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        conversation_ids: [...acc.archivedIds],
+        epoch: acc.epoch,
+        seq: acc.seq,
+      }));
+      return;
+    }
+
+    if (pathname.startsWith('/api/user/conversation-archives/') && req.method === 'PUT') {
+      const bodyRaw = await readBody(req);
+      if (isOldPrefix) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'Not Found' }));
+        return;
+      }
+      const id = decodeURIComponent(pathname.split('/').pop());
+      const body = JSON.parse(bodyRaw || '{}');
+      state.putCalls.push({ id, archived: Boolean(body.archived) });
+      if (state.holdNextPut) {
+        state.holdNextPut = false;
+        await new Promise((resolve) => {
+          state.heldPutRelease = resolve;
+        });
+      }
+      if (body.archived) {
+        if (!acc.archivedIds.includes(id)) {
+          acc.archivedIds = [id, ...acc.archivedIds];
+          acc.seq += 1;
+        }
+      } else if (acc.archivedIds.includes(id)) {
+        acc.archivedIds = acc.archivedIds.filter((x) => x !== id);
+        acc.seq += 1;
+      }
+      const snap = { conversation_ids: [...acc.archivedIds], epoch: acc.epoch, seq: acc.seq };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(snap));
+      return;
+    }
+
+    if (pathname === '/api/flowtask/projects' && req.method === 'GET') {
+      if (state.delayProjectsMs > 0) {
+        await new Promise((r) => setTimeout(r, state.delayProjectsMs));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(acc.projects));
+      return;
+    }
+
+    if (pathname.startsWith('/api/flowtask/projects/') && pathname.endsWith('/folders') && req.method === 'GET') {
+      const pid = pathname.split('/')[4];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ folders: acc.folders[pid] || [] }));
+      return;
+    }
+
+    if (pathname === '/api/conversations' && req.method === 'GET') {
+      if (state.delayConvsMs > 0) {
+        await new Promise((r) => setTimeout(r, state.delayConvsMs));
+      }
+      const pid = parsed.searchParams.get('flowtask_project_id');
+      const list = pid ? acc.convs.filter((c) => c.flowtask_project_id === pid) : acc.convs;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(list));
+      return;
+    }
+
+    if (pathname.startsWith('/api/conversations/') && req.method === 'DELETE') {
+      const id = decodeURIComponent(pathname.split('/').pop());
+      acc.convs = acc.convs.filter((c) => c.id !== id);
+      if (acc.archivedIds.includes(id)) {
+        acc.archivedIds = acc.archivedIds.filter((x) => x !== id);
+        acc.seq += 1;
+      }
+      if (!state.suppressDeleteSse) {
+        broadcastSse({
+          type: 'conversation_archives',
+          conversation_ids: [...acc.archivedIds],
+          epoch: acc.epoch,
+          seq: acc.seq,
+        });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (pathname === '/api/user/layout-preferences' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ preferences: { conv_sidebar_recent_filter: 'non-project' } }));
+      return;
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify([]));
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({ server, port: server.address().port });
+    });
+  });
+}
+
+async function runChecks(win, serverOrigin) {
   return win.webContents.executeJavaScript(\`(async () => {
+    const ORIGIN = \${JSON.stringify(serverOrigin)};
     const wait = (ms = 60) => new Promise((r) => setTimeout(r, ms));
     const assert = (cond, msg) => { if (!cond) throw new Error('ASSERT FAILED: ' + msg); };
-    for (let i = 0; i < 40 && !window.__probeReady; i++) await wait(25);
-    await wait(150);
+    const ctrl = async (path, body) => {
+      const res = await fetch(ORIGIN + '/__ctrl/' + path, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return res.json();
+    };
+    const waitUntil = async (fn, msg, timeoutMs = 6000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (await fn()) return;
+        await wait(30);
+      }
+      throw new Error('TIMEOUT: ' + msg);
+    };
 
-    // 1. Project count excludes archived conv (1 instead of 2)
+    for (let i = 0; i < 60 && !window.__probeReady; i++) await wait(25);
+    await waitUntil(async () => {
+      const st = await ctrl('stats');
+      return st.liveSseCount >= 1 && document.querySelector('.conv-sidebar-project-count');
+    }, 'initial HTTP + real SSE connect');
+
+    // 1. Project count excludes archived conv (1 instead of 2); active recent shows c-recent-active
     const projCount = document.querySelector('.conv-sidebar-project-count');
     assert(projCount && projCount.textContent.trim() === '1', 'project count should be 1, got ' + projCount?.textContent);
-
-    // 2. Active recent shows c-recent-active, hides c-recent-arch
     assert(document.querySelector('[data-conv-id="c-recent-active"]'), 'recent active visible');
     assert(!document.querySelector('[data-conv-id="c-recent-arch"]'), 'recent archived hidden by default');
 
-    // 3. Click archive button on c-recent-active -> PUT archived:true, moves to archived
+    // 2. Click archive button -> real HTTP PUT -> moves to archived; restore returns to active
     const archiveBtn = document.querySelector('[data-conv-id="c-recent-active"] button[aria-label="归档对话"]');
     assert(archiveBtn, 'archive button rendered');
     archiveBtn.click();
-    await wait(120);
-    assert(window.__serverState.putCalls.some((c) => c.id === 'c-recent-active' && c.archived === true), 'PUT archive fired');
-    assert(!document.querySelector('[data-conv-id="c-recent-active"]'), 'archived item left active recent list');
+    await waitUntil(() => !document.querySelector('[data-conv-id="c-recent-active"]'), 'archived item leaves active list');
+    let stats = await ctrl('stats');
+    assert(stats.putCalls.some((c) => c.id === 'c-recent-active' && c.archived === true), 'real HTTP PUT archive fired');
 
-    // 4. Expand global archived toggle -> shows both recent archived convs and restores c-recent-active
     const globalToggle = document.querySelector('.conv-sidebar-archived-toggle--global');
     assert(globalToggle && /已归档.*2/.test(globalToggle.textContent), 'global archived toggle shows 2');
     globalToggle.click();
-    await wait(60);
-    const restoreBtn = document.querySelector('[data-conv-id="c-recent-active"] button[aria-label="恢复对话"]');
-    assert(restoreBtn, 'restore button rendered in global archived section');
-    restoreBtn.click();
-    await wait(120);
-    assert(window.__serverState.putCalls.some((c) => c.id === 'c-recent-active' && c.archived === false), 'PUT restore fired');
-    assert(document.querySelector('[data-conv-id="c-recent-active"]:not([data-conv-archived])'), 'restored conv back in active list');
+    await wait(50);
+    document.querySelector('[data-conv-id="c-recent-active"] button[aria-label="恢复对话"]').click();
+    await waitUntil(() => document.querySelector('[data-conv-id="c-recent-active"]:not([data-conv-archived])'), 'restored back to active');
 
-    // 5. Expand project p1 -> shows project archived toggle -> expand shows c-proj-arch
+    // 3. Project archived toggle + Top-bar Archived View + Escape exit
     document.querySelector('[data-project-id="p1"] .conv-sidebar-project-chevron-btn').click();
-    await wait(120);
-    const projArchToggle = document.querySelector('.conv-sidebar-archived-toggle--project');
-    assert(projArchToggle && /已归档.*1/.test(projArchToggle.textContent), 'project archived toggle shows 1');
-    projArchToggle.click();
-    await wait(60);
+    await waitUntil(() => document.querySelector('.conv-sidebar-archived-toggle--project'), 'project archived toggle shown');
+    document.querySelector('.conv-sidebar-archived-toggle--project').click();
+    await wait(50);
     assert(document.querySelector('[data-conv-id="c-proj-arch"][data-conv-archived="true"]'), 'project archived conv visible');
 
-    // 6. Dedicated top-bar Archived View toggle + click to open + Escape exits
-    const headArchiveBtn = document.querySelector('button[aria-label="已归档的对话"]');
-    assert(headArchiveBtn, 'top-bar archive button rendered');
-    headArchiveBtn.click();
-    await wait(80);
+    document.querySelector('button[aria-label="已归档的对话"]').click();
+    await wait(60);
     assert(document.querySelector('.conv-sidebar-archived-bar'), 'archived toolbar shown');
     assert(document.querySelector('[data-conv-id="c-proj-arch"]'), 'project archived shown in archived view');
     assert(document.querySelector('[data-conv-id="c-recent-arch"]'), 'recent archived shown in archived view');
@@ -283,49 +610,114 @@ async function runChecks(win) {
     await wait(40);
     assert(window.__harness.getState().opened.includes('c-proj-arch'), 'clicking archived conv opens history');
     document.querySelector('.conv-sidebar-inner').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    await wait(60);
+    await wait(50);
     assert(!document.querySelector('.conv-sidebar-archived-bar'), 'Escape exits archived view');
 
-    // 7. Live SSE convergence from another device + reconnect authoritative rollback
-    window.__harness.pushSse({ type: 'conversation_archives', conversation_ids: ['c-proj-arch'], epoch: 'epoch-1', seq: 10 }, false);
-    await wait(60);
-    assert(document.querySelector('[data-conv-id="c-recent-arch"]:not([data-conv-archived])'), 'SSE restore moved c-recent-arch back to active');
-    window.__harness.pushSse({ type: 'conversation_archives', conversation_ids: ['c-proj-arch', 'c-recent-arch'], epoch: 'epoch-1', seq: 5 }, true);
-    await wait(60);
-    assert(!document.querySelector('[data-conv-id="c-recent-arch"]:not([data-conv-archived])'), 'authoritative reconnect rolled back to seq 5');
+    // 4A. Real SSE live convergence + duplicate inbox_snapshot on SAME connection does NOT trigger rollback or extra GET
+    await ctrl('set-u1-archives', { seq: 10, archivedIds: ['c-proj-arch'] });
+    await ctrl('push-sse', { frame: { type: 'conversation_archives', conversation_ids: ['c-proj-arch'], epoch: 'epoch-1', seq: 10 } });
+    await waitUntil(() => document.querySelector('[data-conv-id="c-recent-arch"]:not([data-conv-archived])'), 'real SSE restored c-recent-arch');
 
-    // 8. ConversationHeaderMenu shows 取消归档 for archived conv
-    window.__harness.setView('header');
+    const getsBeforeDup = (await ctrl('stats')).getArchiveCalls;
+    await ctrl('push-sse', { frame: { type: 'inbox_snapshot', running: {}, unread: {} } });
+    await ctrl('push-sse', { frame: { type: 'conversation_archives', conversation_ids: ['c-proj-arch', 'c-recent-arch'], epoch: 'epoch-1', seq: 9 } });
+    await wait(120);
+    const getsAfterDup = (await ctrl('stats')).getArchiveCalls;
+    assert(getsAfterDup === getsBeforeDup, 'duplicate inbox_snapshot must NOT trigger confirmation GET: ' + getsBeforeDup + ' -> ' + getsAfterDup);
+    assert(document.querySelector('[data-conv-id="c-recent-arch"]:not([data-conv-archived])'), 'stale seq=9 after duplicate inbox_snapshot did NOT roll back');
+
+    // 4B. Concurrent GET seq=12 followed by delayed SSE first frame seq=11 on a NEW connection does NOT roll back
+    await ctrl('set-u1-archives', { seq: 12, archivedIds: ['c-proj-arch'] });
+    await window.__harness.refreshArchives();
+    await ctrl('config', {
+      nextSseInitialFrame: { type: 'conversation_archives', conversation_ids: ['c-proj-arch', 'c-recent-arch'], epoch: 'epoch-1', seq: 11 },
+    });
+    const connBeforeDelayed = (await ctrl('stats')).sseConnCount;
+    await ctrl('drop-sse', {});
+    await waitUntil(async () => (await ctrl('stats')).sseConnCount > connBeforeDelayed, 'real SSE reconnected after drop (delayed first frame)');
+    await wait(120);
+    assert(document.querySelector('[data-conv-id="c-recent-arch"]:not([data-conv-archived])'), 'delayed SSE first frame seq=11 must NOT roll back GET seq=12');
+
+    // 4C. Real server rollback (epoch-2, seq=1) on real SSE reconnect IS confirmed via fresh GET
+    await ctrl('set-u1-archives', { epoch: 'epoch-2', seq: 1, archivedIds: ['c-proj-arch', 'c-recent-arch'] });
+    const connBeforeRollback = (await ctrl('stats')).sseConnCount;
+    await ctrl('drop-sse', {});
+    await waitUntil(async () => (await ctrl('stats')).sseConnCount > connBeforeRollback, 'real SSE reconnected for rollback');
+    await waitUntil(() => !document.querySelector('[data-conv-id="c-recent-arch"]:not([data-conv-archived])'), 'confirmed epoch-2 rollback re-archived c-recent-arch');
+
+    // 4D. In-flight PUT across a real SSE disconnect/reconnect is NEVER dropped
+    await ctrl('config', { holdNextPut: true });
+    const putPromise = window.__harness.setArchived('c-recent-active', true);
     await wait(80);
+    const connBeforeMidPut = (await ctrl('stats')).sseConnCount;
+    await ctrl('drop-sse', {});
+    await waitUntil(async () => (await ctrl('stats')).sseConnCount > connBeforeMidPut, 'real SSE reconnected while PUT was in flight');
+    await wait(80);
+    await ctrl('release-put', {});
+    await putPromise;
+    await waitUntil(() => window.__harness.getState().archiveIds.includes('c-recent-active'), 'in-flight PUT across real SSE reconnect converged without dropping');
+
+    // 5. Delete conversation reconciles archiveIds via GET refresh even when SSE is suppressed
+    await ctrl('config', { suppressDeleteSse: true });
+    await window.__harness.deleteConversation('c-recent-active');
+    await waitUntil(() => !window.__harness.getState().archiveIds.includes('c-recent-active'), 'delete reconciled archiveIds via GET even without SSE');
+    assert(!window.__harness.getState().historyIds.includes('c-recent-active'), 'deleted conv removed from history');
+
+    // 6. ConversationHeaderMenu shows 取消归档 for archived conv; ProjectWorkspace keeps folder + 已归档 badge
+    window.__harness.setView('header');
+    await wait(60);
     document.querySelector('button[aria-label="当前对话选项"]').click();
     await wait(40);
     const items = [...document.querySelectorAll('button[role="menuitem"]')].map((b) => b.textContent.trim());
     assert(items.some((t) => t.includes('取消归档')), 'header menu shows 取消归档: ' + JSON.stringify(items));
 
-    // 9. ProjectWorkspace shows 已归档 badge while keeping conv in folder
     window.__harness.setView('project');
-    await wait(120);
-    const specsTab = [...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent.includes('Specs'));
-    assert(specsTab, 'Specs folder tab rendered');
-    specsTab.click();
+    await waitUntil(() => [...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes('Specs')), 'Specs tab loaded');
+    [...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent.includes('Specs')).click();
     await wait(60);
     const archBadges = [...document.querySelectorAll('.projects-tab-conv-arch')];
     assert(archBadges.length === 1 && archBadges[0].textContent.trim() === '已归档', 'project workspace renders 已归档 badge');
 
-    // 10. Old server (404) hides archive controls cleanly on account switch
-    window.__serverState.mode = 'old-server';
+    // 7. Synchronous Frame-0 account switch isolation (with delayed network for u2): ZERO u1 leak!
     window.__harness.setView('sidebar');
-    window.__harness.setUserId('u-old');
-    await wait(150);
+    await waitUntil(() => document.querySelector('button[aria-label="已归档的对话"]'), 'back in sidebar on u1');
+    document.querySelector('button[aria-label="已归档的对话"]').click();
+    await wait(50);
+    assert(document.querySelector('.conv-sidebar-archived-bar'), 'u1 archived view open before switch');
+
+    await ctrl('config', { delayProjectsMs: 250, delayArchivesMs: 250, delayConvsMs: 250 });
+    const frame0 = window.__harness.switchSessionSync({
+      user_id: 'u2',
+      access_token: 'tok-u2',
+      server_base_url: ORIGIN,
+    });
+    assert(frame0.convIds.length === 0, 'frame-0 MUST NOT show u1 conversations, got: ' + JSON.stringify(frame0.convIds));
+    assert(frame0.projectIds.length === 0, 'frame-0 MUST NOT show u1 projects, got: ' + JSON.stringify(frame0.projectIds));
+    assert(frame0.hasArchivedBar === false, 'frame-0 MUST NOT keep u1 archivedViewOpen');
+    assert(frame0.hasArchiveToggle === false, 'frame-0 MUST NOT leak u1 archiveSupported before u2 loads');
+
+    await waitUntil(() => document.querySelector('[data-project-id="p2"]'), 'u2 project loaded after delay');
+    assert(!document.querySelector('[data-project-id="p1"]'), 'u1 project never leaked after u2 loaded');
+
+    // 8. Old server (404 on /old) hides archive controls cleanly
+    await ctrl('config', { delayProjectsMs: 0, delayArchivesMs: 0, delayConvsMs: 0 });
+    window.__harness.switchSessionSync({
+      user_id: 'u2',
+      access_token: 'tok-u2',
+      server_base_url: ORIGIN + '/old',
+    });
+    await wait(180);
     assert(window.__harness.getState().archiveSupported === false, 'old server sets archiveSupported=false');
     assert(!document.querySelector('button[aria-label="已归档的对话"]'), 'old server hides top-bar archive toggle');
     assert(!document.querySelector('button[aria-label="归档对话"]'), 'old server hides row archive button');
 
-    return { ok: true };
+    return { ok: true, frame0 };
   })()\`);
 }
 
 app.whenReady().then(async () => {
+  const { server, port } = await startRealServer();
+  const serverOrigin = 'http://127.0.0.1:' + port;
   const win = new BrowserWindow({
     width: 960,
     height: 700,
@@ -333,15 +725,23 @@ app.whenReady().then(async () => {
     webPreferences: { backgroundThrottling: false },
   });
   win.webContents.session.webRequest.onBeforeRequest((details, cb) => {
-    cb({ cancel: !details.url.startsWith('file:') && !details.url.startsWith('data:') });
+    const allowed =
+      details.url.startsWith('file:') ||
+      details.url.startsWith('data:') ||
+      details.url.startsWith(serverOrigin + '/');
+    cb({ cancel: !allowed });
   });
   try {
-    await win.loadFile(${JSON.stringify(path.join(output, 'index.html'))});
-    const res = await runChecks(win);
+    await win.loadFile(${JSON.stringify(path.join(output, 'index.html'))}, {
+      query: { server: serverOrigin },
+    });
+    const res = await runChecks(win, serverOrigin);
     console.log(JSON.stringify(res));
+    server.close();
     app.exit(res && res.ok ? 0 : 1);
   } catch (e) {
     console.error(e);
+    server.close();
     app.exit(1);
   }
 });

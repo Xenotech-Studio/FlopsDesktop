@@ -65,6 +65,9 @@ const serverBaseOf = (session) =>
     String(session?.server_base_url || '').trim().replace(/\/$/, '');
 
 const EMPTY_ARCHIVED_IDS = new Set();
+const EMPTY_PROJECTS = [];
+const EMPTY_FOLDERS_MAP = {};
+const EMPTY_OVERRIDES = {};
 
 /** flowtask 归属 id 归一化：非空 trim 字符串 → 值本身，其它 → null */
 const normAssignId = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
@@ -358,8 +361,22 @@ function ConversationSidebar({
     /** historyList 是否为完整未分页快照；Desktop coreApi.listConversations() 为全量列表，若调用方显式标为 false 则折叠项目不伪造局部计数 */
     historyComplete = true,
 }) {
+    const base = serverBaseOf(session);
+    const sidebarAccountKey = base && session?.user_id ? `${base}|${String(session.user_id)}` : '';
+    const sidebarAccountKeyRef = useRef(sidebarAccountKey);
+    sidebarAccountKeyRef.current = sidebarAccountKey;
+    const loadProjectsAcRef = useRef(null);
+
     const [query, setQuery] = useState('');
-    const [projects, setProjects] = useState([]);
+    const [projectsBucket, setProjectsBucket] = useState({ accountKey: sidebarAccountKey, value: EMPTY_PROJECTS });
+    const projects = projectsBucket.accountKey === sidebarAccountKey ? projectsBucket.value : EMPTY_PROJECTS;
+    const setProjects = useCallback((updater, targetKey = sidebarAccountKeyRef.current) => {
+        setProjectsBucket((prev) => {
+            const cur = prev.accountKey === targetKey ? prev.value : EMPTY_PROJECTS;
+            const next = typeof updater === 'function' ? updater(cur) : updater;
+            return { accountKey: targetKey, value: next };
+        });
+    }, []);
     const [projectsLoading, setProjectsLoading] = useState(false);
     const [projectsError, setProjectsError] = useState(null);
     /** 已展开的项目 id 集合 */
@@ -367,8 +384,17 @@ function ConversationSidebar({
         const saved = lsGetJSON(LS_KEYS.convSidebarExpandedProjects, []);
         return new Set(Array.isArray(saved) ? saved.map(String) : []);
     });
-    /** 文件夹名懒加载缓存：{ [pid]: { loading, folders } }（项目首次展开时拉一次） */
-    const [foldersByProject, setFoldersByProject] = useState({});
+    /** 文件夹名懒加载缓存：{ [pid]: { loading, folders } }（按账号+服务端身份隔离） */
+    const [foldersBucket, setFoldersBucket] = useState({ accountKey: sidebarAccountKey, value: EMPTY_FOLDERS_MAP });
+    const foldersByProject =
+        foldersBucket.accountKey === sidebarAccountKey ? foldersBucket.value : EMPTY_FOLDERS_MAP;
+    const setFoldersByProject = useCallback((updater, targetKey = sidebarAccountKeyRef.current) => {
+        setFoldersBucket((prev) => {
+            const cur = prev.accountKey === targetKey ? prev.value : EMPTY_FOLDERS_MAP;
+            const next = typeof updater === 'function' ? updater(cur) : updater;
+            return { accountKey: targetKey, value: next };
+        });
+    }, []);
     /** 已展开的文件夹 id 集合（跨重启持久化，对齐 Web expandedFolderIds） */
     const [expandedFolderIds, setExpandedFolderIds] = useState(() => {
         const saved = lsGetJSON(LS_KEYS.convSidebarExpandedFolders, []);
@@ -383,9 +409,19 @@ function ConversationSidebar({
     const [globalArchivedExpanded, setGlobalArchivedExpanded] = useState(() =>
         Boolean(lsGetJSON(LS_KEYS.convSidebarGlobalArchivedExpanded, false)),
     );
-    /** 顶部独立「已归档的对话」筛选视图开关（仅 archiveSupported 时可用） */
-    const [archivedViewOpen, setArchivedViewOpen] = useState(false);
-    const base = serverBaseOf(session);
+    /** 顶部独立「已归档的对话」筛选视图开关（按账号+服务端隔离，仅 archiveSupported 时可用） */
+    const [archivedViewBucket, setArchivedViewBucket] = useState({ accountKey: sidebarAccountKey, open: false });
+    const archivedViewOpen = Boolean(
+        archiveSupported && archivedViewBucket.accountKey === sidebarAccountKey && archivedViewBucket.open,
+    );
+    const setArchivedViewOpen = useCallback((updater) => {
+        const key = sidebarAccountKeyRef.current;
+        setArchivedViewBucket((prev) => {
+            const cur = prev.accountKey === key ? prev.open : false;
+            const next = typeof updater === 'function' ? updater(cur) : Boolean(updater);
+            return { accountKey: key, open: next };
+        });
+    }, []);
     const hasLayoutPrefSource = Boolean(
         (coreApi && typeof coreApi.getLayoutPreferences === 'function') ||
         (base && session?.access_token),
@@ -421,7 +457,21 @@ function ConversationSidebar({
     const [dropTarget, setDropTarget] = useState(null);
     /** 拖拽落夹后的乐观归属覆盖：{ [cid]: { pid, fid } }，叠在 historyList 上分组；
      *  historyList 刷新后与服务端值一致的条目自动清掉（见 reconcile effect），失败即回滚。 */
-    const [placementOverrides, setPlacementOverrides] = useState({});
+    const [placementOverridesBucket, setPlacementOverridesBucket] = useState({
+        accountKey: sidebarAccountKey,
+        value: EMPTY_OVERRIDES,
+    });
+    const placementOverrides =
+        placementOverridesBucket.accountKey === sidebarAccountKey
+            ? placementOverridesBucket.value
+            : EMPTY_OVERRIDES;
+    const setPlacementOverrides = useCallback((updater, targetKey = sidebarAccountKeyRef.current) => {
+        setPlacementOverridesBucket((prev) => {
+            const cur = prev.accountKey === targetKey ? prev.value : EMPTY_OVERRIDES;
+            const next = typeof updater === 'function' ? updater(cur) : updater;
+            return { accountKey: targetKey, value: next };
+        });
+    }, []);
     /** 键盘导航高亮索引（-1 = 无；搜索态有结果时默认 0，默认态仅靠箭头键驱动） */
     const [highlightIndex, setHighlightIndex] = useState(-1);
     const highlightedKeyRef = useRef(null);
@@ -512,29 +562,44 @@ function ConversationSidebar({
     }, [open, hasLayoutPrefSource, sessionPrefIdentity, coreApi, base]);
 
     const loadProjects = useCallback(async () => {
-        if (!base) return;
+        const capturedKey = sidebarAccountKeyRef.current;
+        if (!base || !capturedKey) return;
+        try { loadProjectsAcRef.current?.abort(); } catch { /* ignore */ }
+        const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        loadProjectsAcRef.current = ac;
         setProjectsLoading(true);
         setProjectsError(null);
         try {
-            const res = await fetch(`${base}/api/flowtask/projects`, { headers: buildAuthHeaders() });
+            const res = await fetch(`${base}/api/flowtask/projects`, {
+                headers: buildAuthHeaders(),
+                ...(ac ? { signal: ac.signal } : {}),
+            });
+            if (ac?.signal.aborted || sidebarAccountKeyRef.current !== capturedKey) return;
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
+            if (ac?.signal.aborted || sidebarAccountKeyRef.current !== capturedKey) return;
             const list = Array.isArray(data) ? data : (Array.isArray(data?.projects) ? data.projects : []);
-            setProjects(list);
+            setProjects(list, capturedKey);
         } catch (e) {
+            if (e?.name === 'AbortError' || sidebarAccountKeyRef.current !== capturedKey) return;
             setProjectsError(e?.message || String(e));
-            setProjects([]);
+            setProjects([], capturedKey);
         } finally {
-            setProjectsLoading(false);
+            if (loadProjectsAcRef.current === ac) loadProjectsAcRef.current = null;
+            if (sidebarAccountKeyRef.current === capturedKey) setProjectsLoading(false);
         }
-    }, [base]);
+    }, [base, setProjects]);
 
     // 预载项目列表：base（session）就绪即拉一次，不必等侧栏打开——使侧栏一打开就有项目，项目行计数/分组零延迟。
     // 侧栏常驻挂载（open 只控可见），故本 effect 在 ChatTab 挂载后即随 base 就绪触发。
     // 打开时的 loadProjects 退化为后台刷新：已有数据时渲染处 `projectsLoading && length===0` 门控使其不显示加载态。
     useEffect(() => {
-        if (base) void loadProjects();
-    }, [base, loadProjects]);
+        if (base && sidebarAccountKey) void loadProjects();
+        return () => {
+            try { loadProjectsAcRef.current?.abort(); } catch { /* ignore */ }
+            loadProjectsAcRef.current = null;
+        };
+    }, [base, sidebarAccountKey, loadProjects]);
 
     // 打开侧边栏时刷新项目列表并回收原生 Electron 焦点（焦点在 CoBrowser WebContentsView
     // 时仅调用 DOM .focus() 无法接管键盘输入）；关闭时清搜索词 + 复位无限滚动游标。
