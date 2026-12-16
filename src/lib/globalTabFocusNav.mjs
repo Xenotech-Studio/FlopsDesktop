@@ -50,6 +50,7 @@ const ISOLATED_CONTEXT_SELECTOR = [
   ".conv-header-menu-submenu",
   ".model-menu",
   ".slash-skill-menu",
+  ".direct-subagent-menu",
   ".project-nav-menu",
   ".conversation-tab-context-menu",
   ".context-ring-hover-panel",

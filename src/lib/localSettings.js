@@ -131,6 +131,8 @@ export const LS_KEYS = {
   ttsAutoplay: "app.ttsAutoplay",
   /** 本机独立朗读开关（per-device，不随账号跨端同步，清空布局偏好时保留；默认关闭） */
   ttsDeviceEnabled: "app.ttsDeviceEnabled",
+  /** 本机 Coding Agent 斜杠直调输入方式（per-device，不跨端同步，默认 builder=上方构建条 / inline=输入框内联补全与胶囊） */
+  directSubagentComposerMode: "app.directSubagentComposerMode",
   encryptionReloginDeferUntil: "app.encryptionReloginDeferUntil",
   /** composer 输入延迟 / FPS 诊断采样开关（见 lib/composerPerfDebug.js），默认关闭 */
   composerPerfDebugEnabled: "app.composerPerfDebugEnabled",

@@ -58,6 +58,7 @@ import {
   ComposerAutoOpenPackagesHint,
   resolvePendingAutoOpenPackages,
   applyToolPackageNavResultToOpened,
+  DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE,
   DIRECT_SUBAGENT_SOURCE,
   DirectSubagentComposerBar,
   useDirectSubagentComposer,
@@ -772,6 +773,8 @@ function ChatConversationPanel({
   hideShortThinking = false,
   /** 用户偏好：回复生成中的中途发送快捷键分工（默认 enter_interject：Enter 立即穿插 / Mod+Enter 加入待发） */
   midGenerationSendMode = DEFAULT_MID_GEN_SEND_MODE,
+  /** 本机偏好：Coding Agent 斜杠直调输入方式（默认 builder=上方构建条 / inline=输入框内联补全与胶囊） */
+  directSubagentComposerMode = DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE,
   /** 语音播放开关：开=连 /api/ws/audio 订阅后端合成语音，关=不连。见 utils/voiceSynthesis.js */
   ttsAutoplay = false,
   onOpenDeviceSettings,
@@ -1033,6 +1036,9 @@ function ChatConversationPanel({
   const acceptContextUsageGet = contextUsage.acceptGet;
   const [composerStatus, setComposerStatus] = useState(EMPTY_COMPOSER_STATUS);
   const [composerRawText, setComposerRawText] = useState("");
+  const [composerDirectPill, setComposerDirectPill] = useState(null);
+  const [composerDirectPrompt, setComposerDirectPrompt] = useState("");
+  const [composerCaretOffset, setComposerCaretOffset] = useState(null);
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [trailingThinkingText, setTrailingThinkingText] = useState(null);
@@ -1501,6 +1507,11 @@ function ChatConversationPanel({
   const handleComposerChange = useCallback(
     (snap) => {
       setComposerRawText(typeof snap?.text === "string" ? snap.text : "");
+      setComposerDirectPill(snap?.directSubagentPill || null);
+      setComposerDirectPrompt(typeof snap?.directSubagentPrompt === "string" ? snap.directSubagentPrompt : "");
+      setComposerCaretOffset(
+        typeof snap?.firstParagraphCaretOffset === "number" ? snap.firstParagraphCaretOffset : null,
+      );
       latestComposerDocumentRef.current = snap.document;
       const nextSignature = computeDraftSignature({
         text: snap.text,
@@ -7448,21 +7459,40 @@ function ChatConversationPanel({
     });
   }, [coreApi]);
 
-  const [hasMatchingSlashSkills, setHasMatchingSlashSkills] = useState(false);
+  const [, setHasMatchingSlashSkills] = useState(false);
 
   const directSubagent = useDirectSubagentComposer({
+    mode: directSubagentComposerMode,
     fetchDevices: fetchDirectDevicesDesktop,
     fetchCodingSessions: fetchDirectCodingSessionsDesktop,
     defaultExecutorId: toolCardDefaultExecutorId || "",
     conversationId: panelId || "",
+    messages,
     composerText: composerRawText,
+    composerPill: composerDirectPill,
+    composerPrompt: composerDirectPrompt,
+    composerCaretOffset,
     clearComposerText: () => {
       composerRef.current?.clear?.();
       setComposerRawText("");
+      setComposerDirectPill(null);
+      setComposerDirectPrompt("");
+      setComposerCaretOffset(null);
+    },
+    replaceLeadingRange: (startOffset, endOffset, replacementText) => {
+      composerRef.current?.replaceFirstParagraphRange?.(startOffset, endOffset, replacementText);
+    },
+    collapsePrefixToPill: (prefixEndOffset, pillData, opts) => {
+      composerRef.current?.collapsePrefixToDirectSubagentPill?.(prefixEndOffset, pillData, opts);
+    },
+    unwrapPillToText: (replacementText, opts) => {
+      composerRef.current?.unwrapDirectSubagentPillToText?.(replacementText, opts);
+    },
+    setTextWithCaret: (text, caretOffset) => {
+      composerRef.current?.setTextWithFirstParagraphCaret?.(text, caretOffset);
     },
     focusComposer: () => composerRef.current?.focus?.(),
     disabled: !composerCanAct,
-    hasMatchingSkills: hasMatchingSlashSkills,
   });
   const directSubagentRef = useRef(directSubagent);
   directSubagentRef.current = directSubagent;
@@ -8655,10 +8685,10 @@ function ChatConversationPanel({
 
     const directSubagentCheck = hasOverride
       ? { intercept: false }
-      : directSubagentRef.current?.prepareSubmission({
+      : (await directSubagentRef.current?.prepareSubmissionAsync?.({
           rawPrompt: editorText,
           hasAttachments: filesSnapshot.length > 0,
-        }) || { intercept: false };
+        })) || { intercept: false };
     if (directSubagentCheck.intercept && !directSubagentCheck.ok) {
       return;
     }
@@ -8969,6 +8999,27 @@ function ChatConversationPanel({
         // 必然排在它之后，不会被本次 finally 反向盖成 false。
         void reconcileFromServerRef.current?.("send-rejected");
       } else {
+        const errStatus = Number(e?.status || e?.statusCode || 0);
+        const recoveryCtx = directSubagentCheck?.recoveryContext;
+        if (
+          recoveryCtx &&
+          e?.name !== "AbortError" &&
+          (errStatus === 400 || errStatus === 403 || !errStatus)
+        ) {
+          setDirectInputs((current) => current.filter((item) => item.id !== clientMessageId));
+          directSubagentRef.current?.recoverAutoResumeToComposer?.({
+            command: recoveryCtx.command,
+            background: Boolean(recoveryCtx.background),
+            rawPrompt: recoveryCtx.rawPrompt,
+            errorMessage: e?.message || String(e),
+          });
+          onError?.("");
+          setStreamingText("");
+          setTrailingThinkingText(null);
+          setCurrentAssistantBlocks([]);
+          setStreamStatus("");
+          return;
+        }
         const message = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
         onError?.("");
         setMessages((prev) => [...prev, { role: "error", content: message }]);
@@ -9495,10 +9546,10 @@ function ChatConversationPanel({
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
     const dsQueueCheck = isOverride
       ? { intercept: false }
-      : directSubagentRef.current?.prepareSubmission({
+      : (await directSubagentRef.current?.prepareSubmissionAsync?.({
           rawPrompt: rawComposerText,
           hasAttachments: !isOverride && pendingAttachments.length > 0,
-        }) || { intercept: false };
+        })) || { intercept: false };
     if (dsQueueCheck.intercept && !dsQueueCheck.ok) return;
     const directSubagentPayload = dsQueueCheck.intercept && dsQueueCheck.ok ? dsQueueCheck.direct_subagent : null;
     if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !directSubagentPayload) return;
@@ -9916,6 +9967,13 @@ function ChatConversationPanel({
           !composer.isEmpty() &&
           composer.getText().trim().length > 0 &&
           !canCyclePreview &&
+          !(
+            directSubagentRef.current?.menuOpen ||
+            directSubagentRef.current?.stage === "command" ||
+            directSubagentRef.current?.stage === "device" ||
+            directSubagentRef.current?.stage === "session" ||
+            directSubagentRef.current?.stage === "incomplete_text"
+          ) &&
           continuationEligible &&
           composerAccessRef.current.act &&
           !agentSwitchBusyRef.current &&
@@ -10447,6 +10505,13 @@ function ChatConversationPanel({
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const root = emptyStageRef.current;
       if (!root) return;
+      // Never hijack Tab while slash-skill menu or direct-subagent completion menu is open!
+      if (
+        directSubagentRef.current?.menuOpen ||
+        root.querySelector(".slash-skill-menu, .direct-subagent-menu")
+      ) {
+        return;
+      }
       const t = e.target;
       const targetInside = t instanceof Node && root.contains(t);
       const ae = document.activeElement;

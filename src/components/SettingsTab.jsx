@@ -1,3 +1,8 @@
+import {
+  DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE,
+  DIRECT_SUBAGENT_MODE_BUILDER,
+  DIRECT_SUBAGENT_MODE_INLINE,
+} from "../flops-chat-ui/directSubagent.js";
 import NetworkSettings from "./NetworkSettings.jsx";
 import XResearchSettings from "./XResearchSettings.jsx";
 import OAuthProviderModal from "./OAuthProviderModal.jsx";
@@ -211,6 +216,8 @@ export default function SettingsTab({
   onHideShortThinkingChange,
   midGenerationSendMode = DEFAULT_MID_GEN_SEND_MODE,
   onMidGenerationSendModeChange,
+  directSubagentComposerMode = DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE,
+  onDirectSubagentComposerModeChange,
   ttsAutoplay = false,
   onTtsAutoplayChange,
   usageCurrencyDisplay,
@@ -1632,6 +1639,40 @@ export default function SettingsTab({
                       onChange={() => onMidGenerationSendModeChange?.(MID_GEN_SEND_MODE_BOTH_INTERJECT)}
                     />
                     <span>Enter 与 {midGenerationModifierLabel()} 都立即穿插（不使用快捷键送入待发区）</span>
+                  </label>
+                </div>
+              </section>
+
+              <section className="settings-card">
+                <div className="settings-card-head">
+                  <h2 className="settings-card-title">Coding Agent 斜杠直调输入方式</h2>
+                  <span className="settings-scope-badge settings-scope-badge--device">仅本机</span>
+                </div>
+                <p className="settings-card-desc">
+                  控制输入 /codex、/cc、/cursor、/agy 时的交互方式（仅保存在当前设备，切换时保留当前草稿与附件）。两种模式共用统一的 / 建议列表、上一轮同类会话自动续接、默认前台执行与 --background 后台参数。
+                </p>
+                <div className="settings-radio-pills" role="radiogroup" aria-label="Coding Agent 斜杠直调输入方式">
+                  <label
+                    className={`settings-radio-pill${directSubagentComposerMode === DIRECT_SUBAGENT_MODE_BUILDER ? " is-selected" : ""}`}
+                  >
+                    <input
+                      type="radio"
+                      name="direct-subagent-composer-mode-desktop"
+                      checked={directSubagentComposerMode === DIRECT_SUBAGENT_MODE_BUILDER}
+                      onChange={() => onDirectSubagentComposerModeChange?.(DIRECT_SUBAGENT_MODE_BUILDER)}
+                    />
+                    <span>输入框上方构建条（默认）</span>
+                  </label>
+                  <label
+                    className={`settings-radio-pill${directSubagentComposerMode === DIRECT_SUBAGENT_MODE_INLINE ? " is-selected" : ""}`}
+                  >
+                    <input
+                      type="radio"
+                      name="direct-subagent-composer-mode-desktop"
+                      checked={directSubagentComposerMode === DIRECT_SUBAGENT_MODE_INLINE}
+                      onChange={() => onDirectSubagentComposerModeChange?.(DIRECT_SUBAGENT_MODE_INLINE)}
+                    />
+                    <span>输入框内联补全与胶囊</span>
                   </label>
                 </div>
               </section>

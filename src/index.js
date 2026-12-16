@@ -55,6 +55,10 @@ import {
   DEFAULT_MID_GEN_SEND_MODE,
   normalizeMidGenerationSendMode,
 } from "./flops-chat-ui";
+import {
+  DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE,
+  normalizeDirectSubagentComposerMode,
+} from "./flops-chat-ui/directSubagent.js";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, lsSubscribe, LS_KEYS } from "./lib/localSettings.js";
 import * as composerPerfDebug from "./lib/composerPerfDebug.js";
 import { initComposerRendering } from "./lib/composerRendering.js";
@@ -175,6 +179,26 @@ function writeLocalTtsEnabled(enabled) {
   } catch {
     /* 本地偏好不可用：仅本次会话生效 */
   }
+}
+
+/* 本机 Coding Agent 斜杠直调输入方式（per-device，不跨端同步，默认 builder=上方构建条）。 */
+function readLocalDirectSubagentComposerModeDesktop() {
+  try {
+    return normalizeDirectSubagentComposerMode(
+      lsGet(LS_KEYS.directSubagentComposerMode, DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE),
+    );
+  } catch {
+    return DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE;
+  }
+}
+function writeLocalDirectSubagentComposerModeDesktop(mode) {
+  const next = normalizeDirectSubagentComposerMode(mode);
+  try {
+    lsSet(LS_KEYS.directSubagentComposerMode, next);
+  } catch {
+    /* 本地偏好不可用：仅本次会话生效 */
+  }
+  return next;
 }
 
 function App() {
@@ -366,6 +390,10 @@ function App() {
   const [midGenerationSendMode, setMidGenerationSendMode] = useState(DEFAULT_MID_GEN_SEND_MODE);
   /** 本机朗读开关（per-device，仅保存在本机 localSettings，不跨端同步；默认关闭）。 */
   const [ttsAutoplay, setTtsAutoplay] = useState(() => readLocalTtsEnabled());
+  /** 本机 Coding Agent 斜杠直调输入方式（per-device，默认 builder=上方构建条 / inline=输入框内联补全与胶囊）。 */
+  const [directSubagentComposerMode, setDirectSubagentComposerMode] = useState(
+    () => readLocalDirectSubagentComposerModeDesktop(),
+  );
   /** IANA timezone belongs to the authenticated user, never this Electron process. */
   const timeZoneIdentity = session
     ? `${String(session.server_base_url || "")}\0${String(session.user_id || "")}`
@@ -2641,7 +2669,15 @@ function App() {
     if (patch?.__cleared || Object.prototype.hasOwnProperty.call(patch || {}, LS_KEYS.ttsDeviceEnabled)) {
       setTtsAutoplay(readLocalTtsEnabled());
     }
+    if (patch?.__cleared || Object.prototype.hasOwnProperty.call(patch || {}, LS_KEYS.directSubagentComposerMode)) {
+      setDirectSubagentComposerMode(readLocalDirectSubagentComposerModeDesktop());
+    }
   }), []);
+
+  const handleSetDirectSubagentComposerMode = useCallback((value) => {
+    const next = writeLocalDirectSubagentComposerModeDesktop(value);
+    setDirectSubagentComposerMode(next);
+  }, []);
 
   const handleSetTtsAutoplay = useCallback((value) => {
     const next = Boolean(value);
@@ -3281,6 +3317,7 @@ function App() {
               modelContextConfig={modelContextConfig?.session === session ? modelContextConfig.config : null}
               hideShortThinking={hideShortThinking}
               midGenerationSendMode={midGenerationSendMode}
+              directSubagentComposerMode={directSubagentComposerMode}
               ttsAutoplay={ttsAutoplay}
               onToggleTtsAutoplay={handleToggleTtsAutoplay}
               onOpenAgentMemorySettings={handleOpenAgentMemorySettings}
@@ -3398,6 +3435,8 @@ function App() {
               onHideShortThinkingChange={handleHideShortThinkingChange}
               midGenerationSendMode={midGenerationSendMode}
               onMidGenerationSendModeChange={handleMidGenerationSendModeChange}
+              directSubagentComposerMode={directSubagentComposerMode}
+              onDirectSubagentComposerModeChange={handleSetDirectSubagentComposerMode}
               ttsAutoplay={ttsAutoplay}
               onTtsAutoplayChange={handleSetTtsAutoplay}
               usageCurrencyDisplay={usageCurrencyDisplay}

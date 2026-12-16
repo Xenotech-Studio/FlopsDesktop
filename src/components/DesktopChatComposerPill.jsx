@@ -12,6 +12,9 @@ import SlideToLock, { STL_THUMB_SIZE, STL_TRACK_PAD, STL_LOCK_RATIO } from "./Sl
 import "./composer-focus-cue.css";
 import "./unified-nav-focus.css";
 import {
+  buildUnifiedSlashOptions,
+} from "../flops-chat-ui/directSubagent.js";
+import {
   enumerateMicDevices,
   getPreferredMicDeviceId,
   setPreferredMicDeviceId,
@@ -101,10 +104,10 @@ function DesktopChatComposerPill({
     );
   }, []);
   const handleComposerChange = useCallback((snapshot) => {
-    const { isEmpty, isMultiline, skillSlug, text } = snapshot;
+    const { isEmpty, isMultiline, skillSlug, directSubagentPill, text } = snapshot;
     const nextReplaceEpoch = Number.isFinite(snapshot.replaceEpoch) ? snapshot.replaceEpoch : 0;
     const hasPendingRefs = snapshot.pendingRefCount > 0;
-    const slash = !skillSlug && text.startsWith("/")
+    const slash = !skillSlug && !directSubagentPill && text.startsWith("/")
       ? text.split("\n", 1)[0].match(/^\/([^\s]*)$/)
       : null;
     const slashQuery = slash?.[1] ?? null;
@@ -174,33 +177,37 @@ function DesktopChatComposerPill({
     }
   }, [slashQuery, slashMenuOpen, loadSlashSkills, plainTextOnly]);
 
-  const slashMenuFiltered = useMemo(() => {
-    const q = slashQuery?.toLowerCase().trim();
-    if (!q) return slashMenuSkills;
-    return slashMenuSkills.filter(
-      (s) =>
-        String(s.slug || "").toLowerCase().includes(q) ||
-        String(s._label || "").toLowerCase().includes(q),
-    );
-  }, [slashMenuSkills, slashQuery]);
+  const slashMenuFiltered = useMemo(
+    () => buildUnifiedSlashOptions(slashMenuSkills, slashQuery),
+    [slashMenuSkills, slashQuery],
+  );
   // ref 供 keydown 同步读取（闭包问题）
   const slashMenuFilteredRef = useRef(slashMenuFiltered);
   slashMenuFilteredRef.current = slashMenuFiltered;
 
-  const hasMatchingSlashSkills = Boolean(slashMenuOpen && slashMenuFiltered.length > 0);
+  const hasMatchingSlashSkills = Boolean(
+    slashMenuOpen && slashMenuFiltered.some((item) => item.kind === "skill"),
+  );
   useEffect(() => {
     onSlashSkillMatchChange?.(hasMatchingSlashSkills);
   }, [hasMatchingSlashSkills, onSlashSkillMatchChange]);
 
   const handleSlashSelect = useCallback(
-    (skill) => {
+    (item) => {
+      if (!item) return;
+      if (item.kind === "direct_command") {
+        setSlashMenuOpen(false);
+        directSubagent?.selectCommand?.(item.commandSpec);
+        return;
+      }
+      const skill = item.skill || item;
       const slug = String(skill?.slug || "").trim();
       if (!slug) return;
       composerRef.current?.insertSkillPillFromSlash(slug);
       setSlashMenuOpen(false);
       requestAnimationFrame(() => composerRef.current?.focus());
     },
-    [composerRef],
+    [composerRef, directSubagent],
   );
 
   const scrollSlashMenuItemIntoView = useCallback((idx) => {
@@ -690,33 +697,60 @@ function DesktopChatComposerPill({
           />
         </div>
         {slashMenuOpen && !directSubagent?.menuOpen && !directSubagent?.hasSelection ? (
-          <div className="slash-skill-menu" role="listbox" aria-label="选择技能" ref={slashMenuRef}>
-            {slashMenuLoading && slashMenuSkills.length === 0 ? (
+          <div className="slash-skill-menu" role="listbox" aria-label="选择技能或直调命令" ref={slashMenuRef}>
+            {slashMenuLoading && slashMenuFiltered.length === 0 ? (
               <div className="slash-skill-menu__loading">加载中…</div>
             ) : slashMenuFiltered.length === 0 ? (
-              <div className="slash-skill-menu__empty">无匹配技能</div>
+              <div className="slash-skill-menu__empty">无匹配项</div>
             ) : (
-              slashMenuFiltered.map((skill, idx) => (
-                <button
-                  key={skill.slug}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === slashMenuActiveIdx}
-                  className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? " is-active" : ""}`}
-                  onMouseDown={(e) => {
-                    /* 用 mousedown 而非 click，防止 editor blur 先触发 */
-                    e.preventDefault();
-                    handleSlashSelect(skill);
-                  }}
-                  onMouseEnter={() => setSlashMenuActiveIdx(idx)}
-                >
-                  <span className="slash-skill-menu__slug">/{skill.slug}</span>
-                  {skill._isNative ? <span className="slash-skill-menu__badge">内置</span> : null}
-                  {skill._label && skill._label !== skill.slug ? (
-                    <span className="slash-skill-menu__desc">{skill._label.slice(0, 60)}</span>
-                  ) : null}
-                </button>
-              ))
+              slashMenuFiltered.map((item, idx) => {
+                if (item.kind === "direct_command") {
+                  const cmd = item.commandSpec;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === slashMenuActiveIdx}
+                      data-slash-kind="direct_command"
+                      data-slash-command={cmd.command}
+                      className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? " is-active" : ""}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSlashSelect(item);
+                      }}
+                      onMouseEnter={() => setSlashMenuActiveIdx(idx)}
+                    >
+                      <span className="slash-skill-menu__slug">{cmd.command}</span>
+                      <span className="slash-skill-menu__badge slash-skill-menu__badge--direct">{cmd.label}</span>
+                      <span className="slash-skill-menu__desc">{cmd.description}</span>
+                    </button>
+                  );
+                }
+                const skill = item.skill;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === slashMenuActiveIdx}
+                    data-slash-kind="skill"
+                    className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? " is-active" : ""}`}
+                    onMouseDown={(e) => {
+                      /* 用 mousedown 而非 click，防止 editor blur 先触发 */
+                      e.preventDefault();
+                      handleSlashSelect(item);
+                    }}
+                    onMouseEnter={() => setSlashMenuActiveIdx(idx)}
+                  >
+                    <span className="slash-skill-menu__slug">/{skill.slug}</span>
+                    {skill._isNative ? <span className="slash-skill-menu__badge">内置</span> : null}
+                    {skill._label && skill._label !== skill.slug ? (
+                      <span className="slash-skill-menu__desc">{skill._label.slice(0, 60)}</span>
+                    ) : null}
+                  </button>
+                );
+              })
             )}
           </div>
         ) : null}

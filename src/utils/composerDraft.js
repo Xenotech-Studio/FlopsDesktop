@@ -71,6 +71,30 @@ function sanitizeDocument(document, refsByKey) {
       } else if (node?.type === 'skill-pill') {
         const slug = cleanString(node.slug, 256).trim();
         if (slug) children.push({ type: 'skill-pill', slug, children: [{ text: '' }] });
+      } else if (node?.type === 'direct-subagent-pill') {
+        const cmd = cleanString(node.command, 32).trim();
+        const agentType = cleanString(node.agent_type, 32).trim();
+        const deviceId = cleanString(node.device_id, 256).trim();
+        const mode = node.mode === 'continue' ? 'continue' : 'start';
+        if (cmd && agentType && deviceId) {
+          children.push({
+            type: 'direct-subagent-pill',
+            command: cmd,
+            agent_type: agentType,
+            device_id: deviceId,
+            device_name: cleanString(node.device_name || deviceId, 256),
+            device_display_label: cleanString(node.device_display_label || node.device_name || deviceId, 256),
+            device_shared: Boolean(node.device_shared),
+            device_token: cleanString(node.device_token || deviceId, 256),
+            mode,
+            session_id: mode === 'continue' ? cleanString(node.session_id, 256) : '',
+            session_title: mode === 'continue' && node.session_title ? cleanString(node.session_title, 256) : null,
+            session_label: cleanString(node.session_label || (mode === 'start' ? '@new' : ''), 256),
+            cwd: cleanString(node.cwd, 4096),
+            background: Boolean(node.background),
+            children: [{ text: '' }],
+          });
+        }
       }
     }
     paragraphs.push({ type: 'paragraph', children: children.length ? children : [{ text: '' }] });
@@ -142,5 +166,5 @@ export function restoreComposerDraft(raw) {
 export function isComposerDraftEmpty(draft) {
   if (!draft) return true;
   if (draft.attachments?.length || draft.refs?.length) return false;
-  return !(draft.document || []).some(p => (p.children || []).some(n => typeof n.text === 'string' && n.text.length > 0 || n.type === 'skill-pill'));
+  return !(draft.document || []).some(p => (p.children || []).some(n => typeof n.text === 'string' && n.text.length > 0 || n.type === 'skill-pill' || n.type === 'direct-subagent-pill'));
 }
