@@ -43,6 +43,7 @@ export function getAllowlistProviderKeyFromModelId(modelId) {
   if (market.startsWith("flops/")) return "flops";
   if (owner === OFFICIAL_OWNER) return "official";
   if (market.startsWith("openrouter/")) return "openrouter";
+  if (market.startsWith("openai/")) return "openai";
   if (market.startsWith("minimax/")) return "minimax";
   if (market.startsWith("dashscope/")) return "dashscope";
   if (market.startsWith("deepseek/")) return "deepseek";
