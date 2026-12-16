@@ -179,6 +179,7 @@ function Harness() {
   useEffect(() => {
     window.__HARNESS__ = {
       focusComposer: () => composerRef.current?.focus?.(),
+      clearTextOnly: () => composerRef.current?.clear?.(),
       clearComposer: () => {
         composerRef.current?.clear?.();
         directSubagentRef.current?.resetAll?.();
@@ -298,6 +299,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
   const htmlPath = process.env.FLOPS_DIRECT_E2E_HTML;
 
   let deviceOnline = true;
+  let emptyDevices = false;
   const serverRequests = [];
 
   const server = http.createServer((req, res) => {
@@ -323,7 +325,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
     if (url.pathname === "/api/local_executor/devices") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
-        devices: [
+        devices: emptyDevices ? [] : [
           {
             device_id: "dev_own_aaa111",
             device_name: "MacBook",
@@ -395,9 +397,9 @@ createRoot(document.getElementById('root')).render(<Harness />);
     }
   }
 
-  async function pressKey(win, keyCode) {
-    win.webContents.sendInputEvent({ type: "keyDown", keyCode });
-    win.webContents.sendInputEvent({ type: "keyUp", keyCode });
+  async function pressKey(win, keyCode, modifiers = []) {
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode, modifiers });
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode, modifiers });
     await sleep(45);
   }
 
@@ -475,11 +477,46 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(cItems[0].cmd, "/codex");
     assert.ok(cItems.some((i) => i.kind === "skill" && i.text.includes("/writing-coach")));
 
-    // ── 2. Builder mode flow: Tab selects /codex -> builder strip opens -> Tab device -> Tab @new -> Enter sends foreground ──
+    // Shift+Tab in unified slash menu MUST NOT select `/codex`!
+    await pressKey(win, "Tab", ["shift"]);
+    await sleep(60);
+    assert.equal(
+      await win.webContents.executeJavaScript(`Boolean(document.querySelector('.slash-skill-menu')) && window.__HARNESS__.getText() === '/c'`),
+      true,
+      "Shift+Tab must NOT select item from unified slash menu",
+    );
+    // Re-focus composer (native Shift+Tab moves focus outward) before testing plain Tab select
+    await win.webContents.executeJavaScript(`window.__HARNESS__.focusComposer();`);
+    await sleep(40);
+
+    // ── 2. Builder mode flow: Tab selects /codex -> builder strip appears WITHOUT auto-opening device menu -> bare space/text does NOT open -> `@` DOES open! ──
     await pressKey(win, "Tab");
     await waitFor(
-      () => win.webContents.executeJavaScript(`Boolean(document.querySelector('.direct-subagent-pills') && document.querySelectorAll('.direct-subagent-menu__item').length >= 3)`),
-      "Builder strip + Stage 2 device menu open",
+      () => win.webContents.executeJavaScript(`
+        Boolean(document.querySelector('.direct-subagent-pills')) &&
+        !document.querySelector('.direct-subagent-menu') &&
+        window.__HARNESS__.getDirectState().stage === 'command_ready'
+      `),
+      "Builder strip opens WITHOUT popping up device menu before `@`",
+    );
+    // Typing normal prompt text after `/codex` in builder mode must STILL keep device menu closed!
+    await typeText(win, "normal prompt");
+    await sleep(60);
+    assert.equal(
+      await win.webContents.executeJavaScript(`Boolean(document.querySelector('.direct-subagent-menu'))`),
+      false,
+      "Normal prompt in builder mode must NOT pop up device menu",
+    );
+    // Clear prompt text only (keeping `/codex` builder chip!) and actively type `@` -> NOW device menu opens!
+    await win.webContents.executeJavaScript(`window.__HARNESS__.clearTextOnly(); window.__HARNESS__.focusComposer();`);
+    await sleep(40);
+    await typeText(win, "@");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        window.__HARNESS__.getDirectState().stage === 'device' &&
+        document.querySelectorAll('.direct-subagent-menu__item').length >= 3
+      `),
+      "Explicit `@` in builder mode opens Stage 2 device menu",
     );
     // Select default duplicate device MacBook (dev_own_aaa111) via Tab
     await pressKey(win, "Tab");
@@ -536,7 +573,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
       "Inline mode MUST persist across Electron reload",
     );
 
-    // ── 4. Inline mode: `/` -> `co` -> Tab -> duplicate device (stable ID) -> Tab -> `@new` -> Slate capsule (NO builder strip!) ──
+    // ── 4. Inline mode: `/codex ` bare space & normal prompt do NOT open device menu; explicit `@` DOES -> Tab duplicate device -> Tab `@new` -> Slate capsule! ──
     await typeText(win, "/co");
     await waitFor(
       () => win.webContents.executeJavaScript(`document.querySelector('.slash-skill-menu__item')?.dataset?.slashCommand === '/codex'`),
@@ -547,9 +584,30 @@ createRoot(document.getElementById('root')).render(<Harness />);
       () => win.webContents.executeJavaScript(`
         window.__HARNESS__.getText() === '/codex ' &&
         !document.querySelector('.direct-subagent-pills') &&
+        !document.querySelector('.direct-subagent-menu') &&
+        window.__HARNESS__.getDirectState().stage === 'command_ready'
+      `),
+      "Inline `/codex ` bare space does NOT pop up device menu or builder strip",
+    );
+    // Typing normal prompt text `/codex check tests` keeps device menu CLOSED!
+    await typeText(win, "check tests");
+    await sleep(60);
+    assert.equal(
+      await win.webContents.executeJavaScript(`!document.querySelector('.direct-subagent-menu') && window.__HARNESS__.getDirectState().stage === 'auto_resume_text'`),
+      true,
+      "Inline `/codex check tests` normal prompt MUST NOT open device menu",
+    );
+    // Clear and actively type `/codex @` -> NOW device menu opens!
+    await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
+    await sleep(40);
+    await typeText(win, "/codex @");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        window.__HARNESS__.getText() === '/codex @' &&
+        !document.querySelector('.direct-subagent-pills') &&
         document.querySelectorAll('.direct-subagent-menu__item').length >= 3
       `),
-      "Inline /codex text inserted without builder strip & Stage 2 device list open",
+      "Explicit `/codex @` opens Stage 2 device list in inline mode",
     );
     // Select duplicate MacBook -> MUST insert stable `@dev_own_aaa111 ` inline!
     await pressKey(win, "Tab");
@@ -606,11 +664,18 @@ createRoot(document.getElementById('root')).render(<Harness />);
     );
     await pressKey(win, "Tab");
     await waitFor(
-      () => win.webContents.executeJavaScript(`window.__HARNESS__.getText() === '/codex --background '`),
-      "--background inserted inline",
+      () => win.webContents.executeJavaScript(`
+        window.__HARNESS__.getText() === '/codex --background ' &&
+        !document.querySelector('.direct-subagent-menu') &&
+        window.__HARNESS__.getDirectState().stage === 'command_ready'
+      `),
+      "--background inserted inline without popping up device menu",
     );
     await typeText(win, "@Work");
-    await sleep(60);
+    await waitFor(
+      () => win.webContents.executeJavaScript(`Boolean(document.querySelector('.direct-subagent-menu'))`),
+      "Explicit @Work after --background opens device menu",
+    );
     await pressKey(win, "Tab");
     await waitFor(
       () => win.webContents.executeJavaScript(`window.__HARNESS__.getText() === '/codex --background @WorkStation '`),
@@ -681,7 +746,33 @@ createRoot(document.getElementById('root')).render(<Harness />);
     await waitFor(() => serverRequests.length === 4, "Recovered prompt sent cleanly");
     assert.equal(serverRequests[3].direct_subagent.prompt, "fix test");
 
-    // 5b) Previous turn WAS Codex (online!) -> `/codex continue work` auto-resumes directly!
+    // 5b) `--` escape recovery: `/codex -- --background keep_me` on Claude previous turn ->
+    //     recovers `/codex @ -- --background keep_me` -> selecting device + `@new` sends literal `--background keep_me` as FOREGROUND!
+    await typeText(win, "/codex -- --background keep_me");
+    await pressKey(win, "Return");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        window.__HARNESS__.getText() === '/codex @ -- --background keep_me' &&
+        window.__HARNESS__.getDirectState().stage === 'device'
+      `),
+      "Recovered escaped --background prompt with `-- ` preserved",
+    );
+    await pressKey(win, "Tab");
+    await waitFor(() => win.webContents.executeJavaScript(`window.__HARNESS__.getDirectState().stage === 'session'`), "Stage 3 after escaped recovery");
+    await pressKey(win, "Tab");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        Boolean(document.querySelector('[data-direct-subagent-pill="true"]')) &&
+        window.__HARNESS__.getPrompt() === '--background keep_me'
+      `),
+      "Escaped recovery collapsed stripping synthetic `-- ` and keeping literal `--background keep_me`",
+    );
+    await pressKey(win, "Return");
+    await waitFor(() => serverRequests.length === 5, "Escaped recovery foreground submission received");
+    assert.equal(serverRequests[4].direct_subagent.background, false);
+    assert.equal(serverRequests[4].direct_subagent.prompt, "--background keep_me");
+
+    // 5c) Previous turn WAS Codex (online!) -> `/codex continue work` auto-resumes with authoritative `mode: "auto_resume"`!
     await win.webContents.executeJavaScript(`
       window.__HARNESS__.setMessages([
         { role: 'user', content: 'start codex' },
@@ -700,15 +791,35 @@ createRoot(document.getElementById('root')).render(<Harness />);
     await sleep(40);
     await typeText(win, "/codex continue work");
     await pressKey(win, "Return");
-    await waitFor(() => serverRequests.length === 5, "Previous-turn Codex auto-resume sent");
-    assert.equal(serverRequests[4].direct_subagent.mode, "continue");
-    assert.equal(serverRequests[4].direct_subagent.device_id, "dev_own_aaa111");
-    assert.equal(serverRequests[4].direct_subagent.session_id, "codex-prev-42");
-    assert.equal(serverRequests[4].direct_subagent.auto_resumed, true);
-    assert.equal(serverRequests[4].direct_subagent.background, false);
-    assert.equal(serverRequests[4].direct_subagent.prompt, "continue work");
+    await waitFor(() => serverRequests.length === 6, "Previous-turn Codex auto-resume sent");
+    assert.equal(serverRequests[5].direct_subagent.mode, "auto_resume");
+    assert.equal(serverRequests[5].direct_subagent.auto_resumed, true);
+    assert.equal(serverRequests[5].direct_subagent.device_id, undefined, "Auto-resume wire payload MUST NOT trust client device_id");
+    assert.equal(serverRequests[5].direct_subagent.session_id, undefined, "Auto-resume wire payload MUST NOT trust client session_id");
+    assert.equal(serverRequests[5].direct_subagent.background, false);
+    assert.equal(serverRequests[5].direct_subagent.prompt, "continue work");
 
-    // 5c) Previous turn's Codex device goes OFFLINE -> `/codex offline check` MUST NOT send, recovers `/codex @ offline check`!
+    // 5d) Empty live device list `[]` (revoked last device!) -> MUST catch before hitting server & recover `/codex @ after revoke`!
+    emptyDevices = true;
+    await typeText(win, "/codex after revoke");
+    await pressKey(win, "Return");
+    const recoveredEmpty = await waitFor(
+      () => win.webContents.executeJavaScript(`
+        (() => {
+          const text = window.__HARNESS__.getText();
+          const st = window.__HARNESS__.getDirectState();
+          return text === '/codex @ after revoke' && st.stage === 'device' ? { text, st } : null;
+        })()
+      `),
+      "Empty live device list [] recovered into Composer without sending",
+    );
+    assert.equal(serverRequests.length, 6, "Empty live device list MUST NOT send request!");
+    assert.match(recoveredEmpty.st.errorMessage, /无权访问/);
+    emptyDevices = false;
+
+    // 5e) Previous turn's Codex device goes OFFLINE -> `/codex offline check` MUST NOT send, recovers `/codex @ offline check`!
+    await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
+    await sleep(40);
     deviceOnline = false;
     await typeText(win, "/codex offline check");
     await pressKey(win, "Return");
@@ -722,10 +833,10 @@ createRoot(document.getElementById('root')).render(<Harness />);
       `),
       "Offline previous-turn device recovered into Composer",
     );
-    assert.equal(serverRequests.length, 5, "Offline previous-turn device MUST NOT send request!");
+    assert.equal(serverRequests.length, 6, "Offline previous-turn device MUST NOT send request!");
     assert.match(recoveredOffline.st.errorMessage, /离线|不可用/);
 
-    // ── 6. Skill completion (`/wr` + Tab) still produces `skill-pill` cleanly ──
+    // ── 6. Skill completion (`/wr` + Tab) still produces `skill-pill` cleanly, and IME composing never hijacks keys ──
     await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
     await sleep(40);
     await typeText(win, "/wr");
@@ -739,7 +850,27 @@ createRoot(document.getElementById('root')).render(<Harness />);
       "Skill pill writing-coach inserted cleanly",
     );
 
-    console.log("PASS: Real Electron production direct-subagent composer E2E (all 6 scenarios verified!)");
+    // IME composing guard: dispatching keydown with isComposing=true on `/codex @` MUST NOT select or close menu
+    await win.webContents.executeJavaScript(`window.__HARNESS__.clearComposer(); window.__HARNESS__.focusComposer();`);
+    await sleep(40);
+    deviceOnline = true;
+    await typeText(win, "/codex @");
+    await waitFor(() => win.webContents.executeJavaScript(`window.__HARNESS__.getDirectState().menuOpen === true`), "Menu open before IME test");
+    await win.webContents.executeJavaScript(`
+      (() => {
+        const el = document.querySelector('[contenteditable="true"]');
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', isComposing: true, bubbles: true, cancelable: true }));
+      })()
+    `);
+    await sleep(50);
+    assert.equal(
+      await win.webContents.executeJavaScript(`window.__HARNESS__.getText() === '/codex @' && window.__HARNESS__.getDirectState().menuOpen === true`),
+      true,
+      "IME composing Enter/Tab MUST be ignored",
+    );
+
+    console.log("PASS: Real Electron production direct-subagent composer E2E (all scenarios including bare-space/@-trigger/NO-GO fixes verified!)");
     server.close();
     app.quit();
   }).catch((err) => {

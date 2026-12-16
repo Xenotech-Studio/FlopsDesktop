@@ -254,7 +254,10 @@ function DesktopChatComposerPill({
           setSlashMenuOpen(false);
           return;
         }
-        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey)) {
+        if (
+          (e.key === "Tab" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) ||
+          (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey)
+        ) {
           // Tab / Enter（无修饰键）= 选中当前高亮项；preventDefault 同时阻止 composer 默认的 Enter→send
           e.preventDefault();
           const skill = slashMenuFilteredRef.current[slashMenuActiveIdx];

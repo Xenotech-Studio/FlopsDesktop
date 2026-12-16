@@ -8950,7 +8950,12 @@ function ChatConversationPanel({
       }
       if (e?.name === "AbortError" && manualStopRef.current) {
         /* stop handler */
-      } else if (!protectedAdoption && isRunAlreadyActiveError(e) && String(panelId || "").trim()) {
+      } else if (
+        !protectedAdoption &&
+        !directSubagentPayload &&
+        isRunAlreadyActiveError(e) &&
+        String(panelId || "").trim()
+      ) {
         // 服务端已有 run 在跑而本面板没在跟（对账漏网的兜底）：这不是用户的错，不弹红气泡。
         // 服务端排队等待当前 run 收束；本次直发的可见位置仍保留在对话流，
         // 并立刻按服务端真值对账把面板接回正在跑的 run（输入框随之进入排队态）。
@@ -8999,12 +9004,13 @@ function ChatConversationPanel({
         // 必然排在它之后，不会被本次 finally 反向盖成 false。
         void reconcileFromServerRef.current?.("send-rejected");
       } else {
-        const errStatus = Number(e?.status || e?.statusCode || 0);
+        const errStatus = Number(e?.httpStatus || e?.status || e?.statusCode || 0);
         const recoveryCtx = directSubagentCheck?.recoveryContext;
         if (
           recoveryCtx &&
+          !inputAccepted &&
           e?.name !== "AbortError" &&
-          (errStatus === 400 || errStatus === 403 || !errStatus)
+          (errStatus === 400 || errStatus === 403 || isRunAlreadyActiveError(e))
         ) {
           setDirectInputs((current) => current.filter((item) => item.id !== clientMessageId));
           directSubagentRef.current?.recoverAutoResumeToComposer?.({
@@ -9603,6 +9609,24 @@ function ChatConversationPanel({
         ),
       );
     } catch (e) {
+      const errStatus = Number(e?.httpStatus || e?.status || e?.statusCode || 0);
+      const recoveryCtx = dsQueueCheck?.recoveryContext;
+      const errMsg = String(e?.message || e || "");
+      const isDirectReject =
+        errStatus === 400 ||
+        errStatus === 403 ||
+        /HTTP\s+(400|403)\b|上一轮|待发队列|当前回复尚未结束|自动续接|无权访问|已加密锁定|不完整/.test(errMsg);
+      if (recoveryCtx && isDirectReject) {
+        setSendQueue((q) => q.filter((it) => it.id !== tempId));
+        directSubagentRef.current?.recoverAutoResumeToComposer?.({
+          command: recoveryCtx.command,
+          background: Boolean(recoveryCtx.background),
+          rawPrompt: recoveryCtx.rawPrompt,
+          errorMessage: errMsg,
+        });
+        onError?.("");
+        return;
+      }
       setSendQueue((q) => q.map((it) => it.id === tempId ? { ...it, pending: false, local_pending: true } : it));
       onError?.(e?.message || String(e));
     } finally { queueSubmitPendingRef.current = false; }
@@ -9937,6 +9961,12 @@ function ChatConversationPanel({
       }
       if (e.key === "Tab" && !e.defaultPrevented && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey &&
           !e.nativeEvent?.isComposing && !loading) {
+        const dsState = directSubagentRef.current;
+        const directSubagentTabActive = Boolean(
+          dsState?.hasSelection ||
+          dsState?.menuOpen ||
+          (dsState?.stage && dsState.stage !== "none"),
+        );
         const composer = composerRef.current;
         const canCyclePreview = Boolean(
           composer &&
@@ -9945,7 +9975,7 @@ function ChatConversationPanel({
             composerText: composer.getText(),
           })),
         );
-        if (ordinaryOptions?.length && canCyclePreview) {
+        if (!directSubagentTabActive && ordinaryOptions?.length && canCyclePreview) {
           const currentIndex = selectedOption === null ? -1 : ordinaryOptions.indexOf(selectedOption);
           if (currentIndex === ordinaryOptions.length - 1) {
             linkedRecommendationRef.current = null;
@@ -9967,13 +9997,7 @@ function ChatConversationPanel({
           !composer.isEmpty() &&
           composer.getText().trim().length > 0 &&
           !canCyclePreview &&
-          !(
-            directSubagentRef.current?.menuOpen ||
-            directSubagentRef.current?.stage === "command" ||
-            directSubagentRef.current?.stage === "device" ||
-            directSubagentRef.current?.stage === "session" ||
-            directSubagentRef.current?.stage === "incomplete_text"
-          ) &&
+          !directSubagentTabActive &&
           continuationEligible &&
           composerAccessRef.current.act &&
           !agentSwitchBusyRef.current &&
