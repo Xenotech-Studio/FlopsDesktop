@@ -443,6 +443,10 @@ function App() {
   const archiveIds = activeArchiveSnapshot ? activeArchiveSnapshot.archiveIds : EMPTY_ARCHIVE_IDS;
   const archiveSupported = Boolean(activeArchiveSnapshot?.supported);
   const archivedIds = useMemo(() => new Set(archiveIds), [archiveIds]);
+  const unconfirmedArchiveIds = useMemo(
+    () => new Set(activeArchiveSnapshot?.unconfirmedIds || []),
+    [activeArchiveSnapshot],
+  );
   const archiveSyncRef = useRef(null);
   const fetchedMissingArchiveIdsRef = useRef({ accountKey: "", ids: new Set() });
   /** 上次持久化的「已打开」对话（打开历史时从主进程读取，用于显示灰色 is-open） */
@@ -1528,6 +1532,7 @@ function App() {
         setArchiveSnapshot({
           accountKey: capturedKey,
           archiveIds: next.archiveIds,
+          unconfirmedIds: [...(next.unconfirmedIds || [])],
           supported: next.supported,
         });
       },
@@ -3506,6 +3511,7 @@ function App() {
               historyDropdownRef={historyDropdownRef}
               historyList={historyList}
               archivedIds={archivedIds}
+              unconfirmedArchiveIds={unconfirmedArchiveIds}
               archiveSupported={archiveSupported}
               onSetConversationArchived={handleSetConversationArchived}
               onRefreshArchives={handleRefreshArchives}

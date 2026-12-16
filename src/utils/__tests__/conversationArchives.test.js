@@ -617,3 +617,76 @@ test("R4 Finding 2: unarchive PUT e2/2 [] -> authoritative GET e2/3 [target] sta
   assert.deepEqual(cUnknown.last().archiveIds, []);
   assert.equal(cUnknown.last().unconfirmedIds.size, 0);
 });
+
+test("R5 Blocker: e1/5 [target] -> unarchive PUT e2/2 [] -> confirm GET e3/0 [] keeps target hidden & unconfirmed, supports retry/queued opposite ops, and uses non-speculative conflict copy", async () => {
+  let mode = "e3-empty";
+  let reads = 0;
+  const c = makeClient(
+    (change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(frame(["target"], 5, "e1"));
+        if (mode === "e3-empty") return Promise.resolve(frame([], 0, "e3"));
+        return Promise.resolve(frame([], 2, "e2"));
+      }
+      if (mode === "retry-on-e3") return Promise.resolve(frame([], 1, "e3"));
+      return Promise.resolve(frame([], 2, "e2"));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+  await c.sync.start();
+  await assert.rejects(
+    () => c.sync.setArchived("target", false),
+    (err) => err.confirmationPending === true && !err.authoritativeConflict,
+  );
+  assert.equal(c.last().epoch, "e3");
+  assert.deepEqual(c.last().archiveIds, ["target"]);
+  assert.ok(c.last().unconfirmedIds.has("target"));
+
+  // Explicit retry on e3 clears unconfirmed and unarchives cleanly
+  mode = "retry-on-e3";
+  await c.sync.setArchived("target", false);
+  assert.deepEqual(c.last().archiveIds, []);
+  assert.equal(c.last().unconfirmedIds.size, 0);
+
+  // Queued opposite ops across e3/0
+  let rQ = 0;
+  let wQ = 0;
+  const cQ = makeClient(
+    (change) => {
+      if (!change) {
+        rQ += 1;
+        if (rQ === 1) return Promise.resolve(frame(["target"], 5, "e1"));
+        return Promise.resolve(frame([], 0, "e3"));
+      }
+      wQ += 1;
+      return wQ === 1 ? Promise.resolve(frame([], 2, "e2")) : Promise.resolve(frame(["target"], 1, "e3"));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+  await cQ.sync.start();
+  const qp1 = cQ.sync.setArchived("target", false);
+  const qp2 = cQ.sync.setArchived("target", true);
+  await assert.rejects(() => qp1, (err) => err.confirmationPending === true);
+  await qp2;
+  assert.deepEqual(cQ.last().archiveIds, ["target"]);
+  assert.equal(cQ.last().unconfirmedIds.size, 0);
+
+  // Conflict copy does not speculate "其他设备"
+  let rC = 0;
+  const cCopy = makeClient(
+    (change) => {
+      if (!change) {
+        rC += 1;
+        return rC === 1 ? Promise.resolve(frame(["target"], 5, "e1")) : Promise.resolve(frame(["target"], 3, "e2"));
+      }
+      return Promise.resolve(frame([], 2, "e2"));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+  await cCopy.sync.start();
+  await assert.rejects(
+    () => cCopy.sync.setArchived("target", false),
+    (err) => err.authoritativeConflict === true && err.message.includes("服务端") && !err.message.includes("其他设备"),
+  );
+});

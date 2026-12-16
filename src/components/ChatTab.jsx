@@ -75,6 +75,7 @@ export default function ChatTab({
   historyDropdownRef,
   historyList,
   archivedIds = EMPTY_ARCHIVED_IDS,
+  unconfirmedArchiveIds = EMPTY_ARCHIVED_IDS,
   archiveSupported = false,
   onSetConversationArchived = null,
   onRefreshArchives = null,
@@ -1491,6 +1492,7 @@ export default function ChatTab({
         session={session}
         historyList={historyList}
         archivedIds={archivedIds}
+        unconfirmedArchiveIds={unconfirmedArchiveIds}
         archiveSupported={archiveSupported}
         onSetConversationArchived={onSetConversationArchived}
         onRefreshArchives={onRefreshArchives}
