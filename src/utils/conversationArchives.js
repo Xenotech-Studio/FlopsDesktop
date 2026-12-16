@@ -1,22 +1,108 @@
 /**
  * Account-scoped conversation archive sync engine (FlopsDesktop).
  *
- * Mirrors FlopsWeb's protocol invariants:
- * - Real SSE connectionId tracks first-valid-frame detection per transport connection.
- * - Internal read results distinguish genuine authoritative responses (`applied`) from
- *   `superseded`, `discarded`, `failed`, `unsupported`, or `aborted` reads.
- * - Post-PUT completion (both direct adoption and confirm-GET) strictly distinguishes:
- *   1. `confirmed`: final accepted authoritative snapshot covers `putFrame` AND matches target membership.
- *   2. `conflict`: authoritative snapshot covers `putFrame` AND explicitly contradicts target membership ->
- *      converges UI to authoritative `serverFrame` (no stale `unconfirmedOps`), surfaces error, rejects.
- *   3. `unknown`: confirmation failed (`503`/network/superseded) or saw older/other epoch ->
- *      tracks in `unconfirmedOps`, rejects with `confirmationPending: true`, and avoids exposing
- *      still-possibly-archived items into the active list until server truth arrives.
+ * Mirrors FlopsWeb's unified guard invariant:
+ * - Unarchive (`archived: false`) NEVER exposes a previously hidden conversation into the active
+ *   list until explicitly confirmed, definitively contradicted by authoritative server state, or
+ *   deleted.
+ * - Hidden protection (`unconfirmedOps` + per-op `inFlightKeepHidden`) is independent of the
+ *   optimistic `pending` queue and projected atomically inside `computeProjectedIds()` on EVERY
+ *   `emit()` (including during `accept()` of a foreign empty epoch like `e3/0`).
+ * - Enqueueing or failing a new operation (e.g. `422` / `500`) NEVER removes an existing guard.
+ * - Minimal unconfirmed guard records are persisted per `accountScopeKey` (`baseUrl|userId`) under
+ *   `flops_archive_unconfirmed_v1:<scope>` (no titles/messages), hydrated on first paint on
+ *   same-account re-entry, never leaked across accounts, and cleaned on delete / confirm / conflict.
  */
 
 const UNSUPPORTED_STATUSES = new Set([404, 405, 501]);
 const DEFAULT_CONFIRM_RETRY_DELAYS_MS = [250, 750, 1500];
 const MAX_RECONFIRM_ATTEMPTS = 3;
+
+export const UNCONFIRMED_ARCHIVE_STORAGE_PREFIX = "flops_archive_unconfirmed_v1:";
+
+function defaultStorage() {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readPersistedUnconfirmedArchives(accountScopeKey, storage = defaultStorage()) {
+  const scope = String(accountScopeKey || "").trim();
+  if (!scope || !storage || typeof storage.getItem !== "function") return [];
+  try {
+    const raw = storage.getItem(`${UNCONFIRMED_ARCHIVE_STORAGE_PREFIX}${scope}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < parsed.length; i += 1) {
+      const item = parsed[i];
+      const id = String(item?.id ?? "").trim();
+      if (!id || seen.has(id)) continue;
+      if (typeof item?.archived !== "boolean") continue;
+      if (!Number.isInteger(item?.seq) || item.seq < 0) continue;
+      if (item?.epoch !== undefined && (typeof item.epoch !== "string" || item.epoch.trim().length === 0)) {
+        continue;
+      }
+      seen.add(id);
+      out.push({
+        id,
+        archived: item.archived,
+        putFrame: {
+          conversation_ids: item.archived ? [id] : [],
+          epoch: item.epoch,
+          seq: item.seq,
+        },
+        keepHidden: Boolean(item.keepHidden),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function writePersistedUnconfirmedArchives(accountScopeKey, ops, storage = defaultStorage()) {
+  const scope = String(accountScopeKey || "").trim();
+  if (!scope || !storage || typeof storage.setItem !== "function") return;
+  const key = `${UNCONFIRMED_ARCHIVE_STORAGE_PREFIX}${scope}`;
+  try {
+    if (!Array.isArray(ops) || ops.length === 0) {
+      if (typeof storage.removeItem === "function") {
+        storage.removeItem(key);
+      } else {
+        storage.setItem(key, "[]");
+      }
+      return;
+    }
+    const serialized = ops.map((op) => ({
+      id: op.id,
+      archived: Boolean(op.archived),
+      ...(op.putFrame?.epoch !== undefined ? { epoch: op.putFrame.epoch } : {}),
+      seq: op.putFrame?.seq ?? 0,
+      keepHidden: Boolean(op.keepHidden),
+    }));
+    storage.setItem(key, JSON.stringify(serialized));
+  } catch {
+    /* ignore quota / private mode */
+  }
+}
+
+export function removePersistedUnconfirmedArchive(accountScopeKey, id, storage = defaultStorage()) {
+  const scope = String(accountScopeKey || "").trim();
+  const sid = String(id ?? "").trim();
+  if (!scope || !sid) return;
+  const existing = readPersistedUnconfirmedArchives(scope, storage);
+  if (!existing.some((op) => op.id === sid)) return;
+  writePersistedUnconfirmedArchives(
+    scope,
+    existing.filter((op) => op.id !== sid),
+    storage,
+  );
+}
 
 export function isArchiveUnsupportedStatus(status) {
   return UNSUPPORTED_STATUSES.has(Number(status));
@@ -100,13 +186,23 @@ export function createConversationArchiveSync({
   onChange,
   onError,
   confirmRetryDelaysMs = DEFAULT_CONFIRM_RETRY_DELAYS_MS,
+  accountScopeKey = "",
+  storage = defaultStorage(),
 }) {
+  const scopeKey = String(accountScopeKey || "").trim();
   let serverFrame = null;
   let supported = false;
   let unsupported = false;
   let pending = [];
-  let unconfirmedOps = [];
-  let pendingConfirmTrigger = null;
+  let unconfirmedOps = scopeKey ? readPersistedUnconfirmedArchives(scopeKey, storage) : [];
+  let pendingConfirmTrigger =
+    unconfirmedOps.length > 0
+      ? {
+          epoch: unconfirmedOps[unconfirmedOps.length - 1].putFrame?.epoch,
+          seq: unconfirmedOps[unconfirmedOps.length - 1].putFrame?.seq ?? 0,
+          forceReconfirm: true,
+        }
+      : null;
   let sending = false;
   let disposed = false;
   let rollbackGen = 0;
@@ -118,6 +214,27 @@ export function createConversationArchiveSync({
   let retryWake = null;
   const seenConnectionIds = new Set();
   const abortController = typeof AbortController !== "undefined" ? new AbortController() : null;
+
+  const persistUnconfirmed = () => {
+    if (!scopeKey) return;
+    writePersistedUnconfirmedArchives(scopeKey, unconfirmedOps, storage);
+  };
+
+  const syncPendingConfirmTrigger = () => {
+    if (unconfirmedOps.length === 0) {
+      pendingConfirmTrigger = null;
+    } else {
+      const latest = unconfirmedOps[unconfirmedOps.length - 1];
+      pendingConfirmTrigger = {
+        epoch: latest.putFrame?.epoch,
+        seq: latest.putFrame?.seq ?? 0,
+        forceReconfirm: true,
+      };
+    }
+  };
+
+  const hasHiddenUnconfirmedGuard = (sid) =>
+    unconfirmedOps.some((op) => op.id === sid && op.keepHidden);
 
   const wakeRetryWait = () => {
     if (retryWake) {
@@ -152,39 +269,40 @@ export function createConversationArchiveSync({
         !isFrameConfirmedForOp(serverFrame, op) &&
         !isDefinitiveAuthoritativeConflict(serverFrame, op),
     );
-    if (unconfirmedOps.length === 0) {
-      pendingConfirmTrigger = null;
+    if (unconfirmedOps.length !== before) {
+      syncPendingConfirmTrigger();
+      persistUnconfirmed();
+      return true;
     }
-    return unconfirmedOps.length !== before;
+    return false;
   };
 
   const computeProjectedIds = () => {
-    const baseIds = serverFrame ? serverFrame.conversation_ids : [];
-    const safeUnconfirmedProjections = unconfirmedOps
-      .filter((op) => op.keepHiddenWhileUnknown)
-      .map((op) => ({ id: op.id, archived: true }));
-    const safePendingProjections = pending.map((op) => {
-      if (op.archived === false && op.confirmUncertain && op.keepHiddenWhileUnknown) {
-        return { id: op.id, archived: true };
+    const baseIds = supported && serverFrame ? serverFrame.conversation_ids : [];
+    const hiddenAdditions = [];
+    for (let i = 0; i < unconfirmedOps.length; i += 1) {
+      if (unconfirmedOps[i].keepHidden) {
+        hiddenAdditions.push({ id: unconfirmedOps[i].id, archived: true });
       }
-      return op;
-    });
-    const projectedOps =
-      safeUnconfirmedProjections.length > 0
-        ? [...safeUnconfirmedProjections, ...safePendingProjections]
-        : safePendingProjections;
-    return supported ? projectArchiveIds(baseIds, projectedOps) : [];
+    }
+    for (let i = 0; i < pending.length; i += 1) {
+      const op = pending[i];
+      if (op.archived || op.inFlightKeepHidden) {
+        hiddenAdditions.push({ id: op.id, archived: true });
+      }
+    }
+    return projectArchiveIds(baseIds, hiddenAdditions);
   };
 
   const emit = () => {
     if (disposed) return;
-    const baseIds = serverFrame ? serverFrame.conversation_ids : [];
+    const baseIds = supported && serverFrame ? serverFrame.conversation_ids : [];
     const allTrackedOps = unconfirmedOps.length > 0 ? [...unconfirmedOps, ...pending] : pending;
     const archiveIds = computeProjectedIds();
     onChange?.({
       archiveIds,
       archivedIds: new Set(archiveIds),
-      serverArchiveIds: supported ? [...baseIds] : [],
+      serverArchiveIds: [...baseIds],
       supported,
       unsupported,
       seq: serverFrame ? serverFrame.seq : -1,
@@ -431,7 +549,7 @@ export function createConversationArchiveSync({
         if (isDefinitiveAuthoritativeConflict(res.frame, current)) {
           return { outcome: "conflict", error: createAuthoritativeConflictError(current.archived) };
         }
-        lastErr = new Error("归档状态尚未同步到最新版本，请稍后重试");
+        lastErr = new Error("归档状态暂未确认，已保留当前状态等待对账，请稍后重试");
       } else if (isFrameConfirmedForOp(serverFrame, current)) {
         return { outcome: "confirmed", error: null };
       } else if (isDefinitiveAuthoritativeConflict(serverFrame, current)) {
@@ -439,25 +557,39 @@ export function createConversationArchiveSync({
       } else if (res.status === "failed") {
         lastErr = res.error;
       } else {
-        lastErr = res.error || new Error("归档状态确认被中断，请稍后重试");
+        lastErr = res.error || new Error("归档状态暂未确认，已保留当前状态等待对账，请稍后重试");
       }
 
-      if (!current.confirmUncertain) {
-        current.confirmUncertain = true;
-        emit();
-      }
       if (attempt < retries.length && !disposed) {
         await sleepForRetry(retries[attempt]);
       }
     }
 
-    return { outcome: "unknown", error: lastErr || new Error("归档状态确认失败，请稍后重试") };
+    return {
+      outcome: "unknown",
+      error: lastErr || new Error("归档状态暂未确认，已保留当前状态等待对账，请稍后重试"),
+    };
+  };
+
+  const unlockUnconfirmedForId = (sid) => {
+    const before = unconfirmedOps.length;
+    unconfirmedOps = unconfirmedOps.filter((op) => op.id !== sid);
+    if (unconfirmedOps.length !== before) {
+      syncPendingConfirmTrigger();
+      persistUnconfirmed();
+    }
+  };
+
+  const settleConfirmed = (current) => {
+    if (pending[0] === current) pending.shift();
+    unlockUnconfirmedForId(current.id);
+    emit();
+    current.resolve(serverFrame);
   };
 
   const settleConflict = (current, conflictErr) => {
     if (pending[0] === current) pending.shift();
-    unconfirmedOps = unconfirmedOps.filter((op) => op.id !== current.id);
-    if (unconfirmedOps.length === 0) pendingConfirmTrigger = null;
+    unlockUnconfirmedForId(current.id);
     emit();
     const err = conflictErr || createAuthoritativeConflictError(current.archived);
     onError?.(err);
@@ -466,21 +598,19 @@ export function createConversationArchiveSync({
 
   const settleUnknown = (current, unknownErr) => {
     if (pending[0] === current) pending.shift();
-    const keepHiddenWhileUnknown = Boolean(current.archived || current.preOpArchived);
+    const priorKeepHidden = hasHiddenUnconfirmedGuard(current.id);
+    const keepHidden = Boolean(current.archived || current.inFlightKeepHidden || priorKeepHidden);
     unconfirmedOps = [
       ...unconfirmedOps.filter((op) => op.id !== current.id),
       {
         id: current.id,
         archived: current.archived,
         putFrame: current.putFrame,
-        keepHiddenWhileUnknown,
+        keepHidden,
       },
     ];
-    pendingConfirmTrigger = {
-      epoch: current.putFrame.epoch,
-      seq: current.putFrame.seq,
-      forceReconfirm: true,
-    };
+    syncPendingConfirmTrigger();
+    persistUnconfirmed();
     emit();
     const finalErr =
       unknownErr || new Error("归档状态暂未确认，已保留当前状态等待对账，请稍后重试");
@@ -498,12 +628,11 @@ export function createConversationArchiveSync({
       while (pending.length > 0 && !disposed) {
         const current = pending[0];
         const opRollbackGen = rollbackGen;
-        if (current.preOpArchived === undefined) {
-          const prevUnconf = unconfirmedOps.find((op) => op.id === current.id);
-          current.preOpArchived = Boolean(
-            serverFrame?.conversation_ids.includes(current.id) || prevUnconf?.keepHiddenWhileUnknown,
+        if (!current.archived) {
+          current.inFlightKeepHidden = Boolean(
+            serverFrame?.conversation_ids.includes(current.id) ||
+              hasHiddenUnconfirmedGuard(current.id),
           );
-          current.keepHiddenWhileUnknown = Boolean(current.archived || current.preOpArchived);
         }
         try {
           const raw = await request(
@@ -529,11 +658,7 @@ export function createConversationArchiveSync({
           if (canAdoptDirectly) {
             accept(putFrame, { allowRollback: false, source: "put" });
             if (isFrameConfirmedForOp(serverFrame, current)) {
-              if (pending[0] === current) pending.shift();
-              unconfirmedOps = unconfirmedOps.filter((op) => op.id !== current.id);
-              if (unconfirmedOps.length === 0) pendingConfirmTrigger = null;
-              emit();
-              current.resolve(serverFrame);
+              settleConfirmed(current);
               continue;
             }
             if (isDefinitiveAuthoritativeConflict(serverFrame, current)) {
@@ -545,11 +670,7 @@ export function createConversationArchiveSync({
           const { outcome, error: confirmErr } = await confirmPutAfterResponse(current);
           if (disposed || outcome === "aborted") break;
           if (outcome === "confirmed") {
-            if (pending[0] === current) pending.shift();
-            unconfirmedOps = unconfirmedOps.filter((op) => op.id !== current.id);
-            if (unconfirmedOps.length === 0) pendingConfirmTrigger = null;
-            emit();
-            current.resolve(serverFrame);
+            settleConfirmed(current);
           } else if (outcome === "conflict") {
             settleConflict(current, confirmErr);
           } else {
@@ -579,10 +700,24 @@ export function createConversationArchiveSync({
 
   return {
     start() {
+      if (unconfirmedOps.length > 0) {
+        emit();
+      }
       return refresh({ silentOnError: true }).catch(() => null);
     },
     refresh,
     receive,
+    clearConversation(id) {
+      const sid = String(id ?? "").trim();
+      if (!sid) return;
+      for (let i = 0; i < pending.length; i += 1) {
+        if (pending[i].id === sid) {
+          pending[i].inFlightKeepHidden = false;
+        }
+      }
+      unlockUnconfirmedForId(sid);
+      emit();
+    },
     setArchived(id, archived) {
       const sid = String(id ?? "").trim();
       if (disposed) {
@@ -598,17 +733,10 @@ export function createConversationArchiveSync({
         err.archiveUnsupported = true;
         return Promise.reject(err);
       }
-      const priorHidden = Boolean(
-        unconfirmedOps.some((op) => op.id === sid && op.keepHiddenWhileUnknown),
+      const isHiddenNow = Boolean(
+        serverFrame?.conversation_ids.includes(sid) || hasHiddenUnconfirmedGuard(sid),
       );
-      if (unconfirmedOps.some((op) => op.id === sid)) {
-        unconfirmedOps = unconfirmedOps.filter((op) => op.id !== sid);
-      }
       return new Promise((resolve, reject) => {
-        const preOpArchived =
-          pending.length === 0
-            ? Boolean(serverFrame?.conversation_ids.includes(sid) || priorHidden)
-            : undefined;
         pending.push({
           id: sid,
           archived: Boolean(archived),
@@ -616,10 +744,7 @@ export function createConversationArchiveSync({
           reject,
           putSucceeded: false,
           putFrame: null,
-          confirmUncertain: false,
-          preOpArchived,
-          keepHiddenWhileUnknown:
-            preOpArchived === undefined ? Boolean(archived) : Boolean(archived || preOpArchived),
+          inFlightKeepHidden: !archived && isHiddenNow,
         });
         emit();
         void drain();

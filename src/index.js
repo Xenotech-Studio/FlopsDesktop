@@ -55,6 +55,8 @@ import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js
 import {
   createArchiveHttpError,
   createConversationArchiveSync,
+  readPersistedUnconfirmedArchives,
+  removePersistedUnconfirmedArchive,
 } from "./utils/conversationArchives.js";
 
 const EMPTY_AWAITING_USER = Object.freeze({});
@@ -436,17 +438,33 @@ function App() {
       return { accountKey: targetKey, list: next };
     });
   }, []);
-  /** 账号级对话归档状态（按账号+服务端身份绑定，首帧零旧账号残留） */
+  /** 账号级对话归档状态（按账号+服务端身份绑定，首帧零旧账号残留，同账号首帧恢复未确认保护） */
   const [archiveSnapshot, setArchiveSnapshot] = useState(null);
   const activeArchiveSnapshot =
     archiveSnapshot && archiveSnapshot.accountKey === sessionAccountKey ? archiveSnapshot : null;
-  const archiveIds = activeArchiveSnapshot ? activeArchiveSnapshot.archiveIds : EMPTY_ARCHIVE_IDS;
+  const hydratedUnconfirmedArchives = useMemo(
+    () => (sessionAccountKey ? readPersistedUnconfirmedArchives(sessionAccountKey) : EMPTY_ARCHIVE_IDS),
+    [sessionAccountKey],
+  );
+  const hydratedHiddenArchiveIds = useMemo(() => {
+    if (hydratedUnconfirmedArchives.length === 0) return EMPTY_ARCHIVE_IDS;
+    const ids = [];
+    for (let i = 0; i < hydratedUnconfirmedArchives.length; i += 1) {
+      if (hydratedUnconfirmedArchives[i].keepHidden) ids.push(hydratedUnconfirmedArchives[i].id);
+    }
+    return ids.length > 0 ? ids : EMPTY_ARCHIVE_IDS;
+  }, [hydratedUnconfirmedArchives]);
+  const archiveIds = activeArchiveSnapshot
+    ? activeArchiveSnapshot.archiveIds
+    : hydratedHiddenArchiveIds;
   const archiveSupported = Boolean(activeArchiveSnapshot?.supported);
   const archivedIds = useMemo(() => new Set(archiveIds), [archiveIds]);
-  const unconfirmedArchiveIds = useMemo(
-    () => new Set(activeArchiveSnapshot?.unconfirmedIds || []),
-    [activeArchiveSnapshot],
-  );
+  const unconfirmedArchiveIds = useMemo(() => {
+    if (activeArchiveSnapshot) {
+      return new Set(activeArchiveSnapshot.unconfirmedIds || []);
+    }
+    return new Set(hydratedUnconfirmedArchives.map((op) => op.id));
+  }, [activeArchiveSnapshot, hydratedUnconfirmedArchives]);
   const archiveSyncRef = useRef(null);
   const fetchedMissingArchiveIdsRef = useRef({ accountKey: "", ids: new Set() });
   /** 上次持久化的「已打开」对话（打开历史时从主进程读取，用于显示灰色 is-open） */
@@ -1354,10 +1372,13 @@ function App() {
         delete next[sid];
         return next;
       }, capturedKey);
-      // 服务端删除级联清除归档记录：主动对账一次，确保即使 SSE 断流/延迟归档集也立即收敛。
+      // 服务端删除级联清除归档记录：立即清理本地未确认保护并主动对账，确保即使 SSE 断流/延迟归档集也立即收敛。
       const archiveEntry = archiveSyncRef.current;
       if (archiveEntry && archiveEntry.accountKey === capturedKey) {
+        archiveEntry.sync.clearConversation(sid);
         void archiveEntry.sync.refresh({ silentOnError: true }).catch(() => {});
+      } else {
+        removePersistedUnconfirmedArchive(capturedKey, sid);
       }
       /* B1: 删除欢迎面板适配的 cid → 重置欢迎槽位（与 closeConversationTab 一致） */
       setWelcomeAdoptedCid((adopted) => {
@@ -1491,6 +1512,7 @@ function App() {
     const base = String(session.server_base_url).replace(/\/$/, "");
     const token = session.access_token;
     const sync = createConversationArchiveSync({
+      accountScopeKey: capturedKey,
       request: async (change, { signal } = {}) => {
         const suffix = change ? `/${encodeURIComponent(change.id)}` : "";
         const { signal: reqSignal, cleanup } = composeArchiveRequestSignal(signal, 12000);

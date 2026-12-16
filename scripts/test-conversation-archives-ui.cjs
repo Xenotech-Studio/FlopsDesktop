@@ -40,7 +40,12 @@ import { flushSync } from 'react-dom';
 import ConversationSidebar from ${abs('src/components/ConversationSidebar.jsx')};
 import ConversationHeaderMenu from ${abs('src/components/ConversationHeaderMenu.jsx')};
 import ProjectWorkspaceBody from ${abs('src/components/ProjectWorkspace.jsx')};
-import { createArchiveHttpError, createConversationArchiveSync } from ${abs('src/utils/conversationArchives.js')};
+import {
+  createArchiveHttpError,
+  createConversationArchiveSync,
+  readPersistedUnconfirmedArchives,
+  removePersistedUnconfirmedArchive,
+} from ${abs('src/utils/conversationArchives.js')};
 import { runInboxStreamLoop } from ${abs('src/lib/streamInbox.js')};
 import ${abs('src/app.css')};
 import ${abs('src/components/conversation-sidebar.css')};
@@ -68,14 +73,24 @@ function Harness() {
   const [historySnapshot, setHistorySnapshot] = useState({ accountKey: '', list: [] });
   const historyList = historySnapshot.accountKey === sessionAccountKey ? historySnapshot.list : [];
 
-  const [archiveSnapshot, setArchiveSnapshot] = useState({ accountKey: '', ids: [], unconfirmedIds: [], supported: false });
-  const archiveIds = archiveSnapshot.accountKey === sessionAccountKey ? archiveSnapshot.ids : [];
-  const archiveSupported = archiveSnapshot.accountKey === sessionAccountKey ? archiveSnapshot.supported : false;
+  const [archiveSnapshot, setArchiveSnapshot] = useState(null);
+  const activeArchiveSnapshot = archiveSnapshot && archiveSnapshot.accountKey === sessionAccountKey ? archiveSnapshot : null;
+  const hydratedUnconfirmed = useMemo(
+    () => (sessionAccountKey ? readPersistedUnconfirmedArchives(sessionAccountKey) : []),
+    [sessionAccountKey],
+  );
+  const hydratedHiddenIds = useMemo(
+    () => hydratedUnconfirmed.filter((op) => op.keepHidden).map((op) => op.id),
+    [hydratedUnconfirmed],
+  );
+  const archiveIds = activeArchiveSnapshot ? activeArchiveSnapshot.ids : hydratedHiddenIds;
+  const archiveSupported = Boolean(activeArchiveSnapshot?.supported);
   const archivedIds = useMemo(() => new Set(archiveIds), [archiveIds]);
   const unconfirmedArchiveIds = useMemo(
-    () => new Set(archiveSnapshot.accountKey === sessionAccountKey ? archiveSnapshot.unconfirmedIds : []),
-    [archiveSnapshot, sessionAccountKey],
+    () => new Set(activeArchiveSnapshot ? activeArchiveSnapshot.unconfirmedIds : hydratedUnconfirmed.map((op) => op.id)),
+    [activeArchiveSnapshot, hydratedUnconfirmed],
   );
+  const emitLogRef = useRef([]);
 
   const [opened, setOpened] = useState([]);
   const [view, setView] = useState('sidebar');
@@ -101,6 +116,7 @@ function Harness() {
     void loadHistory(session, capturedKey);
 
     const sync = createConversationArchiveSync({
+      accountScopeKey: capturedKey,
       request: async (change, opts = {}) => {
         const suffix = change ? '/' + encodeURIComponent(change.id) : '';
         const res = await fetch(session.server_base_url + '/api/user/conversation-archives' + suffix, {
@@ -117,6 +133,13 @@ function Harness() {
       },
       onChange: (next) => {
         if (activeKeyRef.current !== capturedKey) return;
+        emitLogRef.current.push({
+          accountKey: capturedKey,
+          archiveIds: [...next.archiveIds],
+          unconfirmedIds: [...(next.unconfirmedIds || [])],
+          epoch: next.epoch,
+          seq: next.seq,
+        });
         setArchiveSnapshot({
           accountKey: capturedKey,
           ids: next.archiveIds,
@@ -160,7 +183,12 @@ function Harness() {
       accountKey: capturedKey,
       list: (prev.accountKey === capturedKey ? prev.list : []).filter((c) => c.id !== convId),
     }));
-    await syncRef.current?.refresh({ silentOnError: true });
+    if (syncRef.current) {
+      syncRef.current.clearConversation(convId);
+      await syncRef.current.refresh({ silentOnError: true });
+    } else {
+      removePersistedUnconfirmedArchive(capturedKey, convId);
+    }
   }, [session]);
 
   window.__harness = {
@@ -174,9 +202,12 @@ function Harness() {
         projectIds: [...document.querySelectorAll('[data-project-id]')].map((el) => el.getAttribute('data-project-id')),
         hasArchivedBar: Boolean(document.querySelector('.conv-sidebar-archived-bar')),
         hasArchiveToggle: Boolean(document.querySelector('button[aria-label="已归档的对话"]')),
+        persistedUnconfirmed: readPersistedUnconfirmedArchives(makeAccountKey(nextSession)),
       };
       return frame0;
     },
+    getEmitLog: () => emitLogRef.current.slice(),
+    clearEmitLog: () => { emitLogRef.current = []; },
     setView: (v) => flushSync(() => setView(v)),
     setArchived,
     refreshArchives,
@@ -311,6 +342,7 @@ function startRealServer() {
     heldArchiveGetPayload: null,
     overrideArchiveGetPayload: null,
     failNextArchiveGets503: 0,
+    failNextPutStatus: 0,
     nextPutEpochOverride: null,
     holdNextConvsGet: false,
     heldConvsGetRelease: null,
@@ -399,6 +431,7 @@ function startRealServer() {
         if (body.heldArchiveGetPayload !== undefined) state.heldArchiveGetPayload = body.heldArchiveGetPayload;
         if (body.overrideArchiveGetPayload !== undefined) state.overrideArchiveGetPayload = body.overrideArchiveGetPayload;
         if (body.failNextArchiveGets503 !== undefined) state.failNextArchiveGets503 = Number(body.failNextArchiveGets503) || 0;
+        if (body.failNextPutStatus !== undefined) state.failNextPutStatus = Number(body.failNextPutStatus) || 0;
         if (body.nextPutEpochOverride !== undefined) state.nextPutEpochOverride = body.nextPutEpochOverride;
         if (body.holdNextConvsGet !== undefined) state.holdNextConvsGet = Boolean(body.holdNextConvsGet);
         if (body.suppressDeleteSse !== undefined) state.suppressDeleteSse = Boolean(body.suppressDeleteSse);
@@ -486,7 +519,10 @@ function startRealServer() {
         res.end(JSON.stringify({ detail: 'Transient 503' }));
         return;
       }
-      if (state.overrideArchiveGetPayload) {
+      if (state.delayArchivesMs > 0) {
+        await new Promise((r) => setTimeout(r, state.delayArchivesMs));
+      }
+      if (state.overrideArchiveGetPayload && acc === accounts.u1) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(state.overrideArchiveGetPayload));
         return;
@@ -505,9 +541,6 @@ function startRealServer() {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(frozenPayload));
         return;
-      }
-      if (state.delayArchivesMs > 0) {
-        await new Promise((r) => setTimeout(r, state.delayArchivesMs));
       }
       if (isOldPrefix) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -528,6 +561,13 @@ function startRealServer() {
       if (isOldPrefix) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ detail: 'Not Found' }));
+        return;
+      }
+      if (state.failNextPutStatus > 0) {
+        const code = state.failNextPutStatus;
+        state.failNextPutStatus = 0;
+        res.writeHead(code, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'Injected HTTP ' + code }));
         return;
       }
       const id = decodeURIComponent(pathname.split('/').pop());
@@ -847,34 +887,91 @@ async function runChecks(win, serverOrigin) {
     assert(r4f2Err && r4f2Err.authoritativeConflict === true, 'R4 Finding 2: unarchive conflict rejects as authoritativeConflict');
     await waitUntil(() => window.__harness.getState().archiveIds.includes('c-proj-arch'), 'R4 Finding 2: c-proj-arch stays archived per authoritative e5/3');
 
-    // 4J. R5 Blocker: e5/3 [c-proj-arch] -> unarchive PUT e6/2 [] -> confirm GET returns different empty epoch e7/0 [] ->
-    // MUST reject with confirmationPending, keep c-proj-arch hidden in archiveIds, AND show item-level 待确认 + 对账 button in real DOM!
+    // 4J. R5 & R6 Unified Invariant: e5/3 [c-proj-arch] -> unarchive PUT e6/2 [] -> confirm GET returns different empty epoch e7/0 [] ->
+    // MUST NEVER briefly expose c-proj-arch on ANY in-flight emit (before PUT OR during accept(e7/0)),
+    // MUST survive failed 422 retry, MUST isolate u1 -> u2 with zero leak, MUST restore on u1 frame-0 re-entry,
+    // AND MUST show item-level 待确认 + 对账 button in real DOM!
+    window.__harness.clearEmitLog();
     await ctrl('config', {
       nextPutEpochOverride: { epoch: 'epoch-6', seq: 2 },
       overrideArchiveGetPayload: { conversation_ids: [], epoch: 'epoch-7', seq: 0 },
     });
     let r5Err = null;
     await window.__harness.setArchived('c-proj-arch', false).catch((e) => { r5Err = e; });
-    assert(r5Err && r5Err.confirmationPending === true && !r5Err.authoritativeConflict, 'R5: foreign empty epoch rejects as confirmationPending');
+    assert(r5Err && r5Err.confirmationPending === true && !r5Err.authoritativeConflict, 'R5/R6: foreign empty epoch rejects as confirmationPending');
+    const r6Emits = window.__harness.getEmitLog();
+    assert(r6Emits.length >= 2, 'R6: recorded intermediate emits during unarchive + e7/0 confirm');
+    for (let i = 0; i < r6Emits.length; i += 1) {
+      assert(r6Emits[i].archiveIds.includes('c-proj-arch'), 'R6: emit #' + i + ' MUST NOT briefly expose c-proj-arch');
+    }
     await waitUntil(
       () =>
         window.__harness.getState().archiveIds.includes('c-proj-arch') &&
         window.__harness.getState().unconfirmedIds.includes('c-proj-arch'),
-      'R5: c-proj-arch stays hidden in archiveIds & marked in unconfirmedIds despite e7/0',
+      'R5/R6: c-proj-arch stays hidden in archiveIds & marked in unconfirmedIds despite e7/0',
     );
+
+    // R6: Failed 422 retry MUST NOT drop existing persisted protection!
+    await ctrl('config', { failNextPutStatus: 422 });
+    let r6Err422 = null;
+    await window.__harness.setArchived('c-proj-arch', false).catch((e) => { r6Err422 = e; });
+    assert(r6Err422 && r6Err422.status === 422, 'R6: injected 422 rejected');
+    assert(
+      window.__harness.getState().archiveIds.includes('c-proj-arch') &&
+      window.__harness.getState().unconfirmedIds.includes('c-proj-arch'),
+      'R6: failed 422 retry preserved hidden & unconfirmed protection',
+    );
+
+    // R6: Switch u1 -> u2 (zero leak!) -> back to u1 with slow GET (frame-0 restores persisted guard!)
+    const r6U2Frame0 = window.__harness.switchSessionSync({
+      user_id: 'u2',
+      access_token: 'tok-u2',
+      server_base_url: ORIGIN,
+    });
+    assert(!r6U2Frame0.convIds.includes('c-proj-arch'), 'R6: u2 frame-0 has ZERO leak of u1 convs');
+    assert(r6U2Frame0.persistedUnconfirmed.length === 0, 'R6: u2 has ZERO persisted unconfirmed guards from u1');
+    await waitUntil(() => window.__harness.getState().historyIds.includes('u2-active'), 'R6: u2 settled cleanly');
+    assert(window.__harness.getState().unconfirmedIds.length === 0, 'R6: u2 unconfirmedIds stays empty');
+
+    await ctrl('config', {
+      delayArchivesMs: 120,
+      nextSseInitialFrame: { type: 'conversation_archives', conversation_ids: [], epoch: 'epoch-7', seq: 0 },
+    });
+    const r6U1Frame0 = window.__harness.switchSessionSync({
+      user_id: 'u1',
+      access_token: 'tok-u1',
+      server_base_url: ORIGIN,
+    });
+    assert(
+      r6U1Frame0.persistedUnconfirmed.some((op) => op.id === 'c-proj-arch' && op.keepHidden === true),
+      'R6: u1 frame-0 synchronously hydrated persisted hidden guard',
+    );
+    assert(
+      window.__harness.getState().archiveIds.includes('c-proj-arch') &&
+      window.__harness.getState().unconfirmedIds.includes('c-proj-arch'),
+      'R6: u1 re-entry frame-0 keeps c-proj-arch hidden & unconfirmed BEFORE slow GET finishes',
+    );
+    await ctrl('config', { delayArchivesMs: 0, nextSseInitialFrame: null });
+    await waitUntil(() => window.__harness.getState().historyIds.includes('c-proj-arch') && window.__harness.getState().archiveSupported, 'R6: u1 re-entry settled with e7/0');
+    assert(
+      window.__harness.getState().archiveIds.includes('c-proj-arch') &&
+      window.__harness.getState().unconfirmedIds.includes('c-proj-arch'),
+      'R6: u1 keeps c-proj-arch protected after re-entry e7/0 GET',
+    );
+
     // Open archived view -> verify real DOM shows item-level 待确认 badge + 对账 button!
     document.querySelector('button[aria-label="已归档的对话"]').click();
     await waitUntil(
       () => document.querySelector('[data-conv-id="c-proj-arch"][data-archive-unconfirmed="true"] [data-archive-unconfirmed-badge="true"]'),
-      'R5: Desktop DOM renders item-level 待确认 badge on c-proj-arch',
+      'R5/R6: Desktop DOM renders item-level 待确认 badge on c-proj-arch',
     );
     const reconcileBtn = document.querySelector('[data-conv-id="c-proj-arch"] button[aria-label="重新对账归档状态"]');
-    assert(reconcileBtn, 'R5: Desktop DOM renders item-level 对账 button');
+    assert(reconcileBtn, 'R5/R6: Desktop DOM renders item-level 对账 button');
     // Click 对账 after clearing override and returning authoritative e6/2 -> clears unconfirmed badge!
     await ctrl('config', { overrideArchiveGetPayload: null });
     await ctrl('set-u1-archives', { epoch: 'epoch-6', seq: 2, archivedIds: ['c-recent-arch', 'c-recent-active'] });
     reconcileBtn.click();
-    await waitUntil(() => !window.__harness.getState().unconfirmedIds.includes('c-proj-arch'), 'R5: clicking 对账 reconciles and clears unconfirmed');
+    await waitUntil(() => !window.__harness.getState().unconfirmedIds.includes('c-proj-arch'), 'R5/R6: clicking 对账 reconciles and clears unconfirmed');
     // Re-archive c-proj-arch cleanly so downstream HeaderMenu / ProjectWorkspace checks see c-proj-arch archived
     await window.__harness.setArchived('c-proj-arch', true);
     document.querySelector('.conv-sidebar-inner').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
