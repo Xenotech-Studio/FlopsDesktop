@@ -6,7 +6,8 @@
 }
 
 .conversation-tab[data-trackpad-preview]:not(.is-active) {
-  background-color: #eceef1;
+  --conversation-tab-bg: var(--nav-ctl-focus-bg, #eceef1);
+  background-color: var(--conversation-tab-bg);
   color: #171717;
   box-shadow: inset 0 0 0 1.5px rgba(23, 23, 23, 0.28);
 }
@@ -29,7 +30,8 @@ html[data-theme="dark"] button.conversation-tab.is-active[data-trackpad-preview]
 }
 
 html[data-theme="dark"] button.conversation-tab[data-trackpad-preview]:not(.is-active) {
-  background-color: color-mix(in srgb, #ffffff 6%, var(--dt-muted, #262626));
+  --conversation-tab-bg: color-mix(in srgb, #ffffff 6%, var(--dt-muted, #262626));
+  background-color: var(--conversation-tab-bg);
   color: rgba(255, 255, 255, 0.84);
 }
 

@@ -295,18 +295,19 @@ html[data-theme="dark"] .conversation-bar {
 }
 
 html[data-theme="dark"] button.conversation-tab {
-  background: var(--dt-muted);
+  --conversation-tab-bg: var(--dt-muted);
+  background: var(--conversation-tab-bg);
   color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] button.conversation-tab:hover {
-  background: var(--dt-hover);
+  --conversation-tab-bg: var(--dt-hover);
   color: var(--color-text-body);
 }
 
 /* 选中：与用户消息气泡同一底/字色，和未选 dt-muted 区分更明显 */
 html[data-theme="dark"] button.conversation-tab.is-active {
-  background: var(--chat-user-bubble-bg);
+  --conversation-tab-bg: var(--chat-user-bubble-bg);
   color: var(--chat-user-bubble-fg);
   box-shadow: inset 0 0 0 1px var(--dt-border);
 }
@@ -333,22 +334,8 @@ html[data-theme="dark"] button.conversation-tab.is-active .conversation-tab-stre
   border-top-color: rgba(222, 222, 222, 0.55);
 }
 
-html[data-theme="dark"] .conversation-tab-close-gradient {
-  background: linear-gradient(to right, transparent 0%, var(--dt-muted) 28%, var(--dt-muted) 100%);
-}
-
-html[data-theme="dark"] button.conversation-tab:hover .conversation-tab-close-gradient {
-  background: linear-gradient(to right, transparent 0%, var(--dt-hover) 28%, var(--dt-hover) 100%);
-}
-
-html[data-theme="dark"] button.conversation-tab.is-active .conversation-tab-close-gradient {
-  background: linear-gradient(
-    to right,
-    transparent 0%,
-    var(--chat-user-bubble-bg) 28%,
-    var(--chat-user-bubble-bg) 100%
-  );
-}
+/* .conversation-tab-close-gradient 直接继承父级 .conversation-tab 的 --conversation-tab-bg，
+   普通 / hover / 预选 / 键盘焦点 / 选中态自动与父背景一致。 */
 
 html[data-theme="dark"] .conversation-icon-btn {
   background: var(--dt-muted);

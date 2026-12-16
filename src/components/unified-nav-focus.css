@@ -108,7 +108,6 @@ html[data-theme="dark"] {
   .app-top-bar__center .tabs--project .project-nav-chat-toggle,
   .app-top-bar__end .topbar-widgets--top-right .topbar-widget-item > button,
   .conversation-bar .conversation-icon-btn,
-  .conversation-bar .conversation-tab,
   .conversation-bar .voice-toggle-btn,
   .conversation-bar .conv-header-menu-trigger,
   .sidebar-mode-switcher .sidebar-mode-switcher__seg,
@@ -125,6 +124,10 @@ html[data-theme="dark"] {
 ):hover:not(:disabled):not([aria-disabled="true"]):not(.is-active):not(.is-open):not(.sidebar-mode-switcher__seg--active):not(.is-disconnected):not(.is-suppressed):not(.is-create-error) {
   background-color: var(--nav-ctl-hover-bg);
 }
+
+/* Top conversation tabs own an opaque pill surface (--conversation-tab-bg in app.css /
+   theme-desktop.css) shared with .conversation-tab-close-gradient so the right-edge fade mask
+   never produces a mismatched block; hover remains tint-only with zero ring or outline. */
 
 /* Floating status capsules sit over scrolling chat messages: keep an opaque pill background on
    hover (slightly deeper solid mix, NEVER semi-transparent rgba and NEVER any border/ring). */
@@ -184,7 +187,6 @@ html[data-theme="dark"] {
   .app-top-bar__center .tabs--project .project-nav-chat-toggle,
   .app-top-bar__end .topbar-widgets--top-right .topbar-widget-item > button,
   .conversation-bar .conversation-icon-btn,
-  .conversation-bar .conversation-tab,
   .conversation-bar .voice-toggle-btn,
   .conversation-bar .conv-header-menu-trigger,
   .sidebar-mode-switcher .sidebar-mode-switcher__seg,
@@ -201,6 +203,13 @@ html[data-theme="dark"] {
   .chat-composer-model-agent-row .chat-composer-trailing-widgets .chat-composer-usage-icon-tooltip
 ):is(:focus-visible, [data-global-tab-nav-focus="true"]):not(:disabled):not(.is-active):not(.is-open):not(.sidebar-mode-switcher__seg--active):not(.is-disconnected):not(.is-suppressed):not(.is-create-error) {
   background-color: var(--nav-ctl-focus-bg);
+}
+
+/* Unselected conversation tab keyboard focus: update --conversation-tab-bg alongside
+   background-color so the right-edge close fade mask matches seamlessly when also hovered. */
+.conversation-bar .conversation-tab:is(:focus-visible, [data-global-tab-nav-focus="true"]):not(:disabled):not(.is-active):not(.is-create-error) {
+  --conversation-tab-bg: var(--nav-ctl-focus-bg);
+  background-color: var(--conversation-tab-bg);
 }
 
 /* Floating status capsules keep their opaque pill surface and elevation shadow on keyboard focus

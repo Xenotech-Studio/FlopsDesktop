@@ -3837,12 +3837,13 @@ button.context-ring-extreme-btn--disabled {
 }
 
 .conversation-tab {
+  --conversation-tab-bg: var(--color-bg-muted, #f3f4f6);
   flex-shrink: 0;
   height: var(--conversation-tab-height);
   box-sizing: border-box;
   border: none;
-  background: #f3f4f6;
-  color: #525252;
+  background: var(--conversation-tab-bg);
+  color: var(--color-text-muted, #525252);
   border-radius: 8px;
   font-size: var(--conversation-tab-font-size);
   padding: 0 12px;
@@ -3858,12 +3859,12 @@ button.context-ring-extreme-btn--disabled {
   position: relative;
 }
 .conversation-tab:hover {
-  background: #e5e5e5;
-  color: #111111;
+  --conversation-tab-bg: var(--nav-ctl-focus-bg, #eceef1);
+  color: var(--color-text, #111111);
 }
 /* 与底部选中态、用户消息气泡一致（浅主题下气泡为 #000） */
 .conversation-tab.is-active {
-  background: #000000;
+  --conversation-tab-bg: #000000;
   color: #e8e8e8;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.08);
 }
@@ -4025,27 +4026,29 @@ button.context-ring-extreme-btn--disabled {
   color: inherit;
   flex-shrink: 0;
 }
-/* 渐变层：仅当 hover 到可交互区时显示，不参与点击 */
+/* 渐变层：仅当 hover 整个 tab 时显示，不参与点击；始终复用父级 --conversation-tab-bg，
+   确保未选中 hover、预选、键盘焦点与选中态的渐隐遮罩与父背景零色差；四周保留 1.5px 退让
+   以免覆盖父元素的 1px/1.5px inset 焦点/预选/选中内描边。 */
 .conversation-tab-close-gradient {
   position: absolute;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  width: 36px;
+  right: 1.5px;
+  top: 1.5px;
+  bottom: 1.5px;
+  width: 34.5px;
   box-sizing: border-box;
   opacity: 0;
   pointer-events: none;
-  border-radius: 0 8px 8px 0;
-  /* 与 .conversation-tab 背景一致：默认用略深的灰抵消叠层发白，hover 时 #e5e5e5 */
-  background: linear-gradient(to right, transparent 0%, #ebebeb 28%, #ebebeb 100%);
+  border-radius: 0 6.5px 6.5px 0;
+  background: linear-gradient(
+    to right,
+    transparent 0%,
+    var(--conversation-tab-bg) 28%,
+    var(--conversation-tab-bg) 100%
+  );
   z-index: 0;
 }
 .conversation-tab:hover .conversation-tab-close-gradient {
   opacity: 1;
-  background: linear-gradient(to right, transparent 0%, #e5e5e5 28%, #e5e5e5 100%);
-}
-.conversation-tab.is-active .conversation-tab-close-gradient {
-  background: linear-gradient(to right, transparent 0%, #000000 28%, #000000 100%);
 }
 /* 可交互区：置于最上层；仅 hover 整个 tab 时可点，避免未 hover 时挡在转圈/标题上误触关闭 */
 .conversation-tab-close-hit {
