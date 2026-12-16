@@ -176,10 +176,82 @@ export function summarizeProjectConversationStatuses(
   };
 }
 
+const VISUAL_PRIMARY_STATUS_ORDER = Object.freeze([
+  'streaming',
+  'tasks',
+  'unread',
+]);
+
+/**
+ * 将折叠项目的全量状态汇总收敛为「信息极简」展示模型：
+ *   - 音频（audible）正交独立：有声音播放时以轻量喇叭提示；
+ *   - 主视觉状态按真实优先级（streaming > tasks > unread）只取最高优 1 项以同款图标呈现，
+ *     仅当该主状态计数 > 1 时附安静的同行数字（不出现多列彩色下标）；
+ *   - 其余次级活跃状态收敛为 5px 语义微圆点，既保留「还有后台任务 / 未读」的信号，
+ *     又避免在单行堆叠多组图标与数字；
+ *   - 完整明细继续由 tooltip（title）、aria-label 与点击展开项目树提供可发现路径。
+ */
+export function buildCollapsedProjectMinimalSummary(statusSummary) {
+  if (!statusSummary || statusSummary.complete === false || !Array.isArray(statusSummary.items) || statusSummary.items.length === 0) {
+    return {
+      hasStatus: false,
+      audible: null,
+      primary: null,
+      secondary: [],
+    };
+  }
+
+  const byKey = new Map(statusSummary.items.map((item) => [item.key, item]));
+  const audibleItem = byKey.get('audible') || null;
+  const visualItems = VISUAL_PRIMARY_STATUS_ORDER
+    .map((key) => byKey.get(key))
+    .filter(Boolean);
+
+  const primaryItem = visualItems[0] || null;
+  const secondaryItems = visualItems.slice(1);
+
+  return {
+    hasStatus: Boolean(audibleItem || primaryItem),
+    audible: audibleItem
+      ? {
+          ...audibleItem,
+          showCount: !primaryItem && audibleItem.count > 1,
+        }
+      : null,
+    primary: primaryItem
+      ? {
+          ...primaryItem,
+          showCount: primaryItem.count > 1,
+        }
+      : null,
+    secondary: secondaryItems,
+  };
+}
+
 export function buildCollapsedProjectAriaLabel(projectName, totalCount, statusSummary) {
   const name = String(projectName || '(未命名项目)');
-  const summary = statusSummary?.ariaSummary || '';
-  if (!summary) return undefined;
+  if (statusSummary?.complete === false) return undefined;
   const total = Number.isFinite(Number(totalCount)) ? Number(totalCount) : 0;
-  return `${name}，${summary}，共 ${total} 个对话`;
+  const summary = statusSummary?.ariaSummary || '';
+  if (summary) {
+    return `${name}，${summary}，共 ${total} 个对话`;
+  }
+  return `${name}，共 ${total} 个对话`;
+}
+
+export function buildProjectRowTooltip(
+  projectName,
+  totalCount,
+  statusSummary,
+  { expanded = false } = {},
+) {
+  const name = String(projectName || '(未命名项目)');
+  const complete = statusSummary ? statusSummary.complete !== false : true;
+  if (!complete) return name;
+  const total = Number.isFinite(Number(totalCount)) ? Number(totalCount) : 0;
+  const summary = !expanded ? (statusSummary?.ariaSummary || '') : '';
+  if (summary) {
+    return `${name} · ${summary} · 共 ${total} 个对话`;
+  }
+  return `${name} · 共 ${total} 个对话`;
 }

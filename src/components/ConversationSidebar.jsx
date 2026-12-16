@@ -20,7 +20,7 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, ExternalLink, FileText, Folder, FolderPlus, MessageSquare, MessageSquarePlus, Pencil, Search, Trash2, Volume2, X } from 'lucide-react';
+import { ChevronRight, ExternalLink, FileText, Folder, FolderOpen, FolderPlus, MessageSquare, MessageSquarePlus, Pencil, Search, Trash2, Volume2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
 import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
 import { hasVisibleAriaModal, isEscClaimActive } from '../lib/escClaimRegistry.js';
@@ -49,6 +49,8 @@ import { TAB_DRAG_MIMES, tabDragSession } from '../flops-chat-ui/tabDragSession.
 import { resolveNewConversationAgentId } from '../utils/agentDisplay.js';
 import {
     buildCollapsedProjectAriaLabel,
+    buildCollapsedProjectMinimalSummary,
+    buildProjectRowTooltip,
     normalizeConversationId,
     resolveConversationStatus,
     summarizeProjectConversationStatuses,
@@ -1290,7 +1292,16 @@ function ConversationSidebar({
      *  弹窗、IME 合成期间、带修饰键的 Tab（如 Option+Tab）及按钮/单选等明确子控件一律保留原生行为。 */
     const handleKeyDown = useCallback(
         (e) => {
-            if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter' && e.key !== 'Escape' && e.key !== 'Tab') return;
+            if (
+                e.key !== 'ArrowDown' &&
+                e.key !== 'ArrowUp' &&
+                e.key !== 'ArrowRight' &&
+                e.key !== 'ArrowLeft' &&
+                e.key !== ' ' &&
+                e.key !== 'Enter' &&
+                e.key !== 'Escape' &&
+                e.key !== 'Tab'
+            ) return;
             const now = () => (typeof performance !== 'undefined' && performance.now()) || Date.now();
             if (isImeKeyEvent(e, {
                 composing: composingRef.current,
@@ -1311,6 +1322,29 @@ function ConversationSidebar({
                 e.target !== bodyRef.current &&
                 e.target !== searchInputRef.current &&
                 Boolean(e.target.closest('button, a, input, select, textarea, [role="radio"], [contenteditable]:not([contenteditable="false"])'));
+
+            if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === ' ') {
+                if (searching || isControlTarget || e.target !== bodyRef.current) return;
+                if (highlightIndex < 0 || highlightIndex >= navItems.length) return;
+                const item = navItems[highlightIndex];
+                if (!item || (item.kind !== 'project' && item.kind !== 'folder')) return;
+                if (keyNavTimerRef.current) clearTimeout(keyNavTimerRef.current);
+                keyNavTimerRef.current = setTimeout(() => { keyNavTimerRef.current = null; }, 500);
+                if (item.kind === 'project') {
+                    const isExp = expandedIds.has(item.pid);
+                    if (e.key === ' ' || (e.key === 'ArrowRight' && !isExp) || (e.key === 'ArrowLeft' && isExp)) {
+                        e.preventDefault();
+                        toggleProject(item.pid);
+                    }
+                } else {
+                    const isExp = expandedFolderIds.has(item.fid);
+                    if (e.key === ' ' || (e.key === 'ArrowRight' && !isExp) || (e.key === 'ArrowLeft' && isExp)) {
+                        e.preventDefault();
+                        toggleFolder(item.fid);
+                    }
+                }
+                return;
+            }
 
             const stepKey = resolveSidebarStepKey(e);
             if (stepKey) {
@@ -1371,7 +1405,19 @@ function ConversationSidebar({
                 }
             }
         },
-        [searching, navItems, highlightIndex, activateItem, focusSearch, deleteTarget, createFolderTarget],
+        [
+            searching,
+            navItems,
+            highlightIndex,
+            activateItem,
+            focusSearch,
+            deleteTarget,
+            createFolderTarget,
+            expandedIds,
+            expandedFolderIds,
+            toggleProject,
+            toggleFolder,
+        ],
     );
 
     // 鼠标一动交还控制权：默认态清掉键盘高亮；搜索态保持当前首项/选中项，避免微动打断 Enter 直达
@@ -1523,21 +1569,30 @@ function ConversationSidebar({
                                             const collapsedStatusSummary = !expanded
                                                 ? collapsedProjectStatusByPid.get(pid)
                                                 : null;
-                                            const collapsedStatusItems = collapsedStatusSummary?.items || [];
-                                            const projectMainAriaLabel = !expanded
-                                                ? buildCollapsedProjectAriaLabel(projectName, projCount, collapsedStatusSummary)
-                                                : undefined;
-                                            const projectRowTitle =
-                                                !expanded && collapsedStatusSummary?.ariaSummary
-                                                    ? `${projectName}（${collapsedStatusSummary.ariaSummary}）`
-                                                    : projectName;
+                                            const minimalStatus = buildCollapsedProjectMinimalSummary(collapsedStatusSummary);
+                                            const summaryForMeta = collapsedStatusSummary ?? {
+                                                complete: historyComplete,
+                                                ariaSummary: '',
+                                            };
+                                            const projectMainAriaLabel = buildCollapsedProjectAriaLabel(
+                                                projectName,
+                                                projCount,
+                                                summaryForMeta,
+                                            );
+                                            const projectRowTitle = buildProjectRowTooltip(
+                                                projectName,
+                                                projCount,
+                                                summaryForMeta,
+                                                { expanded },
+                                            );
                                             const isCurrent = selectedProjectId != null && String(selectedProjectId) === pid;
                                             const isCreatingHere = creatingProjectId === pid;
                                             return (
                                                 <li key={pid}>
                                                     <div
-                                                        className={`conv-sidebar-project conv-sidebar-project--row${expanded ? ' is-expanded' : ''}${isCurrent ? ' is-current' : ''}${dropTarget === `project:${pid}` ? ' is-drop-target' : ''}`}
+                                                        className={`conv-sidebar-project conv-sidebar-project--row${expanded ? ' is-expanded' : ''}${isCurrent ? ' is-current' : ''}${minimalStatus.hasStatus ? ' has-live-status' : ''}${dropTarget === `project:${pid}` ? ' is-drop-target' : ''}`}
                                                         data-project-id={pid}
+                                                        data-project-count={projCount}
                                                         title={projectRowTitle}
                                                         data-kb-highlight={highlightKey === `p:${pid}` ? '' : undefined}
                                                         onClick={() => toggleProject(pid)}
@@ -1545,23 +1600,6 @@ function ConversationSidebar({
                                                         onDragLeave={() => handleProjectDragLeave(pid)}
                                                         onDrop={(e) => handleProjectDrop(e, pid)}
                                                     >
-                                                        <button
-                                                            type="button"
-                                                            className="conv-sidebar-project-chevron-btn"
-                                                            onClick={(e) => {
-                                                                e.stopPropagation();
-                                                                toggleProject(pid);
-                                                            }}
-                                                            aria-expanded={expanded}
-                                                            aria-label={expanded ? `折叠项目「${projectName}」` : `展开项目「${projectName}」`}
-                                                        >
-                                                            <ChevronRight
-                                                                size={15}
-                                                                strokeWidth={2.2}
-                                                                aria-hidden
-                                                                className="conv-sidebar-project-chevron"
-                                                            />
-                                                        </button>
                                                         <button
                                                             type="button"
                                                             className="conv-sidebar-project-main"
@@ -1573,39 +1611,70 @@ function ConversationSidebar({
                                                             aria-current={isCurrent || undefined}
                                                             aria-label={projectMainAriaLabel}
                                                         >
-                                                            <Folder
-                                                                size={15}
-                                                                strokeWidth={2}
-                                                                aria-hidden
-                                                                className="conv-sidebar-project-icon"
-                                                            />
+                                                            <span className="conv-sidebar-project-chevron-slot" aria-hidden="true">
+                                                                <ChevronRight
+                                                                    size={14}
+                                                                    strokeWidth={2}
+                                                                    className="conv-sidebar-project-chevron"
+                                                                />
+                                                            </span>
                                                             <span className="conv-sidebar-project-name">
                                                                 {projectName}
                                                             </span>
-                                                            {collapsedStatusItems.length > 0 ? (
+                                                            {minimalStatus.hasStatus ? (
                                                                 <span
                                                                     className="conv-sidebar-project-statuses"
                                                                     aria-hidden="true"
                                                                 >
-                                                                    {collapsedStatusItems.map((item) => (
+                                                                    {minimalStatus.audible ? (
                                                                         <span
-                                                                            key={item.key}
-                                                                            className={`conv-sidebar-project-status-badge is-${item.key}`}
-                                                                            data-project-status={item.key}
-                                                                            data-project-status-count={item.count}
-                                                                            title={item.description}
+                                                                            className="conv-sidebar-project-status-primary is-audible"
+                                                                            data-project-status="audible"
+                                                                            data-project-status-count={minimalStatus.audible.count}
+                                                                            title={minimalStatus.audible.description}
                                                                         >
                                                                             <span className="conv-sidebar-project-status-icon">
-                                                                                {renderStatusGlyph(item.key, { audioSize: 13 })}
+                                                                                {renderStatusGlyph('audible', { audioSize: 12 })}
                                                                             </span>
-                                                                            <span className="conv-sidebar-project-status-count">
-                                                                                {item.count}
-                                                                            </span>
+                                                                            {minimalStatus.audible.showCount ? (
+                                                                                <span className="conv-sidebar-project-status-count">
+                                                                                    {minimalStatus.audible.count}
+                                                                                </span>
+                                                                            ) : null}
                                                                         </span>
-                                                                    ))}
+                                                                    ) : null}
+                                                                    {minimalStatus.primary ? (
+                                                                        <span
+                                                                            className={`conv-sidebar-project-status-primary is-${minimalStatus.primary.key}`}
+                                                                            data-project-status={minimalStatus.primary.key}
+                                                                            data-project-status-count={minimalStatus.primary.count}
+                                                                            title={minimalStatus.primary.description}
+                                                                        >
+                                                                            <span className="conv-sidebar-project-status-icon">
+                                                                                {renderStatusGlyph(minimalStatus.primary.key, { audioSize: 12 })}
+                                                                            </span>
+                                                                            {minimalStatus.primary.showCount ? (
+                                                                                <span className="conv-sidebar-project-status-count">
+                                                                                    {minimalStatus.primary.count}
+                                                                                </span>
+                                                                            ) : null}
+                                                                        </span>
+                                                                    ) : null}
+                                                                    {minimalStatus.secondary.length > 0 ? (
+                                                                        <span className="conv-sidebar-project-status-dots">
+                                                                            {minimalStatus.secondary.map((item) => (
+                                                                                <span
+                                                                                    key={item.key}
+                                                                                    className={`conv-sidebar-project-status-dot is-${item.key}`}
+                                                                                    data-project-status={item.key}
+                                                                                    data-project-status-count={item.count}
+                                                                                    title={item.description}
+                                                                                />
+                                                                            ))}
+                                                                        </span>
+                                                                    ) : null}
                                                                 </span>
                                                             ) : null}
-                                                            <span className="conv-sidebar-project-count">{projCount}</span>
                                                         </button>
                                                         <span className="conv-sidebar-project-actions">
                                                             <button
@@ -1657,12 +1726,13 @@ function ConversationSidebar({
                                                                 <ul className="conv-sidebar-list">
                                                                     {folderGroups.map(({ folder, convs }) => {
                                                                         const fid = String(folder.id);
+                                                                        const folderName = folder.name || '(未命名)';
                                                                         const fExpanded = expandedFolderIds.has(fid);
                                                                         return (
                                                                             <li key={`f-${fid}`}>
                                                                                 <div
                                                                                     className={`conv-sidebar-project conv-sidebar-folder${fExpanded ? ' is-expanded' : ''}${dropTarget === `folder:${fid}` ? ' is-drop-target' : ''}`}
-                                                                                    title={folder.name || '(未命名)'}
+                                                                                    title={convs.length > 0 ? `${folderName} · 共 ${convs.length} 个对话` : folderName}
                                                                                     data-kb-highlight={highlightKey === `f:${pid}:${fid}` ? '' : undefined}
                                                                                     onDragOver={(e) => handleFolderDragOver(e, fid)}
                                                                                     onDragLeave={() => handleFolderDragLeave(fid)}
@@ -1670,34 +1740,32 @@ function ConversationSidebar({
                                                                                 >
                                                                                     <button
                                                                                         type="button"
-                                                                                        className="conv-sidebar-project-chevron-btn"
-                                                                                        onClick={() => toggleFolder(fid)}
-                                                                                        aria-expanded={fExpanded}
-                                                                                        aria-label={fExpanded ? '折叠' : '展开'}
-                                                                                    >
-                                                                                        <ChevronRight
-                                                                                            size={15}
-                                                                                            strokeWidth={2.2}
-                                                                                            aria-hidden
-                                                                                            className="conv-sidebar-project-chevron"
-                                                                                        />
-                                                                                    </button>
-                                                                                    <button
-                                                                                        type="button"
                                                                                         className="conv-sidebar-project-main"
                                                                                         onClick={() => toggleFolder(fid)}
                                                                                         aria-expanded={fExpanded}
+                                                                                        aria-label={convs.length > 0 ? `${folderName}，${convs.length} 个对话` : folderName}
                                                                                     >
-                                                                                        <Folder
-                                                                                            size={15}
-                                                                                            strokeWidth={2}
-                                                                                            aria-hidden
-                                                                                            className="conv-sidebar-project-icon"
-                                                                                        />
-                                                                                        <span className="conv-sidebar-project-name">
-                                                                                            {folder.name || '(未命名)'}
+                                                                                        <span className="conv-sidebar-folder-icon-slot" aria-hidden="true">
+                                                                                            {fExpanded ? (
+                                                                                                <FolderOpen
+                                                                                                    size={14}
+                                                                                                    strokeWidth={1.9}
+                                                                                                    className="conv-sidebar-folder-icon is-open"
+                                                                                                />
+                                                                                            ) : (
+                                                                                                <Folder
+                                                                                                    size={14}
+                                                                                                    strokeWidth={1.9}
+                                                                                                    className="conv-sidebar-folder-icon"
+                                                                                                />
+                                                                                            )}
                                                                                         </span>
-                                                                                        <span className="conv-sidebar-folder-count">{convs.length}</span>
+                                                                                        <span className="conv-sidebar-project-name">
+                                                                                            {folderName}
+                                                                                        </span>
+                                                                                        {convs.length > 0 ? (
+                                                                                            <span className="conv-sidebar-folder-count">{convs.length}</span>
+                                                                                        ) : null}
                                                                                     </button>
                                                                                 </div>
                                                                                 {fExpanded && convs.length > 0 ? (

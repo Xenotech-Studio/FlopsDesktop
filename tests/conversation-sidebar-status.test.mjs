@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 import {
   CONVERSATION_STATUS_ORDER,
   buildCollapsedProjectAriaLabel,
+  buildCollapsedProjectMinimalSummary,
+  buildProjectRowTooltip,
   resolveConversationStatus,
   summarizeProjectConversationStatuses,
 } from '../src/lib/conversationSidebarStatus.mjs';
@@ -129,20 +131,58 @@ test('summarizeProjectConversationStatuses: deduplicates by ID across folders, e
     '核心研发，1 个对话正在播放声音，2 个对话回复生成中，1 个对话有未完成后台任务，1 个对话有新回复，共 6 个对话',
   );
 
-  // Zero counts omitted
+  // Minimalist condensation model: audible orthogonal + single primary (count shown only if >1) + secondary micro-dots
+  const minimalAll = buildCollapsedProjectMinimalSummary(summary);
+  assert.equal(minimalAll.hasStatus, true);
+  assert.equal(minimalAll.audible.count, 1);
+  assert.equal(minimalAll.audible.showCount, false);
+  assert.equal(minimalAll.primary.key, 'streaming');
+  assert.equal(minimalAll.primary.count, 2);
+  assert.equal(minimalAll.primary.showCount, true);
+  assert.deepEqual(
+    minimalAll.secondary.map((item) => [item.key, item.count]),
+    [
+      ['tasks', 1],
+      ['unread', 1],
+    ],
+  );
+  assert.equal(
+    buildProjectRowTooltip('核心研发', 6, summary, { expanded: false }),
+    '核心研发 · 1 个对话正在播放声音，2 个对话回复生成中，1 个对话有未完成后台任务，1 个对话有新回复 · 共 6 个对话',
+  );
+  assert.equal(
+    buildProjectRowTooltip('核心研发', 6, summary, { expanded: true }),
+    '核心研发 · 共 6 个对话',
+  );
+
+  // Zero counts omitted; single unread=1 suppresses redundant "1"
   const onlyUnread = summarizeProjectConversationStatuses(
     [{ id: 'c-unread' }],
     statusCtx,
   );
   assert.deepEqual(onlyUnread.items.map((i) => i.key), ['unread']);
   assert.deepEqual(CONVERSATION_STATUS_ORDER, ['audible', 'streaming', 'tasks', 'unread']);
+  const minimalSingleUnread = buildCollapsedProjectMinimalSummary(onlyUnread);
+  assert.equal(minimalSingleUnread.hasStatus, true);
+  assert.equal(minimalSingleUnread.audible, null);
+  assert.equal(minimalSingleUnread.primary.key, 'unread');
+  assert.equal(minimalSingleUnread.primary.showCount, false);
+  assert.deepEqual(minimalSingleUnread.secondary, []);
+
+  // Idle project: zero visual statuses, discoverable total in aria-label & tooltip
+  const idleSummary = summarizeProjectConversationStatuses([{ id: 'c-idle' }], statusCtx);
+  assert.equal(buildCollapsedProjectMinimalSummary(idleSummary).hasStatus, false);
+  assert.equal(buildCollapsedProjectAriaLabel('静默项目', 1, idleSummary), '静默项目，共 1 个对话');
+  assert.equal(buildProjectRowTooltip('静默项目', 1, idleSummary), '静默项目 · 共 1 个对话');
 
   // Incomplete / paginated data guard: never fabricates partial counts
   const incomplete = summarizeProjectConversationStatuses(convs, statusCtx, { complete: false });
   assert.equal(incomplete.complete, false);
   assert.deepEqual(incomplete.items, []);
   assert.equal(incomplete.ariaSummary, '');
+  assert.equal(buildCollapsedProjectMinimalSummary(incomplete).hasStatus, false);
   assert.equal(buildCollapsedProjectAriaLabel('核心研发', 6, incomplete), undefined);
+  assert.equal(buildProjectRowTooltip('核心研发', 6, incomplete), '核心研发');
 });
 
 test('Real Electron: ConversationSidebar + ChatTab live status parity, reuse paths, collapsed project badges, transfer/delete/dedup, hover/truncation/drag/locked, and dark/light themes', async () => {
@@ -555,58 +595,89 @@ async function run() {
   assert.equal(parity1.rows['free-active'].unread, false, 'active conv unread suppressed without hold');
   assert.equal(parity1.rows['p1-locked-unread'].unread, true, 'locked encrypted subagent still shows real status');
 
-  // 2. Verify collapsed project badges (counts across unfoldered + folder, deduplicated by ID, zero hidden, accessible name)
+  // 2. Verify minimalist collapsed project display: single-rail alignment, no static count clutter,
+  //    priority primary glyph + compact secondary dots, full discoverable tooltip & aria-label
   const projCollapsed = await evalJS(\`(() => {
+    const docsNameLeft = document.querySelector('.conv-sidebar-docs .conv-sidebar-project-name').getBoundingClientRect().left;
+    const recentTitleLeft = document.querySelector('.conv-sidebar-item .conv-sidebar-item-title').getBoundingClientRect().left;
     const readProj = (pid) => {
       const row = document.querySelector('.conv-sidebar-project--row[data-project-id="' + pid + '"]');
       const main = row.querySelector('.conv-sidebar-project-main');
-      const badges = [...row.querySelectorAll('.conv-sidebar-project-status-badge')].map((b) => {
-        const countEl = b.querySelector('.conv-sidebar-project-status-count');
-        const iconEl = b.querySelector('.conv-sidebar-project-status-icon');
-        const spinnerEl = b.querySelector('.conv-sidebar-status-spinner');
-        const badgeRect = b.getBoundingClientRect();
-        const iconRect = iconEl.getBoundingClientRect();
-        const countRect = countEl.getBoundingClientRect();
-        return {
-          key: b.dataset.projectStatus,
-          count: Number(b.dataset.projectStatusCount),
-          text: countEl.textContent,
-          countColor: getComputedStyle(countEl).color,
-          iconColor: spinnerEl ? getComputedStyle(spinnerEl).borderTopColor : getComputedStyle(iconEl).color,
-          countAtBottomRight: countRect.right >= iconRect.right - 2 && countRect.bottom >= iconRect.bottom - 2,
-          badgeRightInsideRow: badgeRect.right <= row.getBoundingClientRect().right,
-        };
-      });
+      const nameEl = row.querySelector('.conv-sidebar-project-name');
+      const statusesEl = row.querySelector('.conv-sidebar-project-statuses');
+      const primaries = [...row.querySelectorAll('.conv-sidebar-project-status-primary')].map((el) => ({
+        key: el.dataset.projectStatus,
+        count: Number(el.dataset.projectStatusCount),
+        countText: el.querySelector('.conv-sidebar-project-status-count')?.textContent || null,
+      }));
+      const dots = [...row.querySelectorAll('.conv-sidebar-project-status-dot')].map((el) => ({
+        key: el.dataset.projectStatus,
+        count: Number(el.dataset.projectStatusCount),
+      }));
       return {
         expanded: main.getAttribute('aria-expanded'),
         ariaLabel: main.getAttribute('aria-label'),
-        projCount: row.querySelector('.conv-sidebar-project-count')?.textContent,
-        badges,
+        title: row.getAttribute('title'),
+        dataCount: row.dataset.projectCount,
+        hasVisualCountEl: Boolean(row.querySelector('.conv-sidebar-project-count')),
+        hasFolderIcon: Boolean(row.querySelector('.lucide-folder')),
+        nameLeft: nameEl.getBoundingClientRect().left,
+        nameTruncated: nameEl.scrollWidth > nameEl.clientWidth,
+        statusesWidth: statusesEl ? statusesEl.getBoundingClientRect().width : 0,
+        statusesFitsInRow: statusesEl ? statusesEl.getBoundingClientRect().right <= row.getBoundingClientRect().right : true,
+        primaries,
+        dots,
       };
     };
-    return { p1: readProj('p1'), p2: readProj('p2'), p3: readProj('p3') };
+    return {
+      docsNameLeft,
+      recentTitleLeft,
+      p1: readProj('p1'),
+      p2: readProj('p2'),
+      p3: readProj('p3'),
+    };
   })()\`);
 
+  // Single-rail alignment: Docs, Projects, and Recent Conversations share the exact text rail
+  assert.ok(Math.abs(projCollapsed.p1.nameLeft - projCollapsed.docsNameLeft) <= 1, 'project name aligns with Docs');
+  assert.ok(Math.abs(projCollapsed.p1.nameLeft - projCollapsed.recentTitleLeft) <= 1, 'project name aligns with Recent conv');
+
   // p1 has: p1-stream-audio (duplicated -> 1 audible, 1 streaming), p1-folder-task (1 tasks), p1-folder-unread (1 unread), p1-locked-unread (1 unread) => 4 unique convs
-  assert.equal(projCollapsed.p1.projCount, '4', 'p1 deduplicated total count');
+  assert.equal(projCollapsed.p1.dataCount, '4', 'p1 deduplicated total count tracked in data attr');
+  assert.equal(projCollapsed.p1.hasVisualCountEl, false, 'static total count removed from resting project row');
+  assert.equal(projCollapsed.p1.hasFolderIcon, false, 'redundant folder icon removed from project row');
   assert.deepEqual(
-    projCollapsed.p1.badges.map((b) => [b.key, b.count]),
-    [['audible', 1], ['streaming', 1], ['tasks', 1], ['unread', 2]],
+    projCollapsed.p1.primaries,
+    [
+      { key: 'audible', count: 1, countText: null },
+      { key: 'streaming', count: 1, countText: null },
+    ],
   );
-  for (const b of projCollapsed.p1.badges) {
-    assert.equal(b.countColor, b.iconColor, 'light theme same color for ' + b.key);
-    assert.equal(b.countAtBottomRight, true, 'count positioned bottom-right of icon for ' + b.key);
-    assert.equal(b.badgeRightInsideRow, true, 'badge fits inside row for ' + b.key);
-  }
+  assert.deepEqual(
+    projCollapsed.p1.dots,
+    [
+      { key: 'tasks', count: 1 },
+      { key: 'unread', count: 2 },
+    ],
+  );
+  assert.ok(projCollapsed.p1.statusesWidth <= 60, 'compact minimalist status cluster width: ' + projCollapsed.p1.statusesWidth);
+  assert.equal(projCollapsed.p1.statusesFitsInRow, true);
   assert.equal(
     projCollapsed.p1.ariaLabel,
     'Alpha Long Project Name That Should Truncate Smoothly，1 个对话正在播放声音，1 个对话回复生成中，1 个对话有未完成后台任务，2 个对话有新回复，共 4 个对话',
   );
-  // p2 has 1 unread only
-  assert.deepEqual(projCollapsed.p2.badges.map((b) => [b.key, b.count]), [['unread', 1]]);
-  // p3 has 0 active statuses -> no badges rendered at all
-  assert.deepEqual(projCollapsed.p3.badges, []);
-  assert.equal(projCollapsed.p3.ariaLabel, null);
+  assert.equal(
+    projCollapsed.p1.title,
+    'Alpha Long Project Name That Should Truncate Smoothly · 1 个对话正在播放声音，1 个对话回复生成中，1 个对话有未完成后台任务，2 个对话有新回复 · 共 4 个对话',
+  );
+  // p2 has 1 unread only -> single clean check glyph, no redundant "1", no dots
+  assert.deepEqual(projCollapsed.p2.primaries, [{ key: 'unread', count: 1, countText: null }]);
+  assert.deepEqual(projCollapsed.p2.dots, []);
+  // p3 has 0 active statuses -> completely clean right side, total still discoverable via title & aria-label
+  assert.deepEqual(projCollapsed.p3.primaries, []);
+  assert.deepEqual(projCollapsed.p3.dots, []);
+  assert.equal(projCollapsed.p3.ariaLabel, 'Quiet Project，共 1 个对话');
+  assert.equal(projCollapsed.p3.title, 'Quiet Project · 共 1 个对话');
 
   // 3. Truncation, locked styling, drag attributes, hover/focus hide/reveal compatibility
   const layoutCheck = await evalJS(\`(async () => {
@@ -628,13 +699,12 @@ async function run() {
     await wait(180);
     const blurredRowStatusesOpacity = getComputedStyle(statusesEl).opacity;
 
-    // Focus action button inside collapsed project row to verify project statuses + count fade out while actions show
+    // Focus action button inside collapsed project row to verify project statuses fade out while actions show
     const p1Row = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"]');
     const p1Action = p1Row.querySelector('.conv-sidebar-project-action');
     p1Action.focus();
     await wait(180);
     const focusedProjStatusesOpacity = getComputedStyle(p1Row.querySelector('.conv-sidebar-project-statuses')).opacity;
-    const focusedProjCountOpacity = getComputedStyle(p1Row.querySelector('.conv-sidebar-project-count')).opacity;
     const focusedProjActionsOpacity = getComputedStyle(p1Row.querySelector('.conv-sidebar-project-actions')).opacity;
     p1Action.blur();
     await wait(180);
@@ -650,7 +720,6 @@ async function run() {
       focusedRowActionsOpacity,
       blurredRowStatusesOpacity,
       focusedProjStatusesOpacity,
-      focusedProjCountOpacity,
       focusedProjActionsOpacity,
       blurredProjStatusesOpacity,
     };
@@ -665,7 +734,6 @@ async function run() {
   assert.equal(layoutCheck.focusedRowActionsOpacity, '1', 'row actions visible on focus-within');
   assert.equal(layoutCheck.blurredRowStatusesOpacity, '1', 'row statuses reappear after blur');
   assert.equal(layoutCheck.focusedProjStatusesOpacity, '0', 'collapsed project statuses yield to project actions');
-  assert.equal(layoutCheck.focusedProjCountOpacity, '0', 'project count yields to project actions');
   assert.equal(layoutCheck.focusedProjActionsOpacity, '1', 'project actions visible on focus-within');
   assert.equal(layoutCheck.blurredProjStatusesOpacity, '1', 'collapsed project statuses reappear after blur');
 
@@ -674,16 +742,19 @@ async function run() {
     writeFileSync(join(screenshotDir, 'sidebar-status-light-collapsed.png'), img.toPNG());
   }
 
-  // 4. Expand Project 1 -> collapsed badges disappear, folder + unfoldered rows show exact statuses simultaneously with Recent
+  // 4. Expand Project 1 -> collapsed summary disappears, folder (FolderOpen single icon) + unfoldered rows show exact statuses simultaneously with Recent
   await evalJS(\`document.querySelector('.conv-sidebar-project--row[data-project-id="p1"] .conv-sidebar-project-main').click()\`);
   await sleep(120);
   const expandedCheck = await evalJS(\`(() => {
     const p1Row = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"]');
     const allFolderTaskRows = [...document.querySelectorAll('.conv-sidebar-item[data-conv-id="p1-folder-task"]')];
     const allStreamAudioRows = [...document.querySelectorAll('.conv-sidebar-item[data-conv-id="p1-stream-audio"]')];
+    const folderRow = document.querySelector('.conv-sidebar-folder');
     return {
       p1Expanded: p1Row.querySelector('.conv-sidebar-project-main').getAttribute('aria-expanded'),
-      p1CollapsedBadgesCount: p1Row.querySelectorAll('.conv-sidebar-project-status-badge').length,
+      p1HasCollapsedStatuses: Boolean(p1Row.querySelector('.conv-sidebar-project-statuses')),
+      folderUsesOpenIcon: Boolean(folderRow?.querySelector('.lucide-folder-open')),
+      folderHasNoDoubleChevron: !folderRow?.querySelector('.conv-sidebar-project-chevron'),
       folderTaskRowCount: allFolderTaskRows.length,
       folderTaskStatuses: allFolderTaskRows.map((el) => el.dataset.convStatus),
       streamAudioRowCount: allStreamAudioRows.length,
@@ -694,7 +765,9 @@ async function run() {
   })()\`);
 
   assert.equal(expandedCheck.p1Expanded, 'true');
-  assert.equal(expandedCheck.p1CollapsedBadgesCount, 0, 'expanded project hides summary badges');
+  assert.equal(expandedCheck.p1HasCollapsedStatuses, false, 'expanded project hides summary');
+  assert.equal(expandedCheck.folderUsesOpenIcon, true, 'expanded folder renders crisp FolderOpen icon');
+  assert.equal(expandedCheck.folderHasNoDoubleChevron, true, 'folder uses single icon without double chevron');
   assert.equal(expandedCheck.folderTaskRowCount, 2, 'same conv appears in folder AND recent (all)');
   assert.deepEqual(expandedCheck.folderTaskStatuses, ['tasks', 'tasks']);
   assert.equal(expandedCheck.hasIndented2TaskRow, true, 'folder nested row rendered with status');
@@ -702,11 +775,17 @@ async function run() {
   assert.deepEqual(expandedCheck.streamAudioStatuses, [['true', 'streaming'], ['true', 'streaming']]);
   assert.equal(expandedCheck.hasIndented1StreamRow, true);
 
-  // Collapse Project 1 again -> badges reappear
+  // Collapse Project 1 again -> minimalist summary reappears
   await evalJS(\`document.querySelector('.conv-sidebar-project--row[data-project-id="p1"] .conv-sidebar-project-main').click()\`);
   await sleep(80);
-  const recollapsedCount = await evalJS(\`document.querySelectorAll('.conv-sidebar-project--row[data-project-id="p1"] .conv-sidebar-project-status-badge').length\`);
-  assert.equal(recollapsedCount, 4);
+  const recollapsedCheck = await evalJS(\`(() => {
+    const row = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"]');
+    return {
+      primaries: row.querySelectorAll('.conv-sidebar-project-status-primary').length,
+      dots: row.querySelectorAll('.conv-sidebar-project-status-dot').length,
+    };
+  })()\`);
+  assert.deepEqual(recollapsedCheck, { primaries: 2, dots: 2 });
 
   // 5. Search path: verify statuses render in search results too
   await evalJS(\`(() => {
@@ -743,14 +822,18 @@ async function run() {
   const afterTransition = await evalJS(\`(() => {
     const activeTabUnread = document.querySelector('.conversation-tab[data-tab-id="free-active"]').classList.contains('is-unread');
     const activeRowUnread = document.querySelector('.conv-sidebar-item[data-conv-id="free-active"]').classList.contains('is-unread');
-    // p1-stream-audio stopped streaming & audio, still has running task t0 -> becomes tasks (so p1 now has 2 tasks, 2 unread, 0 streaming, 0 audible)
-    const p1Badges = [...document.querySelectorAll('.conv-sidebar-project--row[data-project-id="p1"] .conv-sidebar-project-status-badge')]
-      .map((b) => [b.dataset.projectStatus, Number(b.dataset.projectStatusCount)]);
-    return { activeTabUnread, activeRowUnread, p1Badges };
+    // p1-stream-audio stopped streaming & audio, still has running task t0 -> becomes tasks (so p1 now has 2 tasks [primary with count 2], 2 unread [dot])
+    const p1Row = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"]');
+    const p1Primaries = [...p1Row.querySelectorAll('.conv-sidebar-project-status-primary')]
+      .map((el) => [el.dataset.projectStatus, Number(el.dataset.projectStatusCount), el.querySelector('.conv-sidebar-project-status-count')?.textContent || null]);
+    const p1Dots = [...p1Row.querySelectorAll('.conv-sidebar-project-status-dot')]
+      .map((el) => [el.dataset.projectStatus, Number(el.dataset.projectStatusCount)]);
+    return { activeTabUnread, activeRowUnread, p1Primaries, p1Dots };
   })()\`);
   assert.equal(afterTransition.activeTabUnread, true);
   assert.equal(afterTransition.activeRowUnread, true, 'manual unread hold parity with top tab');
-  assert.deepEqual(afterTransition.p1Badges, [['tasks', 2], ['unread', 2]]);
+  assert.deepEqual(afterTransition.p1Primaries, [['tasks', 2, '2']]);
+  assert.deepEqual(afterTransition.p1Dots, [['unread', 2]]);
 
   // Move p1-folder-unread from p1 -> p2, and delete p1-folder-task -> verify real-time transfer & delete updates
   await evalJS(\`(() => {
@@ -763,15 +846,21 @@ async function run() {
   await sleep(80);
 
   const afterMoveDelete = await evalJS(\`(() => {
-    const readBadges = (pid) =>
-      [...document.querySelectorAll('.conv-sidebar-project--row[data-project-id="' + pid + '"] .conv-sidebar-project-status-badge')]
-        .map((b) => [b.dataset.projectStatus, Number(b.dataset.projectStatusCount)]);
-    return { p1: readBadges('p1'), p2: readBadges('p2') };
+    const readMinimal = (pid) => {
+      const row = document.querySelector('.conv-sidebar-project--row[data-project-id="' + pid + '"]');
+      return {
+        primaries: [...row.querySelectorAll('.conv-sidebar-project-status-primary')]
+          .map((el) => [el.dataset.projectStatus, Number(el.dataset.projectStatusCount), el.querySelector('.conv-sidebar-project-status-count')?.textContent || null]),
+        dots: [...row.querySelectorAll('.conv-sidebar-project-status-dot')]
+          .map((el) => [el.dataset.projectStatus, Number(el.dataset.projectStatusCount)]),
+      };
+    };
+    return { p1: readMinimal('p1'), p2: readMinimal('p2') };
   })()\`);
-  assert.deepEqual(afterMoveDelete.p1, [['tasks', 1], ['unread', 1]], 'p1 decremented after delete + move');
-  assert.deepEqual(afterMoveDelete.p2, [['unread', 2]], 'p2 incremented after move');
+  assert.deepEqual(afterMoveDelete.p1, { primaries: [['tasks', 1, null]], dots: [['unread', 1]] }, 'p1 decremented: tasks count=1 hides inline digit, unread stays dot');
+  assert.deepEqual(afterMoveDelete.p2, { primaries: [['unread', 2, '2']], dots: [] }, 'p2 incremented: unread=2 shows quiet inline 2');
 
-  // 7. Dark theme verification: distinct dark colors and icon === corner count color parity
+  // 7. Dark theme verification: distinct semantic colors, neutral muted inline count, crisp secondary dot color
   await evalJS(\`(() => {
     window.__CTRL__.setPanelStreamingById({ 'p1-stream-audio': true });
     window.__EMIT_AUDIO__('p1-stream-audio', true);
@@ -781,27 +870,17 @@ async function run() {
 
   const darkColors = await evalJS(\`(() => {
     const p1Row = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"]');
-    const badges = [...p1Row.querySelectorAll('.conv-sidebar-project-status-badge')].map((b) => {
-      const countEl = b.querySelector('.conv-sidebar-project-status-count');
-      const iconEl = b.querySelector('.conv-sidebar-project-status-icon');
-      const spinnerEl = b.querySelector('.conv-sidebar-status-spinner');
-      return {
-        key: b.dataset.projectStatus,
-        countColor: getComputedStyle(countEl).color,
-        iconColor: spinnerEl ? getComputedStyle(spinnerEl).borderTopColor : getComputedStyle(iconEl).color,
-      };
-    });
-    const p2UnreadColor = getComputedStyle(
-      document.querySelector('.conv-sidebar-project--row[data-project-id="p2"] [data-project-status="unread"] .conv-sidebar-project-status-count')
-    ).color;
-    return { badges, p2UnreadColor };
+    const p2Row = document.querySelector('.conv-sidebar-project--row[data-project-id="p2"]');
+    const p1DotBg = getComputedStyle(p1Row.querySelector('.conv-sidebar-project-status-dot.is-unread')).backgroundColor;
+    const p2IconColor = getComputedStyle(p2Row.querySelector('.conv-sidebar-project-status-primary.is-unread .conv-sidebar-project-status-icon')).color;
+    const p2CountColor = getComputedStyle(p2Row.querySelector('.conv-sidebar-project-status-primary.is-unread .conv-sidebar-project-status-count')).color;
+    return { p1DotBg, p2IconColor, p2CountColor };
   })()\`);
 
-  for (const b of darkColors.badges) {
-    assert.equal(b.countColor, b.iconColor, 'dark theme same color for ' + b.key);
-  }
-  // #4ade80 -> rgb(74, 222, 128)
-  assert.equal(darkColors.p2UnreadColor, 'rgb(74, 222, 128)', 'dark theme unread green matches top tab');
+  // #4ade80 -> rgb(74, 222, 128), muted count -> #919191 -> rgb(145, 145, 145)
+  assert.equal(darkColors.p2IconColor, 'rgb(74, 222, 128)', 'dark theme unread icon matches top tab semantic');
+  assert.equal(darkColors.p1DotBg, 'rgb(74, 222, 128)', 'dark theme unread dot uses semantic green');
+  assert.equal(darkColors.p2CountColor, 'rgb(145, 145, 145)', 'dark theme inline count stays calm muted neutral ink');
 
   if (screenshotDir) {
     // Expand p2 in dark mode so screenshot shows both collapsed p1 badges AND expanded rows

@@ -572,7 +572,9 @@ app.whenReady().then(async () => {
       const radios = [...group.querySelectorAll('[role="radio"]')];
       const recentSection = document.querySelector('.conv-sidebar-section-header').closest('.conv-sidebar-section');
       const page1Titles = [...recentSection.querySelectorAll('.conv-sidebar-item-title')].map((el) => el.textContent);
-      const projectCounts = [...document.querySelectorAll('.conv-sidebar-project--row .conv-sidebar-project-count')].map((el) => el.textContent);
+      const projectCounts = [...document.querySelectorAll('.conv-sidebar-project--row')].map((el) => el.dataset.projectCount);
+      const projectTitles = [...document.querySelectorAll('.conv-sidebar-project--row')].map((el) => el.getAttribute('title'));
+      const visualProjectCountEls = document.querySelectorAll('.conv-sidebar-project--row .conv-sidebar-project-count').length;
       const body = document.querySelector('.conv-sidebar-body');
       body.scrollTop = body.scrollHeight;
       body.dispatchEvent(new Event('scroll', { bubbles: true }));
@@ -588,6 +590,8 @@ app.whenReady().then(async () => {
         afterScrollCount: afterScrollTitles.length,
         afterScrollLast: afterScrollTitles[afterScrollTitles.length - 1],
         projectCounts,
+        projectTitles,
+        visualProjectCountEls,
         localStorageKey: window.localStorage.getItem('uiState.convSidebarRecentFilter'),
         prefWritesOnRead: window.__SIDEBAR_TEST__.prefWrites.length,
       };
@@ -601,6 +605,11 @@ app.whenReady().then(async () => {
     assert.equal(afterDefaultHydrate.afterScrollCount, 35);
     assert.equal(afterDefaultHydrate.afterScrollLast, 'Free Conv 34');
     assert.deepEqual(afterDefaultHydrate.projectCounts, ['20', '10']);
+    assert.equal(afterDefaultHydrate.visualProjectCountEls, 0);
+    assert.deepEqual(afterDefaultHydrate.projectTitles, [
+      'Alpha Project With A Very Long Name That Should Truncate Cleanly · 共 20 个对话',
+      'Beta Project · 共 10 个对话',
+    ]);
     assert.equal(afterDefaultHydrate.localStorageKey, null);
     assert.equal(afterDefaultHydrate.prefWritesOnRead, 0);
 
@@ -763,7 +772,6 @@ app.whenReady().then(async () => {
       createBtn.focus();
       await new Promise((r) => setTimeout(r, 150));
       const focusedActionsOpacity = getComputedStyle(row.querySelector('.conv-sidebar-project-actions')).opacity;
-      const focusedCountOpacity = getComputedStyle(row.querySelector('.conv-sidebar-project-count')).opacity;
 
       createBtn.click();
       await new Promise((r) => setTimeout(r, 80));
@@ -785,7 +793,6 @@ app.whenReady().then(async () => {
         afterExpand,
         selectedAfterRowClick,
         focusedActionsOpacity,
-        focusedCountOpacity,
         expandedAfterCreate,
         expandedAfterOpenPage,
         afterCollapse: mainBtn.getAttribute('aria-expanded'),
@@ -805,7 +812,6 @@ app.whenReady().then(async () => {
     assert.equal(projActions.afterExpand, 'true');
     assert.deepEqual(projActions.selectedAfterRowClick, []);
     assert.equal(projActions.focusedActionsOpacity, '1');
-    assert.equal(projActions.focusedCountOpacity, '0');
     assert.equal(projActions.expandedAfterCreate, 'true');
     assert.equal(projActions.expandedAfterOpenPage, 'true');
     assert.equal(projActions.afterCollapse, 'false');
@@ -863,6 +869,23 @@ app.whenReady().then(async () => {
       document.documentElement.removeAttribute('data-theme');
       await new Promise((r) => setTimeout(r, 180));
 
+      // On Project 1 row: ArrowRight expands, ArrowLeft collapses, Space toggles (tree keyboard accessibility)
+      const bodyEl = document.querySelector('.conv-sidebar-body');
+      const p1Main = p1Row.querySelector('.conv-sidebar-project-main');
+      const expandedBeforeArrowRight = p1Main.getAttribute('aria-expanded');
+      bodyEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      const expandedAfterArrowRight = p1Main.getAttribute('aria-expanded');
+      bodyEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      const expandedAfterArrowLeft = p1Main.getAttribute('aria-expanded');
+      bodyEl.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      const expandedAfterSpaceOpen = p1Main.getAttribute('aria-expanded');
+      bodyEl.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      const expandedAfterSpaceClose = p1Main.getAttribute('aria-expanded');
+
       // On Project 1 row: Mod+Equal -> creates conversation in p1
       const beforeCreates = window.__SIDEBAR_TEST__.startedPayloads.length;
       document.querySelector('.conv-sidebar-body').dispatchEvent(
@@ -904,6 +927,11 @@ app.whenReady().then(async () => {
         modalOpenedOnProj,
         foldBlockedOnProj,
         createsWhileModal,
+        expandedBeforeArrowRight,
+        expandedAfterArrowRight,
+        expandedAfterArrowLeft,
+        expandedAfterSpaceOpen,
+        expandedAfterSpaceClose,
       };
     \`);
     assert.equal(kbShortcutCheck.docsHighlighted, true);
@@ -918,6 +946,11 @@ app.whenReady().then(async () => {
     assert.equal(kbShortcutCheck.modalOpenedOnProj, true);
     assert.equal(kbShortcutCheck.foldBlockedOnProj, true);
     assert.equal(kbShortcutCheck.createsWhileModal, 0);
+    assert.equal(kbShortcutCheck.expandedBeforeArrowRight, 'false');
+    assert.equal(kbShortcutCheck.expandedAfterArrowRight, 'true');
+    assert.equal(kbShortcutCheck.expandedAfterArrowLeft, 'false');
+    assert.equal(kbShortcutCheck.expandedAfterSpaceOpen, 'true');
+    assert.equal(kbShortcutCheck.expandedAfterSpaceClose, 'false');
 
     // 8. Narrow width (220px), right-edge alignment with sidebar content boundary, active color === title color,
     //    inactive dimmer, underline active indicator, clickable area, + dark & light themes
