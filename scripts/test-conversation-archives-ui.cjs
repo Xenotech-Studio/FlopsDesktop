@@ -762,6 +762,29 @@ async function runChecks(win, serverOrigin) {
     assert(r2f2Resolved === true, 'cross-epoch PUT resolved after retry GET 200');
     assert(window.__harness.getState().archiveIds.includes('c-recent-active'), 'c-recent-active archived after cross-epoch 503 retry');
 
+    // 4G. R3 Finding 1: Cross-epoch PUT returns epoch-4 seq=2 -> confirm GET held while superseding refresh GET gets 503 ->
+    // confirm GET returns epoch-4 seq=2 -> MUST NOT settle with cached epoch-3 or drop c-proj-active, retries and converges!
+    await ctrl('config', {
+      nextPutEpochOverride: { epoch: 'epoch-4', seq: 2 },
+      holdNextArchiveGet: true,
+    });
+    const getsBeforeR3F1 = (await ctrl('stats')).getArchiveCalls;
+    let r3f1Resolved = false;
+    const r3f1Put = window.__harness.setArchived('c-proj-active', true).then(() => { r3f1Resolved = true; });
+    await waitUntil(async () => (await ctrl('stats')).getArchiveCalls > getsBeforeR3F1, 'R3F1 confirm GET started');
+    // Launch a superseding refresh that will fail with 503 while confirm GET is held!
+    await ctrl('config', { failNextArchiveGets503: 1 });
+    const supersedingRefresh = window.__harness.refreshArchives().catch(() => null);
+    await wait(60);
+    // Release held confirm GET (which returns epoch-4 seq=2) AFTER superseding refresh failed with 503 -> must retry & succeed!
+    await ctrl('release-archive-get', {});
+    await supersedingRefresh;
+    await r3f1Put;
+    assert(r3f1Resolved === true, 'R3 Finding 1: resolved after retry confirmation succeeded');
+    assert(window.__harness.getState().archiveIds.includes('c-proj-active'), 'R3 Finding 1: c-proj-active never dropped');
+    // Restore c-proj-active so Project Alpha keeps 1 active + 1 archived for downstream checks
+    await window.__harness.setArchived('c-proj-active', false);
+
     // 5. Delete conversation reconciles archiveIds via GET refresh without SSE AND invalidates pre-delete in-flight GET /conversations!
     await ctrl('config', { suppressDeleteSse: true, holdNextConvsGet: true });
     const preDeleteListPromise = window.__harness.reloadHistory();

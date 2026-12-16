@@ -433,3 +433,99 @@ test("R2 Finding 2B/2C: cross-epoch PUT with 503 confirm GET stays pending, pres
   assert.equal(c2.last().unconfirmedIds.size, 0);
   assert.deepEqual(c2.last().archiveIds, ["mine2"]);
 });
+
+test("R3 Finding 1A: e1/5 -> PUT e2/2 -> confirm GET superseded by refresh -> confirm GET e2/2, refresh 503 -> MUST NOT complete with cached e1/5 or drop target", async () => {
+  const confirmGet2 = deferred();
+  const supersedingGet3 = deferred();
+  let reads = 0;
+  const c1 = makeClient(
+    (change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(frame([], 5, "e1"));
+        if (reads === 2) return confirmGet2.promise;
+        if (reads === 3) return supersedingGet3.promise;
+        return Promise.reject(createArchiveHttpError(503, "Service Unavailable"));
+      }
+      return Promise.resolve(frame(["target"], 2, "e2"));
+    },
+    { confirmRetryDelaysMs: [5] },
+  );
+
+  await c1.sync.start();
+  let settled = null;
+  const putP = c1.sync.setArchived("target", true).then(
+    () => { settled = "resolved"; },
+    (err) => { settled = err; },
+  );
+  await flush();
+  const extRefresh = c1.sync.refresh({ silentOnError: true }).catch((e) => e);
+  await flush();
+  confirmGet2.resolve(frame(["target"], 2, "e2"));
+  await flush();
+  supersedingGet3.reject(createArchiveHttpError(503, "Service Unavailable"));
+  await extRefresh;
+  await putP;
+
+  assert.notEqual(settled, "resolved");
+  assert.equal(settled?.confirmationPending, true);
+  assert.equal(settled?.status, 503);
+  assert.ok(c1.last().archiveIds.includes("target"));
+  assert.ok(c1.last().unconfirmedIds.has("target"));
+  assert.ok(reads >= 4);
+
+  // Retry succeeds with e2/2 containing target -> resolves cleanly
+  const g2 = deferred();
+  const g3 = deferred();
+  let r2 = 0;
+  const c2 = makeClient(
+    (change) => {
+      if (!change) {
+        r2 += 1;
+        if (r2 === 1) return Promise.resolve(frame([], 5, "e1"));
+        if (r2 === 2) return g2.promise;
+        if (r2 === 3) return g3.promise;
+        return Promise.resolve(frame(["target"], 2, "e2"));
+      }
+      return Promise.resolve(frame(["target"], 2, "e2"));
+    },
+    { confirmRetryDelaysMs: [5] },
+  );
+  await c2.sync.start();
+  const putP2 = c2.sync.setArchived("target", true);
+  await flush();
+  const ext2 = c2.sync.refresh({ silentOnError: true }).catch(() => null);
+  await flush();
+  g2.resolve(frame(["target"], 2, "e2"));
+  await flush();
+  g3.reject(createArchiveHttpError(503, "Service Unavailable"));
+  await ext2;
+  await putP2;
+  assert.equal(r2, 4);
+  assert.deepEqual(c2.last().archiveIds, ["target"]);
+  assert.equal(c2.last().unconfirmedIds.size, 0);
+});
+
+test("R3 Finding 1B: authoritative confirm GET without target MUST NOT report success or lose unconfirmed state", async () => {
+  let reads = 0;
+  const c = makeClient(
+    (change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(frame([], 5, "e1"));
+        return Promise.resolve(frame([], 2, "e2"));
+      }
+      return Promise.resolve(frame(["target"], 2, "e2"));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+
+  await c.sync.start();
+  await assert.rejects(
+    () => c.sync.setArchived("target", true),
+    (err) => err.confirmationPending === true && err.confirmationConflict === true,
+  );
+  assert.ok(reads >= 3);
+  assert.ok(c.last().archiveIds.includes("target"));
+  assert.ok(c.last().unconfirmedIds.has("target"));
+});
