@@ -470,6 +470,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
             hasMenu: Boolean(document.querySelector('.direct-subagent-menu')),
             hintClass: hint.className,
             hintText: hint.textContent.trim(),
+            hintHasIcon: Boolean(hint.querySelector('.composer-auto-open-hint__icon svg')),
             hintButtons: hint.querySelectorAll('button,input,select').length,
           };
         })()
@@ -479,8 +480,10 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(lvl1.hasBuilderBar, false, "Builder strip MUST NEVER render");
     assert.equal(lvl1.hasMenu, false, "Bare space MUST NOT pop up device menu");
     assert.ok(lvl1.hintClass.includes("composer-auto-open-hint"), "Top hint MUST reuse composer-auto-open-hint style");
+    assert.equal(lvl1.hintHasIcon, true, "Top hint MUST preserve Terminal icon");
     assert.equal(lvl1.hintButtons, 0, "Top hint MUST be purely read-only (zero builder controls)");
-    assert.ok(lvl1.hintText.includes("Antigravity CLI"), `Unexpected Level 1 hint text: ${lvl1.hintText}`);
+    assert.equal(lvl1.hintText, "输入 @ 选择 @设备 与会话", `Unexpected Level 1 hint text: ${lvl1.hintText}`);
+    assert.ok(!lvl1.hintText.includes("直发") && !/^\s*·/.test(lvl1.hintText), `Level 1 hint must omit 直发 prefix and leading ·: ${lvl1.hintText}`);
 
     // Normal prompt containing `@alice` and `--background` stays closed!
     await typeText(win, "ask @alice to review --background");
@@ -563,7 +566,12 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(lvl3New.pill.session_title, "Fix OAuth callback");
     assert.equal(lvl3New.pill.session_label, "@new:Fix OAuth callback");
     assert.equal(lvl3New.prompt, "");
-    assert.ok(lvl3New.hintText.includes("Fix OAuth callback") && lvl3New.hintText.includes("@MacBook"), `Unexpected Level 3 hint: ${lvl3New.hintText}`);
+    assert.ok(
+      lvl3New.hintText.startsWith("新建「Fix OAuth callback」 @MacBook") &&
+        !lvl3New.hintText.includes("直发") &&
+        !/^\s*·/.test(lvl3New.hintText),
+      `Unexpected Level 3 hint: ${lvl3New.hintText}`,
+    );
 
     // Type verbatim prompt containing `@bob` and `--background` and submit!
     await typeText(win, "  check @bob --background");
@@ -866,6 +874,13 @@ createRoot(document.getElementById('root')).render(<Harness />);
       "subagent_done top hint shows 将继续「排查回调」 @MacBook (latest live name, NOT StaleOldName)",
     );
     assert.ok(!doneHint.includes("StaleOldName"), `Top hint must prefer latest live device name, got: ${doneHint}`);
+    assert.ok(
+      doneHint.startsWith("将继续「排查回调」 @MacBook") &&
+        !doneHint.includes("直发") &&
+        !doneHint.includes("Antigravity CLI") &&
+        !/^\s*·/.test(doneHint),
+      `Auto-resume hint must omit 直发 [Agent] · prefix and start directly with 将继续: ${doneHint}`,
+    );
     await typeText(win, "  followup after done");
     await pressKey(win, "Return");
     await waitFor(() => serverRequests.length === 5, "Auto-resume from subagent_done sent");
@@ -937,7 +952,12 @@ createRoot(document.getElementById('root')).render(<Harness />);
         `),
         "F1: online device without executor.agy.agent MUST show 未安装 Antigravity CLI (NOT 将继续)",
       );
-      assert.ok(f1Hint.includes("@CodexOnlyMac"), f1Hint);
+      assert.ok(
+        f1Hint.startsWith("上一轮「修 OAuth」 @CodexOnlyMac（未安装 Antigravity CLI，输入 @ 切换）") &&
+          !f1Hint.includes("直发") &&
+          !/^\s*·/.test(f1Hint),
+        f1Hint,
+      );
       await typeText(win, "f1 prompt");
       await pressKey(win, "Return");
       await waitFor(
