@@ -829,6 +829,78 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(serverRequests.length, 4);
     deviceOnline = true;
 
+    // ── 9b. Same-agent `subagent_done` completion notification: top hint 「将继续「排查回调」 @MacBook」 (latest live device name!) + auto-resume + strict refusals ──
+    await win.webContents.executeJavaScript(`
+      window.__HARNESS__.setMessages([
+        { role: 'user', content: 'start agy' },
+        { role: 'assistant', content: 'started agy' },
+        {
+          role: 'task_event',
+          arrival: 'trigger',
+          content: '【子 agent 完成 · Antigravity CLI】',
+          task_event: {
+            kind: 'subagent_done',
+            subagent_kind: 'agy',
+            session_id: 'agy-done-88',
+            device_id: 'dev_own_aaa111',
+            device_name: 'StaleOldName',
+            title: '排查回调',
+            status: 'done',
+            agent_ok: true,
+          },
+        },
+        { role: 'assistant', content: 'AGY 已完成排查回调。' },
+      ]);
+    `);
+    await resetAndFocus(win);
+    await typeText(win, "/agy ");
+    const doneHint = await waitFor(
+      () => win.webContents.executeJavaScript(`
+        (() => {
+          const hint = document.querySelector('[data-direct-subagent-hint="true"]');
+          const txt = hint?.textContent?.trim() || '';
+          return txt.includes('将继续「排查回调」') && txt.includes('@MacBook') ? txt : null;
+        })()
+      `),
+      "subagent_done top hint shows 将继续「排查回调」 @MacBook (latest live name, NOT StaleOldName)",
+    );
+    assert.ok(!doneHint.includes("StaleOldName"), `Top hint must prefer latest live device name, got: ${doneHint}`);
+    await typeText(win, "  followup after done");
+    await pressKey(win, "Return");
+    await waitFor(() => serverRequests.length === 5, "Auto-resume from subagent_done sent");
+    assert.equal(serverRequests[4].direct_subagent.command, "/agy");
+    assert.equal(serverRequests[4].direct_subagent.mode, "auto_resume");
+    assert.equal(serverRequests[4].direct_subagent.auto_resumed, true);
+    assert.equal(serverRequests[4].direct_subagent.prompt, "  followup after done");
+
+    // Legacy subagent_done missing device_id -> MUST NOT guess, shows fallback hint & recovers on Enter!
+    await win.webContents.executeJavaScript(`
+      window.__HARNESS__.setMessages([
+        {
+          role: 'task_event',
+          arrival: 'trigger',
+          content: 'done',
+          task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-legacy-1', status: 'done', agent_ok: true },
+        },
+        { role: 'assistant', content: 'done' },
+      ]);
+    `);
+    await resetAndFocus(win);
+    await typeText(win, "/agy ");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`
+        (document.querySelector('[data-direct-subagent-hint="true"]')?.textContent || '').includes('输入 @ 选择 @设备 与会话')
+      `),
+      "Legacy subagent_done missing device_id falls back cleanly without guessing",
+    );
+    await typeText(win, "legacy try");
+    await pressKey(win, "Return");
+    await waitFor(
+      () => win.webContents.executeJavaScript(`window.__HARNESS__.getPrompt() === '@ legacy try' && window.__HARNESS__.getDirectState().stage === 'device'`),
+      "Legacy subagent_done missing device_id blocked and recovered without hitting server",
+    );
+    assert.equal(serverRequests.length, 5);
+
     // ── 10. Skill completion (`/wr` + Tab) & IME composing guard ──
     await resetAndFocus(win);
     await typeText(win, "/wr");
