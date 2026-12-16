@@ -4010,7 +4010,7 @@ button.context-ring-extreme-btn--disabled {
   border-color: rgba(232, 232, 232, 0.22);
   border-top-color: rgba(248, 248, 248, 0.85);
 }
-/* 等待用户回应：白色圆圈问号（浅色非激活 tab 用深中性圆形衬底保证白色可见；深色激活 tab 透明衬底纯白图标） */
+/* 等待用户回应：白色说话气泡内三个点（浅色非激活 tab 用深中性圆形衬底保证白色可见；深色激活 tab 透明衬底纯白图标） */
 .conversation-tab-awaiting-user {
   display: inline-flex;
   align-items: center;

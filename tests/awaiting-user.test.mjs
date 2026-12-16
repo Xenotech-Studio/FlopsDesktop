@@ -146,6 +146,16 @@ test('Desktop index.js / ChatTab / HoverCard / ProjectChatDock wiring: accountKe
   const dockSrc = readFileSync(join(root, 'src/components/ProjectChatDock.jsx'), 'utf8');
   assert.match(dockSrc, /project-chat-dock__tab-awaiting-user/);
   assert.match(dockSrc, /panelAwaitingUserById/);
+  assert.match(dockSrc, /M7\.9 20A9 9 0 1 0 4 16\.1L2 22Z/);
+  assert.doesNotMatch(dockSrc, /M9\.4 9\.2a2\.7/);
+
+  const chatTabSrc = readFileSync(join(root, 'src/components/ChatTab.jsx'), 'utf8');
+  assert.match(chatTabSrc, /M7\.9 20A9 9 0 1 0 4 16\.1L2 22Z/);
+  assert.doesNotMatch(chatTabSrc, /M9\.4 9\.2a2\.7/);
+
+  const sidebarSrc = readFileSync(join(root, 'src/components/ConversationSidebar.jsx'), 'utf8');
+  assert.match(sidebarSrc, /M7\.9 20A9 9 0 1 0 4 16\.1L2 22Z/);
+  assert.doesNotMatch(sidebarSrc, /M9\.4 9\.2a2\.7/);
 });
 
 test('Real Electron: ConversationTabHoverCard and ProjectChatDock render awaiting-user status over streaming in tab and picker', async () => {
@@ -300,8 +310,11 @@ app.whenReady().then(async () => {
       if (waitPickBtn) waitPickBtn.click();
       await wait(120);
 
-      // Verify dock tab shows awaiting-user icon and NOT streaming spinner
-      const tabAwaiting = Boolean(document.querySelector('[role="tab"] .project-chat-dock__tab-awaiting-user'));
+      // Verify dock tab shows awaiting-user speech-bubble-ellipsis icon and NOT streaming spinner
+      const tabAwaitingEl = document.querySelector('[role="tab"] .project-chat-dock__tab-awaiting-user');
+      const tabAwaiting = Boolean(tabAwaitingEl);
+      const tabAwaitingBubblePath = tabAwaitingEl?.querySelector('path')?.getAttribute('d') || '';
+      const tabAwaitingDotCount = tabAwaitingEl ? tabAwaitingEl.querySelectorAll('circle[cy="12"]').length : 0;
       const tabSpinnerWhileAwaiting = Boolean(document.querySelector('[role="tab"] .project-chat-dock__tab-spinner'));
 
       // Clear awaiting -> HoverCard hides 等待你回应, dock tab switches from awaiting icon to streaming spinner
@@ -316,6 +329,8 @@ app.whenReady().then(async () => {
         hoverInitialText,
         pickerAwaitingCount,
         tabAwaiting,
+        tabAwaitingBubblePath,
+        tabAwaitingDotCount,
         tabSpinnerWhileAwaiting,
         hoverAfterClear,
         tabAwaitingAfterClear,
@@ -347,6 +362,8 @@ app.whenReady().then(async () => {
     assert.equal(res.hoverInitialText, '等待你回应');
     assert.ok(res.pickerAwaitingCount >= 1, 'ProjectChatDock picker must render awaiting-user icon on waiting conversation');
     assert.equal(res.tabAwaiting, true, 'ProjectChatDock tab must render awaiting-user icon');
+    assert.equal(res.tabAwaitingBubblePath, 'M7.9 20A9 9 0 1 0 4 16.1L2 22Z', 'ProjectChatDock tab must render speech bubble path');
+    assert.equal(res.tabAwaitingDotCount, 3, 'ProjectChatDock tab must render 3 dots inside speech bubble');
     assert.equal(res.tabSpinnerWhileAwaiting, false, 'ProjectChatDock tab must hide streaming spinner while awaiting');
     assert.equal(res.hoverAfterClear, false, 'ConversationTabHoverCard must hide 等待你回应 after clear');
     assert.equal(res.tabAwaitingAfterClear, false, 'ProjectChatDock tab must hide awaiting icon after clear');
