@@ -256,6 +256,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
 
   let deviceOnline = true;
   let emptyDevices = false;
+  let customDevicesOverride = null;
   const serverRequests = [];
 
   const server = http.createServer((req, res) => {
@@ -281,7 +282,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
     if (url.pathname === "/api/local_executor/devices") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
-        devices: emptyDevices ? [] : [
+        devices: customDevicesOverride !== null ? customDevicesOverride : (emptyDevices ? [] : [
           {
             device_id: "dev_own_aaa111",
             device_name: "MacBook",
@@ -306,7 +307,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
             capabilities: ["executor.codex.agent", "executor.claude.agent", "executor.cursor.agent", "executor.agy.agent", "executor.subagent.title.v1"],
             workspace_root: "/Users/me/Work",
           },
-        ],
+        ]),
       }));
       return;
     }
@@ -900,6 +901,129 @@ createRoot(document.getElementById('root')).render(<Harness />);
       "Legacy subagent_done missing device_id blocked and recovered without hitting server",
     );
     assert.equal(serverRequests.length, 5);
+
+    // ── 9c. c093ed75 F1 / F2 / F6: hint-vs-send parity (missing capability, online:undefined) & mid-turn injection ambiguity ──
+    try {
+      // F1: online device missing `executor.agy.agent` (only has `executor.codex.agent`)
+      customDevicesOverride = [
+        {
+          device_id: "dev_codex_only",
+          device_name: "CodexOnlyMac",
+          online: true,
+          shared: false,
+          workspace_root: "/Users/me/CodexOnly",
+          capabilities: ["executor.codex.agent", "executor.subagent.title.v1"],
+        },
+      ];
+      await win.webContents.executeJavaScript(`
+        window.__HARNESS__.setMessages([
+          {
+            role: 'task_event',
+            arrival: 'trigger',
+            content: 'done',
+            task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-f1-1', device_id: 'dev_codex_only', title: '修 OAuth', status: 'done', agent_ok: true },
+          },
+          { role: 'assistant', content: 'done' },
+        ]);
+      `);
+      await resetAndFocus(win);
+      await typeText(win, "/agy ");
+      const f1Hint = await waitFor(
+        () => win.webContents.executeJavaScript(`
+          (() => {
+            const txt = document.querySelector('[data-direct-subagent-hint="true"]')?.textContent?.trim() || '';
+            return txt.includes('未安装 Antigravity CLI') && !txt.includes('将继续') ? txt : null;
+          })()
+        `),
+        "F1: online device without executor.agy.agent MUST show 未安装 Antigravity CLI (NOT 将继续)",
+      );
+      assert.ok(f1Hint.includes("@CodexOnlyMac"), f1Hint);
+      await typeText(win, "f1 prompt");
+      await pressKey(win, "Return");
+      await waitFor(
+        () => win.webContents.executeJavaScript(`window.__HARNESS__.getPrompt() === '@ f1 prompt' && window.__HARNESS__.getDirectState().stage === 'device'`),
+        "F1: send blocked and recovered cleanly without hitting server",
+      );
+      assert.equal(serverRequests.length, 5);
+
+      // F2: device with non-boolean `online: undefined` -> MUST show 离线 (NOT 将继续)
+      customDevicesOverride = [
+        {
+          device_id: "dev_undef_online",
+          device_name: "UndefMac",
+          shared: false,
+          workspace_root: "/Users/me/Undef",
+          capabilities: ["executor.agy.agent", "executor.subagent.title.v1"],
+        },
+      ];
+      await win.webContents.executeJavaScript(`
+        window.__HARNESS__.setMessages([
+          {
+            role: 'task_event',
+            arrival: 'trigger',
+            content: 'done',
+            task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-f2-1', device_id: 'dev_undef_online', title: '未知在线态', status: 'done', agent_ok: true },
+          },
+          { role: 'assistant', content: 'done' },
+        ]);
+      `);
+      await resetAndFocus(win);
+      await typeText(win, "/agy ");
+      await waitFor(
+        () => win.webContents.executeJavaScript(`
+          (() => {
+            const txt = document.querySelector('[data-direct-subagent-hint="true"]')?.textContent?.trim() || '';
+            return txt.includes('离线') && !txt.includes('将继续') ? txt : null;
+          })()
+        `),
+        "F2: device with online:undefined MUST show 离线 (NOT 将继续)",
+      );
+
+      // F6: mid-turn folded injection subagent_done -> ambiguous refusal, NEVER claims 将继续!
+      customDevicesOverride = null;
+      await win.webContents.executeJavaScript(`
+        window.__HARNESS__.setMessages([
+          {
+            role: 'task_event',
+            arrival: 'trigger',
+            content: 'first done',
+            task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-first-1', device_id: 'dev_own_aaa111', title: '任务一', status: 'done', agent_ok: true },
+          },
+          {
+            role: 'assistant',
+            content: 'both done',
+            blocks: [
+              { type: 'text', text: 'first' },
+              {
+                type: 'task_event',
+                arrival: 'injection',
+                task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-second-2', device_id: 'dev_own_aaa111', title: '任务二', status: 'done', agent_ok: true },
+              },
+            ],
+          },
+        ]);
+      `);
+      await resetAndFocus(win);
+      await typeText(win, "/agy ");
+      await waitFor(
+        () => win.webContents.executeJavaScript(`
+          (() => {
+            const txt = document.querySelector('[data-direct-subagent-hint="true"]')?.textContent?.trim() || '';
+            return txt.includes('输入 @ 选择 @设备 与会话') && !txt.includes('将继续') ? txt : null;
+          })()
+        `),
+        "F6: mid-turn injection second AGY subagent_done refuses 将继续 and falls back cleanly",
+      );
+      await typeText(win, "f6 multi");
+      await pressKey(win, "Return");
+      await waitFor(
+        () => win.webContents.executeJavaScript(`window.__HARNESS__.getPrompt() === '@ f6 multi' && window.__HARNESS__.getDirectState().stage === 'device'`),
+        "F6: ambiguous send blocked and recovered without hitting server",
+      );
+      assert.equal(serverRequests.length, 5);
+    } finally {
+      customDevicesOverride = null;
+    }
 
     // ── 10. Skill completion (`/wr` + Tab) & IME composing guard ──
     await resetAndFocus(win);
