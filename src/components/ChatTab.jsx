@@ -13,7 +13,7 @@ import {
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Trash2, Volume2, Mail } from "lucide-react";
+import { Archive, ArchiveRestore, Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Trash2, Volume2, Mail } from "lucide-react";
 import { shouldShowTabUnread } from "../lib/manualUnreadHold.mjs";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { activeComposerFocusRegistry, hasBlockingComposerFocusOverlay } from "../lib/focusActiveComposer.mjs";
@@ -63,6 +63,7 @@ import { isConversationNavModifier } from "../utils/navModifiers.js";
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
 const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
 const TAB_HOVER_DELAY_MS = 300;
+const EMPTY_ARCHIVED_IDS = new Set();
 
 export default function ChatTab({
   /** 非 chat tab 时隐藏而非卸载（保住已加载对话 panel 的 state，避免切回时全部重新加载） */
@@ -73,6 +74,10 @@ export default function ChatTab({
   setHistoryDropdownOpen,
   historyDropdownRef,
   historyList,
+  archivedIds = EMPTY_ARCHIVED_IDS,
+  archiveSupported = false,
+  onSetConversationArchived = null,
+  onRefreshArchives = null,
   conversationList,
   cowriterLayoutById,
   conversationId,
@@ -1485,6 +1490,10 @@ export default function ChatTab({
         })()}
         session={session}
         historyList={historyList}
+        archivedIds={archivedIds}
+        archiveSupported={archiveSupported}
+        onSetConversationArchived={onSetConversationArchived}
+        onRefreshArchives={onRefreshArchives}
         conversationList={conversationList}
         conversationId={conversationId}
         onOpenConversation={handleOpenConversationFromProject}
@@ -1853,6 +1862,31 @@ export default function ChatTab({
               {conversationList.find((c) => c.id === tabContextMenu.id)?.collapsed ? "展开" : "折叠"}
               <span style={{ marginLeft: 'auto', opacity: 0.6 }}>{formatBinding(getBinding(conversationList.find(c => c.id === tabContextMenu.id)?.collapsed ? 'chat.tab.expand' : 'chat.tab.collapse'))}</span>
             </button>
+            {archiveSupported && onSetConversationArchived ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const id = String(tabContextMenu.id);
+                  const nextArchived = !archivedIds.has(id);
+                  setTabContextMenu(null);
+                  void Promise.resolve(onSetConversationArchived(id, nextArchived)).catch(() => {});
+                }}
+              >
+                {archivedIds.has(String(tabContextMenu.id)) ? (
+                  <>
+                    <ArchiveRestore className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                    取消归档
+                  </>
+                ) : (
+                  <>
+                    <Archive className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                    归档
+                  </>
+                )}
+              </button>
+            ) : null}
             <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
             <button
               type="button"
@@ -1895,6 +1929,17 @@ export default function ChatTab({
           {activeConversation ? (
             <ConversationHeaderMenu
               conversation={activeConversation}
+              isArchived={Boolean(archivedIds.has(String(activeConversation.id)))}
+              onToggleArchive={
+                archiveSupported && onSetConversationArchived
+                  ? () => {
+                      const id = String(activeConversation.id);
+                      void Promise.resolve(
+                        onSetConversationArchived(id, !archivedIds.has(id)),
+                      ).catch(() => {});
+                    }
+                  : undefined
+              }
               showAgentLoopDebug={!!agentLoopDebug[activeConversation.id]}
               onToggleAgentLoopDebug={() => toggleAgentLoopDebug(activeConversation.id)}
               hasKUser={hasKUser}
@@ -2122,6 +2167,7 @@ export default function ChatTab({
                 session={session}
                 activeTab={projectSubTab}
                 onOpenConversation={handleOpenConversationFromProject}
+                archivedIds={archivedIds}
                 nodeContextMenuExtras={projectGraphNodeMenuExtras}
                 focusTaskRequest={projectGraphFocusRequest}
                 onFocusResult={handleProjectGraphFocusResult}

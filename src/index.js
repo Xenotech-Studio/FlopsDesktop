@@ -52,6 +52,10 @@ import { installClientCompat, setDesktopApiContext, readOriginDeviceId } from ".
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import { buildAuthHeaders, setFlowtaskTimeZone } from "./flowtaskCoreInit.js";
 import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js";
+import {
+  createArchiveHttpError,
+  createConversationArchiveSync,
+} from "./utils/conversationArchives.js";
 
 const EMPTY_AWAITING_USER = Object.freeze({});
 
@@ -388,6 +392,13 @@ function App() {
 
   /** 历史对话下拉的完整列表（打开下拉时从服务端拉取） */
   const [historyList, setHistoryList] = useState([]);
+  /** 账号级对话归档状态（服务端 /api/user/conversation-archives + inbox SSE conversation_archives） */
+  const [archiveIds, setArchiveIds] = useState([]);
+  const [archiveSupported, setArchiveSupported] = useState(false);
+  const archivedIds = useMemo(() => new Set(archiveIds), [archiveIds]);
+  const archiveSyncRef = useRef(null);
+  const inboxSeenArchiveOnConnRef = useRef(false);
+  const fetchedMissingArchiveIdsRef = useRef(new Set());
   /** 上次持久化的「已打开」对话（打开历史时从主进程读取，用于显示灰色 is-open） */
   const [persistedOpenConversations, setPersistedOpenConversations] = useState([]);
   const [historyDropdownOpen, setHistoryDropdownOpen] = useState(false);
@@ -1397,6 +1408,103 @@ function App() {
     return () => { cancelled = true; sync.dispose(); if (pinSyncRef.current === sync) pinSyncRef.current = null; };
   }, [session?.user_id, session?.access_token, session?.server_base_url, coreApi, chatRestoreAttempt]);
 
+  /** Account-scoped conversation archives: server owns membership, SSE converges across devices. */
+  useEffect(() => {
+    setArchiveIds([]);
+    setArchiveSupported(false);
+    inboxSeenArchiveOnConnRef.current = false;
+    fetchedMissingArchiveIdsRef.current = new Set();
+    if (!session || !session.server_base_url || !session.access_token) {
+      archiveSyncRef.current = null;
+      return undefined;
+    }
+    let cancelled = false;
+    const base = String(session.server_base_url).replace(/\/$/, "");
+    const token = session.access_token;
+    const sync = createConversationArchiveSync({
+      request: async (change) => {
+        const suffix = change ? `/${encodeURIComponent(change.id)}` : "";
+        const res = await fetch(`${base}/api/user/conversation-archives${suffix}`, {
+          method: change ? "PUT" : "GET",
+          signal: AbortSignal.timeout(12000),
+          headers: {
+            Authorization: `Bearer ${token}`,
+            ...(change ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(change ? { body: JSON.stringify({ archived: change.archived }) } : {}),
+        });
+        if (!res.ok) {
+          let detail = "";
+          try {
+            const body = await res.json();
+            if (body && typeof body.detail === "string") detail = body.detail;
+          } catch {
+            /* ignore */
+          }
+          throw createArchiveHttpError(
+            res.status,
+            detail ? `归档同步失败 (${res.status}): ${detail}` : `归档同步失败 (${res.status})`,
+          );
+        }
+        return res.json();
+      },
+      onChange: (next) => {
+        if (cancelled) return;
+        setArchiveIds(next.archiveIds);
+        setArchiveSupported(next.supported);
+      },
+      onError: (err) => {
+        if (cancelled || err?.disposed) return;
+        const message =
+          err?.name === "TimeoutError"
+            ? "归档状态同步超时，请稍后重试。"
+            : err?.message || String(err);
+        setError(message);
+      },
+    });
+    archiveSyncRef.current = sync;
+    void sync.start();
+    const onOnline = () => {
+      if (cancelled || archiveSyncRef.current !== sync) return;
+      void sync.refresh({ silentOnError: true }).catch(() => {});
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("online", onOnline);
+      sync.dispose();
+      if (archiveSyncRef.current === sync) archiveSyncRef.current = null;
+    };
+  }, [session?.user_id, session?.access_token, session?.server_base_url]);
+
+  /** 别端新建并归档的会话可能尚未在 historyList 中：按需静默拉一次对齐卡片 */
+  useEffect(() => {
+    if (!session || archiveIds.length === 0) return;
+    const known = new Set(historyList.map((c) => String(c.id)));
+    const missing = [];
+    for (const id of archiveIds) {
+      const sid = String(id);
+      if (!known.has(sid) && !fetchedMissingArchiveIdsRef.current.has(sid)) {
+        missing.push(sid);
+      }
+    }
+    if (missing.length === 0) return;
+    missing.forEach((sid) => fetchedMissingArchiveIdsRef.current.add(sid));
+    void loadHistoryList();
+  }, [session, archiveIds, historyList]);
+
+  const handleSetConversationArchived = useCallback(async (id, archived) => {
+    const sync = archiveSyncRef.current;
+    if (!sync) return null;
+    return sync.setArchived(id, archived);
+  }, []);
+
+  const handleRefreshArchives = useCallback(async () => {
+    const sync = archiveSyncRef.current;
+    if (!sync) return null;
+    return sync.refresh({ silentOnError: true }).catch(() => null);
+  }, []);
+
   /**
    * 持久化当前活跃对话 id（供下次启动恢复选中态）。仅在非空时写入——不在 conversationId 为 ""
    * 时删除：启动初帧与登录流程都会短暂置空，若此时清掉会把上次的活跃 id 抹掉、导致恢复读不到。
@@ -1430,6 +1538,7 @@ function App() {
       if (!ev || typeof ev !== "object") return;
       dispatchInboxHistoryEvent(ev, account);
       if (ev.type === "inbox_snapshot") {
+        inboxSeenArchiveOnConnRef.current = false;
         if (ev.running && typeof ev.running === "object") {
           void runStateRef.current.inbox(ev);
         }
@@ -1541,6 +1650,10 @@ function App() {
       } else if (ev.type === "conversation_pins") {
         pinSyncRef.current?.receive(ev);
         void loadHistoryList();
+      } else if (ev.type === "conversation_archives") {
+        const firstOnConnection = !inboxSeenArchiveOnConnRef.current;
+        inboxSeenArchiveOnConnRef.current = true;
+        archiveSyncRef.current?.receive(ev, { authoritative: firstOnConnection });
       } else if (ev.type === "conversation_summary" && ev.conversation_id != null) {
         // 服务端推送保留 K_conv 密文；在 renderer 与列表读取走同一解密路径。只改
         // 现有内存元数据，不为一条小 patch 重拉全量历史列表，也不触发 Pin 用户操作同步。
@@ -3309,6 +3422,10 @@ function App() {
               setHistoryDropdownOpen={setHistoryDropdownOpen}
               historyDropdownRef={historyDropdownRef}
               historyList={historyList}
+              archivedIds={archivedIds}
+              archiveSupported={archiveSupported}
+              onSetConversationArchived={handleSetConversationArchived}
+              onRefreshArchives={handleRefreshArchives}
               conversationList={conversationList}
               cowriterLayoutById={cowriterLayoutById}
               conversationId={conversationId}

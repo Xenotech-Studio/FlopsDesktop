@@ -172,6 +172,7 @@ html[data-theme="dark"] {
     appearance: none;
 }
 
+.conv-sidebar-head-btn,
 .conv-sidebar-close {
     flex-shrink: 0;
     display: inline-flex;
@@ -184,11 +185,58 @@ html[data-theme="dark"] {
     background: transparent;
     color: var(--color-text-muted);
     cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
+.conv-sidebar-head-btn:hover,
 .conv-sidebar-close:hover {
     background: var(--color-bg-muted);
     color: var(--color-text);
+}
+.conv-sidebar-head-btn.is-active {
+    background: var(--color-bg-muted);
+    border-color: var(--color-border);
+    color: var(--color-text-strong);
+}
+
+.conv-sidebar-archived-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px 6px 20px;
+    border-bottom: 1px solid var(--color-border);
+    font-size: 12px;
+    color: var(--color-text-muted);
+    flex: 0 0 auto;
+}
+.conv-sidebar-archived-bar-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 500;
+    color: var(--color-text);
+}
+.conv-sidebar-archived-bar-count {
+    color: var(--color-text-muted);
+    font-weight: 400;
+}
+.conv-sidebar-archived-bar-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 7px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--color-text-muted);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+.conv-sidebar-archived-bar-back:hover {
+    background: var(--color-bg-muted);
+    color: var(--color-text-strong);
 }
 
 .conv-sidebar-body {
@@ -912,6 +960,61 @@ html[data-theme="dark"] .conv-sidebar-item-action:focus-visible {
     -webkit-user-drag: element;
 }
 /* 拖拽会话悬停在「近期对话」整区：高亮 = 落下即移出项目/文件夹归属 */
+.conv-sidebar-item.is-archived .conv-sidebar-item-title,
+.conv-sidebar-item.is-archived .conv-sidebar-item-icon {
+    opacity: 0.72;
+}
+.conv-sidebar-archived-toggle {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--color-text-muted);
+    font-size: 12px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+.conv-sidebar-archived-toggle--project {
+    padding-left: 33px;
+    height: 26px;
+    font-size: 11.5px;
+}
+.conv-sidebar-archived-toggle--global {
+    margin-top: 6px;
+}
+.conv-sidebar-archived-toggle:hover {
+    background: var(--color-bg-muted);
+    color: var(--color-text);
+}
+.conv-sidebar-archived-toggle[data-kb-highlight] {
+    background: var(--conv-sidebar-kb-bg);
+    box-shadow: inset 0 0 0 1px var(--conv-sidebar-kb-ring);
+}
+.conv-sidebar-archived-toggle-caret {
+    flex-shrink: 0;
+    transition: transform 0.16s ease;
+}
+.conv-sidebar-archived-toggle.is-expanded .conv-sidebar-archived-toggle-caret {
+    transform: rotate(90deg);
+}
+.conv-sidebar-archived-toggle-count {
+    font-weight: 400;
+    opacity: 0.85;
+}
+.conv-sidebar-global-archived {
+    margin-top: 4px;
+}
+.conv-sidebar-section--archived-hits {
+    margin-top: 14px;
+}
+
 .conv-sidebar-section.is-drop-target {
     background: var(--color-bg-muted);
     box-shadow: inset 0 0 0 1.5px var(--color-border-strong);

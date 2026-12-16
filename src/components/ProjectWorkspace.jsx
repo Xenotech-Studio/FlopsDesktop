@@ -78,13 +78,16 @@ function ProjectInfoPanel({ project }) {
 /* ───────────────────────── Chat（对话列表） ───────────────────────── */
 
 /** 渲染单个对话条目（在分组列表与未分组列表之间复用） */
-function renderConversationListItem(c, onOpen) {
+const EMPTY_ARCHIVED_IDS = new Set();
+
+function renderConversationListItem(c, onOpen, archivedIds = EMPTY_ARCHIVED_IDS) {
     const id = String(c.id);
+    const archived = Boolean(archivedIds && archivedIds.has(id));
     return (
         <li key={id}>
             <button
                 type="button"
-                className="projects-tab-conv-item"
+                className={`projects-tab-conv-item${archived ? ' projects-tab-conv-item--archived' : ''}`}
                 onClick={() =>
                     onOpen?.(id, {
                         title: c.title || '新对话',
@@ -95,6 +98,7 @@ function renderConversationListItem(c, onOpen) {
             >
                 <MessageSquare size={16} strokeWidth={2} aria-hidden className="projects-tab-conv-icon" />
                 <span className="projects-tab-conv-title">{c.title || '新对话'}</span>
+                {archived ? <span className="projects-tab-conv-arch">已归档</span> : null}
                 <span className="projects-tab-conv-time">
                     {formatUserDateTime(c.updated_at, {
                         month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
@@ -111,7 +115,7 @@ function renderConversationListItem(c, onOpen) {
  *
  * 对话点击经 onOpenConversation 跳回主 Chat 视图打开。
  */
-function ProjectChatPanel({ project, projectId, session, onOpenConversation }) {
+function ProjectChatPanel({ project, projectId, session, onOpenConversation, archivedIds = EMPTY_ARCHIVED_IDS }) {
     const [conversations, setConversations] = useState([]);
     const [folders, setFolders] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -349,7 +353,7 @@ function ProjectChatPanel({ project, projectId, session, onOpenConversation }) {
                             ) : (
                                 <ul className="projects-tab-conv-list">
                                     {activeFolderConversations.map((c) =>
-                                        renderConversationListItem(c, onOpenConversation),
+                                        renderConversationListItem(c, onOpenConversation, archivedIds),
                                     )}
                                 </ul>
                             )
@@ -360,7 +364,7 @@ function ProjectChatPanel({ project, projectId, session, onOpenConversation }) {
                 ) : (
                     <ul className="projects-tab-conv-list">
                         {filteredConversations.map((c) =>
-                            renderConversationListItem(c, onOpenConversation),
+                            renderConversationListItem(c, onOpenConversation, archivedIds),
                         )}
                     </ul>
                 )}
@@ -394,6 +398,7 @@ export default function ProjectWorkspaceBody({
     session,
     activeTab = 'chat',
     onOpenConversation,
+    archivedIds = EMPTY_ARCHIVED_IDS,
     /** 任务节点右键菜单额外项（宿主注入业务语义，如「引用到对话」），透传给 ProjectGraphPanel。
      *  与 CoplannerPane 的 nodeContextMenuExtras 同一份通用 API，只是这里图是主视图、对话是 companion。 */
     nodeContextMenuExtras = [],
@@ -433,6 +438,7 @@ export default function ProjectWorkspaceBody({
                         projectId={String(projectId || '')}
                         session={session}
                         onOpenConversation={onOpenConversation}
+                        archivedIds={archivedIds}
                     />
                 </div>
             </div>
