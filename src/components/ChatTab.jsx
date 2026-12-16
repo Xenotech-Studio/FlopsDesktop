@@ -40,6 +40,7 @@ import { useCommandWheelTabPreview } from "./useCommandWheelTabPreview.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
 import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
+import NewConversationMenu from "./NewConversationMenu.jsx";
 import VoiceToggleButton from "./VoiceToggleButton.jsx";
 import { globalVoiceAudio } from "../utils/globalVoiceAudio.js";
 import ConversationDiagModal from "./ConversationDiagModal.jsx";
@@ -1532,28 +1533,16 @@ export default function ChatTab({
               </span>
             ) : null}
           </button>
-          <button
-            type="button"
-            className="conversation-icon-btn"
-            onClick={() => {
-              // 新对话始终加密；本机无 K_user 直接报错引导重登
-              const hasKUser = (() => {
-                try { return Boolean(window.localStorage?.getItem('flowuser_kUser')); } catch { return false; }
-              })();
-              if (!hasKUser) {
-                window.alert('本机暂未持有加密主密钥（K_user），请重新登录以解锁新建对话能力。');
-                return;
-              }
-              handleStartConversation({ encrypted: true });
+          <NewConversationMenu
+            session={session}
+            coreApi={coreApi}
+            fallbackAgentOptions={agentPickerOptions}
+            onCreatedConversation={(cid, seed) => {
+              deactivatePendingProjectCreate();
+              openOrSelectConversation?.(cid, seed);
             }}
-            title="新建对话（端到端加密）"
-            aria-label="新建对话"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-          </button>
+            onError={onPanelError}
+          />
         </div>
         <div
           className="conversation-tabs-wrap"
