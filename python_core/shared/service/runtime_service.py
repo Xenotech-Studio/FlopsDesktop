@@ -4856,11 +4856,12 @@ class RuntimeService:
         """Resolve real persisted cwd for an AGY session from live owners, ACP ledger, or .flops index."""
         if not sid:
             return ""
-        if self._agy_sessions and sid in self._agy_sessions.owners:
-            c = str(getattr(self._agy_sessions.owners[sid], "cwd", "") or "").strip()
+        manager = self._agy_sessions
+        owner = manager.owners.get(sid) if manager is not None else None
+        if owner is not None:
+            c = str(getattr(owner, "cwd", "") or "").strip()
             if c:
                 return c
-        manager = self._agy_sessions
         if manager is None:
             try:
                 manager = self._agy_controller("", recover_only=True)
@@ -7836,6 +7837,8 @@ class RuntimeService:
         state_root = Path(os.environ.get("FLOPS_AGY_ACP_STATE_DIR") or
                           str(Path.home() / ".flops" / "agy-acp-control" / namespace))
         with self._agy_sessions_lock:
+            if self._stop_event.is_set() and not recover_only:
+                raise ProtocolError("agy_controller_stopped", "Core is shutting down")
             if self._agy_sessions is None:
                 if recover_only and not (state_root / "receipts.sqlite").exists():
                     return None
@@ -11277,6 +11280,14 @@ class RuntimeService:
         self._git_queries.close()
         self._wsl_keepalive_stop.set()  # 停 WSL 保活线程
         # 关停时一并杀掉自己起的后台任务，避免泄露孤儿进程；atexit 也兜底但前置做更稳妥。
+        with self._agy_sessions_lock:
+            agy_sessions = self._agy_sessions
+            self._agy_sessions = None
+        if agy_sessions is not None:
+            try:
+                agy_sessions.close(close_idle_owners=True, timeout=3.0)
+            except Exception:
+                pass
         try:
             get_bg_task_registry().shutdown(grace_seconds=2.0)
         except Exception:
