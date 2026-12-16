@@ -1107,7 +1107,12 @@ export default function SettingsTab({
                   <p className="settings-section-desc">以下为各模型是否在目录中勾选（可先于启用供应商预勾选）。</p>
                   {(function renderAllowlist() {
                     const allModels = modelConfigForSettings.all_models || {};
-                    const groups = groupModelsByProvider(Object.fromEntries(Object.entries(allModels).filter(([, id]) => !String(id).split(":").pop().startsWith("xai/"))));
+                    const groups = groupModelsByProvider(
+                      Object.fromEntries(
+                        Object.entries(allModels).filter(([, id]) => !String(id).split(":").pop().startsWith("xai/")),
+                      ),
+                      modelConfigForSettings,
+                    );
                     const catalog = modelConfigForSettings.allowlist_provider_catalog || [];
                     // Catalogue orders known groups, but must not hide models from omitted groups.
                     const orderKeys = [...new Set([
@@ -1124,7 +1129,7 @@ export default function SettingsTab({
                       const contextWindow = modelContextWindow(modelConfigForSettings, modelId);
                       const checked = allowlistSelectedIds.includes(modelId);
                       const vendorAllowed = (allowlistProviderKeys || []).includes(
-                        getAllowlistProviderKeyFromModelId(modelId),
+                        getAllowlistProviderKeyFromModelId(modelId, modelConfigForSettings),
                       );
                       const priceRef = priceRefMap[marketIdOf(modelId)];
                       const isFree = priceRef === 0;
@@ -1289,7 +1294,7 @@ export default function SettingsTab({
                         const modalByok = byokProviderKeysFrom(
                           [...new Set([
                             ...(Array.isArray(cat) ? cat : []).map((e) => e && e.key).filter(Boolean),
-                            ...Object.keys(groupModelsByProvider(modelConfigForSettings.all_models || {})),
+                            ...Object.keys(groupModelsByProvider(modelConfigForSettings.all_models || {}, modelConfigForSettings)),
                           ])],
                         );
                         // 搜索匹配 key 与展示名两者（与 Web 同口径）

@@ -51,6 +51,7 @@ import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { mergePinTabMetadata, refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
 import { mergeCowriterLayoutUpdate } from "./utils/bootWorkspaceLayoutHint.js";
+import { mergeDesktopModelConfigPatch } from "./utils/models.js";
 import {
   DEFAULT_MID_GEN_SEND_MODE,
   normalizeMidGenerationSendMode,
@@ -1098,6 +1099,12 @@ function App() {
           model_capabilities:
             res?.model_capabilities && typeof res.model_capabilities === "object"
               ? res.model_capabilities
+              : {},
+          model_provider_keys:
+            res?.model_provider_keys &&
+            typeof res.model_provider_keys === "object" &&
+            !Array.isArray(res.model_provider_keys)
+              ? res.model_provider_keys
               : {},
           model_thinking_strengths:
             res?.model_thinking_strengths && typeof res.model_thinking_strengths === "object"
@@ -2713,18 +2720,7 @@ function App() {
       const prov = providerKeysFromConfigResponse(res);
       setAllowlistProviderKeys(prov);
       setModelConfigForSettings((prev) =>
-        prev
-          ? {
-              ...prev,
-              allowlist_provider_keys: prov,
-              allowlist_provider_catalog: Array.isArray(res?.allowlist_provider_catalog)
-                ? res.allowlist_provider_catalog
-                : prev.allowlist_provider_catalog,
-              allowlist_ids: res?.allowlist_ids ?? prev.allowlist_ids,
-              all_models: res?.all_models ?? prev.all_models,
-              model_price_reference: res?.model_price_reference ?? prev.model_price_reference,
-            }
-          : prev,
+        mergeDesktopModelConfigPatch(prev, res, { providerKeys: prov }),
       );
       refreshModelSwitcherFromAllowlistResponse(res);
     } catch (e) {
@@ -2820,18 +2816,7 @@ function App() {
           : null;
       if (prov) setAllowlistProviderKeys(prov);
       setModelConfigForSettings((prev) =>
-        prev
-          ? {
-              ...prev,
-              allowlist_ids: res?.allowlist_ids ?? nextIds,
-              all_models: res?.all_models ?? prev.all_models,
-              model_price_reference: res?.model_price_reference ?? prev.model_price_reference,
-              ...(prov ? { allowlist_provider_keys: prov } : {}),
-              ...(Array.isArray(res?.allowlist_provider_catalog)
-                ? { allowlist_provider_catalog: res.allowlist_provider_catalog }
-                : {}),
-            }
-          : prev,
+        mergeDesktopModelConfigPatch(prev, res, { allowlistIds: nextIds, providerKeys: prov }),
       );
       refreshModelSwitcherFromAllowlistResponse(res);
     } catch (e) {
