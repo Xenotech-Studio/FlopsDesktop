@@ -361,31 +361,85 @@ function mountRealPanel({
   const allSeenErrorMessages = [];
   let latestSendQueue = [];
   let composerText = '';
+  let composerPill = null;
   let composerCaret = 0;
+
+  const emitComposer = () => {
+    latestComposerProps?.onComposerChange?.({
+      text: composerPill ? composerText : composerText,
+      document: [{ type: 'paragraph', children: [{ text: composerText }] }],
+      directSubagentPill: composerPill,
+      directSubagentPrompt: composerPill ? composerText : '',
+      firstParagraphCaretOffset: composerCaret,
+      refKeys: [],
+      isEmpty: !composerPill && !composerText,
+    });
+  };
 
   const composerHandle = {
     getText: () => composerText,
-    isEmpty: () => !composerText,
+    getDirectSubagentPill: () => composerPill,
+    getDirectSubagentPrompt: () => (composerPill ? composerText : ''),
+    isEmpty: () => !composerPill && !composerText,
     isCaretAtEnd: () => composerCaret === composerText.length,
     setPlainText(next, caret = null) {
+      composerPill = null;
       composerText = String(next ?? '');
       composerCaret = typeof caret === 'number' ? caret : composerText.length;
-      latestComposerProps?.onComposerChange?.({
-        text: composerText,
-        document: [{ type: 'paragraph', children: [{ text: composerText }] }],
-        directSubagentPill: null,
-        directSubagentPrompt: '',
-        firstParagraphCaretOffset: composerCaret,
-        refKeys: [],
-        isEmpty: !composerText,
-      });
+      emitComposer();
+    },
+    setPromptAfterPill(next, caret = null) {
+      composerText = String(next ?? '');
+      composerCaret = typeof caret === 'number' ? caret : composerText.length;
+      emitComposer();
     },
     setTextWithFirstParagraphCaret(next, caretOffset) {
       composerHandle.setPlainText(next, caretOffset);
     },
     replaceFirstParagraphRange(start, end, replacement) {
       const next = composerText.slice(0, start) + replacement + composerText.slice(end);
-      composerHandle.setPlainText(next, start + replacement.length);
+      composerText = next;
+      composerCaret = start + replacement.length;
+      emitComposer();
+    },
+    collapsePrefixToDirectSubagentPill(prefixEndOffset, pillData, opts = {}) {
+      const hadPill = Boolean(composerPill);
+      composerPill = pillData ? { ...pillData } : null;
+      if (opts?.replacePillOnly) {
+        // Keep existing text & caret
+      } else if (typeof opts?.prependToExistingPrompt === 'string') {
+        const prefix = opts.prependToExistingPrompt;
+        if (hadPill && composerText) {
+          composerText = prefix + composerText;
+        } else if (typeof opts.fallbackPromptText === 'string') {
+          composerText = opts.fallbackPromptText;
+        } else {
+          composerText = prefix + composerText;
+        }
+        composerCaret = typeof opts.caretOffsetAfterPill === 'number' ? opts.caretOffsetAfterPill : prefix.length;
+      } else if (opts?.replaceAfterRange && typeof opts.replaceAfterRange.end === 'number') {
+        const rs = typeof opts.replaceAfterRange.start === 'number' ? opts.replaceAfterRange.start : 0;
+        const rep = String(opts.replaceAfterRange.text ?? '');
+        composerText = composerText.slice(0, rs) + rep + composerText.slice(opts.replaceAfterRange.end);
+        composerCaret = typeof opts.caretOffsetAfterPill === 'number' ? opts.caretOffsetAfterPill : rs + rep.length;
+      } else if (hadPill && typeof opts?.replaceText === 'string') {
+        composerText = opts.replaceText;
+        composerCaret = typeof opts.caretOffsetAfterPill === 'number' ? opts.caretOffsetAfterPill : composerText.length;
+      } else if (!hadPill && typeof prefixEndOffset === 'number' && prefixEndOffset > 0) {
+        const prefix = typeof opts?.replaceText === 'string' ? opts.replaceText : '';
+        composerText = prefix + composerText.slice(prefixEndOffset);
+        composerCaret = typeof opts?.caretOffsetAfterPill === 'number' ? opts.caretOffsetAfterPill : prefix.length;
+      } else if (typeof opts?.replaceText === 'string') {
+        composerText = opts.replaceText;
+        composerCaret = typeof opts.caretOffsetAfterPill === 'number' ? opts.caretOffsetAfterPill : composerText.length;
+      }
+      queueMicrotask(() => emitComposer());
+    },
+    unwrapDirectSubagentPillToText(replacementText = '') {
+      composerPill = null;
+      composerText = String(replacementText) + composerText;
+      composerCaret = String(replacementText).length;
+      queueMicrotask(() => emitComposer());
     },
     clear() {
       composerHandle.setPlainText('', 0);
@@ -795,8 +849,9 @@ test('Real mounted ChatConversationPanel: unaccepted HTTP 400 admission reject D
   await flushAsync();
 
   assert.equal(panel.streamCalls.length, 1);
-  assert.equal(panel.composerHandle.getText(), '/codex @ fix broken build');
-  assert.equal(panel.getCaret(), 8);
+  assert.equal(panel.composerHandle.getDirectSubagentPill()?.command, '/codex');
+  assert.equal(panel.composerHandle.getDirectSubagentPrompt(), '@ fix broken build');
+  assert.equal(panel.getCaret(), 1);
   assert.equal(panel.getMessages().some(m => m.role === 'error'), false);
   panel.unmount();
 });
@@ -866,8 +921,9 @@ test('Real mounted ChatConversationPanel: enqueueSendQueue HTTP 400 rejection re
   assert.equal(panel.enqueueCalls.length, 1);
   assert.equal(panel.enqueueCalls[0].direct_subagent.mode, 'auto_resume');
   assert.equal(panel.getSendQueue().length, 0, 'Rejected auto-resume MUST NOT leave stuck failed item in sendQueue');
-  assert.equal(panel.composerHandle.getText(), '/codex @ queued follow up');
-  assert.equal(panel.getCaret(), 8);
+  assert.equal(panel.composerHandle.getDirectSubagentPill()?.command, '/codex');
+  assert.equal(panel.composerHandle.getDirectSubagentPrompt(), '@ queued follow up');
+  assert.equal(panel.getCaret(), 1);
   panel.unmount();
 });
 
@@ -906,8 +962,8 @@ test('Real mounted ChatConversationPanel: Tab MUST NOT fill reply recommendation
   assert.equal(panel.composerHandle.getText(), '', 'Tab in builder /codex MUST NOT fill reply recommendation!');
   assert.equal(panel.continuationCalls.length, 0);
 
-  // 2) Builder mode `/codex` + `@` -> Escape -> Tab: STILL MUST NOT fill reply recommendation!
-  panel.composerHandle.setPlainText('@');
+  // 2) Inline Level 1 `/codex` pill + `@` -> Escape -> Tab: STILL MUST NOT fill reply recommendation!
+  panel.composerHandle.setPromptAfterPill('@');
   await flushAsync();
   panel.getComposerProps().directSubagent.handleKeyDown({
     key: 'Escape',
@@ -916,7 +972,7 @@ test('Real mounted ChatConversationPanel: Tab MUST NOT fill reply recommendation
     nativeEvent: { isComposing: false },
   });
   await flushAsync();
-  panel.composerHandle.setPlainText('');
+  panel.composerHandle.setPromptAfterPill('');
   await flushAsync();
   panel.getComposerProps().onComposerKeyDown?.({
     key: 'Tab',
@@ -989,7 +1045,8 @@ test('Real mounted ChatConversationPanel: empty live device list [] blocks auto-
   await flushAsync();
 
   assert.equal(panel.streamCalls.length, 0, 'Empty live device list [] MUST NOT hit streamChatV2SubscribeLoop');
-  assert.equal(panel.composerHandle.getText(), '/codex @ after last device revoked');
-  assert.equal(panel.getCaret(), 8);
+  assert.equal(panel.composerHandle.getDirectSubagentPill()?.command, '/codex');
+  assert.equal(panel.composerHandle.getDirectSubagentPrompt(), '@ after last device revoked');
+  assert.equal(panel.getCaret(), 1);
   panel.unmount();
 });

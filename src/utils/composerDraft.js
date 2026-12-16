@@ -76,9 +76,10 @@ function sanitizeDocument(document, refsByKey) {
         const agentType = cleanString(node.agent_type, 32).trim();
         const deviceId = cleanString(node.device_id, 256).trim();
         const sessionId = cleanString(node.session_id, 256).trim();
+        const startTitle = cleanString(node.session_title || node.title, 256).trim();
         const mode = !deviceId
           ? 'auto_resume'
-          : node.mode === 'start'
+          : node.mode === 'start' && startTitle
             ? 'start'
             : node.mode === 'continue' && sessionId
               ? 'continue'
@@ -96,8 +97,8 @@ function sanitizeDocument(document, refsByKey) {
             device_token: deviceId ? cleanString(node.device_token || deviceId, 256) : '',
             mode,
             session_id: mode === 'continue' ? sessionId : '',
-            session_title: mode === 'continue' && node.session_title ? cleanString(node.session_title, 256) : null,
-            session_label: hasSession ? cleanString(node.session_label || (mode === 'start' ? '@new' : ''), 256) : '',
+            session_title: mode === 'start' ? startTitle : (mode === 'continue' && node.session_title ? cleanString(node.session_title, 256) : null),
+            session_label: hasSession ? cleanString(node.session_label || (mode === 'start' ? `@new:${startTitle}` : ''), 256) : '',
             cwd: hasSession ? cleanString(node.cwd, 4096) : '',
             background: Boolean(node.background),
             children: [{ text: '' }],
