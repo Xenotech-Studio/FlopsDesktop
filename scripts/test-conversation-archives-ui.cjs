@@ -643,7 +643,8 @@ async function runChecks(win, serverOrigin) {
     for (let i = 0; i < 60 && !window.__probeReady; i++) await wait(25);
     await waitUntil(async () => {
       const st = await ctrl('stats');
-      return st.liveSseCount >= 1 && document.querySelector('.conv-sidebar-project-count');
+      const hs = window.__harness.getState();
+      return st.liveSseCount >= 1 && hs.historyIds.length >= 4 && hs.archiveSupported && document.querySelector('.conv-sidebar-project-count');
     }, 'initial HTTP + real SSE connect');
 
     // 1. Project count excludes archived conv (1 instead of 2); active recent shows c-recent-active
@@ -784,6 +785,48 @@ async function runChecks(win, serverOrigin) {
     assert(window.__harness.getState().archiveIds.includes('c-proj-active'), 'R3 Finding 1: c-proj-active never dropped');
     // Restore c-proj-active so Project Alpha keeps 1 active + 1 archived for downstream checks
     await window.__harness.setArchived('c-proj-active', false);
+
+    // 4H. R4 Finding 1: Same-epoch PUT e4/4 [c-proj-active] superseded by SSE e4/5 [] -> rejects as authoritativeConflict!
+    await ctrl('config', { holdNextPut: true });
+    let r4f1Err = null;
+    const r4f1Put = window.__harness.setArchived('c-proj-active', true).catch((e) => { r4f1Err = e; });
+    await wait(60);
+    await ctrl('push-sse', {
+      frame: {
+        type: 'conversation_archives',
+        conversation_ids: (await ctrl('stats')).u1Archived.filter((id) => id !== 'c-proj-active'),
+        epoch: 'epoch-4',
+        seq: 50,
+      },
+    });
+    await wait(60);
+    await ctrl('release-put', {});
+    await r4f1Put;
+    assert(r4f1Err && r4f1Err.authoritativeConflict === true, 'R4 Finding 1: same-epoch SSE negation rejects PUT as authoritativeConflict');
+    await waitUntil(() => !window.__harness.getState().archiveIds.includes('c-proj-active'), 'R4 Finding 1: UI matches authoritative SSE without c-proj-active');
+    // Align server u1Archived/seq back cleanly to epoch-4 seq=50 without c-proj-active
+    await ctrl('set-u1-archives', { epoch: 'epoch-4', seq: 50, archivedIds: (await ctrl('stats')).u1Archived.filter((id) => id !== 'c-proj-active') });
+
+    // 4I. R4 Finding 2: Cross-epoch unarchive PUT e5/2 [] -> authoritative confirm GET returns e5/3 [c-proj-arch] ->
+    // rejects as authoritativeConflict and KEEPS c-proj-arch archived (NOT removed from archiveIds)!
+    await ctrl('config', {
+      nextPutEpochOverride: { epoch: 'epoch-5', seq: 2 },
+      holdNextArchiveGet: true,
+      heldArchiveGetPayload: {
+        conversation_ids: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'],
+        epoch: 'epoch-5',
+        seq: 3,
+      },
+    });
+    let r4f2Err = null;
+    const getsBeforeR4F2 = (await ctrl('stats')).getArchiveCalls;
+    const r4f2Unarch = window.__harness.setArchived('c-proj-arch', false).catch((e) => { r4f2Err = e; });
+    await waitUntil(async () => (await ctrl('stats')).getArchiveCalls > getsBeforeR4F2, 'R4F2 confirm GET started');
+    await ctrl('set-u1-archives', { epoch: 'epoch-5', seq: 3, archivedIds: ['c-proj-arch', 'c-recent-arch', 'c-recent-active'] });
+    await ctrl('release-archive-get', {});
+    await r4f2Unarch;
+    assert(r4f2Err && r4f2Err.authoritativeConflict === true, 'R4 Finding 2: unarchive conflict rejects as authoritativeConflict');
+    await waitUntil(() => window.__harness.getState().archiveIds.includes('c-proj-arch'), 'R4 Finding 2: c-proj-arch stays archived per authoritative e5/3');
 
     // 5. Delete conversation reconciles archiveIds via GET refresh without SSE AND invalidates pre-delete in-flight GET /conversations!
     await ctrl('config', { suppressDeleteSse: true, holdNextConvsGet: true });
