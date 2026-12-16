@@ -782,6 +782,8 @@ function ChatConversationPanel({
   runtimeUp = true,
   localDeviceId = "",
   onRefreshRuntimeInfo,
+  /** 实时通话写回/挂断时原位触发 canonical 重拉，不卸载重挂载面板（保住草稿与滚动位） */
+  realtimeSyncNonce = 0,
   /**
    * B1：欢迎页模式
    * panelId === "" 且 isWelcomeChrome 为 true 时，render 欢迎装饰（标题/副标题/历史按钮 + 可写 agent picker），
@@ -8231,6 +8233,13 @@ function ChatConversationPanel({
   reconcileFromServerRef.current = reconcileFromServer;
 
   const [pendingInboxHistory, setPendingInboxHistory] = useState(null);
+  // 实时通话写回/挂断时走既有 pendingInboxHistory 原位 hydrate 路径（不重挂载、不丢草稿、不丢滚动位；
+  // 即使当前 tab 不活跃也会排队，切回该对话瞬间自动拉取最新 canonical 消息）。
+  useEffect(() => {
+    if (realtimeSyncNonce > 0 && panelId) {
+      setPendingInboxHistory({ panelId });
+    }
+  }, [realtimeSyncNonce, panelId]);
   useEffect(() => {
     if (isActive && panelId && resumeEvidence !== null &&
         resumeSnapshotCurrent && resumeSnapshot.evidence !== resumeEvidence) {

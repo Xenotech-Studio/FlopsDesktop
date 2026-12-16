@@ -105,6 +105,8 @@ import { mergeDesktopModelConfigPatch } from "./utils/models.js";
 import {
   DEFAULT_MID_GEN_SEND_MODE,
   normalizeMidGenerationSendMode,
+  clearCachedKAgent,
+  clearCachedKConv,
 } from "./flops-chat-ui";
 import {
   DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE,
@@ -2579,6 +2581,18 @@ function App() {
     });
   }, [coreApi]);
 
+  const prevDesktopCryptoScopeRef = useRef("");
+  useEffect(() => {
+    const uid = String(session?.user_id || session?.user?.id || "").trim();
+    const srv = String(session?.server_base_url || "").trim().replace(/\/+$/, "");
+    const nextScope = session && uid && srv ? `${srv}::${uid}` : "";
+    if (prevDesktopCryptoScopeRef.current && prevDesktopCryptoScopeRef.current !== nextScope) {
+      try { clearCachedKAgent(); } catch {}
+      try { clearCachedKConv(); } catch {}
+    }
+    prevDesktopCryptoScopeRef.current = nextScope;
+  }, [session?.user_id, session?.user?.id, session?.server_base_url, session]);
+
   async function handleLogout() {
     setLoading(true);
     setError("");
@@ -2591,8 +2605,10 @@ function App() {
       runStateRef.current.reset();
       setAwaitingUserBucket({ accountKey: "", value: EMPTY_AWAITING_USER });
       setSelectedProject(null);
-      // 登出清掉本机 K_user，避免下次登录前小锁误亮 / 加密对话被旧 key 错解
+      // 登出清掉本机 K_user 与内存 K_agent / K_conv 缓存，避免下次登录/切账号前小锁误亮或跨用户串用密钥
       try { window.localStorage?.removeItem("flowuser_kUser"); } catch {}
+      try { clearCachedKAgent(); } catch {}
+      try { clearCachedKConv(); } catch {}
       setRuntimeControlError("");
       setConversationId("");
       setShowTokenUsageInChat(true);
@@ -3621,6 +3637,8 @@ function App() {
               onOpenAgentMemorySettings={handleOpenAgentMemorySettings}
               onOpenDeviceSettings={handleGoToDevicesInSettings}
               onOpenExecutorSettings={handleGoToExecutorInSettings}
+              onOpenModelSettings={() => handleOpenSettingsSection("models")}
+              onReturnToChatTab={() => selectMainTab("chat")}
               runtimeUp={runtimeUp}
               localDeviceId={runtimeInfo?.device?.device_id || session?.device_id || ""}
               onRefreshRuntimeInfo={stableRefreshRuntimeInfo}
