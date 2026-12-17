@@ -410,6 +410,10 @@ function ConversationSidebar({
     const sidebarAccountKey = base && session?.user_id ? `${base}|${String(session.user_id)}` : '';
     const sidebarAccountKeyRef = useRef(sidebarAccountKey);
     sidebarAccountKeyRef.current = sidebarAccountKey;
+    const placementAccountKey =
+        sidebarAccountKey || (base ? `${base}|tok:${String(session?.access_token || '')}` : '');
+    const placementAccountKeyRef = useRef(placementAccountKey);
+    placementAccountKeyRef.current = placementAccountKey;
     const loadProjectsAcRef = useRef(null);
 
     const [query, setQuery] = useState('');
@@ -486,10 +490,21 @@ function ConversationSidebar({
     const recentFilterSelectionSeqRef = useRef(0);
     const recentFilterPendingSavesRef = useRef(0);
     const recentFilterHydratedIdentityRef = useRef(hasLayoutPrefSource ? null : sessionPrefIdentity);
-    /** 项目行「新建对话」进行中的项目 id（防重复点击）与错误提示 */
+    /** 项目行「新建对话」进行中的项目 id（防重复点击）与错误提示（按账号隔离，切号不串错） */
     const [creatingProjectId, setCreatingProjectId] = useState(null);
     const creatingProjectIdRef = useRef(null);
-    const [projectActionError, setProjectActionError] = useState(null);
+    const [projectActionErrorBucket, setProjectActionErrorBucket] = useState({
+        accountKey: sidebarAccountKey,
+        message: null,
+    });
+    const projectActionError =
+        projectActionErrorBucket.accountKey === sidebarAccountKey
+            ? projectActionErrorBucket.message
+            : null;
+    const setProjectActionError = useCallback((message, targetKey = sidebarAccountKeyRef.current) => {
+        if (targetKey !== sidebarAccountKeyRef.current) return;
+        setProjectActionErrorBucket({ accountKey: targetKey, message: message || null });
+    }, []);
     /** 待删除对话（null = 弹窗关闭），确认后调 onDeleteConversation 再清空 */
     const [deleteTarget, setDeleteTarget] = useState(null);
     /** 新建文件夹目标项目（null = 弹窗关闭），复用 ProjectFolderModal */
@@ -502,20 +517,21 @@ function ConversationSidebar({
     const dragExpandTimerRef = useRef({ pid: null, timerId: null });
     /** 当前悬停的 drop target（仅视觉高亮）：`project:{pid}` / `folder:{fid}` / 'recent' */
     const [dropTarget, setDropTarget] = useState(null);
-    /** 拖拽落夹后的乐观/已确认归属覆盖：{ [cid]: { pid, fid, fallbackConv? } }，由 per-cid 串行队列维护。 */
-    const [placementOverridesBucket, setPlacementOverridesBucket] = useState({
-        accountKey: sidebarAccountKey,
-        value: EMPTY_OVERRIDES,
-    });
-    const placementOverrides =
-        placementOverridesBucket.accountKey === sidebarAccountKey
-            ? placementOverridesBucket.value
-            : EMPTY_OVERRIDES;
-    const setPlacementOverrides = useCallback((updater, targetKey = sidebarAccountKeyRef.current) => {
-        setPlacementOverridesBucket((prev) => {
-            const cur = prev.accountKey === targetKey ? prev.value : EMPTY_OVERRIDES;
+    /** 拖拽落夹后的乐观/已确认归属覆盖：按 placementAccountKey 分桶隔离，避免旧账号在途响应冲毁新账号覆盖。 */
+    const [placementOverridesByAccount, setPlacementOverridesByAccount] = useState(() => ({}));
+    const placementOverrides = placementOverridesByAccount[placementAccountKey] || EMPTY_OVERRIDES;
+    const setPlacementOverrides = useCallback((updater, targetKey = placementAccountKeyRef.current) => {
+        setPlacementOverridesByAccount((prev) => {
+            const cur = prev[targetKey] || EMPTY_OVERRIDES;
             const next = typeof updater === 'function' ? updater(cur) : updater;
-            return { accountKey: targetKey, value: next };
+            if (next === cur) return prev;
+            if (!next || Object.keys(next).length === 0) {
+                if (!Object.prototype.hasOwnProperty.call(prev, targetKey)) return prev;
+                const copy = { ...prev };
+                delete copy[targetKey];
+                return copy;
+            }
+            return { ...prev, [targetKey]: next };
         });
     }, []);
     /** 键盘导航高亮索引（-1 = 无；搜索态有结果时默认 0，默认态仅靠箭头键驱动） */
@@ -926,8 +942,6 @@ function ConversationSidebar({
         return mapped;
     }, [sortedHistory, placementOverrides]);
 
-    const baseRef = useRef(base);
-    baseRef.current = base;
     const ensureProjectExpandedRef = useRef(ensureProjectExpanded);
     ensureProjectExpandedRef.current = ensureProjectExpanded;
     const ensureFolderExpandedRef = useRef(ensureFolderExpanded);
@@ -936,14 +950,15 @@ function ConversationSidebar({
     const placementCoordinatorRef = useRef(null);
     if (!placementCoordinatorRef.current) {
         placementCoordinatorRef.current = createPlacementCoordinator({
-            executeRequest: async ({ cid, pid, fid }) => {
-                const curBase = baseRef.current;
-                if (!curBase) throw new Error('未连接服务');
+            executeRequest: async ({ cid, pid, fid, requestContext }) => {
+                const reqBase = requestContext?.base || '';
+                const reqHeaders = requestContext?.headers || { 'Content-Type': 'application/json' };
+                if (!reqBase) throw new Error('未连接服务');
                 const res = await fetch(
-                    `${curBase}/api/conversations/${encodeURIComponent(cid)}/placement`,
+                    `${reqBase}/api/conversations/${encodeURIComponent(cid)}/placement`,
                     {
                         method: 'POST',
-                        headers: { ...buildAuthHeaders(), 'Content-Type': 'application/json' },
+                        headers: reqHeaders,
                         body: JSON.stringify({ flowtask_project_id: pid, flowtask_folder_id: fid }),
                     },
                 );
@@ -968,20 +983,23 @@ function ConversationSidebar({
             onOverridesChange: (nextOverrides, accountKey) => {
                 setPlacementOverrides(nextOverrides, accountKey);
             },
-            onConfirmed: ({ pid, fid, hasMoreQueued }) => {
+            onConfirmed: ({ accountKey, pid, fid, hasMoreQueued }) => {
+                if (accountKey !== placementAccountKeyRef.current) return;
                 if (!hasMoreQueued && fid) {
                     if (pid) ensureProjectExpandedRef.current(pid);
                     ensureFolderExpandedRef.current(fid);
                 }
             },
-            onError: ({ message }) => {
+            onError: ({ accountKey, message }) => {
+                if (accountKey !== placementAccountKeyRef.current) return;
                 console.warn('[conv-sidebar] reassign conversation placement failed:', message);
-                setProjectActionError(`设置对话归属失败：${message}`);
+                setProjectActionError(`设置对话归属失败：${message}`, sidebarAccountKeyRef.current);
             },
-            onClearError: () => {
-                setProjectActionError(null);
+            onClearError: (accountKey) => {
+                if (accountKey !== placementAccountKeyRef.current) return;
+                setProjectActionError(null, sidebarAccountKeyRef.current);
             },
-            isAccountActive: (accountKey) => sidebarAccountKeyRef.current === accountKey,
+            isAccountActive: (accountKey) => placementAccountKeyRef.current === accountKey,
         });
     }
 
@@ -989,14 +1007,20 @@ function ConversationSidebar({
         placementCoordinatorRef.current?.dispose();
     }, []);
 
-    // historyList 刷新后经串行队列对账：仅对已确认且空闲条目清覆盖；在途/排队操作绝不被背景刷新打断
+    // 账号/服务端切换时：立即取消旧账号未发出的排队归属请求，并清空错误横幅避免串号展示
+    useEffect(() => {
+        placementCoordinatorRef.current?.setActiveAccount(placementAccountKey);
+        setProjectActionErrorBucket({ accountKey: sidebarAccountKey, message: null });
+    }, [placementAccountKey, sidebarAccountKey]);
+
+    // historyList 刷新后经串行队列对账：仅对已确认且空闲条目清覆盖；忽略延迟的自身中间态刷新
     useEffect(() => {
         placementCoordinatorRef.current?.reconcile({
-            accountKey: sidebarAccountKey,
+            accountKey: placementAccountKey,
             historyList,
             conversationList,
         });
-    }, [sidebarAccountKey, historyList, conversationList]);
+    }, [placementAccountKey, historyList, conversationList]);
 
     const isConvArchived = useCallback(
         (c) => Boolean(archivedIds && archivedIds.size > 0 && archivedIds.has(String(c?.id ?? ''))),
@@ -1157,8 +1181,12 @@ function ConversationSidebar({
                     flowtask_folder_id: null,
                 })
                 : null;
+            const requestHeaders = {
+                ...buildAuthHeaders(session),
+                'Content-Type': 'application/json',
+            };
             placementCoordinatorRef.current?.enqueue({
-                accountKey: sidebarAccountKeyRef.current,
+                accountKey: placementAccountKeyRef.current,
                 cid,
                 pid: rawPid,
                 fid: rawFid,
@@ -1166,9 +1194,13 @@ function ConversationSidebar({
                 serverFid: rawInHistory ? rawInHistory.flowtask_folder_id : null,
                 inHistory: Boolean(rawInHistory),
                 fallbackConv,
+                requestContext: {
+                    base,
+                    headers: requestHeaders,
+                },
             });
         },
-        [base, sortedHistory, conversationList],
+        [base, session, sortedHistory, conversationList],
     );
 
     useEffect(() => {
@@ -1517,14 +1549,15 @@ function ConversationSidebar({
         async (project) => {
             const pid = project?.id != null ? String(project.id).trim() : '';
             if (!pid || creatingProjectIdRef.current) return;
+            const acctKey = sidebarAccountKeyRef.current;
             creatingProjectIdRef.current = pid;
             setCreatingProjectId(pid);
-            setProjectActionError(null);
+            setProjectActionError(null, acctKey);
             try {
                 if (typeof onCreateProjectConversation === 'function') {
                     const res = await onCreateProjectConversation(project);
                     if (res && res.ok === false && res.error) {
-                        setProjectActionError(res.error);
+                        setProjectActionError(res.error, acctKey);
                     }
                     return;
                 }
@@ -1532,12 +1565,12 @@ function ConversationSidebar({
                     coreApi,
                     projectId: pid,
                     sessionBase: base,
-                    buildAuthHeaders,
+                    buildAuthHeaders: () => buildAuthHeaders(session),
                     resolveAgentId: resolveNewConversationAgentId,
                     onOpenConversation,
                 });
                 if (!res.ok) {
-                    setProjectActionError(res.error || '新建对话失败');
+                    setProjectActionError(res.error || '新建对话失败', acctKey);
                     return;
                 }
                 if (res.bindError) {
@@ -1547,13 +1580,13 @@ function ConversationSidebar({
                     );
                 }
             } catch (e) {
-                setProjectActionError(`新建对话失败：${e?.message || e}`);
+                setProjectActionError(`新建对话失败：${e?.message || e}`, acctKey);
             } finally {
                 creatingProjectIdRef.current = null;
                 setCreatingProjectId(null);
             }
         },
-        [onCreateProjectConversation, coreApi, base, onOpenConversation],
+        [onCreateProjectConversation, coreApi, base, session, onOpenConversation, setProjectActionError],
     );
 
     /** 「近期对话」筛选后的有效列表（已过滤已归档，基于 activeHistory，拖拽变更归属时立即生效） */

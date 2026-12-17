@@ -1,5 +1,5 @@
 /**
- * Per-conversation serialized & coalescing placement coordinator for ConversationSidebar.
+ * Per-(accountKey, cid) serialized & coalescing placement coordinator for ConversationSidebar.
  *
  * Guarantees:
  * 1. Strict per-(accountKey, cid) serialization: at most ONE `POST /placement` is ever
@@ -11,9 +11,15 @@
  *    If concurrent/queued drops both fail (including fresh unsynced top tabs), UI rolls
  *    back strictly to the last server-confirmed placement (never to an unconfirmed failed
  *    optimistic value) and never leaves phantom overrides that block future refreshes.
- * 4. Redundant-request suppression: duplicate drops matching the current effective target
- *    (`queued ?? inFlight ?? confirmed/server`) are no-ops; if an in-flight request fails
- *    while `queued` already matches the confirmed baseline, the redundant POST is skipped.
+ * 4. Strict account & credential isolation (4A/4B/4C): each queued/in-flight intent freezes
+ *    its own `requestContext` (base URL + auth headers) at enqueue time; switching accounts
+ *    immediately cancels unstarted queued requests for inactive accounts and `pump()` checks
+ *    `isAccountActive(entry.accountKey)` before every network dispatch so an old account can
+ *    NEVER fire a request using a new account's credentials or pollute the new account's UI.
+ * 5. Stale intermediate refresh immunity (5B): tracks `ownSupersededTargets` (initial baseline
+ *    + any previously confirmed targets superseded by newer local HTTP 200 confirmations) so
+ *    delayed SSE/history refreshes from earlier moves never revert UI to an intermediate state,
+ *    while genuinely external moves (5C) still sync immediately.
  */
 
 export function normPlacementId(v) {
@@ -96,6 +102,14 @@ export function createPlacementCoordinator({
     if (disposed || entry.inFlight) return;
 
     while (!disposed && entry.queued) {
+      // Defense-in-depth (4A): never dispatch a queued request after switching away from its account.
+      if (!isAccountActive(entry.accountKey)) {
+        entry.queued = null;
+        pruneIfEmpty(key, entry);
+        emitOverrides(entry.accountKey);
+        return;
+      }
+
       const next = entry.queued;
       entry.queued = null;
 
@@ -108,7 +122,7 @@ export function createPlacementCoordinator({
 
       entry.inFlight = next;
       if (isAccountActive(entry.accountKey)) {
-        onClearError?.();
+        onClearError?.(entry.accountKey);
       }
       emitOverrides(entry.accountKey);
 
@@ -122,6 +136,7 @@ export function createPlacementCoordinator({
           cid: entry.cid,
           pid: next.pid,
           fid: next.fid,
+          requestContext: next.requestContext || null,
         });
         if (result && typeof result === 'object') {
           if (Object.prototype.hasOwnProperty.call(result, 'flowtask_project_id')) {
@@ -141,6 +156,16 @@ export function createPlacementCoordinator({
       entry.inFlight = null;
 
       if (ok) {
+        const prevConfirmedKey = entry.confirmed
+          ? placementTargetKey(entry.confirmed.pid, entry.confirmed.fid)
+          : placementTargetKey(entry.serverBasePid, entry.serverBaseFid);
+        const newConfirmedKey = placementTargetKey(resolvedPid, resolvedFid);
+        if (prevConfirmedKey && prevConfirmedKey !== newConfirmedKey) {
+          entry.ownSupersededTargets.add(prevConfirmedKey);
+        }
+        // If we cycled back to a previously superseded target, the latest confirmation supersedes it.
+        entry.ownSupersededTargets.delete(newConfirmedKey);
+
         entry.confirmed = {
           pid: resolvedPid,
           fid: resolvedFid,
@@ -156,10 +181,19 @@ export function createPlacementCoordinator({
             fid: resolvedFid,
             hasMoreQueued: Boolean(entry.queued),
           });
+        } else {
+          // Account was switched away while in-flight: drop any lingering queued intent immediately.
+          entry.queued = null;
         }
         emitOverrides(entry.accountKey);
       } else {
         // Request failed: `entry.confirmed` is NEVER mutated to the failed optimistic value!
+        if (!isAccountActive(entry.accountKey)) {
+          entry.queued = null;
+          pruneIfEmpty(key, entry);
+          emitOverrides(entry.accountKey);
+          return;
+        }
         if (entry.queued) {
           // User already issued a newer target; drop the stale error and immediately
           // run the latest queued intent (unless it already equals known confirmed baseline).
@@ -175,15 +209,13 @@ export function createPlacementCoordinator({
         // Final user intent failed -> roll back UI cleanly to `entry.confirmed` (or server historyList).
         pruneIfEmpty(key, entry);
         emitOverrides(entry.accountKey);
-        if (isAccountActive(entry.accountKey)) {
-          onError?.({
-            accountKey: entry.accountKey,
-            cid: entry.cid,
-            pid: next.pid,
-            fid: next.fid,
-            message: errMessage,
-          });
-        }
+        onError?.({
+          accountKey: entry.accountKey,
+          cid: entry.cid,
+          pid: next.pid,
+          fid: next.fid,
+          message: errMessage,
+        });
         return;
       }
     }
@@ -196,6 +228,7 @@ export function createPlacementCoordinator({
    * Enqueue a user placement intent for `(accountKey, cid)`.
    *
    * `serverPid` / `serverFid` should reflect the raw `historyList` server values (NOT optimistic).
+   * `requestContext` freezes session credentials (base URL + auth headers) at enqueue time.
    */
   const enqueue = ({
     accountKey,
@@ -206,8 +239,11 @@ export function createPlacementCoordinator({
     serverFid = null,
     inHistory = true,
     fallbackConv = null,
+    requestContext = null,
   }) => {
     if (disposed || !cid) return false;
+    if (!isAccountActive(accountKey)) return false;
+
     const nextPid = normPlacementId(pid);
     const nextFid = nextPid ? normPlacementId(fid) : null;
     const targetKey = placementTargetKey(nextPid, nextFid);
@@ -228,16 +264,20 @@ export function createPlacementCoordinator({
       if (effective && placementTargetKey(effective.pid, effective.fid) === targetKey) {
         return false;
       }
-      const nextFallback = fallbackConv || existing.queued?.fallbackConv || existing.inFlight?.fallbackConv || existing.confirmed?.fallbackConv || null;
+      const nextFallback =
+        fallbackConv ||
+        existing.queued?.fallbackConv ||
+        existing.inFlight?.fallbackConv ||
+        existing.confirmed?.fallbackConv ||
+        null;
       existing.queued = {
         pid: nextPid,
         fid: nextFid,
         targetKey,
         fallbackConv: inHistory ? null : nextFallback,
+        requestContext,
       };
-      if (isAccountActive(accountKey)) {
-        onClearError?.();
-      }
+      onClearError?.(accountKey);
       emitOverrides(accountKey);
       if (!existing.inFlight) {
         void pump(key, existing);
@@ -256,6 +296,7 @@ export function createPlacementCoordinator({
       serverKnown: Boolean(inHistory),
       serverBasePid: normServerPid,
       serverBaseFid: normServerFid,
+      ownSupersededTargets: new Set(),
       confirmed: undefined,
       inFlight: null,
       queued: {
@@ -263,20 +304,42 @@ export function createPlacementCoordinator({
         fid: nextFid,
         targetKey,
         fallbackConv: inHistory ? null : fallbackConv,
+        requestContext,
       },
     };
     entries.set(key, entry);
-    if (isAccountActive(accountKey)) {
-      onClearError?.();
-    }
+    onClearError?.(accountKey);
     emitOverrides(accountKey);
     void pump(key, entry);
     return true;
   };
 
   /**
+   * Immediately cancel all unstarted `queued` requests belonging to non-active accounts (4A).
+   * Already in-flight requests keep their frozen credentials and settle strictly inside their
+   * own account bucket without touching the newly active account.
+   */
+  const setActiveAccount = (activeAccountKey) => {
+    if (disposed) return;
+    const touchedInactiveAccounts = new Set();
+    for (const [key, entry] of entries.entries()) {
+      if (entry.accountKey === activeAccountKey) continue;
+      if (entry.queued) {
+        entry.queued = null;
+        touchedInactiveAccounts.add(entry.accountKey);
+        pruneIfEmpty(key, entry);
+      }
+    }
+    for (const acct of touchedInactiveAccounts) {
+      emitOverrides(acct);
+    }
+  };
+
+  /**
    * Reconcile settled entries against a fresh `historyList` + `conversationList` snapshot.
-   * Never touches entries with active `inFlight` or `queued` work.
+   * - Never touches entries with active `inFlight` or `queued` work.
+   * - Ignores delayed intermediate snapshots belonging to `ownSupersededTargets` (5B).
+   * - Adopts genuinely external server moves (5C) and clears overrides once server catches up.
    */
   const reconcile = ({ accountKey, historyList = [], conversationList = [] }) => {
     if (disposed) return;
@@ -298,13 +361,26 @@ export function createPlacementCoordinator({
       if (c) {
         const srvPid = normPlacementId(c.flowtask_project_id);
         const srvFid = srvPid ? normPlacementId(c.flowtask_folder_id) : null;
-        entry.serverKnown = true;
-        entry.serverBasePid = srvPid;
-        entry.serverBaseFid = srvFid;
+        const srvKey = placementTargetKey(srvPid, srvFid);
+        // Only advance raw serverBase when snapshot isn't a known stale superseded target.
+        if (!entry.ownSupersededTargets.has(srvKey)) {
+          entry.serverKnown = true;
+          entry.serverBasePid = srvPid;
+          entry.serverBaseFid = srvFid;
+        }
         // Once present in historyList, no synthetic fallbackConv is needed.
-        if (entry.confirmed?.fallbackConv) entry.confirmed.fallbackConv = null;
-        if (entry.inFlight?.fallbackConv) entry.inFlight.fallbackConv = null;
-        if (entry.queued?.fallbackConv) entry.queued.fallbackConv = null;
+        if (entry.confirmed?.fallbackConv) {
+          entry.confirmed.fallbackConv = null;
+          changed = true;
+        }
+        if (entry.inFlight?.fallbackConv) {
+          entry.inFlight.fallbackConv = null;
+          changed = true;
+        }
+        if (entry.queued?.fallbackConv) {
+          entry.queued.fallbackConv = null;
+          changed = true;
+        }
       }
 
       // Never discard an active in-flight or queued operation on background history refresh.
@@ -326,16 +402,28 @@ export function createPlacementCoordinator({
 
       const srvPid = normPlacementId(c.flowtask_project_id);
       const srvFid = srvPid ? normPlacementId(c.flowtask_folder_id) : null;
-      const matchesConfirmed =
-        srvPid === entry.confirmed.pid && srvFid === entry.confirmed.fid;
-      const serverMovedSinceConfirm =
-        srvPid !== entry.confirmed.basePid || srvFid !== entry.confirmed.baseFid;
+      const srvKey = placementTargetKey(srvPid, srvFid);
+      const confirmedKey = placementTargetKey(entry.confirmed.pid, entry.confirmed.fid);
 
-      if (matchesConfirmed || serverMovedSinceConfirm) {
+      if (srvKey === confirmedKey) {
+        // Server caught up to our latest confirmed placement!
         entry.confirmed = undefined;
+        entry.ownSupersededTargets.clear();
         entries.delete(key);
         changed = true;
+        continue;
       }
+
+      if (entry.ownSupersededTargets.has(srvKey)) {
+        // Delayed refresh from our own earlier baseline / intermediate move (5B) — ignore!
+        continue;
+      }
+
+      // Genuine external move (5C): server reports a target this client never confirmed in this sequence.
+      entry.confirmed = undefined;
+      entry.ownSupersededTargets.clear();
+      entries.delete(key);
+      changed = true;
     }
 
     if (changed) {
@@ -355,6 +443,7 @@ export function createPlacementCoordinator({
 
   return {
     enqueue,
+    setActiveAccount,
     reconcile,
     hasPending,
     dispose,
