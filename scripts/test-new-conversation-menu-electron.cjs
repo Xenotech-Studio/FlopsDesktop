@@ -1,21 +1,27 @@
 #!/usr/bin/env node
 /**
  * Real webpack-bundled Electron regression test for the top-left "+"
- * NewConversationMenu dropdown:
- *   1. Clicking "+" opens the dropdown and does NOT immediately create a conversation.
- *   2. Cancel (button, Esc LIFO without opening sidebar, outside click) creates nothing
- *      and restores focus cleanly.
- *   3. Explicit creation with chosen Agent + "无项目" (default).
- *   4. Explicit creation with encrypted Agent + Project root.
- *   5. Explicit creation with chosen Agent + 3-level nested folder inside a project
- *      (real HTTP GET /projects, GET /projects/:pid/folders, POST /conversations/:cid/placement).
- *   6. Full keyboard flow: ArrowDown open, Agent radiogroup Arrow/Space, single Tab to
- *      Location tree, ArrowRight/ArrowLeft expand/collapse nested folders, Enter select,
- *      Tab to confirm button / Cmd+Enter submit, Tab trap inside popover.
- *   7. Missing K_user encryption guard disables creation & shows alert.
- *   8. Agent permission/load error (403) blocks creation until retry succeeds.
- *   9. Creation failure & placement failure show inline errors; retry placement reuses
- *      already-created conversation ID without duplicate creation.
+ * NewConversationMenu dropdown (minimalist 2-row popover + Level-2 submenus +
+ * Enter-to-confirm + Cmd/Ctrl+N + cross-device account-level preferences):
+ *
+ *   1. Clicking "+" opens compact 2-row main popover (lists NOT expanded inline),
+ *      shows <CornerDownLeft /> Enter icon, does NOT immediately create.
+ *   2. Layered Esc LIFO: Esc #1 closes Level-2 submenu (focus -> main row),
+ *      Esc #2 closes main popover (focus -> "+"), Esc #3 opens sidebar.
+ *   3. Full zero-mouse keyboard path: Cmd+N / Ctrl+N -> immediate Enter creates;
+ *      ArrowRight/Space opens Level-2 submenu -> Arrow/Enter selects item (NEVER creates)
+ *      -> main menu Enter creates with chosen Agent & 3-level nested folder.
+ *   4. Cross-device / re-login account preferences via /api/user/layout-preferences
+ *      (NEVER localStorage): restores last Agent + Project/Folder on fresh mount.
+ *   5. Cancel, creation error, placement failure, and "直接打开" NEVER overwrite
+ *      saved preferences; retry placement reuses created cid and updates preference on success.
+ *   6. Strict per-account isolation (Account A <-> Account B).
+ *   7. Deleted folder, deleted/unauthorized project, and revoked agent block silent
+ *      creation with explicit warning until user explicitly re-selects.
+ *   8. Network/sync failure on GET/POST layout-preferences preserves visible selection
+ *      and displays non-destructive notice.
+ *   9. IME guard, anti-duplicate rapid Enter, K_user guard, 403 agent guard,
+ *      modal/overlay/xterm shortcut priority, dark theme, and narrow viewport bounds.
  *
  * Run: node scripts/test-new-conversation-menu-electron.cjs
  */
@@ -31,13 +37,17 @@ const { spawnSync } = require("node:child_process");
 const root = path.resolve(__dirname, "..");
 
 if (!process.versions.electron) {
-  // Static check that ChatTab wires NewConversationMenu with shortcutEnabled in the top-left "+" slot,
-  // and that Electron main menu does NOT bind CmdOrCtrl+N / Command+N / Control+N.
   const chatTabSrc = fs.readFileSync(path.join(root, "src/components/ChatTab.jsx"), "utf8");
   assert.match(chatTabSrc, /import NewConversationMenu from "\.\/NewConversationMenu\.jsx";/);
-  assert.match(chatTabSrc, /<NewConversationMenu[\s\S]*onCreatedConversation=[\s\S]*shortcutEnabled=\{tabPreviewActive\}/);
+  assert.match(
+    chatTabSrc,
+    /<NewConversationMenu[\s\S]*onCreatedConversation=[\s\S]*shortcutEnabled=\{tabPreviewActive\}/,
+  );
   const mainJsSrc = fs.readFileSync(path.join(root, "main.js"), "utf8");
-  assert.doesNotMatch(mainJsSrc, /accelerator\s*:\s*["'][^"']*(?:CmdOrCtrl|CommandOrControl|Command|Cmd|Control|Ctrl)\+N["']/i);
+  assert.doesNotMatch(
+    mainJsSrc,
+    /accelerator\s*:\s*["'][^"']*(?:CmdOrCtrl|CommandOrControl|Command|Cmd|Control|Ctrl)\+N["']/i,
+  );
 
   const webpack = require("webpack");
   const baseConfig = require(path.join(root, "config/webpack.config.js"));
@@ -51,7 +61,7 @@ if (!process.versions.electron) {
   fs.writeFileSync(
     entryPath,
     `
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import ${JSON.stringify(path.join(root, "src/app.css"))};
 import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
@@ -65,68 +75,40 @@ window.__CALLS__ = {
   created: [],
   errors: [],
   getAgentIdsCount: 0,
+  getLayoutPrefsCount: 0,
+  setLayoutPrefsCalls: [],
 };
 
 window.__MOCK_CONFIG__ = {
+  agentIdsByUser: {
+    u_a: ['default', 'research', 'coder', 'secret_agent'],
+    u_b: ['default', 'research', 'coder'],
+  },
   agentIdsError: null,
   startError: null,
+  startDelayMs: 0,
   nextConvSeq: 1,
+  useIpcLayoutPrefs: true,
 };
 
 const params = new URLSearchParams(window.location.search);
 const serverBaseUrl = params.get('apiBase') || '';
-
-const session = {
-  server_base_url: serverBaseUrl,
-  access_token: 'test-token-123',
-  user_id: 'u_test',
-};
-
-const coreApi = {
-  getAgentIds: async () => {
-    window.__CALLS__.getAgentIdsCount += 1;
-    if (window.__MOCK_CONFIG__.agentIdsError) {
-      throw new Error(window.__MOCK_CONFIG__.agentIdsError);
-    }
-    return { ok: true, agent_ids: ['default', 'research', 'coder', 'secret_agent'] };
-  },
-  getAgentProfile: async ({ agent_id }) => {
-    const profiles = {
-      default: { agent_id: 'default', display_name: '', call_name: '' },
-      research: { agent_id: 'research', display_name: '研究员', call_name: '' },
-      coder: { agent_id: 'coder', display_name: '工程助手', call_name: '' },
-      secret_agent: { agent_id: 'secret_agent', display_name: '私密助手', encrypted: true },
-    };
-    return { ok: true, ...(profiles[agent_id] || { agent_id, display_name: '' }) };
-  },
-  startConversation: async (payload) => {
-    window.__CALLS__.startConversation.push(payload);
-    if (window.__MOCK_CONFIG__.startError) {
-      throw new Error(window.__MOCK_CONFIG__.startError);
-    }
-    const id = 'conv_' + (window.__MOCK_CONFIG__.nextConvSeq++);
-    return {
-      ok: true,
-      conversation: {
-        id,
-        title: '新对话',
-        encrypted: Boolean(payload?.encrypted),
-        bound_agent_id: payload?.bound_agent_id || 'default',
-        agent_profile: { agent_id: payload?.bound_agent_id || 'default', display_name: '' },
-      },
-    };
-  },
-  setConversationFlowtaskProject: async (payload) => {
-    window.__CALLS__.setConversationFlowtaskProject.push(payload);
-    return { ok: true };
-  },
-};
 
 function Harness() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [shortcutEnabled, setShortcutEnabled] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [otherOverlayOpen, setOtherOverlayOpen] = useState(false);
+  const [mountKey, setMountKey] = useState(1);
+  const [session, setSession] = useState({
+    server_base_url: serverBaseUrl,
+    access_token: 'token-u_a',
+    user_id: 'u_a',
+  });
+  const [useIpcPrefs, setUseIpcPrefs] = useState(true);
+
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
   const sidebarRef = useRef(false);
   sidebarRef.current = sidebarOpen;
 
@@ -137,6 +119,116 @@ function Harness() {
   window.__SET_PLATFORM__ = (p) => {
     window.flopsCore = { ...(window.flopsCore || {}), platform: p };
   };
+  window.__REMOUNT_MENU__ = () => setMountKey((k) => k + 1);
+  window.__SET_ACCOUNT__ = (userId) => {
+    setSession(
+      userId
+        ? {
+            server_base_url: serverBaseUrl,
+            access_token: 'token-' + userId,
+            user_id: userId,
+          }
+        : null,
+    );
+  };
+  window.__SET_USE_IPC_PREFS__ = (v) => setUseIpcPrefs(Boolean(v));
+
+  const coreApi = useMemo(() => {
+    const api = {
+      getAgentIds: async () => {
+        window.__CALLS__.getAgentIdsCount += 1;
+        if (window.__MOCK_CONFIG__.agentIdsError) {
+          throw new Error(window.__MOCK_CONFIG__.agentIdsError);
+        }
+        const uid = sessionRef.current?.user_id || 'u_a';
+        const list = window.__MOCK_CONFIG__.agentIdsByUser[uid] || ['default'];
+        return { ok: true, agent_ids: [...list] };
+      },
+      getAgentProfile: async ({ agent_id }) => {
+        const profiles = {
+          default: { agent_id: 'default', display_name: '', call_name: '' },
+          research: { agent_id: 'research', display_name: '研究员', call_name: '' },
+          coder: { agent_id: 'coder', display_name: '工程助手', call_name: '' },
+          secret_agent: { agent_id: 'secret_agent', display_name: '私密助手', encrypted: true },
+        };
+        return { ok: true, ...(profiles[agent_id] || { agent_id, display_name: '' }) };
+      },
+      startConversation: async (payload) => {
+        window.__CALLS__.startConversation.push({
+          ...payload,
+          user_id: sessionRef.current?.user_id || '',
+        });
+        if (window.__MOCK_CONFIG__.startDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, window.__MOCK_CONFIG__.startDelayMs));
+        }
+        if (window.__MOCK_CONFIG__.startError) {
+          throw new Error(window.__MOCK_CONFIG__.startError);
+        }
+        const id = 'conv_' + (window.__MOCK_CONFIG__.nextConvSeq++);
+        return {
+          ok: true,
+          conversation: {
+            id,
+            title: '新对话',
+            encrypted: Boolean(payload?.encrypted),
+            bound_agent_id: payload?.bound_agent_id || 'default',
+            agent_profile: { agent_id: payload?.bound_agent_id || 'default', display_name: '' },
+          },
+        };
+      },
+      setConversationFlowtaskProject: async (payload) => {
+        window.__CALLS__.setConversationFlowtaskProject.push(payload);
+        return { ok: true };
+      },
+    };
+
+    if (useIpcPrefs) {
+      api.getLayoutPreferences = async () => {
+        window.__CALLS__.getLayoutPrefsCount += 1;
+        const tok = sessionRef.current?.access_token || '';
+        const res = await fetch(serverBaseUrl + '/api/user/layout-preferences', {
+          headers: tok ? { Authorization: 'Bearer ' + tok } : {},
+        });
+        if (!res.ok) {
+          let detail = 'HTTP ' + res.status;
+          try {
+            const j = await res.json();
+            if (j?.detail) detail = j.detail;
+          } catch {}
+          return { ok: false, error: detail };
+        }
+        const data = await res.json();
+        return { ok: true, preferences: data };
+      };
+      api.setLayoutPreferences = async (patch) => {
+        window.__CALLS__.setLayoutPrefsCalls.push({
+          user_id: sessionRef.current?.user_id || '',
+          patch,
+        });
+        const tok = sessionRef.current?.access_token || '';
+        const res = await fetch(serverBaseUrl + '/api/user/layout-preferences', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(tok ? { Authorization: 'Bearer ' + tok } : {}),
+          },
+          body: JSON.stringify(patch),
+        });
+        if (!res.ok) {
+          let detail = 'HTTP ' + res.status;
+          try {
+            const j = await res.json();
+            if (j?.detail) detail = j.detail;
+          } catch {}
+          return { ok: false, error: detail };
+        }
+        const data = await res.json();
+        return { ok: true, ...data };
+      };
+    }
+
+    return api;
+  }, [useIpcPrefs]);
 
   React.useEffect(() => {
     const controller = createSidebarShortcutController({
@@ -160,24 +252,44 @@ function Harness() {
 
   window.__GET_STATE__ = () => {
     const popover = document.querySelector('[data-new-conv-menu="true"]');
+    const submenu = document.querySelector('[data-new-conv-submenu]');
     const trigger = document.querySelector('button[aria-label="新建对话"]');
+    const agentRow = document.querySelector('[data-main-row="agent"]');
+    const locationRow = document.querySelector('[data-main-row="location"]');
+    const confirmBtn = document.querySelector('[data-new-conv-confirm="true"]');
     const active = document.activeElement;
+    const popRect = popover ? popover.getBoundingClientRect() : null;
+    const subRect = submenu ? submenu.getBoundingClientRect() : null;
     return {
       open: Boolean(popover),
+      submenuKind: submenu?.getAttribute('data-new-conv-submenu') || null,
       sidebarOpen: sidebarRef.current,
       triggerExpanded: trigger?.getAttribute('aria-expanded') || null,
+      agentRowText: agentRow?.querySelector('.new-conv-selector-value')?.textContent?.trim() || '',
+      agentRowWarning: agentRow?.getAttribute('data-row-warning') === 'true',
+      locationRowText: locationRow?.querySelector('.new-conv-selector-value')?.textContent?.trim() || '',
+      locationRowWarning: locationRow?.getAttribute('data-row-warning') === 'true',
+      hasEnterIcon: Boolean(confirmBtn?.querySelector('[data-new-conv-enter-icon="true"]')),
+      confirmDisabled: Boolean(confirmBtn?.disabled),
+      confirmText: confirmBtn?.textContent?.trim() || '',
+      prefWarningText: document.querySelector('[data-new-conv-pref-warning="true"]')?.textContent?.trim() || '',
+      prefNoticeText: document.querySelector('[data-new-conv-pref-notice="true"]')?.textContent?.trim() || '',
+      errorText: document.querySelector('[data-new-conv-error="true"]')?.textContent?.trim() || '',
+      agentErrorText: document.querySelector('[data-new-conv-agent-error="true"]')?.textContent?.trim() || '',
+      alerts: Array.from(document.querySelectorAll('[role="alert"]')).map((el) => el.textContent.trim()),
       activeTag: active?.tagName || '',
       activeId: active?.id || '',
       activeAriaLabel: active?.getAttribute?.('aria-label') || '',
+      activeMainRow: active?.getAttribute?.('data-main-row') || null,
       activeAgentOption: active?.getAttribute?.('data-agent-option') || null,
       activeLocationOption: active?.getAttribute?.('data-location-option') || null,
       activeConfirm: active?.hasAttribute?.('data-new-conv-confirm') || false,
       activeCancel: active?.hasAttribute?.('data-new-conv-cancel') || false,
       activeInsidePopover: Boolean(popover && active && popover.contains(active)),
-      confirmDisabled: Boolean(document.querySelector('[data-new-conv-confirm="true"]')?.disabled),
-      confirmText: document.querySelector('[data-new-conv-confirm="true"]')?.textContent?.trim() || '',
-      errorText: document.querySelector('[data-new-conv-error="true"]')?.textContent?.trim() || '',
-      alerts: Array.from(document.querySelectorAll('[role="alert"]')).map((el) => el.textContent.trim()),
+      activeInsideSubmenu: Boolean(submenu && active && submenu.contains(active)),
+      popoverRect: popRect ? { left: popRect.left, right: popRect.right, top: popRect.top, bottom: popRect.bottom, width: popRect.width, height: popRect.height } : null,
+      submenuRect: subRect ? { left: subRect.left, right: subRect.right, top: subRect.top, bottom: subRect.bottom, width: subRect.width, height: subRect.height } : null,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
       agentOptions: Array.from(document.querySelectorAll('[data-agent-option]')).map((el) => ({
         id: el.getAttribute('data-agent-option'),
         text: el.textContent.trim(),
@@ -192,11 +304,13 @@ function Harness() {
         depth: el.getAttribute('data-folder-depth'),
         expanded: el.getAttribute('aria-expanded'),
       })),
+      localStorageKeys: Object.keys(window.localStorage),
       calls: {
         startConversation: [...window.__CALLS__.startConversation],
         setConversationFlowtaskProject: [...window.__CALLS__.setConversationFlowtaskProject],
         created: [...window.__CALLS__.created],
         errors: [...window.__CALLS__.errors],
+        setLayoutPrefsCalls: [...window.__CALLS__.setLayoutPrefsCalls],
       },
     };
   };
@@ -206,6 +320,7 @@ function Harness() {
     window.__CALLS__.setConversationFlowtaskProject.length = 0;
     window.__CALLS__.created.length = 0;
     window.__CALLS__.errors.length = 0;
+    window.__CALLS__.setLayoutPrefsCalls.length = 0;
   };
 
   return (
@@ -214,6 +329,7 @@ function Harness() {
         <div className="conversation-bar-actions conversation-bar-actions--left">
           <button type="button" className="conversation-icon-btn" aria-label="全部对话">≡</button>
           <NewConversationMenu
+            key={mountKey}
             session={session}
             coreApi={coreApi}
             shortcutEnabled={shortcutEnabled}
@@ -273,7 +389,7 @@ createRoot(container).render(<Harness />);
     const child = spawnSync(
       electronBin,
       [__filename, `--user-data-dir=${probeUserData}`, bundleDir],
-      { stdio: "inherit", timeout: 90000 },
+      { stdio: "inherit", timeout: 120000 },
     );
     fs.rmSync(workDir, { recursive: true, force: true });
     fs.rmSync(probeUserData, { recursive: true, force: true });
@@ -283,8 +399,37 @@ createRoot(container).render(<Harness />);
   const { app, BrowserWindow } = require("electron");
   const bundleDir = process.argv[process.argv.length - 1];
 
+  // Authoritative server-side state keyed by account token (mirrors backend Redis per-user isolation)
+  const prefsByUser = {
+    u_a: {},
+    u_b: {},
+  };
+  let serverProjects = [
+    { id: "proj_alpha", name: "项目 Alpha", archived: false },
+    { id: "proj_beta", name: "项目 Beta", archived: false },
+    { id: "proj_arch", name: "归档项目", archived: true },
+  ];
+  let serverFoldersByProject = {
+    proj_alpha: [
+      { id: "f_dev", project_id: "proj_alpha", parent_id: null, name: "研发" },
+      { id: "f_fe", project_id: "proj_alpha", parent_id: "f_dev", name: "前端" },
+      { id: "f_ui", project_id: "proj_alpha", parent_id: "f_fe", name: "交互组件" },
+      { id: "f_design", project_id: "proj_alpha", parent_id: null, name: "设计" },
+    ],
+    proj_beta: [],
+  };
+
   const placementRequests = [];
+  const prefPostHistory = [];
   let failNextPlacement = false;
+  let failNextPrefGet = false;
+  let failNextPrefPost = false;
+
+  function userFromAuth(req) {
+    const auth = String(req.headers.authorization || "");
+    const m = auth.match(/^Bearer\s+token-(.+)$/);
+    return m ? m[1] : "u_a";
+  }
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -297,38 +442,52 @@ createRoot(container).render(<Harness />);
       return;
     }
 
+    const uid = userFromAuth(req);
+
+    if (req.method === "GET" && url.pathname === "/api/user/layout-preferences") {
+      if (failNextPrefGet) {
+        failNextPrefGet = false;
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "偏好读取服务异常" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(prefsByUser[uid] || {}));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/user/layout-preferences") {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const parsed = body ? JSON.parse(body) : {};
+        prefPostHistory.push({ uid, body: parsed });
+        if (failNextPrefPost) {
+          failNextPrefPost = false;
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ detail: "偏好同步服务不可用" }));
+          return;
+        }
+        prefsByUser[uid] = { ...(prefsByUser[uid] || {}), ...parsed };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "ok", preferences: prefsByUser[uid] }));
+      });
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/api/flowtask/projects") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          projects: [
-            { id: "proj_alpha", name: "项目 Alpha", archived: false },
-            { id: "proj_beta", name: "项目 Beta", archived: false },
-            { id: "proj_arch", name: "归档项目", archived: true },
-          ],
-        }),
-      );
+      res.end(JSON.stringify({ projects: serverProjects }));
       return;
     }
 
-    if (req.method === "GET" && url.pathname === "/api/flowtask/projects/proj_alpha/folders") {
+    const foldersMatch = url.pathname.match(/^\/api\/flowtask\/projects\/([^/]+)\/folders$/);
+    if (req.method === "GET" && foldersMatch) {
+      const pid = decodeURIComponent(foldersMatch[1]);
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          folders: [
-            { id: "f_dev", project_id: "proj_alpha", parent_id: null, name: "研发" },
-            { id: "f_fe", project_id: "proj_alpha", parent_id: "f_dev", name: "前端" },
-            { id: "f_ui", project_id: "proj_alpha", parent_id: "f_fe", name: "交互组件" },
-            { id: "f_design", project_id: "proj_alpha", parent_id: null, name: "设计" },
-          ],
-        }),
-      );
-      return;
-    }
-
-    if (req.method === "GET" && url.pathname === "/api/flowtask/projects/proj_beta/folders") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ folders: [] }));
+      res.end(JSON.stringify({ folders: serverFoldersByProject[pid] || [] }));
       return;
     }
 
@@ -340,7 +499,7 @@ createRoot(container).render(<Harness />);
       });
       req.on("end", () => {
         const parsed = body ? JSON.parse(body) : {};
-        placementRequests.push({ cid: decodeURIComponent(placeMatch[1]), body: parsed });
+        placementRequests.push({ cid: decodeURIComponent(placeMatch[1]), uid, body: parsed });
         if (failNextPlacement) {
           failNextPlacement = false;
           res.writeHead(503, { "Content-Type": "application/json" });
@@ -377,7 +536,8 @@ createRoot(container).render(<Harness />);
       if (ok) return;
       await sleep(30);
     }
-    throw new Error(`Timed out waiting for: ${predicateJs}`);
+    const debugState = await wc.executeJavaScript(`window.__GET_STATE__ && window.__GET_STATE__()`);
+    throw new Error(`Timed out waiting for: ${predicateJs}\nState: ${JSON.stringify(debugState)}`);
   }
 
   app.whenReady().then(async () => {
@@ -403,363 +563,480 @@ createRoot(container).render(<Harness />);
       wc.focus();
       await sleep(50);
 
-      // Seed K_user in localStorage for encrypted conversation creation
       await wc.executeJavaScript(`window.localStorage.setItem('flowuser_kUser', 'dummy-k-user-base64');`);
       await waitFor(wc, `document.querySelector('button[aria-label="新建对话"]')`);
 
-      // ── 1. Click "+" opens dropdown and does NOT immediately create ──
+      // ── 1. Compact 2-row main popover (NO inline expanded lists) + Enter icon ──
       await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().agentOptions.length === 4 && window.__GET_STATE__().locationOptions.length === 4`);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
       let st = await wc.executeJavaScript(`window.__GET_STATE__()`);
       assert.equal(st.open, true);
       assert.equal(st.triggerExpanded, "true");
+      assert.equal(st.submenuKind, null, "Level-2 submenu must be closed initially");
+      assert.equal(st.agentOptions.length, 0, "Agent list must NOT be expanded directly in main popover");
+      assert.equal(st.locationOptions.length, 0, "Project list must NOT be expanded directly in main popover");
+      assert.equal(st.agentRowText, "FLOPS");
+      assert.equal(st.locationRowText, "无项目");
+      assert.equal(st.hasEnterIcon, true, "Confirm button must display Return/Enter icon");
       assert.equal(st.calls.startConversation.length, 0, "Clicking + must NOT immediately create");
-      assert.equal(st.agentOptions[0].checked, "true", "default agent pre-selected");
-      assert.equal(st.agentOptions[3].hasLock, true, "encrypted agent shows lock badge");
-      assert.equal(st.locationOptions[0].key, "none");
-      assert.equal(st.locationOptions[0].selected, "true", "无项目 selected by default");
+      assert.equal(st.activeMainRow, "agent", "Opening focuses Row 1 (所用身份)");
 
-      // ── 2. Cancel via button / Esc LIFO / outside click creates nothing ──
-      await wc.executeJavaScript(`document.querySelector('[data-new-conv-cancel="true"]').click()`);
-      await sleep(50);
+      // Click Row 1 -> opens Agent Level-2 submenu (shows encrypted lock badge)
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="agent"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'agent' && window.__GET_STATE__().agentOptions.length === 4`);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false);
-      assert.equal(st.calls.startConversation.length, 0);
-      assert.equal(st.activeAriaLabel, "新建对话", "Cancel restores focus to + button");
+      assert.equal(st.agentOptions[3].hasLock, true, "Encrypted agent shows lock badge in submenu");
 
-      // Reopen, pick non-default agent, press Escape -> closes popover ONLY (sidebar stays closed)
+      // Click Row 2 -> switches to Location Level-2 submenu
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'location' && window.__GET_STATE__().locationOptions.length === 4`);
+
+      // ── 2. Layered Esc LIFO: Esc #1 closes submenu ONLY, Esc #2 closes main popover, Esc #3 opens sidebar ──
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().submenuKind === null`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, true, "First Esc closes submenu ONLY");
+      assert.equal(st.activeMainRow, "location", "Closing location submenu restores focus to Row 2");
+      assert.equal(st.sidebarOpen, false, "First Esc must NOT open sidebar");
+
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.sidebarOpen, false, "Second Esc closes main popover without opening sidebar");
+      assert.equal(st.activeAriaLabel, "新建对话", "Closing main popover restores focus to + trigger");
+      assert.equal(st.calls.startConversation.length, 0, "Cancel creates nothing");
+      assert.equal(prefPostHistory.length, 0, "Cancel must NOT save preference");
+
+      // Third Esc -> sidebar opens normally
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `window.__GET_STATE__().sidebarOpen === true`);
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `window.__GET_STATE__().sidebarOpen === false`);
+
+      // Cancel button & outside click create nothing
       await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
       await waitFor(wc, `window.__GET_STATE__().open`);
-      await wc.executeJavaScript(`document.querySelector('[data-agent-option="coder"]').click()`);
-      await sendKey(wc, "Escape");
-      await sleep(60);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false, "Escape closes popover");
-      assert.equal(st.sidebarOpen, false, "Escape LIFO prevents opening sidebar");
-      assert.equal(st.calls.startConversation.length, 0, "Escape cancel creates nothing");
-      assert.equal(st.activeAriaLabel, "新建对话", "Escape restores focus to + button");
-
-      // Second Escape after popover closed -> sidebar opens normally
-      await sendKey(wc, "Escape");
-      await sleep(60);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.sidebarOpen, true, "Esc sidebar still works once popover closed");
-      await sendKey(wc, "Escape"); // close sidebar
-      await sleep(60);
-
-      // Reopen and click outside -> closes without creating
+      await wc.executeJavaScript(`document.querySelector('[data-new-conv-cancel="true"]').click()`);
+      await waitFor(wc, `!window.__GET_STATE__().open`);
       await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
       await waitFor(wc, `window.__GET_STATE__().open`);
       await wc.executeJavaScript(`document.getElementById('outside-area').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+      assert.equal(prefPostHistory.length, 0, "Cancel / outside click must NOT save preference");
+
+      // ── 3. Zero-mouse full keyboard path: Cmd+N -> Enter immediate create; then Level-2 submenus + Enter ──
+      await wc.executeJavaScript(`window.__SET_PLATFORM__('darwin'); window.__RESET_CALLS__(); document.getElementById('mock-composer').focus();`);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+      // Press Enter right on main popover -> immediately creates default + 无项目!
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.calls.startConversation.length, 1);
+      assert.equal(st.calls.startConversation[0].bound_agent_id, "default");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.agent_id, "default");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.project_id, null);
+
+      // Zero-mouse full submenu flow: Cmd+N -> ArrowRight (Agent submenu) -> ArrowDown x2 (coder) -> Enter (selects ONLY!)
+      // -> ArrowDown (Location row) -> ArrowRight (Location submenu) -> ArrowDown (Alpha) -> ArrowRight (expand)
+      // -> ArrowDown x3 (研发 -> 前端 -> 交互组件) -> Enter (selects ONLY!) -> Enter on main menu (creates!)
+      await wc.executeJavaScript(`window.__RESET_CALLS__();`);
+      placementRequests.length = 0;
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+
+      // IME composition Enter must NOT create
+      await wc.executeJavaScript(`
+        document.querySelector('[data-main-row="agent"]').dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true })
+        );
+      `);
       await sleep(50);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false);
+      assert.equal(st.open, true, "IME Enter must NOT submit");
       assert.equal(st.calls.startConversation.length, 0);
 
-      // ── 3. Explicit creation: chosen Agent + "无项目" ──
-      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().agentOptions.length === 4`);
+      // Open Agent submenu via ArrowRight
+      await sendKey(wc, "Right");
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'agent' && window.__GET_STATE__().activeAgentOption === 'default'`);
+      await sendKey(wc, "Down"); // research
+      await sendKey(wc, "Down"); // coder
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.activeAgentOption, "coder");
+
+      // Enter in submenu selects coder and closes ONLY submenu — MUST NOT create!
+      await sendKey(wc, "Return");
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().submenuKind === null`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.calls.startConversation.length, 0, "Enter inside Agent submenu must NOT create conversation");
+      assert.equal(st.agentRowText, "工程助手");
+      assert.equal(st.activeMainRow, "agent");
+
+      // ArrowDown to Row 2 (所属项目) -> ArrowRight opens Location submenu
+      await sendKey(wc, "Down");
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.activeMainRow, "location");
+      await sendKey(wc, "Right");
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'location' && window.__GET_STATE__().activeLocationOption === 'none'`);
+
+      // Navigate to 项目 Alpha -> expand -> 研发 -> 前端 -> 交互组件
+      await sendKey(wc, "Down"); // project:proj_alpha
+      await sendKey(wc, "Right"); // expand proj_alpha & fetch folders
+      await waitFor(wc, `window.__GET_STATE__().locationOptions.some((r) => r.key === 'folder:proj_alpha:f_ui')`);
+      await sendKey(wc, "Down"); // f_dev
+      await sendKey(wc, "Down"); // f_fe
+      await sendKey(wc, "Down"); // f_ui
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.activeLocationOption, "folder:proj_alpha:f_ui");
+
+      // Enter inside Location submenu selects nested folder and closes ONLY submenu — MUST NOT create!
+      await sendKey(wc, "Return");
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().submenuKind === null`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.calls.startConversation.length, 0, "Enter inside Location submenu must NOT create conversation");
+      assert.equal(st.locationRowText, "项目 Alpha / 研发 / 前端 / 交互组件");
+      assert.equal(st.activeMainRow, "location");
+
+      // Rapid double-Enter on main menu -> anti-duplicate guard creates strictly 1 conversation!
+      await wc.executeJavaScript(`window.__MOCK_CONFIG__.startDelayMs = 120;`);
+      wc.sendInputEvent({ type: "keyDown", keyCode: "Return" });
+      wc.sendInputEvent({ type: "char", keyCode: "\r" });
+      wc.sendInputEvent({ type: "keyUp", keyCode: "Return" });
+      await sleep(20);
+      wc.sendInputEvent({ type: "keyDown", keyCode: "Return" });
+      wc.sendInputEvent({ type: "char", keyCode: "\r" });
+      wc.sendInputEvent({ type: "keyUp", keyCode: "Return" });
+
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      await wc.executeJavaScript(`window.__MOCK_CONFIG__.startDelayMs = 0;`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.calls.startConversation.length, 1, "Rapid double-Enter must create strictly 1 conversation");
+      assert.equal(st.calls.startConversation[0].bound_agent_id, "coder");
+      assert.equal(placementRequests.length, 1);
+      assert.deepEqual(placementRequests[0].body, {
+        flowtask_project_id: "proj_alpha",
+        flowtask_folder_id: "f_ui",
+      });
+      // Verify persisted on server AND NOT in localStorage!
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.agent_id, "coder");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.project_id, "proj_alpha");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.folder_id, "f_ui");
+      assert.deepEqual(st.localStorageKeys, ["flowuser_kUser"], "Preference must NEVER be written to localStorage");
+
+      // ── 4. Cross-device / Re-login restoration (fresh component mount) + instant Enter ──
+      await wc.executeJavaScript(`window.__RESET_CALLS__(); window.__REMOUNT_MENU__();`);
+      placementRequests.length = 0;
+      await sleep(60);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(
+        wc,
+        `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled && window.__GET_STATE__().agentRowText === '工程助手' && window.__GET_STATE__().locationRowText === '项目 Alpha / 研发 / 前端 / 交互组件'`,
+      );
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.calls.startConversation[0].bound_agent_id, "coder");
+      assert.deepEqual(placementRequests[0].body, {
+        flowtask_project_id: "proj_alpha",
+        flowtask_folder_id: "f_ui",
+      });
+
+      // ── 5. Cancel, creation error, placement failure & "直接打开" MUST NOT overwrite preference; retry succeeds & saves ──
+      await wc.executeJavaScript(`window.__RESET_CALLS__();`);
+      const prefPostCountBefore = prefPostHistory.length;
+
+      // 5a. Change selection then Esc cancel
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="agent"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'agent'`);
       await wc.executeJavaScript(`document.querySelector('[data-agent-option="research"]').click()`);
-      await wc.executeJavaScript(`document.querySelector('[data-new-conv-confirm="true"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().calls.created.length === 1`);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false);
-      assert.deepEqual(st.calls.startConversation, [{ encrypted: true, bound_agent_id: "research" }]);
-      assert.equal(st.calls.setConversationFlowtaskProject.length, 0);
-      assert.equal(placementRequests.length, 0);
-      assert.equal(st.calls.created[0].seed.insertAtStart, true);
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+      assert.equal(prefPostHistory.length, prefPostCountBefore, "Cancel must NOT post preference");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.agent_id, "coder");
 
-      // ── 4. Explicit creation: encrypted Agent + Project root ──
-      await wc.executeJavaScript(`window.__RESET_CALLS__()`);
-      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().locationOptions.length === 4`);
+      // 5b. Creation failure must NOT overwrite preference
+      await wc.executeJavaScript(`window.__MOCK_CONFIG__.startError = '权限不足：无法使用该身份';`);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="agent"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'agent'`);
       await wc.executeJavaScript(`document.querySelector('[data-agent-option="secret_agent"]').click()`);
-      await wc.executeJavaScript(`document.querySelector('[data-location-option="project:proj_alpha"]').click()`);
-      await wc.executeJavaScript(`document.querySelector('[data-new-conv-confirm="true"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().calls.created.length === 1`);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false);
-      assert.deepEqual(st.calls.startConversation, [{ encrypted: true, bound_agent_id: "secret_agent" }]);
-      assert.deepEqual(st.calls.setConversationFlowtaskProject, [
-        { conversation_id: st.calls.created[0].cid, flowtask_project_id: "proj_alpha" },
-      ]);
-
-      // ── 5. Explicit creation: Agent + 3-level nested folder inside project ──
-      await wc.executeJavaScript(`window.__RESET_CALLS__()`);
-      placementRequests.length = 0;
-      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().locationOptions.length === 4`);
-      await wc.executeJavaScript(`document.querySelector('[data-agent-option="coder"]').click()`);
-      await wc.executeJavaScript(`document.querySelector('[data-location-option="project:proj_alpha"]').click()`);
-      await waitFor(wc, `document.querySelector('[data-location-option="folder:proj_alpha:f_ui"]')`);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      const uiRow = st.locationOptions.find((x) => x.key === "folder:proj_alpha:f_ui");
-      assert.equal(uiRow.depth, "3", "Nested folder depth 3");
-      assert.equal(uiRow.level, "4", "Nested folder aria-level 4");
-      await wc.executeJavaScript(`document.querySelector('[data-location-option="folder:proj_alpha:f_ui"]').click()`);
-      await wc.executeJavaScript(`document.querySelector('[data-new-conv-confirm="true"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().calls.created.length === 1`);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false);
-      assert.deepEqual(st.calls.startConversation, [{ encrypted: true, bound_agent_id: "coder" }]);
-      assert.equal(placementRequests.length, 1);
-      assert.deepEqual(placementRequests[0].body, {
-        flowtask_project_id: "proj_alpha",
-        flowtask_folder_id: "f_ui",
-      });
-
-      // ── 6. Full Keyboard Flow (ArrowDown open, radiogroup, Tab, nested tree ArrowRight/Left, Enter) ──
-      await wc.executeJavaScript(`window.__RESET_CALLS__()`);
-      placementRequests.length = 0;
-      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').focus()`);
-      await sendKey(wc, "Down");
-      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().agentOptions.length === 4`);
-      // Move down twice in radiogroup (default -> research -> coder) and select with Space
-      await sendKey(wc, "Down");
-      await sendKey(wc, "Down");
-      await sendKey(wc, "Space");
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(
-        st.agentOptions.find((a) => a.id === "coder").checked,
-        "true",
-        "Keyboard Space selected coder",
-      );
-      assert.equal(st.calls.startConversation.length, 0, "Selecting agent via keyboard does NOT immediately create");
-
-      // Single Tab jumps straight from Agent radiogroup to Location tree
-      await sendKey(wc, "Tab");
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.activeLocationOption, "none", "Tab jumps directly to Location tree");
-
-      // ArrowDown to proj_alpha -> ArrowRight expands & loads folders
-      await sendKey(wc, "Down");
-      await sendKey(wc, "Right");
-      await waitFor(wc, `document.querySelector('[data-location-option="folder:proj_alpha:f_ui"]')`);
-
-      // Navigate into nested folders: ArrowRight -> f_dev, ArrowDown -> f_fe, ArrowLeft collapses f_fe
-      await sendKey(wc, "Right");
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.activeLocationOption, "folder:proj_alpha:f_dev");
-
-      await sendKey(wc, "Down");
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.activeLocationOption, "folder:proj_alpha:f_fe");
-
-      await sendKey(wc, "Left");
-      await sleep(40);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(
-        st.locationOptions.some((x) => x.key === "folder:proj_alpha:f_ui"),
-        false,
-        "ArrowLeft collapsed nested parent folder",
-      );
-
-      // ArrowRight expands f_fe again, ArrowRight enters f_ui, Enter selects f_ui
-      await sendKey(wc, "Right");
-      await waitFor(wc, `document.querySelector('[data-location-option="folder:proj_alpha:f_ui"]')`);
-      await sendKey(wc, "Right");
       await sendKey(wc, "Return");
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(
-        st.locationOptions.find((x) => x.key === "folder:proj_alpha:f_ui").selected,
-        "true",
-        "Enter selected nested folder",
-      );
-      assert.equal(st.calls.startConversation.length, 0, "Selecting folder via Enter does NOT prematurely create");
+      await waitFor(wc, `window.__GET_STATE__().errorText.includes('权限不足')`);
+      assert.equal(prefPostHistory.length, prefPostCountBefore, "Creation failure must NOT post preference");
+      await wc.executeJavaScript(`window.__MOCK_CONFIG__.startError = null;`);
 
-      // Tab -> Cancel, Tab -> Confirm, Tab wraps inside popover back to Agent radiogroup!
-      await sendKey(wc, "Tab");
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.activeCancel, true, "Tab moves from tree to Cancel");
-      await sendKey(wc, "Tab");
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.activeConfirm, true, "Tab moves to Confirm");
-      await sendKey(wc, "Tab");
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.activeInsidePopover, true, "Tab wraps inside popover");
-      // Shift+Tab wraps back to Confirm, press Return to create!
-      await sendKey(wc, "Tab", ["shift"]);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.activeConfirm, true);
+      // 5c. Placement failure + "直接打开" must NOT overwrite preference
+      failNextPlacement = true;
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'location'`);
+      await waitFor(wc, `window.__GET_STATE__().locationOptions.some((r) => r.key === 'folder:proj_alpha:f_design')`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-option="folder:proj_alpha:f_design"]').click()`);
       await sendKey(wc, "Return");
-      await waitFor(wc, `window.__GET_STATE__().calls.created.length === 1`);
-      assert.equal(placementRequests.length, 1);
-      assert.deepEqual(placementRequests[0].body, {
-        flowtask_project_id: "proj_alpha",
-        flowtask_folder_id: "f_ui",
-      });
+      await waitFor(wc, `window.__GET_STATE__().errorText.includes('对话已创建')`);
+      assert.equal(prefPostHistory.length, prefPostCountBefore, "Placement failure must NOT post preference");
+      // Click "直接打开" -> still must NOT overwrite preference
+      await wc.executeJavaScript(`Array.from(document.querySelectorAll('button')).find((b) => b.textContent.trim() === '直接打开').click()`);
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+      assert.equal(prefPostHistory.length, prefPostCountBefore, "Opening unbound after bind failure must NOT overwrite preference");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.agent_id, "coder");
 
-      // ── 7. Missing K_user encryption guard ──
-      await wc.executeJavaScript(`window.__RESET_CALLS__(); window.localStorage.removeItem('flowuser_kUser');`);
-      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().open`);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.confirmDisabled, true, "Confirm disabled when K_user missing");
-      assert.ok(
-        st.alerts.some((t) => t.includes("K_user")),
-        "Missing K_user warning alert displayed",
-      );
-      await sendKey(wc, "Escape");
-      await sleep(50);
-
-      // Restore K_user
-      await wc.executeJavaScript(`window.localStorage.setItem('flowuser_kUser', 'dummy-k-user-base64');`);
-
-      // ── 8. Agent permission/load error (403) blocks creation until retry ──
-      await wc.executeJavaScript(`window.__MOCK_CONFIG__.agentIdsError = 'HTTP 403 无权访问 Agent 身份';`);
-      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().alerts.some((t) => t.includes('403'))`);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.confirmDisabled, true, "Confirm disabled on Agent 403 error");
-      assert.equal(st.agentOptions.length, 0, "Stale agent identities cleared on 403");
-      await wc.executeJavaScript(`window.__MOCK_CONFIG__.agentIdsError = null;`);
-      await wc.executeJavaScript(`document.querySelector('[data-section="agent"] .new-conv-menu-inline-retry').click()`);
-      await waitFor(wc, `window.__GET_STATE__().agentOptions.length === 4 && !window.__GET_STATE__().confirmDisabled`);
-      await sendKey(wc, "Escape");
-      await sleep(50);
-
-      // ── 9. Creation failure & Placement failure + non-duplicate retry ──
-      await wc.executeJavaScript(`window.__RESET_CALLS__(); window.__MOCK_CONFIG__.startError = '后端服务暂时不可用';`);
-      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().open`);
-      await wc.executeJavaScript(`document.querySelector('[data-new-conv-confirm="true"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().errorText.includes('后端服务暂时不可用')`);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, true, "Popover stays open on create error");
-      assert.equal(st.calls.created.length, 0);
-
-      // Placement failure -> keeps created cid, retry placement does NOT call startConversation again!
-      await wc.executeJavaScript(`window.__RESET_CALLS__(); window.__MOCK_CONFIG__.startError = null;`);
+      // 5d. Placement failure + "重试归属" reuses same cid without duplicate creation AND updates preference on success!
+      await wc.executeJavaScript(`window.__RESET_CALLS__();`);
       placementRequests.length = 0;
       failNextPlacement = true;
-      await wc.executeJavaScript(`document.querySelector('[data-location-option="project:proj_alpha"]').click()`);
-      await waitFor(wc, `document.querySelector('[data-location-option="folder:proj_alpha:f_ui"]')`);
-      await wc.executeJavaScript(`document.querySelector('[data-location-option="folder:proj_alpha:f_ui"]').click()`);
-      await wc.executeJavaScript(`document.querySelector('[data-new-conv-confirm="true"]').click()`);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="agent"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'agent'`);
+      await wc.executeJavaScript(`document.querySelector('[data-agent-option="secret_agent"]').click()`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().locationOptions.some((r) => r.key === 'folder:proj_alpha:f_design')`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-option="folder:proj_alpha:f_design"]').click()`);
+      await sendKey(wc, "Return");
       await waitFor(wc, `window.__GET_STATE__().errorText.includes('FlowTask 归属服务暂不可用')`);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, true, "Popover stays open on placement failure");
-      assert.equal(st.calls.startConversation.length, 1);
-      assert.equal(st.confirmText, "重试归属");
+      const firstCid = placementRequests[0].cid;
 
-      // Click Retry -> binds the SAME conversation ID without calling startConversation again
-      await wc.executeJavaScript(`document.querySelector('[data-new-conv-confirm="true"]').click()`);
-      await waitFor(wc, `window.__GET_STATE__().calls.created.length === 1`);
+      // Retry placement via Confirm / Enter -> must NOT call startConversation again!
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false);
-      assert.equal(st.calls.startConversation.length, 1, "Retry placement MUST NOT create duplicate conversation");
+      assert.equal(st.calls.startConversation.length, 1, "Placement retry must NOT duplicate conversation");
       assert.equal(placementRequests.length, 2);
-      assert.equal(placementRequests[0].cid, placementRequests[1].cid);
+      assert.equal(placementRequests[1].cid, firstCid);
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.agent_id, "secret_agent");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.folder_id, "f_design");
 
-      // ── 10. Mac Command+N & Windows Control+N shortcut, modal/overlay/xterm priority, focus restore, no native window conflict ──
-      await wc.executeJavaScript(`window.__RESET_CALLS__(); window.__SET_PLATFORM__('darwin');`);
-      placementRequests.length = 0;
-
-      // 10a. Focus composer -> Mac Command+N opens the same dropdown, focuses inside it, does NOT create, does NOT open native window
-      await wc.executeJavaScript(`document.getElementById('mock-composer').focus()`);
+      // ── 6. Strict Per-Account Isolation (Account A -> Account B -> Account A) ──
+      await wc.executeJavaScript(`window.__RESET_CALLS__(); window.__SET_ACCOUNT__('u_b');`);
+      await sleep(60);
       await sendKey(wc, "N", ["meta"]);
-      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().agentOptions.length === 4`);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, true, "Mac Cmd+N opens NewConversationMenu");
-      assert.equal(st.activeInsidePopover, true, "Mac Cmd+N moves focus into popover");
-      assert.equal(st.activeAgentOption, "default", "Mac Cmd+N focuses default agent option");
-      assert.equal(st.calls.startConversation.length, 0, "Mac Cmd+N must NOT immediately create");
-      assert.equal(BrowserWindow.getAllWindows().length, 1, "Mac Cmd+N must NOT open native Electron window");
+      assert.equal(st.agentRowText, "FLOPS", "Account B must NOT inherit Account A's agent preference");
+      assert.equal(st.locationRowText, "无项目", "Account B must NOT inherit Account A's project preference");
 
-      // Wrong-platform Ctrl+N on Mac while closed & Cmd+Shift+N must NOT open
-      await sendKey(wc, "N", ["meta"]); // toggle closed -> restores focus to composer!
-      await sleep(50);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false, "Second Mac Cmd+N toggles dropdown closed");
-      assert.equal(st.activeId, "mock-composer", "Closing via Cmd+N restores focus to composer");
-      assert.equal(st.calls.startConversation.length, 0, "Toggle close must NOT create");
+      // Account B creates with research + proj_beta
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="agent"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'agent'`);
+      await wc.executeJavaScript(`document.querySelector('[data-agent-option="research"]').click()`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().locationOptions.some((r) => r.key === 'project:proj_beta')`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-option="project:proj_beta"]').click()`);
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+      assert.equal(prefsByUser.u_b.new_conversation_defaults.agent_id, "research");
+      assert.equal(prefsByUser.u_b.new_conversation_defaults.project_id, "proj_beta");
+      // Account A untouched
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.agent_id, "secret_agent");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.folder_id, "f_design");
 
-      await sendKey(wc, "N", ["control"]);
-      await sendKey(wc, "N", ["meta", "shift"]);
-      await sleep(50);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false, "Ctrl+N on Mac and Cmd+Shift+N must NOT open dropdown");
-
-      // Mac Cmd+N -> Escape closes dropdown & restores focus to composer without opening sidebar
-      await wc.executeJavaScript(`document.getElementById('mock-composer').focus()`);
+      // Switch back to Account A -> restores Account A's exact preference!
+      await wc.executeJavaScript(`window.__SET_ACCOUNT__('u_a');`);
+      await sleep(60);
       await sendKey(wc, "N", ["meta"]);
-      await waitFor(wc, `window.__GET_STATE__().open`);
+      await waitFor(
+        wc,
+        `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled && window.__GET_STATE__().agentRowText === '私密助手' && window.__GET_STATE__().locationRowText === '项目 Alpha / 设计'`,
+      );
       await sendKey(wc, "Escape");
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+
+      // ── 7. Stale / Deleted / Unauthorized target guards (MUST block silent creation!) ──
+      // 7a. Folder deleted on server
+      serverFoldersByProject.proj_alpha = serverFoldersByProject.proj_alpha.filter((f) => f.id !== "f_design");
+      await wc.executeJavaScript(`window.__RESET_CALLS__(); window.__REMOUNT_MENU__();`);
+      await sleep(60);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().prefWarningText.includes('文件夹')`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.confirmDisabled, true, "Deleted saved folder must block creation");
+      assert.equal(st.locationRowWarning, true);
+      await sendKey(wc, "Return");
       await sleep(60);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false);
-      assert.equal(st.sidebarOpen, false);
-      assert.equal(st.activeId, "mock-composer", "Escape restores focus back to composer");
+      assert.equal(st.calls.startConversation.length, 0, "Enter must NOT silently create when saved folder is deleted");
 
-      // 10b. Modal priority: aria-modal="true" blocks Cmd+N
-      await wc.executeJavaScript(`window.__SET_MODAL__(true)`);
-      await waitFor(wc, `document.getElementById('blocking-modal')`);
+      // User explicitly re-selects proj_alpha root -> block clears & Enter succeeds
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'location'`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-option="project:proj_alpha"]').click()`);
+      await waitFor(wc, `!window.__GET_STATE__().confirmDisabled && window.__GET_STATE__().prefWarningText === ''`);
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.project_id, "proj_alpha");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.folder_id, null);
+
+      // 7b. Project deleted / unauthorized on server
+      serverProjects = serverProjects.filter((p) => p.id !== "proj_alpha");
+      await wc.executeJavaScript(`window.__RESET_CALLS__(); window.__REMOUNT_MENU__();`);
+      await sleep(60);
       await sendKey(wc, "N", ["meta"]);
-      await sleep(50);
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().prefWarningText.includes('项目')`);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false, "Blocking aria-modal must block Cmd+N");
-      await wc.executeJavaScript(`window.__SET_MODAL__(false)`);
-      await sleep(40);
+      assert.equal(st.confirmDisabled, true, "Deleted saved project must block creation");
+      assert.equal(st.locationRowWarning, true);
+      await sendKey(wc, "Return");
+      await sleep(60);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.calls.startConversation.length, 0, "Enter must NOT silently create when saved project is deleted");
 
-      // 10c. Other Esc-claimed overlay blocks Cmd+N
-      await wc.executeJavaScript(`window.__SET_OTHER_OVERLAY__(true)`);
+      // Re-select 无项目 -> unblocks and creates
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'location'`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-option="none"]').click()`);
+      await waitFor(wc, `!window.__GET_STATE__().confirmDisabled`);
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.project_id, null);
+
+      // 7c. Saved Agent revoked / unavailable
+      await wc.executeJavaScript(`
+        window.__MOCK_CONFIG__.agentIdsByUser.u_a = ['default', 'research', 'coder'];
+        window.__RESET_CALLS__();
+        window.__REMOUNT_MENU__();
+      `);
+      await sleep(60);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().prefWarningText.includes('身份')`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.confirmDisabled, true, "Revoked saved agent must block creation");
+      assert.equal(st.agentRowWarning, true);
+      await sendKey(wc, "Return");
+      await sleep(60);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.calls.startConversation.length, 0, "Enter must NOT silently fall back to another agent");
+
+      // User explicitly picks coder -> unblocks and creates
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="agent"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'agent'`);
+      await wc.executeJavaScript(`document.querySelector('[data-agent-option="coder"]').click()`);
+      await waitFor(wc, `!window.__GET_STATE__().confirmDisabled && window.__GET_STATE__().prefWarningText === ''`);
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.agent_id, "coder");
+
+      // ── 8. Network / sync failure resilience (POST fail & GET fail + direct HTTP fallback) ──
+      // 8a. POST save failure: creation still succeeds, warning emitted, reopening keeps user's visible choice!
+      failNextPrefPost = true;
+      await wc.executeJavaScript(`window.__RESET_CALLS__();`);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="agent"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'agent'`);
+      await wc.executeJavaScript(`document.querySelector('[data-agent-option="research"]').click()`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().locationOptions.some((r) => r.key === 'project:proj_beta')`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-option="project:proj_beta"]').click()`);
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.ok(
+        st.calls.errors.some((e) => e.includes("偏好同步失败")),
+        "POST preference failure should emit non-destructive sync warning",
+      );
+
+      // Reopen in same session -> visible choice (research + proj_beta) is NOT lost & notice shown
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().prefNoticeText.includes('同步失败')`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.agentRowText, "研究员", "Visible agent choice must be preserved after sync failure");
+      assert.equal(st.locationRowText, "项目 Beta", "Visible location choice must be preserved after sync failure");
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+
+      // 8b. GET read failure on fresh mount (also testing direct HTTP fallback when IPC lacks layout prefs)
+      failNextPrefGet = true;
+      await wc.executeJavaScript(`window.__SET_USE_IPC_PREFS__(false); window.__REMOUNT_MENU__();`);
+      await sleep(60);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().prefNoticeText.includes('未能读取')`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.confirmDisabled, false, "GET preference failure must NOT block manual creation");
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+
+      // Retry direct HTTP GET now succeeds and restores coder + 无项目
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(
+        wc,
+        `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled && window.__GET_STATE__().agentRowText === '工程助手'`,
+      );
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+
+      // ── 9. K_user guard, 403 agent guard, Cmd/Ctrl+N priority, Dark theme & Narrow viewport ──
+      // Missing K_user
+      await wc.executeJavaScript(`window.localStorage.removeItem('flowuser_kUser');`);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.confirmDisabled, true);
+      assert.ok(st.alerts.some((a) => a.includes("K_user")));
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+      await wc.executeJavaScript(`window.localStorage.setItem('flowuser_kUser', 'dummy-k-user-base64');`);
+
+      // 403 agent load error -> blocks until retry succeeds
+      await wc.executeJavaScript(`window.__MOCK_CONFIG__.agentIdsError = '403 Forbidden: 账号权限已失效';`);
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().agentErrorText.includes('403')`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.confirmDisabled, true);
+      await wc.executeJavaScript(`window.__MOCK_CONFIG__.agentIdsError = null; document.querySelector('[data-new-conv-agent-error="true"] button').click();`);
+      await waitFor(wc, `!window.__GET_STATE__().confirmDisabled`);
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+
+      // Modal blocks Cmd+N; other Esc overlay blocks open; Windows Ctrl+N yields to .xterm
+      await wc.executeJavaScript(`window.__SET_MODAL__(true);`);
       await sleep(40);
       await sendKey(wc, "N", ["meta"]);
-      await sleep(50);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false, "Active Esc-claimed overlay must block Cmd+N");
-      await wc.executeJavaScript(`window.__SET_OTHER_OVERLAY__(false)`);
+      assert.equal(st.open, false, "Modal must block Cmd+N");
+      await wc.executeJavaScript(`window.__SET_MODAL__(false); window.__SET_OTHER_OVERLAY__(true);`);
       await sleep(40);
-
-      // 10d. Disabled surface (e.g. Settings tab / workspace active) blocks Cmd+N
-      await wc.executeJavaScript(`window.__SET_SHORTCUT_ENABLED__(false)`);
-      await sleep(30);
       await sendKey(wc, "N", ["meta"]);
-      await sleep(50);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false, "Disabled shortcutEnabled must block Cmd+N");
-      await wc.executeJavaScript(`window.__SET_SHORTCUT_ENABLED__(true)`);
-      await sleep(30);
+      assert.equal(st.open, false, "Other Esc overlay must block Cmd+N");
+      await wc.executeJavaScript(`window.__SET_OTHER_OVERLAY__(false);`);
 
-      // 10e. Windows Control+N opens dropdown, yields inside .xterm, and does NOT open on Meta+N
       await wc.executeJavaScript(`window.__SET_PLATFORM__('win32'); document.getElementById('mock-xterm-input').focus();`);
+      await sleep(30);
       await sendKey(wc, "N", ["control"]);
-      await sleep(50);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false, "Windows Ctrl+N inside .xterm must yield to terminal ^N");
-
+      assert.equal(st.open, false, "Windows Ctrl+N inside .xterm must yield to ^N");
       await wc.executeJavaScript(`document.getElementById('mock-composer').focus();`);
-      await sendKey(wc, "N", ["meta"]);
-      await sleep(40);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false, "Windows Meta+N must NOT open dropdown");
-
       await sendKey(wc, "N", ["control"]);
-      await waitFor(wc, `window.__GET_STATE__().open && window.__GET_STATE__().agentOptions.length === 4`);
-      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, true, "Windows Ctrl+N opens NewConversationMenu");
-      assert.equal(st.activeInsidePopover, true, "Windows Ctrl+N focuses inside popover");
-      assert.equal(st.calls.startConversation.length, 0, "Windows Ctrl+N must NOT immediately create");
-      assert.equal(BrowserWindow.getAllWindows().length, 1, "Windows Ctrl+N must NOT open native window");
+      await waitFor(wc, `window.__GET_STATE__().open`);
+      await sendKey(wc, "N", ["control"]); // toggle close
+      await waitFor(wc, `!window.__GET_STATE__().open`);
 
-      // Confirm creation via Cmd/Ctrl+Enter after opening via Windows Ctrl+N
-      await sendKey(wc, "Down"); // research
-      await sendKey(wc, "Space");
-      await sendKey(wc, "Return", ["control"]);
-      await waitFor(wc, `window.__GET_STATE__().calls.created.length === 1`);
+      // Dark theme & narrow viewport (360x560): submenu stays completely inside viewport bounds
+      await wc.executeJavaScript(`document.documentElement.setAttribute('data-theme', 'dark');`);
+      win.setContentSize(360, 560);
+      await sleep(80);
+      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().open`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'location'`);
+      await sleep(60);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.open, false);
-      assert.deepEqual(st.calls.startConversation, [{ encrypted: true, bound_agent_id: "research" }]);
+      assert.ok(st.popoverRect.left >= 0 && st.popoverRect.right <= st.viewport.width, "Main popover must stay within narrow viewport");
+      assert.ok(st.submenuRect.left >= 0 && st.submenuRect.right <= st.viewport.width, "Level-2 submenu must NOT clip horizontally on narrow viewport");
+      assert.ok(st.submenuRect.bottom <= st.viewport.height, "Level-2 submenu must stay within viewport height");
 
-      console.log("PASS: all real Electron NewConversationMenu tests succeeded!");
-      win.close();
-      server.close();
-      app.exit(0);
-    } catch (err) {
-      console.error("FAIL:", err);
+      console.log("PASS: NewConversationMenu Level-2 submenu, keyboard & cross-device account preference Electron tests passed.");
+    } finally {
       if (win && !win.isDestroyed()) win.close();
       server.close();
-      app.exit(1);
     }
-  });
+  })
+    .then(() => app.exit(0))
+    .catch((err) => {
+      console.error("FAIL:", err);
+      app.exit(1);
+    });
 }
