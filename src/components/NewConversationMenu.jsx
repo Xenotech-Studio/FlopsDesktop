@@ -11,6 +11,7 @@ import {
   Loader2,
   Lock,
   MessageSquare,
+  ShieldCheck,
 } from "lucide-react";
 import { buildAuthHeaders, setFlowtaskSession } from "../flowtaskCoreInit.js";
 import {
@@ -1724,8 +1725,9 @@ export default function NewConversationMenu({
                         className="new-conv-menu-item-badge"
                         title="端到端加密身份"
                         aria-label="端到端加密身份"
+                        data-new-conv-encryption-icon="shield"
                       >
-                        <Lock size={11} strokeWidth={2.2} aria-hidden="true" />
+                        <ShieldCheck size={12} strokeWidth={2.25} aria-hidden="true" />
                       </span>
                     ) : null}
                     {selected ? (
@@ -2032,8 +2034,9 @@ export default function NewConversationMenu({
                   className="new-conv-menu-item-badge"
                   title="端到端加密身份"
                   aria-label="端到端加密身份"
+                  data-new-conv-encryption-icon="shield"
                 >
-                  <Lock size={11} strokeWidth={2.2} aria-hidden="true" />
+                  <ShieldCheck size={12} strokeWidth={2.25} aria-hidden="true" />
                 </span>
               ) : null}
               <span className="new-conv-selector-arrow" aria-hidden="true">
@@ -2224,8 +2227,13 @@ export default function NewConversationMenu({
 
         {/* Minimalist Footer with Enter icon */}
         <div className="new-conv-menu-footer">
-          <span className="new-conv-menu-summary" title="端到端加密对话">
-            <Lock size={11} strokeWidth={2.2} aria-hidden="true" />
+          <span
+            className="new-conv-menu-summary"
+            title="端到端加密对话"
+            aria-label="端到端加密对话"
+            data-new-conv-encryption-icon="shield"
+          >
+            <ShieldCheck size={12} strokeWidth={2.25} aria-hidden="true" />
             <span className="new-conv-menu-summary-text">端到端加密</span>
           </span>
           <div className="new-conv-menu-footer-actions">

@@ -267,6 +267,26 @@ function Harness() {
       triggerExpanded: trigger?.getAttribute('aria-expanded') || null,
       agentRowText: agentRow?.querySelector('.new-conv-selector-value')?.textContent?.trim() || '',
       agentRowWarning: agentRow?.getAttribute('data-row-warning') === 'true',
+      agentRowHasShieldBadge: Boolean(
+        agentRow?.querySelector('[aria-label="端到端加密身份"] svg.lucide-shield-check'),
+      ),
+      agentRowHasLockBadge: Boolean(
+        agentRow?.querySelector('[aria-label="端到端加密身份"] svg.lucide-lock'),
+      ),
+      footerSummaryHasShield: Boolean(
+        popover?.querySelector('.new-conv-menu-summary svg.lucide-shield-check'),
+      ),
+      footerSummaryHasLock: Boolean(
+        popover?.querySelector('.new-conv-menu-summary svg.lucide-lock'),
+      ),
+      footerSummaryAriaLabel:
+        popover?.querySelector('.new-conv-menu-summary')?.getAttribute('aria-label') || '',
+      footerSummaryColor: popover?.querySelector('.new-conv-menu-summary')
+        ? window.getComputedStyle(popover.querySelector('.new-conv-menu-summary')).color
+        : '',
+      kUserAlertHasLock: Boolean(
+        popover?.querySelector('.new-conv-menu-alert--top svg.lucide-lock'),
+      ),
       locationRowText: locationRow?.querySelector('.new-conv-selector-value')?.textContent?.trim() || '',
       locationRowWarning: locationRow?.getAttribute('data-row-warning') === 'true',
       hasEnterIcon: Boolean(confirmBtn?.querySelector('[data-new-conv-enter-icon="true"]')),
@@ -294,7 +314,8 @@ function Harness() {
         id: el.getAttribute('data-agent-option'),
         text: el.textContent.trim(),
         checked: el.getAttribute('aria-checked'),
-        hasLock: Boolean(el.querySelector('[aria-label="端到端加密身份"]')),
+        hasShield: Boolean(el.querySelector('[aria-label="端到端加密身份"] svg.lucide-shield-check')),
+        hasLock: Boolean(el.querySelector('[aria-label="端到端加密身份"] svg.lucide-lock')),
       })),
       locationOptions: Array.from(document.querySelectorAll('[data-location-option]')).map((el) => ({
         key: el.getAttribute('data-location-option'),
@@ -577,15 +598,31 @@ createRoot(container).render(<Harness />);
       assert.equal(st.locationOptions.length, 0, "Project list must NOT be expanded directly in main popover");
       assert.equal(st.agentRowText, "FLOPS");
       assert.equal(st.locationRowText, "无项目");
+      assert.equal(st.footerSummaryHasShield, true, "Footer encryption indicator must use ShieldCheck icon matching Tab hover");
+      assert.equal(st.footerSummaryHasLock, false, "Footer encryption indicator must NOT use Lock icon");
+      assert.equal(st.footerSummaryAriaLabel, "端到端加密对话", "Footer encryption indicator must preserve accessible label");
+      const lightFooterColor = st.footerSummaryColor;
       assert.equal(st.hasEnterIcon, true, "Confirm button must display Return/Enter icon");
       assert.equal(st.calls.startConversation.length, 0, "Clicking + must NOT immediately create");
       assert.equal(st.activeMainRow, "agent", "Opening focuses Row 1 (所用身份)");
 
-      // Click Row 1 -> opens Agent Level-2 submenu (shows encrypted lock badge)
+      // Click Row 1 -> opens Agent Level-2 submenu (shows encrypted shield badge matching Tab hover)
       await wc.executeJavaScript(`document.querySelector('[data-main-row="agent"]').click()`);
       await waitFor(wc, `window.__GET_STATE__().submenuKind === 'agent' && window.__GET_STATE__().agentOptions.length === 4`);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
-      assert.equal(st.agentOptions[3].hasLock, true, "Encrypted agent shows lock badge in submenu");
+      assert.equal(st.agentOptions[3].hasShield, true, "Encrypted agent must show ShieldCheck badge in submenu");
+      assert.equal(st.agentOptions[3].hasLock, false, "Encrypted agent must NOT show Lock badge in submenu");
+
+      // Select encrypted agent temporarily to verify main Row 1 also shows ShieldCheck badge, then revert to default
+      await wc.executeJavaScript(`document.querySelector('[data-agent-option="secret_agent"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === null && window.__GET_STATE__().agentRowText === '私密助手'`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.agentRowHasShieldBadge, true, "Main Row 1 must show ShieldCheck badge for encrypted agent");
+      assert.equal(st.agentRowHasLockBadge, false, "Main Row 1 must NOT show Lock badge for encrypted agent");
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="agent"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'agent'`);
+      await wc.executeJavaScript(`document.querySelector('[data-agent-option="default"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === null && window.__GET_STATE__().agentRowText === 'FLOPS'`);
 
       // Click Row 2 -> switches to Location Level-2 submenu
       await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
@@ -968,12 +1005,13 @@ createRoot(container).render(<Harness />);
       await waitFor(wc, `!window.__GET_STATE__().open`);
 
       // ── 9. K_user guard, 403 agent guard, Cmd/Ctrl+N priority, Dark theme & Narrow viewport ──
-      // Missing K_user
+      // Missing K_user (lock warning icon stays Lock — only encryption indicators use ShieldCheck)
       await wc.executeJavaScript(`window.localStorage.removeItem('flowuser_kUser');`);
       await sendKey(wc, "N", ["meta"]);
       await waitFor(wc, `window.__GET_STATE__().open`);
       st = await wc.executeJavaScript(`window.__GET_STATE__()`);
       assert.equal(st.confirmDisabled, true);
+      assert.equal(st.kUserAlertHasLock, true, "Missing K_user warning alert must keep Lock icon unchanged");
       assert.ok(st.alerts.some((a) => a.includes("K_user")));
       await sendKey(wc, "Escape");
       await waitFor(wc, `!window.__GET_STATE__().open`);
@@ -1027,6 +1065,8 @@ createRoot(container).render(<Harness />);
       assert.ok(st.popoverRect.left >= 0 && st.popoverRect.right <= st.viewport.width, "Main popover must stay within narrow viewport");
       assert.ok(st.submenuRect.left >= 0 && st.submenuRect.right <= st.viewport.width, "Level-2 submenu must NOT clip horizontally on narrow viewport");
       assert.ok(st.submenuRect.bottom <= st.viewport.height, "Level-2 submenu must stay within viewport height");
+      assert.equal(st.footerSummaryHasShield, true, "Dark theme narrow viewport retains ShieldCheck icon");
+      assert.notEqual(st.footerSummaryColor, lightFooterColor, "Dark theme updates ShieldCheck footer color cleanly");
 
       console.log("PASS: NewConversationMenu Level-2 submenu, keyboard & cross-device account preference Electron tests passed.");
     } finally {
