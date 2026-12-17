@@ -21,7 +21,7 @@
 
 html[data-theme="dark"] .composer-mic-button.is-realtime-live,
 [data-theme="dark"] .composer-mic-button.is-realtime-live {
-  --rt-mic-accent: var(--color-text-strong, #f4f4f5);
+  --rt-mic-accent: #ffffff;
   color: var(--rt-mic-accent);
   background: color-mix(in srgb, var(--rt-mic-accent) 16%, transparent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--rt-mic-accent) 38%, transparent);

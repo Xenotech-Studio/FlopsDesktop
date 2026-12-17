@@ -571,9 +571,7 @@ app.whenReady().then(async () => {
       ["darkFloatingPrimaryBg", res.darkFloatingPrimaryBg],
       ["darkLockedThumbBg", res.darkLockedThumbBg],
     ]) {
-      const rgb = parseRgb(col);
-      assert.equal(isNeutral(rgb), true, `${label} must be neutral monochrome, got ${col}`);
-      assert.ok(rgb[0] >= 210, `${label} in dark mode must be light/white neutral, got ${col}`);
+      assert.equal(col, "rgb(255, 255, 255)", `${label} in dark mode must be pure white #ffffff, got ${col}`);
     }
 
     // Strict contrast check on solid buttons & locked SlideToLock thumb (NO white-on-light in dark mode!)
