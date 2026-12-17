@@ -330,6 +330,153 @@ test('sidebarPlacementQueue: serializes per-cid requests, coalesces rapid drops,
   coord.dispose();
 });
 
+test('sidebarPlacementQueue: 4A/4B/4C account & credential isolation and 5B/5C stale intermediate vs external refresh', async () => {
+  let activeAccount = 'acctA';
+  const sent = [];
+  const pending = [];
+  const overridesByAccount = {};
+  const errors = [];
+
+  const coord = createPlacementCoordinator({
+    executeRequest: ({ accountKey, cid, pid, fid, requestContext }) =>
+      new Promise((resolve, reject) => {
+        sent.push({ accountKey, cid, pid, fid, auth: requestContext?.headers?.Authorization });
+        pending.push({ accountKey, cid, pid, fid, resolve, reject });
+      }),
+    onOverridesChange: (next, accountKey) => {
+      overridesByAccount[accountKey] = next;
+    },
+    onError: (err) => errors.push(err),
+    isAccountActive: (acct) => acct === activeAccount,
+  });
+
+  const settleIdx = async (idx, { ok = true, err = 'err' } = {}) => {
+    const [req] = pending.splice(idx, 1);
+    assert.ok(req);
+    if (ok) req.resolve({ flowtask_project_id: req.pid, flowtask_folder_id: req.fid });
+    else req.reject(new Error(err));
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  // 4A + 4B: acctA starts p1 (in-flight) and queues p2, then switches to acctB before p1 resolves
+  coord.enqueue({
+    accountKey: 'acctA',
+    cid: 'ca1',
+    pid: 'p1',
+    fid: null,
+    serverPid: null,
+    serverFid: null,
+    inHistory: true,
+    requestContext: { base: 'https://a', headers: { Authorization: 'Bearer tok-A' } },
+  });
+  coord.enqueue({
+    accountKey: 'acctA',
+    cid: 'ca1',
+    pid: 'p2',
+    fid: null,
+    serverPid: null,
+    serverFid: null,
+    inHistory: true,
+    requestContext: { base: 'https://a', headers: { Authorization: 'Bearer tok-A' } },
+  });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].auth, 'Bearer tok-A');
+
+  // Switch to acctB
+  activeAccount = 'acctB';
+  coord.setActiveAccount('acctB');
+
+  // acctB moves cb1 -> pb1 (200)
+  coord.enqueue({
+    accountKey: 'acctB',
+    cid: 'cb1',
+    pid: 'pb1',
+    fid: null,
+    serverPid: null,
+    serverFid: null,
+    inHistory: true,
+    requestContext: { base: 'https://b', headers: { Authorization: 'Bearer tok-B' } },
+  });
+  await settleIdx(1, { ok: true });
+  assert.equal(overridesByAccount.acctB?.cb1?.pid, 'pb1');
+
+  // Now acctA's late in-flight p1 resolves (200) -> must NOT send queued p2, must NOT touch acctB overrides!
+  await settleIdx(0, { ok: true });
+  assert.equal(sent.length, 2, '4A: acctA queued p2 was cancelled on account switch and never sent');
+  assert.deepEqual(
+    sent.map((r) => [r.accountKey, r.cid, r.pid, r.auth]),
+    [
+      ['acctA', 'ca1', 'p1', 'Bearer tok-A'],
+      ['acctB', 'cb1', 'pb1', 'Bearer tok-B'],
+    ],
+  );
+  assert.equal(overridesByAccount.acctB?.cb1?.pid, 'pb1', '4B: acctA late settle did not wipe acctB overrides');
+  assert.equal(overridesByAccount.acctA?.ca1?.pid, 'p1', 'acctA bucket still remembers its own confirmed p1');
+
+  // 4A/4B error case: acctA slow request fails while on acctB -> zero error emitted on acctB, acctB intact
+  activeAccount = 'acctA';
+  coord.setActiveAccount('acctA');
+  coord.enqueue({
+    accountKey: 'acctA',
+    cid: 'ca2',
+    pid: 'p1',
+    fid: null,
+    serverPid: null,
+    serverFid: null,
+    inHistory: true,
+    requestContext: { base: 'https://a', headers: { Authorization: 'Bearer tok-A' } },
+  });
+  activeAccount = 'acctB';
+  coord.setActiveAccount('acctB');
+  await settleIdx(0, { ok: false, err: 'acctA late fail' });
+  assert.equal(errors.length, 0, 'inactive acctA failure must not surface error on acctB');
+  assert.equal(overridesByAccount.acctB?.cb1?.pid, 'pb1');
+
+  // 5B + 5C: two sequential confirmations null -> p1 (200) -> p2 (200); delayed stale p1 refresh MUST NOT revert to p1,
+  // while genuine external move to p3 MUST sync immediately!
+  coord.enqueue({
+    accountKey: 'acctB',
+    cid: 'csync',
+    pid: 'p1',
+    fid: null,
+    serverPid: null,
+    serverFid: null,
+    inHistory: true,
+    requestContext: { base: 'https://b', headers: { Authorization: 'Bearer tok-B' } },
+  });
+  await settleIdx(0, { ok: true });
+  coord.enqueue({
+    accountKey: 'acctB',
+    cid: 'csync',
+    pid: 'p2',
+    fid: null,
+    serverPid: null,
+    serverFid: null,
+    inHistory: true,
+    requestContext: { base: 'https://b', headers: { Authorization: 'Bearer tok-B' } },
+  });
+  await settleIdx(0, { ok: true });
+  assert.equal(overridesByAccount.acctB?.csync?.pid, 'p2');
+
+  // Stale intermediate refresh #1 arrives with p1 -> MUST keep p2!
+  coord.reconcile({
+    accountKey: 'acctB',
+    historyList: [{ id: 'csync', flowtask_project_id: 'p1', flowtask_folder_id: null }],
+    conversationList: [],
+  });
+  assert.equal(overridesByAccount.acctB?.csync?.pid, 'p2', '5B: stale intermediate p1 refresh must not revert confirmed p2');
+
+  // Genuine external move arrives with p3 -> MUST clear override and adopt server p3!
+  coord.reconcile({
+    accountKey: 'acctB',
+    historyList: [{ id: 'csync', flowtask_project_id: 'p3', flowtask_folder_id: null }],
+    conversationList: [],
+  });
+  assert.equal(overridesByAccount.acctB?.csync, undefined, '5C: genuine external move to p3 syncs cleanly');
+
+  coord.dispose();
+});
+
 test('Real Electron E2E: Cmd/Ctrl+F -> top tab drag to project & nested folder (with spring-loaded expand), drag cancel, dedupe/error rollback, toggle/modal guards, and release-to-close', async () => {
   const electronPath = require('electron');
   const workDir = mkdtempSync(join(tmpdir(), 'flops-sidebar-tabdrop-'));
@@ -368,13 +515,23 @@ import ${JSON.stringify(join(root, 'src/app.css'))};
 import ${JSON.stringify(join(root, 'src/theme-desktop.css'))};
 import ChatTab from ${JSON.stringify(join(root, 'src/components/ChatTab.jsx'))};
 
-const PROJECTS = [
-  { id: 'p1', name: 'Alpha Project' },
-  { id: 'p2', name: 'Beta Project' },
-];
+const PROJECTS_BY_USER = {
+  'u-e2e': [
+    { id: 'p1', name: 'Alpha Project' },
+    { id: 'p2', name: 'Beta Project' },
+    { id: 'p3', name: 'Gamma Project' },
+  ],
+  'u-acct-b': [
+    { id: 'pb1', name: 'Account B Project 1' },
+    { id: 'pb2', name: 'Account B Project 2' },
+  ],
+};
 const FOLDERS_BY_PID = {
   p1: [{ id: 'f1', name: 'P1 Folder', project_id: 'p1' }],
   p2: [{ id: 'f-nested', name: 'Nested Target Folder', project_id: 'p2' }],
+  p3: [],
+  pb1: [],
+  pb2: [],
 };
 
 const INITIAL_TABS = [
@@ -410,8 +567,10 @@ window.__E2E__ = {
 
 window.fetch = async (url, init) => {
   const s = String(url);
+  const authHeader = String(init?.headers?.Authorization || init?.headers?.authorization || '');
   if (s.endsWith('/api/flowtask/projects')) {
-    return { ok: true, status: 200, json: async () => ({ projects: PROJECTS }) };
+    const uid = authHeader.includes('tok-acct-b') ? 'u-acct-b' : 'u-e2e';
+    return { ok: true, status: 200, json: async () => ({ projects: PROJECTS_BY_USER[uid] || [] }) };
   }
   if (s.includes('/folders')) {
     const m = /\\/projects\\/([^/]+)\\/folders/.exec(s);
@@ -422,7 +581,7 @@ window.fetch = async (url, init) => {
     const m = /\\/conversations\\/([^/]+)\\/placement/.exec(s);
     const cid = m ? decodeURIComponent(m[1]) : '';
     const body = JSON.parse(init?.body || '{}');
-    window.__E2E__.placementRequests.push({ cid, body });
+    window.__E2E__.placementRequests.push({ cid, body, auth: authHeader, url: s });
 
     const ruleIdx = window.__E2E__.placementRuleQueue.findIndex((r) => !r.cid || r.cid === cid);
     const rule = ruleIdx >= 0 ? window.__E2E__.placementRuleQueue.splice(ruleIdx, 1)[0] : null;
@@ -499,11 +658,12 @@ function Harness() {
   const [selectedProject, setSelectedProject] = useState(null);
   const [docsOpen, setDocsOpen] = useState(false);
 
-  const session = useMemo(() => ({
+  const [sessionState, setSessionState] = useState(() => ({
     server_base_url: 'https://flops.example.test',
     access_token: 'tok-e2e',
     user_id: 'u-e2e',
-  }), []);
+  }));
+  const session = sessionState;
 
   const reorderConversationTab = useCallback((fromId, targetId, after) => {
     window.__E2E__.reorderCalls.push({ fromId, targetId, after });
@@ -521,6 +681,15 @@ function Harness() {
 
   window.__E2E__.isSidebarOpen = () => historyDropdownOpen;
   window.__E2E__.getTabOrder = () => conversationList.map((c) => c.id);
+  window.__E2E__.switchAccount = ({ nextSession, nextTabs, nextHistory }) => {
+    setSessionState(nextSession);
+    setConversationList(nextTabs);
+    setHistoryList(nextHistory);
+    setConversationId(nextTabs[0]?.id || '');
+  };
+  window.__E2E__.injectHistoryList = (nextHistory) => {
+    setHistoryList(nextHistory);
+  };
   window.__E2E__.syncHistoryFromServer = () => {
     setHistoryList((prev) =>
       prev.map((c) => {
@@ -665,7 +834,7 @@ async function run() {
 
   // Wait for tabs and preloaded projects
   for (let i = 0; i < 40; i += 1) {
-    const ok = await evalJS('document.querySelectorAll(".conversation-tab").length === 4 && document.querySelectorAll(".conv-sidebar-project--row").length === 2');
+    const ok = await evalJS('document.querySelectorAll(".conversation-tab").length === 4 && document.querySelectorAll(".conv-sidebar-project--row").length === 3');
     if (ok) break;
     await sleep(50);
   }
@@ -763,9 +932,10 @@ async function run() {
   assert.equal(dropOnProject.openAfterDrop, true, 'sidebar remains open after dropping tab on project');
   assert.equal(dropOnProject.p1HighlightClearedAfterDrop, true);
   assert.equal(dropOnProject.p1CountAfterDrop, '2', 'p1 now has existing + tab-alpha');
-  assert.deepEqual(dropOnProject.placementRequests, [
-    { cid: 'tab-alpha', body: { flowtask_project_id: 'p1', flowtask_folder_id: null } },
-  ]);
+  assert.deepEqual(
+    dropOnProject.placementRequests.map(({ cid, body }) => ({ cid, body })),
+    [{ cid: 'tab-alpha', body: { flowtask_project_id: 'p1', flowtask_folder_id: null } }],
+  );
   assert.deepEqual(dropOnProject.reorderCalls, [], 'dropping tab in sidebar must NOT reorder top tabs');
   assert.deepEqual(dropOnProject.deleteCalls, [], 'dropping tab must NEVER delete conversation');
   assert.deepEqual(dropOnProject.tabOrder, ['tab-alpha', 'tab-beta', 'tab-fresh', 'tab-fresh-fail']);
@@ -822,10 +992,10 @@ async function run() {
   assert.equal(dropOnNestedFolder.openAfterFolderDrop, true, 'sidebar stays open after folder drop');
   assert.equal(dropOnNestedFolder.folderExpandedAfterDrop, 'true', 'target nested folder auto-expands');
   assert.equal(dropOnNestedFolder.freshRowVisibleInNestedFolder, true, 'fresh top tab appears inside target nested folder');
-  assert.deepEqual(dropOnNestedFolder.lastRequest, {
-    cid: 'tab-fresh',
-    body: { flowtask_project_id: 'p2', flowtask_folder_id: 'f-nested' },
-  });
+  assert.deepEqual(
+    { cid: dropOnNestedFolder.lastRequest.cid, body: dropOnNestedFolder.lastRequest.body },
+    { cid: 'tab-fresh', body: { flowtask_project_id: 'p2', flowtask_folder_id: 'f-nested' } },
+  );
   assert.equal(dropOnNestedFolder.requestCount, 2);
   assert.equal(dropOnNestedFolder.reorderCallsCount, 0);
   assert.equal(dropOnNestedFolder.deleteCallsCount, 0);
@@ -1088,6 +1258,193 @@ async function run() {
   assert.equal(adversarialP3.reqDelta, 0, 'P3: dropping on sidebar search/header sends zero placement requests');
   assert.equal(adversarialP3.searchValue, '', 'P3: dropping on search input must NOT paste tab ID text');
   assert.equal(adversarialP3.openAfter, true, 'P3: sidebar stays open');
+
+  // 6d. Adversarial 5B + 5C (stale intermediate refresh after 2 confirmed moves must NOT revert; external move MUST sync)
+  const adversarial5B5C = await evalJS(\`(async () => {
+    const dropTo = (cid, pid) => {
+      const dt = new DataTransfer();
+      const tab = document.querySelector('.conversation-tab[data-tab-id="' + cid + '"]');
+      const row = document.querySelector('.conv-sidebar-project--row[data-project-id="' + pid + '"]');
+      tab.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      row.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      row.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      tab.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+    };
+    const ensureExp = async (pid) => {
+      const btn = document.querySelector('.conv-sidebar-project--row[data-project-id="' + pid + '"] .conv-sidebar-project-main');
+      if (btn && btn.getAttribute('aria-expanded') !== 'true') {
+        btn.click();
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    };
+    const whereIs = (cid) => ({
+      p1: Boolean(document.querySelector('.conv-sidebar-project--row[data-project-id="p1"]')?.parentElement?.querySelector('.conv-sidebar-item[data-conv-id="' + cid + '"]')),
+      p2: Boolean(document.querySelector('.conv-sidebar-project--row[data-project-id="p2"]')?.parentElement?.querySelector('.conv-sidebar-item[data-conv-id="' + cid + '"]')),
+      p3: Boolean(document.querySelector('.conv-sidebar-project--row[data-project-id="p3"]')?.parentElement?.querySelector('.conv-sidebar-item[data-conv-id="' + cid + '"]')),
+    });
+
+    await ensureExp('p1');
+    await ensureExp('p2');
+    await ensureExp('p3');
+
+    // Inject fresh baseline history with tab-beta at null/null, then confirm p1 (200) -> confirm p2 (200)
+    const baseHist = [
+      { id: 'tab-alpha', title: 'Top Tab Alpha', updated_at: '2026-12-17T06:00:00.000Z', flowtask_project_id: 'p1', flowtask_folder_id: null },
+      { id: 'tab-beta', title: 'Top Tab Beta', updated_at: '2026-12-17T05:50:00.000Z', flowtask_project_id: null, flowtask_folder_id: null },
+      { id: 'p1-existing', title: 'Existing In P1', updated_at: '2026-12-17T05:00:00.000Z', flowtask_project_id: 'p1', flowtask_folder_id: null },
+    ];
+    window.__E2E__.injectHistoryList(baseHist);
+    await new Promise((r) => setTimeout(r, 60));
+
+    window.__E2E__.placementRuleQueue.push(
+      { cid: 'tab-beta', defer: false, status: 200 },
+      { cid: 'tab-beta', defer: false, status: 200 },
+    );
+    dropTo('tab-beta', 'p1');
+    await new Promise((r) => setTimeout(r, 80));
+    dropTo('tab-beta', 'p2');
+    await new Promise((r) => setTimeout(r, 80));
+    const beforeStale = whereIs('tab-beta');
+
+    // Stale intermediate refresh #1 arrives late with tab-beta at p1 -> MUST STAY at p2!
+    window.__E2E__.injectHistoryList(
+      baseHist.map((c) => (c.id === 'tab-beta' ? { ...c, flowtask_project_id: 'p1', flowtask_folder_id: null } : c)),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const afterStaleP1 = whereIs('tab-beta');
+
+    // Genuine external move arrives with tab-beta at p3 -> MUST sync to p3!
+    window.__E2E__.injectHistoryList(
+      baseHist.map((c) => (c.id === 'tab-beta' ? { ...c, flowtask_project_id: 'p3', flowtask_folder_id: null } : c)),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const afterExternalP3 = whereIs('tab-beta');
+
+    return { beforeStale, afterStaleP1, afterExternalP3 };
+  })()\`);
+  assert.deepEqual(adversarial5B5C.beforeStale, { p1: false, p2: true, p3: false });
+  assert.deepEqual(adversarial5B5C.afterStaleP1, { p1: false, p2: true, p3: false }, '5B: stale intermediate p1 refresh must NOT revert confirmed p2');
+  assert.deepEqual(adversarial5B5C.afterExternalP3, { p1: false, p2: false, p3: true }, '5C: genuine external move to p3 syncs cleanly');
+
+  // 6e. Adversarial 4A + 4B + 4C (account switch credential isolation, override isolation, and error banner isolation)
+  const adversarial4ABC = await evalJS(\`(async () => {
+    const dropTo = (cid, pid) => {
+      const dt = new DataTransfer();
+      const tab = document.querySelector('.conversation-tab[data-tab-id="' + cid + '"]');
+      const row = document.querySelector('.conv-sidebar-project--row[data-project-id="' + pid + '"]');
+      tab.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      row.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      row.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      tab.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+    };
+
+    const acctATabs = [
+      { id: 'conv-acct-a', title: 'Acct A Conv 1', updated_at: '2026-12-17T06:00:00.000Z' },
+      { id: 'conv-acct-a2', title: 'Acct A Conv 2', updated_at: '2026-12-17T05:55:00.000Z' },
+    ];
+    const acctAHist = [
+      { id: 'conv-acct-a', title: 'Acct A Conv 1', updated_at: '2026-12-17T06:00:00.000Z', flowtask_project_id: null, flowtask_folder_id: null },
+      { id: 'conv-acct-a2', title: 'Acct A Conv 2', updated_at: '2026-12-17T05:55:00.000Z', flowtask_project_id: null, flowtask_folder_id: null },
+    ];
+    const acctASession = { server_base_url: 'https://flops.example.test', access_token: 'tok-e2e', user_id: 'u-e2e' };
+
+    const acctBTabs = [
+      { id: 'conv-acct-b', title: 'Acct B Conv 1', updated_at: '2026-12-17T06:05:00.000Z' },
+      { id: 'conv-acct-b2', title: 'Acct B Conv 2', updated_at: '2026-12-17T06:02:00.000Z' },
+    ];
+    const acctBHist = [
+      { id: 'conv-acct-b', title: 'Acct B Conv 1', updated_at: '2026-12-17T06:05:00.000Z', flowtask_project_id: null, flowtask_folder_id: null },
+      { id: 'conv-acct-b2', title: 'Acct B Conv 2', updated_at: '2026-12-17T06:02:00.000Z', flowtask_project_id: null, flowtask_folder_id: null },
+    ];
+    const acctBSession = { server_base_url: 'https://flops.example.test', access_token: 'tok-acct-b', user_id: 'u-acct-b' };
+
+    window.__E2E__.switchAccount({ nextSession: acctASession, nextTabs: acctATabs, nextHistory: acctAHist });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const beforeAcctReqs = window.__E2E__.placementRequests.length;
+    // 4A: acctA starts p1 (deferred 200) and queues p2 on conv-acct-a
+    // 4B: acctA also starts slow p1 (deferred 200) on conv-acct-a2
+    window.__E2E__.placementRuleQueue.push(
+      { cid: 'conv-acct-a', defer: true, status: 200 },
+      { cid: 'conv-acct-a2', defer: true, status: 200 },
+    );
+    dropTo('conv-acct-a', 'p1');
+    await new Promise((r) => setTimeout(r, 40));
+    dropTo('conv-acct-a', 'p2');
+    dropTo('conv-acct-a2', 'p1');
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Switch to Account B while Account A has 2 in-flight requests + 1 queued request
+    window.__E2E__.switchAccount({ nextSession: acctBSession, nextTabs: acctBTabs, nextHistory: acctBHist });
+    for (let i = 0; i < 30; i += 1) {
+      if (document.querySelector('.conv-sidebar-project--row[data-project-id="pb1"]')) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    // Expand pb1 to inspect child item directly
+    const pb1Btn = document.querySelector('.conv-sidebar-project--row[data-project-id="pb1"] .conv-sidebar-project-main');
+    if (pb1Btn.getAttribute('aria-expanded') !== 'true') {
+      pb1Btn.click();
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    // Account B places conv-acct-b into pb1 (200)
+    window.__E2E__.placementRuleQueue.push({ cid: 'conv-acct-b', defer: false, status: 200 });
+    dropTo('conv-acct-b', 'pb1');
+    await new Promise((r) => setTimeout(r, 80));
+    const bInPb1BeforeASettles = Boolean(
+      document.querySelector('.conv-sidebar-project--row[data-project-id="pb1"]')?.parentElement?.querySelector('.conv-sidebar-item[data-conv-id="conv-acct-b"]'),
+    );
+
+    // Resolve BOTH late Account A requests now while Account B is active!
+    while (window.__E2E__.pendingPlacementResolvers.length > 0) {
+      window.__E2E__.pendingPlacementResolvers.shift()?.();
+    }
+    await new Promise((r) => setTimeout(r, 120));
+
+    const bInPb1AfterASettles = Boolean(
+      document.querySelector('.conv-sidebar-project--row[data-project-id="pb1"]')?.parentElement?.querySelector('.conv-sidebar-item[data-conv-id="conv-acct-b"]'),
+    );
+    const acctALogs = window.__E2E__.placementRequests
+      .slice(beforeAcctReqs)
+      .filter((r) => r.cid === 'conv-acct-a' || r.cid === 'conv-acct-a2');
+
+    // 4C: trigger placement failure on Account B -> error visible -> switch back to Account A while sidebar open -> error MUST clear!
+    window.__E2E__.placementRuleQueue.push({ cid: 'conv-acct-b2', defer: false, status: 500, detail: 'accountB error' });
+    dropTo('conv-acct-b2', 'pb2');
+    await new Promise((r) => setTimeout(r, 80));
+    const errOnB = document.querySelector('.conv-sidebar-empty--error[role="alert"]')?.textContent?.trim() || null;
+
+    // Switch back to Account A with sidebar still open
+    window.__E2E__.switchAccount({ nextSession: acctASession, nextTabs: acctATabs, nextHistory: acctAHist });
+    for (let i = 0; i < 30; i += 1) {
+      if (document.querySelector('.conv-sidebar-project--row[data-project-id="p1"]')) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    await new Promise((r) => setTimeout(r, 60));
+    const errLeakedToA = document.querySelector('.conv-sidebar-empty--error[role="alert"]')?.textContent?.trim() || null;
+
+    return {
+      bInPb1BeforeASettles,
+      bInPb1AfterASettles,
+      acctALogs,
+      errOnB,
+      errLeakedToA,
+    };
+  })()\`);
+  assert.equal(adversarial4ABC.bInPb1BeforeASettles, true);
+  assert.equal(adversarial4ABC.bInPb1AfterASettles, true, '4B: Account A late settle must NOT wipe Account B overrides');
+  assert.equal(
+    adversarial4ABC.acctALogs.some((r) => r.auth.includes('tok-acct-b')),
+    false,
+    '4A: Account A must NEVER send requests with Account B token',
+  );
+  assert.equal(
+    adversarial4ABC.acctALogs.filter((r) => r.cid === 'conv-acct-a').length,
+    1,
+    '4A: Account A queued p2 cancelled on switch and never dispatched',
+  );
+  assert.match(adversarial4ABC.errOnB || '', /accountB error/);
+  assert.equal(adversarial4ABC.errLeakedToA, null, '4C: Account B error banner must clear immediately on switch to Account A');
 
   // 7. Inside-sidebar drag releasing outside + modal click + toggle button click
   const guardsCheck = await evalJS(\`(async () => {
