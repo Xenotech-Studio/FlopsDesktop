@@ -12,6 +12,9 @@ import {
   OUTSIDE_CLOSE_DRAG_THRESHOLD_PX,
   createSidebarOutsideCloseController,
 } from '../src/lib/sidebarOutsideClose.mjs';
+import {
+  createPlacementCoordinator,
+} from '../src/lib/sidebarPlacementQueue.mjs';
 
 const require = createRequire(import.meta.url);
 const webpack = require('webpack');
@@ -206,6 +209,127 @@ test('sidebarOutsideClose: suppresses close on drags, outside->inside drops, ins
   assert.equal(env.getCloseCalls(), 0, 'right-click must not close');
 });
 
+test('sidebarPlacementQueue: serializes per-cid requests, coalesces rapid drops, rolls back strictly to confirmed baseline (P1/P2), and reconciles cleanly', async () => {
+  const sent = [];
+  const pending = [];
+  const errors = [];
+  const overridesHistory = [];
+  let latestOverrides = {};
+  const serverTruth = new Map([['c1', { pid: null, fid: null }]]);
+
+  const coord = createPlacementCoordinator({
+    executeRequest: ({ cid, pid, fid }) =>
+      new Promise((resolve, reject) => {
+        const entry = { cid, pid, fid, resolve, reject };
+        sent.push({ cid, pid, fid });
+        pending.push(entry);
+      }),
+    onOverridesChange: (next) => {
+      latestOverrides = next;
+      overridesHistory.push(next);
+    },
+    onError: (err) => errors.push(err.message),
+  });
+
+  const settleNext = async ({ ok = true, err = 'boom' } = {}) => {
+    const req = pending.shift();
+    assert.ok(req, 'expected an in-flight request');
+    if (ok) {
+      serverTruth.set(req.cid, { pid: req.pid, fid: req.fid });
+      req.resolve({ flowtask_project_id: req.pid, flowtask_folder_id: req.fid });
+    } else {
+      req.reject(new Error(err));
+    }
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  // P1 (2B/2C): c1 -> p1 (500) then while in flight c1 -> p2 (500) => serialized, rolls back to server null/null (NO phantom p1!)
+  coord.enqueue({ accountKey: 'a1', cid: 'c1', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  assert.equal(sent.length, 1);
+  assert.equal(latestOverrides.c1?.pid, 'p1');
+  coord.enqueue({ accountKey: 'a1', cid: 'c1', pid: 'p2', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  assert.equal(sent.length, 1, 'second drop queued while first is in flight (strictly serialized)');
+  assert.equal(latestOverrides.c1?.pid, 'p2', 'UI immediately reflects latest user intent');
+
+  await settleNext({ ok: false, err: 'r1 fail' });
+  assert.equal(sent.length, 2, 'after r1 fails, queued r2 starts');
+  assert.deepEqual(sent[1], { cid: 'c1', pid: 'p2', fid: null });
+  assert.equal(errors.length, 0, 'superseded r1 error suppressed while r2 runs');
+  assert.equal(latestOverrides.c1?.pid, 'p2');
+
+  await settleNext({ ok: false, err: 'r2 fail' });
+  assert.equal(latestOverrides.c1, undefined, 'both failed -> rolled back cleanly to server baseline (no phantom p1)');
+  assert.deepEqual(errors, ['r2 fail']);
+
+  // P1 (2E): fresh unsynced tab both fail -> must NOT stick in p1
+  errors.length = 0;
+  coord.enqueue({
+    accountKey: 'a1',
+    cid: 'fresh1',
+    pid: 'p1',
+    fid: null,
+    inHistory: false,
+    fallbackConv: { id: 'fresh1', title: 'Fresh' },
+  });
+  coord.enqueue({
+    accountKey: 'a1',
+    cid: 'fresh1',
+    pid: 'p2',
+    fid: null,
+    inHistory: false,
+    fallbackConv: { id: 'fresh1', title: 'Fresh' },
+  });
+  await settleNext({ ok: false, err: 'f1 fail' });
+  await settleNext({ ok: false, err: 'f2 fail' });
+  assert.equal(latestOverrides.fresh1, undefined, 'fresh tab double-failure leaves no phantom override');
+  assert.deepEqual(errors, ['f2 fail']);
+
+  // P1 (2D concurrent): r1 (p1) succeeds 200, queued r2 (p2) fails 500 -> rolls back strictly to confirmed p1!
+  errors.length = 0;
+  coord.enqueue({ accountKey: 'a1', cid: 'c2', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  coord.enqueue({ accountKey: 'a1', cid: 'c2', pid: 'p2', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  await settleNext({ ok: true });
+  assert.equal(serverTruth.get('c2')?.pid, 'p1');
+  await settleNext({ ok: false, err: 'r2 fail' });
+  assert.equal(latestOverrides.c2?.pid, 'p1', 'rolls back accurately to confirmed p1');
+  assert.deepEqual(errors, ['r2 fail']);
+
+  // P2 (2F) + Rapid triple-drag coalescing: c3 -> p1 (slow), while in flight -> p2 -> p3
+  // Server MUST receive p1 then p3 (intermediate p2 coalesced, zero out-of-order overwrite!)
+  sent.length = 0;
+  coord.enqueue({ accountKey: 'a1', cid: 'c3', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  coord.enqueue({ accountKey: 'a1', cid: 'c3', pid: 'p2', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  coord.enqueue({ accountKey: 'a1', cid: 'c3', pid: 'p3', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  assert.equal(sent.length, 1);
+  assert.equal(latestOverrides.c3?.pid, 'p3');
+  await settleNext({ ok: true });
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent.map((r) => r.pid), ['p1', 'p3'], 'intermediate p2 coalesced and p3 runs strictly after p1');
+  await settleNext({ ok: true });
+  assert.equal(serverTruth.get('c3')?.pid, 'p3', 'server truth matches UI final intent p3');
+  assert.equal(latestOverrides.c3?.pid, 'p3');
+
+  // Reconcile clears confirmed override when historyList catches up OR moves elsewhere on server
+  coord.reconcile({
+    accountKey: 'a1',
+    historyList: [{ id: 'c3', flowtask_project_id: 'p3', flowtask_folder_id: null }],
+    conversationList: [],
+  });
+  assert.equal(latestOverrides.c3, undefined, 'reconcile clears confirmed override once historyList matches');
+
+  // Drag to p1 (in flight) then back to baseline (null/null): if p1 fails, skip redundant POST and emit zero error
+  sent.length = 0;
+  errors.length = 0;
+  coord.enqueue({ accountKey: 'a1', cid: 'c4', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  coord.enqueue({ accountKey: 'a1', cid: 'c4', pid: null, fid: null, serverPid: null, serverFid: null, inHistory: true });
+  await settleNext({ ok: false, err: 'p1 failed' });
+  assert.equal(sent.length, 1, 'no redundant POST when failed p1 leaves server already at queued baseline null/null');
+  assert.equal(errors.length, 0, 'no error when user already dragged back to confirmed baseline');
+  assert.equal(latestOverrides.c4, undefined);
+
+  coord.dispose();
+});
+
 test('Real Electron E2E: Cmd/Ctrl+F -> top tab drag to project & nested folder (with spring-loaded expand), drag cancel, dedupe/error rollback, toggle/modal guards, and release-to-close', async () => {
   const electronPath = require('electron');
   const workDir = mkdtempSync(join(tmpdir(), 'flops-sidebar-tabdrop-'));
@@ -257,6 +381,7 @@ const INITIAL_TABS = [
   { id: 'tab-alpha', title: 'Top Tab Alpha', updated_at: '2026-12-17T06:00:00.000Z' },
   { id: 'tab-beta', title: 'Top Tab Beta', updated_at: '2026-12-17T05:50:00.000Z' },
   { id: 'tab-fresh', title: 'Fresh Unsynced Tab', updated_at: '2026-12-17T06:10:00.000Z' },
+  { id: 'tab-fresh-fail', title: 'Fresh Fail Tab', updated_at: '2026-12-17T06:12:00.000Z' },
 ];
 // Intentionally omit tab-fresh from historyList to verify dropping a newly created top tab still succeeds
 const INITIAL_HISTORY = [
@@ -273,6 +398,12 @@ window.__E2E__ = {
   placementRequests: [],
   deleteCalls: [],
   reorderCalls: [],
+  serverPlacements: {
+    'tab-alpha': { flowtask_project_id: null, flowtask_folder_id: null },
+    'tab-beta': { flowtask_project_id: null, flowtask_folder_id: null },
+    'p1-existing': { flowtask_project_id: 'p1', flowtask_folder_id: null },
+  },
+  placementRuleQueue: [], // [{ cid?, status, detail, defer }]
   failNextPlacement: null, // { status, detail, defer }
   pendingPlacementResolvers: [],
 };
@@ -292,6 +423,33 @@ window.fetch = async (url, init) => {
     const cid = m ? decodeURIComponent(m[1]) : '';
     const body = JSON.parse(init?.body || '{}');
     window.__E2E__.placementRequests.push({ cid, body });
+
+    const ruleIdx = window.__E2E__.placementRuleQueue.findIndex((r) => !r.cid || r.cid === cid);
+    const rule = ruleIdx >= 0 ? window.__E2E__.placementRuleQueue.splice(ruleIdx, 1)[0] : null;
+    if (rule) {
+      if (rule.defer) {
+        await new Promise((resolve) => {
+          window.__E2E__.pendingPlacementResolvers.push(resolve);
+        });
+      }
+      if ((rule.status || 200) >= 400) {
+        return {
+          ok: false,
+          status: rule.status || 500,
+          json: async () => ({ detail: rule.detail || '服务器错误' }),
+        };
+      }
+      window.__E2E__.serverPlacements[cid] = {
+        flowtask_project_id: body.flowtask_project_id ?? null,
+        flowtask_folder_id: body.flowtask_folder_id ?? null,
+      };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ...window.__E2E__.serverPlacements[cid] }),
+      };
+    }
+
     const failCfg = window.__E2E__.failNextPlacement;
     if (failCfg) {
       if (failCfg.defer) {
@@ -306,13 +464,14 @@ window.fetch = async (url, init) => {
         json: async () => ({ detail: failCfg.detail || '服务器错误' }),
       };
     }
+    window.__E2E__.serverPlacements[cid] = {
+      flowtask_project_id: body.flowtask_project_id ?? null,
+      flowtask_folder_id: body.flowtask_folder_id ?? null,
+    };
     return {
       ok: true,
       status: 200,
-      json: async () => ({
-        flowtask_project_id: body.flowtask_project_id ?? null,
-        flowtask_folder_id: body.flowtask_folder_id ?? null,
-      }),
+      json: async () => ({ ...window.__E2E__.serverPlacements[cid] }),
     };
   }
   return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -362,6 +521,19 @@ function Harness() {
 
   window.__E2E__.isSidebarOpen = () => historyDropdownOpen;
   window.__E2E__.getTabOrder = () => conversationList.map((c) => c.id);
+  window.__E2E__.syncHistoryFromServer = () => {
+    setHistoryList((prev) =>
+      prev.map((c) => {
+        const sp = window.__E2E__.serverPlacements[c.id];
+        if (!sp) return { ...c };
+        return {
+          ...c,
+          flowtask_project_id: sp.flowtask_project_id ?? null,
+          flowtask_folder_id: sp.flowtask_folder_id ?? null,
+        };
+      }),
+    );
+  };
 
   return (
     <div className="app-page" style={{ width: '100vw', height: '100vh', display: 'flex' }}>
@@ -493,7 +665,7 @@ async function run() {
 
   // Wait for tabs and preloaded projects
   for (let i = 0; i < 40; i += 1) {
-    const ok = await evalJS('document.querySelectorAll(".conversation-tab").length === 3 && document.querySelectorAll(".conv-sidebar-project--row").length === 2');
+    const ok = await evalJS('document.querySelectorAll(".conversation-tab").length === 4 && document.querySelectorAll(".conv-sidebar-project--row").length === 2');
     if (ok) break;
     await sleep(50);
   }
@@ -596,7 +768,7 @@ async function run() {
   ]);
   assert.deepEqual(dropOnProject.reorderCalls, [], 'dropping tab in sidebar must NOT reorder top tabs');
   assert.deepEqual(dropOnProject.deleteCalls, [], 'dropping tab must NEVER delete conversation');
-  assert.deepEqual(dropOnProject.tabOrder, ['tab-alpha', 'tab-beta', 'tab-fresh']);
+  assert.deepEqual(dropOnProject.tabOrder, ['tab-alpha', 'tab-beta', 'tab-fresh', 'tab-fresh-fail']);
 
   // 4. Drag fresh top tab (tab-fresh, not yet in historyList) -> hover collapsed Project p2 to spring-load expand -> drop on nested folder f-nested
   const dropOnNestedFolder = await evalJS(\`(async () => {
@@ -735,6 +907,187 @@ async function run() {
   assert.match(dedupeAndFail.alertText || '', /设置对话归属失败.*模拟归属写入失败/);
   assert.equal(dedupeAndFail.betaStillInRecent, true, 'conversation remains intact after rollback');
   assert.equal(dedupeAndFail.deleteCallsCount, 0, 'failed placement NEVER deletes conversation');
+
+  // 6b. Adversarial P1 (2B + 2E): delayed different-target double failures (p1 then p2, 100ms apart)
+  //     must serialize, roll back to confirmed baseline (recent / none), and NEVER leave phantom p1 override!
+  const adversarialP1 = await evalJS(\`(async () => {
+    const dropTo = (cid, pid) => {
+      const dt = new DataTransfer();
+      const tab = document.querySelector('.conversation-tab[data-tab-id="' + cid + '"]');
+      const row = document.querySelector('.conv-sidebar-project--row[data-project-id="' + pid + '"]');
+      tab.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      row.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      row.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      tab.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+    };
+    const inspectCid = (cid) => {
+      const recentSection = [...document.querySelectorAll('.conv-sidebar-section')].find((el) => el.querySelector('.conv-sidebar-section-title')?.textContent?.includes('近期对话'));
+      const inRecent = Boolean(recentSection?.querySelector('.conv-sidebar-item[data-conv-id="' + cid + '"]'));
+      const inP1 = Boolean(document.querySelector('.conv-sidebar-project--row[data-project-id="p1"]')?.parentElement?.querySelector('.conv-sidebar-item[data-conv-id="' + cid + '"]'));
+      const inP2 = Boolean(document.querySelector('.conv-sidebar-project--row[data-project-id="p2"]')?.parentElement?.querySelector('.conv-sidebar-item[data-conv-id="' + cid + '"]'));
+      const errText = document.querySelector('.conv-sidebar-empty--error[role="alert"]')?.textContent?.trim() || null;
+      return { inRecent, inP1, inP2, errText };
+    };
+
+    // Ensure p1 is expanded so child rows are directly inspectable too
+    const p1Main = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"] .conv-sidebar-project-main');
+    if (p1Main.getAttribute('aria-expanded') !== 'true') {
+      p1Main.click();
+      await new Promise((r) => setTimeout(r, 60));
+    }
+
+    // 2B: tab-beta -> p1 (slow 500), 100ms later -> p2 (500)
+    const beforeReqs = window.__E2E__.placementRequests.length;
+    window.__E2E__.placementRuleQueue.push(
+      { cid: 'tab-beta', defer: true, status: 500, detail: 'r1 fail' },
+      { cid: 'tab-beta', defer: true, status: 500, detail: 'r2 fail' },
+    );
+    dropTo('tab-beta', 'p1');
+    await new Promise((r) => setTimeout(r, 100));
+    dropTo('tab-beta', 'p2');
+    await new Promise((r) => setTimeout(r, 60));
+    const reqsWhileR1InFlight = window.__E2E__.placementRequests.length - beforeReqs;
+    const optimisticAfterSecondDrop = inspectCid('tab-beta');
+    // Resolve r1 (500), then r2 starts and we resolve r2 (500)
+    window.__E2E__.pendingPlacementResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 60));
+    const reqsAfterR1Settled = window.__E2E__.placementRequests.length - beforeReqs;
+    window.__E2E__.pendingPlacementResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 80));
+    window.__E2E__.syncHistoryFromServer();
+    await new Promise((r) => setTimeout(r, 60));
+    const afterDoubleFailBeta = inspectCid('tab-beta');
+
+    // 2E: fresh unsynced tab-fresh-fail -> p1 (slow 500), 100ms later -> p2 (500)
+    window.__E2E__.placementRuleQueue.push(
+      { cid: 'tab-fresh-fail', defer: true, status: 500, detail: 'f1 fail' },
+      { cid: 'tab-fresh-fail', defer: true, status: 500, detail: 'f2 fail' },
+    );
+    dropTo('tab-fresh-fail', 'p1');
+    await new Promise((r) => setTimeout(r, 100));
+    dropTo('tab-fresh-fail', 'p2');
+    await new Promise((r) => setTimeout(r, 60));
+    window.__E2E__.pendingPlacementResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 60));
+    window.__E2E__.pendingPlacementResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 80));
+    const afterDoubleFailFresh = inspectCid('tab-fresh-fail');
+
+    // 2F (P2): tab-beta -> p1 (slow 200), 100ms later -> p2 (fast 200) -> server MUST finish at p2 matching UI!
+    const before2F = window.__E2E__.placementRequests.length;
+    window.__E2E__.placementRuleQueue.push(
+      { cid: 'tab-beta', defer: true, status: 200 },
+      { cid: 'tab-beta', defer: false, status: 200 },
+    );
+    dropTo('tab-beta', 'p1');
+    await new Promise((r) => setTimeout(r, 100));
+    dropTo('tab-beta', 'p2');
+    await new Promise((r) => setTimeout(r, 60));
+    const reqs2FBeforeR1Done = window.__E2E__.placementRequests.length - before2F;
+    window.__E2E__.pendingPlacementResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 120));
+    const after2F = inspectCid('tab-beta');
+    const serverTruth2F = { ...window.__E2E__.serverPlacements['tab-beta'] };
+    const sent2F = window.__E2E__.placementRequests.slice(before2F).map((r) => r.body.flowtask_project_id);
+
+    // 2D concurrent: tab-beta (now confirmed in p2) -> p1 (200) then -> recent (500) -> rolls back to confirmed p1!
+    window.__E2E__.placementRuleQueue.push(
+      { cid: 'tab-beta', defer: true, status: 200 },
+      { cid: 'tab-beta', defer: false, status: 500, detail: 'move-back fail' },
+    );
+    dropTo('tab-beta', 'p1');
+    await new Promise((r) => setTimeout(r, 100));
+    // Drop on recent while p1 is in flight
+    const recentSec = [...document.querySelectorAll('.conv-sidebar-section')].find((el) => el.querySelector('.conv-sidebar-section-title')?.textContent?.includes('近期对话'));
+    const dtRec = new DataTransfer();
+    const tabBetaEl = document.querySelector('.conversation-tab[data-tab-id="tab-beta"]');
+    tabBetaEl.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dtRec }));
+    recentSec.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dtRec }));
+    recentSec.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dtRec }));
+    tabBetaEl.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dtRec }));
+    await new Promise((r) => setTimeout(r, 40));
+    window.__E2E__.pendingPlacementResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 120));
+    const after2DConcurrent = inspectCid('tab-beta');
+    const serverTruth2D = { ...window.__E2E__.serverPlacements['tab-beta'] };
+
+    return {
+      reqsWhileR1InFlight,
+      optimisticAfterSecondDrop,
+      reqsAfterR1Settled,
+      afterDoubleFailBeta,
+      afterDoubleFailFresh,
+      reqs2FBeforeR1Done,
+      after2F,
+      serverTruth2F,
+      sent2F,
+      after2DConcurrent,
+      serverTruth2D,
+    };
+  })()\`);
+  assert.equal(adversarialP1.reqsWhileR1InFlight, 1, 'P2: r2 waits for r1 instead of racing in parallel');
+  assert.equal(adversarialP1.optimisticAfterSecondDrop.inP2, true, 'UI immediately previews latest target p2');
+  assert.equal(adversarialP1.reqsAfterR1Settled, 2, 'r2 dispatches once r1 settles');
+  assert.equal(adversarialP1.afterDoubleFailBeta.inRecent, true, 'P1(2B): double failure rolls back to Recent');
+  assert.equal(adversarialP1.afterDoubleFailBeta.inP1, false, 'P1(2B): no phantom p1 after double failure');
+  assert.equal(adversarialP1.afterDoubleFailBeta.inP2, false);
+  assert.match(adversarialP1.afterDoubleFailBeta.errText || '', /r2 fail/);
+  assert.equal(adversarialP1.afterDoubleFailFresh.inP1, false, 'P1(2E): fresh tab double failure leaves no phantom p1');
+  assert.equal(adversarialP1.afterDoubleFailFresh.inP2, false);
+  assert.equal(adversarialP1.reqs2FBeforeR1Done, 1, 'P2(2F): p2 strictly serialized after p1');
+  assert.deepEqual(adversarialP1.sent2F, ['p1', 'p2'], 'P2(2F): server receives p1 then p2 in exact user intent order');
+  assert.equal(adversarialP1.after2F.inP2, true, 'P2(2F): UI ends at p2');
+  assert.deepEqual(adversarialP1.serverTruth2F, { flowtask_project_id: 'p2', flowtask_folder_id: null }, 'P2(2F): server truth matches UI p2');
+  assert.equal(adversarialP1.after2DConcurrent.inP1, true, 'P1(2D): concurrent r1=200 then r2=500 rolls back to confirmed p1');
+  assert.equal(adversarialP1.after2DConcurrent.inRecent, false);
+  assert.deepEqual(adversarialP1.serverTruth2D, { flowtask_project_id: 'p1', flowtask_folder_id: null });
+
+  // 6c. Adversarial P3 (11): dragging top tab across tab bar and dropping on sidebar non-drop zone (search input / header)
+  //     must suppress top reorder indicator, NOT reorder top tabs, NOT paste into search box, and keep sidebar open
+  const adversarialP3 = await evalJS(\`(async () => {
+    const beforeReorders = window.__E2E__.reorderCalls.length;
+    const beforeReqs = window.__E2E__.placementRequests.length;
+    const dt = new DataTransfer();
+    const tabAlpha = document.querySelector('.conversation-tab[data-tab-id="tab-alpha"]');
+    const tabBeta = document.querySelector('.conversation-tab[data-tab-id="tab-beta"]');
+    const tabsWrap = document.querySelector('.conversation-tabs-wrap');
+    const searchInput = document.querySelector('.conv-sidebar-search-input');
+    const betaRect = tabBeta.getBoundingClientRect();
+
+    tabAlpha.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    tabsWrap.dispatchEvent(new DragEvent('dragover', {
+      bubbles: true,
+      cancelable: true,
+      dataTransfer: dt,
+      clientX: betaRect.right - 2,
+      clientY: betaRect.top + 10,
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    const hadIndicator = Boolean(document.querySelector('.conversation-tab-drop-indicator'));
+
+    // Move directly over sidebar search input (non-drop-target area) and release
+    searchInput.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    await new Promise((r) => setTimeout(r, 30));
+    const indicatorClearedOnSearchHover = !document.querySelector('.conversation-tab-drop-indicator');
+    searchInput.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    tabAlpha.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+    await new Promise((r) => setTimeout(r, 60));
+
+    return {
+      hadIndicator,
+      indicatorClearedOnSearchHover,
+      reorderDelta: window.__E2E__.reorderCalls.length - beforeReorders,
+      reqDelta: window.__E2E__.placementRequests.length - beforeReqs,
+      searchValue: searchInput.value,
+      openAfter: document.querySelector('.conv-sidebar').classList.contains('is-open'),
+    };
+  })()\`);
+  assert.equal(adversarialP3.hadIndicator, true);
+  assert.equal(adversarialP3.indicatorClearedOnSearchHover, true, 'P3: hovering sidebar search/header clears top tab reorder line');
+  assert.equal(adversarialP3.reorderDelta, 0, 'P3: dropping on sidebar non-drop-target must NOT reorder top tabs');
+  assert.equal(adversarialP3.reqDelta, 0, 'P3: dropping on sidebar search/header sends zero placement requests');
+  assert.equal(adversarialP3.searchValue, '', 'P3: dropping on search input must NOT paste tab ID text');
+  assert.equal(adversarialP3.openAfter, true, 'P3: sidebar stays open');
 
   // 7. Inside-sidebar drag releasing outside + modal click + toggle button click
   const guardsCheck = await evalJS(\`(async () => {
