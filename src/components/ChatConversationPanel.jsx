@@ -8532,13 +8532,13 @@ function ChatConversationPanel({
     const id = String(toolCallId || "");
     if (!id) return;
     const patchBlock = (block) => {
-      if (
-        block?.type === "tool" &&
-        String(block.tool_call_id || "") === id &&
-        (block.status === "awaiting_authorization" ||
-          block.status === "awaiting_confirmation" ||
-          block.status === "confirming")
-      ) {
+      if (block?.type !== "tool" || String(block.tool_call_id || "") !== id) return block;
+      const isSuspendedStatus =
+        block.status === "awaiting_authorization" ||
+        block.status === "awaiting_confirmation" ||
+        block.status === "confirming";
+      const isAskResumed = String(block.tool_name || "") === "ask_user_question" && result !== undefined;
+      if (isSuspendedStatus || isAskResumed) {
         return { ...block, status: "completed", result: result !== undefined ? result : block.result, auth_request: undefined };
       }
       return block;
