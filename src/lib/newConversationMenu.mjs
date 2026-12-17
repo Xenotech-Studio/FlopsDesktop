@@ -20,7 +20,7 @@ export { MISSING_KUSER_ERROR };
  */
 export function isNewConversationMenuChord(event, { mac = false } = {}) {
   if (!event || event.defaultPrevented || event.repeat) return false;
-  if (event.isComposing || event.keyCode === 229) return false;
+  if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return false;
   if (event.altKey || event.shiftKey) return false;
   if (mac) {
     if (!event.metaKey || event.ctrlKey) return false;
@@ -78,15 +78,19 @@ export function shouldToggleNewConversationMenuShortcut(
 /**
  * Determine whether a previously focused element can safely receive focus back
  * when closing the menu via Escape / Cancel / Mod+N toggle.
+ * Accepts a single container element or an array of menu/submenu container elements.
  */
-export function isRestorableFocusTarget(el, popoverEl = null) {
+export function isRestorableFocusTarget(el, popoverOrList = null) {
   if (!el || typeof el.focus !== "function") return false;
   if (el.isConnected === false) return false;
   const tag = String(el.tagName || "").toUpperCase();
   if (tag === "BODY" || tag === "HTML") return false;
   if (el.disabled === true) return false;
-  if (popoverEl && typeof popoverEl.contains === "function" && popoverEl.contains(el)) {
-    return false;
+  const containers = Array.isArray(popoverOrList) ? popoverOrList : [popoverOrList];
+  for (const box of containers) {
+    if (box && typeof box.contains === "function" && box.contains(el)) {
+      return false;
+    }
   }
   if (typeof el.closest === "function" && el.closest('[inert], [aria-hidden="true"]')) {
     return false;
@@ -94,6 +98,100 @@ export function isRestorableFocusTarget(el, popoverEl = null) {
   if (typeof el.getClientRects === "function") {
     const rects = el.getClientRects();
     if (!rects || rects.length === 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Pure viewport-aware placement for the Level-2 submenu popover:
+ * - Prefers right of the main popover aligned with the clicked row
+ * - Flips left if right side overflows
+ * - Stacks cleanly below the row on narrow screens so it never clips horizontally
+ */
+export function computeSubmenuPosition({
+  anchorRect,
+  popoverRect,
+  submenuWidth = 264,
+  submenuEstimatedHeight = 260,
+  viewportWidth = 1024,
+  viewportHeight = 768,
+  margin = 8,
+  gap = 6,
+} = {}) {
+  const vw = Math.max(240, Number(viewportWidth) || 1024);
+  const vh = Math.max(240, Number(viewportHeight) || 768);
+  const width = Math.min(submenuWidth, Math.max(200, vw - margin * 2));
+  const pop = popoverRect || anchorRect || { left: margin, right: margin + 268, top: margin, bottom: margin + 40 };
+  const anc = anchorRect || pop;
+
+  const rightSpace = vw - margin - (pop.right + gap);
+  const leftSpace = pop.left - gap - margin;
+
+  if (rightSpace >= width || leftSpace >= width) {
+    const placement = rightSpace >= width ? "right" : "left";
+    const left =
+      placement === "right"
+        ? pop.right + gap
+        : Math.max(margin, pop.left - gap - width);
+    const estH = Math.min(submenuEstimatedHeight, vh - margin * 2);
+    const maxTop = Math.max(margin, vh - estH - margin);
+    const top = Math.max(margin, Math.min(anc.top - 6, maxTop));
+    const maxHeight = Math.max(150, vh - top - margin);
+    return {
+      placement,
+      left: Math.round(left),
+      top: Math.round(top),
+      width: Math.round(width),
+      maxHeight: Math.round(maxHeight),
+    };
+  }
+
+  // Narrow viewport fallback: overlay cleanly below the anchor row within viewport bounds.
+  const left = Math.max(margin, Math.min(pop.left, vw - width - margin));
+  const preferredTop = anc.bottom + 4;
+  const maxTop = Math.max(margin, vh - 160 - margin);
+  const top = Math.max(margin, Math.min(preferredTop, maxTop));
+  const maxHeight = Math.max(140, vh - top - margin);
+  return {
+    placement: "below",
+    left: Math.round(left),
+    top: Math.round(top),
+    width: Math.round(width),
+    maxHeight: Math.round(maxHeight),
+  };
+}
+
+/**
+ * Decide whether an Enter keydown inside the main New Conversation popover
+ * should immediately confirm creation:
+ * - Blocked whenever a Level-2 submenu is open (Enter in submenu selects item, NEVER creates)
+ * - Blocked during IME composition, key repeat, in-flight submission, or disabled state
+ * - Respects Cancel and secondary alert action buttons (`重试` / `直接打开`) on plain Enter
+ */
+export function shouldConfirmOnMainMenuEnter(
+  event,
+  {
+    activeSubmenu = null,
+    canConfirm = false,
+    submitting = false,
+    activeElement = null,
+  } = {},
+) {
+  if (!event || event.defaultPrevented || event.repeat) return false;
+  if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return false;
+  if (event.key !== "Enter") return false;
+  if (event.altKey || event.shiftKey) return false;
+  if (activeSubmenu) return false;
+  if (!canConfirm || submitting) return false;
+
+  const isModEnter = Boolean(event.metaKey || event.ctrlKey);
+  if (!isModEnter && activeElement && typeof activeElement.getAttribute === "function") {
+    if (
+      activeElement.getAttribute("data-new-conv-cancel") === "true" ||
+      activeElement.getAttribute("data-new-conv-secondary-action") === "true"
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -455,5 +553,428 @@ export async function createConversationWithTarget({
     boundAgentId: newBoundAgentId || "",
     projectId: pid,
     folderId: fid,
+  };
+}
+
+// ── Account-level cross-device preference persistence (/api/user/layout-preferences) ──
+
+export const NEW_CONVERSATION_PREF_KEY = "new_conversation_defaults";
+
+function extractLayoutPreferencesMap(res) {
+  if (!res || typeof res !== "object") return null;
+  if (res.preferences && typeof res.preferences === "object") return res.preferences;
+  return res;
+}
+
+/**
+ * Stable per-account isolation key derived from the authenticated session.
+ * Prefers `user_id` so silent access-token refreshes keep the same account scope,
+ * while account switches / logout / re-login immediately reset all cached state.
+ */
+export function buildAccountIdentity(session) {
+  if (!session || typeof session !== "object") return "";
+  const base = String(session.server_base_url || "").trim().replace(/\/$/, "");
+  const uid = normalizeOptionalId(
+    session.user_id != null
+      ? String(session.user_id)
+      : session.user?.id != null
+        ? String(session.user.id)
+        : session.user?.user_id != null
+          ? String(session.user.user_id)
+          : null,
+  );
+  if (uid) return `${base}|uid:${uid}`;
+  const tok = normalizeOptionalId(session.access_token != null ? String(session.access_token) : null);
+  if (tok) return `${base}|tok:${tok}`;
+  return base;
+}
+
+/**
+ * Parse a persisted `new_conversation_defaults` preference object.
+ * Distinguishes:
+ * - 'missing': absent / null / undefined
+ * - 'valid':   normalized { agentId, projectId, folderId, projectName, folderPath }
+ * - 'invalid': malformed or inconsistent (e.g., folderId without projectId)
+ */
+export function parseNewConversationPreference(raw) {
+  if (raw === undefined || raw === null) {
+    return { status: "missing", value: null };
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { status: "invalid", value: null };
+  }
+
+  const agentId =
+    typeof raw.agent_id === "string"
+      ? normalizeOptionalId(raw.agent_id)
+      : typeof raw.agentId === "string"
+        ? normalizeOptionalId(raw.agentId)
+        : null;
+  if (!agentId) {
+    return { status: "invalid", value: null };
+  }
+
+  const rawProjectId = raw.project_id !== undefined ? raw.project_id : raw.projectId;
+  let projectId = null;
+  if (rawProjectId !== undefined && rawProjectId !== null && rawProjectId !== "") {
+    if (typeof rawProjectId !== "string") {
+      return { status: "invalid", value: null };
+    }
+    projectId = normalizeOptionalId(rawProjectId);
+  }
+
+  const rawFolderId = raw.folder_id !== undefined ? raw.folder_id : raw.folderId;
+  let folderId = null;
+  if (rawFolderId !== undefined && rawFolderId !== null && rawFolderId !== "") {
+    if (typeof rawFolderId !== "string") {
+      return { status: "invalid", value: null };
+    }
+    folderId = normalizeOptionalId(rawFolderId);
+  }
+
+  if (folderId && !projectId) {
+    return { status: "invalid", value: null };
+  }
+
+  const rawProjectName = raw.project_name !== undefined ? raw.project_name : raw.projectName;
+  const rawFolderPath = raw.folder_path !== undefined ? raw.folder_path : raw.folderPath;
+  const projectName =
+    projectId && typeof rawProjectName === "string" ? normalizeOptionalId(rawProjectName) : null;
+  const folderPath =
+    projectId && folderId && typeof rawFolderPath === "string"
+      ? normalizeOptionalId(rawFolderPath)
+      : null;
+
+  return {
+    status: "valid",
+    value: {
+      agentId,
+      projectId,
+      folderId,
+      projectName,
+      folderPath,
+    },
+  };
+}
+
+export function serializeNewConversationPreference({
+  agentId = "",
+  projectId = null,
+  folderId = null,
+  projectName = null,
+  folderPath = null,
+} = {}) {
+  const aid = normalizeOptionalId(agentId != null ? String(agentId) : null);
+  if (!aid) return null;
+  const pid = normalizeOptionalId(projectId != null ? String(projectId) : null);
+  const fid = pid ? normalizeOptionalId(folderId != null ? String(folderId) : null) : null;
+  const pName = pid && typeof projectName === "string" ? normalizeOptionalId(projectName) : null;
+  const fPath =
+    pid && fid && typeof folderPath === "string" ? normalizeOptionalId(folderPath) : null;
+  return {
+    agent_id: aid,
+    project_id: pid,
+    folder_id: fid,
+    project_name: pName,
+    folder_path: fPath,
+  };
+}
+
+/**
+ * Read `new_conversation_defaults` from the account-level `/api/user/layout-preferences` store.
+ * Prefers Core IPC (`coreApi.getLayoutPreferences`), falling back to direct HTTP
+ * `GET /api/user/layout-preferences`. Never uses `localStorage`.
+ */
+export async function readNewConversationPreference({
+  coreApi = null,
+  sessionBase = "",
+  buildAuthHeaders = () => ({}),
+  fetchImpl = typeof fetch === "function" ? fetch : null,
+} = {}) {
+  if (coreApi && typeof coreApi.getLayoutPreferences === "function") {
+    try {
+      const res = await coreApi.getLayoutPreferences();
+      if (res && res.ok === false) {
+        return {
+          ok: false,
+          status: "error",
+          value: null,
+          error: extractErrorMessage(res.error || res.detail, "读取账号新建偏好失败"),
+        };
+      }
+      const prefs = extractLayoutPreferencesMap(res);
+      if (!prefs) {
+        return { ok: true, status: "missing", value: null };
+      }
+      return { ok: true, ...parseNewConversationPreference(prefs[NEW_CONVERSATION_PREF_KEY]) };
+    } catch (e) {
+      return {
+        ok: false,
+        status: "error",
+        value: null,
+        error: extractErrorMessage(e, "读取账号新建偏好失败"),
+      };
+    }
+  }
+
+  const base = String(sessionBase || "").trim().replace(/\/$/, "");
+  const headers = buildAuthHeaders() || {};
+  if (base && headers.Authorization && typeof fetchImpl === "function") {
+    try {
+      const res = await fetchImpl(`${base}/api/user/layout-preferences`, { headers });
+      if (!res || !res.ok) {
+        const detail = await readHttpErrorDetail(res);
+        return {
+          ok: false,
+          status: "error",
+          value: null,
+          error: detail,
+        };
+      }
+      const data = await res.json();
+      const prefs = extractLayoutPreferencesMap(data);
+      if (!prefs) {
+        return { ok: true, status: "missing", value: null };
+      }
+      return { ok: true, ...parseNewConversationPreference(prefs[NEW_CONVERSATION_PREF_KEY]) };
+    } catch (e) {
+      return {
+        ok: false,
+        status: "error",
+        value: null,
+        error: extractErrorMessage(e, "读取账号新建偏好失败"),
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    status: "unavailable",
+    value: null,
+    error: "账号偏好服务不可用",
+  };
+}
+
+/**
+ * Persist `new_conversation_defaults` to the account-level `/api/user/layout-preferences` store
+ * (server merge semantics). Call ONLY after conversation creation AND placement both succeed.
+ * Never writes to `localStorage`.
+ */
+export async function saveNewConversationPreference(
+  selection,
+  {
+    coreApi = null,
+    sessionBase = "",
+    buildAuthHeaders = () => ({}),
+    fetchImpl = typeof fetch === "function" ? fetch : null,
+  } = {},
+) {
+  const payload = serializeNewConversationPreference(selection);
+  if (!payload) {
+    return { ok: false, value: null, error: "无效的新建对话偏好" };
+  }
+  const normalized = parseNewConversationPreference(payload).value;
+
+  if (coreApi && typeof coreApi.setLayoutPreferences === "function") {
+    try {
+      const res = await coreApi.setLayoutPreferences({
+        [NEW_CONVERSATION_PREF_KEY]: payload,
+      });
+      if (res && res.ok === false) {
+        return {
+          ok: false,
+          value: normalized,
+          error: extractErrorMessage(res.error || res.detail, "保存账号新建偏好失败"),
+        };
+      }
+      return { ok: true, value: normalized };
+    } catch (e) {
+      return {
+        ok: false,
+        value: normalized,
+        error: extractErrorMessage(e, "保存账号新建偏好失败"),
+      };
+    }
+  }
+
+  const base = String(sessionBase || "").trim().replace(/\/$/, "");
+  const headers = buildAuthHeaders() || {};
+  if (base && headers.Authorization && typeof fetchImpl === "function") {
+    try {
+      const res = await fetchImpl(`${base}/api/user/layout-preferences`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...headers,
+        },
+        body: JSON.stringify({ [NEW_CONVERSATION_PREF_KEY]: payload }),
+      });
+      if (!res || !res.ok) {
+        const detail = await readHttpErrorDetail(res);
+        return { ok: false, value: normalized, error: detail };
+      }
+      return { ok: true, value: normalized };
+    } catch (e) {
+      return {
+        ok: false,
+        value: normalized,
+        error: extractErrorMessage(e, "保存账号新建偏好失败"),
+      };
+    }
+  }
+
+  return { ok: false, value: normalized, error: "账号偏好服务不可用" };
+}
+
+/**
+ * Resolve the human-readable path label for any (projectId, folderId) selection,
+ * regardless of whether the project/folder is currently expanded in the location tree.
+ */
+export function resolveLocationDisplayLabel({
+  projectId = null,
+  folderId = null,
+  projects = [],
+  foldersByProject = {},
+  fallbackProjectName = null,
+  fallbackFolderPath = null,
+} = {}) {
+  const pid = normalizeOptionalId(projectId != null ? String(projectId) : null);
+  const fid = pid ? normalizeOptionalId(folderId != null ? String(folderId) : null) : null;
+  if (!pid) return "无项目";
+
+  const proj = Array.isArray(projects)
+    ? projects.find((p) => p && p.id != null && String(p.id).trim() === pid)
+    : null;
+  const projectName = proj
+    ? String(proj.name || "(未命名项目)")
+    : normalizeOptionalId(fallbackProjectName) || pid;
+
+  if (!fid) return projectName;
+
+  const rawFolders = Array.isArray(foldersByProject?.[pid]?.folders)
+    ? foldersByProject[pid].folders
+    : [];
+  if (rawFolders.length > 0) {
+    const tree = buildFolderTree(rawFolders);
+    const findPath = (nodes, trail) => {
+      for (const node of nodes) {
+        const nextTrail = [...trail, node.name];
+        if (node.id === fid) return nextTrail;
+        if (node.children.length > 0) {
+          const hit = findPath(node.children, nextTrail);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    const pathNames = findPath(tree, []);
+    if (pathNames) {
+      return `${projectName} / ${pathNames.join(" / ")}`;
+    }
+  }
+
+  return normalizeOptionalId(fallbackFolderPath) || `${projectName} / ${fid}`;
+}
+
+/**
+ * Validate a restored account preference against live authorized Agents, Projects, and Folders.
+ * Prevents silently creating with a wrong Agent or into a wrong/unassigned location when
+ * a previously remembered Agent, Project, or Folder was deleted, moved, or lost permission.
+ */
+export function validateSavedNewConversationTarget({
+  savedPref = null,
+  userTouchedAgent = false,
+  userTouchedLocation = false,
+  agentIds = [],
+  agentsLoaded = false,
+  agentsError = "",
+  projects = [],
+  projectsLoaded = false,
+  projectsError = "",
+  foldersByProject = {},
+  formatAgentLabel = (id) => id,
+} = {}) {
+  if (!savedPref) {
+    return {
+      waitingVerification: false,
+      agentIssue: null,
+      locationIssue: null,
+      isBlocked: false,
+    };
+  }
+
+  let waitingVerification = false;
+  let agentIssue = null;
+  let locationIssue = null;
+
+  if (!userTouchedAgent && savedPref.agentId) {
+    if (agentsLoaded && !agentsError) {
+      if (!Array.isArray(agentIds) || !agentIds.includes(savedPref.agentId)) {
+        const label = formatAgentLabel(savedPref.agentId) || savedPref.agentId;
+        agentIssue = {
+          kind: "agent_unavailable",
+          message: `上次使用的身份「${label}」已不可用或无权限，请重新选择`,
+        };
+      }
+    }
+  }
+
+  if (!userTouchedLocation && savedPref.projectId) {
+    const targetName =
+      savedPref.folderPath || savedPref.projectName || savedPref.projectId;
+    if (projectsError && !projectsLoaded) {
+      locationIssue = {
+        kind: "projects_load_error",
+        retryTarget: "projects",
+        message: `无法校验上次所属位置「${targetName}」（${projectsError}），请重试或重新选择`,
+      };
+    } else if (!projectsLoaded) {
+      waitingVerification = true;
+    } else {
+      const proj = Array.isArray(projects)
+        ? projects.find((p) => p && p.id != null && String(p.id).trim() === savedPref.projectId)
+        : null;
+      if (!proj) {
+        const projLabel = savedPref.folderPath || savedPref.projectName || savedPref.projectId;
+        locationIssue = {
+          kind: "project_unavailable",
+          message: `上次使用的项目「${projLabel}」已删除或无权限，请重新选择`,
+        };
+      } else if (savedPref.folderId) {
+        const folderEntry = foldersByProject?.[savedPref.projectId] || null;
+        if (!folderEntry || folderEntry.loading) {
+          waitingVerification = true;
+        } else if (folderEntry.error) {
+          const folderLabel =
+            savedPref.folderPath || `${proj.name || savedPref.projectId} / ${savedPref.folderId}`;
+          locationIssue = {
+            kind: "folders_load_error",
+            retryTarget: "folders",
+            projectId: savedPref.projectId,
+            message: `无法校验上次所属文件夹「${folderLabel}」（${folderEntry.error}），请重试或重新选择`,
+          };
+        } else {
+          const folders = Array.isArray(folderEntry.folders) ? folderEntry.folders : [];
+          const foundFolder = folders.some(
+            (f) => f && f.id != null && String(f.id).trim() === savedPref.folderId,
+          );
+          if (!foundFolder) {
+            const folderLabel =
+              savedPref.folderPath || `${proj.name || savedPref.projectId} / ${savedPref.folderId}`;
+            locationIssue = {
+              kind: "folder_unavailable",
+              message: `上次使用的文件夹「${folderLabel}」已删除或无权限，请重新选择`,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    waitingVerification,
+    agentIssue,
+    locationIssue,
+    isBlocked: Boolean(waitingVerification || agentIssue || locationIssue),
   };
 }
