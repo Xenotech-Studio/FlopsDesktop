@@ -1,4 +1,5 @@
 /* Desktop composer mic button states for drag-to-lock Realtime Voice Call.
+   Reuses canonical Flops blue accent (--color-accent: #2563eb light / #60a5fa dark).
    Kept in a dedicated stylesheet so it never conflicts with app.css WIP. */
 
 .composer-mic-button {
@@ -6,9 +7,10 @@
 }
 
 .composer-mic-button.is-realtime-live {
-  color: #059669;
-  background: rgba(16, 185, 129, 0.14);
-  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35);
+  --rt-mic-accent: var(--color-accent, #2563eb);
+  color: var(--rt-mic-accent);
+  background: color-mix(in srgb, var(--rt-mic-accent) 14%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--rt-mic-accent) 35%, transparent);
 }
 
 .composer-mic-button.is-realtime-muted {
@@ -17,12 +19,16 @@
   box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
 }
 
-html[data-theme="dark"] .composer-mic-button.is-realtime-live {
-  color: #34d399;
-  background: rgba(16, 185, 129, 0.2);
+html[data-theme="dark"] .composer-mic-button.is-realtime-live,
+[data-theme="dark"] .composer-mic-button.is-realtime-live {
+  --rt-mic-accent: var(--color-accent, #60a5fa);
+  color: var(--rt-mic-accent);
+  background: color-mix(in srgb, var(--rt-mic-accent) 20%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--rt-mic-accent) 42%, transparent);
 }
 
-html[data-theme="dark"] .composer-mic-button.is-realtime-muted {
+html[data-theme="dark"] .composer-mic-button.is-realtime-muted,
+[data-theme="dark"] .composer-mic-button.is-realtime-muted {
   color: #fbbf24;
   background: rgba(245, 158, 11, 0.2);
 }
