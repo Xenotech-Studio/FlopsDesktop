@@ -87,6 +87,8 @@ window.__MOCK_CONFIG__ = {
   agentIdsError: null,
   startError: null,
   startDelayMs: 0,
+  startDeferred: null,
+  instantEmptyPrefs: false,
   nextConvSeq: 1,
   useIpcLayoutPrefs: true,
 };
@@ -158,6 +160,9 @@ function Harness() {
           ...payload,
           user_id: sessionRef.current?.user_id || '',
         });
+        if (window.__MOCK_CONFIG__.startDeferred) {
+          await window.__MOCK_CONFIG__.startDeferred.promise;
+        }
         if (window.__MOCK_CONFIG__.startDelayMs > 0) {
           await new Promise((r) => setTimeout(r, window.__MOCK_CONFIG__.startDelayMs));
         }
@@ -185,6 +190,11 @@ function Harness() {
     if (useIpcPrefs) {
       api.getLayoutPreferences = async () => {
         window.__CALLS__.getLayoutPrefsCount += 1;
+        if (window.__MOCK_CONFIG__.instantEmptyPrefs) {
+          // Same-microtask-window empty preference resolution (reproduces P0 React 18 batch race)
+          await Promise.resolve();
+          return { ok: true, preferences: {} };
+        }
         const tok = sessionRef.current?.access_token || '';
         const res = await fetch(serverBaseUrl + '/api/user/layout-preferences', {
           headers: tok ? { Authorization: 'Bearer ' + tok } : {},
@@ -805,20 +815,72 @@ createRoot(container).render(<Harness />);
       assert.equal(prefPostHistory.length, prefPostCountBefore, "Creation failure must NOT post preference");
       await wc.executeJavaScript(`window.__MOCK_CONFIG__.startError = null;`);
 
-      // 5c. Placement failure + "直接打开" must NOT overwrite preference
+      // 5c. Placement failure + "直接打开" must NOT overwrite preference AND must NOT leak failed project/folder in seed!
       failNextPlacement = true;
-      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await wc.executeJavaScript(`window.__RESET_CALLS__(); document.querySelector('[data-main-row="location"]').click()`);
       await waitFor(wc, `window.__GET_STATE__().submenuKind === 'location'`);
       await waitFor(wc, `window.__GET_STATE__().locationOptions.some((r) => r.key === 'folder:proj_alpha:f_design')`);
       await wc.executeJavaScript(`document.querySelector('[data-location-option="folder:proj_alpha:f_design"]').click()`);
       await sendKey(wc, "Return");
       await waitFor(wc, `window.__GET_STATE__().errorText.includes('对话已创建')`);
       assert.equal(prefPostHistory.length, prefPostCountBefore, "Placement failure must NOT post preference");
-      // Click "直接打开" -> still must NOT overwrite preference
+      // Click "直接打开" -> still must NOT overwrite preference AND seed must have NO flowtask_project_id / flowtask_folder_id
       await wc.executeJavaScript(`Array.from(document.querySelectorAll('button')).find((b) => b.textContent.trim() === '直接打开').click()`);
-      await waitFor(wc, `!window.__GET_STATE__().open`);
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
       assert.equal(prefPostHistory.length, prefPostCountBefore, "Opening unbound after bind failure must NOT overwrite preference");
       assert.equal(prefsByUser.u_a.new_conversation_defaults.agent_id, "coder");
+      assert.equal("flowtask_project_id" in st.calls.created[0].seed, false, "Direct-open seed must NOT contain failed flowtask_project_id");
+      assert.equal("flowtask_folder_id" in st.calls.created[0].seed, false, "Direct-open seed must NOT contain failed flowtask_folder_id");
+
+      // 5c-2. Placement failure on proj_alpha/f_design -> change to "无项目" & retry -> seed must drop both IDs;
+      //       then placement failure on proj_alpha/f_design -> change to proj_alpha root & retry -> seed must drop folder_id!
+      await wc.executeJavaScript(`window.__RESET_CALLS__();`);
+      placementRequests.length = 0;
+      failNextPlacement = true;
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().locationOptions.some((r) => r.key === 'folder:proj_alpha:f_design')`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-option="folder:proj_alpha:f_design"]').click()`);
+      await sendKey(wc, "Return");
+      await waitFor(wc, `window.__GET_STATE__().errorText.includes('FlowTask 归属服务暂不可用')`);
+      // Switch to 无项目 and retry placement
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'location'`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-option="none"]').click()`);
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.calls.startConversation.length, 1, "Retry to 无项目 must NOT duplicate conversation");
+      assert.equal("flowtask_project_id" in st.calls.created[0].seed, false, "Retry to 无项目 seed must NOT keep stale flowtask_project_id");
+      assert.equal("flowtask_folder_id" in st.calls.created[0].seed, false, "Retry to 无项目 seed must NOT keep stale flowtask_folder_id");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.project_id, null);
+
+      // Placement failure on proj_alpha/f_design -> switch to proj_alpha root -> retry
+      await wc.executeJavaScript(`window.__RESET_CALLS__();`);
+      placementRequests.length = 0;
+      failNextPlacement = true;
+      await sendKey(wc, "N", ["meta"]);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'location'`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-toggle="project:proj_alpha"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().locationOptions.some((r) => r.key === 'folder:proj_alpha:f_design')`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-option="folder:proj_alpha:f_design"]').click()`);
+      await sendKey(wc, "Return");
+      await waitFor(wc, `window.__GET_STATE__().errorText.includes('FlowTask 归属服务暂不可用')`);
+      await wc.executeJavaScript(`document.querySelector('[data-main-row="location"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().submenuKind === 'location'`);
+      await wc.executeJavaScript(`document.querySelector('[data-location-option="project:proj_alpha"]').click()`);
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.calls.startConversation.length, 1, "Retry to project root must NOT duplicate conversation");
+      assert.equal(st.calls.created[0].seed.flowtask_project_id, "proj_alpha");
+      assert.equal("flowtask_folder_id" in st.calls.created[0].seed, false, "Retry to project root seed must NOT keep stale flowtask_folder_id");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.project_id, "proj_alpha");
+      assert.equal(prefsByUser.u_a.new_conversation_defaults.folder_id, null);
 
       // 5d. Placement failure + "重试归属" reuses same cid without duplicate creation AND updates preference on success!
       await wc.executeJavaScript(`window.__RESET_CALLS__();`);
@@ -1067,6 +1129,66 @@ createRoot(container).render(<Harness />);
       assert.ok(st.submenuRect.bottom <= st.viewport.height, "Level-2 submenu must stay within viewport height");
       assert.equal(st.footerSummaryHasShield, true, "Dark theme narrow viewport retains ShieldCheck icon");
       assert.notEqual(st.footerSummaryColor, lightFooterColor, "Dark theme updates ShieldCheck footer color cleanly");
+
+      // ── 10. Regression probes for c093ed75 NO-GO defects (P0 empty-pref microtask race & P1 mid-submit account switch) ──
+      // 10a. P0: Fresh mount with empty preferences resolving 1 microtask after getAgentIds (same React 18 batch)
+      await wc.executeJavaScript(`
+        window.__SET_PLATFORM__('darwin');
+        window.__SET_USE_IPC_PREFS__(true);
+        window.__MOCK_CONFIG__.instantEmptyPrefs = true;
+        window.__RESET_CALLS__();
+        window.__REMOUNT_MENU__();
+      `);
+      await sleep(60);
+      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.confirmDisabled, false, "P0: Empty prefs resolving in same batch as getAgentIds must NOT permanently disable confirm");
+      await sendKey(wc, "Return");
+      await waitFor(wc, `!window.__GET_STATE__().open && window.__GET_STATE__().calls.created.length === 1`);
+      assert.equal(
+        (await wc.executeJavaScript(`window.__GET_STATE__().calls.startConversation[0].bound_agent_id`)),
+        "default",
+      );
+      await wc.executeJavaScript(`window.__MOCK_CONFIG__.instantEmptyPrefs = false;`);
+
+      // 10b. P1: Switching account while startConversation is in-flight must NOT deadlock menu in "创建中…"
+      await wc.executeJavaScript(`
+        window.__RESET_CALLS__();
+        let resolveStart;
+        window.__MOCK_CONFIG__.startDeferred = {
+          promise: new Promise((r) => { resolveStart = r; }),
+          resolve: () => resolveStart(),
+        };
+        true;
+      `);
+      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+      await sendKey(wc, "Return");
+      await waitFor(wc, `window.__GET_STATE__().confirmText === '创建中…' && window.__GET_STATE__().confirmDisabled === true`);
+
+      // Switch account from u_a -> u_b while startConversation is still pending!
+      await wc.executeJavaScript(`window.__SET_ACCOUNT__('u_b');`);
+      await waitFor(wc, `!window.__GET_STATE__().open`);
+
+      // Now resolve the stale u_a startConversation promise -> must NOT leak created or pref writes, and must NOT deadlock!
+      await wc.executeJavaScript(`
+        window.__MOCK_CONFIG__.startDeferred.resolve();
+        window.__MOCK_CONFIG__.startDeferred = null;
+      `);
+      await sleep(80);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.open, false, "P1: Menu must remain closed after mid-submit account switch");
+      assert.equal(st.calls.created.length, 0, "P1: Stale Account A creation must NOT leak onCreatedConversation after switch to Account B");
+      assert.equal(st.calls.setLayoutPrefsCalls.length, 0, "P1: Stale Account A creation must NOT write preferences after switch to Account B");
+
+      // Account B can immediately open, confirm, and close without any deadlock!
+      await wc.executeJavaScript(`document.querySelector('button[aria-label="新建对话"]').click()`);
+      await waitFor(wc, `window.__GET_STATE__().open && !window.__GET_STATE__().confirmDisabled`);
+      st = await wc.executeJavaScript(`window.__GET_STATE__()`);
+      assert.equal(st.confirmText, "创建对话", "P1: Account B menu must NOT be stuck in 创建中…");
+      await sendKey(wc, "Escape");
+      await waitFor(wc, `!window.__GET_STATE__().open`);
 
       console.log("PASS: NewConversationMenu Level-2 submenu, keyboard & cross-device account preference Electron tests passed.");
     } finally {
