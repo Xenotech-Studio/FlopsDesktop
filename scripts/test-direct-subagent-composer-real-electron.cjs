@@ -44,9 +44,11 @@ import ${JSON.stringify(path.join(root, "src/app.css"))};
 import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
 import ${JSON.stringify(path.join(root, "src/flops-chat-ui/chat-ui.css"))};
 import {
+  ConversationDefaultExecutorContext,
   DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE,
   DIRECT_SUBAGENT_MODE_BUILDER,
   DirectSubagentComposerBar,
+  UserMessageContent,
   normalizeDirectSubagentComposerMode,
   useDirectSubagentComposer,
 } from ${JSON.stringify(path.join(root, "src/flops-chat-ui/index.js"))};
@@ -65,6 +67,8 @@ function Harness() {
   const [composerCaretOffset, setComposerCaretOffset] = useState(null);
   const [pendingAttachments, setPendingAttachments] = useState([]);
   const [submittedLog, setSubmittedLog] = useState([]);
+  const [sentBubbles, setSentBubbles] = useState([]);
+  const [executorDeviceNames, setExecutorDeviceNames] = useState({});
 
   const fetchDevices = useCallback(async () => {
     const r = await fetch(SERVER_URL + '/api/local_executor/devices');
@@ -184,12 +188,22 @@ function Harness() {
         newTitleMode: directSubagentRef.current.newTitleMode,
       }),
       getSubmittedLog: () => submittedLog,
+      setSentBubbles: (b) => setSentBubbles(Array.isArray(b) ? b : []),
+      setExecutorDeviceNames: (m) => setExecutorDeviceNames(m && typeof m === 'object' ? m : {}),
     };
   }, [conversationId, pendingAttachments.length, composerCaretOffset, submittedLog]);
 
   return (
+    <ConversationDefaultExecutorContext.Provider value={{ defaultExecutorId: '', executorDeviceNames }}>
     <div style={{ padding: 24, maxWidth: 760, margin: '40px auto' }}>
-      <div className="chat-composer-chrome" style={{ position: 'relative', marginTop: 220 }}>
+      <div data-sent-bubbles-list="true" style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 16 }}>
+        {sentBubbles.map((b, idx) => (
+          <div key={b.id || idx} data-sent-bubble-id={b.id || String(idx)} className="user-bubble">
+            <UserMessageContent content={b.content} metadata={b.metadata} />
+          </div>
+        ))}
+      </div>
+      <div className="chat-composer-chrome" style={{ position: 'relative', marginTop: 120 }}>
         <DirectSubagentComposerBar controller={directSubagent} />
         <DesktopChatComposerPill
           composerRef={composerRef}
@@ -208,6 +222,7 @@ function Harness() {
         />
       </div>
     </div>
+    </ConversationDefaultExecutorContext.Provider>
   );
 }
 
@@ -1079,7 +1094,99 @@ createRoot(document.getElementById('root')).render(<Harness />);
       "IME composing Enter/Tab MUST be ignored",
     );
 
-    console.log("PASS: Real Electron production direct-subagent E2E (inline-only, lightweight hint, @new:title, and ALL c093ed75 NO-GO fixes verified!)");
+    // ── 11. Sent & reloaded user message bubble renders ONE unified capsule (screenshot exact case, continue+bg, ordinary text) ──
+    await win.webContents.executeJavaScript(`
+      window.__HARNESS__.setExecutorDeviceNames({ dev_steven_mbp: 'Steven的主MacBookPro', dev_own_aaa111: 'MacBook' });
+      window.__HARNESS__.setSentBubbles([
+        {
+          id: 'sent-new',
+          content: '/codex @Steven的主MacBookPro @new:测试说你好\\n你好啊',
+          metadata: {
+            direct_subagent_kind: 'direct_subagent_slash',
+            direct_subagent: {
+              version: 1,
+              command: '/codex',
+              agent_type: 'codex',
+              device_id: 'dev_steven_mbp',
+              device_name_snapshot: 'Steven的主MacBookPro',
+              mode: 'start',
+              title: '测试说你好',
+              background: false,
+              prompt: '你好啊',
+            },
+          },
+        },
+        {
+          id: 'sent-continue-bg',
+          content: '/agy --background @MacBook @排查回调\\n继续修完',
+          metadata: {
+            direct_subagent_kind: 'direct_subagent_slash',
+            direct_subagent: {
+              version: 1,
+              command: '/agy',
+              agent_type: 'agy',
+              device_id: 'dev_own_aaa111',
+              device_name_snapshot: 'StaleName',
+              mode: 'continue',
+              session_id: 'agy-sess-1',
+              session_title_snapshot: '排查回调',
+              background: true,
+              prompt: '继续修完',
+            },
+          },
+        },
+        {
+          id: 'sent-ordinary',
+          content: '帮我 @alice 看下普通消息',
+          metadata: {},
+        },
+      ]);
+    `);
+    const sentCheck = await waitFor(
+      () => win.webContents.executeJavaScript(`
+        (() => {
+          const bNew = document.querySelector('[data-sent-bubble-id="sent-new"]');
+          const bCont = document.querySelector('[data-sent-bubble-id="sent-continue-bg"]');
+          const bOrd = document.querySelector('[data-sent-bubble-id="sent-ordinary"]');
+          if (!bNew || !bCont || !bOrd) return null;
+          return {
+            newPillCount: bNew.querySelectorAll('.direct-subagent-user-msg__pill').length,
+            newSentPillCount: bNew.querySelectorAll('[data-direct-subagent-sent-pill="true"]').length,
+            newPillText: bNew.querySelector('[data-direct-subagent-sent-pill="true"]')?.textContent?.trim() || '',
+            newPromptText: bNew.querySelector('.direct-subagent-user-msg__prompt')?.textContent || '',
+            contPillCount: bCont.querySelectorAll('.direct-subagent-user-msg__pill').length,
+            contPillText: bCont.querySelector('[data-direct-subagent-sent-pill="true"]')?.textContent?.trim() || '',
+            contPromptText: bCont.querySelector('.direct-subagent-user-msg__prompt')?.textContent || '',
+            ordPillCount: bOrd.querySelectorAll('[data-direct-subagent-sent-pill="true"]').length,
+            ordText: bOrd.textContent?.trim() || '',
+          };
+        })()
+      `),
+      "Sent & reloaded user bubbles rendered in real Electron DOM",
+    );
+    assert.equal(sentCheck.newPillCount, 1, `Screenshot case MUST render 1 unified pill (NOT 3), got: ${JSON.stringify(sentCheck)}`);
+    assert.equal(sentCheck.newSentPillCount, 1);
+    assert.ok(
+      sentCheck.newPillText.includes("/codex") &&
+        sentCheck.newPillText.includes("@Steven的主MacBookPro") &&
+        sentCheck.newPillText.includes("@new:测试说你好"),
+      `Unexpected unified sent pill text: ${sentCheck.newPillText}`,
+    );
+    assert.equal(sentCheck.newPromptText, "你好啊");
+    assert.equal(sentCheck.contPillCount, 1, `Continue+bg MUST render 1 unified pill, got: ${JSON.stringify(sentCheck)}`);
+    assert.ok(
+      sentCheck.contPillText.includes("/agy") &&
+        sentCheck.contPillText.includes("@MacBook") &&
+        !sentCheck.contPillText.includes("StaleName") &&
+        sentCheck.contPillText.includes("@排查回调") &&
+        sentCheck.contPillText.includes("--background"),
+      `Unexpected continue+bg pill text: ${sentCheck.contPillText}`,
+    );
+    assert.equal(sentCheck.contPromptText, "继续修完");
+    assert.equal(sentCheck.ordPillCount, 0);
+    assert.equal(sentCheck.ordText, "帮我 @alice 看下普通消息");
+
+    console.log("PASS: Real Electron production direct-subagent E2E (inline-only, lightweight hint, @new:title, unified sent capsule, and ALL c093ed75 NO-GO fixes verified!)");
     server.close();
     app.quit();
   }).catch((err) => {
