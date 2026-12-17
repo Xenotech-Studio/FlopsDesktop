@@ -263,7 +263,7 @@
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  color: #737373;
+  color: var(--color-text-muted, #737373);
 }
 
 .new-conv-menu-item-tag {
@@ -431,11 +431,16 @@
 .new-conv-menu-summary {
   flex: 1 1 auto;
   min-width: 0;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   font-size: 11px;
-  color: #737373;
+  line-height: 12px;
+  color: var(--color-text-muted, #737373);
+}
+
+.new-conv-menu-summary svg {
+  flex: 0 0 auto;
 }
 
 .new-conv-menu-summary-text {
@@ -522,15 +527,18 @@ html[data-theme="dark"] .new-conv-submenu-popover {
     0 2px 8px rgba(0, 0, 0, 0.28);
 }
 
+html[data-theme="dark"] .new-conv-menu-item-badge,
+html[data-theme="dark"] .new-conv-menu-summary {
+  color: var(--dt-text-dim, #a3a3a3);
+}
+
 html[data-theme="dark"] .new-conv-field-label,
 html[data-theme="dark"] .new-conv-submenu-title,
 html[data-theme="dark"] .new-conv-section-meta,
 html[data-theme="dark"] .new-conv-menu-item-icon,
 html[data-theme="dark"] .new-conv-menu-item-sub,
-html[data-theme="dark"] .new-conv-menu-item-badge,
 html[data-theme="dark"] .new-conv-menu-chevron-btn,
 html[data-theme="dark"] .new-conv-menu-hint,
-html[data-theme="dark"] .new-conv-menu-summary,
 html[data-theme="dark"] .new-conv-selector-value.is-muted {
   color: #a3a3a3;
 }
