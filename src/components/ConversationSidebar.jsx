@@ -15,15 +15,16 @@
  *   - 项目列表   GET /api/flowtask/projects（直连网关，flowtask 层无 Core 路由）
  *   - 文件夹名   GET /api/flowtask/projects/{pid}/folders（项目首次展开时懒加载，仅含名称等明文 meta）
  *
- * 关/开：父级用 historyDropdownOpen 控制；rootRef 透传到根节点，供 index.js 的
- * document mousedown 监听做「点外部收起」。顶栏按钮自带 onMouseDown stopPropagation 规避竞态。
- */
+ * 关/开：父级用 historyDropdownOpen 控制；rootRef 透传到根节点，侧边栏自身通过
+ * sidebarOutsideClose 监听释放阶段（pointerup / click）做「点击外部收起」，确保从右侧
+ * 按下并拖入顶部对话 tab 到侧栏项目/文件夹时不会在 mousedown 就提前关闭。 */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, ArchiveRestore, ArrowLeft, ChevronRight, ExternalLink, FileText, Folder, FolderOpen, FolderPlus, MessageSquare, MessageSquarePlus, Pencil, Search, Trash2, Volume2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
 import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
-import { hasVisibleAriaModal, isEscClaimActive } from '../lib/escClaimRegistry.js';
+import { acquireEscClaim, hasVisibleAriaModal, hasVisibleBlockingModal, isEscClaimActive } from '../lib/escClaimRegistry.js';
+import { createSidebarOutsideCloseController } from '../lib/sidebarOutsideClose.mjs';
 import { isMac } from '../shortcuts/core.mjs';
 import {
     isImeKeyEvent,
@@ -496,9 +497,14 @@ function ConversationSidebar({
     const dragConvIdRef = useRef(null);
     /** 共享 tabDragSession 会话 id（供拖入 composer 复用顶部 tab 的对话引用 pill / 加密授权链） */
     const dragTabSessionIdRef = useRef(null);
-    /** 当前悬停的 drop target（仅视觉高亮）：`folder:{fid}` 或 'recent'（对齐 Web dropTarget key） */
+    /** 拖拽悬停折叠项目时的自动展开定时器（支持拖顶部 tab 直接落入折叠项目内的嵌套文件夹） */
+    const dragExpandTimerRef = useRef({ pid: null, timerId: null });
+    /** 归属请求防重与乱序保护：cid → { targetKey, seq }；cid → monotonic seq */
+    const placementInFlightRef = useRef(new Map());
+    const placementSeqRef = useRef(new Map());
+    /** 当前悬停的 drop target（仅视觉高亮）：`project:{pid}` / `folder:{fid}` / 'recent' */
     const [dropTarget, setDropTarget] = useState(null);
-    /** 拖拽落夹后的乐观归属覆盖：{ [cid]: { pid, fid } }，叠在 historyList 上分组；
+    /** 拖拽落夹后的乐观归属覆盖：{ [cid]: { pid, fid, fallbackConv? } }，叠在 historyList 上分组；
      *  historyList 刷新后与服务端值一致的条目自动清掉（见 reconcile effect），失败即回滚。 */
     const [placementOverridesBucket, setPlacementOverridesBucket] = useState({
         accountKey: sidebarAccountKey,
@@ -508,6 +514,8 @@ function ConversationSidebar({
         placementOverridesBucket.accountKey === sidebarAccountKey
             ? placementOverridesBucket.value
             : EMPTY_OVERRIDES;
+    const placementOverridesRef = useRef(placementOverrides);
+    placementOverridesRef.current = placementOverrides;
     const setPlacementOverrides = useCallback((updater, targetKey = sidebarAccountKeyRef.current) => {
         setPlacementOverridesBucket((prev) => {
             const cur = prev.accountKey === targetKey ? prev.value : EMPTY_OVERRIDES;
@@ -538,6 +546,38 @@ function ConversationSidebar({
     }, []);
 
     const bodyRef = useRef(null);
+    const localRootRef = useRef(null);
+    const setAsideRef = useCallback(
+        (el) => {
+            localRootRef.current = el;
+            if (typeof rootRef === 'function') rootRef(el);
+            else if (rootRef && typeof rootRef === 'object') rootRef.current = el;
+        },
+        [rootRef],
+    );
+
+    const onCloseRef = useRef(onClose);
+    onCloseRef.current = onClose;
+    const openRef = useRef(open);
+    openRef.current = open;
+    const hasSidebarModalRef = useRef(false);
+    hasSidebarModalRef.current = deleteTarget !== null || createFolderTarget !== null;
+
+    // 侧边栏打开时挂接「点击外部释放才关闭」控制器（click vs drag 语义）：
+    // · 在右侧按下不关闭，从而允许把顶部对话 tab 拖进侧栏项目/文件夹；
+    // · 外部拖入/拖出/取消/选字拖拽/侧栏内起拖释放到外部/可见弹窗期间均不关闭；
+    // · 普通右侧轻击在释放（click / pointerup fallback）时关闭。
+    useEffect(() => {
+        if (!open) return undefined;
+        const ctrl = createSidebarOutsideCloseController({
+            getRootEl: () => localRootRef.current || rootRef?.current || null,
+            onClose: () => onCloseRef.current?.(),
+            isOpen: () => Boolean(openRef.current),
+            hasBlockingModal: () => hasSidebarModalRef.current || hasVisibleBlockingModal(),
+        });
+        ctrl.attach();
+        return () => ctrl.detach();
+    }, [open, rootRef]);
 
     // session 变化时同步进 flowtaskCoreInit 单例，buildAuthHeaders 随之读到最新 token
     useEffect(() => {
@@ -760,6 +800,22 @@ function ConversationSidebar({
         [foldersByProject, loadProjectFolders],
     );
 
+    const ensureProjectExpanded = useCallback(
+        (pid) => {
+            const key = String(pid || '').trim();
+            if (!key) return;
+            setExpandedIds((prev) => {
+                if (prev.has(key)) return prev;
+                const next = new Set(prev);
+                next.add(key);
+                lsSetJSON(LS_KEYS.convSidebarExpandedProjects, [...next]);
+                return next;
+            });
+            if (!foldersByProject[key]) void loadProjectFolders(key);
+        },
+        [foldersByProject, loadProjectFolders],
+    );
+
     const toggleFolder = useCallback((fid) => {
         setExpandedFolderIds((prev) => {
             const next = new Set(prev);
@@ -849,17 +905,35 @@ function ConversationSidebar({
     }, [historyList]);
 
     /** sortedHistory 叠加拖拽乐观覆盖后的有效列表：分组一律以此为准，
-     *  服务端确认前 UI 就把对话画进目标文件夹。 */
+     *  服务端确认前 UI 就把对话画进目标项目/文件夹（含刚创建尚未同步进 historyList 的顶部 tab）。 */
     const effectiveHistory = useMemo(() => {
-        if (Object.keys(placementOverrides).length === 0) return sortedHistory;
-        return sortedHistory.map((c) => {
-            const o = placementOverrides[String(c.id)];
+        const overrideKeys = Object.keys(placementOverrides);
+        if (overrideKeys.length === 0) return sortedHistory;
+        const seen = new Set();
+        const mapped = sortedHistory.map((c) => {
+            const cid = String(c.id);
+            seen.add(cid);
+            const o = placementOverrides[cid];
             return o ? { ...c, flowtask_project_id: o.pid, flowtask_folder_id: o.fid } : c;
         });
+        for (const cid of overrideKeys) {
+            if (seen.has(cid)) continue;
+            const o = placementOverrides[cid];
+            if (o?.fallbackConv) {
+                mapped.unshift({
+                    ...o.fallbackConv,
+                    id: cid,
+                    flowtask_project_id: o.pid,
+                    flowtask_folder_id: o.fid,
+                });
+            }
+        }
+        return mapped;
     }, [sortedHistory, placementOverrides]);
 
-    // historyList 刷新后清掉已被服务端确认的覆盖（值一致即达成）；conv 已消失的也清
+    // historyList 刷新后清掉已被服务端确认的覆盖（值一致即达成）；在途请求或仅在顶部 tab 的新会话不提前清除
     useEffect(() => {
+        const openTabIds = new Set((conversationList || []).map((c) => String(c?.id ?? '')));
         setPlacementOverrides((prev) => {
             const cids = Object.keys(prev);
             if (cids.length === 0) return prev;
@@ -867,8 +941,10 @@ function ConversationSidebar({
             let changed = false;
             const next = { ...prev };
             for (const cid of cids) {
+                if (placementInFlightRef.current.has(cid)) continue;
                 const c = byId.get(cid);
                 if (!c) {
+                    if (next[cid]?.fallbackConv && openTabIds.has(cid)) continue;
                     delete next[cid];
                     changed = true;
                     continue;
@@ -883,7 +959,7 @@ function ConversationSidebar({
             }
             return changed ? next : prev;
         });
-    }, [historyList]);
+    }, [historyList, conversationList, setPlacementOverrides]);
 
     const isConvArchived = useCallback(
         (c) => Boolean(archivedIds && archivedIds.size > 0 && archivedIds.has(String(c?.id ?? ''))),
@@ -991,47 +1067,226 @@ function ConversationSidebar({
         return out;
     }, [projects, convsByProject, archivedConvsByProject, foldersByProject]);
 
+    const clearDragExpandTimer = useCallback(() => {
+        const cur = dragExpandTimerRef.current;
+        if (cur.timerId != null) {
+            clearTimeout(cur.timerId);
+            cur.timerId = null;
+        }
+        cur.pid = null;
+    }, []);
+
+    const scheduleDragExpandProject = useCallback(
+        (pid) => {
+            const key = String(pid || '').trim();
+            if (!key || expandedIds.has(key)) {
+                clearDragExpandTimer();
+                return;
+            }
+            const cur = dragExpandTimerRef.current;
+            if (cur.pid === key && cur.timerId != null) return;
+            clearDragExpandTimer();
+            cur.pid = key;
+            cur.timerId = setTimeout(() => {
+                dragExpandTimerRef.current.timerId = null;
+                dragExpandTimerRef.current.pid = null;
+                ensureProjectExpanded(key);
+            }, 450);
+        },
+        [expandedIds, clearDragExpandTimer, ensureProjectExpanded],
+    );
+
     /** 原子设置对话「项目 + 文件夹」归属：POST /api/conversations/{cid}/placement（与 Web
      *  reassignConversationPlacement 同一后端接口；显式 null = 移出归属）。
-     *  乐观覆盖先行，失败回滚。pid/fid 传 null 即拖回「近期对话」（未归属）。 */
+     *  - 支持侧栏内会话与顶部对话 tab（即使新对话尚未同步进 historyList）；
+     *  - 同目标在途去重 + 单调序列防乱序；
+     *  - 乐观覆盖先行，失败回滚并展示明确错误提示，绝不删除对话。 */
     const reassignConversationPlacement = useCallback(
-        async (cid, pid, fid) => {
+        async (rawCid, rawPid, rawFid, { refDescriptor = null } = {}) => {
+            const cid = normalizeConversationId(rawCid);
             if (!base || !cid) return;
-            const cur = effectiveHistory.find((c) => String(c.id) === cid);
-            if (!cur) return;
-            if (normAssignId(cur.flowtask_project_id) === pid && normAssignId(cur.flowtask_folder_id) === fid) return;
-            setPlacementOverrides((prev) => ({ ...prev, [cid]: { pid, fid } }));
+            const nextPid = normAssignId(rawPid);
+            const nextFid = nextPid ? normAssignId(rawFid) : null;
+            const targetKey = `${nextPid || ''}::${nextFid || ''}`;
+
+            const inFlight = placementInFlightRef.current.get(cid);
+            if (inFlight && inFlight.targetKey === targetKey) return;
+
+            const curInHistory = effectiveHistory.find((c) => normalizeConversationId(c?.id) === cid);
+            const curInTabs = !curInHistory
+                ? (conversationList || []).find((c) => normalizeConversationId(c?.id) === cid)
+                : null;
+            if (
+                curInHistory &&
+                !inFlight &&
+                normAssignId(curInHistory.flowtask_project_id) === nextPid &&
+                normAssignId(curInHistory.flowtask_folder_id) === nextFid
+            ) {
+                return;
+            }
+
+            const fallbackConv = !curInHistory
+                ? (curInTabs || {
+                    id: cid,
+                    title: String(refDescriptor?.title || '新对话'),
+                    updated_at: new Date().toISOString(),
+                    encrypted: Boolean(refDescriptor?.encrypted),
+                    flowtask_project_id: null,
+                    flowtask_folder_id: null,
+                })
+                : null;
+
+            const seq = (placementSeqRef.current.get(cid) || 0) + 1;
+            placementSeqRef.current.set(cid, seq);
+            placementInFlightRef.current.set(cid, { targetKey, seq });
+
+            const accountKey = sidebarAccountKeyRef.current;
+            const prevOverride = placementOverridesRef.current[cid];
+            setProjectActionError(null);
+            setPlacementOverrides(
+                (prev) => ({
+                    ...prev,
+                    [cid]: fallbackConv
+                        ? { pid: nextPid, fid: nextFid, fallbackConv }
+                        : { pid: nextPid, fid: nextFid },
+                }),
+                accountKey,
+            );
             try {
                 const res = await fetch(
                     `${base}/api/conversations/${encodeURIComponent(cid)}/placement`,
                     {
                         method: 'POST',
                         headers: { ...buildAuthHeaders(), 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ flowtask_project_id: pid, flowtask_folder_id: fid }),
+                        body: JSON.stringify({ flowtask_project_id: nextPid, flowtask_folder_id: nextFid }),
                     },
                 );
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                if (fid) ensureFolderExpanded(fid);
+                if (!res.ok) {
+                    let detail = '';
+                    try {
+                        const errBody = await res.json();
+                        if (typeof errBody?.detail === 'string' && errBody.detail.trim()) {
+                            detail = errBody.detail.trim();
+                        } else if (typeof errBody?.error === 'string' && errBody.error.trim()) {
+                            detail = errBody.error.trim();
+                        }
+                    } catch { /* ignore */ }
+                    throw new Error(detail || `HTTP ${res.status}`);
+                }
+                if (placementSeqRef.current.get(cid) !== seq) return;
+                if (nextFid) {
+                    if (nextPid) ensureProjectExpanded(nextPid);
+                    ensureFolderExpanded(nextFid);
+                }
             } catch (e) {
                 console.warn('[conv-sidebar] reassign conversation placement failed:', e?.message || e);
-                setPlacementOverrides((prev) => {
-                    const next = { ...prev };
-                    delete next[cid];
-                    return next;
-                });
+                if (placementSeqRef.current.get(cid) === seq) {
+                    setPlacementOverrides((prev) => {
+                        const next = { ...prev };
+                        if (prevOverride) next[cid] = prevOverride;
+                        else delete next[cid];
+                        return next;
+                    }, accountKey);
+                    setProjectActionError(`设置对话归属失败：${e?.message || e}`);
+                }
+            } finally {
+                const active = placementInFlightRef.current.get(cid);
+                if (active && active.seq === seq) {
+                    placementInFlightRef.current.delete(cid);
+                }
             }
         },
-        [base, effectiveHistory, ensureFolderExpanded],
+        [base, effectiveHistory, conversationList, ensureProjectExpanded, ensureFolderExpanded, setPlacementOverrides],
     );
 
-    useEffect(() => () => {
-        if (dragTabSessionIdRef.current != null) {
-            tabDragSession.endSession(dragTabSessionIdRef.current);
-            dragTabSessionIdRef.current = null;
+    useEffect(() => {
+        let releaseEscClaim = null;
+        const syncEscClaim = (snap) => {
+            const active = Boolean(
+                open &&
+                snap &&
+                !snap.settled &&
+                !snap.cancelled &&
+                snap.sourceKind === 'conversation',
+            );
+            if (active && !releaseEscClaim) {
+                releaseEscClaim = acquireEscClaim({
+                    onEscape: () => {
+                        const cur = tabDragSession.getSnapshot();
+                        if (cur && !cur.settled && !cur.cancelled && cur.sourceKind === 'conversation') {
+                            tabDragSession.cancelSession(cur.id);
+                        }
+                    },
+                });
+            } else if (!active && releaseEscClaim) {
+                const fn = releaseEscClaim;
+                releaseEscClaim = null;
+                fn();
+            }
+        };
+        syncEscClaim(tabDragSession.getSnapshot());
+        const unsub = tabDragSession.subscribe((snap) => {
+            syncEscClaim(snap);
+            if (!snap) {
+                clearDragExpandTimer();
+                setDropTarget(null);
+            }
+        });
+        return () => {
+            unsub();
+            if (releaseEscClaim) {
+                releaseEscClaim();
+                releaseEscClaim = null;
+            }
+            clearDragExpandTimer();
+            if (dragTabSessionIdRef.current != null) {
+                tabDragSession.endSession(dragTabSessionIdRef.current);
+                dragTabSessionIdRef.current = null;
+            }
+        };
+    }, [open, clearDragExpandTimer]);
+
+    // ---- 会话拖拽：同时支持侧栏内部对话与顶部对话 tab 落项目/文件夹/近期（move），以及拖入 composer 引用（copy）----
+    const hasIncomingConversationDrag = useCallback((e) => {
+        if (dragConvIdRef.current) return true;
+        const snap = tabDragSession.getSnapshot();
+        if (
+            snap &&
+            !snap.settled &&
+            !snap.cancelled &&
+            snap.sourceKind === 'conversation' &&
+            Boolean(normalizeConversationId(snap.dragItemId || snap.refDescriptor?.conversationId))
+        ) {
+            return true;
+        }
+        try {
+            const types = e?.dataTransfer?.types;
+            if (types && typeof types[Symbol.iterator] === 'function') {
+                for (const t of types) {
+                    if (t === 'application/x-flops-conversation-id' || t === TAB_DRAG_MIMES.CONVERSATION) {
+                        return true;
+                    }
+                }
+            }
+        } catch { /* ignore */ }
+        return false;
+    }, []);
+
+    /** 当外部顶部对话 tab 拖入侧栏落点时，清除顶部 tab 栏的重排白线，避免释放或取消时误触重排 */
+    const suppressTopTabReorderIndicator = useCallback(() => {
+        const snap = tabDragSession.getSnapshot();
+        if (
+            snap &&
+            !snap.settled &&
+            !snap.cancelled &&
+            snap.sourceKind === 'conversation' &&
+            snap.id !== dragTabSessionIdRef.current &&
+            snap.lastValidReorder != null
+        ) {
+            tabDragSession.setReorderTarget(snap.id, null);
         }
     }, []);
 
-    // ---- 会话拖拽：同时支持侧栏内部落项目/文件夹/近期（move）与拖入 composer 生成引用 pill（copy，复用 tabDragSession）----
     const handleConvDragStart = useCallback((e, conv) => {
         const refDescriptor = buildSidebarConversationDragDescriptor(conv);
         if (!refDescriptor) {
@@ -1056,13 +1311,15 @@ function ConversationSidebar({
                     dragTabSessionIdRef.current = null;
                 }
                 dragConvIdRef.current = null;
+                clearDragExpandTimer();
                 setDropTarget(null);
             },
         });
         dragTabSessionIdRef.current = sessionId;
-    }, []);
+    }, [clearDragExpandTimer]);
 
     const handleConvDragEnd = useCallback(() => {
+        clearDragExpandTimer();
         const sessionId = dragTabSessionIdRef.current;
         if (sessionId != null) {
             tabDragSession.endSession(sessionId);
@@ -1070,91 +1327,127 @@ function ConversationSidebar({
             dragConvIdRef.current = null;
             setDropTarget(null);
         }
-    }, []);
+    }, [clearDragExpandTimer]);
 
-    /** drop 阶段读 dataTransfer（能读则优先），读不到用 ref 兜底；顺手清拖拽态与共享 tabDragSession */
-    const takeDroppedConvId = useCallback((e) => {
+    /** drop 阶段读 dataTransfer / ref / 共享 tabDragSession，并原子结束拖拽会话（防止触发顶部 tab 重排） */
+    const takeDroppedConversation = useCallback((e) => {
+        clearDragExpandTimer();
+        const snap = tabDragSession.getSnapshot();
+        const activeTabSnap =
+            snap && !snap.settled && !snap.cancelled && snap.sourceKind === 'conversation'
+                ? snap
+                : null;
         let cid = null;
-        try { cid = e.dataTransfer?.getData('application/x-flops-conversation-id') || null; } catch { /* ignore */ }
-        cid = cid || dragConvIdRef.current;
-        const sessionId = dragTabSessionIdRef.current;
-        if (sessionId != null) {
-            tabDragSession.endSession(sessionId);
+        try {
+            cid =
+                e.dataTransfer?.getData('application/x-flops-conversation-id') ||
+                e.dataTransfer?.getData(TAB_DRAG_MIMES.CONVERSATION) ||
+                null;
+        } catch { /* ignore */ }
+        cid = cid || dragConvIdRef.current || activeTabSnap?.dragItemId || activeTabSnap?.refDescriptor?.conversationId || null;
+        const refDescriptor = activeTabSnap?.refDescriptor || null;
+
+        const ownSessionId = dragTabSessionIdRef.current;
+        if (ownSessionId != null) {
+            tabDragSession.endSession(ownSessionId);
+        } else if (activeTabSnap != null) {
+            tabDragSession.endSession(activeTabSnap.id);
         } else {
             dragConvIdRef.current = null;
             setDropTarget(null);
         }
-        return cid ? String(cid).trim() || null : null;
-    }, []);
+        return {
+            cid: normalizeConversationId(cid) || null,
+            refDescriptor,
+        };
+    }, [clearDragExpandTimer]);
 
     const handleFolderDragOver = useCallback((e, fid) => {
-        if (!dragConvIdRef.current) return;
+        if (!hasIncomingConversationDrag(e)) return;
         e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
+        e.stopPropagation();
+        try { e.dataTransfer.dropEffect = 'move'; } catch { /* ignore */ }
+        suppressTopTabReorderIndicator();
+        clearDragExpandTimer();
         const key = `folder:${fid}`;
         setDropTarget((prev) => (prev === key ? prev : key));
-    }, []);
+    }, [hasIncomingConversationDrag, suppressTopTabReorderIndicator, clearDragExpandTimer]);
 
-    const handleFolderDragLeave = useCallback((fid) => {
+    const handleFolderDragLeave = useCallback((e, fid) => {
+        if (e?.relatedTarget && e.currentTarget?.contains?.(e.relatedTarget)) return;
         const key = `folder:${fid}`;
         setDropTarget((prev) => (prev === key ? null : prev));
     }, []);
 
     const handleFolderDrop = useCallback(
         (e, pid, fid) => {
-            if (!dragConvIdRef.current) return;
+            if (!hasIncomingConversationDrag(e)) return;
             e.preventDefault();
-            const cid = takeDroppedConvId(e);
-            if (cid) void reassignConversationPlacement(cid, pid, fid);
+            e.stopPropagation();
+            const { cid, refDescriptor } = takeDroppedConversation(e);
+            if (cid) void reassignConversationPlacement(cid, pid, fid, { refDescriptor });
         },
-        [takeDroppedConvId, reassignConversationPlacement],
+        [hasIncomingConversationDrag, takeDroppedConversation, reassignConversationPlacement],
     );
 
     // 项目行也是 drop target：落下 = 归入该项目、不进任何文件夹（fid 显式 null；
-    // 已在该项目且未入夹则 reassign 内部短路成 no-op，在夹内则移出到项目根）
+    // 悬停折叠项目 ~450ms 自动展开以便直接拖入其嵌套文件夹）
     const handleProjectDragOver = useCallback((e, pid) => {
-        if (!dragConvIdRef.current) return;
+        if (!hasIncomingConversationDrag(e)) return;
         e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
+        e.stopPropagation();
+        try { e.dataTransfer.dropEffect = 'move'; } catch { /* ignore */ }
+        suppressTopTabReorderIndicator();
+        scheduleDragExpandProject(pid);
         const key = `project:${pid}`;
         setDropTarget((prev) => (prev === key ? prev : key));
-    }, []);
+    }, [hasIncomingConversationDrag, suppressTopTabReorderIndicator, scheduleDragExpandProject]);
 
-    const handleProjectDragLeave = useCallback((pid) => {
+    const handleProjectDragLeave = useCallback((e, pid) => {
+        if (e?.relatedTarget && e.currentTarget?.contains?.(e.relatedTarget)) return;
+        if (dragExpandTimerRef.current.pid === String(pid)) {
+            clearDragExpandTimer();
+        }
         const key = `project:${pid}`;
         setDropTarget((prev) => (prev === key ? null : prev));
-    }, []);
+    }, [clearDragExpandTimer]);
 
     const handleProjectDrop = useCallback(
         (e, pid) => {
-            if (!dragConvIdRef.current) return;
+            if (!hasIncomingConversationDrag(e)) return;
             e.preventDefault();
-            const cid = takeDroppedConvId(e);
-            if (cid) void reassignConversationPlacement(cid, pid, null);
+            e.stopPropagation();
+            const { cid, refDescriptor } = takeDroppedConversation(e);
+            if (cid) void reassignConversationPlacement(cid, pid, null, { refDescriptor });
         },
-        [takeDroppedConvId, reassignConversationPlacement],
+        [hasIncomingConversationDrag, takeDroppedConversation, reassignConversationPlacement],
     );
 
     // 「近期对话」整个 section 作为 drop target：落下 = 移出项目/文件夹归属（placement 双 null）
     const handleRecentDragOver = useCallback((e) => {
-        if (!dragConvIdRef.current) return;
+        if (!hasIncomingConversationDrag(e)) return;
         e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
+        e.stopPropagation();
+        try { e.dataTransfer.dropEffect = 'move'; } catch { /* ignore */ }
+        suppressTopTabReorderIndicator();
+        clearDragExpandTimer();
         setDropTarget((prev) => (prev === 'recent' ? prev : 'recent'));
-    }, []);
+    }, [hasIncomingConversationDrag, suppressTopTabReorderIndicator, clearDragExpandTimer]);
 
-    const handleRecentDragLeave = useCallback(() => {
+    const handleRecentDragLeave = useCallback((e) => {
+        if (e?.relatedTarget && e.currentTarget?.contains?.(e.relatedTarget)) return;
         setDropTarget((prev) => (prev === 'recent' ? null : prev));
     }, []);
 
     const handleRecentDrop = useCallback(
         (e) => {
-            if (!dragConvIdRef.current) return;
+            if (!hasIncomingConversationDrag(e)) return;
             e.preventDefault();
-            const cid = takeDroppedConvId(e);
-            if (cid) void reassignConversationPlacement(cid, null, null);
+            e.stopPropagation();
+            const { cid, refDescriptor } = takeDroppedConversation(e);
+            if (cid) void reassignConversationPlacement(cid, null, null, { refDescriptor });
         },
-        [takeDroppedConvId, reassignConversationPlacement],
+        [hasIncomingConversationDrag, takeDroppedConversation, reassignConversationPlacement],
     );
 
     const allArchivedHistory = useMemo(
@@ -1745,7 +2038,7 @@ function ConversationSidebar({
     return (
         <>
         <aside
-            ref={rootRef}
+            ref={setAsideRef}
             className={`conv-sidebar${open ? ' is-open' : ''}`}
             aria-hidden={!open}
             inert={!open || undefined}
@@ -2031,7 +2324,7 @@ function ConversationSidebar({
                                                         data-kb-highlight={highlightKey === `p:${pid}` ? '' : undefined}
                                                         onClick={() => toggleProject(pid)}
                                                         onDragOver={(e) => handleProjectDragOver(e, pid)}
-                                                        onDragLeave={() => handleProjectDragLeave(pid)}
+                                                        onDragLeave={(e) => handleProjectDragLeave(e, pid)}
                                                         onDrop={(e) => handleProjectDrop(e, pid)}
                                                     >
                                                         <button
@@ -2166,10 +2459,12 @@ function ConversationSidebar({
                                                                             <li key={`f-${fid}`}>
                                                                                 <div
                                                                                     className={`conv-sidebar-project conv-sidebar-folder${fExpanded ? ' is-expanded' : ''}${dropTarget === `folder:${fid}` ? ' is-drop-target' : ''}`}
+                                                                                    data-project-id={pid}
+                                                                                    data-folder-id={fid}
                                                                                     title={convs.length > 0 ? `${folderName} · 共 ${convs.length} 个对话` : folderName}
                                                                                     data-kb-highlight={highlightKey === `f:${pid}:${fid}` ? '' : undefined}
                                                                                     onDragOver={(e) => handleFolderDragOver(e, fid)}
-                                                                                    onDragLeave={() => handleFolderDragLeave(fid)}
+                                                                                    onDragLeave={(e) => handleFolderDragLeave(e, fid)}
                                                                                     onDrop={(e) => handleFolderDrop(e, pid, fid)}
                                                                                 >
                                                                                     <button

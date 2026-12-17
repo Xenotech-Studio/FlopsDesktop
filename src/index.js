@@ -795,9 +795,8 @@ function App() {
         && !(projectMenuRef.current && projectMenuRef.current.contains(event.target))) {
         setProjectMenuOpen(false);
       }
-      if (historyDropdownRef.current && !historyDropdownRef.current.contains(event.target)) {
-        setHistoryDropdownOpen(false);
-      }
+      // historyDropdownRef 改由 ConversationSidebar 内部按「点击释放且非拖拽」收起，
+      // 避免右侧按下拖顶部对话 tab 进侧栏项目/文件夹时在 mousedown 就提前关闭。
       if (tabContextMenuRef.current && !tabContextMenuRef.current.contains(event.target)) {
         setTabContextMenu(null);
       }
