@@ -359,7 +359,17 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
 }
 
 /* 聊天区滚动条：轨道常透明；滑块仅在悬停/焦点在可滚动区内时显示（避免占位条一直显眼）
-   width 须与 .chat-area 上 --chat-area-scrollbar-gutter 一致，便于左侧 padding 与之抵消 */
+   width 须与 .chat-area 上 --chat-area-scrollbar-gutter 一致，便于左侧 padding 与之抵消。
+   通过宿主自定义属性切换滑块色，避免 Blink 下 :hover::-webkit-scrollbar-thumb 不触发重绘，
+   并用 background-color 保持 content-box 内缩圆角。 */
+.chat-area-scroll {
+  --chat-area-scrollbar-thumb: transparent;
+  --chat-area-scrollbar-thumb-hover: rgba(0, 0, 0, 0.32);
+}
+.chat-area-scroll:hover,
+.chat-area-scroll:focus-within {
+  --chat-area-scrollbar-thumb: rgba(0, 0, 0, 0.22);
+}
 .chat-area-scroll::-webkit-scrollbar {
   width: var(--chat-area-scrollbar-gutter);
 }
@@ -368,17 +378,14 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   border: none;
 }
 .chat-area-scroll::-webkit-scrollbar-thumb {
-  background: transparent;
-  border-radius: 6px;
-  transition: background-color 0.2s ease;
-}
-.chat-area-scroll:hover::-webkit-scrollbar-thumb,
-.chat-area-scroll:focus-within::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.22);
+  background-color: var(--chat-area-scrollbar-thumb, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
 }
 .chat-area-scroll:hover::-webkit-scrollbar-thumb:hover,
 .chat-area-scroll:focus-within::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.32);
+  background-color: var(--chat-area-scrollbar-thumb-hover, rgba(0, 0, 0, 0.32));
 }
 
 .tabs {
@@ -5350,16 +5357,11 @@ button.context-ring-extreme-btn--disabled {
   padding-left: 8px;
   /* 内容与滚动条之间的空隙（WebKit 下滑块在槽内，padding 在条与正文之间） */
   padding-right: 7px;
-  /* auto 比 thin 更易点按；WebKit 宽度见上 ::-webkit-scrollbar */
-  scrollbar-width: auto;
-  scrollbar-color: transparent transparent;
+  /* 不设置标准 scrollbar-color / scrollbar-width：Chromium 121+（Electron 45）中只要
+     scrollbar-color 非 auto，就会禁用 ::-webkit-scrollbar，导致 macOS 退化为 0px 悬浮
+     滚动条，使消息右缘越过顶/底渐变遮罩（--chat-main-scrollbar-gutter）漏出并破坏单列对称。 */
   /* 对话消息列表：略小于应用默认；用户气泡等继承此值。不含底部 composer-stack。 */
   font-size: 13px;
-}
-
-.chat-area-scroll:hover,
-.chat-area-scroll:focus-within {
-  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
 }
 
 /* 停用虚拟化：开启浏览器原生 scroll anchoring（auto），由它自动维持位置——上滚 prepend 后图片撑高、

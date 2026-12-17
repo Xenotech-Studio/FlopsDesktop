@@ -52,6 +52,10 @@
   display: flex;
   flex-direction: column;
   overflow: visible;
+  /* 对话列顶/底渐变遮罩（.chat-body-main::before 与 .chat-composer-backdrop）右缘对齐
+     .chat-area-scroll 的 9px 滚动条槽（见 app.css --chat-area-scrollbar-gutter），
+     既不盖住滚动条，也保证消息右缘在任意宽度下都完全被遮罩覆盖、不漏边。 */
+  --chat-main-scrollbar-gutter: 9px;
   /* 与 FlopsDesktop 正文列一致；消息区与输入区共用 */
   --chat-content-max-width: 768px;
   --chat-composer-chrome-padding-bottom: max(

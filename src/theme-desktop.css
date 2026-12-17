@@ -235,27 +235,13 @@ html[data-theme="dark"] .chat-area {
 }
 
 html[data-theme="dark"] .chat-area-scroll {
-  scrollbar-color: transparent transparent;
+  --chat-area-scrollbar-thumb: transparent;
+  --chat-area-scrollbar-thumb-hover: rgba(255, 255, 255, 0.34);
 }
 
 html[data-theme="dark"] .chat-area-scroll:hover,
 html[data-theme="dark"] .chat-area-scroll:focus-within {
-  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
-}
-
-html[data-theme="dark"] .chat-area-scroll::-webkit-scrollbar-thumb {
-  background: transparent;
-  transition: background-color 0.2s ease;
-}
-
-html[data-theme="dark"] .chat-area-scroll:hover::-webkit-scrollbar-thumb,
-html[data-theme="dark"] .chat-area-scroll:focus-within::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.22);
-}
-
-html[data-theme="dark"] .chat-area-scroll:hover::-webkit-scrollbar-thumb:hover,
-html[data-theme="dark"] .chat-area-scroll:focus-within::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.34);
+  --chat-area-scrollbar-thumb: rgba(255, 255, 255, 0.22);
 }
 
 html[data-theme="dark"] .chat-conversation-deleted-text {
