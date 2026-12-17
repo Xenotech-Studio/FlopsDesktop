@@ -476,6 +476,7 @@ function DesktopChatComposerPill({
   const micWrapRef = useRef(null);
 
   const openMicMenu = useCallback(async () => {
+    if (micGestureDepsRef.current?.realtimeCallLiveHere) return;
     setMicMenuOpen(true);
     setMicDevicesLoading(true);
     // 本机设备枚举与手机列表并行加载，各自更新自己的 loading 态，互不拖慢
@@ -494,7 +495,7 @@ function DesktopChatComposerPill({
 
   // -------------------- 长按滑动锁定（直接进入持续实时语音通话） --------------------
   // 短按麦克风：原样触发语音转文字听写（toggleLocalDictation），绝不改变既有行为。
-  // 长按原地松手：弹出麦克风设备/手机麦克风菜单。
+  // 长按原地松手（未拖拽、非通话中）：松手后弹出麦克风设备/手机麦克风菜单（避免按住 200ms 时提前探针权限干扰拖拽）。
   // 长按并向左拖拽超过 82% 锁住松手：直接进入绑定当前会话的持续实时语音通话（而非旧的免手听写锁定）。
   const [slideUi, setSlideUi] = useState({
     slideActive: false,
@@ -508,6 +509,8 @@ function DesktopChatComposerPill({
   const micGestureDepsRef = useRef(null);
   micGestureDepsRef.current = {
     disabled: Boolean(plainTextOnly || disabled || dictationState === "finalizing"),
+    realtimeCallLiveHere: Boolean(realtimeCallLiveHere),
+    canLongPress: () => !realtimeCallLiveHere,
     canSlideToLock: () =>
       !realtimeCallLiveHere &&
       !dictationLocked &&
@@ -527,10 +530,13 @@ function DesktopChatComposerPill({
   if (!micGestureRef.current) {
     micGestureRef.current = createMicHoldDragController({
       isDisabled: () => Boolean(micGestureDepsRef.current?.disabled),
+      canLongPress: () => Boolean(micGestureDepsRef.current?.canLongPress?.()),
       canSlideToLock: () => Boolean(micGestureDepsRef.current?.canSlideToLock?.()),
       computeMax: () => computeSlideTrackMax(slideTrackRef.current?.clientWidth || 0),
-      onLongPressStart: () => {
-        void micGestureDepsRef.current?.openMicMenu?.();
+      onLongPressRelease: () => {
+        if (!micGestureDepsRef.current?.realtimeCallLiveHere) {
+          void micGestureDepsRef.current?.openMicMenu?.();
+        }
       },
       onDragStart: () => {
         micGestureDepsRef.current?.closeMicMenu?.();

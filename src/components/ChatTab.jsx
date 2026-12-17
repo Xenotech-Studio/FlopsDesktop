@@ -1291,7 +1291,7 @@ export default function ChatTab({
     startCallFromGesture: realtimeCall.startCallFromGesture,
     toggleMute: realtimeCall.toggleMute,
   };
-  const handleSlideLockRealtimeCall = useCallback((overrideCid = null) => {
+  const handleSlideLockRealtimeCall = useCallback((overrideCid = null, extraOpts = null) => {
     const cur = realtimeGestureArgsRef.current;
     if (!cur?.startCallFromGesture) return;
     const cid = overrideCid !== null ? overrideCid : cur.conversationId;
@@ -1299,12 +1299,17 @@ export default function ChatTab({
       ? (conversationList.find((c) => String(c.id) === String(cid)) || cur.conversation)
       : null;
     cur.startCallFromGesture({
+      ...(extraOpts && typeof extraOpts === "object" ? extraOpts : {}),
       conversationId: cid || "",
       conversation: conv,
       normalTurnActive: Boolean(cid && panelStreamingById?.[cid]),
       providerKeyStatus: cur.providerKeyStatus,
     });
   }, [conversationList, panelStreamingById]);
+  const handleRealtimePanelStart = useCallback(
+    (extraOpts = {}) => handleSlideLockRealtimeCall(null, extraOpts),
+    [handleSlideLockRealtimeCall],
+  );
   const handleToggleRealtimeMuteStable = useCallback(() => {
     realtimeGestureArgsRef.current?.toggleMute?.();
   }, []);
@@ -2164,7 +2169,8 @@ export default function ChatTab({
         onSelectModel={realtimeCall.setSelectedModel}
         onSelectVoice={realtimeCall.setSelectedVoice}
         onRefreshStatus={realtimeCall.refreshStatus}
-        onStartCall={realtimeCall.startCall}
+        onStartCall={handleRealtimePanelStart}
+        onRedial={handleRealtimePanelStart}
         onEndCall={realtimeCall.endCall}
         onEndRemoteCall={realtimeCall.endRemoteCall}
         onToggleMute={realtimeCall.toggleMute}
