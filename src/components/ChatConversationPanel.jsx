@@ -784,6 +784,8 @@ function ChatConversationPanel({
   onRefreshRuntimeInfo,
   /** 实时通话写回/挂断时原位触发 canonical 重拉，不卸载重挂载面板（保住草稿与滚动位） */
   realtimeSyncNonce = 0,
+  /** 麦克风按住向左拖拽锁定直连实时语音通话的宿主桥接（来自 ChatTab） */
+  realtimeComposer = null,
   /**
    * B1：欢迎页模式
    * panelId === "" 且 isWelcomeChrome 为 true 时，render 欢迎装饰（标题/副标题/历史按钮 + 可写 agent picker），
@@ -10102,6 +10104,18 @@ function ChatConversationPanel({
     });
   }, [messages]);
 
+  const realtimeComposerRef = useRef(realtimeComposer);
+  realtimeComposerRef.current = realtimeComposer;
+  const handleSlideLockRealtimeForPanel = useCallback(() => {
+    realtimeComposerRef.current?.onSlideLockRealtimeCall?.(panelId || "");
+  }, [panelId]);
+  const realtimeCallLiveHere = Boolean(
+    realtimeComposer?.isCallLive &&
+    panelId &&
+    String(realtimeComposer.boundConversationId || "") === String(panelId),
+  );
+  const realtimeCallMutedHere = Boolean(realtimeCallLiveHere && realtimeComposer?.muted);
+
   const handleSendMessageRef = useRef(handleSendMessage);
   handleSendMessageRef.current = handleSendMessage;
   /** composer 的 onSubmit/onStop 传这两个恒定身份的派发器，而不是 handleSendMessage/handleStopCurrentRun
@@ -11211,6 +11225,10 @@ function ChatConversationPanel({
               }
               showStopButton={false}
               className="composer-centered"
+              onSlideLockRealtimeCall={realtimeComposer ? handleSlideLockRealtimeForPanel : null}
+              realtimeCallLiveHere={realtimeCallLiveHere}
+              realtimeCallMuted={realtimeCallMutedHere}
+              onToggleRealtimeMute={realtimeComposer?.onToggleMute || null}
             />
             <button
               type="button"
@@ -12095,6 +12113,10 @@ function ChatConversationPanel({
                   onOpenCobrowser={disableLeftPane ? null : handleOpenCobrowserFromComposer}
                   onPasteText={composerCanAct ? onComposerPasteText : undefined}
                   onDropTabRef={composerCanAct ? handleDropTabRef : undefined}
+                  onSlideLockRealtimeCall={realtimeComposer ? handleSlideLockRealtimeForPanel : null}
+                  realtimeCallLiveHere={realtimeCallLiveHere}
+                  realtimeCallMuted={realtimeCallMutedHere}
+                  onToggleRealtimeMute={realtimeComposer?.onToggleMute || null}
                   placeholder={
                     composerStatus.hasSkill
                       ? "追加内容（可选）…"

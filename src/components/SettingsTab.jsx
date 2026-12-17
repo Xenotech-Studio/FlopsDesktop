@@ -57,6 +57,7 @@ import {
 } from "../utils/models.js";
 
 import useAgentMemory from "../hooks/useAgentMemory.js";
+import { RealtimeSettingsSection } from "../flops-chat-ui/index.js";
 
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
@@ -308,6 +309,34 @@ export default function SettingsTab({
   const [addProviderTesting, setAddProviderTesting] = useState(false);
   const [addProviderTestResult, setAddProviderTestResult] = useState(null); // {ok, message} | null
   const [addProviderSaving, setAddProviderSaving] = useState(false);
+
+  const desktopServerBase = String(session?.server_base_url || "").trim().replace(/\/+$/, "");
+  const desktopRealtimeApiBase = desktopServerBase ? `${desktopServerBase}/api` : "/api";
+  const desktopAccessToken = String(session?.access_token || "").trim();
+  const getDesktopRealtimeSettingsFetchInit = useCallback(
+    (baseInit = {}) => {
+      const headers = {
+        "Content-Type": "application/json",
+        ...(baseInit.headers || {}),
+      };
+      if (desktopAccessToken) {
+        headers.Authorization = `Bearer ${desktopAccessToken}`;
+      }
+      return { ...baseInit, headers };
+    },
+    [desktopAccessToken],
+  );
+  const handleOpenRealtimeProviderKeyModal = useCallback(
+    (byokRoute) => {
+      const configured = Boolean(modelConfigForSettings?.provider_key_status?.[byokRoute]?.configured);
+      if (configured) {
+        openManageProvider(byokRoute);
+      } else {
+        pickAddProvider(byokRoute);
+      }
+    },
+    [modelConfigForSettings, openManageProvider, pickAddProvider],
+  );
 
   // 第一步：打开「选供应商」弹窗
   const openAddProviderModal = useCallback(() => {
@@ -1074,6 +1103,19 @@ export default function SettingsTab({
                 <p className="settings-section-desc">暂无可用模型，请在下方检查供应商配置与模型勾选。</p>
               ) : null}
             </section>
+            <RealtimeSettingsSection
+              userId={session?.user_id || session?.user?.id || ""}
+              serverBaseUrl={desktopServerBase}
+              apiBase={desktopRealtimeApiBase}
+              getFetchInit={getDesktopRealtimeSettingsFetchInit}
+              modelConfig={modelConfigForSettings}
+              onOpenProviderKeyModal={handleOpenRealtimeProviderKeyModal}
+              onConfigSaved={(_norm, fullPayload) => {
+                if (fullPayload && typeof onOAuthModelsChanged === "function") {
+                  onOAuthModelsChanged(fullPayload);
+                }
+              }}
+            />
             <section className="settings-section settings-section--models-allowlist">
               <h4 className="settings-section-title">模型 allowlist</h4>
               <p className="settings-section-desc">

@@ -50,10 +50,10 @@ import {
   computeTabReorderSlot,
   tabDragSession,
   useRealtimeCall,
-  RealtimeCallButton,
   RealtimeCallPanel,
   RealtimeCallFloatingBar,
 } from "../flops-chat-ui/index.js";
+import { getPreferredMicDeviceId } from "../utils/voiceDictation.js";
 import { createDesktopRealtimeKeyManager } from "../utils/desktopRealtimeKeys.js";
 import RenameConversationModal from "./RenameConversationModal.jsx";
 import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
@@ -1275,10 +1275,55 @@ export default function ChatTab({
     resolveCallKeys: resolveDesktopRealtimeKeys,
     acquireMicGuard: acquireDesktopRealtimeMicGuard,
     releaseMicGuard: releaseDesktopRealtimeMicGuard,
+    getPreferredMicDeviceId,
+    providerKeyStatus: modelContextConfig?.provider_key_status || null,
     onReloadConversation: handleDesktopRealtimeReload,
     onNavigateToConversation: handleDesktopRealtimeNavigate,
   });
   useBrowserOcclusionClaim(Boolean(realtimeCall.isCallLive && (hidden || workspaceActive)));
+
+  const realtimeGestureArgsRef = useRef(null);
+  realtimeGestureArgsRef.current = {
+    conversationId: conversationId || null,
+    conversation: activeConversation,
+    normalTurnActive: Boolean(conversationId && panelStreamingById?.[conversationId]),
+    providerKeyStatus: modelContextConfig?.provider_key_status || null,
+    startCallFromGesture: realtimeCall.startCallFromGesture,
+    toggleMute: realtimeCall.toggleMute,
+  };
+  const handleSlideLockRealtimeCall = useCallback((overrideCid = null) => {
+    const cur = realtimeGestureArgsRef.current;
+    if (!cur?.startCallFromGesture) return;
+    const cid = overrideCid !== null ? overrideCid : cur.conversationId;
+    const conv = cid
+      ? (conversationList.find((c) => String(c.id) === String(cid)) || cur.conversation)
+      : null;
+    cur.startCallFromGesture({
+      conversationId: cid || "",
+      conversation: conv,
+      normalTurnActive: Boolean(cid && panelStreamingById?.[cid]),
+      providerKeyStatus: cur.providerKeyStatus,
+    });
+  }, [conversationList, panelStreamingById]);
+  const handleToggleRealtimeMuteStable = useCallback(() => {
+    realtimeGestureArgsRef.current?.toggleMute?.();
+  }, []);
+  const realtimeComposerBridge = useMemo(
+    () => ({
+      onSlideLockRealtimeCall: handleSlideLockRealtimeCall,
+      isCallLive: realtimeCall.isCallLive,
+      boundConversationId: realtimeCall.boundConversationId,
+      muted: Boolean(realtimeCall.callState?.muted),
+      onToggleMute: handleToggleRealtimeMuteStable,
+    }),
+    [
+      handleSlideLockRealtimeCall,
+      realtimeCall.isCallLive,
+      realtimeCall.boundConversationId,
+      realtimeCall.callState?.muted,
+      handleToggleRealtimeMuteStable,
+    ],
+  );
 
   const handleContinueConversation = useCallback(async () => {
     if (!activeConversation || branchForking) return;
@@ -1368,6 +1413,7 @@ export default function ChatTab({
       runtimeUp,
       localDeviceId,
       onRefreshRuntimeInfo,
+      realtimeComposer: realtimeComposerBridge,
     }),
     [
       panelRunningTasksById,
@@ -1398,6 +1444,7 @@ export default function ChatTab({
       runtimeUp,
       localDeviceId,
       onRefreshRuntimeInfo,
+      realtimeComposerBridge,
     ],
   );
 
@@ -2028,17 +2075,6 @@ export default function ChatTab({
         ) : null}
         <div className="conversation-bar-actions">
           {activeConversation ? (
-            <RealtimeCallButton
-              disabled={!session || !conversationId}
-              isCallLive={realtimeCall.isCallLive}
-              isBoundToViewingConversation={realtimeCall.isBoundToViewingConversation}
-              panelOpen={realtimeCall.panelOpen}
-              elapsedSeconds={realtimeCall.elapsedSeconds}
-              boundConversationTitle={realtimeCall.boundConversationTitle}
-              onClick={realtimeCall.openOrFocusCall}
-            />
-          ) : null}
-          {activeConversation ? (
             <VoiceToggleButton
               enabled={ttsAutoplay}
               suppressed={ttsAutoplay && voiceSuppressed}
@@ -2250,6 +2286,7 @@ export default function ChatTab({
               localDeviceId={localDeviceId}
               onRefreshRuntimeInfo={onRefreshRuntimeInfo}
               realtimeSyncNonce={welcomeAdoptedCid ? (realtimeSyncNonceById[welcomeAdoptedCid] || 0) : 0}
+              realtimeComposer={realtimeComposerBridge}
               isWelcomeChrome
               welcomeUserId={session?.user_id || ""}
               welcomeAgentLabel={draftComposerAgentLabel}
@@ -2335,6 +2372,7 @@ export default function ChatTab({
                 localDeviceId={localDeviceId}
                 onRefreshRuntimeInfo={onRefreshRuntimeInfo}
                 realtimeSyncNonce={realtimeSyncNonceById[c.id] || 0}
+                realtimeComposer={realtimeComposerBridge}
                 /* 仅激活面板需随侧边栏宽度重算 wide-tree；非激活面板恒 0 → 侧边栏开合不连锁重算 */
                 convSidebarOpenWidthPx={isActive && historyDropdownOpen ? 296 : 0}
                 composerFocusTickle={composerFocusTickle}
