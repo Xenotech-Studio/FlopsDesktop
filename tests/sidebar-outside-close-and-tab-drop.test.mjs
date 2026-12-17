@@ -14,6 +14,7 @@ import {
 } from '../src/lib/sidebarOutsideClose.mjs';
 import {
   createPlacementCoordinator,
+  nextPlacementCausalEpoch,
 } from '../src/lib/sidebarPlacementQueue.mjs';
 
 const require = createRequire(import.meta.url);
@@ -477,6 +478,115 @@ test('sidebarPlacementQueue: 4A/4B/4C account & credential isolation and 5B/5C s
   coord.dispose();
 });
 
+test('sidebarPlacementQueue: 5D-2/5D-3 causal historyFetchEpoch distinguishes pre-confirm stale vs post-confirm authoritative move-back, and fallback grace is bounded', async () => {
+  let fakeNow = 10_000;
+  let epochSeq = 100;
+  const nextEpoch = () => {
+    epochSeq += 1;
+    return epochSeq;
+  };
+  const pending = [];
+  const overridesByAccount = {};
+
+  const coord = createPlacementCoordinator({
+    executeRequest: ({ cid, pid, fid }) =>
+      new Promise((resolve, reject) => {
+        pending.push({ cid, pid, fid, resolve, reject });
+      }),
+    onOverridesChange: (next, acct) => {
+      overridesByAccount[acct] = next;
+    },
+    now: () => fakeNow,
+    nextCausalEpoch: nextEpoch,
+    staleGraceMs: 2000,
+  });
+
+  const settleFirst = async () => {
+    const req = pending.shift();
+    assert.ok(req);
+    req.resolve({ flowtask_project_id: req.pid, flowtask_folder_id: req.fid });
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  // --- Mode A: Causal historyFetchEpoch (exact index.js loadHistoryList contract) ---
+  // Pre-confirm GET starts at epoch 101 while c1 is at null/null
+  const stalePreConfirmEpoch = nextEpoch(); // 101
+  // Local confirms null -> p1 (epoch 102) -> p2 (epoch 103)
+  coord.enqueue({ accountKey: 'a1', cid: 'c1', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  await settleFirst();
+  const staleIntermediateEpoch = nextEpoch(); // 103 (started after p1, BEFORE p2!)
+  coord.enqueue({ accountKey: 'a1', cid: 'c1', pid: 'p2', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  await settleFirst(); // confirmedEpoch = 104
+  assert.equal(overridesByAccount.a1?.c1?.pid, 'p2');
+
+  // Even 10 seconds later, pre-confirm stale GETs (epoch 101 carrying null, epoch 103 carrying p1) MUST be ignored!
+  fakeNow += 10_000;
+  coord.reconcile({
+    accountKey: 'a1',
+    historyList: [{ id: 'c1', flowtask_project_id: null, flowtask_folder_id: null }],
+    conversationList: [],
+    historyFetchEpoch: stalePreConfirmEpoch,
+  });
+  coord.reconcile({
+    accountKey: 'a1',
+    historyList: [{ id: 'c1', flowtask_project_id: 'p1', flowtask_folder_id: null }],
+    conversationList: [],
+    historyFetchEpoch: staleIntermediateEpoch,
+  });
+  assert.equal(overridesByAccount.a1?.c1?.pid, 'p2', '5B causal: pre-confirm epochs must not revert confirmed p2');
+
+  // Post-confirm authoritative GET (started AFTER confirmedEpoch=104) returns historical p1 (5D-3) -> MUST adopt on Refresh #1!
+  const authAfterP2Epoch = nextEpoch(); // 105
+  coord.reconcile({
+    accountKey: 'a1',
+    historyList: [{ id: 'c1', flowtask_project_id: 'p1', flowtask_folder_id: null }],
+    conversationList: [],
+    historyFetchEpoch: authAfterP2Epoch,
+  });
+  assert.equal(overridesByAccount.a1?.c1, undefined, '5D-3 causal: post-confirm authoritative refresh moving back to p1 adopts immediately on Refresh #1');
+
+  // 5D-2 causal: local moves c2 null -> p1 (confirmed), then external device moves back to Recent (null/null)
+  coord.enqueue({ accountKey: 'a1', cid: 'c2', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  await settleFirst();
+  assert.equal(overridesByAccount.a1?.c2?.pid, 'p1');
+  const authBackToRecentEpoch = nextEpoch();
+  coord.reconcile({
+    accountKey: 'a1',
+    historyList: [{ id: 'c2', flowtask_project_id: null, flowtask_folder_id: null }],
+    conversationList: [],
+    historyFetchEpoch: authBackToRecentEpoch,
+  });
+  assert.equal(overridesByAccount.a1?.c2, undefined, '5D-2 causal: post-confirm authoritative refresh moving back to Recent adopts immediately on Refresh #1');
+
+  // --- Mode B: Fallback without historyFetchEpoch (bounded 1-shot + TTL, never permanent lock-in) ---
+  const initialRef = [{ id: 'c3', flowtask_project_id: null, flowtask_folder_id: null }];
+  coord.reconcile({ accountKey: 'a1', historyList: initialRef, conversationList: [] });
+  coord.enqueue({ accountKey: 'a1', cid: 'c3', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  await settleFirst();
+  assert.equal(overridesByAccount.a1?.c3?.pid, 'p1');
+
+  // Same array reference re-render must NOT consume grace or drop override
+  coord.reconcile({ accountKey: 'a1', historyList: initialRef, conversationList: [] });
+  assert.equal(overridesByAccount.a1?.c3?.pid, 'p1', 'same historyList ref does not burn grace');
+
+  // 1st new refresh carrying null/null consumes 1-shot grace (protects single stale refresh)
+  coord.reconcile({ accountKey: 'a1', historyList: [{ id: 'c3', flowtask_project_id: null, flowtask_folder_id: null }], conversationList: [] });
+  assert.equal(overridesByAccount.a1?.c3?.pid, 'p1');
+
+  // 2nd new refresh carrying null/null exhausts grace -> MUST adopt Recent (fixes 5D-2 without epoch!)
+  coord.reconcile({ accountKey: 'a1', historyList: [{ id: 'c3', flowtask_project_id: null, flowtask_folder_id: null }], conversationList: [] });
+  assert.equal(overridesByAccount.a1?.c3, undefined, '5D-2 fallback: second refresh back to Recent clears override');
+
+  // TTL expiration: even 1st refresh after staleGraceMs adopts historical target immediately
+  coord.enqueue({ accountKey: 'a1', cid: 'c4', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  await settleFirst();
+  fakeNow += 2500; // > staleGraceMs (2000)
+  coord.reconcile({ accountKey: 'a1', historyList: [{ id: 'c4', flowtask_project_id: null, flowtask_folder_id: null }], conversationList: [] });
+  assert.equal(overridesByAccount.a1?.c4, undefined, '5D-2 fallback: post-TTL refresh adopts Recent immediately');
+
+  coord.dispose();
+});
+
 test('Real Electron E2E: Cmd/Ctrl+F -> top tab drag to project & nested folder (with spring-loaded expand), drag cancel, dedupe/error rollback, toggle/modal guards, and release-to-close', async () => {
   const electronPath = require('electron');
   const workDir = mkdtempSync(join(tmpdir(), 'flops-sidebar-tabdrop-'));
@@ -514,6 +624,7 @@ import { createRoot } from 'react-dom/client';
 import ${JSON.stringify(join(root, 'src/app.css'))};
 import ${JSON.stringify(join(root, 'src/theme-desktop.css'))};
 import ChatTab from ${JSON.stringify(join(root, 'src/components/ChatTab.jsx'))};
+import { nextPlacementCausalEpoch } from ${JSON.stringify(join(root, 'src/lib/sidebarPlacementQueue.mjs'))};
 
 const PROJECTS_BY_USER = {
   'u-e2e': [
@@ -654,6 +765,7 @@ function Harness() {
   const [historyDropdownOpen, setHistoryDropdownOpen] = useState(false);
   const [conversationList, setConversationList] = useState(INITIAL_TABS);
   const [historyList, setHistoryList] = useState(INITIAL_HISTORY);
+  const [historyFetchEpoch, setHistoryFetchEpoch] = useState(null);
   const [conversationId, setConversationId] = useState('tab-alpha');
   const [selectedProject, setSelectedProject] = useState(null);
   const [docsOpen, setDocsOpen] = useState(false);
@@ -685,9 +797,12 @@ function Harness() {
     setSessionState(nextSession);
     setConversationList(nextTabs);
     setHistoryList(nextHistory);
+    setHistoryFetchEpoch(null);
     setConversationId(nextTabs[0]?.id || '');
   };
-  window.__E2E__.injectHistoryList = (nextHistory) => {
+  window.__E2E__.beginCausalHistoryFetch = () => nextPlacementCausalEpoch();
+  window.__E2E__.injectHistoryList = (nextHistory, fetchEpoch = null) => {
+    setHistoryFetchEpoch(fetchEpoch);
     setHistoryList(nextHistory);
   };
   window.__E2E__.syncHistoryFromServer = () => {
@@ -715,6 +830,7 @@ function Harness() {
         conversationId={conversationId}
         conversationList={conversationList}
         historyList={historyList}
+        historyFetchEpoch={historyFetchEpoch}
         historyDropdownOpen={historyDropdownOpen}
         setHistoryDropdownOpen={setHistoryDropdownOpen}
         historyDropdownRef={historyDropdownRef}
@@ -1320,11 +1436,105 @@ async function run() {
     await new Promise((r) => setTimeout(r, 80));
     const afterExternalP3 = whereIs('tab-beta');
 
-    return { beforeStale, afterStaleP1, afterExternalP3 };
+    // 5D-2 & 5D-3 (Causal epoch mode, mirroring real index.js loadHistoryList):
+    // Start slow pre-confirm GET (epochPre), confirm null -> p1 (200) -> p2 (200),
+    // late pre-confirm GET returns stale p1 (MUST NOT revert), then post-confirm authoritative GET returns p1 (5D-3) -> MUST adopt on Refresh #1!
+    window.__E2E__.injectHistoryList(baseHist, window.__E2E__.beginCausalHistoryFetch());
+    await new Promise((r) => setTimeout(r, 60));
+    window.__E2E__.placementRuleQueue.push(
+      { cid: 'tab-beta', defer: false, status: 200 },
+      { cid: 'tab-beta', defer: false, status: 200 },
+    );
+    dropTo('tab-beta', 'p1');
+    await new Promise((r) => setTimeout(r, 80));
+    const preP2FetchEpoch = window.__E2E__.beginCausalHistoryFetch();
+    dropTo('tab-beta', 'p2');
+    await new Promise((r) => setTimeout(r, 80));
+    // Late pre-P2 GET arrives with stale p1 -> MUST STAY at p2
+    window.__E2E__.injectHistoryList(
+      baseHist.map((c) => (c.id === 'tab-beta' ? { ...c, flowtask_project_id: 'p1', flowtask_folder_id: null } : c)),
+      preP2FetchEpoch,
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const causalAfterPreP2Stale = whereIs('tab-beta');
+    // Authoritative post-P2 GET (started after p2 confirmed) returns external move back to historical p1 (5D-3) -> MUST adopt on Refresh #1!
+    const postP2AuthEpoch = window.__E2E__.beginCausalHistoryFetch();
+    window.__E2E__.injectHistoryList(
+      baseHist.map((c) => (c.id === 'tab-beta' ? { ...c, flowtask_project_id: 'p1', flowtask_folder_id: null } : c)),
+      postP2AuthEpoch,
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const causal5D3FirstRefresh = whereIs('tab-beta');
+
+    // 5D-2 (Causal epoch mode): external device moves tab-beta back to Recent (null/null) -> MUST adopt on Refresh #1!
+    const postP1ToRecentEpoch = window.__E2E__.beginCausalHistoryFetch();
+    window.__E2E__.injectHistoryList(
+      baseHist.map((c) => (c.id === 'tab-beta' ? { ...c, flowtask_project_id: null, flowtask_folder_id: null } : c)),
+      postP1ToRecentEpoch,
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const recentSection = [...document.querySelectorAll('.conv-sidebar-section')].find((el) => el.querySelector('.conv-sidebar-section-title')?.textContent?.includes('近期对话'));
+    const causal5D2InRecent = Boolean(recentSection?.querySelector('.conv-sidebar-item[data-conv-id="tab-beta"]'));
+    const causal5D2Where = whereIs('tab-beta');
+
+    // 5D-2 & 5D-3 (Fallback mode WITHOUT historyFetchEpoch, reproducing reviewer 3-refresh probe):
+    // Local moves tab-beta null -> p1 (200) -> p2 (200), then external device moves back to p1 and 3 refreshes arrive without epoch
+    window.__E2E__.injectHistoryList(baseHist, null);
+    await new Promise((r) => setTimeout(r, 60));
+    window.__E2E__.placementRuleQueue.push(
+      { cid: 'tab-beta', defer: false, status: 200 },
+      { cid: 'tab-beta', defer: false, status: 200 },
+    );
+    dropTo('tab-beta', 'p1');
+    await new Promise((r) => setTimeout(r, 70));
+    dropTo('tab-beta', 'p2');
+    await new Promise((r) => setTimeout(r, 70));
+    for (let i = 0; i < 3; i += 1) {
+      window.__E2E__.injectHistoryList(
+        baseHist.map((c) => (c.id === 'tab-beta' ? { ...c, flowtask_project_id: 'p1', flowtask_folder_id: null } : c)),
+        null,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const fallback5D3After3Refreshes = whereIs('tab-beta');
+
+    // Now move tab-beta from p1 -> p2, then external device moves back to Recent (null/null) with 3 refreshes without epoch
+    window.__E2E__.placementRuleQueue.push({ cid: 'tab-beta', defer: false, status: 200 });
+    dropTo('tab-beta', 'p2');
+    await new Promise((r) => setTimeout(r, 70));
+    for (let i = 0; i < 3; i += 1) {
+      window.__E2E__.injectHistoryList(
+        baseHist.map((c) => (c.id === 'tab-beta' ? { ...c, flowtask_project_id: null, flowtask_folder_id: null } : c)),
+        null,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const fallback5D2Where = whereIs('tab-beta');
+    const fallback5D2InRecent = Boolean(recentSection?.querySelector('.conv-sidebar-item[data-conv-id="tab-beta"]'));
+
+    return {
+      beforeStale,
+      afterStaleP1,
+      afterExternalP3,
+      causalAfterPreP2Stale,
+      causal5D3FirstRefresh,
+      causal5D2InRecent,
+      causal5D2Where,
+      fallback5D3After3Refreshes,
+      fallback5D2Where,
+      fallback5D2InRecent,
+    };
   })()\`);
   assert.deepEqual(adversarial5B5C.beforeStale, { p1: false, p2: true, p3: false });
   assert.deepEqual(adversarial5B5C.afterStaleP1, { p1: false, p2: true, p3: false }, '5B: stale intermediate p1 refresh must NOT revert confirmed p2');
   assert.deepEqual(adversarial5B5C.afterExternalP3, { p1: false, p2: false, p3: true }, '5C: genuine external move to p3 syncs cleanly');
+  assert.deepEqual(adversarial5B5C.causalAfterPreP2Stale, { p1: false, p2: true, p3: false }, '5B causal: pre-confirm epoch stale p1 ignored');
+  assert.deepEqual(adversarial5B5C.causal5D3FirstRefresh, { p1: true, p2: false, p3: false }, '5D-3 causal: post-confirm refresh adopts move back to p1 on Refresh #1');
+  assert.equal(adversarial5B5C.causal5D2InRecent, true, '5D-2 causal: post-confirm refresh adopts move back to Recent on Refresh #1');
+  assert.deepEqual(adversarial5B5C.causal5D2Where, { p1: false, p2: false, p3: false });
+  assert.deepEqual(adversarial5B5C.fallback5D3After3Refreshes, { p1: true, p2: false, p3: false }, '5D-3 fallback: bounded grace converges to historical p1');
+  assert.equal(adversarial5B5C.fallback5D2InRecent, true, '5D-2 fallback: bounded grace converges to Recent');
+  assert.deepEqual(adversarial5B5C.fallback5D2Where, { p1: false, p2: false, p3: false });
 
   // 6e. Adversarial 4A + 4B + 4C (account switch credential isolation, override isolation, and error banner isolation)
   const adversarial4ABC = await evalJS(\`(async () => {
