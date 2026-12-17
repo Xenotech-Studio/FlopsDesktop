@@ -203,23 +203,27 @@ function Harness() {
           </div>
         ))}
       </div>
-      <div className="chat-composer-chrome" style={{ position: 'relative', marginTop: 120 }}>
-        <DirectSubagentComposerBar controller={directSubagent} />
-        <DesktopChatComposerPill
-          composerRef={composerRef}
-          directSubagent={directSubagent}
-          onComposerChange={handleComposerChange}
-          onSubmit={handleSubmit}
-          loading={false}
-          canSend={Boolean(composerRawText || directSubagent.hasSelection)}
-          disabled={false}
-          attachmentInputRef={attachmentInputRef}
-          onAttachmentSelected={() => {}}
-          getAuthHeaders={() => ({})}
-          serverBaseUrl={SERVER_URL}
-          pendingAttachments={pendingAttachments}
-          conversationId={conversationId}
-        />
+      <div className="chat-composer-wrap" style={{ position: 'relative', marginTop: 120 }}>
+        <div className="chat-composer-chrome">
+          <div className="chat-input-container">
+            <DirectSubagentComposerBar controller={directSubagent} />
+            <DesktopChatComposerPill
+              composerRef={composerRef}
+              directSubagent={directSubagent}
+              onComposerChange={handleComposerChange}
+              onSubmit={handleSubmit}
+              loading={false}
+              canSend={Boolean(composerRawText || directSubagent.hasSelection)}
+              disabled={false}
+              attachmentInputRef={attachmentInputRef}
+              onAttachmentSelected={() => {}}
+              getAuthHeaders={() => ({})}
+              serverBaseUrl={SERVER_URL}
+              pendingAttachments={pendingAttachments}
+              conversationId={conversationId}
+            />
+          </div>
+        </div>
       </div>
     </div>
     </ConversationDefaultExecutorContext.Provider>
@@ -487,6 +491,9 @@ createRoot(document.getElementById('root')).render(<Harness />);
             hintText: hint.textContent.trim(),
             hintHasIcon: Boolean(hint.querySelector('.composer-auto-open-hint__icon svg')),
             hintButtons: hint.querySelectorAll('button,input,select').length,
+            hintBgLight: getComputedStyle(hint).backgroundColor,
+            wrapPointerEvents: getComputedStyle(document.querySelector('.direct-subagent-composer-wrap')).pointerEvents,
+            gapPx: Math.round((document.querySelector('.composer-pill').getBoundingClientRect().top - hint.getBoundingClientRect().bottom) * 10) / 10,
           };
         })()
       `),
@@ -499,6 +506,19 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(lvl1.hintButtons, 0, "Top hint MUST be purely read-only (zero builder controls)");
     assert.equal(lvl1.hintText, "输入 @ 选择 @设备 与会话", `Unexpected Level 1 hint text: ${lvl1.hintText}`);
     assert.ok(!lvl1.hintText.includes("直发") && !/^\s*·/.test(lvl1.hintText), `Level 1 hint must omit 直发 prefix and leading ·: ${lvl1.hintText}`);
+    assert.match(lvl1.hintBgLight, /^rgb\(\d+,\s*\d+,\s*\d+\)$/, `Light hint background MUST be solid opaque rgb(), got: ${lvl1.hintBgLight}`);
+    assert.equal(lvl1.wrapPointerEvents, "none", "Hint wrapper MUST keep pointer-events:none so gutter clicks pass through");
+    assert.ok(lvl1.gapPx >= 2 && lvl1.gapPx <= 7, `Hint-to-composer gap MUST be tight (2-7px), got: ${lvl1.gapPx}px`);
+    // Verify dark theme hint is ALSO solid opaque rgb() (zero translucency)
+    const darkHintBg = await win.webContents.executeJavaScript(`
+      (() => {
+        document.documentElement.setAttribute('data-theme', 'dark');
+        const bg = getComputedStyle(document.querySelector('[data-direct-subagent-hint="true"]')).backgroundColor;
+        document.documentElement.removeAttribute('data-theme');
+        return bg;
+      })()
+    `);
+    assert.match(darkHintBg, /^rgb\(\d+,\s*\d+,\s*\d+\)$/, `Dark hint background MUST be solid opaque rgb(), got: ${darkHintBg}`);
 
     // Normal prompt containing `@alice` and `--background` stays closed!
     await typeText(win, "ask @alice to review --background");
