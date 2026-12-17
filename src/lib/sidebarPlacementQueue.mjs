@@ -16,11 +16,43 @@
  *    immediately cancels unstarted queued requests for inactive accounts and `pump()` checks
  *    `isAccountActive(entry.accountKey)` before every network dispatch so an old account can
  *    NEVER fire a request using a new account's credentials or pollute the new account's UI.
- * 5. Stale intermediate refresh immunity (5B): tracks `ownSupersededTargets` (initial baseline
- *    + any previously confirmed targets superseded by newer local HTTP 200 confirmations) so
- *    delayed SSE/history refreshes from earlier moves never revert UI to an intermediate state,
- *    while genuinely external moves (5C) still sync immediately.
+ * 5. Causal refresh reconciliation (5B / 5C / 5D-2 / 5D-3):
+ *    - Real `loadHistoryList()` in `src/index.js` stamps a process-local monotonic
+ *      `historyFetchEpoch = nextPlacementCausalEpoch()` BEFORE awaiting `coreApi.listConversations()`
+ *      (which hits Redis directly with no server/Core list cache).
+ *    - Each HTTP 200 placement confirmation stamps `confirmedEpoch = nextPlacementCausalEpoch()`.
+ *    - When `historyFetchEpoch` is provided:
+ *        · `historyFetchEpoch < confirmedEpoch` → causally started BEFORE confirmation → ignore stale snapshot (5B).
+ *        · `historyFetchEpoch >= confirmedEpoch` → causally started AFTER confirmation → authoritative!
+ *          Immediately adopt server truth on the first refresh even if another device moved the
+ *          conversation back to a historical target such as `Recent` (5D-2) or `p1` (5D-3).
+ *    - When `historyFetchEpoch` is omitted (standalone component/harness callers):
+ *        · Superseded historical targets receive a strictly bounded fallback grace (at most 1 new
+ *          `historyList` refresh within `STALE_REFRESH_FALLBACK_GRACE_MS`), never unbounded permanent suppression.
  */
+
+export const STALE_REFRESH_FALLBACK_GRACE_MS = 3000;
+
+let globalPlacementCausalEpoch = 0;
+
+/**
+ * Allocate the next process-local monotonic causal epoch shared between `loadHistoryList()`
+ * starts and `POST /placement` HTTP 200 confirmations.
+ */
+export function nextPlacementCausalEpoch() {
+  globalPlacementCausalEpoch += 1;
+  return globalPlacementCausalEpoch;
+}
+
+export function currentPlacementCausalEpoch() {
+  return globalPlacementCausalEpoch;
+}
+
+function defaultNow() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
 
 export function normPlacementId(v) {
   return typeof v === 'string' && v.trim() ? v.trim() : null;
@@ -59,9 +91,14 @@ export function createPlacementCoordinator({
   onError = null,
   onClearError = null,
   isAccountActive = () => true,
+  now = defaultNow,
+  nextCausalEpoch = nextPlacementCausalEpoch,
+  staleGraceMs = STALE_REFRESH_FALLBACK_GRACE_MS,
 } = {}) {
   /** Map<`${accountKey}\0${cid}`, Entry> */
   const entries = new Map();
+  /** Map<accountKey, Array> — tracks latest historyList reference seen per account */
+  const lastHistoryRefByAccount = new Map();
   let disposed = false;
 
   const mapKey = (accountKey, cid) => `${accountKey}\0${cid}`;
@@ -156,23 +193,31 @@ export function createPlacementCoordinator({
       entry.inFlight = null;
 
       if (ok) {
+        const confirmedEpoch = nextCausalEpoch();
+        const confirmedAt = now();
         const prevConfirmedKey = entry.confirmed
           ? placementTargetKey(entry.confirmed.pid, entry.confirmed.fid)
           : placementTargetKey(entry.serverBasePid, entry.serverBaseFid);
         const newConfirmedKey = placementTargetKey(resolvedPid, resolvedFid);
         if (prevConfirmedKey && prevConfirmedKey !== newConfirmedKey) {
-          entry.ownSupersededTargets.add(prevConfirmedKey);
+          entry.staleTargetGrace.set(prevConfirmedKey, {
+            remaining: 1,
+            expiresAt: confirmedAt + staleGraceMs,
+          });
         }
-        // If we cycled back to a previously superseded target, the latest confirmation supersedes it.
-        entry.ownSupersededTargets.delete(newConfirmedKey);
+        // Latest confirmation supersedes any prior stale-grace entry for the same target.
+        entry.staleTargetGrace.delete(newConfirmedKey);
 
         entry.confirmed = {
           pid: resolvedPid,
           fid: resolvedFid,
+          confirmedEpoch,
+          confirmedAt,
           fallbackConv: next.fallbackConv || entry.confirmed?.fallbackConv || null,
-          basePid: entry.serverBasePid,
-          baseFid: entry.serverBaseFid,
         };
+        if (lastHistoryRefByAccount.has(entry.accountKey)) {
+          entry.lastReconciledHistoryRef = lastHistoryRefByAccount.get(entry.accountKey);
+        }
         if (isAccountActive(entry.accountKey)) {
           onConfirmed?.({
             accountKey: entry.accountKey,
@@ -296,7 +341,10 @@ export function createPlacementCoordinator({
       serverKnown: Boolean(inHistory),
       serverBasePid: normServerPid,
       serverBaseFid: normServerFid,
-      ownSupersededTargets: new Set(),
+      staleTargetGrace: new Map(),
+      lastReconciledHistoryRef: lastHistoryRefByAccount.has(accountKey)
+        ? lastHistoryRefByAccount.get(accountKey)
+        : null,
       confirmed: undefined,
       inFlight: null,
       queued: {
@@ -338,11 +386,23 @@ export function createPlacementCoordinator({
   /**
    * Reconcile settled entries against a fresh `historyList` + `conversationList` snapshot.
    * - Never touches entries with active `inFlight` or `queued` work.
-   * - Ignores delayed intermediate snapshots belonging to `ownSupersededTargets` (5B).
-   * - Adopts genuinely external server moves (5C) and clears overrides once server catches up.
+   * - When `historyFetchEpoch` is provided (real `index.js` `loadHistoryList()`):
+   *     · `historyFetchEpoch >= confirmedEpoch` → causally authoritative post-confirm truth;
+   *       immediately clears local override and adopts server placement (fixes 5D-2 / 5D-3 on refresh #1!).
+   *     · `historyFetchEpoch < confirmedEpoch` → causally pre-confirm stale fetch; ignored (fixes 5B).
+   * - When `historyFetchEpoch` is omitted (standalone harness callers):
+   *     · Bounded 1-shot + TTL fallback grace protects single delayed intermediate refresh (5B)
+   *       while guaranteeing subsequent / post-TTL refreshes always converge (fixes 5D-2 / 5D-3).
    */
-  const reconcile = ({ accountKey, historyList = [], conversationList = [] }) => {
+  const reconcile = ({
+    accountKey,
+    historyList = [],
+    conversationList = [],
+    historyFetchEpoch = null,
+  }) => {
     if (disposed) return;
+    lastHistoryRefByAccount.set(accountKey, historyList);
+
     const byId = new Map();
     for (const c of historyList) {
       const id = c?.id != null ? String(c.id).trim() : '';
@@ -354,16 +414,35 @@ export function createPlacementCoordinator({
       if (id) openTabIds.add(id);
     }
 
+    const hasCausalEpoch =
+      typeof historyFetchEpoch === 'number' && Number.isFinite(historyFetchEpoch);
+    const currentNow = now();
+
     let changed = false;
     for (const [key, entry] of entries.entries()) {
       if (entry.accountKey !== accountKey) continue;
+
+      const isNewHistoryRef = historyList !== entry.lastReconciledHistoryRef;
+      entry.lastReconciledHistoryRef = historyList;
+
       const c = byId.get(entry.cid);
+      const confirmedEpoch = entry.confirmed?.confirmedEpoch ?? null;
+      const isAuthoritativePostConfirm = Boolean(
+        entry.confirmed && hasCausalEpoch && confirmedEpoch != null && historyFetchEpoch >= confirmedEpoch,
+      );
+      const isPreConfirmSnapshot = Boolean(
+        entry.confirmed && hasCausalEpoch && confirmedEpoch != null && historyFetchEpoch < confirmedEpoch,
+      );
+
       if (c) {
         const srvPid = normPlacementId(c.flowtask_project_id);
         const srvFid = srvPid ? normPlacementId(c.flowtask_folder_id) : null;
         const srvKey = placementTargetKey(srvPid, srvFid);
-        // Only advance raw serverBase when snapshot isn't a known stale superseded target.
-        if (!entry.ownSupersededTargets.has(srvKey)) {
+        const graceForKey = entry.staleTargetGrace.get(srvKey);
+        const isBoundedStale = Boolean(
+          !hasCausalEpoch && graceForKey && graceForKey.remaining > 0 && currentNow <= graceForKey.expiresAt,
+        );
+        if (!isPreConfirmSnapshot && !isBoundedStale) {
           entry.serverKnown = true;
           entry.serverBasePid = srvPid;
           entry.serverBaseFid = srvFid;
@@ -408,20 +487,45 @@ export function createPlacementCoordinator({
       if (srvKey === confirmedKey) {
         // Server caught up to our latest confirmed placement!
         entry.confirmed = undefined;
-        entry.ownSupersededTargets.clear();
+        entry.staleTargetGrace.clear();
         entries.delete(key);
         changed = true;
         continue;
       }
 
-      if (entry.ownSupersededTargets.has(srvKey)) {
-        // Delayed refresh from our own earlier baseline / intermediate move (5B) — ignore!
+      if (hasCausalEpoch) {
+        if (isPreConfirmSnapshot) {
+          // Causally started BEFORE our local HTTP 200 confirmation -> stale snapshot, ignore (5B).
+          continue;
+        }
+        if (isAuthoritativePostConfirm) {
+          // Causally started AFTER our local HTTP 200 confirmation -> authoritative truth (5C / 5D-2 / 5D-3)!
+          entry.confirmed = undefined;
+          entry.staleTargetGrace.clear();
+          entries.delete(key);
+          changed = true;
+          continue;
+        }
+      }
+
+      // Fallback mode (no historyFetchEpoch supplied): ignore unrelated re-renders of the same array ref.
+      if (!isNewHistoryRef) {
         continue;
       }
 
-      // Genuine external move (5C): server reports a target this client never confirmed in this sequence.
+      const grace = entry.staleTargetGrace.get(srvKey);
+      if (grace && grace.remaining > 0 && currentNow <= grace.expiresAt) {
+        // Consume strictly bounded 1-shot grace for a single delayed intermediate refresh (5B).
+        grace.remaining -= 1;
+        if (grace.remaining <= 0) {
+          entry.staleTargetGrace.delete(srvKey);
+        }
+        continue;
+      }
+
+      // Grace exhausted / expired / unseen target -> adopt authoritative server truth (5C / 5D-2 / 5D-3)!
       entry.confirmed = undefined;
-      entry.ownSupersededTargets.clear();
+      entry.staleTargetGrace.clear();
       entries.delete(key);
       changed = true;
     }
@@ -439,6 +543,7 @@ export function createPlacementCoordinator({
   const dispose = () => {
     disposed = true;
     entries.clear();
+    lastHistoryRefByAccount.clear();
   };
 
   return {

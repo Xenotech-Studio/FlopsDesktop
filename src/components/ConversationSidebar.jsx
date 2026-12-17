@@ -369,6 +369,7 @@ function ConversationSidebar({
     coreApi = null,
     session,
     historyList = [],
+    historyFetchEpoch = null,
     archivedIds = EMPTY_ARCHIVED_IDS,
     unconfirmedArchiveIds = EMPTY_ARCHIVED_IDS,
     archiveSupported = false,
@@ -1013,14 +1014,16 @@ function ConversationSidebar({
         setProjectActionErrorBucket({ accountKey: sidebarAccountKey, message: null });
     }, [placementAccountKey, sidebarAccountKey]);
 
-    // historyList 刷新后经串行队列对账：仅对已确认且空闲条目清覆盖；忽略延迟的自身中间态刷新
+    // historyList 刷新后经串行队列对账：基于 historyFetchEpoch 区分确认前旧刷新与确认后权威刷新；
+    // 无 epoch 的独立宿主场景走有界 1-shot + TTL 宽限，绝不永久吞掉外部移回历史目标。
     useEffect(() => {
         placementCoordinatorRef.current?.reconcile({
             accountKey: placementAccountKey,
             historyList,
             conversationList,
+            historyFetchEpoch,
         });
-    }, [placementAccountKey, historyList, conversationList]);
+    }, [placementAccountKey, historyList, conversationList, historyFetchEpoch]);
 
     const isConvArchived = useCallback(
         (c) => Boolean(archivedIds && archivedIds.size > 0 && archivedIds.has(String(c?.id ?? ''))),

@@ -79,6 +79,7 @@ export default function ChatTab({
   setHistoryDropdownOpen,
   historyDropdownRef,
   historyList,
+  historyFetchEpoch = null,
   archivedIds = EMPTY_ARCHIVED_IDS,
   unconfirmedArchiveIds = EMPTY_ARCHIVED_IDS,
   archiveSupported = false,
@@ -1648,6 +1649,7 @@ export default function ChatTab({
         })()}
         session={session}
         historyList={historyList}
+        historyFetchEpoch={historyFetchEpoch}
         archivedIds={archivedIds}
         unconfirmedArchiveIds={unconfirmedArchiveIds}
         archiveSupported={archiveSupported}

@@ -38,6 +38,7 @@ import QuickOpenVoiceHost from "./lib/QuickOpenVoiceHost.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { dispatchInboxHistoryEvent, runInboxStreamLoop } from "./lib/streamInbox.js";
 import { fetchRuntimeCoreOrV1 } from "./lib/runtimeCoreOrV1Fetch.js";
+import { nextPlacementCausalEpoch } from "./lib/sidebarPlacementQueue.mjs";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
 import "./cowriter-desktop.css";
@@ -426,18 +427,31 @@ function App() {
     });
   }, []);
 
-  /** 历史对话下拉的完整列表（按账号+服务端身份绑定，切号首帧零残留、旧回包直接丢弃） */
-  const [historySnapshot, setHistorySnapshot] = useState({ accountKey: "", list: EMPTY_HISTORY_LIST });
+  /** 历史对话下拉的完整列表（按账号+服务端身份绑定，切号首帧零残留、旧回包直接丢弃；
+   *  fetchEpoch 记录每次 loadHistoryList 发起时的单调因果序，供侧栏区分确认前旧刷新与确认后权威刷新） */
+  const [historySnapshot, setHistorySnapshot] = useState({
+    accountKey: "",
+    list: EMPTY_HISTORY_LIST,
+    fetchEpoch: null,
+  });
   const historyList =
     historySnapshot.accountKey === sessionAccountKey ? historySnapshot.list : EMPTY_HISTORY_LIST;
+  const historyFetchEpoch =
+    historySnapshot.accountKey === sessionAccountKey ? historySnapshot.fetchEpoch : null;
   const historyLoadSeqRef = useRef(0);
-  const setHistoryList = useCallback((updater, targetKey = sessionAccountKeyRef.current) => {
-    setHistorySnapshot((prev) => {
-      const base = prev.accountKey === targetKey ? prev.list : EMPTY_HISTORY_LIST;
-      const next = typeof updater === "function" ? updater(base) : updater;
-      return { accountKey: targetKey, list: next };
-    });
-  }, []);
+  const setHistoryList = useCallback(
+    (updater, targetKey = sessionAccountKeyRef.current, fetchEpoch = undefined) => {
+      setHistorySnapshot((prev) => {
+        const sameAccount = prev.accountKey === targetKey;
+        const base = sameAccount ? prev.list : EMPTY_HISTORY_LIST;
+        const next = typeof updater === "function" ? updater(base) : updater;
+        const nextEpoch =
+          fetchEpoch !== undefined ? fetchEpoch : sameAccount ? prev.fetchEpoch : null;
+        return { accountKey: targetKey, list: next, fetchEpoch: nextEpoch };
+      });
+    },
+    [],
+  );
   /** 账号级对话归档状态（服务端 SQLite 权威为准，按账号+服务端身份绑定，首帧零旧账号残留） */
   const [archiveSnapshot, setArchiveSnapshot] = useState(null);
   const activeArchiveSnapshot =
@@ -1298,6 +1312,7 @@ function App() {
     const capturedKey = sessionAccountKeyRef.current;
     if (!capturedKey) return;
     const reqSeq = ++historyLoadSeqRef.current;
+    const fetchEpoch = nextPlacementCausalEpoch();
     try {
       const res = await coreApi.listConversations();
       if (sessionAccountKeyRef.current !== capturedKey || reqSeq !== historyLoadSeqRef.current) {
@@ -1321,6 +1336,7 @@ function App() {
           locked_reason: c.locked_reason ?? null,
         })),
         capturedKey,
+        fetchEpoch,
       );
       list.forEach(c => pinMetadataRef.current.set(c.id, mergePinTabMetadata(pinMetadataRef.current.get(c.id), c)));
       const rows = refreshPinTabMetadata(conversationListRef.current, pinMetadataRef.current);
@@ -3583,6 +3599,7 @@ function App() {
               setHistoryDropdownOpen={setHistoryDropdownOpen}
               historyDropdownRef={historyDropdownRef}
               historyList={historyList}
+              historyFetchEpoch={historyFetchEpoch}
               archivedIds={archivedIds}
               unconfirmedArchiveIds={unconfirmedArchiveIds}
               archiveSupported={archiveSupported}
