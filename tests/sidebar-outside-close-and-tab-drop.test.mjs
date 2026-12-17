@@ -587,6 +587,140 @@ test('sidebarPlacementQueue: 5D-2/5D-3 causal historyFetchEpoch distinguishes pr
   coord.dispose();
 });
 
+test('sidebarPlacementQueue: ACCT_4B_4C_4D empty switch-back frame, NO_EPOCH_2 unrelated delete filter, and NO_EPOCH_3 epoch=0 trap', async () => {
+  let fakeNow = 20_000;
+  let epochSeq = 10;
+  const nextEpoch = () => {
+    epochSeq += 1;
+    return epochSeq;
+  };
+  let activeAccount = 'acct-a';
+  const pending = [];
+  const overridesByAccount = {};
+
+  const coord = createPlacementCoordinator({
+    executeRequest: ({ cid, pid, fid }) =>
+      new Promise((resolve, reject) => {
+        pending.push({ cid, pid, fid, resolve, reject });
+      }),
+    onOverridesChange: (next, acct) => {
+      overridesByAccount[acct] = next;
+    },
+    isAccountActive: (acct) => acct === activeAccount,
+    now: () => fakeNow,
+    nextCausalEpoch: nextEpoch,
+    staleGraceMs: 2000,
+  });
+
+  const settleFirst = async () => {
+    const req = pending.shift();
+    assert.ok(req);
+    req.resolve({ flowtask_project_id: req.pid, flowtask_folder_id: req.fid });
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  // --- ACCT_4B_4C_4D: empty first frame (`[]`, epoch=null) on A -> B -> A switch-back must NOT wipe A's confirmed override ---
+  const itemA = { id: 'conv-a', flowtask_project_id: null, flowtask_folder_id: null };
+  const preConfirmEpochA = nextEpoch(); // 11
+  coord.reconcile({ accountKey: 'acct-a', historyList: [itemA], conversationList: [], historyFetchEpoch: preConfirmEpochA });
+  coord.enqueue({ accountKey: 'acct-a', cid: 'conv-a', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  await settleFirst(); // confirmedEpoch = 12
+  assert.equal(overridesByAccount['acct-a']?.['conv-a']?.pid, 'p1');
+
+  // Switch A -> B -> A, where A mounts with empty initial frame `[]` and `historyFetchEpoch = null`
+  activeAccount = 'acct-b';
+  coord.setActiveAccount('acct-b');
+  coord.reconcile({ accountKey: 'acct-b', historyList: [], conversationList: [], historyFetchEpoch: null });
+  activeAccount = 'acct-a';
+  coord.setActiveAccount('acct-a');
+  coord.reconcile({ accountKey: 'acct-a', historyList: [], conversationList: [], historyFetchEpoch: null });
+  assert.equal(
+    overridesByAccount['acct-a']?.['conv-a']?.pid,
+    'p1',
+    'ACCT_4B_4C_4D: empty first frame on switch-back must preserve confirmed override',
+  );
+  // Pre-confirm stale snapshot arriving right after empty frame is also ignored
+  coord.reconcile({
+    accountKey: 'acct-a',
+    historyList: [{ id: 'conv-a', flowtask_project_id: null, flowtask_folder_id: null }],
+    conversationList: [],
+    historyFetchEpoch: preConfirmEpochA,
+  });
+  assert.equal(overridesByAccount['acct-a']?.['conv-a']?.pid, 'p1');
+  // Authoritative post-confirm snapshot reconciles cleanly
+  const postConfirmEpochA = nextEpoch();
+  coord.reconcile({
+    accountKey: 'acct-a',
+    historyList: [{ id: 'conv-a', flowtask_project_id: null, flowtask_folder_id: null }],
+    conversationList: [],
+    historyFetchEpoch: postConfirmEpochA,
+  });
+  assert.equal(overridesByAccount['acct-a']?.['conv-a'], undefined);
+
+  // --- NO_EPOCH_2: unrelated local delete (`prev.filter(...)`) must NOT burn surviving item's 1-shot grace ---
+  const survivingObj = { id: 'conv-keep', flowtask_project_id: null, flowtask_folder_id: null };
+  const deletedObj = { id: 'conv-del', flowtask_project_id: null, flowtask_folder_id: null };
+  const initialNoEpochList = [survivingObj, deletedObj];
+  coord.reconcile({ accountKey: 'acct-a', historyList: initialNoEpochList, conversationList: [], historyFetchEpoch: null });
+  coord.enqueue({ accountKey: 'acct-a', cid: 'conv-keep', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  await settleFirst();
+  assert.equal(overridesByAccount['acct-a']?.['conv-keep']?.pid, 'p1');
+
+  // Local delete of `conv-del` creates a new array reference, but `survivingObj` is the EXACT same JS object!
+  const filteredList = initialNoEpochList.filter((c) => c.id !== 'conv-del');
+  coord.reconcile({ accountKey: 'acct-a', historyList: filteredList, conversationList: [], historyFetchEpoch: null });
+  assert.equal(overridesByAccount['acct-a']?.['conv-keep']?.pid, 'p1', 'NO_EPOCH_2: unrelated delete must keep confirmed p1');
+
+  // Prove 1-shot grace was NOT burned by the unrelated delete: a single delayed stale server refresh (new object) STILL holds p1!
+  coord.reconcile({
+    accountKey: 'acct-a',
+    historyList: [{ id: 'conv-keep', flowtask_project_id: null, flowtask_folder_id: null }],
+    conversationList: [],
+    historyFetchEpoch: null,
+  });
+  assert.equal(
+    overridesByAccount['acct-a']?.['conv-keep']?.pid,
+    'p1',
+    'NO_EPOCH_2: 1-shot grace remains intact after unrelated delete',
+  );
+
+  // Second fresh server refresh exhausts grace and converges to Recent (preserving 5D-2)
+  coord.reconcile({
+    accountKey: 'acct-a',
+    historyList: [{ id: 'conv-keep', flowtask_project_id: null, flowtask_folder_id: null }],
+    conversationList: [],
+    historyFetchEpoch: null,
+  });
+  assert.equal(overridesByAccount['acct-a']?.['conv-keep'], undefined, '5D-2: second refresh converges cleanly');
+
+  // --- NO_EPOCH_3: `historyFetchEpoch = 0` must NOT be treated as a valid pre-confirm causal epoch ---
+  const itemZero = { id: 'conv-zero', flowtask_project_id: null, flowtask_folder_id: null };
+  coord.reconcile({ accountKey: 'acct-a', historyList: [itemZero], conversationList: [], historyFetchEpoch: 0 });
+  coord.enqueue({ accountKey: 'acct-a', cid: 'conv-zero', pid: 'p1', fid: null, serverPid: null, serverFid: null, inHistory: true });
+  await settleFirst();
+  assert.equal(overridesByAccount['acct-a']?.['conv-zero']?.pid, 'p1');
+  // Refresh #1 with epoch=0 consumes 1-shot fallback grace; Refresh #2 with epoch=0 MUST adopt Recent (NOT stuck forever!)
+  coord.reconcile({
+    accountKey: 'acct-a',
+    historyList: [{ id: 'conv-zero', flowtask_project_id: null, flowtask_folder_id: null }],
+    conversationList: [],
+    historyFetchEpoch: 0,
+  });
+  coord.reconcile({
+    accountKey: 'acct-a',
+    historyList: [{ id: 'conv-zero', flowtask_project_id: null, flowtask_folder_id: null }],
+    conversationList: [],
+    historyFetchEpoch: 0,
+  });
+  assert.equal(
+    overridesByAccount['acct-a']?.['conv-zero'],
+    undefined,
+    'NO_EPOCH_3: historyFetchEpoch=0 falls back to bounded grace instead of permanently swallowing refreshes',
+  );
+
+  coord.dispose();
+});
+
 test('Real Electron E2E: Cmd/Ctrl+F -> top tab drag to project & nested folder (with spring-loaded expand), drag cancel, dedupe/error rollback, toggle/modal guards, and release-to-close', async () => {
   const electronPath = require('electron');
   const workDir = mkdtempSync(join(tmpdir(), 'flops-sidebar-tabdrop-'));
@@ -1655,6 +1789,116 @@ async function run() {
   );
   assert.match(adversarial4ABC.errOnB || '', /accountB error/);
   assert.equal(adversarial4ABC.errLeakedToA, null, '4C: Account B error banner must clear immediately on switch to Account A');
+
+  // 6f. Adversarial ACCT_4B_4C_4D (empty switch-back first frame) + NO_EPOCH_2 (unrelated delete) + NO_EPOCH_3 (epoch=0)
+  const adversarialEmptyAndNoEpoch = await evalJS(\`(async () => {
+    const dropTo = (cid, pid) => {
+      const dt = new DataTransfer();
+      const tab = document.querySelector('.conversation-tab[data-tab-id="' + cid + '"]');
+      const row = document.querySelector('.conv-sidebar-project--row[data-project-id="' + pid + '"]');
+      tab.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      row.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      row.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      tab.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+    };
+    const inProj = (pid, cid) => Boolean(
+      document.querySelector('.conv-sidebar-project--row[data-project-id="' + pid + '"]')?.parentElement?.querySelector('.conv-sidebar-item[data-conv-id="' + cid + '"]'),
+    );
+
+    const acctASession = { server_base_url: 'https://flops.example.test', access_token: 'tok-e2e', user_id: 'u-e2e' };
+    const acctBSession = { server_base_url: 'https://flops.example.test', access_token: 'tok-acct-b', user_id: 'u-acct-b' };
+
+    // Ensure p1 is expanded for Account A
+    const p1Btn = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"] .conv-sidebar-project-main');
+    if (p1Btn && p1Btn.getAttribute('aria-expanded') !== 'true') {
+      p1Btn.click();
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    // ACCT_4B_4C_4D: confirm conv-switch-keep -> p1, switch A -> B -> A with empty first frame [],
+    // then deliver a pre-confirm stale snapshot -> MUST STILL show in p1!
+    const convKeep = { id: 'conv-switch-keep', title: 'Switch Keep', updated_at: '2026-12-17T06:10:00.000Z', flowtask_project_id: null, flowtask_folder_id: null };
+    const convDel = { id: 'conv-unrelated-del', title: 'Unrelated Del', updated_at: '2026-12-17T06:09:00.000Z', flowtask_project_id: null, flowtask_folder_id: null };
+    const convZero = { id: 'conv-epoch-zero', title: 'Epoch Zero', updated_at: '2026-12-17T06:08:00.000Z', flowtask_project_id: null, flowtask_folder_id: null };
+    const tabsA = [
+      { id: convKeep.id, title: convKeep.title, updated_at: convKeep.updated_at },
+      { id: convDel.id, title: convDel.title, updated_at: convDel.updated_at },
+      { id: convZero.id, title: convZero.title, updated_at: convZero.updated_at },
+    ];
+    const preEpochA = window.__E2E__.beginCausalHistoryFetch();
+    const initHistA = [convKeep, convDel, convZero];
+    window.__E2E__.switchAccount({ nextSession: acctASession, nextTabs: tabsA, nextHistory: initHistA });
+    window.__E2E__.injectHistoryList(initHistA, preEpochA);
+    await new Promise((r) => setTimeout(r, 60));
+
+    window.__E2E__.placementRuleQueue.push({ cid: convKeep.id, defer: false, status: 200 });
+    dropTo(convKeep.id, 'p1');
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Switch A -> B -> A with empty first frame (historyList = [], historyFetchEpoch = null)
+    window.__E2E__.switchAccount({ nextSession: acctBSession, nextTabs: [], nextHistory: [] });
+    await new Promise((r) => setTimeout(r, 60));
+    window.__E2E__.switchAccount({ nextSession: acctASession, nextTabs: tabsA, nextHistory: [] });
+    window.__E2E__.injectHistoryList([], null);
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Now pre-confirm stale history arrives for A -> override MUST have survived the empty frame!
+    window.__E2E__.injectHistoryList(
+      initHistA.map((c) => ({ ...c })),
+      preEpochA,
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const survivedEmptySwitchBack = inProj('p1', convKeep.id);
+
+    // NO_EPOCH_2: in no-epoch mode, deleting convDel via filter MUST NOT burn convKeep's 1-shot grace
+    const noEpochList = [convKeep, convDel, convZero];
+    window.__E2E__.injectHistoryList(noEpochList, null);
+    await new Promise((r) => setTimeout(r, 60));
+    // Re-confirm convKeep -> p1 cleanly in no-epoch mode after syncing back to Recent
+    window.__E2E__.injectHistoryList(noEpochList.map((c) => ({ ...c })), null);
+    await new Promise((r) => setTimeout(r, 60));
+    window.__E2E__.injectHistoryList(noEpochList, null);
+    await new Promise((r) => setTimeout(r, 50));
+    window.__E2E__.placementRuleQueue.push({ cid: convKeep.id, defer: false, status: 200 });
+    dropTo(convKeep.id, 'p1');
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Local delete of convDel preserves exact JS object ref of convKeep
+    window.__E2E__.injectHistoryList(noEpochList.filter((c) => c.id !== convDel.id), null);
+    await new Promise((r) => setTimeout(r, 60));
+    const keptAfterUnrelatedDelete = inProj('p1', convKeep.id);
+
+    // 1st fresh stale refresh (new object) STILL uses intact 1-shot grace and holds p1!
+    window.__E2E__.injectHistoryList([{ ...convKeep }, { ...convZero }], null);
+    await new Promise((r) => setTimeout(r, 60));
+    const keptAfterFirstStaleFollowingDelete = inProj('p1', convKeep.id);
+
+    // NO_EPOCH_3: epoch=0 must NOT permanently swallow external move back to Recent
+    window.__E2E__.injectHistoryList([{ ...convKeep }, { ...convZero }], 0);
+    await new Promise((r) => setTimeout(r, 50));
+    window.__E2E__.placementRuleQueue.push({ cid: convZero.id, defer: false, status: 200 });
+    dropTo(convZero.id, 'p1');
+    await new Promise((r) => setTimeout(r, 80));
+    const zeroInP1Before = inProj('p1', convZero.id);
+    window.__E2E__.injectHistoryList([{ ...convKeep }, { ...convZero }], 0);
+    await new Promise((r) => setTimeout(r, 50));
+    window.__E2E__.injectHistoryList([{ ...convKeep }, { ...convZero }], 0);
+    await new Promise((r) => setTimeout(r, 50));
+    const zeroInP1AfterTwoZeroEpochRefreshes = inProj('p1', convZero.id);
+
+    return {
+      survivedEmptySwitchBack,
+      keptAfterUnrelatedDelete,
+      keptAfterFirstStaleFollowingDelete,
+      zeroInP1Before,
+      zeroInP1AfterTwoZeroEpochRefreshes,
+    };
+  })()\`);
+  assert.equal(adversarialEmptyAndNoEpoch.survivedEmptySwitchBack, true, 'ACCT_4B_4C_4D: empty switch-back first frame must preserve confirmed override');
+  assert.equal(adversarialEmptyAndNoEpoch.keptAfterUnrelatedDelete, true, 'NO_EPOCH_2: unrelated delete filter must preserve confirmed override');
+  assert.equal(adversarialEmptyAndNoEpoch.keptAfterFirstStaleFollowingDelete, true, 'NO_EPOCH_2: 1-shot grace must not be burned by unrelated delete');
+  assert.equal(adversarialEmptyAndNoEpoch.zeroInP1Before, true);
+  assert.equal(adversarialEmptyAndNoEpoch.zeroInP1AfterTwoZeroEpochRefreshes, false, 'NO_EPOCH_3: epoch=0 must fall back to bounded grace');
 
   // 7. Inside-sidebar drag releasing outside + modal click + toggle button click
   const guardsCheck = await evalJS(\`(async () => {

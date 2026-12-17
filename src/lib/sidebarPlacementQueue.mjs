@@ -16,19 +16,23 @@
  *    immediately cancels unstarted queued requests for inactive accounts and `pump()` checks
  *    `isAccountActive(entry.accountKey)` before every network dispatch so an old account can
  *    NEVER fire a request using a new account's credentials or pollute the new account's UI.
- * 5. Causal refresh reconciliation (5B / 5C / 5D-2 / 5D-3):
- *    - Real `loadHistoryList()` in `src/index.js` stamps a process-local monotonic
+ * 5. Causal refresh reconciliation (5B / 5C / 5D-2 / 5D-3 / ACCT_4B_4C_4D / NO_EPOCH_2 / NO_EPOCH_3):
+ *    - Real `loadHistoryList()` in `src/index.js` stamps a process-local monotonic positive
  *      `historyFetchEpoch = nextPlacementCausalEpoch()` BEFORE awaiting `coreApi.listConversations()`
- *      (which hits Redis directly with no server/Core list cache).
+ *      (backed by SQLite-authoritative `GET /api/conversations`, updated synchronously by `POST /placement`).
  *    - Each HTTP 200 placement confirmation stamps `confirmedEpoch = nextPlacementCausalEpoch()`.
- *    - When `historyFetchEpoch` is provided:
+ *    - When a positive `historyFetchEpoch > 0` is provided:
  *        · `historyFetchEpoch < confirmedEpoch` → causally started BEFORE confirmation → ignore stale snapshot (5B).
  *        · `historyFetchEpoch >= confirmedEpoch` → causally started AFTER confirmation → authoritative!
  *          Immediately adopt server truth on the first refresh even if another device moved the
  *          conversation back to a historical target such as `Recent` (5D-2) or `p1` (5D-3).
- *    - When `historyFetchEpoch` is omitted (standalone component/harness callers):
- *        · Superseded historical targets receive a strictly bounded fallback grace (at most 1 new
- *          `historyList` refresh within `STALE_REFRESH_FALLBACK_GRACE_MS`), never unbounded permanent suppression.
+ *    - When `historyFetchEpoch` is omitted / `null` / `<= 0` (standalone callers or switch-back initial frame):
+ *        · Empty initial frame (`historyList.length === 0`) preserves confirmed overrides until this account's
+ *          first authoritative history snapshot arrives (ACCT_4B_4C_4D).
+ *        · Unrelated local list mutations (e.g. `prev.filter(...)` deleting another conversation) preserve the
+ *          surviving item object reference and never burn fallback grace (NO_EPOCH_2).
+ *        · Superseded historical targets on a genuinely new item snapshot receive a strictly bounded fallback
+ *          grace (at most 1 new item snapshot within `STALE_REFRESH_FALLBACK_GRACE_MS`), never permanent suppression.
  */
 
 export const STALE_REFRESH_FALLBACK_GRACE_MS = 3000;
@@ -99,6 +103,8 @@ export function createPlacementCoordinator({
   const entries = new Map();
   /** Map<accountKey, Array> — tracks latest historyList reference seen per account */
   const lastHistoryRefByAccount = new Map();
+  /** Map<accountKey, Map<cid, object>> — tracks latest item object reference seen per cid */
+  const lastHistoryItemsByAccount = new Map();
   let disposed = false;
 
   const mapKey = (accountKey, cid) => `${accountKey}\0${cid}`;
@@ -217,6 +223,10 @@ export function createPlacementCoordinator({
         };
         if (lastHistoryRefByAccount.has(entry.accountKey)) {
           entry.lastReconciledHistoryRef = lastHistoryRefByAccount.get(entry.accountKey);
+        }
+        const latestItemRef = lastHistoryItemsByAccount.get(entry.accountKey)?.get(entry.cid);
+        if (latestItemRef !== undefined) {
+          entry.lastReconciledItemRef = latestItemRef;
         }
         if (isAccountActive(entry.accountKey)) {
           onConfirmed?.({
@@ -345,6 +355,7 @@ export function createPlacementCoordinator({
       lastReconciledHistoryRef: lastHistoryRefByAccount.has(accountKey)
         ? lastHistoryRefByAccount.get(accountKey)
         : null,
+      lastReconciledItemRef: lastHistoryItemsByAccount.get(accountKey)?.get(cid) ?? null,
       confirmed: undefined,
       inFlight: null,
       queued: {
@@ -408,6 +419,7 @@ export function createPlacementCoordinator({
       const id = c?.id != null ? String(c.id).trim() : '';
       if (id && !byId.has(id)) byId.set(id, c);
     }
+    lastHistoryItemsByAccount.set(accountKey, byId);
     const openTabIds = new Set();
     for (const c of conversationList) {
       const id = c?.id != null ? String(c.id).trim() : '';
@@ -415,7 +427,7 @@ export function createPlacementCoordinator({
     }
 
     const hasCausalEpoch =
-      typeof historyFetchEpoch === 'number' && Number.isFinite(historyFetchEpoch);
+      typeof historyFetchEpoch === 'number' && Number.isFinite(historyFetchEpoch) && historyFetchEpoch > 0;
     const currentNow = now();
 
     let changed = false;
@@ -426,6 +438,11 @@ export function createPlacementCoordinator({
       entry.lastReconciledHistoryRef = historyList;
 
       const c = byId.get(entry.cid);
+      const isNewItemSnapshot = Boolean(c && c !== entry.lastReconciledItemRef);
+      if (c) {
+        entry.lastReconciledItemRef = c;
+      }
+
       const confirmedEpoch = entry.confirmed?.confirmedEpoch ?? null;
       const isAuthoritativePostConfirm = Boolean(
         entry.confirmed && hasCausalEpoch && confirmedEpoch != null && historyFetchEpoch >= confirmedEpoch,
@@ -442,7 +459,8 @@ export function createPlacementCoordinator({
         const isBoundedStale = Boolean(
           !hasCausalEpoch && graceForKey && graceForKey.remaining > 0 && currentNow <= graceForKey.expiresAt,
         );
-        if (!isPreConfirmSnapshot && !isBoundedStale) {
+        const isUnchangedNoEpochItem = !hasCausalEpoch && Boolean(entry.confirmed) && !isNewItemSnapshot;
+        if (!isPreConfirmSnapshot && !isBoundedStale && !isUnchangedNoEpochItem) {
           entry.serverKnown = true;
           entry.serverBasePid = srvPid;
           entry.serverBaseFid = srvFid;
@@ -474,6 +492,11 @@ export function createPlacementCoordinator({
       if (!c) {
         // Fresh tab confirmed via HTTP 200 but not yet synced to historyList: keep while tab stays open.
         if (entry.confirmed.fallbackConv && openTabIds.has(entry.cid)) continue;
+        // Account switch-back / uninitialized empty first frame (`historyList = []` without a causal epoch):
+        // preserve confirmed overrides until an authoritative snapshot loads for this account (ACCT_4B_4C_4D).
+        if (!hasCausalEpoch && historyList.length === 0) continue;
+        // Pre-confirmation stale snapshot cannot disprove a newer local HTTP 200 confirmation.
+        if (isPreConfirmSnapshot) continue;
         entries.delete(key);
         changed = true;
         continue;
@@ -508,8 +531,9 @@ export function createPlacementCoordinator({
         }
       }
 
-      // Fallback mode (no historyFetchEpoch supplied): ignore unrelated re-renders of the same array ref.
-      if (!isNewHistoryRef) {
+      // Fallback mode (no positive historyFetchEpoch supplied): ignore re-renders where neither the
+      // list array nor this conversation's item object changed (e.g. unrelated local delete via filter, NO_EPOCH_2).
+      if (!isNewHistoryRef || !isNewItemSnapshot) {
         continue;
       }
 
@@ -544,6 +568,7 @@ export function createPlacementCoordinator({
     disposed = true;
     entries.clear();
     lastHistoryRefByAccount.clear();
+    lastHistoryItemsByAccount.clear();
   };
 
   return {
