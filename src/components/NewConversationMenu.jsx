@@ -169,11 +169,14 @@ export default function NewConversationMenu({
   const accountIdentity = useMemo(() => buildAccountIdentity(session), [session]);
   const prevAccountIdentityRef = useRef(accountIdentity);
 
-  // Strict per-account isolation: reset all cached state immediately on account switch / logout / re-login.
+  // Strict per-account isolation: reset all cached & in-flight state immediately on account switch / logout / re-login.
   useEffect(() => {
     if (prevAccountIdentityRef.current === accountIdentity) return;
     prevAccountIdentityRef.current = accountIdentity;
     openSeqRef.current += 1;
+    submittingRef.current = false;
+    setSubmitting(false);
+    agentIdsRef.current = [];
     lastCommittedPrefRef.current = null;
     savedPrefRef.current = null;
     prefLoadingRef.current = false;
@@ -207,7 +210,7 @@ export default function NewConversationMenu({
     setSubmitError("");
     setPendingBind(null);
     setActiveSubmenu(null);
-    if (openRef.current && !submittingRef.current) {
+    if (openRef.current) {
       setOpen(false);
       prevFocusRef.current = null;
     }
@@ -331,6 +334,7 @@ export default function NewConversationMenu({
           ? fallbackAgentOptions.map((o) => String(o?.value || "").trim()).filter(Boolean)
           : [];
         if (seq !== openSeqRef.current) return;
+        agentIdsRef.current = fallbackIds;
         setAgentIds(fallbackIds);
         setAgentsLoaded(true);
         setSelectedAgentId((prev) => {
@@ -355,6 +359,7 @@ export default function NewConversationMenu({
         const ids = Array.isArray(res?.agent_ids)
           ? res.agent_ids.map((x) => String(x || "").trim()).filter(Boolean)
           : [];
+        agentIdsRef.current = ids;
         setAgentIds(ids);
         setAgentsLoaded(true);
         setSelectedAgentId((prev) => {
@@ -391,6 +396,7 @@ export default function NewConversationMenu({
         }
       } catch (e) {
         if (seq !== openSeqRef.current) return;
+        agentIdsRef.current = [];
         setAgentIds([]);
         setAgentsLoaded(false);
         if (!savedPrefRef.current?.agentId && !userTouchedAgentRef.current) {
@@ -598,11 +604,13 @@ export default function NewConversationMenu({
           setPrefNotice("");
           setPrefNoticeRetryable(false);
           if (!userTouchedAgentRef.current) {
-            setSelectedAgentId((prev) =>
-              prev && agentIdsRef.current.includes(prev)
-                ? prev
-                : resolveDefaultAgentSelection(agentIdsRef.current),
-            );
+            setSelectedAgentId((prev) => {
+              const liveIds = agentIdsRef.current;
+              if (liveIds.length > 0) {
+                return resolveDefaultAgentSelection(liveIds);
+              }
+              return prev || "";
+            });
           }
           if (!userTouchedLocationRef.current) {
             setSelectedProjectId(null);
@@ -1261,10 +1269,17 @@ export default function NewConversationMenu({
             reqSeq,
           });
           if (reqSeq !== openSeqRef.current) return;
+          const {
+            flowtask_project_id: _dropProjectId,
+            flowtask_folder_id: _dropFolderId,
+            ...cleanSeed
+          } = pendingBind.seed || {};
           const nextSeed = {
-            ...pendingBind.seed,
+            ...cleanSeed,
             ...(selectedProjectId ? { flowtask_project_id: selectedProjectId } : {}),
-            ...(selectedFolderId ? { flowtask_folder_id: selectedFolderId } : {}),
+            ...(selectedProjectId && selectedFolderId
+              ? { flowtask_folder_id: selectedFolderId }
+              : {}),
           };
           finishSuccess(pendingBind.id, nextSeed, selectedProjectId, selectedFolderId);
           return;
@@ -1348,7 +1363,12 @@ export default function NewConversationMenu({
 
   const handleOpenUnboundCreated = useCallback(() => {
     if (!pendingBind?.id) return;
-    finishSuccess(pendingBind.id, pendingBind.seed, null, null);
+    const {
+      flowtask_project_id: _dropProjectId,
+      flowtask_folder_id: _dropFolderId,
+      ...cleanSeed
+    } = pendingBind.seed || {};
+    finishSuccess(pendingBind.id, cleanSeed, null, null);
   }, [finishSuccess, pendingBind]);
 
   // ── Main Popover keyboard handling ──

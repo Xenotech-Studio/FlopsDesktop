@@ -221,6 +221,8 @@ test("createConversationWithTarget returns stage='bind' with created id on place
   assert.equal(res.stage, "bind");
   assert.equal(res.id, "conv_partial");
   assert.equal(res.error, "文件夹不存在");
+  assert.equal("flowtask_project_id" in res.seed, false, "Failed bind seed must NOT contain unapplied flowtask_project_id");
+  assert.equal("flowtask_folder_id" in res.seed, false, "Failed bind seed must NOT contain unapplied flowtask_folder_id");
 });
 
 test("isNewConversationMenuChord matches exact Mac Cmd+N and Windows/Linux Ctrl+N", () => {

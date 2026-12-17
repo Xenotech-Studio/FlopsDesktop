@@ -512,15 +512,13 @@ export async function createConversationWithTarget({
     conv?.bound_agent_id != null ? String(conv.bound_agent_id) : agentId,
   );
   const newAgentProfile = conv?.agent_profile;
-  const seed = {
+  const baseSeed = {
     title: conv?.title || "新对话",
     updated_at: conv?.updated_at || nowIso(),
     encrypted: Boolean(conv?.encrypted ?? true),
     insertAtStart: true,
     ...(newBoundAgentId ? { bound_agent_id: newBoundAgentId } : {}),
     ...(newAgentProfile ? { agent_profile: newAgentProfile } : {}),
-    ...(pid ? { flowtask_project_id: pid } : {}),
-    ...(fid ? { flowtask_folder_id: fid } : {}),
   };
 
   if (pid) {
@@ -538,13 +536,19 @@ export async function createConversationWithTarget({
         ok: false,
         stage: "bind",
         id: cid,
-        seed,
+        seed: baseSeed,
         projectId: pid,
         folderId: fid,
         error: extractErrorMessage(bindError, "归属到所选位置失败"),
       };
     }
   }
+
+  const seed = {
+    ...baseSeed,
+    ...(pid ? { flowtask_project_id: pid } : {}),
+    ...(pid && fid ? { flowtask_folder_id: fid } : {}),
+  };
 
   return {
     ok: true,
