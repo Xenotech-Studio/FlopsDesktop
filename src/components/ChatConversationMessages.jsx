@@ -230,6 +230,7 @@ function ChatConversationMessagesInner({
           <div key={`${keyPrefix}-text-${blockIdx}`} className="assistant-text-block" onContextMenu={onBlockContextMenu} data-llm-index={block.llm_index != null ? block.llm_index : undefined}>
             <AssistantMarkdownWithRefs
               text={block.content}
+              streaming={keyPrefix === "stream" || keyPrefix === "stream-cont"}
               onContextMenu={onBlockContextMenu}
               showCopyButton={regenOpts?.showCopyButton ?? false}
               showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
