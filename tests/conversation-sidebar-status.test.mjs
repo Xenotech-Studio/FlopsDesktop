@@ -886,7 +886,7 @@ async function run() {
   assert.equal(darkColors.p1DotBg, 'rgb(74, 222, 128)', 'dark theme unread dot uses semantic green');
   assert.equal(darkColors.p2CountColor, 'rgb(145, 145, 145)', 'dark theme inline count stays calm muted neutral ink');
 
-  // 8. Awaiting-user parity in real Electron DOM (active tab does NOT clear, overrides streaming/unread, light vs dark white icon)
+  // 8. Awaiting-user parity in real Electron DOM (active tab does NOT clear, overrides streaming/unread, FlowTask-aligned yellow by actual bg)
   await evalJS(\`(() => {
     document.documentElement.setAttribute('data-theme', 'light');
     window.__CTRL__.setPanelAwaitingUserById({ 'free-active': true, 'p1-stream-audio': true });
@@ -899,6 +899,20 @@ async function run() {
     const streamIcon = streamTab?.querySelector('.conversation-tab-awaiting-user');
     const activeIcon = activeTab?.querySelector('.conversation-tab-awaiting-user');
     const p1AwaitingBadge = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"] [data-project-status="awaiting_user"]');
+    const p1AwaitingIcon = p1AwaitingBadge?.querySelector('.conv-sidebar-status-awaiting-user');
+    // Probe collapsed dot color on both inactive light tab and active black tab without mutating permanent DOM
+    const mkDotProbe = (isActive) => {
+      const btn = document.createElement('button');
+      btn.className = 'conversation-tab is-collapsed is-awaiting-user' + (isActive ? ' is-active' : '');
+      const dot = document.createElement('span');
+      dot.className = 'conversation-tab-collapsed-dot';
+      btn.appendChild(dot);
+      document.body.appendChild(btn);
+      const cs = getComputedStyle(dot);
+      const out = { bg: cs.backgroundColor, shadow: cs.boxShadow };
+      btn.remove();
+      return out;
+    };
     return {
       activeTabHasAwaiting: Boolean(activeTab?.classList.contains('is-awaiting-user')),
       activeIconColor: activeIcon ? getComputedStyle(activeIcon).color : null,
@@ -908,27 +922,67 @@ async function run() {
       streamIconColor: streamIcon ? getComputedStyle(streamIcon).color : null,
       streamIconBg: streamIcon ? getComputedStyle(streamIcon).backgroundColor : null,
       p1AwaitingCount: p1AwaitingBadge ? Number(p1AwaitingBadge.dataset.projectStatusCount) : 0,
+      p1AwaitingIconColor: p1AwaitingIcon ? getComputedStyle(p1AwaitingIcon).color : null,
+      p1AwaitingIconBg: p1AwaitingIcon ? getComputedStyle(p1AwaitingIcon).backgroundColor : null,
+      collapsedDotInactive: mkDotProbe(false),
+      collapsedDotActive: mkDotProbe(true),
     };
   })()\`);
   assert.equal(awaitingLight.activeTabHasAwaiting, true, 'opening active tab does NOT clear awaiting_user');
-  assert.equal(awaitingLight.activeIconColor, 'rgb(255, 255, 255)', 'active dark tab icon is pure white');
+  assert.equal(awaitingLight.activeIconColor, 'rgb(245, 158, 11)', 'light-theme active black tab uses bright yellow #f59e0b');
+  assert.equal(awaitingLight.activeIconBg, 'rgba(0, 0, 0, 0)', 'light-theme active black tab uses transparent backing');
   assert.equal(awaitingLight.streamTabHasAwaiting, true, 'awaiting_user overrides running/streaming');
   assert.equal(awaitingLight.streamTabHasStreaming, false, 'streaming class suppressed while awaiting_user');
-  assert.equal(awaitingLight.streamIconColor, 'rgb(255, 255, 255)', 'light inactive tab icon stays white');
-  assert.equal(awaitingLight.streamIconBg, 'rgb(82, 82, 91)', 'light inactive tab has #52525b neutral dark backing');
+  assert.equal(awaitingLight.streamIconColor, 'rgb(180, 83, 9)', 'light inactive tab icon uses amber #b45309');
+  assert.equal(awaitingLight.streamIconBg, 'rgba(0, 0, 0, 0)', 'light inactive tab uses transparent backing');
   assert.equal(awaitingLight.p1AwaitingCount, 1, 'collapsed project badge summarizes awaiting_user');
+  assert.equal(awaitingLight.p1AwaitingIconColor, 'rgb(180, 83, 9)', 'light sidebar awaiting icon uses #b45309');
+  assert.equal(awaitingLight.p1AwaitingIconBg, 'rgba(0, 0, 0, 0)', 'light sidebar awaiting icon uses transparent backing');
+  assert.equal(awaitingLight.collapsedDotInactive.bg, 'rgb(180, 83, 9)', 'light inactive collapsed dot uses #b45309');
+  assert.equal(awaitingLight.collapsedDotInactive.shadow, 'none', 'light inactive collapsed dot has no shadow');
+  assert.equal(awaitingLight.collapsedDotActive.bg, 'rgb(245, 158, 11)', 'light active black collapsed dot uses #f59e0b');
+  assert.equal(awaitingLight.collapsedDotActive.shadow, 'none', 'light active black collapsed dot has no shadow');
+
+  if (screenshotDir) {
+    const imgLight = await win.webContents.capturePage();
+    writeFileSync(join(screenshotDir, 'awaiting-yellow-light.png'), imgLight.toPNG());
+  }
 
   await evalJS(\`document.documentElement.setAttribute('data-theme', 'dark')\`);
   await sleep(60);
   const awaitingDark = await evalJS(\`(() => {
     const streamIcon = document.querySelector('.conversation-tab[data-tab-id="p1-stream-audio"] .conversation-tab-awaiting-user');
+    const activeIcon = document.querySelector('.conversation-tab[data-tab-id="free-active"] .conversation-tab-awaiting-user');
+    const p1AwaitingIcon = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"] [data-project-status="awaiting_user"] .conv-sidebar-status-awaiting-user');
+    const btn = document.createElement('button');
+    btn.className = 'conversation-tab is-collapsed is-awaiting-user';
+    const dot = document.createElement('span');
+    dot.className = 'conversation-tab-collapsed-dot';
+    btn.appendChild(dot);
+    document.body.appendChild(btn);
+    const dotCs = getComputedStyle(dot);
+    const collapsedDotBg = dotCs.backgroundColor;
+    const collapsedDotShadow = dotCs.boxShadow;
+    btn.remove();
     return {
       color: streamIcon ? getComputedStyle(streamIcon).color : null,
       bg: streamIcon ? getComputedStyle(streamIcon).backgroundColor : null,
+      activeColor: activeIcon ? getComputedStyle(activeIcon).color : null,
+      activeBg: activeIcon ? getComputedStyle(activeIcon).backgroundColor : null,
+      sidebarColor: p1AwaitingIcon ? getComputedStyle(p1AwaitingIcon).color : null,
+      sidebarBg: p1AwaitingIcon ? getComputedStyle(p1AwaitingIcon).backgroundColor : null,
+      collapsedDotBg,
+      collapsedDotShadow,
     };
   })()\`);
-  assert.equal(awaitingDark.color, 'rgb(255, 255, 255)', 'dark mode awaiting icon is pure white');
+  assert.equal(awaitingDark.color, 'rgb(245, 158, 11)', 'dark mode inactive tab awaiting icon uses #f59e0b');
   assert.equal(awaitingDark.bg, 'rgba(0, 0, 0, 0)', 'dark mode awaiting icon uses transparent backing');
+  assert.equal(awaitingDark.activeColor, 'rgb(245, 158, 11)', 'dark mode active tab awaiting icon uses #f59e0b');
+  assert.equal(awaitingDark.activeBg, 'rgba(0, 0, 0, 0)', 'dark mode active tab awaiting icon uses transparent backing');
+  assert.equal(awaitingDark.sidebarColor, 'rgb(245, 158, 11)', 'dark mode sidebar awaiting icon uses #f59e0b');
+  assert.equal(awaitingDark.sidebarBg, 'rgba(0, 0, 0, 0)', 'dark mode sidebar awaiting icon uses transparent backing');
+  assert.equal(awaitingDark.collapsedDotBg, 'rgb(245, 158, 11)', 'dark mode collapsed dot uses #f59e0b');
+  assert.equal(awaitingDark.collapsedDotShadow, 'none', 'dark mode collapsed dot has no shadow');
 
   if (screenshotDir) {
     // Expand p2 in dark mode so screenshot shows both collapsed p1 badges AND expanded rows

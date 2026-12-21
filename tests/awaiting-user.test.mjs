@@ -316,6 +316,14 @@ app.whenReady().then(async () => {
       const tabAwaitingBubblePath = tabAwaitingEl?.querySelector('path')?.getAttribute('d') || '';
       const tabAwaitingDotCount = tabAwaitingEl ? tabAwaitingEl.querySelectorAll('circle[cy="12"]').length : 0;
       const tabSpinnerWhileAwaiting = Boolean(document.querySelector('[role="tab"] .project-chat-dock__tab-spinner'));
+      const tabAwaitingLightColor = tabAwaitingEl ? getComputedStyle(tabAwaitingEl).color : null;
+      const tabAwaitingLightBg = tabAwaitingEl ? getComputedStyle(tabAwaitingEl).backgroundColor : null;
+      document.documentElement.setAttribute('data-theme', 'dark');
+      await wait(40);
+      const tabAwaitingDarkColor = tabAwaitingEl ? getComputedStyle(tabAwaitingEl).color : null;
+      const tabAwaitingDarkBg = tabAwaitingEl ? getComputedStyle(tabAwaitingEl).backgroundColor : null;
+      document.documentElement.removeAttribute('data-theme');
+      await wait(40);
 
       // Clear awaiting -> HoverCard hides 等待你回应, dock tab switches from awaiting icon to streaming spinner
       window.__setDockState({ awaitingMap: {}, hoverAwaiting: false });
@@ -332,6 +340,10 @@ app.whenReady().then(async () => {
         tabAwaitingBubblePath,
         tabAwaitingDotCount,
         tabSpinnerWhileAwaiting,
+        tabAwaitingLightColor,
+        tabAwaitingLightBg,
+        tabAwaitingDarkColor,
+        tabAwaitingDarkBg,
         hoverAfterClear,
         tabAwaitingAfterClear,
         tabSpinnerAfterClear,
@@ -365,6 +377,10 @@ app.whenReady().then(async () => {
     assert.equal(res.tabAwaitingBubblePath, 'M7.9 20A9 9 0 1 0 4 16.1L2 22Z', 'ProjectChatDock tab must render speech bubble path');
     assert.equal(res.tabAwaitingDotCount, 3, 'ProjectChatDock tab must render 3 dots inside speech bubble');
     assert.equal(res.tabSpinnerWhileAwaiting, false, 'ProjectChatDock tab must hide streaming spinner while awaiting');
+    assert.equal(res.tabAwaitingLightColor, 'rgb(180, 83, 9)', 'ProjectChatDock light tab awaiting icon uses #b45309');
+    assert.equal(res.tabAwaitingLightBg, 'rgba(0, 0, 0, 0)', 'ProjectChatDock light tab awaiting icon uses transparent backing');
+    assert.equal(res.tabAwaitingDarkColor, 'rgb(245, 158, 11)', 'ProjectChatDock dark tab awaiting icon uses #f59e0b');
+    assert.equal(res.tabAwaitingDarkBg, 'rgba(0, 0, 0, 0)', 'ProjectChatDock dark tab awaiting icon uses transparent backing');
     assert.equal(res.hoverAfterClear, false, 'ConversationTabHoverCard must hide 等待你回应 after clear');
     assert.equal(res.tabAwaitingAfterClear, false, 'ProjectChatDock tab must hide awaiting icon after clear');
     assert.equal(res.tabSpinnerAfterClear, true, 'ProjectChatDock tab must fall back to streaming spinner after clear');

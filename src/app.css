@@ -3913,11 +3913,11 @@ button.context-ring-extreme-btn--disabled {
   flex-shrink: 0;
 }
 .conversation-tab.is-collapsed.is-awaiting-user .conversation-tab-collapsed-dot {
-  background: #ffffff;
-  box-shadow: 0 0 0 1.5px #52525b;
+  background: #b45309;
+  box-shadow: none;
 }
 .conversation-tab.is-collapsed.is-active.is-awaiting-user .conversation-tab-collapsed-dot {
-  background: #ffffff;
+  background: #f59e0b;
   box-shadow: none;
 }
 .conversation-tab.is-collapsed.is-tasks-running .conversation-tab-collapsed-dot {
@@ -4017,7 +4017,7 @@ button.context-ring-extreme-btn--disabled {
   border-color: rgba(232, 232, 232, 0.22);
   border-top-color: rgba(248, 248, 248, 0.85);
 }
-/* 等待用户回应：白色说话气泡内三个点（浅色非激活 tab 用深中性圆形衬底保证白色可见；深色激活 tab 透明衬底纯白图标） */
+/* 等待用户回应：黄色说话气泡内三个点（透明底，按实际底色区分：浅底 #b45309，浅色激活黑 tab #f59e0b） */
 .conversation-tab-awaiting-user {
   display: inline-flex;
   align-items: center;
@@ -4025,15 +4025,15 @@ button.context-ring-extreme-btn--disabled {
   width: 14px;
   height: 14px;
   border-radius: 9999px;
-  background: #52525b;
-  color: #ffffff;
+  background: transparent;
+  color: #b45309;
 }
 .conversation-tab-awaiting-user svg {
   display: block;
 }
 .conversation-tab.is-active .conversation-tab-awaiting-user {
   background: transparent;
-  color: #ffffff;
+  color: #f59e0b;
 }
 /* 未读：绿色对勾（原绿点改为 ✓，与 Web 侧栏 inbox-unread-check 同语义） */
 .conversation-tab-unread-check {
