@@ -118,9 +118,12 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
   return null;
 }
 
-/** 从单条 tool 消息解析 result（content 常为 JSON 字符串） */
+/** 从单条 tool 消息解析 result（content 常为 JSON 字符串；兼容已反序列化对象） */
 export function parseToolMessageResult(msg) {
   if (!msg || msg.role !== "tool") return null;
+  if (msg.content && typeof msg.content === "object" && !Array.isArray(msg.content)) {
+    return msg.content;
+  }
   const raw = typeof msg.content === "string" ? msg.content : "";
   if (!raw.trim()) return null;
   try {
@@ -142,6 +145,13 @@ export function coalesceAssistantTurn(messages) {
   const hasLlmMetadata = messages.some(msg => msg.role === "assistant" && msg.metadata?.llm && typeof msg.metadata.llm === "object");
   let reasoningRaw = ""; // 聚合本气泡内所有 reasoning_content，供消息详情弹窗
   let reasoningSeconds = null; // 聚合本气泡内所有 reasoning_seconds，供消息详情弹窗
+  const toolByCallId = new Map();
+  for (let k = 0; k < messages.length; k++) {
+    const m = messages[k];
+    if (m && m.role === "tool" && m.tool_call_id != null && String(m.tool_call_id)) {
+      toolByCallId.set(String(m.tool_call_id), m);
+    }
+  }
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];
@@ -196,7 +206,12 @@ export function coalesceAssistantTurn(messages) {
             typeof fn.arguments === "string"
               ? fn.arguments
               : JSON.stringify(fn.arguments != null ? fn.arguments : {});
-          const toolMsg = messages[i + 1 + j];
+          const tcId = tc && tc.id != null ? String(tc.id) : "";
+          const posMsg = messages[i + 1 + j];
+          const toolMsg =
+            posMsg && posMsg.role === "tool" && (!tcId || !posMsg.tool_call_id || String(posMsg.tool_call_id) === tcId)
+              ? posMsg
+              : (tcId ? toolByCallId.get(tcId) || null : posMsg);
           const result = toolMsg && toolMsg.role === "tool" ? parseToolMessageResult(toolMsg) : null;
           blocks.push({
             type: "tool",
