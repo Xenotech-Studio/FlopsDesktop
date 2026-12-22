@@ -929,18 +929,18 @@ async function run() {
     };
   })()\`);
   assert.equal(awaitingLight.activeTabHasAwaiting, true, 'opening active tab does NOT clear awaiting_user');
-  assert.equal(awaitingLight.activeIconColor, 'rgb(245, 158, 11)', 'light-theme active black tab uses bright yellow #f59e0b');
+  assert.equal(awaitingLight.activeIconColor, 'rgb(253, 196, 51)', 'light-theme active black tab uses bright macOS yellow #fdc433');
   assert.equal(awaitingLight.activeIconBg, 'rgba(0, 0, 0, 0)', 'light-theme active black tab uses transparent backing');
   assert.equal(awaitingLight.streamTabHasAwaiting, true, 'awaiting_user overrides running/streaming');
   assert.equal(awaitingLight.streamTabHasStreaming, false, 'streaming class suppressed while awaiting_user');
-  assert.equal(awaitingLight.streamIconColor, 'rgb(180, 83, 9)', 'light inactive tab icon uses amber #b45309');
+  assert.equal(awaitingLight.streamIconColor, 'rgb(176, 133, 0)', 'light inactive tab icon uses gold yellow #b08500');
   assert.equal(awaitingLight.streamIconBg, 'rgba(0, 0, 0, 0)', 'light inactive tab uses transparent backing');
   assert.equal(awaitingLight.p1AwaitingCount, 1, 'collapsed project badge summarizes awaiting_user');
-  assert.equal(awaitingLight.p1AwaitingIconColor, 'rgb(180, 83, 9)', 'light sidebar awaiting icon uses #b45309');
+  assert.equal(awaitingLight.p1AwaitingIconColor, 'rgb(176, 133, 0)', 'light sidebar awaiting icon uses #b08500');
   assert.equal(awaitingLight.p1AwaitingIconBg, 'rgba(0, 0, 0, 0)', 'light sidebar awaiting icon uses transparent backing');
-  assert.equal(awaitingLight.collapsedDotInactive.bg, 'rgb(180, 83, 9)', 'light inactive collapsed dot uses #b45309');
+  assert.equal(awaitingLight.collapsedDotInactive.bg, 'rgb(176, 133, 0)', 'light inactive collapsed dot uses #b08500');
   assert.equal(awaitingLight.collapsedDotInactive.shadow, 'none', 'light inactive collapsed dot has no shadow');
-  assert.equal(awaitingLight.collapsedDotActive.bg, 'rgb(245, 158, 11)', 'light active black collapsed dot uses #f59e0b');
+  assert.equal(awaitingLight.collapsedDotActive.bg, 'rgb(253, 196, 51)', 'light active black collapsed dot uses #fdc433');
   assert.equal(awaitingLight.collapsedDotActive.shadow, 'none', 'light active black collapsed dot has no shadow');
 
   if (screenshotDir) {
@@ -975,13 +975,13 @@ async function run() {
       collapsedDotShadow,
     };
   })()\`);
-  assert.equal(awaitingDark.color, 'rgb(245, 158, 11)', 'dark mode inactive tab awaiting icon uses #f59e0b');
+  assert.equal(awaitingDark.color, 'rgb(253, 196, 51)', 'dark mode inactive tab awaiting icon uses #fdc433');
   assert.equal(awaitingDark.bg, 'rgba(0, 0, 0, 0)', 'dark mode awaiting icon uses transparent backing');
-  assert.equal(awaitingDark.activeColor, 'rgb(245, 158, 11)', 'dark mode active tab awaiting icon uses #f59e0b');
+  assert.equal(awaitingDark.activeColor, 'rgb(253, 196, 51)', 'dark mode active tab awaiting icon uses #fdc433');
   assert.equal(awaitingDark.activeBg, 'rgba(0, 0, 0, 0)', 'dark mode active tab awaiting icon uses transparent backing');
-  assert.equal(awaitingDark.sidebarColor, 'rgb(245, 158, 11)', 'dark mode sidebar awaiting icon uses #f59e0b');
+  assert.equal(awaitingDark.sidebarColor, 'rgb(253, 196, 51)', 'dark mode sidebar awaiting icon uses #fdc433');
   assert.equal(awaitingDark.sidebarBg, 'rgba(0, 0, 0, 0)', 'dark mode sidebar awaiting icon uses transparent backing');
-  assert.equal(awaitingDark.collapsedDotBg, 'rgb(245, 158, 11)', 'dark mode collapsed dot uses #f59e0b');
+  assert.equal(awaitingDark.collapsedDotBg, 'rgb(253, 196, 51)', 'dark mode collapsed dot uses #fdc433');
   assert.equal(awaitingDark.collapsedDotShadow, 'none', 'dark mode collapsed dot has no shadow');
 
   if (screenshotDir) {

@@ -377,9 +377,9 @@ app.whenReady().then(async () => {
     assert.equal(res.tabAwaitingBubblePath, 'M7.9 20A9 9 0 1 0 4 16.1L2 22Z', 'ProjectChatDock tab must render speech bubble path');
     assert.equal(res.tabAwaitingDotCount, 3, 'ProjectChatDock tab must render 3 dots inside speech bubble');
     assert.equal(res.tabSpinnerWhileAwaiting, false, 'ProjectChatDock tab must hide streaming spinner while awaiting');
-    assert.equal(res.tabAwaitingLightColor, 'rgb(180, 83, 9)', 'ProjectChatDock light tab awaiting icon uses #b45309');
+    assert.equal(res.tabAwaitingLightColor, 'rgb(176, 133, 0)', 'ProjectChatDock light tab awaiting icon uses #b08500');
     assert.equal(res.tabAwaitingLightBg, 'rgba(0, 0, 0, 0)', 'ProjectChatDock light tab awaiting icon uses transparent backing');
-    assert.equal(res.tabAwaitingDarkColor, 'rgb(245, 158, 11)', 'ProjectChatDock dark tab awaiting icon uses #f59e0b');
+    assert.equal(res.tabAwaitingDarkColor, 'rgb(253, 196, 51)', 'ProjectChatDock dark tab awaiting icon uses #fdc433');
     assert.equal(res.tabAwaitingDarkBg, 'rgba(0, 0, 0, 0)', 'ProjectChatDock dark tab awaiting icon uses transparent backing');
     assert.equal(res.hoverAfterClear, false, 'ConversationTabHoverCard must hide 等待你回应 after clear');
     assert.equal(res.tabAwaitingAfterClear, false, 'ProjectChatDock tab must hide awaiting icon after clear');

@@ -345,14 +345,14 @@ html[data-theme="dark"] .conv-header-menu-trigger.is-open {
   color: var(--dt-text);
 }
 
-/* 等待用户回应：暗色模式下所有 tab 均透明底亮黄说话气泡内三个点，折叠态点同色 */
+/* 等待用户回应：暗色模式下所有 tab 均透明底明黄说话气泡内三个点（接近 macOS 最小化黄），折叠态点同色 */
 html[data-theme="dark"] .conversation-tab-awaiting-user {
   background: transparent;
-  color: #f59e0b;
+  color: #fdc433;
 }
 
 html[data-theme="dark"] .conversation-tab.is-collapsed.is-awaiting-user .conversation-tab-collapsed-dot {
-  background: #f59e0b;
+  background: #fdc433;
   box-shadow: none;
 }
 
