@@ -10455,13 +10455,13 @@ function ChatConversationPanel({
       let pem =
         transportPubkeyCacheRef.current.base === srv ? transportPubkeyCacheRef.current.pem : "";
       if (!pem) {
-        const res = await fetch(`${srv}/api/crypto/transport_pubkey`, {
+        const res = await fetch(`${srv}/api/transport/pubkey`, {
           headers: getAuthHeaders(),
           cache: "no-store",
         });
         if (!res.ok) return null;
         const data = await res.json();
-        pem = String(data?.public_key_pem || data?.pem || "").trim();
+        pem = String(data?.pubkey_pem || "").trim();
         if (!pem) return null;
         transportPubkeyCacheRef.current = { base: srv, pem };
       }
@@ -10480,6 +10480,7 @@ function ChatConversationPanel({
       getAuthHeaders,
       getConversationId: () => String(panelId || "").trim(),
       getKConvWire: getCurrentConversationKConvWire,
+      treeScope: "session",
       baseUrl: cowriterFlowdocTxBase,
     });
   }, [cowriterVisible, getAuthHeaders, panelId, getCurrentConversationKConvWire, cowriterFlowdocTxBase]);
@@ -11261,6 +11262,7 @@ function ChatConversationPanel({
               serverBaseUrl={session?.server_base_url || ""}
               flowdocTxBase={cowriterFlowdocTxBase}
               getConversationId={getConversationIdForFlowdocPick}
+              getKConvWire={getCurrentConversationKConvWire}
               onPickFlowDocRef={handlePickFlowDocRef}
               onOpenCoplanner={handleOpenCoplannerFromComposer}
               onOpenCocoder={handleOpenCocoderFromComposer}
@@ -12155,6 +12157,7 @@ function ChatConversationPanel({
                   conversationId={panelId}
                   flowdocTxBase={cowriterFlowdocTxBase}
                   getConversationId={getConversationIdForFlowdocPick}
+                  getKConvWire={getCurrentConversationKConvWire}
                   onPickFlowDocRef={handlePickFlowDocRef}
                   // disableLeftPane（项目页对话卡）下这些入口点了也铺不开分栏，传 null 让菜单项直接不出现
                   onOpenCoplanner={disableLeftPane ? null : handleOpenCoplannerFromComposer}

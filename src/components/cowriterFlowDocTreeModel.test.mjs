@@ -65,8 +65,31 @@ test("FlopsDesktop dual-perspective draft partitioning and cache sanitization", 
   assert.equal(chatPart.showSection, true);
   assert.equal(chatPart.groups[0].sessionId, "conv_a");
   assert.equal(chatPart.groups[0].isCurrent, true);
+  assert.equal(chatPart.groups[0].readOnly, false);
   assert.equal(chatPart.groups[1].sessionId, "conv_b");
   assert.equal(chatPart.groups[1].readOnly, true);
+  assert.equal(chatPart.readOnlyNodeIds.has("draft_b"), true);
+  assert.equal(chatPart.readOnlyNodeIds.has("draft_a"), false);
+  assert.equal(docsPart.readOnlyNodeIds.size, 0);
+
+  // Empty ordinary user /tmp (without systemRole or session-drafts-* children) must NOT be hidden or protected!
+  const plainTmpFlat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "plain_tmp", type: "folder", parentId: "root", name: "tmp" },
+  ];
+  const plainTmpPart = partitionFlowDocDrafts(plainTmpFlat, "root", { mode: "all" });
+  assert.equal(plainTmpPart.hiddenInMainTreeIds.has("plain_tmp"), false);
+  assert.equal(plainTmpPart.protectedContainerIds.has("plain_tmp"), false);
+
+  // Chat mode with missing/empty conversationId -> fail-closed, hide ALL drafts (never fall back to all!)
+  const noCtxPart = partitionFlowDocDrafts(idx, "root", { mode: "session", currentConversationId: "" });
+  assert.equal(noCtxPart.showSection, false);
+  assert.equal(noCtxPart.totalItems, 0);
+  assert.equal(noCtxPart.groups.length, 0);
+  assert.deepEqual(
+    getVisibleChildren(idx, "root", null, noCtxPart.hiddenInMainTreeIds).map((n) => n.id),
+    ["formal_1"],
+  );
 
   // Empty chat hides section; empty Docs mode keeps section (collapsed by default in UI)
   const emptyFlat = [

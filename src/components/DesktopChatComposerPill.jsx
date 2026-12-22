@@ -64,6 +64,7 @@ function DesktopChatComposerPill({
   serverBaseUrl = "",
   flowdocTxBase,
   getConversationId,
+  getKConvWire = null,
   onPickFlowDocRef,
   onOpenCoplanner,
   onOpenCocoder,
@@ -646,6 +647,7 @@ function DesktopChatComposerPill({
           getAuthHeaders={getAuthHeaders}
           flowdocTxBase={flowdocTxBase}
           getConversationId={getConversationId}
+          getKConvWire={getKConvWire}
           onPickFlowDocRef={onPickFlowDocRef}
           onOpenCoplanner={onOpenCoplanner}
           onOpenCocoder={onOpenCocoder}
