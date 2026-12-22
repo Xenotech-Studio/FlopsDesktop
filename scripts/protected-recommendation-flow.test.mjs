@@ -664,6 +664,8 @@ function mountRealChatConversationPanel({
     useThinkingStrength: () => STUB_THINKING,
     useWorkspaceTabPreview: () => ({ preview: null, cancel: noop, stepByKeyboard: () => ({ handled: false }) }),
     activeComposerFocusRegistry: { register: () => noop },
+    speedModesForModel: () => undefined,
+    useSpeedPreference: () => [null, noop, noop, null],
     useChatImageAttachments: () => STUB_ATTACHMENTS,
     useComposerReferences: () => STUB_REFS,
     useConversationReferencePaste: noop,

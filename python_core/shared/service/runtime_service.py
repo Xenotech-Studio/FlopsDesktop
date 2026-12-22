@@ -3035,6 +3035,8 @@ class RuntimeService:
         mid = str(payload.get("client_msg_id") or uuid.uuid4().hex)
         scope = f"{session.server_base_url}:{session.user_id}:{cid}"
         outbox = InputOutbox()
+        raw_speed = payload.get("speed_preference")
+        speed_preference = raw_speed if raw_speed in ("fast", "ultrafast") else None
         direct_subagent = payload.get("direct_subagent")
         if not isinstance(direct_subagent, dict):
             direct_subagent = None
@@ -3042,12 +3044,21 @@ class RuntimeService:
             meta_outbox: Dict[str, Any] = {"flops_refs": payload.get("flops_refs") or []}
             if direct_subagent is not None:
                 meta_outbox["direct_subagent"] = direct_subagent
-            outbox.put(scope, mid, {"content": payload.get("message"), "metadata": meta_outbox, "direct_input": bool(payload.get("direct_input"))}, key)
+            outbox_payload = {
+                "content": payload.get("message"),
+                "metadata": meta_outbox,
+                "direct_input": bool(payload.get("direct_input")),
+            }
+            if speed_preference:
+                outbox_payload["speed_preference"] = speed_preference
+            outbox.put(scope, mid, outbox_payload, key)
             protocol = self.client_remote.get_send_queue(base_url=session.server_base_url,
                 access_token=session.access_token, device_id=session.device_id, conversation_id=cid)
             if protocol.get("protocol") != 2:
                 raise RuntimeErrorResponse(409, "服务端尚未支持可靠投递；消息已保留，请升级后重试")
         original = next((entry for entry in outbox.list(scope,key) if entry['id'] == mid), {})
+        orig_speed = original.get("speed_preference")
+        effective_speed = orig_speed if orig_speed in ("fast", "ultrafast") else speed_preference
         message = original.get("content", payload.get("message"))
         flops_refs = original.get("metadata", {}).get("flops_refs", payload.get("flops_refs"))
         stored_direct = original.get("metadata", {}).get("direct_subagent", direct_subagent)
@@ -3060,6 +3071,7 @@ class RuntimeService:
             message=message,
             client_msg_id=mid,
             thinking_strength=original.get("thinking_strength"),
+            **({"speed_preference": effective_speed} if effective_speed and not payload.get("drain_only") else {}),
             direct_input=bool(original.get("direct_input")),
             k_agent_bytes=self._resolve_kagent_for_conv(session, cid),
             **({"drain_only": True} if payload.get("drain_only") else {}),
@@ -9878,6 +9890,8 @@ class RuntimeService:
         regenerate_after_message_id = str(payload.get("regenerate_after_message_id") or "").strip()
         regenerate_after_task_id = str(payload.get("regenerate_after_task_id") or "").strip()
         thinking_strength = payload.get("thinking_strength")
+        raw_speed_preference = payload.get("speed_preference")
+        speed_preference = raw_speed_preference if raw_speed_preference in ("fast", "ultrafast") else None
         flops_refs = None
         if isinstance(payload, dict):
             _raw_refs = payload.get("flops_refs")
@@ -9957,7 +9971,9 @@ class RuntimeService:
                     _outbox_meta["direct_subagent"] = direct_subagent
                 durable_outbox.put(durable_scope, durable_id,
                     {"content": message, "metadata": _outbox_meta,
-                     "thinking_strength": thinking_strength, "direct_input": True},
+                     "thinking_strength": thinking_strength,
+                     **({"speed_preference": speed_preference} if speed_preference else {}),
+                     "direct_input": True},
                     RuntimeService._input_storage_key(self, session, conversation_id))
             protocol = self.client_remote.get_send_queue(base_url=session.server_base_url,
                 access_token=session.access_token, device_id=session.device_id, conversation_id=conversation_id)
@@ -9989,6 +10005,7 @@ class RuntimeService:
             flops_refs=flops_refs,
             **({"flops_ref_keys": ref_keys} if ref_keys else {}),
             thinking_strength=thinking_strength,
+            **({"speed_preference": speed_preference} if speed_preference else {}),
             k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
             k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
             **({"direct_subagent": direct_subagent} if direct_subagent is not None else {}),

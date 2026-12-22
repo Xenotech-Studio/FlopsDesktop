@@ -525,6 +525,7 @@ class ClientRemote:
         drain_only: bool = False,
         client_msg_id: str = "",
         thinking_strength: Any = None,
+        speed_preference: Any = None,
         direct_input: bool = False,
         k_agent_bytes: Optional[bytes] = None,
         flops_refs: Optional[Any] = None,
@@ -537,6 +538,8 @@ class ClientRemote:
         body: Dict[str, Any] = {"message": message, "device_id": device_id}
         if thinking_strength:
             body["thinking_strength"] = thinking_strength
+        if speed_preference in ("fast", "ultrafast"):
+            body["speed_preference"] = speed_preference
         if direct_input:
             body["_direct_input"] = True
         if client_msg_id:
@@ -903,6 +906,7 @@ class ClientRemote:
         flops_refs: Optional[Any] = None,
         flops_ref_keys: Optional[Dict[str, bytes]] = None,
         thinking_strength: Any = None,
+        speed_preference: Any = None,
         k_conv_bytes: Optional[bytes] = None,
         k_agent_bytes: Optional[bytes] = None,
         direct_subagent: Optional[Dict[str, Any]] = None,
@@ -966,6 +970,10 @@ class ClientRemote:
         # subscribe_only 续流不带。JS 未传时为 None，body 不附——不改变默认行为。
         if not subscribe_only and thinking_strength not in (None, ""):
             body["thinking_strength"] = thinking_strength
+        # speed_preference 仅透传合法加速档（fast / ultrafast），标准档或 subscribe_only 一律省略；
+        # 绝不在客户端构造 service_tier 或上游 header。
+        if not subscribe_only and speed_preference in ("fast", "ultrafast"):
+            body["speed_preference"] = speed_preference
         # 加密对话 / agent：拿 transport.pub 包 K_conv / K_agent 进 body
         if k_conv_bytes is not None or k_agent_bytes is not None:
             from .srp_client import (

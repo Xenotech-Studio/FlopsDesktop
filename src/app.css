@@ -7232,6 +7232,102 @@ html[data-theme="dark"] .coding-agent-section {
   color: #525252;
 }
 
+.thinking-strength-menu {
+  padding: 4px 0;
+  max-height: min(360px, 60vh);
+  overflow-y: auto;
+}
+
+.thinking-strength-menu .model-option {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.thinking-strength-menu .model-option-sub {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #737373;
+  white-space: nowrap;
+}
+
+.thinking-strength-menu .model-option.is-selected .model-option-sub {
+  color: #525252;
+}
+
+.thinking-strength-menu__section-title {
+  padding: 5px 10px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #737373;
+  letter-spacing: 0.02em;
+  user-select: none;
+}
+
+.thinking-strength-menu__divider {
+  height: 1px;
+  background: #e5e5e5;
+  margin: 4px 0;
+}
+
+.thinking-strength-menu__fallback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 3px 8px 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+}
+
+.thinking-strength-menu__fallback-ack {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 2px;
+  flex-shrink: 0;
+  text-decoration: underline;
+}
+
+.speed-fallback-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.4;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+  white-space: nowrap;
+}
+
+.speed-fallback-hint__dismiss {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 1px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.speed-fallback-hint__dismiss:hover {
+  opacity: 1;
+}
+
 /* 单行：[+][输入][麦克风][发送]；多行：输入占满首行，次行 [+] 与 [麦克风][发送] 分居两侧（视觉与 FlopsWeb 一致） */
 .composer-pill {
   flex: 1;

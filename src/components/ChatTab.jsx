@@ -124,6 +124,7 @@ export default function ChatTab({
   showTokenUsageInChat,
   usageCurrencyDisplay,
   modelThinkingStrengths,
+  modelSpeedModes,
   modelCapabilities,
   modelContextConfig,
   hideShortThinking,
@@ -1407,6 +1408,7 @@ export default function ChatTab({
       showTokenUsageInChat,
       usageCurrencyDisplay,
       modelThinkingStrengths,
+      modelSpeedModes,
       modelCapabilities,
       modelContextConfig,
       hideShortThinking,
@@ -1438,6 +1440,7 @@ export default function ChatTab({
       showTokenUsageInChat,
       usageCurrencyDisplay,
       modelThinkingStrengths,
+      modelSpeedModes,
       modelCapabilities,
       modelContextConfig,
       hideShortThinking,
@@ -2282,6 +2285,7 @@ export default function ChatTab({
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}
               modelThinkingStrengths={modelThinkingStrengths}
+              modelSpeedModes={modelSpeedModes}
               modelCapabilities={modelCapabilities}
               modelContextConfig={modelContextConfig}
               hideShortThinking={hideShortThinking}
@@ -2368,6 +2372,7 @@ export default function ChatTab({
                 showTokenUsageInChat={showTokenUsageInChat}
                 usageCurrencyDisplay={usageCurrencyDisplay}
                 modelThinkingStrengths={modelThinkingStrengths}
+                modelSpeedModes={modelSpeedModes}
                 modelCapabilities={modelCapabilities}
                 modelContextConfig={modelContextConfig}
                 hideShortThinking={hideShortThinking}

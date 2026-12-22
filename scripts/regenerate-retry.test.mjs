@@ -35,7 +35,7 @@ function environment(task, failReload = false) {
   const noop = () => {};
   const scope = {
     structuredClone, AbortController, TextDecoder, console: { error: (...v) => errors.push(v), warn: noop },
-    createRegenerateRequest, regenerateRequestBody, findRegenerateTarget, thinkingStrength: undefined, conversationId: 'test-conv', panelId: 'test-conv',
+    createRegenerateRequest, regenerateRequestBody, findRegenerateTarget, thinkingStrength: undefined, speedPreference: undefined, conversationId: 'test-conv', panelId: 'test-conv',
     conversationIdRef: { current: 'test-conv' }, conversation: {},
     coreApi: { runtimeBaseUrl: '/test-api' }, API_BASE: '/test-api',
     loading: false, streaming: false, messageWindowMeta: { userCountBefore: 280 },

@@ -29,6 +29,7 @@ import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 import { refreshModelCatalogue } from "./utils/refreshModelCatalogue.mjs";
+import { extractModelSpeedModes } from "./hooks/useSpeedPreference.js";
 import ChatTab from "./components/ChatTab.jsx";
 import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
@@ -513,6 +514,8 @@ function App() {
   setFlowtaskTimeZone(timeZone);
   /** /models/config.model_thinking_strengths：每个 model_id → 支持的思考强度档列表 */
   const [modelThinkingStrengths, setModelThinkingStrengths] = useState({});
+  /** /models/config.model_speed_modes：按当前 session 绑定，{ [fullModelId]: ('fast'|'ultrafast')[] } | null */
+  const [modelSpeedModesState, setModelSpeedModesState] = useState(null);
   const [modelContextConfig, setModelContextConfig] = useState(null);
   /** /models/config.model_capabilities：每个 market_id → 实测能力画像（含 image_understanding / text_reading），
    *  聊天区据此判定当前模型是否能看图（决定图片附件渲染缩略图还是「图片已隐藏」占位卡片）。 */
@@ -997,15 +1000,19 @@ function App() {
   useEffect(() => {
     if (!session || !coreApi || typeof coreApi.getModelConfig !== "function") {
       setAvailableModels({});
+      setModelSpeedModesState(null);
       setSelectedModel("");
       setModelMenuOpen(false);
       return;
     }
 
+    let active = true;
     coreApi
       .getModelConfig()
       .then((res) => {
+        if (!active) return;
         setModelContextConfig({ session, config: res });
+        setModelSpeedModesState({ session, map: extractModelSpeedModes(res) });
         const rawMap = res?.available_models;
         const normalizedMap =
           rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)
@@ -1035,7 +1042,12 @@ function App() {
         );
         setAllowlistProviderKeys(providerKeysFromConfigResponse(res));
       })
-      .catch((e) => setError(e.message || String(e)));
+      .catch((e) => {
+        if (active) setError(e.message || String(e));
+      });
+    return () => {
+      active = false;
+    };
   }, [session, coreApi, fallbackModelName]);
 
   /** 从主进程 settings.json 加载「是否在模型下拉框显示价格」 */
@@ -3114,6 +3126,17 @@ function App() {
     if (res?.model_thinking_strengths && typeof res.model_thinking_strengths === "object") {
       setModelThinkingStrengths(res.model_thinking_strengths);
     }
+    if (typeof setModelSpeedModesState === "function") {
+      if (res && Object.prototype.hasOwnProperty.call(res, "model_speed_modes")) {
+        const rawSpeed = res.model_speed_modes;
+        setModelSpeedModesState({
+          session,
+          map: rawSpeed && typeof rawSpeed === "object" && !Array.isArray(rawSpeed) ? rawSpeed : null,
+        });
+      } else if (res && Object.prototype.hasOwnProperty.call(res, "all_models")) {
+        setModelSpeedModesState({ session, map: null });
+      }
+    }
     if (res?.model_capabilities && typeof res.model_capabilities === "object") {
       setModelCapabilities(res.model_capabilities);
     }
@@ -3643,6 +3666,7 @@ function App() {
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}
               modelThinkingStrengths={modelThinkingStrengths}
+              modelSpeedModes={modelSpeedModesState?.session === session ? modelSpeedModesState.map : null}
               modelCapabilities={modelCapabilities}
               modelContextConfig={modelContextConfig?.session === session ? modelContextConfig.config : null}
               hideShortThinking={hideShortThinking}

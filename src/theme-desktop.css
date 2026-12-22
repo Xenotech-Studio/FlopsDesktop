@@ -539,6 +539,23 @@ html[data-theme="dark"] .model-option.is-selected .model-option-price {
   color: var(--dt-text-dim);
 }
 
+html[data-theme="dark"] .thinking-strength-menu .model-option-sub,
+html[data-theme="dark"] .thinking-strength-menu .model-option.is-selected .model-option-sub,
+html[data-theme="dark"] .thinking-strength-menu__section-title {
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .thinking-strength-menu__divider {
+  background: var(--dt-border);
+}
+
+html[data-theme="dark"] .thinking-strength-menu__fallback,
+html[data-theme="dark"] .speed-fallback-hint {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.32);
+}
+
 html[data-theme="dark"] .model-chevron {
   color: var(--dt-text-dim);
 }

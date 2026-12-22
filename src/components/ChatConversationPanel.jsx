@@ -115,6 +115,7 @@ import { chatStreamRunId, classifyActiveRun, isRunAlreadyActiveError } from "../
 import ModelPicker from "./ModelPicker.jsx";
 import ThinkingStrengthPicker from "./ThinkingStrengthPicker.jsx";
 import { useThinkingStrength } from "../hooks/useThinkingStrength.js";
+import { speedModesForModel, useSpeedPreference } from "../hooks/useSpeedPreference.js";
 import {
   rawMessagesToLocal,
   truncateMessagesAfterLastUser,
@@ -766,6 +767,8 @@ function ChatConversationPanel({
   modelContextConfig,
   /** 每个 model_id 对应的可下发思考强度档（来自 /api/models/config 的 model_thinking_strengths） */
   modelThinkingStrengths = {},
+  /** 当前账号下每个完整模型 ID 对应的可用速度档（来自 /api/models/config 的 model_speed_modes；未读完/缺失时为 null） */
+  modelSpeedModes = null,
   /** 每个 market_id 对应的实测能力画像（来自 /api/models/config 的 model_capabilities）；
    *  用于判定当前模型是否能看图，决定图片附件渲染缩略图还是「图片已隐藏」占位卡片 */
   modelCapabilities = {},
@@ -1349,6 +1352,28 @@ function ChatConversationPanel({
     // Keep missing entries distinct from a known empty list (no supported strengths).
     options: modelThinkingStrengths?.[marketIdOf(selectedModel)],
   });
+
+  /** 当前账号+完整模型支持的速度偏好档（undefined = 目录未读完或字段缺失，[] = 不支持，['fast'|'ultrafast'] = 可用档） */
+  const currentModelSpeedOptions = useMemo(
+    () => speedModesForModel(modelSpeedModes, selectedModel),
+    [modelSpeedModes, selectedModel],
+  );
+  const [speedPreference, setSpeedPreference, adoptSpeedPreference, speedFallbackFrom] = useSpeedPreference({
+    session,
+    conversationId: panelId,
+    model: selectedModel,
+    options: currentModelSpeedOptions,
+  });
+  const resolveOutboundSpeedPreference = useCallback(
+    (candidate) => (
+      Array.isArray(currentModelSpeedOptions) &&
+      (candidate === "fast" || candidate === "ultrafast") &&
+      currentModelSpeedOptions.includes(candidate)
+        ? candidate
+        : null
+    ),
+    [currentModelSpeedOptions],
+  );
 
   const currentStreamAbortRef = useRef(null);
   /** 当前在跑的流式 session（createAssistantChatStreamSession 的返回值）：与 currentStreamAbortRef 同生命周期。
@@ -8764,9 +8789,14 @@ function ChatConversationPanel({
         : buildChatOutboundMessage(textPart, readyItems);
     const sendThinkingStrength = override && Object.prototype.hasOwnProperty.call(override, 'thinkingStrength')
       ? override.thinkingStrength : thinkingStrength;
+    const sendSpeedPreference = resolveOutboundSpeedPreference(
+      override && Object.prototype.hasOwnProperty.call(override, 'speedPreference')
+        ? override.speedPreference
+        : speedPreference,
+    );
     const clientMessageId = override?.clientMsgId || crypto.randomUUID();
     startInputPresentation({ id: clientMessageId, content: userMessage, refs: refsSnapshot,
-      conversationId: panelId, direct: true, thinkingStrength: sendThinkingStrength, historyLength: override?.historyLength ?? messages.length,
+      conversationId: panelId, direct: true, thinkingStrength: sendThinkingStrength, speedPreference: sendSpeedPreference, historyLength: override?.historyLength ?? messages.length,
       protectedRecommendationAdoption: protectedAdoption,
       clearComposer: () => {
         if (!hasOverride || override.clearRecommendationDraft || clearUneditedPreviewOnOverride) {
@@ -8872,6 +8902,7 @@ function ChatConversationPanel({
           const cidFromEvent = String(eventPayload.conversation_id || "").trim();
           if (cidFromEvent && !assignedCidRef.current) {
             adoptThinkingStrength(cidFromEvent);
+            adoptSpeedPreference(cidFromEvent);
             assignedCidRef.current = cidFromEvent;
             assignedConversationAuthRef.current = authSessionFingerprint;
             setDirectInputs(current => current.map(item => item.id === clientMessageId
@@ -8905,6 +8936,7 @@ function ChatConversationPanel({
                 ? { bound_agent_id: String(welcomeBoundAgentId).trim() }
                 : {}),
               ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
+              ...(sendSpeedPreference ? { speed_preference: sendSpeedPreference } : {}),
               ...(protectedAdoption ? { protected_recommendation_adoption: protectedAdoption } : {}),
             },
           },
@@ -8987,6 +9019,7 @@ function ChatConversationPanel({
               direct_input: true,
               message: userMessage,
               ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+              ...(sendSpeedPreference ? { speed_preference: sendSpeedPreference } : {}),
             });
             const queuedContent = normalizeQueueContent(userMessage);
             setSendQueue((q) => [
@@ -8994,6 +9027,7 @@ function ChatConversationPanel({
               {
                 id: data?.id || clientMessageId,
                 direct_input: true,
+                ...(sendSpeedPreference ? { speed_preference: sendSpeedPreference } : {}),
                 content: queuedContent,
                 text: extractQueueText(queuedContent),
                 refs: refsSnapshot,
@@ -9335,6 +9369,7 @@ function ChatConversationPanel({
             initialPayload: {
               continue_agent: true,
               ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+              ...(speedPreference ? { speed_preference: speedPreference } : {}),
             },
             // 继续生成前服务端已剥除/删掉打断相关消息并写好 Redis；首包流之前拉一次 canonical 对齐，
             // 把本地（仍带打断文案的旧 messages）替换成 server 真相，再叠流式 CCCC，避免流结束 hydrate
@@ -9479,6 +9514,9 @@ function ChatConversationPanel({
           local_pending: Boolean(m?.local_pending),
           state: m?.state,
           thinking_strength: m?.thinking_strength,
+          ...(m?.speed_preference === "fast" || m?.speed_preference === "ultrafast"
+            ? { speed_preference: m.speed_preference }
+            : {}),
           direct_input: m?.direct_input || m?.metadata?.supersede_suspension,
           metadata: m?.metadata,
           // content 原样留着：穿插乐观钉 / 兜底续发 / 收回待发要按原样（含图片/附件）保留，不能只剩文本
@@ -9586,7 +9624,9 @@ function ChatConversationPanel({
       : { flops_refs: refsSnapshot };
     queueSubmitPendingRef.current = true;
     const tempId = crypto.randomUUID();
+    const queueSpeedPreference = resolveOutboundSpeedPreference(speedPreference);
     startInputPresentation({ id: tempId, content: outbound, refs: refsSnapshot, conversationId: id, direct: false,
+      speedPreference: queueSpeedPreference,
       clearComposer: () => { if (!isOverride) {
         composerRef.current?.clear?.(); refDataByKeyRef.current = new Map();
         setComposerRawText("");
@@ -9602,6 +9642,7 @@ function ChatConversationPanel({
         client_msg_id: tempId,
         message: outbound,
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+        ...(queueSpeedPreference ? { speed_preference: queueSpeedPreference } : {}),
         ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
       });
       const newId = data?.id;
@@ -9610,6 +9651,7 @@ function ChatConversationPanel({
           it.id === tempId
             ? {
                 id: newId || tempId,
+                ...(queueSpeedPreference ? { speed_preference: queueSpeedPreference } : {}),
                 content: outbound,
                 text: queuedText,
                 refs: refsSnapshot,
@@ -9641,23 +9683,25 @@ function ChatConversationPanel({
       setSendQueue((q) => q.map((it) => it.id === tempId ? { ...it, pending: false, local_pending: true } : it));
       onError?.(e?.message || String(e));
     } finally { queueSubmitPendingRef.current = false; }
-  }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds]);
+  }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds, resolveOutboundSpeedPreference, speedPreference]);
   /* enqueueMessage 定义在图卡回注 effect 之后：那边只能经 ref 取最新闭包（入 deps 会踩 TDZ） */
   const enqueueMessageRef = useRef(enqueueMessage);
   enqueueMessageRef.current = enqueueMessage;
   const retryPendingInput = useCallback(async (item) => {
     if (!composerAccessRef.current.act || panelId !== panelIdRef.current) return;
     try {
+      const retrySpeed = resolveOutboundSpeedPreference(item?.speed_preference);
       await coreApi.enqueueSendQueue({
         conversation_id: panelId,
         client_msg_id: item.id,
         message: item.content,
         flops_refs: item.refs || [],
+        ...(retrySpeed ? { speed_preference: retrySpeed } : {}),
         ...(item.metadata?.direct_subagent ? { direct_subagent: item.metadata.direct_subagent } : {}),
       });
       await fetchSendQueue(panelId);
     } catch (error) { onError?.(error.message); }
-  }, [coreApi, panelId, fetchSendQueue, onError]);
+  }, [coreApi, panelId, fetchSendQueue, onError, resolveOutboundSpeedPreference]);
   const deleteQueueItem = useCallback(
     async (itemId) => {
       const id = String(panelId || "").trim();
@@ -10168,6 +10212,9 @@ function ChatConversationPanel({
             overrideContent: head.content,
             overrideText: head.text || "",
             overrideRefs: head.refs,
+            ...(Object.prototype.hasOwnProperty.call(head, "speed_preference")
+              ? { speedPreference: head.speed_preference }
+              : {}),
           });
         }
       } finally {
@@ -10187,9 +10234,9 @@ function ChatConversationPanel({
       convId: panelId,
       ...target,
       editedPayload: editedMessage,
-      userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
+      userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength, speedPreference,
     }));
-  }, [panelId, messageWindowMeta?.userCountBefore, thinkingStrength]);
+  }, [panelId, messageWindowMeta?.userCountBefore, thinkingStrength, speedPreference]);
   const requestReprocess = useCallback((messageId) => {
     const mid = typeof messageId === 'string' ? messageId.trim() : '';
     if (mid) requestRegenerate({ reprocessMessageId: mid });
@@ -11273,6 +11320,10 @@ function ChatConversationPanel({
               options={currentModelThinkingOptions}
               value={thinkingStrength}
               onChange={setThinkingStrength}
+              speedOptions={currentModelSpeedOptions}
+              speedValue={speedPreference}
+              onSpeedChange={setSpeedPreference}
+              speedFallbackFrom={speedFallbackFrom}
               extraClassName="model-row-empty"
             />
             <div
@@ -11964,7 +12015,7 @@ function ChatConversationPanel({
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={!composerCanAct || loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
+                  disabled={!composerCanAct || loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, speedPreference: item.speed_preference, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
                   发送未确认，重试</button>)}
                 {inputPresentation.queue.length > 0 ? (
                   <div className="send-queue" aria-label="待发消息队列">
@@ -12149,6 +12200,10 @@ function ChatConversationPanel({
                         options={currentModelThinkingOptions}
                         value={thinkingStrength}
                         onChange={setThinkingStrength}
+                        speedOptions={currentModelSpeedOptions}
+                        speedValue={speedPreference}
+                        onSpeedChange={setSpeedPreference}
+                        speedFallbackFrom={speedFallbackFrom}
                       />
                       <AgentPicker
                         menuRef={agentMenuRef}
