@@ -102,7 +102,7 @@ function highlightTitle(title, query) {
 }
 
 /** 渲染与顶部对话 tab 完全同款的状态图标（等待回应 / 流式转圈 / 后台任务时钟 / 未读对勾 / 声音喇叭） */
-function renderStatusGlyph(kind, { audioSize = 14 } = {}) {
+function renderStatusGlyph(kind, { audioSize = 14, awaitingSize = 14 } = {}) {
     if (kind === 'audible') {
         return <Volume2 size={audioSize} strokeWidth={2.2} aria-hidden="true" />;
     }
@@ -110,12 +110,12 @@ function renderStatusGlyph(kind, { audioSize = 14 } = {}) {
         return (
             <span className="conv-sidebar-status-awaiting-user" aria-hidden="true">
                 <svg
-                    width="11"
-                    height="11"
+                    width={awaitingSize}
+                    height={awaitingSize}
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
-                    strokeWidth="2.2"
+                    strokeWidth="2.1"
                     strokeLinecap="round"
                     strokeLinejoin="round"
                 >
@@ -2416,7 +2416,7 @@ function ConversationSidebar({
                                                                             title={minimalStatus.primary.description}
                                                                         >
                                                                             <span className="conv-sidebar-project-status-icon">
-                                                                                {renderStatusGlyph(minimalStatus.primary.key, { audioSize: 12 })}
+                                                                                {renderStatusGlyph(minimalStatus.primary.key, { audioSize: 12, awaitingSize: 13 })}
                                                                             </span>
                                                                             {minimalStatus.primary.showCount ? (
                                                                                 <span className="conv-sidebar-project-status-count">

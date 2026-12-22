@@ -900,6 +900,14 @@ async function run() {
     const activeIcon = activeTab?.querySelector('.conversation-tab-awaiting-user');
     const p1AwaitingBadge = document.querySelector('.conv-sidebar-project--row[data-project-id="p1"] [data-project-status="awaiting_user"]');
     const p1AwaitingIcon = p1AwaitingBadge?.querySelector('.conv-sidebar-status-awaiting-user');
+    const rowAwaitingSvg = document.querySelector('.conv-sidebar-item[data-conv-id="free-active"] .conv-sidebar-status-awaiting-user svg');
+    const activeTabSvg = activeIcon?.querySelector('svg');
+    const streamTabSvg = streamIcon?.querySelector('svg');
+    const p1AwaitingSvg = p1AwaitingIcon?.querySelector('svg');
+    const streamAudioRect = streamTab?.querySelector('.conversation-tab-audio')?.getBoundingClientRect();
+    const streamSvgRect = streamTabSvg?.getBoundingClientRect();
+    const activeTabRect = activeTab?.getBoundingClientRect();
+    const activeSvgRect = activeTabSvg?.getBoundingClientRect();
     // Probe collapsed dot color on both inactive light tab and active black tab without mutating permanent DOM
     const mkDotProbe = (isActive) => {
       const btn = document.createElement('button');
@@ -909,7 +917,7 @@ async function run() {
       btn.appendChild(dot);
       document.body.appendChild(btn);
       const cs = getComputedStyle(dot);
-      const out = { bg: cs.backgroundColor, shadow: cs.boxShadow };
+      const out = { bg: cs.backgroundColor, shadow: cs.boxShadow, w: cs.width, h: cs.height };
       btn.remove();
       return out;
     };
@@ -917,13 +925,18 @@ async function run() {
       activeTabHasAwaiting: Boolean(activeTab?.classList.contains('is-awaiting-user')),
       activeIconColor: activeIcon ? getComputedStyle(activeIcon).color : null,
       activeIconBg: activeIcon ? getComputedStyle(activeIcon).backgroundColor : null,
+      activeSvgSize: activeTabSvg ? { w: activeTabSvg.getAttribute('width'), h: activeTabSvg.getAttribute('height') } : null,
+      activeSvgFitsTab: Boolean(activeTabRect && activeSvgRect && activeSvgRect.top >= activeTabRect.top && activeSvgRect.bottom <= activeTabRect.bottom && activeSvgRect.right <= activeTabRect.right),
       streamTabHasAwaiting: Boolean(streamTab?.classList.contains('is-awaiting-user')),
       streamTabHasStreaming: Boolean(streamTab?.classList.contains('is-streaming')),
       streamIconColor: streamIcon ? getComputedStyle(streamIcon).color : null,
       streamIconBg: streamIcon ? getComputedStyle(streamIcon).backgroundColor : null,
+      streamSvgGapFromAudio: (streamAudioRect && streamSvgRect) ? (streamSvgRect.left - streamAudioRect.right) : null,
+      rowAwaitingSvgSize: rowAwaitingSvg ? { w: rowAwaitingSvg.getAttribute('width'), h: rowAwaitingSvg.getAttribute('height') } : null,
       p1AwaitingCount: p1AwaitingBadge ? Number(p1AwaitingBadge.dataset.projectStatusCount) : 0,
       p1AwaitingIconColor: p1AwaitingIcon ? getComputedStyle(p1AwaitingIcon).color : null,
       p1AwaitingIconBg: p1AwaitingIcon ? getComputedStyle(p1AwaitingIcon).backgroundColor : null,
+      p1AwaitingSvgSize: p1AwaitingSvg ? { w: p1AwaitingSvg.getAttribute('width'), h: p1AwaitingSvg.getAttribute('height') } : null,
       collapsedDotInactive: mkDotProbe(false),
       collapsedDotActive: mkDotProbe(true),
     };
@@ -931,15 +944,22 @@ async function run() {
   assert.equal(awaitingLight.activeTabHasAwaiting, true, 'opening active tab does NOT clear awaiting_user');
   assert.equal(awaitingLight.activeIconColor, 'rgb(253, 196, 51)', 'light-theme active black tab uses bright macOS yellow #fdc433');
   assert.equal(awaitingLight.activeIconBg, 'rgba(0, 0, 0, 0)', 'light-theme active black tab uses transparent backing');
+  assert.deepEqual(awaitingLight.activeSvgSize, { w: '14', h: '14' }, 'Desktop tab awaiting bubble enlarged to 14x14');
+  assert.equal(awaitingLight.activeSvgFitsTab, true, 'enlarged tab awaiting bubble fits cleanly inside tab without clipping');
   assert.equal(awaitingLight.streamTabHasAwaiting, true, 'awaiting_user overrides running/streaming');
   assert.equal(awaitingLight.streamTabHasStreaming, false, 'streaming class suppressed while awaiting_user');
   assert.equal(awaitingLight.streamIconColor, 'rgb(176, 133, 0)', 'light inactive tab icon uses gold yellow #b08500');
   assert.equal(awaitingLight.streamIconBg, 'rgba(0, 0, 0, 0)', 'light inactive tab uses transparent backing');
+  assert.ok(awaitingLight.streamSvgGapFromAudio >= 2, 'enlarged tab awaiting bubble maintains breathing gap from audio icon: ' + awaitingLight.streamSvgGapFromAudio);
+  assert.deepEqual(awaitingLight.rowAwaitingSvgSize, { w: '14', h: '14' }, 'sidebar row awaiting bubble enlarged to 14x14');
   assert.equal(awaitingLight.p1AwaitingCount, 1, 'collapsed project badge summarizes awaiting_user');
   assert.equal(awaitingLight.p1AwaitingIconColor, 'rgb(176, 133, 0)', 'light sidebar awaiting icon uses #b08500');
   assert.equal(awaitingLight.p1AwaitingIconBg, 'rgba(0, 0, 0, 0)', 'light sidebar awaiting icon uses transparent backing');
+  assert.deepEqual(awaitingLight.p1AwaitingSvgSize, { w: '13', h: '13' }, 'collapsed project awaiting bubble fits 13x13 slot cleanly');
   assert.equal(awaitingLight.collapsedDotInactive.bg, 'rgb(176, 133, 0)', 'light inactive collapsed dot uses #b08500');
   assert.equal(awaitingLight.collapsedDotInactive.shadow, 'none', 'light inactive collapsed dot has no shadow');
+  assert.equal(awaitingLight.collapsedDotInactive.w, '5px', 'collapsed pure status dot size stays 5px');
+  assert.equal(awaitingLight.collapsedDotInactive.h, '5px', 'collapsed pure status dot size stays 5px');
   assert.equal(awaitingLight.collapsedDotActive.bg, 'rgb(253, 196, 51)', 'light active black collapsed dot uses #fdc433');
   assert.equal(awaitingLight.collapsedDotActive.shadow, 'none', 'light active black collapsed dot has no shadow');
 

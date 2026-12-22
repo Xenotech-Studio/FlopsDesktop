@@ -315,6 +315,8 @@ app.whenReady().then(async () => {
       const tabAwaiting = Boolean(tabAwaitingEl);
       const tabAwaitingBubblePath = tabAwaitingEl?.querySelector('path')?.getAttribute('d') || '';
       const tabAwaitingDotCount = tabAwaitingEl ? tabAwaitingEl.querySelectorAll('circle[cy="12"]').length : 0;
+      const tabAwaitingSvg = tabAwaitingEl?.querySelector('svg');
+      const tabAwaitingSvgSize = tabAwaitingSvg ? { w: tabAwaitingSvg.getAttribute('width'), h: tabAwaitingSvg.getAttribute('height') } : null;
       const tabSpinnerWhileAwaiting = Boolean(document.querySelector('[role="tab"] .project-chat-dock__tab-spinner'));
       const tabAwaitingLightColor = tabAwaitingEl ? getComputedStyle(tabAwaitingEl).color : null;
       const tabAwaitingLightBg = tabAwaitingEl ? getComputedStyle(tabAwaitingEl).backgroundColor : null;
@@ -339,6 +341,7 @@ app.whenReady().then(async () => {
         tabAwaiting,
         tabAwaitingBubblePath,
         tabAwaitingDotCount,
+        tabAwaitingSvgSize,
         tabSpinnerWhileAwaiting,
         tabAwaitingLightColor,
         tabAwaitingLightBg,
@@ -376,6 +379,7 @@ app.whenReady().then(async () => {
     assert.equal(res.tabAwaiting, true, 'ProjectChatDock tab must render awaiting-user icon');
     assert.equal(res.tabAwaitingBubblePath, 'M7.9 20A9 9 0 1 0 4 16.1L2 22Z', 'ProjectChatDock tab must render speech bubble path');
     assert.equal(res.tabAwaitingDotCount, 3, 'ProjectChatDock tab must render 3 dots inside speech bubble');
+    assert.deepEqual(res.tabAwaitingSvgSize, { w: '14', h: '14' }, 'ProjectChatDock awaiting bubble enlarged to 14x14');
     assert.equal(res.tabSpinnerWhileAwaiting, false, 'ProjectChatDock tab must hide streaming spinner while awaiting');
     assert.equal(res.tabAwaitingLightColor, 'rgb(176, 133, 0)', 'ProjectChatDock light tab awaiting icon uses #b08500');
     assert.equal(res.tabAwaitingLightBg, 'rgba(0, 0, 0, 0)', 'ProjectChatDock light tab awaiting icon uses transparent backing');
