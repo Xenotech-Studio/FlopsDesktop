@@ -633,7 +633,8 @@ function buildPreMergeBlocksWithRawStarts(group) {
               : JSON.stringify(fn.arguments != null ? fn.arguments : {});
           const toolMsg = messages[i + 1 + j];
           const result = toolMsg && toolMsg.role === "tool" ? parseToolMessageResult(toolMsg) : null;
-          const toolRawIdx = group[i + 1 + j].rawIndex;
+          // 工具结果可能尚未返回，先用发起调用的助手消息定位工具卡。
+          const toolRawIdx = group[i + 1 + j]?.rawIndex ?? rawIdx;
           blocks.push({
             type: "tool",
             tool_name: name,

@@ -10842,7 +10842,7 @@ function ChatConversationPanel({
     focusComposer();
     const t = window.setTimeout(focusComposer, 0);
     return () => window.clearTimeout(t);
-  }, [isActive, showWelcomeChrome, composerCanEdit, composerFocusTickle]);
+  }, [isActive, showWelcomeChrome, composerCanEdit, composerFocusTickle, welcomeHistoryDropdownOpen, loading]);
 
   const composerEditableForShortcutRef = useRef(false);
   composerEditableForShortcutRef.current = showWelcomeChrome

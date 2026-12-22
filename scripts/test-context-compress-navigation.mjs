@@ -103,3 +103,25 @@ test("aborts pagination on conversation change instead of applying a stale page"
   });
   assert.equal(loaded, null);
 });
+
+test("places the divider while tool results are still arriving", () => {
+  const rawMessages = [
+    { role: "user", content: "start" },
+    { role: "assistant", content: "checking", tool_calls: [
+      { id: "a", function: { name: "first" } },
+      { id: "b", function: { name: "second" } },
+    ] },
+  ];
+  for (const [end, block] of [[1, 0], [2, 1], [3, 2]]) {
+    const placement = resolveContextCompressDividerPlacement({
+      messageCount: 2,
+      rawMessages,
+      contextSummaries: [{ id: "summary", covers_exclusive_end: end }],
+      activeContextSummaryId: "summary",
+    });
+    assert.equal(placement.kind, "insideAssistantBlocks");
+    assert.equal(placement.assistantMessageIndex, 1);
+    assert.equal(placement.insertBeforeBlockIndex, block);
+    if (end < 3) rawMessages.push({ role: "tool", tool_call_id: end === 1 ? "a" : "b", content: "ok" });
+  }
+});
