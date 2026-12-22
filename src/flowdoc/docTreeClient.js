@@ -67,7 +67,7 @@ function normalizeTreeItem(item) {
   return { ...item, name: String(alt) };
 }
 
-export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", getConversationId } = {}) {
+export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", getConversationId, getKConvWire } = {}) {
   const qs = () => buildConvQs(getConversationId);
 
   function getFetchOptions(overrides = {}) {
@@ -79,6 +79,19 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
         ...overrides.headers,
       },
     };
+  }
+
+  async function resolveKConvWireHeader() {
+    if (typeof getKConvWire !== "function") return {};
+    try {
+      const wire = await getKConvWire();
+      if (typeof wire === "string" && wire.trim()) {
+        return { "X-Flops-K-Conv-Wire": wire.trim() };
+      }
+    } catch {
+      /* fail-closed: omit header on error */
+    }
+    return {};
   }
 
   async function getRootFolder() {
@@ -106,7 +119,8 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
   }
 
   async function getTree() {
-    const res = await fetch(`${baseUrl}/tree${qs()}`, getFetchOptions());
+    const wireHdr = await resolveKConvWireHeader();
+    const res = await fetch(`${baseUrl}/tree${qs()}`, getFetchOptions({ headers: wireHdr }));
     const data = await res.json();
     if (!txResponseOk(data)) throw new Error(data.error || data.message || "Failed to get tree");
     const tree = Array.isArray(data.tree) ? data.tree : Array.isArray(data.items) ? data.items : [];

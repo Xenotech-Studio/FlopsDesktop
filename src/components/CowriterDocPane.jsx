@@ -1665,6 +1665,8 @@ export default function CowriterDocPane({
   /** 内联目录抽屉宽度（px）与拖拽回调：与宽屏外置侧栏同源 */
   treeWidth = undefined,
   onTreeResizeStart = null,
+  /** 可选：为加密对话生成 X-Flops-K-Conv-Wire 供草稿区跨对话授权树查询 */
+  getKConvWire = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const hasDocTabs = ids.length > 1 || (ids.length === 1 && Boolean(onMinimizePane));
@@ -1992,9 +1994,10 @@ export default function CowriterDocPane({
       new DocTreeManager({
         getAuthHeaders,
         getConversationId: () => String(conversationId || '').trim(),
+        getKConvWire,
         baseUrl: treeBase,
       }),
-    [getAuthHeaders, conversationId, treeBase],
+    [getAuthHeaders, conversationId, getKConvWire, treeBase],
   );
 
   /**
@@ -2673,6 +2676,8 @@ export default function CowriterDocPane({
           onRevealed={onTreeRevealed}
           treeWidth={treeWidth}
           onResizeStart={onTreeResizeStart}
+          draftsSectionMode={conversationId ? "session" : "all"}
+          currentConversationId={conversationId}
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">

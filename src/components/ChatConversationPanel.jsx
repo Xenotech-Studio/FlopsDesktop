@@ -1,3 +1,7 @@
+import {
+  base64ToBytes,
+  wrapKConvForWire,
+} from "../flops-chat-ui/crypto/index.js";
 import { extractInjectionAttachments } from "../flops-chat-ui/userMessageMedia.js";
 import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import { useStatusCapsuleMotion, WorkspaceStatusCapsule } from "./ConversationStatusCapsules.jsx";
@@ -10434,14 +10438,51 @@ function ChatConversationPanel({
     [effectiveCowriterChatContentMaxPx],
   );
 
+  const transportPubkeyCacheRef = useRef({ base: "", pem: "" });
+  const getCurrentConversationKConvWire = useCallback(async () => {
+    const cid = String(panelId || "").trim();
+    const srv = String(session?.server_base_url || "").trim().replace(/\/+$/, "");
+    if (!cid || !srv) return null;
+    const getKConv =
+      coreApi?.getConversationKConv ||
+      (typeof window !== "undefined" ? window.flopsCore?.getConversationKConv : null);
+    if (typeof getKConv !== "function") return null;
+    let keyBytes = null;
+    try {
+      const kconvRes = await getKConv({ conversation_id: cid });
+      const b64 = kconvRes?.k_conv_b64;
+      if (!b64 || (kconvRes?.conversation_id && String(kconvRes.conversation_id) !== cid)) return null;
+      let pem =
+        transportPubkeyCacheRef.current.base === srv ? transportPubkeyCacheRef.current.pem : "";
+      if (!pem) {
+        const res = await fetch(`${srv}/api/crypto/transport_pubkey`, {
+          headers: getAuthHeaders(),
+          cache: "no-store",
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        pem = String(data?.public_key_pem || data?.pem || "").trim();
+        if (!pem) return null;
+        transportPubkeyCacheRef.current = { base: srv, pem };
+      }
+      keyBytes = base64ToBytes(b64);
+      return wrapKConvForWire(keyBytes, pem);
+    } catch {
+      return null;
+    } finally {
+      keyBytes?.fill(0);
+    }
+  }, [panelId, session?.server_base_url, coreApi, getAuthHeaders]);
+
   const cowriterExternalTreeManager = useMemo(() => {
     if (!cowriterVisible) return null;
     return new DocTreeManager({
       getAuthHeaders,
       getConversationId: () => String(panelId || "").trim(),
+      getKConvWire: getCurrentConversationKConvWire,
       baseUrl: cowriterFlowdocTxBase,
     });
-  }, [cowriterVisible, getAuthHeaders, panelId, cowriterFlowdocTxBase]);
+  }, [cowriterVisible, getAuthHeaders, panelId, getCurrentConversationKConvWire, cowriterFlowdocTxBase]);
 
   /** 跟踪当前活跃 Cowriter 文档类型（document/paper/flowbase），用于决定 pane 宽度方案（与 FlopsWeb 一致） */
   useEffect(() => {
@@ -11339,6 +11380,8 @@ function ChatConversationPanel({
               revealTarget={cowriterTreeReveal}
               onRevealed={clearCowriterTreeReveal}
               cacheKey={`${session?.user_id || "anon"}@${session?.server_base_url || ""}`}
+              draftsSectionMode="session"
+              currentConversationId={panelId}
               headerSlot={
                 <SidebarModeSwitcher
                   mode={chatLayoutMode}
@@ -11447,6 +11490,7 @@ function ChatConversationPanel({
             openDocIds={cowriterOpenDocIds}
             activeDocId={cowriterActiveDocId}
             conversationId={panelId}
+            getKConvWire={getCurrentConversationKConvWire}
             serverBaseUrl={session?.server_base_url || ""}
             getAuthHeaders={getAuthHeaders}
             token={session?.access_token || ""}

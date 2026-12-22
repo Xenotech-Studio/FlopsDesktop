@@ -265,6 +265,7 @@ export default function DocsWorkspace({
           revealTarget={treeReveal}
           onRevealed={() => setTreeReveal(null)}
           rowContextMenuExtras={treeRowMenuExtras}
+          draftsSectionMode="all"
         />
         <div
           className="cowriter-external-tree-resize-handle"
