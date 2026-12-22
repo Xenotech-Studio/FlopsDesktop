@@ -1,6 +1,6 @@
 {
   "name": "FlopsDesktop",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "main": "main.js",
   "license": "MIT",
   "scripts": {
@@ -104,7 +104,7 @@
     "icon": "assets/icon.png",
     "publish": {
       "provider": "generic",
-      "url": "http://flops.xenotech.studio/api/desktop-update"
+      "url": "https://flops.xenotech.studio/api/desktop-update"
     },
     "directories": {
       "output": "release",
