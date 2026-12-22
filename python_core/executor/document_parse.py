@@ -37,7 +37,9 @@ def _download(url, target):
     if urlsplit(url).scheme.lower() != "https" or not urlsplit(url).hostname:
         raise DocumentError("Download failed: only HTTPS URLs are supported")
     try:
-        opener = build_opener(HTTPSRedirectHandler())
+        from ..shared.tls import build_https_handler
+
+        opener = build_opener(build_https_handler(), HTTPSRedirectHandler())
         with opener.open(Request(url, headers={"User-Agent": "Flops-document-parse"}), timeout=30) as response:
             size = 0
             with target.open("wb") as output:

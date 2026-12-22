@@ -83,6 +83,9 @@ run(py, [
   // 里用 load_module 动态 import 这两个包，AST 静态扫描追不到 → 不打包 → 运行时
   // ImportError: The 'appdirs' package is required，启动即崩。旧版 setuptools 靠 vendored
   // 模块侥幸能跑，构建机 setuptools 升级后就漏了，显式声明保底。
+  // 显式收集 certifi 模块与 cacert.pem 数据文件（flops_cli -> shared/tls.py）。
+  "--hidden-import=certifi",
+  "--collect-data=certifi",
   "--hidden-import=appdirs",
   "--hidden-import=packaging",
   "--paths", rootDir,

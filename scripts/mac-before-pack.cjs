@@ -6,6 +6,7 @@ module.exports = function beforePack(context) {
     const bundle = require('node:path').join(context.packager.projectDir, 'build/runtime/darwin/flops-core');
     require('./bundle-portability.cjs').verifyLinks(bundle);
     require('./bundle-portability.cjs').verifyMacArchitecture(bundle, arch);
+    require('./bundle-portability.cjs').verifyCertifiBundle(bundle);
   }
   require('./mac-notarization.cjs').beforePack(context);
   if (context.electronPlatformName === 'win32') require('./build-windows-system-volume.cjs').buildWindowsSystemVolume(typeof context.arch === 'string' ? context.arch : require('builder-util').Arch[context.arch]);

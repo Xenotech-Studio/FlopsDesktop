@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { copyBundle, verifyLinks, verifyMacArchitecture } = require('./bundle-portability.cjs');
+const { copyBundle, verifyCertifiBundle, verifyLinks, verifyMacArchitecture } = require('./bundle-portability.cjs');
+const verifyPackedRuntime = require('./verify-packed-runtime.cjs');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-portability-'));
@@ -54,4 +55,43 @@ test('Intel target rejects ARM-only Core and accepts x86_64/universal', () => {
   verifyMacArchitecture('fixture', 'x64', () => 'x86_64');
   verifyMacArchitecture('fixture', 'x64', () => 'x86_64 arm64');
   verifyMacArchitecture('fixture', 'arm64', () => 'arm64');
+});
+test('verifyCertifiBundle enforces non-empty PEM CA bundle inside packaged Core/CLI', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-certifi-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bundle = path.join(root, 'flops-core');
+  const caDir = path.join(bundle, '_internal', 'certifi');
+  fs.mkdirSync(caDir, { recursive: true });
+  assert.throws(() => verifyCertifiBundle(bundle), /Missing bundled certifi CA file/);
+
+  const caPath = path.join(caDir, 'cacert.pem');
+  fs.writeFileSync(caPath, 'not-a-pem');
+  assert.throws(() => verifyCertifiBundle(bundle), /Invalid bundled certifi CA file/);
+
+  fs.writeFileSync(caPath, 'x'.repeat(2048));
+  assert.throws(() => verifyCertifiBundle(bundle), /does not contain PEM certificates/);
+
+  const validPem = `-----BEGIN CERTIFICATE-----\n${'A'.repeat(1200)}\n-----END CERTIFICATE-----\n`;
+  fs.writeFileSync(caPath, validPem);
+  assert.equal(verifyCertifiBundle(bundle), fs.realpathSync(caPath));
+
+  // Escaping symlink must be rejected
+  const outside = path.join(root, 'outside.pem');
+  fs.writeFileSync(outside, validPem);
+  fs.unlinkSync(caPath);
+  fs.symlinkSync(outside, caPath);
+  assert.throws(() => verifyCertifiBundle(bundle), /escapes bundle/);
+});
+test('afterPack hook checks bundled certifi CA for non-darwin runtime layout', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-afterpack-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const caDir = path.join(root, 'resources', 'runtime', 'win32', 'flops-core', '_internal', 'certifi');
+  fs.mkdirSync(caDir, { recursive: true });
+  assert.throws(
+    () => verifyPackedRuntime({ electronPlatformName: 'win32', appOutDir: root }),
+    /Missing bundled certifi CA file/,
+  );
+  const validPem = `-----BEGIN CERTIFICATE-----\n${'B'.repeat(1200)}\n-----END CERTIFICATE-----\n`;
+  fs.writeFileSync(path.join(caDir, 'cacert.pem'), validPem);
+  verifyPackedRuntime({ electronPlatformName: 'win32', appOutDir: root });
 });

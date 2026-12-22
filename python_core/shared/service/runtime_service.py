@@ -6231,7 +6231,9 @@ class RuntimeService:
         req0 = Request(raw_url, headers={"User-Agent": "FlopsExecutor/1.0"}, method="GET")
         # COS 下载显式直连，与 shared.http 的网络策略一致。macOS 的 urllib 即使没有
         # *_proxy 环境变量也会读取系统代理，代理主机解析失败会伪装成下载 URL 的 DNS 错误。
-        opener = build_opener(ProxyHandler({}))
+        from ..tls import build_https_handler
+
+        opener = build_opener(ProxyHandler({}), build_https_handler())
         try:
             with opener.open(req0, timeout=timeout_sec) as resp:
                 final_url = (resp.geturl() or "").strip() or raw_url
