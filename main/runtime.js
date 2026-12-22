@@ -10,6 +10,7 @@ const {
   waitForRuntimeReady,
 } = require("../bridge/runtimeClient");
 const coreProcess = require("./coreProcess");
+const { decideStaleCoreUpgrade, readBundledCoreVersion } = require("./coreUpgradePolicy");
 const browserView = require("./browserView");
 
 const RUNTIME_POLL_INTERVAL_MS = 2000;
@@ -17,6 +18,7 @@ const RUNTIME_POLL_INTERVAL_MS = 2000;
 let runtimeProcess = null;
 let runtimeOwnedByElectron = false;
 let runtimeStatusTimer = null;
+let staleCoreUpgradeChecked = false;
 
 /**
  * 用户在设置页主动停掉了 Core —— 在此期间禁止任何自动重启。
@@ -279,6 +281,56 @@ async function startPythonRuntime(options = {}) {
   return state;
 }
 
+async function maybeUpgradeIdleStaleCore() {
+  if (staleCoreUpgradeChecked || !app.isPackaged) {
+    return false;
+  }
+  staleCoreUpgradeChecked = true;
+  const bundledCoreVersion = readBundledCoreVersion();
+  if (!bundledCoreVersion) {
+    return false;
+  }
+  const health = await fetchRuntimeHealth();
+  if (!health) {
+    return false;
+  }
+  let runtimeInfo = null;
+  try {
+    runtimeInfo = await requestRuntime("/core/runtime/info", { timeoutMs: 3000 });
+  } catch (_error) {
+    runtimeInfo = null;
+  }
+  const decision = decideStaleCoreUpgrade({
+    isPackaged: app.isPackaged,
+    bundledCoreVersion,
+    health,
+    runtimeInfo,
+  });
+  if (!decision.shouldRestart) {
+    if (decision.reason === "tasks_active" || decision.reason === "running_tasks_unknown") {
+      console.warn(
+        `[runtime] running Core v${decision.runningVersion} < bundled v${decision.bundledCoreVersion}; ` +
+        `skipping automatic restart (reason=${decision.reason}, tasks=${decision.runningTasks ?? "unknown"})`,
+      );
+    }
+    return false;
+  }
+  console.log(
+    `[runtime] upgrading idle Core v${decision.runningVersion} -> bundled v${decision.bundledCoreVersion} (0 running tasks)`,
+  );
+  const oldPid = Number(health.pid);
+  await reportExecutorOfflineBestEffort();
+  const shutdown = await requestRuntimeShutdownBestEffort(6000);
+  if (!shutdown.ok || (await isRuntimeReachable())) {
+    console.warn(`[runtime] cooperative shutdown for stale Core failed (${shutdown.mode}); keeping existing Core`);
+    return false;
+  }
+  if (Number.isInteger(oldPid) && oldPid > 0) {
+    await coreProcess.waitForPidExit(oldPid, 5000);
+  }
+  return !(await isRuntimeReachable());
+}
+
 async function startPythonRuntimeInner(options = {}) {
   const { forceRestart = false, background = false } = options;
   if (forceRestart) {
@@ -293,8 +345,11 @@ async function startPythonRuntimeInner(options = {}) {
   }
 
   if (await isRuntimeReachable()) {
-    runtimeOwnedByElectron = false;
-    return { ok: true, mode: "connected_existing" };
+    const upgraded = await maybeUpgradeIdleStaleCore();
+    if (!upgraded) {
+      runtimeOwnedByElectron = false;
+      return { ok: true, mode: "connected_existing" };
+    }
   }
 
   const launchTarget = getRuntimeLaunchTarget();
@@ -361,10 +416,13 @@ async function startPythonRuntimeInner(options = {}) {
 async function ensureServiceProcess(options = {}) {
   const { userInitiated = false } = options;
   if (await isRuntimeReachable()) {
-    // 这条早退分支绕过了 startPythonRuntime —— 而它恰恰是"老 core 还活着"最常走的一条，
-    // 也就是 bridge 地址最需要被纠正的那条。别漏。
-    await pushBrowserBridgeToCore();
-    return { ok: true, mode: "already_running" };
+    const upgraded = await maybeUpgradeIdleStaleCore();
+    if (!upgraded) {
+      // 这条早退分支绕过了 startPythonRuntime —— 而它恰恰是"老 core 还活着"最常走的一条，
+      // 也就是 bridge 地址最需要被纠正的那条。别漏。
+      await pushBrowserBridgeToCore();
+      return { ok: true, mode: "already_running" };
+    }
   }
   if (coreStoppedByUser && !userInitiated) {
     return { ok: false, mode: "stopped_by_user" };
