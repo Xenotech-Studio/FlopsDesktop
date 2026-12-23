@@ -56,6 +56,8 @@
      .chat-area-scroll 的 9px 滚动条槽（见 app.css --chat-area-scrollbar-gutter），
      既不盖住滚动条，也保证消息右缘在任意宽度下都完全被遮罩覆盖、不漏边。 */
   --chat-main-scrollbar-gutter: 9px;
+  /* 顶部渐变遮罩基础高度（无状态胶囊时）；供 .chat-body-main::before 与 .chat-area-scroll 顶部留白共用 */
+  --chat-top-fade-base-height: 50px;
   /* 与 FlopsDesktop 正文列一致；消息区与输入区共用 */
   --chat-content-max-width: 768px;
   --chat-composer-chrome-padding-bottom: max(
@@ -161,6 +163,9 @@
 .chat-body--cowriter .chat-body-main {
   --chat-cowriter-inline-pad: 10px;
   --chat-content-max-width: 640px;
+  --chat-top-fade-base-height: calc(
+    var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span)
+  );
   min-width: max(0px, var(--chat-cowriter-column-min-width, 360px));
   flex: 1;
   max-width: none;
@@ -185,7 +190,8 @@
   margin-left: -8px;
   padding-left: 8px;
   padding-right: var(--chat-cowriter-inline-pad);
-  padding-block: var(--space-content);
+  /* 顶部留白沿用 .chat-area-scroll 的 --chat-top-fade-base-height，避免 padding-block 覆写导致首条消息落入顶部渐变遮罩 */
+  padding-bottom: var(--space-content);
 }
 
 .chat-body--cowriter.chat-body-main--cowriter-chat-handle {
@@ -354,9 +360,9 @@
   right: var(--chat-main-scrollbar-gutter, 12px);
   top: 0;
   z-index: 1;
-  height: var(--chat-top-fade-height, calc(
+  height: var(--chat-top-fade-height, var(--chat-top-fade-base-height, calc(
     var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span)
-  ));
+  )));
   pointer-events: none;
   background: var(--chat-top-fade-background, linear-gradient(
     to bottom,
@@ -376,7 +382,7 @@
   right: var(--chat-main-scrollbar-gutter, 12px);
   top: 0;
   z-index: 1;
-  height: var(--chat-top-fade-height, 50px);
+  height: var(--chat-top-fade-height, var(--chat-top-fade-base-height, 50px));
   pointer-events: none;
   background: var(--chat-top-fade-background, linear-gradient(
     to bottom,

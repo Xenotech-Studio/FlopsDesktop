@@ -5352,6 +5352,10 @@ button.context-ring-extreme-btn--disabled {
   scroll-behavior: auto;
   contain: layout style paint;
   will-change: scroll-position;
+  /* 顶部留白与 .chat-body-main::before 顶部渐变遮罩等高：首个可见内容在 scrollTop=0 时完整落在遮罩下方，
+     上滚时留白随内容滚出、消息正常滑入渐变遮罩并保持渐隐效果；有状态胶囊时由 ConversationStatusCapsules.css 覆盖。 */
+  padding-top: var(--chat-top-fade-base-height, 50px);
+  scroll-padding-top: var(--chat-top-fade-base-height, 50px);
   /* 为回复末尾首颗操作钮左探（可见图标左缘对齐正文左缘）留出未裁切绘制区，正文列位置不变 */
   margin-left: -8px;
   padding-left: 8px;
@@ -5599,6 +5603,8 @@ html[data-theme="dark"] .chat-reload-pending-banner {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  padding-top: 0;
+  scroll-padding-top: 0;
 }
 
 .chat-area-scroll--conversation-deleted .chat-area-scroll-inner {
