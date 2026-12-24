@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ExternalLink, Monitor } from "lucide-react";
+import { Monitor, Settings } from "lucide-react";
 import { hasVisibleAriaModal, isEscClaimActive, useEscClaim } from "../lib/escClaimRegistry.js";
 import {
   resolveComposerEditableToBlurOnEscape,
@@ -994,7 +994,7 @@ function DesktopChatComposerPill({
                           }}
                           onFocus={() => setSlashMenuActiveIdx(idx)}
                         >
-                          <ExternalLink size={13} strokeWidth={1.9} aria-hidden="true" />
+                          <Settings size={13} strokeWidth={1.9} aria-hidden="true" />
                         </button>
                       </div>
                     );
