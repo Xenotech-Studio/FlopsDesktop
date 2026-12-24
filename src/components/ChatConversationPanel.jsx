@@ -64,6 +64,7 @@ import {
   applyToolPackageNavResultToOpened,
   DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE,
   buildSlashSkillPayload,
+  recordSlashRecentUsage,
   DIRECT_SUBAGENT_SOURCE,
   DirectSubagentComposerBar,
   useDirectSubagentComposer,
@@ -8876,9 +8877,23 @@ function ChatConversationPanel({
 
     // The direct-input projection survives canonical hydration until its ID is delivered.
 
+    const slashUsageApiBase = session?.server_base_url || "";
     let session = null;
     let acceptedOnly = false;
     let inputAccepted = false;
+    let recordedSlashUsage = false;
+    const markSlashUsageSubmitted = () => {
+      if (recordedSlashUsage || (!slashSkillPayload && !directSubagentPayload)) return;
+      recordedSlashUsage = true;
+      void recordSlashRecentUsage({
+        slashSkill: slashSkillPayload,
+        directSubagent: directSubagentPayload,
+        coreApi,
+        apiBase: slashUsageApiBase,
+        getAuthHeaders,
+        scope: slashUsageApiBase,
+      });
+    };
     try {
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
@@ -8934,6 +8949,7 @@ function ChatConversationPanel({
         if (eventPayload?.accepted_only) acceptedOnly = true;
         if (eventPayload?.type === 'input_accepted' && eventPayload.receipt?.client_msg_id === clientMessageId) {
           inputAccepted = true;
+          markSlashUsageSubmitted();
           setDirectInputs(current => current.map(item => item.id === clientMessageId
             ? { ...item, pending: false, local_pending: false } : item));
         }
@@ -8989,6 +9005,7 @@ function ChatConversationPanel({
       );
 
       await session.applyStopDocSnapshot();
+      markSlashUsageSubmitted();
       // 挂起结束：本轮 run 已停，清掉已结束 run 的镜像，避免 inbox 续起守卫吞掉恢复（详见 resume effect 同款处理）。
       const suspendedSend = Boolean(session.getSuspendedAwaitingUser?.());
       if (suspendedSend) {
@@ -9709,6 +9726,16 @@ function ChatConversationPanel({
         ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
       });
       const newId = data?.id;
+      if (slashSkillPayload || directSubagentPayload) {
+        void recordSlashRecentUsage({
+          slashSkill: slashSkillPayload,
+          directSubagent: directSubagentPayload,
+          coreApi,
+          apiBase: session?.server_base_url || "",
+          getAuthHeaders,
+          scope: session?.server_base_url || "",
+        });
+      }
       setSendQueue((q) =>
         q.map((it) =>
           it.id === tempId
@@ -10015,6 +10042,15 @@ function ChatConversationPanel({
         ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
       });
       const newId = data?.id || tempId;
+      if (slashSkillPayload) {
+        void recordSlashRecentUsage({
+          slashSkill: slashSkillPayload,
+          coreApi,
+          apiBase: session?.server_base_url || "",
+          getAuthHeaders,
+          scope: session?.server_base_url || "",
+        });
+      }
       setLiveInjections((p) => p.map((it) => (it.id === tempId ? { ...it, id: newId, client_msg_id: newId } : it)));
       try {
         await coreApi.injectSendQueueItem({ conversationId: id, itemId: newId });
@@ -11356,6 +11392,7 @@ function ChatConversationPanel({
           <div className="composer-empty-row">
             <DesktopChatComposerPill
               composerRef={composerRef}
+              coreApi={coreApi}
               directSubagent={directSubagent}
               fetchDevices={fetchDirectDevicesDesktop}
               localDeviceId={session?.device_id || ""}
@@ -12253,6 +12290,7 @@ function ChatConversationPanel({
                 <ComposerAutoOpenPackagesHint packages={pendingAutoOpenPackages} />
                 <DesktopChatComposerPill
                   composerRef={composerRef}
+                  coreApi={coreApi}
                   directSubagent={directSubagent}
                   fetchDevices={fetchDirectDevicesDesktop}
                   localDeviceId={session?.device_id || ""}
