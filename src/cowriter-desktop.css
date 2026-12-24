@@ -3249,7 +3249,7 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body { --cowriter-indent-gu
 }
 
 .desktop-capability-tooltip.cowriter-flowdoc-drafts-help-tooltip {
-  max-width: min(260px, calc(100vw - 16px));
+  max-width: min(296px, calc(100vw - 16px));
 }
 
 .cowriter-flowdoc-drafts-header {

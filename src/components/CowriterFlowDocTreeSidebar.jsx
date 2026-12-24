@@ -447,6 +447,8 @@ export default function CowriterFlowDocTreeSidebar({
   draftsSectionMode = "session",
   currentConversationId = "",
   conversationTitleById = null,
+  /** 当前对话所选 Agent 展示名（用于「本对话草稿区」tooltip 实时动态文案，缺省 Flops） */
+  agentDisplayName = "",
 }) {
   // 聊天视角与 Docs 视角隔离缓存：聊天模式初始化时剔除本地缓存中的草稿节点，防止撤权或跨会话草稿闪现。
   const effectiveCacheKey = cacheKey ? `${cacheKey}::${draftsSectionMode}` : null;
@@ -1337,7 +1339,7 @@ export default function CowriterFlowDocTreeSidebar({
                                 <span className="cowriter-flowdoc-tree-label" title={CURRENT_SESSION_DRAFTS_TITLE}>
                                   {CURRENT_SESSION_DRAFTS_TITLE}
                                 </span>
-                                <CurrentSessionDraftsHelpHint />
+                                <CurrentSessionDraftsHelpHint agentName={agentDisplayName} />
                                 {hasOpenDocInGroup ? (
                                   <span className="cowriter-flowdoc-tree-open-marker" aria-hidden>
                                     ·

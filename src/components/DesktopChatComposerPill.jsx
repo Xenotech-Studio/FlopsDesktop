@@ -82,6 +82,7 @@ function DesktopChatComposerPill({
   getConversationId,
   getKConvWire = null,
   conversationTitleById = null,
+  agentDisplayName = "",
   onPickFlowDocRef,
   onOpenCoplanner,
   onOpenCocoder,
@@ -808,6 +809,7 @@ function DesktopChatComposerPill({
           getConversationId={getConversationId}
           getKConvWire={getKConvWire}
           conversationTitleById={conversationTitleById}
+          agentDisplayName={agentDisplayName}
           onPickFlowDocRef={onPickFlowDocRef}
           onOpenCoplanner={onOpenCoplanner}
           onOpenCocoder={onOpenCocoder}

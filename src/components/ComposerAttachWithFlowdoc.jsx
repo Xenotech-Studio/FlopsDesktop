@@ -27,6 +27,7 @@ export default function ComposerAttachWithFlowdoc({
   getConversationId,
   getKConvWire = null,
   conversationTitleById = null,
+  agentDisplayName = "",
   onPickFlowDocRef = null,
   onOpenCoplanner = null,
   onOpenCocoder = null,
@@ -254,6 +255,7 @@ export default function ComposerAttachWithFlowdoc({
           draftsSectionMode="session"
           currentConversationId={typeof getConversationId === "function" ? String(getConversationId() || "").trim() : ""}
           conversationTitleById={conversationTitleById}
+          agentDisplayName={agentDisplayName}
           onPickDocument={(id, detail) => {
             setPickOpen(false);
             handlePickedDoc(id, detail?.label);
