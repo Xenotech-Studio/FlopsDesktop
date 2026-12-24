@@ -399,6 +399,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   /** 本地执行端后台任务列表（composer 执行端图标 hover 面板用） */
   getExecutorBgTasks: (opts) => ipcRenderer.invoke("core:executor:bgTasks", opts),
   getExecutorSkillsShow: () => ipcRenderer.invoke("core:executor:skillsShow"),
+  uninstallExecutorSkill: (payload) => ipcRenderer.invoke("core:executor:skillsUninstall", payload),
   skillRegistryHot: (query) => ipcRenderer.invoke("core:skillRegistry:hot", query),
   skillRegistrySearch: (query) => ipcRenderer.invoke("core:skillRegistry:search", query),
   skillRegistryDetail: (query) => ipcRenderer.invoke("core:skillRegistry:detail", query),

@@ -323,7 +323,7 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId, 
     setInstallLoading(true);
     try {
       const body = {
-        executor_id: ex,
+        device_id: ex,
         registry,
         skill_slug: slug,
       };
@@ -355,7 +355,7 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId, 
     if (!coreApi?.skillRegistryInstall) return;
     setGithubInstallLoading(true);
     try {
-      const body = { executor_id: ex, github_url: gh };
+      const body = { device_id: ex, github_url: gh };
       if (githubRef.trim()) body.github_ref = githubRef.trim();
       if (githubSkillSlug.trim()) body.skill_slug = githubSkillSlug.trim();
       if (githubOverwrite) body.overwrite = true;
@@ -376,12 +376,16 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId, 
     `${en._device_id || ''}::${en.skill_slug || ''}::${en.skill_md_relative || ''}`;
 
   const doUninstall = async (en) => {
-    if (!coreApi?.skillRegistryUninstall) return;
+    if (!coreApi?.skillRegistryUninstall || uninstallingKey) return;
     const slug = String(en.skill_slug || '').trim();
     const did = String(en._device_id || '').trim();
     const mdRel = String(en.skill_md_relative || '').trim();
     if (!did) {
       setInstalledActionMsg({ ok: false, text: '缺少设备信息' });
+      return;
+    }
+    if (en._shared || did.includes('@shared:')) {
+      setInstalledActionMsg({ ok: false, text: '共享执行端不允许卸载机主本地技能' });
       return;
     }
     if (!slug && !mdRel) {
@@ -404,7 +408,7 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId, 
     setInstalledActionMsg(null);
     setUninstallingKey(k);
     try {
-      const body = { executor_id: did };
+      const body = { device_id: did };
       if (slug) body.skill_slug = slug;
       if (mdRel) body.skill_md_relative = mdRel;
       const data = await coreApi.skillRegistryUninstall(body);
@@ -449,6 +453,7 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId, 
           _device_name: dname,
           _device_id: did,
           _online: Boolean(d.online),
+          _shared: Boolean(d.shared || did.includes('@shared:')),
         });
       }
     }
@@ -777,8 +782,14 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId, 
                           <button
                             type="button"
                             className="skills-hub-uninstall-btn"
-                            disabled={!en._online || busy}
-                            title={en._online ? '从该设备工作区删除此技能文件夹' : '执行端离线，无法卸载'}
+                            disabled={!en._online || en._shared || busy}
+                            title={
+                              en._shared
+                                ? '共享执行端不允许卸载机主本地技能'
+                                : en._online
+                                  ? '从该设备工作区删除此技能文件夹'
+                                  : '执行端离线，无法卸载'
+                            }
                             onClick={() => void doUninstall(en)}
                           >
                             {busy ? (

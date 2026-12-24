@@ -1198,3 +1198,34 @@
   background: color-mix(in srgb, var(--color-text, #18181b) 5%, transparent);
 }
 
+.settings-skills-local-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.settings-skills-local-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--color-danger, #b91c1c);
+  border-color: color-mix(in srgb, var(--color-danger, #b91c1c) 32%, var(--color-border, #e5e7eb));
+}
+
+.settings-skills-local-delete-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-danger, #b91c1c) 8%, transparent);
+  border-color: color-mix(in srgb, var(--color-danger, #b91c1c) 55%, transparent);
+  color: var(--color-danger, #991b1b);
+}
+
+.settings-skills-local-delete-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.settings-skills-local-action-msg {
+  margin: 0 0 10px;
+}
+
+

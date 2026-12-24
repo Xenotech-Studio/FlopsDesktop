@@ -236,6 +236,7 @@ class ExecutorRemote:
         get_connection_config: Optional[Callable[[], Dict[str, Any]]] = None,
         on_state: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_browser_visual_clear: Optional[Callable[[str, str, str], Any]] = None,
+        set_workspace_skills_sync_trigger: Optional[Callable[[Optional[Callable[[], None]]], None]] = None,
     ) -> None:
         """
         在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(..., send_meta, conversation_id)，
@@ -513,6 +514,12 @@ class ExecutorRemote:
                 def _send_executor_sync_payloads() -> None:
                     _send_update_capabilities()
                     _send_update_workspace_skills()
+
+                if set_workspace_skills_sync_trigger:
+                    try:
+                        set_workspace_skills_sync_trigger(_send_update_workspace_skills)
+                    except Exception:
+                        pass
 
                 git_latest: Dict[str, str] = {}
                 git_latest_lock = threading.Lock()
@@ -952,6 +959,11 @@ class ExecutorRemote:
                 if set_terminal_event_sender:
                     try:
                         set_terminal_event_sender(None)
+                    except Exception:
+                        pass
+                if set_workspace_skills_sync_trigger:
+                    try:
+                        set_workspace_skills_sync_trigger(None)
                     except Exception:
                         pass
                 try:

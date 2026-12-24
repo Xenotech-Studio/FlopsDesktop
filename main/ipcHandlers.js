@@ -10,6 +10,7 @@ const { createAgentReadRequests } = require("./agentReadRequests");
 const quickOpenGlobal = require("./quickOpenGlobalShortcut");
 const { createDownloadManager } = require("./downloadManager");
 const portForwardControl = require("./portForwardControl");
+const { uninstallLocalSkillViaTrash } = require("./localSkillUninstall");
 
 function registerIpcHandlers(opts) {
   const {
@@ -983,6 +984,24 @@ function registerIpcHandlers(opts) {
   });
   ipcMain.handle("core:executor:skillsShow", async () =>
     requestRuntimeWithAutoStart("/core/executor/skills/show"),
+  );
+  ipcMain.handle("core:executor:skillsUninstall", async (_event, payload) =>
+    uninstallLocalSkillViaTrash({
+      payload,
+      resolveSkill: (body) =>
+        requestRuntimeWithAutoStart("/core/executor/skills/resolve-uninstall", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body || {}),
+        }),
+      trashItem: (absPath) => shell.trashItem(absPath),
+      syncWorkspaceSkills: () =>
+        requestRuntimeWithAutoStart("/core/executor/skills/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        }),
+    }),
   );
 
   function skillRegistryQueryPath(basePath, queryObj) {

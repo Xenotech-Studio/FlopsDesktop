@@ -1,42 +1,32 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw, Trash2 } from "lucide-react";
 import SettingsHelpHint from "./SettingsHelpHint.jsx";
+import {
+  executeLocalSkillDelete,
+  getLocalSkillDeleteKey,
+  joinWorkspaceRelative,
+  skillDirRelative,
+  skillSourceLabel,
+  trashDestinationLabel,
+} from "../lib/localSkillDeleteModel.mjs";
 
-/** 将工作区根路径与相对路径（POSIX）拼成当前平台路径 */
-function joinWorkspaceRelative(workspaceRoot, relativePosix) {
-  const root = String(workspaceRoot || "").trim();
-  if (!root) return "";
-  const rel = String(relativePosix || "")
-    .replace(/\\/g, "/")
-    .replace(/^\/+/, "");
-  if (!rel) return root;
-  const sep = root.includes("\\") ? "\\" : "/";
-  const rootNorm = root.replace(/[\\/]+$/, "");
-  return rootNorm + sep + rel.split("/").join(sep);
-}
-
-/** `.flops/skills/foo/SKILL.md` → `.flops/skills/foo` */
-function skillDirRelative(skillMdRelative) {
-  const r = String(skillMdRelative || "").replace(/\\/g, "/");
-  if (!r) return "";
-  const i = r.lastIndexOf("/");
-  return i >= 0 ? r.slice(0, i) : "";
-}
-
-function skillSourceLabel(ss) {
-  if (!ss || typeof ss !== "object") return null;
-  const s = String(ss.source || "").toLowerCase();
-  if (s === "clawhub") return "ClawHub";
-  if (s === "github") return "GitHub";
-  return null;
-}
-
-function SkillRow({ workspaceRoot, item, onOpenPath, platform, highlighted = false, rowRef = null }) {
+function SkillRow({
+  workspaceRoot,
+  item,
+  onOpenPath,
+  onDeleteSkill,
+  deleting = false,
+  anyDeleting = false,
+  platform,
+  highlighted = false,
+  rowRef = null,
+}) {
   const slug = String(item?.skill_slug || "").trim() || "—";
   const desc = typeof item?.description === "string" ? item.description.trim() : "";
   const relMd = typeof item?.skill_md_relative === "string" ? item.skill_md_relative : "";
   const dirAbs = joinWorkspaceRelative(workspaceRoot, skillDirRelative(relMd));
   const src = skillSourceLabel(item?.skill_source);
+  const trashName = trashDestinationLabel(platform);
 
   return (
     <div
@@ -56,23 +46,36 @@ function SkillRow({ workspaceRoot, item, onOpenPath, platform, highlighted = fal
           </div>
         ) : null}
       </div>
-      <button
-        type="button"
-        className="app-update-check-btn settings-skills-local-open-btn"
-        disabled={!dirAbs}
-        onClick={() => onOpenPath(dirAbs)}
-        title={
-          dirAbs
-            ? platform === "darwin"
-              ? `在访达中打开：${dirAbs}`
-              : platform === "win32"
-                ? `在资源管理器中打开：${dirAbs}`
-                : `打开：${dirAbs}`
-            : undefined
-        }
-      >
-        打开
-      </button>
+      <div className="settings-skills-local-row-actions">
+        <button
+          type="button"
+          className="app-update-check-btn settings-skills-local-open-btn"
+          disabled={!dirAbs || deleting}
+          onClick={() => onOpenPath(dirAbs)}
+          title={
+            dirAbs
+              ? platform === "darwin"
+                ? `在访达中打开：${dirAbs}`
+                : platform === "win32"
+                  ? `在资源管理器中打开：${dirAbs}`
+                  : `打开：${dirAbs}`
+              : undefined
+          }
+        >
+          打开
+        </button>
+        <button
+          type="button"
+          className="app-update-check-btn settings-skills-local-delete-btn"
+          disabled={(!relMd && slug === "—") || anyDeleting}
+          onClick={() => onDeleteSkill(item)}
+          aria-label={`删除本地技能 ${slug}`}
+          title={dirAbs ? `将 ${dirAbs} 移入${trashName}` : `移入${trashName}`}
+        >
+          <Trash2 size={13} aria-hidden="true" />
+          <span>{deleting ? "删除中…" : "删除"}</span>
+        </button>
+      </div>
     </div>
   );
 }
@@ -82,9 +85,12 @@ export default function SettingsSkillsLocalSection({ coreApi, onGoToExecutorTab,
   const [loading, setLoading] = useState(false);
   const [loadErr, setLoadErr] = useState("");
   const [openErr, setOpenErr] = useState("");
+  const [actionMsg, setActionMsg] = useState(null);
+  const [deletingKey, setDeletingKey] = useState("");
   const [highlightedSlug, setHighlightedSlug] = useState("");
   const rowRefs = useRef(new Map());
   const handledFocusTokenRef = useRef(0);
+  const deletingRef = useRef(false);
 
   const platform = coreApi?.platform || "";
 
@@ -140,6 +146,38 @@ export default function SettingsSkillsLocalSection({ coreApi, onGoToExecutorTab,
       }
     },
     [coreApi],
+  );
+
+  const onDeleteSkill = useCallback(
+    async (item) => {
+      await executeLocalSkillDelete({
+        item,
+        workspaceRoot,
+        platform,
+        inFlightRef: deletingRef,
+        confirmFn: (msg) => window.confirm(msg),
+        uninstallExecutorSkill: coreApi?.uninstallExecutorSkill,
+        onStart: (key) => {
+          setDeletingKey(key);
+          setActionMsg(null);
+          setOpenErr("");
+        },
+        onSuccess: ({ slug, message }) => {
+          setActionMsg({ ok: true, text: message });
+          if (highlightedSlug && slug && highlightedSlug.toLowerCase() === slug.toLowerCase()) {
+            setHighlightedSlug("");
+          }
+        },
+        onError: (text) => {
+          setActionMsg({ ok: false, text });
+        },
+        onFinish: () => {
+          setDeletingKey("");
+        },
+        reload: load,
+      });
+    },
+    [coreApi, workspaceRoot, platform, highlightedSlug, load],
   );
 
   const flopsRootAbs = workspaceRoot ? joinWorkspaceRelative(workspaceRoot, ".flops/skills") : "";
@@ -255,18 +293,36 @@ export default function SettingsSkillsLocalSection({ coreApi, onGoToExecutorTab,
               )}
             </button>
           </div>
+          {actionMsg ? (
+            <div
+              className={
+                actionMsg.ok
+                  ? "skills-hub-banner skills-hub-banner--success settings-skills-local-action-msg"
+                  : "skills-hub-banner skills-hub-banner--error settings-skills-local-action-msg"
+              }
+              role="status"
+              aria-live="polite"
+            >
+              {actionMsg.text}
+            </div>
+          ) : null}
+
           {effective.length === 0 ? (
             <p className="settings-section-desc settings-skills-local-empty">空</p>
           ) : (
             <div className="settings-skills-local-list">
               {effective.map((item, idx) => {
                 const slugKey = String(item?.skill_slug || "").trim().toLowerCase();
+                const rowDeleteKey = getLocalSkillDeleteKey(item);
                 return (
                   <SkillRow
                     key={`${item?.skill_slug || idx}-eff`}
                     workspaceRoot={workspaceRoot}
                     item={item}
                     onOpenPath={onOpenPath}
+                    onDeleteSkill={onDeleteSkill}
+                    deleting={deletingKey === rowDeleteKey}
+                    anyDeleting={Boolean(deletingKey)}
                     platform={platform}
                     highlighted={Boolean(highlightedSlug && slugKey === highlightedSlug.toLowerCase())}
                     rowRef={(el) => {
