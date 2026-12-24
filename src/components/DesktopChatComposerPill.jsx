@@ -1,4 +1,5 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Monitor } from "lucide-react";
 import { hasVisibleAriaModal, isEscClaimActive, useEscClaim } from "../lib/escClaimRegistry.js";
 import {
   resolveComposerEditableToBlurOnEscape,
@@ -800,9 +801,17 @@ function DesktopChatComposerPill({
                     {isLocal ? (
                       <span
                         className="slash-skill-menu__badge slash-skill-menu__badge--local"
-                        title={`设备 ID: ${skill._deviceId}${skill.skill_md_relative ? ` · ${skill.skill_md_relative}` : ""}`}
+                        title={`${skill._deviceDisplayLabel || skill._badge}${skill._isCurrentDevice ? "（本机）" : ""} · 设备 ID: ${skill._deviceId}${skill.skill_md_relative ? ` · ${skill.skill_md_relative}` : ""}`}
                       >
-                        {skill._badge}
+                        <Monitor
+                          size={11}
+                          strokeWidth={2}
+                          className="slash-skill-menu__badge-icon"
+                          aria-hidden="true"
+                        />
+                        <span className="slash-skill-menu__badge-text">
+                          {skill._deviceDisplayLabel || skill._badge}
+                        </span>
                       </span>
                     ) : null}
                     {skill._label && skill._label !== skill.slug ? (
