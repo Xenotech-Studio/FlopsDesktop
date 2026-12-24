@@ -449,6 +449,24 @@ contextBridge.exposeInMainWorld("flopsCore", {
       return () => ipcRenderer.removeListener("computer-use-permissions:status-changed", handler);
     },
   },
+  /** 跨平台桌面控制（Computer Use：macOS / Windows）：用户显式总开关、只读状态与紧急停止 */
+  computerUse: {
+    getState: () => ipcRenderer.invoke("computer-use:get-state"),
+    setEnabled: (enabled) => ipcRenderer.invoke("computer-use:set-enabled", { enabled: Boolean(enabled) }),
+    emergencyStop: () => ipcRenderer.invoke("computer-use:emergency-stop"),
+    onStateChanged: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const handler = (_e, data) => cb(data);
+      ipcRenderer.on("computer-use:state-changed", handler);
+      return () => ipcRenderer.removeListener("computer-use:state-changed", handler);
+    },
+    onActivity: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const handler = (_e, data) => cb(data);
+      ipcRenderer.on("computer-use:activity", handler);
+      return () => ipcRenderer.removeListener("computer-use:activity", handler);
+    },
+  },
   checkForUpdates: () => ipcRenderer.invoke("app:checkForUpdates"),
   quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
   /** 关闭并重新打开应用（退出后自动起新实例）。启动参数类设置改完要靠它生效。 */

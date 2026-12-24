@@ -12,6 +12,7 @@ const {
   powerMonitor,
   screen,
   systemPreferences,
+  desktopCapturer,
 } = require("electron");
 // Set the native default before any session/renderer is created. In Electron 45,
 // session/WebContents UA overrides alone do not reach OOPIF JS and fetch.
@@ -40,6 +41,7 @@ const { installExternalUrlGuard, routeToRenderer } = require("./main/externalUrl
 const browserView = require("./main/browserView");
 const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
 const { createMacosComputerUsePermissionsController } = require("./main/macosComputerUsePermissions");
+const { createComputerUseController } = require("./main/computerUse");
 const { registerNativeScroll } = require("./main/nativeScroll");
 const { registerNativeWorkspaceKeys } = require("./main/nativeWorkspaceKeys");
 const { installMacWorkspaceKeyRelay } = require("./main/macWorkspaceKeyRelay");
@@ -47,6 +49,7 @@ const { installComposerFocus } = require("./main/pageNavigationRelay");
 let nativeScroll;
 let nativeWorkspaceKeys;
 let macosComputerUsePermissions = null;
+let computerUse = null;
 
 // GPU 加速: Electron 默认 blocklist 会关掉 M 芯片的硬件合成，强制软件渲染
 // 导致 FlowTask 画布平移/网页渲染严重卡顿；三条 flag 恢复 Metal 硬件路径。
@@ -1425,6 +1428,20 @@ app.whenReady().then(async () => {
   // 端口/token 才能随 env 继承给 Core。
   browserView.configure({ getMainWindow, app, appRoot: __dirname });
   await browserView.startBridgeServer();
+  computerUse = createComputerUseController({
+    app,
+    BrowserWindow,
+    screen,
+    desktopCapturer,
+    systemPreferences,
+    nativeTheme,
+    settings,
+    getMainWindow,
+    effectiveAppearanceIsDark,
+    appRoot: __dirname,
+  });
+  await computerUse.startBridgeServer();
+  runtime.setComputerUseBridgeProvider(() => computerUse?.getBridgeInfo?.() || null);
   const winCloseSetting = settings.readWindowCloseSetting();
   destroyWindowOnClose = winCloseSetting.destroyWindowOnClose;
   // 启动即把持久化的外壳主题下发到进程级 nativeTheme.themeSource，使内嵌浏览器
@@ -1500,6 +1517,7 @@ app.whenReady().then(async () => {
       shell,
       reregisterGlobalQuickOpenShortcut,
       macosComputerUsePermissions,
+      computerUse,
     });
     floatBall.registerIpcHandlers(ipcMain);
     browserView.registerIpcHandlers(ipcMain);
@@ -1542,6 +1560,7 @@ app.whenReady().then(async () => {
     shell,
     reregisterGlobalQuickOpenShortcut,
     macosComputerUsePermissions,
+    computerUse,
   });
   floatBall.registerIpcHandlers(ipcMain);
   browserView.registerIpcHandlers(ipcMain);
@@ -1561,6 +1580,7 @@ app.on("hide", () => {
 app.on("will-quit", () => {
   flushMainWindowState();
   macosComputerUsePermissions?.destroy();
+  computerUse?.destroy();
   conversationAudioRegistry.clear();
   globalShortcut.unregisterAll();
   browserView.destroyAll();
@@ -1576,6 +1596,7 @@ app.on("before-quit", (event) => {
   }
   isQuitting = true;
   macosComputerUsePermissions?.destroy();
+  computerUse?.destroy();
   floatBall.destroyFloatBallWindow();
   runtime.stopRuntimeStatusMonitor();
   destroyTray();

@@ -72,6 +72,12 @@ from ..skill_invoke_prepare import (
 )
 from ..powershell_help_reference import build_local_powershell_help_result
 from .browser_bridge import bridge_health_ok, browser_bridge_available, call_browser, update_bridge
+from .computer_use_bridge import (
+    call_computer_use,
+    computer_use_bridge_available,
+    computer_use_bridge_health_ok,
+    update_computer_use_bridge,
+)
 from ..chat_payload import (
     normalize_outbound_message,
     outbound_message_is_nonempty,
@@ -1465,6 +1471,10 @@ class RuntimeService:
             # command" 收场，而**后台式更糟——它是静默的**：agent 收到"已在后台等待，稍后
             # 通知你"，回报却因为 404 被 fire-and-forget 吞掉，那条通知永远不会来。
             caps.append("executor.browser.wait")
+        # 桌面控制（Computer Use，macOS / Windows）：仅当 Electron 主进程回环桥真实可达且平台受支持时上报。
+        if computer_use_bridge_health_ok():
+            caps.append("executor.computer_use")
+            caps.append("executor.computer_use.v1")
         return caps
 
     def _device_info(self) -> Dict[str, str]:
@@ -3400,6 +3410,13 @@ class RuntimeService:
         # 推完立刻真探一次（force 绕过缓存），让本次回执就能告诉主进程"通没通"，
         # 而不是回一个"我记下了"然后能力上报还要等下一拍才知道对不对。
         result["healthy"] = bridge_health_ok(force=True)
+        return result
+
+    def update_computer_use_bridge(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """接收 Electron 主进程推送的新桌面控制反向通道地址（POST /core/computer-use-bridge/update）。"""
+        data = payload if isinstance(payload, dict) else {}
+        result = update_computer_use_bridge(str(data.get("url") or ""), str(data.get("token") or ""))
+        result["healthy"] = computer_use_bridge_health_ok(force=True)
         return result
 
     def set_layout_preferences(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -10483,6 +10500,120 @@ class RuntimeService:
         timeout = 20.0 if command in ("frame.grab", "frame.next", "frame.start") else 30.0
         return call_browser(command, payload, timeout=timeout, conversation_id=str(conversation_id or ""), origin="user")
 
+    def _run_local_computer_tool(
+        self, tool_name: str, arguments: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """桌面控制工具（Computer Use）：转发到 Electron 主进程回环桥执行。"""
+        a = arguments if isinstance(arguments, dict) else {}
+        if not computer_use_bridge_available():
+            return {
+                "ok": False,
+                "error_code": "computer_use_bridge_unavailable",
+                "error": "桌面控制不可用：请在 macOS 或 Windows 的 FlopsDesktop 应用内运行执行端。",
+            }
+
+        if tool_name == "local_computer_screen_info":
+            return call_computer_use("screen_info", {}, timeout=10.0)
+
+        if tool_name == "local_computer_screenshot":
+            res = call_computer_use(
+                "screenshot",
+                {"display_id": a.get("display_id")},
+                timeout=30.0,
+            )
+            if not res.get("ok"):
+                return res
+            b64 = res.get("base64") or ""
+            if not b64:
+                return {"ok": False, "error": "computer screenshot returned empty image"}
+            import tempfile
+
+            tmp_path = None
+            try:
+                data = base64.b64decode(b64)
+                fd, tmp_name = tempfile.mkstemp(suffix=".png", prefix="flops-computer-shot-")
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                tmp_path = Path(tmp_name)
+                vision = self._read_image_for_agent_vision(tmp_path)
+                if isinstance(vision, dict) and vision.get("ok"):
+                    logical_w = res.get("logical_width")
+                    logical_h = res.get("logical_height")
+                    img_w = vision.get("width") or res.get("image_width")
+                    img_h = vision.get("height") or res.get("image_height")
+                    vision["display_id"] = res.get("display_id")
+                    vision["origin_x"] = res.get("origin_x")
+                    vision["origin_y"] = res.get("origin_y")
+                    vision["logical_width"] = logical_w
+                    vision["logical_height"] = logical_h
+                    vision["scale_factor"] = res.get("scale_factor")
+                    vision["image_width"] = img_w
+                    vision["image_height"] = img_h
+                    vision["coordinate_space"] = res.get("coordinate_space") or "display_logical"
+                    if logical_w and img_w:
+                        vision["coord_scale_x"] = round(float(logical_w) / float(img_w), 6)
+                    if logical_h and img_h:
+                        vision["coord_scale_y"] = round(float(logical_h) / float(img_h), 6)
+                return vision
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": f"computer screenshot save/upload failed: {e}"}
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        if tool_name == "local_computer_mouse_move":
+            return call_computer_use(
+                "mouse_move",
+                {"x": a.get("x"), "y": a.get("y"), "display_id": a.get("display_id")},
+                timeout=15.0,
+            )
+
+        if tool_name == "local_computer_mouse_click":
+            return call_computer_use(
+                "mouse_click",
+                {
+                    "x": a.get("x"),
+                    "y": a.get("y"),
+                    "button": a.get("button"),
+                    "click_count": a.get("click_count"),
+                    "modifiers": a.get("modifiers"),
+                    "display_id": a.get("display_id"),
+                },
+                timeout=15.0,
+            )
+
+        if tool_name == "local_computer_mouse_scroll":
+            return call_computer_use(
+                "mouse_scroll",
+                {
+                    "x": a.get("x"),
+                    "y": a.get("y"),
+                    "delta_x": a.get("delta_x"),
+                    "delta_y": a.get("delta_y"),
+                    "display_id": a.get("display_id"),
+                },
+                timeout=15.0,
+            )
+
+        if tool_name == "local_computer_type":
+            return call_computer_use(
+                "type",
+                {"text": a.get("text")},
+                timeout=20.0,
+            )
+
+        if tool_name == "local_computer_press_key":
+            return call_computer_use(
+                "press_key",
+                {"key": a.get("key"), "modifiers": a.get("modifiers")},
+                timeout=15.0,
+            )
+
+        return {"ok": False, "error": f"Unknown computer-use tool: {tool_name}"}
+
     def _run_local_tool_task(
         self,
         tool_name: str,
@@ -10498,6 +10629,8 @@ class RuntimeService:
         if tool_name.startswith("local_browser_"):
             _bcid = ((task or {}).get("conversation_id") if isinstance(task, dict) else "") or ""
             return self._run_local_browser_tool(tool_name, arguments, conversation_id=_bcid)
+        if tool_name.startswith("local_computer_"):
+            return self._run_local_computer_tool(tool_name, arguments)
         if tool_name == "local_git_query":
             tid = str((task or {}).get("task_id") or "")
             try:

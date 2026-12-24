@@ -820,6 +820,9 @@ def build_handler(
                 if path == "/core/browser-bridge/update":
                     _json_response(self, 200, service.update_browser_bridge(payload))
                     return
+                if path == "/core/computer-use-bridge/update":
+                    _json_response(self, 200, service.update_computer_use_bridge(payload))
+                    return
                 if path == "/core/user/layout-preferences":
                     _json_response(self, 200, service.set_layout_preferences(payload))
                     return

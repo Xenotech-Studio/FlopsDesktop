@@ -43,6 +43,14 @@ def core_internal_ports(core_port: int) -> Set[int]:
             ports.add(int(bridge.port))
     except Exception:
         pass
+    try:
+        from ..shared.service import computer_use_bridge
+
+        cu_bridge = urlparse(computer_use_bridge._bridge_url() or "")  # pyright: ignore[reportPrivateUsage]
+        if cu_bridge.port:
+            ports.add(int(cu_bridge.port))
+    except Exception:
+        pass
     return ports
 
 

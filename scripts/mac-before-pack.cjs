@@ -9,12 +9,17 @@ module.exports = function beforePack(context) {
     require('./bundle-portability.cjs').verifyCertifiBundle(bundle);
   }
   require('./mac-notarization.cjs').beforePack(context);
-  if (context.electronPlatformName === 'win32') require('./build-windows-system-volume.cjs').buildWindowsSystemVolume(typeof context.arch === 'string' ? context.arch : require('builder-util').Arch[context.arch]);
+  if (context.electronPlatformName === 'win32') {
+    const winArch = typeof context.arch === 'string' ? context.arch : require('builder-util').Arch[context.arch];
+    require('./build-windows-system-volume.cjs').buildWindowsSystemVolume(winArch);
+    require('./build-windows-computer-use.cjs').buildWindowsComputerUse(winArch);
+  }
   if (context.electronPlatformName === 'darwin') require('./build-voice-capture.cjs').buildVoiceCapture();
   if (context.electronPlatformName === 'darwin') {
     const arch = typeof context.arch === 'string' ? context.arch : require('builder-util').Arch[context.arch];
     require('./build-native-scroll.cjs').buildNativeScroll(arch);
     require('./build-system-volume.cjs').buildSystemVolume(arch);
     require('./build-mac-workspace-keys.cjs').buildMacWorkspaceKeys(arch);
+    require('./build-computer-use.cjs').buildComputerUse(arch);
   }
 };

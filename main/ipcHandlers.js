@@ -31,6 +31,7 @@ function registerIpcHandlers(opts) {
     shell,
     reregisterGlobalQuickOpenShortcut,
     macosComputerUsePermissions,
+    computerUse,
   } = opts;
 
   ipcMain.handle('core:network:restart', event => {
@@ -114,6 +115,9 @@ function registerIpcHandlers(opts) {
 
   if (macosComputerUsePermissions?.registerIpcHandlers) {
     macosComputerUsePermissions.registerIpcHandlers(ipcMain, { trustedAppPage });
+  }
+  if (computerUse?.registerIpcHandlers) {
+    computerUse.registerIpcHandlers(ipcMain, { trustedAppPage });
   }
 
   /** composer 性能诊断用：GPU 子进程本次运行里崩溃/异常退出过几次（main.js 顶部强制
