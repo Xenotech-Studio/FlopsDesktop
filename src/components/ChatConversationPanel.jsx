@@ -11286,6 +11286,7 @@ function ChatConversationPanel({
               flowdocTxBase={cowriterFlowdocTxBase}
               getConversationId={getConversationIdForFlowdocPick}
               getKConvWire={getCurrentConversationKConvWire}
+              conversationTitleById={conversationTitleById}
               onPickFlowDocRef={handlePickFlowDocRef}
               onOpenCoplanner={handleOpenCoplannerFromComposer}
               onOpenCocoder={handleOpenCocoderFromComposer}
@@ -12183,6 +12184,7 @@ function ChatConversationPanel({
                   flowdocTxBase={cowriterFlowdocTxBase}
                   getConversationId={getConversationIdForFlowdocPick}
                   getKConvWire={getCurrentConversationKConvWire}
+                  conversationTitleById={conversationTitleById}
                   onPickFlowDocRef={handlePickFlowDocRef}
                   // disableLeftPane（项目页对话卡）下这些入口点了也铺不开分栏，传 null 让菜单项直接不出现
                   onOpenCoplanner={disableLeftPane ? null : handleOpenCoplannerFromComposer}
