@@ -43,6 +43,7 @@ export default function DocsWorkspace({
    * 顶栏那条下边线也就止于间隙、不再顶到卡上；不在，则文档区照常铺到右缘（否则边线会短一截，像没画完）。
    */
   chatDockOpen = false,
+  conversationTitleById = null,
 }) {
   const serverBaseUrl = String(session?.server_base_url || "").trim().replace(/\/$/, "");
   const token = String(session?.access_token || "").trim();
@@ -266,6 +267,7 @@ export default function DocsWorkspace({
           onRevealed={() => setTreeReveal(null)}
           rowContextMenuExtras={treeRowMenuExtras}
           draftsSectionMode="all"
+          conversationTitleById={conversationTitleById}
         />
         <div
           className="cowriter-external-tree-resize-handle"
