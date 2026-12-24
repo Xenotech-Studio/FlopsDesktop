@@ -2,6 +2,8 @@
 
 const { ipcRenderer } = require("electron");
 
+const EXPECTED_SNAPSHOT_SCHEMA_VERSION = 2;
+
 const FALLBACK_PERMISSIONS = {
   accessibility: {
     id: "accessibility",
@@ -28,7 +30,26 @@ function getPermissionState(snapshot, permId) {
     : snapshot.accessibility || { granted: false, status: "unknown" };
 }
 
+function isSnapshotVersionMismatch(snapshot, initSchemaVersion) {
+  if (!snapshot || typeof snapshot !== "object") return false;
+  const snapVer = Number(snapshot.schemaVersion);
+  if (!Number.isFinite(snapVer) || snapVer !== EXPECTED_SNAPSHOT_SCHEMA_VERSION) {
+    return true;
+  }
+  if (initSchemaVersion !== undefined && Number(initSchemaVersion) !== EXPECTED_SNAPSHOT_SCHEMA_VERSION) {
+    return true;
+  }
+  if (snapshot.supported && !snapshot.tccResponsibility?.resolutionMethod) {
+    return true;
+  }
+  return false;
+}
+
 window.addEventListener("DOMContentLoaded", async () => {
+  const headerEl = document.querySelector(".perm-helper-header");
+  const tabsEl = document.querySelector(".perm-helper-tabs");
+  const bodyEl = document.querySelector(".perm-helper-body");
+  const footerEl = document.querySelector(".perm-helper-footer");
   const closeBtn = document.getElementById("close-btn");
   const tabAccessibility = document.getElementById("tab-accessibility");
   const tabScreenRecording = document.getElementById("tab-screenRecording");
@@ -54,23 +75,74 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   let state = {
     snapshot: null,
+    initSchemaVersion: undefined,
     activePermission: "accessibility",
     permissions: FALLBACK_PERMISSIONS,
     canRelaunch: false,
+    iconDataUrl: null,
   };
+  let fitRaf = 0;
+
+  function scheduleFitWindowHeight() {
+    if (fitRaf) cancelAnimationFrame(fitRaf);
+    fitRaf = requestAnimationFrame(() => {
+      fitRaf = 0;
+      let naturalBodyHeight = bodyEl?.scrollHeight || 0;
+      if (bodyEl) {
+        const bodyRect = bodyEl.getBoundingClientRect();
+        let contentBottom = bodyRect.top;
+        for (const child of bodyEl.children) {
+          if (!child.hidden) {
+            contentBottom = Math.max(contentBottom, child.getBoundingClientRect().bottom);
+          }
+        }
+        const computedBottomPad = Number.parseFloat(getComputedStyle(bodyEl).paddingBottom) || 10;
+        const measured = Math.ceil(Math.max(0, contentBottom - bodyRect.top) + computedBottomPad);
+        naturalBodyHeight =
+          bodyEl.scrollHeight > bodyEl.clientHeight + 2
+            ? Math.max(measured, bodyEl.scrollHeight)
+            : measured;
+      }
+      const h =
+        (headerEl?.offsetHeight || 0) +
+        (tabsEl?.offsetHeight || 0) +
+        naturalBodyHeight +
+        (footerEl?.offsetHeight || 0) +
+        4;
+      if (h > 0) {
+        void ipcRenderer.invoke("computer-use-permissions:helper:fit-height", { height: h }).catch(() => {});
+      }
+    });
+  }
 
   function setFeedback(text) {
     if (!text) {
       feedbackEl.hidden = true;
       feedbackEl.textContent = "";
+      scheduleFitWindowHeight();
       return;
     }
     feedbackEl.textContent = text;
     feedbackEl.hidden = false;
+    scheduleFitWindowHeight();
+  }
+
+  function setCardIcon({ dataUrl, fallbackText }) {
+    if (dataUrl) {
+      appIconEl.src = dataUrl;
+      appIconEl.hidden = false;
+      appIconFallbackEl.hidden = true;
+    } else {
+      appIconEl.removeAttribute("src");
+      appIconEl.hidden = true;
+      appIconFallbackEl.textContent = fallbackText || "F";
+      appIconFallbackEl.hidden = false;
+    }
   }
 
   function render() {
     const snap = state.snapshot;
+    const versionMismatch = isSnapshotVersionMismatch(snap, state.initSchemaVersion);
     const permId = state.activePermission === "screenRecording" ? "screenRecording" : "accessibility";
     const meta = state.permissions[permId] || FALLBACK_PERMISSIONS[permId];
     const current = getPermissionState(snap, permId);
@@ -90,57 +162,103 @@ window.addEventListener("DOMContentLoaded", async () => {
         ? "受限制"
         : "待授权";
 
-    if (current.granted) {
+    const bundle = snap?.appBundle || null;
+    const tcc = snap?.tccResponsibility || null;
+    const resolutionMethod = bundle?.resolutionMethod || tcc?.resolutionMethod || "unverified";
+    const delegatedToHost = Boolean(bundle?.delegatedToHost || tcc?.delegatedToHost);
+    const canDrag = !versionMismatch && Boolean(bundle?.canDrag && bundle?.path);
+    const targetDisplayName = bundle?.displayName || (bundle?.name ? bundle.name.replace(/\.app$/i, "") : "FlopsDesktop");
+
+    if (versionMismatch) {
+      permGuideEl.textContent = "请先重启应用后再授权，避免将错误的应用拖入系统设置。";
+    } else if (current.granted) {
       permGuideEl.textContent = snap?.allGranted
-        ? "两项 Computer Use 权限均已就绪，现在可以关闭本浮窗。"
-        : `「${meta.label}」已生效。可切换到另一项继续授权，或点击完成关闭浮窗。`;
+        ? "两项权限均已开启，现在可以关闭此窗口。"
+        : `「${meta.label}」已开启，可切换另一项继续授权，或点击完成。`;
+    } else if (!canDrag) {
+      permGuideEl.textContent = "暂无法可靠确认应授权的应用，已禁用拖拽以避免拖错。";
     } else {
-      permGuideEl.textContent =
-        `将下方应用拖入「${meta.settingsPaneName}」列表；若列表已有条目，直接打开右侧开关即可。`;
+      permGuideEl.textContent = `把下方「${targetDisplayName}」拖入「${meta.settingsPaneName}」列表，并打开右侧开关。`;
     }
 
-    const bundle = snap?.appBundle || null;
-    const runningBundle = snap?.runningAppBundle || null;
-    const delegatedToHost = Boolean(bundle?.delegatedToHost || snap?.tccResponsibility?.delegatedToHost);
-    const canDrag = Boolean(bundle?.canDrag && bundle?.path);
     dragCardEl.draggable = canDrag;
     dragCardEl.classList.toggle("is-disabled", !canDrag);
-    dragCardEl.dataset.bundlePath = bundle?.path || "";
-    bundleNameEl.textContent = bundle?.name || "FlopsDesktop.app";
-    bundlePathEl.textContent = bundle?.path || snap?.tccResponsibility?.responsiblePath || "未定位到当前 .app 应用包";
-    bundlePathEl.title = bundle?.path || snap?.tccResponsibility?.responsiblePath || "";
-    dragPillEl.textContent = canDrag ? "按住拖拽" : "不可拖拽";
+    dragCardEl.dataset.bundlePath = canDrag ? bundle.path : "";
     revealBtn.disabled = !canDrag;
 
-    let noteText = "";
-    if (delegatedToHost) {
-      const hostName = bundle?.name || snap?.tccResponsibility?.responsiblePath || "宿主应用";
-      const runningName = runningBundle?.name || "FlopsDesktop.app";
-      noteText = canDrag
-        ? `当前 ${runningName} 由宿主应用「${hostName}」启动，macOS TCC 实际校验的是「${hostName}」而非临时开发包。拖入下方「${hostName}」并重启「${hostName}」后生效；正式使用请直接从访达/程序坞启动已安装的 FlopsDesktop.app。`
-        : `当前进程由非 .app 宿主（${hostName}）拉起，macOS TCC 归属于该宿主，拖入临时开发包无效；请直接从访达/程序坞启动已安装的 FlopsDesktop.app。`;
+    if (versionMismatch) {
+      bundleNameEl.textContent = "需要重启应用以同步版本";
+      bundlePathEl.textContent = "当前后台进程版本较旧，已禁用拖拽";
+      bundlePathEl.title = "";
+      dragPillEl.textContent = "需重启";
+      setCardIcon({ dataUrl: null, fallbackText: "!" });
     } else if (!canDrag) {
-      noteText = "未能解析当前运行的 .app 包路径，请点击「+」手动选择 FlopsDesktop.app。";
-    } else if (bundle.translocated) {
-      noteText = "检测到应用正从临时隔离路径运行，建议先移入「应用程序」文件夹后再授权。";
-    } else if (!bundle.isPackaged) {
-      noteText =
-        bundle.identityKind === "dev-branded"
-          ? "当前为开发模式临时签名包（ad-hoc），每次 yarn dev 都会生成新的 run-* 路径；正式使用请直接启动已安装的 FlopsDesktop.app。"
-          : "当前为非打包开发运行环境，拖入的将是当前 Electron 运行包。";
+      bundleNameEl.textContent = bundle?.identityKind === "responsible-binary"
+        ? (bundle?.name || "当前运行环境不支持拖拽")
+        : "暂无法确认应授权应用";
+      bundlePathEl.textContent = bundle?.identityKind === "responsible-binary"
+        ? (tcc?.responsiblePath || "当前运行环境不是标准 .app 应用")
+        : "已暂停拖拽，防止拖入错误应用";
+      bundlePathEl.title = tcc?.responsiblePath || "";
+      dragPillEl.textContent = "已禁用";
+      setCardIcon({ dataUrl: null, fallbackText: "?" });
+    } else {
+      bundleNameEl.textContent = bundle.name || "FlopsDesktop.app";
+      bundlePathEl.textContent = bundle.path;
+      bundlePathEl.title = bundle.path;
+      dragPillEl.textContent = "按住拖拽";
+      setCardIcon({
+        dataUrl: state.iconDataUrl,
+        fallbackText: (targetDisplayName[0] || "F").toUpperCase(),
+      });
     }
+
+    let noteText = "";
+    let noteVariant = "";
+    if (versionMismatch) {
+      noteText =
+        "检测到当前后台主进程版本较旧，与新版引导界面不匹配，已禁用拖拽。请手动退出并重新启动 FlopsDesktop（开发模式请重新运行 yarn dev）后再试。";
+      noteVariant = "danger";
+    } else if (!canDrag) {
+      noteVariant = "danger";
+      if (bundle?.identityKind === "responsible-binary") {
+        noteText =
+          "当前运行环境由命令行或系统服务直接启动，无法通过拖拽应用包授权。请改从「应用程序」直接打开正式版 FlopsDesktop.app。";
+      } else {
+        noteText =
+          "未能可靠识别当前应授权的应用，已禁用默认拖拽以避免拖错。请从「应用程序」直接打开已安装的 FlopsDesktop.app。";
+      }
+    } else if (resolutionMethod === "ancestor-heuristic") {
+      noteText = `已根据当前启动环境推断需授权「${targetDisplayName}」（非系统底层实测）。如打开开关并重启「${targetDisplayName}」后仍未生效，请改从「应用程序」打开正式版 FlopsDesktop.app。`;
+      noteVariant = "accent";
+    } else if (delegatedToHost) {
+      noteText = `当前开发模式通过「${targetDisplayName}」运行，系统要求授权「${targetDisplayName}」，直接拖入即可（正式版请直接授权 FlopsDesktop.app）。`;
+    } else if (bundle?.translocated) {
+      noteText = "检测到应用正从临时隔离路径运行，建议先移入「应用程序」文件夹后再授权。";
+      noteVariant = "accent";
+    } else if (bundle && !bundle.isPackaged) {
+      noteText =
+        bundle.identityKind === "dev-branded" || bundle.isAdHocSigned === true
+          ? "当前为开发模式临时签名应用，重新启动 yarn dev 后路径会变化；日常使用请直接打开正式版 FlopsDesktop.app。"
+          : "当前为开发运行环境，拖入的将是当前 Electron 应用包。";
+    }
+
+    bundleNoteEl.classList.toggle("perm-helper-note--accent", noteVariant === "accent");
+    bundleNoteEl.classList.toggle("perm-helper-note--danger", noteVariant === "danger");
     bundleNoteEl.textContent = noteText;
     bundleNoteEl.hidden = !noteText;
 
-    const showRestartHint = Boolean(meta.needsRestartHint && !current.granted);
+    const showRestartHint = Boolean(!versionMismatch && canDrag && meta.needsRestartHint && !current.granted);
     if (showRestartHint) {
       restartNoteEl.textContent = delegatedToHost
-        ? `macOS 授予「屏幕录制」给「${bundle?.displayName || "宿主应用"}」后，必须重启「${bundle?.displayName || "宿主应用"}」（仅重启 FlopsDesktop 无法刷新宿主 TCC 缓存）。`
-        : "macOS 授予「屏幕录制」后，当前进程状态可能需要重启应用才能刷新生效。";
+        ? `系统开启「屏幕录制」开关后，请手动退出并重新打开「${targetDisplayName}」才能生效。`
+        : "系统开启「屏幕录制」开关后，如系统提示重启或状态未刷新，请重启 FlopsDesktop 使其生效。";
     }
     restartNoteEl.hidden = !showRestartHint;
     relaunchBtn.hidden = !(showRestartHint && state.canRelaunch && !delegatedToHost);
     doneBtn.hidden = !current.granted;
+
+    scheduleFitWindowHeight();
   }
 
   const initData = await ipcRenderer.invoke("computer-use-permissions:helper:init");
@@ -148,15 +266,12 @@ window.addEventListener("DOMContentLoaded", async () => {
     applyTheme(Boolean(initData.dark));
     state = {
       snapshot: initData.snapshot || null,
+      initSchemaVersion: initData.schemaVersion,
       activePermission: initData.activePermission || "accessibility",
       permissions: initData.permissions || FALLBACK_PERMISSIONS,
       canRelaunch: Boolean(initData.canRelaunch),
+      iconDataUrl: initData.iconDataUrl || null,
     };
-    if (initData.iconDataUrl) {
-      appIconEl.src = initData.iconDataUrl;
-      appIconEl.hidden = false;
-      appIconFallbackEl.hidden = true;
-    }
     render();
   }
 

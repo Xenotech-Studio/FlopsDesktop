@@ -7,7 +7,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const {
+  PERMISSIONS_SNAPSHOT_SCHEMA_VERSION,
   PERMISSION_METADATA,
+  extractOutermostAppBundleFromCommand,
+  inferExternalHostFromAncestors,
   resolveRunningAppBundle,
   readPermissionSnapshot,
   createMacosComputerUsePermissionsController,
@@ -48,6 +51,12 @@ function createFakeBrowserWindowClass() {
       this.alwaysOnTopArgs = null;
       this.workspacesArgs = null;
       this.loadedFile = null;
+      this.bounds = {
+        x: options.x ?? 0,
+        y: options.y ?? 0,
+        width: options.width ?? 360,
+        height: options.height ?? 460,
+      };
       this.sentMessages = [];
       this.startDragCalls = [];
       const self = this;
@@ -67,6 +76,12 @@ function createFakeBrowserWindowClass() {
     }
     isDestroyed() {
       return this.destroyed;
+    }
+    getBounds() {
+      return { ...this.bounds };
+    }
+    setBounds(next) {
+      this.bounds = { ...this.bounds, ...next };
     }
     setAlwaysOnTop(...args) {
       this.alwaysOnTopArgs = args;
@@ -536,4 +551,218 @@ test("resolveTccTargetBundle and controller target the real TCC responsible host
   } finally {
     controller.destroy();
   }
+});
+
+test("4-tier permission target resolution distinguishes system-api, ancestor-heuristic, packaged-launch-heuristic, and unverified", () => {
+  const devBundle = "/Users/dev/Flops/FlopsDesktop/node_modules/.flops-dev-apps/run-b1QZhM/FlopsDesktop.app";
+  const devExec = `${devBundle}/Contents/MacOS/Electron`;
+  const packagedBundle = "/Applications/FlopsDesktop.app";
+  const packagedExec = `${packagedBundle}/Contents/MacOS/FlopsDesktop`;
+  const vscodeBundle = "/Applications/Visual Studio Code.app";
+  const existing = new Set([devBundle, packagedBundle, vscodeBundle]);
+  const fsImpl = { existsSync: (p) => existing.has(p) };
+
+  // Helper: nested helper bundle inside Contents/Frameworks resolves to outer host .app
+  assert.equal(
+    extractOutermostAppBundleFromCommand(
+      "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin) --type=utility",
+    ),
+    vscodeBundle,
+  );
+
+  // Tier 1: system-api self-owned with ad-hoc signing inspection
+  const selfSnap = readPermissionSnapshot({
+    platform: "darwin",
+    execPath: devExec,
+    app: { isPackaged: false },
+    fsImpl,
+    pid: 5000,
+    ppid: 1,
+    readResponsibleIdentity: () => ({
+      pid: 5000,
+      processPath: devExec,
+      responsiblePid: 5000,
+      responsiblePath: devExec,
+      signing: { inspected: true, isAdHocSigned: true, teamId: "", identifier: "com.flops.desktop" },
+    }),
+  });
+  assert.equal(selfSnap.schemaVersion, PERMISSIONS_SNAPSHOT_SCHEMA_VERSION);
+  assert.equal(selfSnap.appBundle.path, devBundle);
+  assert.equal(selfSnap.appBundle.canDrag, true);
+  assert.equal(selfSnap.appBundle.resolutionMethod, "system-api");
+  assert.equal(selfSnap.appBundle.verified, true);
+  assert.equal(selfSnap.appBundle.isAdHocSigned, true);
+  assert.equal(selfSnap.tccResponsibility.codeSigning.isAdHocSigned, true);
+
+  // Tier 1 edge case: external responsiblePid with empty/unreadable path must NOT fall back to dragging self
+  const unreadableRespSnap = readPermissionSnapshot({
+    platform: "darwin",
+    execPath: devExec,
+    app: { isPackaged: false },
+    fsImpl,
+    pid: 5000,
+    ppid: 100,
+    readResponsibleIdentity: () => ({
+      pid: 5000,
+      processPath: devExec,
+      responsiblePid: 707,
+      responsiblePath: "",
+    }),
+  });
+  assert.equal(unreadableRespSnap.appBundle.path, null);
+  assert.equal(unreadableRespSnap.appBundle.canDrag, false);
+  assert.equal(unreadableRespSnap.appBundle.resolutionMethod, "unverified");
+  assert.equal(unreadableRespSnap.appBundle.verified, false);
+  assert.equal(unreadableRespSnap.tccResponsibility.delegatedToHost, true);
+
+  // Tier 2: system-api unavailable -> ancestor-heuristic infers outermost external .app (verified=false)
+  const procTable = new Map([
+    [4000, { ppid: 3000, command: "/bin/zsh -c yarn dev" }],
+    [3000, { ppid: 2000, command: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper" }],
+    [2000, { ppid: 1, command: "/Applications/Visual Studio Code.app/Contents/MacOS/Electron" }],
+  ]);
+  const ancestorDirect = inferExternalHostFromAncestors({
+    pid: 5000,
+    ppid: 4000,
+    runningAppBundle: { path: devBundle },
+    readParentProcess: (p) => procTable.get(p) || null,
+    fsImpl,
+    platform: "darwin",
+  });
+  assert.equal(ancestorDirect.bundle.path, vscodeBundle);
+  assert.equal(ancestorDirect.pid, 2000);
+
+  const inferredSnap = readPermissionSnapshot({
+    platform: "darwin",
+    execPath: devExec,
+    app: { isPackaged: false },
+    fsImpl,
+    pid: 5000,
+    ppid: 4000,
+    readResponsibleIdentity: () => ({
+      pid: 5000,
+      processPath: devExec,
+      responsiblePid: -1,
+      responsiblePath: "",
+    }),
+    readParentProcess: (p) => procTable.get(p) || null,
+  });
+  assert.equal(inferredSnap.appBundle.path, vscodeBundle);
+  assert.equal(inferredSnap.appBundle.identityKind, "inferred-host");
+  assert.equal(inferredSnap.appBundle.delegatedToHost, true);
+  assert.equal(inferredSnap.appBundle.canDrag, true);
+  assert.equal(inferredSnap.appBundle.resolutionMethod, "ancestor-heuristic");
+  assert.equal(inferredSnap.appBundle.verified, false);
+  assert.equal(inferredSnap.tccResponsibility.resolutionMethod, "ancestor-heuristic");
+  assert.equal(inferredSnap.tccResponsibility.verified, false);
+  assert.equal(inferredSnap.tccResponsibility.inferredHostPid, 2000);
+
+  // Tier 3: packaged app launched directly by launchd (ppid=1) when SPI unavailable
+  const packagedHeuristicSnap = readPermissionSnapshot({
+    platform: "darwin",
+    execPath: packagedExec,
+    app: { isPackaged: true },
+    fsImpl,
+    pid: 6000,
+    ppid: 1,
+    readResponsibleIdentity: () => null,
+    readParentProcess: () => null,
+  });
+  assert.equal(packagedHeuristicSnap.appBundle.path, packagedBundle);
+  assert.equal(packagedHeuristicSnap.appBundle.canDrag, true);
+  assert.equal(packagedHeuristicSnap.appBundle.resolutionMethod, "packaged-launch-heuristic");
+  assert.equal(packagedHeuristicSnap.appBundle.verified, false);
+
+  // Tier 4a: dev mode when both SPI and ancestor walk fail -> MUST disable drag, NEVER fall back to dev bundle!
+  const unverifiedDevSnap = readPermissionSnapshot({
+    platform: "darwin",
+    execPath: devExec,
+    app: { isPackaged: false },
+    fsImpl,
+    pid: 5000,
+    ppid: 4000,
+    readResponsibleIdentity: () => null,
+    readParentProcess: () => null,
+  });
+  assert.equal(unverifiedDevSnap.appBundle.path, null);
+  assert.equal(unverifiedDevSnap.appBundle.canDrag, false);
+  assert.equal(unverifiedDevSnap.appBundle.identityKind, "unverified");
+  assert.equal(unverifiedDevSnap.appBundle.resolutionMethod, "unverified");
+  assert.equal(unverifiedDevSnap.appBundle.verified, false);
+  assert.equal(unverifiedDevSnap.runningAppBundle.path, devBundle);
+
+  // Tier 4b: packaged app spawned by non-launchd daemon without external .app ancestor when SPI fails -> unverified
+  const unverifiedDaemonSnap = readPermissionSnapshot({
+    platform: "darwin",
+    execPath: packagedExec,
+    app: { isPackaged: true },
+    fsImpl,
+    pid: 6000,
+    ppid: 999,
+    readResponsibleIdentity: () => null,
+    readParentProcess: () => ({ ppid: 1, command: "/usr/sbin/sshd" }),
+  });
+  assert.equal(unverifiedDaemonSnap.appBundle.path, null);
+  assert.equal(unverifiedDaemonSnap.appBundle.canDrag, false);
+  assert.equal(unverifiedDaemonSnap.appBundle.resolutionMethod, "unverified");
+});
+
+test("helper:init exposes schemaVersion, helper:fit-height clamps bounds, and UI guards stale main-process snapshots", async () => {
+  const BrowserWindow = createFakeBrowserWindowClass();
+  const ipcMain = createFakeIpcMain();
+  const controller = createMacosComputerUsePermissionsController({
+    app: Object.assign(new EventEmitter(), {
+      isPackaged: true,
+      getFileIcon: async () => ({ isEmpty: () => false, toDataURL: () => "data:image/png;base64,AAAA" }),
+    }),
+    BrowserWindow,
+    screen: {
+      getDisplayMatching: () => ({ workArea: { x: 0, y: 25, width: 1440, height: 875 } }),
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 25, width: 1440, height: 875 } }),
+    },
+    shell: { openExternal: async () => {}, showItemInFolder: () => {} },
+    systemPreferences: { isTrustedAccessibilityClient: () => false, getMediaAccessStatus: () => "denied" },
+    nativeTheme: Object.assign(new EventEmitter(), { shouldUseDarkColors: false }),
+    platform: "darwin",
+    execPath: "/Applications/FlopsDesktop.app/Contents/MacOS/FlopsDesktop",
+    fsImpl: { existsSync: (p) => p === "/Applications/FlopsDesktop.app" },
+  });
+  controller.registerIpcHandlers(ipcMain, { trustedAppPage: () => true });
+
+  try {
+    controller.showHelperWindow({ permissionId: "screenRecording", show: false });
+    const helperWin = BrowserWindow.instances[0];
+
+    const init = await ipcMain.invoke("computer-use-permissions:helper:init", { sender: helperWin.webContents });
+    assert.equal(init.schemaVersion, PERMISSIONS_SNAPSHOT_SCHEMA_VERSION);
+    assert.equal(init.snapshot.schemaVersion, PERMISSIONS_SNAPSHOT_SCHEMA_VERSION);
+
+    const fit = await ipcMain.invoke(
+      "computer-use-permissions:helper:fit-height",
+      { sender: helperWin.webContents },
+      { height: 512 },
+    );
+    assert.equal(fit.ok, true);
+    assert.equal(fit.height, 512);
+    assert.equal(helperWin.getBounds().height, 512);
+
+    const clamped = await ipcMain.invoke(
+      "computer-use-permissions:helper:fit-height",
+      { sender: helperWin.webContents },
+      { height: 9999 },
+    );
+    assert.equal(clamped.ok, true);
+    assert.equal(clamped.height, 560);
+  } finally {
+    controller.destroy();
+  }
+
+  // Verify helper preload & Settings React component both guard against stale main-process snapshots
+  const helperPreloadSrc = fs.readFileSync(path.join(root, "bridge/macosPermissionHelperPreload.js"), "utf8");
+  const helperCssSrc = fs.readFileSync(path.join(root, "bridge/macos-permission-helper.css"), "utf8");
+  const settingsCompSrc = fs.readFileSync(path.join(root, "src/components/MacosComputerUsePermissionsSettings.jsx"), "utf8");
+  assert.match(helperPreloadSrc, /EXPECTED_SNAPSHOT_SCHEMA_VERSION\s*=\s*2/);
+  assert.match(helperPreloadSrc, /isSnapshotVersionMismatch/);
+  assert.match(helperCssSrc, /overflow-y:\s*auto/);
+  assert.match(settingsCompSrc, /EXPECTED_SNAPSHOT_SCHEMA_VERSION\s*=\s*2/);
 });

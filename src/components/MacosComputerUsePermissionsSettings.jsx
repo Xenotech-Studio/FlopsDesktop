@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, ExternalLink, FolderOpen, RefreshCw, ShieldCheck } from "lucide-react";
 
+const EXPECTED_SNAPSHOT_SCHEMA_VERSION = 2;
+
 const PERMISSION_ITEMS = [
   {
     id: "accessibility",
@@ -170,11 +172,18 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
   if (!isDarwin || !permApi) return null;
 
   const appBundle = snapshot?.appBundle || null;
-  const runningAppBundle = snapshot?.runningAppBundle || null;
   const tccResponsibility = snapshot?.tccResponsibility || null;
+  const versionMismatch = Boolean(
+    snapshot &&
+      (Number(snapshot.schemaVersion) !== EXPECTED_SNAPSHOT_SCHEMA_VERSION ||
+        (snapshot.supported && !tccResponsibility?.resolutionMethod)),
+  );
+  const resolutionMethod = appBundle?.resolutionMethod || tccResponsibility?.resolutionMethod || "unverified";
   const delegatedToHost = Boolean(appBundle?.delegatedToHost || tccResponsibility?.delegatedToHost);
+  const canDrag = !versionMismatch && Boolean(appBundle?.canDrag && appBundle?.path);
+  const targetDisplayName = appBundle?.displayName || (appBundle?.name ? appBundle.name.replace(/\.app$/i, "") : "FlopsDesktop");
   const allGranted = Boolean(snapshot?.allGranted);
-  const showScreenRestartHint = openedScreenRecording && !snapshot?.screenRecording?.granted;
+  const showScreenRestartHint = !versionMismatch && canDrag && openedScreenRecording && !snapshot?.screenRecording?.granted;
 
   return (
     <section className="settings-card macos-cu-perms-card" data-testid="macos-computer-use-permissions">
@@ -205,10 +214,29 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
       </div>
 
       <p className="settings-card-desc">
-        仅在点击「去授权」后打开对应系统设置并显示置顶拖拽浮窗；将当前真实权限归属应用{" "}
-        <code className="settings-code-inline">{appBundle?.name || "FlopsDesktop.app"}</code>{" "}
-        拖入系统授权列表即可，不会静默申请或修改系统权限数据库。
+        {versionMismatch ? (
+          "检测到当前后台主进程版本较旧，请先手动退出并重新启动 FlopsDesktop（开发模式请重新运行 yarn dev）后再进行授权。"
+        ) : canDrag ? (
+          <>
+            点击「去授权」后打开系统设置与拖拽浮窗，把{" "}
+            <code className="settings-code-inline">{appBundle?.name || "FlopsDesktop.app"}</code>{" "}
+            拖入列表并打开开关即可；不会静默申请或修改系统权限数据库。
+          </>
+        ) : (
+          "暂无法可靠确认当前应授权的应用，浮窗已禁用默认拖拽以避免拖错。建议从「应用程序」直接打开正式版 FlopsDesktop.app。"
+        )}
       </p>
+
+      {versionMismatch ? (
+        <div className="macos-cu-perms-banner" role="alert">
+          <div className="macos-cu-perms-banner-text">
+            <ShieldCheck size={14} aria-hidden />
+            <span>
+              当前运行的后台主进程版本较旧，权限识别结果可能已过期。请手动退出并重新启动 FlopsDesktop（开发模式请重新运行 yarn dev）。
+            </span>
+          </div>
+        </div>
+      ) : null}
 
       <div className="settings-pref-list">
         {PERMISSION_ITEMS.map((item) => {
@@ -254,8 +282,8 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
             <ShieldCheck size={14} aria-hidden />
             <span>
               {delegatedToHost
-                ? `当前权限归属宿主应用「${appBundle?.displayName || "宿主应用"}」。在「系统设置 → 录屏与系统录音」勾选允许后，必须重启「${appBundle?.displayName || "宿主应用"}」（仅重启 FlopsDesktop 无法刷新宿主 TCC 缓存）。`
-                : "若已在「系统设置 → 录屏与系统录音」勾选允许但状态仍为未授权，macOS 可能需要重启应用后才能刷新生效。"}
+                ? `在「系统设置 → 录屏与系统录音」打开「${targetDisplayName}」开关后，请手动退出并重新打开「${targetDisplayName}」才能生效。`
+                : "在「系统设置 → 录屏与系统录音」打开开关后，若状态仍未刷新，请重启 FlopsDesktop 使其生效。"}
             </span>
           </div>
           {!delegatedToHost && typeof api?.relaunchApp === "function" ? (
@@ -280,12 +308,20 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
       <div className="macos-cu-perms-footnote">
         <div className="macos-cu-perms-bundle-line">
           <span>
-            {delegatedToHost ? "真实 TCC 权限归属宿主：" : "当前权限归属应用："}
-            <code className="settings-code-inline" title={appBundle?.path || tccResponsibility?.responsiblePath || ""}>
-              {appBundle?.path || tccResponsibility?.responsiblePath || "未解析到 .app 包"}
-            </code>
+            {versionMismatch
+              ? "需重启主进程后重新识别授权应用"
+              : canDrag
+                ? (
+                  <>
+                    {resolutionMethod === "ancestor-heuristic" ? "推断应授权应用（非系统底层实测）：" : "应授权应用："}
+                    <code className="settings-code-inline" title={appBundle?.path || ""}>
+                      {appBundle?.path}
+                    </code>
+                  </>
+                )
+                : "未能可靠确认应授权应用（已禁用拖拽）"}
           </span>
-          {appBundle?.canDrag ? (
+          {canDrag ? (
             <button
               type="button"
               className="macos-cu-perms-link-btn"
@@ -296,22 +332,32 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
             </button>
           ) : null}
         </div>
-        {delegatedToHost ? (
+        {!versionMismatch && resolutionMethod === "ancestor-heuristic" ? (
           <p className="macos-cu-perms-subnote">
-            当前开发实例（<code className="settings-code-inline">{runningAppBundle?.path || "FlopsDesktop.app"}</code>）由{" "}
-            <code className="settings-code-inline">{appBundle?.name || tccResponsibility?.responsiblePath || "宿主进程"}</code>{" "}
-            拉起（responsible PID {tccResponsibility?.responsiblePid ?? "?"}）。macOS TCC 会向该宿主而非临时开发包校验权限；
-            正式使用请直接从「应用程序」启动已签名的 <code className="settings-code-inline">/Applications/FlopsDesktop.app</code>。
+            当前通过启动环境推断应授权 <code className="settings-code-inline">{appBundle?.name || targetDisplayName}</code>（非系统底层实测）。
+            如授权并重启后仍未生效，请直接从「应用程序」打开正式版 <code className="settings-code-inline">/Applications/FlopsDesktop.app</code>。
           </p>
         ) : null}
-        {!delegatedToHost && appBundle && !appBundle.isPackaged ? (
+        {!versionMismatch && resolutionMethod !== "ancestor-heuristic" && delegatedToHost && canDrag ? (
           <p className="macos-cu-perms-subnote">
-            开发模式说明：当前为非打包/ad-hoc 签名开发实例，每次 <code className="settings-code-inline">yarn dev</code>{" "}
-            都会生成新的 <code className="settings-code-inline">run-*</code> 路径，系统权限不与已安装的{" "}
+            当前开发模式通过 <code className="settings-code-inline">{appBundle?.name || targetDisplayName}</code> 运行，直接拖入该应用即可；
+            日常使用请从「应用程序」直接打开正式版 <code className="settings-code-inline">/Applications/FlopsDesktop.app</code>。
+          </p>
+        ) : null}
+        {!versionMismatch && !canDrag ? (
+          <p className="macos-cu-perms-subnote">
+            {appBundle?.identityKind === "responsible-binary"
+              ? "当前运行环境由命令行或系统服务直接启动，无法通过拖拽应用包授权。请从「应用程序」直接打开正式版 FlopsDesktop.app。"
+              : "未能可靠确认当前应授权的应用，已禁用默认拖拽以避免拖错。请从「应用程序」直接打开正式版 FlopsDesktop.app。"}
+          </p>
+        ) : null}
+        {!versionMismatch && canDrag && !delegatedToHost && appBundle && !appBundle.isPackaged ? (
+          <p className="macos-cu-perms-subnote">
+            当前为开发模式临时签名应用，重新启动 <code className="settings-code-inline">yarn dev</code> 后路径会变化，权限不与正式版{" "}
             <code className="settings-code-inline">/Applications/FlopsDesktop.app</code> 共享。
           </p>
         ) : null}
-        {appBundle?.translocated ? (
+        {!versionMismatch && appBundle?.translocated ? (
           <p className="macos-cu-perms-subnote">
             当前应用位于 macOS 临时隔离路径（App Translocation），建议先拖入「应用程序」文件夹后再授予权限。
           </p>

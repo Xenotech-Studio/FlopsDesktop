@@ -14,6 +14,9 @@
   --ph-wait-bg: #fffbeb;
   --ph-wait-text: #b45309;
   --ph-wait-border: #fde68a;
+  --ph-danger-bg: #fef2f2;
+  --ph-danger-text: #b91c1c;
+  --ph-danger-border: #fecaca;
   --ph-note-bg: #f4f4f5;
   --ph-note-border: #e4e4e7;
   --ph-drag-border: #b8b8c2;
@@ -36,6 +39,9 @@ html[data-theme="dark"] {
   --ph-wait-bg: rgba(245, 158, 11, 0.16);
   --ph-wait-text: #fcd34d;
   --ph-wait-border: rgba(245, 158, 11, 0.34);
+  --ph-danger-bg: rgba(239, 68, 68, 0.16);
+  --ph-danger-text: #fca5a5;
+  --ph-danger-border: rgba(239, 68, 68, 0.36);
   --ph-note-bg: rgba(255, 255, 255, 0.05);
   --ph-note-border: rgba(255, 255, 255, 0.1);
   --ph-drag-border: #555a68;
@@ -73,6 +79,7 @@ body {
 }
 
 .perm-helper-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -116,6 +123,7 @@ body {
 }
 
 .perm-helper-tabs {
+  flex-shrink: 0;
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 6px;
@@ -164,9 +172,11 @@ body {
 }
 
 .perm-helper-body {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
-  padding: 12px 12px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 12px 10px;
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -324,6 +334,12 @@ body {
   border-color: var(--ph-wait-border);
 }
 
+.perm-helper-note--danger {
+  color: var(--ph-danger-text);
+  background: var(--ph-danger-bg);
+  border-color: var(--ph-danger-border);
+}
+
 .perm-helper-feedback {
   margin: 0;
   font-size: 11.5px;
@@ -331,6 +347,10 @@ body {
 }
 
 .perm-helper-footer {
+  flex-shrink: 0;
+  position: relative;
+  z-index: 1;
+  background: var(--ph-bg);
   -webkit-app-region: no-drag;
   display: flex;
   align-items: center;

@@ -72,6 +72,8 @@ function buildComputerUse(arch = process.arch) {
       'CoreFoundation',
       '-framework',
       'Carbon',
+      '-framework',
+      'Security',
       '-o',
       compiled,
     ];

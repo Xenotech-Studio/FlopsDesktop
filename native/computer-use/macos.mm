@@ -2,6 +2,7 @@
 #include <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <Security/Security.h>
 #include <dlfcn.h>
 #include <libproc.h>
 #include <node_api.h>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -144,6 +146,55 @@ bool RequireAccessibility(napi_env env, napi_value* outErr) {
   return false;
 }
 
+std::string CFStringToUtf8(CFStringRef str) {
+  if (!str) return "";
+  CFIndex length = CFStringGetLength(str);
+  CFIndex maxSize = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
+  std::string out(static_cast<size_t>(maxSize), '\0');
+  if (!CFStringGetCString(str, out.data(), maxSize, kCFStringEncodingUTF8)) {
+    return "";
+  }
+  out.resize(std::strlen(out.c_str()));
+  return out;
+}
+
+struct SelfSigningInfo {
+  bool inspected = false;
+  bool isAdHocSigned = false;
+  std::string teamId;
+  std::string identifier;
+};
+
+SelfSigningInfo QuerySelfSigningInfo() {
+  SelfSigningInfo result;
+  SecCodeRef selfCode = nullptr;
+  if (SecCodeCopySelf(kSecCSDefaultFlags, &selfCode) != errSecSuccess || !selfCode) {
+    return result;
+  }
+  CFDictionaryRef info = nullptr;
+  if (SecCodeCopySigningInformation(selfCode, kSecCSSigningInformation, &info) == errSecSuccess && info) {
+    result.inspected = true;
+    CFNumberRef flagsNum = reinterpret_cast<CFNumberRef>(CFDictionaryGetValue(info, kSecCodeInfoFlags));
+    if (flagsNum && CFGetTypeID(flagsNum) == CFNumberGetTypeID()) {
+      uint32_t flags = 0;
+      if (CFNumberGetValue(flagsNum, kCFNumberSInt32Type, &flags)) {
+        result.isAdHocSigned = (flags & kSecCodeSignatureAdhoc) != 0;
+      }
+    }
+    CFStringRef teamRef = reinterpret_cast<CFStringRef>(CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier));
+    if (teamRef && CFGetTypeID(teamRef) == CFStringGetTypeID()) {
+      result.teamId = CFStringToUtf8(teamRef);
+    }
+    CFStringRef identRef = reinterpret_cast<CFStringRef>(CFDictionaryGetValue(info, kSecCodeInfoIdentifier));
+    if (identRef && CFGetTypeID(identRef) == CFStringGetTypeID()) {
+      result.identifier = CFStringToUtf8(identRef);
+    }
+    CFRelease(info);
+  }
+  CFRelease(selfCode);
+  return result;
+}
+
 napi_value GetStatus(napi_env env, napi_callback_info /*info*/) {
   napi_value obj;
   napi_create_object(env, &obj);
@@ -154,6 +205,7 @@ napi_value GetStatus(napi_env env, napi_callback_info /*info*/) {
   const std::string respPath = QueryPidPath(respPid);
   const bool accessibilityGranted = AXIsProcessTrusted();
   const bool screenRecordingGranted = CGPreflightScreenCaptureAccess();
+  const SelfSigningInfo signing = QuerySelfSigningInfo();
 
   double cursorX = 0.0;
   double cursorY = 0.0;
@@ -173,6 +225,10 @@ napi_value GetStatus(napi_env env, napi_callback_info /*info*/) {
   SetPropString(env, obj, "responsiblePath", respPath);
   SetPropBool(env, obj, "accessibilityGranted", accessibilityGranted);
   SetPropBool(env, obj, "screenRecordingGranted", screenRecordingGranted);
+  SetPropBool(env, obj, "signingInspected", signing.inspected);
+  SetPropBool(env, obj, "isAdHocSigned", signing.isAdHocSigned);
+  SetPropString(env, obj, "teamId", signing.teamId);
+  SetPropString(env, obj, "signingIdentifier", signing.identifier);
   SetPropDouble(env, obj, "cursorX", cursorX);
   SetPropDouble(env, obj, "cursorY", cursorY);
   return obj;

@@ -1,8 +1,12 @@
 "use strict";
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
+const { execFile, execFileSync } = require("node:child_process");
 const { resolveMacosAddonPath } = require("./computerUseMacos");
+
+const PERMISSIONS_SNAPSHOT_SCHEMA_VERSION = 2;
 
 let cachedNativeAddon = undefined;
 
@@ -30,15 +34,110 @@ function readLiveMacosResponsibleIdentity({
     if (!status || status.ok !== true) {
       return null;
     }
+    const signing = status.signingInspected === true
+      ? {
+          inspected: true,
+          isAdHocSigned: Boolean(status.isAdHocSigned),
+          teamId: typeof status.teamId === "string" ? status.teamId : "",
+          identifier: typeof status.signingIdentifier === "string" ? status.signingIdentifier : "",
+        }
+      : null;
     return {
       pid: Number.isInteger(status.pid) ? status.pid : process.pid,
       processPath: typeof status.processPath === "string" ? status.processPath : "",
       responsiblePid: Number.isInteger(status.responsiblePid) ? status.responsiblePid : -1,
       responsiblePath: typeof status.responsiblePath === "string" ? status.responsiblePath : "",
+      signing,
     };
   } catch (_e) {
     return null;
   }
+}
+
+function readParentProcessFromPs(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) {
+    return null;
+  }
+  try {
+    const out = execFileSync("/bin/ps", ["-o", "ppid=,command=", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: 1000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const line = String(out || "").trim().split(/\r?\n/).find(Boolean);
+    if (!line) return null;
+    const match = line.match(/^\s*(\d+)\s+(.*)$/);
+    if (!match) return null;
+    const ppid = Number.parseInt(match[1], 10);
+    const command = match[2].trim();
+    if (!Number.isInteger(ppid)) return null;
+    return { pid, ppid, command };
+  } catch (_e) {
+    return null;
+  }
+}
+
+function extractOutermostAppBundleFromCommand(command) {
+  const raw = typeof command === "string" ? command.trim() : "";
+  if (!raw) return null;
+  // Use non-greedy match so nested helper bundles under Contents/Frameworks/ resolve to the outer host .app
+  const match = raw.match(/^(\/.*?\.app)\/Contents\//);
+  if (!match || !match[1]) return null;
+  return path.resolve(match[1]);
+}
+
+function inferExternalHostFromAncestors({
+  pid = process.pid,
+  ppid = process.ppid,
+  runningAppBundle = null,
+  readParentProcess = readParentProcessFromPs,
+  fsImpl = fs,
+  platform = process.platform,
+  maxDepth = 16,
+} = {}) {
+  if (platform !== "darwin" || typeof readParentProcess !== "function") {
+    return null;
+  }
+  const runningPath = runningAppBundle?.path ? path.resolve(runningAppBundle.path) : null;
+  const visited = new Set([pid]);
+  let cursor = Number.isInteger(ppid) ? ppid : -1;
+  let outermostHost = null;
+
+  for (let depth = 0; depth < maxDepth && Number.isInteger(cursor) && cursor > 1; depth += 1) {
+    if (visited.has(cursor)) break;
+    visited.add(cursor);
+
+    let info = null;
+    try {
+      info = readParentProcess(cursor);
+    } catch (_e) {
+      info = null;
+    }
+    if (!info || typeof info !== "object") break;
+
+    const candidateBundlePath = extractOutermostAppBundleFromCommand(info.command);
+    if (candidateBundlePath && (!runningPath || candidateBundlePath !== runningPath)) {
+      const bundle = resolveRunningAppBundle({
+        execPath: path.join(candidateBundlePath, "Contents", "MacOS", "app"),
+        isPackaged: true,
+        platform,
+        fsImpl,
+      });
+      if (bundle?.path) {
+        outermostHost = {
+          pid: cursor,
+          command: typeof info.command === "string" ? info.command : candidateBundlePath,
+          bundle,
+        };
+      }
+    }
+
+    const nextPpid = Number.isInteger(info.ppid) ? info.ppid : -1;
+    if (nextPpid <= 1 || nextPpid === cursor) break;
+    cursor = nextPpid;
+  }
+
+  return outermostHost;
 }
 
 const PERMISSION_KEYS = Object.freeze(["accessibility", "screenRecording"]);
@@ -64,8 +163,10 @@ const PERMISSION_METADATA = Object.freeze({
   }),
 });
 
-const HELPER_WINDOW_WIDTH = 332;
-const HELPER_WINDOW_HEIGHT = 384;
+const HELPER_WINDOW_WIDTH = 360;
+const HELPER_WINDOW_HEIGHT = 440;
+const HELPER_WINDOW_MIN_HEIGHT = 320;
+const HELPER_WINDOW_MAX_HEIGHT = 560;
 const HELPER_POLL_INTERVAL_MS = 1000;
 
 function isSupportedPermissionKey(value) {
@@ -190,6 +291,9 @@ function normalizeScreenRecordingStatus(raw) {
 function resolveTccTargetBundle({
   runningAppBundle,
   responsibleIdentity = null,
+  ancestorHost = null,
+  ppid = null,
+  isPackaged = Boolean(runningAppBundle?.isPackaged),
   platform = process.platform,
   pid = process.pid,
   fsImpl = fs,
@@ -201,94 +305,226 @@ function resolveTccTargetBundle({
     };
   }
 
+  const codeSigning = responsibleIdentity && typeof responsibleIdentity === "object" && responsibleIdentity.signing
+    ? responsibleIdentity.signing
+    : null;
+  const isAdHocSigned = codeSigning ? Boolean(codeSigning.isAdHocSigned) : null;
+
   const baseBundle = runningAppBundle
-    ? { ...runningAppBundle, delegatedToHost: false }
+    ? {
+        ...runningAppBundle,
+        delegatedToHost: false,
+        isAdHocSigned,
+      }
     : null;
 
-  if (!responsibleIdentity || typeof responsibleIdentity !== "object") {
-    return {
-      appBundle: baseBundle,
-      tccResponsibility: {
-        pid,
-        processPath: "",
-        responsiblePid: null,
-        responsiblePath: "",
-        delegatedToHost: false,
-        verified: false,
-      },
-    };
-  }
-
-  const selfPid = Number.isInteger(responsibleIdentity.pid) ? responsibleIdentity.pid : pid;
-  const respPid = Number.isInteger(responsibleIdentity.responsiblePid)
+  const selfPid = Number.isInteger(responsibleIdentity?.pid) ? responsibleIdentity.pid : pid;
+  const respPid = Number.isInteger(responsibleIdentity?.responsiblePid)
     ? responsibleIdentity.responsiblePid
     : -1;
-  const selfPath = typeof responsibleIdentity.processPath === "string" ? responsibleIdentity.processPath.trim() : "";
-  const respPath = typeof responsibleIdentity.responsiblePath === "string" ? responsibleIdentity.responsiblePath.trim() : "";
+  const selfPath = typeof responsibleIdentity?.processPath === "string" ? responsibleIdentity.processPath.trim() : "";
+  const respPath = typeof responsibleIdentity?.responsiblePath === "string" ? responsibleIdentity.responsiblePath.trim() : "";
 
-  const hasExternalResponsible = Boolean(respPid > 0 && respPid !== selfPid && respPath);
-  if (!hasExternalResponsible) {
+  // Tier 1: OS system API verified (responsibility_get_pid_responsible_for_pid via in-process native addon)
+  if (respPid > 0) {
+    if (respPid === selfPid) {
+      return {
+        appBundle: baseBundle
+          ? {
+              ...baseBundle,
+              resolutionMethod: "system-api",
+              verified: true,
+            }
+          : {
+              path: null,
+              name: "FlopsDesktop.app",
+              displayName: "FlopsDesktop",
+              isPackaged: Boolean(isPackaged),
+              identityKind: "unknown",
+              translocated: false,
+              canDrag: false,
+              delegatedToHost: false,
+              resolutionMethod: "system-api",
+              verified: true,
+              isAdHocSigned,
+            },
+        tccResponsibility: {
+          pid: selfPid,
+          processPath: selfPath,
+          responsiblePid: respPid,
+          responsiblePath: respPath || selfPath,
+          delegatedToHost: false,
+          verified: true,
+          resolutionMethod: "system-api",
+          codeSigning,
+        },
+      };
+    }
+
+    // External responsible PID reported, but path could not be resolved: do NOT fall back to dragging self!
+    if (!respPath) {
+      return {
+        appBundle: {
+          path: null,
+          name: baseBundle?.name || "FlopsDesktop.app",
+          displayName: baseBundle?.displayName || "FlopsDesktop",
+          isPackaged: Boolean(isPackaged),
+          identityKind: "unverified",
+          translocated: Boolean(baseBundle?.translocated),
+          canDrag: false,
+          delegatedToHost: true,
+          resolutionMethod: "unverified",
+          verified: false,
+          isAdHocSigned,
+        },
+        tccResponsibility: {
+          pid: selfPid,
+          processPath: selfPath,
+          responsiblePid: respPid,
+          responsiblePath: "",
+          delegatedToHost: true,
+          verified: false,
+          resolutionMethod: "unverified",
+          codeSigning,
+        },
+      };
+    }
+
+    const hostBundle = resolveRunningAppBundle({
+      execPath: respPath,
+      isPackaged: true,
+      platform,
+      fsImpl,
+    });
+
+    // Same .app bundle (e.g. helper process inside the same bundle): self-owned
+    if (hostBundle?.path && baseBundle?.path && path.resolve(hostBundle.path) === path.resolve(baseBundle.path)) {
+      return {
+        appBundle: {
+          ...baseBundle,
+          resolutionMethod: "system-api",
+          verified: true,
+        },
+        tccResponsibility: {
+          pid: selfPid,
+          processPath: selfPath,
+          responsiblePid: respPid,
+          responsiblePath: respPath,
+          delegatedToHost: false,
+          verified: true,
+          resolutionMethod: "system-api",
+          codeSigning,
+        },
+      };
+    }
+
+    const delegatedBundle = hostBundle?.path
+      ? {
+          ...hostBundle,
+          identityKind: "responsible-host",
+          delegatedToHost: true,
+          resolutionMethod: "system-api",
+          verified: true,
+        }
+      : {
+          path: null,
+          name: path.basename(respPath) || "Unknown Host",
+          displayName: path.basename(respPath) || "Unknown Host",
+          isPackaged: false,
+          identityKind: "responsible-binary",
+          translocated: false,
+          canDrag: false,
+          delegatedToHost: true,
+          resolutionMethod: "system-api",
+          verified: true,
+        };
+
     return {
-      appBundle: baseBundle,
-      tccResponsibility: {
-        pid: selfPid,
-        processPath: selfPath,
-        responsiblePid: respPid > 0 ? respPid : selfPid,
-        responsiblePath: respPath || selfPath,
-        delegatedToHost: false,
-        verified: respPid > 0,
-      },
-    };
-  }
-
-  const hostBundle = resolveRunningAppBundle({
-    execPath: respPath,
-    isPackaged: true,
-    platform,
-    fsImpl,
-  });
-
-  // Same .app bundle (e.g. helper process inside the same bundle): not delegated to an external host.
-  if (hostBundle?.path && baseBundle?.path && path.resolve(hostBundle.path) === path.resolve(baseBundle.path)) {
-    return {
-      appBundle: baseBundle,
+      appBundle: delegatedBundle,
       tccResponsibility: {
         pid: selfPid,
         processPath: selfPath,
         responsiblePid: respPid,
         responsiblePath: respPath,
-        delegatedToHost: false,
+        delegatedToHost: true,
         verified: true,
+        resolutionMethod: "system-api",
+        codeSigning,
       },
     };
   }
 
-  const delegatedBundle = hostBundle?.path
-    ? {
-        ...hostBundle,
-        identityKind: "responsible-host",
+  // Tier 2: Public ancestor process-chain inference (NOT OS TCC measurement)
+  if (ancestorHost?.bundle?.path) {
+    return {
+      appBundle: {
+        ...ancestorHost.bundle,
+        identityKind: "inferred-host",
         delegatedToHost: true,
-      }
-    : {
-        path: null,
-        name: path.basename(respPath) || "Unknown Host",
-        displayName: path.basename(respPath) || "Unknown Host",
-        isPackaged: false,
-        identityKind: "responsible-binary",
-        translocated: false,
-        canDrag: false,
+        resolutionMethod: "ancestor-heuristic",
+        verified: false,
+      },
+      tccResponsibility: {
+        pid: selfPid,
+        processPath: selfPath,
+        responsiblePid: null,
+        responsiblePath: "",
+        inferredHostPid: Number.isInteger(ancestorHost.pid) ? ancestorHost.pid : null,
+        inferredHostPath: typeof ancestorHost.command === "string" ? ancestorHost.command : ancestorHost.bundle.path,
         delegatedToHost: true,
-      };
+        verified: false,
+        resolutionMethod: "ancestor-heuristic",
+        codeSigning,
+      },
+    };
+  }
 
+  // Tier 3: Packaged app launched directly by launchd (ppid === 1) when system API is unavailable
+  if (Boolean(isPackaged) && ppid === 1 && baseBundle?.path) {
+    return {
+      appBundle: {
+        ...baseBundle,
+        resolutionMethod: "packaged-launch-heuristic",
+        verified: false,
+      },
+      tccResponsibility: {
+        pid: selfPid,
+        processPath: selfPath,
+        responsiblePid: null,
+        responsiblePath: "",
+        delegatedToHost: false,
+        verified: false,
+        resolutionMethod: "packaged-launch-heuristic",
+        codeSigning,
+      },
+    };
+  }
+
+  // Tier 4: Cannot reliably determine (e.g. dev mode when both system API and ancestor walk fail).
+  // NEVER silently fall back to dragging a temporary dev instance!
   return {
-    appBundle: delegatedBundle,
+    appBundle: {
+      path: null,
+      name: baseBundle?.name || "FlopsDesktop.app",
+      displayName: baseBundle?.displayName || "FlopsDesktop",
+      isPackaged: Boolean(isPackaged),
+      identityKind: "unverified",
+      translocated: Boolean(baseBundle?.translocated),
+      canDrag: false,
+      delegatedToHost: false,
+      resolutionMethod: "unverified",
+      verified: false,
+      isAdHocSigned,
+    },
     tccResponsibility: {
       pid: selfPid,
       processPath: selfPath,
-      responsiblePid: respPid,
-      responsiblePath: respPath,
-      delegatedToHost: true,
-      verified: true,
+      responsiblePid: null,
+      responsiblePath: "",
+      delegatedToHost: false,
+      verified: false,
+      resolutionMethod: "unverified",
+      codeSigning,
     },
   };
 }
@@ -298,9 +534,11 @@ function resolveTccTargetBundle({
  *
  * - Accessibility：`systemPreferences.isTrustedAccessibilityClient(false)`（prompt 固定 false，绝不弹窗）
  * - Screen Recording：`systemPreferences.getMediaAccessStatus("screen")`（封装 CGPreflightScreenCaptureAccess，绝不弹窗）
- * - TCC 真实责任归属：优先通过进程内 native addon 查询 `responsibility_get_pid_responsible_for_pid`；
- *   当开发实例由 VS Code / Terminal / iTerm 等宿主拉起时，将真实 TCC 责任宿主暴露为 `appBundle`，
- *   避免引导用户把临时 `.flops-dev-apps/run-*` 拖进系统设置却始终不生效。
+ * - 权限归属识别分级：
+ *   1. `system-api`（实测）：进程内 native addon 查询 `responsibility_get_pid_responsible_for_pid`
+ *   2. `ancestor-heuristic`（推断，非 TCC 实测）：公开父进程链向上查找外部宿主 `.app`
+ *   3. `packaged-launch-heuristic`（推断）：正式打包版且由 launchd (`ppid === 1`) 直接拉起
+ *   4. `unverified`（无法确认）：明确禁用默认拖拽，绝不静默回退到开发实例
  */
 function readPermissionSnapshot({
   platform = process.platform,
@@ -312,11 +550,15 @@ function readPermissionSnapshot({
   activePermission = null,
   now = () => Date.now(),
   readResponsibleIdentity = undefined,
+  readParentProcess = undefined,
+  pid = process.pid,
+  ppid = undefined,
   appRoot = path.resolve(__dirname, ".."),
 } = {}) {
   const checkedAt = now();
   if (platform !== "darwin") {
     return {
+      schemaVersion: PERMISSIONS_SNAPSHOT_SCHEMA_VERSION,
       supported: false,
       platform,
       accessibility: {
@@ -363,13 +605,15 @@ function readPermissionSnapshot({
     screenGranted = false;
   }
 
+  const isPackaged = Boolean(app?.isPackaged);
   const runningAppBundle = resolveRunningAppBundle({
     execPath,
-    isPackaged: Boolean(app?.isPackaged),
+    isPackaged,
     platform,
     fsImpl,
   });
 
+  const isLiveProcess = execPath === process.execPath;
   let responsibleIdentity = null;
   if (typeof readResponsibleIdentity === "function") {
     try {
@@ -377,18 +621,54 @@ function readPermissionSnapshot({
     } catch (_e) {
       responsibleIdentity = null;
     }
-  } else if (readResponsibleIdentity === undefined && execPath === process.execPath) {
+  } else if (readResponsibleIdentity === undefined && isLiveProcess) {
     responsibleIdentity = readLiveMacosResponsibleIdentity({ platform, appRoot, fsImpl });
+  }
+
+  const effectivePpid = Number.isInteger(ppid)
+    ? ppid
+    : isLiveProcess
+      ? process.ppid
+      : isPackaged
+        ? 1
+        : null;
+
+  const hasVerifiedRespPid = Boolean(
+    responsibleIdentity && Number.isInteger(responsibleIdentity.responsiblePid) && responsibleIdentity.responsiblePid > 0,
+  );
+
+  let ancestorHost = null;
+  if (!hasVerifiedRespPid) {
+    const parentReader = typeof readParentProcess === "function"
+      ? readParentProcess
+      : readParentProcess === undefined && isLiveProcess
+        ? readParentProcessFromPs
+        : null;
+    if (parentReader && Number.isInteger(effectivePpid) && effectivePpid > 1) {
+      ancestorHost = inferExternalHostFromAncestors({
+        pid,
+        ppid: effectivePpid,
+        runningAppBundle,
+        readParentProcess: parentReader,
+        fsImpl,
+        platform,
+      });
+    }
   }
 
   const { appBundle, tccResponsibility } = resolveTccTargetBundle({
     runningAppBundle,
     responsibleIdentity,
+    ancestorHost,
+    ppid: effectivePpid,
+    isPackaged,
     platform,
+    pid,
     fsImpl,
   });
 
   return {
+    schemaVersion: PERMISSIONS_SNAPSHOT_SCHEMA_VERSION,
     supported: true,
     platform,
     accessibility: {
@@ -414,6 +694,7 @@ function readPermissionSnapshot({
 function snapshotSignature(snapshot) {
   if (!snapshot) return "";
   return JSON.stringify([
+    snapshot.schemaVersion,
     snapshot.supported,
     snapshot.accessibility?.granted,
     snapshot.accessibility?.status,
@@ -424,8 +705,11 @@ function snapshotSignature(snapshot) {
     snapshot.appBundle?.path,
     snapshot.appBundle?.canDrag,
     snapshot.appBundle?.delegatedToHost,
+    snapshot.appBundle?.resolutionMethod,
+    snapshot.appBundle?.verified,
     snapshot.runningAppBundle?.path,
     snapshot.tccResponsibility?.responsiblePid,
+    snapshot.tccResponsibility?.resolutionMethod,
   ]);
 }
 
@@ -481,6 +765,8 @@ function createMacosComputerUsePermissionsController(deps = {}) {
     pollIntervalMs = HELPER_POLL_INTERVAL_MS,
     now = () => Date.now(),
     readResponsibleIdentity = undefined,
+    readParentProcess = undefined,
+    ppid = undefined,
   } = deps;
 
   let helperWindow = null;
@@ -512,8 +798,57 @@ function createMacosComputerUsePermissionsController(deps = {}) {
       activePermission: isHelperOpen() ? activePermission : null,
       now,
       readResponsibleIdentity,
+      readParentProcess,
+      ppid,
       appRoot,
     });
+  }
+
+  function fitHelperWindowHeight(requestedHeight) {
+    if (!isHelperOpen()) return null;
+    const rawHeight = Number(requestedHeight);
+    if (!Number.isFinite(rawHeight) || rawHeight <= 0) return null;
+
+    let workArea = { x: 0, y: 0, width: 1440, height: 900 };
+    let currentBounds = { x: 0, y: 0, width: HELPER_WINDOW_WIDTH, height: HELPER_WINDOW_HEIGHT };
+    try {
+      if (typeof helperWindow.getBounds === "function") {
+        currentBounds = helperWindow.getBounds();
+      }
+      const display =
+        screen?.getDisplayMatching?.(currentBounds) ||
+        screen?.getPrimaryDisplay?.() ||
+        null;
+      if (display?.workArea) {
+        workArea = display.workArea;
+      }
+    } catch (_e) {
+      /* fallback workArea */
+    }
+
+    const margin = 24;
+    const maxAllowed = Math.max(
+      HELPER_WINDOW_MIN_HEIGHT,
+      Math.min(HELPER_WINDOW_MAX_HEIGHT, workArea.height - margin * 2),
+    );
+    const nextHeight = Math.max(HELPER_WINDOW_MIN_HEIGHT, Math.min(Math.ceil(rawHeight), maxAllowed));
+    if (Math.abs(nextHeight - currentBounds.height) <= 2) {
+      return currentBounds.height;
+    }
+
+    const maxY = workArea.y + workArea.height - nextHeight - margin;
+    const nextY = Math.max(workArea.y + margin, Math.min(currentBounds.y, maxY));
+    try {
+      helperWindow.setBounds?.({
+        x: currentBounds.x,
+        y: nextY,
+        width: currentBounds.width,
+        height: nextHeight,
+      });
+    } catch (_e) {
+      /* ignore */
+    }
+    return nextHeight;
   }
 
   function sendToMainWindow(channel, payload) {
@@ -613,6 +948,79 @@ function createMacosComputerUsePermissionsController(deps = {}) {
     themeListenerBound = false;
   }
 
+  function execFileAsync(bin, args, options = {}) {
+    return new Promise((resolve, reject) => {
+      execFile(bin, args, { timeout: 2500, ...options }, (err, stdout, stderr) => {
+        if (err) reject(err);
+        else resolve({ stdout: String(stdout || ""), stderr: String(stderr || "") });
+      });
+    });
+  }
+
+  async function resolveBundleIcnsIcon(bundlePath) {
+    if (platform !== "darwin" || !bundlePath || !nativeImage || typeof nativeImage.createFromBuffer !== "function") {
+      return null;
+    }
+    const infoPlist = path.join(bundlePath, "Contents", "Info.plist");
+    try {
+      if (!fsImpl.existsSync(infoPlist)) return null;
+    } catch (_e) {
+      return null;
+    }
+
+    let iconName = "";
+    for (const key of ["CFBundleIconFile", "CFBundleIconName"]) {
+      try {
+        const { stdout } = await execFileAsync("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", infoPlist]);
+        const trimmed = stdout.trim();
+        if (trimmed) {
+          iconName = trimmed;
+          break;
+        }
+      } catch (_e) {
+        /* try next key */
+      }
+    }
+    if (!iconName) return null;
+
+    const candidates = iconName.toLowerCase().endsWith(".icns")
+      ? [path.join(bundlePath, "Contents", "Resources", iconName)]
+      : [
+          path.join(bundlePath, "Contents", "Resources", `${iconName}.icns`),
+          path.join(bundlePath, "Contents", "Resources", iconName),
+        ];
+    const icnsPath = candidates.find((p) => {
+      try {
+        return fsImpl.existsSync(p);
+      } catch (_e) {
+        return false;
+      }
+    });
+    if (!icnsPath) return null;
+
+    const tmpPng = path.join(
+      os.tmpdir(),
+      `flops-icon-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`,
+    );
+    try {
+      await execFileAsync("/usr/bin/sips", ["-s", "format", "png", "-Z", "72", icnsPath, "--out", tmpPng]);
+      const pngBuf = fs.readFileSync(tmpPng);
+      const loaded = nativeImage.createFromBuffer(pngBuf);
+      if (loaded && typeof loaded.isEmpty === "function" && !loaded.isEmpty()) {
+        return loaded;
+      }
+    } catch (_e) {
+      return null;
+    } finally {
+      try {
+        fs.unlinkSync(tmpPng);
+      } catch (_e) {
+        /* ignore */
+      }
+    }
+    return null;
+  }
+
   async function resolveDragIcon(bundlePath) {
     const cacheKey = bundlePath || "__fallback__";
     if (cachedIcons.has(cacheKey)) {
@@ -620,7 +1028,14 @@ function createMacosComputerUsePermissionsController(deps = {}) {
     }
 
     let img = null;
-    if (bundlePath && typeof app?.getFileIcon === "function") {
+    // On macOS 26/27 Electron's app.getFileIcon often returns a generic blueprint placeholder
+    // for .app bundles; extracting the bundle's own CFBundleIconFile .icns via plutil + sips
+    // guarantees the authentic app icon (e.g. Visual Studio Code, Terminal, FlopsDesktop).
+    if (bundlePath && platform === "darwin") {
+      img = await resolveBundleIcnsIcon(bundlePath);
+    }
+
+    if (!img && bundlePath && typeof app?.getFileIcon === "function") {
       try {
         const fetched = await app.getFileIcon(bundlePath, { size: "normal" });
         if (fetched && typeof fetched.isEmpty === "function" && !fetched.isEmpty()) {
@@ -980,8 +1395,11 @@ function createMacosComputerUsePermissionsController(deps = {}) {
     ipcMain.handle("computer-use-permissions:helper:init", async (event) => {
       if (!isHelperSender(event)) return null;
       const snapshot = getSnapshot();
-      const iconDataUrl = await resolveIconDataUrl(snapshot.appBundle?.path || null);
+      const iconDataUrl = snapshot.appBundle?.canDrag && snapshot.appBundle?.path
+        ? await resolveIconDataUrl(snapshot.appBundle.path)
+        : null;
       return {
+        schemaVersion: PERMISSIONS_SNAPSHOT_SCHEMA_VERSION,
         snapshot,
         activePermission,
         permissions: PERMISSION_METADATA,
@@ -989,6 +1407,15 @@ function createMacosComputerUsePermissionsController(deps = {}) {
         iconDataUrl,
         canRelaunch: typeof relaunchApp === "function",
       };
+    });
+
+    ipcMain.handle("computer-use-permissions:helper:fit-height", (event, payload) => {
+      if (!isHelperSender(event)) return { ok: false, error: "forbidden" };
+      const height = fitHelperWindowHeight(payload?.height);
+      if (!height) {
+        return { ok: false, error: "invalid_height" };
+      }
+      return { ok: true, height };
     });
 
     ipcMain.handle("computer-use-permissions:helper:open-settings", async (event, payload) => {
@@ -1082,14 +1509,19 @@ function createMacosComputerUsePermissionsController(deps = {}) {
 }
 
 module.exports = {
+  PERMISSIONS_SNAPSHOT_SCHEMA_VERSION,
   PERMISSION_KEYS,
   PERMISSION_METADATA,
   HELPER_WINDOW_WIDTH,
   HELPER_WINDOW_HEIGHT,
+  HELPER_WINDOW_MIN_HEIGHT,
+  HELPER_WINDOW_MAX_HEIGHT,
   HELPER_POLL_INTERVAL_MS,
   isSupportedPermissionKey,
   getPermissionMetadata,
   resolveRunningAppBundle,
+  extractOutermostAppBundleFromCommand,
+  inferExternalHostFromAncestors,
   resolveTccTargetBundle,
   readLiveMacosResponsibleIdentity,
   normalizeScreenRecordingStatus,
