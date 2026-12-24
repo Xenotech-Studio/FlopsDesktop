@@ -8,6 +8,7 @@ import {
   partitionFlowDocDrafts,
   stripDraftNodesFromCachedFlat,
 } from "./cowriterFlowDocTreeModel.js";
+import { resolveDraftVisibilityApiRoot } from "./draftVisibilityApiRoot.js";
 
 test("FlopsDesktop dual-perspective draft partitioning and cache sanitization", () => {
   assert.equal(FLOPS_DRAFTS_SECTION_TITLE, "Flops草稿区");
@@ -176,5 +177,30 @@ test("DesktopChatComposerPill and ChatConversationPanel forward conversationTitl
   const chatTabSrc = fs.readFileSync(path.join(dir, "ChatTab.jsx"), "utf8");
   assert.match(chatTabSrc, /ConversationDraftVisibility/);
   const visSrc = fs.readFileSync(path.join(dir, "ConversationDraftVisibility.jsx"), "utf8");
-  assert.match(visSrc, /\/api\/conversations\/.*\/draft-visibility/);
+  assert.match(visSrc, /resolveDraftVisibilityApiRoot/);
+  assert.match(visSrc, /\$\{apiRoot\}\/conversations\/.*\/draft-visibility/);
+  assert.doesNotMatch(visSrc, /\$\{base\}\/api\/conversations/);
+});
+
+test("resolveDraftVisibilityApiRoot avoids /api/api double prefix across Desktop apiBase forms", () => {
+  assert.equal(resolveDraftVisibilityApiRoot("/api"), "/api");
+  assert.equal(resolveDraftVisibilityApiRoot("/api/"), "/api");
+  assert.equal(
+    resolveDraftVisibilityApiRoot("https://flops.xenotech.studio/api"),
+    "https://flops.xenotech.studio/api",
+  );
+  assert.equal(
+    resolveDraftVisibilityApiRoot("https://flops.xenotech.studio/api/"),
+    "https://flops.xenotech.studio/api",
+  );
+  assert.equal(
+    resolveDraftVisibilityApiRoot("https://flops.xenotech.studio"),
+    "https://flops.xenotech.studio/api",
+  );
+  assert.equal(
+    resolveDraftVisibilityApiRoot("https://flops.xenotech.studio/"),
+    "https://flops.xenotech.studio/api",
+  );
+  assert.equal(resolveDraftVisibilityApiRoot(""), "");
+  assert.equal(resolveDraftVisibilityApiRoot(null), "");
 });

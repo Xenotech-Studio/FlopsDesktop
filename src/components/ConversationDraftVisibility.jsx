@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { sanitizeDraftConversationTitle } from "./cowriterFlowDocTreeModel.js";
+import { resolveDraftVisibilityApiRoot } from "./draftVisibilityApiRoot.js";
+
+export { resolveDraftVisibilityApiRoot };
 
 /**
  * Desktop 独立「草稿区可见授权」管理面板（挂在 ChatTab 对话信息面板内）。
@@ -26,15 +29,15 @@ export default function ConversationDraftVisibility({
     return h;
   }, [accessToken]);
 
-  const base = String(apiBase || "").replace(/\/+$/, "");
+  const apiRoot = resolveDraftVisibilityApiRoot(apiBase);
 
   const load = useCallback(async () => {
     const cid = String(conversationId || "").trim();
-    if (!cid || !base) return;
+    if (!cid || !apiRoot) return;
     setLoading(true);
     setError("");
     try {
-      const res = await fetch(`${base}/api/conversations/${encodeURIComponent(cid)}/draft-visibility`, {
+      const res = await fetch(`${apiRoot}/conversations/${encodeURIComponent(cid)}/draft-visibility`, {
         headers: authHeaders(),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -46,7 +49,7 @@ export default function ConversationDraftVisibility({
     } finally {
       setLoading(false);
     }
-  }, [conversationId, base, authHeaders]);
+  }, [conversationId, apiRoot, authHeaders]);
 
   useEffect(() => {
     void load();
@@ -62,12 +65,12 @@ export default function ConversationDraftVisibility({
     async (targetId) => {
       const cid = String(conversationId || "").trim();
       const tid = String(targetId || "").trim();
-      if (!cid || !tid || !base) return;
+      if (!cid || !tid || !apiRoot) return;
       setBusyId(tid);
       setError("");
       try {
         const res = await fetch(
-          `${base}/api/conversations/${encodeURIComponent(cid)}/draft-visibility/${encodeURIComponent(tid)}`,
+          `${apiRoot}/conversations/${encodeURIComponent(cid)}/draft-visibility/${encodeURIComponent(tid)}`,
           { method: "DELETE", headers: authHeaders() },
         );
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -79,17 +82,17 @@ export default function ConversationDraftVisibility({
         setBusyId("");
       }
     },
-    [conversationId, base, authHeaders, load],
+    [conversationId, apiRoot, authHeaders, load],
   );
 
   const addGrant = useCallback(async () => {
     const cid = String(conversationId || "").trim();
     const tid = String(selectedAddId || "").trim();
-    if (!cid || !tid || !base) return;
+    if (!cid || !tid || !apiRoot) return;
     setAdding(true);
     setError("");
     try {
-      const res = await fetch(`${base}/api/conversations/${encodeURIComponent(cid)}/draft-visibility`, {
+      const res = await fetch(`${apiRoot}/conversations/${encodeURIComponent(cid)}/draft-visibility`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ target_conversation_id: tid }),
@@ -103,7 +106,7 @@ export default function ConversationDraftVisibility({
     } finally {
       setAdding(false);
     }
-  }, [conversationId, selectedAddId, base, authHeaders, load]);
+  }, [conversationId, selectedAddId, apiRoot, authHeaders, load]);
 
   const grantedIdSet = useMemo(
     () => new Set(grants.map((g) => String(g?.conversation_id || "").trim()).filter(Boolean)),
@@ -133,7 +136,7 @@ export default function ConversationDraftVisibility({
     );
   };
 
-  if (!base || !conversationId) return null;
+  if (!apiRoot || !conversationId) return null;
 
   return (
     <div className="conversation-info-summary-item conversation-info-summary-item-block" data-draft-visibility-panel="true">
