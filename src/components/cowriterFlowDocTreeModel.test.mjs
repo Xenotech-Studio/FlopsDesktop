@@ -130,4 +130,46 @@ test("FlopsDesktop dual-perspective draft partitioning and cache sanitization", 
   for (const g of titleRes.groups) {
     assert.doesNotMatch(g.label, /deadbeef|session-drafts|encrypted/i);
   }
+
+  // Collision-free duplicate disambiguation (literal "周报 (2)" exists) + short-ID legacy sanitization
+  const collisionFlat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "tmp", type: "folder", parentId: "root", name: "tmp", meta: { systemRole: "session_drafts_root" } },
+    { id: "sf_1", type: "folder", parentId: "tmp", name: "session-drafts-s1", meta: { systemRole: "session_draft_area", sessionId: "s1" } },
+    { id: "d_1", type: "document", parentId: "sf_1", name: "稿1", updatedAt: 400 },
+    { id: "sf_2", type: "folder", parentId: "tmp", name: "session-drafts-s2", meta: { systemRole: "session_draft_area", sessionId: "s2" } },
+    { id: "d_2", type: "document", parentId: "sf_2", name: "稿2", updatedAt: 300 },
+    { id: "sf_3", type: "folder", parentId: "tmp", name: "session-drafts-s3", meta: { systemRole: "session_draft_area", sessionId: "s3" } },
+    { id: "d_3", type: "document", parentId: "sf_3", name: "稿3", updatedAt: 200 },
+    { id: "sf_short", type: "folder", parentId: "tmp", name: "session-drafts-abc", meta: { systemRole: "session_draft_area", sessionId: "abc", _draftSection: { role: "session", sessionId: "abc", conversationTitle: "对话 · abc" } } },
+    { id: "d_4", type: "document", parentId: "sf_short", name: "稿4", updatedAt: 100 },
+  ];
+  const colRes = partitionFlowDocDrafts(collisionFlat, "root", {
+    mode: "all",
+    conversationTitleById: new Map([
+      ["s1", "周报"],
+      ["s2", "周报"],
+      ["s3", "周报 (2)"],
+    ]),
+  });
+  assert.deepEqual(colRes.groups.map((g) => g.label), ["周报", "周报 (3)", "周报 (2)", "未命名对话"]);
+  assert.equal(new Set(colRes.groups.map((g) => g.label)).size, colRes.groups.length);
+});
+
+test("DesktopChatComposerPill and ChatConversationPanel forward conversationTitleById to ComposerAttachWithFlowdoc", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const pillSrc = fs.readFileSync(path.join(dir, "DesktopChatComposerPill.jsx"), "utf8");
+  const panelSrc = fs.readFileSync(path.join(dir, "ChatConversationPanel.jsx"), "utf8");
+
+  assert.match(pillSrc, /conversationTitleById\s*=\s*null/);
+  assert.match(pillSrc, /<ComposerAttachWithFlowdoc[\s\S]*?conversationTitleById=\{conversationTitleById\}/);
+
+  const pillMounts = panelSrc.match(/<DesktopChatComposerPill[\s\S]*?\/>/g) || [];
+  assert.equal(pillMounts.length, 2, "Expected 2 DesktopChatComposerPill mount sites in ChatConversationPanel.jsx");
+  for (const m of pillMounts) {
+    assert.match(m, /conversationTitleById=\{conversationTitleById\}/);
+  }
 });
