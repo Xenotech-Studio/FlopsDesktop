@@ -7502,6 +7502,13 @@ function ChatConversationPanel({
   const fetchDirectDevicesDesktop = useCallback(async () => {
     if (!coreApi?.localExecutorDevices) return [];
     const res = await coreApi.localExecutorDevices();
+    if (res && res.ok === false) {
+      const err = new Error(String(res.error || res.detail || "在线设备技能加载失败"));
+      if (Number(res.status || res.httpStatus || 0) > 0) {
+        err.status = Number(res.status || res.httpStatus);
+      }
+      throw err;
+    }
     return Array.isArray(res?.devices) ? res.devices : [];
   }, [coreApi]);
 

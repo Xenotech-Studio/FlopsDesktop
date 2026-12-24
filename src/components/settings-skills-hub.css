@@ -1165,3 +1165,36 @@
   border: 1px solid var(--color-border, #e5e7eb);
 }
 
+.skills-hub-route-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  background: var(--color-bg-muted, #f4f4f5);
+  border: 1px solid var(--color-border, #e5e7eb);
+  color: var(--color-text-muted, #52525b);
+}
+
+.skills-hub-route-notice-close {
+  flex-shrink: 0;
+  background: none;
+  border: 1px solid var(--color-border, #d4d4d8);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.settings-skills-local-row.is-highlighted,
+.skills-hub-installed-card.is-highlighted {
+  outline: 1.5px solid color-mix(in srgb, var(--color-text, #18181b) 38%, transparent);
+  outline-offset: 1px;
+  background: color-mix(in srgb, var(--color-text, #18181b) 5%, transparent);
+}
+

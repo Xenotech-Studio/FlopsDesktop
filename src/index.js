@@ -27,6 +27,7 @@ import CobrowserChromeRoot from "./components/CobrowserChromeRoot.jsx";
 import CobrowserDeviceBar from "./components/CobrowserDeviceBar.jsx";
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
+import { OPEN_SKILL_MANAGE_EVENT } from "./lib/skillManageTarget.js";
 import SettingsTab from "./components/SettingsTab.jsx";
 import { refreshModelCatalogue } from "./utils/refreshModelCatalogue.mjs";
 import { extractModelSpeedModes } from "./hooks/useSpeedPreference.js";
@@ -2418,6 +2419,15 @@ function App() {
     window.addEventListener("flops:client-outdated", onOutdated);
     return () => window.removeEventListener("flops:client-outdated", onOutdated);
   }, []);
+
+  useEffect(() => {
+    const onOpenSkillManage = () => {
+      selectMainTab("settings");
+      setActiveSettingsSection("skills");
+    };
+    window.addEventListener(OPEN_SKILL_MANAGE_EVENT, onOpenSkillManage);
+    return () => window.removeEventListener(OPEN_SKILL_MANAGE_EVENT, onOpenSkillManage);
+  }, [selectMainTab]);
 
   useEffect(() => {
     if (!runtimeUp || !coreApi || typeof coreApi.getExecutorConfig !== "function") {

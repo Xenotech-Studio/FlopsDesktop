@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import SettingsHelpHint from "./SettingsHelpHint.jsx";
 
@@ -31,7 +31,7 @@ function skillSourceLabel(ss) {
   return null;
 }
 
-function SkillRow({ workspaceRoot, item, onOpenPath, platform }) {
+function SkillRow({ workspaceRoot, item, onOpenPath, platform, highlighted = false, rowRef = null }) {
   const slug = String(item?.skill_slug || "").trim() || "—";
   const desc = typeof item?.description === "string" ? item.description.trim() : "";
   const relMd = typeof item?.skill_md_relative === "string" ? item.skill_md_relative : "";
@@ -39,7 +39,11 @@ function SkillRow({ workspaceRoot, item, onOpenPath, platform }) {
   const src = skillSourceLabel(item?.skill_source);
 
   return (
-    <div className="settings-skills-local-row">
+    <div
+      ref={rowRef}
+      data-skill-slug={slug}
+      className={`settings-skills-local-row${highlighted ? " is-highlighted" : ""}`}
+    >
       <div className="settings-skills-local-row-main">
         <div className="settings-skills-local-slug">
           {slug}
@@ -73,11 +77,14 @@ function SkillRow({ workspaceRoot, item, onOpenPath, platform }) {
   );
 }
 
-export default function SettingsSkillsLocalSection({ coreApi, onGoToExecutorTab }) {
+export default function SettingsSkillsLocalSection({ coreApi, onGoToExecutorTab, focusTargetEntry = null }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [loadErr, setLoadErr] = useState("");
   const [openErr, setOpenErr] = useState("");
+  const [highlightedSlug, setHighlightedSlug] = useState("");
+  const rowRefs = useRef(new Map());
+  const handledFocusTokenRef = useRef(0);
 
   const platform = coreApi?.platform || "";
 
@@ -102,6 +109,21 @@ export default function SettingsSkillsLocalSection({ coreApi, onGoToExecutorTab 
 
   const workspaceRoot = typeof data?.workspace_root === "string" ? data.workspace_root.trim() : "";
   const effective = Array.isArray(data?.effective_for_model) ? data.effective_for_model : [];
+
+  useEffect(() => {
+    const token = Number(focusTargetEntry?.token || 0);
+    const slug = String(focusTargetEntry?.target?.slug || "").trim().toLowerCase();
+    if (!token || !slug || token === handledFocusTokenRef.current || effective.length === 0) return;
+    const match = effective.find((item) => String(item?.skill_slug || "").trim().toLowerCase() === slug);
+    if (!match) return;
+    handledFocusTokenRef.current = token;
+    const matchedSlug = String(match.skill_slug || "").trim();
+    setHighlightedSlug(matchedSlug);
+    requestAnimationFrame(() => {
+      const node = rowRefs.current.get(matchedSlug.toLowerCase());
+      node?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    });
+  }, [focusTargetEntry, effective]);
 
   const onOpenPath = useCallback(
     async (absPath) => {
@@ -237,15 +259,24 @@ export default function SettingsSkillsLocalSection({ coreApi, onGoToExecutorTab 
             <p className="settings-section-desc settings-skills-local-empty">空</p>
           ) : (
             <div className="settings-skills-local-list">
-              {effective.map((item, idx) => (
-                <SkillRow
-                  key={`${item?.skill_slug || idx}-eff`}
-                  workspaceRoot={workspaceRoot}
-                  item={item}
-                  onOpenPath={onOpenPath}
-                  platform={platform}
-                />
-              ))}
+              {effective.map((item, idx) => {
+                const slugKey = String(item?.skill_slug || "").trim().toLowerCase();
+                return (
+                  <SkillRow
+                    key={`${item?.skill_slug || idx}-eff`}
+                    workspaceRoot={workspaceRoot}
+                    item={item}
+                    onOpenPath={onOpenPath}
+                    platform={platform}
+                    highlighted={Boolean(highlightedSlug && slugKey === highlightedSlug.toLowerCase())}
+                    rowRef={(el) => {
+                      if (!slugKey) return;
+                      if (el) rowRefs.current.set(slugKey, el);
+                      else rowRefs.current.delete(slugKey);
+                    }}
+                  />
+                );
+              })}
             </div>
           )}
         </>
