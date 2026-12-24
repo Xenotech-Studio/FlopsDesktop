@@ -27,6 +27,7 @@ import {
 import { lsGetJSON, lsSetJSON, LS_KEYS } from "../lib/localSettings.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
 import {
+  CURRENT_SESSION_DRAFTS_FOLDER_TITLE,
   FLOPS_DRAFTS_SECTION_TITLE,
   buildFlowDocTreeIndex,
   getVisibleChildren,
@@ -37,6 +38,7 @@ import {
   stripDraftNodesFromCachedFlat,
   treeNodeHasChildren as indexedTreeNodeHasChildren,
 } from "./cowriterFlowDocTreeModel.js";
+import CurrentSessionDraftsHelpHint from "./CurrentSessionDraftsHelpHint.jsx";
 
 /** 会话树根之下含带子文档的文档等非文件夹节点，也需计入路径展开 id（沿用原名导出 callers）。 */
 function ancestorFolderIdsToReveal(flat, rootId, activeDocId) {
@@ -445,6 +447,8 @@ export default function CowriterFlowDocTreeSidebar({
   draftsSectionMode = "session",
   currentConversationId = "",
   conversationTitleById = null,
+  /** 当前对话所选 Agent 展示名（用于「本对话草稿区」tooltip 实时动态文案，缺省 Flops） */
+  agentDisplayName = "",
 }) {
   // 聊天视角与 Docs 视角隔离缓存：聊天模式初始化时剔除本地缓存中的草稿节点，防止撤权或跨会话草稿闪现。
   const effectiveCacheKey = cacheKey ? `${cacheKey}::${draftsSectionMode}` : null;
@@ -463,6 +467,7 @@ export default function CowriterFlowDocTreeSidebar({
     () => new Set((readCachedTree(effectiveCacheKey)?.expanded || []).map(String)),
   );
   const [draftsSectionOpen, setDraftsSectionOpen] = useState(() => draftsSectionMode !== "all");
+  const [currentDraftsOpen, setCurrentDraftsOpen] = useState(true);
   const [collapsedDraftGroups, setCollapsedDraftGroups] = useState(() => new Set());
   useEffect(() => {
     setDraftsSectionOpen(draftsSectionMode !== "all");
@@ -629,6 +634,15 @@ export default function CowriterFlowDocTreeSidebar({
     });
   }, [draftPartition.groups, filterSets, treeIndex]);
 
+  const visibleCurrentDraftGroup = useMemo(
+    () => (draftPartition.mode === "session" ? visibleDraftGroups.find((g) => g.isCurrent) || null : null),
+    [draftPartition.mode, visibleDraftGroups],
+  );
+  const visibleSharedDraftGroups = useMemo(
+    () => (draftPartition.mode === "session" ? visibleDraftGroups.filter((g) => !g.isCurrent) : []),
+    [draftPartition.mode, visibleDraftGroups],
+  );
+
   useEffect(() => {
     if (!filterSets) return;
     setExpanded((prev) => {
@@ -636,13 +650,17 @@ export default function CowriterFlowDocTreeSidebar({
       for (const id of filterSets.visible) next.add(id);
       return next;
     });
-    if (visibleDraftGroups.length > 0) setDraftsSectionOpen(true);
+    if (visibleDraftGroups.length > 0) {
+      setDraftsSectionOpen(true);
+      setCurrentDraftsOpen(true);
+    }
   }, [filterSets, visibleDraftGroups.length]);
 
   useEffect(() => {
     if (!activeDocId) return;
     if (draftPartition.draftNodeIds.has(String(activeDocId))) {
       setDraftsSectionOpen(true);
+      setCurrentDraftsOpen(true);
     }
   }, [activeDocId, draftPartition.draftNodeIds]);
 
@@ -1249,65 +1267,183 @@ export default function CowriterFlowDocTreeSidebar({
                   excludeIds={draftPartition.hiddenInMainTreeIds}
                 />
                 {draftPartition.showSection && (!filterSets || visibleDraftGroups.length > 0) ? (
-                  <section
-                    className="cowriter-flowdoc-drafts-section"
-                    data-drafts-mode={draftPartition.mode}
-                    aria-label={FLOPS_DRAFTS_SECTION_TITLE}
-                  >
-                    <button
-                      type="button"
-                      className="cowriter-flowdoc-drafts-header"
-                      aria-expanded={draftsSectionOpen}
-                      onClick={() => setDraftsSectionOpen((v) => !v)}
+                  draftPartition.mode === "session" ? (
+                    <section
+                      className="cowriter-flowdoc-drafts-section cowriter-flowdoc-drafts-section--session"
+                      data-drafts-mode="session"
+                      aria-label={CURRENT_SESSION_DRAFTS_FOLDER_TITLE}
                     >
-                      <span
-                        className={`cowriter-flowdoc-tree-chevron${draftsSectionOpen ? " cowriter-flowdoc-tree-chevron--open" : ""}`}
-                        aria-hidden
-                      >
-                        <ChevronRight className="cowriter-flowdoc-tree-chevron-icon" size={14} strokeWidth={2} />
-                      </span>
-                      <span className="cowriter-flowdoc-drafts-title">{FLOPS_DRAFTS_SECTION_TITLE}</span>
-                      {draftPartition.totalItems > 0 ? (
-                        <span className="cowriter-flowdoc-drafts-count">{draftPartition.totalItems}</span>
-                      ) : null}
-                    </button>
-                    {draftsSectionOpen ? (
-                      <div className="cowriter-flowdoc-drafts-body">
-                        {visibleDraftGroups.length === 0 ? (
-                          <div className="cowriter-flowdoc-drafts-empty">暂无对话草稿</div>
-                        ) : (
-                          visibleDraftGroups.map((group) => {
+                      {visibleCurrentDraftGroup ? (() => {
+                        const currentFolderOpen = Boolean(filterSets) || currentDraftsOpen;
+                        const currentVisibleIds =
+                          filterSets && !filterSets.matchedDraftGroups?.has(visibleCurrentDraftGroup.sessionId)
+                            ? filterSets.visible
+                            : null;
+                        const currentHasOpenDescendant = visibleCurrentDraftGroup.folderIds.some(
+                          (fid) => subtreeContainsOpenDoc.get(fid) === true,
+                        );
+                        const showCurrentOpenDot = currentHasOpenDescendant && !currentFolderOpen;
+                        return (
+                          <div
+                            className="cowriter-flowdoc-drafts-current"
+                            data-draft-session-id={visibleCurrentDraftGroup.sessionId}
+                            data-draft-current-folder="true"
+                          >
+                            <div
+                              className={`cowriter-flowdoc-tree-row cowriter-flowdoc-drafts-folder-row${
+                                showCurrentOpenDot ? " cowriter-flowdoc-tree-row--open-path" : ""
+                              }`}
+                              style={{ paddingLeft: "10px" }}
+                              role="button"
+                              tabIndex={0}
+                              aria-expanded={currentFolderOpen}
+                              onClick={(e) => {
+                                if (e.target.closest(".cowriter-flowdoc-tree-chevron, .cowriter-flowdoc-drafts-help-btn")) return;
+                                setCurrentDraftsOpen((v) => !v);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.target.closest?.(".cowriter-flowdoc-drafts-help-btn")) return;
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  setCurrentDraftsOpen((v) => !v);
+                                }
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className={`cowriter-flowdoc-tree-chevron${
+                                  currentFolderOpen ? " cowriter-flowdoc-tree-chevron--open" : ""
+                                }`}
+                                aria-label={currentFolderOpen ? "折叠" : "展开"}
+                                aria-expanded={currentFolderOpen}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setCurrentDraftsOpen((v) => !v);
+                                }}
+                              >
+                                <ChevronRight className="cowriter-flowdoc-tree-chevron-icon" size={14} strokeWidth={2} aria-hidden />
+                              </button>
+                              <span className="cowriter-flowdoc-tree-icon" aria-hidden>
+                                <Folder size={14} strokeWidth={2} />
+                              </span>
+                              <div className="cowriter-flowdoc-tree-label-with-marker cowriter-flowdoc-drafts-current-label-wrap">
+                                <span
+                                  className="cowriter-flowdoc-tree-label"
+                                  title={CURRENT_SESSION_DRAFTS_FOLDER_TITLE}
+                                >
+                                  {CURRENT_SESSION_DRAFTS_FOLDER_TITLE}
+                                </span>
+                                <CurrentSessionDraftsHelpHint agentName={agentDisplayName} />
+                                {showCurrentOpenDot ? (
+                                  <span className="cowriter-flowdoc-tree-open-marker" aria-hidden>
+                                    ·
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+                            {currentFolderOpen
+                              ? visibleCurrentDraftGroup.folderIds.map((fid) => (
+                                  <FlowDocTreeRows
+                                    key={fid}
+                                    tree={flat}
+                                    parentId={fid}
+                                    depth={1}
+                                    expanded={expanded}
+                                    toggle={toggle}
+                                    activeDocId={activeDocId}
+                                    openDocIdSet={openDocIdSet}
+                                    subtreeContainsOpenDoc={subtreeContainsOpenDoc}
+                                    onOpenDocument={onOpenDocument}
+                                    selection={selection}
+                                    onPickDocument={onPickDocument}
+                                    rowApi={rowApi}
+                                    revealHighlightId={revealFlashId}
+                                    visibleIds={currentVisibleIds}
+                                  />
+                                ))
+                              : null}
+                          </div>
+                        );
+                      })() : null}
+                      {visibleSharedDraftGroups.length > 0 ? (
+                        <div
+                          className={`cowriter-flowdoc-drafts-shared-section${
+                            visibleCurrentDraftGroup ? " cowriter-flowdoc-drafts-shared-section--after-current" : ""
+                          }`}
+                          data-draft-shared-readonly="true"
+                        >
+                          <div className="cowriter-flowdoc-drafts-shared-label">已授权对话草稿</div>
+                          {visibleSharedDraftGroups.map((group) => {
                             const groupOpen = Boolean(filterSets) || !collapsedDraftGroups.has(group.sessionId);
                             const groupVisibleIds =
                               filterSets && !filterSets.matchedDraftGroups?.has(group.sessionId)
                                 ? filterSets.visible
                                 : null;
+                            const groupHasOpenDescendant = group.folderIds.some(
+                              (fid) => subtreeContainsOpenDoc.get(fid) === true,
+                            );
+                            const showGroupOpenDot = groupHasOpenDescendant && !groupOpen;
                             return (
                               <div
                                 key={group.sessionId}
                                 className="cowriter-flowdoc-drafts-group"
                                 data-draft-session-id={group.sessionId}
+                                data-draft-readonly-group="true"
                               >
-                                <button
-                                  type="button"
-                                  className="cowriter-flowdoc-drafts-group-header"
+                                <div
+                                  className={`cowriter-flowdoc-tree-row cowriter-flowdoc-drafts-folder-row${
+                                    showGroupOpenDot ? " cowriter-flowdoc-tree-row--open-path" : ""
+                                  }`}
+                                  style={{ paddingLeft: "10px" }}
+                                  role="button"
+                                  tabIndex={0}
                                   aria-expanded={groupOpen}
                                   onClick={() => toggleDraftGroup(group.sessionId)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" || e.key === " ") {
+                                      e.preventDefault();
+                                      toggleDraftGroup(group.sessionId);
+                                    }
+                                  }}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                  }}
                                   title={group.label}
                                 >
-                                  <span
-                                    className={`cowriter-flowdoc-tree-chevron${groupOpen ? " cowriter-flowdoc-tree-chevron--open" : ""}`}
-                                    aria-hidden
+                                  <button
+                                    type="button"
+                                    className={`cowriter-flowdoc-tree-chevron${
+                                      groupOpen ? " cowriter-flowdoc-tree-chevron--open" : ""
+                                    }`}
+                                    aria-label={groupOpen ? "折叠" : "展开"}
+                                    aria-expanded={groupOpen}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      toggleDraftGroup(group.sessionId);
+                                    }}
                                   >
-                                    <ChevronRight className="cowriter-flowdoc-tree-chevron-icon" size={13} strokeWidth={2} />
+                                    <ChevronRight className="cowriter-flowdoc-tree-chevron-icon" size={14} strokeWidth={2} aria-hidden />
+                                  </button>
+                                  <span className="cowriter-flowdoc-tree-icon" aria-hidden>
+                                    <Folder size={14} strokeWidth={2} />
                                   </span>
-                                  <span className="cowriter-flowdoc-drafts-group-label">{group.label}</span>
-                                  {group.isCurrent ? (
-                                    <span className="cowriter-flowdoc-drafts-badge cowriter-flowdoc-drafts-badge--current">当前</span>
-                                  ) : group.readOnly ? (
+                                  <div className="cowriter-flowdoc-tree-label-with-marker">
+                                    <span className="cowriter-flowdoc-tree-label">{group.label}</span>
+                                    {showGroupOpenDot ? (
+                                      <span className="cowriter-flowdoc-tree-open-marker" aria-hidden>
+                                        ·
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  {group.readOnly ? (
                                     <span className="cowriter-flowdoc-drafts-badge">只读</span>
                                   ) : null}
-                                </button>
+                                </div>
                                 {groupOpen
                                   ? group.folderIds.map((fid) => (
                                       <FlowDocTreeRows
@@ -1331,11 +1467,99 @@ export default function CowriterFlowDocTreeSidebar({
                                   : null}
                               </div>
                             );
-                          })
-                        )}
-                      </div>
-                    ) : null}
-                  </section>
+                          })}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : (
+                    <section
+                      className="cowriter-flowdoc-drafts-section"
+                      data-drafts-mode={draftPartition.mode}
+                      aria-label={FLOPS_DRAFTS_SECTION_TITLE}
+                    >
+                      <button
+                        type="button"
+                        className="cowriter-flowdoc-drafts-header"
+                        aria-expanded={draftsSectionOpen}
+                        onClick={() => setDraftsSectionOpen((v) => !v)}
+                      >
+                        <span
+                          className={`cowriter-flowdoc-tree-chevron${draftsSectionOpen ? " cowriter-flowdoc-tree-chevron--open" : ""}`}
+                          aria-hidden
+                        >
+                          <ChevronRight className="cowriter-flowdoc-tree-chevron-icon" size={14} strokeWidth={2} />
+                        </span>
+                        <span className="cowriter-flowdoc-drafts-title">{FLOPS_DRAFTS_SECTION_TITLE}</span>
+                        {draftPartition.totalItems > 0 ? (
+                          <span className="cowriter-flowdoc-drafts-count">{draftPartition.totalItems}</span>
+                        ) : null}
+                      </button>
+                      {draftsSectionOpen ? (
+                        <div className="cowriter-flowdoc-drafts-body">
+                          {visibleDraftGroups.length === 0 ? (
+                            <div className="cowriter-flowdoc-drafts-empty">暂无对话草稿</div>
+                          ) : (
+                            visibleDraftGroups.map((group) => {
+                              const groupOpen = Boolean(filterSets) || !collapsedDraftGroups.has(group.sessionId);
+                              const groupVisibleIds =
+                                filterSets && !filterSets.matchedDraftGroups?.has(group.sessionId)
+                                  ? filterSets.visible
+                                  : null;
+                              return (
+                                <div
+                                  key={group.sessionId}
+                                  className="cowriter-flowdoc-drafts-group"
+                                  data-draft-session-id={group.sessionId}
+                                >
+                                  <button
+                                    type="button"
+                                    className="cowriter-flowdoc-drafts-group-header"
+                                    aria-expanded={groupOpen}
+                                    onClick={() => toggleDraftGroup(group.sessionId)}
+                                    title={group.label}
+                                  >
+                                    <span
+                                      className={`cowriter-flowdoc-tree-chevron${groupOpen ? " cowriter-flowdoc-tree-chevron--open" : ""}`}
+                                      aria-hidden
+                                    >
+                                      <ChevronRight className="cowriter-flowdoc-tree-chevron-icon" size={13} strokeWidth={2} />
+                                    </span>
+                                    <span className="cowriter-flowdoc-drafts-group-label">{group.label}</span>
+                                    {group.isCurrent ? (
+                                      <span className="cowriter-flowdoc-drafts-badge cowriter-flowdoc-drafts-badge--current">当前</span>
+                                    ) : group.readOnly ? (
+                                      <span className="cowriter-flowdoc-drafts-badge">只读</span>
+                                    ) : null}
+                                  </button>
+                                  {groupOpen
+                                    ? group.folderIds.map((fid) => (
+                                        <FlowDocTreeRows
+                                          key={fid}
+                                          tree={flat}
+                                          parentId={fid}
+                                          depth={1}
+                                          expanded={expanded}
+                                          toggle={toggle}
+                                          activeDocId={activeDocId}
+                                          openDocIdSet={openDocIdSet}
+                                          subtreeContainsOpenDoc={subtreeContainsOpenDoc}
+                                          onOpenDocument={onOpenDocument}
+                                          selection={selection}
+                                          onPickDocument={onPickDocument}
+                                          rowApi={rowApi}
+                                          revealHighlightId={revealFlashId}
+                                          visibleIds={groupVisibleIds}
+                                        />
+                                      ))
+                                    : null}
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      ) : null}
+                    </section>
+                  )
                 ) : null}
               </div>
             )

@@ -1359,6 +1359,9 @@ function App() {
     try {
       await coreApi.deleteConversation(id);
       if (sessionAccountKeyRef.current !== capturedKey) return;
+      try {
+        window.dispatchEvent(new CustomEvent("flowdocDocTreeChanged"));
+      } catch { /* ignore */ }
       // 使删除前发起的在途列表请求失效，避免旧 GET 回包把已删会话重新写回 historyList。
       historyLoadSeqRef.current += 1;
       pinMetadataRef.current.delete(id);

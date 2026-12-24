@@ -11,6 +11,7 @@
 const EMPTY_NODES = Object.freeze([]);
 
 export const FLOPS_DRAFTS_SECTION_TITLE = "Flops草稿区";
+export const CURRENT_SESSION_DRAFTS_FOLDER_TITLE = "本对话草稿区";
 export const DRAFT_ROOT_FOLDER_NAME = "tmp";
 export const SESSION_DRAFT_PREFIX = "session-drafts-";
 export const FALLBACK_DRAFT_CONVERSATION_TITLE = "未命名对话";

@@ -11287,6 +11287,7 @@ function ChatConversationPanel({
               getConversationId={getConversationIdForFlowdocPick}
               getKConvWire={getCurrentConversationKConvWire}
               conversationTitleById={conversationTitleById}
+              agentDisplayName={agentComposerDisplayLabel}
               onPickFlowDocRef={handlePickFlowDocRef}
               onOpenCoplanner={handleOpenCoplannerFromComposer}
               onOpenCocoder={handleOpenCocoderFromComposer}
@@ -11409,6 +11410,7 @@ function ChatConversationPanel({
               draftsSectionMode="session"
               currentConversationId={panelId}
               conversationTitleById={conversationTitleById}
+              agentDisplayName={agentComposerDisplayLabel}
               headerSlot={
                 <SidebarModeSwitcher
                   mode={chatLayoutMode}
@@ -11518,6 +11520,7 @@ function ChatConversationPanel({
             activeDocId={cowriterActiveDocId}
             conversationId={panelId}
             conversationTitleById={conversationTitleById}
+            agentDisplayName={agentComposerDisplayLabel}
             getKConvWire={getCurrentConversationKConvWire}
             serverBaseUrl={session?.server_base_url || ""}
             getAuthHeaders={getAuthHeaders}
@@ -12185,6 +12188,7 @@ function ChatConversationPanel({
                   getConversationId={getConversationIdForFlowdocPick}
                   getKConvWire={getCurrentConversationKConvWire}
                   conversationTitleById={conversationTitleById}
+                  agentDisplayName={agentComposerDisplayLabel}
                   onPickFlowDocRef={handlePickFlowDocRef}
                   // disableLeftPane（项目页对话卡）下这些入口点了也铺不开分栏，传 null 让菜单项直接不出现
                   onOpenCoplanner={disableLeftPane ? null : handleOpenCoplannerFromComposer}

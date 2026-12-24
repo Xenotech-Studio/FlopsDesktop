@@ -3181,6 +3181,100 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body { --cowriter-indent-gu
   border-top: 1px solid var(--color-border, rgba(128, 128, 128, 0.24));
 }
 
+.cowriter-flowdoc-drafts-section--session {
+  margin: 10px 0 0;
+  padding-top: 0;
+  border-top: none;
+}
+
+.cowriter-flowdoc-drafts-section--session::before {
+  content: "";
+  display: block;
+  margin: 0 10px 8px;
+  border-top: 1px solid var(--color-border, rgba(128, 128, 128, 0.24));
+}
+
+.cowriter-flowdoc-drafts-folder-row {
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.cowriter-flowdoc-drafts-folder-row:hover {
+  background: var(--color-bg-muted, rgba(128, 128, 128, 0.12));
+}
+
+.cowriter-flowdoc-drafts-current-label-wrap > .cowriter-flowdoc-tree-label {
+  flex: 0 1 auto;
+}
+
+.cowriter-flowdoc-drafts-help-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-muted);
+  opacity: 0.72;
+  cursor: help;
+  transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.cowriter-flowdoc-drafts-help-btn:hover,
+.cowriter-flowdoc-drafts-help-btn:focus-visible {
+  opacity: 1;
+  color: var(--color-text);
+  background: var(--color-bg-muted, rgba(128, 128, 128, 0.14));
+  outline: none;
+}
+
+.cowriter-flowdoc-drafts-help-btn:focus-visible {
+  box-shadow: 0 0 0 1.5px var(--color-border, rgba(128, 128, 128, 0.45));
+}
+
+.cowriter-flowdoc-drafts-help-tooltip {
+  position: fixed;
+  pointer-events: none;
+  white-space: normal;
+  line-height: 1.45;
+  padding: 6px 9px;
+  max-width: min(260px, calc(100vw - 16px));
+  border-radius: 6px;
+  background: #1f2328;
+  color: #f6f8fa;
+  font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+  z-index: 100000;
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-drafts-help-tooltip {
+  background: #2b2f36;
+  color: #f3f4f6;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.cowriter-flowdoc-drafts-shared-section {
+  margin-top: 2px;
+}
+
+.cowriter-flowdoc-drafts-shared-section--after-current {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--color-border, rgba(128, 128, 128, 0.18));
+}
+
+.cowriter-flowdoc-drafts-shared-label {
+  padding: 2px 12px 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  opacity: 0.85;
+}
+
 .cowriter-flowdoc-drafts-header {
   width: 100%;
   display: flex;
