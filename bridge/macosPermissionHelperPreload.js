@@ -100,33 +100,46 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
 
     const bundle = snap?.appBundle || null;
+    const runningBundle = snap?.runningAppBundle || null;
+    const delegatedToHost = Boolean(bundle?.delegatedToHost || snap?.tccResponsibility?.delegatedToHost);
     const canDrag = Boolean(bundle?.canDrag && bundle?.path);
     dragCardEl.draggable = canDrag;
     dragCardEl.classList.toggle("is-disabled", !canDrag);
     dragCardEl.dataset.bundlePath = bundle?.path || "";
     bundleNameEl.textContent = bundle?.name || "FlopsDesktop.app";
-    bundlePathEl.textContent = bundle?.path || "未定位到当前 .app 应用包";
-    bundlePathEl.title = bundle?.path || "";
+    bundlePathEl.textContent = bundle?.path || snap?.tccResponsibility?.responsiblePath || "未定位到当前 .app 应用包";
+    bundlePathEl.title = bundle?.path || snap?.tccResponsibility?.responsiblePath || "";
     dragPillEl.textContent = canDrag ? "按住拖拽" : "不可拖拽";
     revealBtn.disabled = !canDrag;
 
     let noteText = "";
-    if (!canDrag) {
+    if (delegatedToHost) {
+      const hostName = bundle?.name || snap?.tccResponsibility?.responsiblePath || "宿主应用";
+      const runningName = runningBundle?.name || "FlopsDesktop.app";
+      noteText = canDrag
+        ? `当前 ${runningName} 由宿主应用「${hostName}」启动，macOS TCC 实际校验的是「${hostName}」而非临时开发包。拖入下方「${hostName}」并重启「${hostName}」后生效；正式使用请直接从访达/程序坞启动已安装的 FlopsDesktop.app。`
+        : `当前进程由非 .app 宿主（${hostName}）拉起，macOS TCC 归属于该宿主，拖入临时开发包无效；请直接从访达/程序坞启动已安装的 FlopsDesktop.app。`;
+    } else if (!canDrag) {
       noteText = "未能解析当前运行的 .app 包路径，请点击「+」手动选择 FlopsDesktop.app。";
     } else if (bundle.translocated) {
       noteText = "检测到应用正从临时隔离路径运行，建议先移入「应用程序」文件夹后再授权。";
     } else if (!bundle.isPackaged) {
       noteText =
         bundle.identityKind === "dev-branded"
-          ? "当前为开发模式临时签名包（ad-hoc），授权仅作用于本次开发实例；正式使用请授权已安装的 FlopsDesktop.app。"
+          ? "当前为开发模式临时签名包（ad-hoc），每次 yarn dev 都会生成新的 run-* 路径；正式使用请直接启动已安装的 FlopsDesktop.app。"
           : "当前为非打包开发运行环境，拖入的将是当前 Electron 运行包。";
     }
     bundleNoteEl.textContent = noteText;
     bundleNoteEl.hidden = !noteText;
 
     const showRestartHint = Boolean(meta.needsRestartHint && !current.granted);
+    if (showRestartHint) {
+      restartNoteEl.textContent = delegatedToHost
+        ? `macOS 授予「屏幕录制」给「${bundle?.displayName || "宿主应用"}」后，必须重启「${bundle?.displayName || "宿主应用"}」（仅重启 FlopsDesktop 无法刷新宿主 TCC 缓存）。`
+        : "macOS 授予「屏幕录制」后，当前进程状态可能需要重启应用才能刷新生效。";
+    }
     restartNoteEl.hidden = !showRestartHint;
-    relaunchBtn.hidden = !(showRestartHint && state.canRelaunch);
+    relaunchBtn.hidden = !(showRestartHint && state.canRelaunch && !delegatedToHost);
     doneBtn.hidden = !current.granted;
   }
 

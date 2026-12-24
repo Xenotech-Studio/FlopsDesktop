@@ -416,3 +416,124 @@ test("preload, SettingsTab, main.js, and UI guard preserve non-macOS behavior an
   assert.match(mainSrc, /createMacosComputerUsePermissionsController/);
   assert.match(mainSrc, /macosComputerUsePermissions\?\.destroy\(\)/);
 });
+
+test("resolveTccTargetBundle and controller target the real TCC responsible host when dev app is spawned by VS Code", async () => {
+  const devBundle = "/Users/dev/Flops/FlopsDesktop/node_modules/.flops-dev-apps/run-b1QZhM/FlopsDesktop.app";
+  const devExec = `${devBundle}/Contents/MacOS/Electron`;
+  const hostBundle = "/Applications/Visual Studio Code.app";
+  const hostExec = `${hostBundle}/Contents/MacOS/Code`;
+
+  const existing = new Set([devBundle, hostBundle]);
+  const fsImpl = { existsSync: (p) => existing.has(p) };
+
+  const snap = readPermissionSnapshot({
+    platform: "darwin",
+    execPath: devExec,
+    app: { isPackaged: false },
+    fsImpl,
+    systemPreferences: {
+      isTrustedAccessibilityClient: () => true,
+      getMediaAccessStatus: () => "denied",
+    },
+    readResponsibleIdentity: () => ({
+      pid: 73588,
+      processPath: devExec,
+      responsiblePid: 707,
+      responsiblePath: hostExec,
+    }),
+  });
+
+  assert.equal(snap.tccResponsibility.delegatedToHost, true);
+  assert.equal(snap.tccResponsibility.responsiblePid, 707);
+  assert.equal(snap.runningAppBundle.path, devBundle);
+  assert.equal(snap.appBundle.path, hostBundle);
+  assert.equal(snap.appBundle.identityKind, "responsible-host");
+  assert.equal(snap.appBundle.delegatedToHost, true);
+  assert.equal(snap.appBundle.canDrag, true);
+
+  // Non-.app external responsible binary must NOT silently drag the wrong dev bundle
+  const binSnap = readPermissionSnapshot({
+    platform: "darwin",
+    execPath: devExec,
+    app: { isPackaged: false },
+    fsImpl,
+    readResponsibleIdentity: () => ({
+      pid: 73588,
+      processPath: devExec,
+      responsiblePid: 1234,
+      responsiblePath: "/usr/sbin/sshd",
+    }),
+  });
+  assert.equal(binSnap.tccResponsibility.delegatedToHost, true);
+  assert.equal(binSnap.appBundle.path, null);
+  assert.equal(binSnap.appBundle.canDrag, false);
+  assert.equal(binSnap.appBundle.identityKind, "responsible-binary");
+
+  // Controller drag and reveal must operate on the real TCC responsible host bundle
+  const revealed = [];
+  const startedDrags = [];
+  const createdWindows = [];
+  class FakeWin extends EventEmitter {
+    constructor() {
+      super();
+      this._destroyed = false;
+      this.webContents = Object.assign(new EventEmitter(), {
+        isDestroyed: () => this._destroyed,
+        send: () => {},
+        setWindowOpenHandler: () => {},
+        startDrag: (payload) => startedDrags.push(payload),
+      });
+      createdWindows.push(this);
+    }
+    isDestroyed() { return this._destroyed; }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    loadFile() {}
+    showInactive() {}
+    close() { this._destroyed = true; this.emit("closed"); }
+  }
+
+  const controller = createMacosComputerUsePermissionsController({
+    app: Object.assign(new EventEmitter(), {
+      isPackaged: false,
+      getFileIcon: async () => ({ isEmpty: () => false, toDataURL: () => "data:image/png;base64,AA==" }),
+    }),
+    BrowserWindow: FakeWin,
+    screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) },
+    shell: {
+      openExternal: async () => {},
+      showItemInFolder: (p) => revealed.push(p),
+    },
+    systemPreferences: {
+      isTrustedAccessibilityClient: () => true,
+      getMediaAccessStatus: () => "denied",
+    },
+    nativeImage: { createFromPath: () => ({ isEmpty: () => false, toDataURL: () => "data:image/png;base64,AA==" }) },
+    nativeTheme: Object.assign(new EventEmitter(), { shouldUseDarkColors: false }),
+    execPath: devExec,
+    platform: "darwin",
+    fsImpl,
+    readResponsibleIdentity: () => ({
+      pid: 73588,
+      processPath: devExec,
+      responsiblePid: 707,
+      responsiblePath: hostExec,
+    }),
+  });
+
+  try {
+    controller.showHelperWindow({ permissionId: "screenRecording", show: false });
+    const helperWin = createdWindows[0];
+    const dragRes = await controller.handleStartDrag({ sender: helperWin.webContents });
+    assert.equal(dragRes.ok, true);
+    assert.equal(dragRes.file, hostBundle);
+    assert.equal(startedDrags[0].file, hostBundle);
+
+    const revRes = controller.revealAppBundle();
+    assert.equal(revRes.ok, true);
+    assert.equal(revRes.path, hostBundle);
+    assert.deepEqual(revealed, [hostBundle]);
+  } finally {
+    controller.destroy();
+  }
+});

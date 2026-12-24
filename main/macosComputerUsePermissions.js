@@ -2,6 +2,44 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { resolveMacosAddonPath } = require("./computerUseMacos");
+
+let cachedNativeAddon = undefined;
+
+function readLiveMacosResponsibleIdentity({
+  platform = process.platform,
+  appRoot = path.resolve(__dirname, ".."),
+  arch = process.arch,
+  loadAddon = require,
+  fsImpl = fs,
+} = {}) {
+  if (platform !== "darwin") {
+    return null;
+  }
+  try {
+    let addon = cachedNativeAddon;
+    if (addon === undefined) {
+      const addonPath = resolveMacosAddonPath({ appRoot, arch, fsImpl });
+      addon = fsImpl.existsSync(addonPath) ? loadAddon(addonPath) : null;
+      cachedNativeAddon = addon;
+    }
+    if (!addon || typeof addon.getStatus !== "function") {
+      return null;
+    }
+    const status = addon.getStatus();
+    if (!status || status.ok !== true) {
+      return null;
+    }
+    return {
+      pid: Number.isInteger(status.pid) ? status.pid : process.pid,
+      processPath: typeof status.processPath === "string" ? status.processPath : "",
+      responsiblePid: Number.isInteger(status.responsiblePid) ? status.responsiblePid : -1,
+      responsiblePath: typeof status.responsiblePath === "string" ? status.responsiblePath : "",
+    };
+  } catch (_e) {
+    return null;
+  }
+}
 
 const PERMISSION_KEYS = Object.freeze(["accessibility", "screenRecording"]);
 
@@ -149,11 +187,120 @@ function normalizeScreenRecordingStatus(raw) {
   return "unknown";
 }
 
+function resolveTccTargetBundle({
+  runningAppBundle,
+  responsibleIdentity = null,
+  platform = process.platform,
+  pid = process.pid,
+  fsImpl = fs,
+} = {}) {
+  if (platform !== "darwin") {
+    return {
+      appBundle: null,
+      tccResponsibility: null,
+    };
+  }
+
+  const baseBundle = runningAppBundle
+    ? { ...runningAppBundle, delegatedToHost: false }
+    : null;
+
+  if (!responsibleIdentity || typeof responsibleIdentity !== "object") {
+    return {
+      appBundle: baseBundle,
+      tccResponsibility: {
+        pid,
+        processPath: "",
+        responsiblePid: null,
+        responsiblePath: "",
+        delegatedToHost: false,
+        verified: false,
+      },
+    };
+  }
+
+  const selfPid = Number.isInteger(responsibleIdentity.pid) ? responsibleIdentity.pid : pid;
+  const respPid = Number.isInteger(responsibleIdentity.responsiblePid)
+    ? responsibleIdentity.responsiblePid
+    : -1;
+  const selfPath = typeof responsibleIdentity.processPath === "string" ? responsibleIdentity.processPath.trim() : "";
+  const respPath = typeof responsibleIdentity.responsiblePath === "string" ? responsibleIdentity.responsiblePath.trim() : "";
+
+  const hasExternalResponsible = Boolean(respPid > 0 && respPid !== selfPid && respPath);
+  if (!hasExternalResponsible) {
+    return {
+      appBundle: baseBundle,
+      tccResponsibility: {
+        pid: selfPid,
+        processPath: selfPath,
+        responsiblePid: respPid > 0 ? respPid : selfPid,
+        responsiblePath: respPath || selfPath,
+        delegatedToHost: false,
+        verified: respPid > 0,
+      },
+    };
+  }
+
+  const hostBundle = resolveRunningAppBundle({
+    execPath: respPath,
+    isPackaged: true,
+    platform,
+    fsImpl,
+  });
+
+  // Same .app bundle (e.g. helper process inside the same bundle): not delegated to an external host.
+  if (hostBundle?.path && baseBundle?.path && path.resolve(hostBundle.path) === path.resolve(baseBundle.path)) {
+    return {
+      appBundle: baseBundle,
+      tccResponsibility: {
+        pid: selfPid,
+        processPath: selfPath,
+        responsiblePid: respPid,
+        responsiblePath: respPath,
+        delegatedToHost: false,
+        verified: true,
+      },
+    };
+  }
+
+  const delegatedBundle = hostBundle?.path
+    ? {
+        ...hostBundle,
+        identityKind: "responsible-host",
+        delegatedToHost: true,
+      }
+    : {
+        path: null,
+        name: path.basename(respPath) || "Unknown Host",
+        displayName: path.basename(respPath) || "Unknown Host",
+        isPackaged: false,
+        identityKind: "responsible-binary",
+        translocated: false,
+        canDrag: false,
+        delegatedToHost: true,
+      };
+
+  return {
+    appBundle: delegatedBundle,
+    tccResponsibility: {
+      pid: selfPid,
+      processPath: selfPath,
+      responsiblePid: respPid,
+      responsiblePath: respPath,
+      delegatedToHost: true,
+      verified: true,
+    },
+  };
+}
+
 /**
  * 严格只读地查询两项 macOS 权限状态。
  *
  * - Accessibility：`systemPreferences.isTrustedAccessibilityClient(false)`（prompt 固定 false，绝不弹窗）
  * - Screen Recording：`systemPreferences.getMediaAccessStatus("screen")`（封装 CGPreflightScreenCaptureAccess，绝不弹窗）
+ * - TCC 真实责任归属：优先通过进程内 native addon 查询 `responsibility_get_pid_responsible_for_pid`；
+ *   当开发实例由 VS Code / Terminal / iTerm 等宿主拉起时，将真实 TCC 责任宿主暴露为 `appBundle`，
+ *   避免引导用户把临时 `.flops-dev-apps/run-*` 拖进系统设置却始终不生效。
  */
 function readPermissionSnapshot({
   platform = process.platform,
@@ -164,6 +311,8 @@ function readPermissionSnapshot({
   helperOpen = false,
   activePermission = null,
   now = () => Date.now(),
+  readResponsibleIdentity = undefined,
+  appRoot = path.resolve(__dirname, ".."),
 } = {}) {
   const checkedAt = now();
   if (platform !== "darwin") {
@@ -182,6 +331,8 @@ function readPermissionSnapshot({
       },
       allGranted: false,
       appBundle: null,
+      runningAppBundle: null,
+      tccResponsibility: null,
       helperOpen: false,
       activePermission: null,
       checkedAt,
@@ -212,9 +363,27 @@ function readPermissionSnapshot({
     screenGranted = false;
   }
 
-  const appBundle = resolveRunningAppBundle({
+  const runningAppBundle = resolveRunningAppBundle({
     execPath,
     isPackaged: Boolean(app?.isPackaged),
+    platform,
+    fsImpl,
+  });
+
+  let responsibleIdentity = null;
+  if (typeof readResponsibleIdentity === "function") {
+    try {
+      responsibleIdentity = readResponsibleIdentity();
+    } catch (_e) {
+      responsibleIdentity = null;
+    }
+  } else if (readResponsibleIdentity === undefined && execPath === process.execPath) {
+    responsibleIdentity = readLiveMacosResponsibleIdentity({ platform, appRoot, fsImpl });
+  }
+
+  const { appBundle, tccResponsibility } = resolveTccTargetBundle({
+    runningAppBundle,
+    responsibleIdentity,
     platform,
     fsImpl,
   });
@@ -234,6 +403,8 @@ function readPermissionSnapshot({
     },
     allGranted: accessibilityGranted && screenGranted,
     appBundle,
+    runningAppBundle,
+    tccResponsibility,
     helperOpen: Boolean(helperOpen),
     activePermission: isSupportedPermissionKey(activePermission) ? activePermission : null,
     checkedAt,
@@ -252,6 +423,9 @@ function snapshotSignature(snapshot) {
     snapshot.activePermission,
     snapshot.appBundle?.path,
     snapshot.appBundle?.canDrag,
+    snapshot.appBundle?.delegatedToHost,
+    snapshot.runningAppBundle?.path,
+    snapshot.tccResponsibility?.responsiblePid,
   ]);
 }
 
@@ -306,6 +480,7 @@ function createMacosComputerUsePermissionsController(deps = {}) {
     appRoot = path.resolve(__dirname, ".."),
     pollIntervalMs = HELPER_POLL_INTERVAL_MS,
     now = () => Date.now(),
+    readResponsibleIdentity = undefined,
   } = deps;
 
   let helperWindow = null;
@@ -336,6 +511,8 @@ function createMacosComputerUsePermissionsController(deps = {}) {
       helperOpen: isHelperOpen(),
       activePermission: isHelperOpen() ? activePermission : null,
       now,
+      readResponsibleIdentity,
+      appRoot,
     });
   }
 
@@ -692,12 +869,7 @@ function createMacosComputerUsePermissionsController(deps = {}) {
     if (platform !== "darwin") {
       return { ok: false, error: "unsupported_platform" };
     }
-    const bundle = resolveRunningAppBundle({
-      execPath,
-      isPackaged: Boolean(app?.isPackaged),
-      platform,
-      fsImpl,
-    });
+    const bundle = getSnapshot().appBundle;
     if (!bundle?.path || !bundle.canDrag) {
       return { ok: false, error: "bundle_not_found" };
     }
@@ -719,12 +891,7 @@ function createMacosComputerUsePermissionsController(deps = {}) {
     if (!isHelperOpen() || !event?.sender || event.sender !== helperWindow.webContents) {
       return { ok: false, error: "forbidden" };
     }
-    const bundle = resolveRunningAppBundle({
-      execPath,
-      isPackaged: Boolean(app?.isPackaged),
-      platform,
-      fsImpl,
-    });
+    const bundle = getSnapshot().appBundle;
     if (!bundle?.path || !bundle.canDrag) {
       return { ok: false, error: "bundle_not_found" };
     }
@@ -923,6 +1090,8 @@ module.exports = {
   isSupportedPermissionKey,
   getPermissionMetadata,
   resolveRunningAppBundle,
+  resolveTccTargetBundle,
+  readLiveMacosResponsibleIdentity,
   normalizeScreenRecordingStatus,
   readPermissionSnapshot,
   computeHelperWindowBounds,

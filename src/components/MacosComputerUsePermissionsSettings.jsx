@@ -170,6 +170,9 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
   if (!isDarwin || !permApi) return null;
 
   const appBundle = snapshot?.appBundle || null;
+  const runningAppBundle = snapshot?.runningAppBundle || null;
+  const tccResponsibility = snapshot?.tccResponsibility || null;
+  const delegatedToHost = Boolean(appBundle?.delegatedToHost || tccResponsibility?.delegatedToHost);
   const allGranted = Boolean(snapshot?.allGranted);
   const showScreenRestartHint = openedScreenRecording && !snapshot?.screenRecording?.granted;
 
@@ -202,7 +205,7 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
       </div>
 
       <p className="settings-card-desc">
-        仅在点击「去授权」后打开对应系统设置并显示置顶拖拽浮窗；将当前运行的{" "}
+        仅在点击「去授权」后打开对应系统设置并显示置顶拖拽浮窗；将当前真实权限归属应用{" "}
         <code className="settings-code-inline">{appBundle?.name || "FlopsDesktop.app"}</code>{" "}
         拖入系统授权列表即可，不会静默申请或修改系统权限数据库。
       </p>
@@ -249,9 +252,13 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
         <div className="macos-cu-perms-banner" role="status">
           <div className="macos-cu-perms-banner-text">
             <ShieldCheck size={14} aria-hidden />
-            <span>若已在「系统设置 → 录屏与系统录音」勾选允许但状态仍为未授权，macOS 可能需要重启应用后才能刷新生效。</span>
+            <span>
+              {delegatedToHost
+                ? `当前权限归属宿主应用「${appBundle?.displayName || "宿主应用"}」。在「系统设置 → 录屏与系统录音」勾选允许后，必须重启「${appBundle?.displayName || "宿主应用"}」（仅重启 FlopsDesktop 无法刷新宿主 TCC 缓存）。`
+                : "若已在「系统设置 → 录屏与系统录音」勾选允许但状态仍为未授权，macOS 可能需要重启应用后才能刷新生效。"}
+            </span>
           </div>
-          {typeof api?.relaunchApp === "function" ? (
+          {!delegatedToHost && typeof api?.relaunchApp === "function" ? (
             <button type="button" className="app-update-check-btn" onClick={handleRelaunch}>
               重启应用
             </button>
@@ -273,9 +280,9 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
       <div className="macos-cu-perms-footnote">
         <div className="macos-cu-perms-bundle-line">
           <span>
-            当前权限归属应用：
-            <code className="settings-code-inline" title={appBundle?.path || ""}>
-              {appBundle?.path || "未解析到 .app 包"}
+            {delegatedToHost ? "真实 TCC 权限归属宿主：" : "当前权限归属应用："}
+            <code className="settings-code-inline" title={appBundle?.path || tccResponsibility?.responsiblePath || ""}>
+              {appBundle?.path || tccResponsibility?.responsiblePath || "未解析到 .app 包"}
             </code>
           </span>
           {appBundle?.canDrag ? (
@@ -289,9 +296,18 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
             </button>
           ) : null}
         </div>
-        {appBundle && !appBundle.isPackaged ? (
+        {delegatedToHost ? (
           <p className="macos-cu-perms-subnote">
-            开发模式说明：当前为非打包/ad-hoc 签名开发实例，系统权限仅绑定当前开发包，不与已安装的{" "}
+            当前开发实例（<code className="settings-code-inline">{runningAppBundle?.path || "FlopsDesktop.app"}</code>）由{" "}
+            <code className="settings-code-inline">{appBundle?.name || tccResponsibility?.responsiblePath || "宿主进程"}</code>{" "}
+            拉起（responsible PID {tccResponsibility?.responsiblePid ?? "?"}）。macOS TCC 会向该宿主而非临时开发包校验权限；
+            正式使用请直接从「应用程序」启动已签名的 <code className="settings-code-inline">/Applications/FlopsDesktop.app</code>。
+          </p>
+        ) : null}
+        {!delegatedToHost && appBundle && !appBundle.isPackaged ? (
+          <p className="macos-cu-perms-subnote">
+            开发模式说明：当前为非打包/ad-hoc 签名开发实例，每次 <code className="settings-code-inline">yarn dev</code>{" "}
+            都会生成新的 <code className="settings-code-inline">run-*</code> 路径，系统权限不与已安装的{" "}
             <code className="settings-code-inline">/Applications/FlopsDesktop.app</code> 共享。
           </p>
         ) : null}
