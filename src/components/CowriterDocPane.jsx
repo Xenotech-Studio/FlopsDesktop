@@ -1995,6 +1995,7 @@ export default function CowriterDocPane({
         getAuthHeaders,
         getConversationId: () => String(conversationId || '').trim(),
         getKConvWire,
+        treeScope: 'session',
         baseUrl: treeBase,
       }),
     [getAuthHeaders, conversationId, getKConvWire, treeBase],
@@ -2676,7 +2677,7 @@ export default function CowriterDocPane({
           onRevealed={onTreeRevealed}
           treeWidth={treeWidth}
           onResizeStart={onTreeResizeStart}
-          draftsSectionMode={conversationId ? "session" : "all"}
+          draftsSectionMode="session"
           currentConversationId={conversationId}
         />
       ) : null}

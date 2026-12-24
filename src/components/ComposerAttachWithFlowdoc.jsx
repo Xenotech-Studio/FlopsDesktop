@@ -47,6 +47,7 @@ export default function ComposerAttachWithFlowdoc({
         getAuthHeaders,
         getConversationId,
         getKConvWire,
+        treeScope: "session",
         baseUrl: flowdocTxBase,
       }),
     [getAuthHeaders, getConversationId, getKConvWire, flowdocTxBase],
@@ -249,7 +250,7 @@ export default function ComposerAttachWithFlowdoc({
           treeManager={treeManager}
           activeDocId=""
           openDocIds={[]}
-          draftsSectionMode={typeof getConversationId === "function" && String(getConversationId() || "").trim() ? "session" : "all"}
+          draftsSectionMode="session"
           currentConversationId={typeof getConversationId === "function" ? String(getConversationId() || "").trim() : ""}
           onPickDocument={(id, detail) => {
             setPickOpen(false);
