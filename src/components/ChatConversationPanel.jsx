@@ -734,6 +734,7 @@ function ChatConversationPanel({
   panelId,
   showAgentLoopDebug = false,
   panelRunningTasksById,
+  conversationTitleById = null,
   onOpenConversation,
   isActive,
   /** 列表项里带来的 cowriter_layout（GET /api/conversations 已返回）：boot 期间就知道要不要铺文档骨架，
@@ -11406,6 +11407,7 @@ function ChatConversationPanel({
               cacheKey={`${session?.user_id || "anon"}@${session?.server_base_url || ""}`}
               draftsSectionMode="session"
               currentConversationId={panelId}
+              conversationTitleById={conversationTitleById}
               headerSlot={
                 <SidebarModeSwitcher
                   mode={chatLayoutMode}
@@ -11514,6 +11516,7 @@ function ChatConversationPanel({
             openDocIds={cowriterOpenDocIds}
             activeDocId={cowriterActiveDocId}
             conversationId={panelId}
+            conversationTitleById={conversationTitleById}
             getKConvWire={getCurrentConversationKConvWire}
             serverBaseUrl={session?.server_base_url || ""}
             getAuthHeaders={getAuthHeaders}

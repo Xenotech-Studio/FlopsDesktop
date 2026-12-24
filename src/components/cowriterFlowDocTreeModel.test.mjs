@@ -102,4 +102,32 @@ test("FlopsDesktop dual-perspective draft partitioning and cache sanitization", 
   // Cache sanitization strips all draft nodes before server response in chat mode
   const sanitized = stripDraftNodesFromCachedFlat(flat, "root");
   assert.deepEqual(sanitized.map((n) => n.id), ["root", "formal_1"]);
+
+  // Docs mode resolves unlocked client titles, replaces encrypted sentinels with 未命名对话, and disambiguates duplicates without leaking IDs
+  const titleFlat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "tmp", type: "folder", parentId: "root", name: "tmp", meta: { systemRole: "session_drafts_root" } },
+    { id: "sf_1", type: "folder", parentId: "tmp", name: "session-drafts-deadbeef0001", meta: { systemRole: "session_draft_area", sessionId: "deadbeef0001" } },
+    { id: "d_1", type: "document", parentId: "sf_1", name: "稿1", updatedAt: 400 },
+    { id: "sf_2", type: "folder", parentId: "tmp", name: "session-drafts-deadbeef0002", meta: { systemRole: "session_draft_area", sessionId: "deadbeef0002", _draftSection: { role: "session", sessionId: "deadbeef0002", conversationTitle: "[encrypted title]" } } },
+    { id: "d_2", type: "document", parentId: "sf_2", name: "稿2", updatedAt: 300 },
+    { id: "sf_3", type: "folder", parentId: "tmp", name: "session-drafts-deadbeef0003", meta: { systemRole: "session_draft_area", sessionId: "deadbeef0003" } },
+    { id: "d_3", type: "document", parentId: "sf_3", name: "稿3", updatedAt: 200 },
+    { id: "sf_4", type: "folder", parentId: "tmp", name: "session-drafts-deadbeef0004", meta: { systemRole: "session_draft_area", sessionId: "deadbeef0004" } },
+    { id: "d_4", type: "document", parentId: "sf_4", name: "稿4", updatedAt: 100 },
+  ];
+  const titleRes = partitionFlowDocDrafts(titleFlat, "root", {
+    mode: "all",
+    conversationTitleById: new Map([
+      ["deadbeef0001", "加密项目复盘"],
+      ["deadbeef0003", "加密项目复盘"],
+    ]),
+  });
+  assert.deepEqual(
+    titleRes.groups.map((g) => g.label),
+    ["加密项目复盘", "未命名对话", "加密项目复盘 (2)", "未命名对话 (2)"],
+  );
+  for (const g of titleRes.groups) {
+    assert.doesNotMatch(g.label, /deadbeef|session-drafts|encrypted/i);
+  }
 });
