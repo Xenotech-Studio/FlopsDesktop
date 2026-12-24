@@ -17,6 +17,12 @@ export const SESSION_DRAFT_PREFIX = "session-drafts-";
 export const FALLBACK_DRAFT_CONVERSATION_TITLE = "未命名对话";
 export const CURRENT_DRAFT_CONVERSATION_TITLE = "当前对话";
 
+export function resolveDraftVisibilityApiRoot(apiBase) {
+  const raw = String(apiBase || "").trim().replace(/\/+$/, "");
+  if (!raw) return "";
+  return raw.endsWith("/api") ? raw : `${raw}/api`;
+}
+
 export function sanitizeDraftConversationTitle(raw, sessionId = "") {
   if (typeof raw !== "string") return "";
   const s = raw.trim();
@@ -299,7 +305,7 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
     const primary = folderNodes[0];
     const ds = getNodeMeta(primary)?._draftSection || null;
     const isCurrent = mode === "session" && (Boolean(ds?.isCurrent) || (Boolean(currentCid) && sessionId === currentCid));
-    const readOnly = mode === "session" ? (typeof ds?.readOnly === "boolean" ? ds.readOnly : !isCurrent) : false;
+    const readOnly = mode === "session" && typeof ds?.readOnly === "boolean" ? ds.readOnly : false;
     if (readOnly) {
       for (const did of groupDescendantIds) readOnlyNodeIds.add(did);
     }
