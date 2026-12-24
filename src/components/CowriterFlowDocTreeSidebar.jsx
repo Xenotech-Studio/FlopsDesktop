@@ -38,6 +38,7 @@ import {
   stripDraftNodesFromCachedFlat,
   treeNodeHasChildren as indexedTreeNodeHasChildren,
 } from "./cowriterFlowDocTreeModel.js";
+import CurrentSessionDraftsHelpHint from "./CurrentSessionDraftsHelpHint.jsx";
 
 /** 会话树根之下含带子文档的文档等非文件夹节点，也需计入路径展开 id（沿用原名导出 callers）。 */
 function ancestorFolderIdsToReveal(flat, rootId, activeDocId) {
@@ -1312,7 +1313,7 @@ export default function CowriterFlowDocTreeSidebar({
                               }`}
                               style={{ "--fdt-indent": "0px", paddingLeft: "var(--fdt-indent)" }}
                               onClick={(e) => {
-                                if (e.target.closest(".cowriter-flowdoc-tree-chevron")) return;
+                                if (e.target.closest(".cowriter-flowdoc-tree-chevron, .cowriter-flowdoc-drafts-help-btn")) return;
                                 toggleDraftGroup(group.sessionId);
                               }}
                               onContextMenu={(e) => {
@@ -1332,10 +1333,11 @@ export default function CowriterFlowDocTreeSidebar({
                               <span className="cowriter-flowdoc-tree-icon" aria-hidden>
                                 <Folder size={14} strokeWidth={2} />
                               </span>
-                              <div className="cowriter-flowdoc-tree-label-with-marker">
+                              <div className="cowriter-flowdoc-tree-label-with-marker cowriter-flowdoc-drafts-current-label-wrap">
                                 <span className="cowriter-flowdoc-tree-label" title={CURRENT_SESSION_DRAFTS_TITLE}>
                                   {CURRENT_SESSION_DRAFTS_TITLE}
                                 </span>
+                                <CurrentSessionDraftsHelpHint />
                                 {hasOpenDocInGroup ? (
                                   <span className="cowriter-flowdoc-tree-open-marker" aria-hidden>
                                     ·
