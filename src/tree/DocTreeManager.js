@@ -6,7 +6,7 @@ import { invalidateFlowdocTxItemJson } from "../flowdoc/txItemSharedFetch.js";
 
 export class DocTreeManager {
   /**
-   * @param {{ getAuthHeaders?: () => Record<string, string>, getConversationId?: () => string, baseUrl?: string }} [options]
+   * @param {{ getAuthHeaders?: () => Record<string, string>, getConversationId?: () => string, getKConvWire?: () => Promise<string|null>|string|null, baseUrl?: string }} [options]
    */
   constructor(options = {}) {
     const gh = typeof options.getAuthHeaders === "function" ? options.getAuthHeaders : () => ({});
@@ -14,6 +14,7 @@ export class DocTreeManager {
       getAuthHeaders: gh,
       baseUrl: options.baseUrl ?? "/api/flowdoc/tx",
       getConversationId: options.getConversationId,
+      getKConvWire: options.getKConvWire,
     });
   }
 

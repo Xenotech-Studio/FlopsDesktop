@@ -25,6 +25,7 @@ export default function ComposerAttachWithFlowdoc({
   getAuthHeaders,
   flowdocTxBase,
   getConversationId,
+  getKConvWire = null,
   onPickFlowDocRef = null,
   onOpenCoplanner = null,
   onOpenCocoder = null,
@@ -45,9 +46,10 @@ export default function ComposerAttachWithFlowdoc({
       new DocTreeManager({
         getAuthHeaders,
         getConversationId,
+        getKConvWire,
         baseUrl: flowdocTxBase,
       }),
-    [getAuthHeaders, getConversationId, flowdocTxBase],
+    [getAuthHeaders, getConversationId, getKConvWire, flowdocTxBase],
   );
 
   const handlePickedDoc = useCallback(
@@ -247,6 +249,8 @@ export default function ComposerAttachWithFlowdoc({
           treeManager={treeManager}
           activeDocId=""
           openDocIds={[]}
+          draftsSectionMode={typeof getConversationId === "function" && String(getConversationId() || "").trim() ? "session" : "all"}
+          currentConversationId={typeof getConversationId === "function" ? String(getConversationId() || "").trim() : ""}
           onPickDocument={(id, detail) => {
             setPickOpen(false);
             handlePickedDoc(id, detail?.label);
