@@ -513,6 +513,26 @@ def decrypt_message_local(msg: Dict[str, Any], k_conv: bytes | None) -> Dict[str
                 cur_meta.get("direct_subagent_decryption_error") or "missing_key"
             ) if k_conv is None else "decrypt_failed"
         out["metadata"] = ds_meta
+    cur_meta2 = out.get("metadata")
+    if isinstance(cur_meta2, dict) and "slash_skill_ciphertext" in cur_meta2:
+        ss_meta = dict(cur_meta2)
+        ss_meta.pop("slash_skill", None)
+        try:
+            if k_conv is None:
+                raise ValueError("missing K_conv")
+            ss_obj = json.loads(_aes_gcm_decrypt(
+                base64.b64decode(cur_meta2["slash_skill_ciphertext"], validate=True), k_conv,
+            ).decode("utf-8"))
+            if not isinstance(ss_obj, dict):
+                raise ValueError("slash_skill must be a JSON object")
+            ss_meta["slash_skill"] = ss_obj
+            ss_meta.pop("slash_skill_ciphertext")
+            ss_meta.pop("slash_skill_decryption_error", None)
+        except Exception:
+            ss_meta["slash_skill_decryption_error"] = (
+                cur_meta2.get("slash_skill_decryption_error") or "missing_key"
+            ) if k_conv is None else "decrypt_failed"
+        out["metadata"] = ss_meta
     if k_conv is None:
         return out
     for plain_key, ct_key in _ENCRYPTED_MSG_FIELDS:

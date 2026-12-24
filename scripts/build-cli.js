@@ -86,6 +86,7 @@ run(py, [
   // 显式收集 certifi 模块与 cacert.pem 数据文件（flops_cli -> shared/tls.py）。
   "--hidden-import=certifi",
   "--collect-data=certifi",
+  "--hidden-import=yaml",
   "--hidden-import=appdirs",
   "--hidden-import=packaging",
   "--paths", rootDir,

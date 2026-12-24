@@ -2184,6 +2184,32 @@ html[data-theme="dark"] .slash-skill-menu__item.is-active {
   background: var(--dt-hover);
 }
 
+html[data-theme="dark"] .slash-skill-menu__head {
+  border-bottom-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .slash-skill-menu__head-title,
+html[data-theme="dark"] .slash-skill-menu__refresh {
+  color: var(--dt-text-dim);
+  border-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .slash-skill-menu__refresh:hover:not(:disabled) {
+  background: var(--dt-muted);
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .slash-skill-menu__badge--local {
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.32);
+}
+
+html[data-theme="dark"] .slash-skill-menu__notice {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+}
+
 /* 设置页通用卡片：var(--bg-elevated, #fff)（暗色无 --bg-elevated 定义）→ 白卡；
    边框走 --color-border 已自适应，仅需补背景与深色控件令牌。 */
 html[data-theme="dark"] .settings-card {

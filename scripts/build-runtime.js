@@ -104,6 +104,7 @@ run(py, [
   // 显式收集 certifi 模块与 cacert.pem 数据文件（shared/tls.py），避免打包后缺失内置公共 CA 束。
   "--hidden-import=certifi",
   "--collect-data=certifi",
+  "--hidden-import=yaml",
   "--hidden-import=appdirs",
   "--hidden-import=packaging",
   runtimeSource,

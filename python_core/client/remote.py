@@ -531,6 +531,7 @@ class ClientRemote:
         flops_refs: Optional[Any] = None,
         flops_ref_keys: Optional[Dict[str, bytes]] = None,
         direct_subagent: Optional[Dict[str, Any]] = None,
+        slash_skill: Optional[Dict[str, Any]] = None,
         k_conv_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """P2 待发队列入队（agent 在跑时用户发的消息）。加密对话：用 transport.pub 包 K_conv
@@ -550,6 +551,8 @@ class ClientRemote:
             body["flops_refs"] = flops_refs
         if isinstance(direct_subagent, dict) and direct_subagent:
             body["direct_subagent"] = direct_subagent
+        if isinstance(slash_skill, dict) and slash_skill:
+            body["slash_skill"] = slash_skill
         if flops_ref_keys and k_conv_bytes is None:
             raise RuntimeErrorResponse(400, "加密对话只能引用到加密对话，请新建或切换到加密对话")
         if k_conv_bytes is not None:
@@ -910,6 +913,7 @@ class ClientRemote:
         k_conv_bytes: Optional[bytes] = None,
         k_agent_bytes: Optional[bytes] = None,
         direct_subagent: Optional[Dict[str, Any]] = None,
+        slash_skill: Optional[Dict[str, Any]] = None,
         protected_recommendation_adoption: Optional[Dict[str, Any]] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         """Stream chat events via server chat_v2 (aligned with FlopsWeb).
@@ -946,6 +950,8 @@ class ClientRemote:
             if message not in (None, ""):
                 if not (isinstance(message, list) and len(message) == 0):
                     body["message"] = message
+            if isinstance(slash_skill, dict) and slash_skill:
+                body["slash_skill"] = slash_skill
         elif continue_agent:
             # 服务端静默续写：无可见 user 消息，server 用历史接着跑。与 FlopsWeb 一致。
             body["continue_agent"] = True
@@ -955,6 +961,8 @@ class ClientRemote:
                 body["client_msg_id"] = client_msg_id
             if isinstance(direct_subagent, dict) and direct_subagent:
                 body["direct_subagent"] = direct_subagent
+            if isinstance(slash_skill, dict) and slash_skill:
+                body["slash_skill"] = slash_skill
             if isinstance(protected_recommendation_adoption, dict) and protected_recommendation_adoption:
                 body["protected_recommendation_adoption"] = protected_recommendation_adoption
         if (

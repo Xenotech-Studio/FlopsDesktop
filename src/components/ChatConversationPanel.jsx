@@ -63,6 +63,7 @@ import {
   resolvePendingAutoOpenPackages,
   applyToolPackageNavResultToOpened,
   DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE,
+  buildSlashSkillPayload,
   DIRECT_SUBAGENT_SOURCE,
   DirectSubagentComposerBar,
   useDirectSubagentComposer,
@@ -8760,8 +8761,11 @@ function ChatConversationPanel({
       directSubagentCheck.intercept && directSubagentCheck.ok
         ? directSubagentCheck.direct_subagent
         : (override?.directSubagent || null);
+    const slashSkillPayload = directSubagentPayload
+      ? null
+      : (override?.slashSkill || (!hasOverride ? buildSlashSkillPayload(composerRef.current?.getSkillTarget?.()) : null));
 
-    if ((!textPart && !hasReadyAttachments && !hasRefs && !directSubagentPayload) || loading) return;
+    if ((!textPart && !hasReadyAttachments && !hasRefs && !directSubagentPayload && !slashSkillPayload) || loading) return;
     if (filesSnapshot.some((a) => a.status === "uploading")) {
       window.alert("附件仍在上传，请稍候再发送");
       return;
@@ -8849,7 +8853,15 @@ function ChatConversationPanel({
                 direct_subagent_kind: DIRECT_SUBAGENT_SOURCE,
               },
             }
-          : snapshot,
+          : slashSkillPayload
+            ? {
+                ...snapshot,
+                metadata: {
+                  ...(snapshot.metadata || {}),
+                  slash_skill: slashSkillPayload,
+                },
+              }
+            : snapshot,
       ]),
     });
     onError?.("");
@@ -8960,6 +8972,7 @@ function ChatConversationPanel({
               message: userMessage,
               ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
               ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+              ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
               ...(sendingFromWelcome && String(welcomeBoundAgentId || "").trim()
                 ? { bound_agent_id: String(welcomeBoundAgentId).trim() }
                 : {}),
@@ -9013,9 +9026,19 @@ function ChatConversationPanel({
         protectedAdoption &&
         ((Number.isInteger(e?.httpStatus) && e.httpStatus >= 400 && e.httpStatus < 500) || isRunAlreadyActiveError(e)),
       );
+      const rejectedSlashSkill = Boolean(
+        !inputAccepted &&
+        slashSkillPayload &&
+        Number.isInteger(e?.httpStatus) &&
+        e.httpStatus >= 400 &&
+        e.httpStatus < 500 &&
+        !isRunAlreadyActiveError(e),
+      );
       if (rejectedProtectedAdoption) {
         setDirectInputs(current => current.filter(item => item.id !== clientMessageId));
         setProtectedOfferState(null);
+      } else if (rejectedSlashSkill) {
+        setDirectInputs(current => current.filter(item => item.id !== clientMessageId));
       } else if (!inputAccepted) {
         setDirectInputs(current => current.map(item => item.id === clientMessageId
           ? { ...item, pending: false, local_pending: true } : item));
@@ -9048,6 +9071,7 @@ function ChatConversationPanel({
               direct_input: true,
               message: userMessage,
               ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+              ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
               ...(sendSpeedPreference ? { speed_preference: sendSpeedPreference } : {}),
             });
             const queuedContent = normalizeQueueContent(userMessage);
@@ -9061,6 +9085,7 @@ function ChatConversationPanel({
                 text: extractQueueText(queuedContent),
                 refs: refsSnapshot,
                 attachments: extractQueueAttachments(queuedContent),
+                ...(slashSkillPayload ? { metadata: { flops_refs: refsSnapshot, slash_skill: slashSkillPayload } } : {}),
               },
             ]);
             queued = true;
@@ -9639,7 +9664,10 @@ function ChatConversationPanel({
         })) || { intercept: false };
     if (dsQueueCheck.intercept && !dsQueueCheck.ok) return;
     const directSubagentPayload = dsQueueCheck.intercept && dsQueueCheck.ok ? dsQueueCheck.direct_subagent : null;
-    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !directSubagentPayload) return;
+    const slashSkillPayload = directSubagentPayload
+      ? null
+      : (!isOverride ? buildSlashSkillPayload(composerRef.current?.getSkillTarget?.()) : null);
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !directSubagentPayload && !slashSkillPayload) return;
     // 空正文 + 有图时 buildChatOutboundMessage 会补一句默认引导语 → 队列条目展示的正文取回它，
     // 保持「条目上看到的」与「真正发出去的」一致。
     const outbound = directSubagentPayload
@@ -9653,7 +9681,9 @@ function ChatConversationPanel({
           direct_subagent: directSubagentPayload,
           direct_subagent_kind: DIRECT_SUBAGENT_SOURCE,
         }
-      : { flops_refs: refsSnapshot };
+      : slashSkillPayload
+        ? { flops_refs: refsSnapshot, slash_skill: slashSkillPayload }
+        : { flops_refs: refsSnapshot };
     queueSubmitPendingRef.current = true;
     const tempId = crypto.randomUUID();
     const queueSpeedPreference = resolveOutboundSpeedPreference(speedPreference);
@@ -9676,6 +9706,7 @@ function ChatConversationPanel({
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
         ...(queueSpeedPreference ? { speed_preference: queueSpeedPreference } : {}),
         ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+        ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
       });
       const newId = data?.id;
       setSendQueue((q) =>
@@ -9712,6 +9743,11 @@ function ChatConversationPanel({
         onError?.("");
         return;
       }
+      if (slashSkillPayload && errStatus >= 400 && errStatus < 500) {
+        setSendQueue((q) => q.filter((it) => it.id !== tempId));
+        onError?.(errMsg);
+        return;
+      }
       setSendQueue((q) => q.map((it) => it.id === tempId ? { ...it, pending: false, local_pending: true } : it));
       onError?.(e?.message || String(e));
     } finally { queueSubmitPendingRef.current = false; }
@@ -9730,6 +9766,7 @@ function ChatConversationPanel({
         flops_refs: item.refs || [],
         ...(retrySpeed ? { speed_preference: retrySpeed } : {}),
         ...(item.metadata?.direct_subagent ? { direct_subagent: item.metadata.direct_subagent } : {}),
+        ...(item.metadata?.slash_skill ? { slash_skill: item.metadata.slash_skill } : {}),
       });
       await fetchSendQueue(panelId);
     } catch (error) { onError?.(error.message); }
@@ -9928,7 +9965,8 @@ function ChatConversationPanel({
       .filter((r) => r && typeof r === "object");
     const queueableRaw = pendingAttachments.filter((a) => a.status === "ready" && a.cosUrl);
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
-    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
+    const slashSkillPayload = buildSlashSkillPayload(composerRef.current?.getSkillTarget?.());
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !slashSkillPayload) return;
     if (pendingAttachments.some((a) => a.status === "uploading")) {
       window.alert("附件仍在上传，请稍候再发送");
       return;
@@ -9942,6 +9980,7 @@ function ChatConversationPanel({
     const queuedAttachments = extractQueueAttachments(outbound);
     const optimisticMeta = {
       flops_refs: refsSnapshot,
+      ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
       flops_attachments: queueableImages
         .filter((a) => a && a.url)
         .map((a) => ({ url: a.url, filename: a.filename || a.name, mime_type: a.mime_type || a.mimeType })),
@@ -9973,6 +10012,7 @@ function ChatConversationPanel({
         client_msg_id: tempId,
         message: outbound,
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+        ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
       });
       const newId = data?.id || tempId;
       setLiveInjections((p) => p.map((it) => (it.id === tempId ? { ...it, id: newId, client_msg_id: newId } : it)));
@@ -11317,6 +11357,9 @@ function ChatConversationPanel({
             <DesktopChatComposerPill
               composerRef={composerRef}
               directSubagent={directSubagent}
+              fetchDevices={fetchDirectDevicesDesktop}
+              localDeviceId={session?.device_id || ""}
+              defaultExecutorId={toolCardDefaultExecutorId || ""}
               onSlashSkillMatchChange={setHasMatchingSlashSkills}
               onComposerChange={handleComposerChange}
               onSubmit={stableSendForComposer}
@@ -12092,7 +12135,7 @@ function ChatConversationPanel({
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={!composerCanAct || loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, speedPreference: item.speed_preference, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
+                  disabled={!composerCanAct || loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, slashSkill: item.metadata?.slash_skill || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, speedPreference: item.speed_preference, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
                   发送未确认，重试</button>)}
                 {inputPresentation.queue.length > 0 ? (
                   <div className="send-queue" aria-label="待发消息队列">
@@ -12211,6 +12254,9 @@ function ChatConversationPanel({
                 <DesktopChatComposerPill
                   composerRef={composerRef}
                   directSubagent={directSubagent}
+                  fetchDevices={fetchDirectDevicesDesktop}
+                  localDeviceId={session?.device_id || ""}
+                  defaultExecutorId={toolCardDefaultExecutorId || ""}
                   onSlashSkillMatchChange={setHasMatchingSlashSkills}
                   recommendationPreview={Boolean(selectedOption)}
                   textareaDisabled={!composerCanEdit}

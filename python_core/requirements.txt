@@ -26,3 +26,5 @@ packaging>=24.0
 # Keep text extraction on the lightweight 1.26 series; newer releases add layout/ML paths.
 PyMuPDF>=1.24.0,<1.27.0
 python-docx>=1.1.0
+# Standard safe YAML parsing for SKILL.md frontmatter (workspace_skills_scan / skill_invoke_prepare).
+PyYAML>=6.0,<7

@@ -26,6 +26,9 @@ import {
   buildUnifiedSlashOptions,
 } from "../flops-chat-ui/directSubagent.js";
 import {
+  buildSlashSkillCatalog,
+} from "../flops-chat-ui/slashSkills.js";
+import {
   enumerateMicDevices,
   getPreferredMicDeviceId,
   setPreferredMicDeviceId,
@@ -78,6 +81,9 @@ function DesktopChatComposerPill({
   pendingAttachments = [],
   conversationId,
   directSubagent = null,
+  fetchDevices = null,
+  localDeviceId = "",
+  defaultExecutorId = "",
   onSlashSkillMatchChange = null,
   onSlideLockRealtimeCall = null,
   realtimeCallLiveHere = false,
@@ -136,45 +142,86 @@ function DesktopChatComposerPill({
   }, [onComposerChange]);
 
   // -------------------- skill 斜杠菜单（与 FlopsWeb Chat.jsx 同源） --------------------
-  // 输入首行 `/xxx` 触发下拉，懒加载 /api/global-skills（native + 用户全局），键盘/鼠标选中后
-  // 经 composer.insertSkillPillFromSlash 插入 skill-pill（发送时序列化为 `/slug\n`）。
+  // 输入首行 `/xxx` 触发下拉：并行拉取 /api/global-skills（native + 用户全局）与在线设备
+  // workspace_skills（/api/local_executor/devices），支持刷新、标明设备与同名区分；
+  // 选中后经 composer.insertSkillPillFromSlash 插入带 device_id 的 skill-pill。
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   useEscClaim(slashMenuOpen || Boolean(directSubagent?.menuOpen));
   const slashDismissedQueryRef = useRef(null);
   const slashQueryRef = useRef(slashQuery);
   slashQueryRef.current = slashQuery;
   const [slashMenuActiveIdx, setSlashMenuActiveIdx] = useState(0);
-  const [slashMenuSkills, setSlashMenuSkills] = useState([]);
+  const [slashGlobalData, setSlashGlobalData] = useState(null);
+  const [slashDevices, setSlashDevices] = useState([]);
   const [slashMenuLoading, setSlashMenuLoading] = useState(false);
+  const [slashMenuNotice, setSlashMenuNotice] = useState("");
+  const slashCatalogFetchedAtRef = useRef(0);
+  const slashLoadInFlightRef = useRef(false);
   const slashMenuRef = useRef(null);
 
-  const loadSlashSkills = useCallback(async () => {
-    if (slashMenuLoading || slashMenuSkills.length > 0) return;
+  const loadSlashSkills = useCallback(async ({ force = false } = {}) => {
+    const SLASH_CATALOG_TTL_MS = 15000;
+    const now = Date.now();
+    if (slashLoadInFlightRef.current) return;
+    if (!force && slashCatalogFetchedAtRef.current > 0 && now - slashCatalogFetchedAtRef.current < SLASH_CATALOG_TTL_MS) {
+      return;
+    }
+    slashLoadInFlightRef.current = true;
     setSlashMenuLoading(true);
     try {
       const base = String(serverBaseUrl || "").trim().replace(/\/$/, "");
-      const r = await fetch(`${base}/api/global-skills`, {
-        headers: typeof getAuthHeaders === "function" ? getAuthHeaders() : {},
-      });
-      if (!r.ok) return;
-      const d = await r.json();
-      const native = (Array.isArray(d.native_skills) ? d.native_skills : []).map((s) => ({
-        ...s,
-        _isNative: true,
-        _label: s.description || s.slug,
-      }));
-      const user = (Array.isArray(d.global_skills) ? d.global_skills : []).map((s) => ({
-        ...s,
-        _isNative: false,
-        _label: s.description || s.slug,
-      }));
-      setSlashMenuSkills([...native, ...user]);
+      const headers = typeof getAuthHeaders === "function" ? getAuthHeaders() : {};
+      const globalPromise = (async () => {
+        const r = await fetch(`${base}/api/global-skills`, { headers });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })();
+      const devicesPromise = (async () => {
+        if (typeof fetchDevices === "function") {
+          const list = await fetchDevices();
+          return Array.isArray(list) ? list : [];
+        }
+        const r = await fetch(`${base}/api/local_executor/devices`, { headers });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const d = await r.json();
+        return Array.isArray(d?.devices) ? d.devices : [];
+      })();
+
+      const [globalRes, devicesRes] = await Promise.allSettled([globalPromise, devicesPromise]);
+      const notices = [];
+      if (globalRes.status === "fulfilled" && globalRes.value && typeof globalRes.value === "object") {
+        setSlashGlobalData(globalRes.value);
+      } else {
+        notices.push("云端技能加载失败");
+      }
+      if (devicesRes.status === "fulfilled") {
+        setSlashDevices(Array.isArray(devicesRes.value) ? devicesRes.value : []);
+      } else {
+        notices.push("在线设备技能加载失败，点刷新重试");
+      }
+      setSlashMenuNotice(notices.join(" · "));
+      if (globalRes.status === "fulfilled" || devicesRes.status === "fulfilled") {
+        slashCatalogFetchedAtRef.current = Date.now();
+      }
     } catch {
-      /* ignore */
+      setSlashMenuNotice("技能列表加载失败，点刷新重试");
     } finally {
+      slashLoadInFlightRef.current = false;
       setSlashMenuLoading(false);
     }
-  }, [slashMenuLoading, slashMenuSkills.length, serverBaseUrl, getAuthHeaders]);
+  }, [serverBaseUrl, getAuthHeaders, fetchDevices]);
+
+  const slashCatalog = useMemo(
+    () =>
+      buildSlashSkillCatalog({
+        globalData: slashGlobalData,
+        devices: slashDevices,
+        localDeviceId,
+        defaultExecutorId,
+      }),
+    [slashGlobalData, slashDevices, localDeviceId, defaultExecutorId],
+  );
+  const slashMenuSkills = slashCatalog.skills;
 
   // 检测首行 `/xxx`：已有 skill-pill（skillSlug）时收起；否则据当前查询开合并更新过滤。
   useEffect(() => {
@@ -218,7 +265,7 @@ function DesktopChatComposerPill({
       const skill = item.skill || item;
       const slug = String(skill?.slug || "").trim();
       if (!slug) return;
-      composerRef.current?.insertSkillPillFromSlash(slug);
+      composerRef.current?.insertSkillPillFromSlash(skill);
       setSlashMenuOpen(false);
       requestAnimationFrame(() => composerRef.current?.focus());
     },
@@ -673,6 +720,29 @@ function DesktopChatComposerPill({
         </div>
         {slashMenuOpen && !directSubagent?.menuOpen && !directSubagent?.hasSelection ? (
           <div className="slash-skill-menu" role="listbox" aria-label="选择技能或直调命令" ref={slashMenuRef}>
+            <div className="slash-skill-menu__head">
+              <span className="slash-skill-menu__head-title">
+                技能与命令
+                {slashCatalog.localSkillCount > 0 ? ` · ${slashCatalog.localSkillCount} 项在线设备技能` : ""}
+              </span>
+              <button
+                type="button"
+                className="slash-skill-menu__refresh"
+                disabled={slashMenuLoading}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  void loadSlashSkills({ force: true });
+                }}
+                title="刷新云端与在线设备技能列表"
+              >
+                {slashMenuLoading ? "刷新中…" : "刷新"}
+              </button>
+            </div>
+            {slashMenuNotice ? (
+              <div className="slash-skill-menu__notice" role="status">
+                {slashMenuNotice}
+              </div>
+            ) : null}
             {slashMenuLoading && slashMenuFiltered.length === 0 ? (
               <div className="slash-skill-menu__loading">加载中…</div>
             ) : slashMenuFiltered.length === 0 ? (
@@ -703,6 +773,8 @@ function DesktopChatComposerPill({
                   );
                 }
                 const skill = item.skill;
+                const isLocal = skill._source === "local";
+                const isGlobal = skill._source === "global";
                 return (
                   <button
                     key={item.key}
@@ -710,6 +782,8 @@ function DesktopChatComposerPill({
                     role="option"
                     aria-selected={idx === slashMenuActiveIdx}
                     data-slash-kind="skill"
+                    data-slash-source={skill._source || "cloud"}
+                    data-slash-device-id={isLocal ? skill._deviceId : undefined}
                     className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? " is-active" : ""}`}
                     onMouseDown={(e) => {
                       /* 用 mousedown 而非 click，防止 editor blur 先触发 */
@@ -720,6 +794,17 @@ function DesktopChatComposerPill({
                   >
                     <span className="slash-skill-menu__slug">/{skill.slug}</span>
                     {skill._isNative ? <span className="slash-skill-menu__badge">内置</span> : null}
+                    {isGlobal ? (
+                      <span className="slash-skill-menu__badge slash-skill-menu__badge--cloud">云端</span>
+                    ) : null}
+                    {isLocal ? (
+                      <span
+                        className="slash-skill-menu__badge slash-skill-menu__badge--local"
+                        title={`设备 ID: ${skill._deviceId}${skill.skill_md_relative ? ` · ${skill.skill_md_relative}` : ""}`}
+                      >
+                        {skill._badge}
+                      </span>
+                    ) : null}
                     {skill._label && skill._label !== skill.slug ? (
                       <span className="slash-skill-menu__desc">{skill._label.slice(0, 60)}</span>
                     ) : null}

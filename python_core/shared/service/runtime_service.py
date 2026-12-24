@@ -3050,10 +3050,15 @@ class RuntimeService:
         direct_subagent = payload.get("direct_subagent")
         if not isinstance(direct_subagent, dict):
             direct_subagent = None
+        slash_skill = payload.get("slash_skill")
+        if not isinstance(slash_skill, dict):
+            slash_skill = None
         if not payload.get("drain_only"):
             meta_outbox: Dict[str, Any] = {"flops_refs": payload.get("flops_refs") or []}
             if direct_subagent is not None:
                 meta_outbox["direct_subagent"] = direct_subagent
+            if slash_skill is not None:
+                meta_outbox["slash_skill"] = slash_skill
             outbox_payload = {
                 "content": payload.get("message"),
                 "metadata": meta_outbox,
@@ -3072,6 +3077,7 @@ class RuntimeService:
         message = original.get("content", payload.get("message"))
         flops_refs = original.get("metadata", {}).get("flops_refs", payload.get("flops_refs"))
         stored_direct = original.get("metadata", {}).get("direct_subagent", direct_subagent)
+        stored_slash_skill = original.get("metadata", {}).get("slash_skill", slash_skill)
         ref_keys = self._resolve_flops_ref_keys(session, cid, flops_refs)
         result = self.client_remote.enqueue_send_queue(
             base_url=session.server_base_url,
@@ -3088,6 +3094,7 @@ class RuntimeService:
             flops_refs=flops_refs if isinstance(flops_refs, list) else None,
             **({"flops_ref_keys": ref_keys} if ref_keys else {}),
             **({"direct_subagent": stored_direct} if isinstance(stored_direct, dict) else {}),
+            **({"slash_skill": stored_slash_skill} if isinstance(stored_slash_skill, dict) else {}),
             k_conv_bytes=self._resolve_kconv_for_conv(session, cid),
         )
         if not payload.get("drain_only"):
@@ -9943,6 +9950,9 @@ class RuntimeService:
         direct_subagent = payload.get("direct_subagent") if isinstance(payload, dict) else None
         if not isinstance(direct_subagent, dict):
             direct_subagent = None
+        slash_skill = payload.get("slash_skill") if isinstance(payload, dict) else None
+        if not isinstance(slash_skill, dict):
+            slash_skill = None
 
         if (
             not regenerate
@@ -9950,6 +9960,7 @@ class RuntimeService:
             and not outbound_message_is_nonempty(message)
             and not flops_refs
             and direct_subagent is None
+            and slash_skill is None
         ):
             raise RuntimeErrorResponse(400, "message is required")
         if regenerate and not conversation_id:
@@ -9988,6 +9999,8 @@ class RuntimeService:
                 _outbox_meta: Dict[str, Any] = {"flops_refs": flops_refs or []}
                 if direct_subagent is not None:
                     _outbox_meta["direct_subagent"] = direct_subagent
+                if slash_skill is not None:
+                    _outbox_meta["slash_skill"] = slash_skill
                 durable_outbox.put(durable_scope, durable_id,
                     {"content": message, "metadata": _outbox_meta,
                      "thinking_strength": thinking_strength,
@@ -10028,6 +10041,7 @@ class RuntimeService:
             k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
             k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
             **({"direct_subagent": direct_subagent} if direct_subagent is not None else {}),
+            **({"slash_skill": slash_skill} if slash_skill is not None else {}),
             **({"protected_recommendation_adoption": protected_adoption} if protected_adoption is not None else {}),
         )
         if durable_outbox is not None:

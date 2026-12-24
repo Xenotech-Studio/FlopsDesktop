@@ -17,6 +17,7 @@ import {
   buildSlateDocumentFromUserMessageContent,
   refPillJumpFields,
 } from "../flops-chat-ui/composerHydrateFromUserMessage.js";
+import { normalizeSkillPillTarget } from "../flops-chat-ui/slashSkills.js";
 import { TAB_DRAG_MIMES, tabDragSession } from "../flops-chat-ui/tabDragSession.js";
 import {
   resolveComposerDropPoint,
@@ -264,21 +265,24 @@ function isEditorEmpty(editor) {
   return true;
 }
 
-function extractSkillSlug(editor) {
+function extractSkillTarget(editor) {
   const value = editor.children;
   if (!Array.isArray(value) || value.length === 0) return null;
   const first = value[0];
   if (!Element.isElement(first)) return null;
   for (const child of first.children || []) {
     if (Element.isElement(child) && child.type === "skill-pill") {
-      const slug = String(child.slug || "").trim();
-      return slug || null;
+      return normalizeSkillPillTarget(child);
     }
     if (Text.isText(child)) {
       if ((child.text || "").length > 0) return null;
     }
   }
   return null;
+}
+
+function extractSkillSlug(editor) {
+  return extractSkillTarget(editor)?.slug || null;
 }
 
 function extractRefKeys(editor) {
@@ -465,9 +469,18 @@ function insertRefPillAtSelection(editor, refData) {
   });
 }
 
-function insertSkillPillFromSlash(editor, slug) {
-  const cleanSlug = String(slug || "").trim();
+function insertSkillPillFromSlash(editor, slugOrTarget) {
+  const target = normalizeSkillPillTarget(slugOrTarget);
+  const cleanSlug = target?.slug || "";
   if (!cleanSlug) return;
+
+  const pillAttrs = {
+    slug: cleanSlug,
+    source: target?.source || undefined,
+    device_id: target?.device_id || undefined,
+    device_name: target?.device_name || undefined,
+    skill_md_relative: target?.skill_md_relative || undefined,
+  };
 
   Editor.withoutNormalizing(editor, () => {
     let existingPath = null;
@@ -478,7 +491,7 @@ function insertSkillPillFromSlash(editor, slug) {
       }
     }
     if (existingPath) {
-      Transforms.setNodes(editor, { slug: cleanSlug }, { at: existingPath });
+      Transforms.setNodes(editor, pillAttrs, { at: existingPath });
       return;
     }
 
@@ -496,7 +509,7 @@ function insertSkillPillFromSlash(editor, slug) {
 
     const pillNode = {
       type: "skill-pill",
-      slug: cleanSlug,
+      ...pillAttrs,
       children: [{ text: "" }],
     };
     Transforms.insertNodes(editor, pillNode, { at: [0, 0] });
@@ -947,12 +960,21 @@ const DefaultElement = (props) => {
 
 const SkillPillElement = (props) => {
   const { attributes, children, element } = props;
+  const isLocal = element.source === "local" && Boolean(String(element.device_id || "").trim());
+  const deviceLabel = isLocal
+    ? String(element.device_name || element.device_id || "").trim()
+    : "";
+  const titleText = isLocal
+    ? `/${element.slug} @ ${deviceLabel} (${element.device_id})`
+    : `/${element.slug}`;
   return (
     <span {...attributes}>
       <span
         contentEditable={false}
         className="composer-skill-token composer-skill-token--inline"
-        title={`/${element.slug}`}
+        data-slash-skill-source={element.source || undefined}
+        data-slash-skill-device-id={isLocal ? element.device_id : undefined}
+        title={titleText}
         style={{ userSelect: "none" }}
       >
         <svg
@@ -968,6 +990,9 @@ const SkillPillElement = (props) => {
           <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
         </svg>
         <span className="composer-skill-token__slug">/{element.slug}</span>
+        {deviceLabel ? (
+          <span className="composer-skill-token__device">· {deviceLabel}</span>
+        ) : null}
       </span>
       {children}
     </span>
@@ -1376,7 +1401,8 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     }
     if (typeof onChange !== "function") return;
     const text = extractTextFromValue(editor.children);
-    const skillSlug = extractSkillSlug(editor);
+    const skillTarget = extractSkillTarget(editor);
+    const skillSlug = skillTarget?.slug || null;
     const directSubagentPill = extractDirectSubagentPill(editor);
     const directSubagentPrompt = directSubagentPill ? extractDirectSubagentPrompt(editor) : "";
     const firstParagraphCaretOffset = getFirstParagraphCaretOffset(editor);
@@ -1402,6 +1428,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     onChange({
       text,
       skillSlug,
+      skillTarget,
       directSubagentPill,
       directSubagentPrompt,
       firstParagraphCaretOffset,
@@ -1477,6 +1504,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       getText: () => extractTextFromValue(editor.children),
       getDocumentSnapshot: () => JSON.parse(JSON.stringify(editor.children || EMPTY_VALUE)),
       getSkillSlug: () => extractSkillSlug(editor),
+      getSkillTarget: () => extractSkillTarget(editor),
       getDirectSubagentPill: () => extractDirectSubagentPill(editor),
       getDirectSubagentPrompt: () => extractDirectSubagentPrompt(editor),
       getRefKeys: () => extractRefKeys(editor),
@@ -1620,9 +1648,9 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         clearAsrPendingMarks(editor);
         reportChange();
       },
-      hydrateWithUserMessageContent: (content, flopsRefs) => {
+      hydrateWithUserMessageContent: (content, flopsRefs, options) => {
         safeFocus(editor);
-        const doc = buildSlateDocumentFromUserMessageContent(content, flopsRefs);
+        const doc = buildSlateDocumentFromUserMessageContent(content, flopsRefs, options);
         replaceDocumentAndReport(doc);
       },
       handleTabDragOver,
