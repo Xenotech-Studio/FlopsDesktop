@@ -172,4 +172,9 @@ test("DesktopChatComposerPill and ChatConversationPanel forward conversationTitl
   for (const m of pillMounts) {
     assert.match(m, /conversationTitleById=\{conversationTitleById\}/);
   }
+
+  const chatTabSrc = fs.readFileSync(path.join(dir, "ChatTab.jsx"), "utf8");
+  assert.match(chatTabSrc, /ConversationDraftVisibility/);
+  const visSrc = fs.readFileSync(path.join(dir, "ConversationDraftVisibility.jsx"), "utf8");
+  assert.match(visSrc, /\/api\/conversations\/.*\/draft-visibility/);
 });

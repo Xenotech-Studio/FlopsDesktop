@@ -44,6 +44,7 @@ import NewConversationMenu from "./NewConversationMenu.jsx";
 import VoiceToggleButton from "./VoiceToggleButton.jsx";
 import { globalVoiceAudio } from "../utils/globalVoiceAudio.js";
 import ConversationDiagModal from "./ConversationDiagModal.jsx";
+import ConversationDraftVisibility from "./ConversationDraftVisibility.jsx";
 import {
   BranchConfirmModal,
   TAB_DRAG_MIMES,
@@ -2555,6 +2556,12 @@ export default function ChatTab({
                       <div className="conversation-info-summary-empty">暂无</div>
                     )}
                   </div>
+                  <ConversationDraftVisibility
+                    conversationId={conversationInfoSummary.id}
+                    apiBase={desktopApiBase}
+                    accessToken={desktopAccessToken}
+                    conversationTitleById={conversationTitleById}
+                  />
                   <div className="conversation-info-summary-item">
                     <span className="conversation-info-summary-label">中长期记忆</span>
                     <span className="conversation-info-summary-value">
