@@ -63,6 +63,7 @@ function createComputerUseController(deps = {}) {
   let bridgeInfo = null;
   let hudWindow = null;
   let hudHideTimer = null;
+  let lastHudPayload = null;
   let lastActivity = null;
   let destroyed = false;
 
@@ -193,6 +194,7 @@ function createComputerUseController(deps = {}) {
         maximizable: false,
         fullscreenable: false,
         focusable: false,
+        acceptFirstMouse: true,
         alwaysOnTop: true,
         skipTaskbar: true,
         show: false,
@@ -220,6 +222,14 @@ function createComputerUseController(deps = {}) {
         hudWindow = null;
         clearHudTimer();
       });
+      hudWindow.webContents?.once?.("did-finish-load", () => {
+        if (!hudWindow || hudWindow.isDestroyed?.() || !lastHudPayload) return;
+        try {
+          hudWindow.webContents.send("computer-use:hud:update", lastHudPayload);
+        } catch (_e) {
+          /* ignore */
+        }
+      });
       try {
         hudWindow.loadFile(path.join(appRoot, "bridge", "computer-use-hud.html"));
       } catch (_e) {
@@ -233,9 +243,10 @@ function createComputerUseController(deps = {}) {
       }
     }
 
+    lastHudPayload = { label, dark };
     try {
       if (hudWindow.webContents && !hudWindow.webContents.isDestroyed?.()) {
-        hudWindow.webContents.send("computer-use:hud:update", { label, dark });
+        hudWindow.webContents.send("computer-use:hud:update", lastHudPayload);
       }
       if (typeof hudWindow.showInactive === "function") {
         hudWindow.showInactive();

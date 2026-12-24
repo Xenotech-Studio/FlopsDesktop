@@ -7,13 +7,15 @@ const PERMISSION_ITEMS = [
   {
     id: "accessibility",
     title: "设备控制（辅助功能）",
-    desc: "允许控制鼠标与键盘输入，用于后续 Computer Use 桌面操作。",
+    desc: "允许控制鼠标与键盘输入，用于桌面操作。",
+    compactDesc: "鼠标与键盘输入控制",
     paneHint: "隐私与安全性 → 辅助功能",
   },
   {
     id: "screenRecording",
     title: "屏幕录制",
-    desc: "允许读取屏幕画面，用于后续 Computer Use 视觉理解。",
+    desc: "允许读取屏幕画面，用于视觉理解。",
+    compactDesc: "屏幕画面读取",
     paneHint: "隐私与安全性 → 录屏与系统录音",
   },
 ];
@@ -31,7 +33,12 @@ function getStatusMeta(perm) {
   return { label: "未授权", className: "is-missing", granted: false };
 }
 
-export default function MacosComputerUsePermissionsSettings({ coreApi }) {
+export default function MacosComputerUsePermissionsSettings({
+  coreApi,
+  embedded = false,
+  refreshTrigger = 0,
+  onSnapshotChange = null,
+}) {
   const api = coreApi || (typeof window !== "undefined" ? window.flopsCore : null);
   const permApi = api?.computerUsePermissions;
   const isDarwin = api?.platform === "darwin";
@@ -43,10 +50,15 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
   const mountedRef = useRef(true);
+  const onSnapshotChangeRef = useRef(onSnapshotChange);
+  onSnapshotChangeRef.current = onSnapshotChange;
 
   const applySnapshot = useCallback((next) => {
     if (!mountedRef.current || !next || typeof next !== "object") return;
     setSnapshot(next);
+    if (typeof onSnapshotChangeRef.current === "function") {
+      onSnapshotChangeRef.current(next);
+    }
     if (next.screenRecording?.granted) {
       setOpenedScreenRecording(false);
     }
@@ -78,6 +90,12 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
     },
     [applySnapshot, isDarwin, permApi],
   );
+
+  useEffect(() => {
+    if (refreshTrigger > 0) {
+      void refreshStatus({ silent: false });
+    }
+  }, [refreshStatus, refreshTrigger]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -183,49 +201,28 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
   const canDrag = !versionMismatch && Boolean(appBundle?.canDrag && appBundle?.path);
   const targetDisplayName = appBundle?.displayName || (appBundle?.name ? appBundle.name.replace(/\.app$/i, "") : "FlopsDesktop");
   const allGranted = Boolean(snapshot?.allGranted);
+  const showCompactGranted = Boolean(allGranted && !versionMismatch);
   const showScreenRestartHint = !versionMismatch && canDrag && openedScreenRecording && !snapshot?.screenRecording?.granted;
 
-  return (
-    <section className="settings-card macos-cu-perms-card" data-testid="macos-computer-use-permissions">
-      <div className="settings-card-head">
-        <div className="macos-cu-perms-title-wrap">
-          <h2 className="settings-card-title">Computer Use 系统权限</h2>
-          {allGranted ? (
-            <span className="macos-cu-perms-pill is-granted">
-              <Check size={12} strokeWidth={2.4} aria-hidden />
-              <span>已就绪</span>
-            </span>
-          ) : null}
-        </div>
-        <div className="macos-cu-perms-head-actions">
-          <button
-            type="button"
-            className="macos-cu-perms-refresh-btn"
-            onClick={() => void refreshStatus()}
-            disabled={loading}
-            title="重新检查系统权限状态（不会触发弹窗）"
-            aria-label="刷新权限状态"
-          >
-            <RefreshCw size={13} className={loading ? "macos-cu-perms-spin" : ""} aria-hidden />
-            <span>刷新状态</span>
-          </button>
-          <span className="settings-scope-badge settings-scope-badge--desktop">仅 macOS</span>
-        </div>
-      </div>
+  const guideBlock = showCompactGranted ? null : (
+    <p className={embedded ? "macos-cu-perms-embedded-guide" : "settings-card-desc"}>
+      {versionMismatch ? (
+        "检测到当前后台主进程版本较旧，请先手动退出并重新启动 FlopsDesktop（开发模式请重新运行 yarn dev）后再进行授权。"
+      ) : canDrag ? (
+        <>
+          点击「去授权」后打开系统设置与拖拽浮窗，把{" "}
+          <code className="settings-code-inline">{appBundle?.name || "FlopsDesktop.app"}</code>{" "}
+          拖入列表并打开开关即可；不会静默申请或修改系统权限数据库。
+        </>
+      ) : (
+        "暂无法可靠确认当前应授权的应用，浮窗已禁用默认拖拽以避免拖错。建议从「应用程序」直接打开正式版 FlopsDesktop.app。"
+      )}
+    </p>
+  );
 
-      <p className="settings-card-desc">
-        {versionMismatch ? (
-          "检测到当前后台主进程版本较旧，请先手动退出并重新启动 FlopsDesktop（开发模式请重新运行 yarn dev）后再进行授权。"
-        ) : canDrag ? (
-          <>
-            点击「去授权」后打开系统设置与拖拽浮窗，把{" "}
-            <code className="settings-code-inline">{appBundle?.name || "FlopsDesktop.app"}</code>{" "}
-            拖入列表并打开开关即可；不会静默申请或修改系统权限数据库。
-          </>
-        ) : (
-          "暂无法可靠确认当前应授权的应用，浮窗已禁用默认拖拽以避免拖错。建议从「应用程序」直接打开正式版 FlopsDesktop.app。"
-        )}
-      </p>
+  const content = (
+    <>
+      {guideBlock}
 
       {versionMismatch ? (
         <div className="macos-cu-perms-banner" role="alert">
@@ -253,7 +250,9 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
                     <span>{statusMeta.label}</span>
                   </span>
                 </div>
-                <p className="settings-pref-row-desc">{item.desc}</p>
+                <p className="settings-pref-row-desc">
+                  {showCompactGranted ? item.compactDesc : item.desc}
+                </p>
               </div>
               <div className="settings-pref-row-control">
                 <button
@@ -313,7 +312,11 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
               : canDrag
                 ? (
                   <>
-                    {resolutionMethod === "ancestor-heuristic" ? "推断应授权应用（非系统底层实测）：" : "应授权应用："}
+                    {resolutionMethod === "ancestor-heuristic"
+                      ? "推断应授权应用（非系统底层实测）："
+                      : showCompactGranted
+                        ? "已授权主体："
+                        : "应授权应用："}
                     <code className="settings-code-inline" title={appBundle?.path || ""}>
                       {appBundle?.path}
                     </code>
@@ -340,8 +343,17 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
         ) : null}
         {!versionMismatch && resolutionMethod !== "ancestor-heuristic" && delegatedToHost && canDrag ? (
           <p className="macos-cu-perms-subnote">
-            当前开发模式通过 <code className="settings-code-inline">{appBundle?.name || targetDisplayName}</code> 运行，直接拖入该应用即可；
-            日常使用请从「应用程序」直接打开正式版 <code className="settings-code-inline">/Applications/FlopsDesktop.app</code>。
+            {showCompactGranted ? (
+              <>
+                开发模式由 <code className="settings-code-inline">{appBundle?.name || targetDisplayName}</code> 承载系统权限；日常使用请打开{" "}
+                <code className="settings-code-inline">/Applications/FlopsDesktop.app</code>。
+              </>
+            ) : (
+              <>
+                当前开发模式通过 <code className="settings-code-inline">{appBundle?.name || targetDisplayName}</code> 运行，直接拖入该应用即可；
+                日常使用请从「应用程序」直接打开正式版 <code className="settings-code-inline">/Applications/FlopsDesktop.app</code>。
+              </>
+            )}
           </p>
         ) : null}
         {!versionMismatch && !canDrag ? (
@@ -363,6 +375,45 @@ export default function MacosComputerUsePermissionsSettings({ coreApi }) {
           </p>
         ) : null}
       </div>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="macos-cu-perms-embedded" data-testid="macos-computer-use-permissions">
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <section className="settings-card macos-cu-perms-card" data-testid="macos-computer-use-permissions">
+      <div className="settings-card-head">
+        <div className="macos-cu-perms-title-wrap">
+          <h2 className="settings-card-title">Computer Use 系统权限</h2>
+          {allGranted ? (
+            <span className="macos-cu-perms-pill is-granted">
+              <Check size={12} strokeWidth={2.4} aria-hidden />
+              <span>已就绪</span>
+            </span>
+          ) : null}
+        </div>
+        <div className="macos-cu-perms-head-actions">
+          <button
+            type="button"
+            className="macos-cu-perms-refresh-btn"
+            onClick={() => void refreshStatus()}
+            disabled={loading}
+            title="重新检查系统权限状态（不会触发弹窗）"
+            aria-label="刷新权限状态"
+          >
+            <RefreshCw size={13} className={loading ? "macos-cu-perms-spin" : ""} aria-hidden />
+            <span>刷新状态</span>
+          </button>
+          <span className="settings-scope-badge settings-scope-badge--desktop">仅 macOS</span>
+        </div>
+      </div>
+      {content}
     </section>
   );
 }

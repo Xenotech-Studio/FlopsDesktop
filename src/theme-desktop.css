@@ -2318,13 +2318,15 @@ html[data-theme="dark"] .macos-cu-perms-banner {
   color: #fde68a;
 }
 
-html[data-theme="dark"] .macos-cu-perms-footnote {
+html[data-theme="dark"] .macos-cu-perms-footnote,
+html[data-theme="dark"] .macos-cu-perms-embedded {
   border-top-color: var(--dt-border);
 }
 
 html[data-theme="dark"] .macos-cu-perms-bundle-line,
 html[data-theme="dark"] .macos-cu-perms-feedback,
-html[data-theme="dark"] .macos-cu-perms-subnote {
+html[data-theme="dark"] .macos-cu-perms-subnote,
+html[data-theme="dark"] .macos-cu-perms-embedded-guide {
   color: var(--dt-text-dim);
 }
 

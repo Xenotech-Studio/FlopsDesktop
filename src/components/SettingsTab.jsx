@@ -63,7 +63,6 @@ import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import DictationDuckingSettings from "./DictationDuckingSettings.jsx";
 import ComputerUseSettings from "./ComputerUseSettings.jsx";
-import MacosComputerUsePermissionsSettings from "./MacosComputerUsePermissionsSettings.jsx";
 import TtsVoiceSettings from "./TtsVoiceSettings.jsx";
 import TrackpadTabSwipeSettings from "./TrackpadTabSwipeSettings.jsx";
 import ComposerPerfDiagSettings from "./ComposerPerfDiagSettings.jsx";
@@ -1854,8 +1853,6 @@ export default function SettingsTab({
               </section>
 
               <ComputerUseSettings coreApi={coreApi} />
-
-              <MacosComputerUsePermissionsSettings coreApi={coreApi} />
 
               <section className="settings-card">
                 <div className="settings-card-head">

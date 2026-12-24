@@ -278,11 +278,16 @@ test("ComputerUseController enforces opt-in gate, token auth, visible HUD activi
   const hudActions = [];
 
   class FakeHudWindow {
-    constructor() {
+    constructor(opts) {
+      this.options = opts;
       this._destroyed = false;
       this.visible = false;
+      this._finishLoadListeners = [];
       this.webContents = {
         isDestroyed: () => this._destroyed,
+        once: (ev, fn) => {
+          if (ev === "did-finish-load") this._finishLoadListeners.push(fn);
+        },
         send: (ch, payload) => {
           if (ch === "computer-use:hud:update") hudActions.push(payload.label);
         },
@@ -292,7 +297,9 @@ test("ComputerUseController enforces opt-in gate, token auth, visible HUD activi
     setAlwaysOnTop() {}
     setVisibleOnAllWorkspaces() {}
     setBounds() {}
-    loadFile() {}
+    loadFile() {
+      for (const fn of this._finishLoadListeners.splice(0)) fn();
+    }
     on() {}
     showInactive() { this.visible = true; }
     hide() { this.visible = false; }

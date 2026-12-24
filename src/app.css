@@ -1594,6 +1594,19 @@ html.electron-macos-inset-titlebar .app-content > .app-top-bar {
   color: var(--color-text-muted, #737373);
 }
 
+.macos-cu-perms-embedded {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #f0f0f0;
+}
+
+.macos-cu-perms-embedded-guide {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-muted, #6b7280);
+}
+
 .settings-speech-rate {
   container-type: inline-size;
   margin-bottom: 14px;

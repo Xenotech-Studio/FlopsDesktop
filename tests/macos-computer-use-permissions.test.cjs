@@ -406,9 +406,10 @@ test("controller only opens System Settings and floating helper on user-initiate
   assert.equal(nativeTheme.listenerCount("updated"), 0);
 });
 
-test("preload, SettingsTab, main.js, and UI guard preserve non-macOS behavior and existing layout", () => {
+test("preload, SettingsTab, main.js, and UI guard preserve non-macOS behavior and merged single-card layout", () => {
   const preloadSrc = fs.readFileSync(path.join(root, "bridge/preload.js"), "utf8");
   const settingsSrc = fs.readFileSync(path.join(root, "src/components/SettingsTab.jsx"), "utf8");
+  const cuSettingsSrc = fs.readFileSync(path.join(root, "src/components/ComputerUseSettings.jsx"), "utf8");
   const componentSrc = fs.readFileSync(path.join(root, "src/components/MacosComputerUsePermissionsSettings.jsx"), "utf8");
   const mainSrc = fs.readFileSync(path.join(root, "main.js"), "utf8");
 
@@ -422,8 +423,13 @@ test("preload, SettingsTab, main.js, and UI guard preserve non-macOS behavior an
   const generalBlock = settingsSrc.slice(generalStart, desktopStart);
   const desktopBlock = settingsSrc.slice(desktopStart, deskPetStart);
 
+  assert.ok(!generalBlock.includes("ComputerUseSettings"));
   assert.ok(!generalBlock.includes("MacosComputerUsePermissionsSettings"));
-  assert.ok(desktopBlock.includes("<MacosComputerUsePermissionsSettings coreApi={coreApi} />"));
+  assert.ok(desktopBlock.includes("<ComputerUseSettings coreApi={coreApi} />"));
+  assert.ok(!desktopBlock.includes("<MacosComputerUsePermissionsSettings"), "macOS permissions must be merged inside ComputerUseSettings card");
+  assert.ok(cuSettingsSrc.includes("<MacosComputerUsePermissionsSettings"));
+  assert.match(cuSettingsSrc, /embedded/);
+  assert.match(cuSettingsSrc, /桌面控制（Computer Use）/);
 
   assert.match(componentSrc, /api\?\.platform === "darwin"/);
   assert.match(componentSrc, /if \(!isDarwin \|\| !permApi\) return null;/);
