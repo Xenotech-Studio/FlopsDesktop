@@ -3187,6 +3187,34 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body { --cowriter-indent-gu
   border-top: 1px solid var(--color-border, rgba(128, 128, 128, 0.24));
 }
 
+/* 聊天侧栏草稿区：单层「本对话草稿区」及独立跨对话草稿分组，与普通文件夹行保持完全一致的左缘与缩进参考线 */
+.cowriter-flowdoc-drafts-section--session {
+  position: relative;
+  margin: 10px 0 0;
+  padding-top: 8px;
+  border-top: none;
+}
+
+.cowriter-flowdoc-drafts-section--session::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 0;
+  height: 1px;
+  background: var(--color-border, rgba(128, 128, 128, 0.24));
+  pointer-events: none;
+}
+
+.cowriter-flowdoc-drafts-section--session .cowriter-flowdoc-drafts-group {
+  margin-bottom: 0;
+}
+
+.cowriter-flowdoc-drafts-folder-row {
+  cursor: pointer;
+  user-select: none;
+}
+
 .cowriter-flowdoc-drafts-header {
   width: 100%;
   display: flex;

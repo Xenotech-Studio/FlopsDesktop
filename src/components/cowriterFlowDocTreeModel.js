@@ -11,6 +11,7 @@
 const EMPTY_NODES = Object.freeze([]);
 
 export const FLOPS_DRAFTS_SECTION_TITLE = "Flops草稿区";
+export const CURRENT_SESSION_DRAFTS_TITLE = "本对话草稿区";
 export const DRAFT_ROOT_FOLDER_NAME = "tmp";
 export const SESSION_DRAFT_PREFIX = "session-drafts-";
 export const FALLBACK_DRAFT_CONVERSATION_TITLE = "未命名对话";
@@ -220,6 +221,8 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
       mode,
       showSection: mode === "all",
       groups: [],
+      currentGroup: null,
+      otherGroups: [],
       totalItems: 0,
       hiddenInMainTreeIds,
       protectedContainerIds,
@@ -335,10 +338,15 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
   });
   disambiguateDraftGroupLabels(groups);
 
+  const currentGroup = mode === "session" ? groups.find((g) => g.isCurrent) || null : null;
+  const otherGroups = mode === "session" ? groups.filter((g) => g !== currentGroup) : [];
+
   return {
     mode,
     showSection: mode === "all" ? true : totalItems > 0,
     groups,
+    currentGroup,
+    otherGroups,
     totalItems,
     hiddenInMainTreeIds,
     protectedContainerIds,
