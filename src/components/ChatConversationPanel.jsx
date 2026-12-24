@@ -1,3 +1,7 @@
+import {
+  base64ToBytes,
+  wrapKConvForWire,
+} from "../flops-chat-ui/crypto/index.js";
 import { extractInjectionAttachments } from "../flops-chat-ui/userMessageMedia.js";
 import MinimizeWorkspaceButton from "./MinimizeWorkspaceButton.jsx";
 import { useStatusCapsuleMotion, WorkspaceStatusCapsule } from "./ConversationStatusCapsules.jsx";
@@ -731,6 +735,7 @@ function ChatConversationPanel({
   panelId,
   showAgentLoopDebug = false,
   panelRunningTasksById,
+  conversationTitleById = null,
   onOpenConversation,
   isActive,
   /** 列表项里带来的 cowriter_layout（GET /api/conversations 已返回）：boot 期间就知道要不要铺文档骨架，
@@ -6826,16 +6831,19 @@ function ChatConversationPanel({
     [pasteConversationReference, onActivateCowriterFromDoc, getAuthHeaders, panelId, cowriterFlowdocTxBase, handlePickFlowDocRef],
   );
 
+  const askAnswerInFlightRef = useRef(false);
+
   /**
-   * ask_user_question 点选：共享卡片(UI 层)只派发抽象意图 flopsAskUserAnswer(detail.answers)，
+   * ask_user_question 点选：共享卡片(UI 层)只派发抽象意图 flopsAskUserAnswer(detail.{conversationId, answers, nonce, ack})，
    * 不关心传输；协议层各端各管各的——
    *   - desktop：走 coreApi（renderer→core→server），由 core 取本机缓存的 K_conv 现场附 k_conv_wire
    *     （与 submitSafetyDecision 同款）。desktop 的 K_conv 在 core 手里，renderer 不直连 flops server。
    *   - web：在 Chat.jsx 里 renderer 直连 server（同源后端 + renderer 端 K_conv 缓存），不经过本路径。
    * 写后端解阻塞当前挂起等待的本轮 run，答案作为该工具返回值回到主 agent，同一轮续跑（不结束本轮）。
+   * 仅在 Core 确认提交成功后才写入 pendingAskAnswerOverlayRef 与 messages 覆盖，失败时经 ack 回传错误供卡片重试。
    */
   useEffect(() => {
-    const onAnswer = async (e) => {
+    const onAnswer = (e) => {
       const answers = e?.detail?.answers;
       if (!Array.isArray(answers) || !answers.length) return;
       const cid = String(panelId || "").trim();
@@ -6849,43 +6857,62 @@ function ChatConversationPanel({
       // 互不相干），正是日志里「同一次点击却跑出多轮 poll / 多次 sse-subscribe」的来源之一。只让当前激活的那个
       // 面板处理；隐藏/inert 的副本（用户根本点不到它的卡）直接放行。
       if (!isActiveRef.current) return;
+      const ack = typeof e?.detail?.ack === "function" ? e.detail.ack : null;
       if (!coreApi || typeof coreApi.submitAskAnswer !== "function") {
         console.error("[ask/answer] coreApi.submitAskAnswer 不可用");
+        ack?.({ ok: false, error: "客户端提交接口不可用" });
         return;
       }
-      // 记下本次提交的答案：续起后保留的是持久化 ask 卡（重挂载实例、丢了本地选中态），server 落库的 ask 结果
-      // 常不带卡片要的 answers 数组 → 渲染成未选。hydrate 时据此覆盖回 result 还原已选（见 applyLocalAskAnswerOverlay）。
-      // 同时就地乐观覆盖当前 messages，避免点击→hydrate 之间卡片先闪成未选态。
-      pendingAskAnswerOverlayRef.current = answers;
-      setMessages((prev) => applyLocalAskAnswerOverlay(prev, answers));
-      try {
-        // 续起窗口内先开 inbox 退避：Core 轮询期间若续起 run 的 inbox 信号先到，走快路径 adopt
-        // （见下方 inbox-handler 的 decisionResumePendingRef 分支）抢在本次 IPC 返回前续订，且不触发整屏 boot。
-        decisionResumePendingRef.current = true;
-        // 方案 C：把"等新 run 出现"的轮询从 renderer 主线程（被上一题 SSE 流式渲染压满，实测回调被推迟 ~2.2s）
-        // 下放到 Core——submitAskAnswer 内部 POST 后在 Core 进程轮询 /meta，命中即把新 run_id 随响应带回
-        // （resume_run_id）。renderer 拿到单次 adopt 即订阅，无需前端 rAF/setTimeout 轮询。
-        // prev_run_id：把答前已知的 active run 带上，让 Core 只接受"新"run（避免命中残留旧值）。
-        const askRes = await coreApi.submitAskAnswer({
-          conversation_id: cid,
-          answers,
-          prev_run_id: serverActiveChatV2RunIdRef.current || "",
-        });
-        // 用户已答复：解除上一轮「parked 的挂起 run」退避（见 resumedAwaitingRunIdRef）。
-        resumedAwaitingRunIdRef.current = null;
-        const resumeRid = String(askRes?.resume_run_id || "").trim();
-        if (resumeRid) {
-          // 快路径：Core 已在后台轮到新 run，直接走共享落地路径订阅（与 inbox 推送同一函数，内部幂等）。
-          adoptResumeRunRef.current?.(resumeRid, "post");
-        } else {
-          // 兜底：老 Core 无 resume_run_id（或 Core 轮询超时未命中）→ 退回前端轮询（自带退避/收口）。
-          pollResumeRunRef.current?.(cid);
-        }
-      } catch (err) {
-        // 失败别把 inbox 永久卡在退避态：清掉续起窗口标志。
-        decisionResumePendingRef.current = false;
-        console.error("[ask/answer]", err?.message || String(err));
+      if (askAnswerInFlightRef.current) {
+        ack?.({ ok: false, error: "正在提交中，请稍候" });
+        return;
       }
+      askAnswerInFlightRef.current = true;
+      const submitPromise = (async () => {
+        try {
+          // 续起窗口内先开 inbox 退避：Core 轮询期间若续起 run 的 inbox 信号先到，走快路径 adopt
+          // （见下方 inbox-handler 的 decisionResumePendingRef 分支）抢在本次 IPC 返回前续订，且不触发整屏 boot。
+          decisionResumePendingRef.current = true;
+          // 方案 C：把"等新 run 出现"的轮询从 renderer 主线程（被上一题 SSE 流式渲染压满，实测回调被推迟 ~2.2s）
+          // 下放到 Core——submitAskAnswer 内部 POST 后在 Core 进程轮询 /meta，命中即把新 run_id 随响应带回
+          // （resume_run_id）。renderer 拿到单次 adopt 即订阅，无需前端 rAF/setTimeout 轮询。
+          // prev_run_id：把答前已知的 active run 带上，让 Core 只接受"新"run（避免命中残留旧值）。
+          const askRes = await coreApi.submitAskAnswer({
+            conversation_id: cid,
+            answers,
+            prev_run_id: serverActiveChatV2RunIdRef.current || "",
+          });
+          if (askRes && typeof askRes === "object" && askRes.ok === false) {
+            decisionResumePendingRef.current = false;
+            const errMsg = askRes.error || askRes.detail || askRes.message || "提交失败，请重试";
+            console.error("[ask/answer]", errMsg);
+            return { ok: false, error: errMsg };
+          }
+          // 仅在 Core/服务端确认提交成功后记下答案并覆盖当前 messages，避免失败时误显「已回应」且锁死重试。
+          pendingAskAnswerOverlayRef.current = answers;
+          setMessages((prev) => applyLocalAskAnswerOverlay(prev, answers));
+          // 用户已答复：解除上一轮「parked 的挂起 run」退避（见 resumedAwaitingRunIdRef）。
+          resumedAwaitingRunIdRef.current = null;
+          const resumeRid = String(askRes?.resume_run_id || "").trim();
+          if (resumeRid) {
+            // 快路径：Core 已在后台轮到新 run，直接走共享落地路径订阅（与 inbox 推送同一函数，内部幂等）。
+            adoptResumeRunRef.current?.(resumeRid, "post");
+          } else {
+            // 兜底：老 Core 无 resume_run_id（或 Core 轮询超时未命中）→ 退回前端轮询（自带退避/收口）。
+            pollResumeRunRef.current?.(cid);
+          }
+          return { ok: true };
+        } catch (err) {
+          // 失败别把 inbox 永久卡在退避态：清掉续起窗口标志；同时不污染 overlay/messages 供卡片重试。
+          decisionResumePendingRef.current = false;
+          const errMsg = err?.message || String(err || "提交失败，请重试");
+          console.error("[ask/answer]", errMsg);
+          return { ok: false, error: errMsg };
+        } finally {
+          askAnswerInFlightRef.current = false;
+        }
+      })();
+      ack?.(submitPromise);
     };
     window.addEventListener("flopsAskUserAnswer", onAnswer);
     return () => window.removeEventListener("flopsAskUserAnswer", onAnswer);
@@ -7985,7 +8012,7 @@ function ChatConversationPanel({
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
-              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+              { role: "assistant", content: assistantText, blocks: assistantBlocks, local_unverified: true },
             ]);
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
@@ -8045,6 +8072,7 @@ function ChatConversationPanel({
               content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
               run_id: session.getRunId?.() || v2ResumeRunId || null,
               blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
+              local_unverified: true,
             },
           ]);
         }
@@ -8863,7 +8891,7 @@ function ChatConversationPanel({
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
-              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+              { role: "assistant", content: assistantText, blocks: assistantBlocks, local_unverified: true },
             ]);
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
@@ -8969,6 +8997,7 @@ function ChatConversationPanel({
             content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
             run_id: session.getRunId?.() || serverActiveChatV2RunIdRef.current || null,
             blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
+            local_unverified: true,
           },
         ]);
       }
@@ -9191,7 +9220,7 @@ function ChatConversationPanel({
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
-              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+              { role: "assistant", content: assistantText, blocks: assistantBlocks, local_unverified: true },
             ]);
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
@@ -9246,6 +9275,7 @@ function ChatConversationPanel({
             content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
             run_id: session.getRunId?.() || serverActiveChatV2RunIdRef.current || null,
             blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
+            local_unverified: true,
           },
         ]);
       }
@@ -9335,7 +9365,7 @@ function ChatConversationPanel({
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
-              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+              { role: "assistant", content: assistantText, blocks: assistantBlocks, local_unverified: true },
             ]);
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
@@ -9404,6 +9434,7 @@ function ChatConversationPanel({
             content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
             run_id: session.getRunId?.() || serverActiveChatV2RunIdRef.current || null,
             blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
+            local_unverified: true,
           },
         ]);
       }
@@ -9468,6 +9499,7 @@ function ChatConversationPanel({
             role: "assistant",
             content: stoppedText,
             blocks: stoppedBlocks,
+            local_unverified: true,
           },
         ]);
         // [stop timer] 子节点：手动打断的残卷已写入 messages。
@@ -10476,14 +10508,52 @@ function ChatConversationPanel({
     [effectiveCowriterChatContentMaxPx],
   );
 
+  const transportPubkeyCacheRef = useRef({ base: "", pem: "" });
+  const getCurrentConversationKConvWire = useCallback(async () => {
+    const cid = String(panelId || "").trim();
+    const srv = String(session?.server_base_url || "").trim().replace(/\/+$/, "");
+    if (!cid || !srv) return null;
+    const getKConv =
+      coreApi?.getConversationKConv ||
+      (typeof window !== "undefined" ? window.flopsCore?.getConversationKConv : null);
+    if (typeof getKConv !== "function") return null;
+    let keyBytes = null;
+    try {
+      const kconvRes = await getKConv({ conversation_id: cid });
+      const b64 = kconvRes?.k_conv_b64;
+      if (!b64 || (kconvRes?.conversation_id && String(kconvRes.conversation_id) !== cid)) return null;
+      let pem =
+        transportPubkeyCacheRef.current.base === srv ? transportPubkeyCacheRef.current.pem : "";
+      if (!pem) {
+        const res = await fetch(`${srv}/api/transport/pubkey`, {
+          headers: getAuthHeaders(),
+          cache: "no-store",
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        pem = String(data?.pubkey_pem || "").trim();
+        if (!pem) return null;
+        transportPubkeyCacheRef.current = { base: srv, pem };
+      }
+      keyBytes = base64ToBytes(b64);
+      return wrapKConvForWire(keyBytes, pem);
+    } catch {
+      return null;
+    } finally {
+      keyBytes?.fill(0);
+    }
+  }, [panelId, session?.server_base_url, coreApi, getAuthHeaders]);
+
   const cowriterExternalTreeManager = useMemo(() => {
     if (!cowriterVisible) return null;
     return new DocTreeManager({
       getAuthHeaders,
       getConversationId: () => String(panelId || "").trim(),
+      getKConvWire: getCurrentConversationKConvWire,
+      treeScope: "session",
       baseUrl: cowriterFlowdocTxBase,
     });
-  }, [cowriterVisible, getAuthHeaders, panelId, cowriterFlowdocTxBase]);
+  }, [cowriterVisible, getAuthHeaders, panelId, getCurrentConversationKConvWire, cowriterFlowdocTxBase]);
 
   /** 跟踪当前活跃 Cowriter 文档类型（document/paper/flowbase），用于决定 pane 宽度方案（与 FlopsWeb 一致） */
   useEffect(() => {
@@ -11262,6 +11332,8 @@ function ChatConversationPanel({
               serverBaseUrl={session?.server_base_url || ""}
               flowdocTxBase={cowriterFlowdocTxBase}
               getConversationId={getConversationIdForFlowdocPick}
+              getKConvWire={getCurrentConversationKConvWire}
+              conversationTitleById={conversationTitleById}
               onPickFlowDocRef={handlePickFlowDocRef}
               onOpenCoplanner={handleOpenCoplannerFromComposer}
               onOpenCocoder={handleOpenCocoderFromComposer}
@@ -11385,6 +11457,9 @@ function ChatConversationPanel({
               revealTarget={cowriterTreeReveal}
               onRevealed={clearCowriterTreeReveal}
               cacheKey={`${session?.user_id || "anon"}@${session?.server_base_url || ""}`}
+              draftsSectionMode="session"
+              currentConversationId={panelId}
+              conversationTitleById={conversationTitleById}
               headerSlot={
                 <SidebarModeSwitcher
                   mode={chatLayoutMode}
@@ -11493,6 +11568,8 @@ function ChatConversationPanel({
             openDocIds={cowriterOpenDocIds}
             activeDocId={cowriterActiveDocId}
             conversationId={panelId}
+            conversationTitleById={conversationTitleById}
+            getKConvWire={getCurrentConversationKConvWire}
             serverBaseUrl={session?.server_base_url || ""}
             getAuthHeaders={getAuthHeaders}
             token={session?.access_token || ""}
@@ -12157,6 +12234,8 @@ function ChatConversationPanel({
                   conversationId={panelId}
                   flowdocTxBase={cowriterFlowdocTxBase}
                   getConversationId={getConversationIdForFlowdocPick}
+                  getKConvWire={getCurrentConversationKConvWire}
+                  conversationTitleById={conversationTitleById}
                   onPickFlowDocRef={handlePickFlowDocRef}
                   // disableLeftPane（项目页对话卡）下这些入口点了也铺不开分栏，传 null 让菜单项直接不出现
                   onOpenCoplanner={disableLeftPane ? null : handleOpenCoplannerFromComposer}

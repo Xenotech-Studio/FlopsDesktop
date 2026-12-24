@@ -593,7 +593,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                         />
                       ) : null}
                       {renderCallBlock(msg, msg.blocks,
-                        block,
+                        msg.local_unverified && block.type === 'text' ? { ...block, _unverified: true } : block,
                         blockIdx,
                         `msg-${idx}`,
                         regenOpts,
@@ -652,6 +652,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               <div className="assistant-text-block">
                 <AssistantMarkdownWithRefs
                   deferredMarkdown={pinContinueStream ? false : undefined}
+                  unverified={Boolean(msg.local_unverified)}
                   text={msg.content || ''}
                   showCopyButton={showEndToolbar && Boolean(copyableReplyText)}
                   showRegenerateButton={canRegenerate && showEndToolbar}
@@ -707,7 +708,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       .map((b) => b.content)
                       .join('')
                       .trim();
-                    return _text ? <MarkdownContent deferredMarkdown={false} text={_text} /> : null;
+                    return _text ? <AssistantMarkdownWithRefs streaming deferredMarkdown={false} text={_text} /> : null;
                   })()}
                 </div>
               )}
@@ -842,7 +843,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       .map((b) => b.content)
                       .join('')
                       .trim();
-                    return _text ? <MarkdownContent deferredMarkdown={false} text={_text} /> : null;
+                    return _text ? <AssistantMarkdownWithRefs streaming deferredMarkdown={false} text={_text} /> : null;
                   })()}
                 </div>
               )}

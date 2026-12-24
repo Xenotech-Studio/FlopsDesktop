@@ -1390,9 +1390,26 @@ export default function ChatTab({
   );
 
   /** 两个工作区对话卡共用的一包 ChatConversationPanel 公共 props（模型 / agent 菜单等） */
+  const conversationTitleById = useMemo(() => {
+    const map = new Map();
+    const ingest = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (let i = 0; i < arr.length; i += 1) {
+        const item = arr[i];
+        const cid = String(item?.id ?? "").trim();
+        const title = typeof item?.title === "string" ? item.title.trim() : "";
+        if (cid && title) map.set(cid, title);
+      }
+    };
+    ingest(historyList);
+    ingest(conversationList);
+    return map;
+  }, [historyList, conversationList]);
+
   const dockPanelProps = useMemo(
     () => ({
       panelRunningTasksById,
+      conversationTitleById,
       modelMenuRef,
       modelMenuOpen,
       setModelMenuOpen: handleModelMenuOpenChange,
@@ -1425,6 +1442,7 @@ export default function ChatTab({
     }),
     [
       panelRunningTasksById,
+      conversationTitleById,
       modelMenuRef,
       modelMenuOpen,
       handleModelMenuOpenChange,
@@ -2260,6 +2278,7 @@ export default function ChatTab({
               panelId={welcomeAdoptedCid || ""}
               showAgentLoopDebug={!!agentLoopDebug[welcomeAdoptedCid]}
               panelRunningTasksById={panelRunningTasksById}
+              conversationTitleById={conversationTitleById}
               onOpenConversation={openOrSelectConversation}
               isActive={welcomeSlotIsActive}
               session={session}
@@ -2345,6 +2364,7 @@ export default function ChatTab({
                 panelId={c.id}
                 showAgentLoopDebug={!!agentLoopDebug[c.id]}
                 panelRunningTasksById={panelRunningTasksById}
+              conversationTitleById={conversationTitleById}
               onOpenConversation={openOrSelectConversation}
                 isActive={isActive}
                 session={session}
@@ -2452,6 +2472,7 @@ export default function ChatTab({
                 coreApi={coreApi}
                 onPickDocRef={requestInsertDocRef}
                 chatDockOpen={docsChatOpen}
+                conversationTitleById={conversationTitleById}
               />
             </div>
             {docsChatOpen ? (

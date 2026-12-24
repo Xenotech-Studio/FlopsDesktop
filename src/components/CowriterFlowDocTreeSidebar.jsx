@@ -26,34 +26,17 @@ import {
 } from "../icons/Icons.jsx";
 import { lsGetJSON, lsSetJSON, LS_KEYS } from "../lib/localSettings.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
-
-function itemLabel(item) {
-  if (!item || typeof item !== "object") return "";
-  const raw = item.name ?? item.title ?? item.display_name ?? item.label;
-  if (raw == null) return String(item.id || "");
-  const s = String(raw).trim();
-  return s || String(item.id || "");
-}
-
-function sortSiblings(nodes, parentNode) {
-  if (parentNode?.children && Array.isArray(parentNode.children) && parentNode.children.length > 0) {
-    const orderMap = new Map();
-    parentNode.children.forEach((id, idx) => orderMap.set(String(id), idx));
-    return [...nodes].sort((a, b) => {
-      const ia = orderMap.has(String(a.id)) ? orderMap.get(String(a.id)) : Infinity;
-      const ib = orderMap.has(String(b.id)) ? orderMap.get(String(b.id)) : Infinity;
-      if (ia !== ib) return ia - ib;
-      return (a.createdAt || 0) - (b.createdAt || 0);
-    });
-  }
-  return [...nodes].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-}
-
-function idEq(a, b) {
-  if (a == null && b == null) return true;
-  if (a == null || b == null) return false;
-  return String(a) === String(b);
-}
+import {
+  FLOPS_DRAFTS_SECTION_TITLE,
+  buildFlowDocTreeIndex,
+  getVisibleChildren,
+  idEq,
+  itemLabel,
+  partitionFlowDocDrafts,
+  sortSiblings,
+  stripDraftNodesFromCachedFlat,
+  treeNodeHasChildren as indexedTreeNodeHasChildren,
+} from "./cowriterFlowDocTreeModel.js";
 
 /** 会话树根之下含带子文档的文档等非文件夹节点，也需计入路径展开 id（沿用原名导出 callers）。 */
 function ancestorFolderIdsToReveal(flat, rootId, activeDocId) {
@@ -75,10 +58,13 @@ function ancestorFolderIdsToReveal(flat, rootId, activeDocId) {
   return ids;
 }
 
-function treeNodeHasChildren(tree, nodeId) {
+function treeNodeHasChildren(tree, nodeId, excludeIds = null) {
+  const kids = tree.filter((n) => idEq(n.parentId, nodeId));
+  if (excludeIds && excludeIds.size) {
+    return kids.some((n) => !excludeIds.has(String(n.id)));
+  }
   const node = tree.find((n) => idEq(n.id, nodeId));
-  return (Array.isArray(node?.children) && node.children.length > 0) ||
-    tree.some((n) => idEq(n.parentId, nodeId));
+  return (Array.isArray(node?.children) && node.children.length > 0) || kids.length > 0;
 }
 
 /** id → 子树内是否存在 Cowriter 标签栏已打开的文档（用于路径 ·） */
@@ -229,14 +215,20 @@ function FlowDocTreeRows({
   selection,
   revealHighlightId,
   visibleIds,
+  excludeIds = null,
 }) {
   const children = useMemo(
     () => {
       const parentNode = tree.find((n) => String(n.id) === String(parentId));
       const all = sortSiblings(tree.filter((n) => n.parentId == parentId), parentNode);
-      return visibleIds ? all.filter((n) => visibleIds.has(String(n.id))) : all;
+      return all.filter((n) => {
+        const sid = String(n.id);
+        if (excludeIds && excludeIds.has(sid)) return false;
+        if (visibleIds && !visibleIds.has(sid)) return false;
+        return true;
+      });
     },
-    [tree, parentId, visibleIds],
+    [tree, parentId, visibleIds, excludeIds],
   );
 
   const editable = !!rowApi?.enabled;
@@ -246,17 +238,22 @@ function FlowDocTreeRows({
       {children.map((node) => {
         const isOpenableDoc = isOpenableDocType(node.type);
         const open = expanded.has(String(node.id));
-        const hasKids = treeNodeHasChildren(tree, node.id);
+        const hasKids = treeNodeHasChildren(tree, node.id, excludeIds);
         const label = itemLabel(node);
         const active = isOpenableDoc && idEq(node.id, activeDocId);
         const isOpenTab = isOpenableDoc && openDocIdSet.has(String(node.id));
         const dotEligible = shouldShowOpenDotMarker(tree, node, expanded, subtreeContainsOpenDoc);
         const showOpenCheck = isOpenTab || active;
         const showOpenDotMarker = dotEligible && !showOpenCheck;
-        const isEditingRow = editable && rowApi.editingId != null && idEq(rowApi.editingId, node.id);
-        const dragging = editable && rowApi.draggedId != null && idEq(rowApi.draggedId, node.id);
+        const isProtectedContainer = !!rowApi?.protectedContainerIds?.has?.(String(node.id));
+        const isReadOnlyDraft = !!rowApi?.readOnlyNodeIds?.has?.(String(node.id));
+        const canMutateRow = editable && !isProtectedContainer && !isReadOnlyDraft;
+        const canOpenRowMenu =
+          editable && !isProtectedContainer && (!isReadOnlyDraft || Boolean(rowApi?.hasReadOnlyMenuExtras));
+        const isEditingRow = canMutateRow && rowApi.editingId != null && idEq(rowApi.editingId, node.id);
+        const dragging = canMutateRow && rowApi.draggedId != null && idEq(rowApi.draggedId, node.id);
         const dropPos =
-          editable && rowApi.dropTarget && idEq(rowApi.dropTarget.id, node.id)
+          canMutateRow && rowApi.dropTarget && idEq(rowApi.dropTarget.id, node.id)
             ? rowApi.dropTarget.position
             : null;
 
@@ -273,6 +270,7 @@ function FlowDocTreeRows({
                   : ""
               }`}
               data-fdt-id={String(node.id)}
+              data-draft-readonly={isReadOnlyDraft ? "true" : undefined}
               data-selected={selection.selected.has(String(node.id)) ? "true" : "false"}
               onMouseDown={(e) => { if (e.shiftKey || e.metaKey || e.ctrlKey) e.preventDefault(); }}
               onClick={(e) => {
@@ -282,13 +280,18 @@ function FlowDocTreeRows({
                 else onOpenDocument?.(node.id, e, { preview: true });
               }}
               style={{ "--fdt-indent": `${depth * 14}px`, paddingLeft: "var(--fdt-indent)" }}
-              draggable={editable && !isEditingRow}
-              onDragStart={editable && !isEditingRow ? (e) => rowApi.onRowDragStart(e, node.id) : undefined}
-              onDragOver={editable ? (e) => rowApi.onRowDragOver(e, node.id) : undefined}
-              onDragLeave={editable ? rowApi.onRowDragLeave : undefined}
-              onDragEnd={editable ? rowApi.onRowDragEnd : undefined}
-              onDrop={editable ? (e) => rowApi.onRowDrop(e, node.id) : undefined}
-              onContextMenu={editable ? (e) => rowApi.onRowContextMenu(e, node.id) : undefined}
+              draggable={canMutateRow && !isEditingRow}
+              onDragStart={canMutateRow && !isEditingRow ? (e) => rowApi.onRowDragStart(e, node.id) : undefined}
+              onDragOver={canMutateRow ? (e) => rowApi.onRowDragOver(e, node.id) : undefined}
+              onDragLeave={canMutateRow ? rowApi.onRowDragLeave : undefined}
+              onDragEnd={canMutateRow ? rowApi.onRowDragEnd : undefined}
+              onDrop={canMutateRow ? (e) => rowApi.onRowDrop(e, node.id) : undefined}
+              onContextMenu={canOpenRowMenu ? (e) => rowApi.onRowContextMenu(e, node.id) : (e) => {
+                if (isReadOnlyDraft || isProtectedContainer) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }
+              }}
             >
               {hasKids ? (
                 <button
@@ -340,7 +343,7 @@ function FlowDocTreeRows({
                   </span>
                 ) : null}
               </div>
-              {editable && !isEditingRow ? (
+              {canOpenRowMenu && !isEditingRow ? (
                 <button
                   type="button"
                   className={`cowriter-flowdoc-tree-row-more${
@@ -375,6 +378,7 @@ function FlowDocTreeRows({
                 rowApi={rowApi}
                 revealHighlightId={revealHighlightId}
                 visibleIds={visibleIds}
+                excludeIds={excludeIds}
               />
             ) : null}
           </React.Fragment>
@@ -437,15 +441,41 @@ export default function CowriterFlowDocTreeSidebar({
   /** 抽屉态当前宽度（px，供 separator aria-valuenow）与右缘拖拽回调；wide-tree 或 dialog 不传 */
   treeWidth = undefined,
   onResizeStart = null,
+  /** 草稿区视角：聊天侧栏传 "session"（无内容时整段隐藏）；Docs 模式传 "all"（常驻且默认折叠，列全部用户草稿） */
+  draftsSectionMode = "session",
+  currentConversationId = "",
+  conversationTitleById = null,
 }) {
-  const [flat, setFlat] = useState(() => readCachedTree(cacheKey)?.flat || []);
-  const [rootId, setRootId] = useState(() => readCachedTree(cacheKey)?.rootId ?? null);
+  // 聊天视角与 Docs 视角隔离缓存：聊天模式初始化时剔除本地缓存中的草稿节点，防止撤权或跨会话草稿闪现。
+  const effectiveCacheKey = cacheKey ? `${cacheKey}::${draftsSectionMode}` : null;
+  const [flat, setFlat] = useState(() => {
+    const cached = readCachedTree(effectiveCacheKey);
+    if (!cached?.flat) return [];
+    return draftsSectionMode === "session"
+      ? stripDraftNodesFromCachedFlat(cached.flat, cached.rootId ?? null)
+      : cached.flat;
+  });
+  const [rootId, setRootId] = useState(() => readCachedTree(effectiveCacheKey)?.rootId ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   // 展开态也从缓存恢复：否则重挂载时树先全折叠、再逐级展开到当前文档，那个「重建」过程看起来像在加载
   const [expanded, setExpanded] = useState(
-    () => new Set((readCachedTree(cacheKey)?.expanded || []).map(String)),
+    () => new Set((readCachedTree(effectiveCacheKey)?.expanded || []).map(String)),
   );
+  const [draftsSectionOpen, setDraftsSectionOpen] = useState(() => draftsSectionMode !== "all");
+  const [collapsedDraftGroups, setCollapsedDraftGroups] = useState(() => new Set());
+  useEffect(() => {
+    setDraftsSectionOpen(draftsSectionMode !== "all");
+  }, [draftsSectionMode]);
+
+  const toggleDraftGroup = useCallback((sessionId) => {
+    setCollapsedDraftGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
+  }, []);
   const [query, setQuery] = useState("");
   const searchInputRef = useRef(null);
   useEffect(() => {
@@ -457,15 +487,41 @@ export default function CowriterFlowDocTreeSidebar({
   useEffect(() => {
     flatRef.current = flat;
   }, [flat]);
+  const rootIdRef = useRef(rootId);
+  useEffect(() => {
+    rootIdRef.current = rootId;
+  }, [rootId]);
+  const reqSeqRef = useRef(0);
+  const sessionScopeKey = `${draftsSectionMode}::${
+    draftsSectionMode === "session" ? String(currentConversationId || "").trim() : "all"
+  }`;
+  const lastScopeKeyRef = useRef(sessionScopeKey);
+
+  // 切换对话或视角时立刻清理旧会话的草稿节点并递增请求序号，防止上一会话草稿闪现或乱序覆盖。
+  useEffect(() => {
+    if (lastScopeKeyRef.current === sessionScopeKey) return;
+    lastScopeKeyRef.current = sessionScopeKey;
+    reqSeqRef.current += 1;
+    setError(null);
+    setCtxMenu(null);
+    if (draftsSectionMode === "session") {
+      setFlat((prev) => {
+        const cleaned = stripDraftNodesFromCachedFlat(prev, rootIdRef.current);
+        flatRef.current = cleaned;
+        return cleaned;
+      });
+    }
+  }, [sessionScopeKey, draftsSectionMode]);
 
   // 展开态变化时同步进缓存，下次挂载即以同样的展开层级瞬间显示（避免折叠→展开的重建感）
   useEffect(() => {
-    if (!cacheKey) return;
-    writeCachedTree(cacheKey, { ...(readCachedTree(cacheKey) || {}), expanded: [...expanded] });
-  }, [expanded, cacheKey]);
+    if (!effectiveCacheKey) return;
+    writeCachedTree(effectiveCacheKey, { ...(readCachedTree(effectiveCacheKey) || {}), expanded: [...expanded] });
+  }, [expanded, effectiveCacheKey]);
 
   const load = useCallback(async () => {
     if (!treeManager) return;
+    const mySeq = ++reqSeqRef.current;
     // stale-while-revalidate：已有可显示数据（缓存/上次结果）时不进 loading 空态，仅后台刷新
     const hasData = flatRef.current.length > 0;
     if (!hasData) setLoading(true);
@@ -473,6 +529,7 @@ export default function CowriterFlowDocTreeSidebar({
     try {
       const root = await treeManager.getRootFolder();
       const tree = await treeManager.getTree();
+      if (mySeq !== reqSeqRef.current) return;
       const nextFlat = Array.isArray(tree) ? tree : [];
       const nextRootId = root?.id ?? null;
       setRootId(nextRootId);
@@ -481,22 +538,31 @@ export default function CowriterFlowDocTreeSidebar({
         if (root?.id == null || prev.has(String(root.id))) return prev;
         return new Set(prev).add(String(root.id));
       });
-      writeCachedTree(cacheKey, {
-        ...(readCachedTree(cacheKey) || {}),
+      writeCachedTree(effectiveCacheKey, {
+        ...(readCachedTree(effectiveCacheKey) || {}),
         rootId: nextRootId,
-        flat: nextFlat,
+        flat: draftsSectionMode === "session" ? stripDraftNodesFromCachedFlat(nextFlat, nextRootId) : nextFlat,
       });
     } catch (e) {
-      // 请求失败时若已有缓存/旧数据，保留显示、吞掉错误；只有完全没东西可显示时才报错清空
-      if (!flatRef.current.length) {
+      if (mySeq !== reqSeqRef.current) return;
+      // 聊天模式下加载失败绝不保留旧草稿节点（防止撤权或切会话后旧草稿残留）
+      if (draftsSectionMode === "session") {
+        const cleaned = stripDraftNodesFromCachedFlat(flatRef.current, rootIdRef.current);
+        flatRef.current = cleaned;
+        setFlat(cleaned);
+        if (!cleaned.length) {
+          setRootId(null);
+          setError(e?.message || "加载文档树失败");
+        }
+      } else if (!flatRef.current.length) {
         setFlat([]);
         setRootId(null);
         setError(e?.message || "加载文档树失败");
       }
     } finally {
-      setLoading(false);
+      if (mySeq === reqSeqRef.current) setLoading(false);
     }
-  }, [treeManager, cacheKey]);
+  }, [treeManager, effectiveCacheKey, draftsSectionMode]);
 
   const normalizedOpenDocIds = useMemo(() => {
     if (!Array.isArray(openDocIds)) return [];
@@ -505,16 +571,40 @@ export default function CowriterFlowDocTreeSidebar({
 
   const openDocIdsFingerprint = useMemo(() => [...normalizedOpenDocIds].sort().join("\u001e"), [normalizedOpenDocIds]);
 
+  const treeIndex = useMemo(() => buildFlowDocTreeIndex(flat), [flat]);
+
+  const draftPartition = useMemo(
+    () =>
+      partitionFlowDocDrafts(treeIndex, rootId, {
+        mode: draftsSectionMode,
+        currentConversationId,
+        conversationTitleById,
+      }),
+    [treeIndex, rootId, draftsSectionMode, currentConversationId, conversationTitleById],
+  );
+
   /** 搜索：实时按节点名称过滤树；命中后保留祖先路径并自动展开（仅 dialog 选择器模式渲染搜索框）。 */
   const filterSets = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q || !flat.length) return null;
     const byId = new Map();
     for (const n of flat) if (n?.id != null) byId.set(String(n.id), n);
+    const hideAllDrafts = draftPartition.mode === "session" && !draftPartition.showSection;
     const matched = new Set();
     for (const n of flat) {
+      if (!n || n.id == null) continue;
+      const nid = String(n.id);
+      if (draftPartition.protectedContainerIds.has(nid)) continue;
+      if (hideAllDrafts && draftPartition.draftNodeIds.has(nid)) continue;
       const name = itemLabel(n).toLowerCase();
-      if (name && name.includes(q)) matched.add(String(n.id));
+      if (name && name.includes(q)) matched.add(nid);
+    }
+    const matchedDraftGroups = new Set();
+    for (const g of draftPartition.groups) {
+      if (String(g.label || "").toLowerCase().includes(q) || String(g.sessionId || "").toLowerCase().includes(q)) {
+        matchedDraftGroups.add(g.sessionId);
+        for (const ch of g.directChildren) matched.add(String(ch.id));
+      }
     }
     const visible = new Set(matched);
     for (const mid of matched) {
@@ -527,8 +617,17 @@ export default function CowriterFlowDocTreeSidebar({
       }
     }
     if (rootId != null) visible.add(String(rootId));
-    return { matched, visible };
-  }, [query, flat, rootId]);
+    return { matched, visible, matchedDraftGroups };
+  }, [query, flat, rootId, draftPartition]);
+
+  const visibleDraftGroups = useMemo(() => {
+    if (!draftPartition.groups.length) return [];
+    if (!filterSets) return draftPartition.groups;
+    return draftPartition.groups.filter((g) => {
+      if (filterSets.matchedDraftGroups?.has(g.sessionId)) return true;
+      return g.folderIds.some((fid) => getVisibleChildren(treeIndex, fid, filterSets.visible).length > 0);
+    });
+  }, [draftPartition.groups, filterSets, treeIndex]);
 
   useEffect(() => {
     if (!filterSets) return;
@@ -537,7 +636,15 @@ export default function CowriterFlowDocTreeSidebar({
       for (const id of filterSets.visible) next.add(id);
       return next;
     });
-  }, [filterSets]);
+    if (visibleDraftGroups.length > 0) setDraftsSectionOpen(true);
+  }, [filterSets, visibleDraftGroups.length]);
+
+  useEffect(() => {
+    if (!activeDocId) return;
+    if (draftPartition.draftNodeIds.has(String(activeDocId))) {
+      setDraftsSectionOpen(true);
+    }
+  }, [activeDocId, draftPartition.draftNodeIds]);
 
   /** 关闭时复位搜索词，避免下次打开残留上次的过滤 */
   useEffect(() => {
@@ -545,11 +652,11 @@ export default function CowriterFlowDocTreeSidebar({
     setQuery("");
   }, [open]);
 
-  /** 侧边栏打开时：初次加载；已打开标签集合变化时重新拉树，否则 flat 可能不含新文档节点，路径 · 会不准 */
+  /** 侧边栏打开时：初次加载；已打开标签集合或会话视角变化时重新拉树 */
   useEffect(() => {
     if (!open) return;
     void load();
-  }, [open, load, openDocIdsFingerprint]);
+  }, [open, load, openDocIdsFingerprint, sessionScopeKey]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -634,10 +741,14 @@ export default function CowriterFlowDocTreeSidebar({
   }, []);
   const canDropOn = useCallback((nodeId) => {
     const source = draggedIdRef.current;
+    const tid = String(nodeId);
+    if (draftPartition.protectedContainerIds.has(tid) || draftPartition.readOnlyNodeIds.has(tid)) {
+      return false;
+    }
     return source != null && flat.some((n) => idEq(n.id, source)) &&
       flat.some((n) => idEq(n.id, nodeId)) &&
       !idEq(source, nodeId) && !isDescendantOf(source, nodeId);
-  }, [flat, isDescendantOf]);
+  }, [flat, isDescendantOf, draftPartition.protectedContainerIds, draftPartition.readOnlyNodeIds]);
   // Timer callbacks must recheck the latest tree, expansion and drag intent.
   const hoverStateRef = useRef(null);
   hoverStateRef.current = { flat, expanded, canDropOn, open, editable, treeManager };
@@ -704,6 +815,10 @@ export default function CowriterFlowDocTreeSidebar({
       return;
     }
     const sid = roots[0];
+    if (draftPartition.protectedContainerIds.has(String(sid)) || draftPartition.readOnlyNodeIds.has(String(sid))) {
+      e.preventDefault();
+      return;
+    }
     draggedIdRef.current = sid;
     setDraggedId(sid);
     try {
@@ -761,6 +876,14 @@ export default function CowriterFlowDocTreeSidebar({
       const draggedNode = flat.find((n) => idEq(n.id, dragged));
       const targetNode = flat.find((n) => idEq(n.id, dt.id));
       if (!draggedNode || !targetNode) return;
+      if (
+        draftPartition.protectedContainerIds.has(String(dragged)) ||
+        draftPartition.readOnlyNodeIds.has(String(dragged)) ||
+        draftPartition.protectedContainerIds.has(String(dt.id)) ||
+        draftPartition.readOnlyNodeIds.has(String(dt.id))
+      ) {
+        return;
+      }
       if (idEq(dragged, dt.id) || isDescendantOf(dragged, dt.id)) return;
 
       const newParentId =
@@ -772,6 +895,7 @@ export default function CowriterFlowDocTreeSidebar({
               ? String(rootId)
               : null;
       if (newParentId == null) return;
+      if (draftPartition.readOnlyNodeIds.has(String(newParentId))) return;
 
       try {
         if (!idEq(draggedNode.parentId, newParentId)) {
@@ -811,19 +935,38 @@ export default function CowriterFlowDocTreeSidebar({
   const ctxMenuRef = useRef(null);
 
   const openRowContextMenu = useCallback((e, nodeId) => {
+    const sid = String(nodeId);
+    if (draftPartition.protectedContainerIds.has(sid)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    const isReadOnly = draftPartition.readOnlyNodeIds.has(sid);
+    if (isReadOnly && rowContextMenuExtras.length === 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
-    const ids = selection.contextIds(nodeId);
+    const ids = isReadOnly
+      ? [sid]
+      : selection
+          .contextIds(nodeId)
+          .filter(
+            (x) => !draftPartition.protectedContainerIds.has(String(x)) && !draftPartition.readOnlyNodeIds.has(String(x)),
+          );
+    if (!ids.length) return;
     // 右键：currentTarget 即行本身；「…」按钮：沿 DOM 上溯到所属行 → 两者锚点一致
     const rowEl = e.currentTarget?.closest?.(".cowriter-flowdoc-tree-row") || e.currentTarget || null;
     const r = rowEl?.getBoundingClientRect?.();
     setCtxMenu(
       r
-        ? { anchor: rowEl, x: r.right, y: r.bottom, flipY: r.top, align: "right", nodeId: String(nodeId), ids }
+        ? { anchor: rowEl, x: r.right, y: r.bottom, flipY: r.top, align: "right", nodeId: sid, ids, readOnly: isReadOnly }
         : // 取不到行几何时退回指针处（理论上不会走到）
-          { anchor: e.currentTarget, x: e.clientX || 0, y: e.clientY || 0, flipY: e.clientY || 0, align: "left", nodeId: String(nodeId), ids },
+          { anchor: e.currentTarget, x: e.clientX || 0, y: e.clientY || 0, flipY: e.clientY || 0, align: "left", nodeId: sid, ids, readOnly: isReadOnly },
     );
-  }, [selection]);
+  }, [selection, draftPartition.protectedContainerIds, draftPartition.readOnlyNodeIds, rowContextMenuExtras.length]);
 
   const openRootContextMenu = useCallback((e) => {
     // 命中某行的右键由行处理器（stopPropagation）拦下，这里只处理空白区域 → 顶层新建
@@ -863,11 +1006,13 @@ export default function CowriterFlowDocTreeSidebar({
 
   const beginRename = useCallback(
     (nodeId) => {
+      const sid = String(nodeId);
+      if (draftPartition.protectedContainerIds.has(sid) || draftPartition.readOnlyNodeIds.has(sid)) return;
       const node = flat.find((n) => idEq(n.id, nodeId));
-      setEditingId(String(nodeId));
+      setEditingId(sid);
       setEditingValue(node ? itemLabel(node) : "");
     },
-    [flat],
+    [flat, draftPartition.protectedContainerIds, draftPartition.readOnlyNodeIds],
   );
 
   const cancelRename = useCallback(() => {
@@ -893,6 +1038,13 @@ export default function CowriterFlowDocTreeSidebar({
   // ---- 新建子节点 / 删除 ----
   const handleCreateChild = useCallback(
     async (parentNodeId, kind) => {
+      if (
+        parentNodeId != null &&
+        (draftPartition.protectedContainerIds.has(String(parentNodeId)) ||
+          draftPartition.readOnlyNodeIds.has(String(parentNodeId)))
+      ) {
+        return;
+      }
       const parent = parentNodeId == null ? (rootId != null ? String(rootId) : null) : String(parentNodeId);
       if (parent == null) {
         flash("文档树尚未加载");
@@ -923,12 +1075,17 @@ export default function CowriterFlowDocTreeSidebar({
   );
 
   const handleDelete = useCallback((nodeId) => {
-    setDeleteRequest({ ids: [String(nodeId)], single: true });
-  }, []);
+    const sid = String(nodeId);
+    if (draftPartition.protectedContainerIds.has(sid) || draftPartition.readOnlyNodeIds.has(sid)) return;
+    setDeleteRequest({ ids: [sid], single: true });
+  }, [draftPartition.protectedContainerIds, draftPartition.readOnlyNodeIds]);
 
   const rowApi = useMemo(
     () => ({
       enabled: editable,
+      protectedContainerIds: draftPartition.protectedContainerIds,
+      readOnlyNodeIds: draftPartition.readOnlyNodeIds,
+      hasReadOnlyMenuExtras: rowContextMenuExtras.length > 0,
       draggedId,
       dropTarget,
       onRowDragStart: handleRowDragStart,
@@ -960,6 +1117,9 @@ export default function CowriterFlowDocTreeSidebar({
       editingValue,
       commitRename,
       cancelRename,
+      draftPartition.protectedContainerIds,
+      draftPartition.readOnlyNodeIds,
+      rowContextMenuExtras.length,
     ],
   );
 
@@ -1086,7 +1246,97 @@ export default function CowriterFlowDocTreeSidebar({
                   rowApi={rowApi}
                   revealHighlightId={revealFlashId}
                   visibleIds={filterSets?.visible || null}
+                  excludeIds={draftPartition.hiddenInMainTreeIds}
                 />
+                {draftPartition.showSection && (!filterSets || visibleDraftGroups.length > 0) ? (
+                  <section
+                    className="cowriter-flowdoc-drafts-section"
+                    data-drafts-mode={draftPartition.mode}
+                    aria-label={FLOPS_DRAFTS_SECTION_TITLE}
+                  >
+                    <button
+                      type="button"
+                      className="cowriter-flowdoc-drafts-header"
+                      aria-expanded={draftsSectionOpen}
+                      onClick={() => setDraftsSectionOpen((v) => !v)}
+                    >
+                      <span
+                        className={`cowriter-flowdoc-tree-chevron${draftsSectionOpen ? " cowriter-flowdoc-tree-chevron--open" : ""}`}
+                        aria-hidden
+                      >
+                        <ChevronRight className="cowriter-flowdoc-tree-chevron-icon" size={14} strokeWidth={2} />
+                      </span>
+                      <span className="cowriter-flowdoc-drafts-title">{FLOPS_DRAFTS_SECTION_TITLE}</span>
+                      {draftPartition.totalItems > 0 ? (
+                        <span className="cowriter-flowdoc-drafts-count">{draftPartition.totalItems}</span>
+                      ) : null}
+                    </button>
+                    {draftsSectionOpen ? (
+                      <div className="cowriter-flowdoc-drafts-body">
+                        {visibleDraftGroups.length === 0 ? (
+                          <div className="cowriter-flowdoc-drafts-empty">暂无对话草稿</div>
+                        ) : (
+                          visibleDraftGroups.map((group) => {
+                            const groupOpen = Boolean(filterSets) || !collapsedDraftGroups.has(group.sessionId);
+                            const groupVisibleIds =
+                              filterSets && !filterSets.matchedDraftGroups?.has(group.sessionId)
+                                ? filterSets.visible
+                                : null;
+                            return (
+                              <div
+                                key={group.sessionId}
+                                className="cowriter-flowdoc-drafts-group"
+                                data-draft-session-id={group.sessionId}
+                              >
+                                <button
+                                  type="button"
+                                  className="cowriter-flowdoc-drafts-group-header"
+                                  aria-expanded={groupOpen}
+                                  onClick={() => toggleDraftGroup(group.sessionId)}
+                                  title={group.label}
+                                >
+                                  <span
+                                    className={`cowriter-flowdoc-tree-chevron${groupOpen ? " cowriter-flowdoc-tree-chevron--open" : ""}`}
+                                    aria-hidden
+                                  >
+                                    <ChevronRight className="cowriter-flowdoc-tree-chevron-icon" size={13} strokeWidth={2} />
+                                  </span>
+                                  <span className="cowriter-flowdoc-drafts-group-label">{group.label}</span>
+                                  {group.isCurrent ? (
+                                    <span className="cowriter-flowdoc-drafts-badge cowriter-flowdoc-drafts-badge--current">当前</span>
+                                  ) : group.readOnly ? (
+                                    <span className="cowriter-flowdoc-drafts-badge">只读</span>
+                                  ) : null}
+                                </button>
+                                {groupOpen
+                                  ? group.folderIds.map((fid) => (
+                                      <FlowDocTreeRows
+                                        key={fid}
+                                        tree={flat}
+                                        parentId={fid}
+                                        depth={1}
+                                        expanded={expanded}
+                                        toggle={toggle}
+                                        activeDocId={activeDocId}
+                                        openDocIdSet={openDocIdSet}
+                                        subtreeContainsOpenDoc={subtreeContainsOpenDoc}
+                                        onOpenDocument={onOpenDocument}
+                                        selection={selection}
+                                        onPickDocument={onPickDocument}
+                                        rowApi={rowApi}
+                                        revealHighlightId={revealFlashId}
+                                        visibleIds={groupVisibleIds}
+                                      />
+                                    ))
+                                  : null}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    ) : null}
+                  </section>
+                ) : null}
               </div>
             )
           ) : loading ? (
@@ -1131,33 +1381,37 @@ export default function CowriterFlowDocTreeSidebar({
                   onClearSelection={selection.clearSelection}
                   onClose={() => setCtxMenu(null)} onChanged={notifyTreeChanged} />
               ) : <>
-              <button
-                type="button"
-                className="cowriter-flowdoc-tree-context-menu-item"
-                onClick={() => {
-                  const p = ctxMenu.nodeId;
-                  setCtxMenu(null);
-                  void handleCreateChild(p, "document");
-                }}
-              >
-                <FilePlus size={13} strokeWidth={2} aria-hidden />
-                <span>{ctxMenu.nodeId == null ? "新建文档" : "新建子文档"}</span>
-              </button>
-              <button
-                type="button"
-                className="cowriter-flowdoc-tree-context-menu-item"
-                onClick={() => {
-                  const p = ctxMenu.nodeId;
-                  setCtxMenu(null);
-                  void handleCreateChild(p, "folder");
-                }}
-              >
-                <FolderPlus size={13} strokeWidth={2} aria-hidden />
-                <span>{ctxMenu.nodeId == null ? "新建文件夹" : "新建子文件夹"}</span>
-              </button>
+              {!ctxMenu.readOnly ? (
+                <>
+                  <button
+                    type="button"
+                    className="cowriter-flowdoc-tree-context-menu-item"
+                    onClick={() => {
+                      const p = ctxMenu.nodeId;
+                      setCtxMenu(null);
+                      void handleCreateChild(p, "document");
+                    }}
+                  >
+                    <FilePlus size={13} strokeWidth={2} aria-hidden />
+                    <span>{ctxMenu.nodeId == null ? "新建文档" : "新建子文档"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="cowriter-flowdoc-tree-context-menu-item"
+                    onClick={() => {
+                      const p = ctxMenu.nodeId;
+                      setCtxMenu(null);
+                      void handleCreateChild(p, "folder");
+                    }}
+                  >
+                    <FolderPlus size={13} strokeWidth={2} aria-hidden />
+                    <span>{ctxMenu.nodeId == null ? "新建文件夹" : "新建子文件夹"}</span>
+                  </button>
+                </>
+              ) : null}
               {ctxMenu.nodeId != null && rowContextMenuExtras.length > 0 ? (
                 <>
-                  <div className="cowriter-flowdoc-tree-context-menu-sep" aria-hidden />
+                  {!ctxMenu.readOnly ? <div className="cowriter-flowdoc-tree-context-menu-sep" aria-hidden /> : null}
                   {rowContextMenuExtras.map((x) => (
                     <button
                       key={x.key}
@@ -1174,7 +1428,7 @@ export default function CowriterFlowDocTreeSidebar({
                   ))}
                 </>
               ) : null}
-              {ctxMenu.nodeId != null ? (
+              {ctxMenu.nodeId != null && !ctxMenu.readOnly ? (
                 <>
                   <div className="cowriter-flowdoc-tree-context-menu-sep" aria-hidden />
                   <button
