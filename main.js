@@ -39,12 +39,14 @@ const conversationAudioRegistry = require("./main/conversationAudioRegistry");
 const { installExternalUrlGuard, routeToRenderer } = require("./main/externalUrlGuard");
 const browserView = require("./main/browserView");
 const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
+const { createMacosComputerUsePermissionsController } = require("./main/macosComputerUsePermissions");
 const { registerNativeScroll } = require("./main/nativeScroll");
 const { registerNativeWorkspaceKeys } = require("./main/nativeWorkspaceKeys");
 const { installMacWorkspaceKeyRelay } = require("./main/macWorkspaceKeyRelay");
 const { installComposerFocus } = require("./main/pageNavigationRelay");
 let nativeScroll;
 let nativeWorkspaceKeys;
+let macosComputerUsePermissions = null;
 
 // GPU 加速: Electron 默认 blocklist 会关掉 M 芯片的硬件合成，强制软件渲染
 // 导致 FlowTask 画布平移/网页渲染严重卡顿；三条 flag 恢复 Metal 硬件路径。
@@ -410,6 +412,7 @@ function hideAllWindowsToBackground() {
   // Flush before hiding: on macOS Electron 45, BrowserWindow.hide() does not reliably emit "hide",
   // so relying on the window "hide" event would drop pending debounced geometry updates on Cmd+Q.
   flushMainWindowState();
+  macosComputerUsePermissions?.closeHelperWindow();
   const windows = BrowserWindow.getAllWindows();
   for (const win of windows) {
     // 投屏宿主不能 hide：整窗隐藏会断掉合成，远端正在看的画面当场冻住（实测隐藏后零帧）。
@@ -1450,6 +1453,21 @@ app.whenReady().then(async () => {
     onTrayMenuStale: refreshRuntimeIndicator,
   });
 
+  macosComputerUsePermissions = createMacosComputerUsePermissionsController({
+    app,
+    BrowserWindow,
+    screen,
+    shell,
+    systemPreferences,
+    nativeImage,
+    nativeTheme,
+    getMainWindow,
+    getSelectedIconPath,
+    effectiveAppearanceIsDark,
+    relaunchApp,
+    appRoot: __dirname,
+  });
+
   if (IS_TRAY_STARTUP_MODE) {
     await runtime.ensureServiceProcess().catch(error => console.error("Core startup:", error.message));
     await businessNetwork.initialize();
@@ -1481,6 +1499,7 @@ app.whenReady().then(async () => {
       updateBaseUrl: _updateBase,
       shell,
       reregisterGlobalQuickOpenShortcut,
+      macosComputerUsePermissions,
     });
     floatBall.registerIpcHandlers(ipcMain);
     browserView.registerIpcHandlers(ipcMain);
@@ -1522,6 +1541,7 @@ app.whenReady().then(async () => {
     updateBaseUrl: _updateBase,
     shell,
     reregisterGlobalQuickOpenShortcut,
+    macosComputerUsePermissions,
   });
   floatBall.registerIpcHandlers(ipcMain);
   browserView.registerIpcHandlers(ipcMain);
@@ -1540,6 +1560,7 @@ app.on("hide", () => {
 
 app.on("will-quit", () => {
   flushMainWindowState();
+  macosComputerUsePermissions?.destroy();
   conversationAudioRegistry.clear();
   globalShortcut.unregisterAll();
   browserView.destroyAll();
@@ -1554,6 +1575,7 @@ app.on("before-quit", (event) => {
     return;
   }
   isQuitting = true;
+  macosComputerUsePermissions?.destroy();
   floatBall.destroyFloatBallWindow();
   runtime.stopRuntimeStatusMonitor();
   destroyTray();

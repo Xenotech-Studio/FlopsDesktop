@@ -62,6 +62,7 @@ import { RealtimeSettingsSection } from "../flops-chat-ui/index.js";
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import DictationDuckingSettings from "./DictationDuckingSettings.jsx";
+import MacosComputerUsePermissionsSettings from "./MacosComputerUsePermissionsSettings.jsx";
 import TtsVoiceSettings from "./TtsVoiceSettings.jsx";
 import TrackpadTabSwipeSettings from "./TrackpadTabSwipeSettings.jsx";
 import ComposerPerfDiagSettings from "./ComposerPerfDiagSettings.jsx";
@@ -1850,6 +1851,8 @@ export default function SettingsTab({
                   </div>
                 </div>
               </section>
+
+              <MacosComputerUsePermissionsSettings coreApi={coreApi} />
 
               <section className="settings-card">
                 <div className="settings-card-head">

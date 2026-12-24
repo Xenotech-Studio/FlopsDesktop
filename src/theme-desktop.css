@@ -2234,6 +2234,76 @@ html[data-theme="dark"] .settings-pref-row {
   border-top-color: var(--dt-border);
 }
 
+html[data-theme="dark"] .macos-cu-perms-refresh-btn {
+  background: var(--dt-bg);
+  border-color: var(--dt-border);
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .macos-cu-perms-refresh-btn:hover:not(:disabled) {
+  background: var(--dt-muted);
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .macos-cu-perms-pill.is-granted {
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.34);
+}
+
+html[data-theme="dark"] .macos-cu-perms-pill.is-missing {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+html[data-theme="dark"] .macos-cu-perms-pill.is-restricted {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.34);
+}
+
+html[data-theme="dark"] .macos-cu-perms-pill.is-pending {
+  background: var(--dt-muted);
+  color: var(--dt-text-dim);
+  border-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .macos-cu-perms-btn--primary {
+  background: #f4f4f5;
+  color: #18181b;
+  border-color: #f4f4f5;
+}
+
+html[data-theme="dark"] .macos-cu-perms-btn--primary:hover:not(:disabled) {
+  background: #e4e4e7;
+  border-color: #e4e4e7;
+}
+
+html[data-theme="dark"] .macos-cu-perms-banner {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.32);
+  color: #fde68a;
+}
+
+html[data-theme="dark"] .macos-cu-perms-footnote {
+  border-top-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .macos-cu-perms-bundle-line,
+html[data-theme="dark"] .macos-cu-perms-feedback,
+html[data-theme="dark"] .macos-cu-perms-subnote {
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .macos-cu-perms-link-btn {
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .macos-cu-perms-link-btn:hover {
+  background: var(--dt-muted);
+}
+
 html[data-theme="dark"] .settings-radio-pill {
   background: var(--dt-bg);
   border-color: var(--dt-border);

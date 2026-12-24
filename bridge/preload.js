@@ -433,6 +433,22 @@ contextBridge.exposeInMainWorld("flopsCore", {
   warmMacosFilesystemPrivacyProbes: () => ipcRenderer.invoke("app:warmMacosFilesystemPrivacyProbes"),
   /** macOS：由 Core（Python）进程对相同思路的路径再试探一遍（与主进程分列 TCC） */
   warmMacosFilesystemPrivacyProbeViaCore: () => ipcRenderer.invoke("core:system:macosFilesystemPrivacyProbe"),
+  /** macOS Computer Use 系统权限（辅助功能 / 屏幕录制）：只读状态、用户触发系统设置引导与拖拽浮窗 */
+  computerUsePermissions: {
+    getStatus: () => ipcRenderer.invoke("computer-use-permissions:get-status"),
+    startWatch: () => ipcRenderer.invoke("computer-use-permissions:start-watch"),
+    stopWatch: () => ipcRenderer.invoke("computer-use-permissions:stop-watch"),
+    authorize: (permission) => ipcRenderer.invoke("computer-use-permissions:authorize", { permission }),
+    openHelper: (permission) => ipcRenderer.invoke("computer-use-permissions:open-helper", { permission }),
+    closeHelper: () => ipcRenderer.invoke("computer-use-permissions:close-helper"),
+    revealBundle: () => ipcRenderer.invoke("computer-use-permissions:reveal-bundle"),
+    onStatusChanged: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const handler = (_e, data) => cb(data);
+      ipcRenderer.on("computer-use-permissions:status-changed", handler);
+      return () => ipcRenderer.removeListener("computer-use-permissions:status-changed", handler);
+    },
+  },
   checkForUpdates: () => ipcRenderer.invoke("app:checkForUpdates"),
   quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
   /** 关闭并重新打开应用（退出后自动起新实例）。启动参数类设置改完要靠它生效。 */

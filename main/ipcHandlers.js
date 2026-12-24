@@ -30,6 +30,7 @@ function registerIpcHandlers(opts) {
     updateBaseUrl,
     shell,
     reregisterGlobalQuickOpenShortcut,
+    macosComputerUsePermissions,
   } = opts;
 
   ipcMain.handle('core:network:restart', event => {
@@ -110,6 +111,10 @@ function registerIpcHandlers(opts) {
     if (!trustedMainFrame(event)) return { ok: false, error: "forbidden" };
     return portForwardControl.request(payload, 5000, runtime.getRuntimeLaunchTarget());
   });
+
+  if (macosComputerUsePermissions?.registerIpcHandlers) {
+    macosComputerUsePermissions.registerIpcHandlers(ipcMain, { trustedAppPage });
+  }
 
   /** composer 性能诊断用：GPU 子进程本次运行里崩溃/异常退出过几次（main.js 顶部强制
    *  ignore-gpu-blocklist 后，机器本身驱动有问题时更容易撞上——崩溃后 Chromium 会话内自动
