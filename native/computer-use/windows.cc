@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 
 #include <algorithm>
@@ -45,6 +46,45 @@ bool IsInputDesktopAccessible() {
   }
   CloseDesktop(desk);
   return true;
+}
+
+bool IsWindowProcessElevated(HWND hwnd) {
+  if (!hwnd) return false;
+  HWND root = GetAncestor(hwnd, GA_ROOT);
+  HWND target = root ? root : hwnd;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(target, &pid);
+  if (pid == 0 || pid == GetCurrentProcessId()) {
+    return false;
+  }
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!proc) {
+    return GetLastError() == ERROR_ACCESS_DENIED;
+  }
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(proc, TOKEN_QUERY, &token)) {
+    DWORD err = GetLastError();
+    CloseHandle(proc);
+    return err == ERROR_ACCESS_DENIED;
+  }
+  TOKEN_ELEVATION elevation{};
+  DWORD size = 0;
+  BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
+  CloseHandle(token);
+  CloseHandle(proc);
+  return ok && elevation.TokenIsElevated != 0;
+}
+
+bool IsTargetWindowUipiBlocked(HWND hwnd) {
+  if (IsProcessElevated()) return false;
+  return IsWindowProcessElevated(hwnd);
+}
+
+bool IsPointUipiBlocked(double physX, double physY) {
+  if (IsProcessElevated()) return false;
+  POINT pt{static_cast<LONG>(std::llround(physX)), static_cast<LONG>(std::llround(physY))};
+  HWND hwnd = WindowFromPoint(pt);
+  return IsWindowProcessElevated(hwnd);
 }
 
 void MapPhysicalToVirtualAbsolute(double physX, double physY, LONG* outDx, LONG* outDy) {
@@ -101,6 +141,7 @@ void AppendVk(std::vector<INPUT>& inputs, WORD vk, bool up) {
   INPUT in{};
   in.type = INPUT_KEYBOARD;
   in.ki.wVk = vk;
+  in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
   in.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (IsExtendedVk(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
   inputs.push_back(in);
 }
@@ -182,10 +223,12 @@ int wmain(int argc, wchar_t** argv) {
     const int vHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     const bool elevated = IsProcessElevated();
     const bool desktopOk = IsInputDesktopAccessible();
+    const bool fgElevated = desktopOk ? IsWindowProcessElevated(GetForegroundWindow()) : false;
     std::cout << "{\"ok\":true,\"platform\":\"win32\""
               << ",\"pid\":" << pid
               << ",\"sessionId\":" << sessionId
               << ",\"elevated\":" << (elevated ? "true" : "false")
+              << ",\"foregroundElevated\":" << (fgElevated ? "true" : "false")
               << ",\"inputDesktopAccessible\":" << (desktopOk ? "true" : "false")
               << ",\"cursorX\":" << pt.x
               << ",\"cursorY\":" << pt.y
@@ -221,6 +264,11 @@ int wmain(int argc, wchar_t** argv) {
     int button = argc >= 5 ? _wtoi(argv[4]) : 0;
     int clickCount = std::clamp(argc >= 6 ? _wtoi(argv[5]) : 1, 1, 3);
     uint32_t modMask = argc >= 7 ? static_cast<uint32_t>(_wtoi(argv[6])) : 0u;
+
+    if (IsPointUipiBlocked(x, y)) {
+      PrintJsonError("uipi_elevated_target", "Target window is elevated (High Integrity); Windows UIPI blocks input from a non-elevated process.");
+      return 1;
+    }
 
     DWORD downFlag = MOUSEEVENTF_LEFTDOWN;
     DWORD upFlag = MOUSEEVENTF_LEFTUP;
@@ -286,6 +334,11 @@ int wmain(int argc, wchar_t** argv) {
     double deltaX = _wtof(argv[4]);
     double deltaY = _wtof(argv[5]);
 
+    if (IsPointUipiBlocked(x, y)) {
+      PrintJsonError("uipi_elevated_target", "Target window is elevated (High Integrity); Windows UIPI blocks scroll input from a non-elevated process.");
+      return 1;
+    }
+
     std::vector<INPUT> moveIn;
     AppendMouseMove(moveIn, x, y);
     if (!SendInputsChecked(moveIn)) {
@@ -321,8 +374,20 @@ int wmain(int argc, wchar_t** argv) {
   }
 
   if (cmd == L"type-b64" && argc == 3) {
+    if (IsTargetWindowUipiBlocked(GetForegroundWindow())) {
+      PrintJsonError("uipi_elevated_target", "Foreground window is elevated (High Integrity); Windows UIPI blocks keyboard input from a non-elevated process.");
+      return 1;
+    }
     std::wstring b64Wide(argv[2]);
-    std::string b64Ascii(b64Wide.begin(), b64Wide.end());
+    std::string b64Ascii;
+    b64Ascii.reserve(b64Wide.size());
+    for (wchar_t ch : b64Wide) {
+      if (ch > 0x7F) {
+        PrintJsonError("invalid_arguments", "invalid non-ASCII base64 payload");
+        return 1;
+      }
+      b64Ascii.push_back(static_cast<char>(ch));
+    }
     std::string utf8;
     if (!DecodeBase64(b64Ascii, &utf8)) {
       PrintJsonError("invalid_arguments", "invalid base64 payload");
@@ -375,6 +440,10 @@ int wmain(int argc, wchar_t** argv) {
   }
 
   if (cmd == L"press" && argc >= 3) {
+    if (IsTargetWindowUipiBlocked(GetForegroundWindow())) {
+      PrintJsonError("uipi_elevated_target", "Foreground window is elevated (High Integrity); Windows UIPI blocks keyboard input from a non-elevated process.");
+      return 1;
+    }
     int vkInt = _wtoi(argv[2]);
     if (vkInt <= 0 || vkInt > 255) {
       PrintJsonError("invalid_arguments", "vkCode must be in [1, 255]");

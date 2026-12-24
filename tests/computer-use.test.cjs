@@ -226,6 +226,7 @@ test("Windows backend fails explicitly when helper is missing and forwards physi
   const status = winBackend.getStatus();
   assert.equal(status.nativeAvailable, true);
   assert.equal(status.elevated, false);
+  assert.equal(status.foregroundElevated, null);
   assert.equal(status.inputDesktopAccessible, true);
   assert.match(status.uipiNotice, /UIPI/);
 
@@ -233,6 +234,35 @@ test("Windows backend fails explicitly when helper is missing and forwards physi
   const typeCall = invocations.find((a) => a[0] === "type-b64");
   assert.ok(typeCall);
   assert.equal(Buffer.from(typeCall[1], "base64").toString("utf8"), "中文测试");
+
+  // UIPI elevated target error returned via non-zero exit stdout JSON is preserved
+  const uipiBackend = createWindowsComputerUseBackend({
+    fsImpl: { existsSync: () => true },
+    runHelper: (_exe, args) => {
+      if (args[0] === "status") {
+        return JSON.stringify({
+          ok: true,
+          platform: "win32",
+          pid: 555,
+          sessionId: 1,
+          elevated: false,
+          foregroundElevated: true,
+          inputDesktopAccessible: true,
+        });
+      }
+      const err = new Error("Command failed");
+      err.stdout = JSON.stringify({
+        ok: false,
+        errorCode: "uipi_elevated_target",
+        error: "Foreground window is elevated (High Integrity); Windows UIPI blocks keyboard input from a non-elevated process.",
+      });
+      throw err;
+    },
+  });
+  assert.equal(uipiBackend.getStatus().foregroundElevated, true);
+  const uipiErr = uipiBackend.typeText("blocked");
+  assert.equal(uipiErr.ok, false);
+  assert.equal(uipiErr.errorCode, "uipi_elevated_target");
 
   desktopAccessible = false;
   const display = proto.collectDisplays(makeFakeScreen()).displays[0];

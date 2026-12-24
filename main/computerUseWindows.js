@@ -93,6 +93,7 @@ function createWindowsComputerUseBackend(deps = {}) {
         nativeErrorCode: res.errorCode || "native_helper_missing",
         inputDesktopAccessible: false,
         elevated: null,
+        foregroundElevated: null,
         sessionId: null,
         uipiNotice: "Windows 非提权（Medium Integrity）进程受 UIPI 限制，无法向管理员提权（Elevated）窗口注入键鼠事件。",
         cursor: null,
@@ -104,6 +105,7 @@ function createWindowsComputerUseBackend(deps = {}) {
       nativeErrorCode: null,
       inputDesktopAccessible: Boolean(res.inputDesktopAccessible),
       elevated: Boolean(res.elevated),
+      foregroundElevated: typeof res.foregroundElevated === "boolean" ? res.foregroundElevated : null,
       sessionId: typeof res.sessionId === "number" ? res.sessionId : null,
       uipiNotice: res.elevated
         ? "当前进程处于管理员提权状态（High Integrity）。"
