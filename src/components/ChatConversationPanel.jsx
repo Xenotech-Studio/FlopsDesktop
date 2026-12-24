@@ -7960,7 +7960,7 @@ function ChatConversationPanel({
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
-              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+              { role: "assistant", content: assistantText, blocks: assistantBlocks, local_unverified: true },
             ]);
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
@@ -8020,6 +8020,7 @@ function ChatConversationPanel({
               content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
               run_id: session.getRunId?.() || v2ResumeRunId || null,
               blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
+              local_unverified: true,
             },
           ]);
         }
@@ -8833,7 +8834,7 @@ function ChatConversationPanel({
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
-              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+              { role: "assistant", content: assistantText, blocks: assistantBlocks, local_unverified: true },
             ]);
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
@@ -8937,6 +8938,7 @@ function ChatConversationPanel({
             content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
             run_id: session.getRunId?.() || serverActiveChatV2RunIdRef.current || null,
             blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
+            local_unverified: true,
           },
         ]);
       }
@@ -9157,7 +9159,7 @@ function ChatConversationPanel({
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
-              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+              { role: "assistant", content: assistantText, blocks: assistantBlocks, local_unverified: true },
             ]);
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
@@ -9212,6 +9214,7 @@ function ChatConversationPanel({
             content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
             run_id: session.getRunId?.() || serverActiveChatV2RunIdRef.current || null,
             blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
+            local_unverified: true,
           },
         ]);
       }
@@ -9301,7 +9304,7 @@ function ChatConversationPanel({
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
-              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+              { role: "assistant", content: assistantText, blocks: assistantBlocks, local_unverified: true },
             ]);
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
@@ -9369,6 +9372,7 @@ function ChatConversationPanel({
             content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
             run_id: session.getRunId?.() || serverActiveChatV2RunIdRef.current || null,
             blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
+            local_unverified: true,
           },
         ]);
       }
@@ -9433,6 +9437,7 @@ function ChatConversationPanel({
             role: "assistant",
             content: stoppedText,
             blocks: stoppedBlocks,
+            local_unverified: true,
           },
         ]);
         // [stop timer] 子节点：手动打断的残卷已写入 messages。

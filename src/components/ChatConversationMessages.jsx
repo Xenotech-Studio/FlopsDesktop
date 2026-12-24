@@ -231,6 +231,7 @@ function ChatConversationMessagesInner({
             <AssistantMarkdownWithRefs
               text={block.content}
               streaming={keyPrefix === "stream" || keyPrefix === "stream-cont"}
+              unverified={Boolean(block._unverified)}
               onContextMenu={onBlockContextMenu}
               showCopyButton={regenOpts?.showCopyButton ?? false}
               showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
