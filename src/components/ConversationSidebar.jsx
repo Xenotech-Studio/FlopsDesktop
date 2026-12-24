@@ -26,6 +26,7 @@ import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
 import { acquireEscClaim, hasVisibleAriaModal, hasVisibleBlockingModal, isEscClaimActive } from '../lib/escClaimRegistry.js';
 import { createSidebarOutsideCloseController } from '../lib/sidebarOutsideClose.mjs';
 import { createPlacementCoordinator } from '../lib/sidebarPlacementQueue.mjs';
+import { isConversationDeleting } from './conversationDeletionState.js';
 import { isMac } from '../shortcuts/core.mjs';
 import {
     isImeKeyEvent,
@@ -194,22 +195,24 @@ const ConvRow = memo(function ConvRow({
     onReconcileArchive = null,
     onDismissUnknownArchive = null,
     onDelete,
+    onRetryDelete = null,
     onDragStart,
     onDragEnd,
 }) {
     const id = String(conv?.id ?? '');
-    const canDrag = Boolean(!archived && onDragStart && buildSidebarConversationDragDescriptor(conv));
+    const deleting = isConversationDeleting(conv);
+    const canDrag = Boolean(!archived && !deleting && onDragStart && buildSidebarConversationDragDescriptor(conv));
     // S9 加密子对话未解锁：钥匙在发起它的那个对话手里，本次会话还没打开过它。
     // 服务端落库的哨兵是 [encrypted title]，直接显示只会让人以为坏了。
     const locked = conv.locked_reason === 'need_parent';
     const title = locked ? '子对话 · 待解锁' : (conv.title || '新对话');
     const hasStatuses = Boolean(audible || primaryStatus);
-    const hasActions = Boolean(onRename || onDelete || (archived ? onUnarchive : onArchive));
+    const hasActions = Boolean(!deleting && (onRename || onDelete || (archived ? onUnarchive : onArchive)));
     return (
         <div
             className={`conv-sidebar-item${active ? ' is-active' : ''}${
                 opened && !active ? ' is-opened' : ''
-            }${archived ? ' is-archived' : ''}${indented ? ' is-indented' : ''}${indented2 ? ' is-indented2' : ''}${
+            }${archived ? ' is-archived' : ''}${deleting ? ' is-deleting' : ''}${indented ? ' is-indented' : ''}${indented2 ? ' is-indented2' : ''}${
                 primaryStatus === 'awaiting_user' ? ' is-awaiting-user' : ''
             }${
                 primaryStatus === 'streaming' ? ' is-streaming' : ''
@@ -218,6 +221,7 @@ const ConvRow = memo(function ConvRow({
             }${audible ? ' is-audible' : ''}`}
             data-conv-id={id || undefined}
             data-conv-archived={archived ? 'true' : undefined}
+            data-conv-deleting={deleting ? 'true' : undefined}
             data-archive-unconfirmed={archiveUnconfirmed ? 'true' : undefined}
             data-conv-status={primaryStatus || undefined}
             data-conv-audible={audible ? 'true' : undefined}
@@ -229,8 +233,9 @@ const ConvRow = memo(function ConvRow({
             <button
                 type="button"
                 className="conv-sidebar-item-main"
-                onClick={() => onOpen(id, { title, updated_at: conv.updated_at || '' })}
-                title={locked ? '这是子 agent 的对话，密钥由发起它的对话保管。先打开那个对话即可解锁。' : title}
+                disabled={deleting}
+                onClick={() => !deleting && onOpen(id, { title, updated_at: conv.updated_at || '' })}
+                title={deleting ? (conv.deletion_error || '后台正在清理草稿并完成删除') : (locked ? '这是子 agent 的对话，密钥由发起它的对话保管。先打开那个对话即可解锁。' : title)}
                 aria-description={ariaDescription}
                 /* button 原生吃掉 mousedown，不会替父 div 发起拖拽——自己也标 draggable，
                    dragstart 冒泡到外层 div 的 onDragStart（无拖动位移时 click 照常触发） */
@@ -263,6 +268,32 @@ const ConvRow = memo(function ConvRow({
                     </span>
                 ) : null}
             </button>
+            {deleting ? (
+                <span
+                    className="conv-sidebar-deleting-badge"
+                    data-conv-deleting-badge="true"
+                    title={conv.deletion_error || '后台正在清理草稿并完成删除'}
+                >
+                    <span>删除中</span>
+                    {onRetryDelete || onDelete ? (
+                        <button
+                            type="button"
+                            className="conv-sidebar-deleting-retry-btn"
+                            aria-label="重试删除对话"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                if (onRetryDelete) {
+                                    void onRetryDelete(id);
+                                } else {
+                                    onDelete({ id, title });
+                                }
+                            }}
+                        >
+                            重试
+                        </button>
+                    ) : null}
+                </span>
+            ) : null}
             {archiveUnconfirmed ? (
                 <span
                     className="conv-sidebar-archive-unconfirmed"
@@ -2192,6 +2223,7 @@ function ConversationSidebar({
                                                 onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
                                                 onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                 onDelete={setDeleteTarget}
+                                                onRetryDelete={onDeleteConversation}
                                             />
                                         </li>
                                     );
@@ -2226,6 +2258,7 @@ function ConversationSidebar({
                                                         onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
                                                 onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                         onDelete={setDeleteTarget}
+                                                onRetryDelete={onDeleteConversation}
                                                         onDragStart={handleConvDragStart}
                                                         onDragEnd={handleConvDragEnd}
                                                     />
@@ -2262,6 +2295,7 @@ function ConversationSidebar({
                                                             onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
                                                 onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                             onDelete={setDeleteTarget}
+                                                onRetryDelete={onDeleteConversation}
                                                         />
                                                     </li>
                                                 );
@@ -2558,6 +2592,7 @@ function ConversationSidebar({
                                                                                                         onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
                                                 onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                                                                         onDelete={setDeleteTarget}
+                                                onRetryDelete={onDeleteConversation}
                                                                                                         onDragStart={handleConvDragStart}
                                                                                                         onDragEnd={handleConvDragEnd}
                                                                                                     />
@@ -2590,6 +2625,7 @@ function ConversationSidebar({
                                                                                     onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
                                                 onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                                                     onDelete={setDeleteTarget}
+                                                onRetryDelete={onDeleteConversation}
                                                                                     onDragStart={handleConvDragStart}
                                                                                     onDragEnd={handleConvDragEnd}
                                                                                 />
@@ -2639,6 +2675,7 @@ function ConversationSidebar({
                                                                                                     onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
                                                 onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                                                                     onDelete={setDeleteTarget}
+                                                onRetryDelete={onDeleteConversation}
                                                                                                 />
                                                                                             </li>
                                                                                         );
@@ -2727,6 +2764,7 @@ function ConversationSidebar({
                                                         onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
                                                 onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                         onDelete={setDeleteTarget}
+                                                onRetryDelete={onDeleteConversation}
                                                         onDragStart={handleConvDragStart}
                                                         onDragEnd={handleConvDragEnd}
                                                     />
@@ -2777,6 +2815,7 @@ function ConversationSidebar({
                                                                 onReconcileArchive={onCheckUnknownArchiveOp || onRefreshArchives}
                                                 onDismissUnknownArchive={onDismissUnknownArchiveOp}
                                                                 onDelete={setDeleteTarget}
+                                                onRetryDelete={onDeleteConversation}
                                                             />
                                                         </li>
                                                     );

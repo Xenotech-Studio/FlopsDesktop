@@ -38,6 +38,10 @@ import QuickOpenVoiceHost from "./lib/QuickOpenVoiceHost.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { dispatchInboxHistoryEvent, runInboxStreamLoop } from "./lib/streamInbox.js";
 import { fetchRuntimeCoreOrV1 } from "./lib/runtimeCoreOrV1Fetch.js";
+import {
+  isDeletePendingRecoveryError,
+  markConversationDeletingInList,
+} from "./components/conversationDeletionState.js";
 import { nextPlacementCausalEpoch } from "./lib/sidebarPlacementQueue.mjs";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
@@ -1334,6 +1338,11 @@ function App() {
           // S9 加密子对话：Core 解不开时标 'need_parent'（钥匙在发起它的那个对话手里）。
           // 不透传的话侧栏只能显示服务端哨兵 [encrypted title]，用户无从知道该怎么办。
           locked_reason: c.locked_reason ?? null,
+          // Phase 2 可恢复删除状态：透传 deleting* 字段，确保侧栏立即/刷新后始终呈现「删除中 · 重试」灰态
+          deleting: Boolean(c.deleting) || c.deletion_state === "deleting",
+          deletion_state: c.deletion_state ?? null,
+          deletion_error: c.deletion_error ?? null,
+          deletion_retryable: Boolean(c.deletion_retryable),
         })),
         capturedKey,
         fetchEpoch,
@@ -1401,7 +1410,13 @@ function App() {
       }
     } catch (e) {
       if (sessionAccountKeyRef.current === capturedKey) {
-        setError(e.message || String(e));
+        const msg = e?.message || String(e);
+        if (isDeletePendingRecoveryError(e)) {
+          setHistoryList((prev) => markConversationDeletingInList(prev, sid, msg), capturedKey);
+          setConversationList((prev) => prev.filter((c) => String(c.id) !== sid));
+          void loadHistoryList();
+        }
+        setError(msg);
       }
     }
   }
