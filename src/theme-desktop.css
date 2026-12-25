@@ -345,14 +345,14 @@ html[data-theme="dark"] .conv-header-menu-trigger.is-open {
   color: var(--dt-text);
 }
 
-/* 等待用户回应：暗色模式下所有 tab 均透明底纯白说话气泡内三个点，折叠态点纯白 */
+/* 等待用户回应：暗色模式下所有 tab 均透明底明黄说话气泡内三个点（接近 macOS 最小化黄），折叠态点同色 */
 html[data-theme="dark"] .conversation-tab-awaiting-user {
   background: transparent;
-  color: #ffffff;
+  color: #fdc433;
 }
 
 html[data-theme="dark"] .conversation-tab.is-collapsed.is-awaiting-user .conversation-tab-collapsed-dot {
-  background: #ffffff;
+  background: #fdc433;
   box-shadow: none;
 }
 
@@ -537,6 +537,23 @@ html[data-theme="dark"] .model-option.is-selected {
 html[data-theme="dark"] .model-option-price,
 html[data-theme="dark"] .model-option.is-selected .model-option-price {
   color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .thinking-strength-menu .model-option-sub,
+html[data-theme="dark"] .thinking-strength-menu .model-option.is-selected .model-option-sub,
+html[data-theme="dark"] .thinking-strength-menu__section-title {
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .thinking-strength-menu__divider {
+  background: var(--dt-border);
+}
+
+html[data-theme="dark"] .thinking-strength-menu__fallback,
+html[data-theme="dark"] .speed-fallback-hint {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.32);
 }
 
 html[data-theme="dark"] .model-chevron {
@@ -2148,8 +2165,20 @@ html[data-theme="dark"] .slash-skill-menu {
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.4);
 }
 
+html[data-theme="dark"] .slash-skill-menu__list {
+  --slash-menu-scrollbar-thumb: transparent;
+  --slash-menu-scrollbar-thumb-hover: rgba(255, 255, 255, 0.34);
+}
+
+html[data-theme="dark"] .slash-skill-menu:hover .slash-skill-menu__list,
+html[data-theme="dark"] .slash-skill-menu__list:hover,
+html[data-theme="dark"] .slash-skill-menu__list:focus-within {
+  --slash-menu-scrollbar-thumb: rgba(255, 255, 255, 0.22);
+}
+
 html[data-theme="dark"] .slash-skill-menu__loading,
 html[data-theme="dark"] .slash-skill-menu__empty,
+html[data-theme="dark"] .slash-skill-menu__more,
 html[data-theme="dark"] .slash-skill-menu__desc,
 html[data-theme="dark"] .slash-skill-menu__badge {
   color: var(--dt-text-dim);
@@ -2165,6 +2194,26 @@ html[data-theme="dark"] .slash-skill-menu__item:hover {
 
 html[data-theme="dark"] .slash-skill-menu__item.is-active {
   background: var(--dt-hover);
+}
+
+html[data-theme="dark"] .slash-skill-menu__head {
+  border-bottom-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .slash-skill-menu__head-title,
+html[data-theme="dark"] .slash-skill-menu__refresh {
+  color: var(--dt-text-dim);
+  border-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .slash-skill-menu__refresh:hover:not(:disabled) {
+  background: var(--dt-muted);
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .slash-skill-menu__notice {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
 }
 
 /* 设置页通用卡片：var(--bg-elevated, #fff)（暗色无 --bg-elevated 定义）→ 白卡；
@@ -2215,6 +2264,78 @@ html[data-theme="dark"] .settings-scope-badge--desktop {
 
 html[data-theme="dark"] .settings-pref-row {
   border-top-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .macos-cu-perms-refresh-btn {
+  background: var(--dt-bg);
+  border-color: var(--dt-border);
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .macos-cu-perms-refresh-btn:hover:not(:disabled) {
+  background: var(--dt-muted);
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .macos-cu-perms-pill.is-granted {
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.34);
+}
+
+html[data-theme="dark"] .macos-cu-perms-pill.is-missing {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+html[data-theme="dark"] .macos-cu-perms-pill.is-restricted {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.34);
+}
+
+html[data-theme="dark"] .macos-cu-perms-pill.is-pending {
+  background: var(--dt-muted);
+  color: var(--dt-text-dim);
+  border-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .macos-cu-perms-btn--primary {
+  background: #f4f4f5;
+  color: #18181b;
+  border-color: #f4f4f5;
+}
+
+html[data-theme="dark"] .macos-cu-perms-btn--primary:hover:not(:disabled) {
+  background: #e4e4e7;
+  border-color: #e4e4e7;
+}
+
+html[data-theme="dark"] .macos-cu-perms-banner {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.32);
+  color: #fde68a;
+}
+
+html[data-theme="dark"] .macos-cu-perms-footnote,
+html[data-theme="dark"] .macos-cu-perms-embedded {
+  border-top-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .macos-cu-perms-bundle-line,
+html[data-theme="dark"] .macos-cu-perms-feedback,
+html[data-theme="dark"] .macos-cu-perms-subnote,
+html[data-theme="dark"] .macos-cu-perms-embedded-guide {
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .macos-cu-perms-link-btn {
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .macos-cu-perms-link-btn:hover {
+  background: var(--dt-muted);
 }
 
 html[data-theme="dark"] .settings-radio-pill {

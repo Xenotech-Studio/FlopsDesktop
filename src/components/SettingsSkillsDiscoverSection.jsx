@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import SettingsHelpHint from './SettingsHelpHint.jsx';
+import { matchInstalledSkillTarget } from '../flops-chat-ui/slashSkills.js';
 import { backdropDismiss } from '../utils/backdropDismiss.js';
 import { useEscClaim } from '../lib/escClaimRegistry.js';
 
@@ -113,7 +114,7 @@ function parseDetailPayload(data) {
 /**
  * 与 Web `SettingsSkillsSection` 一致：经 Core 代理调用远端技能目录 API（非浏览器直连）。
  */
-export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }) {
+export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId, focusTargetEntry = null }) {
   const [registry, setRegistry] = useState('clawhub');
   const [registryMenuOpen, setRegistryMenuOpen] = useState(false);
   const registryMenuRef = useRef(null);
@@ -156,6 +157,9 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
 
   const [installedActionMsg, setInstalledActionMsg] = useState(null);
   const [uninstallingKey, setUninstallingKey] = useState(null);
+  const [highlightedInstalledKey, setHighlightedInstalledKey] = useState('');
+  const installedCardRefs = useRef(new Map());
+  const handledFocusTokenRef = useRef(0);
   const [githubInstallLoading, setGithubInstallLoading] = useState(false);
   const [githubInstallMsg, setGithubInstallMsg] = useState(null);
   const [githubModalAdvancedOpen, setGithubModalAdvancedOpen] = useState(false);
@@ -319,7 +323,7 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
     setInstallLoading(true);
     try {
       const body = {
-        executor_id: ex,
+        device_id: ex,
         registry,
         skill_slug: slug,
       };
@@ -351,7 +355,7 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
     if (!coreApi?.skillRegistryInstall) return;
     setGithubInstallLoading(true);
     try {
-      const body = { executor_id: ex, github_url: gh };
+      const body = { device_id: ex, github_url: gh };
       if (githubRef.trim()) body.github_ref = githubRef.trim();
       if (githubSkillSlug.trim()) body.skill_slug = githubSkillSlug.trim();
       if (githubOverwrite) body.overwrite = true;
@@ -372,12 +376,16 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
     `${en._device_id || ''}::${en.skill_slug || ''}::${en.skill_md_relative || ''}`;
 
   const doUninstall = async (en) => {
-    if (!coreApi?.skillRegistryUninstall) return;
+    if (!coreApi?.skillRegistryUninstall || uninstallingKey) return;
     const slug = String(en.skill_slug || '').trim();
     const did = String(en._device_id || '').trim();
     const mdRel = String(en.skill_md_relative || '').trim();
     if (!did) {
       setInstalledActionMsg({ ok: false, text: '缺少设备信息' });
+      return;
+    }
+    if (en._shared || did.includes('@shared:')) {
+      setInstalledActionMsg({ ok: false, text: '共享执行端不允许卸载机主本地技能' });
       return;
     }
     if (!slug && !mdRel) {
@@ -400,7 +408,7 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
     setInstalledActionMsg(null);
     setUninstallingKey(k);
     try {
-      const body = { executor_id: did };
+      const body = { device_id: did };
       if (slug) body.skill_slug = slug;
       if (mdRel) body.skill_md_relative = mdRel;
       const data = await coreApi.skillRegistryUninstall(body);
@@ -445,12 +453,39 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
           _device_name: dname,
           _device_id: did,
           _online: Boolean(d.online),
+          _shared: Boolean(d.shared || did.includes('@shared:')),
         });
       }
     }
     out.sort((a, b) => a.skill_slug.localeCompare(b.skill_slug, 'en'));
     return out;
   }, [devices]);
+
+  useEffect(() => {
+    const token = Number(focusTargetEntry?.token || 0);
+    const target = focusTargetEntry?.target;
+    if (!token || !target) return;
+    setSearchActive(false);
+    setMainTab('installed');
+    if (token === handledFocusTokenRef.current) return;
+    if (installedEntries.length === 0) return;
+    const hit = installedEntries.find((en) => matchInstalledSkillTarget(en, target));
+    handledFocusTokenRef.current = token;
+    if (!hit) return;
+    const ukey = installedEntryKey(hit);
+    setHighlightedInstalledKey(ukey);
+    requestAnimationFrame(() => {
+      const node = installedCardRefs.current.get(ukey);
+      node?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    });
+    void openDetail(hit.skill_slug, {
+      skill_source: hit.skill_source,
+      skill_md_relative: hit.skill_md_relative,
+      _device_name: hit._device_name,
+      _device_id: hit._device_id,
+      _online: hit._online,
+    });
+  }, [focusTargetEntry, installedEntries]);
 
   const detailParsed = useMemo(() => parseDetailPayload(detailRaw), [detailRaw]);
 
@@ -704,7 +739,13 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
                     return (
                       <div
                         key={ukey}
-                        className="skills-hub-card skills-hub-card--installed skills-hub-installed-card"
+                        ref={(el) => {
+                          if (el) installedCardRefs.current.set(ukey, el);
+                          else installedCardRefs.current.delete(ukey);
+                        }}
+                        className={`skills-hub-card skills-hub-card--installed skills-hub-installed-card${
+                          highlightedInstalledKey === ukey ? ' is-highlighted' : ''
+                        }`}
                       >
                         <button
                           type="button"
@@ -741,8 +782,14 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
                           <button
                             type="button"
                             className="skills-hub-uninstall-btn"
-                            disabled={!en._online || busy}
-                            title={en._online ? '从该设备工作区删除此技能文件夹' : '执行端离线，无法卸载'}
+                            disabled={!en._online || en._shared || busy}
+                            title={
+                              en._shared
+                                ? '共享执行端不允许卸载机主本地技能'
+                                : en._online
+                                  ? '从该设备工作区删除此技能文件夹'
+                                  : '执行端离线，无法卸载'
+                            }
                             onClick={() => void doUninstall(en)}
                           >
                             {busy ? (

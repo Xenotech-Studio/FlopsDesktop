@@ -18,6 +18,7 @@ from typing import Any, Dict, Optional
 from .config import RuntimeErrorResponse
 from .device_attribution import origin_headers
 from .network_policy import open_business, require_ready, relay_enabled
+from .tls import create_ssl_context
 
 
 # 诊断开关触发文件：存在即让 request_json 走 http.client 拆 connect/send/ttfb/body 四段计时打 stderr。
@@ -63,7 +64,10 @@ def _request_json_timed(
     timed_headers.setdefault("Accept-Encoding", "identity")
     headers = timed_headers
     t0 = time.perf_counter()
-    conn = conn_cls(host, port, timeout=timeout)
+    if is_https:
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=create_ssl_context())
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         conn.connect()  # DNS + TCP(+TLS) 握手
         t_conn = time.perf_counter()

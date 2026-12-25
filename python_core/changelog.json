@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.2.69",
+    "date": "2026-12-22",
+    "changes": [
+      "内置锁定版 certifi 公共 CA 根证书束，修复 macOS 等打包环境下 HTTPS/WSS/中继证书校验失败，保留系统信任与显式 SSL_CERT_FILE/SSL_CERT_DIR 覆盖。",
+      "支持聊天发送、队列与重新生成链路透传合法模型速度偏好（fast / ultrafast）。"
+    ]
+  },
+  {
     "version": "0.2.68",
     "date": "2026-12-16",
     "changes": [

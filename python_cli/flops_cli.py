@@ -248,10 +248,12 @@ def _locate_runtime_binary() -> Optional[Path]:
     return None
 
 
+from python_core.shared.tls import DynamicHTTPSHandler, create_ssl_context
+
 #: 打本机 core 一律绕开 http_proxy/ALL_PROXY。urllib 默认连 127.0.0.1 也走代理，
 #: 于是设了代理的机器上 _runtime_healthy() 恒为 False：CLI 认定"本机没有 core"，
 #: 再拉起一个 —— 多实例打架的成因之一。只对本机连接生效，打远端服务器仍走代理。
-_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), DynamicHTTPSHandler())
 _NETWORK_POLICY = None
 
 
@@ -271,7 +273,7 @@ def _business_open(request, *, timeout=90):
     policy = _load_network_policy()
     if policy["core_effective"]:
         return _LOCAL_OPENER.open(request, timeout=timeout)
-    return urllib.request.urlopen(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout, context=create_ssl_context())
 
 
 def run_network(action: str) -> int:
@@ -831,7 +833,7 @@ def _download_upgrade_script(url: str) -> bytes:
     parsed = urlsplit(url)
     if parsed.scheme != "https" or parsed.username is not None:
         raise ValueError("Flops installer requires an HTTPS URL")
-    opener = urllib.request.build_opener(_InstallerRedirect())
+    opener = urllib.request.build_opener(DynamicHTTPSHandler(), _InstallerRedirect())
 
     def fetch(target: str) -> bytes:
         with opener.open(target, timeout=15) as response:

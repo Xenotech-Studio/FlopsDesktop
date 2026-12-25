@@ -362,7 +362,9 @@ def _download_installer(url, path, env, explicit_proxy, *, execution=None, direc
         with path.open("rb") as script:
             source = script.read(limit + 1)
     else:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler(), _HTTPSRedirect())
+        from ..shared.tls import build_https_handler
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(), build_https_handler(), _HTTPSRedirect())
         with opener.open(url, timeout=30) as response:
             if urlsplit(response.geturl()).scheme != "https":
                 raise ValueError("non-HTTPS installer response")

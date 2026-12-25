@@ -8,6 +8,8 @@ websockets>=13.1,<16
 srptools>=1.0.1,<2
 argon2-cffi>=23.1.0
 cryptography>=43.0.0
+# 锁定公共 CA 根证书束（shared/tls.py），避免打包版 Core/CLI 在 macOS 等环境依赖构建机 OPENSSLDIR。
+certifi==2026.11.20
 # 可选：local_read_file 命中图片扩展名时,用 Pillow 读尺寸 + 超阈值缩放后再上传 COS,
 # 让 agent 自己"看"本地图片。未装时退化为不缩放直接上传(过大可能被 COS/server 拒)。
 Pillow>=10.0.0
@@ -24,3 +26,5 @@ packaging>=24.0
 # Keep text extraction on the lightweight 1.26 series; newer releases add layout/ML paths.
 PyMuPDF>=1.24.0,<1.27.0
 python-docx>=1.1.0
+# Standard safe YAML parsing for SKILL.md frontmatter (workspace_skills_scan / skill_invoke_prepare).
+PyYAML>=6.0,<7

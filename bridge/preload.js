@@ -399,6 +399,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   /** 本地执行端后台任务列表（composer 执行端图标 hover 面板用） */
   getExecutorBgTasks: (opts) => ipcRenderer.invoke("core:executor:bgTasks", opts),
   getExecutorSkillsShow: () => ipcRenderer.invoke("core:executor:skillsShow"),
+  uninstallExecutorSkill: (payload) => ipcRenderer.invoke("core:executor:skillsUninstall", payload),
   skillRegistryHot: (query) => ipcRenderer.invoke("core:skillRegistry:hot", query),
   skillRegistrySearch: (query) => ipcRenderer.invoke("core:skillRegistry:search", query),
   skillRegistryDetail: (query) => ipcRenderer.invoke("core:skillRegistry:detail", query),
@@ -433,6 +434,40 @@ contextBridge.exposeInMainWorld("flopsCore", {
   warmMacosFilesystemPrivacyProbes: () => ipcRenderer.invoke("app:warmMacosFilesystemPrivacyProbes"),
   /** macOS：由 Core（Python）进程对相同思路的路径再试探一遍（与主进程分列 TCC） */
   warmMacosFilesystemPrivacyProbeViaCore: () => ipcRenderer.invoke("core:system:macosFilesystemPrivacyProbe"),
+  /** macOS Computer Use 系统权限（辅助功能 / 屏幕录制）：只读状态、用户触发系统设置引导与拖拽浮窗 */
+  computerUsePermissions: {
+    getStatus: () => ipcRenderer.invoke("computer-use-permissions:get-status"),
+    startWatch: () => ipcRenderer.invoke("computer-use-permissions:start-watch"),
+    stopWatch: () => ipcRenderer.invoke("computer-use-permissions:stop-watch"),
+    authorize: (permission) => ipcRenderer.invoke("computer-use-permissions:authorize", { permission }),
+    openHelper: (permission) => ipcRenderer.invoke("computer-use-permissions:open-helper", { permission }),
+    closeHelper: () => ipcRenderer.invoke("computer-use-permissions:close-helper"),
+    revealBundle: () => ipcRenderer.invoke("computer-use-permissions:reveal-bundle"),
+    onStatusChanged: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const handler = (_e, data) => cb(data);
+      ipcRenderer.on("computer-use-permissions:status-changed", handler);
+      return () => ipcRenderer.removeListener("computer-use-permissions:status-changed", handler);
+    },
+  },
+  /** 跨平台桌面控制（Computer Use：macOS / Windows）：用户显式总开关、只读状态与紧急停止 */
+  computerUse: {
+    getState: () => ipcRenderer.invoke("computer-use:get-state"),
+    setEnabled: (enabled) => ipcRenderer.invoke("computer-use:set-enabled", { enabled: Boolean(enabled) }),
+    emergencyStop: () => ipcRenderer.invoke("computer-use:emergency-stop"),
+    onStateChanged: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const handler = (_e, data) => cb(data);
+      ipcRenderer.on("computer-use:state-changed", handler);
+      return () => ipcRenderer.removeListener("computer-use:state-changed", handler);
+    },
+    onActivity: (cb) => {
+      if (typeof cb !== "function") return () => {};
+      const handler = (_e, data) => cb(data);
+      ipcRenderer.on("computer-use:activity", handler);
+      return () => ipcRenderer.removeListener("computer-use:activity", handler);
+    },
+  },
   checkForUpdates: () => ipcRenderer.invoke("app:checkForUpdates"),
   quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
   /** 关闭并重新打开应用（退出后自动起新实例）。启动参数类设置改完要靠它生效。 */

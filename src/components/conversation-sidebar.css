@@ -20,8 +20,8 @@
     --conv-sidebar-kb-ring: rgba(0, 0, 0, 0.10);
     /* 对话状态色（与顶部对话 tab 同源）：亮色主题 */
     --conv-sidebar-status-audio: var(--color-text-strong, #171717);
-    --conv-sidebar-status-awaiting-bg: #52525b;
-    --conv-sidebar-status-awaiting-fg: #ffffff;
+    --conv-sidebar-status-awaiting-bg: transparent;
+    --conv-sidebar-status-awaiting-fg: #b08500;
     --conv-sidebar-status-awaiting-count: var(--color-text-strong, #3f3f46);
     --conv-sidebar-status-streaming: rgba(82, 82, 82, 0.95);
     --conv-sidebar-status-streaming-track: rgba(82, 82, 82, 0.35);
@@ -42,7 +42,7 @@ html[data-theme="dark"] {
     /* 对话状态色（与顶部对话 tab 暗色覆盖同源） */
     --conv-sidebar-status-audio: var(--color-text, #dedede);
     --conv-sidebar-status-awaiting-bg: transparent;
-    --conv-sidebar-status-awaiting-fg: #ffffff;
+    --conv-sidebar-status-awaiting-fg: #fdc433;
     --conv-sidebar-status-awaiting-count: #ffffff;
     --conv-sidebar-status-streaming: rgba(204, 204, 204, 0.85);
     --conv-sidebar-status-streaming-track: rgba(184, 184, 184, 0.25);
@@ -863,6 +863,10 @@ html[data-theme="dark"] .conv-sidebar-project-main:focus-visible {
     width: 13px;
     height: 13px;
     flex-shrink: 0;
+}
+.conv-sidebar-project-status-icon .conv-sidebar-status-awaiting-user {
+    width: 13px;
+    height: 13px;
 }
 .conv-sidebar-project-status-count {
     font-size: 11px;

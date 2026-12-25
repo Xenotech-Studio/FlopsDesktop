@@ -1403,6 +1403,210 @@ html.electron-macos-inset-titlebar .app-content > .app-top-bar {
   gap: 8px;
 }
 
+.macos-cu-perms-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.macos-cu-perms-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.macos-cu-perms-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text-muted, #525252);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.macos-cu-perms-refresh-btn:hover:not(:disabled) {
+  background: var(--color-bg-muted, #f4f4f5);
+  color: var(--color-text, #171717);
+}
+
+.macos-cu-perms-refresh-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+@keyframes macos-cu-perms-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.macos-cu-perms-spin {
+  animation: macos-cu-perms-rotate 0.85s linear infinite;
+}
+
+.macos-cu-perms-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.macos-cu-perms-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  border: 1px solid transparent;
+  user-select: none;
+}
+
+.macos-cu-perms-pill.is-granted {
+  background: #ecfdf5;
+  color: #047857;
+  border-color: #a7f3d0;
+}
+
+.macos-cu-perms-pill.is-missing {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+
+.macos-cu-perms-pill.is-restricted {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+.macos-cu-perms-pill.is-pending {
+  background: #f4f4f5;
+  color: #52525b;
+  border-color: #e4e4e7;
+}
+
+.macos-cu-perms-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.macos-cu-perms-btn--primary {
+  background: #171717;
+  color: #ffffff;
+  border-color: #171717;
+}
+
+.macos-cu-perms-btn--primary:hover:not(:disabled) {
+  background: #262626;
+  border-color: #262626;
+}
+
+.macos-cu-perms-banner {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid #fde68a;
+  background: #fffbeb;
+  color: #92400e;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.macos-cu-perms-banner-text {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+
+.macos-cu-perms-banner-text svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.macos-cu-perms-feedback {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-muted, #525252);
+}
+
+.macos-cu-perms-footnote {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #f0f0f0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.macos-cu-perms-bundle-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.macos-cu-perms-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text, #262626);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.macos-cu-perms-link-btn:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+
+.macos-cu-perms-subnote {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-text-muted, #737373);
+}
+
+.macos-cu-perms-embedded {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #f0f0f0;
+}
+
+.macos-cu-perms-embedded-guide {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-muted, #6b7280);
+}
+
 .settings-speech-rate {
   container-type: inline-size;
   margin-bottom: 14px;
@@ -3913,11 +4117,11 @@ button.context-ring-extreme-btn--disabled {
   flex-shrink: 0;
 }
 .conversation-tab.is-collapsed.is-awaiting-user .conversation-tab-collapsed-dot {
-  background: #ffffff;
-  box-shadow: 0 0 0 1.5px #52525b;
+  background: #b08500;
+  box-shadow: none;
 }
 .conversation-tab.is-collapsed.is-active.is-awaiting-user .conversation-tab-collapsed-dot {
-  background: #ffffff;
+  background: #fdc433;
   box-shadow: none;
 }
 .conversation-tab.is-collapsed.is-tasks-running .conversation-tab-collapsed-dot {
@@ -4017,7 +4221,7 @@ button.context-ring-extreme-btn--disabled {
   border-color: rgba(232, 232, 232, 0.22);
   border-top-color: rgba(248, 248, 248, 0.85);
 }
-/* 等待用户回应：白色说话气泡内三个点（浅色非激活 tab 用深中性圆形衬底保证白色可见；深色激活 tab 透明衬底纯白图标） */
+/* 等待用户回应：明黄说话气泡内三个点（透明底，接近 macOS 最小化黄按钮：浅底 #b08500，浅色激活黑 tab #fdc433） */
 .conversation-tab-awaiting-user {
   display: inline-flex;
   align-items: center;
@@ -4025,15 +4229,15 @@ button.context-ring-extreme-btn--disabled {
   width: 14px;
   height: 14px;
   border-radius: 9999px;
-  background: #52525b;
-  color: #ffffff;
+  background: transparent;
+  color: #b08500;
 }
 .conversation-tab-awaiting-user svg {
   display: block;
 }
 .conversation-tab.is-active .conversation-tab-awaiting-user {
   background: transparent;
-  color: #ffffff;
+  color: #fdc433;
 }
 /* 未读：绿色对勾（原绿点改为 ✓，与 Web 侧栏 inbox-unread-check 同语义） */
 .conversation-tab-unread-check {
@@ -5352,6 +5556,10 @@ button.context-ring-extreme-btn--disabled {
   scroll-behavior: auto;
   contain: layout style paint;
   will-change: scroll-position;
+  /* 顶部留白与 .chat-body-main::before 顶部渐变遮罩等高：首个可见内容在 scrollTop=0 时完整落在遮罩下方，
+     上滚时留白随内容滚出、消息正常滑入渐变遮罩并保持渐隐效果；有状态胶囊时由 ConversationStatusCapsules.css 覆盖。 */
+  padding-top: var(--chat-top-fade-base-height, 50px);
+  scroll-padding-top: var(--chat-top-fade-base-height, 50px);
   /* 为回复末尾首颗操作钮左探（可见图标左缘对齐正文左缘）留出未裁切绘制区，正文列位置不变 */
   margin-left: -8px;
   padding-left: 8px;
@@ -5599,6 +5807,8 @@ html[data-theme="dark"] .chat-reload-pending-banner {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  padding-top: 0;
+  scroll-padding-top: 0;
 }
 
 .chat-area-scroll--conversation-deleted .chat-area-scroll-inner {
@@ -7232,6 +7442,102 @@ html[data-theme="dark"] .coding-agent-section {
   color: #525252;
 }
 
+.thinking-strength-menu {
+  padding: 4px 0;
+  max-height: min(360px, 60vh);
+  overflow-y: auto;
+}
+
+.thinking-strength-menu .model-option {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.thinking-strength-menu .model-option-sub {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #737373;
+  white-space: nowrap;
+}
+
+.thinking-strength-menu .model-option.is-selected .model-option-sub {
+  color: #525252;
+}
+
+.thinking-strength-menu__section-title {
+  padding: 5px 10px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #737373;
+  letter-spacing: 0.02em;
+  user-select: none;
+}
+
+.thinking-strength-menu__divider {
+  height: 1px;
+  background: #e5e5e5;
+  margin: 4px 0;
+}
+
+.thinking-strength-menu__fallback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 3px 8px 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+}
+
+.thinking-strength-menu__fallback-ack {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 2px;
+  flex-shrink: 0;
+  text-decoration: underline;
+}
+
+.speed-fallback-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.4;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+  white-space: nowrap;
+}
+
+.speed-fallback-hint__dismiss {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 1px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.speed-fallback-hint__dismiss:hover {
+  opacity: 1;
+}
+
 /* 单行：[+][输入][麦克风][发送]；多行：输入占满首行，次行 [+] 与 [麦克风][发送] 分居两侧（视觉与 FlopsWeb 一致） */
 .composer-pill {
   flex: 1;
@@ -7763,15 +8069,77 @@ html[data-theme="dark"] .composer-mic-menu__unlock {
   bottom: calc(100% + 8px);
   left: 0;
   right: 0;
-  max-height: 280px;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  max-height: 292px;
+  overflow: hidden;
   background: var(--color-bg-card, #fff);
   border: 1px solid var(--color-border, #e2e4e9);
   border-radius: 14px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
   z-index: 200;
-  padding: 6px;
+  padding: 6px 0 6px 6px;
   backdrop-filter: blur(8px);
+}
+
+/* 对齐聊天区 .chat-area-scroll 无轨道滚动条：轨道常透明、悬停/聚焦显示内缩圆角滑块，且菜单无 padding-right */
+.slash-skill-menu__list {
+  overflow-y: auto;
+  overflow-x: hidden;
+  max-height: 244px;
+  min-height: 0;
+  padding-right: 0;
+  --slash-menu-scrollbar-thumb: transparent;
+  --slash-menu-scrollbar-thumb-hover: rgba(0, 0, 0, 0.32);
+  scrollbar-width: thin;
+  scrollbar-color: var(--slash-menu-scrollbar-thumb) transparent;
+}
+
+.slash-skill-menu:hover .slash-skill-menu__list,
+.slash-skill-menu__list:hover,
+.slash-skill-menu__list:focus-within {
+  --slash-menu-scrollbar-thumb: rgba(0, 0, 0, 0.22);
+}
+
+.slash-skill-menu__list::-webkit-scrollbar {
+  width: var(--chat-area-scrollbar-gutter, 9px);
+}
+
+.slash-skill-menu__list::-webkit-scrollbar-track,
+.slash-skill-menu__list::-webkit-scrollbar-track-piece {
+  background: transparent;
+  border: none;
+}
+
+.slash-skill-menu__list::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.slash-skill-menu__list::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.slash-skill-menu__list::-webkit-scrollbar-thumb {
+  background-color: var(--slash-menu-scrollbar-thumb, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+
+.slash-skill-menu:hover .slash-skill-menu__list::-webkit-scrollbar-thumb:hover,
+.slash-skill-menu__list:hover::-webkit-scrollbar-thumb:hover,
+.slash-skill-menu__list:focus-within::-webkit-scrollbar-thumb:hover {
+  background-color: var(--slash-menu-scrollbar-thumb-hover, rgba(0, 0, 0, 0.32));
+}
+
+.slash-skill-menu__more {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  color: var(--color-text-muted, #71717a);
+  text-align: center;
+  user-select: none;
 }
 
 .slash-skill-menu__loading,
@@ -7837,6 +8205,93 @@ html[data-theme="dark"] .composer-mic-menu__unlock {
   border-color: rgba(37, 99, 235, 0.25);
 }
 
+.slash-skill-menu__badge--local {
+  gap: 4px;
+  max-width: 150px;
+  min-width: 0;
+  overflow: hidden;
+  letter-spacing: 0.01em;
+}
+
+.slash-skill-menu__badge-icon {
+  flex-shrink: 0;
+  opacity: 0.82;
+}
+
+.slash-skill-menu__badge-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slash-skill-menu__badge--cloud {
+  background: rgba(100, 116, 139, 0.1);
+  color: var(--color-text-muted, #64748b);
+  border-color: var(--color-border, #e2e4e9);
+}
+
+.slash-skill-menu__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px 6px;
+  margin-right: 6px;
+  border-bottom: 1px solid var(--color-border, #e2e4e9);
+  margin-bottom: 4px;
+}
+
+.slash-skill-menu__head-title {
+  font-size: 11.5px;
+  color: var(--color-text-muted, #71717a);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.slash-skill-menu__refresh {
+  background: none;
+  border: 1px solid var(--color-border, #e2e4e9);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--color-text-muted, #52525b);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.slash-skill-menu__refresh:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-text, #18181b) 6%, transparent);
+  color: var(--color-text, #18181b);
+}
+
+.slash-skill-menu__refresh:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.slash-skill-menu__notice {
+  padding: 5px 10px;
+  margin-right: 6px;
+  margin-bottom: 4px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+}
+
+.composer-skill-token__device {
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.78;
+  margin-left: 3px;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .slash-skill-menu__desc {
   font-size: 12.5px;
   color: var(--color-text-muted, #71717a);
@@ -7844,6 +8299,7 @@ html[data-theme="dark"] .composer-mic-menu__unlock {
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
+  min-width: 0;
 }
 
 /* 欢迎页专用：输入「药丸」层次；聚焦输入框时与 hover 同款阴影（无额外描边环） */

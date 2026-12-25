@@ -1,4 +1,5 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Monitor, Settings } from "lucide-react";
 import { hasVisibleAriaModal, isEscClaimActive, useEscClaim } from "../lib/escClaimRegistry.js";
 import {
   resolveComposerEditableToBlurOnEscape,
@@ -22,9 +23,24 @@ import {
 import "./composer-focus-cue.css";
 import "./unified-nav-focus.css";
 import "./realtime-desktop-mic.css";
+import "./slash-skill-menu-actions.css";
+import { openDesktopSkillManage } from "../lib/skillManageTarget.js";
 import {
   buildUnifiedSlashOptions,
 } from "../flops-chat-ui/directSubagent.js";
+import {
+  buildSlashSkillCatalog,
+  buildSlashSkillManageTarget,
+  createSlashCatalogLoader,
+  formatSlashSkillManageLabel,
+  SLASH_MENU_INITIAL_LIMIT,
+  SLASH_MENU_PAGE_SIZE,
+  computeSlashMenuVisibleSlice,
+  getCachedSlashRecentUsage,
+  nextSlashMenuActiveState,
+  readSlashRecentUsage,
+  subscribeSlashRecentUsage,
+} from "../flops-chat-ui/slashSkills.js";
 import {
   enumerateMicDevices,
   getPreferredMicDeviceId,
@@ -78,7 +94,11 @@ function DesktopChatComposerPill({
   className,
   pendingAttachments = [],
   conversationId,
+  coreApi = null,
   directSubagent = null,
+  fetchDevices = null,
+  localDeviceId = "",
+  defaultExecutorId = "",
   onSlashSkillMatchChange = null,
   onSlideLockRealtimeCall = null,
   realtimeCallLiveHere = false,
@@ -137,45 +157,125 @@ function DesktopChatComposerPill({
   }, [onComposerChange]);
 
   // -------------------- skill 斜杠菜单（与 FlopsWeb Chat.jsx 同源） --------------------
-  // 输入首行 `/xxx` 触发下拉，懒加载 /api/global-skills（native + 用户全局），键盘/鼠标选中后
-  // 经 composer.insertSkillPillFromSlash 插入 skill-pill（发送时序列化为 `/slug\n`）。
+  // 输入首行 `/xxx` 触发下拉：并行拉取 /api/global-skills（native + 用户全局）与在线设备
+  // workspace_skills（/api/local_executor/devices），支持刷新、标明设备与同名区分；
+  // 选中后经 composer.insertSkillPillFromSlash 插入带 device_id 的 skill-pill。
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   useEscClaim(slashMenuOpen || Boolean(directSubagent?.menuOpen));
   const slashDismissedQueryRef = useRef(null);
   const slashQueryRef = useRef(slashQuery);
   slashQueryRef.current = slashQuery;
   const [slashMenuActiveIdx, setSlashMenuActiveIdx] = useState(0);
-  const [slashMenuSkills, setSlashMenuSkills] = useState([]);
-  const [slashMenuLoading, setSlashMenuLoading] = useState(false);
+  const [slashMenuVisibleLimit, setSlashMenuVisibleLimit] = useState(SLASH_MENU_INITIAL_LIMIT);
+  const slashMenuVisibleLimitRef = useRef(slashMenuVisibleLimit);
+  slashMenuVisibleLimitRef.current = slashMenuVisibleLimit;
+  const [slashGlobalData, setSlashGlobalData] = useState(null);
+  const [slashDevices, setSlashDevices] = useState([]);
+  const [slashRecentUsage, setSlashRecentUsage] = useState(() =>
+    getCachedSlashRecentUsage(serverBaseUrl),
+  );
+  const [slashCloudLoading, setSlashCloudLoading] = useState(false);
+  const [slashDevicesLoading, setSlashDevicesLoading] = useState(false);
+  const [slashCloudError, setSlashCloudError] = useState("");
+  const [slashDevicesError, setSlashDevicesError] = useState("");
+  const slashMenuLoading = slashCloudLoading || slashDevicesLoading;
   const slashMenuRef = useRef(null);
+  const slashMenuListRef = useRef(null);
 
-  const loadSlashSkills = useCallback(async () => {
-    if (slashMenuLoading || slashMenuSkills.length > 0) return;
-    setSlashMenuLoading(true);
-    try {
-      const base = String(serverBaseUrl || "").trim().replace(/\/$/, "");
-      const r = await fetch(`${base}/api/global-skills`, {
-        headers: typeof getAuthHeaders === "function" ? getAuthHeaders() : {},
-      });
-      if (!r.ok) return;
-      const d = await r.json();
-      const native = (Array.isArray(d.native_skills) ? d.native_skills : []).map((s) => ({
-        ...s,
-        _isNative: true,
-        _label: s.description || s.slug,
-      }));
-      const user = (Array.isArray(d.global_skills) ? d.global_skills : []).map((s) => ({
-        ...s,
-        _isNative: false,
-        _label: s.description || s.slug,
-      }));
-      setSlashMenuSkills([...native, ...user]);
-    } catch {
-      /* ignore */
-    } finally {
-      setSlashMenuLoading(false);
-    }
-  }, [slashMenuLoading, slashMenuSkills.length, serverBaseUrl, getAuthHeaders]);
+  const slashLoaderDepsRef = useRef({ coreApi, serverBaseUrl, getAuthHeaders, fetchDevices });
+  slashLoaderDepsRef.current = { coreApi, serverBaseUrl, getAuthHeaders, fetchDevices };
+  const slashLoaderRef = useRef(null);
+
+  if (!slashLoaderRef.current) {
+    slashLoaderRef.current = createSlashCatalogLoader({
+      fetchCloud: async ({ signal }) => {
+        const { serverBaseUrl: srv, getAuthHeaders: authFn } = slashLoaderDepsRef.current;
+        const base = String(srv || "").trim().replace(/\/$/, "");
+        const headers = typeof authFn === "function" ? authFn() : {};
+        const r = await fetch(`${base}/api/global-skills`, { headers, signal });
+        if (!r.ok) {
+          const err = new Error(`HTTP ${r.status}`);
+          err.status = r.status;
+          throw err;
+        }
+        return r.json();
+      },
+      fetchDevices: async ({ signal }) => {
+        const { serverBaseUrl: srv, getAuthHeaders: authFn, fetchDevices: fetchFn } = slashLoaderDepsRef.current;
+        if (typeof fetchFn === "function") {
+          const list = await fetchFn();
+          return Array.isArray(list) ? list : [];
+        }
+        const base = String(srv || "").trim().replace(/\/$/, "");
+        const headers = typeof authFn === "function" ? authFn() : {};
+        const r = await fetch(`${base}/api/local_executor/devices`, { headers, signal });
+        if (!r.ok) {
+          const err = new Error(`HTTP ${r.status}`);
+          err.status = r.status;
+          throw err;
+        }
+        const d = await r.json();
+        return Array.isArray(d?.devices) ? d.devices : [];
+      },
+      fetchRecentUsage: async () => {
+        const { coreApi: api, serverBaseUrl: srv, getAuthHeaders: authFn } = slashLoaderDepsRef.current;
+        const base = String(srv || "").trim().replace(/\/$/, "");
+        return readSlashRecentUsage({
+          coreApi: api,
+          apiBase: base,
+          getAuthHeaders: authFn,
+          scope: srv,
+        });
+      },
+      onStateChange: (next) => {
+        setSlashGlobalData(next.cloudData);
+        setSlashDevices(next.devices);
+        if (next.recentUsage) setSlashRecentUsage(next.recentUsage);
+        setSlashCloudLoading(next.cloudLoading);
+        setSlashDevicesLoading(next.devicesLoading);
+        setSlashCloudError(next.cloudError);
+        setSlashDevicesError(next.devicesError);
+      },
+    });
+  }
+
+  useEffect(() => () => {
+    slashLoaderRef.current?.dispose?.();
+  }, []);
+
+  useEffect(() => {
+    setSlashRecentUsage(getCachedSlashRecentUsage(serverBaseUrl));
+    return subscribeSlashRecentUsage(setSlashRecentUsage, serverBaseUrl);
+  }, [serverBaseUrl]);
+
+  const loadSlashSkills = useCallback(({ force = false } = {}) => {
+    return slashLoaderRef.current?.load({ force });
+  }, []);
+
+  const retrySlashSource = useCallback((source) => {
+    return slashLoaderRef.current?.retrySource(source);
+  }, []);
+
+  const handleManageSlashSkill = useCallback((skill) => {
+    const target = buildSlashSkillManageTarget(skill);
+    if (!target) return;
+    slashDismissedQueryRef.current = slashQueryRef.current;
+    setSlashMenuOpen(false);
+    slashLoaderRef.current?.cancel?.();
+    openDesktopSkillManage(target);
+  }, []);
+
+  const slashCatalog = useMemo(
+    () =>
+      buildSlashSkillCatalog({
+        globalData: slashGlobalData,
+        devices: slashDevices,
+        localDeviceId,
+        defaultExecutorId,
+      }),
+    [slashGlobalData, slashDevices, localDeviceId, defaultExecutorId],
+  );
+  const slashMenuSkills = slashCatalog.skills;
 
   // 检测首行 `/xxx`：已有 skill-pill（skillSlug）时收起；否则据当前查询开合并更新过滤。
   useEffect(() => {
@@ -183,23 +283,53 @@ function DesktopChatComposerPill({
       if (slashDismissedQueryRef.current === slashQuery) return;
       slashDismissedQueryRef.current = null;
       setSlashMenuActiveIdx(0);
+      setSlashMenuVisibleLimit(SLASH_MENU_INITIAL_LIMIT);
+      if (slashMenuListRef.current) slashMenuListRef.current.scrollTop = 0;
       if (!slashMenuOpen) {
         setSlashMenuOpen(true);
         void loadSlashSkills();
       }
     } else {
       slashDismissedQueryRef.current = null;
-      if (slashMenuOpen) setSlashMenuOpen(false);
+      if (slashMenuOpen) {
+        setSlashMenuOpen(false);
+        slashLoaderRef.current?.cancel?.();
+      }
     }
   }, [slashQuery, slashMenuOpen, loadSlashSkills, plainTextOnly]);
 
   const slashMenuFiltered = useMemo(
-    () => buildUnifiedSlashOptions(slashMenuSkills, slashQuery),
-    [slashMenuSkills, slashQuery],
+    () => buildUnifiedSlashOptions(slashMenuSkills, slashQuery, { recentUsage: slashRecentUsage }),
+    [slashMenuSkills, slashQuery, slashRecentUsage],
   );
   // ref 供 keydown 同步读取（闭包问题）
   const slashMenuFilteredRef = useRef(slashMenuFiltered);
   slashMenuFilteredRef.current = slashMenuFiltered;
+  const slashMenuActiveIdxRef = useRef(slashMenuActiveIdx);
+  slashMenuActiveIdxRef.current = slashMenuActiveIdx;
+
+  const slashMenuSlice = useMemo(
+    () => computeSlashMenuVisibleSlice(slashMenuFiltered, slashMenuVisibleLimit),
+    [slashMenuFiltered, slashMenuVisibleLimit],
+  );
+
+  useEffect(() => {
+    if (slashMenuFiltered.length === 0) {
+      if (slashMenuActiveIdx !== 0) setSlashMenuActiveIdx(0);
+    } else if (slashMenuActiveIdx >= slashMenuFiltered.length) {
+      setSlashMenuActiveIdx(slashMenuFiltered.length - 1);
+    }
+  }, [slashMenuFiltered.length, slashMenuActiveIdx]);
+
+  const handleSlashMenuListScroll = useCallback((e) => {
+    const el = e.currentTarget;
+    if (!el) return;
+    const total = slashMenuFilteredRef.current.length;
+    if (slashMenuVisibleLimitRef.current >= total) return;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 28) {
+      setSlashMenuVisibleLimit((prev) => Math.min(total, prev + SLASH_MENU_PAGE_SIZE));
+    }
+  }, []);
 
   const hasMatchingSlashSkills = Boolean(
     slashMenuOpen && slashMenuFiltered.some((item) => item.kind === "skill"),
@@ -219,19 +349,23 @@ function DesktopChatComposerPill({
       const skill = item.skill || item;
       const slug = String(skill?.slug || "").trim();
       if (!slug) return;
-      composerRef.current?.insertSkillPillFromSlash(slug);
+      composerRef.current?.insertSkillPillFromSlash(skill);
       setSlashMenuOpen(false);
       requestAnimationFrame(() => composerRef.current?.focus());
     },
     [composerRef, directSubagent],
   );
 
-  const scrollSlashMenuItemIntoView = useCallback((idx) => {
-    requestAnimationFrame(() => {
-      const menu = slashMenuRef.current;
-      if (!menu) return;
-      const item = menu.querySelectorAll(".slash-skill-menu__item")[idx];
+  const scrollSlashMenuItemIntoView = useCallback((idx, waitExtraFrame = false) => {
+    const run = () => {
+      const container = slashMenuListRef.current || slashMenuRef.current;
+      if (!container) return;
+      const item = container.querySelectorAll(".slash-skill-menu__item")[idx];
       if (item) item.scrollIntoView({ block: "nearest" });
+    };
+    requestAnimationFrame(() => {
+      if (waitExtraFrame) requestAnimationFrame(run);
+      else run();
     });
   }, []);
 
@@ -239,6 +373,15 @@ function DesktopChatComposerPill({
   // 平台穿插键不在选中分支内 → 让 send_queue 穿插路径继续走宿主 handler，两者不冲突。
   const handleComposerKeyDownWithSlash = useCallback(
     (e) => {
+      if (
+        e.nativeEvent?.isComposing ||
+        e.isComposing ||
+        e.keyCode === 229 ||
+        e.key === "Process" ||
+        composerRef.current?.isComposing?.()
+      ) {
+        return;
+      }
       if (directSubagent?.handleKeyDown?.(e)) {
         if (e.key === "Escape") e.nativeEvent?.stopPropagation?.();
         return;
@@ -246,20 +389,34 @@ function DesktopChatComposerPill({
       if (slashMenuOpen && !directSubagent?.menuOpen && !directSubagent?.hasSelection) {
         if (e.key === "ArrowDown") {
           e.preventDefault();
-          setSlashMenuActiveIdx((i) => {
-            const next = Math.min(i + 1, slashMenuFilteredRef.current.length - 1);
-            scrollSlashMenuItemIntoView(next);
-            return next < 0 ? 0 : next;
+          const next = nextSlashMenuActiveState({
+            currentIdx: slashMenuActiveIdxRef.current,
+            direction: "down",
+            totalCount: slashMenuFilteredRef.current.length,
+            visibleLimit: slashMenuVisibleLimitRef.current,
+            pageSize: SLASH_MENU_PAGE_SIZE,
           });
+          if (next.expanded) {
+            slashMenuVisibleLimitRef.current = next.visibleLimit;
+            setSlashMenuVisibleLimit(next.visibleLimit);
+          }
+          slashMenuActiveIdxRef.current = next.activeIdx;
+          setSlashMenuActiveIdx(next.activeIdx);
+          scrollSlashMenuItemIntoView(next.activeIdx, next.expanded);
           return;
         }
         if (e.key === "ArrowUp") {
           e.preventDefault();
-          setSlashMenuActiveIdx((i) => {
-            const next = Math.max(i - 1, 0);
-            scrollSlashMenuItemIntoView(next);
-            return next;
+          const next = nextSlashMenuActiveState({
+            currentIdx: slashMenuActiveIdxRef.current,
+            direction: "up",
+            totalCount: slashMenuFilteredRef.current.length,
+            visibleLimit: slashMenuVisibleLimitRef.current,
+            pageSize: SLASH_MENU_PAGE_SIZE,
           });
+          slashMenuActiveIdxRef.current = next.activeIdx;
+          setSlashMenuActiveIdx(next.activeIdx);
+          scrollSlashMenuItemIntoView(next.activeIdx, false);
           return;
         }
         if (e.key === "Escape") {
@@ -268,6 +425,7 @@ function DesktopChatComposerPill({
           e.nativeEvent?.stopPropagation?.();
           slashDismissedQueryRef.current = slashQueryRef.current;
           setSlashMenuOpen(false);
+          slashLoaderRef.current?.cancel?.();
           return;
         }
         if (
@@ -276,7 +434,7 @@ function DesktopChatComposerPill({
         ) {
           // Tab / Enter（无修饰键）= 选中当前高亮项；preventDefault 同时阻止 composer 默认的 Enter→send
           e.preventDefault();
-          const skill = slashMenuFilteredRef.current[slashMenuActiveIdx];
+          const skill = slashMenuFilteredRef.current[slashMenuActiveIdxRef.current];
           if (skill) handleSlashSelect(skill);
           return;
         }
@@ -674,61 +832,183 @@ function DesktopChatComposerPill({
           />
         </div>
         {slashMenuOpen && !directSubagent?.menuOpen && !directSubagent?.hasSelection ? (
-          <div className="slash-skill-menu" role="listbox" aria-label="选择技能或直调命令" ref={slashMenuRef}>
-            {slashMenuLoading && slashMenuFiltered.length === 0 ? (
-              <div className="slash-skill-menu__loading">加载中…</div>
-            ) : slashMenuFiltered.length === 0 ? (
-              <div className="slash-skill-menu__empty">无匹配项</div>
-            ) : (
-              slashMenuFiltered.map((item, idx) => {
-                if (item.kind === "direct_command") {
-                  const cmd = item.commandSpec;
-                  return (
+          <div className="slash-skill-menu" ref={slashMenuRef}>
+            <div className="slash-skill-menu__head" role="note">
+              <span className="slash-skill-menu__head-title">
+                {slashQuery && slashQuery.trim()
+                  ? `继续打字筛选 · 共 ${slashMenuFiltered.length} 项匹配`
+                  : "继续打字筛选技能或命令（名称 / 设备 / 描述）"}
+              </span>
+              <button
+                type="button"
+                className="slash-skill-menu__refresh"
+                disabled={slashMenuLoading}
+                tabIndex={-1}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  void loadSlashSkills({ force: true });
+                }}
+                title="刷新云端与在线设备技能列表"
+              >
+                {slashMenuLoading ? "刷新中…" : "刷新"}
+              </button>
+            </div>
+            {slashCloudError || slashDevicesError ? (
+              <div className="slash-skill-menu__notices">
+                {slashCloudError ? (
+                  <div className="slash-skill-menu__notice" role="status" aria-live="polite">
+                    <span className="slash-skill-menu__notice-text">{slashCloudError}</span>
                     <button
-                      key={item.key}
                       type="button"
-                      role="option"
-                      aria-selected={idx === slashMenuActiveIdx}
-                      data-slash-kind="direct_command"
-                      data-slash-command={cmd.command}
-                      className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? " is-active" : ""}`}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        handleSlashSelect(item);
+                      className="slash-skill-menu__notice-retry"
+                      disabled={slashCloudLoading}
+                      aria-label="重试加载云端技能"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void retrySlashSource("cloud");
                       }}
-                      onMouseEnter={() => setSlashMenuActiveIdx(idx)}
                     >
-                      <span className="slash-skill-menu__slug">{cmd.command}</span>
-                      <span className="slash-skill-menu__badge slash-skill-menu__badge--direct">{cmd.label}</span>
-                      <span className="slash-skill-menu__desc">{cmd.description}</span>
+                      {slashCloudLoading ? "重试中…" : "重试"}
                     </button>
-                  );
-                }
-                const skill = item.skill;
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === slashMenuActiveIdx}
-                    data-slash-kind="skill"
-                    className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? " is-active" : ""}`}
-                    onMouseDown={(e) => {
-                      /* 用 mousedown 而非 click，防止 editor blur 先触发 */
-                      e.preventDefault();
-                      handleSlashSelect(item);
-                    }}
-                    onMouseEnter={() => setSlashMenuActiveIdx(idx)}
-                  >
-                    <span className="slash-skill-menu__slug">/{skill.slug}</span>
-                    {skill._isNative ? <span className="slash-skill-menu__badge">内置</span> : null}
-                    {skill._label && skill._label !== skill.slug ? (
-                      <span className="slash-skill-menu__desc">{skill._label.slice(0, 60)}</span>
-                    ) : null}
-                  </button>
-                );
-              })
-            )}
+                  </div>
+                ) : null}
+                {slashDevicesError ? (
+                  <div className="slash-skill-menu__notice" role="status" aria-live="polite">
+                    <span className="slash-skill-menu__notice-text">{slashDevicesError}</span>
+                    <button
+                      type="button"
+                      className="slash-skill-menu__notice-retry"
+                      disabled={slashDevicesLoading}
+                      aria-label="重试加载在线设备技能"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void retrySlashSource("devices");
+                      }}
+                    >
+                      {slashDevicesLoading ? "重试中…" : "重试"}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+            <div
+              className="slash-skill-menu__list"
+              role="listbox"
+              aria-label="选择技能或直调命令"
+              ref={slashMenuListRef}
+              onScroll={handleSlashMenuListScroll}
+            >
+              {slashMenuLoading && slashMenuFiltered.length === 0 ? (
+                <div className="slash-skill-menu__loading" role="status">加载中…</div>
+              ) : slashMenuFiltered.length === 0 ? (
+                <div className="slash-skill-menu__empty" role="status">
+                  {slashQuery && slashQuery.trim()
+                    ? `未找到与 “/${slashQuery.trim()}” 匹配的技能或命令`
+                    : "暂无可用技能或命令"}
+                </div>
+              ) : (
+                <>
+                  {slashMenuSlice.visibleItems.map((item, idx) => {
+                    if (item.kind === "direct_command") {
+                      const cmd = item.commandSpec;
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          role="option"
+                          aria-selected={idx === slashMenuActiveIdx}
+                          data-slash-kind="direct_command"
+                          data-slash-command={cmd.command}
+                          className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? " is-active" : ""}`}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            handleSlashSelect(item);
+                          }}
+                          onMouseEnter={() => setSlashMenuActiveIdx(idx)}
+                        >
+                          <span className="slash-skill-menu__slug">{cmd.command}</span>
+                          <span className="slash-skill-menu__badge slash-skill-menu__badge--direct">command</span>
+                          <span className="slash-skill-menu__desc">{cmd.description}</span>
+                        </button>
+                      );
+                    }
+                    const skill = item.skill;
+                    const isLocal = skill._source === "local";
+                    const isGlobal = skill._source === "global";
+                    const manageLabel = formatSlashSkillManageLabel(skill);
+                    return (
+                      <div
+                        key={item.key}
+                        role="option"
+                        aria-selected={idx === slashMenuActiveIdx}
+                        data-slash-kind="skill"
+                        data-slash-source={skill._source || "cloud"}
+                        data-slash-device-id={isLocal ? skill._deviceId : undefined}
+                        className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? " is-active" : ""}`}
+                        onMouseDown={(e) => {
+                          if (e.target instanceof Element && e.target.closest(".slash-skill-menu__manage-btn")) {
+                            return;
+                          }
+                          /* 用 mousedown 而非 click，防止 editor blur 先触发 */
+                          e.preventDefault();
+                          handleSlashSelect(item);
+                        }}
+                        onMouseEnter={() => setSlashMenuActiveIdx(idx)}
+                      >
+                        <span className="slash-skill-menu__slug">/{skill.slug}</span>
+                        {skill._isNative ? <span className="slash-skill-menu__badge">内置</span> : null}
+                        {isGlobal ? (
+                          <span className="slash-skill-menu__badge slash-skill-menu__badge--cloud">云端</span>
+                        ) : null}
+                        {isLocal ? (
+                          <span
+                            className="slash-skill-menu__badge slash-skill-menu__badge--local"
+                            title={`${skill._deviceDisplayLabel || skill._badge}${skill._isCurrentDevice ? "（本机）" : ""} · 设备 ID: ${skill._deviceId}${skill.skill_md_relative ? ` · ${skill.skill_md_relative}` : ""}`}
+                          >
+                            <Monitor
+                              size={11}
+                              strokeWidth={2}
+                              className="slash-skill-menu__badge-icon"
+                              aria-hidden="true"
+                            />
+                            <span className="slash-skill-menu__badge-text">
+                              {skill._deviceDisplayLabel || skill._badge}
+                            </span>
+                          </span>
+                        ) : null}
+                        {skill._label && skill._label !== skill.slug ? (
+                          <span className="slash-skill-menu__desc">{skill._label.slice(0, 60)}</span>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="slash-skill-menu__manage-btn"
+                          aria-label={manageLabel}
+                          title={manageLabel}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                          }}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            handleManageSlashSkill(skill);
+                          }}
+                          onFocus={() => setSlashMenuActiveIdx(idx)}
+                        >
+                          <Settings size={13} strokeWidth={1.9} aria-hidden="true" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {slashMenuSlice.hasMore ? (
+                    <div className="slash-skill-menu__more" aria-hidden="true">
+                      已显示 {slashMenuSlice.visibleCount} / {slashMenuSlice.totalCount} 项 · 向下滚动或按 ↓ 加载更多
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </div>
           </div>
         ) : null}
         {/* 本地听写错误（本 pill）或全局手机语音错误（store，仅活跃窗可见）合并展示 */}

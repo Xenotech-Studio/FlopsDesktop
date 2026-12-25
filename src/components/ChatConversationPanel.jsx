@@ -63,6 +63,8 @@ import {
   resolvePendingAutoOpenPackages,
   applyToolPackageNavResultToOpened,
   DEFAULT_DIRECT_SUBAGENT_COMPOSER_MODE,
+  buildSlashSkillPayload,
+  recordSlashRecentUsage,
   DIRECT_SUBAGENT_SOURCE,
   DirectSubagentComposerBar,
   useDirectSubagentComposer,
@@ -119,6 +121,7 @@ import { chatStreamRunId, classifyActiveRun, isRunAlreadyActiveError } from "../
 import ModelPicker from "./ModelPicker.jsx";
 import ThinkingStrengthPicker from "./ThinkingStrengthPicker.jsx";
 import { useThinkingStrength } from "../hooks/useThinkingStrength.js";
+import { speedModesForModel, useSpeedPreference } from "../hooks/useSpeedPreference.js";
 import {
   rawMessagesToLocal,
   truncateMessagesAfterLastUser,
@@ -771,6 +774,8 @@ function ChatConversationPanel({
   modelContextConfig,
   /** 每个 model_id 对应的可下发思考强度档（来自 /api/models/config 的 model_thinking_strengths） */
   modelThinkingStrengths = {},
+  /** 当前账号下每个完整模型 ID 对应的可用速度档（来自 /api/models/config 的 model_speed_modes；未读完/缺失时为 null） */
+  modelSpeedModes = null,
   /** 每个 market_id 对应的实测能力画像（来自 /api/models/config 的 model_capabilities）；
    *  用于判定当前模型是否能看图，决定图片附件渲染缩略图还是「图片已隐藏」占位卡片 */
   modelCapabilities = {},
@@ -1354,6 +1359,28 @@ function ChatConversationPanel({
     // Keep missing entries distinct from a known empty list (no supported strengths).
     options: modelThinkingStrengths?.[marketIdOf(selectedModel)],
   });
+
+  /** 当前账号+完整模型支持的速度偏好档（undefined = 目录未读完或字段缺失，[] = 不支持，['fast'|'ultrafast'] = 可用档） */
+  const currentModelSpeedOptions = useMemo(
+    () => speedModesForModel(modelSpeedModes, selectedModel),
+    [modelSpeedModes, selectedModel],
+  );
+  const [speedPreference, setSpeedPreference, adoptSpeedPreference, speedFallbackFrom] = useSpeedPreference({
+    session,
+    conversationId: panelId,
+    model: selectedModel,
+    options: currentModelSpeedOptions,
+  });
+  const resolveOutboundSpeedPreference = useCallback(
+    (candidate) => (
+      Array.isArray(currentModelSpeedOptions) &&
+      (candidate === "fast" || candidate === "ultrafast") &&
+      currentModelSpeedOptions.includes(candidate)
+        ? candidate
+        : null
+    ),
+    [currentModelSpeedOptions],
+  );
 
   const currentStreamAbortRef = useRef(null);
   /** 当前在跑的流式 session（createAssistantChatStreamSession 的返回值）：与 currentStreamAbortRef 同生命周期。
@@ -7475,6 +7502,13 @@ function ChatConversationPanel({
   const fetchDirectDevicesDesktop = useCallback(async () => {
     if (!coreApi?.localExecutorDevices) return [];
     const res = await coreApi.localExecutorDevices();
+    if (res && res.ok === false) {
+      const err = new Error(String(res.error || res.detail || "在线设备技能加载失败"));
+      if (Number(res.status || res.httpStatus || 0) > 0) {
+        err.status = Number(res.status || res.httpStatus);
+      }
+      throw err;
+    }
     return Array.isArray(res?.devices) ? res.devices : [];
   }, [coreApi]);
 
@@ -8735,8 +8769,11 @@ function ChatConversationPanel({
       directSubagentCheck.intercept && directSubagentCheck.ok
         ? directSubagentCheck.direct_subagent
         : (override?.directSubagent || null);
+    const slashSkillPayload = directSubagentPayload
+      ? null
+      : (override?.slashSkill || (!hasOverride ? buildSlashSkillPayload(composerRef.current?.getSkillTarget?.()) : null));
 
-    if ((!textPart && !hasReadyAttachments && !hasRefs && !directSubagentPayload) || loading) return;
+    if ((!textPart && !hasReadyAttachments && !hasRefs && !directSubagentPayload && !slashSkillPayload) || loading) return;
     if (filesSnapshot.some((a) => a.status === "uploading")) {
       window.alert("附件仍在上传，请稍候再发送");
       return;
@@ -8792,9 +8829,14 @@ function ChatConversationPanel({
         : buildChatOutboundMessage(textPart, readyItems);
     const sendThinkingStrength = override && Object.prototype.hasOwnProperty.call(override, 'thinkingStrength')
       ? override.thinkingStrength : thinkingStrength;
+    const sendSpeedPreference = resolveOutboundSpeedPreference(
+      override && Object.prototype.hasOwnProperty.call(override, 'speedPreference')
+        ? override.speedPreference
+        : speedPreference,
+    );
     const clientMessageId = override?.clientMsgId || crypto.randomUUID();
     startInputPresentation({ id: clientMessageId, content: userMessage, refs: refsSnapshot,
-      conversationId: panelId, direct: true, thinkingStrength: sendThinkingStrength, historyLength: override?.historyLength ?? messages.length,
+      conversationId: panelId, direct: true, thinkingStrength: sendThinkingStrength, speedPreference: sendSpeedPreference, historyLength: override?.historyLength ?? messages.length,
       protectedRecommendationAdoption: protectedAdoption,
       clearComposer: () => {
         if (!hasOverride || override.clearRecommendationDraft || clearUneditedPreviewOnOverride) {
@@ -8819,7 +8861,15 @@ function ChatConversationPanel({
                 direct_subagent_kind: DIRECT_SUBAGENT_SOURCE,
               },
             }
-          : snapshot,
+          : slashSkillPayload
+            ? {
+                ...snapshot,
+                metadata: {
+                  ...(snapshot.metadata || {}),
+                  slash_skill: slashSkillPayload,
+                },
+              }
+            : snapshot,
       ]),
     });
     onError?.("");
@@ -8834,9 +8884,23 @@ function ChatConversationPanel({
 
     // The direct-input projection survives canonical hydration until its ID is delivered.
 
+    const slashUsageApiBase = session?.server_base_url || "";
     let session = null;
     let acceptedOnly = false;
     let inputAccepted = false;
+    let recordedSlashUsage = false;
+    const markSlashUsageSubmitted = () => {
+      if (recordedSlashUsage || (!slashSkillPayload && !directSubagentPayload)) return;
+      recordedSlashUsage = true;
+      void recordSlashRecentUsage({
+        slashSkill: slashSkillPayload,
+        directSubagent: directSubagentPayload,
+        coreApi,
+        apiBase: slashUsageApiBase,
+        getAuthHeaders,
+        scope: slashUsageApiBase,
+      });
+    };
     try {
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
@@ -8892,6 +8956,7 @@ function ChatConversationPanel({
         if (eventPayload?.accepted_only) acceptedOnly = true;
         if (eventPayload?.type === 'input_accepted' && eventPayload.receipt?.client_msg_id === clientMessageId) {
           inputAccepted = true;
+          markSlashUsageSubmitted();
           setDirectInputs(current => current.map(item => item.id === clientMessageId
             ? { ...item, pending: false, local_pending: false } : item));
         }
@@ -8900,6 +8965,7 @@ function ChatConversationPanel({
           const cidFromEvent = String(eventPayload.conversation_id || "").trim();
           if (cidFromEvent && !assignedCidRef.current) {
             adoptThinkingStrength(cidFromEvent);
+            adoptSpeedPreference(cidFromEvent);
             assignedCidRef.current = cidFromEvent;
             assignedConversationAuthRef.current = authSessionFingerprint;
             setDirectInputs(current => current.map(item => item.id === clientMessageId
@@ -8929,10 +8995,12 @@ function ChatConversationPanel({
               message: userMessage,
               ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
               ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+              ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
               ...(sendingFromWelcome && String(welcomeBoundAgentId || "").trim()
                 ? { bound_agent_id: String(welcomeBoundAgentId).trim() }
                 : {}),
               ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
+              ...(sendSpeedPreference ? { speed_preference: sendSpeedPreference } : {}),
               ...(protectedAdoption ? { protected_recommendation_adoption: protectedAdoption } : {}),
             },
           },
@@ -8944,6 +9012,7 @@ function ChatConversationPanel({
       );
 
       await session.applyStopDocSnapshot();
+      markSlashUsageSubmitted();
       // 挂起结束：本轮 run 已停，清掉已结束 run 的镜像，避免 inbox 续起守卫吞掉恢复（详见 resume effect 同款处理）。
       const suspendedSend = Boolean(session.getSuspendedAwaitingUser?.());
       if (suspendedSend) {
@@ -8981,9 +9050,19 @@ function ChatConversationPanel({
         protectedAdoption &&
         ((Number.isInteger(e?.httpStatus) && e.httpStatus >= 400 && e.httpStatus < 500) || isRunAlreadyActiveError(e)),
       );
+      const rejectedSlashSkill = Boolean(
+        !inputAccepted &&
+        slashSkillPayload &&
+        Number.isInteger(e?.httpStatus) &&
+        e.httpStatus >= 400 &&
+        e.httpStatus < 500 &&
+        !isRunAlreadyActiveError(e),
+      );
       if (rejectedProtectedAdoption) {
         setDirectInputs(current => current.filter(item => item.id !== clientMessageId));
         setProtectedOfferState(null);
+      } else if (rejectedSlashSkill) {
+        setDirectInputs(current => current.filter(item => item.id !== clientMessageId));
       } else if (!inputAccepted) {
         setDirectInputs(current => current.map(item => item.id === clientMessageId
           ? { ...item, pending: false, local_pending: true } : item));
@@ -9016,6 +9095,8 @@ function ChatConversationPanel({
               direct_input: true,
               message: userMessage,
               ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+              ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
+              ...(sendSpeedPreference ? { speed_preference: sendSpeedPreference } : {}),
             });
             const queuedContent = normalizeQueueContent(userMessage);
             setSendQueue((q) => [
@@ -9023,10 +9104,12 @@ function ChatConversationPanel({
               {
                 id: data?.id || clientMessageId,
                 direct_input: true,
+                ...(sendSpeedPreference ? { speed_preference: sendSpeedPreference } : {}),
                 content: queuedContent,
                 text: extractQueueText(queuedContent),
                 refs: refsSnapshot,
                 attachments: extractQueueAttachments(queuedContent),
+                ...(slashSkillPayload ? { metadata: { flops_refs: refsSnapshot, slash_skill: slashSkillPayload } } : {}),
               },
             ]);
             queued = true;
@@ -9365,6 +9448,7 @@ function ChatConversationPanel({
             initialPayload: {
               continue_agent: true,
               ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+              ...(speedPreference ? { speed_preference: speedPreference } : {}),
             },
             // 继续生成前服务端已剥除/删掉打断相关消息并写好 Redis；首包流之前拉一次 canonical 对齐，
             // 把本地（仍带打断文案的旧 messages）替换成 server 真相，再叠流式 CCCC，避免流结束 hydrate
@@ -9511,6 +9595,9 @@ function ChatConversationPanel({
           local_pending: Boolean(m?.local_pending),
           state: m?.state,
           thinking_strength: m?.thinking_strength,
+          ...(m?.speed_preference === "fast" || m?.speed_preference === "ultrafast"
+            ? { speed_preference: m.speed_preference }
+            : {}),
           direct_input: m?.direct_input || m?.metadata?.supersede_suspension,
           metadata: m?.metadata,
           // content 原样留着：穿插乐观钉 / 兜底续发 / 收回待发要按原样（含图片/附件）保留，不能只剩文本
@@ -9601,7 +9688,10 @@ function ChatConversationPanel({
         })) || { intercept: false };
     if (dsQueueCheck.intercept && !dsQueueCheck.ok) return;
     const directSubagentPayload = dsQueueCheck.intercept && dsQueueCheck.ok ? dsQueueCheck.direct_subagent : null;
-    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !directSubagentPayload) return;
+    const slashSkillPayload = directSubagentPayload
+      ? null
+      : (!isOverride ? buildSlashSkillPayload(composerRef.current?.getSkillTarget?.()) : null);
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !directSubagentPayload && !slashSkillPayload) return;
     // 空正文 + 有图时 buildChatOutboundMessage 会补一句默认引导语 → 队列条目展示的正文取回它，
     // 保持「条目上看到的」与「真正发出去的」一致。
     const outbound = directSubagentPayload
@@ -9615,10 +9705,14 @@ function ChatConversationPanel({
           direct_subagent: directSubagentPayload,
           direct_subagent_kind: DIRECT_SUBAGENT_SOURCE,
         }
-      : { flops_refs: refsSnapshot };
+      : slashSkillPayload
+        ? { flops_refs: refsSnapshot, slash_skill: slashSkillPayload }
+        : { flops_refs: refsSnapshot };
     queueSubmitPendingRef.current = true;
     const tempId = crypto.randomUUID();
+    const queueSpeedPreference = resolveOutboundSpeedPreference(speedPreference);
     startInputPresentation({ id: tempId, content: outbound, refs: refsSnapshot, conversationId: id, direct: false,
+      speedPreference: queueSpeedPreference,
       clearComposer: () => { if (!isOverride) {
         composerRef.current?.clear?.(); refDataByKeyRef.current = new Map();
         setComposerRawText("");
@@ -9634,14 +9728,27 @@ function ChatConversationPanel({
         client_msg_id: tempId,
         message: outbound,
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+        ...(queueSpeedPreference ? { speed_preference: queueSpeedPreference } : {}),
         ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+        ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
       });
       const newId = data?.id;
+      if (slashSkillPayload || directSubagentPayload) {
+        void recordSlashRecentUsage({
+          slashSkill: slashSkillPayload,
+          directSubagent: directSubagentPayload,
+          coreApi,
+          apiBase: session?.server_base_url || "",
+          getAuthHeaders,
+          scope: session?.server_base_url || "",
+        });
+      }
       setSendQueue((q) =>
         q.map((it) =>
           it.id === tempId
             ? {
                 id: newId || tempId,
+                ...(queueSpeedPreference ? { speed_preference: queueSpeedPreference } : {}),
                 content: outbound,
                 text: queuedText,
                 refs: refsSnapshot,
@@ -9670,26 +9777,34 @@ function ChatConversationPanel({
         onError?.("");
         return;
       }
+      if (slashSkillPayload && errStatus >= 400 && errStatus < 500) {
+        setSendQueue((q) => q.filter((it) => it.id !== tempId));
+        onError?.(errMsg);
+        return;
+      }
       setSendQueue((q) => q.map((it) => it.id === tempId ? { ...it, pending: false, local_pending: true } : it));
       onError?.(e?.message || String(e));
     } finally { queueSubmitPendingRef.current = false; }
-  }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds]);
+  }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds, resolveOutboundSpeedPreference, speedPreference]);
   /* enqueueMessage 定义在图卡回注 effect 之后：那边只能经 ref 取最新闭包（入 deps 会踩 TDZ） */
   const enqueueMessageRef = useRef(enqueueMessage);
   enqueueMessageRef.current = enqueueMessage;
   const retryPendingInput = useCallback(async (item) => {
     if (!composerAccessRef.current.act || panelId !== panelIdRef.current) return;
     try {
+      const retrySpeed = resolveOutboundSpeedPreference(item?.speed_preference);
       await coreApi.enqueueSendQueue({
         conversation_id: panelId,
         client_msg_id: item.id,
         message: item.content,
         flops_refs: item.refs || [],
+        ...(retrySpeed ? { speed_preference: retrySpeed } : {}),
         ...(item.metadata?.direct_subagent ? { direct_subagent: item.metadata.direct_subagent } : {}),
+        ...(item.metadata?.slash_skill ? { slash_skill: item.metadata.slash_skill } : {}),
       });
       await fetchSendQueue(panelId);
     } catch (error) { onError?.(error.message); }
-  }, [coreApi, panelId, fetchSendQueue, onError]);
+  }, [coreApi, panelId, fetchSendQueue, onError, resolveOutboundSpeedPreference]);
   const deleteQueueItem = useCallback(
     async (itemId) => {
       const id = String(panelId || "").trim();
@@ -9884,7 +9999,8 @@ function ChatConversationPanel({
       .filter((r) => r && typeof r === "object");
     const queueableRaw = pendingAttachments.filter((a) => a.status === "ready" && a.cosUrl);
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
-    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
+    const slashSkillPayload = buildSlashSkillPayload(composerRef.current?.getSkillTarget?.());
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !slashSkillPayload) return;
     if (pendingAttachments.some((a) => a.status === "uploading")) {
       window.alert("附件仍在上传，请稍候再发送");
       return;
@@ -9898,6 +10014,7 @@ function ChatConversationPanel({
     const queuedAttachments = extractQueueAttachments(outbound);
     const optimisticMeta = {
       flops_refs: refsSnapshot,
+      ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
       flops_attachments: queueableImages
         .filter((a) => a && a.url)
         .map((a) => ({ url: a.url, filename: a.filename || a.name, mime_type: a.mime_type || a.mimeType })),
@@ -9929,8 +10046,18 @@ function ChatConversationPanel({
         client_msg_id: tempId,
         message: outbound,
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+        ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
       });
       const newId = data?.id || tempId;
+      if (slashSkillPayload) {
+        void recordSlashRecentUsage({
+          slashSkill: slashSkillPayload,
+          coreApi,
+          apiBase: session?.server_base_url || "",
+          getAuthHeaders,
+          scope: session?.server_base_url || "",
+        });
+      }
       setLiveInjections((p) => p.map((it) => (it.id === tempId ? { ...it, id: newId, client_msg_id: newId } : it)));
       try {
         await coreApi.injectSendQueueItem({ conversationId: id, itemId: newId });
@@ -10200,6 +10327,9 @@ function ChatConversationPanel({
             overrideContent: head.content,
             overrideText: head.text || "",
             overrideRefs: head.refs,
+            ...(Object.prototype.hasOwnProperty.call(head, "speed_preference")
+              ? { speedPreference: head.speed_preference }
+              : {}),
           });
         }
       } finally {
@@ -10219,9 +10349,9 @@ function ChatConversationPanel({
       convId: panelId,
       ...target,
       editedPayload: editedMessage,
-      userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
+      userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength, speedPreference,
     }));
-  }, [panelId, messageWindowMeta?.userCountBefore, thinkingStrength]);
+  }, [panelId, messageWindowMeta?.userCountBefore, thinkingStrength, speedPreference]);
   const requestReprocess = useCallback((messageId) => {
     const mid = typeof messageId === 'string' ? messageId.trim() : '';
     if (mid) requestRegenerate({ reprocessMessageId: mid });
@@ -10865,7 +10995,7 @@ function ChatConversationPanel({
     focusComposer();
     const t = window.setTimeout(focusComposer, 0);
     return () => window.clearTimeout(t);
-  }, [isActive, showWelcomeChrome, composerCanEdit, composerFocusTickle]);
+  }, [isActive, showWelcomeChrome, composerCanEdit, composerFocusTickle, welcomeHistoryDropdownOpen, loading]);
 
   const composerEditableForShortcutRef = useRef(false);
   composerEditableForShortcutRef.current = showWelcomeChrome
@@ -11269,7 +11399,11 @@ function ChatConversationPanel({
           <div className="composer-empty-row">
             <DesktopChatComposerPill
               composerRef={composerRef}
+              coreApi={coreApi}
               directSubagent={directSubagent}
+              fetchDevices={fetchDirectDevicesDesktop}
+              localDeviceId={session?.device_id || ""}
+              defaultExecutorId={toolCardDefaultExecutorId || ""}
               onSlashSkillMatchChange={setHasMatchingSlashSkills}
               onComposerChange={handleComposerChange}
               onSubmit={stableSendForComposer}
@@ -11346,6 +11480,10 @@ function ChatConversationPanel({
               options={currentModelThinkingOptions}
               value={thinkingStrength}
               onChange={setThinkingStrength}
+              speedOptions={currentModelSpeedOptions}
+              speedValue={speedPreference}
+              onSpeedChange={setSpeedPreference}
+              speedFallbackFrom={speedFallbackFrom}
               extraClassName="model-row-empty"
             />
             <div
@@ -12044,7 +12182,7 @@ function ChatConversationPanel({
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={!composerCanAct || loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
+                  disabled={!composerCanAct || loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, slashSkill: item.metadata?.slash_skill || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, speedPreference: item.speed_preference, historyLength: item.history_length, protectedRecommendationAdoption: item.protected_recommendation_adoption || null })}>
                   发送未确认，重试</button>)}
                 {inputPresentation.queue.length > 0 ? (
                   <div className="send-queue" aria-label="待发消息队列">
@@ -12162,7 +12300,11 @@ function ChatConversationPanel({
                 <ComposerAutoOpenPackagesHint packages={pendingAutoOpenPackages} />
                 <DesktopChatComposerPill
                   composerRef={composerRef}
+                  coreApi={coreApi}
                   directSubagent={directSubagent}
+                  fetchDevices={fetchDirectDevicesDesktop}
+                  localDeviceId={session?.device_id || ""}
+                  defaultExecutorId={toolCardDefaultExecutorId || ""}
                   onSlashSkillMatchChange={setHasMatchingSlashSkills}
                   recommendationPreview={Boolean(selectedOption)}
                   textareaDisabled={!composerCanEdit}
@@ -12232,6 +12374,10 @@ function ChatConversationPanel({
                         options={currentModelThinkingOptions}
                         value={thinkingStrength}
                         onChange={setThinkingStrength}
+                        speedOptions={currentModelSpeedOptions}
+                        speedValue={speedPreference}
+                        onSpeedChange={setSpeedPreference}
+                        speedFallbackFrom={speedFallbackFrom}
                       />
                       <AgentPicker
                         menuRef={agentMenuRef}

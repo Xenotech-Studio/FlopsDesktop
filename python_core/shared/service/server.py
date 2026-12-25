@@ -794,6 +794,12 @@ def build_handler(
                 if path == "/core/executor/skills/migrate":
                     _json_response(self, 200, service.migrate_executor_workspace_skills_legacy(payload))
                     return
+                if path == "/core/executor/skills/resolve-uninstall":
+                    _json_response(self, 200, service.resolve_skill_for_local_uninstall(payload))
+                    return
+                if path == "/core/executor/skills/sync":
+                    _json_response(self, 200, service.sync_workspace_skills_now())
+                    return
                 if path == "/core/executor/skills/uninstall":
                     _json_response(self, 200, service.uninstall_skill_from_flops_workspace(payload))
                     return
@@ -819,6 +825,9 @@ def build_handler(
                 # 活着的 core 会一直拿着死地址撞墙（browser bridge unreachable）。
                 if path == "/core/browser-bridge/update":
                     _json_response(self, 200, service.update_browser_bridge(payload))
+                    return
+                if path == "/core/computer-use-bridge/update":
+                    _json_response(self, 200, service.update_computer_use_bridge(payload))
                     return
                 if path == "/core/user/layout-preferences":
                     _json_response(self, 200, service.set_layout_preferences(payload))

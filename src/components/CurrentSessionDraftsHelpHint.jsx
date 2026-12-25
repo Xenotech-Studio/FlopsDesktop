@@ -1,6 +1,7 @@
 import React, { useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CircleHelp } from "lucide-react";
+import "./ModelCapabilityIcons.css";
 import {
   CURRENT_SESSION_DRAFTS_HELP_TEXT,
   DEFAULT_DRAFT_AGENT_NAME,
@@ -16,7 +17,7 @@ export {
 };
 
 /**
- * 桌面端聊天文档侧栏「本对话草稿区」标题右侧的低调问号说明按钮。
+ * 聊天文档侧栏「本对话草稿区」标题右侧的低调问号说明按钮。
  *
  * - 支持鼠标 hover 与键盘 Tab 聚焦（Escape 可关闭）；
  * - tooltip 经 portal 挂到 document.body 并按视口边界夹紧，避免被窄侧栏或滚动容器裁剪；
@@ -111,10 +112,11 @@ export default function CurrentSessionDraftsHelpHint({
               id={tipId}
               role="tooltip"
               data-drafts-help-tooltip="true"
-              className="cowriter-flowdoc-drafts-help-tooltip"
+              className="desktop-capability-tooltip cowriter-flowdoc-drafts-help-tooltip"
               style={{
                 left: position?.left ?? 0,
                 top: position?.top ?? 0,
+                transform: "none",
                 visibility: position ? "visible" : "hidden",
               }}
             >

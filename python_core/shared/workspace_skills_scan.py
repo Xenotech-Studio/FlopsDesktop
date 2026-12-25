@@ -4,28 +4,165 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List
+import re
+import textwrap
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import yaml as _yaml
+except ImportError:  # pragma: no cover —— 仅在未安装 PyYAML 的最小环境触发兜底
+    _yaml = None  # type: ignore[assignment]
 
 from .flops_skill_source import read_skill_source_from_skill_dir
 from .workspace_skills_paths import workspace_skill_root_relpaths
 
+_FM_OPEN_RE = re.compile(r"^---[ \t]*(?:\r?\n)")
+_FM_CLOSE_RE = re.compile(r"^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)", re.MULTILINE)
+_BLOCK_SCALAR_HEADER_RE = re.compile(r"^([>|])([+-]?\d*|\d*[+-]?)(?:[ \t]+#.*)?$")
+_TOP_LEVEL_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+)[ \t]*:(.*)$")
+
+
+def split_skill_md_frontmatter(raw: str) -> Tuple[Optional[str], str]:
+    """Split leading YAML frontmatter bounded by line-anchored ``---`` ... ``---``/``...``.
+
+    Returns ``(frontmatter_block, body)``. If no valid leading frontmatter exists,
+    returns ``(None, raw_without_bom)``.
+    """
+    text = (raw or "").lstrip("\ufeff")
+    m_open = _FM_OPEN_RE.match(text)
+    if not m_open:
+        return None, text
+    rest = text[m_open.end():]
+    m_close = _FM_CLOSE_RE.search(rest)
+    if not m_close:
+        return None, text
+    fm_block = rest[:m_close.start()]
+    body = rest[m_close.end():]
+    return fm_block, body
+
+
+def _extract_description_from_mapping(data: Any) -> Optional[str]:
+    if not isinstance(data, dict):
+        return None
+    if "description" in data:
+        val = data["description"]
+    else:
+        val = None
+        for k, v in data.items():
+            if isinstance(k, str) and k.strip().lower() == "description":
+                val = v
+                break
+        else:
+            return None
+    if isinstance(val, str):
+        return val.strip()
+    return ""
+
+
+def _isolate_description_yaml_snippet(fm_block: str) -> Optional[str]:
+    """Extract only the top-level ``description:`` key and its indented continuation lines."""
+    lines = fm_block.splitlines()
+    for idx, line in enumerate(lines):
+        if line != line.lstrip(" \t"):
+            continue
+        m = _TOP_LEVEL_KEY_RE.match(line)
+        if not m or m.group(1).lower() != "description":
+            continue
+        collected = [line]
+        for nxt in lines[idx + 1:]:
+            if nxt.strip() == "":
+                collected.append(nxt)
+                continue
+            if nxt[0] in (" ", "\t"):
+                collected.append(nxt)
+                continue
+            break
+        return "\n".join(collected)
+    return None
+
+
+def _fallback_parse_description_snippet(snippet: str) -> str:
+    """Resilient fallback if PyYAML is unavailable or a third-party SKILL.md has malformed YAML."""
+    lines = snippet.splitlines()
+    if not lines:
+        return ""
+    _, _, rhs_raw = lines[0].partition(":")
+    rhs = rhs_raw.strip()
+    cont = lines[1:]
+
+    m_block = _BLOCK_SCALAR_HEADER_RE.match(rhs)
+    if m_block:
+        style = m_block.group(1)
+        body_lines = textwrap.dedent("\n".join(cont)).splitlines()
+        while body_lines and not body_lines[0].strip():
+            body_lines.pop(0)
+        while body_lines and not body_lines[-1].strip():
+            body_lines.pop()
+        if style == "|":
+            return "\n".join(body_lines).strip()
+        # Folded `>`: single newlines between non-empty lines fold to space; blank lines keep paragraph break.
+        paragraphs: List[str] = []
+        buf: List[str] = []
+        for ln in body_lines:
+            if not ln.strip():
+                if buf:
+                    paragraphs.append(" ".join(buf))
+                    buf = []
+            else:
+                buf.append(ln.strip())
+        if buf:
+            paragraphs.append(" ".join(buf))
+        return "\n".join(paragraphs).strip()
+
+    if cont:
+        joined_parts = ([rhs] if rhs else []) + [ln.strip() for ln in cont if ln.strip()]
+        val = " ".join(joined_parts).strip()
+    else:
+        val = rhs
+
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+        quote = val[0]
+        inner = val[1:-1]
+        if quote == "'":
+            inner = inner.replace("''", "'")
+        return inner.strip()
+    return val.strip()
+
 
 def _description_from_skill_md_head(raw: str) -> str:
-    text = (raw or "").lstrip("\ufeff")
-    if not text.startswith("---"):
+    """Extract ``description`` from SKILL.md YAML frontmatter using ``yaml.safe_load``.
+
+    Supports folded (``>``, ``>-``, ``>+``) and literal (``|``, ``|-``, ``|+``) block scalars,
+    plain multiline scalars, single/double-quoted scalars, and legacy single-line values.
+    Falls back cleanly when sibling keys in third-party SKILL.md have invalid YAML.
+    """
+    fm_block, _ = split_skill_md_frontmatter(raw)
+    if fm_block is None:
         return ""
-    parts = text.split("---", 2)
-    if len(parts) < 3:
+
+    if _yaml is not None:
+        try:
+            parsed = _yaml.safe_load(fm_block)
+            desc = _extract_description_from_mapping(parsed)
+            if desc is not None:
+                return desc
+        except Exception:
+            pass
+
+    snippet = _isolate_description_yaml_snippet(fm_block)
+    if snippet is None:
         return ""
-    fm = parts[1]
-    for line in fm.splitlines():
-        low = line.strip().lower()
-        if low.startswith("description:"):
-            v = line.split(":", 1)[1].strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-                v = v[1:-1]
-            return v.strip()
-    return ""
+
+    if _yaml is not None:
+        try:
+            parsed_one = _yaml.safe_load(snippet)
+            desc_one = _extract_description_from_mapping(parsed_one)
+            if desc_one is not None:
+                return desc_one
+        except Exception:
+            pass
+
+    return _fallback_parse_description_snippet(snippet)
 
 
 def _scan_one_skills_tree(workspace_root: str, skills_relpath: str) -> List[Dict[str, Any]]:

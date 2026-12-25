@@ -112,8 +112,11 @@ def _probe_tls(port, host, deadline, *, verify_tls=True, probe_key=None, record=
                 return None
             stage = "tls_failed"
             phase_started = time.monotonic()
+            from ..shared.tls import augment_ssl_context_with_certifi
+
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.load_default_certs()
+            augment_ssl_context_with_certifi(context)
             conn.settimeout(_remaining(deadline))
             with context.wrap_socket(conn, server_hostname=host):
                 _remaining(deadline)

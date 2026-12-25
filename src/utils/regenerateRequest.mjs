@@ -1,18 +1,18 @@
 /**
  * @typedef {{ convId: string, payload: {
  *   regenerate: boolean, regenerate_user_message_id?: string, regenerate_reply_message_id?: string, after_user_index?: number, regenerate_after_task_id?: string, regenerate_after_message_id?: string,
- *   message?: unknown, flops_refs?: unknown[], thinking_strength?: string,
+ *   message?: unknown, flops_refs?: unknown[], thinking_strength?: string, speed_preference?: 'fast' | 'ultrafast',
  * } }} RegenerateRequest
  */
 /** Capture the wire payload once; confirmation must survive window reloads.
  * @param {{ convId: string, afterUserIndex?: number, userCountBefore?: number,
  *   userMessageId?: string, replyMessageId?: string, reprocessMessageId?: string, reprocessTaskId?: string, editedPayload?: string | {message?: unknown, flops_refs?: unknown[]},
- *   thinkingStrength?: string }} input
+ *   thinkingStrength?: string, speedPreference?: 'fast' | 'ultrafast' | null }} input
  * @returns {RegenerateRequest}
  */
 export function createRegenerateRequest({
   convId, afterUserIndex, userCountBefore = 0, reprocessTaskId = '', reprocessMessageId = '',
-  editedPayload, thinkingStrength, replyMessageId = '', userMessageId = '',
+  editedPayload, thinkingStrength, speedPreference, replyMessageId = '', userMessageId = '',
 }) {
   const userId = userMessageId.trim();
   const replyId = replyMessageId.trim();
@@ -27,6 +27,7 @@ export function createRegenerateRequest({
   }
   if (replyId && editedPayload !== undefined) throw new Error('回复消息锚点不能携带用户编辑正文');
   const edit = typeof editedPayload === 'string' ? { message: editedPayload } : editedPayload;
+  const validSpeed = speedPreference === 'fast' || speedPreference === 'ultrafast' ? speedPreference : null;
   return {
     convId,
     payload: structuredClone({
@@ -39,6 +40,7 @@ export function createRegenerateRequest({
       ...(edit?.message !== undefined ? { message: edit.message } : {}),
       ...(Array.isArray(edit?.flops_refs) ? { flops_refs: edit.flops_refs } : {}),
       ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+      ...(validSpeed ? { speed_preference: validSpeed } : {}),
     }),
   };
 }

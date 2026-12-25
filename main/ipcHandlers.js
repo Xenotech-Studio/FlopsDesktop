@@ -10,6 +10,7 @@ const { createAgentReadRequests } = require("./agentReadRequests");
 const quickOpenGlobal = require("./quickOpenGlobalShortcut");
 const { createDownloadManager } = require("./downloadManager");
 const portForwardControl = require("./portForwardControl");
+const { uninstallLocalSkillViaTrash } = require("./localSkillUninstall");
 
 function registerIpcHandlers(opts) {
   const {
@@ -30,6 +31,8 @@ function registerIpcHandlers(opts) {
     updateBaseUrl,
     shell,
     reregisterGlobalQuickOpenShortcut,
+    macosComputerUsePermissions,
+    computerUse,
   } = opts;
 
   ipcMain.handle('core:network:restart', event => {
@@ -110,6 +113,13 @@ function registerIpcHandlers(opts) {
     if (!trustedMainFrame(event)) return { ok: false, error: "forbidden" };
     return portForwardControl.request(payload, 5000, runtime.getRuntimeLaunchTarget());
   });
+
+  if (macosComputerUsePermissions?.registerIpcHandlers) {
+    macosComputerUsePermissions.registerIpcHandlers(ipcMain, { trustedAppPage });
+  }
+  if (computerUse?.registerIpcHandlers) {
+    computerUse.registerIpcHandlers(ipcMain, { trustedAppPage });
+  }
 
   /** composer 性能诊断用：GPU 子进程本次运行里崩溃/异常退出过几次（main.js 顶部强制
    *  ignore-gpu-blocklist 后，机器本身驱动有问题时更容易撞上——崩溃后 Chromium 会话内自动
@@ -974,6 +984,24 @@ function registerIpcHandlers(opts) {
   });
   ipcMain.handle("core:executor:skillsShow", async () =>
     requestRuntimeWithAutoStart("/core/executor/skills/show"),
+  );
+  ipcMain.handle("core:executor:skillsUninstall", async (_event, payload) =>
+    uninstallLocalSkillViaTrash({
+      payload,
+      resolveSkill: (body) =>
+        requestRuntimeWithAutoStart("/core/executor/skills/resolve-uninstall", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body || {}),
+        }),
+      trashItem: (absPath) => shell.trashItem(absPath),
+      syncWorkspaceSkills: () =>
+        requestRuntimeWithAutoStart("/core/executor/skills/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        }),
+    }),
   );
 
   function skillRegistryQueryPath(basePath, queryObj) {

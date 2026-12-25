@@ -12,6 +12,7 @@ const {
   powerMonitor,
   screen,
   systemPreferences,
+  desktopCapturer,
 } = require("electron");
 // Set the native default before any session/renderer is created. In Electron 45,
 // session/WebContents UA overrides alone do not reach OOPIF JS and fetch.
@@ -39,12 +40,16 @@ const conversationAudioRegistry = require("./main/conversationAudioRegistry");
 const { installExternalUrlGuard, routeToRenderer } = require("./main/externalUrlGuard");
 const browserView = require("./main/browserView");
 const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
+const { createMacosComputerUsePermissionsController } = require("./main/macosComputerUsePermissions");
+const { createComputerUseController } = require("./main/computerUse");
 const { registerNativeScroll } = require("./main/nativeScroll");
 const { registerNativeWorkspaceKeys } = require("./main/nativeWorkspaceKeys");
 const { installMacWorkspaceKeyRelay } = require("./main/macWorkspaceKeyRelay");
 const { installComposerFocus } = require("./main/pageNavigationRelay");
 let nativeScroll;
 let nativeWorkspaceKeys;
+let macosComputerUsePermissions = null;
+let computerUse = null;
 
 // GPU 加速: Electron 默认 blocklist 会关掉 M 芯片的硬件合成，强制软件渲染
 // 导致 FlowTask 画布平移/网页渲染严重卡顿；三条 flag 恢复 Metal 硬件路径。
@@ -410,6 +415,7 @@ function hideAllWindowsToBackground() {
   // Flush before hiding: on macOS Electron 45, BrowserWindow.hide() does not reliably emit "hide",
   // so relying on the window "hide" event would drop pending debounced geometry updates on Cmd+Q.
   flushMainWindowState();
+  macosComputerUsePermissions?.closeHelperWindow();
   const windows = BrowserWindow.getAllWindows();
   for (const win of windows) {
     // 投屏宿主不能 hide：整窗隐藏会断掉合成，远端正在看的画面当场冻住（实测隐藏后零帧）。
@@ -1422,6 +1428,20 @@ app.whenReady().then(async () => {
   // 端口/token 才能随 env 继承给 Core。
   browserView.configure({ getMainWindow, app, appRoot: __dirname });
   await browserView.startBridgeServer();
+  computerUse = createComputerUseController({
+    app,
+    BrowserWindow,
+    screen,
+    desktopCapturer,
+    systemPreferences,
+    nativeTheme,
+    settings,
+    getMainWindow,
+    effectiveAppearanceIsDark,
+    appRoot: __dirname,
+  });
+  await computerUse.startBridgeServer();
+  runtime.setComputerUseBridgeProvider(() => computerUse?.getBridgeInfo?.() || null);
   const winCloseSetting = settings.readWindowCloseSetting();
   destroyWindowOnClose = winCloseSetting.destroyWindowOnClose;
   // 启动即把持久化的外壳主题下发到进程级 nativeTheme.themeSource，使内嵌浏览器
@@ -1448,6 +1468,21 @@ app.whenReady().then(async () => {
     openMainWindowWithNavigate,
     forwardCloseShortcutFromDeskPetToMain,
     onTrayMenuStale: refreshRuntimeIndicator,
+  });
+
+  macosComputerUsePermissions = createMacosComputerUsePermissionsController({
+    app,
+    BrowserWindow,
+    screen,
+    shell,
+    systemPreferences,
+    nativeImage,
+    nativeTheme,
+    getMainWindow,
+    getSelectedIconPath,
+    effectiveAppearanceIsDark,
+    relaunchApp,
+    appRoot: __dirname,
   });
 
   if (IS_TRAY_STARTUP_MODE) {
@@ -1481,6 +1516,8 @@ app.whenReady().then(async () => {
       updateBaseUrl: _updateBase,
       shell,
       reregisterGlobalQuickOpenShortcut,
+      macosComputerUsePermissions,
+      computerUse,
     });
     floatBall.registerIpcHandlers(ipcMain);
     browserView.registerIpcHandlers(ipcMain);
@@ -1522,6 +1559,8 @@ app.whenReady().then(async () => {
     updateBaseUrl: _updateBase,
     shell,
     reregisterGlobalQuickOpenShortcut,
+    macosComputerUsePermissions,
+    computerUse,
   });
   floatBall.registerIpcHandlers(ipcMain);
   browserView.registerIpcHandlers(ipcMain);
@@ -1540,6 +1579,8 @@ app.on("hide", () => {
 
 app.on("will-quit", () => {
   flushMainWindowState();
+  macosComputerUsePermissions?.destroy();
+  computerUse?.destroy();
   conversationAudioRegistry.clear();
   globalShortcut.unregisterAll();
   browserView.destroyAll();
@@ -1554,6 +1595,8 @@ app.on("before-quit", (event) => {
     return;
   }
   isQuitting = true;
+  macosComputerUsePermissions?.destroy();
+  computerUse?.destroy();
   floatBall.destroyFloatBallWindow();
   runtime.stopRuntimeStatusMonitor();
   destroyTray();

@@ -44,4 +44,25 @@ function verifyMacArchitecture(bundle, arch, run = execFileSync) {
   if (!slices.includes(expected)) throw new Error(`Core architecture mismatch: need ${expected}, got ${slices.join(', ')}`);
 }
 
-module.exports = { verifyLinks, copyBundle, verifyMacArchitecture };
+function verifyCertifiBundle(bundle) {
+  const root = fs.realpathSync(bundle);
+  const caPath = path.join(root, '_internal', 'certifi', 'cacert.pem');
+  if (!fs.existsSync(caPath)) {
+    throw new Error(`Missing bundled certifi CA file: ${caPath}`);
+  }
+  const resolved = fs.realpathSync(caPath);
+  if (!inside(root, resolved)) {
+    throw new Error(`Bundled certifi CA file escapes bundle: ${caPath} -> ${resolved}`);
+  }
+  const stat = fs.statSync(resolved);
+  if (!stat.isFile() || stat.size < 1024) {
+    throw new Error(`Invalid bundled certifi CA file (size=${stat.size}): ${resolved}`);
+  }
+  const content = fs.readFileSync(resolved, 'utf8');
+  if (!content.includes('-----BEGIN CERTIFICATE-----') || !content.includes('-----END CERTIFICATE-----')) {
+    throw new Error(`Bundled certifi CA file does not contain PEM certificates: ${resolved}`);
+  }
+  return resolved;
+}
+
+module.exports = { verifyLinks, copyBundle, verifyMacArchitecture, verifyCertifiBundle };

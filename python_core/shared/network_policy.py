@@ -14,7 +14,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+from .tls import DynamicHTTPSHandler, create_ssl_context, websocket_sslopt
+
+_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), DynamicHTTPSHandler())
 _effective = False
 _error: str | None = None
 
@@ -59,6 +61,9 @@ def public_https_url(url: str) -> str:
 
 
 class _PrimaryHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, context=None, **kwargs):
+        super().__init__(*args, context=context if context is not None else create_ssl_context(), **kwargs)
+
     def connect(self):
         timeout = self.timeout
         self.timeout = min(timeout, _CONNECT_TIMEOUT)
@@ -88,14 +93,16 @@ def direct_http_connection(url: str, *, timeout: float) -> http.client.HTTPConne
             conn.close()
         parsed = urllib.parse.urlsplit(relay)
     if parsed.scheme == "https":
-        return http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout)
+        return http.client.HTTPSConnection(
+            parsed.hostname, parsed.port, timeout=timeout, context=create_ssl_context(),
+        )
     return http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
 
 
-class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+class _PublicHTTPSHandler(DynamicHTTPSHandler):
     def https_open(self, request):
         if getattr(request, "_flops_primary", False):
-            return self.do_open(_PrimaryHTTPSConnection, request)
+            return self.do_open(_PrimaryHTTPSConnection, request, context=create_ssl_context())
         return super().https_open(request)
 
 
@@ -133,8 +140,9 @@ _public_no_redirect = urllib.request.build_opener(
 def open_business(request, *, timeout=90, always_direct=False, allow_redirects=True):
     require_ready()
     if not _effective:
-        opener = _direct.open if always_direct else urllib.request.urlopen
-        return opener(request, timeout=timeout)
+        if always_direct:
+            return _direct.open(request, timeout=timeout)
+        return urllib.request.urlopen(request, timeout=timeout, context=create_ssl_context())
 
     url = request.full_url if isinstance(request, urllib.request.Request) else request
     primary, relay = _public_urls(url, "https")
@@ -165,7 +173,7 @@ def _direct_ws_socket(parsed, timeout, connect_timeout):
     )
     try:
         if secure:
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
+            sock = create_ssl_context().wrap_socket(sock, server_hostname=parsed.hostname)
         sock.settimeout(timeout)
         return sock
     except BaseException:
@@ -178,7 +186,11 @@ def connect_websocket(url, *, timeout, always_direct=False, **options):
 
     require_ready()
     if not (_effective or always_direct):
-        return websocket.create_connection(url, timeout=timeout, **options)
+        ws_opts = dict(options)
+        resolved_sslopt = websocket_sslopt(url, ws_opts.get("sslopt"))
+        if resolved_sslopt is not None:
+            ws_opts["sslopt"] = resolved_sslopt
+        return websocket.create_connection(url, timeout=timeout, **ws_opts)
     target, relay = _public_urls(url, "wss") if _effective else (url, None)
     try:
         sock = _direct_ws_socket(

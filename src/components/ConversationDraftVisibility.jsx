@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { sanitizeDraftConversationTitle } from "./cowriterFlowDocTreeModel.js";
-import { resolveDraftVisibilityApiRoot } from "./draftVisibilityApiRoot.js";
-
-export { resolveDraftVisibilityApiRoot };
+import {
+  resolveDraftVisibilityApiRoot,
+  sanitizeDraftConversationTitle,
+} from "./cowriterFlowDocTreeModel.js";
 
 /**
  * Desktop 独立「草稿区可见授权」管理面板（挂在 ChatTab 对话信息面板内）。

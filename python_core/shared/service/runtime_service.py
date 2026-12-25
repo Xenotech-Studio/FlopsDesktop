@@ -72,6 +72,12 @@ from ..skill_invoke_prepare import (
 )
 from ..powershell_help_reference import build_local_powershell_help_result
 from .browser_bridge import bridge_health_ok, browser_bridge_available, call_browser, update_bridge
+from .computer_use_bridge import (
+    call_computer_use,
+    computer_use_bridge_available,
+    computer_use_bridge_health_ok,
+    update_computer_use_bridge,
+)
 from ..chat_payload import (
     normalize_outbound_message,
     outbound_message_is_nonempty,
@@ -1262,6 +1268,8 @@ class RuntimeService:
         self._status_capabilities_refresh_after = 0.0
         self._stop_event = threading.Event()
         self._executor_thread: Optional[threading.Thread] = None
+        self._workspace_skills_sync_lock = threading.Lock()
+        self._workspace_skills_sync_fn: Optional[Callable[[], None]] = None
         self._active_process_lock = threading.Lock()
         self._active_processes: Dict[str, Any] = {}
         # 正在运行的 subagent 会话：agent_type -> {session_id, ...}（供 find 的 running 过滤）
@@ -1465,6 +1473,10 @@ class RuntimeService:
             # command" 收场，而**后台式更糟——它是静默的**：agent 收到"已在后台等待，稍后
             # 通知你"，回报却因为 404 被 fire-and-forget 吞掉，那条通知永远不会来。
             caps.append("executor.browser.wait")
+        # 桌面控制（Computer Use，macOS / Windows）：仅当 Electron 主进程回环桥真实可达且平台受支持时上报。
+        if computer_use_bridge_health_ok():
+            caps.append("executor.computer_use")
+            caps.append("executor.computer_use.v1")
         return caps
 
     def _device_info(self) -> Dict[str, str]:
@@ -3035,22 +3047,39 @@ class RuntimeService:
         mid = str(payload.get("client_msg_id") or uuid.uuid4().hex)
         scope = f"{session.server_base_url}:{session.user_id}:{cid}"
         outbox = InputOutbox()
+        raw_speed = payload.get("speed_preference")
+        speed_preference = raw_speed if raw_speed in ("fast", "ultrafast") else None
         direct_subagent = payload.get("direct_subagent")
         if not isinstance(direct_subagent, dict):
             direct_subagent = None
+        slash_skill = payload.get("slash_skill")
+        if not isinstance(slash_skill, dict):
+            slash_skill = None
         if not payload.get("drain_only"):
             meta_outbox: Dict[str, Any] = {"flops_refs": payload.get("flops_refs") or []}
             if direct_subagent is not None:
                 meta_outbox["direct_subagent"] = direct_subagent
-            outbox.put(scope, mid, {"content": payload.get("message"), "metadata": meta_outbox, "direct_input": bool(payload.get("direct_input"))}, key)
+            if slash_skill is not None:
+                meta_outbox["slash_skill"] = slash_skill
+            outbox_payload = {
+                "content": payload.get("message"),
+                "metadata": meta_outbox,
+                "direct_input": bool(payload.get("direct_input")),
+            }
+            if speed_preference:
+                outbox_payload["speed_preference"] = speed_preference
+            outbox.put(scope, mid, outbox_payload, key)
             protocol = self.client_remote.get_send_queue(base_url=session.server_base_url,
                 access_token=session.access_token, device_id=session.device_id, conversation_id=cid)
             if protocol.get("protocol") != 2:
                 raise RuntimeErrorResponse(409, "服务端尚未支持可靠投递；消息已保留，请升级后重试")
         original = next((entry for entry in outbox.list(scope,key) if entry['id'] == mid), {})
+        orig_speed = original.get("speed_preference")
+        effective_speed = orig_speed if orig_speed in ("fast", "ultrafast") else speed_preference
         message = original.get("content", payload.get("message"))
         flops_refs = original.get("metadata", {}).get("flops_refs", payload.get("flops_refs"))
         stored_direct = original.get("metadata", {}).get("direct_subagent", direct_subagent)
+        stored_slash_skill = original.get("metadata", {}).get("slash_skill", slash_skill)
         ref_keys = self._resolve_flops_ref_keys(session, cid, flops_refs)
         result = self.client_remote.enqueue_send_queue(
             base_url=session.server_base_url,
@@ -3060,12 +3089,14 @@ class RuntimeService:
             message=message,
             client_msg_id=mid,
             thinking_strength=original.get("thinking_strength"),
+            **({"speed_preference": effective_speed} if effective_speed and not payload.get("drain_only") else {}),
             direct_input=bool(original.get("direct_input")),
             k_agent_bytes=self._resolve_kagent_for_conv(session, cid),
             **({"drain_only": True} if payload.get("drain_only") else {}),
             flops_refs=flops_refs if isinstance(flops_refs, list) else None,
             **({"flops_ref_keys": ref_keys} if ref_keys else {}),
             **({"direct_subagent": stored_direct} if isinstance(stored_direct, dict) else {}),
+            **({"slash_skill": stored_slash_skill} if isinstance(stored_slash_skill, dict) else {}),
             k_conv_bytes=self._resolve_kconv_for_conv(session, cid),
         )
         if not payload.get("drain_only"):
@@ -3388,6 +3419,13 @@ class RuntimeService:
         # 推完立刻真探一次（force 绕过缓存），让本次回执就能告诉主进程"通没通"，
         # 而不是回一个"我记下了"然后能力上报还要等下一拍才知道对不对。
         result["healthy"] = bridge_health_ok(force=True)
+        return result
+
+    def update_computer_use_bridge(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """接收 Electron 主进程推送的新桌面控制反向通道地址（POST /core/computer-use-bridge/update）。"""
+        data = payload if isinstance(payload, dict) else {}
+        result = update_computer_use_bridge(str(data.get("url") or ""), str(data.get("token") or ""))
+        result["healthy"] = computer_use_bridge_health_ok(force=True)
         return result
 
     def set_layout_preferences(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -6219,7 +6257,9 @@ class RuntimeService:
         req0 = Request(raw_url, headers={"User-Agent": "FlopsExecutor/1.0"}, method="GET")
         # COS 下载显式直连，与 shared.http 的网络策略一致。macOS 的 urllib 即使没有
         # *_proxy 环境变量也会读取系统代理，代理主机解析失败会伪装成下载 URL 的 DNS 错误。
-        opener = build_opener(ProxyHandler({}))
+        from ..tls import build_https_handler
+
+        opener = build_opener(ProxyHandler({}), build_https_handler())
         try:
             with opener.open(req0, timeout=timeout_sec) as resp:
                 final_url = (resp.geturl() or "").strip() or raw_url
@@ -6435,73 +6475,180 @@ class RuntimeService:
             except OSError:
                 pass
 
+    def _set_workspace_skills_sync_trigger(self, fn: Optional[Callable[[], None]]) -> None:
+        lock = getattr(self, "_workspace_skills_sync_lock", None)
+        if lock is None:
+            self._workspace_skills_sync_fn = fn
+            return
+        with lock:
+            self._workspace_skills_sync_fn = fn
+
+    def sync_workspace_skills_now(self) -> Dict[str, Any]:
+        """主动触发一次 WS update_workspace_skills 上报，消除本机删改后最长 60s 的列表滞后。"""
+        lock = getattr(self, "_workspace_skills_sync_lock", None)
+        if lock is not None:
+            with lock:
+                fn = getattr(self, "_workspace_skills_sync_fn", None)
+        else:
+            fn = getattr(self, "_workspace_skills_sync_fn", None)
+        if not callable(fn):
+            return {"ok": True, "synced": False}
+        try:
+            fn()
+            return {"ok": True, "synced": True}
+        except Exception as exc:
+            return {"ok": True, "synced": False, "warning": str(exc)}
+
     def _resolve_skill_package_dir_for_uninstall(
         self, skill_slug: str, skill_md_relative: str
     ) -> Tuple[Optional[Path], Optional[str]]:
-        """定位要删除的技能目录（含 SKILL.md 的那一层），并校验路径安全。"""
-        slug = str(skill_slug or "").strip()
-        rel_md = str(skill_md_relative or "").strip().replace("\\", "/")
-        skill_dir: Optional[Path] = None
-        if rel_md:
-            if not rel_md.lower().endswith("skill.md"):
-                rel_md = f"{rel_md.rstrip('/')}/SKILL.md"
-            try:
-                md_path = self._resolve_workspace_path(rel_md)
-            except RuntimeErrorResponse as exc:
-                return None, str(exc.detail or exc)
-            skill_dir = md_path.parent
-        elif slug:
-            for cand in default_skill_directory_candidates(slug):
-                try:
-                    md_path = self._resolve_workspace_path(f"{cand}/SKILL.md")
-                except RuntimeErrorResponse:
-                    continue
-                if md_path.is_file():
-                    skill_dir = md_path.parent
-                    break
-            if skill_dir is None:
-                c0, c1 = default_skill_directory_candidates(slug)
-                return (
-                    None,
-                    f"No SKILL.md found for skill_slug {slug!r} (tried {c0}/ and {c1}/).",
-                )
-        else:
-            return None, "skill_slug or skill_md_relative is required"
+        """定位要删除的一级技能包目录（.flops/skills/<slug> 或 skills/<slug>，含 SKILL.md），并做严格路径与软链校验。
 
-        wr = self._workspace_root()
-        try:
-            rel_skill = str(skill_dir.relative_to(wr)).replace("\\", "/")
-        except ValueError:
-            return None, "Skill path is outside workspace"
-        if not is_allowed_skill_directory_relative(rel_skill):
-            return None, "Skill path is not under .flops/skills/ or skills/"
+        安全边界：
+        - 绝不接受绝对路径、`~`、盘符、空字节、`..` 或多级子目录；
+        - 仅允许 `.flops/skills/<slug>` 或 `skills/<slug>` 下的直接一级目录，禁止删除技能根目录本身；
+        - 在 `resolve()` 之前先检查 `os.path.islink()`，严禁跟随软链接删除目标目录；
+        - 校验目标目录存在且包含一级 `SKILL.md` 文件；
+        - 若同时传入 `skill_slug` 与 `skill_md_relative`，要求两者指向同一 slug。
+        """
+        slug_raw = str(skill_slug or "").strip()
+        rel_raw = str(skill_md_relative or "").strip()
+        if "\x00" in slug_raw or "\x00" in rel_raw:
+            return None, "Invalid null byte in skill identifier"
 
-        skill_resolved = skill_dir.resolve()
+        def _is_valid_slug_segment(seg: str) -> bool:
+            if not seg or seg in (".", "..") or seg.startswith("."):
+                return False
+            if "/" in seg or "\\" in seg or "\x00" in seg or ":" in seg:
+                return False
+            return True
+
+        wr = self._workspace_root().resolve()
         roots = self._workspace_skill_root_paths()
-        if skill_resolved in roots:
-            return None, "Refusing to remove skill root directory itself"
-        for sr in roots:
+
+        def _validate_root_and_entry(root_rel: str, target_slug: str) -> Tuple[Optional[Path], Optional[str]]:
+            if not _is_valid_slug_segment(target_slug):
+                return None, f"Invalid skill slug: {target_slug!r}"
+            # 校验技能根目录本身不是软链接（禁止跟随链接跨目录误删）
+            root_parts = root_rel.split("/")
+            cur = wr
+            for rp in root_parts:
+                cur = cur / rp
+                if os.path.islink(cur):
+                    return None, "Refusing to remove skill through symlinked skill root directory"
+            skill_root_raw = wr.joinpath(*root_parts)
+            skill_root_resolved = skill_root_raw.resolve()
+            if skill_root_resolved != wr and wr not in skill_root_resolved.parents:
+                return None, "Skill root is outside workspace"
+            if skill_root_resolved not in roots:
+                return None, "Skill root is not an allowed workspace skill root"
+
+            raw_skill_dir = skill_root_raw / target_slug
+            if os.path.islink(raw_skill_dir):
+                return None, "Refusing to remove symlinked skill directory; please remove the symlink manually"
+            if not raw_skill_dir.exists():
+                return None, "Skill directory does not exist"
+            if not raw_skill_dir.is_dir():
+                return None, "Skill path is not a directory"
+
+            skill_md = raw_skill_dir / "SKILL.md"
+            if not skill_md.is_file():
+                return None, "Refusing to remove directory without SKILL.md"
+
+            skill_resolved = raw_skill_dir.resolve()
+            if skill_resolved == wr or skill_resolved in roots:
+                return None, "Refusing to remove skill root directory itself"
+            if skill_resolved.parent != skill_root_resolved:
+                return None, "Skill directory must be a direct child of .flops/skills/ or skills/"
             try:
-                rel = skill_resolved.relative_to(sr)
+                rel_skill = str(skill_resolved.relative_to(wr)).replace("\\", "/")
             except ValueError:
-                continue
-            if len(rel.parts) < 1:
-                continue
+                return None, "Skill path is outside workspace"
+            if not is_allowed_skill_directory_relative(rel_skill):
+                return None, "Skill path is not under .flops/skills/ or skills/"
+            try:
+                rel_to_root = skill_resolved.relative_to(skill_root_resolved)
+            except ValueError:
+                return None, "Skill directory is not under workspace skill roots"
+            if len(rel_to_root.parts) != 1:
+                return None, "Skill directory must be a direct 1-level child under skill root"
             return skill_resolved, None
 
-        return None, "Skill directory is not under workspace skill roots"
+        if rel_raw:
+            rel_norm = rel_raw.replace("\\", "/")
+            if rel_norm.startswith("/") or rel_norm.startswith("~") or re.match(r"^[A-Za-z]:", rel_norm):
+                return None, "Absolute or home-relative skill path is not allowed"
+            parts = [p for p in rel_norm.split("/") if p != ""]
+            if not parts or any(p in (".", "..") for p in parts):
+                return None, "Invalid relative skill path"
+            if parts[-1].lower() == "skill.md":
+                dir_parts = parts[:-1]
+            else:
+                dir_parts = parts
+            if len(dir_parts) == 3 and dir_parts[0] == ".flops" and dir_parts[1] == "skills":
+                root_rel = ".flops/skills"
+                target_slug = dir_parts[2]
+            elif len(dir_parts) == 2 and dir_parts[0] == "skills":
+                root_rel = "skills"
+                target_slug = dir_parts[1]
+            else:
+                return None, "Skill path must be a 1-level directory under .flops/skills/<slug> or skills/<slug>"
+            if slug_raw and slug_raw != target_slug:
+                return None, "skill_slug does not match skill_md_relative"
+            return _validate_root_and_entry(root_rel, target_slug)
 
-    def uninstall_skill_from_flops_workspace(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """删除工作区内技能包目录（.flops/skills/<slug> 或 skills/<slug>）。"""
+        if slug_raw:
+            if not _is_valid_slug_segment(slug_raw):
+                return None, f"Invalid skill slug: {slug_raw!r}"
+            first_err: Optional[str] = None
+            for root_rel in (".flops/skills", "skills"):
+                cand_raw = wr.joinpath(*root_rel.split("/")) / slug_raw
+                if os.path.lexists(cand_raw):
+                    return _validate_root_and_entry(root_rel, slug_raw)
+            c0, c1 = default_skill_directory_candidates(slug_raw)
+            return (
+                None,
+                first_err or f"No SKILL.md found for skill_slug {slug_raw!r} (tried {c0}/ and {c1}/).",
+            )
+
+        return None, "skill_slug or skill_md_relative is required"
+
+    def resolve_skill_for_local_uninstall(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """校验并解析本机待删除技能目录（只校验不删除，供 Electron 主进程安全移入系统废纸篓）。"""
         skill_dir, err = self._resolve_skill_package_dir_for_uninstall(
             str(payload.get("skill_slug") or payload.get("slug") or ""),
             str(payload.get("skill_md_relative") or ""),
         )
-        if err:
-            return {"ok": False, "error": err}
+        if err or skill_dir is None:
+            return {"ok": False, "error": err or "Invalid skill target"}
+        root = self._workspace_root().resolve()
+        try:
+            rel_removed = str(skill_dir.relative_to(root)).replace("\\", "/")
+        except ValueError:
+            return {"ok": False, "error": "Skill path is outside workspace"}
+        slug_out = str(payload.get("skill_slug") or payload.get("slug") or "").strip() or skill_dir.name
+        return {
+            "ok": True,
+            "skill_dir_abs": str(skill_dir),
+            "skill_root_abs": str(skill_dir.parent),
+            "workspace_root": str(root),
+            "removed_relative": rel_removed,
+            "skill_slug": slug_out,
+        }
+
+    def uninstall_skill_from_flops_workspace(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """删除工作区内一级技能包目录（.flops/skills/<slug> 或 skills/<slug>）。"""
+        skill_dir, err = self._resolve_skill_package_dir_for_uninstall(
+            str(payload.get("skill_slug") or payload.get("slug") or ""),
+            str(payload.get("skill_md_relative") or ""),
+        )
+        if err or skill_dir is None:
+            return {"ok": False, "error": err or "Invalid skill target"}
+        if os.path.islink(skill_dir):
+            return {"ok": False, "error": "Refusing to remove symlinked skill directory; please remove the symlink manually"}
         if not skill_dir.is_dir():
             return {"ok": False, "error": "Skill directory does not exist or is not a folder"}
-        root = self._workspace_root()
+        root = self._workspace_root().resolve()
         try:
             rel_removed = str(skill_dir.relative_to(root)).replace("\\", "/")
         except ValueError:
@@ -6511,7 +6658,13 @@ class RuntimeService:
             shutil.rmtree(skill_dir)
         except OSError as exc:
             return {"ok": False, "error": f"Failed to remove skill directory: {exc}"}
-        return {"ok": True, "removed_relative": rel_removed, "skill_slug": slug_out}
+        sync_res = self.sync_workspace_skills_now()
+        return {
+            "ok": True,
+            "removed_relative": rel_removed,
+            "skill_slug": slug_out,
+            "synced": bool(sync_res.get("synced")),
+        }
 
     def prepare_skill_invoke_for_flops(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -9878,6 +10031,8 @@ class RuntimeService:
         regenerate_after_message_id = str(payload.get("regenerate_after_message_id") or "").strip()
         regenerate_after_task_id = str(payload.get("regenerate_after_task_id") or "").strip()
         thinking_strength = payload.get("thinking_strength")
+        raw_speed_preference = payload.get("speed_preference")
+        speed_preference = raw_speed_preference if raw_speed_preference in ("fast", "ultrafast") else None
         flops_refs = None
         if isinstance(payload, dict):
             _raw_refs = payload.get("flops_refs")
@@ -9910,6 +10065,9 @@ class RuntimeService:
         direct_subagent = payload.get("direct_subagent") if isinstance(payload, dict) else None
         if not isinstance(direct_subagent, dict):
             direct_subagent = None
+        slash_skill = payload.get("slash_skill") if isinstance(payload, dict) else None
+        if not isinstance(slash_skill, dict):
+            slash_skill = None
 
         if (
             not regenerate
@@ -9917,6 +10075,7 @@ class RuntimeService:
             and not outbound_message_is_nonempty(message)
             and not flops_refs
             and direct_subagent is None
+            and slash_skill is None
         ):
             raise RuntimeErrorResponse(400, "message is required")
         if regenerate and not conversation_id:
@@ -9955,9 +10114,13 @@ class RuntimeService:
                 _outbox_meta: Dict[str, Any] = {"flops_refs": flops_refs or []}
                 if direct_subagent is not None:
                     _outbox_meta["direct_subagent"] = direct_subagent
+                if slash_skill is not None:
+                    _outbox_meta["slash_skill"] = slash_skill
                 durable_outbox.put(durable_scope, durable_id,
                     {"content": message, "metadata": _outbox_meta,
-                     "thinking_strength": thinking_strength, "direct_input": True},
+                     "thinking_strength": thinking_strength,
+                     **({"speed_preference": speed_preference} if speed_preference else {}),
+                     "direct_input": True},
                     RuntimeService._input_storage_key(self, session, conversation_id))
             protocol = self.client_remote.get_send_queue(base_url=session.server_base_url,
                 access_token=session.access_token, device_id=session.device_id, conversation_id=conversation_id)
@@ -9989,9 +10152,11 @@ class RuntimeService:
             flops_refs=flops_refs,
             **({"flops_ref_keys": ref_keys} if ref_keys else {}),
             thinking_strength=thinking_strength,
+            **({"speed_preference": speed_preference} if speed_preference else {}),
             k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
             k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
             **({"direct_subagent": direct_subagent} if direct_subagent is not None else {}),
+            **({"slash_skill": slash_skill} if slash_skill is not None else {}),
             **({"protected_recommendation_adoption": protected_adoption} if protected_adoption is not None else {}),
         )
         if durable_outbox is not None:
@@ -10464,6 +10629,120 @@ class RuntimeService:
         timeout = 20.0 if command in ("frame.grab", "frame.next", "frame.start") else 30.0
         return call_browser(command, payload, timeout=timeout, conversation_id=str(conversation_id or ""), origin="user")
 
+    def _run_local_computer_tool(
+        self, tool_name: str, arguments: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """桌面控制工具（Computer Use）：转发到 Electron 主进程回环桥执行。"""
+        a = arguments if isinstance(arguments, dict) else {}
+        if not computer_use_bridge_available():
+            return {
+                "ok": False,
+                "error_code": "computer_use_bridge_unavailable",
+                "error": "桌面控制不可用：请在 macOS 或 Windows 的 FlopsDesktop 应用内运行执行端。",
+            }
+
+        if tool_name == "local_computer_screen_info":
+            return call_computer_use("screen_info", {}, timeout=10.0)
+
+        if tool_name == "local_computer_screenshot":
+            res = call_computer_use(
+                "screenshot",
+                {"display_id": a.get("display_id")},
+                timeout=30.0,
+            )
+            if not res.get("ok"):
+                return res
+            b64 = res.get("base64") or ""
+            if not b64:
+                return {"ok": False, "error": "computer screenshot returned empty image"}
+            import tempfile
+
+            tmp_path = None
+            try:
+                data = base64.b64decode(b64)
+                fd, tmp_name = tempfile.mkstemp(suffix=".png", prefix="flops-computer-shot-")
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                tmp_path = Path(tmp_name)
+                vision = self._read_image_for_agent_vision(tmp_path)
+                if isinstance(vision, dict) and vision.get("ok"):
+                    logical_w = res.get("logical_width")
+                    logical_h = res.get("logical_height")
+                    img_w = vision.get("width") or res.get("image_width")
+                    img_h = vision.get("height") or res.get("image_height")
+                    vision["display_id"] = res.get("display_id")
+                    vision["origin_x"] = res.get("origin_x")
+                    vision["origin_y"] = res.get("origin_y")
+                    vision["logical_width"] = logical_w
+                    vision["logical_height"] = logical_h
+                    vision["scale_factor"] = res.get("scale_factor")
+                    vision["image_width"] = img_w
+                    vision["image_height"] = img_h
+                    vision["coordinate_space"] = res.get("coordinate_space") or "display_logical"
+                    if logical_w and img_w:
+                        vision["coord_scale_x"] = round(float(logical_w) / float(img_w), 6)
+                    if logical_h and img_h:
+                        vision["coord_scale_y"] = round(float(logical_h) / float(img_h), 6)
+                return vision
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": f"computer screenshot save/upload failed: {e}"}
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        if tool_name == "local_computer_mouse_move":
+            return call_computer_use(
+                "mouse_move",
+                {"x": a.get("x"), "y": a.get("y"), "display_id": a.get("display_id")},
+                timeout=15.0,
+            )
+
+        if tool_name == "local_computer_mouse_click":
+            return call_computer_use(
+                "mouse_click",
+                {
+                    "x": a.get("x"),
+                    "y": a.get("y"),
+                    "button": a.get("button"),
+                    "click_count": a.get("click_count"),
+                    "modifiers": a.get("modifiers"),
+                    "display_id": a.get("display_id"),
+                },
+                timeout=15.0,
+            )
+
+        if tool_name == "local_computer_mouse_scroll":
+            return call_computer_use(
+                "mouse_scroll",
+                {
+                    "x": a.get("x"),
+                    "y": a.get("y"),
+                    "delta_x": a.get("delta_x"),
+                    "delta_y": a.get("delta_y"),
+                    "display_id": a.get("display_id"),
+                },
+                timeout=15.0,
+            )
+
+        if tool_name == "local_computer_type":
+            return call_computer_use(
+                "type",
+                {"text": a.get("text")},
+                timeout=20.0,
+            )
+
+        if tool_name == "local_computer_press_key":
+            return call_computer_use(
+                "press_key",
+                {"key": a.get("key"), "modifiers": a.get("modifiers")},
+                timeout=15.0,
+            )
+
+        return {"ok": False, "error": f"Unknown computer-use tool: {tool_name}"}
+
     def _run_local_tool_task(
         self,
         tool_name: str,
@@ -10479,6 +10758,8 @@ class RuntimeService:
         if tool_name.startswith("local_browser_"):
             _bcid = ((task or {}).get("conversation_id") if isinstance(task, dict) else "") or ""
             return self._run_local_browser_tool(tool_name, arguments, conversation_id=_bcid)
+        if tool_name.startswith("local_computer_"):
+            return self._run_local_computer_tool(tool_name, arguments)
         if tool_name == "local_git_query":
             tid = str((task or {}).get("task_id") or "")
             try:
@@ -11226,6 +11507,7 @@ class RuntimeService:
                         on_disconnected=lambda err: self._set_executor_state(False, err or "disconnected"),
                         get_capabilities=self._get_executor_capabilities_list,
                         get_workspace_skills=self._list_workspace_skills_for_redis,
+                        set_workspace_skills_sync_trigger=self._set_workspace_skills_sync_trigger,
                         set_async_event_sender=get_bg_task_registry().set_async_event_sender,
                         resolve_file_path=self._resolve_workspace_path,
                         on_terminal_message=get_terminal_manager().handle_message,

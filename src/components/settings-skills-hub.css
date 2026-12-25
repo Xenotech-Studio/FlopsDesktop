@@ -1165,3 +1165,67 @@
   border: 1px solid var(--color-border, #e5e7eb);
 }
 
+.skills-hub-route-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  background: var(--color-bg-muted, #f4f4f5);
+  border: 1px solid var(--color-border, #e5e7eb);
+  color: var(--color-text-muted, #52525b);
+}
+
+.skills-hub-route-notice-close {
+  flex-shrink: 0;
+  background: none;
+  border: 1px solid var(--color-border, #d4d4d8);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.settings-skills-local-row.is-highlighted,
+.skills-hub-installed-card.is-highlighted {
+  outline: 1.5px solid color-mix(in srgb, var(--color-text, #18181b) 38%, transparent);
+  outline-offset: 1px;
+  background: color-mix(in srgb, var(--color-text, #18181b) 5%, transparent);
+}
+
+.settings-skills-local-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.settings-skills-local-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--color-danger, #b91c1c);
+  border-color: color-mix(in srgb, var(--color-danger, #b91c1c) 32%, var(--color-border, #e5e7eb));
+}
+
+.settings-skills-local-delete-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-danger, #b91c1c) 8%, transparent);
+  border-color: color-mix(in srgb, var(--color-danger, #b91c1c) 55%, transparent);
+  color: var(--color-danger, #991b1b);
+}
+
+.settings-skills-local-delete-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.settings-skills-local-action-msg {
+  margin: 0 0 10px;
+}
+
+

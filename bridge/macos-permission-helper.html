@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FlopsDesktop 权限引导</title>
+    <link rel="stylesheet" href="macos-permission-helper.css" />
+  </head>
+  <body>
+    <div class="perm-helper-shell" role="dialog" aria-labelledby="helper-title">
+      <header class="perm-helper-header">
+        <div class="perm-helper-header-left">
+          <span class="perm-helper-title" id="helper-title">系统权限引导</span>
+        </div>
+        <button
+          id="close-btn"
+          class="perm-helper-close-btn"
+          type="button"
+          title="关闭浮窗"
+          aria-label="关闭浮窗"
+        >
+          ×
+        </button>
+      </header>
+
+      <div class="perm-helper-tabs" role="tablist" aria-label="权限项">
+        <button
+          id="tab-accessibility"
+          class="perm-helper-tab"
+          type="button"
+          role="tab"
+          aria-selected="true"
+          data-permission="accessibility"
+        >
+          <span class="perm-helper-tab-dot" id="dot-accessibility" aria-hidden="true"></span>
+          <span>设备控制</span>
+        </button>
+        <button
+          id="tab-screenRecording"
+          class="perm-helper-tab"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          data-permission="screenRecording"
+        >
+          <span class="perm-helper-tab-dot" id="dot-screenRecording" aria-hidden="true"></span>
+          <span>屏幕录制</span>
+        </button>
+      </div>
+
+      <main class="perm-helper-body">
+        <div class="perm-helper-status-row">
+          <div class="perm-helper-perm-name" id="perm-name">设备控制（辅助功能）</div>
+          <span class="perm-helper-badge" id="perm-badge">待授权</span>
+        </div>
+
+        <p class="perm-helper-guide" id="perm-guide">
+          将下方应用图标直接拖入「系统设置 → 隐私与安全性」右侧列表中，或在列表勾选已存在的 FlopsDesktop。
+        </p>
+
+        <div
+          id="drag-card"
+          class="perm-helper-drag-card"
+          draggable="true"
+          tabindex="0"
+          role="group"
+          aria-label="按住并拖拽应用到系统设置列表"
+        >
+          <div class="perm-helper-drag-icon-wrap">
+            <img id="app-icon" class="perm-helper-drag-icon" alt="" hidden />
+            <div id="app-icon-fallback" class="perm-helper-drag-icon-fallback" aria-hidden="true">F</div>
+          </div>
+          <div class="perm-helper-drag-meta">
+            <div class="perm-helper-drag-name-row">
+              <span id="bundle-name" class="perm-helper-drag-name">FlopsDesktop.app</span>
+              <span id="drag-pill" class="perm-helper-drag-pill">按住拖拽</span>
+            </div>
+            <div id="bundle-path" class="perm-helper-drag-path" dir="ltr"></div>
+          </div>
+        </div>
+
+        <p id="bundle-note" class="perm-helper-note" hidden></p>
+        <p id="restart-note" class="perm-helper-note perm-helper-note--accent" hidden>
+          macOS 授予「屏幕录制」后，当前进程状态可能需要重启应用才能刷新生效。
+        </p>
+        <p id="feedback-line" class="perm-helper-feedback" role="status" aria-live="polite" hidden></p>
+      </main>
+
+      <footer class="perm-helper-footer">
+        <div class="perm-helper-footer-left">
+          <button id="open-settings-btn" class="perm-helper-btn" type="button">打开系统设置</button>
+          <button id="reveal-btn" class="perm-helper-btn" type="button">访达显示</button>
+        </div>
+        <div class="perm-helper-footer-right">
+          <button id="relaunch-btn" class="perm-helper-btn perm-helper-btn--accent" type="button" hidden>
+            重启应用
+          </button>
+          <button id="refresh-btn" class="perm-helper-btn" type="button">刷新</button>
+          <button id="done-btn" class="perm-helper-btn perm-helper-btn--primary" type="button" hidden>
+            完成
+          </button>
+        </div>
+      </footer>
+    </div>
+  </body>
+</html>

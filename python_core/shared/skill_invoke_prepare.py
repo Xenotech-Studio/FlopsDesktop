@@ -6,9 +6,16 @@ import json
 import re
 from typing import Any, Dict, List, Tuple
 
+try:
+    import yaml as _yaml
+except ImportError:  # pragma: no cover
+    _yaml = None  # type: ignore[assignment]
 
-def _parse_flops_open_tool_packages(fm_block: str) -> List[str]:
-    """Read flops_open_tool_packages from YAML-ish frontmatter (JSON array or '- ' list)."""
+from .workspace_skills_scan import split_skill_md_frontmatter
+
+
+def _parse_flops_open_tool_packages_legacy(fm_block: str) -> List[str]:
+    """Fallback parser for flops_open_tool_packages if YAML parsing fails."""
     out: List[str] = []
     lines = fm_block.splitlines()
     i = 0
@@ -34,7 +41,7 @@ def _parse_flops_open_tool_packages(fm_block: str) -> List[str]:
                 break
             m = re.match(r"^\s*-\s+(\S+)", ln)
             if m:
-                out.append(m.group(1).strip())
+                out.append(m.group(1).strip().strip("\"'"))
             i += 1
         break
     seen: set[str] = set()
@@ -46,24 +53,42 @@ def _parse_flops_open_tool_packages(fm_block: str) -> List[str]:
     return uniq
 
 
+def _parse_flops_open_tool_packages(fm_block: str) -> List[str]:
+    """Read flops_open_tool_packages from YAML frontmatter using yaml.safe_load with fallback."""
+    if _yaml is not None:
+        try:
+            parsed = _yaml.safe_load(fm_block)
+            if isinstance(parsed, dict):
+                raw_val = parsed.get("flops_open_tool_packages")
+                if isinstance(raw_val, list):
+                    seen: set[str] = set()
+                    uniq: List[str] = []
+                    for item in raw_val:
+                        s = str(item or "").strip()
+                        if s and s not in seen:
+                            seen.add(s)
+                            uniq.append(s)
+                    return uniq
+                if raw_val is None:
+                    return []
+        except Exception:
+            pass
+    return _parse_flops_open_tool_packages_legacy(fm_block)
+
+
 def parse_skill_md_frontmatter(raw: str) -> Tuple[Dict[str, Any], str]:
     """
     Split leading --- YAML block; return (meta_dict, body).
     meta may contain flops_open_tool_packages: list[str].
     """
-    text = raw.lstrip("\ufeff")
-    if not text.startswith("---"):
-        return {}, text
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return {}, text
-    fm_block = parts[1].strip("\n")
-    body = parts[2].lstrip("\n")
+    fm_block, body = split_skill_md_frontmatter(raw)
+    if fm_block is None:
+        return {}, body
     packages = _parse_flops_open_tool_packages(fm_block)
     meta: Dict[str, Any] = {}
     if packages:
         meta["flops_open_tool_packages"] = packages
-    return meta, body
+    return meta, body.lstrip("\r\n")
 
 
 def normalize_skill_tool_package_paths(paths: List[Any]) -> List[str]:

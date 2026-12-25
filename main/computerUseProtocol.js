@@ -1,0 +1,344 @@
+"use strict";
+
+const SUPPORTED_PLATFORMS = Object.freeze(["darwin", "win32"]);
+const SUPPORTED_BUTTONS = Object.freeze(["left", "right", "middle"]);
+const SUPPORTED_MODIFIERS = Object.freeze(["primary", "cmd", "meta", "ctrl", "alt", "shift"]);
+
+const MOD_SHIFT = 1 << 0;
+const MOD_CTRL = 1 << 1;
+const MOD_ALT = 1 << 2;
+const MOD_SUPER = 1 << 3; // macOS Command / Windows Win key
+
+const MAX_TYPE_TEXT_LENGTH = 2000;
+const MAX_SCROLL_DELTA = 5000;
+
+// macOS Carbon Events.h kVK_* virtual keycodes (ANSI layout)
+const MACOS_KEYCODES = Object.freeze({
+  a: 0x00, s: 0x01, d: 0x02, f: 0x03, h: 0x04, g: 0x05, z: 0x06, x: 0x07,
+  c: 0x08, v: 0x09, b: 0x0b, q: 0x0c, w: 0x0d, e: 0x0e, r: 0x0f, y: 0x10,
+  t: 0x11, "1": 0x12, "2": 0x13, "3": 0x14, "4": 0x15, "6": 0x16, "5": 0x17,
+  "=": 0x18, "9": 0x19, "7": 0x1a, "-": 0x1b, "8": 0x1c, "0": 0x1d, "]": 0x1e,
+  o: 0x1f, u: 0x20, "[": 0x21, i: 0x22, p: 0x23, l: 0x25, j: 0x26, "'": 0x27,
+  k: 0x28, ";": 0x29, "\\": 0x2a, ",": 0x2b, "/": 0x2c, n: 0x2d, m: 0x2e,
+  ".": 0x2f, "`": 0x32,
+  enter: 0x24, return: 0x24,
+  tab: 0x30,
+  space: 0x31, " ": 0x31,
+  backspace: 0x33,
+  escape: 0x35, esc: 0x35,
+  delete: 0x75, forwarddelete: 0x75, del: 0x75,
+  home: 0x73, end: 0x77,
+  page_up: 0x74, pageup: 0x74,
+  page_down: 0x79, pagedown: 0x79,
+  left: 0x7b, arrowleft: 0x7b,
+  right: 0x7c, arrowright: 0x7c,
+  down: 0x7d, arrowdown: 0x7d,
+  up: 0x7e, arrowup: 0x7e,
+  f1: 0x7a, f2: 0x78, f3: 0x63, f4: 0x76, f5: 0x60, f6: 0x61,
+  f7: 0x62, f8: 0x64, f9: 0x65, f10: 0x6d, f11: 0x67, f12: 0x6f,
+});
+
+// Windows Win32 VK_* virtual keycodes
+const WINDOWS_KEYCODES = Object.freeze({
+  a: 0x41, b: 0x42, c: 0x43, d: 0x44, e: 0x45, f: 0x46, g: 0x47, h: 0x48,
+  i: 0x49, j: 0x4a, k: 0x4b, l: 0x4c, m: 0x4d, n: 0x4e, o: 0x4f, p: 0x50,
+  q: 0x51, r: 0x52, s: 0x53, t: 0x54, u: 0x55, v: 0x56, w: 0x57, x: 0x58,
+  y: 0x59, z: 0x5a,
+  "0": 0x30, "1": 0x31, "2": 0x32, "3": 0x33, "4": 0x34,
+  "5": 0x35, "6": 0x36, "7": 0x37, "8": 0x38, "9": 0x39,
+  "-": 0xbd, "=": 0xbb, "[": 0xdb, "]": 0xdd, "\\": 0xdc,
+  ";": 0xba, "'": 0xde, ",": 0xbc, ".": 0xbe, "/": 0xbf, "`": 0xc0,
+  enter: 0x0d, return: 0x0d,
+  tab: 0x09,
+  space: 0x20, " ": 0x20,
+  backspace: 0x08,
+  escape: 0x1b, esc: 0x1b,
+  delete: 0x2e, forwarddelete: 0x2e, del: 0x2e,
+  home: 0x24, end: 0x23,
+  page_up: 0x21, pageup: 0x21,
+  page_down: 0x22, pagedown: 0x22,
+  left: 0x25, arrowleft: 0x25,
+  up: 0x26, arrowup: 0x26,
+  right: 0x27, arrowright: 0x27,
+  down: 0x28, arrowdown: 0x28,
+  f1: 0x70, f2: 0x71, f3: 0x72, f4: 0x73, f5: 0x74, f6: 0x75,
+  f7: 0x76, f8: 0x77, f9: 0x78, f10: 0x79, f11: 0x7a, f12: 0x7b,
+});
+
+function isSupportedPlatform(platform = process.platform) {
+  return SUPPORTED_PLATFORMS.includes(platform);
+}
+
+function normalizeModifiers(rawModifiers, platform = process.platform) {
+  if (rawModifiers == null) {
+    return { ok: true, modifiers: [], mask: 0 };
+  }
+  if (!Array.isArray(rawModifiers)) {
+    return { ok: false, errorCode: "invalid_arguments", error: "modifiers must be an array of strings" };
+  }
+  const normalized = [];
+  let mask = 0;
+  for (const item of rawModifiers) {
+    const token = String(item || "").trim().toLowerCase();
+    if (!token) continue;
+    let canonical = token;
+    if (token === "command" || token === "super") canonical = "cmd";
+    else if (token === "control") canonical = "ctrl";
+    else if (token === "option") canonical = "alt";
+
+    if (!SUPPORTED_MODIFIERS.includes(canonical)) {
+      return {
+        ok: false,
+        errorCode: "invalid_arguments",
+        error: `Unsupported modifier: ${item}. Allowed: ${SUPPORTED_MODIFIERS.join(", ")}`,
+      };
+    }
+
+    let resolved = canonical;
+    if (canonical === "primary") {
+      resolved = platform === "darwin" ? "cmd" : "ctrl";
+    } else if (canonical === "meta") {
+      resolved = "cmd";
+    }
+
+    if (!normalized.includes(resolved)) {
+      normalized.push(resolved);
+    }
+    if (resolved === "shift") mask |= MOD_SHIFT;
+    else if (resolved === "ctrl") mask |= MOD_CTRL;
+    else if (resolved === "alt") mask |= MOD_ALT;
+    else if (resolved === "cmd") mask |= MOD_SUPER;
+  }
+  return { ok: true, modifiers: normalized, mask };
+}
+
+function resolveKeyCode(rawKey, platform = process.platform) {
+  const key = String(rawKey == null ? "" : rawKey).trim();
+  if (!key) {
+    return { ok: false, errorCode: "invalid_arguments", error: "key is required" };
+  }
+  const lookup = key === " " ? " " : key.toLowerCase();
+  const table = platform === "win32" ? WINDOWS_KEYCODES : MACOS_KEYCODES;
+  if (!Object.prototype.hasOwnProperty.call(table, lookup)) {
+    return {
+      ok: false,
+      errorCode: "unsupported_key",
+      error: `Unsupported key '${key}' for platform '${platform}'.`,
+    };
+  }
+  return { ok: true, key: lookup, keyCode: table[lookup] };
+}
+
+function normalizeButton(rawButton) {
+  const b = String(rawButton == null || rawButton === "" ? "left" : rawButton).trim().toLowerCase();
+  const index = SUPPORTED_BUTTONS.indexOf(b);
+  if (index < 0) {
+    return {
+      ok: false,
+      errorCode: "invalid_arguments",
+      error: `Invalid mouse button '${rawButton}'. Expected one of: ${SUPPORTED_BUTTONS.join(", ")}`,
+    };
+  }
+  return { ok: true, button: b, buttonIndex: index };
+}
+
+function normalizeClickCount(rawCount) {
+  if (rawCount == null || rawCount === "") {
+    return { ok: true, clickCount: 1 };
+  }
+  const n = Number(rawCount);
+  if (!Number.isInteger(n) || n < 1 || n > 3) {
+    return { ok: false, errorCode: "invalid_arguments", error: "click_count must be an integer between 1 and 3" };
+  }
+  return { ok: true, clickCount: n };
+}
+
+function normalizeScrollDeltas(rawDeltaX, rawDeltaY) {
+  const dx = rawDeltaX == null || rawDeltaX === "" ? 0 : Number(rawDeltaX);
+  const dy = rawDeltaY == null || rawDeltaY === "" ? 0 : Number(rawDeltaY);
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+    return { ok: false, errorCode: "invalid_arguments", error: "delta_x and delta_y must be finite numbers" };
+  }
+  if (dx === 0 && dy === 0) {
+    return { ok: false, errorCode: "invalid_arguments", error: "At least one of delta_x or delta_y must be non-zero" };
+  }
+  const clampedX = Math.max(-MAX_SCROLL_DELTA, Math.min(MAX_SCROLL_DELTA, dx));
+  const clampedY = Math.max(-MAX_SCROLL_DELTA, Math.min(MAX_SCROLL_DELTA, dy));
+  return { ok: true, deltaX: clampedX, deltaY: clampedY };
+}
+
+function normalizeTypeText(rawText) {
+  if (typeof rawText !== "string" || rawText.length === 0) {
+    return { ok: false, errorCode: "invalid_arguments", error: "text must be a non-empty string" };
+  }
+  if (rawText.length > MAX_TYPE_TEXT_LENGTH) {
+    return {
+      ok: false,
+      errorCode: "text_too_long",
+      error: `text exceeds max length of ${MAX_TYPE_TEXT_LENGTH} characters`,
+    };
+  }
+  return { ok: true, text: rawText };
+}
+
+function normalizeDisplayInfo(electronDisplay, primaryId) {
+  const bounds = electronDisplay?.bounds || { x: 0, y: 0, width: 0, height: 0 };
+  const workArea = electronDisplay?.workArea || bounds;
+  const scaleFactor = Number(electronDisplay?.scaleFactor) || 1;
+  const id = String(electronDisplay?.id ?? "");
+  return {
+    display_id: id,
+    label: typeof electronDisplay?.label === "string" && electronDisplay.label.trim()
+      ? electronDisplay.label.trim()
+      : (id === String(primaryId) ? "Primary Display" : `Display ${id}`),
+    is_primary: id === String(primaryId),
+    origin_x: Number(bounds.x) || 0,
+    origin_y: Number(bounds.y) || 0,
+    logical_width: Math.max(0, Number(bounds.width) || 0),
+    logical_height: Math.max(0, Number(bounds.height) || 0),
+    work_area: {
+      x: Number(workArea.x) || 0,
+      y: Number(workArea.y) || 0,
+      width: Math.max(0, Number(workArea.width) || 0),
+      height: Math.max(0, Number(workArea.height) || 0),
+    },
+    scale_factor: scaleFactor,
+    physical_width: Math.round(Math.max(0, Number(bounds.width) || 0) * scaleFactor),
+    physical_height: Math.round(Math.max(0, Number(bounds.height) || 0) * scaleFactor),
+    coordinate_space: "display_logical",
+  };
+}
+
+function collectDisplays(screenApi) {
+  const primary = screenApi?.getPrimaryDisplay?.() || null;
+  const primaryId = primary ? String(primary.id) : "";
+  const rawList = typeof screenApi?.getAllDisplays === "function" ? screenApi.getAllDisplays() : (primary ? [primary] : []);
+  const displays = (Array.isArray(rawList) ? rawList : []).map((d) => normalizeDisplayInfo(d, primaryId));
+  return { displays, primaryId };
+}
+
+function resolveDisplay(screenApi, requestedDisplayId) {
+  const { displays, primaryId } = collectDisplays(screenApi);
+  if (displays.length === 0) {
+    return { ok: false, errorCode: "no_display_available", error: "No active display detected." };
+  }
+  const req = requestedDisplayId == null ? "" : String(requestedDisplayId).trim();
+  if (!req) {
+    const primary = displays.find((d) => d.is_primary) || displays[0];
+    return { ok: true, display: primary, displays };
+  }
+  const found = displays.find((d) => d.display_id === req);
+  if (!found) {
+    return {
+      ok: false,
+      errorCode: "display_not_found",
+      error: `Display '${req}' not found. Available display_id values: ${displays.map((d) => d.display_id).join(", ")}`,
+      available_displays: displays,
+    };
+  }
+  return { ok: true, display: found, displays };
+}
+
+/**
+ * Resolve display-local logical coordinates (0 <= x < logical_width, 0 <= y < logical_height)
+ * into:
+ * - global logical coordinates (for macOS CGEvent)
+ * - global physical pixel coordinates (for Windows SendInput)
+ */
+function resolveDisplayPoint({ screenApi, displayId, x, y, platform = process.platform }) {
+  const dispRes = resolveDisplay(screenApi, displayId);
+  if (!dispRes.ok) return dispRes;
+
+  const nx = Number(x);
+  const ny = Number(y);
+  if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+    return { ok: false, errorCode: "invalid_arguments", error: "x and y must be finite numbers" };
+  }
+  const d = dispRes.display;
+  if (nx < 0 || ny < 0 || nx >= d.logical_width || ny >= d.logical_height) {
+    return {
+      ok: false,
+      errorCode: "coordinates_out_of_bounds",
+      error: `Coordinates (${nx}, ${ny}) out of bounds for display '${d.display_id}' (${d.logical_width}x${d.logical_height} logical DIP).`,
+      display: d,
+    };
+  }
+
+  const globalLogicalX = d.origin_x + nx;
+  const globalLogicalY = d.origin_y + ny;
+
+  let globalPhysicalX = Math.round(globalLogicalX * d.scale_factor);
+  let globalPhysicalY = Math.round(globalLogicalY * d.scale_factor);
+  if (platform === "win32" && typeof screenApi?.dipToScreenPoint === "function") {
+    try {
+      const pt = screenApi.dipToScreenPoint({ x: Math.round(globalLogicalX), y: Math.round(globalLogicalY) });
+      if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+        globalPhysicalX = pt.x;
+        globalPhysicalY = pt.y;
+      }
+    } catch (_e) {
+      // Fallback to scale_factor approximation
+    }
+  }
+
+  return {
+    ok: true,
+    display: d,
+    localX: nx,
+    localY: ny,
+    globalLogicalX,
+    globalLogicalY,
+    globalPhysicalX,
+    globalPhysicalY,
+  };
+}
+
+function describeActionForHud(command, args = {}) {
+  switch (command) {
+    case "screenshot":
+      return "正在截取桌面画面";
+    case "mouse_move":
+      return `正在移动鼠标 (${Math.round(Number(args.x) || 0)}, ${Math.round(Number(args.y) || 0)})`;
+    case "mouse_click": {
+      const btn = args.button === "right" ? "右键" : args.button === "middle" ? "中键" : "点击";
+      const cnt = Number(args.click_count) === 2 ? "双击" : Number(args.click_count) === 3 ? "三击" : btn;
+      return `正在${cnt} (${Math.round(Number(args.x) || 0)}, ${Math.round(Number(args.y) || 0)})`;
+    }
+    case "mouse_scroll":
+      return `正在滚动画面 (${Math.round(Number(args.x) || 0)}, ${Math.round(Number(args.y) || 0)})`;
+    case "type":
+      return "正在输入键盘文本";
+    case "press_key": {
+      const mods = Array.isArray(args.modifiers) && args.modifiers.length ? `${args.modifiers.join("+")}+` : "";
+      return `正在按键 ${mods}${String(args.key || "")}`;
+    }
+    default:
+      return "正在执行桌面操作";
+  }
+}
+
+module.exports = {
+  SUPPORTED_PLATFORMS,
+  SUPPORTED_BUTTONS,
+  SUPPORTED_MODIFIERS,
+  MOD_SHIFT,
+  MOD_CTRL,
+  MOD_ALT,
+  MOD_SUPER,
+  MAX_TYPE_TEXT_LENGTH,
+  MAX_SCROLL_DELTA,
+  MACOS_KEYCODES,
+  WINDOWS_KEYCODES,
+  isSupportedPlatform,
+  normalizeModifiers,
+  resolveKeyCode,
+  normalizeButton,
+  normalizeClickCount,
+  normalizeScrollDeltas,
+  normalizeTypeText,
+  normalizeDisplayInfo,
+  collectDisplays,
+  resolveDisplay,
+  resolveDisplayPoint,
+  describeActionForHud,
+};
