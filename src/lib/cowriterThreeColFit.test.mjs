@@ -1,0 +1,87 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  THREE_COL_FIT_TREE_MIN_PX,
+  THREE_COL_FIT_PANE_MIN_PX,
+  THREE_COL_FIT_CHAT_CONTENT_MIN_PX,
+  THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX,
+  isNormalWidthThreeColFitEligible,
+  computeNormalThreeColFit,
+} from "./cowriterThreeColFit.js";
+
+function wideTreeTotalNeeded({ treeWidth, paneWidth, chatContentMaxPx }) {
+  return (treeWidth + 12) + paneWidth + 40 + (chatContentMaxPx + 20) + 40;
+}
+
+test("isNormalWidthThreeColFitEligible allows only normal-width cowriter and cocoder", () => {
+  assert.equal(isNormalWidthThreeColFitEligible({ chatLayoutMode: "cocoder", leftPaneWidthBucket: "" }), true);
+  assert.equal(isNormalWidthThreeColFitEligible({ chatLayoutMode: "cowriter", leftPaneWidthBucket: "" }), true);
+
+  assert.equal(isNormalWidthThreeColFitEligible({ chatLayoutMode: "cocoder", leftPaneWidthBucket: "flowbase" }), false);
+  assert.equal(isNormalWidthThreeColFitEligible({ chatLayoutMode: "cowriter", leftPaneWidthBucket: "flowbase" }), false);
+  assert.equal(isNormalWidthThreeColFitEligible({ chatLayoutMode: "coplanner", leftPaneWidthBucket: "xwide" }), false);
+  assert.equal(isNormalWidthThreeColFitEligible({ chatLayoutMode: "cobrowser", leftPaneWidthBucket: "xwide" }), false);
+  assert.equal(isNormalWidthThreeColFitEligible({ chatLayoutMode: "chat", leftPaneWidthBucket: "" }), false);
+});
+
+test("computeNormalThreeColFit proportionally shrinks normal widths to trigger existing cowriterWideTreeActive", () => {
+  const rowW = 1100;
+  const res = computeNormalThreeColFit({
+    rowWidthPx: rowW,
+    currentTreePx: 220,
+    currentPanePx: 600,
+    currentChatContentPx: 460,
+  });
+
+  assert.equal(res.canFit, true);
+  assert.ok(res.treeWidth >= THREE_COL_FIT_TREE_MIN_PX);
+  assert.ok(res.paneWidth >= THREE_COL_FIT_PANE_MIN_PX);
+  assert.ok(res.chatContentMaxPx >= THREE_COL_FIT_CHAT_CONTENT_MIN_PX);
+  assert.ok(wideTreeTotalNeeded(res) <= rowW, `Expected totalNeeded <= ${rowW}, got ${wideTreeTotalNeeded(res)}`);
+  assert.ok(rowW - wideTreeTotalNeeded(res) <= 2, "Should utilize available row width tightly");
+});
+
+test("computeNormalThreeColFit respects existing floors at exact minimum 912px", () => {
+  const exact = computeNormalThreeColFit({
+    rowWidthPx: 912,
+    currentTreePx: 180,
+    currentPanePx: 530,
+    currentChatContentPx: 450,
+  });
+  assert.equal(exact.canFit, true);
+  assert.equal(exact.treeWidth, 120);
+  assert.equal(exact.paneWidth, 320);
+  assert.equal(exact.chatContentMaxPx, 360);
+  assert.equal(wideTreeTotalNeeded(exact), 912);
+});
+
+test("computeNormalThreeColFit refuses widths below existing drag-bound minimum 912px cleanly", () => {
+  for (const w of [0, -50, 600, 815, 911]) {
+    const res = computeNormalThreeColFit({
+      rowWidthPx: w,
+      currentTreePx: 180,
+      currentPanePx: 530,
+      currentChatContentPx: 450,
+    });
+    assert.equal(res.canFit, false);
+    assert.equal(res.minRowWidth, 912);
+    assert.equal(res.treeWidth, 0);
+    assert.equal(res.paneWidth, 0);
+    assert.equal(res.chatContentMaxPx, 0);
+  }
+});
+
+test("computeNormalThreeColFit scales proportionally when all three columns stay above floors", () => {
+  const rowW = 1200;
+  const res = computeNormalThreeColFit({
+    rowWidthPx: rowW,
+    currentTreePx: 200,
+    currentPanePx: 600,
+    currentChatContentPx: 500, // outer 520
+  });
+  assert.equal(res.canFit, true);
+  assert.ok(wideTreeTotalNeeded(res) <= rowW);
+  const ratioPaneTree = res.paneWidth / res.treeWidth;
+  assert.ok(Math.abs(ratioPaneTree - 600 / 200) < 0.08);
+});

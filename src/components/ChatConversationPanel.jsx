@@ -18,6 +18,7 @@ import { ConversationReferencesProvider } from "../flops-chat-ui/ConversationRef
 import { useComposerReferences, useConversationReferencePaste, useInsertConversationReference } from '../flops-chat-ui/useComposerReferences.js';
 import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Pin } from "lucide-react";
 import { flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
 import {
@@ -205,6 +206,7 @@ import {
   readChatLayoutMap,
   normalizeCowriterLayoutFromSaved,
   defaultCowriterPaneWidthPx,
+  maxCowriterPaneWidthForRow,
   clampCowriterPaneWidthPx,
   effectiveCowriterPaneWidthPx,
   cowriterPanePreferenceForRowPx,
@@ -224,6 +226,10 @@ import {
   COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX,
   COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
 } from "../lib/cowriterLayoutStorage.js";
+import {
+  isNormalWidthThreeColFitEligible,
+  computeNormalThreeColFit,
+} from "../lib/cowriterThreeColFit.js";
 import {
   makeCowriterCreateDraftDocId,
   extractCreateDocFromMdStreamFields,
@@ -10490,15 +10496,16 @@ function ChatConversationPanel({
   // 从而与其完全一致（不再走已删除的双语专属 cap / 强制铺满路径）。xwide 不参与折算：浏览器/coplanner 恒 xwide。
   // cocoder：文件 tab=窄版；git tab（activeFileKey 是 git: key → cocoderActiveGitTab 真）并入宽版，
   // 与 cowriter Base(flowbase) 文档同口径——git graph 需要更宽的横向空间。
+  const leftPaneWidthBucketVal = leftPaneWidthBucket({
+    chatLayoutMode,
+    cowriterDocKind: effectiveCowriterDocKind,
+    cowriterDocWide,
+    cocoderActiveGitTab,
+    cocoderActiveLensTab,
+  });
   const leftPaneWidthKind = bootPaneSkeletonVisible
     ? bootLayoutHint?.widthBucket || bootLayoutHint?.docKind || ""
-    : leftPaneWidthBucket({
-        chatLayoutMode,
-        cowriterDocKind: effectiveCowriterDocKind,
-        cowriterDocWide,
-        cocoderActiveGitTab,
-        cocoderActiveLensTab,
-      }) || (cocoderVisible ? "" : effectiveCowriterDocKind);
+    : leftPaneWidthBucketVal || (cocoderVisible ? "" : effectiveCowriterDocKind);
 
   // 侧栏 aria 标签（wide-tree 下头部渲染的是切换器而非标题文本，标题仅存活于 aria）
   const leftPaneSidebarAriaLabel = coplannerVisible
@@ -10684,6 +10691,78 @@ function ChatConversationPanel({
     return rowW >= totalNeeded;
   }, [cobrowserVisible, leftPaneVisible, bootDocSkeletonVisible, cowriterExternalTreeResizing, cowriterPaneEffectiveWidthPx, cowriterFullRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
   cowriterWideTreeActiveRef.current = cowriterWideTreeActive;
+
+  /**
+   * 窄屏浮层目录「固定为三栏」：不新增独立布局模式，只复用现有拖拽下限与 cowriterWideTreeActive 判定，
+   * 仅限普通宽度文档/代码桶（leftPaneWidthBucket === ""）。点击后一次性按比例调整三栏正常宽度并落库，
+   * 让现有外置目录列自然展开，后续拖拽/缩放/收起均沿用既有逻辑。
+   */
+  const normalWidthThreeColFitEligible =
+    !cowriterWideTreeActive &&
+    !bootPaneSkeletonVisible &&
+    !cobrowserVisible &&
+    (cowriterVisible || cocoderVisible) &&
+    isNormalWidthThreeColFitEligible({
+      chatLayoutMode,
+      leftPaneWidthBucket: leftPaneWidthBucketVal,
+    });
+
+  const normalWidthThreeColFit = useMemo(() => {
+    if (!normalWidthThreeColFitEligible) return null;
+    return computeNormalThreeColFit({
+      rowWidthPx: cowriterFullRowWidthPx,
+      currentTreePx: cowriterExternalTreeWidth,
+      currentPanePx: cowriterPaneWidth,
+      currentChatContentPx: cowriterChatContentUserPx,
+      maxPanePx: maxCowriterPaneWidthForRow(cowriterFullRowWidthPx, cowriterChromeTextPreset, ""),
+      inlinePadPx: COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+    });
+  }, [
+    normalWidthThreeColFitEligible,
+    cowriterFullRowWidthPx,
+    cowriterExternalTreeWidth,
+    cowriterPaneWidth,
+    cowriterChatContentUserPx,
+    cowriterChromeTextPreset,
+  ]);
+
+  const applyNormalThreeColFit = useCallback(() => {
+    if (!normalWidthThreeColFit?.canFit) return;
+    const { treeWidth, paneWidth, chatContentMaxPx } = normalWidthThreeColFit;
+    cowriterExternalTreeWidthRef.current = treeWidth;
+    setCowriterExternalTreeWidth(treeWidth);
+    try {
+      lsSet(LS_KEYS.cowriterExternalTreeWidth, treeWidth);
+    } catch {
+      /* ignore */
+    }
+    cowriterPanePinnedRef.current = true;
+    cowriterPaneWidthRef.current = paneWidth;
+    setCowriterPaneWidth(paneWidth);
+    persistCowriterDocPaneWidthPx(paneWidth);
+    cowriterChatContentUserPxRef.current = chatContentMaxPx;
+    setCowriterChatContentUserPx(chatContentMaxPx);
+    persistCowriterChatContentMaxWidthPx(chatContentMaxPx);
+  }, [normalWidthThreeColFit]);
+
+  const treeDrawerPinAction = useMemo(() => {
+    if (!normalWidthThreeColFitEligible) return null;
+    const canFit = Boolean(normalWidthThreeColFit?.canFit);
+    const minRowW = normalWidthThreeColFit?.minRowWidth || 912;
+    return (
+      <button
+        type="button"
+        className={`cowriter-flowdoc-tree-panel-pin${canFit ? "" : " cowriter-flowdoc-tree-panel-pin--disabled"}`}
+        onClick={canFit ? applyNormalThreeColFit : undefined}
+        disabled={!canFit}
+        aria-label={canFit ? "固定目录为三栏" : "当前窗口过窄，无法固定为三栏"}
+        title={canFit ? "调整宽度以固定三栏并排" : `当前窗口过窄（需至少 ${minRowW}px），无法三栏并排`}
+        data-testid="tree-drawer-pin-btn"
+      >
+        <Pin size={14} strokeWidth={2} aria-hidden />
+      </button>
+    );
+  }, [normalWidthThreeColFitEligible, normalWidthThreeColFit?.canFit, normalWidthThreeColFit?.minRowWidth, applyNormalThreeColFit]);
 
   /**
    * 左区顶栏那一格模式切换器的形态（LeftPaneLeadControls switcher）：
@@ -11706,6 +11785,7 @@ function ChatConversationPanel({
             hideInlineTreeUI={cowriterWideTreeActive}
             treeWidth={cowriterExternalTreeWidth}
             onTreeResizeStart={onCowriterInlineTreeResizeStart}
+            treeHeaderActions={treeDrawerPinAction}
             onPickSelectionAsChatRef={handlePickSelectionAsChatRef}
             onPickDocAsChatRef={(docId, opts) =>
               handlePickFlowDocRef({ docId, title: opts?.label || "", docType: opts?.docType || "" })
@@ -11801,6 +11881,7 @@ function ChatConversationPanel({
             LeadControls={leftPaneLeadSwitcher === "capsule" ? LeftPaneLeadControlsCapsule : LeftPaneLeadControls}
             treeWidth={cowriterExternalTreeWidth}
             onTreeResizeStart={onCowriterInlineTreeResizeStart}
+            treeHeaderActions={treeDrawerPinAction}
             session={session}
             sessionId={panelId}
             roots={cocoderRoots}

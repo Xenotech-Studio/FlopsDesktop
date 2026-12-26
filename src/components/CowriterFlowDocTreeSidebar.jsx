@@ -429,6 +429,8 @@ export default function CowriterFlowDocTreeSidebar({
   cacheKey = null,
   /** 头部标题槽（React node，可选）：传入时不渲染文本标题，改渲染此节点（如三态切换器）。 */
   headerSlot = null,
+  /** 头部右侧自定义操作槽（如窄屏浮层固定三栏按钮），紧邻收起按钮渲染。 */
+  headerActions = null,
   /** 对话级偏好：active 文档变化时是否自动展开路径+滚动定位（false 时树保持原位不跟随切 tab）。 */
   autoRevealActive = true,
   /** tab 右键「在文件树中定位」请求（{docId,nonce}|null）：展开路径+滚动+短暂高亮，接收后回调 onRevealed，异步目标由组件保留待定位请求。 */
@@ -1212,19 +1214,38 @@ export default function CowriterFlowDocTreeSidebar({
           ) : (
             <span className="cowriter-flowdoc-tree-panel-title">{headerTitle}</span>
           )}
-          <button
-            type="button"
-            className="cowriter-flowdoc-tree-panel-close"
-            onClick={onClose}
-            aria-label={isDialog ? "关闭文档树" : "收起侧边栏"}
-            title={isDialog ? "关闭" : "收起侧边栏"}
-          >
-            {isDialog ? (
-              <X size={16} strokeWidth={2} aria-hidden />
-            ) : (
-              <PanelLeftClose size={16} strokeWidth={2} aria-hidden />
-            )}
-          </button>
+          {headerActions ? (
+            <div className="cowriter-flowdoc-tree-panel-header-actions">
+              {headerActions}
+              <button
+                type="button"
+                className="cowriter-flowdoc-tree-panel-close"
+                onClick={onClose}
+                aria-label={isDialog ? "关闭文档树" : "收起侧边栏"}
+                title={isDialog ? "关闭" : "收起侧边栏"}
+              >
+                {isDialog ? (
+                  <X size={16} strokeWidth={2} aria-hidden />
+                ) : (
+                  <PanelLeftClose size={16} strokeWidth={2} aria-hidden />
+                )}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="cowriter-flowdoc-tree-panel-close"
+              onClick={onClose}
+              aria-label={isDialog ? "关闭文档树" : "收起侧边栏"}
+              title={isDialog ? "关闭" : "收起侧边栏"}
+            >
+              {isDialog ? (
+                <X size={16} strokeWidth={2} aria-hidden />
+              ) : (
+                <PanelLeftClose size={16} strokeWidth={2} aria-hidden />
+              )}
+            </button>
+          )}
         </div>
         <div
           className="cowriter-flowdoc-tree-panel-body"

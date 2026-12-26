@@ -2581,7 +2581,7 @@ html[data-theme="dark"]
 .cowriter-doc-pane
   > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
   .cowriter-flowdoc-tree-panel-header {
-  padding: 14px 10px 10px 16px;
+  padding: 14px 12px 10px 16px;
   border-bottom: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 50%, transparent);
 }
 
@@ -2625,10 +2625,113 @@ html[data-theme="dark"]
   color: var(--color-text);
 }
 
+/* 窄屏浮层目录内部留白与独立滚动条槽：
+   同时覆盖文档树(.cowriter-flowdoc-tree-panel-body)与代码树(.cocoder-tree-body)，
+   仅限定于 .cowriter-doc-pane > 直接子级浮层抽屉，不影响宽屏外置栏/居中模态/DocsWorkspace。
+   Electron 45 (Chromium 121+) 中非 auto 的 scrollbar-color 会禁用 ::-webkit-scrollbar
+   并退化为 0px 悬浮滚动条，导致滚动条压在行尾操作按钮上；故在常态与 :hover 均显式保持 auto，
+   由自定义 ::-webkit-scrollbar + scrollbar-gutter:stable 稳定预留右侧滚动条专用空间。 */
 .cowriter-doc-pane
   > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
-  .cowriter-flowdoc-tree-panel-body {
-  padding: 8px 4px 12px 10px;
+  .cowriter-flowdoc-tree-panel-body,
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cocoder-tree-body {
+  --tree-drawer-scrollbar-gutter: 9px;
+  --tree-drawer-scrollbar-thumb: transparent;
+  --tree-drawer-scrollbar-thumb-hover: rgba(0, 0, 0, 0.32);
+  padding: 10px 8px 14px 12px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  scrollbar-color: auto;
+  scrollbar-width: auto;
+}
+
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cowriter-flowdoc-tree-panel-body:hover,
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cowriter-flowdoc-tree-panel-body:focus-within,
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cocoder-tree-body:hover {
+  --tree-drawer-scrollbar-thumb: rgba(0, 0, 0, 0.22);
+  scrollbar-color: auto;
+}
+
+html[data-theme="dark"]
+  .cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cowriter-flowdoc-tree-panel-body,
+html[data-theme="dark"]
+  .cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cocoder-tree-body {
+  --tree-drawer-scrollbar-thumb: transparent;
+  --tree-drawer-scrollbar-thumb-hover: rgba(255, 255, 255, 0.34);
+  scrollbar-color: auto;
+}
+
+html[data-theme="dark"]
+  .cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cowriter-flowdoc-tree-panel-body:hover,
+html[data-theme="dark"]
+  .cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cowriter-flowdoc-tree-panel-body:focus-within,
+html[data-theme="dark"]
+  .cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cocoder-tree-body:hover {
+  --tree-drawer-scrollbar-thumb: rgba(255, 255, 255, 0.22);
+  scrollbar-color: auto;
+}
+
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cowriter-flowdoc-tree-panel-body::-webkit-scrollbar,
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cocoder-tree-body::-webkit-scrollbar {
+  width: var(--tree-drawer-scrollbar-gutter);
+  height: var(--tree-drawer-scrollbar-gutter);
+}
+
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cowriter-flowdoc-tree-panel-body::-webkit-scrollbar-track,
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cocoder-tree-body::-webkit-scrollbar-track {
+  background: transparent;
+  border: none;
+}
+
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cowriter-flowdoc-tree-panel-body::-webkit-scrollbar-thumb,
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cocoder-tree-body::-webkit-scrollbar-thumb {
+  background-color: var(--tree-drawer-scrollbar-thumb, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cowriter-flowdoc-tree-panel-body:hover::-webkit-scrollbar-thumb:hover,
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cowriter-flowdoc-tree-panel-body:focus-within::-webkit-scrollbar-thumb:hover,
+.cowriter-doc-pane
+  > .cowriter-flowdoc-tree-panel:not(.cowriter-flowdoc-tree-panel--dialog)
+  .cocoder-tree-body:hover::-webkit-scrollbar-thumb:hover {
+  background-color: var(--tree-drawer-scrollbar-thumb-hover, rgba(0, 0, 0, 0.32));
 }
 
 /* 窄屏内联抽屉右缘拖拽把手：跨在右边框两侧 8px 命中区，与宽屏外置侧栏共用同一宽度状态。
@@ -2963,6 +3066,50 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
 }
 
 .cowriter-flowdoc-tree-panel-close:focus-visible {
+  outline: 2px solid var(--color-accent, #2563eb);
+  outline-offset: 2px;
+}
+
+.cowriter-flowdoc-tree-panel-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.cowriter-flowdoc-tree-panel-pin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+
+.cowriter-flowdoc-tree-panel-pin:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.06);
+  color: var(--color-text);
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-pin:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--color-text);
+}
+
+.cowriter-flowdoc-tree-panel-pin--disabled,
+.cowriter-flowdoc-tree-panel-pin:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.cowriter-flowdoc-tree-panel-pin:focus-visible {
   outline: 2px solid var(--color-accent, #2563eb);
   outline-offset: 2px;
 }

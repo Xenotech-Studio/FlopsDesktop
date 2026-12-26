@@ -1667,6 +1667,8 @@ export default function CowriterDocPane({
   /** 内联目录抽屉宽度（px）与拖拽回调：与宽屏外置侧栏同源 */
   treeWidth = undefined,
   onTreeResizeStart = null,
+  /** 窄屏内联目录抽屉头部右侧附加操作（如固定为三栏按钮） */
+  treeHeaderActions = null,
   /** 可选：为加密对话生成 X-Flops-K-Conv-Wire 供草稿区跨对话授权树查询 */
   getKConvWire = null,
 }) {
@@ -1747,6 +1749,9 @@ export default function CowriterDocPane({
   const paneRef = useRef(null);
   const docStackRef = useRef(null);
   const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
+  useEffect(() => {
+    if (hideInlineTreeUI) setTreeSidebarOpen(false);
+  }, [hideInlineTreeUI]);
   useEffect(() => {
     if (!paneActive || hideInlineTreeUI || !isMac()) return undefined;
     const toggleInlineTree = (e) => {
@@ -2679,6 +2684,7 @@ export default function CowriterDocPane({
           onRevealed={onTreeRevealed}
           treeWidth={treeWidth}
           onResizeStart={onTreeResizeStart}
+          headerActions={treeHeaderActions}
           draftsSectionMode="session"
           currentConversationId={conversationId}
           conversationTitleById={conversationTitleById}
