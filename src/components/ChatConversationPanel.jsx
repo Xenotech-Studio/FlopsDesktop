@@ -227,6 +227,10 @@ import {
   COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
 } from "../lib/cowriterLayoutStorage.js";
 import {
+  THREE_COL_FIT_TREE_MIN_PX as COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX,
+  THREE_COL_FIT_TREE_MAX_PX as COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX,
+  parseSavedExternalTreeWidthPx,
+  resolveExternalTreeWidthPx,
   isNormalWidthThreeColFitEligible,
   computeNormalThreeColFit,
 } from "../lib/cowriterThreeColFit.js";
@@ -279,11 +283,8 @@ import {
   resolveMidGenerationPrimaryAction,
 } from "../utils/composerInterjectionShortcut.mjs";
 
-/** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
+/** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage 与偏置参数（默认/上下限见 cowriterThreeColFit.js） */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
-const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 180;
-const COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX = 120;
-const COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX = 600;
 const COWRITER_INLINE_TREE_MAX_RATIO = 0.86;
 const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
 /**
@@ -3058,39 +3059,34 @@ function ChatConversationPanel({
   const cowriterChatResizeStartUserPx = useRef(0);
   const cowriterChatContentUserPxRef = useRef(cowriterChatContentUserPx);
 
-  const [cowriterExternalTreeWidth, setCowriterExternalTreeWidth] = useState(() => {
+  const [savedCowriterExternalTreeWidth, setSavedCowriterExternalTreeWidth] = useState(() => {
     try {
-      const saved = lsGet(LS_KEYS.cowriterExternalTreeWidth, null);
-      if (saved != null && saved !== "") {
-        const n = parseInt(saved, 10);
-        if (
-          Number.isFinite(n) &&
-          n >= COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX &&
-          n <= COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX
-        ) {
-          return n;
-        }
-      }
+      return parseSavedExternalTreeWidthPx(lsGet(LS_KEYS.cowriterExternalTreeWidth, null));
     } catch {
-      /* ignore */
+      return null;
     }
-    return COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX;
   });
   const [cowriterExternalTreeResizing, setCowriterExternalTreeResizing] = useState(false);
   const cowriterExternalTreeResizingRef = useRef(false);
   const cowriterExternalTreeResizeStartX = useRef(0);
   const cowriterExternalTreeResizeStartWidth = useRef(0);
-  const cowriterExternalTreeResizeSavedWidthRef = useRef(cowriterExternalTreeWidth);
+  const cowriterExternalTreeResizeSavedWidthRef = useRef(savedCowriterExternalTreeWidth);
   const cowriterExternalTreeResizeMinWidthRef = useRef(COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX);
   const cowriterExternalTreeResizeMaxWidthRef = useRef(COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX);
   const cowriterExternalTreeResizeMovedRef = useRef(false);
   const cowriterWideTreeDragLockRef = useRef(null);
   const cowriterWideTreeActiveRef = useRef(false);
-  const cowriterExternalTreeWidthRef = useRef(cowriterExternalTreeWidth);
+  const savedCowriterExternalTreeWidthRef = useRef(savedCowriterExternalTreeWidth);
+  const cowriterExternalTreeWidthRef = useRef(
+    resolveExternalTreeWidthPx({
+      savedWidthPx: savedCowriterExternalTreeWidth,
+      chatLayoutMode,
+    }),
+  );
 
   useEffect(() => {
-    cowriterExternalTreeWidthRef.current = cowriterExternalTreeWidth;
-  }, [cowriterExternalTreeWidth]);
+    savedCowriterExternalTreeWidthRef.current = savedCowriterExternalTreeWidth;
+  }, [savedCowriterExternalTreeWidth]);
 
   useEffect(() => {
     cowriterExternalTreeResizingRef.current = cowriterExternalTreeResizing;
@@ -3100,24 +3096,14 @@ function ChatConversationPanel({
     if (cowriterExternalTreeResizingRef.current) return;
     const all = patch?.__cleared === true;
     if (!all && !Object.prototype.hasOwnProperty.call(patch || {}, LS_KEYS.cowriterExternalTreeWidth)) return;
-    let next = COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX;
+    let next = null;
     try {
-      const saved = lsGet(LS_KEYS.cowriterExternalTreeWidth, null);
-      if (saved != null && saved !== "") {
-        const n = parseInt(saved, 10);
-        if (
-          Number.isFinite(n) &&
-          n >= COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX &&
-          n <= COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX
-        ) {
-          next = n;
-        }
-      }
+      next = parseSavedExternalTreeWidthPx(lsGet(LS_KEYS.cowriterExternalTreeWidth, null));
     } catch {
       /* ignore */
     }
-    cowriterExternalTreeWidthRef.current = next;
-    setCowriterExternalTreeWidth(next);
+    savedCowriterExternalTreeWidthRef.current = next;
+    setSavedCowriterExternalTreeWidth(next);
   }, []);
 
   useEffect(
@@ -3154,12 +3140,12 @@ function ChatConversationPanel({
       if (cancel) {
         if (moved) {
           const restored = cowriterExternalTreeResizeSavedWidthRef.current;
-          cowriterExternalTreeWidthRef.current = restored;
-          setCowriterExternalTreeWidth(restored);
+          savedCowriterExternalTreeWidthRef.current = restored;
+          setSavedCowriterExternalTreeWidth(restored);
         }
-      } else if (moved) {
+      } else if (moved && savedCowriterExternalTreeWidthRef.current != null) {
         try {
-          lsSet(LS_KEYS.cowriterExternalTreeWidth, cowriterExternalTreeWidthRef.current);
+          lsSet(LS_KEYS.cowriterExternalTreeWidth, savedCowriterExternalTreeWidthRef.current);
         } catch {
           /* ignore */
         }
@@ -3177,8 +3163,9 @@ function ChatConversationPanel({
       const minW = cowriterExternalTreeResizeMinWidthRef.current;
       const maxW = cowriterExternalTreeResizeMaxWidthRef.current;
       const next = Math.round(Math.max(minW, Math.min(maxW, cowriterExternalTreeResizeStartWidth.current + deltaX)));
+      savedCowriterExternalTreeWidthRef.current = next;
       cowriterExternalTreeWidthRef.current = next;
-      setCowriterExternalTreeWidth(next);
+      setSavedCowriterExternalTreeWidth(next);
     };
     const handleMouseUp = () => finishResize({ cancel: false });
     const handleBlur = () => finishResize({ cancel: false });
@@ -3222,7 +3209,7 @@ function ChatConversationPanel({
     e.preventDefault();
     e.stopPropagation();
     cowriterExternalTreeResizeStartX.current = e.clientX;
-    cowriterExternalTreeResizeSavedWidthRef.current = cowriterExternalTreeWidthRef.current;
+    cowriterExternalTreeResizeSavedWidthRef.current = savedCowriterExternalTreeWidthRef.current;
     cowriterExternalTreeResizeStartWidth.current = cowriterExternalTreeWidthRef.current;
     cowriterExternalTreeResizeMinWidthRef.current = COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX;
     cowriterExternalTreeResizeMaxWidthRef.current = COWRITER_EXTERNAL_TREE_MAX_WIDTH_PX;
@@ -3250,7 +3237,7 @@ function ChatConversationPanel({
     const minW = Math.min(COWRITER_EXTERNAL_TREE_MIN_WIDTH_PX, maxW);
     const renderedW = panelEl ? Math.round(panelEl.getBoundingClientRect().width) : 0;
     cowriterExternalTreeResizeStartX.current = e.clientX;
-    cowriterExternalTreeResizeSavedWidthRef.current = cowriterExternalTreeWidthRef.current;
+    cowriterExternalTreeResizeSavedWidthRef.current = savedCowriterExternalTreeWidthRef.current;
     cowriterExternalTreeResizeStartWidth.current =
       renderedW > 0 ? renderedW : Math.min(cowriterExternalTreeWidthRef.current, maxW);
     cowriterExternalTreeResizeMinWidthRef.current = minW;
@@ -10507,6 +10494,15 @@ function ChatConversationPanel({
     ? bootLayoutHint?.widthBucket || bootLayoutHint?.docKind || ""
     : leftPaneWidthBucketVal || (cocoderVisible ? "" : effectiveCowriterDocKind);
 
+  const effectiveTreeLayoutMode = bootPaneSkeletonVisible
+    ? bootLayoutHint?.mode || chatLayoutMode
+    : chatLayoutMode;
+  const cowriterExternalTreeWidth = resolveExternalTreeWidthPx({
+    savedWidthPx: savedCowriterExternalTreeWidth,
+    chatLayoutMode: effectiveTreeLayoutMode,
+  });
+  cowriterExternalTreeWidthRef.current = cowriterExternalTreeWidth;
+
   // 侧栏 aria 标签（wide-tree 下头部渲染的是切换器而非标题文本，标题仅存活于 aria）
   const leftPaneSidebarAriaLabel = coplannerVisible
     ? "项目目录"
@@ -10729,8 +10725,9 @@ function ChatConversationPanel({
   const applyNormalThreeColFit = useCallback(() => {
     if (!normalWidthThreeColFit?.canFit) return;
     const { treeWidth, paneWidth, chatContentMaxPx } = normalWidthThreeColFit;
+    savedCowriterExternalTreeWidthRef.current = treeWidth;
     cowriterExternalTreeWidthRef.current = treeWidth;
-    setCowriterExternalTreeWidth(treeWidth);
+    setSavedCowriterExternalTreeWidth(treeWidth);
     try {
       lsSet(LS_KEYS.cowriterExternalTreeWidth, treeWidth);
     } catch {

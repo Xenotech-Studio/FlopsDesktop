@@ -6,6 +6,10 @@ import {
   THREE_COL_FIT_PANE_MIN_PX,
   THREE_COL_FIT_CHAT_CONTENT_MIN_PX,
   THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX,
+  COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX,
+  COCODER_EXTERNAL_TREE_DEFAULT_WIDTH_PX,
+  parseSavedExternalTreeWidthPx,
+  resolveExternalTreeWidthPx,
   isNormalWidthThreeColFitEligible,
   computeNormalThreeColFit,
 } from "./cowriterThreeColFit.js";
@@ -84,4 +88,42 @@ test("computeNormalThreeColFit scales proportionally when all three columns stay
   assert.ok(wideTreeTotalNeeded(res) <= rowW);
   const ratioPaneTree = res.paneWidth / res.treeWidth;
   assert.ok(Math.abs(ratioPaneTree - 600 / 200) < 0.08);
+});
+
+test("resolveExternalTreeWidthPx uses 270px default for Cocoder only when no saved width exists", () => {
+  assert.equal(COCODER_EXTERNAL_TREE_DEFAULT_WIDTH_PX, 270);
+  assert.equal(COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX, 180);
+
+  // New user (no saved preference)
+  assert.equal(resolveExternalTreeWidthPx({ savedWidthPx: null, chatLayoutMode: "cocoder" }), 270);
+  assert.equal(resolveExternalTreeWidthPx({ savedWidthPx: null, chatLayoutMode: "cowriter" }), 180);
+  assert.equal(resolveExternalTreeWidthPx({ savedWidthPx: null, chatLayoutMode: "coplanner" }), 180);
+
+  // Existing user preference always wins unchanged across modes
+  assert.equal(resolveExternalTreeWidthPx({ savedWidthPx: 266, chatLayoutMode: "cocoder" }), 266);
+  assert.equal(resolveExternalTreeWidthPx({ savedWidthPx: 266, chatLayoutMode: "cowriter" }), 266);
+  assert.equal(resolveExternalTreeWidthPx({ savedWidthPx: 150, chatLayoutMode: "cocoder" }), 150);
+
+  // parseSavedExternalTreeWidthPx validates bounds and treats empty/out-of-range as unset
+  assert.equal(parseSavedExternalTreeWidthPx(null), null);
+  assert.equal(parseSavedExternalTreeWidthPx(""), null);
+  assert.equal(parseSavedExternalTreeWidthPx("266"), 266);
+  assert.equal(parseSavedExternalTreeWidthPx(266), 266);
+  assert.equal(parseSavedExternalTreeWidthPx(119), null);
+  assert.equal(parseSavedExternalTreeWidthPx(601), null);
+});
+
+test("computeNormalThreeColFit works cleanly starting from new 270px Cocoder default", () => {
+  const rowW = 1100;
+  const res = computeNormalThreeColFit({
+    rowWidthPx: rowW,
+    currentTreePx: COCODER_EXTERNAL_TREE_DEFAULT_WIDTH_PX,
+    currentPanePx: 530,
+    currentChatContentPx: 450,
+  });
+  assert.equal(res.canFit, true);
+  assert.ok(res.treeWidth >= THREE_COL_FIT_TREE_MIN_PX);
+  assert.ok(res.paneWidth >= THREE_COL_FIT_PANE_MIN_PX);
+  assert.ok(res.chatContentMaxPx >= THREE_COL_FIT_CHAT_CONTENT_MIN_PX);
+  assert.ok(wideTreeTotalNeeded(res) <= rowW);
 });

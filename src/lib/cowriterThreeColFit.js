@@ -15,10 +15,48 @@
 
 export const THREE_COL_FIT_TREE_MIN_PX = 120;
 export const THREE_COL_FIT_TREE_MAX_PX = 600;
+export const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 180;
+export const COCODER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 270;
 export const THREE_COL_FIT_PANE_MIN_PX = 320;
 export const THREE_COL_FIT_CHAT_CONTENT_MIN_PX = 360;
 export const THREE_COL_FIT_CHAT_INLINE_PAD_PX = 10;
 export const THREE_COL_FIT_WIDE_TREE_OVERHEAD_PX = 92; // 12 + 40 + 40 (matches ChatConversationPanel cowriterWideTreeActive)
+
+/**
+ * Parse a persisted external tree width value from localSettings.
+ * Returns null when unset or out of valid drag bounds so mode-specific defaults apply.
+ */
+export function parseSavedExternalTreeWidthPx(raw) {
+  if (raw == null || raw === "") return null;
+  const n = parseInt(String(raw).trim(), 10);
+  if (
+    Number.isFinite(n) &&
+    n >= THREE_COL_FIT_TREE_MIN_PX &&
+    n <= THREE_COL_FIT_TREE_MAX_PX
+  ) {
+    return n;
+  }
+  return null;
+}
+
+/**
+ * Resolve the effective directory sidebar width:
+ *   - User-saved preference always wins (preserving existing manual width across all modes).
+ *   - When unset, Cocoder defaults to 270px (rounded from 266px) while CoDoc/CoPlanner keep 180px.
+ */
+export function resolveExternalTreeWidthPx({ savedWidthPx, chatLayoutMode }) {
+  if (
+    savedWidthPx != null &&
+    Number.isFinite(savedWidthPx) &&
+    savedWidthPx >= THREE_COL_FIT_TREE_MIN_PX &&
+    savedWidthPx <= THREE_COL_FIT_TREE_MAX_PX
+  ) {
+    return savedWidthPx;
+  }
+  return chatLayoutMode === "cocoder"
+    ? COCODER_EXTERNAL_TREE_DEFAULT_WIDTH_PX
+    : COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX;
+}
 
 export function isNormalWidthThreeColFitEligible({ chatLayoutMode, leftPaneWidthBucket }) {
   return (
