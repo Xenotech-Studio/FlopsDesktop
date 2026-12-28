@@ -42,6 +42,9 @@ function createWindowsComputerUseBackend(deps = {}) {
     spawnImpl = spawn,
     useDaemon = typeof deps.runHelper !== "function",
     onDaemonEvent = null,
+    now = () => Date.now(),
+    daemonStartupTimeoutMs = 2500,
+    statusCacheTtlMs = 10000,
     runHelper = (exePath, args) =>
       execFileSync(exePath, args, {
         encoding: "utf8",
@@ -52,11 +55,15 @@ function createWindowsComputerUseBackend(deps = {}) {
   } = deps;
 
   let daemonProc = null;
+  let daemonProcState = null;
   let daemonReady = false;
   let daemonStartPromise = null;
   let daemonStdoutBuf = "";
   let daemonSeq = 0;
   let cachedDaemonStatus = null;
+  let cachedSyncStatus = null;
+  let cachedSyncStatusAtMs = 0;
+  let cooldownUntilWallMs = 0;
   let daemonFaulted = false;
   const pendingReqs = new Map();
 
@@ -68,7 +75,48 @@ function createWindowsComputerUseBackend(deps = {}) {
     pendingReqs.clear();
   }
 
-  function handleDaemonLine(line) {
+  function updateCooldownDeadline(remainingMs) {
+    const rem = Number(remainingMs);
+    if (Number.isFinite(rem) && rem > 0) {
+      const target = now() + rem;
+      if (target > cooldownUntilWallMs) {
+        cooldownUntilWallMs = target;
+      }
+    } else if (Number.isFinite(rem) && rem === 0) {
+      cooldownUntilWallMs = 0;
+    }
+  }
+
+  function terminateChild(procState) {
+    if (!procState || !procState.proc) return;
+    procState.stopping = true;
+    const proc = procState.proc;
+    try {
+      proc.stdin?.write("0\temergency-release\n0\tshutdown\n");
+      proc.stdin?.end();
+    } catch (_e) {
+      try {
+        proc.kill?.();
+      } catch (_k) {
+        /* ignore */
+      }
+      return;
+    }
+    // Grace period so daemon finishes EmergencyReleaseLedgerLocked before force-kill fallback
+    if (typeof proc.kill === "function") {
+      procState.killTimer = setTimeout(() => {
+        try {
+          if (!proc.killed) proc.kill();
+        } catch (_k) {
+          /* ignore */
+        }
+      }, 600);
+      procState.killTimer.unref?.();
+    }
+  }
+
+  function handleDaemonLine(line, procState) {
+    if (procState !== daemonProcState) return;
     const trimmed = String(line || "").trim();
     if (!trimmed) return;
     let msg;
@@ -83,12 +131,14 @@ function createWindowsComputerUseBackend(deps = {}) {
       daemonReady = true;
       if (msg.status && typeof msg.status === "object") {
         cachedDaemonStatus = msg.status;
+        updateCooldownDeadline(msg.status.cooldownRemainingMs);
         daemonFaulted = Boolean(msg.status.faultListenerLost || msg.status.listenerHealthy === false);
       }
       return;
     }
 
     if (msg.event === "user_preempted") {
+      updateCooldownDeadline(msg.retryAfterMs);
       if (cachedDaemonStatus) {
         cachedDaemonStatus = {
           ...cachedDaemonStatus,
@@ -129,6 +179,7 @@ function createWindowsComputerUseBackend(deps = {}) {
       const result = msg.result && typeof msg.result === "object" ? msg.result : { ok: false, error: "empty daemon result" };
       if (entry.cmd === "status" && result.ok) {
         cachedDaemonStatus = result;
+        updateCooldownDeadline(result.cooldownRemainingMs);
         daemonFaulted = Boolean(result.faultListenerLost || result.listenerHealthy === false);
       }
       entry.resolve(result);
@@ -164,49 +215,77 @@ function createWindowsComputerUseBackend(deps = {}) {
         resolve(res);
       };
 
+      let proc;
       try {
-        daemonProc = spawnImpl(resolved.path, ["--daemon"], {
+        proc = spawnImpl(resolved.path, ["--daemon"], {
           windowsHide: true,
           stdio: ["pipe", "pipe", "ignore"],
         });
       } catch (err) {
-        daemonProc = null;
         finish({ ok: false, errorCode: "helper_exec_failed", error: err?.message || String(err) });
         return;
       }
 
+      const procState = { proc, stopping: false, killTimer: null };
+      daemonProc = proc;
+      daemonProcState = procState;
       daemonReady = false;
       daemonFaulted = false;
       daemonStdoutBuf = "";
 
       const readyTimer = setTimeout(() => {
-        if (!daemonReady) {
-          finish({
-            ok: false,
-            errorCode: "input_listener_unavailable",
-            error: "Windows Computer Use daemon timed out waiting for listener readiness.",
-          });
+        if (settled) return;
+        // Cleanly kill timed-out child so no orphaned helper process leaks
+        if (daemonProcState === procState) {
+          daemonProc = null;
+          daemonProcState = null;
+          daemonReady = false;
         }
-      }, 2500);
+        terminateChild(procState);
+        finish({
+          ok: false,
+          errorCode: "input_listener_unavailable",
+          error: "Windows Computer Use daemon timed out waiting for listener readiness.",
+        });
+      }, daemonStartupTimeoutMs);
 
-      daemonProc.stdout?.on("data", (chunk) => {
+      proc.stdout?.on("data", (chunk) => {
+        if (daemonProcState !== procState) return;
         daemonStdoutBuf += String(chunk || "");
         let nl = daemonStdoutBuf.indexOf("\n");
         while (nl >= 0) {
           const line = daemonStdoutBuf.slice(0, nl);
           daemonStdoutBuf = daemonStdoutBuf.slice(nl + 1);
-          handleDaemonLine(line);
+          handleDaemonLine(line, procState);
           if (daemonReady && !settled) {
             clearTimeout(readyTimer);
-            finish({ ok: true, mode: "daemon" });
+            if (daemonFaulted) {
+              finish({
+                ok: false,
+                errorCode: "input_listener_unavailable",
+                error: "Windows Computer Use daemon started but failed to install physical input hooks.",
+              });
+            } else {
+              finish({ ok: true, mode: "daemon" });
+            }
           }
           nl = daemonStdoutBuf.indexOf("\n");
         }
       });
 
-      daemonProc.on("exit", () => {
+      proc.on("exit", () => {
         clearTimeout(readyTimer);
+        if (procState.killTimer) {
+          clearTimeout(procState.killTimer);
+          procState.killTimer = null;
+        }
+        // Intentional stopMonitor() or stale process exit must NEVER clobber a newer daemon or emit listener_fault
+        if (procState.stopping || daemonProcState !== procState) {
+          finish({ ok: false, errorCode: "cancelled", error: "Windows helper daemon stopped." });
+          return;
+        }
         daemonProc = null;
+        daemonProcState = null;
         daemonReady = false;
         daemonFaulted = true;
         rejectAllPending("input_listener_unavailable", "Windows Computer Use helper daemon exited unexpectedly.");
@@ -218,12 +297,26 @@ function createWindowsComputerUseBackend(deps = {}) {
         finish({ ok: false, errorCode: "input_listener_unavailable", error: "Windows helper daemon exited during startup." });
       });
 
-      daemonProc.on("error", (err) => {
+      proc.on("error", (err) => {
         clearTimeout(readyTimer);
+        if (procState.killTimer) {
+          clearTimeout(procState.killTimer);
+          procState.killTimer = null;
+        }
+        if (procState.stopping || daemonProcState !== procState) {
+          finish({ ok: false, errorCode: "cancelled", error: "Windows helper daemon stopped." });
+          return;
+        }
         daemonProc = null;
+        daemonProcState = null;
         daemonReady = false;
         daemonFaulted = true;
         rejectAllPending("helper_exec_failed", err?.message || String(err));
+        try {
+          onDaemonEvent?.({ event: "listener_fault", errorCode: "helper_exec_failed" });
+        } catch (_e) {
+          /* ignore */
+        }
         finish({ ok: false, errorCode: "helper_exec_failed", error: err?.message || String(err) });
       });
     });
@@ -338,6 +431,9 @@ function createWindowsComputerUseBackend(deps = {}) {
     const listenerHealthy = useDaemon
       ? Boolean(daemonReady && !daemonFaulted && res.listenerHealthy !== false)
       : true;
+    const decayedCooldown = useDaemon
+      ? Math.max(0, cooldownUntilWallMs - now())
+      : (Number.isFinite(Number(res.cooldownRemainingMs)) ? Math.max(0, Number(res.cooldownRemainingMs)) : 0);
     return {
       nativeAvailable: true,
       nativeError: null,
@@ -352,9 +448,11 @@ function createWindowsComputerUseBackend(deps = {}) {
       rawInputInstalled: typeof res.rawInputInstalled === "boolean" ? res.rawInputInstalled : null,
       faultListenerLost: Boolean(res.faultListenerLost || daemonFaulted),
       controlEpoch: Number.isFinite(Number(res.controlEpoch)) ? Number(res.controlEpoch) : 1,
-      cooldownRemainingMs: Number.isFinite(Number(res.cooldownRemainingMs)) ? Math.max(0, Number(res.cooldownRemainingMs)) : 0,
+      cooldownRemainingMs: decayedCooldown,
       lastPreemptAtMs: Number.isFinite(Number(res.lastPreemptAtMs)) ? Number(res.lastPreemptAtMs) : 0,
       lastPreemptKind: typeof res.lastPreemptKind === "string" ? res.lastPreemptKind : "none",
+      mouseOwnEchoCount: Number.isFinite(Number(res.mouseOwnEchoCount)) ? Number(res.mouseOwnEchoCount) : 0,
+      keyOwnEchoCount: Number.isFinite(Number(res.keyOwnEchoCount)) ? Number(res.keyOwnEchoCount) : 0,
       ownEchoCount: Number.isFinite(Number(res.ownEchoCount)) ? Number(res.ownEchoCount) : 0,
       foregroundWindow: res.foregroundWindow || null,
       uipiNotice: res.elevated
@@ -372,18 +470,28 @@ function createWindowsComputerUseBackend(deps = {}) {
     };
   }
 
-  function getStatus() {
+  function getStatus({ forceRefresh = false } = {}) {
     if (useDaemon && daemonProc && !daemonProc.killed && cachedDaemonStatus) {
       // Trigger non-blocking background refresh so sync callers stay fast
       void sendDaemonCommand(["status"], 2000).catch(() => {});
       return formatStatusFromRaw(cachedDaemonStatus);
     }
+    const ts = now();
+    if (!forceRefresh && cachedSyncStatus && (ts - cachedSyncStatusAtMs) < statusCacheTtlMs) {
+      return formatStatusFromRaw(cachedSyncStatus);
+    }
     const res = invokeHelperSync(["status"]);
+    cachedSyncStatus = res;
+    cachedSyncStatusAtMs = ts;
     return formatStatusFromRaw(res);
   }
 
-  async function startMonitor() {
+  async function startMonitor(options = {}) {
     if (!useDaemon) return { ok: true, listenerHealthy: true };
+    if (options && options.explicitReset === true && daemonFaulted) {
+      stopMonitor();
+      daemonFaulted = false;
+    }
     const started = await ensureDaemonStarted();
     if (!started.ok) return started;
     const st = await sendDaemonCommand(["status"], 3000);
@@ -396,20 +504,13 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function stopMonitor() {
-    if (!daemonProc) return { ok: true };
-    const proc = daemonProc;
+    if (!daemonProcState) return { ok: true };
+    const state = daemonProcState;
     daemonProc = null;
+    daemonProcState = null;
     daemonReady = false;
-    try {
-      proc.stdin?.write(`0\tshutdown\n`);
-      proc.stdin?.end();
-    } catch (_e) {
-      try {
-        proc.kill();
-      } catch (_k) {
-        /* ignore */
-      }
-    }
+    daemonFaulted = false;
+    terminateChild(state);
     rejectAllPending("cancelled", "Windows helper daemon stopped.");
     return { ok: true };
   }
@@ -419,7 +520,7 @@ function createWindowsComputerUseBackend(deps = {}) {
       const res = await sendDaemonCommand(["foreground"], 2000);
       return res?.foregroundWindow || null;
     }
-    const st = getStatus();
+    const st = getStatus({ forceRefresh: true });
     return st.foregroundWindow || null;
   }
 
@@ -427,18 +528,18 @@ function createWindowsComputerUseBackend(deps = {}) {
     if (useDaemon && daemonProc && !daemonProc.killed) {
       return sendDaemonCommand(["cancel"], 2000).then((res) => ({ ok: true, ...res, reason }));
     }
-    return { ok: true, releasedInputs: [], reason };
+    return { ok: true, cancelSignaled: true, releaseDeferred: false, releasedInputs: [], reason };
   }
 
   function emergencyRelease(reason = "emergency_stop") {
     if (useDaemon && daemonProc && !daemonProc.killed) {
-      return sendDaemonCommand(["emergency-release"], 2000).then((res) => ({ ok: true, ...res, reason }));
+      return sendDaemonCommand(["emergency-release"], 2000).then((res) => ({ ok: Boolean(res?.ok !== false), ...res, reason }));
     }
     return { ok: true, releasedInputs: [], reason };
   }
 
   async function captureDisplay(display) {
-    const status = getStatus();
+    const status = getStatus({ forceRefresh: true });
     if (status.nativeAvailable && !status.inputDesktopAccessible) {
       return {
         ok: false,
@@ -525,7 +626,7 @@ function createWindowsComputerUseBackend(deps = {}) {
     ]);
   }
 
-  function dragMouse(fromPoint, toPoint, { buttonIndex, durationMs, modifierMask }) {
+  function dragMouse(fromPoint, toPoint, { buttonIndex, durationMs, modifierMask, restoreCursor = false }) {
     return invokeCommand(
       [
         "drag",
@@ -536,6 +637,7 @@ function createWindowsComputerUseBackend(deps = {}) {
         String(buttonIndex),
         String(durationMs),
         String(modifierMask),
+        restoreCursor ? "1" : "0",
       ],
       Math.max(8000, Number(durationMs || 400) + 4000),
     );
@@ -562,6 +664,7 @@ function createWindowsComputerUseBackend(deps = {}) {
   }
 
   function destroy() {
+    // terminateChild sends emergency-release + shutdown with 600ms grace before force-kill
     stopMonitor();
   }
 

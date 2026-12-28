@@ -1408,6 +1408,7 @@ app.whenReady().then(async () => {
     app,
     BrowserWindow,
     screen,
+    powerMonitor,
     desktopCapturer,
     systemPreferences,
     nativeTheme,

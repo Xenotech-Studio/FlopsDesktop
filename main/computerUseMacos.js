@@ -26,26 +26,37 @@ function createMacosComputerUseBackend(deps = {}) {
     systemPreferences,
     appRoot = path.resolve(__dirname, ".."),
     arch = process.arch,
+    addonPath: addonPathOverride = null,
     loadAddon = require,
     fsImpl = fs,
+    onEvent = null,
   } = deps;
 
   let addon = null;
   let addonError = null;
+  let eventCallbackRegistered = false;
 
   function ensureAddon() {
     if (addon) return { ok: true, addon };
-    const addonPath = resolveMacosAddonPath({ appRoot, arch, fsImpl });
+    const resolvedPath = addonPathOverride || resolveMacosAddonPath({ appRoot, arch, fsImpl });
     try {
-      addon = loadAddon(addonPath);
+      addon = loadAddon(resolvedPath);
       addonError = null;
+      if (typeof onEvent === "function" && typeof addon.setEventCallback === "function" && !eventCallbackRegistered) {
+        try {
+          addon.setEventCallback(onEvent);
+          eventCallbackRegistered = true;
+        } catch (_e) {
+          /* ignore */
+        }
+      }
       return { ok: true, addon };
     } catch (error) {
       addonError = error?.message || String(error);
       return {
         ok: false,
         errorCode: "native_addon_unavailable",
-        error: `macOS Computer Use native addon could not be loaded (${addonPath}): ${addonError}`,
+        error: `macOS Computer Use native addon could not be loaded (${resolvedPath}): ${addonError}`,
       };
     }
   }
@@ -53,11 +64,13 @@ function createMacosComputerUseBackend(deps = {}) {
   function readPermissionsReadOnly() {
     const loaded = ensureAddon();
     let nativeStatus = null;
+    let statusError = null;
     if (loaded.ok && typeof loaded.addon.getStatus === "function") {
       try {
         nativeStatus = loaded.addon.getStatus();
-      } catch (_e) {
+      } catch (err) {
         nativeStatus = null;
+        statusError = err?.message || String(err);
       }
     }
 
@@ -87,16 +100,29 @@ function createMacosComputerUseBackend(deps = {}) {
       screenStatus = screenRecordingGranted ? "granted" : "not-granted";
     }
 
-    const listenerHealthy = typeof nativeStatus?.listenerHealthy === "boolean"
-      ? nativeStatus.listenerHealthy
-      : true;
-    const faultListenerLost = Boolean(nativeStatus?.faultListenerLost);
+    // Strict fail-closed: if addon failed to load, getStatus threw, or addon does not report listenerHealthy boolean,
+    // treat physical input listener as unhealthy (NEVER default to true).
+    const hasMonitorSupport = Boolean(loaded.ok && typeof loaded.addon.startMonitor === "function");
+    const listenerHealthy = Boolean(
+      loaded.ok &&
+      hasMonitorSupport &&
+      nativeStatus &&
+      nativeStatus.listenerHealthy === true &&
+      !nativeStatus.faultListenerLost,
+    );
+    const faultListenerLost = Boolean(
+      !loaded.ok ||
+      !hasMonitorSupport ||
+      !nativeStatus ||
+      statusError ||
+      nativeStatus.faultListenerLost,
+    );
     const secureInputActive = Boolean(nativeStatus?.secureInputActive);
     const sessionLocked = Boolean(nativeStatus?.sessionLocked);
 
     return {
       nativeAvailable: loaded.ok,
-      nativeError: loaded.ok ? null : loaded.error,
+      nativeError: loaded.ok ? statusError : loaded.error,
       accessibility: {
         granted: accessibilityGranted,
         status: accessibilityGranted ? "granted" : "not-granted",
@@ -107,7 +133,7 @@ function createMacosComputerUseBackend(deps = {}) {
       },
       listenAccessGranted: typeof nativeStatus?.listenAccessGranted === "boolean"
         ? nativeStatus.listenAccessGranted
-        : accessibilityGranted,
+        : false,
       monitorRunning: Boolean(nativeStatus?.monitorRunning),
       listenerHealthy,
       faultListenerLost,
@@ -121,6 +147,8 @@ function createMacosComputerUseBackend(deps = {}) {
         ? Number(nativeStatus.lastPreemptAtMs)
         : 0,
       lastPreemptKind: typeof nativeStatus?.lastPreemptKind === "string" ? nativeStatus.lastPreemptKind : "none",
+      mouseOwnEchoCount: Number.isFinite(Number(nativeStatus?.mouseOwnEchoCount)) ? Number(nativeStatus.mouseOwnEchoCount) : 0,
+      keyOwnEchoCount: Number.isFinite(Number(nativeStatus?.keyOwnEchoCount)) ? Number(nativeStatus.keyOwnEchoCount) : 0,
       ownEchoCount: Number.isFinite(Number(nativeStatus?.ownEchoCount)) ? Number(nativeStatus.ownEchoCount) : 0,
       foregroundWindow: nativeStatus?.foregroundWindow || null,
       responsibleIdentity: nativeStatus
@@ -142,17 +170,33 @@ function createMacosComputerUseBackend(deps = {}) {
     };
   }
 
-  function startMonitor() {
+  async function startMonitor(options = {}) {
     const loaded = ensureAddon();
-    if (!loaded.ok) return loaded;
+    if (!loaded.ok) {
+      return {
+        ...loaded,
+        listenerHealthy: false,
+        faultListenerLost: true,
+      };
+    }
     if (typeof loaded.addon.startMonitor !== "function") {
-      return { ok: true, listenerHealthy: true };
+      // Strict fail-closed: an outdated addon without startMonitor cannot protect physical user control
+      return {
+        ok: false,
+        listenerHealthy: false,
+        faultListenerLost: true,
+        errorCode: "input_listener_unavailable",
+        error: "Loaded macOS computer_use.node lacks startMonitor; rebuild native addon (fail-closed).",
+      };
     }
     try {
-      return loaded.addon.startMonitor();
+      const explicitReset = Boolean(options && options.explicitReset === true);
+      return await loaded.addon.startMonitor(explicitReset);
     } catch (error) {
       return {
         ok: false,
+        listenerHealthy: false,
+        faultListenerLost: true,
         errorCode: "input_listener_unavailable",
         error: error?.message || String(error),
       };
@@ -184,7 +228,7 @@ function createMacosComputerUseBackend(deps = {}) {
 
   function cancelActive(reason = "cancelled") {
     if (!addon || typeof addon.cancelActive !== "function") {
-      return { ok: true, releasedInputs: [], reason };
+      return { ok: true, cancelSignaled: true, releaseDeferred: false, releasedInputs: [], reason };
     }
     try {
       const res = addon.cancelActive();
@@ -194,12 +238,12 @@ function createMacosComputerUseBackend(deps = {}) {
     }
   }
 
-  function emergencyRelease(reason = "emergency_stop") {
+  async function emergencyRelease(reason = "emergency_stop") {
     if (!addon || typeof addon.emergencyRelease !== "function") {
       return { ok: true, releasedInputs: [], reason };
     }
     try {
-      const res = addon.emergencyRelease();
+      const res = await addon.emergencyRelease();
       return { ok: true, ...res, reason };
     } catch (error) {
       return { ok: false, error: error?.message || String(error), releasedInputs: [] };
@@ -334,7 +378,7 @@ function createMacosComputerUseBackend(deps = {}) {
     );
   }
 
-  function dragMouse(fromPoint, toPoint, { buttonIndex, durationMs, modifierMask }) {
+  function dragMouse(fromPoint, toPoint, { buttonIndex, durationMs, modifierMask, restoreCursor = false }) {
     const ready = requireInputReady();
     if (!ready.ok) return ready;
     if (typeof ready.addon.dragMouse !== "function") {
@@ -352,6 +396,7 @@ function createMacosComputerUseBackend(deps = {}) {
       buttonIndex,
       durationMs,
       modifierMask,
+      Boolean(restoreCursor),
     );
   }
 
@@ -380,8 +425,20 @@ function createMacosComputerUseBackend(deps = {}) {
   }
 
   function destroy() {
-    emergencyRelease("destroy");
-    stopMonitor();
+    if (addon && typeof addon.setEventCallback === "function") {
+      try {
+        addon.setEventCallback(null);
+      } catch (_e) {
+        /* ignore */
+      }
+      eventCallbackRegistered = false;
+    }
+    cancelActive("destroy");
+    void Promise.resolve(emergencyRelease("destroy"))
+      .catch(() => {})
+      .finally(() => {
+        stopMonitor();
+      });
   }
 
   return {

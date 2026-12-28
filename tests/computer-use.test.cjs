@@ -142,9 +142,15 @@ test("macOS backend enforces read-only TCC preflight before capture and input", 
         responsiblePath: "/Applications/FlopsDesktop.app/Contents/MacOS/FlopsDesktop",
         accessibilityGranted,
         screenRecordingGranted,
+        listenAccessGranted: accessibilityGranted,
+        monitorRunning: true,
+        listenerHealthy: true,
+        faultListenerLost: false,
         cursorX: 42,
         cursorY: 84,
       }),
+      startMonitor: async () => ({ ok: true, listenerHealthy: true, faultListenerLost: false }),
+      stopMonitor: () => ({ ok: true }),
       moveMouse: (x, y) => { addonCalls.push(["move", x, y]); return { ok: true, x, y }; },
       clickMouse: (...a) => { addonCalls.push(["click", ...a]); return { ok: true }; },
       scrollMouse: (...a) => { addonCalls.push(["scroll", ...a]); return { ok: true }; },
@@ -335,6 +341,8 @@ test("ComputerUseController enforces opt-in gate, token auth, visible HUD activi
         nativeAvailable: true,
         accessibility: { granted: true, status: "granted" },
         screenRecording: { granted: true, status: "granted" },
+        listenerHealthy: true,
+        faultListenerLost: false,
       }),
       captureDisplay: async (d) => ({
         ok: true,
@@ -442,6 +450,7 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
   let listenerHealthy = true;
   let faultListenerLost = false;
   let cooldownRemainingMs = 0;
+  let controlEpoch = 1;
   let foregroundWindow = { pid: 1111, app_name: "SafeSandbox", title: "Test" };
   let releasedCalls = 0;
   let cancelCalls = 0;
@@ -499,7 +508,7 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
         listenerHealthy,
         faultListenerLost,
         cooldownRemainingMs,
-        controlEpoch: 1,
+        controlEpoch,
         foregroundWindow,
       }),
       startMonitor: () => (listenerHealthy ? { ok: true, listenerHealthy: true } : { ok: false, errorCode: "input_listener_unavailable" }),
@@ -586,22 +595,222 @@ test("Shared control enforces fail-closed listener gate, cooldown, frame_generat
     listenerHealthy = true;
     faultListenerLost = false;
 
-    // 6. POST /cancel endpoint requires auth and triggers native cancel + key release
+    // 6. POST /cancel for an UNRELATED idle task_id MUST NOT bump frame_generation or call backend.cancelActive
+    const genBeforeUnrelatedCancel = controller.getFrameGeneration();
+    const unrelatedCancelRes = await httpJson(`${info.url}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Flops-Computer-Use-Token": info.token },
+      body: { task_id: "unrelated-git-query-99", reason: "cancel_tool" },
+    });
+    assert.equal(unrelatedCancelRes.status, 200);
+    assert.equal(unrelatedCancelRes.body.result.matched, false);
+    assert.equal(unrelatedCancelRes.body.result.recorded_pre_cancel, true);
+    assert.equal(controller.getFrameGeneration(), genBeforeUnrelatedCancel);
+    assert.equal(cancelCalls, 0);
+
+    // Pre-cancelled task_id MUST be rejected before hitting native backend
+    const preCancelledExec = await controller.execCommand("mouse_click", { x: 20, y: 20 }, { taskId: "unrelated-git-query-99" });
+    assert.equal(preCancelledExec.ok, false);
+    assert.equal(preCancelledExec.errorCode, "cancelled");
+
+    // Global POST /cancel (empty task_id) bumps frame_generation and calls backend.cancelActive
     const cancelRes = await httpJson(`${info.url}/cancel`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Flops-Computer-Use-Token": info.token },
-      body: { task_id: "t-99", reason: "cancel_tool" },
+      body: { task_id: "", reason: "ws_disconnected" },
     });
     assert.equal(cancelRes.status, 200);
     assert.equal(cancelRes.body.result.ok, true);
+    assert.equal(cancelRes.body.result.matched, true);
     assert.equal(cancelCalls, 1);
 
-    // 7. Disabling triggers emergencyRelease
+    // 7. Foreground PID query returning null MUST fail-closed when expected_foreground_pid is specified
+    foregroundWindow = null;
+    const nullFg = await controller.execCommand("type", {
+      text: "secret",
+      expected_foreground_pid: 1111,
+    });
+    assert.equal(nullFg.ok, false);
+    assert.equal(nullFg.errorCode, "foreground_window_unavailable");
+    foregroundWindow = { pid: 1111, app_name: "SafeApp", title: "Window" };
+
+    // 8. Native controlEpoch advancing after cooldown decayed to 0 STILL bumps frame_generation
+    const shot2 = await controller.execCommand("screenshot", {});
+    assert.equal(shot2.ok, true);
+    controlEpoch += 1;
+    cooldownRemainingMs = 0;
+    const staleAfterEpoch = await controller.execCommand("mouse_click", {
+      x: 50,
+      y: 50,
+      expected_frame_generation: shot2.frame_generation,
+    });
+    assert.equal(staleAfterEpoch.ok, false);
+    assert.equal(staleAfterEpoch.errorCode, "stale_frame_generation");
+
+    // 9. Disabling triggers emergencyRelease
     controller.setEnabled(false);
+    await new Promise((r) => setTimeout(r, 10));
     assert.ok(releasedCalls >= 1);
   } finally {
     controller.destroy();
   }
+});
+
+test("Security regression checks: macOS fail-closed addon, powerMonitor lock/unlock, concurrent single-flight, and Windows daemon lifecycle", async () => {
+  const { EventEmitter } = require("node:events");
+
+  // A. Outdated macOS addon lacking startMonitor MUST fail-closed (never listenerHealthy=true)
+  const outdatedMacBackend = createMacosComputerUseBackend({
+    loadAddon: () => ({
+      getStatus: () => ({ ok: true, accessibilityGranted: true, screenRecordingGranted: true }),
+    }),
+  });
+  const outdatedStatus = outdatedMacBackend.getStatus();
+  assert.equal(outdatedStatus.listenerHealthy, false);
+  assert.equal(outdatedStatus.faultListenerLost, true);
+  const outdatedMon = await outdatedMacBackend.startMonitor();
+  assert.equal(outdatedMon.ok, false);
+  assert.equal(outdatedMon.errorCode, "input_listener_unavailable");
+
+  // B. powerMonitor lock-screen/unlock-screen and synchronous single-flight lock before async safety gates
+  const fakeScreen = makeFakeScreen();
+  const fakePower = new EventEmitter();
+  let enabled = true;
+  let releaseGateResolve = null;
+  let cancelCount = 0;
+  let startMonitorCalls = [];
+
+  const controller = createComputerUseController({
+    platform: "darwin",
+    screen: fakeScreen,
+    powerMonitor: fakePower,
+    screenshotComposeDelayMs: 0,
+    settings: {
+      readWindowCloseSetting: () => ({ computerUseEnabled: enabled }),
+      writeWindowCloseSetting: (patch) => { enabled = Boolean(patch.computerUseEnabled); },
+    },
+    backendOverride: {
+      getStatus: () => ({
+        nativeAvailable: true,
+        accessibility: { granted: true },
+        screenRecording: { granted: true },
+        listenerHealthy: true,
+        faultListenerLost: false,
+        controlEpoch: 1,
+        cooldownRemainingMs: 0,
+        foregroundWindow: { pid: 100, app_name: "App" },
+      }),
+      startMonitor: async (opts) => {
+        startMonitorCalls.push(opts || {});
+        if (releaseGateResolve === "wait") {
+          await new Promise((resolve) => { releaseGateResolve = resolve; });
+        }
+        return { ok: true, listenerHealthy: true };
+      },
+      stopMonitor: () => ({ ok: true }),
+      getForegroundWindow: async () => ({ pid: 100, app_name: "App" }),
+      cancelActive: async () => { cancelCount += 1; return { ok: true, releasedInputs: [] }; },
+      emergencyRelease: async () => ({ ok: true, releasedInputs: [] }),
+      clickMouse: async () => ({ ok: true, cursorRestored: false }),
+      destroy: () => {},
+    },
+  });
+
+  try {
+    // Synchronous single-flight lock: second overlapping request must get control_busy while first is awaiting startMonitor
+    releaseGateResolve = "wait";
+    const firstPromise = controller.execCommand("mouse_click", { x: 20, y: 20 }, { taskId: "t-first" });
+    const secondRes = await controller.execCommand("mouse_click", { x: 30, y: 30 }, { taskId: "t-second" });
+    assert.equal(secondRes.ok, false);
+    assert.equal(secondRes.errorCode, "control_busy");
+    if (typeof releaseGateResolve === "function") releaseGateResolve();
+    const firstRes = await firstPromise;
+    assert.equal(firstRes.ok, true);
+
+    // powerMonitor lock-screen cancels & bumps frame_generation; unlock-screen bumps & explicitly resets monitor
+    const genBeforeLock = controller.getFrameGeneration();
+    fakePower.emit("lock-screen");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.notEqual(controller.getFrameGeneration(), genBeforeLock);
+    assert.ok(cancelCount >= 1);
+
+    const genAfterLock = controller.getFrameGeneration();
+    fakePower.emit("unlock-screen");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.notEqual(controller.getFrameGeneration(), genAfterLock);
+    assert.ok(startMonitorCalls.some((o) => o && o.explicitReset === true));
+  } finally {
+    controller.destroy();
+  }
+
+  // C. Windows daemon lifecycle: intentional stopMonitor MUST NOT emit listener_fault; startup timeout kills child; cooldown decays
+  const events = [];
+  const spawned = [];
+  let fakeNow = 10000;
+
+  class MockDaemonProc extends EventEmitter {
+    constructor(autoReady = true) {
+      super();
+      this.killed = false;
+      this.written = [];
+      this.stdout = new EventEmitter();
+      this.stdin = {
+        destroyed: false,
+        write: (s) => { this.written.push(s); },
+        end: () => { this.stdin.destroyed = true; },
+      };
+      if (autoReady) {
+        setImmediate(() => {
+          this.stdout.emit(
+            "data",
+            `${JSON.stringify({ event: "ready", status: { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, controlEpoch: 1, cooldownRemainingMs: 1500 } })}\n`,
+          );
+        });
+      }
+    }
+    kill() { this.killed = true; }
+  }
+
+  let nextAutoReady = true;
+  const winBackend = createWindowsComputerUseBackend({
+    fsImpl: { existsSync: () => true },
+    useDaemon: true,
+    now: () => fakeNow,
+    daemonStartupTimeoutMs: 40,
+    onDaemonEvent: (ev) => events.push(ev),
+    spawnImpl: () => {
+      const p = new MockDaemonProc(nextAutoReady);
+      spawned.push(p);
+      return p;
+    },
+  });
+
+  // C1: Startup timeout kills child (no leak)
+  nextAutoReady = false;
+  const timedOut = await winBackend.startMonitor();
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.errorCode, "input_listener_unavailable");
+  assert.ok(spawned[0].written.some((w) => w.includes("emergency-release") && w.includes("shutdown")));
+
+  // C2: Healthy start -> cooldown decays -> intentional stopMonitor sends emergency-release + shutdown and does NOT emit listener_fault
+  nextAutoReady = true;
+  const startPromise = winBackend.startMonitor();
+  // Respond to status query once ready
+  setTimeout(() => {
+    const p = spawned[1];
+    p.stdout.emit("data", `${JSON.stringify({ id: "1", result: { ok: true, inputDesktopAccessible: true, listenerHealthy: true, daemonMode: true, controlEpoch: 1, cooldownRemainingMs: 1500 } })}\n`);
+  }, 10);
+  const started = await startPromise;
+  assert.equal(started.ok, true);
+  assert.equal(winBackend.getStatus().cooldownRemainingMs, 1500);
+  fakeNow += 1600;
+  assert.equal(winBackend.getStatus().cooldownRemainingMs, 0);
+
+  winBackend.stopMonitor();
+  // Old process exits cleanly after stopMonitor() -> MUST NOT emit listener_fault!
+  spawned[1].emit("exit", 0);
+  assert.equal(events.length, 0, "intentional stopMonitor must not emit listener_fault");
+  assert.ok(spawned[1].written.some((w) => w.includes("emergency-release") && w.includes("shutdown")));
 });
 
 test("Windows daemon backend handles NDJSON commands, drag, and unsolicited user_preempted / listener_fault events", async () => {

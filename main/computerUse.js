@@ -26,12 +26,15 @@ const HUD_WIDTH = 440;
 const HUD_HEIGHT = 44;
 const HUD_AUTO_HIDE_MS = 3500;
 const CURSOR_AUTO_HIDE_MS = 3500;
+const MAX_CANCELLED_TASK_IDS = 128;
+const DEFAULT_SCREENSHOT_COMPOSE_DELAY_MS = 35;
 
 function createComputerUseController(deps = {}) {
   const {
     app,
     BrowserWindow,
     screen,
+    powerMonitor,
     desktopCapturer,
     systemPreferences,
     nativeTheme,
@@ -41,9 +44,11 @@ function createComputerUseController(deps = {}) {
     platform = process.platform,
     arch = process.arch,
     appRoot = path.resolve(__dirname, ".."),
+    addonPath = null,
     backendOverride = null,
     hudAutoHideMs = HUD_AUTO_HIDE_MS,
     cursorAutoHideMs = CURSOR_AUTO_HIDE_MS,
+    screenshotComposeDelayMs = DEFAULT_SCREENSHOT_COMPOSE_DELAY_MS,
     now = () => Date.now(),
   } = deps;
 
@@ -56,23 +61,39 @@ function createComputerUseController(deps = {}) {
   let hudHideTimer = null;
   let lastHudPayload = null;
   let cursorWindow = null;
-  let cursorDisplayId = null;
+  let cursorBoundsKey = "";
   let cursorHideTimer = null;
   let lastCursorPayload = null;
   let lastActivity = null;
   let destroyed = false;
 
-  // Dual generations: frame_generation tracks display/topology/preemption validity;
+  // Dual generations: frame_generation tracks display/topology/preemption/power validity;
   // control_epoch tracks native preemption/cancellation epoch.
   let frameSeq = 1;
   let lastTopologyHash = "";
   let lastObservedNativeEpoch = 1;
   let activeInputTask = null; // { taskId, command, startedAt }
   let screenListenersBound = false;
+  let powerListenersBound = false;
+  const cancelledTaskIds = new Set();
+
+  function rememberCancelledTaskId(taskId) {
+    const id = String(taskId || "").trim();
+    if (!id) return;
+    cancelledTaskIds.add(id);
+    while (cancelledTaskIds.size > MAX_CANCELLED_TASK_IDS) {
+      const oldest = cancelledTaskIds.values().next().value;
+      if (oldest === undefined) break;
+      cancelledTaskIds.delete(oldest);
+    }
+  }
 
   const handleBackendEvent = (ev) => {
     if (destroyed || !ev || typeof ev !== "object") return;
     if (ev.event === "user_preempted") {
+      if (Number.isFinite(Number(ev.controlEpoch)) && Number(ev.controlEpoch) > lastObservedNativeEpoch) {
+        lastObservedNativeEpoch = Number(ev.controlEpoch);
+      }
       bumpFrameGeneration("user_preempted");
       hideAiCursor();
       const primary = resolveDisplay(screen, null);
@@ -83,6 +104,9 @@ function createComputerUseController(deps = {}) {
       });
       broadcastState();
     } else if (ev.event === "listener_fault") {
+      if (Number.isFinite(Number(ev.controlEpoch)) && Number(ev.controlEpoch) > lastObservedNativeEpoch) {
+        lastObservedNativeEpoch = Number(ev.controlEpoch);
+      }
       bumpFrameGeneration("listener_fault");
       hideAiCursor();
       const primary = resolveDisplay(screen, null);
@@ -96,7 +120,14 @@ function createComputerUseController(deps = {}) {
 
   const backend = backendOverride || (
     platform === "darwin"
-      ? createMacosComputerUseBackend({ desktopCapturer, systemPreferences, appRoot, arch })
+      ? createMacosComputerUseBackend({
+          desktopCapturer,
+          systemPreferences,
+          appRoot,
+          arch,
+          addonPath,
+          onEvent: handleBackendEvent,
+        })
       : platform === "win32"
         ? createWindowsComputerUseBackend({
             desktopCapturer,
@@ -105,6 +136,7 @@ function createComputerUseController(deps = {}) {
             isPackaged: Boolean(app?.isPackaged),
             arch,
             onDaemonEvent: handleBackendEvent,
+            now,
           })
         : null
   );
@@ -136,6 +168,28 @@ function createComputerUseController(deps = {}) {
     broadcastState();
   };
 
+  const onPowerLockOrSuspend = () => {
+    if (destroyed) return;
+    bumpFrameGeneration("power_lock_or_suspend");
+    hideAiCursor();
+    void cancelActiveInput("", "session_locked").catch(() => {});
+    broadcastState();
+  };
+
+  const onPowerUnlockOrResume = () => {
+    if (destroyed) return;
+    bumpFrameGeneration("power_unlock_or_resume");
+    if (readEnabledSetting() && typeof backend?.startMonitor === "function") {
+      void Promise.resolve(backend.startMonitor({ explicitReset: true }))
+        .catch(() => {})
+        .finally(() => {
+          if (!destroyed) broadcastState();
+        });
+    } else {
+      broadcastState();
+    }
+  };
+
   function bindScreenListeners() {
     if (screenListenersBound || !screen || typeof screen.on !== "function") return;
     screen.on("display-added", onDisplayChanged);
@@ -152,7 +206,26 @@ function createComputerUseController(deps = {}) {
     screenListenersBound = false;
   }
 
+  function bindPowerListeners() {
+    if (powerListenersBound || !powerMonitor || typeof powerMonitor.on !== "function") return;
+    powerMonitor.on("lock-screen", onPowerLockOrSuspend);
+    powerMonitor.on("suspend", onPowerLockOrSuspend);
+    powerMonitor.on("unlock-screen", onPowerUnlockOrResume);
+    powerMonitor.on("resume", onPowerUnlockOrResume);
+    powerListenersBound = true;
+  }
+
+  function unbindPowerListeners() {
+    if (!powerListenersBound || !powerMonitor || typeof powerMonitor.removeListener !== "function") return;
+    powerMonitor.removeListener("lock-screen", onPowerLockOrSuspend);
+    powerMonitor.removeListener("suspend", onPowerLockOrSuspend);
+    powerMonitor.removeListener("unlock-screen", onPowerUnlockOrResume);
+    powerMonitor.removeListener("resume", onPowerUnlockOrResume);
+    powerListenersBound = false;
+  }
+
   bindScreenListeners();
+  bindPowerListeners();
 
   function readEnabledSetting() {
     if (!supported) return false;
@@ -174,21 +247,43 @@ function createComputerUseController(deps = {}) {
     }
     bumpFrameGeneration(next ? "enabled" : "disabled");
     if (!next) {
+      // Ordered shutdown: stopMonitor on Windows sends emergency-release + shutdown with grace;
+      // on macOS signal cancel + release then stop monitor cleanly.
       try {
-        void backend?.emergencyRelease?.("disabled");
+        void backend?.cancelActive?.("disabled");
       } catch (_e) {
         /* ignore */
       }
-      try {
-        backend?.stopMonitor?.();
-      } catch (_e) {
-        /* ignore */
+      if (platform === "win32") {
+        try {
+          backend?.stopMonitor?.();
+        } catch (_e) {
+          /* ignore */
+        }
+      } else {
+        try {
+          void Promise.resolve(backend?.emergencyRelease?.("disabled"))
+            .catch(() => {})
+            .finally(() => {
+              try {
+                backend?.stopMonitor?.();
+              } catch (_e2) {
+                /* ignore */
+              }
+            });
+        } catch (_e) {
+          /* ignore */
+        }
       }
       hideHud();
       hideAiCursor();
     } else {
       try {
-        void Promise.resolve(backend?.startMonitor?.()).catch(() => {});
+        void Promise.resolve(backend?.startMonitor?.({ explicitReset: true }))
+          .catch(() => {})
+          .finally(() => {
+            if (!destroyed) broadcastState();
+          });
       } catch (_e) {
         /* ignore */
       }
@@ -221,9 +316,9 @@ function createComputerUseController(deps = {}) {
       const ep = Number(status.controlEpoch);
       if (ep > lastObservedNativeEpoch) {
         lastObservedNativeEpoch = ep;
-        if (Number(status.cooldownRemainingMs) > 0) {
-          bumpFrameGeneration("native_preemption_observed");
-        }
+        // Unconditionally invalidate frame_generation whenever native controlEpoch advances,
+        // even if the user's cooldown already decayed to 0 before the next AI call.
+        bumpFrameGeneration("native_epoch_advanced");
       }
     }
     return status;
@@ -245,7 +340,7 @@ function createComputerUseController(deps = {}) {
     const enabled = readEnabledSetting();
     const backendStatus = getBackendStatus();
     const { displays, topologyHash } = refreshTopologyFence();
-    const listenerHealthy = backendStatus?.listenerHealthy !== false && !backendStatus?.faultListenerLost;
+    const listenerHealthy = backendStatus?.listenerHealthy === true && !backendStatus?.faultListenerLost;
     const cooldownRemainingMs = Number.isFinite(Number(backendStatus?.cooldownRemainingMs))
       ? Math.max(0, Number(backendStatus.cooldownRemainingMs))
       : 0;
@@ -306,7 +401,7 @@ function createComputerUseController(deps = {}) {
     return state;
   }
 
-  // ---- Visible Independent AI Cursor Overlay (Pure Visual Indicator — NOT a second OS pointer) ----
+  // ---- Visible AI Visual Cursor Overlay (Pure visual indicator — NOT a second OS physical mouse) ----
 
   function clearCursorTimer() {
     if (cursorHideTimer) {
@@ -336,6 +431,7 @@ function createComputerUseController(deps = {}) {
       width: Math.max(100, Math.round(targetDisplay.logical_width)),
       height: Math.max(100, Math.round(targetDisplay.logical_height)),
     };
+    const nextBoundsKey = `${targetDisplay.display_id}:${bounds.x},${bounds.y},${bounds.width},${bounds.height},${targetDisplay.scale_factor || 1}`;
 
     if (!cursorWindow || cursorWindow.isDestroyed?.()) {
       cursorWindow = new BrowserWindow({
@@ -353,7 +449,7 @@ function createComputerUseController(deps = {}) {
         show: false,
         hasShadow: false,
         enableLargerThanScreen: true,
-        title: "Flops AI Cursor Overlay",
+        title: "Flops AI Visual Indicator",
         webPreferences: {
           preload: path.join(appRoot, "bridge", "computerUseCursorPreload.js"),
           contextIsolation: true,
@@ -362,15 +458,12 @@ function createComputerUseController(deps = {}) {
           backgroundThrottling: false,
         },
       });
-      cursorDisplayId = targetDisplay.display_id;
+      cursorBoundsKey = nextBoundsKey;
       try {
-        cursorWindow.setIgnoreMouseEvents?.(true, { forward: true });
+        // Pure click-through without forwarding full-screen mouse moves to renderer
+        cursorWindow.setIgnoreMouseEvents?.(true);
       } catch (_e) {
-        try {
-          cursorWindow.setIgnoreMouseEvents?.(true);
-        } catch (_e2) {
-          /* ignore */
-        }
+        /* ignore */
       }
       try {
         cursorWindow.setAlwaysOnTop?.(true, "screen-saver");
@@ -382,18 +475,9 @@ function createComputerUseController(deps = {}) {
       } catch (_e) {
         /* ignore */
       }
-      if (platform === "win32") {
-        // Windows 10 2004+ WDA_EXCLUDEFROMCAPTURE via setContentProtection keeps AI overlay visible to user
-        // while excluding it from screen capture.
-        try {
-          cursorWindow.setContentProtection?.(true);
-        } catch (_e) {
-          /* ignore */
-        }
-      }
       cursorWindow.on?.("closed", () => {
         cursorWindow = null;
-        cursorDisplayId = null;
+        cursorBoundsKey = "";
         clearCursorTimer();
       });
       cursorWindow.webContents?.once?.("did-finish-load", () => {
@@ -409,8 +493,8 @@ function createComputerUseController(deps = {}) {
       } catch (_e) {
         /* ignore */
       }
-    } else if (cursorDisplayId !== targetDisplay.display_id) {
-      cursorDisplayId = targetDisplay.display_id;
+    } else if (cursorBoundsKey !== nextBoundsKey) {
+      cursorBoundsKey = nextBoundsKey;
       try {
         cursorWindow.setBounds?.(bounds);
       } catch (_e) {
@@ -582,8 +666,9 @@ function createComputerUseController(deps = {}) {
     if (!auth.ok) return auth;
 
     // 1. Ensure physical-input monitor is alive (fail-closed!) — applies to BOTH v1 and v2 callers.
+    // Note: do NOT pass explicitReset here so a prior listener fault cannot be silently auto-cleared.
     if (typeof backend?.startMonitor === "function") {
-      const mon = await backend.startMonitor();
+      const mon = await backend.startMonitor({ explicitReset: false });
       if (mon && mon.ok === false) {
         bumpFrameGeneration("listener_fault");
         return {
@@ -596,7 +681,7 @@ function createComputerUseController(deps = {}) {
     }
 
     const st = getBackendStatus();
-    if (st?.faultListenerLost || st?.listenerHealthy === false) {
+    if (st?.faultListenerLost || st?.listenerHealthy !== true) {
       bumpFrameGeneration("listener_fault");
       return {
         ok: false,
@@ -634,14 +719,23 @@ function createComputerUseController(deps = {}) {
       }
     }
 
-    // 4. Optional foreground window PID verification (prevents typing into switched window)
+    // 4. Optional foreground window PID verification (strict fail-closed when PID cannot be resolved!)
     if (args.expected_foreground_pid != null && args.expected_foreground_pid !== "") {
       const expectedPid = Number(args.expected_foreground_pid);
       if (Number.isInteger(expectedPid) && expectedPid > 0) {
         const fg = typeof backend?.getForegroundWindow === "function"
           ? await backend.getForegroundWindow()
           : (st?.foregroundWindow || null);
-        if (fg && Number.isInteger(fg.pid) && fg.pid !== expectedPid) {
+        if (!fg || !Number.isInteger(fg.pid) || fg.pid <= 0) {
+          return {
+            ok: false,
+            errorCode: "foreground_window_unavailable",
+            error: `无法可靠获取当前前台窗口 PID（期望 PID ${expectedPid}），已安全拒绝本次输入（fail-closed）。`,
+            foreground_window: fg || null,
+            frame_generation: getFrameGeneration(),
+          };
+        }
+        if (fg.pid !== expectedPid) {
           return {
             ok: false,
             errorCode: "foreground_window_changed",
@@ -653,23 +747,27 @@ function createComputerUseController(deps = {}) {
       }
     }
 
-    // 5. Single-flight lock: reject concurrent overlapping input commands
-    if (activeInputTask) {
-      return {
-        ok: false,
-        errorCode: "control_busy",
-        error: `桌面控制正在执行「${activeInputTask.command}」，请等待完成后再发起下一步操作。`,
-        frame_generation: getFrameGeneration(),
-      };
-    }
-
     return { ok: true, status: st };
   }
 
   async function cancelActiveInput(taskId = "", reason = "cancelled") {
-    if (taskId && activeInputTask && activeInputTask.taskId && activeInputTask.taskId !== String(taskId)) {
-      return { ok: true, matched: false, released_inputs: [] };
+    const tid = String(taskId || "").trim();
+    if (tid) {
+      rememberCancelledTaskId(tid);
+      // Only cancel & bump frame_generation when tid matches the currently active input task;
+      // unrelated or pre-arrival task cancellations MUST NOT destroy valid screenshot generations.
+      if (!activeInputTask || activeInputTask.taskId !== tid) {
+        return {
+          ok: true,
+          matched: false,
+          recorded_pre_cancel: true,
+          reason,
+          frame_generation: getFrameGeneration(),
+          released_inputs: [],
+        };
+      }
     }
+
     bumpFrameGeneration(reason);
     hideAiCursor();
     let releaseRes = { releasedInputs: [] };
@@ -687,6 +785,8 @@ function createComputerUseController(deps = {}) {
       ok: true,
       matched: true,
       reason,
+      cancel_signaled: releaseRes?.cancelSignaled !== false,
+      release_deferred: Boolean(releaseRes?.releaseDeferred),
       frame_generation: getFrameGeneration(),
       released_inputs: Array.isArray(releaseRes?.releasedInputs) ? releaseRes.releasedInputs : [],
     };
@@ -728,16 +828,50 @@ function createComputerUseController(deps = {}) {
       ...(res.retryAfterMs != null ? { retry_after_ms: res.retryAfterMs } : {}),
       ...(res.preemptKind ? { preempt_kind: res.preemptKind } : {}),
       ...(Array.isArray(res.releasedInputs) ? { released_inputs: res.releasedInputs } : {}),
+      ...(res.releaseIncomplete ? { release_incomplete: true } : {}),
     };
   }
 
   async function runGuardedInput(command, args, targetDisplay, taskId, execFn) {
-    const gate = await requireInputSafetyGates(args);
-    if (!gate.ok) return gate;
+    const tid = String(taskId || "").trim();
 
-    activeInputTask = { taskId: String(taskId || ""), command, startedAt: now() };
+    // Check pre-arrival cancellation before acquiring lock
+    if (tid && cancelledTaskIds.has(tid)) {
+      return {
+        ok: false,
+        errorCode: "cancelled",
+        error: "Desktop control task was cancelled prior to execution.",
+        frame_generation: getFrameGeneration(),
+      };
+    }
+
+    // Acquire single-flight lock SYNCHRONOUSLY before any await to prevent concurrent /exec race
+    if (activeInputTask) {
+      return {
+        ok: false,
+        errorCode: "control_busy",
+        error: `桌面控制正在执行「${activeInputTask.command}」，请等待完成后再发起下一步操作。`,
+        frame_generation: getFrameGeneration(),
+      };
+    }
+
+    const myTask = { taskId: tid, command, startedAt: now() };
+    activeInputTask = myTask;
     broadcastState();
     try {
+      const gate = await requireInputSafetyGates(args);
+      if (!gate.ok) return gate;
+
+      // Re-check cancellation that may have arrived while awaiting safety gates
+      if (tid && cancelledTaskIds.has(tid)) {
+        return {
+          ok: false,
+          errorCode: "cancelled",
+          error: "Desktop control task was cancelled while awaiting safety gates.",
+          frame_generation: getFrameGeneration(),
+        };
+      }
+
       const raw = await execFn();
       const normalized = normalizeNativeOutcome(raw, command, targetDisplay);
       if (normalized.ok && typeof backend?.getForegroundWindow === "function") {
@@ -750,7 +884,9 @@ function createComputerUseController(deps = {}) {
       }
       return normalized;
     } finally {
-      activeInputTask = null;
+      if (activeInputTask === myTask) {
+        activeInputTask = null;
+      }
       broadcastState();
     }
   }
@@ -781,18 +917,30 @@ function createComputerUseController(deps = {}) {
     if (cmd === "screenshot") {
       const dispRes = resolveDisplay(screen, args.display_id);
       if (!dispRes.ok) return dispRes;
-      // Hide AI cursor overlay during capture so it never occludes UI targets in the screenshot
+      // Hide BOTH AI cursor overlay and top HUD, and wait one compositor frame so neither pollutes pixels
+      const hadOverlayVisible = Boolean(
+        (cursorWindow && !cursorWindow.isDestroyed?.()) ||
+        (hudWindow && !hudWindow.isDestroyed?.()),
+      );
       hideAiCursor();
-      recordActivity("screenshot", args, dispRes.display);
+      hideHud();
+      if (hadOverlayVisible && screenshotComposeDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, screenshotComposeDelayMs));
+      }
+      // Sample frame_generation & topology BEFORE capturing pixels so mid-capture preemption/topology change
+      // never stamps stale pixels with a newer generation!
+      getBackendStatus();
       const { topologyHash } = refreshTopologyFence();
+      const capturedFrameGeneration = getFrameGeneration();
       const cap = await backend.captureDisplay(dispRes.display);
       if (!cap?.ok) return cap;
+      recordActivity("screenshot", args, dispRes.display);
       const fg = typeof backend?.getForegroundWindow === "function"
         ? await backend.getForegroundWindow()
         : (getBackendStatus()?.foregroundWindow || null);
       return {
         ...cap,
-        frame_generation: getFrameGeneration(),
+        frame_generation: capturedFrameGeneration,
         display_topology_hash: topologyHash,
         foreground_window: fg || null,
       };
@@ -891,11 +1039,13 @@ function createComputerUseController(deps = {}) {
       if (!dur.ok) return dur;
       const mods = normalizeModifiers(args.modifiers, platform);
       if (!mods.ok) return mods;
+      const restoreCursor = Boolean(args.restore_cursor);
 
       return runGuardedInput("mouse_drag", args, fromPt.display, taskId, async () => {
+        // Show AI drag path from start -> target
         showAiCursor(fromPt.display, {
-          x: toPt.localX,
-          y: toPt.localY,
+          x: fromPt.localX,
+          y: fromPt.localY,
           badge: "AI 拖拽",
           drag: { fromX: fromPt.localX, fromY: fromPt.localY },
         });
@@ -911,8 +1061,15 @@ function createComputerUseController(deps = {}) {
           buttonIndex: btn.buttonIndex,
           durationMs: dur.durationMs,
           modifierMask: mods.mask,
+          restoreCursor,
         });
         if (!res?.ok) return res;
+        showAiCursor(fromPt.display, {
+          x: toPt.localX,
+          y: toPt.localY,
+          badge: "AI 拖拽",
+          drag: { fromX: fromPt.localX, fromY: fromPt.localY },
+        });
         return {
           ok: true,
           display_id: fromPt.display.display_id,
@@ -923,6 +1080,7 @@ function createComputerUseController(deps = {}) {
           button: btn.button,
           duration_ms: dur.durationMs,
           modifiers: mods.modifiers,
+          cursor_restored: Boolean(res.cursorRestored),
           coordinate_space: "display_logical",
         };
       });
@@ -1034,6 +1192,19 @@ function createComputerUseController(deps = {}) {
       };
 
       if (req.method === "GET" && req.url === "/health") {
+        // Lightweight health response: avoid redundant blocking subprocess spawns when disabled
+        const enabled = readEnabledSetting();
+        if (!enabled) {
+          return send(200, {
+            ok: true,
+            supported,
+            platform,
+            enabled: false,
+            ready: false,
+            control_state: "disabled",
+            listener_healthy: false,
+          });
+        }
         const snap = getStateSnapshot();
         return send(200, {
           ok: true,
@@ -1114,6 +1285,14 @@ function createComputerUseController(deps = {}) {
         process.env.FLOPS_COMPUTER_USE_BRIDGE_URL = url;
         process.env.FLOPS_COMPUTER_USE_BRIDGE_TOKEN = token;
         console.log(`[computer-use-bridge] listening on ${url}`);
+        // Auto-start physical input monitor when persisted setting is already enabled on launch/restart
+        if (readEnabledSetting() && typeof backend?.startMonitor === "function") {
+          void Promise.resolve(backend.startMonitor({ explicitReset: true }))
+            .catch(() => {})
+            .finally(() => {
+              if (!destroyed) broadcastState();
+            });
+        }
         finish(bridgeInfo);
       });
     });
@@ -1158,13 +1337,10 @@ function createComputerUseController(deps = {}) {
   function destroy() {
     destroyed = true;
     unbindScreenListeners();
+    unbindPowerListeners();
     clearHudTimer();
     clearCursorTimer();
-    try {
-      void backend?.emergencyRelease?.("destroy");
-    } catch (_e) {
-      /* ignore */
-    }
+    // Delegate ordered emergencyRelease -> stopMonitor to backend.destroy() so daemon is not killed before releasing keys
     try {
       backend?.destroy?.();
     } catch (_e) {

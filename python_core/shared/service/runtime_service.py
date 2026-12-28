@@ -1278,6 +1278,7 @@ class RuntimeService:
         # 取消唯一路径：服务端按 conversation 找出所有在跑的 task，逐个经 WS 下发 cancel_tool(task_id)，
         # 执行端标记该 task 并在执行循环内 terminate 对应子进程（per-task 隔离，不影响同设备其他对话）。
         self._cancelled_tool_task_ids: Set[str] = set()
+        self._active_computer_use_task_ids: Set[str] = set()
         # WSL2 保活：避免 distro 因空闲被 vmIdleTimeout 下电，导致零散命令反复吃 ~3s 冷启动。
         self._wsl_keepalive_thread: Optional[threading.Thread] = None
         self._wsl_keepalive_stop = threading.Event()
@@ -1322,6 +1323,7 @@ class RuntimeService:
         with self._active_process_lock:
             self._cancelled_tool_task_ids.add(tid)
             proc = self._active_processes.get(tid)
+            is_computer_use_task = tid in self._active_computer_use_task_ids
         if proc is not None:
             try:
                 proc.terminate()
@@ -1336,7 +1338,7 @@ class RuntimeService:
         # ACP has no documented cancel/interrupt method.  In particular, do not
         # terminate its process: it may own other safely-queued messages.
         self.cancel_search(tid)
-        if computer_use_bridge_available():
+        if is_computer_use_task and computer_use_bridge_available():
             threading.Thread(
                 target=cancel_computer_use,
                 args=(tid, "cancel_tool"),
@@ -1502,6 +1504,16 @@ class RuntimeService:
             self._executor_state["connection_state"] = "connected" if registered else "reconnecting"
             if registered:
                 self._executor_state["last_success_at"] = time.time()
+
+    def _on_executor_disconnected(self, err: Optional[str]) -> None:
+        self._set_executor_state(False, err or "disconnected")
+        # Immediately abort any in-flight desktop drag/type and release held keys when WS drops
+        if computer_use_bridge_available():
+            threading.Thread(
+                target=cancel_computer_use,
+                args=("", "ws_disconnected"),
+                daemon=True,
+            ).start()
 
     def _update_executor_connection_state(self, state: Dict[str, Any]) -> None:
         with self._executor_lock:
@@ -10648,15 +10660,21 @@ class RuntimeService:
         """桌面控制工具（Computer Use）：转发到 Electron 主进程回环桥执行。"""
         a = arguments if isinstance(arguments, dict) else {}
         tid = str(task_id or "").strip()
-        if tid and self._f2u_tool_cancelled(tid):
-            self._discard_f2u_task_id(tid)
-            return {
-                "ok": False,
-                "cancelled": True,
-                "error_code": "cancelled",
-                "error": "Desktop control tool task was cancelled before execution.",
-            }
+        if tid:
+            with self._active_process_lock:
+                if tid in self._cancelled_tool_task_ids:
+                    self._cancelled_tool_task_ids.discard(tid)
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "error_code": "cancelled",
+                        "error": "Desktop control tool task was cancelled before execution.",
+                    }
+                self._active_computer_use_task_ids.add(tid)
         if not computer_use_bridge_available():
+            if tid:
+                with self._active_process_lock:
+                    self._active_computer_use_task_ids.discard(tid)
             return {
                 "ok": False,
                 "error_code": "computer_use_bridge_unavailable",
@@ -10805,7 +10823,9 @@ class RuntimeService:
             return {"ok": False, "error": f"Unknown computer-use tool: {tool_name}"}
         finally:
             if tid:
-                self._discard_f2u_task_id(tid)
+                with self._active_process_lock:
+                    self._active_computer_use_task_ids.discard(tid)
+                    self._cancelled_tool_task_ids.discard(tid)
 
     def _run_local_tool_task(
         self,
@@ -11569,7 +11589,7 @@ class RuntimeService:
                         on_set_device_name=self._handle_ws_set_device_name,
                         stop_event=self._stop_event,
                         on_connected=lambda: self._set_executor_state(True, None),
-                        on_disconnected=lambda err: self._set_executor_state(False, err or "disconnected"),
+                        on_disconnected=self._on_executor_disconnected,
                         get_capabilities=self._get_executor_capabilities_list,
                         get_workspace_skills=self._list_workspace_skills_for_redis,
                         set_workspace_skills_sync_trigger=self._set_workspace_skills_sync_trigger,

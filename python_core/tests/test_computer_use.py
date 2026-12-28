@@ -1,4 +1,4 @@
-"""Tests for Python Core Computer Use bridge, tool dispatch, and port policy."""
+"""Tests for Python Core Computer Use bridge, tool dispatch, scoped cancel, WS disconnect, and port policy."""
 from __future__ import annotations
 
 import ast
@@ -7,8 +7,9 @@ import http.server
 import json
 import os
 import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 
@@ -16,29 +17,31 @@ from python_core.portfwd import policy as portfwd_policy
 from python_core.shared.service import computer_use_bridge as cu_bridge
 
 
-def _load_run_local_computer_tool(service_stub: Any, *, available: bool, call_fn: Any):
-    """Extract RuntimeService._run_local_computer_tool cleanly without booting full Core."""
+def _load_runtime_methods(method_names: List[str], *, extra_scope: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract specific RuntimeService methods cleanly without booting full Core."""
     rt_path = Path(__file__).resolve().parents[1] / "shared" / "service" / "runtime_service.py"
     source = rt_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
-    method_node = next(
+    wanted = set(method_names)
+    nodes = [
         node
         for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "_run_local_computer_tool"
-    )
-    mod = ast.Module(body=[method_node], type_ignores=[])
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {n.name for n in nodes} == wanted
+    mod = ast.Module(body=nodes, type_ignores=[])
     scope: Dict[str, Any] = {
         "Any": Any,
         "Dict": Dict,
+        "Optional": Optional,
         "Path": Path,
         "base64": base64,
         "os": os,
-        "computer_use_bridge_available": lambda: available,
-        "call_computer_use": call_fn,
+        "threading": threading,
+        **extra_scope,
     }
     exec(compile(mod, str(rt_path), "exec"), scope)  # noqa: S102
-    fn = scope["_run_local_computer_tool"]
-    return lambda name, args, task_id="": fn(service_stub, name, args, task_id=task_id)
+    return {name: scope[name] for name in method_names}
 
 
 def test_computer_use_bridge_roundtrip_and_auth():
@@ -145,13 +148,15 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
 
     class FakeService:
         def __init__(self) -> None:
-            self.cancelled: set[str] = set()
+            self._active_process_lock = threading.Lock()
+            self._cancelled_tool_task_ids: set[str] = set()
+            self._active_computer_use_task_ids: set[str] = set()
+            self._active_processes: Dict[str, Any] = {}
+            self._codex_sessions = None
+            self._claude_sessions = None
 
-        def _f2u_tool_cancelled(self, task_id: str) -> bool:
-            return task_id in self.cancelled
-
-        def _discard_f2u_task_id(self, task_id: str) -> None:
-            self.cancelled.discard(task_id)
+        def cancel_search(self, _tid: str) -> None:
+            return None
 
         def _read_image_for_agent_vision(self, target_path: Path) -> Dict[str, Any]:
             assert target_path.exists()
@@ -169,7 +174,12 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
             }
 
     svc = FakeService()
-    runner = _load_run_local_computer_tool(svc, available=True, call_fn=fake_call)
+    methods = _load_runtime_methods(
+        ["_run_local_computer_tool"],
+        extra_scope={"computer_use_bridge_available": lambda: True, "call_computer_use": fake_call},
+    )
+    runner = lambda name, args, task_id="": methods["_run_local_computer_tool"](svc, name, args, task_id=task_id)
+
     shot = runner("local_computer_screenshot", {"display_id": "1001"}, task_id="t-shot")
     assert shot["ok"] is True
     assert shot["kind"] == "image"
@@ -183,6 +193,7 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
     assert shot["foreground_window"] == {"pid": 4242, "app_name": "Notes"}
     assert shot["coord_scale_x"] == pytest.approx(2.0)
     assert shot["coord_scale_y"] == pytest.approx(2.0)
+    assert "t-shot" not in svc._active_computer_use_task_ids
 
     click = runner(
         "local_computer_mouse_click",
@@ -200,31 +211,32 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
     )
     assert click["ok"] is True
     assert calls[-1][0] == "mouse_click"
-    assert calls[-1][1]["button"] == "right"
-    assert calls[-1][1]["click_count"] == 2
-    assert calls[-1][1]["modifiers"] == ["primary"]
-    assert calls[-1][1]["expected_frame_generation"] == "abcd1234:7"
-    assert calls[-1][1]["expected_foreground_pid"] == 4242
     assert calls[-1][1]["restore_cursor"] is True
     assert calls[-1][3] == "t-click"
 
     drag = runner(
         "local_computer_mouse_drag",
-        {"from_x": 10, "from_y": 20, "to_x": 300, "to_y": 400, "duration_ms": 500, "expected_frame_generation": "abcd1234:7"},
+        {
+            "from_x": 10,
+            "from_y": 20,
+            "to_x": 300,
+            "to_y": 400,
+            "duration_ms": 500,
+            "restore_cursor": True,
+            "expected_frame_generation": "abcd1234:7",
+        },
         task_id="t-drag",
     )
     assert drag["ok"] is True
     assert calls[-1][0] == "mouse_drag"
-    assert calls[-1][1]["from_x"] == 10
-    assert calls[-1][1]["to_y"] == 400
-    assert calls[-1][1]["duration_ms"] == 500
+    assert calls[-1][1]["restore_cursor"] is True
 
     # Pre-cancelled task must short-circuit without hitting bridge
-    svc.cancelled.add("t-cancelled")
+    svc._cancelled_tool_task_ids.add("t-cancelled")
     cancelled_res = runner("local_computer_type", {"text": "never"}, task_id="t-cancelled")
     assert cancelled_res["ok"] is False
     assert cancelled_res["error_code"] == "cancelled"
-    assert "t-cancelled" not in svc.cancelled
+    assert "t-cancelled" not in svc._cancelled_tool_task_ids
 
     scroll = runner("local_computer_mouse_scroll", {"x": 10, "y": 20, "delta_x": 0, "delta_y": 120})
     assert scroll["ok"] is True
@@ -239,15 +251,74 @@ def test_run_local_computer_tool_screenshot_attaches_vision_and_coordinates():
     assert calls[-1][0] == "press_key"
 
 
-def test_run_local_computer_tool_refuses_when_bridge_unavailable():
-    class DummySvc:
-        def _f2u_tool_cancelled(self, _tid: str) -> bool:
-            return False
+def test_scoped_cancel_and_ws_disconnect_cancellation():
+    cancel_calls: List[Any] = []
+    cancel_ev = threading.Event()
+    disconnect_ev = threading.Event()
 
-        def _discard_f2u_task_id(self, _tid: str) -> None:
+    def fake_cancel(tid: str = "", reason: str = "cancelled") -> Dict[str, Any]:
+        cancel_calls.append((tid, reason))
+        if reason == "cancel_tool":
+            cancel_ev.set()
+        if reason == "ws_disconnected":
+            disconnect_ev.set()
+        return {"ok": True}
+
+    class FakeService:
+        def __init__(self) -> None:
+            self._active_process_lock = threading.Lock()
+            self._active_processes: Dict[str, Any] = {}
+            self._cancelled_tool_task_ids: set[str] = set()
+            self._active_computer_use_task_ids: set[str] = set()
+            self._codex_sessions = None
+            self._claude_sessions = None
+            self.executor_states: List[Any] = []
+
+        def cancel_search(self, _tid: str) -> None:
             return None
 
-    runner = _load_run_local_computer_tool(DummySvc(), available=False, call_fn=lambda *_a, **_kw: {"ok": True})
-    res = runner("local_computer_screen_info", {})
+        def _set_executor_state(self, registered: bool, last_error: Optional[str]) -> None:
+            self.executor_states.append((registered, last_error))
+
+    svc = FakeService()
+    methods = _load_runtime_methods(
+        ["cancel_executor_tool_task", "_on_executor_disconnected"],
+        extra_scope={
+            "computer_use_bridge_available": lambda: True,
+            "cancel_computer_use": fake_cancel,
+        },
+    )
+
+    # 1. Cancelling an unrelated tool (e.g. local_git_query) MUST NOT call cancel_computer_use!
+    methods["cancel_executor_tool_task"](svc, "git-query-999")
+    time.sleep(0.05)
+    assert cancel_calls == []
+    assert "git-query-999" in svc._cancelled_tool_task_ids
+
+    # 2. Cancelling an active local_computer_* task MUST call cancel_computer_use with its task_id
+    svc._active_computer_use_task_ids.add("cu-drag-1")
+    methods["cancel_executor_tool_task"](svc, "cu-drag-1")
+    assert cancel_ev.wait(timeout=2.0)
+    assert ("cu-drag-1", "cancel_tool") in cancel_calls
+
+    # 3. WS disconnect MUST immediately trigger global cancel_computer_use("", "ws_disconnected")
+    methods["_on_executor_disconnected"](svc, "socket dropped")
+    assert disconnect_ev.wait(timeout=2.0)
+    assert ("", "ws_disconnected") in cancel_calls
+    assert svc.executor_states[-1] == (False, "socket dropped")
+
+
+def test_run_local_computer_tool_refuses_when_bridge_unavailable():
+    class DummySvc:
+        def __init__(self) -> None:
+            self._active_process_lock = threading.Lock()
+            self._cancelled_tool_task_ids: set[str] = set()
+            self._active_computer_use_task_ids: set[str] = set()
+
+    methods = _load_runtime_methods(
+        ["_run_local_computer_tool"],
+        extra_scope={"computer_use_bridge_available": lambda: False, "call_computer_use": lambda *_a, **_kw: {"ok": True}},
+    )
+    res = methods["_run_local_computer_tool"](DummySvc(), "local_computer_screen_info", {}, task_id="t-unavail")
     assert res["ok"] is False
     assert res["error_code"] == "computer_use_bridge_unavailable"

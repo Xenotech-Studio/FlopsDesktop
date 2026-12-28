@@ -8,6 +8,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <iomanip>
 #include <iostream>
@@ -35,8 +37,17 @@ constexpr int64_t kKeyPreemptCooldownMs = 2000;
 constexpr int64_t kHeartbeatMaxAgeMs = 2500;
 constexpr int64_t kOwnEchoTimeoutMs = 150;
 constexpr double kMouseMovePreemptThresholdPx = 5.0;
-constexpr double kOwnInjectDriftIgnorePx = 8.0;
-constexpr int64_t kOwnInjectDriftWindowMs = 25;
+constexpr double kActiveInjectPreemptThresholdPx = 3.0;
+constexpr double kOwnInjectAlignIgnorePx = 1.5;
+constexpr int64_t kOwnInjectAlignWindowMs = 15;
+constexpr int64_t kPhysAccumWindowMs = 120;
+constexpr double kRawAbsolutePreemptThreshold = 24.0;
+
+enum class EchoMode {
+  None = 0,
+  Mouse = 1,
+  Keyboard = 2,
+};
 
 int64_t NowMs() {
   using namespace std::chrono;
@@ -75,29 +86,83 @@ std::atomic<int64_t> gMonitorHeartbeatMs{0};
 std::atomic<DWORD> gMonitorThreadId{0};
 
 std::atomic<uint64_t> gControlEpoch{1};
+std::atomic<uint64_t> gCancelSeq{0};
 std::atomic<bool> gCancelRequested{false};
+std::atomic<bool> gInjectionActive{false};
+std::atomic<bool> gAnyPhysicalMouseDeltaDuringAction{false};
+
 std::atomic<int64_t> gPreemptedUntilMs{0};
 std::atomic<int64_t> gLastPreemptWallMs{0};
 std::atomic<int32_t> gLastPreemptKind{0};  // 0=none,1=mouse_move,2=mouse_button,3=scroll,4=keyboard
 std::atomic<uint64_t> gPreemptSeq{0};
-std::atomic<uint64_t> gOwnEchoCount{0};
+
 std::atomic<int64_t> gLastOwnEchoMs{0};
+std::atomic<uint64_t> gMouseOwnEchoCount{0};
+std::atomic<uint64_t> gKeyOwnEchoCount{0};
 
 std::atomic<double> gLastInjectedX{0.0};
 std::atomic<double> gLastInjectedY{0.0};
 std::atomic<int64_t> gLastInjectedAtMs{0};
 std::atomic<double> gLastPhysMouseX{std::numeric_limits<double>::quiet_NaN()};
 std::atomic<double> gLastPhysMouseY{std::numeric_limits<double>::quiet_NaN()};
+std::atomic<double> gPhysAccumDx{0.0};
+std::atomic<double> gPhysAccumDy{0.0};
+std::atomic<int64_t> gPhysAccumWindowStartMs{0};
+
+// Raw Input accumulation state (accessed on monitor thread)
+double gRawRelAccumDx = 0.0;
+double gRawRelAccumDy = 0.0;
+int64_t gRawRelWindowStartMs = 0;
+bool gHasRawAbsBaseline = false;
+double gLastRawAbsX = 0.0;
+double gLastRawAbsY = 0.0;
 
 struct HeldLedger {
   uint32_t mouseButtonsMask = 0;
-  double lastMouseX = 0.0;
-  double lastMouseY = 0.0;
   uint32_t modifiersMask = 0;
   std::vector<WORD> vkCodes;
 };
 
 HeldLedger gLedger;
+
+struct InjectionScopeGuard {
+  InjectionScopeGuard() {
+    gAnyPhysicalMouseDeltaDuringAction.store(false, std::memory_order_release);
+    gInjectionActive.store(true, std::memory_order_release);
+  }
+  ~InjectionScopeGuard() {
+    gInjectionActive.store(false, std::memory_order_release);
+  }
+};
+
+bool ParseFiniteDouble(const std::string& s, double* out) {
+  if (s.empty() || !out) return false;
+  char* end = nullptr;
+  double v = std::strtod(s.c_str(), &end);
+  if (end == s.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+  *out = v;
+  return true;
+}
+
+bool ParseStrictInt(const std::string& s, int* out) {
+  if (s.empty() || !out) return false;
+  char* end = nullptr;
+  long v = std::strtol(s.c_str(), &end, 10);
+  if (end == s.c_str() || *end != '\0' || v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
+    return false;
+  }
+  *out = static_cast<int>(v);
+  return true;
+}
+
+bool ParseStrictUInt32(const std::string& s, uint32_t* out) {
+  if (s.empty() || !out || s[0] == '-') return false;
+  char* end = nullptr;
+  unsigned long v = std::strtoul(s.c_str(), &end, 10);
+  if (end == s.c_str() || *end != '\0' || v > std::numeric_limits<uint32_t>::max()) return false;
+  *out = static_cast<uint32_t>(v);
+  return true;
+}
 
 const char* PreemptKindToString(int32_t kind) {
   switch (kind) {
@@ -109,12 +174,17 @@ const char* PreemptKindToString(int32_t kind) {
   }
 }
 
-std::string WideToUtf8(const std::wstring& w) {
-  if (w.empty()) return "";
-  int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-  if (len <= 0) return "";
-  std::string out(static_cast<size_t>(len), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+void EmitJsonLine(const std::string& json) {
+  std::lock_guard<std::mutex> lk(gStdoutMutex);
+  std::cout << json << "\n" << std::flush;
+}
+
+std::string WideToUtf8(const std::wstring& wide) {
+  if (wide.empty()) return "";
+  int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) return "";
+  std::string out(static_cast<size_t>(needed), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
   return out;
 }
 
@@ -133,7 +203,7 @@ std::string JsonEscape(const std::string& s) {
       default:
         if (c < 0x20) {
           char buf[8];
-          snprintf(buf, sizeof(buf), "\\u%04x", c);
+          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
           out += buf;
         } else {
           out.push_back(static_cast<char>(c));
@@ -144,32 +214,28 @@ std::string JsonEscape(const std::string& s) {
 }
 
 std::string MakeStringArrayJson(const std::vector<std::string>& items) {
-  std::string out = "[";
+  std::ostringstream oss;
+  oss << "[";
   for (size_t i = 0; i < items.size(); ++i) {
-    if (i > 0) out += ",";
-    out += "\"" + JsonEscape(items[i]) + "\"";
+    if (i > 0) oss << ",";
+    oss << "\"" << JsonEscape(items[i]) << "\"";
   }
-  out += "]";
-  return out;
-}
-
-void EmitJsonLine(const std::string& line) {
-  std::lock_guard<std::mutex> lk(gStdoutMutex);
-  std::cout << line << "\n" << std::flush;
+  oss << "]";
+  return oss.str();
 }
 
 void EnablePerMonitorDpiAwareness() {
+  using SetCtxFn = BOOL(WINAPI*)(HANDLE);
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
   if (!user32) return;
-  using SetDpiCtxFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-  auto fn = reinterpret_cast<SetDpiCtxFn>(
+  auto fn = reinterpret_cast<SetCtxFn>(
       GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
   if (fn) {
-    fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));
   }
 }
 
-bool IsProcessElevated() {
+bool IsCurrentProcessElevated() {
   HANDLE token = nullptr;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
     return false;
@@ -192,41 +258,42 @@ bool IsInputDesktopAccessible() {
 
 bool IsWindowProcessElevated(HWND hwnd) {
   if (!hwnd) return false;
-  HWND root = GetAncestor(hwnd, GA_ROOT);
-  HWND target = root ? root : hwnd;
   DWORD pid = 0;
-  GetWindowThreadProcessId(target, &pid);
-  if (pid == 0 || pid == GetCurrentProcessId()) {
-    return false;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == 0) return false;
+  if (pid == GetCurrentProcessId()) {
+    return IsCurrentProcessElevated();
   }
   HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (!proc) {
-    return GetLastError() == ERROR_ACCESS_DENIED;
+    return true;  // Fail-closed: cannot query -> treat as potentially elevated / protected
   }
   HANDLE token = nullptr;
   if (!OpenProcessToken(proc, TOKEN_QUERY, &token)) {
-    DWORD err = GetLastError();
     CloseHandle(proc);
-    return err == ERROR_ACCESS_DENIED;
+    return true;
   }
   TOKEN_ELEVATION elevation{};
   DWORD size = 0;
   BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
   CloseHandle(token);
   CloseHandle(proc);
-  return ok && elevation.TokenIsElevated != 0;
+  return ok ? (elevation.TokenIsElevated != 0) : true;
 }
 
 bool IsTargetWindowUipiBlocked(HWND hwnd) {
-  if (IsProcessElevated()) return false;
+  if (!hwnd) return false;
+  if (IsCurrentProcessElevated()) return false;
   return IsWindowProcessElevated(hwnd);
 }
 
 bool IsPointUipiBlocked(double physX, double physY) {
-  if (IsProcessElevated()) return false;
+  if (IsCurrentProcessElevated()) return false;
   POINT pt{static_cast<LONG>(std::llround(physX)), static_cast<LONG>(std::llround(physY))};
   HWND hwnd = WindowFromPoint(pt);
-  return IsWindowProcessElevated(hwnd);
+  if (!hwnd) return false;
+  HWND root = GetAncestor(hwnd, GA_ROOT);
+  return IsTargetWindowUipiBlocked(root ? root : hwnd);
 }
 
 struct ForegroundWindowInfo {
@@ -234,33 +301,33 @@ struct ForegroundWindowInfo {
   DWORD pid = 0;
   std::string appName;
   std::string title;
-  int64_t windowId = 0;
+  uint64_t windowId = 0;
 };
 
 ForegroundWindowInfo QueryForegroundWindow() {
   ForegroundWindowInfo info;
   HWND hwnd = GetForegroundWindow();
   if (!hwnd) return info;
-  info.valid = true;
-  info.windowId = static_cast<int64_t>(reinterpret_cast<uintptr_t>(hwnd));
-  GetWindowThreadProcessId(hwnd, &info.pid);
 
-  wchar_t titleBuf[512];
-  int tLen = GetWindowTextW(hwnd, titleBuf, 512);
-  if (tLen > 0) {
-    info.title = WideToUtf8(std::wstring(titleBuf, static_cast<size_t>(tLen)));
-  }
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  info.valid = pid != 0;
+  info.pid = pid;
+  info.windowId = reinterpret_cast<uintptr_t>(hwnd);
 
-  if (info.pid > 0) {
-    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, info.pid);
+  wchar_t titleBuf[512]{};
+  int tLen = GetWindowTextW(hwnd, titleBuf, 511);
+  if (tLen > 0) info.title = WideToUtf8(std::wstring(titleBuf, static_cast<size_t>(tLen)));
+
+  if (pid != 0) {
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (proc) {
-      wchar_t pathBuf[1024];
-      DWORD pLen = 1024;
+      wchar_t pathBuf[1024]{};
+      DWORD pLen = 1023;
       if (QueryFullProcessImageNameW(proc, 0, pathBuf, &pLen) && pLen > 0) {
-        std::wstring full(pathBuf, static_cast<size_t>(pLen));
-        size_t slash = full.find_last_of(L"\\/");
-        std::wstring base = (slash != std::wstring::npos) ? full.substr(slash + 1) : full;
-        info.appName = WideToUtf8(base);
+        std::wstring fullPath(pathBuf, pLen);
+        size_t slash = fullPath.find_last_of(L"\\/");
+        info.appName = WideToUtf8(slash == std::wstring::npos ? fullPath : fullPath.substr(slash + 1));
       }
       CloseHandle(proc);
     }
@@ -273,6 +340,7 @@ std::string ForegroundWindowJson(const ForegroundWindowInfo& fg) {
   std::ostringstream oss;
   oss << "{\"pid\":" << fg.pid
       << ",\"app_name\":\"" << JsonEscape(fg.appName) << "\""
+      << ",\"bundle_id\":\"\""
       << ",\"title\":\"" << JsonEscape(fg.title) << "\""
       << ",\"window_id\":" << fg.windowId << "}";
   return oss.str();
@@ -296,7 +364,7 @@ void MapPhysicalToVirtualAbsolute(double physX, double physY, LONG* outDx, LONG*
   *outDy = static_cast<LONG>(std::clamp(std::llround(ny), 0LL, 65535LL));
 }
 
-bool SendInputsChecked(std::vector<INPUT>& inputs, bool verifyEcho = false) {
+bool SendInputsChecked(std::vector<INPUT>& inputs, EchoMode echoMode = EchoMode::None) {
   if (inputs.empty()) return true;
   for (auto& in : inputs) {
     if (in.type == INPUT_MOUSE) {
@@ -305,20 +373,29 @@ bool SendInputsChecked(std::vector<INPUT>& inputs, bool verifyEcho = false) {
       in.ki.dwExtraInfo = gEventMagic;
     }
   }
-  const uint64_t echoBefore = gOwnEchoCount.load(std::memory_order_acquire);
+  auto* counter = (echoMode == EchoMode::Keyboard) ? &gKeyOwnEchoCount : &gMouseOwnEchoCount;
+  const uint64_t echoBefore = (echoMode != EchoMode::None) ? counter->load(std::memory_order_acquire) : 0;
+
   UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
   if (sent != inputs.size()) {
     return false;
   }
 
-  // In daemon mode, verify our WH_MOUSE_LL / WH_KEYBOARD_LL hook echoed our dwExtraInfo
-  // to detect Windows 7+ silent LowLevelHooksTimeout unhooking.
-  if (verifyEcho && gDaemonMode.load(std::memory_order_acquire) && gHooksInstalled.load(std::memory_order_acquire)) {
+  // In daemon mode, verify the specific WH_MOUSE_LL or WH_KEYBOARD_LL hook echoed our dwExtraInfo
+  // to detect Windows 7+ silent LowLevelHooksTimeout unhooking independently per hook type.
+  if (echoMode != EchoMode::None &&
+      gDaemonMode.load(std::memory_order_acquire) &&
+      gHooksInstalled.load(std::memory_order_acquire)) {
     const int64_t start = NowMs();
-    while (gOwnEchoCount.load(std::memory_order_acquire) == echoBefore && (NowMs() - start) < kOwnEchoTimeoutMs) {
+    while (counter->load(std::memory_order_acquire) == echoBefore && (NowMs() - start) < kOwnEchoTimeoutMs) {
       Sleep(2);
     }
-    if (gOwnEchoCount.load(std::memory_order_acquire) == echoBefore && IsInputDesktopAccessible()) {
+    if (counter->load(std::memory_order_acquire) == echoBefore) {
+      // Do NOT falsely poison listener as permanently faulted if foreground window is UIPI-elevated
+      // or interactive desktop just locked (SendInput to elevated window can be silently dropped).
+      if (!IsInputDesktopAccessible() || IsTargetWindowUipiBlocked(GetForegroundWindow())) {
+        return false;
+      }
       gFaultListenerLost.store(true, std::memory_order_release);
       gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
       gCancelRequested.store(true, std::memory_order_release);
@@ -372,38 +449,74 @@ void AppendVk(std::vector<INPUT>& inputs, WORD vk, bool up) {
   inputs.push_back(in);
 }
 
-void AppendModifiersTracked(std::vector<INPUT>& inputs, uint32_t mask, bool up) {
+std::vector<std::pair<uint32_t, WORD>> ModifierEntriesForMask(uint32_t mask) {
   std::vector<std::pair<uint32_t, WORD>> entries;
   if (mask & kModWin) entries.push_back({kModWin, VK_LWIN});
   if (mask & kModCtrl) entries.push_back({kModCtrl, VK_CONTROL});
   if (mask & kModAlt) entries.push_back({kModAlt, VK_MENU});
   if (mask & kModShift) entries.push_back({kModShift, VK_SHIFT});
-  if (!up) {
-    for (const auto& e : entries) {
-      gLedger.modifiersMask |= e.first;
-      AppendVk(inputs, e.second, false);
-    }
-  } else {
-    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-      AppendVk(inputs, it->second, true);
-      gLedger.modifiersMask &= ~it->first;
-    }
-  }
+  return entries;
 }
 
-std::vector<std::string> EmergencyReleaseLedgerLocked() {
+// Track modifier press/release accurately:
+// - On down: mark each modifier in gLedger before sending its INPUT so partial failure is still releasable.
+// - On up: ONLY clear each modifier bit from gLedger if SendInputsChecked succeeds!
+bool SendModifiersDownTracked(uint32_t mask, EchoMode echoMode) {
+  const auto entries = ModifierEntriesForMask(mask);
+  for (size_t i = 0; i < entries.size(); ++i) {
+    gLedger.modifiersMask |= entries[i].first;
+    std::vector<INPUT> in;
+    AppendVk(in, entries[i].second, false);
+    if (!SendInputsChecked(in, i == 0 ? echoMode : EchoMode::None)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool SendModifiersUpTracked(uint32_t mask) {
+  const auto entries = ModifierEntriesForMask(mask);
+  bool allOk = true;
+  for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+    if ((gLedger.modifiersMask & it->first) == 0) continue;
+    std::vector<INPUT> in;
+    AppendVk(in, it->second, true);
+    if (SendInputsChecked(in, EchoMode::None)) {
+      gLedger.modifiersMask &= ~it->first;
+    } else {
+      allOk = false;
+    }
+  }
+  return allOk;
+}
+
+struct ReleaseReport {
   std::vector<std::string> released;
+  bool incomplete = false;
+};
+
+ReleaseReport EmergencyReleaseLedgerLocked() {
+  ReleaseReport rep;
   if (gLedger.vkCodes.empty() && gLedger.mouseButtonsMask == 0 && gLedger.modifiersMask == 0) {
-    return released;
+    return rep;
   }
 
-  std::vector<INPUT> inputs;
+  // 1. Release regular keys in reverse order; keep any failed key in gLedger for retry
+  std::vector<WORD> remainingKeys;
   for (auto it = gLedger.vkCodes.rbegin(); it != gLedger.vkCodes.rend(); ++it) {
-    AppendVk(inputs, *it, true);
-    released.push_back("key:" + std::to_string(static_cast<int>(*it)));
+    std::vector<INPUT> in;
+    AppendVk(in, *it, true);
+    if (SendInputsChecked(in, EchoMode::None)) {
+      rep.released.push_back("key:" + std::to_string(static_cast<int>(*it)));
+    } else {
+      remainingKeys.push_back(*it);
+      rep.incomplete = true;
+    }
   }
-  gLedger.vkCodes.clear();
+  std::reverse(remainingKeys.begin(), remainingKeys.end());
+  gLedger.vkCodes = std::move(remainingKeys);
 
+  // 2. Release held mouse buttons WITHOUT moving cursor (button-only flags never yank pointer)
   const struct { uint32_t bit; DWORD upFlag; const char* name; } kBtns[] = {
       {kBtnLeft, MOUSEEVENTF_LEFTUP, "mouse:left"},
       {kBtnRight, MOUSEEVENTF_RIGHTUP, "mouse:right"},
@@ -411,27 +524,34 @@ std::vector<std::string> EmergencyReleaseLedgerLocked() {
   };
   for (const auto& b : kBtns) {
     if (gLedger.mouseButtonsMask & b.bit) {
+      std::vector<INPUT> in;
       INPUT u{};
       u.type = INPUT_MOUSE;
       u.mi.dwFlags = b.upFlag;
       u.mi.dwExtraInfo = gEventMagic;
-      inputs.push_back(u);
-      released.push_back(b.name);
-      gLedger.mouseButtonsMask &= ~b.bit;
+      in.push_back(u);
+      if (SendInputsChecked(in, EchoMode::None)) {
+        rep.released.push_back(b.name);
+        gLedger.mouseButtonsMask &= ~b.bit;
+      } else {
+        rep.incomplete = true;
+      }
     }
   }
 
+  // 3. Release held modifiers in reverse order; only clear bits that actually succeeded
   if (gLedger.modifiersMask != 0) {
-    const uint32_t mods = gLedger.modifiersMask;
-    AppendModifiersTracked(inputs, mods, true);
-    if (mods & kModShift) released.push_back("modifier:shift");
-    if (mods & kModAlt) released.push_back("modifier:alt");
-    if (mods & kModCtrl) released.push_back("modifier:ctrl");
-    if (mods & kModWin) released.push_back("modifier:cmd");
+    const uint32_t beforeMods = gLedger.modifiersMask;
+    const bool modsOk = SendModifiersUpTracked(beforeMods);
+    const uint32_t cleared = beforeMods & ~gLedger.modifiersMask;
+    if (cleared & kModShift) rep.released.push_back("modifier:shift");
+    if (cleared & kModAlt) rep.released.push_back("modifier:alt");
+    if (cleared & kModCtrl) rep.released.push_back("modifier:ctrl");
+    if (cleared & kModWin) rep.released.push_back("modifier:cmd");
+    if (!modsOk) rep.incomplete = true;
   }
 
-  SendInputsChecked(inputs, false);
-  return released;
+  return rep;
 }
 
 // ---- Daemon Monitor Hooks & Raw Input (<20us atomic-only) ----
@@ -455,7 +575,10 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
     if (ms->dwExtraInfo == gEventMagic) {
       gLastOwnEchoMs.store(NowMs(), std::memory_order_release);
-      gOwnEchoCount.fetch_add(1, std::memory_order_relaxed);
+      gMouseOwnEchoCount.fetch_add(1, std::memory_order_release);
+      // Keep physical cursor baseline synchronized with our own tagged mouse events
+      gLastPhysMouseX.store(static_cast<double>(ms->pt.x), std::memory_order_relaxed);
+      gLastPhysMouseY.store(static_cast<double>(ms->pt.y), std::memory_order_relaxed);
       return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
@@ -471,8 +594,9 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
       const double injX = gLastInjectedX.load(std::memory_order_relaxed);
       const double injY = gLastInjectedY.load(std::memory_order_relaxed);
 
-      if ((now - injAt) <= kOwnInjectDriftWindowMs &&
-          std::hypot(px - injX, py - injY) < kOwnInjectDriftIgnorePx) {
+      // Ignore ONLY sub-1.5px rounding echo right at our just-injected point
+      if ((now - injAt) <= kOwnInjectAlignWindowMs &&
+          std::hypot(px - injX, py - injY) < kOwnInjectAlignIgnorePx) {
         gLastPhysMouseX.store(px, std::memory_order_relaxed);
         gLastPhysMouseY.store(py, std::memory_order_relaxed);
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -484,7 +608,34 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
       gLastPhysMouseY.store(py, std::memory_order_relaxed);
 
       if (std::isfinite(prevX) && std::isfinite(prevY)) {
-        if (std::hypot(px - prevX, py - prevY) >= kMouseMovePreemptThresholdPx) {
+        const double dx = px - prevX;
+        const double dy = py - prevY;
+        const double stepDist = std::hypot(dx, dy);
+
+        if (gInjectionActive.load(std::memory_order_acquire) && stepDist >= 1.0) {
+          gAnyPhysicalMouseDeltaDuringAction.store(true, std::memory_order_release);
+        }
+
+        const int64_t winStart = gPhysAccumWindowStartMs.load(std::memory_order_relaxed);
+        double accX = dx;
+        double accY = dy;
+        if (winStart > 0 && (now - winStart) <= kPhysAccumWindowMs) {
+          accX += gPhysAccumDx.load(std::memory_order_relaxed);
+          accY += gPhysAccumDy.load(std::memory_order_relaxed);
+        } else {
+          gPhysAccumWindowStartMs.store(now, std::memory_order_relaxed);
+        }
+        gPhysAccumDx.store(accX, std::memory_order_relaxed);
+        gPhysAccumDy.store(accY, std::memory_order_relaxed);
+
+        const double accumDist = std::hypot(accX, accY);
+        const double thresh = gInjectionActive.load(std::memory_order_acquire)
+                                  ? kActiveInjectPreemptThresholdPx
+                                  : kMouseMovePreemptThresholdPx;
+        if (stepDist >= thresh || accumDist >= thresh) {
+          gPhysAccumDx.store(0.0, std::memory_order_relaxed);
+          gPhysAccumDy.store(0.0, std::memory_order_relaxed);
+          gPhysAccumWindowStartMs.store(0, std::memory_order_relaxed);
           RecordUserPreemption(1, kMousePreemptCooldownMs);
         }
       }
@@ -498,7 +649,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
     if (kb->dwExtraInfo == gEventMagic) {
       gLastOwnEchoMs.store(NowMs(), std::memory_order_release);
-      gOwnEchoCount.fetch_add(1, std::memory_order_relaxed);
+      gKeyOwnEchoCount.fetch_add(1, std::memory_order_release);
       return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
     if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN || wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
@@ -527,8 +678,49 @@ LRESULT CALLBACK RawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             RecordUserPreemption(2, kMousePreemptCooldownMs);
           } else if (m.usButtonFlags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL)) {
             RecordUserPreemption(3, kMousePreemptCooldownMs);
-          } else if (std::hypot(static_cast<double>(m.lLastX), static_cast<double>(m.lLastY)) >= kMouseMovePreemptThresholdPx) {
-            RecordUserPreemption(1, kMousePreemptCooldownMs);
+          } else if (m.usFlags & MOUSE_MOVE_ABSOLUTE) {
+            // Absolute HID device (RDP / VM / touchscreen / tablet): compare delta against previous absolute coord
+            const double ax = static_cast<double>(m.lLastX);
+            const double ay = static_cast<double>(m.lLastY);
+            if (gHasRawAbsBaseline) {
+              const double dist = std::hypot(ax - gLastRawAbsX, ay - gLastRawAbsY);
+              if (dist >= kRawAbsolutePreemptThreshold) {
+                if (gInjectionActive.load(std::memory_order_acquire)) {
+                  gAnyPhysicalMouseDeltaDuringAction.store(true, std::memory_order_release);
+                }
+                RecordUserPreemption(1, kMousePreemptCooldownMs);
+              }
+            }
+            gLastRawAbsX = ax;
+            gLastRawAbsY = ay;
+            gHasRawAbsBaseline = true;
+          } else {
+            // Relative hardware mouse: accumulate counts in a 120ms sliding window so 500/1000Hz mice trigger reliably
+            const int64_t now = NowMs();
+            const double dx = static_cast<double>(m.lLastX);
+            const double dy = static_cast<double>(m.lLastY);
+            if (dx != 0.0 || dy != 0.0) {
+              if (gInjectionActive.load(std::memory_order_acquire)) {
+                gAnyPhysicalMouseDeltaDuringAction.store(true, std::memory_order_release);
+              }
+              if (gRawRelWindowStartMs > 0 && (now - gRawRelWindowStartMs) <= kPhysAccumWindowMs) {
+                gRawRelAccumDx += dx;
+                gRawRelAccumDy += dy;
+              } else {
+                gRawRelWindowStartMs = now;
+                gRawRelAccumDx = dx;
+                gRawRelAccumDy = dy;
+              }
+              const double thresh = gInjectionActive.load(std::memory_order_acquire)
+                                        ? kActiveInjectPreemptThresholdPx
+                                        : kMouseMovePreemptThresholdPx;
+              if (std::hypot(gRawRelAccumDx, gRawRelAccumDy) >= thresh) {
+                gRawRelAccumDx = 0.0;
+                gRawRelAccumDy = 0.0;
+                gRawRelWindowStartMs = 0;
+                RecordUserPreemption(1, kMousePreemptCooldownMs);
+              }
+            }
           }
         }
       }
@@ -566,6 +758,17 @@ bool SleepInterruptibleMs(int32_t totalMs, uint64_t myEpoch) {
     remaining -= step;
   }
   return !IsInjectionAborted(myEpoch);
+}
+
+bool CanSafelyRestoreCursor(uint64_t myEpoch, double expectedEndX, double expectedEndY) {
+  if (IsInjectionAborted(myEpoch)) return false;
+  if (gAnyPhysicalMouseDeltaDuringAction.load(std::memory_order_acquire)) return false;
+  POINT cur{0, 0};
+  if (!GetCursorPos(&cur)) return false;
+  if (std::hypot(static_cast<double>(cur.x) - expectedEndX, static_cast<double>(cur.y) - expectedEndY) > 4.0) {
+    return false;
+  }
+  return true;
 }
 
 bool DecodeBase64(const std::string& input, std::string* out) {
@@ -613,12 +816,13 @@ std::string MakeErrorJson(const std::string& code, const std::string& message, c
   return oss.str();
 }
 
-std::string MakeAbortJson(uint64_t myEpoch, const std::vector<std::string>& released) {
+std::string MakeAbortJson(uint64_t myEpoch, const ReleaseReport& rep) {
   const int64_t now = NowMs();
   const int64_t until = gPreemptedUntilMs.load(std::memory_order_acquire);
   const int64_t retryAfter = until > now ? (until - now) : 0;
   std::ostringstream extra;
-  extra << "\"releasedInputs\":" << MakeStringArrayJson(released);
+  extra << "\"releasedInputs\":" << MakeStringArrayJson(rep.released)
+        << ",\"releaseIncomplete\":" << (rep.incomplete ? "true" : "false");
   if (gFaultListenerLost.load(std::memory_order_acquire)) {
     return MakeErrorJson("input_listener_unavailable",
                          "Windows physical input hook lost (possible LowLevelHooksTimeout silent removal); halted fail-closed.",
@@ -663,18 +867,22 @@ std::string BuildStatusJson() {
   ProcessIdToSessionId(pid, &sessionId);
   POINT pt{0, 0};
   GetCursorPos(&pt);
+
   const int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
   const int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
-  const int vWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-  const int vHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-  const bool elevated = IsProcessElevated();
+  const int vWidth = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+  const int vHeight = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+  const bool elevated = IsCurrentProcessElevated();
   const bool desktopOk = IsInputDesktopAccessible();
-  const ForegroundWindowInfo fg = desktopOk ? QueryForegroundWindow() : ForegroundWindowInfo{};
   const bool fgElevated = desktopOk ? IsWindowProcessElevated(GetForegroundWindow()) : false;
+  const ForegroundWindowInfo fg = desktopOk ? QueryForegroundWindow() : ForegroundWindowInfo{};
 
   const int64_t now = NowMs();
   const int64_t until = gPreemptedUntilMs.load(std::memory_order_acquire);
   const int64_t cooldownMs = until > now ? (until - now) : 0;
+  const uint64_t mouseEcho = gMouseOwnEchoCount.load(std::memory_order_relaxed);
+  const uint64_t keyEcho = gKeyOwnEchoCount.load(std::memory_order_relaxed);
 
   std::ostringstream oss;
   oss << "{\"ok\":true,\"platform\":\"win32\""
@@ -698,13 +906,15 @@ std::string BuildStatusJson() {
       << ",\"cooldownRemainingMs\":" << cooldownMs
       << ",\"lastPreemptAtMs\":" << gLastPreemptWallMs.load(std::memory_order_relaxed)
       << ",\"lastPreemptKind\":\"" << PreemptKindToString(gLastPreemptKind.load(std::memory_order_acquire)) << "\""
-      << ",\"ownEchoCount\":" << gOwnEchoCount.load(std::memory_order_relaxed)
+      << ",\"mouseOwnEchoCount\":" << mouseEcho
+      << ",\"keyOwnEchoCount\":" << keyEcho
+      << ",\"ownEchoCount\":" << (mouseEcho + keyEcho)
       << ",\"foregroundWindow\":" << ForegroundWindowJson(fg)
       << "}";
   return oss.str();
 }
 
-std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
+std::string ExecuteCommandArgs(const std::vector<std::string>& args, uint64_t expectedCancelSeq = 0, bool checkCancelSeq = false) {
   if (args.empty()) {
     return MakeErrorJson("invalid_arguments", "missing command");
   }
@@ -718,26 +928,39 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
     return "{\"ok\":true,\"foregroundWindow\":" + ForegroundWindowJson(fg) + "}";
   }
   if (cmd == "cancel") {
+    gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
     gCancelRequested.store(true, std::memory_order_release);
     gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
-    std::vector<std::string> released;
+    ReleaseReport rep;
+    bool releaseDeferred = false;
     {
       std::unique_lock<std::mutex> lk(gInjectMutex, std::try_to_lock);
-      if (lk.owns_lock()) released = EmergencyReleaseLedgerLocked();
+      if (lk.owns_lock()) {
+        rep = EmergencyReleaseLedgerLocked();
+      } else {
+        // Worker thread holds gInjectMutex and will release within <=4ms upon seeing gCancelRequested.
+        releaseDeferred = true;
+      }
     }
-    return "{\"ok\":true,\"controlEpoch\":" + std::to_string(gControlEpoch.load(std::memory_order_acquire)) +
-           ",\"releasedInputs\":" + MakeStringArrayJson(released) + "}";
+    return "{\"ok\":true,\"cancelSignaled\":true,\"releaseDeferred\":" +
+           std::string(releaseDeferred ? "true" : "false") +
+           ",\"releaseIncomplete\":" + std::string(rep.incomplete ? "true" : "false") +
+           ",\"controlEpoch\":" + std::to_string(gControlEpoch.load(std::memory_order_acquire)) +
+           ",\"releasedInputs\":" + MakeStringArrayJson(rep.released) + "}";
   }
   if (cmd == "emergency-release") {
+    gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
     gCancelRequested.store(true, std::memory_order_release);
     gControlEpoch.fetch_add(1, std::memory_order_acq_rel);
-    std::vector<std::string> released;
+    ReleaseReport rep;
     {
       std::lock_guard<std::mutex> lk(gInjectMutex);
-      released = EmergencyReleaseLedgerLocked();
+      rep = EmergencyReleaseLedgerLocked();
     }
-    return "{\"ok\":true,\"controlEpoch\":" + std::to_string(gControlEpoch.load(std::memory_order_acquire)) +
-           ",\"releasedInputs\":" + MakeStringArrayJson(released) + "}";
+    return "{\"ok\":" + std::string(rep.incomplete ? "false" : "true") +
+           ",\"releaseIncomplete\":" + std::string(rep.incomplete ? "true" : "false") +
+           ",\"controlEpoch\":" + std::to_string(gControlEpoch.load(std::memory_order_acquire)) +
+           ",\"releasedInputs\":" + MakeStringArrayJson(rep.released) + "}";
   }
 
   const std::string preflightErr = PreflightDaemonCheck();
@@ -750,17 +973,28 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
     return MakeErrorJson("control_busy", "Another desktop control input action is currently in progress.");
   }
 
+  if (checkCancelSeq && gCancelSeq.load(std::memory_order_acquire) != expectedCancelSeq) {
+    return MakeAbortJson(gControlEpoch.load(std::memory_order_acquire), ReleaseReport{});
+  }
+
   const uint64_t myEpoch = gControlEpoch.load(std::memory_order_acquire);
   gCancelRequested.store(false, std::memory_order_release);
+  InjectionScopeGuard scope;
 
   if (cmd == "move" && args.size() == 3) {
-    double x = std::stod(args[1]);
-    double y = std::stod(args[2]);
+    double x = 0.0, y = 0.0;
+    if (!ParseFiniteDouble(args[1], &x) || !ParseFiniteDouble(args[2], &y)) {
+      return MakeErrorJson("invalid_arguments", "x and y must be finite numbers");
+    }
+    if (IsPointUipiBlocked(x, y)) {
+      return MakeErrorJson("uipi_elevated_target",
+                           "Target window is elevated (High Integrity); Windows UIPI blocks mouse move input.");
+    }
     std::vector<INPUT> inputs;
     AppendMouseMove(inputs, x, y);
-    if (!SendInputsChecked(inputs, true)) {
-      auto released = EmergencyReleaseLedgerLocked();
-      if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, released);
+    if (!SendInputsChecked(inputs, EchoMode::Mouse)) {
+      auto rep = EmergencyReleaseLedgerLocked();
+      if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
       return MakeErrorJson("send_input_failed", "SendInput failed (target window may be elevated / UIPI blocked).");
     }
     if (IsInjectionAborted(myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
@@ -770,11 +1004,17 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
   }
 
   if (cmd == "click" && args.size() >= 3) {
-    double x = std::stod(args[1]);
-    double y = std::stod(args[2]);
-    int button = args.size() >= 4 ? std::stoi(args[3]) : 0;
-    int clickCount = std::clamp(args.size() >= 5 ? std::stoi(args[4]) : 1, 1, 3);
-    uint32_t modMask = args.size() >= 6 ? static_cast<uint32_t>(std::stoul(args[5])) : 0u;
+    double x = 0.0, y = 0.0;
+    int button = 0;
+    int clickCount = 1;
+    uint32_t modMask = 0u;
+    if (!ParseFiniteDouble(args[1], &x) || !ParseFiniteDouble(args[2], &y) ||
+        (args.size() >= 4 && !ParseStrictInt(args[3], &button)) ||
+        (args.size() >= 5 && !ParseStrictInt(args[4], &clickCount)) ||
+        (args.size() >= 6 && !ParseStrictUInt32(args[5], &modMask))) {
+      return MakeErrorJson("invalid_arguments", "invalid click coordinates or numeric options");
+    }
+    clickCount = std::clamp(clickCount, 1, 3);
     bool restoreCursor = args.size() >= 7 && (args[6] == "1" || args[6] == "true");
 
     if (IsPointUipiBlocked(x, y)) {
@@ -797,22 +1037,23 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
 
     POINT savedPt{0, 0};
     GetCursorPos(&savedPt);
-    gLedger.lastMouseX = x;
-    gLedger.lastMouseY = y;
 
     std::vector<INPUT> moveIn;
     AppendMouseMove(moveIn, x, y);
-    if (!SendInputsChecked(moveIn, true)) {
-      auto released = EmergencyReleaseLedgerLocked();
-      if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, released);
+    if (!SendInputsChecked(moveIn, EchoMode::Mouse)) {
+      auto rep = EmergencyReleaseLedgerLocked();
+      if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
       return MakeErrorJson("send_input_failed", "SendInput move failed.");
     }
     if (!SleepInterruptibleMs(8, myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
 
     if (modMask != 0) {
-      std::vector<INPUT> modDown;
-      AppendModifiersTracked(modDown, modMask, false);
-      SendInputsChecked(modDown, false);
+      if (!SendModifiersDownTracked(modMask, EchoMode::Keyboard)) {
+        auto rep = EmergencyReleaseLedgerLocked();
+        if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
+        return MakeErrorJson("send_input_failed", "SendInput modifier down failed.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released));
+      }
       if (!SleepInterruptibleMs(6, myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
     }
 
@@ -824,10 +1065,10 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
       d.mi.dwFlags = downFlag;
       downIn.push_back(d);
       gLedger.mouseButtonsMask |= btnBit;
-      if (!SendInputsChecked(downIn, false)) {
-        auto released = EmergencyReleaseLedgerLocked();
+      if (!SendInputsChecked(downIn, EchoMode::None)) {
+        auto rep = EmergencyReleaseLedgerLocked();
         return MakeErrorJson("send_input_failed", "SendInput click down failed (possible UIPI block).",
-                             "\"releasedInputs\":" + MakeStringArrayJson(released));
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released));
       }
 
       bool okWait = SleepInterruptibleMs(12, myEpoch);
@@ -836,8 +1077,14 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
       u.type = INPUT_MOUSE;
       u.mi.dwFlags = upFlag;
       upIn.push_back(u);
-      SendInputsChecked(upIn, false);
-      gLedger.mouseButtonsMask &= ~btnBit;
+      if (SendInputsChecked(upIn, EchoMode::None)) {
+        gLedger.mouseButtonsMask &= ~btnBit;
+      } else {
+        auto rep = EmergencyReleaseLedgerLocked();
+        return MakeErrorJson("release_failed", "SendInput click up failed; button may still be held.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released) +
+                                 ",\"releaseIncomplete\":" + (rep.incomplete ? "true" : "false"));
+      }
 
       if (!okWait || IsInjectionAborted(myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
       if (i + 1 < clickCount && !SleepInterruptibleMs(25, myEpoch)) {
@@ -847,16 +1094,19 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
 
     if (modMask != 0) {
       SleepInterruptibleMs(6, myEpoch);
-      std::vector<INPUT> modUp;
-      AppendModifiersTracked(modUp, modMask, true);
-      SendInputsChecked(modUp, false);
+      if (!SendModifiersUpTracked(modMask)) {
+        auto rep = EmergencyReleaseLedgerLocked();
+        return MakeErrorJson("release_failed", "SendInput modifier up failed; modifier may still be held.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released) +
+                                 ",\"releaseIncomplete\":" + (rep.incomplete ? "true" : "false"));
+      }
     }
 
     bool cursorRestored = false;
-    if (restoreCursor && !IsInjectionAborted(myEpoch)) {
+    if (restoreCursor && CanSafelyRestoreCursor(myEpoch, x, y)) {
       std::vector<INPUT> backIn;
       AppendMouseMove(backIn, static_cast<double>(savedPt.x), static_cast<double>(savedPt.y));
-      cursorRestored = SendInputsChecked(backIn, false);
+      cursorRestored = SendInputsChecked(backIn, EchoMode::None);
     }
 
     if (IsInjectionAborted(myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
@@ -868,13 +1118,19 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
   }
 
   if (cmd == "drag" && args.size() >= 5) {
-    double fromX = std::stod(args[1]);
-    double fromY = std::stod(args[2]);
-    double toX = std::stod(args[3]);
-    double toY = std::stod(args[4]);
-    int button = args.size() >= 6 ? std::stoi(args[5]) : 0;
-    int durationMs = std::clamp(args.size() >= 7 ? std::stoi(args[6]) : 400, 80, 3000);
-    uint32_t modMask = args.size() >= 8 ? static_cast<uint32_t>(std::stoul(args[7])) : 0u;
+    double fromX = 0.0, fromY = 0.0, toX = 0.0, toY = 0.0;
+    int button = 0;
+    int durationMs = 400;
+    uint32_t modMask = 0u;
+    if (!ParseFiniteDouble(args[1], &fromX) || !ParseFiniteDouble(args[2], &fromY) ||
+        !ParseFiniteDouble(args[3], &toX) || !ParseFiniteDouble(args[4], &toY) ||
+        (args.size() >= 6 && !ParseStrictInt(args[5], &button)) ||
+        (args.size() >= 7 && !ParseStrictInt(args[6], &durationMs)) ||
+        (args.size() >= 8 && !ParseStrictUInt32(args[7], &modMask))) {
+      return MakeErrorJson("invalid_arguments", "invalid drag coordinates or numeric options");
+    }
+    durationMs = std::clamp(durationMs, 80, 3000);
+    bool restoreCursor = args.size() >= 9 && (args[8] == "1" || args[8] == "true");
 
     if (IsPointUipiBlocked(fromX, fromY) || IsPointUipiBlocked(toX, toY)) {
       return MakeErrorJson("uipi_elevated_target",
@@ -897,35 +1153,39 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
     const int steps = std::clamp(durationMs / 14, 4, 220);
     const int stepMs = std::max(4, durationMs / steps);
 
+    POINT savedPt{0, 0};
+    GetCursorPos(&savedPt);
+
     std::vector<INPUT> moveIn;
     AppendMouseMove(moveIn, fromX, fromY);
-    if (!SendInputsChecked(moveIn, true)) {
-      auto released = EmergencyReleaseLedgerLocked();
-      if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, released);
+    if (!SendInputsChecked(moveIn, EchoMode::Mouse)) {
+      auto rep = EmergencyReleaseLedgerLocked();
+      if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
       return MakeErrorJson("send_input_failed", "SendInput move before drag failed.");
     }
     if (!SleepInterruptibleMs(10, myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
 
     if (modMask != 0) {
-      std::vector<INPUT> modDown;
-      AppendModifiersTracked(modDown, modMask, false);
-      SendInputsChecked(modDown, false);
+      if (!SendModifiersDownTracked(modMask, EchoMode::Keyboard)) {
+        auto rep = EmergencyReleaseLedgerLocked();
+        if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
+        return MakeErrorJson("send_input_failed", "SendInput modifier down failed.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released));
+      }
       if (!SleepInterruptibleMs(6, myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
     }
 
     gLedger.mouseButtonsMask |= btnBit;
-    gLedger.lastMouseX = fromX;
-    gLedger.lastMouseY = fromY;
     {
       std::vector<INPUT> downIn;
       INPUT d{};
       d.type = INPUT_MOUSE;
       d.mi.dwFlags = downFlag;
       downIn.push_back(d);
-      if (!SendInputsChecked(downIn, false)) {
-        auto released = EmergencyReleaseLedgerLocked();
+      if (!SendInputsChecked(downIn, EchoMode::None)) {
+        auto rep = EmergencyReleaseLedgerLocked();
         return MakeErrorJson("send_input_failed", "SendInput drag down failed.",
-                             "\"releasedInputs\":" + MakeStringArrayJson(released));
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released));
       }
     }
 
@@ -933,14 +1193,23 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
       if (!SleepInterruptibleMs(stepMs, myEpoch)) {
         return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
       }
+      if ((i % 8) == 0 && !IsInputDesktopAccessible()) {
+        auto rep = EmergencyReleaseLedgerLocked();
+        return MakeErrorJson("input_desktop_unavailable", "Windows input desktop became locked during drag; halted and released.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released));
+      }
       const double t = static_cast<double>(i) / static_cast<double>(steps);
       const double ix = fromX + (toX - fromX) * t;
       const double iy = fromY + (toY - fromY) * t;
-      gLedger.lastMouseX = ix;
-      gLedger.lastMouseY = iy;
       std::vector<INPUT> stepIn;
       AppendMouseMove(stepIn, ix, iy);
-      SendInputsChecked(stepIn, false);
+      const EchoMode stepEcho = ((i % 16) == 0) ? EchoMode::Mouse : EchoMode::None;
+      if (!SendInputsChecked(stepIn, stepEcho)) {
+        auto rep = EmergencyReleaseLedgerLocked();
+        if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
+        return MakeErrorJson("send_input_failed", "SendInput drag step failed.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released));
+      }
     }
 
     {
@@ -949,30 +1218,48 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
       u.type = INPUT_MOUSE;
       u.mi.dwFlags = upFlag;
       upIn.push_back(u);
-      SendInputsChecked(upIn, false);
-      gLedger.mouseButtonsMask &= ~btnBit;
+      if (SendInputsChecked(upIn, EchoMode::None)) {
+        gLedger.mouseButtonsMask &= ~btnBit;
+      } else {
+        auto rep = EmergencyReleaseLedgerLocked();
+        return MakeErrorJson("release_failed", "SendInput drag up failed; button may still be held.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released) +
+                                 ",\"releaseIncomplete\":" + (rep.incomplete ? "true" : "false"));
+      }
     }
 
     if (modMask != 0) {
       SleepInterruptibleMs(6, myEpoch);
-      std::vector<INPUT> modUp;
-      AppendModifiersTracked(modUp, modMask, true);
-      SendInputsChecked(modUp, false);
+      if (!SendModifiersUpTracked(modMask)) {
+        auto rep = EmergencyReleaseLedgerLocked();
+        return MakeErrorJson("release_failed", "SendInput drag modifier up failed.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released) +
+                                 ",\"releaseIncomplete\":" + (rep.incomplete ? "true" : "false"));
+      }
+    }
+
+    bool cursorRestored = false;
+    if (restoreCursor && CanSafelyRestoreCursor(myEpoch, toX, toY)) {
+      std::vector<INPUT> backIn;
+      AppendMouseMove(backIn, static_cast<double>(savedPt.x), static_cast<double>(savedPt.y));
+      cursorRestored = SendInputsChecked(backIn, EchoMode::None);
     }
 
     if (IsInjectionAborted(myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
     std::ostringstream oss;
     oss << "{\"ok\":true,\"fromX\":" << fromX << ",\"fromY\":" << fromY
         << ",\"toX\":" << toX << ",\"toY\":" << toY << ",\"steps\":" << steps
+        << ",\"cursorRestored\":" << (cursorRestored ? "true" : "false")
         << ",\"controlEpoch\":" << gControlEpoch.load() << "}";
     return oss.str();
   }
 
   if (cmd == "scroll" && args.size() >= 5) {
-    double x = std::stod(args[1]);
-    double y = std::stod(args[2]);
-    double deltaX = std::stod(args[3]);
-    double deltaY = std::stod(args[4]);
+    double x = 0.0, y = 0.0, deltaX = 0.0, deltaY = 0.0;
+    if (!ParseFiniteDouble(args[1], &x) || !ParseFiniteDouble(args[2], &y) ||
+        !ParseFiniteDouble(args[3], &deltaX) || !ParseFiniteDouble(args[4], &deltaY)) {
+      return MakeErrorJson("invalid_arguments", "scroll coordinates and deltas must be finite numbers");
+    }
     bool restoreCursor = args.size() >= 6 && (args[5] == "1" || args[5] == "true");
 
     if (IsPointUipiBlocked(x, y)) {
@@ -985,9 +1272,9 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
 
     std::vector<INPUT> moveIn;
     AppendMouseMove(moveIn, x, y);
-    if (!SendInputsChecked(moveIn, true)) {
-      auto released = EmergencyReleaseLedgerLocked();
-      if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, released);
+    if (!SendInputsChecked(moveIn, EchoMode::Mouse)) {
+      auto rep = EmergencyReleaseLedgerLocked();
+      if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
       return MakeErrorJson("send_input_failed", "SendInput move before scroll failed.");
     }
     if (!SleepInterruptibleMs(8, myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
@@ -1007,15 +1294,15 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
       in.mi.mouseData = static_cast<DWORD>(static_cast<LONG>(std::llround(deltaX)));
       scrollIn.push_back(in);
     }
-    if (!SendInputsChecked(scrollIn, false)) {
+    if (!SendInputsChecked(scrollIn, EchoMode::None)) {
       return MakeErrorJson("send_input_failed", "SendInput scroll failed.");
     }
 
     bool cursorRestored = false;
-    if (restoreCursor && !IsInjectionAborted(myEpoch)) {
+    if (restoreCursor && CanSafelyRestoreCursor(myEpoch, x, y)) {
       std::vector<INPUT> backIn;
       AppendMouseMove(backIn, static_cast<double>(savedPt.x), static_cast<double>(savedPt.y));
-      cursorRestored = SendInputsChecked(backIn, false);
+      cursorRestored = SendInputsChecked(backIn, EchoMode::None);
     }
     if (IsInjectionAborted(myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
 
@@ -1042,17 +1329,32 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
       MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), wideLen);
     }
 
-    // Segmented typing (4 chars/batch) so user preemption halts immediately without typing into a switched window
     constexpr size_t kBatchSize = 4;
     size_t idx = 0;
-    bool firstBatch = true;
+    size_t batchIndex = 0;
     while (idx < wide.size()) {
       if (IsInjectionAborted(myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
+      if (!IsInputDesktopAccessible()) {
+        return MakeErrorJson("input_desktop_unavailable", "Windows input desktop became locked during typing.");
+      }
       if (IsTargetWindowUipiBlocked(GetForegroundWindow())) {
         return MakeErrorJson("uipi_elevated_target", "Foreground window became elevated during typing.");
       }
       std::vector<INPUT> batch;
       size_t count = 0;
+      auto pushUnicodeChar = [&](wchar_t c) {
+        INPUT down{};
+        down.type = INPUT_KEYBOARD;
+        down.ki.wScan = static_cast<WORD>(c);
+        down.ki.dwFlags = KEYEVENTF_UNICODE;
+        INPUT up{};
+        up.type = INPUT_KEYBOARD;
+        up.ki.wScan = static_cast<WORD>(c);
+        up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        batch.push_back(down);
+        batch.push_back(up);
+      };
+
       while (idx < wide.size() && count < kBatchSize) {
         wchar_t ch = wide[idx++];
         if (ch == L'\r') {
@@ -1074,24 +1376,20 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
           count++;
           continue;
         }
-        INPUT down{};
-        down.type = INPUT_KEYBOARD;
-        down.ki.wScan = static_cast<WORD>(ch);
-        down.ki.dwFlags = KEYEVENTF_UNICODE;
-        INPUT up{};
-        up.type = INPUT_KEYBOARD;
-        up.ki.wScan = static_cast<WORD>(ch);
-        up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        batch.push_back(down);
-        batch.push_back(up);
+        pushUnicodeChar(ch);
         count++;
+        // Keep UTF-16 surrogate pairs intact in the same SendInput batch
+        if (ch >= 0xD800 && ch <= 0xDBFF && idx < wide.size() && wide[idx] >= 0xDC00 && wide[idx] <= 0xDFFF) {
+          pushUnicodeChar(wide[idx++]);
+        }
       }
-      if (!SendInputsChecked(batch, firstBatch)) {
-        auto released = EmergencyReleaseLedgerLocked();
-        if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, released);
+      const EchoMode batchEcho = (batchIndex == 0 || (batchIndex % 8) == 0) ? EchoMode::Keyboard : EchoMode::None;
+      if (!SendInputsChecked(batch, batchEcho)) {
+        auto rep = EmergencyReleaseLedgerLocked();
+        if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
         return MakeErrorJson("send_input_failed", "SendInput text failed (possible UIPI block).");
       }
-      firstBatch = false;
+      batchIndex++;
       if (idx < wide.size() && !SleepInterruptibleMs(4, myEpoch)) {
         return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
       }
@@ -1107,20 +1405,20 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
       return MakeErrorJson("uipi_elevated_target",
                            "Foreground window is elevated (High Integrity); Windows UIPI blocks keyboard input.");
     }
-    int vkInt = std::stoi(args[1]);
-    if (vkInt <= 0 || vkInt > 255) {
-      return MakeErrorJson("invalid_arguments", "vkCode must be in [1, 255]");
+    int vkInt = 0;
+    uint32_t modMask = 0u;
+    if (!ParseStrictInt(args[1], &vkInt) || vkInt <= 0 || vkInt > 255 ||
+        (args.size() >= 3 && !ParseStrictUInt32(args[2], &modMask))) {
+      return MakeErrorJson("invalid_arguments", "vkCode must be an integer in [1, 255] and modifierMask an unsigned integer");
     }
-    uint32_t modMask = args.size() >= 3 ? static_cast<uint32_t>(std::stoul(args[2])) : 0u;
     WORD vk = static_cast<WORD>(vkInt);
 
     if (modMask != 0) {
-      std::vector<INPUT> modDown;
-      AppendModifiersTracked(modDown, modMask, false);
-      if (!SendInputsChecked(modDown, true)) {
-        auto released = EmergencyReleaseLedgerLocked();
-        if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, released);
-        return MakeErrorJson("send_input_failed", "SendInput modifier down failed.");
+      if (!SendModifiersDownTracked(modMask, EchoMode::Keyboard)) {
+        auto rep = EmergencyReleaseLedgerLocked();
+        if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
+        return MakeErrorJson("send_input_failed", "SendInput modifier down failed.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released));
       }
       if (!SleepInterruptibleMs(6, myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
     }
@@ -1129,26 +1427,36 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
       std::vector<INPUT> keyDown;
       AppendVk(keyDown, vk, false);
       gLedger.vkCodes.push_back(vk);
-      if (!SendInputsChecked(keyDown, modMask == 0)) {
-        auto released = EmergencyReleaseLedgerLocked();
-        if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, released);
-        return MakeErrorJson("send_input_failed", "SendInput key down failed.");
+      if (!SendInputsChecked(keyDown, modMask == 0 ? EchoMode::Keyboard : EchoMode::None)) {
+        auto rep = EmergencyReleaseLedgerLocked();
+        if (gFaultListenerLost.load(std::memory_order_acquire)) return MakeAbortJson(myEpoch, rep);
+        return MakeErrorJson("send_input_failed", "SendInput key down failed.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released));
       }
     }
     bool okWait = SleepInterruptibleMs(10, myEpoch);
     {
       std::vector<INPUT> keyUp;
       AppendVk(keyUp, vk, true);
-      SendInputsChecked(keyUp, false);
-      auto it = std::find(gLedger.vkCodes.rbegin(), gLedger.vkCodes.rend(), vk);
-      if (it != gLedger.vkCodes.rend()) gLedger.vkCodes.erase(std::next(it).base());
+      if (SendInputsChecked(keyUp, EchoMode::None)) {
+        auto it = std::find(gLedger.vkCodes.rbegin(), gLedger.vkCodes.rend(), vk);
+        if (it != gLedger.vkCodes.rend()) gLedger.vkCodes.erase(std::next(it).base());
+      } else {
+        auto rep = EmergencyReleaseLedgerLocked();
+        return MakeErrorJson("release_failed", "SendInput key up failed; key may still be held.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released) +
+                                 ",\"releaseIncomplete\":" + (rep.incomplete ? "true" : "false"));
+      }
     }
 
     if (modMask != 0) {
       if (okWait) SleepInterruptibleMs(6, myEpoch);
-      std::vector<INPUT> modUp;
-      AppendModifiersTracked(modUp, modMask, true);
-      SendInputsChecked(modUp, false);
+      if (!SendModifiersUpTracked(modMask)) {
+        auto rep = EmergencyReleaseLedgerLocked();
+        return MakeErrorJson("release_failed", "SendInput modifier up failed; modifier may still be held.",
+                             "\"releasedInputs\":" + MakeStringArrayJson(rep.released) +
+                                 ",\"releaseIncomplete\":" + (rep.incomplete ? "true" : "false"));
+      }
     }
 
     if (!okWait || IsInjectionAborted(myEpoch)) return MakeAbortJson(myEpoch, EmergencyReleaseLedgerLocked());
@@ -1162,10 +1470,18 @@ std::string ExecuteCommandArgs(const std::vector<std::string>& args) {
 struct DaemonTask {
   std::string reqId;
   std::vector<std::string> args;
+  uint64_t expectedCancelSeq = 0;
 };
 
 int RunDaemonMode() {
   gDaemonMode.store(true, std::memory_order_release);
+
+  // Initialize physical mouse baseline from current cursor (never NaN!)
+  POINT initPt{0, 0};
+  if (GetCursorPos(&initPt)) {
+    gLastPhysMouseX.store(static_cast<double>(initPt.x), std::memory_order_relaxed);
+    gLastPhysMouseY.store(static_cast<double>(initPt.y), std::memory_order_relaxed);
+  }
 
   std::atomic<bool> monitorInitDone{false};
   std::thread monitorThread([&]() {
@@ -1192,8 +1508,10 @@ int RunDaemonMode() {
       rids[1].dwFlags = RIDEV_INPUTSINK;
       rids[1].hwndTarget = rawHwnd;
       rawOk = (RegisterRawInputDevices(rids, 2, sizeof(RAWINPUTDEVICE)) == TRUE);
-      SetTimer(rawHwnd, 1, 500, nullptr);
     }
+
+    // Thread-level timer does NOT depend on rawHwnd so heartbeat never stalls even if CreateWindowExW fails
+    UINT_PTR threadTimerId = SetTimer(nullptr, 0, 500, nullptr);
 
     HHOOK mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, nullptr, 0);
     HHOOK keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, nullptr, 0);
@@ -1206,16 +1524,21 @@ int RunDaemonMode() {
     gMonitorRunning.store(hooksOk, std::memory_order_release);
     monitorInitDone.store(true, std::memory_order_release);
 
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-      TranslateMessage(&msg);
-      DispatchMessageW(&msg);
+    if (hooksOk) {
+      MSG msg{};
+      while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_TIMER) {
+          gMonitorHeartbeatMs.store(NowMs(), std::memory_order_release);
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      }
     }
 
     if (mouseHook) UnhookWindowsHookEx(mouseHook);
     if (keyHook) UnhookWindowsHookEx(keyHook);
+    if (threadTimerId != 0) KillTimer(nullptr, threadTimerId);
     if (rawHwnd) {
-      KillTimer(rawHwnd, 1);
       DestroyWindow(rawHwnd);
     }
     gHooksInstalled.store(false, std::memory_order_release);
@@ -1227,10 +1550,9 @@ int RunDaemonMode() {
     Sleep(5);
   }
 
-  // Announce daemon readiness
+  // Announce daemon readiness with exact listener health (fail-closed if !hooksOk)
   EmitJsonLine("{\"event\":\"ready\",\"status\":" + BuildStatusJson() + "}");
 
-  // Async event notifier thread (emits user_preempted / listener_fault without blocking hooks)
   std::atomic<bool> shuttingDown{false};
   std::thread eventThread([&]() {
     uint64_t lastReportedPreempt = 0;
@@ -1259,7 +1581,6 @@ int RunDaemonMode() {
     }
   });
 
-  // Worker thread executes queued commands while stdin reader handles instant cancel/emergency-release
   std::mutex queueMutex;
   std::condition_variable queueCv;
   std::deque<DaemonTask> queue;
@@ -1276,7 +1597,7 @@ int RunDaemonMode() {
       }
       std::string body;
       try {
-        body = ExecuteCommandArgs(task.args);
+        body = ExecuteCommandArgs(task.args, task.expectedCancelSeq, true);
       } catch (const std::exception& ex) {
         body = MakeErrorJson("helper_exception", ex.what());
       } catch (...) {
@@ -1286,7 +1607,6 @@ int RunDaemonMode() {
     }
   });
 
-  // Stdin reader loop: line format "<reqId>\t<cmd>[\t<arg1>\t<arg2>...]"
   std::string line;
   while (std::getline(std::cin, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -1310,14 +1630,15 @@ int RunDaemonMode() {
     const std::string& cmd = cmdArgs[0];
 
     if (cmd == "shutdown") {
+      // Cancel & release held inputs before acknowledging shutdown
+      gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
+      gCancelRequested.store(true, std::memory_order_release);
       EmitJsonLine("{\"id\":\"" + JsonEscape(reqId) + "\",\"result\":{\"ok\":true}}");
       break;
     }
 
-    // Immediate non-blocking handling for cancel, emergency-release, status, foreground
     if (cmd == "cancel" || cmd == "emergency-release" || cmd == "status" || cmd == "foreground") {
       if (cmd == "cancel" || cmd == "emergency-release") {
-        // Also flush any queued tasks immediately
         std::deque<DaemonTask> dropped;
         {
           std::lock_guard<std::mutex> lk(queueMutex);
@@ -1333,14 +1654,16 @@ int RunDaemonMode() {
       continue;
     }
 
+    const uint64_t cancelSeqAtEnqueue = gCancelSeq.load(std::memory_order_acquire);
     {
       std::lock_guard<std::mutex> lk(queueMutex);
-      queue.push_back(DaemonTask{std::move(reqId), std::move(cmdArgs)});
+      queue.push_back(DaemonTask{std::move(reqId), std::move(cmdArgs), cancelSeqAtEnqueue});
     }
     queueCv.notify_one();
   }
 
   shuttingDown.store(true, std::memory_order_release);
+  gCancelSeq.fetch_add(1, std::memory_order_acq_rel);
   gCancelRequested.store(true, std::memory_order_release);
   queueCv.notify_all();
   if (workerThread.joinable()) workerThread.join();
